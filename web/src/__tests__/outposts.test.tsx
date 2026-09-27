@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
@@ -63,7 +64,7 @@ describe("OutpostsView", () => {
       agents: [agent({
         label: "opus @ macbook:wt-2",
         capabilities: { host: "macbook", vendor: "claude", model: "opus", tier: "frontier", os: "darwin" },
-        worktree: "~/wt-2", branch: "feat/x",
+        worktree: "~/wt-2", branch: "feat/x", enrolled: false,
       })],
     };
     render(
@@ -79,5 +80,113 @@ describe("OutpostsView", () => {
     expect(card).toHaveTextContent("opus");
     expect(card).toHaveTextContent("darwin");
     expect(card).toHaveTextContent("feat/x");
+    expect(card).toHaveTextContent("gban");
+  });
+
+  it("shows via as gbfleet when the agent is enrolled", () => {
+    fleet.data = {
+      agents: [agent({
+        key: "GRPH-A1",
+        label: "opus @ macbook",
+        enrolled: true,
+        capabilities: { host: "macbook", vendor: "claude", model: "opus" },
+      })],
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <OutpostsView />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const card = screen.getByTestId("outpost-card");
+    expect(card).toHaveTextContent("gbfleet");
+    expect(card).not.toHaveTextContent("gban");
+  });
+
+  it("shows a fix hint when agents are offline", () => {
+    fleet.data = {
+      agents: [
+        agent({ id: "1", key: "A1", state: "offline", capabilities: { host: "box-a" } }),
+        agent({ id: "2", key: "A2", state: "working", capabilities: { host: "box-a" } }),
+      ],
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <OutpostsView />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const hint = screen.getByTestId("fix-hint");
+    expect(hint).toHaveTextContent("1 agent offline");
+    expect(hint).toHaveTextContent(/Check the machine/);
+  });
+
+  it("does not show fix hint when all agents are online", () => {
+    fleet.data = {
+      agents: [agent({ id: "1", key: "A1", state: "working", capabilities: { host: "box-a" } })],
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <OutpostsView />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByTestId("fix-hint")).toBeNull();
+  });
+
+  it("renders the three-tools section with gban, gbfleet, gbagent", () => {
+    fleet.data = {
+      agents: [agent({ capabilities: { host: "box-a" } })],
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <OutpostsView />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const section = screen.getByTestId("three-tools");
+    expect(section).toHaveTextContent("Three tools, one machine");
+    expect(section).toHaveTextContent("gban");
+    expect(section).toHaveTextContent("gbfleet");
+    expect(section).toHaveTextContent("gbagent");
+  });
+
+  it("renders the set-up-machine section with install and adapter pickers", () => {
+    fleet.data = {
+      agents: [agent({ capabilities: { host: "box-a" } })],
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <OutpostsView />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const section = screen.getByTestId("set-up-machine");
+    expect(section).toHaveTextContent("Set up this machine");
+    expect(screen.getByTestId("install-method-picker")).toBeInTheDocument();
+    expect(screen.getByTestId("adapter-picker")).toBeInTheDocument();
+    expect(section).toHaveTextContent("npm install -g @graphban/cli");
+  });
+
+  it("switches steps when the adapter picker changes", async () => {
+    fleet.data = {
+      agents: [agent({ capabilities: { host: "box-a" } })],
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <OutpostsView />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const picker = screen.getByTestId("adapter-picker");
+    await userEvent.selectOptions(picker, "claude");
+    const section = screen.getByTestId("set-up-machine");
+    expect(section).toHaveTextContent("gban adapter install claude");
   });
 });
