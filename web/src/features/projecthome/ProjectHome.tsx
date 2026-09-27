@@ -1,3 +1,4 @@
+import * as React from "react";
 import {
   Activity,
   BarChart3,
@@ -114,21 +115,16 @@ export function ProjectHome() {
 
       {mapAnswered && nodeCount === 0 && <NoGraphYet tag={active.tag} />}
 
-      <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        {SURFACES.map((s) => (
-          <Link
-            key={s.to}
-            to={projectPath(active.tag, s.to)}
-            className="rounded-[13px] border border-line bg-surface-2 p-4 transition-colors hover:border-line-hover"
-          >
-            <div className="flex items-center gap-2.5">
-              <span className="text-accent">{s.icon}</span>
-              <span className="text-[13.5px] font-semibold">{s.label}</span>
-            </div>
-            <p className="mt-1.5 text-[11.5px] leading-relaxed text-muted">{s.desc}</p>
-          </Link>
-        ))}
-      </div>
+      <SurfaceGroup
+        label="Work"
+        surfaces={WORK_SURFACES}
+        tag={active.tag}
+      />
+      <SurfaceGroup
+        label="Agents & memory"
+        surfaces={AGENTS_SURFACES}
+        tag={active.tag}
+      />
 
       <Dependencies
         dependsOn={dependsOn}
@@ -140,7 +136,14 @@ export function ProjectHome() {
   );
 }
 
-const SURFACES = [
+interface Surface {
+  to: string;
+  label: string;
+  icon: React.ReactNode;
+  desc: string;
+}
+
+const WORK_SURFACES: Surface[] = [
   { to: "tracker", label: "Tracker", icon: <ListChecks size={15} />,
     desc: "One linear stream of work, in priority order." },
   { to: "prds", label: "PRDs", icon: <BarChart3 size={15} />,
@@ -149,6 +152,9 @@ const SURFACES = [
     desc: "What came in, beside the in-flight work it would collide with." },
   { to: "code", label: "Code graph", icon: <Network size={15} />,
     desc: "The structure agents describe as they work, and the arrows that leave the repo." },
+];
+
+const AGENTS_SURFACES: Surface[] = [
   { to: "memory-review", label: "Memory", icon: <Inbox size={15} />,
     desc: "Candidates until you publish them." },
   { to: "lessons", label: "Lessons", icon: <BookMarked size={15} />,
@@ -181,6 +187,39 @@ function Count({
         {unknown ? "—" : value.toLocaleString()}
       </span>
     </span>
+  );
+}
+
+function SurfaceGroup({
+  label,
+  surfaces,
+  tag,
+}: {
+  label: string;
+  surfaces: Surface[];
+  tag: string;
+}) {
+  return (
+    <section className="mt-5">
+      <div className="mb-2 font-mono text-[9.5px] uppercase tracking-[0.07em] text-faint-2">
+        {label}
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {surfaces.map((s) => (
+          <Link
+            key={s.to}
+            to={projectPath(tag, s.to)}
+            className="rounded-[13px] border border-line bg-surface-2 p-4 transition-colors hover:border-line-hover"
+          >
+            <div className="flex items-center gap-2.5">
+              <span className="text-accent">{s.icon}</span>
+              <span className="text-[13.5px] font-semibold">{s.label}</span>
+            </div>
+            <p className="mt-1.5 text-[11.5px] leading-relaxed text-muted">{s.desc}</p>
+          </Link>
+        ))}
+      </div>
+    </section>
   );
 }
 
