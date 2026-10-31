@@ -37,6 +37,7 @@ from app.routers import (
     public,
     reports,
     requests,
+    entitlements,
     rules,
     slice_pull,
     sync,
@@ -434,6 +435,7 @@ app.include_router(prds.router, prefix=API)
 app.include_router(analytics.router, prefix=API)
 app.include_router(usage.router, prefix=API)
 app.include_router(platform.router, prefix=API)
+app.include_router(entitlements.router, prefix=API)
 app.include_router(rules.router, prefix=API)
 # Deployment settings with no project to be scoped by (PRD-47 S15). Aliased because the
 # module name `settings` is already this process's configuration object, and shadowing it

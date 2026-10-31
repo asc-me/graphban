@@ -106,6 +106,7 @@ TOOL_TIERS: dict[str, str] = {
     **{name: "misc" for name in (
         "extract_lessons", "generate_digest", "report_graphban_issue",
         "learning_loop", "create_project", "publish_memory", "reject_memory",
+        "entitlements",
     )},
 }
 

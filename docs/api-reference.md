@@ -80,6 +80,10 @@ box, a platform operator. Anyone else is refused `403` with `rule_id: sync.link_
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
+| GET | `/api/entitlements` | JWT (project reader) | The entitlement registry (`services/entitlements.py`, GRPH-1248): `entitlements[]` and `runner_declaration_note` — a runner's declared entitlements are trusted, not verified, and the UI must say so |
+| POST | `/api/entitlements` | JWT (project writer) | Create one: `vendor`, `kind` (`subscription\|api_key\|cloud\|local`), `owner_user_id`, `runner`, `plan`, `reset_cadence` (`none\|daily\|weekly\|monthly`), `secret_ref` (422 unless `api_key`/`cloud`), `token_budget` |
+| PATCH | `/api/entitlements/{id}` | JWT (project writer) | Edit; the merged record is validated |
+| DELETE | `/api/entitlements/{id}` | JWT (project writer) | Remove it |
 | GET | `/api/rules` | JWT (project reader) | The rule registry (`services/rules.py`): every delivery rule with its enforcement, typed enforcer and truth. Gitops rows carry the effective value and `source` from `gitops.resolve`; a gitops rule is `advisory` (or `unmeasured`), never `enforced` |
 | GET | `/api/rules/flow` | JWT (project reader) | The registry placed on the Rules map's seven fixed stages (`rules.flow`): each stage's `state` is the weakest of its used rules, `not_used` only when every rule on it is unused under the project's gitops `model`, and `unmeasured` when no rule is registered. Unused rules stay listed with `used: false` |
 | GET | `/api/rules/refusal-coverage` | JWT (project reader) | The "N of M refusal sites name their rule" number the build of this package published (`rules.refusal_coverage`, GRPH-1192): `{published, n, m, commit, published_at}`. Read from package data, never computed at request time; a build that did not publish returns `published: false` with null `n`, `m`, `commit` and `published_at` — not zero |

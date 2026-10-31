@@ -485,6 +485,10 @@ def register_agent(db: Session, *, project_id: str, api_key, label: str = "",
     # diversity receipt later calls them different vendors. Old rows are not
     # rewritten — `review_diversity` folds them on read.
     capabilities = _canonicalize_recorded_capabilities(capabilities)
+    # GRPH-1248: a declared `entitlements` list is reduced to registered ids. Imported here
+    # because entitlements.py imports `canonical_vendor` from this module.
+    from app.services import entitlements as entitlements_svc
+    capabilities = entitlements_svc.normalise_declaration(db, project_id, capabilities)
     now = datetime.now(timezone.utc)
     agent = Agent(
         id=stored_id, number=number, project_id=project_id,
@@ -1167,6 +1171,8 @@ TOOL_ROLES: dict[str, tuple[str, ...]] = {
     # `claim_next` two entries up, so a planner has NO AUTHORED WORK TO LAUNDER. If this ever
     # gains a second role, that argument evaporates silently; a test asserts it does not.
     "mint_enrolment": ("planner",),
+    # Editing what the org holds is a planning act (GRPH-1248); a worker has no use for it.
+    "entitlements": ("planner",),
     "create_prd": ("planner",),
     "update_prd": ("planner",),
     "decompose_prd": ("planner",),

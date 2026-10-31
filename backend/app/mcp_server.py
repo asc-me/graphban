@@ -46,6 +46,7 @@ from app.models import (Agent, ApiKey, ArtifactRecommendation, Item, Link, Memor
 from app.security import authz
 from app.security.deps import get_agent_key
 from app.services import clustering as cluster_svc
+from app.services import entitlements as entitlements_svc
 from app.services import code_graph as code_svc
 from app.services import scans as scans_svc
 from app.services import events as events_svc
@@ -787,6 +788,21 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "entitlements",
+        "description": (
+            "Org entitlement registry: op list|save|remove, `fields` per docs/mcp.md. "
+            "secret_ref only for api_key|cloud. Runner declarations are trusted, not verified."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["list", "save", "remove"]},
+                "id": {"type": "string"},
+                "fields": {"type": "object"},
+            },
+        },
+    },
+    {
         "name": "heartbeat",
         "description": "Extend lease and presence; say what you do.",
         "inputSchema": {
@@ -1254,6 +1270,7 @@ _PROJECT_SCOPED = {
     "get_backlog", "suggest_next", "generate_digest", "link_items", "unlink_items", "claim_next", "next_cluster",
     "describe_code", "get_code_map", "code_neighbors", "search_code", "graph_query",
     "link_code", "unlink_code", "record_scan", "scan_status", "scans_due", "create_prd",
+    "entitlements",
 }
 # Tools that ACCEPT `project_id`, which is a different question from the one above.
 #
@@ -1580,6 +1597,10 @@ _OUTPUT_SCHEMAS: dict[str, dict] = {
             "agents_still_running": {"type": "array"},
             "stopped_no_processes": {"type": "boolean"},
         },
+    },
+    "entitlements": {
+        "type": "object",
+        "properties": {"entitlements": {"type": "array"}, "removed": {"type": "string"}},
     },
     "fleet_status": {
         "type": "object",
@@ -3273,6 +3294,27 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 "review_only": bool(row.review_only),
                 "bound_only": bool(row.bound_only),
                 "expires_at": row.expires_at.isoformat() if row.expires_at else None}
+    if name == "entitlements":
+        op = args.get("op") or "list"
+        fields = args.get("fields") or {}
+        if not isinstance(fields, dict):
+            raise errors.Validation("fields must be an object")
+        if op == "list":
+            pass
+        elif op == "save":
+            if args.get("id"):
+                entitlements_svc.update(db, pid, args["id"], **fields)
+            else:
+                entitlements_svc.create(db, pid, **fields)
+        elif op == "remove":
+            if not args.get("id"):
+                raise errors.Validation("remove needs an id")
+            entitlements_svc.delete(db, pid, args["id"])
+            return {"removed": args["id"]}
+        else:
+            raise errors.Validation("op must be list, save or remove")
+        return {"entitlements": [entitlements_svc.to_dict(e)
+                                 for e in entitlements_svc.list_entitlements(db, pid)]}
     if name == "fleet_status":
         minted_by = None
         if args.get("agent_id"):

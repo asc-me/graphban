@@ -1878,3 +1878,45 @@ class RulesFlowOut(BaseModel):
     stages: list[RuleStageOut]
     edges: list[list[str]]
     control: RuleFlowControlOut
+
+
+class EntitlementIn(BaseModel):
+    vendor: str
+    kind: str
+    owner_user_id: str | None = None
+    runner: str = ""
+    plan: str = ""
+    reset_cadence: str = "none"
+    secret_ref: str | None = None
+    token_budget: int | None = None
+
+
+class EntitlementPatch(BaseModel):
+    vendor: str | None = None
+    kind: str | None = None
+    owner_user_id: str | None = None
+    runner: str | None = None
+    plan: str | None = None
+    reset_cadence: str | None = None
+    secret_ref: str | None = None
+    token_budget: int | None = None
+
+
+class EntitlementOut(ORMModel):
+    id: str
+    vendor: str
+    kind: str
+    owner_user_id: str | None
+    runner: str
+    plan: str
+    reset_cadence: str
+    secret_ref: str | None
+    token_budget: int | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class EntitlementsOut(BaseModel):
+    entitlements: list[EntitlementOut]
+    #: Rendered next to the runner binding: the declaration is a claim, not a check.
+    runner_declaration_note: str

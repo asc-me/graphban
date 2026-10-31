@@ -115,7 +115,7 @@ Settings → API keys. `fleet.mint` gives a planner credential the `fleet` tier 
 operator can restore the pre-tiering manifest for a whole deployment with
 `MCP_DEFAULT_TOOL_TIERS=prd,codegraph,fleet,misc` — see [configuration.md](configuration.md).
 
-## The 60 tools
+## The 61 tools
 
 The manifest you receive is gated twice. **By scope** (AL-78): a key without `write` is not
 shipped the mutating tools it would only be refused on. **By role** (PRD-17 D-b): a key whose
@@ -146,7 +146,7 @@ that stops once the four dimensions are answered or deferred. The tool still wri
 The one-shot editor command (`POST /api/prds/{id}/ai` with `command=grill`) stays on the
 body-only prompt, which has no transcript and cannot know when to stop.
 
-**Every tool argues its role gate** (GRPH-516). 15 of the 60 tools are role-gated; the other
+**Every tool argues its role gate** (GRPH-516). 15 of the 61 tools are role-gated; the other
 40 are callable by every role. That was a *default* rather than a decision — `TOOLS` has had a
 completeness guard forcing each new tool to be classified as a quality gate or an authority
 one, and `TOOL_ROLES` had no equivalent, so forty tools arrived at "open to everyone" without
@@ -323,6 +323,7 @@ enforcement point — a manifest can only fail to mention a tool, while the gate
 | `sign_off` | `id`, `agent_id`, `evidence`, `commit` | Take a reviewed item to `done`. Refused if you built it — and, above effort 3, refused without a `sabotage` receipt. With `commit`, mints an `attestation` |
 | `bounce` | `id`, `agent_id`, `reason` | Send it back to `next` with a reason, reserved for its author for one lease period |
 | `register_agent` | `label`, `capabilities`, `worktree`, `branch`, `role_hint`, `parent_agent_id` | Register THIS process as an agent and learn its role. Two terminals on one key become two agents. Returns `{agent_id, key, active_role, enrolled, tools_off_limits, heartbeat_interval_seconds}` — `tools_off_limits` names the tools this role will be refused, which the manifest cannot, having been fetched before the role existed Returns `assigned` (PRD-36): `{item, state, reason, held_by}` with `state` `claimed` (a bound seat handed you this item; it is yours, with its areas reserved), `taken` (someone else holds it, with who and why; exit), or `none` (an unbound seat or no seat). Never a missing key |
+| `entitlements` | `op`, `id`, `vendor`, `kind`, `owner_user_id`, `runner`, `plan`, `reset_cadence`, `secret_ref`, `token_budget`, `project_id` | The org's entitlement registry (GRPH-1248): `op` `list` (default) / `save` (`id` omitted creates) / `remove`. Returns `{entitlements}` (or `{removed}`). `kind` is `subscription \| api_key \| cloud \| local`; **`secret_ref` is refused unless `kind` is `api_key` or `cloud`** — there is no secret field on a subscription, and the registry never holds a credential. A runner declares what it can run in `register_agent` `capabilities.entitlements` (ids); that is trusted, not verified, and ids that name no entitlement are dropped into `capabilities.entitlements_unknown`. A write-scope tool, listing included |
 | `fleet_status` | `project_id` | Who else is working this project: agents, roles, derived presence, and what each holds. Each row carries `assigned` (PRD-36): what a bound seat handed that agent — `claimed` while it holds the seat's item, `taken` with the holder once it does not, `null` on an unbound seat. Also carries **`profile`** (the key owner's harness preferences that resolve in this project — the project override, else the default, else `null`) and **`policy`** (the project's fleet constraints, `null` when none) for the supervisor that resolves a tier through the preference matrix (PRD-37 D9/D14), plus **`measured`** (D7): per declared vendor × model × lane × requested tier, `quality` (signed-off over finished) and `latency` (median claim-to-finish folded onto the hour), each with `n` — counts, never pooled; the reader decides whether `n` is enough. The server stores and serves, it never resolves |
 | `heartbeat` | `id`, `agent_id`, `status`, `files` | Extend the lease on an item you hold **and** your agent presence (so neither is reclaimed while you work). `status` (one line) and `files` (paths you are editing) are what the Live page shows as *reported*; written to the feed only when they change (PRD-34) |
 | `release_item` | `id`, `agent_id`, `to_status`, `reason` | Hand back a hold. A BUILD claim goes to `next`; a REVIEW claim **stays in `review`** and is not a bounce — nothing is recorded against its builder, and `reason` is kept on the item as a `NOT YET` note for the next reviewer (GRPH-991) |

@@ -879,6 +879,39 @@ class ArtifactInventoryItem(Base):
     last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class Entitlement(Base):
+    """One thing the org pays for that can run model work (GRPH-1248, PRD GRPH-P62 S2).
+
+    A subscription seat, an org API key, a cloud-provider account or a local model. This
+    is a REGISTRY of what exists, never a credential store: **there is no secret field on
+    a subscription**, and `secret_ref` is only accepted for `api_key | cloud` (a pointer
+    into the owner's own secret manager, not the secret). Credentials never move; work does.
+
+    `runner` is who can run it. A runner declares its entitlements at registration
+    (`capabilities.entitlements`); that declaration is trusted, not verified, and the cost
+    of a false one is a failed spawn.
+
+    Scoped to a project because that is the tenancy unit every MCP call already carries;
+    self-host has no organization row.
+    """
+
+    __tablename__ = "entitlements"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    vendor: Mapped[str] = mapped_column(String)
+    kind: Mapped[str] = mapped_column(String)  # subscription | api_key | cloud | local
+    owner_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    runner: Mapped[str] = mapped_column(String, default="", server_default="")
+    plan: Mapped[str] = mapped_column(String, default="", server_default="")
+    reset_cadence: Mapped[str] = mapped_column(String, default="none", server_default="none")
+    secret_ref: Mapped[str | None] = mapped_column(String, nullable=True)
+    token_budget: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 onupdate=utcnow)
+
+
 class Enrolment(Base):
     """A SEAT: one role, one project, one session, redeemable once (PRD-19 E1).
 
