@@ -228,6 +228,34 @@ def split_by_item(repo: Path, branch: str, base: str,
     return [(b[0], list(b[1])) for b in blocks], ""
 
 
+_ITEM_ID = re.compile(r"(?<![A-Za-z0-9_-])[A-Z]{2,10}-\d+(?![A-Za-z0-9_])")
+
+
+def foreign_commits(repo: Path, branch: str, base: str,
+                    items: list[str]) -> list[tuple[str, str]]:
+    """Commits on `branch` beyond `base` that name an item, none of which is in `items`:
+    `[(sha, item_id), ...]` (GRPH-1407).
+
+    A worker that finishes its bound item and claims the next builds on the same branch.
+    The supervisor then proposes the branch under the one item it knows, and the PR carries
+    the other's work. A commit that merely mentions another id next to one of `items` is
+    that item's; only a commit attributed to nobody in `items` is foreign.
+    """
+    if not base or not items:
+        return []
+    done = subprocess.run(["git", "log", "--reverse", "--format=%H%x09%s", f"{base}..{branch}"],
+                          cwd=str(repo), capture_output=True, text=True)
+    if done.returncode != 0:
+        return []
+    out: list[tuple[str, str]] = []
+    for line in (done.stdout or "").splitlines():
+        sha, _, subj = line.partition("\t")
+        ids = list(dict.fromkeys(_ITEM_ID.findall(subj)))
+        if ids and not any(_names(subj, i) for i in items):
+            out.append((sha, ids[0]))
+    return out
+
+
 def replay_onto(repo: Path, base: str, commits: list[str]) -> tuple[str, str]:
     """Replay `commits` onto `base`. `(sha, "")`, or `("", why)` naming the commit that
     would not apply (GRPH-1086).

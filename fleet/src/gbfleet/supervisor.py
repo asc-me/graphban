@@ -2347,8 +2347,10 @@ def _propose(wave: Wave, tree: Worktree, *, client: Graphban | None,
     After the push and never instead of it. A PR for a branch that is not on the remote is a
     PR for nothing, and the push is the step that can actually fail.
     """
+    # `_branch_items`, not `held_items`: the item moved to review is still on this branch
+    # (GRPH-1407), and proposing under only the item held now is how one PR carried two.
     propose_branch(wave, tree.repo, tree.branch,
-                   [i for i in ((child.held_items if child else []) or []) if i],
+                   _branch_items(child) if child else [],
                    client=client, base_override=base_override)
 
 
@@ -2488,6 +2490,13 @@ def propose_branch(wave: Wave, repo: Path, branch: str, items: list[str], *,
             else:
                 own = branch
             _record_salvage_receipt(wave, client, [item], own, _branch_head(repo, own))
+        return
+    foreign = propose_mod.foreign_commits(repo, branch, base, items)
+    if foreign:
+        # GRPH-1407: name both sides rather than propose under one item's title.
+        shown = ", ".join(f"{sha[:12]} ({item})" for sha, item in foreign[:5])
+        _refuse_mixed(wave, branch, items,
+                      f"has commit(s) for other item(s): {shown}", client=client)
         return
     _merge_behind(wave, repo, branch, base, items, client=client)
     refused = _refuse_proposal(wave, branch)
