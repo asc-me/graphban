@@ -1436,6 +1436,9 @@ def _loop(
         # not paid on a poll where `need` or a live review spawn decides nothing spawns.
         unheld_review = [r for r in rows if not review_held(r)]
         ci_waiting: list[dict] = []
+        pr_waiting: list[dict] = []
+        if unheld_review and need <= 0 and not review_busy:
+            unheld_review, pr_waiting = _pr_opened(unheld_review, repo, base, ci_logged)
         if unheld_review and need <= 0 and not review_busy:
             unheld_review, ci_waiting, ci_blocked = _ci_attested(
                 unheld_review, repo, ci_logged, planner=planner, agent_id=agent_id)
@@ -1485,7 +1488,12 @@ def _loop(
             sleep(poll)
             continue
 
-        if ci_waiting:
+        if ci_waiting or pr_waiting:
+            for row in pr_waiting:
+                wait_line = f"{row.get('id')}: review waits on its PR being opened"
+                if wait_line not in waits:
+                    waits.append(wait_line)
+        if ci_waiting or pr_waiting:
             # GRPH-1392: CI is still running at these heads. That is a wait, not unsigned
             # work: keep polling until it settles, then the branch above spawns (green) or
             # blocks (red). CI finishes on its own, so this is bounded.
@@ -3010,6 +3018,40 @@ def ci_verdict(repo: Path, branch: str) -> tuple[str, str, str]:
     """
     from . import propose
     return propose.ci_rollup(repo, branch)
+
+
+def _pr_opened(rows: list[dict], repo: Path, base: str,
+               logged: set) -> tuple[list[dict], list[dict]]:
+    """Split unheld review rows into (has a PR, waiting for one) (GRPH-1730).
+
+    A reviewer's `sign_off` is refused `pr_missing` for a branch with no PR, so a spawn for
+    one is wasted: nine reviewers passed the same head on GRPH-1727 after `gh pr create` hit
+    the GraphQL rate limit once and was never tried again. The PR is opened HERE, each poll,
+    before a reviewer is spawned; the REST fallback lives in `propose`. A row whose open
+    failed is held back and polled again. A `skipped` answer (no gh, no base) does not hold
+    a row: a repo that cannot propose must not wedge its review queue.
+    """
+    from . import propose
+    ready: list[dict] = []
+    waiting: list[dict] = []
+    for row in rows:
+        branch = str(row.get("branch") or "")
+        item = str(row.get("id") or "")
+        if not branch or propose.view(repo, branch)[0] is not None:
+            ready.append(row)
+            continue
+        title, body = propose.describe(branch, [item],
+                                       propose.title_subject(repo, branch, base))
+        got = propose.propose(repo, branch, base, title=title, body=body, items=[item])
+        if got.url or got.skipped:
+            ready.append(row)
+            continue
+        key = ("review_waits_on_pr", item, got.reason)
+        if key not in logged:
+            logged.add(key)
+            observe.emit("review_waits_on_pr", item=item, detail=f"{item}: {got.reason}")
+        waiting.append(row)
+    return ready, waiting
 
 
 def _ci_attested(rows: list[dict], repo: Path, logged: set, *,

@@ -244,6 +244,34 @@ def _reopen(repo: Path, number) -> bool:
     return done.returncode == 0
 
 
+#: A `gh` failure that is the API's mood, not a fact about the branch (GRPH-1730).
+_TRANSIENT = re.compile(
+    r"rate limit|secondary rate|abuse detection|\b50[234]\b|Bad Gateway|Service Unavailable"
+    r"|timed? ?out|Connection (?:reset|refused)|EOF", re.I)
+
+
+def is_transient(text: str) -> bool:
+    """True when `gh`'s error text names a rate limit or a transport blip."""
+    return bool(_TRANSIENT.search(text or ""))
+
+
+def _create(repo: Path, branch: str, base: str, title: str, body: str):
+    """`gh pr create`, falling back to the REST API when GraphQL is rate-limited (GRPH-1730).
+
+    REST has its own rate-limit bucket, so a GraphQL refusal does not stop `gh api
+    repos/{owner}/{repo}/pulls`. The result is shaped like the `gh pr create` one: the PR URL
+    on stdout, so the caller reads both the same way.
+    """
+    done = _gh(repo, "pr", "create", "--draft", "--head", branch, "--base", base,
+               "--title", title, "--body", body)
+    if done.returncode == 0 or not is_transient((done.stderr or "") + (done.stdout or "")):
+        return done
+    rest = _gh(repo, "api", "repos/{owner}/{repo}/pulls", "-X", "POST",
+               "-f", f"title={title}", "-f", f"head={branch}", "-f", f"base={base}",
+               "-f", f"body={body}", "-F", "draft=true", "--jq", ".html_url")
+    return rest if rest.returncode == 0 else done
+
+
 def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
             head: str = "", items: tuple[str, ...] | list[str] = ()) -> Proposed:
     """Open a draft PR for `branch` against `base`, or say why not.
@@ -313,8 +341,7 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                         branch=branch, url=str(pr["url"]), skipped=True,
                         reason=f"head already merged as PR #{pr.get('number')} "
                                f"({pr.get('headRefName')}); not opening a second")
-        done = _gh(repo, "pr", "create", "--draft", "--head", branch,
-                   "--base", base.split("/", 1)[-1], "--title", title, "--body", body)
+        done = _create(repo, branch, base.split("/", 1)[-1], title, body)
     except (OSError, subprocess.SubprocessError) as exc:
         return Proposed(branch=branch, reason=f"gh could not run: {exc}")
     if done.returncode != 0:
