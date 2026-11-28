@@ -173,7 +173,7 @@ def test_a_prd_level_verdict_is_still_allowed(db, approved):
 
 
 def test_a_renamed_section_can_still_be_verdicted_by_its_current_title(db, approved):
-    prd_svc.update_prd(db, approved.id, body=BODY.replace("## Judging", "## Judging work"))
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY.replace("## Judging", "## Judging work"))
 
     v = prd_svc.record_verdict(db, approved, section="Judging work", outcome="pass",
                                citations=CITE, signed_by="agent:auditor")

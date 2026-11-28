@@ -54,7 +54,7 @@ def _sections(diff):
 def test_a_modified_section_shows_its_lines(db, pending):
     """Naming the section is not enough — "Scope changed" tells an approver nothing about
     whether the change was a typo or a reversal."""
-    prd_svc.update_prd(db, pending.id,
+    prd_svc.update_prd(db, pending.id, outside_baseline=True,
                        body=BODY.replace("hosted mode.", "hosted mode and CI gating."))
     out = prd_svc.intent_diff(db, pending)
 
@@ -67,7 +67,7 @@ def test_a_modified_section_shows_its_lines(db, pending):
 def test_a_removed_section_carries_its_old_text(db, pending):
     """The most consequential thing an approver can miss. A bare "Contracts: removed"
     makes it impossible to judge whether losing it matters."""
-    prd_svc.update_prd(db, pending.id, body=BODY.split("## Contracts")[0])
+    prd_svc.update_prd(db, pending.id, outside_baseline=True, body=BODY.split("## Contracts")[0])
     out = prd_svc.intent_diff(db, pending)
 
     removed = _sections(out)["Contracts"]
@@ -77,7 +77,7 @@ def test_a_removed_section_carries_its_old_text(db, pending):
 
 def test_a_rename_shows_both_titles(db, pending):
     """Otherwise it reads as a section vanishing and an unrelated one appearing."""
-    prd_svc.update_prd(db, pending.id, body=BODY.replace("## Scope", "## Scope and boundaries"))
+    prd_svc.update_prd(db, pending.id, outside_baseline=True, body=BODY.replace("## Scope", "## Scope and boundaries"))
     out = prd_svc.intent_diff(db, pending)
 
     renamed = _sections(out)["Scope and boundaries"]
@@ -87,7 +87,7 @@ def test_a_rename_shows_both_titles(db, pending):
 def test_unchanged_sections_are_named_but_not_expanded(db, pending):
     """A diff that reprints the whole spec is one nobody reads, which defeats it as
     surely as showing nothing."""
-    prd_svc.update_prd(db, pending.id, body=BODY.replace("Retry once", "Retry twice"))
+    prd_svc.update_prd(db, pending.id, outside_baseline=True, body=BODY.replace("Retry once", "Retry twice"))
     out = prd_svc.intent_diff(db, pending)
 
     assert _sections(out)["Scope"]["state"] == "unchanged"
@@ -124,13 +124,13 @@ def test_no_pending_rebaseline_means_nothing_is_being_approved(db, pending):
     prd_svc.sync_status(db, pending)  # completes the grill, clearing the pending request
     assert pending.pending_rebaseline is None
 
-    prd_svc.update_prd(db, pending.id, body=BODY.replace("Retry once", "Retry twice"))
+    prd_svc.update_prd(db, pending.id, outside_baseline=True, body=BODY.replace("Retry once", "Retry twice"))
 
     assert prd_svc.intent_diff(db, pending)["pending"] is None
 
 
 def test_the_diff_is_readable_over_the_api(client, auth, db, pending):
-    prd_svc.update_prd(db, pending.id, body=BODY.replace("hosted mode.", "hosted mode and CI."))
+    prd_svc.update_prd(db, pending.id, outside_baseline=True, body=BODY.replace("hosted mode.", "hosted mode and CI."))
     out = client.get(f"/api/prds/{pending.id}/intent-diff", headers=auth).json()
 
     assert out["governed"] is True and out["changed"] == 1

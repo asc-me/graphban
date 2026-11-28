@@ -101,6 +101,10 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
     Rule("gate.approval_earned_by_grill", "spec", "Approval is earned by the grill",
          "A PRD becomes approved by finishing its grill, never by setting the field.",
          "enforced", _src("app/services/prds.py", "ApprovalNotEarned"), "code"),
+    Rule("gate.approved_body_is_baseline", "spec", "An approved body is its baseline",
+         "An approved PRD's body is not edited in place; a change goes through "
+         "request_rebaseline and is frozen when its grill completes.",
+         "enforced", _src("app/services/prds.py", "PrdApproved"), "code"),
     Rule("gate.decompose_requires_approval", "plan", "Decompose needs approval",
          "Tasks are filed from a PRD only once it has earned approval.",
          "enforced", _src("app/services/prds.py", "DecomposeRequiresApproval"), "code"),

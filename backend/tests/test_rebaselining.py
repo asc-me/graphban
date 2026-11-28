@@ -66,7 +66,7 @@ def test_a_rebaseline_never_destroys_the_one_it_supersedes(db, approved):
     first_id, first_body = first.id, first.body
 
     _request(db, approved)
-    prd_svc.update_prd(db, approved.id, body="# Spec\n\nRevised intent.\n")
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body="# Spec\n\nRevised intent.\n")
     _grill_to_approval(db, approved)
 
     chain = prd_svc.baseline_chain(db, approved.id)
@@ -77,7 +77,7 @@ def test_a_rebaseline_never_destroys_the_one_it_supersedes(db, approved):
 
 def test_the_newest_baseline_governs(db, approved):
     _request(db, approved)
-    prd_svc.update_prd(db, approved.id, body="# Spec\n\nRevised intent.\n")
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body="# Spec\n\nRevised intent.\n")
     _grill_to_approval(db, approved)
 
     assert "Revised intent." in prd_svc.baseline_of(db, approved.id).body
@@ -88,7 +88,7 @@ def test_a_rebaseline_bumps_the_minor_version(db, approved):
     become a new PRD, so a second v1.0 would be meaningless."""
     assert approved.version == "v1.0"
     _request(db, approved)
-    prd_svc.update_prd(db, approved.id, body="# Spec\n\nRevised.\n")
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body="# Spec\n\nRevised.\n")
     _grill_to_approval(db, approved)
     assert approved.version == "v1.1"
 
@@ -99,7 +99,7 @@ def test_the_reason_travels_onto_the_new_baseline(db, approved):
     the context window unless something writes it down."""
     _request(db, approved, reason_type="correction",
              reason="The close rule bricks a default install because the judge is stubbed.")
-    prd_svc.update_prd(db, approved.id, body="# Spec\n\nRevised.\n")
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body="# Spec\n\nRevised.\n")
     _grill_to_approval(db, approved)
 
     newest = prd_svc.baseline_of(db, approved.id)
@@ -134,7 +134,7 @@ def test_the_old_baseline_still_governs_while_the_grill_is_open(db, approved):
     """Work in flight has to be measured against SOMETHING. Clearing the baseline at
     request time would leave a window with no governing intent at all."""
     _request(db, approved)
-    prd_svc.update_prd(db, approved.id, body="# Spec\n\nProposed but not yet agreed.\n")
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body="# Spec\n\nProposed but not yet agreed.\n")
 
     governing = prd_svc.baseline_of(db, approved.id)
     assert "The original intent." in governing.body
@@ -170,7 +170,7 @@ def test_the_request_is_audited(db, approved):
 
 def test_the_chain_is_readable_over_the_api(client, auth, db, approved):
     _request(db, approved)
-    prd_svc.update_prd(db, approved.id, body="# Spec\n\nRevised.\n")
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body="# Spec\n\nRevised.\n")
     _grill_to_approval(db, approved)
 
     chain = client.get(f"/api/prds/{approved.id}/baselines", headers=auth).json()
@@ -194,7 +194,7 @@ def test_a_rebaseline_cannot_add_sections(db, approved):
     is no third case for it. Forbidding the situation is cheaper than inventing one."""
     _pending(db, approved)
     with pytest.raises(prd_svc.RebaselineExpandsScope, match="cannot add sections"):
-        prd_svc.update_prd(db, approved.id,
+        prd_svc.update_prd(db, approved.id, outside_baseline=True,
                            body=approved.body + "\n## Brand new scope\n\nMore features.\n")
 
 
@@ -203,14 +203,14 @@ def test_the_refusal_names_the_offending_sections(db, approved):
     against a baseline they cannot see (GRPH-317 is not built yet)."""
     _pending(db, approved)
     with pytest.raises(prd_svc.RebaselineExpandsScope, match="Brand new scope"):
-        prd_svc.update_prd(db, approved.id,
+        prd_svc.update_prd(db, approved.id, outside_baseline=True,
                            body=approved.body + "\n## Brand new scope\n\nMore.\n")
 
 
 def test_rewriting_and_removing_sections_stays_legal(db, approved):
     """Those are corrections, which is exactly what a rebaseline is for."""
     _pending(db, approved)
-    prd_svc.update_prd(db, approved.id, body="# Spec\n\nWholly rewritten intent.\n")
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body="# Spec\n\nWholly rewritten intent.\n")
     assert "Wholly rewritten" in prd_svc.get_prd(db, approved.id).body
 
 
@@ -223,14 +223,15 @@ def test_a_rename_is_not_an_addition(db):
     _request(db, prd)
 
     renamed = "# S\n\n## Scope and boundaries\n\nOut of scope: hosted.\n"
-    prd_svc.update_prd(db, prd.id, body=renamed)  # must not raise
+    prd_svc.update_prd(db, prd.id, outside_baseline=True, body=renamed)  # must not raise
     assert "Scope and boundaries" in prd_svc.get_prd(db, prd.id).body
 
 
-def test_an_ordinary_post_approval_edit_may_add_sections(db, approved):
-    """No rebaseline pending, so this is drift — the thing being MEASURED, not forbidden.
-    Blocking it would make the feature a gate, contradicting the non-goal."""
-    prd_svc.update_prd(db, approved.id, body=approved.body + "\n## Extra\n\nAdded later.\n")
+def test_a_mirrored_post_approval_edit_may_add_sections(db, approved):
+    """No rebaseline pending, so a mirrored edit (`outside_baseline`, e.g. Drive sync) is
+    drift — MEASURED, not forbidden. An agent's in-place edit of an approved body is
+    refused instead (GRPH-2010, test_prd_update_after_approval)."""
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=approved.body + "\n## Extra\n\nAdded later.\n")
     assert "## Extra" in prd_svc.get_prd(db, approved.id).body
 
 

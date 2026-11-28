@@ -138,7 +138,7 @@ def test_an_intent_citation_must_actually_resolve_in_the_baseline(db, approved):
 def test_a_renamed_section_can_still_be_cited_by_its_current_title(db, approved):
     """A rename moved a label, not intent. Refusing it would invalidate every absence
     finding beneath a retitled heading."""
-    prd_svc.update_prd(db, approved.id, body=BODY.replace("## Judging", "## Judging work"))
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY.replace("## Judging", "## Judging work"))
     ok, _ = prd_svc.validate_citation(db, approved, {"kind": "intent", "ref": "Judging work"})
 
     assert ok

@@ -4536,6 +4536,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             raise errors.Validation(str(e)) from e
         except prd_svc.RebaselineExpandsScope as e:
             raise errors.Conflict(str(e)) from e
+        except prd_svc.PrdApproved as e:
+            # GRPH-2010: an approved body is its frozen baseline. Refused loudly, naming
+            # the status and request_rebaseline, instead of an edit outside the baseline.
+            raise errors.Refused(409, str(e), rule_id="gate.approved_body_is_baseline") from e
         except prd_svc.ApprovalNotEarned as e:
             # `conflict`, not `validation`: the call was well-formed and permitted, the
             # PRD simply is not there yet. The message names what is still outstanding

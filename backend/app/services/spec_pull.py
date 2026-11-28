@@ -81,7 +81,7 @@ def _apply_revision(db: Session, rev: dict) -> dict:
         return {**out, "status": "conflict", "base_hash": current}
     try:
         prd_svc.update_prd(db, prd.id, body=body)
-    except (prd_svc.PrdClosed, prd_svc.RebaselineExpandsScope) as e:
+    except (prd_svc.PrdClosed, prd_svc.RebaselineExpandsScope, prd_svc.PrdApproved) as e:
         db.rollback()
         return {**out, "status": "refused", "reason": str(e), "base_hash": current}
     prd_svc.create_version(
