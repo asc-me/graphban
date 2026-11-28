@@ -988,6 +988,100 @@ def _validated(entry: dict, answers: list[str]) -> dict | None:
     return {"outcome": outcome, "note": note, "answered_by": idx}
 
 
+GRILL_CLASSIFY_ROLE = "grill.classify"
+
+
+def _first_sentence(text: str) -> str:
+    text = " ".join((text or "").split())
+    m = re.search(r"(?<=[.!?])\s", text)
+    return text[:m.start()] if m else text
+
+
+def _grill_decider_questions(n_answers: int) -> list:
+    """D2: per dimension one outcome `choice`, and one `choice` over the numbered answers."""
+    from app.providers import choice
+
+    nums = {str(i): f"author answer {i}" for i in range(1, n_answers + 1)}
+    qs = []
+    for name, desc in DIMENSIONS.items():
+        qs.append(choice(f"outcome_{name}", f"Dimension '{name}': {desc} Was it settled by "
+                         "the author's answers?",
+                         {"resolved": "an author answer settles it",
+                          "deferred": "the author chose to leave it open",
+                          "unanswered": "no author answer addresses it"}))
+        if nums:
+            qs.append(choice(f"answer_{name}", f"Which numbered author answer settled "
+                             f"'{name}'?", nums))
+    return qs
+
+
+def _grill_decider_state(prd: Prd, answers: list[str]) -> dict:
+    return {
+        "dimensions": dict(DIMENSIONS),
+        "prd_under_question": {"title": prd.title, "body": prd.body or ""},
+        "author_answers": {str(i): a for i, a in enumerate(answers, 1)},
+    }
+
+
+def _grill_abstains(band):
+    def check(answers_json: dict) -> bool:
+        for a in answers_json.values():
+            probs = a.get("probabilities") or {}
+            p = probs.get(str(a.get("value")))
+            if p is not None and band and len(band) == 2 and float(band[0]) < float(p) < float(band[1]):
+                return True
+        return False
+    return check
+
+
+def _decider_grill_verdicts(db: Session, prd: Prd, answers: list[str]) -> tuple[dict, str] | None:
+    """Grade from the `grill.classify` decider when one resolves and its gate has passed.
+
+    None — grade from the chat grader as today — when there is no decider, its gate has not
+    passed, it is unreachable, or any dimension is `undecided` (D4, G5). An answer, abstention
+    included, is stored and not re-asked for an unchanged state (D5)."""
+    try:
+        resolved = platform_svc.resolve_decider(db, prd.project_id, GRILL_CLASSIFY_ROLE)
+    except Exception:  # noqa: BLE001 — resolution must never break a grill
+        logger.exception("grill classify: decider resolution failed")
+        return None
+    if resolved is None or resolved.decider is None or not platform_svc.decider_gate_passed(resolved):
+        return None
+    band = (resolved.role_config or {}).get("abstain_band")
+    try:
+        with llm_meter.llm_context(feature=GRILL_CLASSIFY_ROLE, project_id=prd.project_id):
+            row, _reused = platform_svc.decide_stored(
+                db, resolved, GRILL_CLASSIFY_ROLE, _grill_decider_state(prd, answers),
+                _grill_decider_questions(len(answers)), abstains=_grill_abstains(band))
+        db.commit()
+    except Exception:  # noqa: BLE001 — a decider outage must not break the grill
+        logger.exception("grill classify: decider call failed")
+        db.rollback()
+        return None
+    if row.abstained:
+        return None
+    stored = row.answer or {}
+    out: dict[str, dict] = {}
+    for name in DIMENSIONS:
+        oc = stored.get(f"outcome_{name}")
+        if not isinstance(oc, dict):
+            return None
+        entry: dict = {"outcome": str(oc.get("value", "")).strip().lower()}
+        if entry["outcome"] != "unanswered":
+            ca = stored.get(f"answer_{name}")
+            entry["answered_by"] = ca.get("value") if isinstance(ca, dict) else None
+        verdict = _validated(entry, answers)
+        if verdict is None:
+            return None
+        if verdict["outcome"] == "unanswered" and not verdict.get("note"):
+            verdict["note"] = "decider: no author answer settles this"
+        elif verdict.get("answered_by"):
+            n = verdict["answered_by"]
+            verdict["note"] = f"settled by answer {n}: {_first_sentence(answers[n - 1])}"
+        out[name] = verdict
+    return out, resolved.model or "decider"
+
+
 def _classify_dimensions(db: Session, prd: Prd, history: list[dict]) -> dict | None:
     """Ask the project's chat model to grade the four dimensions. Returns
     {dimension: {outcome, note, ...}}, or None when no real model is configured or the
@@ -1105,7 +1199,9 @@ def classify_grill(db: Session, prd: Prd) -> dict:
     # it was never shown.
     history = grill_history(db, prd.id, since=grill_window(db, prd.id))
     answers = sum(1 for t in history if t["role"] == "user")
-    verdicts = _classify_dimensions(db, prd, history)
+    decided = _decider_grill_verdicts(db, prd, _numbered_answers(history)) \
+        if _numbered_answers(history) else None
+    verdicts = decided[0] if decided else _classify_dimensions(db, prd, history)
     if verdicts is None:
         # No usable verdict. The stub's mechanical rule applies ONLY when the stub is
         # genuinely what this instance has — falling back to it after a REAL model failed
@@ -1130,7 +1226,7 @@ def classify_grill(db: Session, prd: Prd) -> dict:
             return completion(db, prd.id, graded=False, ungraded_reason=reason)
         graded, grader = _stub_classification(answers), "stub"
     else:
-        graded, grader = verdicts, _grader_id(db, prd)
+        graded, grader = verdicts, (decided[1] if decided else _grader_id(db, prd))
     # A round that graded clears the flag: the outcomes below are this answer's.
     _set_ungraded(db, prd, "")
 
