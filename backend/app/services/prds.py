@@ -4349,8 +4349,12 @@ def _clause_title_pattern(title: str) -> re.Pattern[str] | None:
     words = [w for w in re.split(r"[^A-Za-z0-9]+", cleaned) if w]
     if not words:
         return None
-    # Same join as `_heading_matcher`: "Non-goals", "Non Goals" and "nongoals" agree.
-    inner = r"[\s\-_/]*".join(re.escape(w) for w in words)
+    # `_HEADING_JOIN`, the join `_heading_matcher` uses: "Non-goals", "Non Goals" and
+    # "nongoals" agree, and so does an en or em dash. A clause naming "S1 — Per-job
+    # decider resolution" verbatim belongs to that section (GRPH-2018). The join only
+    # sits between words, so the missing length floor is untouched: a one-word title
+    # ("API") compiles exactly as before.
+    inner = _HEADING_JOIN.join(re.escape(w) for w in words)
     return re.compile(rf"(?<![A-Za-z0-9]){inner}(?![A-Za-z0-9])", re.IGNORECASE)
 
 

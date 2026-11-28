@@ -58,6 +58,7 @@
 "tests/test_ci_shape.py": 0.16,
 "tests/test_claiming.py": 0.53,
 "tests/test_clause_capability.py": 1.04,
+"tests/test_clause_title_em_dash.py": 1.3,
 "tests/test_cli.py": 0.22,
 "tests/test_cli_link_device.py": 7.64,
 "tests/test_cli_link_signal.py": 0.28,
