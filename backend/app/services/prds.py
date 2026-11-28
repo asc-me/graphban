@@ -5951,8 +5951,10 @@ def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[d
 #: dependency is worse than a missing one — it silently reorders somebody's drain.
 _MIN_HEADING_CHARS = 4
 
-#: Loose, so "Non-goals", "Non Goals" and "nongoals" are the same heading.
-_HEADING_JOIN = r"[\s\-_/]*"
+#: Loose, so "Non-goals", "Non Goals" and "nongoals" are the same heading. En and em
+#: dashes join too: "7. S1 — Per-job decider resolution" is how P105's sections head
+#: themselves, and a body quoting that heading verbatim linked nothing (GRPH-2011).
+_HEADING_JOIN = r"[\s\-_/\u2010-\u2015]*"
 _ROUTE_DEF = re.compile(r"`((?:GET|POST|PUT|PATCH|DELETE)\s+/[^`\n]+)`", re.IGNORECASE)
 
 
