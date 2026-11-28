@@ -4166,3 +4166,17 @@ export interface LinkOversight {
   stale_after_hours: number;
   threads: OversightThread[];
 }
+
+/** One decider job's pointer and what it resolves to (GRPH-P105 S1). `source: "none"` with an
+ *  empty `head` is a role with no pointer. */
+export type DeciderRoleView = {
+  role: string;
+  project: Record<string, unknown> | null;
+  org: Record<string, unknown> | null;
+  platform: Record<string, unknown> | null;
+  source: string;
+  credential_id: string | null;
+  head: string;
+  gate_passed: boolean;
+  calibration: Record<string, unknown>;
+};

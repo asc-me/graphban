@@ -32,7 +32,7 @@ import { Input } from "@/components/ui/input";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { keys, useCredentials, useModelLoads, useProjects, useReindexStatus } from "@/lib/queries";
+import { keys, useCredentials, useDeciderRoles, useModelLoads, useProjects, useReindexStatus } from "@/lib/queries";
 import { settingsPath } from "@/lib/routes";
 import type { AiProvider, Credential, Project } from "@/lib/types";
 import { Link } from "react-router-dom";
@@ -494,6 +494,45 @@ function TaskRoles({
   );
 }
 
+/** Each decider job's pointer: the head it resolves to and whether its gate has passed
+ *  (GRPH-P105 S1). A role with no pointer reads "none" — it has no decider. */
+function DeciderPointers({ projectId }: { projectId: string }) {
+  const { data } = useDeciderRoles(projectId);
+  const roles = data?.roles ?? [];
+  if (roles.length === 0) return null;
+  return (
+    <section className="flex flex-col gap-2" data-testid="decider-pointers">
+      <header>
+        <h3 className="text-[13px] font-medium text-fg">Decider pointers</h3>
+        <p className="text-small text-faint">
+          Until a job&apos;s gate has passed, that job runs as it did before its decider.
+        </p>
+      </header>
+      <ul className="flex flex-col gap-1">
+        {roles.map((r) => {
+          const none = r.source === "none" || !r.head;
+          return (
+            <li key={r.role} className="flex items-center gap-3" data-testid={`decider-pointer-${r.role}`}>
+              <span className="w-44 flex-none font-mono text-[12px] text-fg-2">{r.role}</span>
+              {none ? (
+                <span className="text-[12px] text-faint">none</span>
+              ) : (
+                <>
+                  <span className="font-mono text-[12px] text-fg">{r.head}</span>
+                  <span className={cn(chip, "text-faint")}>{r.source}</span>
+                  <span className={cn(chip, r.gate_passed ? "text-emerald-300" : "text-amber-300")}>
+                    {r.gate_passed ? "gate passed" : "gate not passed"}
+                  </span>
+                </>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 function OverrideRules({
   credentials, projects, onChanged, onError,
 }: {
@@ -786,6 +825,7 @@ export function CredentialsPanel() {
         <OverrideRules credentials={credentials} projects={(projects ?? []) as Project[]}
           onChanged={refresh} onError={onError} />
       )}
+      <DeciderPointers projectId={projectId} />
       {credentials.length > 0 && (
         <TaskRoles credentials={credentials} projects={(projects ?? []) as Project[]}
           projectId={projectId} onChanged={refresh} onError={onError} />
