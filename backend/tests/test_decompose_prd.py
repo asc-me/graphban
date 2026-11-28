@@ -91,7 +91,9 @@ def test_read_paths_are_not_write_touchpoints_and_low_scores_need_a_name(client,
         "title": "Reads",
         "body": (
             "# Reads\n\n## Sources\n"
-            "The skill reads `AGENTS.md`. Change `backend/app/parser.py` to trim.\n\n"
+            # The bare file name: a full repository path is proposed on its own (GRPH-2024),
+            # so it would never reach the search tier this test is about.
+            "The skill reads `AGENTS.md`. Change `parser.py` to trim.\n\n"
             "## Acceptance\n- Each source is read by its parser\n"
         ),
     }, headers=auth).json()
