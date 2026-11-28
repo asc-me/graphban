@@ -274,6 +274,22 @@ def _decider_tier(db: Session, item: Item) -> dict | None:
     return {"value": "frontier", "basis": "decider", "probability": p, "head": head}
 
 
+def _first_delegation_tier_basis(db: Session, item: Item, tier: str) -> str | None:
+    """`decider` or `holdout` when this is the item's first delegation ever and the tier the
+    delegator asked is the one the `delegation.tier` decider suggested (D3); else None.
+
+    Recorded so recalibration can tell a cheap outcome the decider chose (never a label) from
+    a held-out one or one chosen by today's rule. A delegator who overrode the suggestion
+    chose the tier themselves, so the decider did not route it. The answer store makes this a
+    lookup, not a second decide, when the brief already asked."""
+    if db.scalar(select(Delegation.id).where(Delegation.item_id == item.id).limit(1)):
+        return None
+    suggested = tier_for(None, _fleet().bounce_needs_tier(item), db=db, item=item)
+    if suggested.get("basis") in ("decider", "holdout") and suggested.get("value") == tier:
+        return suggested["basis"]
+    return None
+
+
 def tier_for(previous: Delegation | None, needs: str | None = None, *,
              db: Session | None = None, item: Item | None = None) -> dict:
     """The suggestion, with its evidence. `none` when there is no history — cheap first.
@@ -1288,6 +1304,7 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
             raise Refused(403, str(e), rule_id="review.role_gated_tools", hint=e.hint,
                           target=("item", item.id)) from e
         refuse_bound_collision(db, agent=agent, item=item)
+    tier_basis = _first_delegation_tier_basis(db, item, tier)
     withdrew: str | None = None
     for row in _open_rows(db, item):
         if row.delegated_by == agent.id:
@@ -1314,6 +1331,7 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
         # afterwards is a dialog box. This one has an author and a timestamp already.
         reach_acknowledged=bool(acknowledge_reach),
         capabilities_at_delegate=capabilities_of(item),
+        tier_basis=tier_basis,
     )
     db.add(row)
     db.commit()

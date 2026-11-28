@@ -520,6 +520,10 @@ def derive(db: Session, row: Delegation) -> AttemptTelemetry | None:
     telemetry.lane = row.lane
     telemetry.tier_requested = row.requested_tier
     telemetry.tier_declared = row.declared_tier
+    # GRPH-P105 D3: how the tier was chosen, kept apart from `chosen_source` (how the model
+    # within it was resolved). Never a null over a value: the merge rule's spirit.
+    if getattr(row, "tier_basis", None):
+        telemetry.tier_source = row.tier_basis
     telemetry.task_class = task_class(item, db)
     telemetry.size_band = size_band(item)
     telemetry.attempt_no = _attempt_no(db, row)
@@ -833,6 +837,7 @@ def row_dict(row: AttemptTelemetry) -> dict:
         "tool_errors": row.tool_errors,
         "attempt_no": row.attempt_no,
         "sampled": row.sampled,
+        "tier_source": row.tier_source,
         "declaration_mismatch": row.declaration_mismatch,
         "outcome": row.outcome,
         "bounce_category": row.bounce_category,

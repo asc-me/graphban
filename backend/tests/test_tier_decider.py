@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import pytest
 
-from app.models import DeciderAnswer, Delegation, Item, Project
+from datetime import datetime, timedelta, timezone
+
+from app.models import Agent, AttemptTelemetry, DeciderAnswer, Delegation, Item, Project
 from app.providers.decide import Answer, Decision
 from app.services import delegation as dsvc
 from app.services import platform as platform_svc
@@ -120,10 +122,16 @@ def test_holdout_is_about_ten_percent_of_keys():
     assert 140 <= hits <= 260
 
 
-@pytest.mark.parametrize("reason", ["withdrawn", "superseded"])
+@pytest.mark.parametrize("reason", ["withdrawn", "superseded", "expired"])
 def test_retry_after_a_closed_delegation_never_asks(db, wire, reason):
     fake = wire(FakeDecider(p=0.1))
-    prev = Delegation(requested_tier="cheap", outcome=None, closed_reason=reason)
+    if reason == "expired":
+        prev = Delegation(requested_tier="cheap", outcome=None, closed_reason=None,
+                          created_at=datetime.now(timezone.utc) - timedelta(hours=2),
+                          lease_seconds=60)
+        assert dsvc.state(prev) == "expired"
+    else:
+        prev = Delegation(requested_tier="cheap", outcome=None, closed_reason=reason)
     out = dsvc.tier_for(prev, db=db, item=_item(db, held_out=False))
     assert (out["value"], out["basis"]) == ("cheap", "previous")
     assert fake.calls == 0
@@ -136,3 +144,111 @@ def test_an_answer_is_stored_and_not_asked_again(db, wire):
     dsvc.tier_for(None, db=db, item=item)
     assert fake.calls == 1
     assert db.query(DeciderAnswer).filter_by(job="delegation.tier").one().abstained is True
+
+
+# ---- the basis reaches attempt telemetry (D3's bias rule) ---------------------------------
+
+_a = iter(range(1, 10_000))
+
+
+def _delegate_and_finish(db, item, tier, outcome="signed_off"):
+    from app.services import harness as harness_svc
+
+    n = next(_a)
+    agent = Agent(id=f"planner-{n}", project_id="p1", number=5000 + n, label="planner")
+    db.add(agent)
+    db.commit()
+    row, _, _ = dsvc.delegate(db, agent=agent, item=item, lane="backend", tier=tier,
+                              lease_seconds=600)
+    row.outcome = outcome
+    row.claimed_at = row.finished_at = datetime.now(timezone.utc)
+    db.flush()
+    tel = harness_svc.derive(db, row)
+    db.commit()
+    return row, tel
+
+
+@pytest.mark.parametrize("p,held_out,tier,basis", [
+    (0.9, False, "cheap", "decider"),
+    (0.1, False, "frontier", "decider"),
+    (0.1, True, "cheap", "holdout"),
+])
+def test_first_delegation_records_the_tier_basis_on_telemetry(db, wire, p, held_out, tier, basis):
+    wire(FakeDecider(p=p))
+    row, tel = _delegate_and_finish(db, _item(db, held_out=held_out), tier)
+    assert row.tier_basis == basis
+    assert tel.tier_source == basis
+
+
+def test_tier_source_does_not_touch_the_model_resolution_source(db, wire):
+    """`chosen_source` stays the supervisor's (here `probe`, which drives `sampled`); the tier
+    basis sits beside it and neither overwrites the other."""
+    from app.services import harness as harness_svc
+
+    wire(FakeDecider(p=0.9))
+    item = _item(db, held_out=False)
+    agent = Agent(id="planner-probe", project_id="p1", number=9001, label="planner")
+    db.add(agent)
+    db.commit()
+    row, _, _ = dsvc.delegate(db, agent=agent, item=item, lane="backend", tier="cheap",
+                              lease_seconds=600)
+    db.add(AttemptTelemetry(id="at_probe", delegation_id=row.id, project_id="p1",
+                            item_id=item.id, chosen_source="probe"))
+    row.outcome = "signed_off"
+    row.claimed_at = row.finished_at = datetime.now(timezone.utc)
+    db.flush()
+    tel = harness_svc.derive(db, row)
+    db.commit()
+    assert tel.id == "at_probe"
+    assert (tel.chosen_source, tel.sampled, tel.tier_source) == ("probe", "probe", "decider")
+
+
+def test_an_override_of_the_suggestion_records_no_basis(db, wire):
+    wire(FakeDecider(p=0.1))  # decider says frontier, the planner asks cheap anyway
+    row, tel = _delegate_and_finish(db, _item(db, held_out=False), "cheap")
+    assert row.tier_basis is None and tel.tier_source is None
+
+
+def test_no_decider_records_no_basis(db, wire):
+    wire(None)
+    row, tel = _delegate_and_finish(db, _item(db, held_out=False), "cheap")
+    assert row.tier_basis is None and tel.tier_source is None
+
+
+def test_a_second_delegation_records_no_basis_and_never_asks(db, wire):
+    fake = wire(FakeDecider(p=0.9))
+    item = _item(db, held_out=False)
+    _delegate_and_finish(db, item, "cheap", outcome="bounced")
+    calls = fake.calls
+    item.status, item.claimed_by = "next", None
+    db.commit()
+    row, tel = _delegate_and_finish(db, item, "frontier")
+    assert row.tier_basis is None and tel.tier_source is None
+    assert fake.calls == calls
+
+
+def test_calibration_drops_a_decider_routed_cheap_row(db, wire):
+    """The S0 loader reads `tier_source`: a decider-chosen cheap first attempt is no label,
+    a held-out one is."""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "scripts" / "decider_calibrate.py"
+    import sys
+
+    cal = sys.modules.get("decider_calibrate")
+    if cal is None:
+        spec = importlib.util.spec_from_file_location("decider_calibrate", path)
+        cal = importlib.util.module_from_spec(spec)
+        sys.modules["decider_calibrate"] = cal
+        spec.loader.exec_module(cal)
+
+    wire(FakeDecider(p=0.9))
+    chosen = _item(db, held_out=False)
+    _, t1 = _delegate_and_finish(db, chosen, "cheap")
+    wire(FakeDecider(p=0.1))
+    held = _item(db, held_out=True)
+    _, t2 = _delegate_and_finish(db, held, "cheap")
+    assert (t1.tier_source, t2.tier_source) == ("decider", "holdout")
+    keys = {r.key for r, _ in cal._load_tier_rows(db, project_id="p1")}
+    assert t1.id not in keys and t2.id in keys
