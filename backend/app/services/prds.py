@@ -4733,6 +4733,8 @@ _WRITE_CUE = re.compile(
 )
 # Straight or curly double quotes, on one line. Text inside them is being quoted.
 _QUOTED_SPAN = re.compile(r'"[^"\n]*"|\u201c[^\u201d\n]*\u201d')
+#: A parenthetical on one line, innermost: its verbs are the aside's (GRPH-2024).
+_PAREN_ASIDE = re.compile(r"\([^()\n]*\)")
 
 
 def _file_name_in_text(base: str, text: str) -> bool:
@@ -4785,6 +4787,10 @@ def _mention_role(text: str, needle: str) -> str:
     low = raw.lower()
     needle_l = needle.lower()
     cues = _mention_cues(raw)
+    # GRPH-2024. A verb inside a parenthetical is the aside's, not the sentence's: P105's
+    # S1 says "(…, calibration it was read under) is shared by every job, with its model
+    # in `backend/app/models/__init__.py`", and that "read" made every path after it a read.
+    asides = [(m.start(), m.end()) for m in _PAREN_ASIDE.finditer(raw)]
     roles: list[str] = []
     start = 0
     while True:
@@ -4799,6 +4805,8 @@ def _mention_role(text: str, needle: str) -> str:
             for pos, kind in cues:
                 if pos >= i:
                     break
+                if any(a <= pos < b <= i for a, b in asides):
+                    continue
                 role = kind
             roles.append(role)
         start = after or i + 1
@@ -5151,6 +5159,13 @@ def _resolve_named_things(nodes, text: str, edges=None,
                 dotted = _MODULE_SYMBOL.match(token)
                 module = dotted.group(1) if dotted else (qualifiers or {}).get(low, "")
                 path = _module_file(stems, module) if module else ""
+                member = dotted.group(2) if dotted else token
+                if path and _PLAIN_WORD.fullmatch(member) \
+                        and path not in symbols.get(member.lower(), []):
+                    # GRPH-2024. `delegation.tier` is a role name, a quoted value: a plain
+                    # word after the dot says nothing about the module unless the graph
+                    # holds that symbol in it. `links.link_endpoints` is not a plain word.
+                    path = ""
                 if path:
                     said = (f"`{token}`" if dotted
                             else f"`{token}`, which the PRD writes as `{module}.{token}`")
@@ -5517,6 +5532,89 @@ def _mcp_home(nodes, text: str) -> list[tuple[str, str, bool]]:
                    "registers them", False)]
 
 
+#: A file name with an extension: `__init__.py`, `api-reference.md`, `Panel.test.tsx`. Not
+#: `links.link_endpoints`, whose "extension" is a symbol name.
+_PATH_FILE_NAME = re.compile(r"^[\w.-]*\.[A-Za-z0-9]{1,8}$")
+#: What, before a path, says the section names where something USED to be (GRPH-2012's
+#: "it used to live in `ProviderView.tsx`"), not a file the work changes.
+_FORMER_CUE = re.compile(
+    r"\b(?:used\s+to|formerly|previously|no\s+longer|moved\s+(?:out\s+of|from))\b",
+    re.IGNORECASE)
+
+
+def _path_roots(all_nodes) -> set[str]:
+    """The lowercased first segments of the graph's paths: `backend`, `web`, `docs`."""
+    return {_node_file(n).split("/", 1)[0].lower() for n in all_nodes
+            if "/" in _node_file(n)}
+
+
+def _inner_dirs(all_nodes) -> set[str]:
+    """Lowercased directory names the graph holds below its first segment: `app`, `services`."""
+    out: set[str] = set()
+    for n in all_nodes:
+        out.update(part.lower() for part in _node_file(n).split("/")[1:-1])
+    return out
+
+
+def _named_repo_paths(text: str, roots: set[str], inner: set[str] = frozenset()) -> list[str]:
+    """Repository paths the section backticks outright, in the order it names them (GRPH-2024).
+
+    A repository path ends in a file name with an extension or a `/`, and starts at a tree
+    the graph holds (`roots`) or at one it does not describe at all — `docs/` on a graph
+    that only described code. A first segment the graph knows only as an inner directory
+    (`services/waits.py`) is a path written relative to somewhere, not from the root. It is
+    the strongest signal a section can give, and it does not depend on the graph having
+    described that file: P105's S1 names nine and got five.
+    """
+    out: list[str] = []
+    for span in _BACKTICK_SPAN.finditer(_FENCED_BLOCK.sub(" ", text or "")):
+        token = span.group(1).strip()
+        if (not token or "/" not in token or token.startswith(("/", "~", "."))
+                or any(c.isspace() for c in token) or "*" in token or "::" in token):
+            continue
+        first = token.split("/", 1)[0].lower()
+        if first not in roots and (first in inner or first in {"", ".."}):
+            continue
+        if not token.endswith("/") and not _PATH_FILE_NAME.match(token.rsplit("/", 1)[-1]):
+            continue
+        if token not in out:
+            out.append(token)
+    return out
+
+
+def _names_as_former(raw: str, path: str) -> bool:
+    """Whether every mention of `path` follows a former-location cue nearer than any verb."""
+    low = raw.lower()
+    needle = path.lower()
+    cues = sorted([(m.start(), "former") for m in _FORMER_CUE.finditer(raw)]
+                  + _mention_cues(raw))
+    seen = False
+    start = 0
+    while (i := low.find(needle, start)) >= 0:
+        seen = True
+        role = ""
+        for pos, kind in cues:
+            if pos >= i:
+                break
+            role = kind
+        if role != "former":
+            return False
+        start = i + len(needle)
+    return seen
+
+
+def _without_rooted_paths(text_low: str, roots: set[str]) -> str:
+    """`text_low` with every path that starts at a graph root blanked out (GRPH-2024).
+
+    What remains is where a BARE file name can be named: `memory.py` inside
+    `backend/app/services/memory.py` names that file, not `backend/app/routers/memory.py`.
+    """
+    if not roots:
+        return text_low
+    alt = "|".join(re.escape(r) for r in sorted(roots, key=len, reverse=True))
+    return re.sub(rf"(?<![\w./-])(?:{alt})/[\w./-]*", " ", text_low)
+
+
 def _live_nodes(all_nodes) -> tuple[list, set[str]]:
     """`(nodes, gone)` — the nodes still in the repository, and the files that are not.
 
@@ -5563,15 +5661,18 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
 
     raw = f"{section}\n{body}"
     text = raw.lower()
-    nodes, gone = _live_nodes(code_graph.list_nodes(db, prd.project_id))
+    all_nodes = code_graph.list_nodes(db, prd.project_id)
+    nodes, gone = _live_nodes(all_nodes)
+    roots = _path_roots(all_nodes)
+    bare_text = _without_rooted_paths(text, roots)
     found: dict[str, dict] = {}
 
     creates: dict[str, str] = {}
 
-    def add(path: str, evidence: str, create: bool = False) -> None:
+    def add(path: str, evidence: str, create: bool = False, outright: bool = False) -> None:
         if not path or path in found or _is_read_only_path(raw, path):
             return
-        if not create and path in gone:
+        if not create and not outright and path in gone:
             # The repository no longer has it (GRPH-2012): a stale node, an edge to one
             # or a search hit on its old summary would name a file nobody can edit.
             return
@@ -5581,7 +5682,24 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
             # after this one (GRPH-1957).
             found[path]["creates"] = creates[path]
 
-    named: dict[str, str] = {}
+    # GRPH-2024. A repository path the section backticks is proposed as written, first,
+    # whether or not the graph holds a fresh node for it: a subtree-only prune stales every
+    # node outside the subtree, and a file the section creates has no node at all. Only a
+    # path the section says something used to live in stays out (GRPH-2012).
+    known = {_node_file(n).rstrip("/"): _node_file(n) for n in all_nodes if _node_file(n)}
+    outright: dict[str, str] = {}
+    for token in _named_repo_paths(raw, roots, _inner_dirs(all_nodes)):
+        path = known.get(token.rstrip("/"), token)
+        if path in outright or _names_as_former(raw, token):
+            continue
+        if path in gone:
+            note = "; the code graph marks it stale"
+        elif token.rstrip("/") not in known:
+            note = "; the code graph does not describe it"
+        else:
+            note = ""
+        outright[path] = f"path `{token}` named in the section{note}"
+    named: dict[str, str] = dict(outright)
     for n in nodes:
         path = _node_file(n)
         if not path or _is_read_only_path(raw, path):
@@ -5589,12 +5707,14 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
         base = path.rsplit("/", 1)[-1]
         if path.lower() in text:
             named.setdefault(path, f"path `{path}` named in the section")
-        elif _file_name_in_text(base.lower(), text):
+        elif _file_name_in_text(base.lower(), bare_text):
+            # The bare name, written with no directory: one inside a full path names
+            # that path's file and no other of the same name (GRPH-2024).
             named.setdefault(path, f"file name `{base}` named in the section")
     matched = list(named)
     for path, evidence in named.items():
         if not _shadowed_directory(path, text, matched):
-            add(path, evidence)
+            add(path, evidence, outright=path in outright)
     try:
         edges = code_graph.list_edges(db, prd.project_id)
     except Exception:  # noqa: BLE001 - edges only sharpen a mention; without them it places nothing
@@ -5626,12 +5746,16 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
             continue
         if score >= _TP_SCORE_FLOOR:
             add(path, f"code search matched the section (score {score:.2f})")
-        elif _text_names_path(raw, path):
+        elif path.lower() in text or _file_name_in_text(path.rsplit("/", 1)[-1].lower(),
+                                                         bare_text):
             add(path, (f"code search matched the section (score {score:.2f}); "
                        "kept because the section also names the path"))
     paths = list(found)
     kept = [entry for path, entry in found.items() if not _shadowed_directory(path, text, paths)]
-    return kept[:_TP_MAX]
+    # A path the section names outright is never truncated: they come first, and `_TP_MAX`
+    # bounds only what the graph inferred (GRPH-2024).
+    said = sum(1 for entry in kept if entry["path"] in outright)
+    return kept[:max(_TP_MAX, said)]
 
 
 # GRPH-1691. One section became one item, including sections that are more than
