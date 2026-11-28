@@ -4135,6 +4135,21 @@ def record_blocker_dependencies(db: Session, item: Item) -> list[str]:
     return linked
 
 
+def _delivered(dep: Item) -> bool:
+    """`done` with no resolution: a closure (superseded, duplicate) is stored `done`
+    but delivered nothing, so it satisfies no blocker (GRPH-2021, as GRPH-2017)."""
+    return dep.status == "done" and not dep.resolution
+
+
+def _wait_label(dep: Item) -> str:
+    """How an unmet dependency is named in a refusal: a closure says what it was."""
+    if dep.status == "done" and dep.resolution:
+        kind = (dep.resolution or {}).get("kind") or "resolved"
+        return (f"{dep.key} (closed {kind} without delivering: re-point the blocker "
+                "at the replacement work)")
+    return dep.key
+
+
 def _satisfied_blocker_keys(db: Session, item: Item) -> list[str] | None:
     """Keys this blocker waits on, when every one of them is `done`.
 
@@ -4169,7 +4184,7 @@ def _satisfied_blocker_keys(db: Session, item: Item) -> list[str] | None:
         if dep is None:
             return None
         targets.setdefault(dep.id, dep)
-    if not targets or any(dep.status != "done" for dep in targets.values()):
+    if not targets or not all(_delivered(dep) for dep in targets.values()):
         return None
     return [dep.key for dep in targets.values()]
 
@@ -4221,8 +4236,8 @@ def blocker_open_waits(db: Session, item: Item, text: str) -> list[str]:
         if other is None or other.id == item.id or other.id in seen:
             continue
         seen.add(other.id)
-        if other.status != "done":
-            waits.append(other.key)
+        if not _delivered(other):
+            waits.append(_wait_label(other))
     link_ids = db.scalars(select(Link.b).where(
         Link.type == "dependency", Link.a == item.id,
         Link.reason == BLOCKER_DEP_REASON)).all()
@@ -4230,9 +4245,9 @@ def blocker_open_waits(db: Session, item: Item, text: str) -> list[str]:
         if dep_id in seen:
             continue
         dep = db.get(Item, dep_id)
-        if dep is not None and dep.status != "done":
+        if dep is not None and not _delivered(dep):
             seen.add(dep.id)
-            waits.append(dep.key)
+            waits.append(_wait_label(dep))
     return waits
 
 
@@ -4251,7 +4266,7 @@ def _blocker_text_satisfied(db: Session, item: Item, text: str) -> bool:
     for token in tokens:
         stored = keys.resolve_item(db, token)
         other = db.get(Item, stored) if stored else None
-        if other is None or other.status != "done":
+        if other is None or not _delivered(other):
             return False
     return True
 
