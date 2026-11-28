@@ -48,6 +48,7 @@ import json
 import logging
 import os
 import statistics
+from datetime import timedelta
 import sys
 import time
 from dataclasses import dataclass, field
@@ -886,6 +887,512 @@ def _review_report_dict(reports: list[ReviewReport], *, n_samples: int,
     }
 
 
+# ---- GRPH-P105 S0: per-job calibration (grill grading, delegation tier) ---------------------
+
+#: The bar for each job. P105 D6 names the measure, not the number, so the numbers live here
+#: where a person reads them and a test pins them. Grill: agreement with the incumbent chat
+#: grader on the outcome and on the citation, over decided (non-abstained) dimensions, and the
+#: G1 latency (p95 under one second). Tier: ROC-AUC on the cheap first attempt's sign-off.
+_GRILL_AGREEMENT_MIN = 0.90
+_GRILL_MIN_ROWS = 60
+_GRILL_P95_MAX_MS = 1000.0
+_TIER_AUC_PASS = 0.70
+_TIER_MIN_ROWS = 200
+_TIER_ERROR_MAX = 0.10
+_TIER_HOLDOUT_DAYS = 30
+#: Incumbent graders that are not a model's judgement: a stub-graded dimension means "an answer
+#: was recorded", and "author" is an explicit deferral. Neither is a label for a head to match.
+_NOT_A_GRADER = {"", "stub", "author", "unknown"}
+_OUTCOMES = ("resolved", "deferred", "unanswered")
+
+
+@dataclass
+class JobRow:
+    """One labelled row of a job's corpus, in the request shape the job sends."""
+    key: str
+    state: object  # str (grill) or dict (tier) — exactly the request's `state`
+    questions: dict
+    label: object
+
+
+@dataclass
+class JobReport:
+    """Calibration result for one head on one job."""
+    job: str
+    head: str
+    n_rows: int = 0
+    n_failed: int = 0
+    metrics: dict = field(default_factory=dict)
+    accept_threshold: float | None = None
+    reject_threshold: float | None = None
+    abstain_low: float | None = None
+    abstain_high: float | None = None
+    latency_p50_ms: float = 0.0
+    latency_p95_ms: float = 0.0
+    passed: bool = False
+    cheap_adapter_model: str | None = None  # tier only (D4)
+    fail_reasons: list[str] = field(default_factory=list)
+
+
+def _naive_utc(dt):
+    from datetime import timezone
+    if dt is None:
+        return None
+    return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo else dt
+
+
+def _latency_stats(latencies: list[float]) -> tuple[float, float]:
+    if not latencies:
+        return 0.0, 0.0
+    ordered = sorted(latencies)
+    p95 = ordered[max(0, int(len(ordered) * 0.95) - 1)]
+    return round(statistics.median(ordered), 1), round(p95, 1)
+
+
+def _floor_at_agreement(correct: list[bool], confs: list[float], min_agreement: float,
+                        min_n: int = 10) -> float | None:
+    """The lowest confidence floor at which agreement among answers at or above it holds."""
+    best = None
+    for thr in sorted(set(confs), reverse=True):
+        hit = [c for c, f in zip(correct, confs) if f >= thr]
+        if len(hit) >= min_n and sum(hit) / len(hit) >= min_agreement:
+            best = thr
+    return round(best, 4) if best is not None else None
+
+
+# -- grill ----------------------------------------------------------------------------------
+
+def _grill_state(prd_title: str, prd_body: str, history: list[dict]) -> str:
+    """D2's state: the four dimension questions, then `_classify_context`'s framing — the PRD
+    body labelled as the thing under question and the numbered author answers."""
+    from app.services import prds as prds_svc
+
+    class _P:  # `_classify_context` reads only these two fields
+        title = prd_title
+        body = prd_body
+
+    dims = "".join(f"- {n}: {q}\n" for n, q in prds_svc.DIMENSIONS.items())
+    return f"DIMENSIONS:\n{dims}\n{prds_svc._classify_context(_P, history)}"
+
+
+def _grill_questions(n_answers: int) -> dict:
+    """Per dimension one outcome `choice`; and, when there is an answer to cite, one `choice`
+    over the 1-based numbered answers (D2)."""
+    from app.services import prds as prds_svc
+
+    qs: dict[str, dict] = {}
+    for name, question in prds_svc.DIMENSIONS.items():
+        qs[name] = {
+            "type": "choice",
+            "instructions": question,
+            "criteria": {
+                "resolved": "an author answer substantively settled it",
+                "deferred": "the author deliberately chose not to decide yet",
+                "unanswered": "never put to them, answered evasively, or addressed only by the PRD",
+            },
+        }
+        if n_answers:
+            qs[f"{name}_answer"] = {
+                "type": "choice",
+                "instructions": f"Which numbered author answer settled `{name}`.",
+                "criteria": {str(i): f"author answer {i}" for i in range(1, n_answers + 1)},
+            }
+    return qs
+
+
+def _grill_request_body(head: str, row: JobRow) -> dict:
+    return {"model": head, "state": row.state, "questions": row.questions}
+
+
+def _grill_note(answers: list[str], idx: int) -> str:
+    """D2: the verdict's note is not generated — "settled by answer N" + the first sentence."""
+    first = answers[idx - 1].strip().split(". ")[0].strip()
+    return f"settled by answer {idx}: {first}"
+
+
+def _load_grill_rows(db, *, project_id: str | None = None) -> list[JobRow]:
+    """One row per PRD graded by a model: the transcript its verdicts were graded from, and
+    each dimension's stored outcome and cited answer as the label."""
+    from sqlalchemy import select
+    from app.models import GrillDimension, GrillTurn, Prd
+    from app.services import prds as prds_svc
+
+    dims_by_prd: dict[str, list] = {}
+    for d in db.scalars(select(GrillDimension)):
+        if (d.graded_by or "") in _NOT_A_GRADER:
+            continue
+        dims_by_prd.setdefault(d.prd_id, []).append(d)
+    rows: list[JobRow] = []
+    for prd_id, dims in sorted(dims_by_prd.items()):
+        prd = db.get(Prd, prd_id)
+        if prd is None or (project_id and prd.project_id != project_id):
+            continue
+        graded_at = max((_naive_utc(d.updated_at) for d in dims if d.updated_at), default=None)
+        turns = sorted(db.scalars(select(GrillTurn).where(GrillTurn.prd_id == prd_id)),
+                       key=lambda t: t.seq)
+        if graded_at is not None:
+            # A minute of slack: the answer turn and the verdict it triggers are written in
+            # the same request, so their timestamps are not ordered to the microsecond.
+            cutoff = graded_at + timedelta(seconds=60)
+            turns = [t for t in turns if _naive_utc(t.created_at) is None
+                     or _naive_utc(t.created_at) <= cutoff]
+        history = [{"role": t.role, "text": t.text} for t in turns]
+        answer_seqs = [t.seq for t in turns if t.role == "user" and (t.text or "").strip()]
+        if not answer_seqs:
+            continue  # the incumbent returns None with nothing citable
+        by_dim = {d.dimension: d for d in dims}
+        outcomes, cited = {}, {}
+        for name in prds_svc.DIMENSIONS:
+            d = by_dim.get(name)
+            outcomes[name] = d.outcome if d is not None and d.outcome in _OUTCOMES else "unanswered"
+            cited[name] = (answer_seqs.index(d.turn_seq) + 1
+                           if d is not None and d.turn_seq in answer_seqs
+                           and outcomes[name] != "unanswered" else None)
+        rows.append(JobRow(
+            key=prd_id,
+            state=_grill_state(prd.title, prd.body or "", history),
+            questions=_grill_questions(len(answer_seqs)),
+            label={"outcomes": outcomes, "answers": cited},
+        ))
+    return rows
+
+
+def _parse_grill_answers(data: dict, n_answers: int) -> dict:
+    """`{dimension: (outcome, answer|None, confidence)}`. A dimension the reply did not answer
+    raises: a verdict nobody gave must not be counted as agreement."""
+    from app.services import prds as prds_svc
+
+    answers = data.get("answers")
+    if not isinstance(answers, dict):
+        raise ValueError(f"no answers in reply: {str(data)[:120]}")
+    out = {}
+    for name in prds_svc.DIMENSIONS:
+        oc = answers.get(name) or {}
+        outcome = oc.get("choice")
+        if outcome not in _OUTCOMES:
+            raise ValueError(f"{name} is not an outcome choice: {oc}")
+        confs = [oc.get("confidence")]
+        cited = None
+        if n_answers and outcome != "unanswered":
+            ac = answers.get(f"{name}_answer") or {}
+            try:
+                cited = int(ac.get("choice"))
+            except (TypeError, ValueError):
+                raise ValueError(f"{name}_answer is not a choice: {ac}") from None
+            confs.append(ac.get("confidence"))
+        nums = [float(c) for c in confs if isinstance(c, (int, float)) and not isinstance(c, bool)]
+        out[name] = (outcome, cited, min(nums) if nums else 1.0)
+    return out
+
+
+def _post_job(endpoint: str, body: dict, client: httpx.Client, api_key: str) -> tuple[dict, float]:
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    t0 = time.perf_counter()
+    r = client.post(f"{endpoint}/v1/systemone", json=body, headers=headers, timeout=30.0)
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    r.raise_for_status()
+    data = r.json()
+    routed = (data.get("routing") or {}).get("model") if isinstance(data.get("routing"), dict) else None
+    if routed and routed != body["model"]:
+        logger.warning("head %s was answered by %s — the endpoint routed the name",
+                       body["model"], routed)
+    return data, latency_ms
+
+
+def _run_grill_head(endpoint: str, head: str, rows: list[JobRow], client: httpx.Client,
+                    *, api_key: str = "") -> JobReport:
+    rep = JobReport(job="grill", head=head)
+    latencies: list[float] = []
+    correct: list[bool] = []       # outcome AND (when a citation applies) the citation
+    confs: list[float] = []
+    outcome_ok: list[bool] = []
+    cite_ok: list[bool] = []
+    for row in rows:
+        n_answers = len(next((q["criteria"] for k, q in row.questions.items() if k.endswith("_answer")), {}))
+        try:
+            data, ms = _post_job(endpoint, _grill_request_body(head, row), client, api_key)
+            pred = _parse_grill_answers(data, n_answers)
+        except Exception as e:  # noqa: BLE001 — a failed row is counted, not hidden
+            logger.warning("head %s: grill call failed on %s: %s", head, row.key, e)
+            rep.n_failed += 1
+            continue
+        latencies.append(ms)
+        rep.n_rows += 1
+        for name, (p_out, p_ans, conf) in pred.items():
+            l_out = row.label["outcomes"][name]
+            l_ans = row.label["answers"][name]
+            ok_out = p_out == l_out
+            ok = ok_out
+            outcome_ok.append(ok_out)
+            if l_out != "unanswered" and l_ans is not None:
+                ok_cite = ok_out and p_ans == l_ans
+                cite_ok.append(ok_cite)
+                ok = ok_cite
+            correct.append(ok)
+            confs.append(conf)
+
+    rep.latency_p50_ms, rep.latency_p95_ms = _latency_stats(latencies)
+    n_items = len(correct)
+    rep.metrics = {
+        "dimension_verdicts": n_items,
+        "outcome_agreement": round(sum(outcome_ok) / len(outcome_ok), 4) if outcome_ok else None,
+        "citation_agreement": round(sum(cite_ok) / len(cite_ok), 4) if cite_ok else None,
+    }
+    thr = _floor_at_agreement(correct, confs, _GRILL_AGREEMENT_MIN)
+    rep.accept_threshold = thr
+    rep.reject_threshold = None  # a choice answer has no "reject" side: below accept it abstains
+    if thr is not None:
+        rep.abstain_low, rep.abstain_high = 0.0, thr
+        decided = [c for c, f in zip(correct, confs) if f >= thr]
+        rep.metrics["coverage"] = round(len(decided) / n_items, 4)
+        rep.metrics["agreement_at_accept"] = round(sum(decided) / len(decided), 4)
+    why = rep.fail_reasons
+    if n_items < _GRILL_MIN_ROWS:
+        why.append(f"only {n_items} dimension verdicts (< {_GRILL_MIN_ROWS})")
+    if rep.metrics["outcome_agreement"] is None or rep.metrics["outcome_agreement"] < _GRILL_AGREEMENT_MIN:
+        why.append(f"outcome agreement below {_GRILL_AGREEMENT_MIN}")
+    if rep.metrics["citation_agreement"] is not None and rep.metrics["citation_agreement"] < _GRILL_AGREEMENT_MIN:
+        why.append(f"citation agreement below {_GRILL_AGREEMENT_MIN}")
+    if thr is None:
+        why.append("no confidence floor reaches the agreement bar")
+    if rep.latency_p95_ms >= _GRILL_P95_MAX_MS:
+        why.append(f"p95 latency {rep.latency_p95_ms} ms (>= {_GRILL_P95_MAX_MS})")
+    rep.passed = not why
+    return rep
+
+
+# -- tier -----------------------------------------------------------------------------------
+
+_TIER_QUESTION = {
+    "first_attempt": {
+        "type": "noul",
+        "instructions": "a cheap-tier child's first attempt on this item will be signed off",
+        "criteria": {
+            "true": "a cheap-tier child's first attempt is signed off",
+            "false": "a cheap-tier child's first attempt is bounced, released or blocked",
+        },
+    },
+}
+
+
+def _tier_state(item, db=None, *, lane: str | None = None) -> dict:
+    """D3's state: the item as stored — title, description, touchpoints, task class, lane,
+    size band and effort. Nothing averaged, nothing from an earlier estimate."""
+    from app.services import delegation as delegation_svc
+    from app.services import harness
+
+    return {
+        "title": item.title or "",
+        "description": item.description or "",
+        "touchpoints": list(item.touchpoints or []),
+        "task_class": harness.task_class(item, db),
+        "lane": lane or delegation_svc.lane_for(item.touchpoints)["value"],
+        "size_band": harness.size_band(item),
+        "effort": int(item.effort or 0),
+    }
+
+
+def _tier_request_body(head: str, row: JobRow) -> dict:
+    return {"model": head, "state": row.state, "questions": row.questions}
+
+
+def _tier_label_eligible(source: str | None, tier_requested: str | None) -> bool:
+    """D3's bias rule. A cheap outcome is a label only from a holdout row or a row delegated
+    before the decider was wired; a first delegation the decider decided never is one."""
+    if tier_requested != "cheap":
+        return False
+    return (source or "") != "decider"
+
+
+def _load_tier_rows(db, *, project_id: str | None = None) -> list[tuple[JobRow, dict]]:
+    """First-attempt cheap rows with a finished outcome, labelled signed_off vs the rest.
+    Returns `(row, meta)` so the report can split a held-out month and sum wall clock."""
+    from sqlalchemy import select
+    from app.models import AttemptTelemetry, Item
+
+    stmt = select(AttemptTelemetry).where(AttemptTelemetry.attempt_no == 1,
+                                          AttemptTelemetry.outcome.is_not(None),
+                                          AttemptTelemetry.item_id.is_not(None))
+    if project_id:
+        stmt = stmt.where(AttemptTelemetry.project_id == project_id)
+    out: list[tuple[JobRow, dict]] = []
+    for t in db.scalars(stmt.order_by(AttemptTelemetry.derived_at)):
+        if not _tier_label_eligible(t.chosen_source, t.tier_requested):
+            continue
+        item = db.get(Item, t.item_id)
+        if item is None:
+            continue
+        out.append((
+            JobRow(key=t.id, state=_tier_state(item, db, lane=t.lane),
+                   questions=_TIER_QUESTION, label=(t.outcome == "signed_off")),
+            {"when": _naive_utc(t.derived_at), "wall_s": t.wall_seconds or 0},
+        ))
+    return out
+
+
+def _cheap_adapter_model(db, project_id: str | None) -> str | None:
+    """The fleet tier map's `cheap` adapter:model the run was measured against (D4)."""
+    from app.services import fleet_matrix
+
+    for cell in fleet_matrix.payload(db, project_id).get("cells", []):
+        if cell.get("tier") == "cheap" and cell.get("effective_model"):
+            return f"{cell['harness']}:{cell['effective_model']}"
+    return None
+
+
+def _run_tier_head(endpoint: str, head: str, rows: list[tuple[JobRow, dict]],
+                   client: httpx.Client, *, api_key: str = "",
+                   cheap_adapter_model: str | None = None) -> JobReport:
+    rep = JobReport(job="tier", head=head, cheap_adapter_model=cheap_adapter_model)
+    scored: list[tuple[float, bool, dict]] = []
+    latencies: list[float] = []
+    for row, meta in rows:
+        try:
+            data, ms = _post_job(endpoint, _tier_request_body(head, row), client, api_key)
+            p = ((data.get("answers") or {}).get("first_attempt") or {}).get("noul")
+            if not isinstance(p, (int, float)) or isinstance(p, bool):
+                raise ValueError(f"first_attempt is not a noul: {str(data)[:120]}")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("head %s: tier call failed on %s: %s", head, row.key, e)
+            rep.n_failed += 1
+            continue
+        latencies.append(ms)
+        scored.append((float(p), bool(row.label), meta))
+    rep.n_rows = len(scored)
+    rep.latency_p50_ms, rep.latency_p95_ms = _latency_stats(latencies)
+
+    # Held-out month: the newest 30 days are measured, the rest set the thresholds. With no
+    # dated split possible the whole corpus does both, and the report says so.
+    dated = [s for s in scored if s[2]["when"] is not None]
+    cut = max((s[2]["when"] for s in dated), default=None)
+    cut = cut - timedelta(days=_TIER_HOLDOUT_DAYS) if cut else None
+    train = [s for s in scored if cut is not None and s[2]["when"] is not None and s[2]["when"] <= cut]
+    test = [s for s in scored if cut is not None and s[2]["when"] is not None and s[2]["when"] > cut]
+    held_out = bool(train) and bool(test)
+    if not held_out:
+        train = test = scored
+
+    auc = _roc_auc([s[1] for s in test], [s[0] for s in test])
+    _thr, low, high = _keep_threshold_at_fpr([s[1] for s in train], [s[0] for s in train],
+                                             _TIER_ERROR_MAX)
+    rep.accept_threshold, rep.reject_threshold = high, low
+    rep.abstain_low, rep.abstain_high = low, high
+    metrics: dict = {"n_labelled": len(scored), "held_out": held_out, "n_test": len(test),
+                     "auc": auc,
+                     "signed_off_rate": round(sum(1 for s in scored if s[1]) / len(scored), 4)
+                     if scored else None}
+    if low is not None:
+        routed = [s for s in test if s[0] <= low]  # would ask `frontier` instead
+        failed = [s for s in routed if not s[1]]
+        metrics.update({
+            "routed_to_frontier": len(routed),
+            "cheap_failures_avoided": len(failed),
+            "cheap_signed_off_forgone": len(routed) - len(failed),
+            "wall_seconds_saved": sum(s[2]["wall_s"] for s in failed),
+        })
+    rep.metrics = metrics
+    why = rep.fail_reasons
+    if len(scored) < _TIER_MIN_ROWS:
+        why.append(f"only {len(scored)} labelled first attempts (< {_TIER_MIN_ROWS})")
+    if auc is None or auc < _TIER_AUC_PASS:
+        why.append(f"AUC {auc} below {_TIER_AUC_PASS}")
+    if low is None:
+        why.append("no threshold pair could be measured")
+    elif not (metrics["cheap_failures_avoided"] > metrics["cheap_signed_off_forgone"]):
+        why.append("the reject threshold saves no more failed attempts than it forgoes sign-offs")
+    if not cheap_adapter_model:
+        why.append("the tier map has no cheap adapter:model to pin the measurement to")
+    rep.passed = not why
+    return rep
+
+
+# -- shared output --------------------------------------------------------------------------
+
+def _write_export(path: str, rows: list[JobRow]) -> int:
+    """One `{state, label}` line per labelled row, `state` being the request's own state."""
+    with open(path, "w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps({"state": row.state, "label": row.label}, sort_keys=True) + "\n")
+    return len(rows)
+
+
+def _job_report_dict(rep: JobReport) -> dict:
+    return {
+        "job": rep.job, "head": rep.head, "n_rows": rep.n_rows, "n_failed": rep.n_failed,
+        "metrics": rep.metrics,
+        "accept_threshold": rep.accept_threshold, "reject_threshold": rep.reject_threshold,
+        "abstain_band": [rep.abstain_low, rep.abstain_high],
+        "latency_p50_ms": rep.latency_p50_ms, "latency_p95_ms": rep.latency_p95_ms,
+        "pass": rep.passed, "wired": rep.passed,
+        "cheap_adapter_model": rep.cheap_adapter_model,
+        "fail_reasons": rep.fail_reasons,
+    }
+
+
+def _format_job_report(rep: JobReport) -> str:
+    lines = [f"## {rep.job} head: {rep.head} [{'PASS' if rep.passed else 'FAIL'}]", "",
+             "| Metric | Value |", "|---|---|", f"| Rows | {rep.n_rows} ({rep.n_failed} failed) |"]
+    for k, v in rep.metrics.items():
+        lines.append(f"| {k} | {v} |")
+    lines += [f"| Accept threshold | {rep.accept_threshold} |",
+              f"| Reject threshold | {rep.reject_threshold} |",
+              f"| Abstain band | [{rep.abstain_low}, {rep.abstain_high}] |"]
+    if rep.job == "tier":
+        lines.append(f"| Cheap adapter:model | {rep.cheap_adapter_model} |")
+    lines += [f"| Latency p50 | {rep.latency_p50_ms} ms |", f"| Latency p95 | {rep.latency_p95_ms} ms |", ""]
+    if rep.passed:
+        lines.append(f"`{rep.head}` clears the {rep.job} bar.")
+    else:
+        lines.append(f"**Not wired:** {'; '.join(rep.fail_reasons)}")
+    return "\n".join(lines)
+
+
+def _run_job(args, heads: list[str], client: httpx.Client) -> int:
+    """`--job grill|tier`: load the corpus, optionally export it, measure every head."""
+    db = _get_session()
+    try:
+        cheap = None
+        if args.job == "grill":
+            rows = _load_grill_rows(db, project_id=args.project)
+            plain = rows
+        else:
+            tier_rows = _load_tier_rows(db, project_id=args.project)
+            plain = [r for r, _ in tier_rows]
+            cheap = _cheap_adapter_model(db, args.project)
+    finally:
+        db.close()
+    if args.max_shards:
+        if args.job == "grill":
+            rows = plain = rows[:args.max_shards]
+        else:
+            tier_rows = tier_rows[:args.max_shards]
+            plain = [r for r, _ in tier_rows]
+    if not plain:
+        print(f"No {args.job} corpus found in the database.")
+        return 1
+    if args.export:
+        n = _write_export(args.export, plain)
+        logger.info("exported %d labelled %s rows to %s", n, args.job, args.export)
+    reports = []
+    for head in heads:
+        if args.job == "grill":
+            reports.append(_run_grill_head(args.endpoint.rstrip("/"), head, rows, client,
+                                           api_key=args.api_key))
+        else:
+            reports.append(_run_tier_head(args.endpoint.rstrip("/"), head, tier_rows, client,
+                                          api_key=args.api_key, cheap_adapter_model=cheap))
+    if args.json:
+        print(json.dumps({"job": args.job, "corpus": len(plain),
+                          "heads": [_job_report_dict(r) for r in reports],
+                          "any_pass": any(r.passed for r in reports)}, indent=2))
+    else:
+        print(f"# Decider Calibration Report — job: {args.job}\n\nCorpus: {len(plain)} labelled rows\n")
+        print("\n\n".join(_format_job_report(r) for r in reports))
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Calibrate a decider against Graphban's labelled shards")
     parser.add_argument("--endpoint", default=os.environ.get("DECIDER_ENDPOINT", "http://localhost:8090"),
@@ -922,6 +1429,13 @@ def main() -> None:
         default=0.70,
         help="Confidence floor applied while scoring review-pass choice accuracy (default: 0.70)",
     )
+    parser.add_argument(
+        "--job", choices=("memory", "grill", "tier"), default="memory",
+        help="Which decider job to calibrate (GRPH-P105 S0). `memory` is today's run.")
+    parser.add_argument(
+        "--export", default=None, metavar="PATH",
+        help="With --job grill|tier, also write the job's labelled corpus as JSON Lines, one "
+             "{state, label} per row, `state` being exactly what the job's request sends.")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -933,6 +1447,11 @@ def main() -> None:
     heads = args.heads or _discover_heads(endpoint, client) or list(_DEFAULT_HEADS)
     logger.info("calibrating heads: %s", heads)
     logger.info("endpoint: %s", endpoint)
+
+    if args.job != "memory":
+        sys.exit(_run_job(args, heads, client))
+    if args.export:
+        parser.error("--export needs --job grill or --job tier")
 
     # Load corpora from the database.
     db = _get_session()
