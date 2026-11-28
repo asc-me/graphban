@@ -177,8 +177,108 @@ def _fleet():
     return fleet_svc
 
 
-def tier_for(previous: Delegation | None, needs: str | None = None) -> dict:
+#: GRPH-P105 D3: the share of first delegations the decider would send to `frontier` that
+#: still ask `cheap`, so cheap outcomes keep being labelled for recalibration.
+HOLDOUT_PERCENT = 10
+TIER_JOB = "delegation.tier"
+TIER_QUESTION_KEY = "first_attempt"
+
+
+def _tier_questions() -> list:
+    from app.providers import noul
+
+    return [noul(
+        TIER_QUESTION_KEY,
+        "a cheap-tier child's first attempt on this item will be signed off",
+        true="a cheap-tier child's first attempt is signed off",
+        false="a cheap-tier child's first attempt is bounced, released or blocked",
+    )]
+
+
+def _tier_state(db: Session, item: Item) -> dict:
+    """D3's state: the item as stored now — nothing averaged, nothing from an estimate."""
+    from app.services import harness, rule_toggles
+
+    classes = rule_toggles.path_classes(db, item.project_id)
+    touchpoints = [t for t in (item.touchpoints or []) if isinstance(t, str) and t.strip()]
+    return {
+        "title": item.title or "",
+        "description": item.description or "",
+        "touchpoints": list(item.touchpoints or []),
+        "task_class": harness.task_class(item, db),
+        "lane": lane_for(touchpoints, classes)["value"],
+        "size_band": harness.size_band(item),
+        "effort": int(item.effort or 0),
+    }
+
+
+def in_holdout(item_key: str) -> bool:
+    """Stable per item: a hash of its permanent key, never of anything that changes."""
+    import hashlib
+
+    digest = hashlib.sha256((item_key or "").encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big") % 100 < HOLDOUT_PERCENT
+
+
+def _cheap_models(db: Session, project_id: str | None) -> set[str]:
+    from app.services import fleet_matrix
+
+    return {f"{c['harness']}:{c['effective_model']}"
+            for c in fleet_matrix.payload(db, project_id).get("cells", [])
+            if c.get("tier") == "cheap" and c.get("effective_model")}
+
+
+def _decider_tier(db: Session, item: Item) -> dict | None:
+    """The `delegation.tier` decider's suggestion for a first delegation, or None.
+
+    None means "today's rule": no decider, an ungated or uncalibrated head, a tier map whose
+    cheap model is not the one the head was calibrated against (D4), an unreachable decider,
+    or an answer inside the abstain band. Every one of those is stored or silent, never an
+    error to the caller (G5)."""
+    from app.providers import llm_meter
+    from app.services import platform as platform_svc
+
+    try:
+        resolved = platform_svc.resolve_decider(db, item.project_id, TIER_JOB)
+        if not platform_svc.decider_gate_passed(resolved):
+            return None
+        cfg = resolved.role_config or {}
+        calibrated = cfg.get("cheap_model")
+        if not calibrated or calibrated not in _cheap_models(db, item.project_id):
+            return None
+        thresholds = cfg.get("thresholds") or {}
+        accept, reject = thresholds.get("accept"), thresholds.get("reject")
+        if accept is None or reject is None:
+            return None
+        state = _tier_state(db, item)
+        with llm_meter.llm_context(feature=TIER_JOB, project_id=item.project_id or ""):
+            row, reused = platform_svc.decide_stored(
+                db, resolved, TIER_JOB, state, _tier_questions(),
+                abstains=lambda a: not (
+                    a.get(TIER_QUESTION_KEY, {}).get("value") is not None
+                    and (float(a[TIER_QUESTION_KEY]["value"]) >= accept
+                         or float(a[TIER_QUESTION_KEY]["value"]) <= reject)))
+        if not reused:
+            db.commit()
+        if row.abstained:
+            return None
+        p = float(row.answer[TIER_QUESTION_KEY]["value"])
+    except Exception:  # noqa: BLE001 — a decider outage must not fail a brief
+        logger.exception("tier decider failed for %s", getattr(item, "key", "?"))
+        return None
+    head = resolved.model or ""
+    if p >= accept:
+        return {"value": "cheap", "basis": "decider", "probability": p, "head": head}
+    if in_holdout(item.key):
+        return {"value": "cheap", "basis": "holdout", "probability": p, "head": head}
+    return {"value": "frontier", "basis": "decider", "probability": p, "head": head}
+
+
+def tier_for(previous: Delegation | None, needs: str | None = None, *,
+             db: Session | None = None, item: Item | None = None) -> dict:
     """The suggestion, with its evidence. `none` when there is no history — cheap first.
+    With `db` and `item`, an item with no previous delegation asks the `delegation.tier`
+    decider (GRPH-P105 D3) after `needs` and the failure rule, and before the default.
     A prior attempt that ended in a bounce, a block or a lost lease suggests one tier up.
     Any other prior attempt (withdrawn, superseded, expired) suggests what was asked last
     time, because nothing was learned from it.
@@ -188,6 +288,10 @@ def tier_for(previous: Delegation | None, needs: str | None = None) -> dict:
     if needs:
         return {"value": needs, "basis": "needs_tier"}
     if previous is None:
+        if db is not None and item is not None:
+            suggested = _decider_tier(db, item)
+            if suggested is not None:
+                return suggested
         return {"value": "cheap", "basis": "none"}
     if previous.outcome in ("bounced", "blocked", "released"):
         return {"value": "frontier", "basis": previous.outcome}
@@ -540,7 +644,7 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
         # to hand out reads all three in one place.
         "reach": reach_svc.describe(item.reach or reach_svc.REPO,
                                     reach_svc.signals(item.description)),
-        "tier": tier_for(prev_row, _fleet().bounce_needs_tier(item)),
+        "tier": tier_for(prev_row, _fleet().bounce_needs_tier(item), db=db, item=item),
         "previous": previous,
         "attempts": attempts,
         "pinned": _pinned(item),
