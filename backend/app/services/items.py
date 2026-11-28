@@ -2870,7 +2870,12 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         fields["removed_touchpoints"] = remove_touchpoints(
             db, item, fields["touchpoints_remove"], by=submitted_by,
             planner=bool(fields.get("remove_as_planner")))
+    bounced_on_red_hold = False
     if fields.get("evidence") is not None:
+        from app.services import fleet as fleet_svc
+        # GRPH-2025: the head a NOT YET hold parks this row on, read before the new receipts
+        # land (one naming an unseen commit would otherwise read as a new revision).
+        held_head = fleet_svc.held_for_ci(item)
         # Appends. See `append_evidence` — a write here must never remove a receipt somebody
         # else left, because `sign_off` gates on the stored ones (GRPH-494).
         old_len = len(item.evidence or [])
@@ -2885,10 +2890,12 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # item back to its builder on this same write. `reopened` below sees it leave `done`.
         # `return_on_green` is the other direction: a passing suite returns rows the fleet
         # bounced with `gbfleet CI red:`. Same new receipts, still uncommitted.
-        from app.services import fleet as fleet_svc
         arrived = (item.evidence or [])[old_len:]
         fleet_svc.reopen_on_red(db, item, arrived)
         returned_on_green = fleet_svc.return_on_green(db, item, arrived)
+        # GRPH-2025: a red suite on the head that hold waited on is CI's answer — bounce it.
+        bounced_on_red_hold = fleet_svc.bounce_on_red_hold(
+            db, item, arrived, held_head=held_head)
     if fields.get("ack_section_drift"):
         # "I have read what changed in the PRD and this item is right as it stands"
         # (GRPH-360). A FLAG, not a value: the caller cannot supply the hash, so it can only
@@ -2926,6 +2933,8 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
             observations_svc.on_rules_passed(db, sib, (ENGINE_EVIDENCE_RULE,))
     if fields.get("evidence"):
         observations_svc.on_evidence(db, item)
+    if bounced_on_red_hold:
+        observations_svc.on_bounce(db, item)
     if (("touchpoints" in fields and fields["touchpoints"] is not None) or reopened
             or fields.get("removed_touchpoints")) and item.touchpoints:
         from app.services.clustering import sync_code_links
