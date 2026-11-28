@@ -274,3 +274,201 @@ class TestLabelledCorpus:
         assert got["m_human_rej"].label_keep is False
         scored = {s.shard_id for s in cal._load_scored_shards(db)}
         assert scored == {"m_llm"}
+
+
+# ---- GRPH-P105 S0: --job grill / --job tier ----------------------------------------------
+
+import httpx  # noqa: E402
+
+
+def _fake_head(handler):
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def _seed_grill(db, n_prds=8):
+    from app.models import GrillDimension, GrillTurn, Prd, Project
+
+    db.add(Project(id="p_g", name="G", tag="GG"))
+    db.flush()
+    for i in range(n_prds):
+        pid = f"prd_g{i}"
+        db.add(Prd(id=pid, project_id="p_g", number=i + 1, title=f"T{i}", body=f"## body {i}"))
+        db.flush()
+        db.add_all([
+            GrillTurn(prd_id=pid, seq=1, role="agent", text="q1"),
+            GrillTurn(prd_id=pid, seq=2, role="user", text="We defer scope. More."),
+            GrillTurn(prd_id=pid, seq=3, role="agent", text="q2"),
+            GrillTurn(prd_id=pid, seq=4, role="user", text="Failures retry once."),
+            GrillDimension(prd_id=pid, dimension="scope_edges", outcome="deferred",
+                           graded_by="qwen", turn_seq=2),
+            GrillDimension(prd_id=pid, dimension="failure_modes", outcome="resolved",
+                           graded_by="qwen", turn_seq=4),
+            # a stub verdict is not a label
+            GrillDimension(prd_id=pid, dimension="contracts", outcome="resolved",
+                           graded_by="stub", turn_seq=4),
+        ])
+    db.commit()
+
+
+def _grill_handler(*, wrong=False):
+    truth = {"scope_edges": ("deferred", 1), "failure_modes": ("resolved", 2),
+             "contracts": ("unanswered", None), "open_decisions": ("unanswered", None)}
+
+    def handler(request):
+        body = json.loads(request.content)
+        answers = {}
+        for name, (oc, ans) in truth.items():
+            if wrong and name == "failure_modes":
+                oc, ans = "unanswered", None
+            answers[name] = {"type": "choice", "choice": oc, "confidence": 0.9}
+            if oc != "unanswered":
+                answers[f"{name}_answer"] = {"type": "choice", "choice": str(ans),
+                                             "confidence": 0.9}
+        assert set(body["questions"]) >= set(truth)
+        return httpx.Response(200, json={"answers": answers, "routing": {"model": body["model"]}})
+    return handler
+
+
+def test_grill_corpus_reads_the_transcript_and_skips_stub_graded_dimensions(db):
+    _seed_grill(db)
+    rows = cal._load_grill_rows(db)
+    assert len(rows) == 8
+    label = rows[0].label
+    assert label["outcomes"] == {"scope_edges": "deferred", "failure_modes": "resolved",
+                                 "contracts": "unanswered", "open_decisions": "unanswered"}
+    assert label["answers"]["scope_edges"] == 1 and label["answers"]["failure_modes"] == 2
+    assert "[answer 2] Failures retry once." in rows[0].state
+    assert "PRD UNDER QUESTION — T0" in rows[0].state
+    assert set(rows[0].questions["scope_edges_answer"]["criteria"]) == {"1", "2"}
+
+
+def test_grill_job_reports_thresholds_band_pass_and_latency(db, monkeypatch):
+    monkeypatch.setattr(cal, "_GRILL_MIN_ROWS", 10)
+    _seed_grill(db, 8)
+    rows = cal._load_grill_rows(db)
+    rep = cal._run_grill_head("http://fake", "grill-v1", rows, _fake_head(_grill_handler()))
+    assert rep.passed, rep.fail_reasons
+    assert rep.metrics["outcome_agreement"] == 1.0 and rep.metrics["citation_agreement"] == 1.0
+    assert rep.accept_threshold == 0.9 and rep.abstain_high == 0.9
+    assert rep.latency_p95_ms >= rep.latency_p50_ms >= 0
+    out = cal._job_report_dict(rep)
+    assert out["pass"] is True and out["abstain_band"] == [0.0, 0.9]
+
+
+def test_a_grill_head_below_the_bar_reports_fail(db, monkeypatch):
+    monkeypatch.setattr(cal, "_GRILL_MIN_ROWS", 10)
+    _seed_grill(db, 8)
+    rows = cal._load_grill_rows(db)
+    rep = cal._run_grill_head("http://fake", "bad", rows, _fake_head(_grill_handler(wrong=True)))
+    assert not rep.passed
+    assert rep.metrics["outcome_agreement"] < cal._GRILL_AGREEMENT_MIN
+    assert cal._job_report_dict(rep)["wired"] is False
+
+
+def _seed_tier(db, n=60):
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import AttemptTelemetry, Item, Project
+
+    db.add(Project(id="p_t", name="T", tag="TT"))
+    db.flush()
+    now = datetime.now(timezone.utc)
+    for i in range(n):
+        good = i % 2 == 0
+        db.add(Item(id=f"it{i}", project_id="p_t", number=i + 1,
+                    title=("easy" if good else "hard") + f" {i}", description="d",
+                    touchpoints=["backend/app/x.py"], effort=1))
+        db.flush()
+        db.add(AttemptTelemetry(
+            id=f"at{i}", project_id="p_t", item_id=f"it{i}", attempt_no=1,
+            tier_requested="cheap", lane="backend",
+            outcome="signed_off" if good else "bounced", wall_seconds=100,
+            chosen_source="matrix", derived_at=now - timedelta(days=(n - i))))
+    # routed to frontier by the decider outside the holdout: never a cheap label
+    db.add(Item(id="it_f", project_id="p_t", number=900, title="routed", touchpoints=[]))
+    db.flush()
+    db.add(AttemptTelemetry(id="at_f", project_id="p_t", item_id="it_f", attempt_no=1,
+                            tier_requested="frontier", outcome="bounced", chosen_source="decider",
+                            derived_at=now))
+    # a decider-asked cheap row is not a label either; a holdout row is
+    db.add(Item(id="it_d", project_id="p_t", number=901, title="decider cheap", touchpoints=[]))
+    db.flush()
+    db.add(AttemptTelemetry(id="at_d", project_id="p_t", item_id="it_d", attempt_no=1,
+                            tier_requested="cheap", outcome="signed_off", chosen_source="decider",
+                            derived_at=now))
+    db.add(Item(id="it_h", project_id="p_t", number=902, title="holdout", touchpoints=[]))
+    db.flush()
+    db.add(AttemptTelemetry(id="at_h", project_id="p_t", item_id="it_h", attempt_no=1,
+                            tier_requested="cheap", outcome="bounced", chosen_source="holdout",
+                            derived_at=now))
+    # attempt 2 is not a first attempt
+    db.add(AttemptTelemetry(id="at_2", project_id="p_t", item_id="it0", attempt_no=2,
+                            tier_requested="cheap", outcome="signed_off", derived_at=now))
+    db.commit()
+
+
+def _tier_handler(*, inverted=False):
+    def handler(request):
+        body = json.loads(request.content)
+        easy = body["state"]["title"].startswith("easy")
+        p = 0.9 if easy != inverted else 0.1
+        return httpx.Response(200, json={"answers": {"first_attempt": {"type": "noul", "noul": p}}})
+    return handler
+
+
+def test_tier_corpus_drops_decider_routed_rows_and_keeps_holdout(db):
+    _seed_tier(db)
+    keys = {r.key for r, _ in cal._load_tier_rows(db)}
+    assert "at_f" not in keys and "at_d" not in keys and "at_2" not in keys
+    assert "at_h" in keys and "at0" in keys
+    row = next(r for r, _ in cal._load_tier_rows(db) if r.key == "at0")
+    assert set(row.state) == {"title", "description", "touchpoints", "task_class", "lane",
+                              "size_band", "effort"}
+
+
+def test_tier_job_reports_thresholds_band_pass_cheap_model_and_latency(db, monkeypatch):
+    monkeypatch.setattr(cal, "_TIER_MIN_ROWS", 20)
+    _seed_tier(db)
+    rows = cal._load_tier_rows(db)
+    rep = cal._run_tier_head("http://fake", "tier-v1", rows, _fake_head(_tier_handler()),
+                             cheap_adapter_model="claude:sonnet")
+    assert rep.passed, rep.fail_reasons
+    assert rep.metrics["auc"] >= cal._TIER_AUC_PASS
+    assert rep.reject_threshold is not None and rep.accept_threshold >= rep.reject_threshold
+    assert rep.cheap_adapter_model == "claude:sonnet"
+    assert rep.metrics["wall_seconds_saved"] > 0
+    assert rep.latency_p95_ms >= 0
+
+
+def test_a_tier_head_below_the_bar_reports_fail(db, monkeypatch):
+    monkeypatch.setattr(cal, "_TIER_MIN_ROWS", 20)
+    _seed_tier(db)
+    rows = cal._load_tier_rows(db)
+    rep = cal._run_tier_head("http://fake", "bad", rows,
+                             _fake_head(_tier_handler(inverted=True)),
+                             cheap_adapter_model="claude:sonnet")
+    assert not rep.passed
+    assert rep.metrics["auc"] < cal._TIER_AUC_PASS
+
+
+def test_export_writes_the_request_state_for_each_row(db, tmp_path):
+    _seed_grill(db, 3)
+    rows = cal._load_grill_rows(db)
+    path = tmp_path / "grill.jsonl"
+    assert cal._write_export(str(path), rows) == 3
+    lines = [json.loads(ln) for ln in path.read_text().splitlines()]
+    assert [ln["state"] for ln in lines] == [r.state for r in rows]
+    assert all(set(ln) == {"state", "label"} for ln in lines)
+    assert lines[0]["state"] == cal._grill_request_body("h", rows[0])["state"]
+
+
+def test_tier_export_excludes_frontier_routed_rows_and_matches_request_state(db, tmp_path):
+    _seed_tier(db)
+    pairs = cal._load_tier_rows(db)
+    path = tmp_path / "tier.jsonl"
+    cal._write_export(str(path), [r for r, _ in pairs])
+    lines = [json.loads(ln) for ln in path.read_text().splitlines()]
+    titles = {ln["state"]["title"] for ln in lines}
+    assert "routed" not in titles and "decider cheap" not in titles and "holdout" in titles
+    assert lines[0]["state"] == cal._tier_request_body("h", pairs[0][0])["state"]
+    assert {ln["label"] for ln in lines} == {True, False}
