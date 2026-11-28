@@ -651,6 +651,15 @@ export function useCredentials(projectId: string) {
   });
 }
 
+/** Each decider job's pointer, head and gate state (GRPH-P105 S1). */
+export function useDeciderRoles(projectId: string) {
+  return useQuery({
+    queryKey: ["decider-roles", projectId],
+    queryFn: () => api.deciderRoles(projectId),
+    enabled: !!projectId,
+  });
+}
+
 /** Re-index progress, PER TABLE. Polls only while a run is in flight. */
 export function useReindexStatus(projectId: string) {
   return useQuery({

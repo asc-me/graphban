@@ -1,5 +1,5 @@
 import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight } from "@/lib/types";
-import type { Machine, InstancePosture, Credential, CredentialIn, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ShellCounts } from "@/lib/types";
+import type { Machine, InstancePosture, Credential, CredentialIn, DeciderRoleView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ShellCounts } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
  * localStorage so a reload can silently re-auth. On a 401 the client attempts one
@@ -1489,6 +1489,9 @@ export const api = {
   // the view that replaced the per-project provider table.
   credentials: (projectId: string) =>
     request<{ credentials: Credential[] }>(`/platform/credentials${projectQuery(projectId)}`),
+  deciderRoles: (projectId: string) =>
+    request<{ project_id: string; roles: DeciderRoleView[] }>(
+      `/platform/credentials/decider-roles${projectQuery(projectId)}`),
   createCredential: (projectId: string, body: CredentialIn) =>
     request<{ id: string; state: string }>(`/platform/credentials${projectQuery(projectId)}`, {
       method: "POST", body: JSON.stringify(body),

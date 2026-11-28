@@ -25,7 +25,7 @@ import { CredentialsPanel } from "@/features/settings/CredentialsPanel";
 import { SettingsView } from "@/features/settings/SettingsView";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { api } from "@/lib/api";
-import type { Credential, Project } from "@/lib/types";
+import type { Credential, DeciderRoleView, Project } from "@/lib/types";
 
 const cred = (over: Partial<Credential> = {}): Credential => ({
   id: "cred_a", kind: "anthropic", label: "Primary", base_url: "", model: "claude-x",
@@ -45,6 +45,11 @@ const proj = (id: string, over: Partial<Project> = {}): Project => ({
 });
 
 let projectList: Project[] = [];
+let deciderRoles: DeciderRoleView[] = [];
+const role = (over: Partial<DeciderRoleView>): DeciderRoleView => ({
+  role: "memory.decide", project: null, org: null, platform: null, source: "none",
+  credential_id: null, head: "", gate_passed: false, calibration: {}, ...over,
+});
 const setDefaults = vi.fn(async () => ({ scope: "" }));
 const createCredential = vi.fn(
   async (_projectId: string, _body: Record<string, unknown>) =>
@@ -110,6 +115,7 @@ vi.mock("@/lib/api", () => ({
           base_url: "http://ms-s1-ubt:8090", chat_model: "", embed_model: "", auth: false },
       ],
     })),
+    deciderRoles: vi.fn(async () => ({ project_id: "core", roles: deciderRoles })),
     reindexStatus: vi.fn(async () => ({ running: false, tables: [] })),
     config: vi.fn(async () => ({ hosted_mode: false, signup_mode: "closed" })),
     createCredential: (p: string, body: Record<string, unknown>) => createCredential(p, body),
@@ -159,6 +165,7 @@ async function openRow(id = "cred_a") {
 beforeEach(() => {
   state.credentials = [];
   projectList = [proj("core"), proj("web")];
+  deciderRoles = [];
   vi.clearAllMocks();
 });
 
@@ -836,5 +843,25 @@ describe("the model-load reading (why OLLAMA_KEEP_ALIVE is not a field here)", (
     await waitFor(() => expect(vi.mocked(api.modelLoads)).toHaveBeenCalled());
     await waitFor(() => expect(screen.getByText("Credentials")).toBeInTheDocument());
     expect(screen.queryByText("Model loading")).not.toBeInTheDocument();
+  });
+
+  it("lists a decider pointer per role with its head and gate, and none where unset", async () => {
+    deciderRoles = [
+      role({ role: "memory.decide", source: "project", credential_id: "cred_s1",
+             head: "graphban-memory-v3", gate_passed: true }),
+      role({ role: "grill.classify", source: "org", credential_id: "cred_s1",
+             head: "graphban-grill-v1", gate_passed: false }),
+      role({ role: "delegation.tier" }),
+    ];
+    show();
+    const mem = await screen.findByTestId("decider-pointer-memory.decide");
+    expect(mem).toHaveTextContent("graphban-memory-v3");
+    expect(mem).toHaveTextContent("gate passed");
+    const grill = screen.getByTestId("decider-pointer-grill.classify");
+    expect(grill).toHaveTextContent("graphban-grill-v1");
+    expect(grill).toHaveTextContent("gate not passed");
+    const tier = screen.getByTestId("decider-pointer-delegation.tier");
+    expect(tier).toHaveTextContent("none");
+    expect(tier).not.toHaveTextContent("gate");
   });
 });
