@@ -5503,6 +5503,23 @@ def _mcp_home(nodes, text: str) -> list[tuple[str, str, bool]]:
                    "registers them", False)]
 
 
+def _live_nodes(all_nodes) -> tuple[list, set[str]]:
+    """`(nodes, gone)` — the nodes still in the repository, and the files that are not.
+
+    The server holds no checkout, so `fresh` is the only existence signal it has: a
+    `describe_code` prune or `stale` list sets it False for a path the describing agent no
+    longer saw, and a later describe sets it back. A file is gone when every node at it is
+    stale; a fresh symbol node keeps its file. GRPH-P105's S1 got
+    `web/src/features/provider/ProviderView.tsx`, a path origin/main does not have
+    (GRPH-2012).
+    """
+    live = [n for n in all_nodes if getattr(n, "fresh", True) is not False]
+    present = {_node_file(n) for n in live}
+    gone = {_node_file(n) for n in all_nodes
+            if getattr(n, "fresh", True) is False} - present - {""}
+    return live, gone
+
+
 def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[dict]:
     """Code-graph paths a section likely changes, each with the evidence that matched.
 
@@ -5532,13 +5549,17 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
 
     raw = f"{section}\n{body}"
     text = raw.lower()
-    nodes = list(code_graph.list_nodes(db, prd.project_id))
+    nodes, gone = _live_nodes(code_graph.list_nodes(db, prd.project_id))
     found: dict[str, dict] = {}
 
     creates: dict[str, str] = {}
 
     def add(path: str, evidence: str, create: bool = False) -> None:
         if not path or path in found or _is_read_only_path(raw, path):
+            return
+        if not create and path in gone:
+            # The repository no longer has it (GRPH-2012): a stale node, an edge to one
+            # or a search hit on its old summary would name a file nobody can edit.
             return
         found[path] = {"path": path, "evidence": evidence, "create": create}
         if create and creates.get(path):
