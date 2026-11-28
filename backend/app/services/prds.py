@@ -3758,6 +3758,12 @@ def unlinked_work(db: Session, prd: Prd, items: list) -> dict:
     }
 
 
+def _is_resolved(it) -> bool:
+    """Closed as a duplicate or superseded: `done` on the board, delivered nothing
+    (GRPH-1671), and so covers nothing of its section (GRPH-2017)."""
+    return it.status == "done" and bool(it.resolution)
+
+
 def coverage(db: Session, prd: Prd) -> dict:
     """Per-section task rollup + gaps for a PRD, plus occupancy (GRPH-651).
 
@@ -3799,9 +3805,13 @@ def coverage(db: Session, prd: Prd) -> dict:
             # `resolved` names the closures so the two numbers reconcile.
             "done": sum(1 for it in its if it.delivered),
             "resolved": sum(1 for it in its if it.status == "done" and it.resolution),
+            # The items that still stand for the section's work (GRPH-2017): a closure
+            # (duplicate/superseded) built nothing and covers nothing, so a section whose
+            # only item was resolved is a gap again and decompose offers it again.
+            "covering_count": sum(1 for it in its if not _is_resolved(it)),
             "by_status": dict(counts),
             # Framing prose is never a gap — only buildable sections can lack work (AL-96).
-            "gap": implementable and len(its) == 0,
+            "gap": implementable and not any(not _is_resolved(it) for it in its),
             # Occupancy, not a task count (GRPH-651). Empty is not a gap.
             "empty": section_is_empty(bodies.get(s, "")),
             "high_fidelity": sum(1 for it in its if it.fidelity == "high"),
@@ -6467,7 +6477,8 @@ def _covering_items(db: Session, prd: Prd, cov: dict,
                     sections: set[str]) -> dict[str, list[tuple[str, str]]]:
     """`{section: [(item id, key)]}` — the tracked work coverage counts on each of `sections`.
 
-    The same set as coverage's ``item_ids`` (blocking fixes excluded), minus the UI item
+    The same set as coverage's ``item_ids`` (blocking fixes excluded), minus closures
+    (GRPH-2017) and the UI item
     decompose hangs off a behaviour section: a dependency on the section is on its
     behaviour, and the UI item itself depends on that.
     """
@@ -6478,7 +6489,8 @@ def _covering_items(db: Session, prd: Prd, cov: dict,
     rows = db.scalars(select(Item).where(Item.prd_id == prd.id,
                                          Item.prd_section.in_(sorted(sections))))
     for it in sorted(rows, key=lambda r: r.number or 0):
-        if it.key not in keys or it.title == f"Implement: {it.prd_section} UI":
+        if (it.key not in keys or _is_resolved(it)
+                or it.title == f"Implement: {it.prd_section} UI"):
             continue
         out.setdefault(it.prd_section, []).append((it.id, it.key))
     return out
@@ -6538,7 +6550,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     proposals = []
     wanted = [
         p["section"] for p in cov["sections"]
-        if (include_prose or p["implementable"]) and not p["item_count"]
+        if (include_prose or p["implementable"]) and not p["covering_count"]
         and _section_key(p["section"]) not in _ACCEPTANCE_SECTION_KEYS
     ]
     # Every section a clause could belong to, covered or not: a clause of a section filed
@@ -6547,7 +6559,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # by this call's reckoning (GRPH-2004).
     owners = [
         p["section"] for p in cov["sections"]
-        if (include_prose or p["implementable"] or p["item_count"])
+        if (include_prose or p["implementable"] or p["covering_count"])
         and _section_key(p["section"]) not in _ACCEPTANCE_SECTION_KEYS
     ]
     combined, section_level, per_heading, unassigned, unfiled_clauses = (
@@ -6599,7 +6611,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     for p in cov["sections"]:
         if not include_prose and not p["implementable"]:
             continue
-        if p["item_count"]:  # already covered by tracked work
+        if p["covering_count"]:  # already covered by tracked work (a closure is not)
             continue
         if _section_key(p["section"]) in _ACCEPTANCE_SECTION_KEYS:
             continue  # the acceptance list is split across items, never an item itself
