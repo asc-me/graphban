@@ -254,8 +254,9 @@ class ProjectRolesIn(BaseModel):
 
 
 class DeciderRolesIn(BaseModel):
-    """Per-job decider pointers (GRPH-P105 S1): `{role: {credential_id, thresholds,
-    abstain_band}}` over memory.decide / grill.classify / delegation.tier. `level` is
+    """Per-job decider pointers (GRPH-P105 S1): `{role: {credential_id, head, thresholds,
+    abstain_band, gate_passed, calibrated_head, cheap_model}}` over memory.decide /
+    grill.classify / delegation.tier. `level` is
     `project` (default) or `scope` — the caller's org, or the platform when self-hosted.
     Full replacement; `{}` clears."""
 
@@ -438,6 +439,15 @@ def set_project_roles(body: ProjectRolesIn, project_id: str = "core",
         raise HTTPException(422, str(e)) from None
     return {"project_id": project.id, "chat_roles": project.chat_roles or {},
             "known_roles": list(platform_svc.CHAT_ROLES) + list(platform_svc.DECIDER_ROLES)}
+
+
+@router.get("/credentials/decider-roles")
+def get_decider_roles(project_id: str = "core", db: Session = Depends(get_db),
+                      user: User = Depends(get_current_user)):
+    """Each decider job's pointers (project / org / platform) and what it resolves to."""
+    authz.require_readable(db, user.id, project_id)
+    return {"project_id": project_id,
+            "roles": platform_svc.decider_roles_view(db, project_id)}
 
 
 @router.put("/credentials/decider-roles")

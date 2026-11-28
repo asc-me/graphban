@@ -11,11 +11,13 @@ credentials); the inbound GitHub webhook (routers/public.py) is fully implemente
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from dataclasses import dataclass
 from secrets import token_urlsafe
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings as app_settings
@@ -380,11 +382,13 @@ def _from_credential(cred: Credential, source: str, model_override: str = "",
 def _from_decider_credential(cred: Credential, source: str, *,
                              fell_back_from: str = "",
                              project_id: str = "",
-                             role_config: dict | None = None) -> Resolved:
+                             role_config: dict | None = None,
+                             head: str = "") -> Resolved:
     """Build a Decider adapter from a credential. `chat` is None — a systemone
     credential is not a chat model, and routing it through `build_chat` would
-    silently construct a StubChat (PRD-45 D4)."""
-    model = cred.model
+    silently construct a StubChat (PRD-45 D4). `head` is a role pointer's named head
+    (GRPH-P105 D1); unset, the credential's own model is the head."""
+    model = head or cred.model
     decider = providers.build_decider(
         cred.kind, base_url=cred.base_url,
         api_key=secrets.decrypt(cred.api_key), model=model, project_id=project_id,
@@ -595,14 +599,29 @@ def set_project_roles(db: Session, project_id: str, roles: dict) -> Project:
     return project
 
 
+#: Calibration fields a role pointer may carry (GRPH-P105 D4), copied onto
+#: `Resolved.role_config` and onto every stored answer read under them.
+_CALIBRATION_KEYS = ("thresholds", "abstain_band", "gate_passed", "calibrated_head",
+                     "cheap_model")
+
+
 def _role_config(spec: dict) -> dict:
-    """The calibration a role pointer carries: thresholds and abstain band, if any."""
-    out = {}
-    if isinstance(spec.get("thresholds"), dict):
-        out["thresholds"] = spec["thresholds"]
-    if spec.get("abstain_band") is not None:
-        out["abstain_band"] = spec["abstain_band"]
-    return out
+    """The calibration a role pointer carries: thresholds, abstain band, gate, if any."""
+    return {k: spec[k] for k in _CALIBRATION_KEYS if spec.get(k) is not None}
+
+
+def decider_gate_passed(resolved: Resolved | None) -> bool:
+    """Has this job's head passed its gate (GRPH-P105 D4)?
+
+    True only when a decider resolved, its pointer records `gate_passed`, AND the head it was
+    calibrated on is the head it now names — a head change re-opens the gate. A pointer with
+    no calibration has not passed: the job runs as it does without a decider (G5).
+    """
+    if resolved is None or resolved.decider is None:
+        return False
+    cfg = resolved.role_config or {}
+    return bool(cfg.get("gate_passed")) and (cfg.get("calibrated_head") or "") == (
+        resolved.model or "")
 
 
 def _decider_role_spec(project: Project | None, role: str = MEMORY_DECIDE) -> dict:
@@ -638,7 +657,8 @@ def _resolve_role_spec(db: Session, spec: dict, scope: str, source: str,
     cred = credential_in_scope(db, cred_id, scope)
     if usable(cred) and provider_registry.serves_decide(cred.kind):
         return _from_decider_credential(cred, source, project_id=project_id,
-                                        role_config=_role_config(spec))
+                                        role_config=_role_config(spec),
+                                        head=str(spec.get("head") or ""))
     return _no_decider("role_unusable", cred_id)
 
 
@@ -738,6 +758,23 @@ def _clean_role_spec(role: str, spec: dict) -> dict:
         if not ok:
             raise ValueError(f"{role} abstain_band must be [low, high] with 0 <= low <= high <= 1")
         out["abstain_band"] = [float(band[0]), float(band[1])]
+    for key in ("head", "calibrated_head", "cheap_model"):
+        val = spec.get(key)
+        if val is None or val == "":
+            continue
+        if not isinstance(val, str):
+            raise ValueError(f"{role} {key} must be a string")
+        out[key] = val
+    if "cheap_model" in out and role != "delegation.tier":
+        raise ValueError("cheap_model is only recorded on the delegation.tier role")
+    gate = spec.get("gate_passed")
+    if gate is not None:
+        if not isinstance(gate, bool):
+            raise ValueError(f"{role} gate_passed must be true or false")
+        out["gate_passed"] = gate
+    unknown = set(spec) - {"credential_id", "head", *_CALIBRATION_KEYS}
+    if unknown:
+        raise ValueError(f"{role} has unknown fields: {', '.join(sorted(unknown))}")
     return out
 
 
@@ -790,13 +827,40 @@ def set_scope_decider_roles(db: Session, scope: str, roles: dict) -> DeploymentC
     return row
 
 
+def decider_roles_view(db: Session, project_id: str) -> list[dict]:
+    """Every decider job's pointer and what it resolves to, for one project (GRPH-P105 S1).
+
+    Per role: the pointer stored at project, org and platform level (`None` where unset),
+    and the resolution — source, credential, head and whether its gate has passed. A role
+    with no pointer reads `source: "none"` and `head: ""`: it has no decider.
+    """
+    scope = scope_for(db, project_id)
+    project = db.get(Project, project_id)
+    org_row = db.get(DeploymentConfig, scope) if scope else None
+    plat_row = db.get(DeploymentConfig, "")
+    out = []
+    for role in DECIDER_JOBS:
+        resolved = resolve_decider(db, project_id, role)
+        out.append({
+            "role": role,
+            "project": (getattr(project, "decider_roles", None) or {}).get(role),
+            "org": (getattr(org_row, "decider_roles", None) or {}).get(role) if scope else None,
+            "platform": (getattr(plat_row, "decider_roles", None) or {}).get(role),
+            "source": resolved.source,
+            "credential_id": resolved.credential_id,
+            "head": resolved.model if resolved.decider is not None else "",
+            "gate_passed": decider_gate_passed(resolved),
+            "calibration": dict(resolved.role_config or {}),
+        })
+    return out
+
+
 # ---- The shared answer store (GRPH-P105 D5) ----------------------------------------------
 
 
 def decider_state_hash(state) -> str:
-    """A stable hash of the state a decider was asked about."""
-    import json as _json
-    blob = state if isinstance(state, str) else _json.dumps(state, sort_keys=True, default=str)
+    """A stable hash of the exact state a decider was asked about (GRPH-P105 D5)."""
+    blob = state if isinstance(state, str) else json.dumps(state, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
@@ -820,7 +884,8 @@ def decide_stored(db: Session, resolved: Resolved, job: str, state, questions, *
     An identical state and head returns the stored row with no decider call; a changed state
     or head asks again. `abstains(answers_json) -> bool` marks an abstention, which is stored
     like any answer so it is not re-asked. A decider failure raises and stores nothing.
-    Flushed, not committed: the caller owns the transaction.
+    Flushed, not committed: the caller owns the transaction. Two callers racing on the same
+    key both asked; the loser's insert hits the unique key and it reads the winner's row.
     """
     if resolved is None or resolved.decider is None:
         raise ValueError("no decider resolved")
@@ -835,8 +900,14 @@ def decide_stored(db: Session, resolved: Resolved, job: str, state, questions, *
         abstained=bool(abstains(answers)) if abstains else False,
         calibration=dict(resolved.role_config or {}),
     )
-    db.add(row)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.add(row)
+    except IntegrityError:
+        winner = stored_decider_answer(db, job, head, state)
+        if winner is None:
+            raise
+        return winner, True
     return row, False
 
 

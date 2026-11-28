@@ -444,3 +444,78 @@ def test_decider_roles_route(client, auth):
     bad = client.put("/api/platform/credentials/decider-roles?project_id=core",
                      json={"roles": {}, "level": "x"}, headers=auth)
     assert bad.status_code == 422
+
+
+def test_pointer_names_its_head_and_gate(db, project):
+    """D1/D4: the pointer's head is what is asked; a head change re-opens the gate."""
+    c = _credential(db, "cp", model="cred-default-head")
+    platform_svc.set_project_decider_roles(db, "p1", {"grill.classify": {
+        "credential_id": c.id, "head": "graphban-grill-v1", "gate_passed": True,
+        "calibrated_head": "graphban-grill-v1", "thresholds": {"accept": 0.9, "reject": 0.1},
+        "abstain_band": [0.3, 0.7]}})
+    r = platform_svc.resolve_decider(db, "p1", "grill.classify")
+    assert r.model == "graphban-grill-v1"
+    assert platform_svc.decider_gate_passed(r) is True
+    platform_svc.set_project_decider_roles(db, "p1", {"grill.classify": {
+        "credential_id": c.id, "head": "graphban-grill-v2", "gate_passed": True,
+        "calibrated_head": "graphban-grill-v1"}})
+    assert platform_svc.decider_gate_passed(
+        platform_svc.resolve_decider(db, "p1", "grill.classify")) is False
+    # no head named: the credential's model is the head; no calibration means no gate
+    platform_svc.set_project_decider_roles(db, "p1", {"grill.classify": {"credential_id": c.id}})
+    r = platform_svc.resolve_decider(db, "p1", "grill.classify")
+    assert r.model == "cred-default-head" and platform_svc.decider_gate_passed(r) is False
+    assert platform_svc.decider_gate_passed(platform_svc.resolve_decider(
+        db, "p1", "delegation.tier")) is False
+
+
+def test_cheap_model_only_on_tier_and_unknown_fields_refused(db, project):
+    c = _credential(db, "cp")
+    platform_svc.set_project_decider_roles(db, "p1", {"delegation.tier": {
+        "credential_id": c.id, "cheap_model": "claude:sonnet"}})
+    r = platform_svc.resolve_decider(db, "p1", "delegation.tier")
+    assert r.role_config == {"cheap_model": "claude:sonnet"}
+    with pytest.raises(ValueError, match="cheap_model"):
+        platform_svc.set_project_decider_roles(db, "p1", {"grill.classify": {
+            "credential_id": c.id, "cheap_model": "claude:sonnet"}})
+    with pytest.raises(ValueError, match="unknown fields"):
+        platform_svc.set_project_decider_roles(db, "p1", {"grill.classify": {
+            "credential_id": c.id, "treshold": 0.5}})
+    with pytest.raises(ValueError, match="gate_passed"):
+        platform_svc.set_project_decider_roles(db, "p1", {"grill.classify": {
+            "credential_id": c.id, "gate_passed": "yes"}})
+
+
+def test_memory_adjudication_reads_the_memory_role_only(db, project):
+    """memory's `_resolved_decider` is the memory.decide role: another job's pointer is
+    never asked memory's questions, and the old pointer still serves memory."""
+    from app.services import memory as memory_svc
+    c = _credential(db, "cg")
+    platform_svc.set_project_decider_roles(db, "p1", {"grill.classify": {"credential_id": c.id}})
+    assert memory_svc._resolved_decider(db, "p1") is None
+    project.decider_credential_id = c.id
+    db.commit()
+    r = memory_svc._resolved_decider(db, "p1")
+    assert r is not None and r.source == "project" and r.credential_id == c.id
+
+
+def test_stored_answer_records_calibration_and_head(db, project):
+    import dataclasses
+    res, d = _resolved("head-z")
+    res = dataclasses.replace(res, role_config={
+        "abstain_band": [0.4, 0.6], "gate_passed": True, "calibrated_head": "head-z"})
+    row, _ = platform_svc.decide_stored(db, res, "grill.classify", {"b": 1, "a": 2}, [])
+    db.commit()
+    assert row.head == "head-z" and row.calibration["gate_passed"] is True
+    # key order does not change the state hash
+    _, reused = platform_svc.decide_stored(db, res, "grill.classify", {"a": 2, "b": 1}, [])
+    assert reused and d.calls == 1
+
+
+def test_decider_roles_read_route(client, auth):
+    r = client.get("/api/platform/credentials/decider-roles?project_id=core", headers=auth)
+    assert r.status_code == 200, r.text
+    roles = {x["role"]: x for x in r.json()["roles"]}
+    assert set(roles) == set(JOBS)
+    for x in roles.values():
+        assert x["source"] == "none" and x["head"] == "" and x["gate_passed"] is False
