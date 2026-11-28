@@ -114,3 +114,38 @@ def test_a_section_with_a_resolved_and_an_open_item_is_covered(setup):
     assert by[_S1]["gap"] is False
     assert _S1 not in cov["gaps"] and _S2 not in cov["gaps"]
     assert _proposed(db, prd_id, touchpoints=_TPS) == {}
+
+
+def test_filed_pieces_link_to_the_live_item_and_never_to_a_closure(setup):
+    """GRPH-2019. `_covering_items` picks the dependency targets decompose links new work
+    onto; a closure built nothing, so nothing builds on it. S1's only item is closed, so
+    S1 is filed again; it depends on S2, which carries a live item AND a closure. The
+    pieces must gain their dependency on the live item — so the check below cannot pass
+    by creating no links — and on no closed item."""
+    from app.models import Link
+
+    db, prd_id = setup
+    live = _item(db, prd_id, _S2)
+    closed_s2 = _item(db, prd_id, _S2, resolution={"kind": "duplicate", "of": live.id,
+                                                   "reason": "filed twice"})
+    closed_s1 = _item(db, prd_id, _S1, resolution={"kind": "superseded", "of": live.id,
+                                                   "reason": "re-cut"})
+    closed = {closed_s1.id, closed_s2.id}
+
+    approve_id(prd_id)
+    db.expire_all()
+    made = prd_svc.decompose(db, db.get(Prd, prd_id), create=True, touchpoints=_TPS,
+                             splits={_S1: _PIECES},
+                             add_links=[{"section": _S1, "depends_on": _S2}])
+    filed = set(made["created"])
+    assert len(filed) == len(_PIECES)
+
+    db.expire_all()
+    deps = db.query(Link).filter(Link.type == "dependency",
+                                 Link.a.in_(sorted(filed))).all()
+    targets = {(lk.a, lk.b) for lk in deps}
+    # Control: every filed piece depends on S2's live item.
+    assert targets == {(f, live.id) for f in filed}
+    assert not {b for _a, b in targets} & closed
+    # The reported links agree with the rows.
+    assert {lk["b"] for lk in made["links"]} == {db.get(Item, live.id).key}
