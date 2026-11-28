@@ -221,6 +221,10 @@ class Project(Base):
     # key inherits the project's credential. Stored as JSON so a new role is not a
     # migration. Empty dict means every task uses the project pointer.
     chat_roles: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Per-job decider pointers (GRPH-P105 S1): `{role: {credential_id, thresholds,
+    # abstain_band}}` over memory.decide / grill.classify / delegation.tier. Separate from
+    # `chat_roles` because `grill.classify` is also a chat role name. Empty = inherit.
+    decider_roles: Mapped[dict] = mapped_column(JSON, default=dict)
     # The decider credential for this project (PRD-45 S2). Overrides the scope default.
     # A System One model that returns calibrated probabilities; used for memory adjudication.
     decider_credential_id: Mapped[str | None] = mapped_column(
@@ -3784,9 +3788,35 @@ class DeploymentConfig(Base):
     decider_credential_id: Mapped[str | None] = mapped_column(
         ForeignKey("credentials.id"), nullable=True
     )
+    #: Per-job decider pointers for this scope (GRPH-P105 S1), same shape as
+    #: `Project.decider_roles`. `""` scope is the platform level.
+    decider_roles: Mapped[dict] = mapped_column(JSON, default=dict)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
+
+
+class DeciderAnswer(Base):
+    """A stored decider answer, shared by every job (GRPH-P105 D5).
+
+    Keyed by (job, head, state hash). An abstention is stored like any answer, so an
+    unchanged input is never asked again; a changed state or head is a different key.
+    `calibration` is the thresholds and abstain band the answer was read under.
+    """
+
+    __tablename__ = "decider_answers"
+    __table_args__ = (UniqueConstraint("job", "head", "state_hash", name="uq_decider_answer"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job: Mapped[str] = mapped_column(String, index=True)
+    head: Mapped[str] = mapped_column(String, default="")
+    state_hash: Mapped[str] = mapped_column(String)
+    answer: Mapped[dict] = mapped_column(JSON, default=dict)
+    abstained: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    calibration: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class ReindexProgress(Base):
