@@ -483,6 +483,10 @@ def update_prd(prd_id: str, body: PrdUpdate, db: Session = Depends(get_db), user
     except prd_svc.RebaselineExpandsScope as e:
         # 409, like ApprovalNotEarned: the request is fine, the state says no.
         raise HTTPException(409, str(e))
+    except prd_svc.PrdApproved as e:
+        # 409 (GRPH-2010): the approved body is the frozen baseline; the message names
+        # the status and points at request_rebaseline.
+        raise Refused(409, str(e), rule_id="gate.approved_body_is_baseline")
     except prd_svc.ApprovalNotEarned as e:
         # 409, not 422: the request is well-formed and permitted, the PRD just is not
         # there yet. A validation error would read as "you sent something malformed".

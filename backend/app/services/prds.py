@@ -122,6 +122,11 @@ class PrdClosed(ValueError):
     post-close work becomes a successor PRD carrying a lineage link back."""
 
 
+class PrdApproved(ValueError):
+    """A body edit on an approved PRD (GRPH-2010). The approved body is the frozen
+    baseline; new intent goes through `request_rebaseline`, never an in-place edit."""
+
+
 def update_prd(db: Session, prd_id: str, **fields) -> Prd | None:
     prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
     if prd is None:
@@ -161,6 +166,29 @@ def update_prd(db: Session, prd_id: str, **fields) -> Prd | None:
         if fields.get("body") is None:
             raise ValueError("section edits need the new contents in `body`")
         fields["body"] = replace_section(prd.body or "", section, fields["body"])
+    # An approved PRD's body IS its frozen baseline (GRPH-2010). Editing it in place
+    # succeeded silently and left the live body ahead of the baseline that completeness,
+    # drift and decompose read — owner decisions folded after the grill completed simply
+    # were not in the agreed spec, and nothing in the reply said so. The path for new
+    # intent is `request_rebaseline`, which re-opens the grill (status drops to review)
+    # so the edit is interrogated and frozen like the original. An unchanged body echoed
+    # back is not an edit and stays allowed, as does a title change, and so does a save
+    # that moves the PRD off `approved` in the same call (the editor's "save as draft"):
+    # the PRD visibly stops being approved, and re-approving it freezes a new baseline.
+    #
+    # `outside_baseline=True` is the deliberate exception, for a writer that MIRRORS a
+    # source of truth held elsewhere (a Drive file a person edited) — its divergence is
+    # drift, recorded and measured against the baseline, not intent anybody is agreeing to.
+    outside_baseline = fields.pop("outside_baseline", False)
+    if prd.status == "approved" and (fields.get("status") or prd.status) == "approved" \
+            and fields.get("body") is not None and fields["body"] != prd.body \
+            and not outside_baseline:
+        raise PrdApproved(
+            f"{prd.key} is approved: its body is the frozen baseline, so this edit was "
+            f"refused and the body is unchanged. To change an approved PRD, call "
+            f"request_rebaseline (reason_type learning|scope-change|correction) — it "
+            f"re-opens the grill, and the edit is frozen into a new baseline when the "
+            f"grill completes.")
     # Read-before-write on the DESTRUCTIVE form only (GRPH-357). A section edit cannot lose
     # what it did not read — it rewrites one span and splices the rest back verbatim — so
     # it is deliberately not gated. A full-body replace can lose everything, and did.

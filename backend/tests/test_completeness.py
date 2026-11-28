@@ -108,7 +108,7 @@ def test_partial_delivery_is_neither_absent_nor_complete(db, approved):
 def test_a_section_added_to_the_body_after_approval_is_not_intent(db, approved):
     """Post-approval edits are drift, not agreed intent. Counting them would let anyone
     manufacture work-to-do by typing a heading."""
-    prd_svc.update_prd(db, approved.id, body=BODY + "\n## Invented later\n\nSurprise.\n")
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY + "\n## Invented later\n\nSurprise.\n")
     out = prd_svc.completeness(db, approved)
 
     assert "Invented later" not in [s["section"] for s in out["sections"]]
@@ -118,7 +118,7 @@ def test_a_section_added_to_the_body_after_approval_is_not_intent(db, approved):
 def test_a_section_deleted_from_the_body_still_demands_work(db, approved):
     """The one that matters most. If deleting a heading erased its demand, the way to make
     a PRD complete would be to delete the parts you did not build."""
-    prd_svc.update_prd(db, approved.id, body=BODY.split("## Judging")[0])
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY.split("## Judging")[0])
     out = prd_svc.completeness(db, approved)
 
     assert "Judging" in out["absent"]
@@ -131,7 +131,7 @@ def test_a_rebaseline_moves_what_completeness_measures_against(db, approved):
     """
     prd_svc.request_rebaseline(db, approved, reason_type="correction",
                                reason="Judging was never in scope.", requested_by="agent")
-    prd_svc.update_prd(db, approved.id, body=BODY.replace(
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY.replace(
         "## Judging\n\nClassify each completed item.\n\n", ""))
     _approve(db, approved)
 
@@ -146,7 +146,7 @@ def test_a_renamed_section_keeps_its_baseline_identity(db, approved):
     where it went. Note this alone does not exercise the alias lookup — work filed under
     the OLD title matches either way. The test below is the one that catches its loss."""
     _link(db, approved, "Judging")
-    prd_svc.update_prd(db, approved.id, body=BODY.replace("## Judging", "## Judging work"))
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY.replace("## Judging", "## Judging work"))
 
     out = prd_svc.completeness(db, approved)
     s = _section(out, "Judging")
@@ -161,7 +161,7 @@ def test_work_filed_under_the_new_title_counts_too(db, approved):
     "nothing was built here" in the one report a PM is meant to act on. It would also
     half-work, which is worse than failing, because it stays correct on older data.
     """
-    prd_svc.update_prd(db, approved.id, body=BODY.replace("## Judging", "## Judging work"))
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY.replace("## Judging", "## Judging work"))
     _link(db, approved, "Judging work")
 
     assert _section(prd_svc.completeness(db, approved), "Judging")["state"] == "delivered"

@@ -62,7 +62,7 @@ def test_dropped_intent_lists_baselined_sections_with_nothing_delivered(db, appr
 def test_a_section_deleted_from_the_body_is_still_promotable(db, approved):
     """The case this exists for: intent was agreed, work never happened, and the heading
     quietly disappeared. Reading the living body would lose it entirely."""
-    prd_svc.update_prd(db, approved.id, body=BODY.split("## Judging")[0])
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY.split("## Judging")[0])
 
     assert "Judging" in prd_svc.dropped_intent(db, approved)
 
@@ -92,7 +92,7 @@ def test_a_prd_with_no_baseline_has_nothing_to_promote(db):
 def test_promoting_to_an_item_carries_the_baselines_text(db, approved):
     """Seeded from the baseline, not the living body — the point is to carry forward what
     was AGREED, and the body may not contain the section any more."""
-    prd_svc.update_prd(db, approved.id, body=BODY.split("## Judging")[0])
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY.split("## Judging")[0])
     item = prd_svc.promote_to_item(db, approved, "Judging")
 
     assert item.status == "backlog" and item.prd_section == "Judging"
@@ -130,7 +130,7 @@ def test_a_successor_starts_as_a_draft_and_must_earn_its_own_approval(db, approv
 
 
 def test_the_successor_inherits_the_baselines_words_not_the_drifted_body(db, approved):
-    prd_svc.update_prd(db, approved.id,
+    prd_svc.update_prd(db, approved.id, outside_baseline=True,
                        body=BODY.replace("Classify each completed item against the goal.",
                                          "Rewritten after approval."))
     successor = prd_svc.promote_to_prd(db, approved, ["Judging"])

@@ -58,7 +58,7 @@ def approved(db):
 def _rebaseline(db, prd, body, reason="Reality differed."):
     prd_svc.request_rebaseline(db, prd, reason_type="correction", reason=reason,
                                requested_by="agent")
-    prd_svc.update_prd(db, prd.id, body=body)
+    prd_svc.update_prd(db, prd.id, outside_baseline=True, body=body)
     return _approve(db, prd)
 
 
@@ -66,7 +66,7 @@ def _rebaseline(db, prd, body, reason="Reality differed."):
 def test_a_rebaseline_does_not_reduce_the_total(db, approved):
     """THE test. If rebaselining could lower the number, every inconvenient drift total
     has a one-click cure and the metric measures willingness to rebaseline."""
-    prd_svc.update_prd(db, approved.id, body=BODY.replace(
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY.replace(
         "Classify each completed item.", "Classify each item, and batch them."))
     before = prd_svc.scope_drift(db, approved)["total"]
     assert before > 0, "fixture must have produced drift for this to prove anything"
@@ -80,7 +80,7 @@ def test_the_divergence_a_rebaseline_absorbs_becomes_chain_history(db, approved)
     """Not merely "does not decrease" — the exact size carries across. `current` falls to
     zero because the body now IS the baseline, and `accumulated` rises by what it had
     been reporting. Nothing is lost in the handover."""
-    prd_svc.update_prd(db, approved.id,
+    prd_svc.update_prd(db, approved.id, outside_baseline=True,
                        body=BODY.replace("Classify each completed item.", "Rewritten."))
     before = prd_svc.scope_drift(db, approved)
     assert (before["accumulated"], before["current"]) == (0, 1)
@@ -108,11 +108,11 @@ def test_editing_the_body_back_toward_the_baseline_does_lower_the_total(db, appr
     """Deliberately allowed. The criterion bars *rebaselining* from lowering the number,
     because only rebaselining could launder it. An author who undoes an edit undid the
     drift, and reporting otherwise would be the dishonesty in the other direction."""
-    prd_svc.update_prd(db, approved.id,
+    prd_svc.update_prd(db, approved.id, outside_baseline=True,
                        body=BODY.replace("Classify each completed item.", "Rewritten."))
     assert prd_svc.scope_drift(db, approved)["total"] == 1
 
-    prd_svc.update_prd(db, approved.id, body=BODY)
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY)
     assert prd_svc.scope_drift(db, approved)["total"] == 0
 
 
@@ -120,7 +120,7 @@ def test_editing_the_body_back_toward_the_baseline_does_lower_the_total(db, appr
 def test_a_rename_is_never_counted(db, approved):
     """"Noise wearing a serious face" is PRD-12's own phrase for this, and the AL-96
     failure it exists to avoid repeating. A retitled heading moved a label, not intent."""
-    prd_svc.update_prd(db, approved.id, body=BODY.replace("## Judging", "## Judging work"))
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY.replace("## Judging", "## Judging work"))
     out = prd_svc.scope_drift(db, approved)
 
     assert out["current"] == 0 and out["total"] == 0
@@ -129,7 +129,7 @@ def test_a_rename_is_never_counted(db, approved):
 
 def test_reflowing_a_paragraph_is_not_drift(db, approved):
     """Section digests normalise whitespace, so rewrapping prose must not register."""
-    prd_svc.update_prd(db, approved.id,
+    prd_svc.update_prd(db, approved.id, outside_baseline=True,
                        body=BODY.replace("Classify each completed item.",
                                          "Classify\neach completed\nitem."))
     assert prd_svc.scope_drift(db, approved)["current"] == 0
@@ -212,14 +212,14 @@ def test_it_needs_no_chat_provider(db, approved, monkeypatch):
         raise AssertionError("scope drift must not consult a model")
 
     monkeypatch.setattr(platform_svc, "resolve_chat", boom)
-    prd_svc.update_prd(db, approved.id,
+    prd_svc.update_prd(db, approved.id, outside_baseline=True,
                        body=BODY.replace("Classify each completed item.", "Rewritten."))
 
     assert prd_svc.scope_drift(db, approved)["total"] == 1
 
 
 def test_scope_drift_is_readable_over_the_api(client, auth, db, approved):
-    prd_svc.update_prd(db, approved.id,
+    prd_svc.update_prd(db, approved.id, outside_baseline=True,
                        body=BODY.replace("Classify each completed item.", "Rewritten."))
     out = client.get(f"/api/prds/{approved.id}/scope-drift", headers=auth).json()
 
