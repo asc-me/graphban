@@ -903,7 +903,11 @@ def _decider_keep_state(text: str) -> dict:
 
 
 def _decider_judge(db: Session, resolved, shard: MemoryShard) -> tuple[dict | None, str]:
-    """Keep/quality via D6's questions and D7's abstain band (PRD-45 S3)."""
+    """Keep/quality via D6's questions and D7's abstain band (PRD-45 S3).
+
+    An abstention comes back as `(record, "undecided")` where `record` is NOT a verdict —
+    it carries `undecided: True` and the keep probability so `judge_verdict` can store it
+    (GRPH-2009). Every other non-`ok` cause returns `None`."""
     from app.providers import llm_meter
     from app.services import platform as platform_svc
 
@@ -936,7 +940,13 @@ def _decider_judge(db: Session, resolved, shard: MemoryShard) -> tuple[dict | No
     # D7: quality is read only when keep is decided. An abstaining keep ignores
     # quality entirely — a missing score must not turn "undecided" into "unparseable".
     if DECIDER_REJECT_MAX < keep_p < DECIDER_KEEP_MIN:
-        return None, "undecided"
+        return {
+            "undecided": True,
+            "keep_prob": round(keep_p, 4),
+            "reason": f"decider: keep {keep_p:.2f} is inside the abstain band",
+            "source": "decider",
+            "head": decision.model or resolved.model,
+        }, "undecided"
     q_ans = (decision.answers or {}).get("quality")
     if q_ans is None:
         return None, "unparseable"
@@ -1084,7 +1094,13 @@ def judge_verdict(db: Session, shard: MemoryShard) -> tuple[dict | None, str]:
     if decider_res is not None:
         verdict, cause = _decider_judge(db, decider_res, shard)
         if verdict is not None:
+            # An abstention is stored too, keyed like a verdict (GRPH-2009): the decider is
+            # deterministic for identical input, so re-asking about the same text with the
+            # same head cannot change the answer — it only spends the refresh budget on the
+            # same rows every pass and starves the rows behind them.
             _store_keep_verdict(shard, _keep_identity(decider_res=decider_res), verdict)
+        if cause == "undecided":
+            return None, cause
         return verdict, cause
 
     try:
@@ -1191,23 +1207,40 @@ def _store_keep_verdict(shard: MemoryShard, identity: str, verdict: dict) -> Non
 
 def stored_keep_verdict(shard: MemoryShard) -> dict | None:
     """The stored keep/quality verdict, or None. A verdict about text the shard no longer
-    says is not a verdict about this shard, so it reads as not yet judged."""
+    says is not a verdict about this shard, so it reads as not yet judged. A stored
+    abstention is not a verdict either — it is never keep and never reject (GRPH-2009)."""
     stored = shard.keep_judge_verdict
     if not stored or stored.get("text_sha") != _text_sha(shard.text):
+        return None
+    if stored.get("undecided"):
         return None
     return {k: v for k, v in stored.items() if k not in _KEEP_STORE_FIELDS}
 
 
-def _keep_judge(db: Session, shard: MemoryShard, *, allow_call: bool) -> tuple[dict | None, str]:
-    """`judge_verdict`, unless the stored verdict was reached by this judge about this text
-    (`cached`). `allow_call=False` reports `capped` instead of asking."""
+def stored_keep_abstained(shard: MemoryShard) -> bool:
+    """True when the stored answer about this shard's CURRENT text is a decider abstention."""
+    stored = shard.keep_judge_verdict
+    return bool(stored and stored.get("undecided")
+                and stored.get("text_sha") == _text_sha(shard.text))
+
+
+def _keep_judge(
+    db: Session, shard: MemoryShard, *, allow_call: bool,
+) -> tuple[dict | None, str, bool]:
+    """`(verdict, cause, asked)` — `judge_verdict`, unless the stored answer was reached by
+    this judge about this text: a verdict reads `cached`, an abstention `undecided`, and
+    neither asks a model (GRPH-2009). `allow_call=False` reports `capped` instead of asking.
+    `asked` is whether a model call was spent."""
     identity = _keep_judge_identity(db, shard.project_id)
     stored = shard.keep_judge_verdict
     if identity is not None and stored and stored.get("key") == _keep_key(identity, shard.text):
-        return stored_keep_verdict(shard), "cached"
+        if stored.get("undecided"):
+            return None, "undecided", False
+        return stored_keep_verdict(shard), "cached", False
     if not allow_call:
-        return None, "capped"
-    return judge_verdict(db, shard)
+        return None, "capped", False
+    verdict, cause = judge_verdict(db, shard)
+    return verdict, cause, True
 
 
 def _parse_review_judge(raw: str) -> dict | None:
@@ -3006,12 +3039,14 @@ def recommendations(
         if not judge_on:
             continue
         if judge:
-            verdict, cause = _keep_judge(db, shard, allow_call=asked < STALE_JUDGE_MAX)
-            if cause not in ("cached", "capped"):
+            verdict, cause, called = _keep_judge(db, shard, allow_call=asked < STALE_JUDGE_MAX)
+            if called:
                 asked += 1
         else:
             verdict, cause = stored_keep_verdict(shard), "cached"
-            if verdict is None:
+            if verdict is None and stored_keep_abstained(shard):
+                cause = "undecided"
+            elif verdict is None:
                 unjudged = unjudged or _unjudged_cause(db, project_id)
                 cause = unjudged
         if verdict is None:
