@@ -39,6 +39,9 @@ vi.mock("@/lib/queries", () => ({
   useModelLoads: (_projectId: string) => ({ data: undefined }),
   // The credentials panel colours each project tag with that project's accent (PRD-25 S5).
   useProjects: () => ({ data: [] }),
+  // The panel's decider pointers (GRPH-P105 S1). No roles renders nothing — the pointers
+  // have their own tests in CredentialsPanel.test.tsx.
+  useDeciderRoles: (_projectId: string) => ({ data: { roles: [] } }),
 }));
 
 function renderSettings() {
