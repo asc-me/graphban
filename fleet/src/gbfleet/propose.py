@@ -1889,6 +1889,14 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
         if pr is None:
             return Merged(item=item_id, selector=selector, url=url, skipped=True,
                           checked=tuple(checked), reason=err)
+        # GRPH-2008. The head was checked against the sign-off before `pr ready`. A push in
+        # between is a head nobody reviewed; neither skipped nor final, so the next tick
+        # reads the PR afresh and takes the moved-head path above.
+        moved = str(pr.get("headRefOid") or "")
+        if moved and head and not same_commit(moved, head):
+            return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
+                          reason=f"PR head moved to {moved[:12]} while it was marked ready "
+                                 f"(checked {head[:12]}); re-read next tick")
 
     mergeable = str(pr.get("mergeable") or "").upper()
     status = str(pr.get("mergeStateStatus") or "").upper()
@@ -1929,9 +1937,13 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # are met", and `gh` merges immediately when a PR is already CLEAN. The flag is the
     # project's `gitops.merge_method` (GRPH-1428), `--squash` when unset; whichever it is, the
     # PR head being merged is the reviewed commit checked above.
+    # GRPH-2008: pinned to the head checked above. Without it a push between that check and
+    # this call merges a head the sign-off does not cover; with it `gh` refuses instead.
+    pin = ["--match-head-commit", head] if head else []
     try:
         done = _gh(repo, "pr", "merge", selector,
-                    f"--{method if method in MERGE_METHODS else 'squash'}", "--auto", timeout=120.0)
+                    f"--{method if method in MERGE_METHODS else 'squash'}", "--auto", *pin,
+                    timeout=120.0)
     except (OSError, subprocess.SubprocessError) as exc:
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                       reason=f"gh could not run: {exc}")
