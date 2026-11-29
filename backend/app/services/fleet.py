@@ -4322,6 +4322,83 @@ def return_on_green(db: Session, item: Item, arrived: list) -> list[Item]:
     return moved
 
 
+def held_for_ci(item: Item) -> str | None:
+    """The head a NOT YET hold parks this `review` row on, or None (GRPH-2025).
+
+    Only the `not_yet_unchanged` hold: a `blocker` is a person's, and CI does not answer it.
+    Read BEFORE a write's receipts are appended — a receipt naming a commit the ledger had not
+    seen is a new revision, and would read as "not held" after it lands.
+    """
+    if str(item.blocker or "").strip() or review_needs_person(item) is None:
+        return None
+    return review_head(item)[0]
+
+
+def _red_at(arrived: list, head: str) -> tuple[dict, list[str]] | None:
+    """The first arrived attestation that FAILS `suite_green` at `head` (its commit or range),
+    with the failure details CI wrote on the failing predicate."""
+    for a in items_svc.attestation_receipts(arrived):
+        if _suite_green_flag(a) is not False:
+            continue
+        covered = [str(a.get("commit") or "")] + list(a.get("range") or [])
+        if not any(items_svc.same_commit(c, head) for c in covered):
+            continue
+        why = [str(q.get("detail")) for q in a.get("predicates") or []
+               if isinstance(q, dict) and q.get("name") == items_svc.CI_PREDICATE
+               and q.get("passed") is False and q.get("detail")]
+        return a, why
+    return None
+
+
+def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str | None,
+                       lease_seconds: int = DEFAULT_LEASE_SECONDS) -> bool:
+    """Bounce a row parked `not_yet_unchanged` when CI answers red on the held head (GRPH-2025).
+
+    `review_needs_person` releases the hold on a PASSED `suite_green` (GRPH-1959). A failed
+    one is just as decided: the reviewers waited on CI and CI said no. Leaving the row in
+    `review` read as "still waiting on a person", so the drain exited `review-needs-person`
+    and nothing sent the work back (GRPH-2016 on P105, until a planner read the CI log).
+
+    The reason starts with `CI_RED_BOUNCE_PREFIX`, the same as the fleet's own red-CI bounce,
+    so a later green rerun of that head returns the row through `return_on_green`. No review
+    verdict is recorded — CI is not a reviewer — but the attempt's outcome is `bounced`.
+    Mutates without committing. Returns whether it bounced.
+    """
+    if not held_head or held_head == "none" or item.status != "review":
+        return False
+    if str(item.blocker or "").strip():
+        return False
+    red = _red_at(arrived, held_head)
+    if red is None:
+        return False
+    att, why = red
+    run = str(att.get("run_ref") or "") or "no run url recorded"
+    jobs = "; ".join(why) if why else "CI named no failing job"
+    reason = (f"{CI_RED_BOUNCE_PREFIX} {items_svc.CI_PREDICATE} failed at {held_head[:12]}, "
+              f"the head reviewers held for CI ({WITHHELD_NOT_YET}) — failing: {jobs}; "
+              f"run: {run}")
+    from app.services import delegation as delegation_svc
+    release_reservations(db, item_id=item.id)
+    author = item.built_by
+    item.status = "next"
+    item.claimed_by = None
+    item.claimed_at = None
+    item.assignee = ""
+    item.reviewed_by = None
+    item.reviewed_by_capabilities = None
+    item.review_claimed_by = None
+    item.review_claimed_at = None
+    item.review_takes = 0
+    item.bounce_pinned_to = author
+    item.bounce_pinned_until = (datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
+                                if author else None)
+    item.bounce_reason = reason
+    item.evidence = items_svc.append_evidence(item.evidence, [{
+        "kind": "note", "detail": reason, "url": run if run.startswith("http") else ""}])
+    delegation_svc.on_outcome(db, item, "bounced")
+    return True
+
+
 #: The library rules that guard a sign-off. A sign-off that lands got past every one of them,
 #: so any hold they had on the item ends there (GRPH-1283).
 SIGN_OFF_RULES = (SABOTAGE_REQUIRED_RULE, GAP_BLOCKS_RULE, DISTINCT_VENDOR_RULE,
