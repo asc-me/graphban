@@ -5964,6 +5964,26 @@ def section_groups(text: str) -> list[tuple[str, str]]:
     return out
 
 
+#: The heading a section's unheaded lead takes when it is split off as a piece of its own.
+_LEAD_HEADING = "lead"
+
+
+def split_pieces(groups: list[tuple[str, str]]) -> tuple[str, list[tuple[str, str]]]:
+    """`(preamble, headed pieces)` an oversized section is split into.
+
+    With two or more headed pieces the unheaded lead is framing on each of them. With
+    exactly one, the lead is the other piece (GRPH-2029): P106's "Settings UI" is a lead
+    paragraph (the AI settings page) and one bold piece (`**Setup wizard.**`), and the
+    lead is work with a clause of its own, not framing. Folded in as framing, the
+    section read as having one piece and was refused as having no bold piece at all.
+    """
+    preamble = next((text for heading, text in groups if heading == ""), "")
+    real = [(heading, text) for heading, text in groups if heading]
+    if len(real) == 1 and preamble and real[0][0] != _LEAD_HEADING:
+        return "", [(_LEAD_HEADING, preamble), *real]
+    return preamble, real
+
+
 def measure_size(body: str, clauses: list[str], touchpoints: list[str]) -> dict:
     """The three size signals, each with the value that was measured.
 
@@ -6020,7 +6040,7 @@ def claim_subheading_clauses(
             continue
         gkey = _section_key(group)
         for title, groups in groups_of.items():
-            real = [heading for heading, _b in groups if heading]
+            real = [heading for heading, _b in split_pieces(groups)[1]]
             if len(real) < 2:
                 continue
             hit = next((heading for heading in real if _section_key(heading) == gkey), None)
@@ -6931,8 +6951,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         blocker = _piece_blocker(prd.key, no_clause, no_tp, gate["blocker"] if gate else "")
         size = measure_size(body, clauses, tps)
         groups = section_groups(body)
-        preamble = next((text for heading, text in groups if heading == ""), "")
-        real = [(heading, text) for heading, text in groups if heading]
+        preamble, real = split_pieces(groups)
         sub_items: list[dict] = []
         # What each piece claimed of the caller's list, read before the UI filter strips
         # web/ off it, so a path the UI twin took is not also reported as unclaimed.
@@ -7115,9 +7134,17 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         # looked: the section was not oversized, or it split.
         split_refused = no_partition
         if size["oversized"] and not sub_items and not no_partition:
-            split_refused = (
-                f"{size['oversized_reason']}; no sub-heading or bold piece to split on"
-            )
+            # Only one piece and no lead to split it from. Saying "no bold piece" when
+            # there is one is the false refusal GRPH-2029 filed.
+            if real:
+                split_refused = (
+                    f"{size['oversized_reason']}; only one piece ({real[0][0]!r}) and "
+                    "no lead text to split it from"
+                )
+            else:
+                split_refused = (
+                    f"{size['oversized_reason']}; no sub-heading or bold piece to split on"
+                )
             blocker = (
                 f"{blocker}\noversized section refused: {split_refused}"
             ).strip()
