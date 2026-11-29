@@ -1219,7 +1219,9 @@ def _load_tier_rows(db, *, project_id: str | None = None) -> list[tuple[JobRow, 
         stmt = stmt.where(AttemptTelemetry.project_id == project_id)
     out: list[tuple[JobRow, dict]] = []
     for t in db.scalars(stmt.order_by(AttemptTelemetry.derived_at)):
-        if not _tier_label_eligible(t.chosen_source, t.tier_requested):
+        # The tier decider's basis lives in `tier_source` (GRPH-2016); `chosen_source` is the
+        # model-resolution source and is read only as a fallback for a hand-labelled row.
+        if not _tier_label_eligible(t.tier_source or t.chosen_source, t.tier_requested):
             continue
         item = db.get(Item, t.item_id)
         if item is None:

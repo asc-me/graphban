@@ -3104,6 +3104,10 @@ class Delegation(Base):
     #: onto `AttemptTelemetry.capabilities_at_delegate` at derive so the exit-time set can
     #: grow without losing what the resolver read.
     capabilities_at_delegate: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    #: GRPH-P105 D3: `decider` or `holdout` when this is the item's first delegation and the
+    #: tier asked is the one the `delegation.tier` decider suggested; null otherwise. Copied
+    #: onto `AttemptTelemetry.tier_source` at derive.
+    tier_basis: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
     __table_args__ = (
         Index("ix_delegations_item_created", "item_id", "created_at"),
@@ -3171,6 +3175,11 @@ class AttemptTelemetry(Base):
     chosen_winner: Mapped[str | None] = mapped_column(String(96), nullable=True)
     chosen_runner_up: Mapped[str | None] = mapped_column(String(96), nullable=True)
     chosen_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: GRPH-P105 D3: how the TIER was chosen — `decider` or `holdout` — beside
+    #: `chosen_source`, which is how the MODEL within the tier was resolved (`matrix`,
+    #: `probe`, `explicit`). Two columns because both can apply to one attempt and readers of
+    #: either (the matrix mix, probe sampling, `publish_pending`) must not see the other.
+    tier_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
     #: PRD-37 D8's explanation, as it stood when this child was launched: the scored
     #: shortlist, every drop with the score it would have had, and the profile that applied.
     #: A recommendation's replay re-ranks THIS, rather than simulating today's matrix over an
