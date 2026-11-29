@@ -192,3 +192,31 @@ def test_one_named_full_path_beats_a_live_file_of_the_same_name(client, auth, mo
     dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
     touch = {p["section"]: p for p in dry["proposals"]}["Pointer"]["touchpoints"]
     assert touch == ["backend/app/services/memory.py"]
+
+
+# ── GRPH-2028: a quoted plain word is not a file by its stem alone ─────────────────────────
+_P106_SERVER_PROVIDER = (
+    "A new credential kind `local_harness` (`base_url` = the bridge via "
+    "`host.docker.internal`, `model` = `claude` or `grok`, `api_key` = the bridge token).")
+
+
+def test_a_plain_word_is_not_a_file_by_its_stem_alone():
+    """P106's "Server provider": `grok` and `model` are a credential field and its value.
+
+    Sabotage: dropping the `_names_home_of` filter proposes `adapters/grok.py` and
+    `activity/model.ts`, each the only file of its stem.
+    """
+    nodes = [_ns("fleet/src/gbfleet/adapters/grok.py"),
+             _ns("web/src/features/activity/model.ts")]
+    assert prd_svc._resolve_named_things(nodes, _P106_SERVER_PROVIDER) == []
+    # The same word with that file's directory or package named still places it.
+    out = prd_svc._resolve_named_things(nodes, "Add the `grok` adapter.")
+    assert [p for _o, p, _e, _c in out] == ["fleet/src/gbfleet/adapters/grok.py"]
+    out = prd_svc._resolve_named_things(nodes, "The `model` for the activity feed.")
+    assert [p for _o, p, _e, _c in out] == ["web/src/features/activity/model.ts"]
+    # A generic root (`web`, `src`, `features`) is not the file's home.
+    assert prd_svc._resolve_named_things(nodes, "The web `model` in src features.") == []
+    # A name that is not a plain word is still the file it names.
+    out = prd_svc._resolve_named_things([_ns("backend/app/services/rule_toggles.py")],
+                                        "Resolved by `rule_toggles`.")
+    assert [p for _o, p, _e, _c in out] == ["backend/app/services/rule_toggles.py"]

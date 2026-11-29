@@ -2159,8 +2159,10 @@ def test_a_plain_word_places_no_file_through_a_test_that_uses_it():
         assert prd_svc._resolve_named_things(nodes, f"A `{word}`.", edges) == [], word
     # Two same-named files in different trees: the bare word does not say which.
     assert prd_svc._resolve_named_things(nodes, "On `heartbeat`.", edges) == []
-    # A single file of that name is still that file.
-    out = prd_svc._resolve_named_things(nodes, "Change `alerts`.", edges)
+    # A single file of that name is that file only when its directory is named too
+    # (GRPH-2028): on its own the word is still English.
+    assert prd_svc._resolve_named_things(nodes, "Change `alerts`.", edges) == []
+    out = prd_svc._resolve_named_things(nodes, "Change the `alerts` service.", edges)
     assert [p for _o, p, _e, _c in out] == ["backend/app/services/alerts.py"]
 
 

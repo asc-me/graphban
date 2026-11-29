@@ -5183,6 +5183,22 @@ def module_qualifiers(text: str) -> dict[str, str]:
     return {name: next(iter(mods)) for name, mods in seen.items() if len(mods) == 1}
 
 
+#: Directory names too general to say which file a plain word means: every tree has them.
+_GENERIC_DIRS = frozenset({"src", "app", "lib", "pkg", "backend", "web", "frontend", "fleet",
+                           "cli", "docs", "features", "components", "internal", "tests",
+                           "test"})
+
+
+def _names_home_of(text: str, path: str, word: str) -> bool:
+    """Whether `text` names a directory `path` sits in, other than a generic root (GRPH-2028).
+
+    "Change `alerts` in the services" ties the word to `backend/app/services/alerts.py`;
+    "`model` = `claude` or `grok`" names no directory of `fleet/src/gbfleet/adapters/grok.py`.
+    """
+    segments = {s.lower() for s in _dir_of(path).split("/") if s}
+    return any(_word_in(s, text) for s in segments - _GENERIC_DIRS - {word})
+
+
 def _module_file(stems: dict[str, list[str]], module: str) -> str:
     """The file a `module.name` reference means: `<services>/<module>.py` first (GRPH-1980).
 
@@ -5218,17 +5234,21 @@ def _resolve_named_things(nodes, text: str, edges=None,
     services directory (`links.link_endpoints` → `backend/app/services/links.py`), and a
     bare name the PRD qualifies elsewhere (`qualifiers`, from `module_qualifiers`) resolves
     the same way. A plain lowercase word (`question`, `note`, `directive`) is English
-    before it is a name: it places only a symbol or a single file of that name, never a
+    before it is a name: it places only a symbol, or a single file of that name whose
+    directory or package the section also names (GRPH-2028), never a
     file reached through a test or consumer that happens to use the word, and never one
     of two same-named files in different trees (`heartbeat`).
     """
     symbols: dict[str, list[str]] = {}
     stems: dict[str, list[str]] = {}
     described: list[tuple[str, str]] = []
+    packages: set[str] = set()
     for n in nodes:
         path = _node_file(n)
         if not path:
             continue
+        if (getattr(n, "kind", "") or "") == "module":
+            packages.add(path)
         if (getattr(n, "kind", "") or "") == "symbol" and (getattr(n, "name", "") or "").strip():
             symbols.setdefault(n.name.strip().lower(), []).append(path)
         for key in (_node_stem(path).lower(), path.rsplit("/", 1)[-1].lower()):
@@ -5251,6 +5271,12 @@ def _resolve_named_things(nodes, text: str, edges=None,
                 tier, hits = 1, sorted(set(stems.get(low, [])))
                 if plain and len({_dir_of(p) for p in hits if not _definition_rank(p)}) > 1:
                     hits = []
+                if plain:
+                    # GRPH-2028. `model = claude or grok` names a credential field and its
+                    # value: a plain word is a file only when the section also names where
+                    # that file lives, its directory or package. A package named by its own
+                    # name (`app` for `backend/app`) is that package.
+                    hits = [p for p in hits if p in packages or _names_home_of(text, p, low)]
             if not hits:
                 dotted = _MODULE_SYMBOL.match(token)
                 module = dotted.group(1) if dotted else (qualifiers or {}).get(low, "")
