@@ -2966,3 +2966,44 @@ def test_p106_settings_ui_splits_into_its_lead_and_the_setup_wizard(client, auth
     assert set(by) == {"lead", "Setup wizard (rebaseline, scope-change)"}
     assert _P106_GROK in by["lead"]
     assert _P106_WIZARD in by["Setup wizard (rebaseline, scope-change)"]
+
+
+# GRPH-2035: inside one section, piece placement weighed incidental words over the subject.
+# The Setup wizard piece is longer and names "Claude Code" as an example choice, so the
+# Claude Code twin of the Grok clause went to it while the Grok one went to the lead.
+_P106_CLAUDE = ("On a laptop with Claude Code signed in, after `gban setup` and `gban harness "
+                "serve`, AI settings lists Claude Code as available, and choosing it makes a "
+                "grill answer get graded with `graded: true` and no API key or Ollama "
+                "configured.")
+_P106_WIZARD_PIECE = "Setup wizard (rebaseline, scope-change)"
+
+
+def test_p106_twin_settings_clauses_land_on_the_lead_not_the_wizard(client, auth):
+    ui = _settings_ui(client, auth, _P106_REAL)
+    by = {s["heading"]: s["acceptance"] for s in ui["sub_items"]}
+    assert _P106_CLAUDE in by["lead"] and _P106_GROK in by["lead"]
+    wizard = by[_P106_WIZARD_PIECE]
+    assert _P106_CLAUDE not in wizard and _P106_GROK not in wizard
+    assert _P106_WIZARD in wizard
+    assert any(c.startswith("On a laptop with Claude Code available, the setup wizard")
+               for c in wizard)
+    assert any(c.startswith("On a server with no detected harness") for c in wizard)
+
+
+def test_place_level_clauses_prefers_the_piece_stating_the_subject():
+    pieces = [
+        ("lead", "The AI settings page lists detected harnesses and an action to use one."),
+        ("Setup wizard", "The wizard's Model step gains one choice per detected harness, "
+                         "for example Local Claude Code. An available harness signed in is "
+                         "selectable, and choosing it stores a credential the settings "
+                         "page reads."),
+    ]
+    claude = "With Claude Code signed in, AI settings lists Claude Code as available."
+    grok = "With the Grok CLI signed in, AI settings lists the Grok CLI as available."
+    wizard = "With no harness detected, the wizard's Model step offers no harness choice."
+    placed = prd_svc.place_level_clauses([claude, grok, wizard], pieces)
+    assert placed == {"lead": [claude, grok], "Setup wizard": [wizard]}
+    # The subject decides only between pieces the text already places the clause in:
+    # a clause no piece's prose covers stays unplaced.
+    stray = "AI settings exports the monthly billing report as a CSV download."
+    assert prd_svc.place_level_clauses([stray], pieces) == {"": [stray]}
