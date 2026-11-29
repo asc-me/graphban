@@ -1,11 +1,22 @@
-"""GRPH-1352 — resume the item's latest pushed head; generated files do not block a PR."""
+"""GRPH-1352 — resume the item's latest pushed head; generated files do not block a PR.
+
+GRPH-2031 — a clean holder of the branch is released, and a blocked resume gives up its seat.
+"""
 from __future__ import annotations
 
 import subprocess
 from pathlib import Path
 
-from gbfleet.supervisor import Wave, _note_touchpoints, is_generated, latest_head
-from gbfleet.worktree import Orphan
+import pytest
+
+from gbfleet.supervisor import (
+    Limits, Wave, _note_touchpoints, _reclaim_idle_worktree, is_generated, latest_head,
+)
+from gbfleet.until import run
+from gbfleet.worktree import Orphan, porcelain_lists_worktree
+from tests.test_until import (
+    KEY, _HELD, _capture_emit, _clients, _clone_with_held_branch, _factory,
+)
 
 _CFG = ["-c", "user.email=a@b.c", "-c", "user.name=t"]
 
@@ -97,3 +108,141 @@ def test_generated_set_covers_everything_gen_subagents_writes():
     missed = [f for f in mod.render_files() if not is_generated(f)]
     assert missed == []
     assert not is_generated("web/src/App.tsx")
+
+
+# ---- GRPH-2031: a clean holder of a local-only branch; a blocked resume's seat ----------
+
+def _commit_local_only(stale: Path) -> str:
+    """One more commit on `gb/line-104`, in the holder, never pushed. Returns its sha."""
+    (stale / "local.py").write_text("round-2\n")
+    _git(stale, "add", "-A")
+    _git(stale, *_CFG, "commit", "-qm", "round 2, not pushed")
+    return _git(stale, "rev-parse", "HEAD")
+
+
+def test_a_clean_holder_with_a_local_only_commit_is_released_and_resumed(
+    tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """GRPH-2031. The holder is clean, no live child is in it, and its HEAD is a commit
+    the remote has never seen. Resume releases the checkout and starts on the item's own
+    branch the same cycle. The local commit is still on the branch; nothing was forced.
+
+    Sabotage: require the holder's HEAD to be the remote tip again (the GRPH-1785
+    guard). The holder is refused, the child never starts, and the run ends
+    `spawn_failed` with `resume_blocked`.
+    """
+    repo, stale = _clone_with_held_branch(tmp_path, dirty=False)
+    local = _commit_local_only(stale)
+    workspace = tmp_path / "ws"
+    events = _capture_emit(monkeypatch)
+    planner, supervisor = _clients(
+        workspace, clusters=1, workers=0, bound_seats=True,
+        cluster_items=[["GRPH-1690"]], item_rows=[dict(_HELD)],
+    )
+    result = run(
+        repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=1,
+        limits=Limits(max_workers=1, max_children=1), base_branch="main",
+    )
+    assert result.spawned == 1, result.as_json()
+    assert result.wave.spawned[0].branch == "gb/line-104"
+    assert not any(name == "resume_blocked" for name, _ in events)
+    # The commit only the holder had is kept on the branch.
+    _git(repo, "merge-base", "--is-ancestor", local, "gb/line-104")
+    assert _git(repo, "show", "gb/line-104:local.py") == "round-2"
+    listed = _git(repo, "worktree", "list", "--porcelain")
+    assert not porcelain_lists_worktree(listed, stale)
+
+
+@pytest.mark.parametrize("why", ["dirty", "seat_file", "live_child"])
+def test_a_dirty_or_occupied_holder_of_a_local_only_branch_is_kept(tmp_path: Path, why):
+    """GRPH-2031 leaves GRPH-1785 alone: a dirty holder, or one a live child runs in,
+    is never removed, pushed or not.
+
+    `seat_file` is a child's gitignored credential: git calls that tree clean, and
+    `git worktree remove` would take it. Only `is_dirty` keeps it.
+
+    Sabotage: drop the `is_dirty` check (seat_file) or the `_live_child_owns` check
+    (live_child) in `_reclaim_idle_worktree`. With the remote-tip guard gone, nothing
+    else refuses, and the checkout is removed.
+    """
+    from types import SimpleNamespace
+
+    repo, stale = _clone_with_held_branch(tmp_path, dirty=False)
+    _commit_local_only(stale)
+    children = []
+    if why == "dirty":
+        (stale / "dirty.txt").write_text("unsaved\n")
+    elif why == "seat_file":
+        (repo / ".git" / "info" / "exclude").write_text(".gbfleet-instruction\n")
+        (stale / ".gbfleet-instruction").write_text("WORKER-LIVE\n")
+        assert _git(stale, "status", "--porcelain") == ""
+    else:
+        children = [SimpleNamespace(running=True, worktree=stale)]
+    assert _reclaim_idle_worktree(repo, "gb/line-104", stale, children) is False
+    assert stale.exists()
+    assert porcelain_lists_worktree(_git(repo, "worktree", "list", "--porcelain"), stale)
+
+
+_REVIEW = {"id": "GRPH-9", "status": "review", "claimed_by": "GRPH-A1",
+           "review_claimed_by": ""}
+
+
+def test_a_blocked_resume_gives_its_seat_to_an_unreviewed_item(
+    tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """GRPH-2031. GRPH-1690's resume is blocked (its holder is dirty), and GRPH-9 is in
+    review with nobody on it. The same run mints a review-only seat and starts a reviewer;
+    the blocked item does not keep every seat.
+
+    Sabotage: drop the `need = 0` hand-over in `run`'s cooled branch. No review seat is
+    minted, and the run ends `spawn_failed` with nothing spawned.
+    """
+    repo, _stale = _clone_with_held_branch(tmp_path, dirty=True)
+    workspace = tmp_path / "ws"
+    events = _capture_emit(monkeypatch)
+    mints: list[dict] = []
+    planner, supervisor = _clients(
+        workspace, clusters=1, workers=0, bound_seats=True,
+        cluster_items=[["GRPH-1690"]], item_rows=[dict(_HELD)],
+        review=[dict(_REVIEW)], minted_args=mints,
+    )
+    result = run(
+        repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=1,
+        limits=Limits(max_workers=1, max_children=2), base_branch="main",
+    )
+    assert any(name == "resume_blocked" for name, _ in events), events
+    assert any(m.get("review_only") is True for m in mints), (mints, result.as_json())
+    assert result.spawned >= 1, result.as_json()
+    assert all(c.branch != "gb/line-104" for c in result.wave.spawned)
+
+
+def test_a_spawn_failed_exit_names_the_blocked_resume_and_its_holder(
+    tmp_path: Path, scripts, state: Path,
+):
+    """GRPH-2031. The run's result line said only "spawn_failed". It names the item,
+    the branch and the checkout that holds it.
+
+    Sabotage: drop the `wave.spawn_failed.append(blocked_line)` in the ResumeBlocked
+    handler. The detail is the bare "spawn_failed" again.
+    """
+    repo, stale = _clone_with_held_branch(tmp_path, dirty=True)
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(
+        workspace, clusters=1, workers=0, bound_seats=True,
+        cluster_items=[["GRPH-1690"]], item_rows=[dict(_HELD)],
+    )
+    result = run(
+        repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=1,
+        limits=Limits(max_workers=1, max_children=1), base_branch="main",
+    )
+    assert result.reason == "spawn_failed", result.as_json()
+    assert "GRPH-1690" in result.detail and "resume_blocked" in result.detail, result.detail
+    assert "gb/line-104" in result.detail
+    assert stale.name in result.detail, result.detail
+    assert any("GRPH-1690" in line for line in result.as_json()["spawn_failed"])

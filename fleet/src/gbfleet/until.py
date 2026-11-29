@@ -1223,6 +1223,15 @@ def _loop(
                         worktree=blocked.worktree,
                         branch=blocked.branch,
                     )
+                    # GRPH-2031. On the spawn_failed record too, so a cycle that ends
+                    # on it names the item and the holder, not a bare "spawn_failed".
+                    blocked_line = (
+                        f"{blocked.item or seed}: resume_blocked: {blocked.branch} is held "
+                        f"by {blocked.worktree or 'an unknown checkout'}"
+                    )
+                    if blocked_line in wave.spawn_failed:
+                        wave.spawn_failed.remove(blocked_line)
+                    wave.spawn_failed.append(blocked_line)
                     if seed:
                         _withdraw_spawn(seed, want or "cheap")
                         cooled.add(seed)
@@ -1519,7 +1528,17 @@ def _loop(
                 # The server accepted this item. Its pin, if any, is over.
                 prefix = f"{seed}: "
                 wave.pin_waits = [w for w in wave.pin_waits if not w.startswith(prefix)]
-            if seed is None and cooled and not flags.get("pinned_until"):
+            if (seed is None and cooled and not flags.get("pinned_until")
+                    and any(not review_held(r) for r in rows)
+                    and not _review_busy(live, review_spawned)):
+                # GRPH-2031. Every build candidate failed this pass (a resume held by
+                # another checkout, say), and an unheld review row is waiting. The
+                # seat the build could not use goes to that review in this cycle:
+                # `need` stays above zero while the blocked item is still ready, and
+                # the review branch below only spawns at `need <= 0`. Skipping to it
+                # here is how one unresumable item stopped every other review.
+                need = 0
+            elif seed is None and cooled and not flags.get("pinned_until"):
                 # Every remaining candidate already failed this pass. A live child
                 # is not a failing pass — it may be the item we moved on to.
                 if not live:
