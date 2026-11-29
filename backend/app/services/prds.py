@@ -4682,11 +4682,21 @@ def _body_cover(clause: str, titles: list[str], bodies: dict[str, str]) -> str |
     # is read off — says what it tests. P106's "On a laptop with the Grok CLI signed in,
     # AI settings lists the Grok CLI…" ties the AI settings lead and the Setup wizard on
     # words and phrases; only the lead says "AI settings" (GRPH-2034).
-    lead = _PRECONDITION.match(clause)
-    subject = _content_tokens(clause[lead.end():] if lead else clause)[:2]
+    subject = _subject_pair(clause)
     top = [t for n, t in ranked if n == ranked[0][0]]
-    owners = [t for t in top if len(subject) == 2 and tuple(subject) in _pairs(texts[t])]
+    owners = [t for t in top if subject is not None and subject in _pairs(texts[t])]
     return owners[0] if len(owners) == 1 else None
+
+
+def _subject_pair(clause: str) -> tuple[str, str] | None:
+    """The clause's subject: its opening content-word pair once any condition is read off.
+
+    "On a laptop with Claude Code signed in, after `gban setup`, AI settings lists …" is
+    ("ai", "setting"): the surface the clause observes, not the harness its condition names.
+    None when fewer than two content words follow the condition."""
+    lead = _PRECONDITION.match(clause or "")
+    subject = _content_tokens(clause[lead.end():] if lead else clause)[:2]
+    return (subject[0], subject[1]) if len(subject) == 2 else None
 
 
 #: A clause's opening condition: "With the bridge stopped, ", "On a laptop with X signed
@@ -6168,9 +6178,23 @@ def place_level_clauses(clauses: list[str], pieces: list[tuple[str, str]]) -> di
     """
     titles = [heading for heading, _body in pieces]
     bodies = dict(pieces)
+    texts = {t: _pairs(_content_tokens(f"{t}\n{bodies.get(t, '')}", prose_only=True))
+             for t in titles}
     out: dict[str, list[str]] = {}
     for clause in clauses:
-        out.setdefault(_body_cover(clause, titles, bodies) or "", []).append(clause)
+        owner = _body_cover(clause, titles, bodies)
+        # Word cover counts incidental nouns as readily as the subject. On P106 the
+        # Setup wizard piece is longer and names "Claude Code" as an example choice, so
+        # it outscored the lead for "…, AI settings lists Claude Code as available"
+        # while its twin naming the Grok CLI went to the lead (GRPH-2035). Once the text
+        # places the clause in some piece, the one piece that states the clause's
+        # subject — the surface it observes — is the owner.
+        subject = _subject_pair(clause)
+        if owner is not None and subject is not None:
+            stating = [t for t in titles if subject in texts[t]]
+            if len(stating) == 1:
+                owner = stating[0]
+        out.setdefault(owner or "", []).append(clause)
     return out
 
 
