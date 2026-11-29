@@ -132,7 +132,9 @@ def default_branch(repo: Path) -> str:
         ref = _git(repo, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD").strip()
     except Unreadable:
         return "main"
-    return ref.rsplit("/", 1)[-1] or "main"
+    prefix = "refs/remotes/origin/"
+    name = ref[len(prefix):] if ref.startswith(prefix) else ref.rsplit("/", 1)[-1]
+    return name or "main"
 
 
 def import_body(repo: Path) -> dict:
