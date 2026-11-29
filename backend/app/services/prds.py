@@ -4400,6 +4400,34 @@ def acceptance_clauses(body: str) -> list[tuple[str, str]]:
     return out
 
 
+#: A clause that opens by pointing back at the one before it (GRPH-2030): "The same for
+#: the Grok CLI." says nothing on its own and repeats its predecessor for another subject.
+_ANAPHORIC_OPENING = re.compile(
+    r"^[\s*_]*(?:the\s+same\s+(?:for|as|goes|holds|applies)\b|same\s+(?:for|as|again)\b"
+    r"|likewise\b|similarly\b|ditto\b|as\s+above\b)",
+    re.IGNORECASE,
+)
+
+
+def acceptance_routes(body: str) -> list[tuple[str, str, str, str]]:
+    """`(clause, group, route_clause, route_group)` for every acceptance clause.
+
+    The route is what the clause is matched against to find its section. A clause that
+    opens by referring back to the one before it ("The same for the Grok CLI.") routes as
+    its antecedent does: on GRPH-P106 that clause went to the one section that happened to
+    name the Grok CLI, and that section's whole acceptance became a sentence with no
+    meaning of its own (GRPH-2030). Every other clause routes as itself.
+    """
+    out: list[tuple[str, str, str, str]] = []
+    for clause, group in acceptance_clauses(body):
+        if out and _ANAPHORIC_OPENING.match(clause):
+            _c, _g, route, route_group = out[-1]
+        else:
+            route, route_group = clause, group
+        out.append((clause, group, route, route_group))
+    return out
+
+
 def _split_bare_lead(lines: list[str]) -> list[str]:
     """One clause, or one per child when the parent is nothing but a lead.
 
@@ -4804,9 +4832,9 @@ def assign_acceptance(body: str, titles: list[str],
         bodies = section_bodies(body)
     by_section: dict[str, list[str]] = {}
     unassigned: list[str] = []
-    for clause, group in acceptance_clauses(body):
-        targets = clause_sections(clause, group, titles, bodies, universe)
-        if not targets and not lead_owned_elsewhere(clause, group, titles, bodies, universe):
+    for clause, _group, route, group in acceptance_routes(body):
+        targets = clause_sections(route, group, titles, bodies, universe)
+        if not targets and not lead_owned_elsewhere(route, group, titles, bodies, universe):
             unassigned.append(clause)
         for target in targets:
             by_section.setdefault(target, []).append(clause)
@@ -6026,16 +6054,17 @@ def claim_subheading_clauses(
     clauses. The ##-level clauses are also returned on their own so a split can
     place each on the piece that exercises it (`place_level_clauses`).
     """
-    indexed = list(acceptance_clauses(body))
+    # Routed by `acceptance_routes`: an anaphoric clause follows its antecedent (GRPH-2030).
+    indexed = [(clause, route, group) for clause, _g, route, group in acceptance_routes(body)]
     section_level, _unassigned = assign_acceptance(body, titles, section_texts, universe)
     assigned: set[int] = set()
-    for i, (clause, group) in enumerate(indexed):
-        if clause_sections(clause, group, titles, section_texts, universe):
+    for i, (_clause, route, group) in enumerate(indexed):
+        if clause_sections(route, group, titles, section_texts, universe):
             assigned.add(i)
     per_heading: dict[tuple[str, str], list[str]] = {}
     groups_of = {title: section_groups(section_texts.get(title, "")) for title in titles}
     combined: dict[str, list[str]] = {title: list(clauses) for title, clauses in section_level.items()}
-    for i, (clause, group) in enumerate(indexed):
+    for i, (clause, _route, group) in enumerate(indexed):
         if i in assigned or not group:
             continue
         gkey = _section_key(group)
@@ -6052,10 +6081,10 @@ def claim_subheading_clauses(
             break
     unassigned: list[str] = []
     unfiled: list[dict] = []
-    for i, (clause, group) in enumerate(indexed):
-        if i in assigned or lead_owned_elsewhere(clause, group, titles, section_texts, universe):
+    for i, (clause, route, group) in enumerate(indexed):
+        if i in assigned or lead_owned_elsewhere(route, group, titles, section_texts, universe):
             continue
-        sections = unfiled_owners(clause, group, titles, section_texts, universe)
+        sections = unfiled_owners(route, group, titles, section_texts, universe)
         if sections:
             unfiled.append({"clause": clause, "sections": sections})
         else:

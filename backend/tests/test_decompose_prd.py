@@ -2767,3 +2767,53 @@ def test_split_pieces_keeps_the_lead_as_framing_beside_two_pieces():
         "", [("lead", "lead"), ("A", "a")])
     assert prd_svc.split_pieces([("A", "a")]) == ("", [("A", "a")])
     assert prd_svc.split_pieces([("", "only")]) == ("only", [])
+
+
+# GRPH-2030: GRPH-P106's shape. Clause 2 repeats clause 1 for another harness, and the
+# only section naming "the Grok CLI" is the decisions section.
+_P106_ANAPHOR = """\
+# Local harnesses
+
+## Settings UI
+AI settings lists each harness the laptop can run as available. Choosing one makes a
+grill answer get graded by that harness after `gban setup` and `gban harness serve`.
+
+## Scope and decisions
+D6. The Grok CLI is a harness like Claude Code.
+
+## Acceptance
+1. On a laptop with Claude Code signed in, after `gban setup` and `gban harness serve`, AI settings lists Claude Code as available, and choosing it makes a grill answer get graded by it.
+2. The same for the Grok CLI.
+"""
+_P106_ANAPHOR_TITLES = ["Settings UI", "Scope and decisions"]
+
+
+def test_p106_an_anaphoric_clause_lands_with_the_clause_it_extends():
+    bodies = prd_svc.section_bodies(_P106_ANAPHOR)
+    by, unassigned = prd_svc.assign_acceptance(_P106_ANAPHOR, _P106_ANAPHOR_TITLES, bodies)
+    assert unassigned == []
+    assert _owner_of(by, "On a laptop") == ["Settings UI"]
+    assert _owner_of(by, "The same for the Grok CLI.") == ["Settings UI"]
+    assert "Scope and decisions" not in by
+
+
+def test_p106_claim_subheading_clauses_routes_the_anaphor_with_its_antecedent():
+    bodies = prd_svc.section_bodies(_P106_ANAPHOR)
+    combined, _level, _pieces, unassigned, unfiled = prd_svc.claim_subheading_clauses(
+        _P106_ANAPHOR, _P106_ANAPHOR_TITLES, bodies)
+    assert unassigned == [] and unfiled == []
+    assert combined["Settings UI"][1] == "The same for the Grok CLI."
+    assert "Scope and decisions" not in combined
+
+
+def test_anaphoric_openings_route_as_their_antecedent_and_others_as_themselves():
+    body = ("## Settings UI\nAI settings lists harnesses.\n\n"
+            "## Scope and decisions\nD6. The Grok CLI.\n\n## Acceptance\n"
+            "- AI settings lists Claude Code.\n- Likewise the Grok CLI.\n"
+            "- Same as above for Codex.\n- The Grok CLI is in scope and decisions.\n")
+    routes = prd_svc.acceptance_routes(body)
+    assert [r[2] for r in routes] == ["AI settings lists Claude Code."] * 3 + [
+        "The Grok CLI is in scope and decisions."]
+    # A first clause has nothing to refer back to and routes as itself.
+    lone = prd_svc.acceptance_routes("## Acceptance\n- The same for the Grok CLI.\n")
+    assert lone[0][2] == "The same for the Grok CLI."
