@@ -1381,9 +1381,15 @@ def _reclaim_idle_worktree(
     """Remove `holder` when this drain may take the branch back (GRPH-1785).
 
     All four have to be true: it is a linked worktree of this clone, no live
-    child owns it, it is clean, and its HEAD is the remote tip of `branch`.
-    Any one missing leaves the checkout where it is. The primary worktree is
-    never removed. `git worktree remove` is not forced.
+    child owns it, it is clean (no change, no seat file), and its HEAD is the
+    local tip of `branch`. Any one missing leaves the checkout where it is. The
+    primary worktree is never removed. `git worktree remove` is not forced, and
+    it keeps the branch ref.
+
+    GRPH-2031. The HEAD need not be on the remote. Removing a clean checkout of
+    the branch tip deletes no commit: they stay on `branch`, which the resume
+    then checks out. Requiring a pushed tip refused a holder whose commit was
+    local only, on every cycle, for as long as the drain ran.
     """
     try:
         if holder.resolve() == Path(repo).resolve():
@@ -1394,7 +1400,7 @@ def _reclaim_idle_worktree(
         return False
     if wt_mod.is_dirty(holder):
         return False
-    if not wt_mod.matches_remote_head(repo, branch, holder):
+    if not wt_mod.holds_branch_tip(repo, branch, holder):
         return False
     try:
         wt_mod.remove_worktree(repo, holder)

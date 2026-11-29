@@ -674,23 +674,19 @@ def worktree_holding(repo: Path | str, branch: str) -> Path | None:
     return None
 
 
-def matches_remote_head(repo: Path | str, branch: str, worktree: Path) -> bool:
-    """True when `worktree`'s HEAD is the remote tip of `branch`.
+def holds_branch_tip(repo: Path | str, branch: str, worktree: Path) -> bool:
+    """True when `worktree`'s HEAD is the local tip of `branch` (GRPH-2031).
 
-    No remote, or no remote-tracking ref, is not a match. Absence is not "the
-    same commit": a checkout we could not compare is not one to remove.
+    That is what "removing it keeps every commit" rests on: whatever the
+    checkout has committed, the branch ref has too. A HEAD or a ref git cannot
+    read is not a match.
     """
-    remote = remote_for(repo)
-    if not remote:
-        return False
-    local = _git(worktree, "rev-parse", "HEAD").strip()
-    remote_sha = _git(
-        repo, "rev-parse", "--verify", "--quiet",
-        f"refs/remotes/{remote}/{branch}", check=False,
+    local = _git(worktree, "rev-parse", "--verify", "--quiet", "HEAD", check=False).strip()
+    tip = _git(
+        repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}",
+        check=False,
     ).strip()
-    if not local or not remote_sha:
-        return False
-    return local == remote_sha
+    return bool(local) and local == tip
 
 
 def remove_worktree(repo: Path | str, path: Path) -> None:
