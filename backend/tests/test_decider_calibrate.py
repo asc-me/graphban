@@ -320,11 +320,11 @@ def _grill_handler(*, wrong=False):
         for name, (oc, ans) in truth.items():
             if wrong and name == "failure_modes":
                 oc, ans = "unanswered", None
-            answers[name] = {"type": "choice", "choice": oc, "confidence": 0.9}
+            answers[f"outcome_{name}"] = {"type": "choice", "choice": oc, "confidence": 0.9}
             if oc != "unanswered":
-                answers[f"{name}_answer"] = {"type": "choice", "choice": str(ans),
+                answers[f"answer_{name}"] = {"type": "choice", "choice": str(ans),
                                              "confidence": 0.9}
-        assert set(body["questions"]) >= set(truth)
+        assert set(body["questions"]) >= {f"outcome_{n}" for n in truth}
         return httpx.Response(200, json={"answers": answers, "routing": {"model": body["model"]}})
     return handler
 
@@ -337,9 +337,10 @@ def test_grill_corpus_reads_the_transcript_and_skips_stub_graded_dimensions(db):
     assert label["outcomes"] == {"scope_edges": "deferred", "failure_modes": "resolved",
                                  "contracts": "unanswered", "open_decisions": "unanswered"}
     assert label["answers"]["scope_edges"] == 1 and label["answers"]["failure_modes"] == 2
-    assert "[answer 2] Failures retry once." in rows[0].state
-    assert "PRD UNDER QUESTION — T0" in rows[0].state
-    assert set(rows[0].questions["scope_edges_answer"]["criteria"]) == {"1", "2"}
+    assert rows[0].state["author_answers"] == {"1": "We defer scope. More.",
+                                               "2": "Failures retry once."}
+    assert rows[0].state["prd_under_question"] == {"title": "T0", "body": "## body 0"}
+    assert set(rows[0].questions["answer_scope_edges"]["criteria"]) == {"1", "2"}
 
 
 def test_grill_job_reports_thresholds_band_pass_and_latency(db, monkeypatch):
@@ -458,7 +459,8 @@ def test_export_writes_the_request_state_for_each_row(db, tmp_path):
     assert cal._write_export(str(path), rows) == 3
     lines = [json.loads(ln) for ln in path.read_text().splitlines()]
     assert [ln["state"] for ln in lines] == [r.state for r in rows]
-    assert all(set(ln) == {"state", "label"} for ln in lines)
+    assert all(set(ln) == {"key", "state", "questions", "label"} for ln in lines)
+    assert [ln["key"] for ln in lines] == [r.key for r in rows]
     assert lines[0]["state"] == cal._grill_request_body("h", rows[0])["state"]
 
 
@@ -472,3 +474,104 @@ def test_tier_export_excludes_frontier_routed_rows_and_matches_request_state(db,
     assert "routed" not in titles and "decider cheap" not in titles and "holdout" in titles
     assert lines[0]["state"] == cal._tier_request_body("h", pairs[0][0])["state"]
     assert {ln["label"] for ln in lines} == {True, False}
+    assert all(set(ln) == {"key", "state", "questions", "label", "when"} for ln in lines)
+    assert lines[0]["key"] == pairs[0][0].key
+    assert lines[0]["when"] == pairs[0][0].when.isoformat()
+
+
+# ---- GRPH-2026: the script asks exactly the request the job sends ---------------------------
+
+def _recording(handler):
+    seen: list[dict] = []
+
+    def wrapped(request):
+        seen.append(json.loads(request.content))
+        return handler(request)
+    return _fake_head(wrapped), seen
+
+
+def _wire(questions):
+    """The decider client's own serialisation of a `Question` list."""
+    from app.providers import systemone
+
+    return json.loads(json.dumps(systemone._build_body("h", None, questions)["questions"]))
+
+
+def test_grill_posts_and_exports_the_request_answer_grill_sends(db, tmp_path):
+    from app.models import Prd
+    from app.services import prds as prds_svc
+
+    _seed_grill(db, 1)
+    rows = cal._load_grill_rows(db)
+    prd = db.get(Prd, "prd_g0")
+    answers = ["We defer scope. More.", "Failures retry once."]
+    want_state = prds_svc._grill_decider_state(prd, answers)
+    want_questions = _wire(prds_svc._grill_decider_questions(2))
+
+    client, seen = _recording(_grill_handler())
+    rep = cal._run_grill_head("http://fake", "h", rows, client)
+    assert rep.n_rows == 1 and rep.n_failed == 0
+    assert seen[0]["state"] == json.loads(json.dumps(want_state))
+    assert seen[0]["questions"] == want_questions
+    # the reply is read from the keys `_decider_grill_verdicts` reads
+    assert rep.metrics["outcome_agreement"] == 1.0
+
+    path = tmp_path / "g.jsonl"
+    cal._write_export(str(path), rows)
+    line = json.loads(path.read_text().splitlines()[0])
+    assert line["state"] == json.loads(json.dumps(want_state))
+    assert line["questions"] == want_questions
+    assert line["key"] == "prd_g0"
+
+
+def test_tier_posts_the_question_the_tier_job_asks(db):
+    from app.services import delegation as delegation_svc
+
+    _seed_tier(db, 4)
+    rows = cal._load_tier_rows(db)
+    client, seen = _recording(_tier_handler())
+    cal._run_tier_head("http://fake", "h", rows, client, cheap_adapter_model="claude:sonnet")
+    assert seen and all(b["questions"] == _wire(delegation_svc._tier_questions()) for b in seen)
+
+
+def _seed_three_tier_rows(db):
+    """`_seed_tier(db, 1)` labels at0 and the holdout at_h; one more cheap first attempt."""
+    from datetime import datetime, timezone
+
+    from app.models import AttemptTelemetry, Item
+
+    _seed_tier(db, 1)
+    db.add(Item(id="it_x", project_id="p_t", number=903, title="easy x", touchpoints=[]))
+    db.flush()
+    db.add(AttemptTelemetry(id="at_x", project_id="p_t", item_id="it_x", attempt_no=1,
+                            tier_requested="cheap", outcome="signed_off",
+                            chosen_source="matrix", derived_at=datetime.now(timezone.utc)))
+    db.commit()
+
+
+@pytest.mark.parametrize("job", ["grill", "tier"])
+def test_shard_ids_file_restricts_the_job_corpus(db, tmp_path, monkeypatch, capsys, job):
+    import argparse
+
+    from app.db import SessionLocal
+
+    if job == "grill":
+        _seed_grill(db, 3)
+        assert len(cal._load_grill_rows(db)) == 3
+        keys, handler = ["prd_g0", "prd_g2"], _grill_handler()
+    else:
+        _seed_three_tier_rows(db)
+        assert len(cal._load_tier_rows(db)) == 3
+        keys, handler = ["at0", "at_x"], _tier_handler()
+    ids = tmp_path / "ids.txt"
+    ids.write_text("\n".join(keys) + "\n")
+
+    monkeypatch.setattr(cal, "_get_session", SessionLocal)
+    monkeypatch.setattr(cal, "_cheap_adapter_model", lambda db, p: "claude:sonnet")
+    args = argparse.Namespace(job=job, project=None, max_shards=0, export=None,
+                              shard_ids_file=str(ids), endpoint="http://fake", api_key="",
+                              json=True)
+    assert cal._run_job(args, ["h"], _fake_head(handler)) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["corpus"] == 2
+    assert out["heads"][0]["n_rows"] == 2
