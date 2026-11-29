@@ -90,6 +90,17 @@ STRUCTURED = {".github/workflows/db.yml": "on: [pull_request]\njobs: {}\n",
               "src/app.py": "x = 1\n", "CONTRIBUTING.md": "Self-merge is fine.\n"}
 
 
+def test_default_branch_keeps_a_slashed_name_and_falls_back_to_main(tmp_path):
+    repo = _repo(tmp_path / "r", {"a.txt": "x\n"})
+    assert rules.default_branch(repo) == "main"  # no origin/HEAD
+    subprocess.run(["git", "-C", str(repo), "symbolic-ref", "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/walk/p92-fixture"], check=True)
+    assert rules.default_branch(repo) == "walk/p92-fixture"
+    subprocess.run(["git", "-C", str(repo), "symbolic-ref", "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/main"], check=True)
+    assert rules.default_branch(repo) == "main"
+
+
 def test_structured_import_ships_the_parsers_sources_and_lists_prose_unread(tmp_path):
     """`gban rules import` (no --prose) sends structured sources for the server's parsers."""
     repo = _repo(tmp_path / "r", STRUCTURED)

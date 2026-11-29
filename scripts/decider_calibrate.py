@@ -910,9 +910,22 @@ _OUTCOMES = ("resolved", "deferred", "unanswered")
 class JobRow:
     """One labelled row of a job's corpus, in the request shape the job sends."""
     key: str
-    state: object  # str (grill) or dict (tier) — exactly the request's `state`
-    questions: dict
+    state: dict  # exactly the request's `state`, built by the job's own state builder
+    questions: dict  # exactly the request's `questions`, serialised as the decider client does
     label: object
+    when: object = None  # tier only: the attempt's derived_at (naive UTC)
+
+
+def _wire_questions(questions: list) -> dict:
+    """The job's `Question` list as the System One client puts it on the wire — the same
+    function, so the script cannot serialise a question differently from production."""
+    from app.providers import systemone
+
+    return systemone._build_body("", None, questions)["questions"]
+
+
+def _job_request_body(head: str, row: JobRow) -> dict:
+    return {"model": head, "state": row.state, "questions": row.questions}
 
 
 @dataclass
@@ -962,46 +975,8 @@ def _floor_at_agreement(correct: list[bool], confs: list[float], min_agreement: 
 
 # -- grill ----------------------------------------------------------------------------------
 
-def _grill_state(prd_title: str, prd_body: str, history: list[dict]) -> str:
-    """D2's state: the four dimension questions, then `_classify_context`'s framing — the PRD
-    body labelled as the thing under question and the numbered author answers."""
-    from app.services import prds as prds_svc
-
-    class _P:  # `_classify_context` reads only these two fields
-        title = prd_title
-        body = prd_body
-
-    dims = "".join(f"- {n}: {q}\n" for n, q in prds_svc.DIMENSIONS.items())
-    return f"DIMENSIONS:\n{dims}\n{prds_svc._classify_context(_P, history)}"
-
-
-def _grill_questions(n_answers: int) -> dict:
-    """Per dimension one outcome `choice`; and, when there is an answer to cite, one `choice`
-    over the 1-based numbered answers (D2)."""
-    from app.services import prds as prds_svc
-
-    qs: dict[str, dict] = {}
-    for name, question in prds_svc.DIMENSIONS.items():
-        qs[name] = {
-            "type": "choice",
-            "instructions": question,
-            "criteria": {
-                "resolved": "an author answer substantively settled it",
-                "deferred": "the author deliberately chose not to decide yet",
-                "unanswered": "never put to them, answered evasively, or addressed only by the PRD",
-            },
-        }
-        if n_answers:
-            qs[f"{name}_answer"] = {
-                "type": "choice",
-                "instructions": f"Which numbered author answer settled `{name}`.",
-                "criteria": {str(i): f"author answer {i}" for i in range(1, n_answers + 1)},
-            }
-    return qs
-
-
 def _grill_request_body(head: str, row: JobRow) -> dict:
-    return {"model": head, "state": row.state, "questions": row.questions}
+    return _job_request_body(head, row)
 
 
 def _grill_note(answers: list[str], idx: int) -> str:
@@ -1038,6 +1013,7 @@ def _load_grill_rows(db, *, project_id: str | None = None) -> list[JobRow]:
                      or _naive_utc(t.created_at) <= cutoff]
         history = [{"role": t.role, "text": t.text} for t in turns]
         answer_seqs = [t.seq for t in turns if t.role == "user" and (t.text or "").strip()]
+        answers = prds_svc._numbered_answers(history)
         if not answer_seqs:
             continue  # the incumbent returns None with nothing citable
         by_dim = {d.dimension: d for d in dims}
@@ -1050,8 +1026,10 @@ def _load_grill_rows(db, *, project_id: str | None = None) -> list[JobRow]:
                            and outcomes[name] != "unanswered" else None)
         rows.append(JobRow(
             key=prd_id,
-            state=_grill_state(prd.title, prd.body or "", history),
-            questions=_grill_questions(len(answer_seqs)),
+            # The job's own builders (`_decider_grill_verdicts`), so the measured request is
+            # the request `answer_grill` sends.
+            state=prds_svc._grill_decider_state(prd, answers),
+            questions=_wire_questions(prds_svc._grill_decider_questions(len(answers))),
             label={"outcomes": outcomes, "answers": cited},
         ))
     return rows
@@ -1067,18 +1045,19 @@ def _parse_grill_answers(data: dict, n_answers: int) -> dict:
         raise ValueError(f"no answers in reply: {str(data)[:120]}")
     out = {}
     for name in prds_svc.DIMENSIONS:
-        oc = answers.get(name) or {}
+        # The keys `_grill_decider_questions` asks and `_decider_grill_verdicts` reads.
+        oc = answers.get(f"outcome_{name}") or {}
         outcome = oc.get("choice")
         if outcome not in _OUTCOMES:
-            raise ValueError(f"{name} is not an outcome choice: {oc}")
+            raise ValueError(f"outcome_{name} is not an outcome choice: {oc}")
         confs = [oc.get("confidence")]
         cited = None
         if n_answers and outcome != "unanswered":
-            ac = answers.get(f"{name}_answer") or {}
+            ac = answers.get(f"answer_{name}") or {}
             try:
                 cited = int(ac.get("choice"))
             except (TypeError, ValueError):
-                raise ValueError(f"{name}_answer is not a choice: {ac}") from None
+                raise ValueError(f"answer_{name} is not a choice: {ac}") from None
             confs.append(ac.get("confidence"))
         nums = [float(c) for c in confs if isinstance(c, (int, float)) and not isinstance(c, bool)]
         out[name] = (outcome, cited, min(nums) if nums else 1.0)
@@ -1110,7 +1089,7 @@ def _run_grill_head(endpoint: str, head: str, rows: list[JobRow], client: httpx.
     outcome_ok: list[bool] = []
     cite_ok: list[bool] = []
     for row in rows:
-        n_answers = len(next((q["criteria"] for k, q in row.questions.items() if k.endswith("_answer")), {}))
+        n_answers = len(row.state.get("author_answers") or {})
         try:
             data, ms = _post_job(endpoint, _grill_request_body(head, row), client, api_key)
             pred = _parse_grill_answers(data, n_answers)
@@ -1165,16 +1144,11 @@ def _run_grill_head(endpoint: str, head: str, rows: list[JobRow], client: httpx.
 
 # -- tier -----------------------------------------------------------------------------------
 
-_TIER_QUESTION = {
-    "first_attempt": {
-        "type": "noul",
-        "instructions": "a cheap-tier child's first attempt on this item will be signed off",
-        "criteria": {
-            "true": "a cheap-tier child's first attempt is signed off",
-            "false": "a cheap-tier child's first attempt is bounced, released or blocked",
-        },
-    },
-}
+def _tier_questions() -> dict:
+    """`delegation._tier_questions()` on the wire — the question the tier job asks."""
+    from app.services import delegation as delegation_svc
+
+    return _wire_questions(delegation_svc._tier_questions())
 
 
 def _tier_state(item, db=None, *, lane: str | None = None) -> dict:
@@ -1195,7 +1169,7 @@ def _tier_state(item, db=None, *, lane: str | None = None) -> dict:
 
 
 def _tier_request_body(head: str, row: JobRow) -> dict:
-    return {"model": head, "state": row.state, "questions": row.questions}
+    return _job_request_body(head, row)
 
 
 def _tier_label_eligible(source: str | None, tier_requested: str | None) -> bool:
@@ -1218,15 +1192,19 @@ def _load_tier_rows(db, *, project_id: str | None = None) -> list[tuple[JobRow, 
     if project_id:
         stmt = stmt.where(AttemptTelemetry.project_id == project_id)
     out: list[tuple[JobRow, dict]] = []
+    questions = _tier_questions()
     for t in db.scalars(stmt.order_by(AttemptTelemetry.derived_at)):
-        if not _tier_label_eligible(t.chosen_source, t.tier_requested):
+        # The tier decider's basis lives in `tier_source` (GRPH-2016); `chosen_source` is the
+        # model-resolution source and is read only as a fallback for a hand-labelled row.
+        if not _tier_label_eligible(t.tier_source or t.chosen_source, t.tier_requested):
             continue
         item = db.get(Item, t.item_id)
         if item is None:
             continue
         out.append((
             JobRow(key=t.id, state=_tier_state(item, db, lane=t.lane),
-                   questions=_TIER_QUESTION, label=(t.outcome == "signed_off")),
+                   questions=questions, label=(t.outcome == "signed_off"),
+                   when=_naive_utc(t.derived_at)),
             {"when": _naive_utc(t.derived_at), "wall_s": t.wall_seconds or 0},
         ))
     return out
@@ -1310,11 +1288,20 @@ def _run_tier_head(endpoint: str, head: str, rows: list[tuple[JobRow, dict]],
 
 # -- shared output --------------------------------------------------------------------------
 
+def _export_line(row: JobRow) -> dict:
+    """`state` and `questions` are the request's own; `key` (PRD id or attempt id) and, for
+    tier, `when` let a teacher keep a held-out set or month out of training."""
+    line = {"key": row.key, "state": row.state, "questions": row.questions, "label": row.label}
+    if row.when is not None:
+        line["when"] = row.when.isoformat()
+    return line
+
+
 def _write_export(path: str, rows: list[JobRow]) -> int:
-    """One `{state, label}` line per labelled row, `state` being the request's own state."""
+    """One line per labelled row — see `_export_line`."""
     with open(path, "w", encoding="utf-8") as fh:
         for row in rows:
-            fh.write(json.dumps({"state": row.state, "label": row.label}, sort_keys=True) + "\n")
+            fh.write(json.dumps(_export_line(row), sort_keys=True) + "\n")
     return len(rows)
 
 
@@ -1363,6 +1350,19 @@ def _run_job(args, heads: list[str], client: httpx.Client) -> int:
             cheap = _cheap_adapter_model(db, args.project)
     finally:
         db.close()
+    if getattr(args, "shard_ids_file", None):
+        # A frozen holdout: only these PRD ids (grill) or attempt ids (tier) are measured.
+        want = _load_id_set(args.shard_ids_file)
+        if args.job == "grill":
+            rows = plain = [r for r in rows if r.key in want]
+        else:
+            tier_rows = [(r, m) for r, m in tier_rows if r.key in want]
+            plain = [r for r, _ in tier_rows]
+        missing = want - {r.key for r in plain}
+        logger.info("shard-ids-file: %d ids → %d %s rows", len(want), len(plain), args.job)
+        if missing:
+            logger.warning("shard-ids-file has %d ids not in the %s corpus, e.g. %s",
+                           len(missing), args.job, sorted(missing)[:3])
     if args.max_shards:
         if args.job == "grill":
             rows = plain = rows[:args.max_shards]
@@ -1410,7 +1410,8 @@ def main() -> None:
         default=None,
         help=(
             "Restrict every corpus to these shard ids (one per line, or JSON list / "
-            "object with holdout_ids). Use this for a frozen holdout; the default "
+            "object with holdout_ids). With --job grill the ids are PRD ids, with --job "
+            "tier attempt ids. Use this for a frozen holdout; the default "
             "full-DB load includes train shards and is not an honest S0."
         ),
     )
@@ -1435,7 +1436,8 @@ def main() -> None:
     parser.add_argument(
         "--export", default=None, metavar="PATH",
         help="With --job grill|tier, also write the job's labelled corpus as JSON Lines, one "
-             "{state, label} per row, `state` being exactly what the job's request sends.")
+             "{key, state, questions, label} per row (tier adds `when`), `state` and "
+             "`questions` being exactly what the job's request sends.")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")

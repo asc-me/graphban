@@ -2159,8 +2159,10 @@ def test_a_plain_word_places_no_file_through_a_test_that_uses_it():
         assert prd_svc._resolve_named_things(nodes, f"A `{word}`.", edges) == [], word
     # Two same-named files in different trees: the bare word does not say which.
     assert prd_svc._resolve_named_things(nodes, "On `heartbeat`.", edges) == []
-    # A single file of that name is still that file.
-    out = prd_svc._resolve_named_things(nodes, "Change `alerts`.", edges)
+    # A single file of that name is that file only when its directory is named too
+    # (GRPH-2028): on its own the word is still English.
+    assert prd_svc._resolve_named_things(nodes, "Change `alerts`.", edges) == []
+    out = prd_svc._resolve_named_things(nodes, "Change the `alerts` service.", edges)
     assert [p for _o, p, _e, _c in out] == ["backend/app/services/alerts.py"]
 
 
@@ -2700,3 +2702,68 @@ def test_an_s1_lead_is_s1s_even_when_s2s_prose_names_it():
     body = _P104R_BODY.replace("- **S2:** a declined", f"- {clause}\n- **S2:** a declined")
     by, _un = prd_svc.assign_acceptance(body, _P104R_TITLES, bodies)
     assert _owner_of(by, "**S1:** deciding") == [_P104_S1_T]
+
+
+_P106_SHAPE = """\
+# Settings
+
+## Settings UI
+The AI settings page lists each provider with its model and lets a person change the
+default model for the project.
+
+**Setup wizard (rebaseline, scope-change).** A first-run wizard walks a new project
+through picking a provider.
+- The wizard asks for the provider and stores the chosen provider.
+- The wizard can be skipped and resumed later from the settings page.
+
+## Acceptance
+- The AI settings page lists each provider with its default model
+- The setup wizard stores the chosen provider
+- The setup wizard can be skipped and resumed later
+"""
+
+
+def _settings_ui(client, auth, body):
+    prd = client.post("/api/prds", json={"title": "Settings", "body": body},
+                      headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return {p["section"]: p for p in dry["proposals"]}["Settings UI"]
+
+
+def test_a_lead_plus_one_bold_piece_splits_into_two(client, auth):
+    """GRPH-2029: P106's lead paragraph is a piece, not framing on the one bold piece."""
+    ui = _settings_ui(client, auth, _P106_SHAPE)
+    assert ui["oversized_reason"] == "acceptance_clauses 3 > 2"
+    assert ui["split_refused"] == ""
+    by = {s["heading"]: s for s in ui["sub_items"]}
+    assert set(by) == {"lead", "Setup wizard (rebaseline, scope-change)"}
+    assert by["lead"]["acceptance"] == [
+        "The AI settings page lists each provider with its default model"]
+    assert by["Setup wizard (rebaseline, scope-change)"]["acceptance"] == [
+        "The setup wizard stores the chosen provider",
+        "The setup wizard can be skipped and resumed later",
+    ]
+    assert "AI settings page" in by["lead"]["description"]
+    assert "AI settings page" not in by["Setup wizard (rebaseline, scope-change)"][
+        "description"].split("## Acceptance")[0]
+
+
+def test_one_bold_piece_and_no_lead_is_refused_without_denying_the_piece(client, auth):
+    """Nothing to split the one piece from: refused, but never as "no bold piece"."""
+    body = _P106_SHAPE.replace(
+        "The AI settings page lists each provider with its model and lets a person change the\n"
+        "default model for the project.\n\n", "")
+    ui = _settings_ui(client, auth, body)
+    assert ui["sub_items"] == []
+    assert "acceptance_clauses 3 > 2" in ui["split_refused"]
+    assert "no sub-heading or bold piece" not in ui["split_refused"]
+    assert "only one piece ('Setup wizard (rebaseline, scope-change)')" in ui["split_refused"]
+
+
+def test_split_pieces_keeps_the_lead_as_framing_beside_two_pieces():
+    groups = [("", "lead"), ("A", "a"), ("B", "b")]
+    assert prd_svc.split_pieces(groups) == ("lead", [("A", "a"), ("B", "b")])
+    assert prd_svc.split_pieces([("", "lead"), ("A", "a")]) == (
+        "", [("lead", "lead"), ("A", "a")])
+    assert prd_svc.split_pieces([("A", "a")]) == ("", [("A", "a")])
+    assert prd_svc.split_pieces([("", "only")]) == ("only", [])
