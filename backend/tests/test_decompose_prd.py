@@ -2817,3 +2817,152 @@ def test_anaphoric_openings_route_as_their_antecedent_and_others_as_themselves()
     # A first clause has nothing to refer back to and routes as itself.
     lone = prd_svc.acceptance_routes("## Acceptance\n- The same for the Grok CLI.\n")
     assert lone[0][2] == "The same for the Grok CLI."
+
+
+# GRPH-2034: the real GRPH-P106 v1.2 (body_hash 8cf94283927532db), verbatim. "the bridge" is
+# this PRD's ordinary noun for a component, and "Scope and decisions" is a D1–D7 list that
+# echoes every clause.
+_P106_REAL = """\
+## Problem
+
+Graphban's built-in AI (grill grading and classification, digests, lesson extraction, memory adjudication, the in-app assistant) runs only through `build_chat` / `build_extractor` (`backend/app/providers/__init__.py`): stub, Ollama, Anthropic, or an OpenAI-compatible endpoint. A developer running Graphban on their laptop who already has Claude Code or the Grok CLI installed and signed in must still supply an API key or run Ollama, or every AI feature falls back to the stub.
+
+Half the plumbing exists. `gban setup` / `gban doctor` already detect `claude`, `grok` and `codex` on PATH (`cli/src/gban/machine.py` `_harnesses`) and post them to the server as the machine report (`machines.harnesses`). Nothing reads that list to offer an AI provider. And the server runs inside a Docker container, so it cannot run a binary installed on the host.
+
+## Goal
+
+On a laptop install where a supported harness is installed and signed in, Graphban offers that harness as an AI provider with no API key and no Ollama, and the built-in AI features work through it.
+
+## Scope and decisions
+
+- **D1 — Laptop-local only.** The feature is for a Graphban server and a harness on the same machine. A shared machine (a team box such as ubuntu-srv) is assumed to have no local harness, so it never offers this provider. The harness's subscription is used only by the person whose laptop it is, which keeps this ordinary individual use of their own CLI.
+- **D2 — A host-side bridge, not exec from the container.** `gban harness serve` runs on the host and exposes the harness to the server. The server never gets a host shell.
+- **D3 — The bridge speaks the protocol the server already has.** It serves an OpenAI-compatible chat endpoint, so the server needs one new credential kind, not a new adapter protocol.
+- **D4 — One-shot, no tools.** Each request runs the harness once in print mode (for example `claude -p --output-format json`) with tools disabled and no repo access. The harness answers text; it does not act.
+- **D5 — Detected, then offered, never switched on silently.** A detected harness appears as an option in AI settings. A person chooses it. Detection alone changes no project's provider.
+- **D6 — Supported harnesses in v1: Claude Code and the Grok CLI only.** Codex is out of v1: it stays detected and reported in the machine report, but is never offered as a provider (decided in the grill).
+- **D7 — The in-app assistant is not offered the harness in v1.** A cold harness call takes seconds, which makes streaming chat feel broken, so the assistant role keeps whatever provider it has today and the harness is not a choice for it. The harness serves the non-streaming roles: grading, classification, digests, extraction and memory adjudication (decided in the grill).
+
+## Detection
+
+The machine report already carries `harnesses` (`cli/src/gban/machine.py` sends it; `backend/app/routers/machines.py` receives it). Extend it to say, per harness, whether it is installed, its version, and whether it can answer (a cheap probe through the bridge, not just `which`). The server shows a harness as available only when a reporting machine is the same host as the server and its bridge answers the probe. "Installed but not signed in" is reported as that, not as available.
+
+Sign-in state is known only from a probe through a running bridge. When the bridge is down, the state shown (in AI settings and in the wizard) is "bridge not running", with the command that starts it, never a remembered "not signed in" from an earlier probe. The person's next action is always the one the current state names: start the bridge first, then sign in if the probe then says so.
+
+The probe result is cached for about 60 seconds, for display only. A real request never waits on a probe; the request itself is the check. Grading and digests run in the background, so a slow or cold harness call adds no new waiting state to the UI.
+
+## Bridge
+
+`gban harness serve` lives in `cli/src/gban/harness.py`. It has three parts.
+
+**Service and binding.** It installs as a background service the same way as the code map service (launchd / systemd). It binds to loopback and the Docker host gateway only, never a public interface: on Docker Desktop (macOS, Windows) `host.docker.internal` already reaches the host's loopback, so the bridge binds loopback only; on Linux it binds loopback plus the Docker bridge address, which is host-only. It never binds `0.0.0.0` or a LAN or Wi-Fi interface, and refuses to start if configured to. It listens on a fixed default port chosen not to clash with the ports `docker-compose.yml` publishes, overridable by config; if the port is already taken (a stale instance or another process), it exits with an error naming the port and the process holding it, and never moves to another port on its own. It re-resolves the Docker host gateway address each time it starts, and runs under a service that restarts it when it cannot bind, so a Docker restart or an interface change (common on Linux) recovers without a person.
+
+**Token and doctor.** It requires a per-bridge token, minted at install and handed to the server as the credential's key; a request without it is refused before any harness runs. A port a person forwards to the internet by hand is still guarded by that token. `gban doctor` (`cli/src/gban/doctor.py`) checks the bridge through a token-authenticated health call on its port, not by process presence alone, so another process on the port reads as "port taken by something else", not as a running bridge; and it warns when the bridge is reachable from outside the machine.
+
+**Request handling.** Each harness has its own small adapter behind one interface: build the argv, parse the output, classify the error. The system prompt goes through the harness's own system-prompt flag where it has one, else it is prepended to the prompt; binary discovery reuses gbfleet's existing adapters. The bridge runs one request at a time per harness, with a per-request timeout of 120 seconds by default (configurable); the server's call timeout for this provider sits above it, so the bridge's typed timeout error is the one a person sees. It returns a provider error (not an empty answer) on timeout, a non-zero exit, a sign-in prompt, or a usage limit. It is stateless: each request is a fresh one-shot harness run (D4); no session, conversation or context window is carried from one request to the next, and the server sends the full message list every time. It maps the OpenAI-compatible request (system + messages, JSON-mode hint) to the harness's print-mode prompt, and its JSON output back to a chat completion, including token usage when the harness reports it. Usage is for the metering display only (no billing, since it is a local subscription); when the harness does not report usage, the completion's `usage` is absent and the meter records the call as unreported, never zeros and never a character-count estimate.
+
+## Server provider
+
+A new credential kind `local_harness`: its `base_url` is the bridge via `host.docker.internal`, its model is the harness (Claude Code or the Grok CLI), and its key is the bridge token. `build_chat` and `build_extractor` in `backend/app/providers/__init__.py` construct it, and it resolves through the existing credential and `chat_roles` paths in `backend/app/services/platform.py`, so a person can point some roles (grading, digests, extraction) at the harness and leave others on another provider. The assistant role is never offered it (D7). Usage is metered as a local subscription, not API spend (`backend/app/providers/llm_meter.py`).
+
+## Settings UI
+
+The AI settings page lists detected harnesses with their state (available / not signed in / bridge not running) and an action to use one. When the bridge is not running, it names the command that starts it.
+
+**Setup wizard (rebaseline, scope-change).** The new-project wizard's Model step (`web/src/features/onboarding/NewProjectWizard.tsx`, today Offline · stub / Local · Ollama / Cloud · Claude API key) gains one choice per detected harness, for example "Local · Claude Code" and "Local · Grok". It reads the same detection the settings page reads:
+- an available harness is a selectable choice, and choosing it stores a `local_harness` credential through the same credential writer the Ollama and Claude choices use;
+- an installed harness that is not signed in, or whose bridge is not running, is shown but not selectable, with the reason and the command that fixes it;
+- when no harness is detected (any shared machine, per D1), the step shows no harness choice at all, and the existing three choices are unchanged;
+- the wizard never preselects a harness (D5): the default choice stays what it is today.
+
+## Failure modes
+
+- The bridge stops, has not started yet, or the laptop sleeps: calls fail as unreachable and the role falls back the way any unreachable credential does. They never return a silent stub answer. The bridge never resolves `host.docker.internal` itself (the server container does), so starting the server before the bridge needs no retry logic in the bridge: calls are unreachable until it is up, and the next call after that succeeds.
+- A usage limit is hit: reported as a usage limit, distinct from a broken bridge.
+- **Error classification (decided in the grill).** Each supported harness has its own error classifier in the bridge, pinned by fixtures captured from that CLI's real output (exit code, stderr, JSON error fields). It reuses gbfleet's existing usage-limit detection (VendorLimit) rather than a second copy. The classes are: usage limit, not signed in, timeout, and harness error. Anything the classifier does not recognise is a generic harness error. It is never guessed to be a usage limit.
+- **Not signed in is only what a fixture proves.** "Not signed in" is reported only when the output matches a captured sign-in fixture for that harness. A harness that hangs is a timeout. A generic 401/403 or network error the fixtures do not match is a harness error. The bridge never infers "not signed in" from a hang or an unrecognised error.
+- **Output that is not a text answer (decided in the grill).** Harness output the bridge cannot map to a text completion (missing content, non-string content, a tool-call shape despite D4) is a harness error. The bridge never coerces it into something that looks like an answer. Output with a text answer is a success even when other fields are missing: `usage` is then absent (see Bridge), and `finish_reason` is set by the bridge, since every call is one-shot.
+- **Busy bridge (decided in the grill).** The bridge holds a short queue per harness (about 4 requests). A request beyond that is refused with a 503 busy reply. The server treats busy as a retryable, temporary unavailability, the same as other providers' transient errors; it does not fall back to the stub on busy.
+- **An exposed port (decided in the grill).** The bridge adds no separate rate limit. A request without the token is refused before any harness runs, and the per-harness queue already bounds authenticated load. `gban doctor` warns about external reachability.
+- Latency: a cold harness call takes seconds. That is acceptable for grading, digests and extraction; the streaming assistant does not use the harness in v1 (D7).
+
+## Out of scope
+
+- A server on another machine using a laptop's harness (the box would depend on a laptop that sleeps).
+- Sharing one person's harness across an org, or storing any harness credentials or session tokens. The bridge uses the harness's own sign-in; Graphban never reads or stores it.
+- Embeddings: harnesses do not provide them. Embedding stays on its current provider.
+- Using the harness for fleet builds (gbfleet already does that).
+
+## Acceptance
+
+- On a laptop with Claude Code signed in, after `gban setup` and `gban harness serve`, AI settings lists Claude Code as available, and choosing it makes a grill answer get graded with `graded: true` and no API key or Ollama configured.
+- On a laptop with the Grok CLI signed in, AI settings lists the Grok CLI as available, and choosing it makes a grill answer get graded with `graded: true`.
+- With the bridge stopped, grading reports the provider as unreachable rather than a stub verdict.
+- A harness installed but not signed in shows as not signed in and cannot be chosen.
+- A server whose reporting machines are not its own host offers no harness provider.
+- The bridge refuses a request without its token and does not listen on a non-loopback, non-gateway interface.
+- With another process holding the bridge's port, the bridge exits naming the port and that process, and `gban doctor` reports the port as taken by something else, not as a running bridge.
+- A grading call through the bridge returns the harness's text as the completion, with usage when the harness reports it and no usage field when it does not.
+- Captured usage-limit output from each harness is reported as a usage limit; output no fixture recognises (including a hang, a generic 401, or output with no text answer) is reported as a timeout or harness error, never as a usage limit or not signed in.
+- With a harness's queue full, a further request gets a 503 busy reply, and the server retries it rather than returning a stub answer.
+- On a laptop with Claude Code available, the setup wizard's Model step offers "Local · Claude Code"; finishing the wizard with it creates a project whose grill grading runs through the harness.
+- With the bridge stopped, the wizard choice is visible, not selectable, and names `gban harness serve`.
+- On a server with no detected harness, the wizard's Model step shows exactly the three choices it shows today, with the same default.
+"""
+_P106_REAL_TITLES = ["Scope and decisions", "Detection", "Bridge", "Server provider",
+                     "Settings UI", "Failure modes"]
+_P106_WIZARD = ("With the bridge stopped, the wizard choice is visible, not selectable, "
+                "and names `gban harness serve`.")
+_P106_GROK = ("On a laptop with the Grok CLI signed in, AI settings lists the Grok CLI as "
+              "available, and choosing it makes a grill answer get graded with `graded: true`.")
+
+
+def _p106_routes():
+    bodies = prd_svc.section_bodies(_P106_REAL)
+    combined, _level, _pieces, unassigned, unfiled = prd_svc.claim_subheading_clauses(
+        _P106_REAL, _P106_REAL_TITLES, bodies)
+    assert unassigned == [] and unfiled == []
+    return {c: t for t, cs in combined.items() for c in cs}
+
+
+def test_p106_a_title_named_only_in_the_precondition_does_not_claim_the_clause():
+    owner = _p106_routes()
+    assert owner[_P106_WIZARD] == "Settings UI"
+    bodies = prd_svc.section_bodies(_P106_REAL)
+    assert prd_svc._clause_section(_P106_WIZARD, "", _P106_REAL_TITLES, bodies) == "Settings UI"
+    # Without prose to weigh, the named title is still the only evidence.
+    assert prd_svc._clause_section(_P106_WIZARD, "", _P106_REAL_TITLES) == "Bridge"
+
+
+def test_p106_a_clause_that_tests_the_bridge_still_routes_to_the_bridge():
+    owner = _p106_routes()
+    refuses = next(c for c in owner if c.startswith("The bridge refuses a request"))
+    holding = next(c for c in owner if c.startswith("With another process holding"))
+    through = next(c for c in owner if c.startswith("A grading call through the bridge"))
+    assert owner[refuses] == owner[holding] == owner[through] == "Bridge"
+
+
+def test_p106_a_decisions_list_does_not_win_a_clause_on_prose_overlap():
+    owner = _p106_routes()
+    claude = next(c for c in owner if c.startswith("On a laptop with Claude Code signed in"))
+    assert owner[_P106_GROK] == owner[claude] == "Settings UI"
+    assert "Scope and decisions" not in owner.values()
+    bodies = prd_svc.section_bodies(_P106_REAL)
+    assert prd_svc._is_decisions_list(bodies["Scope and decisions"])
+    assert not prd_svc._is_decisions_list(bodies["Settings UI"])
+    # A decisions list still owns a clause no built section covers.
+    small = prd_svc.section_bodies(
+        "## Scope and decisions\n- **D6 — Codex is out of v1.** It stays detected.\n\n"
+        "## Settings UI\nThe AI settings page lists harnesses.\n")
+    assert prd_svc._body_cover("Codex stays detected and is out of v1.",
+                               ["Scope and decisions", "Settings UI"], small) == (
+        "Scope and decisions")
+
+
+def test_p106_settings_ui_splits_into_its_lead_and_the_setup_wizard(client, auth):
+    ui = _settings_ui(client, auth, _P106_REAL)
+    assert ui["split_refused"] == ""
+    by = {s["heading"]: s["acceptance"] for s in ui["sub_items"]}
+    assert set(by) == {"lead", "Setup wizard (rebaseline, scope-change)"}
+    assert _P106_GROK in by["lead"]
+    assert _P106_WIZARD in by["Setup wizard (rebaseline, scope-change)"]

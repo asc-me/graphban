@@ -4655,6 +4655,13 @@ def _body_cover(clause: str, titles: list[str], bodies: dict[str, str]) -> str |
         return None
     texts = {t: _content_tokens(f"{t}\n{bodies.get(t, '')}", prose_only=True) for t in titles}
     scored = sorted(((len(want & set(texts[t])) / len(want), t) for t in titles), reverse=True)
+    # A decisions list restates the whole PRD in brief, so it echoes every clause; the
+    # section that specifies the surface the clause tests is the owner whenever one
+    # clears the floor. On P106 D5 and D6 outscored Settings UI for "AI settings lists
+    # the Grok CLI as available" (GRPH-2034).
+    built = [(ratio, t) for ratio, t in scored if not _is_decisions_list(bodies.get(t, ""))]
+    if built and built[0][0] >= _BODY_COVER_FLOOR:
+        scored = built
     best = scored[0]
     if best[0] < _BODY_COVER_FLOOR:
         return None
@@ -4667,9 +4674,59 @@ def _body_cover(clause: str, titles: list[str], bodies: dict[str, str]) -> str |
     # and "read access" (GRPH-2003). Still tied is still undecided.
     pairs = _pairs(_content_tokens(clause))
     ranked = sorted(((len(pairs & _pairs(texts[t])), t) for t in tied), reverse=True)
-    if ranked[0][0] == 0 or ranked[0][0] == ranked[1][0]:
+    if ranked[0][0] == 0:
         return None
-    return ranked[0][1]
+    if ranked[0][0] != ranked[1][0]:
+        return ranked[0][1]
+    # Still tied on phrases: the clause's subject — its opening pair once any condition
+    # is read off — says what it tests. P106's "On a laptop with the Grok CLI signed in,
+    # AI settings lists the Grok CLI…" ties the AI settings lead and the Setup wizard on
+    # words and phrases; only the lead says "AI settings" (GRPH-2034).
+    lead = _PRECONDITION.match(clause)
+    subject = _content_tokens(clause[lead.end():] if lead else clause)[:2]
+    top = [t for n, t in ranked if n == ranked[0][0]]
+    owners = [t for t in top if len(subject) == 2 and tuple(subject) in _pairs(texts[t])]
+    return owners[0] if len(owners) == 1 else None
+
+
+#: A clause's opening condition: "With the bridge stopped, ", "On a laptop with X signed
+#: in, after `gban setup`, ". Chained leads are one precondition.
+_PRECONDITION = re.compile(
+    r"^\s*(?:(?:with|without|when|whenever|if|once|after|before|while|on|given|unless)"
+    r"\b[^,;:]*,\s*)+", re.IGNORECASE)
+
+#: A decision bullet: "- **D5 — Detected, then offered.**".
+_DECISION_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\*\*D-?\d+\b")
+_LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+
+
+def _is_decisions_list(body: str) -> bool:
+    """Whether a section is nothing but bold `Dn —` decision bullets.
+
+    Such a section records what was decided across the PRD; it builds nothing itself, so
+    prose overlap with it is not ownership (GRPH-2034)."""
+    lines = [line for line in (body or "").splitlines() if line.strip()]
+    items = [line for line in lines if _LIST_ITEM.match(line)]
+    if not items or not all(_DECISION_ITEM.match(line) for line in items):
+        return False
+    # Continuation lines are indented under their bullet; any other prose is a section
+    # that says something of its own.
+    return all(line in items or line[:1].isspace() for line in lines)
+
+
+def _after_precondition(clause: str, title: str) -> str | None:
+    """The clause past its opening condition, when `title` is named only in that condition.
+
+    None when the clause has no such opening, or names `title` past it too: "With another
+    process holding the bridge's port, the bridge exits…" is still the Bridge's."""
+    pat = _clause_title_pattern(title)
+    lead = _PRECONDITION.match(clause or "")
+    if pat is None or lead is None:
+        return None
+    rest = clause[lead.end():]
+    if not pat.search(lead.group(0)) or pat.search(rest) or not rest.strip():
+        return None
+    return rest
 
 
 def _clause_section(clause: str, group: str, titles: list[str],
@@ -4703,6 +4760,13 @@ def _clause_section(clause: str, group: str, titles: list[str],
         return named(group)[0] or named(clause)[0]
     hit, ratio = named(clause)
     if hit is not None and ratio >= 1.0:
+        if bodies is not None:
+            # The title is only the clause's precondition ("With the bridge stopped, the
+            # wizard choice is visible…"): what follows is what the clause tests, and the
+            # section whose prose specifies that owns it (GRPH-2034).
+            rest = _after_precondition(clause, hit)
+            if rest is not None:
+                return _body_cover(rest, titles, bodies) or hit
         return hit
     if bodies is None:
         return hit
