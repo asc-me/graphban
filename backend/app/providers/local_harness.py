@@ -15,8 +15,13 @@ It is NOT the generic OpenAI-compat adapter, for three reasons the bridge forces
 - **Typed bridge errors.** A usage limit, a sign-in prompt, a timeout and a broken harness
   are each a distinct `error.type`; each surfaces under its own name, never as an empty
   answer and never as a stub verdict.
+- **Busy is retried.** A bridge whose per-harness queue is full answers 503 `busy`; the
+  adapter waits and tries again, and a bridge still busy after that is a retryable
+  unavailability, the same as another provider's transient 503 — never a stub answer.
 """
 from __future__ import annotations
+
+import time
 
 import httpx
 
@@ -32,6 +37,35 @@ BRIDGE_TIMEOUT = 120.0
 #: Seconds the server waits beyond the bridge's timeout, so the bridge's typed error wins.
 _MARGIN = 30.0
 
+#: A busy bridge (its per-harness queue is full, GRPH-2059) is a temporary unavailability:
+#: the call is retried this many times in all, waiting the bridge's `Retry-After` (capped)
+#: between tries. Still busy after that, it raises a RETRYABLE error (503) — failover may
+#: try another credential — and never falls back to a stub answer.
+BUSY_ATTEMPTS = 3
+BUSY_MAX_WAIT = 10.0
+BUSY_DEFAULT_WAIT = 2.0
+#: Patched in tests; the wait between busy retries.
+_sleep = time.sleep
+
+
+def _busy_wait(response: httpx.Response) -> float:
+    try:
+        wait = float(response.headers.get("Retry-After") or BUSY_DEFAULT_WAIT)
+    except ValueError:
+        wait = BUSY_DEFAULT_WAIT
+    return min(max(wait, 0.0), BUSY_MAX_WAIT)
+
+
+def _is_busy(response: httpx.Response) -> bool:
+    if response.status_code != 503:
+        return False
+    try:
+        err = (response.json() or {}).get("error") or {}
+    except ValueError:
+        return False
+    return isinstance(err, dict) and err.get("type") == "busy"
+
+
 #: What a person reads for each typed bridge error.
 _ERROR_TEXT = {
     "usage_limit": "hit its usage limit",
@@ -46,6 +80,8 @@ _HINTS = {
     "usage_limit": "the harness's own subscription limit was reached; it resets on the "
                    "vendor's schedule, or point this role at another provider",
     "not_signed_in": "sign in to the harness on the host, then run `gban doctor`",
+    "busy": "the bridge's queue for this harness stayed full; this is temporary and worth "
+            "retrying shortly",
     "unauthorized": "the credential's key must be the bridge token (`gban harness serve` "
                     "prints where it is stored)",
 }
@@ -97,8 +133,12 @@ class LocalHarnessChat:
         if json_mode:
             body["response_format"] = {"type": "json_object"}
         with provider_errors("local harness", model=self.model, endpoint=self.base_url):
-            r = httpx.post(f"{self.base_url}/chat/completions", headers=self._headers(),
-                           json=body, timeout=httpx.Timeout(call_timeout(), connect=5.0))
+            for attempt in range(1, BUSY_ATTEMPTS + 1):
+                r = httpx.post(f"{self.base_url}/chat/completions", headers=self._headers(),
+                               json=body, timeout=httpx.Timeout(call_timeout(), connect=5.0))
+                if attempt == BUSY_ATTEMPTS or not _is_busy(r):
+                    break
+                _sleep(_busy_wait(r))
             try:
                 r.raise_for_status()
             except httpx.HTTPStatusError as exc:

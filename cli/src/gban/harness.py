@@ -23,7 +23,8 @@ binding** half (GRPH-2054):
 
 And its **request handling** half (GRPH-2053): `POST /v1/chat/completions` runs the named
 harness once in print mode (tools off, empty directory, no session) through a small adapter
-per harness, one request at a time per harness, and answers a chat completion with usage
+per harness, one request at a time per harness behind a short queue (a full queue answers 503 busy),
+and answers a chat completion with usage
 only when the harness reported it — or a typed provider error, never an empty answer.
 """
 from __future__ import annotations
@@ -297,6 +298,8 @@ def make_handler(token: str, routes: dict | None = None):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            for name, value in self._busy_headers(payload):
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -324,6 +327,12 @@ def make_handler(token: str, routes: dict | None = None):
                     return
             status, payload = fn(body)
             self._send(status, payload)
+
+        def _busy_headers(self, payload: dict) -> list[tuple[str, str]]:
+            err = payload.get("error") if isinstance(payload, dict) else None
+            if isinstance(err, dict) and err.get("type") == BUSY:
+                return [("Retry-After", str(BUSY_RETRY_AFTER))]
+            return []
 
         def do_GET(self):
             self._dispatch("GET")
@@ -683,10 +692,11 @@ JSON_HINT = ("Respond with a single valid JSON object and nothing else: no prose
 
 #: Error types a provider error carries. `usage_limit` and `timeout` are distinct from a
 #: broken harness on purpose: a person acts differently on each.
-USAGE_LIMIT, TIMEOUT, HARNESS_ERROR, NOT_SIGNED_IN, UNAVAILABLE = (
-    "usage_limit", "timeout", "harness_error", "not_signed_in", "harness_unavailable")
+#: `busy` is the bridge's own queue being full (GRPH-2059): temporary, retryable.
+USAGE_LIMIT, TIMEOUT, HARNESS_ERROR, NOT_SIGNED_IN, UNAVAILABLE, BUSY = (
+    "usage_limit", "timeout", "harness_error", "not_signed_in", "harness_unavailable", "busy")
 _STATUS = {USAGE_LIMIT: 429, TIMEOUT: 504, HARNESS_ERROR: 502, NOT_SIGNED_IN: 401,
-           UNAVAILABLE: 503}
+           UNAVAILABLE: 503, BUSY: 503}
 
 
 class HarnessError(RuntimeError):
@@ -992,16 +1002,59 @@ def completion(model: str, text: str, usage: dict | None) -> dict:
     return out
 
 
-_LOCKS: dict[str, threading.Lock] = {name: threading.Lock() for name in HARNESS_ADAPTERS}
+#: How many requests one harness holds at once: the one running plus those waiting behind
+#: it (GRPH-2059). A request beyond that is refused `busy` (503) at once rather than queued
+#: behind minutes of one-shot runs: the server treats busy as a temporary unavailability
+#: and retries, so an unbounded queue would only hide a backlog inside its timeout.
+QUEUE_DEPTH = 4
+#: Seconds a busy reply suggests waiting (`Retry-After`). A one-shot run takes seconds.
+BUSY_RETRY_AFTER = 2
+
+
+class HarnessQueue:
+    """A short queue per harness: at most `depth` admitted requests, one running at a time.
+
+    Admission is decided without waiting, so a full queue answers busy immediately."""
+
+    def __init__(self, depth: int = QUEUE_DEPTH):
+        self.depth = depth
+        self._run = threading.Lock()
+        self._count = threading.Lock()
+        self.admitted = 0
+
+    def admit(self) -> bool:
+        with self._count:
+            if self.admitted >= self.depth:
+                return False
+            self.admitted += 1
+            return True
+
+    def leave(self) -> None:
+        with self._count:
+            self.admitted -= 1
+
+
+_QUEUES: dict[str, HarnessQueue] = {name: HarnessQueue() for name in HARNESS_ADAPTERS}
+
+
+def busy(name: str, depth: int) -> HarnessError:
+    return HarnessError(BUSY, f"{name} already holds {depth} requests; try again shortly")
 
 
 def handle_completion(body: dict, timeout: float | None = None, run=_exec) -> tuple[int, dict]:
-    """The route. One request at a time per harness: a second waits for the first."""
+    """The route. One request at a time per harness, a short queue behind it, and a busy
+    (503) reply beyond that — never a wait without bound and never a stub answer."""
     try:
         adapter = adapter_for(body.get("model"))
         system, prompt = split_messages(body)
-        with _LOCKS[adapter.name]:
-            text, usage = run_harness(adapter, system, prompt, timeout=timeout, run=run)
+        queue = _QUEUES[adapter.name]
+        if not queue.admit():
+            raise busy(adapter.name, queue.depth)
+        try:
+            with queue._run:
+                text, usage = run_harness(adapter, system, prompt, timeout=timeout, run=run)
+        finally:
+            queue.leave()
     except HarnessError as exc:
         return (400 if exc.kind == "bad_request" else exc.status), exc.payload()
     return 200, completion(str(body.get("model")), text, usage)

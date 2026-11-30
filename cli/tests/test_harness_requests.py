@@ -222,3 +222,64 @@ def test_served_by_default_behind_the_token(home, monkeypatch):
     finally:
         holder["s"][0].shutdown()
         t.join(5)
+
+
+def test_a_full_queue_answers_busy_and_frees_as_requests_finish(home, monkeypatch):
+    """GRPH-2059. Sabotage: admit unconditionally in HarnessQueue.admit and the extra
+    request waits instead of answering 503."""
+    monkeypatch.setitem(harness._QUEUES, "claude", harness.HarnessQueue(depth=2))
+    started, release = threading.Event(), threading.Event()
+
+    def run(argv, stdin, cwd, timeout):
+        started.set()
+        release.wait(5)
+        return 0, CLAUDE_OK, ""
+
+    results: list = []
+    threads = [threading.Thread(target=lambda: results.append(
+        harness.handle_completion(body(), run=run))) for _ in range(2)]
+    for t in threads:
+        t.start()
+    assert started.wait(5)
+    for _ in range(50):  # both admitted: one running, one waiting
+        if harness._QUEUES["claude"].admitted == 2:
+            break
+        threading.Event().wait(0.02)
+    status, got = harness.handle_completion(body(), run=fake(out=CLAUDE_OK))
+    assert status == 503 and got["error"]["type"] == harness.BUSY
+    release.set()
+    for t in threads:
+        t.join(5)
+    assert [r[0] for r in results] == [200, 200]
+    assert harness._QUEUES["claude"].admitted == 0
+    assert harness.handle_completion(body(), run=fake(out=CLAUDE_OK))[0] == 200
+
+
+def test_busy_carries_retry_after_over_the_wire(home, monkeypatch):
+    monkeypatch.setattr(harness, "chat_routes", lambda: {
+        ("POST", harness.COMPLETIONS_PATH):
+            lambda b: (503, harness.busy("claude", 4).payload())})
+    port, ready = _free_port(), threading.Event()
+    holder = {}
+
+    def on_ready(servers):
+        holder["s"] = servers
+        ready.set()
+
+    t = threading.Thread(target=harness.serve, kwargs={
+        "host": "127.0.0.1", "port": port, "token": "gbh_t", "ready": on_ready}, daemon=True)
+    t.start()
+    assert ready.wait(5)
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{harness.COMPLETIONS_PATH}",
+            data=json.dumps(body()).encode(), method="POST",
+            headers={"Authorization": "Bearer gbh_t", "Content-Type": "application/json"})
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req, timeout=5)
+        assert e.value.code == 503
+        assert e.value.headers["Retry-After"] == str(harness.BUSY_RETRY_AFTER)
+        assert json.loads(e.value.read())["error"]["type"] == "busy"
+    finally:
+        holder["s"][0].shutdown()
+        t.join(5)
