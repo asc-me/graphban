@@ -559,6 +559,7 @@ def test_shard_ids_file_restricts_the_job_corpus(db, tmp_path, monkeypatch, caps
         _seed_grill(db, 3)
         assert len(cal._load_grill_rows(db)) == 3
         keys, handler = ["prd_g0", "prd_g2"], _grill_handler()
+        _fake_grader(monkeypatch)
     else:
         _seed_three_tier_rows(db)
         assert len(cal._load_tier_rows(db)) == 3
@@ -575,3 +576,115 @@ def test_shard_ids_file_restricts_the_job_corpus(db, tmp_path, monkeypatch, caps
     out = json.loads(capsys.readouterr().out)
     assert out["corpus"] == 2
     assert out["heads"][0]["n_rows"] == 2
+
+
+# ---- GRPH-2037: the grill bar is the current chat grader's re-grade ----------------------
+
+def _fake_grader(monkeypatch, *, cite_wrong_every=0, none_for=()):
+    """Stands in for `prds._classify_dimensions`: agrees with the stored verdicts, except it
+    cites the wrong answer on failure_modes for every Nth PRD."""
+    from app.services import prds as prds_svc
+
+    calls = []
+
+    def grader(db, prd, history):
+        calls.append(prd.id)
+        if prd.id in none_for:
+            return None
+        n = int(prd.id.removeprefix("prd_g"))
+        fm = 1 if cite_wrong_every and n % cite_wrong_every == 0 else 2
+        return {"scope_edges": {"outcome": "deferred", "answered_by": 1},
+                "failure_modes": {"outcome": "resolved", "answered_by": fm},
+                "contracts": {"outcome": "unanswered"},
+                "open_decisions": {"outcome": "unanswered"}}
+    monkeypatch.setattr(prds_svc, "_classify_dimensions", grader)
+    return calls
+
+
+def _bad_cite_handler(request):
+    body = json.loads(request.content)
+    answers = {
+        "outcome_scope_edges": {"choice": "deferred", "confidence": 0.9},
+        "answer_scope_edges": {"choice": "1", "confidence": 0.9},
+        "outcome_failure_modes": {"choice": "resolved", "confidence": 0.9},
+        "answer_failure_modes": {"choice": "1", "confidence": 0.9},  # stored cites 2
+        "outcome_contracts": {"choice": "unanswered", "confidence": 0.9},
+        "outcome_open_decisions": {"choice": "unanswered", "confidence": 0.9},
+    }
+    return httpx.Response(200, json={"answers": answers, "routing": {"model": body["model"]}})
+
+
+def _like_the_regrade_handler(request):
+    """Cites failure_modes wrong on PRDs T0 and T4 — exactly where the fake grader does."""
+    title = json.loads(request.content)["state"]["prd_under_question"]["title"]
+    if title in ("T0", "T4"):
+        return _bad_cite_handler(request)
+    return _grill_handler()(request)
+
+
+def test_grill_regrade_is_reported_and_a_matching_head_passes(db, monkeypatch):
+    monkeypatch.setattr(cal, "_GRILL_MIN_ROWS", 10)
+    _seed_grill(db, 8)
+    _fake_grader(monkeypatch, cite_wrong_every=4)  # PRDs 0 and 4 miscite: 14/16 = 0.875
+    rows = cal._load_grill_rows(db)
+    rg = cal._regrade_grill(db, rows)
+    assert rg["outcome_agreement"] == 1.0 and rg["citation_agreement"] == 0.875
+    rep = cal._run_grill_head("http://fake", "h", rows, _fake_head(_like_the_regrade_handler),
+                              regrade=rg)
+    # 0.875 citation agreement: under a fixed 0.9 bar this head would fail.
+    assert rep.metrics["citation_agreement"] == 0.875
+    assert rep.passed, rep.fail_reasons
+    assert rep.metrics["regrade_citation_agreement"] == 0.875
+    assert rep.metrics["regrade_outcome_agreement"] == 1.0
+
+
+def test_a_head_citing_less_often_than_the_regrade_fails_naming_both_numbers(db, monkeypatch):
+    monkeypatch.setattr(cal, "_GRILL_MIN_ROWS", 10)
+    _seed_grill(db, 8)
+    _fake_grader(monkeypatch)  # the re-grade cites perfectly: 1.0
+    rows = cal._load_grill_rows(db)
+    rg = cal._regrade_grill(db, rows)
+    rep = cal._run_grill_head("http://fake", "h", rows, _fake_head(_bad_cite_handler), regrade=rg)
+    assert not rep.passed
+    reason = next(r for r in rep.fail_reasons if r.startswith("citation"))
+    assert "0.5" in reason and "1.0" in reason
+
+
+def test_a_fixed_point_nine_citation_bar_would_fail_the_passing_case(db, monkeypatch):
+    # The re-grade itself only cites at 0.875; the bar is that, not 0.9.
+    monkeypatch.setattr(cal, "_GRILL_MIN_ROWS", 10)
+    _seed_grill(db, 8)
+    _fake_grader(monkeypatch, cite_wrong_every=4)
+    rows = cal._load_grill_rows(db)
+    rg = cal._regrade_grill(db, rows)
+
+    rep = cal._run_grill_head("http://fake", "h", rows, _fake_head(_bad_cite_handler), regrade=rg)
+    # 0.5 < 0.875: fails
+    assert not rep.passed
+    assert cal._GRILL_AGREEMENT_MIN == 0.9
+    ok = cal._run_grill_head("http://fake", "h", rows, _fake_head(_grill_handler()), regrade=rg)
+    assert ok.passed
+
+
+def test_regrade_writes_nothing_and_excludes_a_prd_with_no_verdict(db, monkeypatch):
+    from app.models import GrillDimension, GrillTurn, Prd
+
+    monkeypatch.setattr(cal, "_GRILL_MIN_ROWS", 10)
+    _seed_grill(db, 8)
+    _fake_grader(monkeypatch, none_for={"prd_g3"})
+
+    def snapshot():
+        db.expire_all()
+        return (
+            sorted((d.prd_id, d.dimension, d.outcome, d.turn_seq, d.graded_by)
+                   for d in db.query(GrillDimension)),
+            sorted((t.prd_id, t.seq, t.role, t.text) for t in db.query(GrillTurn)),
+            sorted((p.id, p.status, p.body) for p in db.query(Prd)),
+        )
+    before = snapshot()
+    rows = cal._load_grill_rows(db)
+    rg = cal._regrade_grill(db, rows)
+    assert snapshot() == before
+    assert rg["not_regraded"] == ["prd_g3"] and "prd_g3" not in rg["keys"]
+    rep = cal._run_grill_head("http://fake", "h", rows, _fake_head(_grill_handler()), regrade=rg)
+    assert rep.n_rows == 7 and rep.metrics["not_regraded"] == 1
