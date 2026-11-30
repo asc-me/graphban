@@ -135,7 +135,11 @@ def harness_offer(db: Session, user) -> list[dict]:
 
 def _host_addresses() -> set[str]:
     """Addresses the server's own host reaches this process from: inside a container that is
-    the default gateway (Linux Docker bridge) and `host.docker.internal` (Docker Desktop)."""
+    the default gateway (Linux Docker bridge), and the names Docker Desktop publishes for the
+    host: `host.docker.internal`, and `gateway.docker.internal` — the address a connection from
+    the host to a published port arrives from (192.168.65.1 on Docker Desktop for Mac). Only
+    names Docker itself publishes are trusted; no address range is widened, so a LAN peer is
+    still another machine (D1). On Linux Docker neither name need resolve."""
     out: set[str] = set()
     try:
         with open("/proc/net/route", encoding="ascii") as fh:
@@ -145,10 +149,11 @@ def _host_addresses() -> set[str]:
                     out.add(socket.inet_ntoa(int(f[2], 16).to_bytes(4, "little")))
     except (OSError, ValueError):
         pass
-    try:
-        out.update(i[4][0] for i in socket.getaddrinfo("host.docker.internal", None))
-    except OSError:
-        pass
+    for name in ("host.docker.internal", "gateway.docker.internal"):
+        try:
+            out.update(i[4][0] for i in socket.getaddrinfo(name, None))
+        except OSError:
+            pass
     return out
 
 
