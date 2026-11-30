@@ -1,6 +1,7 @@
 """`gban harness serve` — the host-side bridge to a local harness (GRPH-P106 Bridge).
 
-This module holds the bridge's **token and port** half (GRPH-2052):
+This module holds the bridge's **token and port** half (GRPH-2052) and its **service and
+binding** half (GRPH-2054):
 
 - A per-bridge token, minted at install and handed to the server as the credential's key.
   Every request is checked against it BEFORE anything else happens — a request without it
@@ -11,17 +12,30 @@ This module holds the bridge's **token and port** half (GRPH-2052):
   process can listen on a port.
 - A bind that never moves: if the port is taken, the bridge exits naming the port and the
   process holding it.
+- Loopback and the Docker host gateway, never a public interface. On Docker Desktop (macOS,
+  Windows) `host.docker.internal` already reaches the host's loopback, so the bridge binds
+  loopback only; on Linux it binds loopback plus the Docker bridge address (host-only),
+  re-resolved on every start. A wildcard, a LAN or a Wi-Fi address is refused before any
+  socket is opened — configured or passed, it does not start.
+- A user-level service (launchd / systemd, like the code map service) that restarts the
+  bridge whenever it exits non-zero, so an address that is not up yet (Docker restarting,
+  an interface change) recovers on the next try without a person.
 """
 from __future__ import annotations
 
 import errno
 import hmac
+import ipaddress
 import json
+import os
+import plistlib
+import shlex
 import secrets
 import shutil
 import socket
 import subprocess  # nosec B404 - fixed argv, no shell
 import sys
+import threading
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -121,7 +135,8 @@ def port_holder(port: int) -> str:
 def bind(host: str, port: int, handler) -> ThreadingHTTPServer:
     """The server, bound — or `PortTaken` naming the holder. Never a fallback port."""
     try:
-        return _Server((host, port), handler)
+        cls = _Server6 if ":" in host else _Server
+        return cls((host, port), handler)
     except OSError as exc:
         if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", -1)):
             raise PortTaken(port, port_holder(port)) from exc
@@ -133,6 +148,124 @@ class _Server(ThreadingHTTPServer):
     # listener on a different address; a taken port must read as taken.
     allow_reuse_address = False
     daemon_threads = True
+
+
+class _Server6(_Server):
+    address_family = socket.AF_INET6
+
+
+# --------------------------------------------------------------------------- binding
+
+
+class Refused(RuntimeError):
+    """The bridge will not start bound as asked; says which address and why."""
+
+
+#: Addresses that mean "every interface". Refused by name, never bound.
+WILDCARDS = frozenset({"", "0.0.0.0", "::", "*", "[::]", "0:0:0:0:0:0:0:0"})  # nosec B104
+
+
+def _on_linux(platform: str | None = None) -> bool:
+    return (platform or sys.platform).startswith("linux")
+
+
+def _cmd_out(argv: list[str]) -> str:
+    exe = shutil.which(argv[0])
+    if not exe:
+        return ""
+    try:
+        done = subprocess.run([exe, *argv[1:]], capture_output=True, text=True,  # nosec B603
+                              timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout if done.returncode == 0 else ""
+
+
+def docker_gateway(run=_cmd_out) -> str:
+    """The Docker bridge's host-side address on Linux (`docker0`, what `host-gateway`
+    maps `host.docker.internal` to), or "" when Docker has no bridge up right now.
+
+    Read fresh each call — the bridge calls it on every start, so a Docker restart that
+    moved the bridge is picked up by the next start rather than pinned at install."""
+    out = run(["ip", "-4", "-o", "addr", "show", "dev", "docker0"])
+    for word in out.split():
+        if "/" in word:
+            addr = word.split("/", 1)[0]
+            if _ipv4(addr):
+                return addr
+    out = run(["docker", "network", "inspect", "bridge", "--format",
+               "{{range .IPAM.Config}}{{.Gateway}} {{end}}"])
+    for word in out.split():
+        if _ipv4(word):
+            return word
+    return ""
+
+
+def _ipv4(text: str) -> bool:
+    try:
+        return isinstance(ipaddress.ip_address(text), ipaddress.IPv4Address)
+    except ValueError:
+        return False
+
+
+def _loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def configured_hosts() -> list[str]:
+    got = _state().get("hosts")
+    if isinstance(got, str):
+        got = [got]
+    return [str(h).strip() for h in got] if isinstance(got, list) else []
+
+
+def bind_hosts(hosts: list[str] | None = None, platform: str | None = None,
+               gateway=docker_gateway) -> list[str]:
+    """The addresses to bind, checked. `hosts` (or the configured `hosts`) when given,
+    otherwise the platform default: loopback on Docker Desktop, loopback plus the Docker
+    bridge address on Linux.
+
+    Raises `Refused` for a wildcard, for any address that is neither loopback nor the
+    Docker gateway, and on Linux when the gateway cannot be resolved for a default bind
+    (the service retries; Docker may not be up yet)."""
+    linux = _on_linux(platform)
+    wanted = [h for h in (hosts if hosts else configured_hosts())]
+    gw = ""
+    if not wanted:
+        wanted = [DEFAULT_HOST]
+        if linux:
+            gw = gateway()
+            if not gw:
+                raise Refused("no Docker bridge address (docker0) on this machine right now, "
+                              "so the server's container cannot reach the bridge; the service "
+                              "retries until Docker is up. To bind loopback only, configure "
+                              "hosts=[\"127.0.0.1\"]")
+            wanted.append(gw)
+    out: list[str] = []
+    for raw in wanted:
+        host = "127.0.0.1" if raw == "localhost" else raw.strip()
+        if host in WILDCARDS:
+            raise Refused(f"refusing to bind {raw or '(empty)'}: that is every interface, "
+                          f"including LAN and Wi-Fi. The bridge binds loopback and the Docker "
+                          f"gateway only")
+        if not _loopback(host):
+            if linux and not gw:
+                gw = gateway()
+            if not (linux and gw and host == gw):
+                where = (f"the Docker gateway here is {gw}" if gw else
+                         "there is no Docker gateway to bind" if linux else
+                         "on Docker Desktop host.docker.internal already reaches loopback")
+                raise Refused(f"refusing to bind {host}: not loopback and not the Docker "
+                              f"gateway ({where}). The bridge never listens on a LAN or "
+                              f"public interface")
+        if host not in out:
+            out.append(host)
+    return out
 
 
 # --------------------------------------------------------------------------- serve
@@ -194,10 +327,14 @@ def make_handler(token: str, routes: dict | None = None):
     return Handler
 
 
-def serve(host: str = DEFAULT_HOST, port: int | None = None, token: str | None = None,
-          routes: dict | None = None, stream=None) -> int:
-    """Run the bridge until interrupted. Exit 1, naming the port and its holder, when the
-    port is taken; exit 1 when no token is configured."""
+def serve(host: str | None = None, port: int | None = None, token: str | None = None,
+          routes: dict | None = None, stream=None, hosts: list[str] | None = None,
+          platform: str | None = None, gateway=docker_gateway, ready=None) -> int:
+    """Run the bridge until interrupted, on every address `bind_hosts` allows.
+
+    Exit 1 — and the service starts it again — when no token is configured, an address is
+    refused, the port is taken (naming its holder) or an address cannot be bound yet.
+    `ready(servers)` is called once everything is bound (tests stop the bridge with it)."""
     stream = stream or sys.stderr
     port = stored_port() if port is None else port
     token = stored_token() if token is None else token
@@ -206,17 +343,47 @@ def serve(host: str = DEFAULT_HOST, port: int | None = None, token: str | None =
               file=stream)
         return 1
     try:
-        server = bind(host, port, make_handler(token, routes))
-    except PortTaken as exc:
+        addrs = bind_hosts([host] if host else hosts, platform=platform, gateway=gateway)
+    except Refused as exc:
         print(f"gban harness: {exc}", file=stream)
         return 1
+    handler = make_handler(token, routes)
+    servers: list[ThreadingHTTPServer] = []
     try:
-        server.serve_forever()
+        for addr in addrs:
+            servers.append(bind(addr, port, handler))
+    except PortTaken as exc:
+        print(f"gban harness: {exc}", file=stream)
+        _close(servers)
+        return 1
+    except OSError as exc:
+        # EADDRNOTAVAIL: the gateway went away between resolving and binding. Exit non-zero
+        # and let the service retry; never fall back to another address.
+        print(f"gban harness: cannot bind {addr}:{port}: {exc.strerror or exc}", file=stream)
+        _close(servers)
+        return 1
+    print(f"gban harness: listening on {', '.join(f'{a}:{port}' for a in addrs)}", file=stream)
+    threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers[1:]]
+    for t in threads:
+        t.start()
+    if ready is not None:
+        ready(servers)
+    try:
+        servers[0].serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        _close(servers, serving=True)
     return 0
+
+
+def _close(servers, serving: bool = False) -> None:
+    """Close every bound socket. `serving`: the extra servers run `serve_forever` in a
+    thread and must be stopped first (shutdown on one that never served would block)."""
+    for i, s in enumerate(servers):
+        if serving and i:
+            s.shutdown()
+        s.server_close()
 
 
 # --------------------------------------------------------------------------- health
@@ -298,6 +465,192 @@ def external_addresses() -> list[str]:
     return out
 
 
-def reachable_from_outside(port: int) -> list[str]:
-    """The external addresses on which `port` accepts a connection."""
-    return [a for a in external_addresses() if _listening(a, port)]
+def reachable_from_outside(port: int, platform: str | None = None) -> list[str]:
+    """The external addresses on which `port` accepts a connection. The Docker gateway is
+    host-only and bound on purpose on Linux, so it is never counted as outside."""
+    gw = docker_gateway() if _on_linux(platform) else ""
+    return [a for a in external_addresses() if a != gw and _listening(a, port)]
+
+
+# --------------------------------------------------------------------------- service
+#
+# Installed the same way as the code map service (`codemap_service`): one user-level unit, a
+# launchd LaunchAgent on macOS, a systemd user service on Linux. Unlike the code map it is a
+# long-running server, so the supervisor keeps it alive: it starts at login and is started
+# again whenever it exits non-zero — an address not up yet, a taken port, a Docker restart
+# that moved the bridge. The token never goes in the unit: `serve` reads it from the
+# owner-only state file.
+
+LABEL = "dev.graphban.harness"
+UNIT = "gban-harness.service"
+RESTART_SECONDS = 10
+
+
+def service_kind(platform: str | None = None) -> str:
+    platform = platform or sys.platform
+    if platform == "darwin":
+        if shutil.which("launchctl"):
+            return "launchd"
+        raise Refused("no launchctl on PATH")
+    if platform.startswith("linux"):
+        if shutil.which("systemctl"):
+            return "systemd"
+        raise Refused("no systemctl on PATH; this box has no systemd to hand a unit to")
+    raise Refused(f"no user-level service manager supported on {platform} "
+                  "(launchd and systemd only); run `gban harness serve` by hand")
+
+
+def unit_path(kind: str) -> Path:
+    if kind == "launchd":
+        return Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+    return Path.home() / ".config" / "systemd" / "user" / UNIT
+
+
+def log_paths() -> tuple[Path, Path]:
+    return config.home() / "harness.out.log", config.home() / "harness.err.log"
+
+
+def _gban_argv() -> list[str]:
+    running = Path(sys.argv[0])
+    if running.name.startswith("gban") and running.is_file() and os.access(running, os.X_OK):
+        return [str(running.resolve())]
+    found = shutil.which("gban")
+    if found:
+        return [str(Path(found).resolve())]
+    return [sys.executable, "-m", "gban.cli"]
+
+
+def serve_argv(gban: list[str] | None = None) -> list[str]:
+    return [*(gban or _gban_argv()), "harness", "serve"]
+
+
+def render_launchd(argv: list[str], path_env: str) -> bytes:
+    out, err = log_paths()
+    job = {
+        "Label": LABEL,
+        "ProgramArguments": argv,
+        "RunAtLoad": True,
+        # Started again whenever it exits non-zero (could not bind); a clean stop stays down.
+        "KeepAlive": {"SuccessfulExit": False},
+        "ThrottleInterval": RESTART_SECONDS,
+        "StandardOutPath": str(out),
+        "StandardErrorPath": str(err),
+        "EnvironmentVariables": {"PATH": path_env},
+    }
+    return plistlib.dumps(job, sort_keys=True)
+
+
+def render_systemd(argv: list[str], path_env: str) -> str:
+    out, err = log_paths()
+    return f"""[Unit]
+Description=Graphban harness bridge (loopback and the Docker gateway only)
+After=network-online.target
+Wants=network-online.target
+# Never give up: a Docker bridge that is down for an hour is retried for an hour.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=PATH={path_env}
+ExecStart={' '.join(shlex.quote(a) for a in argv)}
+Restart=on-failure
+RestartSec={RESTART_SECONDS}
+StandardOutput=append:{out}
+StandardError=append:{err}
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def _svc_run(cmd: list[str], timeout: float = 20.0) -> tuple[int, str]:
+    exe = shutil.which(cmd[0])
+    if not exe:
+        return 1, f"{cmd[0]} not on PATH"
+    try:
+        done = subprocess.run([exe, *cmd[1:]], capture_output=True, text=True,  # nosec B603
+                              timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, str(exc)
+    return done.returncode, (done.stdout + done.stderr).strip()
+
+
+def _gui_domain() -> str:
+    getuid = getattr(os, "getuid", None)
+    return f"gui/{getuid() if getuid else 0}"
+
+
+def install(port: int | None = None, hosts: list[str] | None = None, kind: str = "",
+            path_env: str | None = None, gban: list[str] | None = None,
+            run=_svc_run, platform: str | None = None,
+            gateway=docker_gateway) -> tuple[Path, list[str]]:
+    """Mint (or keep) the token, store port and hosts, write and load the unit.
+
+    The hosts are checked here as well as at every start, so a wildcard or a LAN address
+    is refused at install rather than discovered as a crash loop. On Linux the gateway is
+    NOT required at install: Docker may be down, and the service retries."""
+    kind = kind or service_kind(platform)
+    path_env = os.environ.get("PATH", "") if path_env is None else path_env
+    if not path_env.strip():
+        raise Refused("PATH is empty in this shell; the unit would not find the harness. "
+                      "Run the install from a shell with your normal PATH")
+    if hosts:
+        bind_hosts(hosts, platform=platform, gateway=gateway)
+    ensure_token(port)
+    payload = _state()
+    if port is not None:
+        payload["port"] = int(port)
+    if hosts:
+        payload["hosts"] = list(hosts)
+    else:
+        payload.pop("hosts", None)
+    config._write(state_path(), payload)
+    argv = serve_argv(gban)
+    unit = unit_path(kind)
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    config.home().mkdir(parents=True, exist_ok=True)
+    token = stored_token()
+    data = render_launchd(argv, path_env) if kind == "launchd" else render_systemd(argv, path_env).encode()
+    if token and token in data.decode("utf-8", "replace"):
+        raise Refused("refusing to write a unit that contains the bridge token itself")
+    unit.write_bytes(data)
+    warnings: list[str] = []
+    if kind == "launchd":
+        run(["launchctl", "bootout", f"{_gui_domain()}/{LABEL}"])
+        code, out = run(["launchctl", "bootstrap", _gui_domain(), str(unit)])
+        if code != 0:  # bootout is asynchronous; one retry
+            code, out = run(["launchctl", "bootstrap", _gui_domain(), str(unit)])
+    else:
+        run(["systemctl", "--user", "daemon-reload"])
+        code, out = run(["systemctl", "--user", "enable", "--now", UNIT])
+        if code == 0:
+            # A reinstall over a running bridge must pick up a new port or hosts.
+            run(["systemctl", "--user", "restart", UNIT])
+    if code != 0:
+        warnings.append(f"the service manager did not accept the unit: {out}")
+    return unit, warnings
+
+
+def uninstall(kind: str = "", run=_svc_run, platform: str | None = None) -> list[str]:
+    """Stop and remove the unit. The token stays: the server's credential still holds it,
+    and a reinstall should not silently break it."""
+    kind = kind or service_kind(platform)
+    if kind == "launchd":
+        run(["launchctl", "bootout", f"{_gui_domain()}/{LABEL}"])
+    else:
+        run(["systemctl", "--user", "disable", "--now", UNIT])
+    removed = []
+    unit = unit_path(kind)
+    if unit.exists():
+        unit.unlink()
+        removed.append(str(unit))
+    if kind == "systemd":
+        run(["systemctl", "--user", "daemon-reload"])
+    return removed
+
+
+def installed(kind: str = "", platform: str | None = None) -> bool:
+    try:
+        return unit_path(kind or service_kind(platform)).exists()
+    except Refused:
+        return False
