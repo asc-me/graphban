@@ -49,6 +49,24 @@ def _serve(script: list):
     return httpd, Handler, f"http://127.0.0.1:{httpd.server_address[1]}/v1"
 
 
+@pytest.fixture
+def stopped_bridge():
+    """(socket, url) of a bridge that is DOWN: a port bound but never listening, held for the
+    whole test, so a connect is refused (ECONNREFUSED) deterministically.
+
+    Not `_serve` + `server_close()`, and not bind-then-close: a freed port can be bound by a
+    parallel worker's server (or polled by a leaked `serve_forever` thread on a reused fd),
+    which accepts and drops the call — a ReadError, not a stopped bridge. A socket bound
+    without SO_REUSEADDR keeps the port ours until the test ends."""
+    import socket
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    try:
+        yield sock, f"http://127.0.0.1:{sock.getsockname()[1]}/v1"
+    finally:
+        sock.close()
+
 def _completion(text="graded", usage=None):
     out = {"object": "chat.completion", "model": "claude",
            "choices": [{"index": 0, "finish_reason": "stop",
@@ -137,9 +155,8 @@ def test_a_reply_with_no_text_answer_is_an_error_never_an_empty_answer(client):
         httpd.server_close()
 
 
-def test_a_stopped_bridge_is_unreachable_and_retryable_not_a_stub_verdict(client):
-    httpd, _, url = _serve([])
-    httpd.server_close()  # the bridge is down
+def test_a_stopped_bridge_is_unreachable_and_retryable_not_a_stub_verdict(client, stopped_bridge):
+    _, url = stopped_bridge
     chat = providers.build_chat("local_harness", base_url=url, api_key="t", model="claude")
     with pytest.raises(errors.Unavailable) as exc:
         chat.chat(system="s", context="", question="q")
@@ -529,14 +546,13 @@ def _graded_on_the_harness(db, harness_project, url: str):
 
 
 def test_with_the_bridge_stopped_grading_reports_unreachable_not_a_stub_verdict(
-        db, harness_project):
+        db, harness_project, stopped_bridge):
     """Acceptance (Failure modes). Sabotage: grade with `_stub_classification` whenever
     `_classify_dimensions` returns None and a dimension is recorded `graded_by=stub`."""
     from app.models import GrillDimension
     from app.services import prds as prd_svc
 
-    httpd, _, url = _serve([])
-    httpd.server_close()  # the bridge is down
+    _, url = stopped_bridge
     prd = _graded_on_the_harness(db, harness_project, url)
 
     out = prd_svc.classify_grill(db, prd)
@@ -564,11 +580,10 @@ def test_a_usage_limit_while_grading_reads_as_a_usage_limit_not_a_broken_bridge(
     assert "unreachable" not in out["ungraded_reason"]
 
 
-def test_the_bridge_coming_up_is_the_next_call_succeeding_with_no_retry_state(client):
+def test_the_bridge_coming_up_is_the_next_call_succeeding_with_no_retry_state(
+        client, stopped_bridge):
     """Unreachable until the bridge is up, then the next call answers: nothing to reset."""
-    httpd, _, url = _serve([])
-    port = httpd.server_address[1]
-    httpd.server_close()
+    sock, url = stopped_bridge
     chat = providers.build_chat("local_harness", base_url=url, api_key="t", model="claude")
     with pytest.raises(errors.Unavailable) as exc:
         chat.chat(system="s", context="", question="q")
@@ -590,7 +605,12 @@ def test_the_bridge_coming_up_is_the_next_call_succeeding_with_no_retry_state(cl
         def log_message(self, *_a):
             pass
 
-    up = HTTPServer(("127.0.0.1", port), Up)
+    # The bridge comes up on the SAME port: the held socket starts listening — no window in
+    # which another process could take the port.
+    up = HTTPServer(sock.getsockname(), Up, bind_and_activate=False)
+    up.socket.close()
+    up.socket = sock
+    up.server_activate()
     threading.Thread(target=up.serve_forever, daemon=True).start()
     try:
         assert chat.chat(system="s", context="", question="q") == "up now"
