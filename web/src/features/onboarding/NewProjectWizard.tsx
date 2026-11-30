@@ -62,6 +62,8 @@ const MODEL_LABEL: Record<BaseModel, string> = {
 };
 
 const HARNESS_PREFIX = "harness:";
+/** Where `gban harness install` stores the bridge token (`gban.harness.state_path`). */
+const HARNESS_TOKEN_PATH = "~/.graphban/harness.json";
 const harnessName = (m: Model) => (m.startsWith(HARNESS_PREFIX) ? m.slice(HARNESS_PREFIX.length) : "");
 
 /** One choice per offered harness, after the base three. Only an `available` one selects. */
@@ -235,6 +237,8 @@ export function NewProjectWizard({
   const [model, setModel] = React.useState<Model>("offline");
   const [ollamaUrl, setOllamaUrl] = React.useState("http://host.docker.internal:11434");
   const [claudeKey, setClaudeKey] = React.useState("");
+  // A local_harness credential's key IS the bridge token: the bridge refuses any call without it.
+  const [bridgeToken, setBridgeToken] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const [createdId, setCreatedId] = React.useState("");
@@ -285,7 +289,7 @@ export function NewProjectWizard({
   const modelOk =
     model === "offline" ||
     (harnessName(model)
-      ? selectable.includes(model)
+      ? selectable.includes(model) && !!bridgeToken.trim()
       : model === "ollama"
         ? !!ollamaUrl.trim()
         : claudeKey.trim().length > 8);
@@ -330,7 +334,11 @@ export function NewProjectWizard({
       failedAt = "followup";
       if (harnessName(model)) {
         const sub = choices.find((c) => c.id === model)?.sub ?? harnessName(model);
-        await saveModelCredential(id, "local_harness", { model: harnessName(model), label: `${sub} (local harness)` });
+        await saveModelCredential(id, "local_harness", {
+          model: harnessName(model),
+          label: `${sub} (local harness)`,
+          api_key: bridgeToken.trim(),
+        });
       } else if (model === "ollama") await saveModelCredential(id, "ollama", { base_url: normalizeAddress(ollamaUrl) });
       else if (model === "claude") await saveModelCredential(id, "anthropic", { api_key: claudeKey.trim() });
       else await confirm.mutateAsync({ projectId: id, body: { decision: "offline" } });
@@ -663,6 +671,27 @@ export function NewProjectWizard({
                             className="h-[34px] bg-bg font-mono text-[12px]"
                           />
                           <p className="text-[11.5px] text-faint">Under compose this is host.docker.internal. Natively it is localhost.</p>
+                        </div>
+                      )}
+                      {on && !!harnessName(m.id) && (
+                        <div className="pw-anim flex flex-col gap-1.5 pb-3 pl-[42px] pr-3.5" style={still ? undefined : { animation: "pwReveal .24s ease-out" }}>
+                          <label htmlFor="pw-bridge-token" className={cn(LABEL, "mb-0")}>
+                            Bridge token
+                          </label>
+                          <Input
+                            id="pw-bridge-token"
+                            type="password"
+                            autoComplete="off"
+                            value={bridgeToken}
+                            onChange={(e) => setBridgeToken(e.target.value)}
+                            placeholder="gbh_…"
+                            spellCheck={false}
+                            className="h-[34px] bg-bg font-mono text-[12px]"
+                          />
+                          <p className="text-[11.5px] text-faint">
+                            The <code className="font-mono">token</code> in <code className="font-mono">{HARNESS_TOKEN_PATH}</code> on this
+                            host, minted by <code className="font-mono">gban harness install</code>. Graphban never reads the harness&apos;s own sign-in.
+                          </p>
                         </div>
                       )}
                       {on && m.id === "claude" && (

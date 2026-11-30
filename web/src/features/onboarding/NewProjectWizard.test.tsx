@@ -261,11 +261,19 @@ describe("harness choices on the Model step (GRPH-P106)", () => {
     expect(screen.getByTestId("pw-model-offline").querySelector('[role="radio"]')).toHaveAttribute("aria-checked", "true");
     await user.click(radio);
     expect(caption()).toBe("MODEL · CLAUDE CODE");
+    // The credential's key is the bridge token: no token, no Next.
+    expect(screen.getByTestId("pw-model-harness:claude")).toHaveTextContent("~/.graphban/harness.json");
+    expect(next()).toBeDisabled();
+    await user.type(screen.getByLabelText("Bridge token"), "   ");
+    expect(next()).toBeDisabled();
+    await user.clear(screen.getByLabelText("Bridge token"));
+    await user.type(screen.getByLabelText("Bridge token"), " gbh_secret ");
+    expect(next()).toBeEnabled();
     await user.click(next());
     expect(screen.getByTestId("pw-summary")).toHaveTextContent("Local · Claude Code");
     await user.click(screen.getByRole("button", { name: /create project/i }));
     await waitFor(() =>
-      expect(api.createCredential).toHaveBeenCalledWith("core", expect.objectContaining({ kind: "local_harness", model: "claude" })),
+      expect(api.createCredential).toHaveBeenCalledWith("core", expect.objectContaining({ kind: "local_harness", model: "claude", api_key: "gbh_secret" })),
     );
     expect(api.setProjectCredential).toHaveBeenCalledWith("core", { credential_id: "c9" });
     expect(confirm).not.toHaveBeenCalled();
