@@ -914,6 +914,7 @@ class JobRow:
     questions: dict  # exactly the request's `questions`, serialised as the decider client does
     label: object
     when: object = None  # tier only: the attempt's derived_at (naive UTC)
+    history: list | None = None  # grill only: the transcript the verdicts were graded from
 
 
 def _wire_questions(questions: list) -> dict:
@@ -1031,8 +1032,54 @@ def _load_grill_rows(db, *, project_id: str | None = None) -> list[JobRow]:
             state=prds_svc._grill_decider_state(prd, answers),
             questions=_wire_questions(prds_svc._grill_decider_questions(len(answers))),
             label={"outcomes": outcomes, "answers": cited},
+            history=history,
         ))
     return rows
+
+
+def _regrade_grill(db, rows: list[JobRow]) -> dict:
+    """D6: re-grade each corpus PRD with the current chat grader on the transcript cut at the
+    stored verdicts, and score it against the stored verdicts exactly as a head is scored.
+    Nothing is written: the PRD and its grill are only read, and the session is rolled back.
+    A PRD the grader returns no verdict for is listed in `not_regraded` and is out of both
+    sides of the comparison."""
+    from app.models import Prd
+    from app.services import prds as prds_svc
+
+    labels: dict[str, dict] = {}
+    not_regraded: list[str] = []
+    outcome_ok: list[bool] = []
+    cite_ok: list[bool] = []
+    for row in rows:
+        prd = db.get(Prd, row.key)
+        verdicts = None
+        if prd is not None:
+            try:
+                verdicts = prds_svc._classify_dimensions(db, prd, row.history or [])
+            except Exception as e:  # noqa: BLE001 — an unusable grader is counted, not hidden
+                logger.warning("grill re-grade failed on %s: %s", row.key, e)
+        if not verdicts:
+            not_regraded.append(row.key)
+            continue
+        outcomes, cited = {}, {}
+        for name in prds_svc.DIMENSIONS:
+            v = verdicts.get(name) or {}
+            oc = v.get("outcome") if v.get("outcome") in _OUTCOMES else "unanswered"
+            outcomes[name] = oc
+            cited[name] = v.get("answered_by") if oc != "unanswered" else None
+            l_out = row.label["outcomes"][name]
+            l_ans = row.label["answers"][name]
+            ok_out = oc == l_out
+            outcome_ok.append(ok_out)
+            if l_out != "unanswered" and l_ans is not None:
+                cite_ok.append(ok_out and cited[name] == l_ans)
+        labels[row.key] = {"outcomes": outcomes, "answers": cited}
+    db.rollback()  # the re-grade reads; whatever a grader left pending is not kept
+    return {
+        "keys": set(labels), "not_regraded": not_regraded,
+        "outcome_agreement": round(sum(outcome_ok) / len(outcome_ok), 4) if outcome_ok else None,
+        "citation_agreement": round(sum(cite_ok) / len(cite_ok), 4) if cite_ok else None,
+    }
 
 
 def _parse_grill_answers(data: dict, n_answers: int) -> dict:
@@ -1081,8 +1128,11 @@ def _post_job(endpoint: str, body: dict, client: httpx.Client, api_key: str) -> 
 
 
 def _run_grill_head(endpoint: str, head: str, rows: list[JobRow], client: httpx.Client,
-                    *, api_key: str = "") -> JobReport:
+                    *, api_key: str = "", regrade: dict | None = None) -> JobReport:
     rep = JobReport(job="grill", head=head)
+    if regrade is not None:
+        # Both sides are compared over the PRDs the chat grader could re-grade.
+        rows = [r for r in rows if r.key in regrade["keys"]]
     latencies: list[float] = []
     correct: list[bool] = []       # outcome AND (when a citation applies) the citation
     confs: list[float] = []
@@ -1119,7 +1169,15 @@ def _run_grill_head(endpoint: str, head: str, rows: list[JobRow], client: httpx.
         "outcome_agreement": round(sum(outcome_ok) / len(outcome_ok), 4) if outcome_ok else None,
         "citation_agreement": round(sum(cite_ok) / len(cite_ok), 4) if cite_ok else None,
     }
-    thr = _floor_at_agreement(correct, confs, _GRILL_AGREEMENT_MIN)
+    bar_out = bar_cite = _GRILL_AGREEMENT_MIN
+    if regrade is not None:
+        rep.metrics["regrade_outcome_agreement"] = regrade["outcome_agreement"]
+        rep.metrics["regrade_citation_agreement"] = regrade["citation_agreement"]
+        rep.metrics["regrade_rows"] = len(regrade["keys"])
+        rep.metrics["not_regraded"] = len(regrade["not_regraded"])
+        bar_out = regrade["outcome_agreement"] if regrade["outcome_agreement"] is not None else 1.0
+        bar_cite = regrade["citation_agreement"] if regrade["citation_agreement"] is not None else 1.0
+    thr = _floor_at_agreement(correct, confs, min(bar_out, bar_cite))
     rep.accept_threshold = thr
     rep.reject_threshold = None  # a choice answer has no "reject" side: below accept it abstains
     if thr is not None:
@@ -1130,10 +1188,13 @@ def _run_grill_head(endpoint: str, head: str, rows: list[JobRow], client: httpx.
     why = rep.fail_reasons
     if n_items < _GRILL_MIN_ROWS:
         why.append(f"only {n_items} dimension verdicts (< {_GRILL_MIN_ROWS})")
-    if rep.metrics["outcome_agreement"] is None or rep.metrics["outcome_agreement"] < _GRILL_AGREEMENT_MIN:
-        why.append(f"outcome agreement below {_GRILL_AGREEMENT_MIN}")
-    if rep.metrics["citation_agreement"] is not None and rep.metrics["citation_agreement"] < _GRILL_AGREEMENT_MIN:
-        why.append(f"citation agreement below {_GRILL_AGREEMENT_MIN}")
+    got_out, got_cite = rep.metrics["outcome_agreement"], rep.metrics["citation_agreement"]
+    if got_out is None or got_out < bar_out:
+        why.append(f"outcome agreement {got_out} below the re-grade's {bar_out}"
+                   if regrade is not None else f"outcome agreement below {_GRILL_AGREEMENT_MIN}")
+    if got_cite is not None and got_cite < bar_cite:
+        why.append(f"citation agreement {got_cite} below the re-grade's {bar_cite}"
+                   if regrade is not None else f"citation agreement below {_GRILL_AGREEMENT_MIN}")
     if thr is None:
         why.append("no confidence floor reaches the agreement bar")
     if rep.latency_p95_ms >= _GRILL_P95_MAX_MS:
@@ -1375,11 +1436,20 @@ def _run_job(args, heads: list[str], client: httpx.Client) -> int:
     if args.export:
         n = _write_export(args.export, plain)
         logger.info("exported %d labelled %s rows to %s", n, args.job, args.export)
+    regrade = None
+    if args.job == "grill":
+        db = _get_session()
+        try:
+            regrade = _regrade_grill(db, rows)
+        finally:
+            db.close()
+        logger.info("grill re-grade: %d PRDs re-graded, %d not", len(regrade["keys"]),
+                    len(regrade["not_regraded"]))
     reports = []
     for head in heads:
         if args.job == "grill":
             reports.append(_run_grill_head(args.endpoint.rstrip("/"), head, rows, client,
-                                           api_key=args.api_key))
+                                           api_key=args.api_key, regrade=regrade))
         else:
             reports.append(_run_tier_head(args.endpoint.rstrip("/"), head, tier_rows, client,
                                           api_key=args.api_key, cheap_adapter_model=cheap))
