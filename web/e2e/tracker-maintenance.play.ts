@@ -69,7 +69,7 @@ test("unscoped: a small list, one action per row (GRPH-1744)", async ({ page }) 
   await page.getByTestId("unscoped-count").click();
   const pop = page.getByRole("dialog", { name: "Unscoped fixes" });
   await expect(pop).toBeVisible();
-  await expect(pop.getByText("Fixes with no PRD and no line. They are not in the Maintenance filter.")).toBeVisible();
+  await expect(pop.getByText("Open fixes with no PRD and no line. They are not in the Maintenance filter.")).toBeVisible();
   await expect(pop.getByRole("button", { name: "Put on the maintenance line" })).toHaveCount(2);
   await shot(page, "6-unscoped-popover");
 });

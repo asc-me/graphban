@@ -142,7 +142,7 @@ export function UnscopedFixes({
             </button>
           </div>
           <div className="px-3 pb-0.5 pt-1.5 text-[11.5px] leading-normal text-muted">
-            Fixes with no PRD and no line. They are not in the Maintenance filter.
+            Open fixes with no PRD and no line. They are not in the Maintenance filter.
           </div>
           {query.isError && (
             <div role="alert" className="border-t border-[#1a2025] p-3 text-[12px] text-st-blocked">

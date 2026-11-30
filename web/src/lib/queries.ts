@@ -1459,7 +1459,7 @@ export function useMaintenanceLine(projectId?: string) {
   return useQuery({ queryKey: ["line", projectId], queryFn: () => api.line(projectId!), enabled: !!projectId });
 }
 
-/** Fixes with no PRD and no line (GRPH-1686). An error stays an error: it is never read as 0. */
+/** Open fixes with no PRD and no line (GRPH-1686); a done fix is not listed (GRPH-2071). An error stays an error: it is never read as 0. */
 export function useUnscopedFixes(projectId?: string) {
   return useQuery({
     queryKey: ["line", projectId, "unscoped"],
