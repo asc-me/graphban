@@ -6,10 +6,12 @@ typed error), and a mock agreeing with the adapter's own assumptions would prove
 """
 from __future__ import annotations
 
+import ast
 import json
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
@@ -266,8 +268,86 @@ def test_the_assistant_role_is_never_offered_the_harness(db, harness_project):
 
 # --------------------------------------------------------------- validation (GRPH-2064)
 
+class CliSourceUnreadable(Exception):
+    """The bridge's source could not be read: neither agreement nor drift, a third answer."""
+
+
+#: The bridge's source of truth for its wire constants (GRPH-2065). The backend restates them
+#: in `probe.py` because it cannot import the CLI distribution; this reads them back out.
+CLI_HARNESS = Path(__file__).resolve().parents[2] / "cli" / "src" / "gban" / "harness.py"
+
+
+def _read_harness_wire(path: Path = CLI_HARNESS) -> dict:
+    """`SERVICE`, `HEALTH_PATH` and the literal 200 answer the health route sends, from source.
+
+    Read with `ast`, not imported: the backend environment does not carry the CLI package.
+    Anything that cannot be read or resolved raises CliSourceUnreadable — never a default.
+    """
+    try:
+        tree = ast.parse(path.read_text(), filename=str(path))
+    except (OSError, SyntaxError) as exc:
+        raise CliSourceUnreadable(f"{path}: {exc}") from exc
+    consts = {}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, ast.Constant)):
+            consts[node.targets[0].id] = node.value.value
+    for name in ("SERVICE", "HEALTH_PATH"):
+        if not isinstance(consts.get(name), str):
+            raise CliSourceUnreadable(f"{path}: no module-level string {name}")
+
+    def value(v):
+        if isinstance(v, ast.Constant):
+            return v.value
+        if isinstance(v, ast.Name) and v.id in consts:
+            return consts[v.id]
+        raise CliSourceUnreadable(f"{path}: health answer value {ast.dump(v)} is not a literal")
+
+    answers = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.If) and any(
+                isinstance(n, ast.Name) and n.id == "HEALTH_PATH" for n in ast.walk(node.test))):
+            continue
+        for stmt in node.body:
+            for call in ast.walk(stmt):
+                if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                        and call.func.attr == "_send" and len(call.args) == 2
+                        and isinstance(call.args[0], ast.Constant) and call.args[0].value == 200
+                        and isinstance(call.args[1], ast.Dict)):
+                    d = call.args[1]
+                    if any(not isinstance(k, ast.Constant) for k in d.keys):
+                        raise CliSourceUnreadable(f"{path}: health answer has a computed key")
+                    answers.append({k.value: value(v) for k, v in zip(d.keys, d.values)})
+    if len(answers) != 1:
+        raise CliSourceUnreadable(
+            f"{path}: expected one 200 answer under `if ... HEALTH_PATH`, found {len(answers)}")
+    return {"service": consts["SERVICE"], "health_path": consts["HEALTH_PATH"],
+            "health_answer": answers[0]}
+
+
+def _wire_or_fail(path: Path = CLI_HARNESS) -> dict:
+    try:
+        return _read_harness_wire(path)
+    except CliSourceUnreadable as exc:
+        # Not a skip and not a pass: a wheel install with no `cli/` tree cannot vouch for the
+        # pin, and saying nothing would read as "agrees".
+        pytest.fail(f"harness wire pin COULD NOT BE READ (not a pass): {exc}")
+
+
+try:
+    _WIRE = _read_harness_wire()
+except CliSourceUnreadable as _exc:  # surfaced as a failure by the pin tests below
+    _WIRE = {"service": None, "health_path": None, "health_answer": {}}
+    _WIRE_ERROR = _exc
+else:
+    _WIRE_ERROR = None
+
+
 def _bridge(token="bridge-tok"):
-    """A bridge's health half: token-gated `GET /health` at the ROOT, the bridge's own shapes."""
+    """A bridge's health half: token-gated `GET HEALTH_PATH` at the ROOT, the bridge's own shapes."""
+    if _WIRE_ERROR is not None:
+        pytest.fail(f"harness wire pin COULD NOT BE READ (not a pass): {_WIRE_ERROR}")
 
     class Handler(BaseHTTPRequestHandler):
         hits: list = []
@@ -277,8 +357,8 @@ def _bridge(token="bridge-tok"):
             if self.headers.get("Authorization") != f"Bearer {token}":
                 status, payload = 401, {"error": {"type": "unauthorized",
                                                   "message": "missing or wrong bridge token"}}
-            elif self.path == "/health":
-                status, payload = 200, {"service": "gban-harness", "ok": True}
+            elif self.path == _WIRE["health_path"]:
+                status, payload = 200, dict(_WIRE["health_answer"])
             else:
                 status, payload = 404, {"error": {"type": "not_found", "message": self.path}}
             raw = json.dumps(payload).encode()
@@ -384,3 +464,45 @@ def test_a_bridge_holding_a_different_token_is_not_valid(db, harness_project):
         httpd.server_close()
     db.refresh(cred)
     assert cred.state == "pending_validation"
+
+
+# ------------------------------------------------- the restated wire constants (GRPH-2065)
+
+def test_the_probes_restated_wire_constants_agree_with_the_bridges_source():
+    """Sabotage: change either side's `SERVICE`/`HEALTH_PATH` and this fails."""
+    from app.providers import probe
+
+    wire = _wire_or_fail()
+    assert probe.HARNESS_SERVICE == wire["service"]
+    assert probe.HARNESS_HEALTH_PATH == wire["health_path"]
+
+
+def test_the_probe_accepts_the_exact_answer_the_bridges_source_sends():
+    """The bridge's own 200 answer, read from its source and served at its own path, is the
+    one the probe accepts: a renamed key, or `ok` turned truthy-but-not-True, fails here."""
+    from app.providers import probe
+
+    wire = _wire_or_fail()
+    assert wire["health_answer"] == {"service": wire["service"], "ok": True}
+    httpd, H, url = _bridge()
+    try:
+        assert probe.known_models("local_harness", url, "bridge-tok") == frozenset(
+            {"claude", "grok"})
+    finally:
+        httpd.server_close()
+    assert H.hits == [wire["health_path"]]
+
+
+def test_an_unreadable_bridge_source_is_never_read_as_agreement(tmp_path):
+    """The absent-file arm: a wheel install has no `cli/` tree. That must raise, not return
+    the restated values (which would agree with the probe by construction)."""
+    with pytest.raises(CliSourceUnreadable):
+        _read_harness_wire(tmp_path / "missing" / "harness.py")
+    # A file that exists but no longer carries the shape is unreadable too, not a default.
+    stub = tmp_path / "harness.py"
+    stub.write_text('SERVICE = "gban-harness"\n')
+    with pytest.raises(CliSourceUnreadable):
+        _read_harness_wire(stub)
+    # And the pin tests turn that into a FAILURE, distinct from a pass and from a skip.
+    with pytest.raises(pytest.fail.Exception, match="COULD NOT BE READ"):
+        _wire_or_fail(tmp_path / "missing" / "harness.py")
