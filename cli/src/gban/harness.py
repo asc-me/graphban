@@ -793,6 +793,20 @@ def _vendor_limit(name: str, stdout: str, stderr: str) -> str:
         return ""
 
 
+def _error_fields(got: dict) -> list[str]:
+    """Error text from a harness's JSON result: Claude's `result` when `is_error`, Grok's
+    `message` when `type` is `error`, or a string/object `error`."""
+    out = []
+    if got.get("is_error") is True:
+        out.append(str(got.get("result") or got.get("error") or "reported an error"))
+    elif got.get("type") == "error":
+        out.append(str(got.get("message") or got.get("error") or "reported an error"))
+    elif got.get("error"):
+        err = got["error"]
+        out.append(str(err.get("message") or err) if isinstance(err, dict) else str(err))
+    return [t.strip() for t in out if t.strip()]
+
+
 class HarnessAdapter:
     """One harness behind one interface: build the argv, parse the output, classify the
     error. `system_flag` is the harness's own system-prompt flag; without one the system
@@ -835,9 +849,8 @@ class HarnessAdapter:
             raise HarnessError(HARNESS_ERROR, f"{self.name} printed no JSON result") from None
         if not isinstance(got, dict):
             raise HarnessError(HARNESS_ERROR, f"{self.name} printed no JSON object")
-        if got.get("is_error") is True:
-            raise HarnessError(HARNESS_ERROR, str(got.get("result") or got.get("error")
-                                                  or f"{self.name} reported an error"))
+        if _error_fields(got):
+            raise self.classify(0, stdout, "")
         text = None
         for key in ("result", "text", "content", "response"):
             if key in got:
@@ -847,16 +860,52 @@ class HarnessAdapter:
             raise HarnessError(HARNESS_ERROR, f"{self.name} returned no text answer")
         return text, _usage(got.get("usage"))
 
+    #: Error text this harness was CAPTURED printing when signed out (see the fixtures in
+    #: cli/tests/fixtures/harness/). Matched as a prefix of an error field or stderr line —
+    #: never of an answer. Empty means nothing this harness says is called "not signed in".
+    signed_out: tuple[str, ...] = ()
+
+    def errors(self, stdout: str, stderr: str) -> list[str]:
+        """The error texts a run printed: JSON error fields on stdout, then stderr lines.
+        An answer's text is not among them, so an answer that mentions a login is not
+        mistaken for a signed-out harness."""
+        texts = []
+        try:
+            got = json.loads(stdout)
+        except ValueError:
+            got = None
+        if isinstance(got, dict):
+            texts.extend(_error_fields(got))
+        texts.extend(line.strip() for line in (stderr or "").splitlines() if line.strip())
+        return texts
+
+    def signed_out_message(self, stdout: str, stderr: str) -> str:
+        for text in self.errors(stdout, stderr):
+            if any(text.startswith(p) for p in self.signed_out):
+                return text.splitlines()[0]
+        return ""
+
     def classify(self, code: int, stdout: str, stderr: str) -> HarnessError:
+        """usage limit (gbfleet's detection) > not signed in (a captured fixture's text) >
+        harness error. Nothing unrecognised is guessed to be either: a generic 401, a
+        network error or a crash is a harness error; a hang is a timeout (run_harness)."""
         limit = _vendor_limit(self.name, stdout, stderr)
         if limit:
             return HarnessError(USAGE_LIMIT, limit)
-        tail = (stderr or stdout or "").strip().splitlines()[-1:] or [""]
+        signed_out = self.signed_out_message(stdout, stderr)
+        if signed_out:
+            return HarnessError(NOT_SIGNED_IN, f"{self.name} is not signed in: {signed_out}")
+        said = self.errors(stdout, stderr)
+        tail = (said[0].splitlines()[:1] if said else
+                (stdout or "").strip().splitlines()[-1:]) or [""]
         return HarnessError(HARNESS_ERROR, f"{self.name} exited {code}: {tail[0][:300]}")
 
 
 class ClaudeHarness(HarnessAdapter):
     name, binary, system_flag = "claude", "claude", "--system-prompt"
+    #: Captured from claude 2.1.332 signed out: exit 1, stderr empty, a JSON result with
+    #: `is_error: true` and `result` exactly this (fixtures/harness/claude_not_signed_in.json).
+    signed_out = ("Not logged in · Please run /login",)
 
     def argv(self, binary, system, prompt_file):
         # Prompt on stdin; tools off, no MCP servers, no settings, no saved session (D4).
@@ -871,6 +920,10 @@ class ClaudeHarness(HarnessAdapter):
 
 class GrokHarness(HarnessAdapter):
     name, binary, system_flag = "grok", "grok", "--system-prompt-override"
+    #: Captured from grok 1.0.89 signed out: exit 1, `{"type": "error", "message": "Not
+    #: signed in. ..."}` on stdout and `Error: Not signed in. ...` on stderr
+    #: (fixtures/harness/grok_not_signed_in.json).
+    signed_out = ("Not signed in.", "Error: Not signed in.")
 
     def argv(self, binary, system, prompt_file):
         # --prompt-file keeps the prompt off argv; one turn, no subagents, no web.
