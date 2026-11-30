@@ -948,7 +948,9 @@ def adapter_for(model) -> HarnessAdapter:
 def _exec(argv: list[str], stdin: str | None, cwd: str, timeout: float) -> tuple[int, str, str]:
     done = subprocess.run(  # nosec B603 - fixed argv from an adapter, no shell
         argv, input=stdin if stdin is not None else "", capture_output=True, text=True,
-        cwd=cwd, timeout=timeout, check=False)
+        # The harness prints UTF-8 (Claude's sign-in text carries a '·'); the locale
+        # default (cp1252 on Windows) would garble it past the captured fixture's text.
+        encoding="utf-8", errors="replace", cwd=cwd, timeout=timeout, check=False)
     return done.returncode, done.stdout or "", done.stderr or ""
 
 
