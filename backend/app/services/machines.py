@@ -8,12 +8,15 @@ nothing here, so "never reported" stays its own state, and only `clean` is proof
 """
 from __future__ import annotations
 
+import ipaddress
+import socket
 import uuid
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Machine, utcnow
+from app.security.net import client_ip
 
 STATUSES = ("PASS", "FAIL", "UNKNOWN")
 MAX_LINES = 200
@@ -26,8 +29,8 @@ def _clip(value, n: int = _FIELD_MAX) -> str:
 
 
 def report(db: Session, user, *, machine_id: str, label: str = "", os: str = "",
-           gban_version: str = "", gbfleet_version: str = "", harnesses: list[str] | None = None,
-           project: str = "", lines: list[dict]) -> Machine:
+           gban_version: str = "", gbfleet_version: str = "", harnesses: list | None = None,
+           project: str = "", lines: list[dict], same_host: bool = False) -> Machine:
     """Upsert the machine and record this report against `project` ('' = no project)."""
     machine_id = _clip(machine_id, 80)
     if not machine_id:
@@ -52,7 +55,7 @@ def report(db: Session, user, *, machine_id: str, label: str = "", os: str = "",
         db.add(m)
     m.label = _clip(label, 80) or m.label or ""
     m.os, m.gban_version, m.gbfleet_version = _clip(os, 80), _clip(gban_version, 40), _clip(gbfleet_version, 40)
-    m.harnesses = [_clip(h, 40) for h in (harnesses or [])][:10]
+    m.harnesses = [_harness(h, same_host) for h in (harnesses or [])][:10]
     projects = dict(m.projects or {})
     projects[project or ""] = {
         "state": state, "fails": len(failing), "unknowns": len(unknown),
@@ -61,6 +64,104 @@ def report(db: Session, user, *, machine_id: str, label: str = "", os: str = "",
     m.state, m.fail_count, m.last_reported_at = state, len(failing), now
     db.commit()
     return m
+
+
+# --- Harness detection (GRPH-P106 Detection) --------------------------------------------------
+
+#: Offered as a built-in AI provider in v1 (D6): Codex is detected and reported, never offered.
+OFFERED_HARNESSES = {"claude": "Claude Code", "grok": "Grok CLI"}
+BRIDGE_START_COMMAND = "gban harness serve"
+_PROBE_STATES = {"available", "not_signed_in", "bridge_not_running", "error", "not_probed"}
+#: Best first: the state shown for a harness reported by several same-host machines.
+_RANK = ("available", "not_signed_in", "bridge_not_running", "error", "not_offered", "not_installed")
+
+
+def _harness(h, same_host: bool) -> dict:
+    """One stored harness entry. A bare string is an older CLI's 'on PATH, nothing probed'."""
+    if isinstance(h, str):
+        h = {"name": h}
+    state = str(h.get("state") or "not_probed")
+    return {"name": _clip(h.get("name"), 40), "installed": bool(h.get("installed", True)),
+            "version": _clip(h.get("version"), 40),
+            "state": state if state in _PROBE_STATES else "error",
+            "detail": _clip(h.get("detail")), "same_host": bool(same_host)}
+
+
+def _harness_rows(m: Machine) -> list[dict]:
+    return [_harness(h, isinstance(h, dict) and h.get("same_host", False)) for h in (m.harnesses or [])]
+
+
+def _harness_view(h: dict) -> dict:
+    """What a person sees and may do. `available` (and so selectable) only when the harness is
+    offered, installed, on the server's own host, and its bridge answered that it can answer.
+    Anything the bridge did not confirm reads as 'bridge not running' with the command that
+    starts it, never as a remembered sign-in state."""
+    name, label = h["name"], OFFERED_HARNESSES.get(h["name"], h["name"])
+    out = {"name": name, "label": label, "installed": h["installed"], "version": h["version"],
+           "same_host": h["same_host"], "available": False, "command": "", "detail": h["detail"]}
+    if not h["installed"]:
+        return {**out, "state": "not_installed"}
+    if name not in OFFERED_HARNESSES:
+        return {**out, "state": "not_offered", "detail": "not offered as an AI provider"}
+    if not h["same_host"]:
+        return {**out, "state": "not_this_host",
+                "detail": "this machine is not the server's own host"}
+    if h["state"] == "available":
+        return {**out, "state": "available", "available": True}
+    if h["state"] == "not_signed_in":
+        return {**out, "state": "not_signed_in", "detail": f"sign in to {label}, then run `gban doctor`"}
+    if h["state"] == "error":
+        return {**out, "state": "error"}
+    return {**out, "state": "bridge_not_running", "command": BRIDGE_START_COMMAND,
+            "detail": h["detail"] or "the harness bridge is not running"}
+
+
+def harness_offer(db: Session, user) -> list[dict]:
+    """Per offered harness reported installed on one of `user`'s same-host machines, its best
+    state. A server whose reporting machines are not its own host offers nothing."""
+    best: dict[str, dict] = {}
+    for m in db.scalars(select(Machine).where(Machine.user_id == user.id)
+                        .order_by(Machine.last_reported_at.desc())).all():
+        for h in _harness_rows(m):
+            v = _harness_view(h)
+            if v["state"] in ("not_installed", "not_offered", "not_this_host"):
+                continue
+            v["machine"] = m.label or m.machine_id
+            cur = best.get(v["name"])
+            if cur is None or _RANK.index(v["state"]) < _RANK.index(cur["state"]):
+                best[v["name"]] = v  # ties keep the freshest machine (rows are freshest first)
+    return [best[n] for n in OFFERED_HARNESSES if n in best]
+
+
+def _host_addresses() -> set[str]:
+    """Addresses the server's own host reaches this process from: inside a container that is
+    the default gateway (Linux Docker bridge) and `host.docker.internal` (Docker Desktop)."""
+    out: set[str] = set()
+    try:
+        with open("/proc/net/route", encoding="ascii") as fh:
+            for line in fh.readlines()[1:]:
+                f = line.split()
+                if len(f) > 2 and f[1] == "00000000":
+                    out.add(socket.inet_ntoa(int(f[2], 16).to_bytes(4, "little")))
+    except (OSError, ValueError):
+        pass
+    try:
+        out.update(i[4][0] for i in socket.getaddrinfo("host.docker.internal", None))
+    except OSError:
+        pass
+    return out
+
+
+def is_same_host(request) -> bool:
+    """Did this report come from the machine the server runs on? Loopback, or the address the
+    host has from inside this container. Anything else — a LAN peer, an unparseable peer — is
+    another machine, whose harness the server can never reach (D1)."""
+    host = client_ip(request)
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or host in _host_addresses()
 
 
 def _state(lines: list[dict]) -> str:
@@ -74,7 +175,8 @@ def _state(lines: list[dict]) -> str:
 def view(m: Machine) -> dict:
     return {"id": m.id, "machine_id": m.machine_id, "label": m.label, "os": m.os,
             "gban_version": m.gban_version, "gbfleet_version": m.gbfleet_version,
-            "harnesses": m.harnesses or [], "state": m.state, "fail_count": m.fail_count,
+            "harnesses": [h["name"] for h in _harness_rows(m) if h["installed"]],
+            "harness_states": [_harness_view(h) for h in _harness_rows(m)], "state": m.state, "fail_count": m.fail_count,
             "projects": m.projects or {},
             "first_reported_at": m.first_reported_at.isoformat(),
             "last_reported_at": m.last_reported_at.isoformat()}
