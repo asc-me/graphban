@@ -1,6 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api } from "@/lib/api";
@@ -35,7 +34,7 @@ beforeEach(() => {
 });
 
 describe("ImportReport", () => {
-  it("shows unread sources, groups by bucket, and adopts the ticked batch with one reason", async () => {
+  it("shows unread sources and buckets, lists refused findings apart, and has no adopt path of its own", async () => {
     render(
       <QueryClientProvider client={new QueryClient()}>
         <ImportReport />
@@ -44,18 +43,14 @@ describe("ImportReport", () => {
     expect(await screen.findByText(/docs\/adr\/1.md — missing permission/)).toBeInTheDocument();
     expect(screen.getByText("Proposed rules")).toBeInTheDocument();
     expect(screen.getByText("EXTERNAL — held outside Graphban, not verified")).toBeInTheDocument();
-    expect(screen.getByText(/refused: a proposal must cite its source/)).toBeInTheDocument();
-    expect(screen.queryByLabelText("Adopt finding 12")).not.toBeInTheDocument();
-    // A rescan's drift notice is shown and cannot be ticked: nothing is filed from it.
     expect(screen.getByText("Drift (shown, never acted on)")).toBeInTheDocument();
     expect(screen.getByText("source gone:")).toBeInTheDocument();
-    expect(screen.getByText(/only a person loosens or removes a rule/)).toBeInTheDocument();
-    expect(screen.queryByLabelText("Adopt finding 13")).not.toBeInTheDocument();
-    const adopt = screen.getByRole("button", { name: /adopt/i });
-    expect(adopt).toBeDisabled();
-    await userEvent.click(screen.getByLabelText("Adopt finding 10"));
-    await userEvent.type(screen.getByLabelText("Reason for the batch"), "matches repo");
-    await userEvent.click(screen.getByRole("button", { name: /adopt 1 selected/i }));
-    await waitFor(() => expect(api.adoptImportRun).toHaveBeenCalledWith("core", 3, [10], "matches repo"));
+    // The refused finding sits under "Refused" with its text, never inside the Proposed bucket.
+    const refused = within(screen.getByTestId("import-refused"));
+    expect(refused.getByText(/refused: a proposal must cite its source/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Stage Plan")).not.toHaveTextContent("uncited rule");
+    // One adopt path: no checkbox, no batch bar here.
+    expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: /adopt/i })).toBeNull();
   });
 });

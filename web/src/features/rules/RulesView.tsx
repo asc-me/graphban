@@ -19,8 +19,7 @@ import { useGraphViewport, zoomAbout } from "@/lib/graph/useGraphViewport";
 import { useGitops, useRulePack, useRulePackAvailable, useRulesFlow, useUnmappedRefusals } from "@/lib/queries";
 import { projectPath, settingsPath, tagFromPath } from "@/lib/routes";
 import { ObservingRules } from "./ObservingRules";
-import { ImportReport } from "./ImportReport";
-import { ProposalsStrip } from "./ProposalsStrip";
+import { ProposalsSheet, useOpenProposalCount } from "./ProposalsStrip";
 import { StageProposals } from "./StageProposals";
 import type { RuleFlowRule, RuleStage, RuleSuggestion, RulesFlow } from "@/lib/types";
 
@@ -120,7 +119,6 @@ export function RulesView() {
   }, []);
   const { pathname } = useLocation();
   // The docs trigger sits on the dock's pinned Save row; hide it while the dock is open (GRPH-1729).
-  useHideDocsTrigger(!!flow && !!sel);
   // Following a refusal (frames 4a1–4b2): `?rule=` focuses one rule, `?from=` is the event to
   // go back to, `?pulse=unmapped` is "see all rules" for a refusal that names no rule.
   const ruleParam = params.get("rule");
@@ -144,9 +142,12 @@ export function RulesView() {
   const [quick, setQuick] = React.useState<QuickScreen | null>(null);
   const [changed, setChanged] = React.useState<ReadonlySet<string>>(new Set());
   const [prefill, setPrefill] = React.useState<{ rule: string; value: string } | null>(null);
-  const [sheet, setSheet] = React.useState<"unmapped" | "recommended" | null>(null);
+  const [sheet, setSheet] = React.useState<"unmapped" | "recommended" | "proposals" | null>(null);
   const unmappedBtn = React.useRef<HTMLButtonElement | null>(null);
   const recommendedBtn = React.useRef<HTMLButtonElement | null>(null);
+  const proposalsBtn = React.useRef<HTMLButtonElement | null>(null);
+  const proposalCount = useOpenProposalCount(activeId);
+  useHideDocsTrigger((!!flow && !!sel) || sheet === "proposals");
   const [pulse, setPulse] = React.useState(params.get("pulse") === "unmapped");
   const focusedRule = flow && focusRule ? flow.stages.flatMap((s) => s.rules).find((r) => r.id === focusRule) ?? null : null;
   const focusedStage = focusedRule?.stage ?? null;
@@ -213,6 +214,17 @@ export function RulesView() {
               className="h-7 rounded-[8px] border border-control px-2.5 text-small text-fg-2 hover:text-fg"
             >
               Recommended
+            </button>
+            <button
+              type="button"
+              ref={proposalsBtn}
+              aria-haspopup="dialog"
+              aria-expanded={sheet === "proposals"}
+              onClick={() => selectStage(null, () => setSheet("proposals"))}
+              data-testid="rules-open-proposals"
+              className="h-7 rounded-[8px] border border-control px-2.5 text-small text-fg-2 hover:text-fg"
+            >
+              Proposals · {proposalCount ?? 0}
             </button>
             <button
               type="button"
@@ -319,8 +331,6 @@ export function RulesView() {
             onSetup={() => { setQuick(null); setWizard(true); }}
           />
         )}
-        <ImportReport />
-        <ProposalsStrip stageFilter={proposalStage} onClearFilter={() => setProposalStage(null)} />
         {q.isError && !flow ? (
           <LoadError detail={errorDetail(q.error, "request failed")} onRetry={() => void q.refetch()} />
         ) : !flow ? (
@@ -345,7 +355,7 @@ export function RulesView() {
             containerRef={bodyRef}
             onClose={() => selectStage(null)}
             onDirty={onDirty}
-            onReviewProposals={setProposalStage}
+            onReviewProposals={(id) => { setProposalStage(id); setSheet("proposals"); }}
             leave={
               pendingSel && {
                 closing: pendingSel.to === null,
@@ -362,6 +372,9 @@ export function RulesView() {
           />
         )}
         {sheet === "unmapped" && <UnmappedSheet returnTo={unmappedBtn} onClose={() => setSheet(null)} />}
+        {sheet === "proposals" && (
+          <ProposalsSheet stageFilter={proposalStage} onClearFilter={() => setProposalStage(null)} returnTo={proposalsBtn} onClose={() => setSheet(null)} />
+        )}
         {sheet === "recommended" && <RecommendedSheet returnTo={recommendedBtn} onClose={() => setSheet(null)} onOpenValue={openValueSuggestion} />}
       </div>
       </ChangedRulesContext.Provider>
