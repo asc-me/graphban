@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import stat
+import subprocess
 import sys
 
 import pytest
@@ -34,6 +35,14 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.delenv("GBFLEET_API_KEY", raising=False)
     monkeypatch.setattr("gban.cli.doctor_mod.find_supervisor", lambda: str(binary))
     monkeypatch.setattr("gban.cli.doctor_mod.resolve_supervisor_key", lambda project: "k")
+    real_run = subprocess.run
+
+    def run_via_interpreter(argv, **kw):
+        # Windows cannot exec a shebang script, so the fake is run by the interpreter
+        # everywhere; the argv after the binary is still exactly what gban built.
+        assert argv[0] == str(binary)
+        return real_run([sys.executable, *argv], **kw)
+    monkeypatch.setattr("gban.cli.subprocess.run", run_via_interpreter)
 
     def run(*words: str) -> list[str]:
         assert main(["fleet", *words]) == 0
