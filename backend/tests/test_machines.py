@@ -186,3 +186,39 @@ def test_same_host_is_loopback_or_the_container_gateway(monkeypatch):
     req = lambda host: SimpleNamespace(client=SimpleNamespace(host=host), headers={})  # noqa: E731
     assert svc.is_same_host(req("127.0.0.1")) and svc.is_same_host(req("172.18.0.1"))
     assert not svc.is_same_host(req("192.168.1.20")) and not svc.is_same_host(req("testclient"))
+
+
+def _stub_docker_names(monkeypatch, svc, names: dict[str, list[str]]):
+    """No /proc/net/route, and getaddrinfo answering only for `names` (GRPH-2074)."""
+    import socket
+
+    def no_route(*a, **k):
+        raise OSError("no /proc/net/route")
+
+    def fake_getaddrinfo(host, port, *a, **k):
+        if host not in names:
+            raise socket.gaierror(socket.EAI_NONAME, "unknown")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0)) for ip in names[host]]
+
+    monkeypatch.setattr(svc, "open", no_route, raising=False)
+    monkeypatch.setattr(svc.socket, "getaddrinfo", fake_getaddrinfo)
+
+
+def test_docker_desktop_gateway_is_same_host(monkeypatch):
+    """Docker Desktop for Mac: a host connection to a published port arrives from
+    gateway.docker.internal (192.168.65.1), not host.docker.internal (GRPH-2074)."""
+    from types import SimpleNamespace
+
+    from app.services import machines as svc
+    _stub_docker_names(monkeypatch, svc, {"gateway.docker.internal": ["192.168.65.1"],
+                                          "host.docker.internal": ["192.168.65.254"]})
+    req = lambda host: SimpleNamespace(client=SimpleNamespace(host=host), headers={})  # noqa: E731
+    assert svc.is_same_host(req("192.168.65.1"))
+    assert not svc.is_same_host(req("192.168.1.20"))  # a LAN peer is still another machine
+
+
+def test_unresolvable_gateway_name_changes_nothing(monkeypatch):
+    """Linux Docker: gateway.docker.internal does not resolve, so the set is what it was."""
+    from app.services import machines as svc
+    _stub_docker_names(monkeypatch, svc, {"host.docker.internal": ["192.168.65.254"]})
+    assert svc._host_addresses() == {"192.168.65.254"}
