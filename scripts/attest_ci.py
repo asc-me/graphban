@@ -215,9 +215,60 @@ def failing_tests(log: str, limit: int = MAX_TESTS) -> list[str]:
     return out
 
 
+#: What a job killed by its own `timeout-minutes` leaves in its log (GRPH-1968).
+TIMEOUT_LINE = re.compile(r"has exceeded the maximum execution time of (\d+) minutes?")
+
+
+def _minutes(start: str, end: str) -> str:
+    from datetime import datetime
+    try:
+        a = datetime.fromisoformat(start.replace("Z", "+00:00"))
+        b = datetime.fromisoformat(end.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return ""
+    return f"{(b - a).total_seconds() / 60:.1f} min"
+
+
+def killed_jobs(jobs_json: str, log: str = "") -> list[str]:
+    """The red jobs the runner KILLED rather than a step failing (GRPH-1968).
+
+    A job cancelled by its own `timeout-minutes` stops mid-pytest: no FAILED line, so the
+    receipt used to name the job and no test, and gbfleet's bounce read "no pytest FAILED
+    lines found" — a sentence that sends the reader hunting for a test failure that does not
+    exist. `jobs_json` is `gh run view <id> --json jobs`; a killed job is one concluded
+    `cancelled`/`timed_out`, or one whose running step was cancelled. Unreadable input yields
+    nothing rather than raising, like `failing_jobs`.
+    """
+    try:
+        jobs = (json.loads(jobs_json or "{}") or {}).get("jobs") or []
+    except (ValueError, AttributeError):
+        jobs = []
+    bound = TIMEOUT_LINE.search(log or "")
+    out: list[str] = []
+    for job in jobs if isinstance(jobs, list) else []:
+        if not isinstance(job, dict):
+            continue
+        conclusion = str(job.get("conclusion") or "").lower()
+        steps = [s for s in job.get("steps") or [] if isinstance(s, dict)]
+        cut = next((s for s in steps if str(s.get("conclusion") or "").lower() == "cancelled"),
+                   None)
+        if conclusion not in ("cancelled", "timed_out") and not (
+                conclusion == "failure" and cut is not None):
+            continue
+        took = _minutes(str(job.get("startedAt") or ""), str(job.get("completedAt") or ""))
+        where = f" in step '{cut.get('name')}'" if cut else ""
+        after = f" after {took}" if took else ""
+        why = (f"its {bound.group(1)}-minute timeout-minutes" if bound
+               else "its timeout-minutes, or a cancel")
+        out.append(f"{job.get('name') or 'unnamed job'} timed out{where}{after} — killed by "
+                   f"{why}, not a test failure")
+    return out
+
+
 def failed_attestation(*, commit: str, branch: str, jobs: list[str], tests: list[str],
                        run_url: str = "", matched: str = "", run_attempt: str = "",
-                       commits: list[str] | None = None) -> dict:
+                       commits: list[str] | None = None,
+                       killed: list[str] | None = None) -> dict:
     """The receipt for a run that FAILED (GRPH-1410): `suite_green` with `passed: false`.
 
     Without it a red run and a run that never reported look the same to a reviewer — both
@@ -227,6 +278,8 @@ def failed_attestation(*, commit: str, branch: str, jobs: list[str], tests: list
     parts = []
     if jobs:
         parts.append("failing jobs: " + ", ".join(jobs))
+    if killed:
+        parts.append("timed out: " + "; ".join(killed))
     if tests:
         parts.append("first failing tests: " + ", ".join(tests))
     detail = (f"CI failed on {branch or 'an unnamed ref'} at {commit[:12]}"
@@ -480,6 +533,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="toJSON(needs) of the gate job; names the failing jobs (mode failed)")
     ap.add_argument("--log-file", default="",
                     help="a CI log to scan for the first failing test ids (mode failed)")
+    ap.add_argument("--jobs-file", default="",
+                    help="`gh run view <id> --json jobs`; names the jobs that timed out "
+                         "rather than failed a test (mode failed, GRPH-1968)")
     args = ap.parse_args(argv)
 
     url = os.environ.get("GRAPHBAN_URL", "").strip()
@@ -525,10 +581,26 @@ def main(argv: list[str] | None = None) -> int:
                     log = fh.read()
             except OSError:
                 log = ""
+        jobs_json = ""
+        if args.jobs_file:
+            try:
+                with open(args.jobs_file, encoding="utf-8", errors="replace") as fh:
+                    jobs_json = fh.read()
+            except OSError:
+                jobs_json = ""
+        killed = killed_jobs(jobs_json, log)
         receipt = failed_attestation(
             commit=args.commit, branch=args.branch, jobs=failing_jobs(args.needs_json),
             tests=failing_tests(log), run_url=args.run_url, run_attempt=args.run_attempt,
-            matched=matched, commits=commits)
+            matched=matched, commits=commits, killed=killed)
+        summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+        if killed and summary:
+            try:
+                with open(summary, "a", encoding="utf-8") as fh:
+                    fh.write("### Timed out, not failed\n\n"
+                             + "".join(f"- {k}\n" for k in killed) + "\n")
+            except OSError:
+                pass
     elif args.mode == "started":
         receipt = started_attestation(commit=args.commit, branch=args.branch,
                                       run_url=args.run_url, run_attempt=args.run_attempt,

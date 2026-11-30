@@ -60,7 +60,7 @@ def _not_sharded(monkeypatch):
 @pytest.mark.parametrize("shard", ["1/3", "2/3", "3/3"])
 def test_a_ci_shard_is_never_a_full_run(monkeypatch, shard):
     """A shard ran a slice of the files, so it must not be asked for every tool; the
-    unsharded job carries that demand."""
+    merge of the SQLite shards carries that demand (GRPH-1968)."""
     monkeypatch.setenv("GRAPHBAN_TEST_SHARD", shard)
     assert conftest._is_full_run(_config([])) is False
 
