@@ -51,6 +51,11 @@ const setProjectCredential = vi.fn(async (projectId: string, body: Record<string
   return { project_id: projectId, credential_id: body.credential_id, model_override: "" };
 });
 
+const useHarness = vi.fn(async (projectId: string, _name: string) => {
+  await setProjectCredential(projectId, { credential_id: "cred_h" });
+  return { project_id: projectId, credential_id: "cred_h", state: "pending_validation" };
+});
+
 vi.mock("@/lib/api", () => ({
   setActiveProjectId: vi.fn(),
   api: {
@@ -62,6 +67,7 @@ vi.mock("@/lib/api", () => ({
     }),
     createCredential: (p: string, b: Record<string, unknown>) => createCredential(p, b),
     setProjectCredential: (p: string, b: Record<string, unknown>) => setProjectCredential(p, b),
+    useHarness: (p: string, n: string) => useHarness(p, n),
   },
 }));
 
@@ -84,6 +90,7 @@ beforeEach(() => {
   state.projects = [proj("core")];
   createCredential.mockClear();
   setProjectCredential.mockClear();
+  useHarness.mockClear();
   localStorage.clear();
 });
 
@@ -104,6 +111,27 @@ describe("LocalHarnessesPanel", () => {
     }));
     expect(setProjectCredential).toHaveBeenCalledWith("core", { credential_id: "cred_h" });
     expect(await within(row).findByText("in use by core")).toBeInTheDocument();
+  });
+
+  it("with the token held by the server, Use is one click: no Bridge token field (GRPH-2084)", async () => {
+    state.harnesses = [offer({ token_held: true })];
+    renderPanel();
+    const row = await screen.findByTestId("harness-claude");
+    await userEvent.click(within(row).getByRole("button", { name: "Use Claude Code" }));
+    expect(useHarness).toHaveBeenCalledTimes(1);
+    expect(useHarness).toHaveBeenCalledWith("core", "claude");
+    expect(createCredential).not.toHaveBeenCalled();
+    expect(within(row).queryByLabelText("Bridge token")).toBeNull();
+    expect(await within(row).findByText("in use by core")).toBeInTheDocument();
+  });
+
+  it("without a held token (an older gban), the Bridge token field is the fallback", async () => {
+    state.harnesses = [offer({ token_held: false })];
+    renderPanel();
+    const row = await screen.findByTestId("harness-claude");
+    await userEvent.click(within(row).getByRole("button", { name: "Use Claude Code" }));
+    expect(within(row).getByLabelText("Bridge token")).toBeInTheDocument();
+    expect(useHarness).not.toHaveBeenCalled();
   });
 
   it("bridge not running: listed, not usable, names the command that starts it", async () => {

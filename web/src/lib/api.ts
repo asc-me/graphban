@@ -606,6 +606,12 @@ export const api = {
   machines: () => request<Machine[]>("/machines"),
   /** GRPH-P106 Detection: what AI settings may offer — per harness, its best same-host state. */
   machineHarnesses: () => request<HarnessOffer[]>("/machines/harnesses"),
+  /** GRPH-2084: point a project's chat at a harness through the bridge token the server holds.
+   *  422 when the harness is not available, 409 when no token is held. */
+  useHarness: (projectId: string, name: string) =>
+    request<{ project_id: string; credential_id: string; state: string }>(
+      `/machines/harnesses/${encodeURIComponent(name)}/use?project_id=${encodeURIComponent(projectId)}`,
+      { method: "POST" }),
   removeMachine: (id: string) =>
     request<void>(`/machines/${encodeURIComponent(id)}`, { method: "DELETE" }),
   tagCheck: (tag: string) =>

@@ -15,7 +15,8 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Machine, utcnow
+from app.models import Credential, Machine, utcnow
+from app.security import secrets
 from app.security.net import client_ip
 
 STATUSES = ("PASS", "FAIL", "UNKNOWN")
@@ -30,8 +31,12 @@ def _clip(value, n: int = _FIELD_MAX) -> str:
 
 def report(db: Session, user, *, machine_id: str, label: str = "", os: str = "",
            gban_version: str = "", gbfleet_version: str = "", harnesses: list | None = None,
-           project: str = "", lines: list[dict], same_host: bool = False) -> Machine:
-    """Upsert the machine and record this report against `project` ('' = no project)."""
+           project: str = "", lines: list[dict], same_host: bool = False,
+           bridge_token: str = "") -> Machine:
+    """Upsert the machine and record this report against `project` ('' = no project).
+
+    `bridge_token` is kept only when the report is `same_host`; from anywhere else it is
+    discarded unread (the server can never reach that machine's bridge anyway)."""
     machine_id = _clip(machine_id, 80)
     if not machine_id:
         raise ValueError("machine_id is required")
@@ -56,6 +61,8 @@ def report(db: Session, user, *, machine_id: str, label: str = "", os: str = "",
     m.label = _clip(label, 80) or m.label or ""
     m.os, m.gban_version, m.gbfleet_version = _clip(os, 80), _clip(gban_version, 40), _clip(gbfleet_version, 40)
     m.harnesses = [_harness(h, same_host) for h in (harnesses or [])][:10]
+    if same_host:
+        _keep_bridge_token(db, m, bridge_token)
     projects = dict(m.projects or {})
     projects[project or ""] = {
         "state": state, "fails": len(failing), "unknowns": len(unknown),
@@ -74,6 +81,37 @@ BRIDGE_START_COMMAND = "gban harness serve"
 _PROBE_STATES = {"available", "not_signed_in", "bridge_not_running", "error", "not_probed"}
 #: Best first: the state shown for a harness reported by several same-host machines.
 _RANK = ("available", "not_signed_in", "bridge_not_running", "error", "not_offered", "not_installed")
+
+
+MAX_BRIDGE_TOKEN = 512
+
+
+class NoBridgeToken(Exception):
+    """The server holds no bridge token for this harness: an older `gban` reported it."""
+
+
+def _keep_bridge_token(db: Session, m: Machine, token: str) -> None:
+    """Store a same-host report's bridge token, encrypted. A different token than the one held
+    means the bridge was reinstalled: every `local_harness` credential built from the old token
+    gets the new one, so grading does not silently start failing. An empty token (an older
+    `gban`, or no bridge installed) leaves what is held alone."""
+    token = (token or "").strip()
+    if not token:
+        return
+    if len(token) > MAX_BRIDGE_TOKEN:
+        raise ValueError(f"bridge_token is at most {MAX_BRIDGE_TOKEN} characters")
+    old = secrets.decrypt(m.bridge_token) if m.bridge_token else ""
+    if old == token:
+        return
+    m.bridge_token = secrets.encrypt(token)
+    if not old:
+        return
+    from app.providers import registry as provider_registry
+
+    for cred in db.scalars(select(Credential).where(
+            Credential.kind == provider_registry.LOCAL_HARNESS)).all():
+        if cred.api_key and secrets.decrypt(cred.api_key) == old:
+            cred.api_key = secrets.encrypt(token)
 
 
 def _harness(h, same_host: bool) -> dict:
@@ -116,10 +154,8 @@ def _harness_view(h: dict) -> dict:
             "detail": h["detail"] or "the harness bridge is not running"}
 
 
-def harness_offer(db: Session, user) -> list[dict]:
-    """Per offered harness reported installed on one of `user`'s same-host machines, its best
-    state. A server whose reporting machines are not its own host offers nothing."""
-    best: dict[str, dict] = {}
+def _best(db: Session, user) -> dict[str, tuple[dict, Machine]]:
+    best: dict[str, tuple[dict, Machine]] = {}
     for m in db.scalars(select(Machine).where(Machine.user_id == user.id)
                         .order_by(Machine.last_reported_at.desc())).all():
         for h in _harness_rows(m):
@@ -127,10 +163,48 @@ def harness_offer(db: Session, user) -> list[dict]:
             if v["state"] in ("not_installed", "not_offered", "not_this_host"):
                 continue
             v["machine"] = m.label or m.machine_id
+            # Whether the one-click "use" can run: a boolean, never the token itself.
+            v["token_held"] = bool(m.bridge_token)
             cur = best.get(v["name"])
-            if cur is None or _RANK.index(v["state"]) < _RANK.index(cur["state"]):
-                best[v["name"]] = v  # ties keep the freshest machine (rows are freshest first)
-    return [best[n] for n in OFFERED_HARNESSES if n in best]
+            if cur is None or _RANK.index(v["state"]) < _RANK.index(cur[0]["state"]):
+                best[v["name"]] = (v, m)  # ties keep the freshest machine (rows are freshest first)
+    return best
+
+
+def harness_offer(db: Session, user) -> list[dict]:
+    """Per offered harness reported installed on one of `user`'s same-host machines, its best
+    state. A server whose reporting machines are not its own host offers nothing."""
+    best = _best(db, user)
+    return [best[n][0] for n in OFFERED_HARNESSES if n in best]
+
+
+def use_harness(db: Session, user, project_id: str, name: str) -> Credential:
+    """Point `project_id`'s chat at harness `name` through the bridge token the server holds
+    (GRPH-2084). Reuses a `local_harness` credential in the project's scope already built from
+    that token, else creates one. Refused (ValueError) unless the harness is `available`, and
+    `NoBridgeToken` when no same-host report carried a token. The caller has already checked
+    the project is writable."""
+    from app.providers import registry as provider_registry
+    from app.services import platform as platform_svc
+
+    platform_svc.check_harness_offered(db, user, name)
+    _view, m = _best(db, user)[name]
+    token = secrets.decrypt(m.bridge_token) if m.bridge_token else ""
+    if not token:
+        raise NoBridgeToken(
+            f"no bridge token is held for {OFFERED_HARNESSES[name]}: run `gban doctor` on the host "
+            "with a current gban, or paste the token")
+    scope = platform_svc.scope_for(db, project_id)
+    cred = next((c for c in db.scalars(select(Credential).where(
+        Credential.kind == provider_registry.LOCAL_HARNESS, Credential.model == name,
+        Credential.org_id == (scope or None))).all()
+        if c.api_key and secrets.decrypt(c.api_key) == token), None)
+    if cred is None:
+        cred = platform_svc.create_credential(
+            db, scope, kind=provider_registry.LOCAL_HARNESS, label=OFFERED_HARNESSES[name],
+            api_key=token, model=name, user=user)
+    platform_svc.set_project_credential(db, project_id, credential_id=cred.id)
+    return cred
 
 
 def _host_addresses() -> set[str]:

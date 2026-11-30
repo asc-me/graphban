@@ -63,8 +63,8 @@ def test_alembic_head_is_the_proposal_migration():
     cfg.set_main_option("script_location", str(backend / "alembic"))
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0242"]
-    assert script.get_revision("0242").down_revision == "0241"  # GRPH-2076, tier scorers
+    assert script.get_heads() == ["0243"]
+    assert script.get_revision("0243").down_revision == "0242"  # GRPH-2084, machine bridge token
     assert script.get_revision("0241").down_revision == "0240"  # GRPH-2016, tier basis
     assert script.get_revision("0240").down_revision == "0239"  # GRPH-2022, decider answers
     assert script.get_revision("0237").down_revision == "0236"  # GRPH-1990, PRD link suggestions

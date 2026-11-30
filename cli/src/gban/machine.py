@@ -154,7 +154,10 @@ def _harnesses() -> list[dict]:
 
 
 def payload(project: str, lines: list[dict]) -> dict:
-    return {
+    """The report. It carries the bridge token when `harness.json` has one (GRPH-2084), so a
+    person can use a local harness in one click: the server keeps it only from a report made on
+    its own host, encrypted, and never shows it back."""
+    out = {
         "machine_id": machine_id(), "label": socket.gethostname().split(".")[0],
         "os": f"{platform.system()} {platform.release()}".strip(),
         "gban_version": _version("gban"), "gbfleet_version": _gbfleet_version(),
@@ -162,13 +165,25 @@ def payload(project: str, lines: list[dict]) -> dict:
         "lines": [{"status": l["status"], "name": l["name"], "detail": l.get("detail", "")}
                   for l in lines],
     }
+    token = _bridge()["token"]
+    if token:
+        out["bridge_token"] = token
+    return out
 
 
 def send(url: str, project: str, lines: list[dict]) -> list[dict]:
     """Deliver the report. Returns the line to append when it could not be delivered, else []."""
     try:
-        authenticated(url, act="report").call("POST", "/api/machines/report",
-                                              payload(project, lines))
+        body = payload(project, lines)
+        client = authenticated(url, act="report")
+        try:
+            client.call("POST", "/api/machines/report", body)
+        except Refused as exc:
+            # A server older than GRPH-2084 forbids the unknown field: report without it.
+            if exc.status != 422 or "bridge_token" not in body or "bridge_token" not in str(exc.detail):
+                raise
+            body.pop("bridge_token")
+            client.call("POST", "/api/machines/report", body)
     except NoSession as exc:
         return [_unreported(url, exc.why)]
     except Refused as exc:
