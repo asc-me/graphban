@@ -173,10 +173,17 @@ PRICES: list[tuple[tuple[str, ...], float, float]] = [
 #: zero — unlike "unpriced", which is an unknown.
 LOCAL_PROVIDERS = frozenset({"stub", "ollama"})
 
+#: Providers paid for by a person's own flat subscription (GRPH-P106: the host's harness
+#: bridge running Claude Code or the Grok CLI). No API spend, so cost is a real 0.0. But
+#: unlike LOCAL_PROVIDERS their tokens are not provably zero: what the harness reports is
+#: recorded, and when it reports nothing the row is `unreported` with NULL tokens, never
+#: zeros and never a character-count estimate.
+SUBSCRIPTION_PROVIDERS = frozenset({"local_harness"})
+
 
 def estimate_cost(provider: str, model: str, input_tokens: int | None,
                   output_tokens: int | None) -> float | None:
-    if provider in LOCAL_PROVIDERS:
+    if provider in LOCAL_PROVIDERS or provider in SUBSCRIPTION_PROVIDERS:
         return 0.0
     if not model:
         return None
@@ -253,6 +260,9 @@ def _emit(meta: dict, kind: str, sink: dict, started: float, *,
         # provably zero-cost; stamping an estimate on a zero row is noise.
         input_tokens = output_tokens = None
         source = "none"
+    elif meta["provider"] in SUBSCRIPTION_PROVIDERS:
+        input_tokens = output_tokens = None
+        source = "unreported"
     else:
         input_tokens = _est_tokens(in_text)
         output_tokens = _est_tokens(out_text)

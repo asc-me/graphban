@@ -422,6 +422,10 @@ CHAT_ROLES = (
 DECIDER_ROLES = (
     "memory.decide",
 )
+#: Chat roles never offered a `local_harness` credential (GRPH-P106 D7): a cold harness call
+#: takes seconds, which makes streaming chat feel broken. The non-streaming roles (grading,
+#: classification, digests, extraction, memory adjudication) may point at one.
+HARNESS_EXCLUDED_ROLES = ("assistant",)
 #: The three jobs a decider can be asked (GRPH-P105 D1). Each has its own pointer, stored in
 #: `Project.decider_roles` / `DeploymentConfig.decider_roles` — not in `chat_roles`, because
 #: `grill.classify` is also a chat role name. `memory.decide` additionally reads the legacy
@@ -526,6 +530,9 @@ def resolve_role(db: Session, project_id: str, role: str) -> Resolved:
     scope = scope_for(db, project_id)
     if cred_id:
         cred = credential_in_scope(db, cred_id, scope)
+        if (cred is not None and role in HARNESS_EXCLUDED_ROLES
+                and provider_registry.is_local_harness(cred.kind)):
+            cred = None  # D7: refused at write; a pointer that predates that is unusable
         if usable(cred):
             model = model_over or (project.model_override if project is not None else "")
             return _from_credential(cred, "role", model,
@@ -584,6 +591,11 @@ def set_project_roles(db: Session, project_id: str, roles: dict) -> Project:
                 raise ValueError(
                     f"{cred_id} is a {cred.kind} credential, which does not serve "
                     "the decider role"
+                )
+            if name in HARNESS_EXCLUDED_ROLES and provider_registry.is_local_harness(cred.kind):
+                raise ValueError(
+                    f"{cred_id} is a local harness credential, which the {name} role is "
+                    "never offered (a cold harness call is too slow for streaming chat)"
                 )
         if not cred_id and not model_over:
             continue
@@ -966,6 +978,10 @@ def _provider_params_for(cfg: PlatformConfig, provider_id: str) -> tuple[str, st
 def resolve_chat_for(db: Session, project_id: str, provider_id: str) -> tuple[str, ChatModel]:
     """(provider_id, chat model) for a SPECIFIC provider a thread chose — not the project's
     active one. An unconfigured / stub pick resolves to the offline stub."""
+    if provider_registry.is_local_harness(provider_id):
+        # D7: the assistant is never offered the harness. A thread defaulted from a project
+        # whose chat pointer is a harness runs on the offline stub, which its picker shows.
+        return "stub", providers.build_chat("stub", project_id=project_id)
     provider, base_url, api_key, model = _provider_params_for(get_config(db, project_id), provider_id)
     return provider, providers.build_chat(provider, base_url=base_url, api_key=api_key,
                                           model=model, project_id=project_id)
@@ -1320,14 +1336,53 @@ def _probe_state(kind: str, base_url: str, api_key: str, model: str) -> str:
     return "valid"
 
 
+def check_harness_offered(db: Session, user, model: str) -> None:
+    """Refuse a `local_harness` credential the server does not offer (GRPH-P106 D1, D5).
+
+    Offered means a machine on the server's OWN host reported this harness with its bridge
+    answering `available` (`machines.harness_offer`). A server whose reporting machines are
+    all elsewhere offers none, so a harness credential cannot be created there at all: the
+    box would depend on a laptop that sleeps.
+    """
+    from app.services import machines as machines_svc
+
+    if model not in provider_registry.HARNESS_MODELS:
+        raise ValueError(
+            f"a local_harness credential's model names the harness: one of "
+            f"{', '.join(provider_registry.HARNESS_MODELS)} (got {model!r})")
+    if user is None:
+        raise ValueError("a local harness is offered only to the person whose machine reports it")
+    offer = {h["name"]: h for h in machines_svc.harness_offer(db, user)}
+    got = offer.get(model)
+    if got is None:
+        raise ValueError(
+            f"{provider_registry.HARNESS_MODELS[model]} is not offered: no machine on this "
+            "server's own host reports it (run `gban doctor` on the host)")
+    if not got.get("available"):
+        why = got.get("detail") or got.get("state") or "not available"
+        cmd = f" (run `{got['command']}`)" if got.get("command") else ""
+        raise ValueError(f"{got.get('label') or model} is {got.get('state')}: {why}{cmd}")
+
+
 def create_credential(db: Session, scope: str, *, kind: str, label: str = "",
-                      base_url: str = "", api_key: str = "", model: str = "") -> Credential:
+                      base_url: str = "", api_key: str = "", model: str = "",
+                      user=None) -> Credential:
     """Add a credential to a scope, probing once to decide its state.
 
     A row per credential, so adding a second key for a provider that already has one is an
     ordinary insert rather than a collision anybody has to resolve (D-a).
+
+    A `local_harness` credential is created only when this server offers that harness to
+    `user` (`check_harness_offered`); its base_url defaults to the bridge via
+    `host.docker.internal`, and its key is the bridge token.
     """
     from secrets import token_urlsafe as _tok
+
+    if provider_registry.is_local_harness(kind):
+        check_harness_offered(db, user, model)
+        from app.providers import local_harness
+
+        base_url = base_url or local_harness.DEFAULT_BASE_URL
 
     state = _probe_state(kind, base_url, api_key, model)
     cred = Credential(
@@ -1355,6 +1410,14 @@ def update_credential(db: Session, credential_id: str, scope: str, **fields) -> 
     cred = credential_in_scope(db, credential_id, scope)
     if cred is None:
         raise LookupError(credential_id)
+    # A harness credential is created only through the offer gate; an edit cannot route
+    # around it by changing kind or naming another harness.
+    new_kind = fields.get("kind") or cred.kind
+    if provider_registry.is_local_harness(new_kind) or provider_registry.is_local_harness(cred.kind):
+        if new_kind != cred.kind:
+            raise ValueError("a local harness credential cannot change kind; create a new one")
+        if fields.get("model") and fields["model"] != cred.model:
+            raise ValueError("a local harness credential names one harness; create a new one")
     for key in ("kind", "label", "base_url", "model"):
         if key in fields and fields[key] is not None:
             setattr(cred, key, fields[key])
