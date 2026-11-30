@@ -1359,10 +1359,14 @@ def _export_line(row: JobRow) -> dict:
 
 
 def _write_export(path: str, rows: list[JobRow]) -> int:
-    """One line per labelled row — see `_export_line`."""
+    """One line per labelled row — see `_export_line`.
+
+    Never `sort_keys`: the System One server serialises `state` in the order its keys arrive
+    and truncates from the end at the head's `max_len`, so a head must be taught on the key
+    order the job's request builder produces, not an alphabetical one (GRPH-2046)."""
     with open(path, "w", encoding="utf-8") as fh:
         for row in rows:
-            fh.write(json.dumps(_export_line(row), sort_keys=True) + "\n")
+            fh.write(json.dumps(_export_line(row)) + "\n")
     return len(rows)
 
 
