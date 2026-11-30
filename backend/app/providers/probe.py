@@ -78,7 +78,9 @@ def _systemone(base_url: str, api_key: str) -> set[str] | None:
 
 
 #: The bridge's service name and health route (`gban.harness.SERVICE` / `HEALTH_PATH`). The
-#: backend does not import the CLI package, so the wire constants are restated here.
+#: backend does not import the CLI package, so the wire constants are restated here — and
+#: pinned against `cli/src/gban/harness.py`'s source, health answer included, by
+#: `tests/test_local_harness_provider.py` (GRPH-2065).
 HARNESS_SERVICE = "gban-harness"
 HARNESS_HEALTH_PATH = "/health"
 
