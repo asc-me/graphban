@@ -639,12 +639,46 @@ def stored_key_lines(url: str, project: str, repo: Path) -> list[dict]:
     return out
 
 
+def bridge_lines(port: int | None = None) -> list[dict]:
+    """The harness bridge, checked by a token-authenticated health call (GRPH-P106).
+
+    Process presence is not the check: anything can listen on a port, and a stranger on the
+    bridge's port must read as "taken by something else", never as a running bridge. No
+    token stored and nothing on the port means the bridge was never installed here — no
+    line, the same as a harness file that does not exist."""
+    from gban import harness
+
+    port = harness.stored_port() if port is None else port
+    token = harness.stored_token()
+    state = harness.health(port, token or "-")
+    if state == harness.NOT_RUNNING:
+        if not token:
+            return []
+        return [_line("local", UNKNOWN, "harness bridge",
+                      f"not running on port {port} — start it with `gban harness serve`")]
+    if state == harness.TAKEN:
+        return [_line("local", FAIL, "harness bridge",
+                      f"port {port} is taken by something else: {harness.port_holder(port)} — "
+                      f"not the bridge")]
+    if state == harness.BAD_TOKEN or not token:
+        return [_line("local", FAIL, "harness bridge",
+                      f"a bridge on port {port} refused this machine's stored token — "
+                      f"reinstall the bridge so the server and the bridge share one")]
+    out = [_line("local", PASS, "harness bridge", f"running on port {port}, token accepted")]
+    exposed = harness.reachable_from_outside(port)
+    if exposed:
+        out.append(_line("local", FAIL, "harness bridge",
+                         f"reachable from outside this machine on {', '.join(exposed)}:{port} — "
+                         f"the bridge must bind loopback and the Docker gateway only"))
+    return out
+
+
 def run(url: str, project: str, api_key: str = "",
         repo: Path | None = None) -> tuple[list[dict], int]:
     here = repo or Path.cwd()
     lines = (ledger(url, project) + local(url, project, api_key)
              + gitignore.check(here) + harness_entries(here)
-             + stored_key_lines(url, project, here))
+             + stored_key_lines(url, project, here) + bridge_lines())
     worst = max((SEVERITY[l["status"]] for l in lines), default=0)
     # FAIL exits 1, UNKNOWN exits 0: "could not check" is not "broken", and a doctor that
     # failed a script because a laptop lacked `gbfleet` would stop being run.
