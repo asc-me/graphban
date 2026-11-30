@@ -162,7 +162,7 @@ def test_gb_fleet_fills_in_the_server_and_project_it_already_knows(home, monkeyp
     monkeypatch.setattr("gban.cli.shutil.which", lambda name: "/usr/bin/gbfleet")
     monkeypatch.setattr("gban.cli.subprocess.run",
                         lambda argv, **kw: (seen.update(argv=argv), Done())[1])
-    assert main(["fleet", "ps"]) == 0
+    assert main(["fleet", "up"]) == 0
     assert "--server" in seen["argv"] and "http://gb.invalid" in seen["argv"]
     assert "--project" in seen["argv"] and "core" in seen["argv"]
 
