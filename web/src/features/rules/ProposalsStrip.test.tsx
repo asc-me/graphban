@@ -79,15 +79,14 @@ describe("ProposalsStrip", () => {
     expect(screen.queryByTestId("proposal-1")).toBeNull();
   });
 
-  it("disables a loosening's checkbox, gives it its own Adopt with a reason, and leaves the others usable", async () => {
+  it("a loosening has no checkbox, has its own Adopt with a reason, and leaves the others usable", async () => {
     vi.mocked(api.adoptRuleProposals).mockResolvedValue([]);
     view();
     await screen.findByTestId("proposal-3");
-    const loose = screen.getByLabelText("Select proposal 3");
-    expect(loose).toBeDisabled();
+    expect(screen.queryByLabelText("Select proposal 3")).toBeNull();
     expect(screen.getByTestId("proposal-3")).toHaveTextContent("can't join a batch");
     expect(screen.getByLabelText("Select proposal 1")).toBeEnabled();
-    const adopt = screen.getByTestId("proposal-3").querySelector("button") as HTMLButtonElement;
+    const adopt = within(screen.getByTestId("proposal-3")).getByRole("button", { name: "Adopt" });
     expect(adopt).toHaveTextContent("Adopt");
     expect(adopt).toBeDisabled();
     await userEvent.type(screen.getByLabelText("Reason for proposal 3"), "because");
@@ -144,15 +143,63 @@ describe("ProposalsStrip", () => {
     expect(api.events).toHaveBeenCalledWith(expect.objectContaining({ projectId: "core", action: "dismiss_rule_proposal" }));
   });
 
-  it("every card has its own Adopt, which needs a reason", async () => {
-    vi.mocked(api.adoptRuleProposals).mockResolvedValue([]);
+  it("a batchable card has no Reason or Adopt of its own; only the batch bar asks", async () => {
     view();
     const card = within(await screen.findByTestId("proposal-1"));
-    const adopt = card.getByRole("button", { name: "Adopt" });
-    expect(adopt).toBeDisabled();
-    await userEvent.type(card.getByLabelText("Reason for proposal 1"), "fine");
-    await userEvent.click(adopt);
-    await waitFor(() => expect(api.adoptRuleProposals).toHaveBeenCalledWith("core", [1], "fine"));
+    expect(card.queryByLabelText("Reason for proposal 1")).toBeNull();
+    expect(card.queryByRole("button", { name: "Adopt" })).toBeNull();
+    expect(card.getByLabelText("Select proposal 1")).toBeInTheDocument();
+  });
+
+  it("leads with stage, label and a direction chip, then the effect, then current to proposed as a list", async () => {
+    vi.mocked(api.ruleProposals).mockImplementation(async () => [
+      prop({
+        id: 11, kind: "tighten", rule_id: "build.generated_files", stage: "Build", label: "Generated files pass the undeclared-file hold",
+        change: "tighten", effect: "This tightens generated files: gen/** passes the hold.",
+        current: { on: true, params: { paths: ["web/dist/**"] }, source: "project" },
+        proposed: { on: true, params: { paths: ["web/dist/**", "gen/**"] } },
+      }),
+    ]);
+    view();
+    const card = within(await screen.findByTestId("proposal-11"));
+    expect(card.getByTestId("stage-chip")).toHaveTextContent("build");
+    expect(card.getByText("Generated files pass the undeclared-file hold")).toBeInTheDocument();
+    expect(card.getByTestId("direction-chip")).toHaveTextContent("Tighten");
+    expect(card.getByTestId("effect")).toHaveTextContent("gen/** passes the hold");
+    expect(card.getByTestId("value-current")).toHaveTextContent("web/dist/**");
+    const proposed = card.getByTestId("value-proposed");
+    expect(within(proposed).getAllByRole("listitem").map((l) => l.textContent)).toContain("gen/**");
+    expect(proposed.textContent).not.toContain("{");
+    expect(card.getByTestId("proposer")).toHaveTextContent("build.generated_files");
+  });
+
+  it("a loosening's chip reads Loosen in the warning colour, whatever the proposal's own change says", async () => {
+    view();
+    const chip = within(await screen.findByTestId("proposal-3")).getByTestId("direction-chip");
+    expect(chip).toHaveTextContent("Loosen");
+    expect(chip).toHaveClass("text-amber-300");
+    expect(within(screen.getByTestId("proposal-1")).getByTestId("direction-chip")).toHaveTextContent("New rule");
+  });
+
+  it("groups cards by stage in SDLC order", async () => {
+    view();
+    await screen.findByTestId("proposal-1");
+    const groups = screen.getAllByTestId(/^stage-group-/).map((g) => g.getAttribute("data-testid"));
+    expect(groups).toEqual(["stage-group-plan", "stage-group-merge"]);
+  });
+
+  it("the batch bar names what it will do before you press it", async () => {
+    vi.mocked(api.ruleProposals).mockImplementation(async () => [
+      prop({ id: 21, kind: "turn_on", change: "turn_on", stage: "Build", label: "Postgres evidence for db/" }),
+      prop({ id: 22, change: "new_rule", stage: "Plan", label: "Billing owned only by the billing team" }),
+    ]);
+    view();
+    await screen.findByTestId("proposal-21");
+    await userEvent.click(screen.getByLabelText("Select proposal 21"));
+    await userEvent.click(screen.getByLabelText("Select proposal 22"));
+    expect(screen.getByTestId("batch-summary")).toHaveTextContent(
+      "Adopt 2: turn on Postgres evidence for db/ (Build), add Billing owned only by the billing team (Plan)",
+    );
   });
 
   it("a batch keeps ticks hidden by the stage filter", async () => {

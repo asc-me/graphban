@@ -2114,6 +2114,13 @@ class RuleProposalOut(BaseModel):
     loosens: bool
     status: str
     folded: bool = False
+    # GRPH-2083: what a card reads. Set on the project and org reads; null elsewhere.
+    stage: str | None = None
+    label: str | None = None
+    current: dict | None = None
+    proposed: dict | None = None
+    change: str | None = None
+    effect: str | None = None
     created_at: datetime
     decided_by: str | None = None
     decided_reason: str | None = None
