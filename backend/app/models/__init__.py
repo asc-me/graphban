@@ -3828,6 +3828,30 @@ class DeciderAnswer(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class TierScorer(Base):
+    """A fitted logistic regression for the `delegation.tier` job (GRPH-P107 D2).
+
+    Evaluation is standardise, dot product, sigmoid over `feature_names` only. `name` pins
+    the coefficients (`tier-scorer-<yyyymmdd>-<8 hex of their hash>`). `s0` is the result of
+    P105 D6's tier measure on the holdout; `corpus` the row count, date range and holdout ids
+    file hash it was fitted on.
+    """
+
+    __tablename__ = "tier_scorers"
+
+    name: Mapped[str] = mapped_column(String, primary_key=True)
+    job: Mapped[str] = mapped_column(String, default="delegation.tier")
+    feature_names: Mapped[list] = mapped_column(JSON, default=list)
+    means: Mapped[dict] = mapped_column(JSON, default=dict)
+    scales: Mapped[dict] = mapped_column(JSON, default=dict)
+    coefficients: Mapped[dict] = mapped_column(JSON, default=dict)
+    intercept: Mapped[float] = mapped_column(Float, default=0.0)
+    cheap_model: Mapped[str] = mapped_column(String, default="")
+    corpus: Mapped[dict] = mapped_column(JSON, default=dict)
+    s0: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class ReindexProgress(Base):
     """How far a re-index has got, PER TABLE (PRD-25 S4b, GRPH-536).
 

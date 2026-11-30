@@ -195,13 +195,16 @@ def _tier_questions() -> list:
     )]
 
 
-def _tier_state(db: Session, item: Item) -> dict:
-    """D3's state: the item as stored now — nothing averaged, nothing from an estimate."""
+def _tier_state(db: Session, item: Item, *, scorer_cheap_model: str | None = None) -> dict:
+    """D3's state: the item as stored now — nothing averaged, nothing from an estimate.
+
+    A tier scorer's state (GRPH-P107 D3) carries the item's own kind, fidelity, tags, PRD and
+    line membership, project and the cheap model too; a head's state is unchanged."""
     from app.services import harness, rule_toggles
 
     classes = rule_toggles.path_classes(db, item.project_id)
     touchpoints = [t for t in (item.touchpoints or []) if isinstance(t, str) and t.strip()]
-    return {
+    state = {
         "title": item.title or "",
         "description": item.description or "",
         "touchpoints": list(item.touchpoints or []),
@@ -210,6 +213,14 @@ def _tier_state(db: Session, item: Item) -> dict:
         "size_band": harness.size_band(item),
         "effort": int(item.effort or 0),
     }
+    if scorer_cheap_model is not None:
+        state.update({
+            "kind": item.kind or "", "fidelity": item.fidelity or "",
+            "tags": list(item.tags or []), "prd": bool(item.prd_id),
+            "line": bool(item.line_id), "project": item.project_id or "",
+            "cheap_model": scorer_cheap_model,
+        })
+    return state
 
 
 def in_holdout(item_key: str) -> bool:
@@ -250,7 +261,9 @@ def _decider_tier(db: Session, item: Item) -> dict | None:
         accept, reject = thresholds.get("accept"), thresholds.get("reject")
         if accept is None or reject is None:
             return None
-        state = _tier_state(db, item)
+        state = _tier_state(
+            db, item, scorer_cheap_model=calibrated if resolved.provider_id == "tier_scorer"
+            else None)
         with llm_meter.llm_context(feature=TIER_JOB, project_id=item.project_id or ""):
             row, reused = platform_svc.decide_stored(
                 db, resolved, TIER_JOB, state, _tier_questions(),

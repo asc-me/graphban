@@ -133,7 +133,7 @@ def build_extractor(provider: str = "stub", *, base_url: str = "", api_key: str 
 
 
 def build_decider(provider: str = "stub", *, base_url: str = "", api_key: str = "",
-                  model: str = "", project_id: str = "") -> Decider:
+                  model: str = "", project_id: str = "", loader=None) -> Decider:
     """Construct a decider adapter from an explicit provider config (GRPH-895).
 
     Same per-project resolution pattern as `build_chat` and `build_embedder`. The stub
@@ -150,6 +150,10 @@ def build_decider(provider: str = "stub", *, base_url: str = "", api_key: str = 
             systemone.decider(base_url=resolved_url, api_key=api_key, model=resolved_model),
             provider=provider, model=resolved_model, project_id=project_id,
         )
+    if provider == "tier_scorer":
+        from app.providers import tier_scorer
+
+        return tier_scorer.TierScorerDecider(model, loader or (lambda name: None))
     # The stub refuses. A decider that answers in prose is the defect this type exists to
     # prevent; returning a fake Decision would be worse than raising.
     from app import errors

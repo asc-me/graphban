@@ -130,6 +130,12 @@ PROVIDERS: list[dict] = [
      "serves": "decide", "embeds": False,
      "base_url": "https://api.typesafe.ai", "chat_model": "jev-1.13.0",
      "embed_model": "", "auth": True},
+    # GRPH-P107 D1. A stored logistic regression, evaluated in-process. It serves only the
+    # `delegation.tier` job; `platform` refuses it on every other decider role. The
+    # credential's model slot (or the role pointer's `head`) names the scorer.
+    {"id": "tier_scorer", "label": "Tier scorer (in-process)", "kind": "tier_scorer",
+     "serves": "decide", "embeds": False,
+     "base_url": "", "chat_model": "", "embed_model": "", "auth": False},
 ]
 
 _BY_ID = {p["id"]: p for p in PROVIDERS}
