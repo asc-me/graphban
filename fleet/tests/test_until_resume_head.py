@@ -246,3 +246,118 @@ def test_a_spawn_failed_exit_names_the_blocked_resume_and_its_holder(
     assert "gb/line-104" in result.detail
     assert stale.name in result.detail, result.detail
     assert any("GRPH-1690" in line for line in result.as_json()["spawn_failed"])
+
+
+# ---- GRPH-2048: an earlier resume's `<wave>-<slot>-resume` checkout is still there ----
+
+
+def _leftover_resume(git_repo: Path, workspace: Path) -> tuple[str, Path]:
+    """Salvage `gb/wave-1` for GRPH-1; `gb/wave-7` builds on it and is still checked out
+    at `ws/wave-7-resume`, where an earlier resume left it. Returns (branch, leftover)."""
+    from gbfleet.worktree import create, reap, salvage_message
+
+    workspace.mkdir(exist_ok=True)
+    dead = create(git_repo, workspace / "dead", "wave", "1")
+    (dead.path / "wip.py").write_text("keep-me\n")
+    reap(dead, message=salvage_message("fake", ["GRPH-1"]))
+    _git(git_repo, "branch", "gb/wave-7", dead.branch)
+    leftover = workspace / "wave-7-resume"
+    _git(git_repo, "worktree", "add", "-q", str(leftover), "gb/wave-7")
+    return "gb/wave-7", leftover
+
+
+def _start_twice(git_repo, workspace, scripts, rows):
+    from gbfleet.supervisor import _start
+    from tests.test_supervisor import _factory as sup_factory, _seats, _server
+
+    wave = Wave()
+    started: list = []
+    client = _server(workspace, items=[{"id": k, **v} for k, v in rows.items()])
+    try:
+        for _cycle in range(2):
+            started += list(_start(
+                wave, _seats(1), sup_factory(scripts, "works_then_exits"),
+                git_repo, workspace, "wave", client, Limits(max_workers=1),
+                occupied={c.branch for c in started}, items=rows,
+            ))
+            if wave.resumed:
+                break
+    finally:
+        for child in started:
+            if child.process.poll() is None:
+                child.process.terminate()
+    return wave, started
+
+
+_ROWS = {"GRPH-1": {"status": "next", "claimed_by": "", "branch": "gb/wave-7"}}
+
+
+def test_a_clean_leftover_resume_worktree_is_resumed_on_the_first_cycle(
+    git_repo: Path, tmp_path: Path, scripts, monkeypatch,
+):
+    """GRPH-2048. `worktree add ws/wave-7-resume gb/wave-7` used to fail "already exists"
+    every cycle. A clean, idle leftover of the same branch is taken back and the resume
+    starts there the first time.
+
+    Sabotage: return "" from `_free_resume_path` without removing the leftover. git
+    refuses the add, `wave.resumed` is empty and a RESUME MISS is recorded.
+    """
+    workspace = tmp_path / "ws"
+    branch, leftover = _leftover_resume(git_repo, workspace)
+    events = _capture_emit(monkeypatch)
+    wave, started = _start_twice(git_repo, workspace, scripts, dict(_ROWS))
+    assert wave.resumed == [branch], (wave.resume_misses, wave.failures)
+    assert wave.resume_misses == []
+    assert started[0].branch == branch
+    assert Path(started[0].worktree).resolve() == leftover.resolve()
+    assert (leftover / "wip.py").read_text() == "keep-me\n"
+    assert any(name == "resume_reclaimed" for name, _ in events), events
+
+
+@pytest.mark.parametrize("why", ["dirty", "other_branch"])
+def test_a_dirty_or_foreign_leftover_is_reported_once_with_what_is_in_it(
+    git_repo: Path, tmp_path: Path, scripts, monkeypatch, why,
+):
+    """GRPH-2048. A leftover that is dirty, or on another branch, is left alone. The miss
+    names the path and what is there, and two cycles report it once — not a `worktree
+    add` failure per cycle.
+
+    Sabotage: append to `wave.resume_misses` unconditionally in `_resume_miss_once`; the
+    second cycle records it again. Drop the `_free_resume_path` call; the miss is git's
+    bare "already exists".
+    """
+    workspace = tmp_path / "ws"
+    branch, leftover = _leftover_resume(git_repo, workspace)
+    if why == "dirty":
+        (leftover / "unsaved.py").write_text("x\n")
+        expect = "unsaved.py"
+    else:
+        _git(leftover, "checkout", "-q", "-b", "gb/elsewhere")
+        expect = "gb/elsewhere"
+    events = _capture_emit(monkeypatch)
+    from gbfleet.supervisor import _start
+    from tests.test_supervisor import _factory as sup_factory, _seats, _server
+
+    wave = Wave()
+    started: list = []
+    client = _server(workspace)
+    try:
+        for _cycle in range(2):
+            started += list(_start(
+                wave, _seats(1), sup_factory(scripts, "works_then_exits"),
+                git_repo, workspace, "wave", client, Limits(max_workers=1),
+                occupied={c.branch for c in started}, items=dict(_ROWS),
+            ))
+    finally:
+        for child in started:
+            if child.process.poll() is None:
+                child.process.terminate()
+    assert wave.resumed == []
+    assert len(wave.resume_misses) == 1, wave.resume_misses
+    miss = wave.resume_misses[0]
+    assert str(leftover) in miss and expect in miss, miss
+    assert "already exists" not in miss, miss
+    assert sum(1 for name, _ in events if name == "resume_miss") == 1, events
+    assert leftover.exists()
+    if why == "dirty":
+        assert (leftover / "unsaved.py").exists()
