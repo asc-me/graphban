@@ -507,7 +507,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "unscoped_fixes",
-        "description": "Fixes with no PRD and no line: {ids, count}. Set line_id to move one.",
+        "description": "Open fixes, no PRD and no line: {ids, count}. Set line_id to move one.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {

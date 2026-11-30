@@ -83,6 +83,22 @@ def test_unscoped_fixes_lists_only_scopeless_fixes_and_zero_is_present(client, a
     assert res["structuredContent"] == {"ids": [loose.key], "count": 1}
 
 
+def test_unscoped_fixes_lists_only_open_fixes(client, auth):
+    """GRPH-2071: a `done` fix, merged or resolved as a duplicate, needs no drain, so it is
+    not listed. `next` and `blocked` fixes are."""
+    proj = _project(client, auth, "IntakeUnscopedOpen")
+    with SessionLocal() as db:
+        nxt = items_svc.create_item(db, title="next", project_id=proj, tags=["bug"])
+        blk = items_svc.create_item(db, title="blocked", project_id=proj, tags=["bug"])
+        done = items_svc.create_item(db, title="done", project_id=proj, tags=["bug"])
+        dup = items_svc.create_item(db, title="dup", project_id=proj, tags=["bug"])
+        for it, st in ((nxt, "next"), (blk, "blocked"), (done, "done"), (dup, "done")):
+            it.kind, it.status = "fix", st
+        dup.resolution = {"kind": "duplicate", "of": done.key, "reason": "same bug"}
+        db.commit()
+        assert lines_svc.unscoped_fixes(db, proj) == {"ids": [nxt.key, blk.key], "count": 2}
+
+
 def test_accepted_bug_is_unready_until_clause_and_touchpoint_then_claimable(client, auth):
     """Clause 2: the line item a bug accept creates has no clause and no touchpoint, so
     claim_cluster and claim_next skip it (GRPH-1685's predicate) and the drain reports it
