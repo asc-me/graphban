@@ -483,6 +483,58 @@ def test_a_bridge_holding_a_different_token_is_not_valid(db, harness_project):
     assert cred.state == "pending_validation"
 
 
+# --------------------------------------------------------------- a busy bridge (GRPH-2059)
+
+_BUSY = (503, {"error": {"type": "busy", "message": "claude already holds 4 requests"}})
+
+
+def test_a_busy_bridge_is_retried_and_the_answer_is_the_harnesss(client, monkeypatch):
+    """Sabotage: drop the busy loop in LocalHarnessChat._post and the first 503 raises."""
+    from app.providers import local_harness
+
+    waits: list = []
+    monkeypatch.setattr(local_harness, "_sleep", waits.append)
+    httpd, H, url = _serve([_BUSY, _BUSY, (200, _completion("pass"))])
+    try:
+        chat = providers.build_chat("local_harness", base_url=url, api_key="t", model="claude")
+        assert chat.chat(system="s", context="", question="q") == "pass"
+    finally:
+        httpd.server_close()
+    assert len(H.seen) == 3 and len(waits) == 2
+
+
+def test_a_bridge_that_stays_busy_is_a_retryable_unavailability_not_a_stub(client, monkeypatch):
+    from app.providers import local_harness
+
+    monkeypatch.setattr(local_harness, "_sleep", lambda _s: None)
+    httpd, H, url = _serve([_BUSY] * local_harness.BUSY_ATTEMPTS)
+    try:
+        chat = providers.build_chat("local_harness", base_url=url, api_key="t", model="claude")
+        with pytest.raises(errors.Unavailable) as exc:
+            chat.chat(system="s", context="", question="q")
+    finally:
+        httpd.server_close()
+    assert len(H.seen) == local_harness.BUSY_ATTEMPTS
+    assert exc.value.harness_error == "busy"
+    assert exc.value.status == 503 and exc.value.retryable is True
+    assert "is busy" in str(exc.value)
+
+
+def test_other_errors_are_not_retried_as_busy(client, monkeypatch):
+    from app.providers import local_harness
+
+    monkeypatch.setattr(local_harness, "_sleep", lambda _s: pytest.fail("slept"))
+    httpd, H, url = _serve([(503, {"error": {"type": "harness_unavailable",
+                                             "message": "'claude' is not on PATH"}})])
+    try:
+        chat = providers.build_chat("local_harness", base_url=url, api_key="t", model="claude")
+        with pytest.raises(errors.Unavailable):
+            chat.chat(system="s", context="", question="q")
+    finally:
+        httpd.server_close()
+    assert len(H.seen) == 1
+
+
 # ------------------------------------------------- the restated wire constants (GRPH-2065)
 
 def test_the_probes_restated_wire_constants_agree_with_the_bridges_source():
@@ -622,8 +674,14 @@ def test_the_bridge_coming_up_is_the_next_call_succeeding_with_no_retry_state(
 @pytest.mark.parametrize("kind,expected", [
     ("usage_limit", "usage_limit"), ("not_signed_in", "not_signed_in"),
     ("timeout", "timeout"), ("harness_error", "provider_error"), ("busy", "provider_error")])
-def test_a_typed_bridge_error_is_classified_by_its_type_never_guessed(client, kind, expected):
-    httpd, _, url = _serve([(503, {"error": {"type": kind, "message": "x"}})])
+def test_a_typed_bridge_error_is_classified_by_its_type_never_guessed(
+        client, monkeypatch, kind, expected):
+    from app.providers import local_harness
+
+    # A `busy` 503 is retried (GRPH-2059) before it raises: serve it on every attempt.
+    monkeypatch.setattr(local_harness, "_sleep", lambda _s: None)
+    httpd, _, url = _serve([(503, {"error": {"type": kind, "message": "x"}})]
+                           * local_harness.BUSY_ATTEMPTS)
     try:
         chat = providers.build_chat("local_harness", base_url=url, api_key="t", model="claude")
         with pytest.raises(errors.Unavailable) as exc:
