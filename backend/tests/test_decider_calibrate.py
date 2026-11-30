@@ -748,8 +748,8 @@ def _seed_fit_corpus(db, *, linear: bool, n=500, seed=7):
                     tags=["x"] * rng.randint(0, 3)))
         db.flush()
         db.add(AttemptTelemetry(
-            id=f"fa{i}", project_id="p_f", item_id=f"fi{i}", attempt_no=1, vendor="claude",
-            model="sonnet", tier_requested="cheap", lane="backend",
+            id=f"fa{i}", project_id="p_f", item_id=f"fi{i}", attempt_no=1, vendor="anthropic",
+            model="sonnet", adapter_launched="claude", tier_requested="cheap", lane="backend",
             outcome="signed_off" if good else "bounced", wall_seconds=10,
             chosen_source="matrix", derived_at=now - timedelta(days=100 * (n - i) / n)))
         if i >= n // 2:
@@ -824,6 +824,93 @@ def test_fit_state_carries_the_cheap_model_from_the_attempt_row(db):
     row = cal._load_tier_rows(db, scorer=True)[0][0]
     assert row.state["cheap_model"] == "claude:sonnet" and row.state["project"] == "p_f"
     assert "cheap_model" not in cal._load_tier_rows(db)[0][0].state
+
+
+def test_fit_keys_the_cheap_model_as_the_tier_map_cell_serving_sends(db):
+    """GRPH-2085: launched by adapter `claude` with model `sonnet` (vendor `anthropic`) is the
+    feature `cheap_model=claude:sonnet` — the key `delegation._tier_state` sends for the tier
+    map cell harness `claude`, effective_model `sonnet` — not `anthropic:sonnet`."""
+    from app.models import AttemptTelemetry
+    from app.providers import tier_scorer
+
+    _seed_fit_corpus(db, linear=True, n=4)
+    row = cal._load_tier_rows(db, scorer=True)[0][0]
+    assert row.state["cheap_model"] == "claude:sonnet"
+    feats = tier_scorer.features(row.state)
+    assert feats.get("cheap_model=claude:sonnet") == 1.0
+    assert "cheap_model=anthropic:sonnet" not in feats
+
+    # no launched adapter: no cheap-model one-hot at all, never the vendor:model
+    t = db.get(AttemptTelemetry, row.key)
+    t.adapter_launched = None
+    db.commit()
+    row = next(r for r, _ in cal._load_tier_rows(db, scorer=True) if r.key == t.id)
+    assert row.state["cheap_model"] == ""
+    assert not [k for k in tier_scorer.features(row.state) if k.startswith("cheap_model=")]
+
+
+class _FitArgs:
+    def __init__(self, path, cheap_model=None):
+        self.shard_ids_file = str(path)
+        self.project = None
+        self.cheap_model = cheap_model
+        self.json = True
+
+
+def _holdout_file(tmp_path, ids):
+    path = tmp_path / "holdout.json"
+    path.write_text(json.dumps(sorted(ids)))
+    return path
+
+
+def _patch_session(db, monkeypatch):
+    monkeypatch.setattr(cal, "_get_session", lambda: db)
+    monkeypatch.setattr(db, "close", lambda: None)
+
+
+def test_fit_pins_the_scorer_to_cheap_model(db, tmp_path, monkeypatch):
+    from app.models import TierScorer
+
+    ids = _seed_fit_corpus(db, linear=True)
+    _patch_session(db, monkeypatch)
+    monkeypatch.setattr(cal, "_cheap_adapter_models",
+                        lambda db, p: ["claude:sonnet", "cursor-agent:composer-2.5"])
+    assert cal._run_fit(_FitArgs(_holdout_file(tmp_path, ids), "cursor-agent:composer-2.5")) == 0
+    (row,) = db.query(TierScorer).all()
+    assert row.cheap_model == "cursor-agent:composer-2.5"
+
+
+def test_fit_refuses_several_cheap_cells_without_cheap_model(db, tmp_path, monkeypatch, capsys):
+    from app.models import TierScorer
+
+    ids = _seed_fit_corpus(db, linear=True)
+    _patch_session(db, monkeypatch)
+    monkeypatch.setattr(cal, "_cheap_adapter_models",
+                        lambda db, p: ["gbagent:qwen3.6", "claude:sonnet"])
+    assert cal._run_fit(_FitArgs(_holdout_file(tmp_path, ids))) == 2
+    out = capsys.readouterr().out
+    assert "gbagent:qwen3.6" in out and "claude:sonnet" in out and "--cheap-model" in out
+    assert db.query(TierScorer).count() == 0
+
+
+def test_fit_uses_the_one_cheap_cell_without_cheap_model(db, tmp_path, monkeypatch):
+    from app.models import TierScorer
+
+    ids = _seed_fit_corpus(db, linear=True)
+    _patch_session(db, monkeypatch)
+    monkeypatch.setattr(cal, "_cheap_adapter_models", lambda db, p: ["claude:sonnet"])
+    assert cal._run_fit(_FitArgs(_holdout_file(tmp_path, ids))) == 0
+    (row,) = db.query(TierScorer).all()
+    assert row.cheap_model == "claude:sonnet"
+
+
+def test_fit_refuses_a_cheap_model_that_is_not_adapter_model(db, tmp_path, monkeypatch):
+    from app.models import TierScorer
+
+    ids = _seed_fit_corpus(db, linear=True)
+    _patch_session(db, monkeypatch)
+    assert cal._run_fit(_FitArgs(_holdout_file(tmp_path, ids), "sonnet")) == 2
+    assert db.query(TierScorer).count() == 0
 
 
 def test_fit_needs_a_holdout_file(capsys):

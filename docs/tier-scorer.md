@@ -12,15 +12,22 @@ From the box, with a frozen tier holdout file (attempt ids, one per line, or a J
 
 ```bash
 cd backend && python ../scripts/decider_calibrate.py --job tier --fit \
-    --shard-ids-file tier-holdout.json
+    --shard-ids-file tier-holdout.json --cheap-model claude:sonnet
 ```
 
 - `--fit` needs `--job tier` and `--shard-ids-file`; it needs no decider endpoint.
+- `--cheap-model <adapter:model>` names the tier map cell (`harness:effective_model`, e.g.
+  `claude:sonnet`) the scorer is pinned to. The scorer scores every item as if that one model
+  builds it. So **the pinned model must be the one the drain's `--tier cheap=` launches**.
+  If `--cheap-model` is omitted and the tier map holds more than one `cheap` cell, the fit
+  refuses, names the cells and stores nothing. With exactly one cheap cell, that cell is used.
 - It fits (pure Python and numpy, L2-regularised, deterministic) on **every labelled first
   attempt outside the holdout file**. A first delegation the decider routed to `frontier`
   is never a cheap label, and a row in the holdout file is never in the fit.
-- The cheap model of each fitted row is the `vendor:model` on that attempt's own
-  `attempt_telemetry` row, not the tier map's current entry.
+- The cheap model of each fitted row comes from that attempt's own `attempt_telemetry` row,
+  not from the tier map's current entry. It is keyed `adapter_launched:model` (e.g.
+  `claude:sonnet`, not `anthropic:sonnet`), the way the tier map keys a cell and the way
+  serving sends it. A row with no `adapter_launched` carries no cheap-model feature.
 - It then runs the tier measure (P105 D6) on the holdout and prints the **scorer name**, the
   held-out-month **AUC**, the accept/reject **thresholds**, the **abstain band** and the
   largest coefficients. `--json` prints the same as JSON.
