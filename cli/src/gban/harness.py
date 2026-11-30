@@ -20,6 +20,11 @@ binding** half (GRPH-2054):
 - A user-level service (launchd / systemd, like the code map service) that restarts the
   bridge whenever it exits non-zero, so an address that is not up yet (Docker restarting,
   an interface change) recovers on the next try without a person.
+
+And its **request handling** half (GRPH-2053): `POST /v1/chat/completions` runs the named
+harness once in print mode (tools off, empty directory, no session) through a small adapter
+per harness, one request at a time per harness, and answers a chat completion with usage
+only when the harness reported it — or a typed provider error, never an empty answer.
 """
 from __future__ import annotations
 
@@ -35,7 +40,9 @@ import shutil
 import socket
 import subprocess  # nosec B404 - fixed argv, no shell
 import sys
+import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -347,7 +354,7 @@ def serve(host: str | None = None, port: int | None = None, token: str | None = 
     except Refused as exc:
         print(f"gban harness: {exc}", file=stream)
         return 1
-    handler = make_handler(token, routes)
+    handler = make_handler(token, chat_routes() if routes is None else routes)
     servers: list[ThreadingHTTPServer] = []
     try:
         for addr in addrs:
@@ -654,3 +661,296 @@ def installed(kind: str = "", platform: str | None = None) -> bool:
         return unit_path(kind or service_kind(platform)).exists()
     except Refused:
         return False
+
+
+# --------------------------------------------------------------------------- requests
+#
+# The request-handling half (GRPH-2053). `POST /v1/chat/completions` takes an
+# OpenAI-compatible request whose `model` names the harness, runs that harness ONCE in
+# print mode with tools off and no repository (D4), and answers a chat completion.
+#
+# Stateless: every request is a fresh one-shot run in a fresh empty directory. Nothing —
+# no session, no conversation, no context window — is carried from one request to the
+# next; the server sends the whole message list every time.
+#
+# Usage is for the metering display only. It is copied from the harness's own report and
+# is ABSENT when the harness reports none — never zeros, never a character-count estimate.
+
+COMPLETIONS_PATH = "/v1/chat/completions"
+DEFAULT_TIMEOUT = 120.0  # seconds; the server's call timeout for this provider sits above it
+JSON_HINT = ("Respond with a single valid JSON object and nothing else: no prose, no "
+             "markdown fences.")
+
+#: Error types a provider error carries. `usage_limit` and `timeout` are distinct from a
+#: broken harness on purpose: a person acts differently on each.
+USAGE_LIMIT, TIMEOUT, HARNESS_ERROR, NOT_SIGNED_IN, UNAVAILABLE = (
+    "usage_limit", "timeout", "harness_error", "not_signed_in", "harness_unavailable")
+_STATUS = {USAGE_LIMIT: 429, TIMEOUT: 504, HARNESS_ERROR: 502, NOT_SIGNED_IN: 401,
+           UNAVAILABLE: 503}
+
+
+class HarnessError(RuntimeError):
+    """A provider error, typed. Never an empty answer."""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+
+    @property
+    def status(self) -> int:
+        return _STATUS.get(self.kind, 502)
+
+    def payload(self) -> dict:
+        return {"error": {"type": self.kind, "message": str(self)}}
+
+
+def configured_timeout() -> float:
+    try:
+        value = float(_state().get("timeout") or DEFAULT_TIMEOUT)
+    except (TypeError, ValueError):
+        return DEFAULT_TIMEOUT
+    return value if value > 0 else DEFAULT_TIMEOUT
+
+
+def _text_of(content) -> str:
+    """A message's text: a string, or the text parts of an OpenAI content list."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(p.get("text") or "") for p in content
+                         if isinstance(p, dict) and p.get("type") == "text")
+    return ""
+
+
+def split_messages(body: dict) -> tuple[str, str]:
+    """(system, prompt) from an OpenAI-compatible request.
+
+    System messages join into the system prompt. One user message is the prompt as is;
+    a longer exchange is rendered as a labelled transcript, since a print-mode run takes
+    one prompt. A JSON-mode `response_format` appends a JSON-only instruction."""
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise HarnessError("bad_request", "messages must be a non-empty list")
+    system, turns = [], []
+    for m in messages:
+        if not isinstance(m, dict):
+            raise HarnessError("bad_request", "each message must be an object")
+        role, text = str(m.get("role") or "user"), _text_of(m.get("content"))
+        if role in ("system", "developer"):
+            system.append(text)
+        else:
+            turns.append((role, text))
+    if not turns:
+        raise HarnessError("bad_request", "no user message")
+    if len(turns) == 1 and turns[0][0] == "user":
+        prompt = turns[0][1]
+    else:
+        prompt = "\n\n".join(f"{r.capitalize()}: {t}" for r, t in turns)
+    fmt = body.get("response_format")
+    if isinstance(fmt, dict) and fmt.get("type") in ("json_object", "json_schema"):
+        prompt = f"{prompt}\n\n{JSON_HINT}"
+    return "\n\n".join(s for s in system if s), prompt
+
+
+def _usage(raw) -> dict | None:
+    """The harness's own token report as OpenAI `usage`, or None. Only integers the
+    harness actually printed; a missing count is not a zero."""
+    if not isinstance(raw, dict):
+        return None
+    def num(*keys):
+        for k in keys:
+            v = raw.get(k)
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                return v
+        return None
+    prompt = num("prompt_tokens", "input_tokens")
+    completion = num("completion_tokens", "output_tokens")
+    if prompt is None or completion is None:
+        return None
+    # Claude reports cached input separately; it was still read as prompt.
+    for extra in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+        v = raw.get(extra)
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            prompt += v
+    return {"prompt_tokens": prompt, "completion_tokens": completion,
+            "total_tokens": prompt + completion}
+
+
+def _vendor_limit(name: str, stdout: str, stderr: str) -> str:
+    """gbfleet's usage-limit detection (VendorLimit's source), not a second copy. When
+    gbfleet is not installed beside gban, nothing is called a usage limit."""
+    try:
+        from gbfleet.adapters import ADAPTERS  # type: ignore[import-not-found]
+    except ImportError:
+        return ""
+    impl = ADAPTERS.get(name)
+    reader = getattr(impl, "account_limit", None)
+    if reader is None:
+        return ""
+    try:
+        return reader(stdout, stderr) or ""
+    except Exception:  # noqa: BLE001 — a vendor reader's crash is not a verdict
+        return ""
+
+
+class HarnessAdapter:
+    """One harness behind one interface: build the argv, parse the output, classify the
+    error. `system_flag` is the harness's own system-prompt flag; without one the system
+    prompt is prepended to the prompt."""
+
+    name: str = ""
+    binary: str = ""
+    system_flag: str = ""
+
+    def find(self) -> str:
+        """The binary, as gbfleet's adapter resolves it (the named vendor on PATH)."""
+        binary = self.binary
+        try:
+            from gbfleet.adapters import ADAPTERS  # type: ignore[import-not-found]
+            binary = getattr(ADAPTERS.get(self.name), "binary", "") or binary
+        except ImportError:
+            pass
+        found = shutil.which(binary)
+        if not found:
+            raise HarnessError(UNAVAILABLE, f"{binary!r} is not on PATH")
+        return found
+
+    def argv(self, binary: str, system: str, prompt_file: Path) -> list[str]:
+        raise NotImplementedError
+
+    def stdin(self, prompt: str) -> str | None:
+        return None
+
+    def prompt(self, system: str, prompt: str) -> str:
+        if system and not self.system_flag:
+            return f"{system}\n\n{prompt}"
+        return prompt
+
+    def parse(self, stdout: str) -> tuple[str, dict | None]:
+        """(text, usage) from a successful run. Output with no text answer is a harness
+        error, never coerced into something that looks like one."""
+        try:
+            got = json.loads(stdout)
+        except ValueError:
+            raise HarnessError(HARNESS_ERROR, f"{self.name} printed no JSON result") from None
+        if not isinstance(got, dict):
+            raise HarnessError(HARNESS_ERROR, f"{self.name} printed no JSON object")
+        if got.get("is_error") is True:
+            raise HarnessError(HARNESS_ERROR, str(got.get("result") or got.get("error")
+                                                  or f"{self.name} reported an error"))
+        text = None
+        for key in ("result", "text", "content", "response"):
+            if key in got:
+                text = got[key]
+                break
+        if not isinstance(text, str) or not text.strip():
+            raise HarnessError(HARNESS_ERROR, f"{self.name} returned no text answer")
+        return text, _usage(got.get("usage"))
+
+    def classify(self, code: int, stdout: str, stderr: str) -> HarnessError:
+        limit = _vendor_limit(self.name, stdout, stderr)
+        if limit:
+            return HarnessError(USAGE_LIMIT, limit)
+        tail = (stderr or stdout or "").strip().splitlines()[-1:] or [""]
+        return HarnessError(HARNESS_ERROR, f"{self.name} exited {code}: {tail[0][:300]}")
+
+
+class ClaudeHarness(HarnessAdapter):
+    name, binary, system_flag = "claude", "claude", "--system-prompt"
+
+    def argv(self, binary, system, prompt_file):
+        # Prompt on stdin; tools off, no MCP servers, no settings, no saved session (D4).
+        return [binary, "--print", "--output-format", "json", "--tools", "",
+                "--strict-mcp-config", "--setting-sources", "",
+                "--no-session-persistence",
+                *([self.system_flag, system] if system else [])]
+
+    def stdin(self, prompt):
+        return prompt
+
+
+class GrokHarness(HarnessAdapter):
+    name, binary, system_flag = "grok", "grok", "--system-prompt-override"
+
+    def argv(self, binary, system, prompt_file):
+        # --prompt-file keeps the prompt off argv; one turn, no subagents, no web.
+        return [binary, "--prompt-file", str(prompt_file), "--output-format", "json",
+                "--max-turns", "1", "--no-subagents", "--disable-web-search",
+                *([self.system_flag, system] if system else [])]
+
+
+HARNESS_ADAPTERS: dict[str, HarnessAdapter] = {a.name: a for a in (ClaudeHarness(), GrokHarness())}
+#: What a credential may name as its model. Codex is detected, never offered (D6).
+_ALIASES = {"claude": "claude", "claude-code": "claude", "grok": "grok", "grok-cli": "grok"}
+
+
+def adapter_for(model) -> HarnessAdapter:
+    name = _ALIASES.get(str(model or "").strip().lower())
+    if name is None:
+        raise HarnessError("bad_request",
+                           f"unknown harness {model!r}; known: {', '.join(HARNESS_ADAPTERS)}")
+    return HARNESS_ADAPTERS[name]
+
+
+def _exec(argv: list[str], stdin: str | None, cwd: str, timeout: float) -> tuple[int, str, str]:
+    done = subprocess.run(  # nosec B603 - fixed argv from an adapter, no shell
+        argv, input=stdin if stdin is not None else "", capture_output=True, text=True,
+        cwd=cwd, timeout=timeout, check=False)
+    return done.returncode, done.stdout or "", done.stderr or ""
+
+
+def run_harness(adapter: HarnessAdapter, system: str, prompt: str,
+                timeout: float | None = None, run=_exec) -> tuple[str, dict | None]:
+    """One fresh print-mode run in a fresh empty directory, removed afterwards."""
+    timeout = configured_timeout() if timeout is None else timeout
+    binary = adapter.find()
+    text = adapter.prompt(system, prompt)
+    with tempfile.TemporaryDirectory(prefix="gban-harness-") as cwd:
+        prompt_file = Path(cwd) / ".prompt"
+        prompt_file.write_text(text)
+        try:
+            code, out, err = run(adapter.argv(binary, system if adapter.system_flag else "",
+                                              prompt_file),
+                                 adapter.stdin(text), cwd, timeout)
+        except subprocess.TimeoutExpired:
+            raise HarnessError(TIMEOUT, f"{adapter.name} did not answer within "
+                                        f"{timeout:g}s") from None
+        except OSError as exc:
+            raise HarnessError(UNAVAILABLE, f"{adapter.name} could not start: {exc}") from None
+    if code != 0:
+        raise adapter.classify(code, out, err)
+    limit = _vendor_limit(adapter.name, out, err)
+    if limit:
+        raise HarnessError(USAGE_LIMIT, limit)
+    return adapter.parse(out)
+
+
+def completion(model: str, text: str, usage: dict | None) -> dict:
+    """An OpenAI chat completion. `finish_reason` is set by the bridge: every call is
+    one-shot. `usage` is present only when the harness reported it."""
+    out = {"id": "chatcmpl-" + secrets.token_hex(12), "object": "chat.completion",
+           "created": int(time.time()), "model": model,
+           "choices": [{"index": 0, "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": text}}]}
+    if usage is not None:
+        out["usage"] = usage
+    return out
+
+
+_LOCKS: dict[str, threading.Lock] = {name: threading.Lock() for name in HARNESS_ADAPTERS}
+
+
+def handle_completion(body: dict, timeout: float | None = None, run=_exec) -> tuple[int, dict]:
+    """The route. One request at a time per harness: a second waits for the first."""
+    try:
+        adapter = adapter_for(body.get("model"))
+        system, prompt = split_messages(body)
+        with _LOCKS[adapter.name]:
+            text, usage = run_harness(adapter, system, prompt, timeout=timeout, run=run)
+    except HarnessError as exc:
+        return (400 if exc.kind == "bad_request" else exc.status), exc.payload()
+    return 200, completion(str(body.get("model")), text, usage)
+
+
+def chat_routes() -> dict:
+    return {("POST", COMPLETIONS_PATH): handle_completion}
