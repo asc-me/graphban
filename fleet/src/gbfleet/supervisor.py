@@ -1375,8 +1375,22 @@ def _live_child_owns(path: Path, children: Sequence[Child]) -> bool:
     return False
 
 
+def _item_unheld(row: dict | None) -> bool:
+    """True when the item's row says nobody can be building it (GRPH-2066).
+
+    No claimant and not `in_progress`. A row this supervisor could not read is not
+    unheld: unknown is not settled.
+    """
+    if not row:
+        return False
+    if str(row.get("claimed_by") or "").strip():
+        return False
+    return str(row.get("status") or "") != "in_progress"
+
+
 def _reclaim_idle_worktree(
     repo: Path, branch: str, holder: Path, children: Sequence[Child],
+    *, unheld: bool = False,
 ) -> bool:
     """Remove `holder` when this drain may take the branch back (GRPH-1785).
 
@@ -1390,6 +1404,14 @@ def _reclaim_idle_worktree(
     the branch tip deletes no commit: they stay on `branch`, which the resume
     then checks out. Requiring a pushed tip refused a holder whose commit was
     local only, on every cycle, for as long as the drain ran.
+
+    GRPH-2066. A seat file and nothing else, when the item is `unheld`. A child
+    that an earlier `until` left running when it exited is not adopted by the next
+    run (only a takeover adopts), so nothing reaps its tree when it finishes: git
+    calls it clean, its HEAD is the pushed tip, and its gitignored seat file kept
+    `is_dirty` true on every cycle. With nobody holding the item, no child can be
+    building in it, so the seat file is removed as `reap` would and the checkout
+    goes with it. Any change git sees still keeps the tree.
     """
     try:
         if holder.resolve() == Path(repo).resolve():
@@ -1398,13 +1420,20 @@ def _reclaim_idle_worktree(
         return False
     if _live_child_owns(holder, children):
         return False
-    if wt_mod.is_dirty(holder):
+    if wt_mod.porcelain(holder):
+        return False
+    seats = wt_mod.seats_present(holder)
+    if seats and not unheld:
         return False
     if not wt_mod.holds_branch_tip(repo, branch, holder):
         return False
     try:
+        for rel in seats:
+            (Path(holder) / rel).unlink(missing_ok=True)
+        if wt_mod.is_dirty(holder):
+            return False
         wt_mod.remove_worktree(repo, holder)
-    except wt_mod.GitError:
+    except (OSError, wt_mod.GitError):
         return False
     return True
 
@@ -1581,7 +1610,7 @@ def _start(
                 agent_slot = f"{wave_name}-{slot}"
                 holder = wt_mod.worktree_holding(repo, bounced)
                 if holder is not None and _reclaim_idle_worktree(
-                    repo, bounced, holder, started,
+                    repo, bounced, holder, started, unheld=_item_unheld(row),
                 ):
                     observe.emit(
                         "resume_reclaimed",
