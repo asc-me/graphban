@@ -362,3 +362,4 @@ worth running before a wave rather than after one.
 - [Does the fleet actually work?](fleet-supervisor-walk.md) — the acceptance walk against a real server
 - [MCP tools](mcp.md) — `delegate`, `mint_enrolment`, `register_agent` in the tool table
 - [Data model](data-model.md) — the `delegations` and `enrolments` tables
+- [Tier scorer](tier-scorer.md) — fitting and wiring the `delegation.tier` scorer
