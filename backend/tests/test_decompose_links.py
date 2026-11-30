@@ -238,3 +238,56 @@ def test_decompose_reports_an_unowned_create_rather_than_assigning_it(
     for p in dry["proposals"]:
         for e in p["touchpoint_evidence"]:
             assert not e.get("create"), (p["section"], e)
+
+
+# ── GRPH-2061: the caller must hand `clauseless` to propose_creation_links ───────────────
+#
+# When the clause-less section is the one stating the path, `_path_stating_section` would
+# make it the owner on its own merits. Only the `no_acceptance` set decompose passes stops
+# that, so this fixture is the one that goes red if the argument is dropped at the caller.
+_P106_SCOPE_STATES = f"""\
+# Local harnesses
+
+## {_SCOPE}
+- **D2 — A host-side bridge.** `gban harness serve` lives in `{_HARNESS}`.
+
+## Bridge
+`gban harness serve` runs on the host. It refuses a request without its token.
+
+## Settings UI
+The AI settings page lists detected harnesses. When nothing answers it names
+`gban harness serve`, the command that starts it.
+
+## Acceptance
+### Bridge
+- a request without the token is refused
+### Settings UI
+- with nothing answering, AI settings names `gban harness serve`
+"""
+
+
+def test_a_clauseless_section_stating_the_path_still_never_owns_the_create(
+        client, auth, monkeypatch):
+    from app.db import SessionLocal
+    from app.services import code_graph
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = client.post("/api/prds", json={"title": "Harness", "body": _P106_SCOPE_STATES},
+                      headers=auth).json()
+    db = SessionLocal()
+    try:
+        pid = db.get(prd_svc.Prd, prd["id"]).project_id
+        code_graph.describe_code(db, project_id=pid, nodes=_P106_GRAPH[:1], edges=[])
+    finally:
+        db.close()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = {p["section"]: p for p in dry["proposals"]}
+    assert _SCOPE in dry["no_acceptance"]
+    owners = [s for s, p in by.items()
+              for e in p["touchpoint_evidence"] if e["path"] == _HARNESS and e.get("create")]
+    assert owners == ["Bridge"]
+    scope = {e["path"]: e for e in by[_SCOPE]["touchpoint_evidence"]}
+    assert scope[_HARNESS]["create"] is False
+    for section, proposal in by.items():
+        assert _SCOPE not in [d["section"] for d in proposal["depends_on"]], section
+    assert "Bridge" in [d["section"] for d in by["Settings UI"]["depends_on"]]
