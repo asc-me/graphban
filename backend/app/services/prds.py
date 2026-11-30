@@ -6633,9 +6633,27 @@ def _defining_section(order: list[str], texts: dict[str, str], pattern: re.Patte
     return None
 
 
+def _path_stating_section(order: list[str], texts: dict[str, str], path: str,
+                          pattern: re.Pattern[str], candidates) -> str | None:
+    """The first section in `candidates` whose own text names both the created thing and its path.
+
+    P106's Bridge says "`gban harness serve` lives in `cli/src/gban/harness.py`"; its
+    decisions list only mentions `gban harness serve` (GRPH-2045). Saying where the thing
+    lives is defining it; mentioning the command is not.
+    """
+    where = re.compile(rf"(?<![A-Za-z0-9_./-]){re.escape(path)}(?![A-Za-z0-9_/-])")
+    for section in order:
+        if section not in candidates:
+            continue
+        text = texts.get(section, "")
+        if where.search(text) and pattern.search(text):
+            return section
+    return None
+
+
 def propose_creation_links(
     order: list[str], evidence: dict[str, list[dict]], texts: dict[str, str],
-    existing: list[dict],
+    existing: list[dict], no_acceptance=frozenset(),
 ) -> list[dict]:
     """Edges to the section that CREATES a command or record another section runs (GRPH-1957).
 
@@ -6660,6 +6678,13 @@ def propose_creation_links(
     `services/messages.py`; S1, whose "**Messages.**" item specifies the message, was then
     ordered after S3 for "invoking" it. The definer gets the create, and the section that
     found the path depends on it.
+
+    A section in `no_acceptance` — one decompose files `blocked` because no clause maps to
+    it — never owns a create and is never the target of an edge (GRPH-2045): sign-off
+    refuses it, so every section depending on it would wait forever. P106's "Scope and
+    decisions" mentioned `gban harness serve` first and so owned `cli/src/gban/harness.py`.
+    Below a heading naming the thing and a bold label defining it, a section whose own text
+    names the path beside the thing ("X lives in `path`") owns it over document order.
     """
     rank = {s: i for i, s in enumerate(order)}
     creators: dict[str, list[tuple[str, dict]]] = {}
@@ -6672,7 +6697,7 @@ def propose_creation_links(
     edges: list[dict] = []
 
     def link(dep: str, target: str, why: str, matched: str) -> None:
-        if dep == target or (dep, target) in seen:
+        if dep == target or (dep, target) in seen or target in no_acceptance:
             return
         seen.add((dep, target))
         edges.append({"section": dep, "depends_on": target, "why": why, "matched": matched,
@@ -6682,9 +6707,13 @@ def propose_creation_links(
     for path, rows in creators.items():
         name = rows[0][1]["creates"]
         pattern = _name_pattern(name)
-        named = [row for row in rows if pattern.search(row[0])]
+        eligible = [row for row in rows if row[0] not in no_acceptance]
+        named = [row for row in eligible if pattern.search(row[0])]
         if not named:
-            definer = _defining_section(order, texts, pattern, evidence)
+            candidates = [s for s in evidence if s not in no_acceptance]
+            definer = _defining_section(order, texts, pattern, candidates)
+            if definer is None:
+                definer = _path_stating_section(order, texts, path, pattern, candidates)
             if definer is not None:
                 row = next((r for r in rows if r[0] == definer), None)
                 if row is None:
@@ -6695,7 +6724,7 @@ def propose_creation_links(
                     row = (definer, entry)
                     rows.insert(0, row)
                 named = [row]
-        owner, _entry = (named or rows)[0]
+        owner, _entry = (named or eligible or rows)[0]
         owned.append((path, name, owner))
         for section, entry in rows:
             if section == owner:
@@ -7062,6 +7091,15 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         and _section_key(p["section"]) not in _ACCEPTANCE_SECTION_KEYS
     ]
     edges, links_skipped = propose_section_links(universe, bodies, proposed)
+    # GRPH-2045. A section no clause maps to is filed blocked and sign-off refuses it, so
+    # it is never what another section waits on, and never owns a create.
+    clauseless = {s for s in wanted
+                  if not combined.get(s) and not parse_acceptance(bodies.get(s, "").strip())[0]}
+    links_skipped = [*links_skipped, *(
+        {**e, "reason": f'"{e["depends_on"]}" has no acceptance clause, so it can never be '
+                        "signed off; a section waiting on it would never drain"}
+        for e in edges if e["depends_on"] in clauseless)]
+    edges = [e for e in edges if e["depends_on"] not in clauseless]
     # Touchpoints first, so an edge can follow what a section CREATES (GRPH-1957). A
     # section the caller typed paths for is not read as a creator: its list says nothing
     # about what it makes.
@@ -7074,7 +7112,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         universe,
         {s: ev for s, ev in section_evidence.items()
          if not [t for t in (overrides.get(s) or []) if isinstance(t, str) and t.strip()]},
-        creation_texts, edges)]
+        creation_texts, edges, clauseless)]
     # Overrides land before the cycle cut, so a link a caller adds cannot sneak a cycle
     # past the check.
     edges, ignored = apply_link_overrides(edges, drop_links, add_links, universe, proposed)

@@ -49,3 +49,103 @@ def test_the_matcher_joins_en_and_em_dashes():
     assert matcher.search("see S1 – Per-job decider resolution")
     assert matcher.search("see S1—Per-job decider resolution")
     assert not matcher.search("see S1 Per job decider")
+
+
+# ── GRPH-2045: a decisions list with no acceptance owned a create ────────────────────────
+#
+# GRPH-P106's "Scope and decisions" (D1..D7) has no clause, so decompose files it blocked.
+# Its D2 mentions `gban harness serve` and it came first, so it owned
+# `cli/src/gban/harness.py` and Bridge and Settings UI waited on an item sign-off refuses.
+# Bridge is the section that says where the command lives.
+_SCOPE = "Scope and decisions"
+_HARNESS = "cli/src/gban/harness.py"
+_P106_CREATE = f"""\
+# Local harnesses
+
+## {_SCOPE}
+- **D2 — A host-side bridge, not exec from the container.** `gban harness serve` runs on
+  the host and exposes the harness to the server.
+
+## Bridge
+`gban harness serve` lives in `{_HARNESS}`, as {_SCOPE} D2 says. It refuses a request
+without its token.
+
+## Settings UI
+The AI settings page lists detected harnesses. When nothing answers it names
+`gban harness serve`, the command that starts it.
+
+## Acceptance
+### Bridge
+- a request without the token is refused
+### Settings UI
+- with nothing answering, AI settings names `gban harness serve`
+"""
+_P106_GRAPH = [
+    {"path": "cli/src/gban/cli.py", "kind": "file", "name": "cli.py",
+     "summary": "The `gban` command line: one act, one module."},
+    {"path": "cli/src/gban/machine.py", "kind": "file", "name": "machine.py",
+     "summary": "`gban setup` machine report."},
+]
+
+
+def _create(path, name):
+    return {"path": path, "evidence": "create: x", "create": True, "creates": name}
+
+
+def test_a_clauseless_section_never_owns_a_create_nor_is_depended_on():
+    order = [_SCOPE, "Bridge", "Settings UI"]
+    ev = {s: [_create(_HARNESS, "gban harness")] for s in order}
+    texts = {_SCOPE: "`gban harness serve` runs on the host.",
+             "Bridge": "`gban harness serve` lives somewhere.",
+             "Settings UI": "names `gban harness serve`."}
+    edges = prd_svc.propose_creation_links(order, ev, texts, [], {_SCOPE})
+    # It may still depend on the owner; nothing depends on it.
+    assert {(e["section"], e["depends_on"]) for e in edges} == {
+        ("Settings UI", "Bridge"), (_SCOPE, "Bridge")}
+    assert ev["Bridge"][0]["create"] is True
+    assert ev[_SCOPE][0]["create"] is False and ev[_SCOPE][0]["created_by"] == "Bridge"
+    # Without the exclusion the old document-order owner comes back: the pin is the set.
+    old = {s: [_create(_HARNESS, "gban harness")] for s in order}
+    first = prd_svc.propose_creation_links(order, old, texts, [])
+    assert {e["depends_on"] for e in first} == {_SCOPE}
+
+
+def test_the_section_saying_where_it_lives_owns_the_create_over_document_order():
+    order = ["Detection", "Bridge"]
+    ev = {s: [_create(_HARNESS, "gban harness")] for s in order}
+    texts = {"Detection": "Probe through `gban harness serve`.",
+             "Bridge": f"`gban harness serve` lives in `{_HARNESS}`."}
+    edges = prd_svc.propose_creation_links(order, ev, texts, [])
+    assert [(e["section"], e["depends_on"]) for e in edges] == [("Detection", "Bridge")]
+    assert ev["Bridge"][0]["create"] is True and ev["Detection"][0]["create"] is False
+
+
+def test_p106_shape_bridge_owns_the_harness_create_and_nothing_waits_on_scope(
+        client, auth, monkeypatch):
+    from app.db import SessionLocal
+    from app.services import code_graph
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = client.post("/api/prds", json={"title": "Harness", "body": _P106_CREATE},
+                      headers=auth).json()
+    db = SessionLocal()
+    try:
+        pid = db.get(prd_svc.Prd, prd["id"]).project_id
+        code_graph.describe_code(db, project_id=pid, nodes=_P106_GRAPH, edges=[])
+    finally:
+        db.close()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = {p["section"]: p for p in dry["proposals"]}
+    assert _SCOPE in dry["no_acceptance"]
+    # Bridge names the heading outright; the edge is reported skipped, not written.
+    skipped = [e for e in dry["links_skipped"] if e.get("depends_on") == _SCOPE]
+    assert ("Bridge", _SCOPE) in {(e["section"], e["depends_on"]) for e in skipped}
+    assert all("no acceptance clause" in e["reason"] for e in skipped)
+    for section, proposal in by.items():
+        assert _SCOPE not in [d["section"] for d in proposal["depends_on"]], section
+    bridge = {e["path"]: e for e in by["Bridge"]["touchpoint_evidence"]}
+    assert bridge[_HARNESS]["create"] is True
+    scope = {e["path"]: e for e in by[_SCOPE]["touchpoint_evidence"]}
+    assert scope[_HARNESS]["create"] is False
+    assert scope[_HARNESS]["created_by"] == "Bridge"
+    assert "Bridge" in [d["section"] for d in by["Settings UI"]["depends_on"]]
