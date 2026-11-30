@@ -88,14 +88,17 @@ def resolve_for_item(db: Session, line_id: str, project_id: str) -> str:
 
 
 def unscoped_fixes(db: Session, project_id: str) -> dict:
-    """GRPH-1686. Fixes with neither `prd_id` nor `line_id`: nothing moves them.
+    """GRPH-1686. Open fixes with neither `prd_id` nor `line_id`: nothing moves them.
+
+    A `done` fix (merged, or resolved as duplicate or superseded) is not listed: it needs no
+    drain, and listing it would read as open work (GRPH-2071).
 
     `maintenance_line` does not count them. Setting `line_id` on one is the move, and that
     update passes the filing rules. `count` is present and zero when there are none.
     """
     rows = db.scalars(
         select(Item).where(
-            Item.project_id == project_id, Item.kind == "fix",
+            Item.project_id == project_id, Item.kind == "fix", Item.status != "done",
             (Item.prd_id.is_(None)) | (Item.prd_id == ""),
             (Item.line_id.is_(None)) | (Item.line_id == ""),
         ).order_by(Item.number)
