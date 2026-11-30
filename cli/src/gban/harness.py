@@ -45,6 +45,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -279,11 +280,37 @@ def bind_hosts(hosts: list[str] | None = None, platform: str | None = None,
 # --------------------------------------------------------------------------- serve
 
 
+def _route(table: dict, method: str, path: str):
+    """(fn, path params) for a request: an exact route first, then a `{param}` template."""
+    fn = table.get((method, path))
+    if fn is not None:
+        return fn, {}
+    parts = path.strip("/").split("/")
+    for (m, pattern), candidate in table.items():
+        if m != method or "{" not in pattern:
+            continue
+        want = pattern.strip("/").split("/")
+        if len(want) != len(parts):
+            continue
+        params = {}
+        for w, got in zip(want, parts):
+            if w.startswith("{") and w.endswith("}"):
+                if not got:
+                    break
+                params[w[1:-1]] = urllib.parse.unquote(got)
+            elif w != got:
+                break
+        else:
+            return candidate, params
+    return None, {}
+
+
 def make_handler(token: str, routes: dict | None = None):
     """A handler that refuses anything without the token before any route runs.
 
     `routes` maps (method, path) to `fn(body: dict) -> (status, payload)` — the request
-    handling half of the bridge plugs in here. Health is built in.
+    handling half of the bridge plugs in here. Health is built in. A path segment written
+    `{name}` matches any one segment, and its value reaches `fn` as `body[name]`.
     """
     table = dict(routes or {})
 
@@ -313,7 +340,7 @@ def make_handler(token: str, routes: dict | None = None):
             if method == "GET" and path == HEALTH_PATH:
                 self._send(200, {"service": SERVICE, "ok": True})
                 return
-            fn = table.get((method, path))
+            fn, params = _route(table, method, path)
             if fn is None:
                 self._send(404, {"error": {"type": "not_found", "message": path}})
                 return
@@ -325,6 +352,8 @@ def make_handler(token: str, routes: dict | None = None):
                 except ValueError:
                     self._send(400, {"error": {"type": "bad_request", "message": "not JSON"}})
                     return
+            if params:
+                body = {**(body if isinstance(body, dict) else {}), **params}
             status, payload = fn(body)
             self._send(status, payload)
 
@@ -1060,5 +1089,40 @@ def handle_completion(body: dict, timeout: float | None = None, run=_exec) -> tu
     return 200, completion(str(body.get("model")), text, usage)
 
 
+#: The machine report's probe (GRPH-P106 Detection, `machine._probe_bridge`).
+PROBE_PATH = "/v1/harnesses/{name}/probe"
+#: A probe is one tiny answer; it gives up well before the report's own wait on it.
+PROBE_TIMEOUT = 30.0
+PROBE_PROMPT = "Reply with the single word: ok"
+
+
+def handle_probe(body: dict, timeout: float | None = None, run=_exec) -> tuple[int, dict]:
+    """Whether harness `body["name"]` can answer: one minimal print-mode run through its
+    adapter, in the same per-harness slot as a request (never a second harness process
+    beside one). `available` on a text answer, `not_signed_in` only when the classifier
+    says so, `error` with the classified detail otherwise. Always 200: the state is the
+    answer, and an unknown or unoffered name is an `error`, not a missing route."""
+    name = str(body.get("name") or "")
+    adapter = HARNESS_ADAPTERS.get(name)
+    if adapter is None:
+        return 200, {"state": "error",
+                     "detail": f"{name!r} is not a harness this bridge offers; "
+                               f"offered: {', '.join(HARNESS_ADAPTERS)}"}
+    queue = _QUEUES[adapter.name]
+    try:
+        if not queue.admit():
+            raise busy(adapter.name, queue.depth)
+        try:
+            with queue._run:
+                run_harness(adapter, "", PROBE_PROMPT,
+                            timeout=PROBE_TIMEOUT if timeout is None else timeout, run=run)
+        finally:
+            queue.leave()
+    except HarnessError as exc:
+        state = "not_signed_in" if exc.kind == NOT_SIGNED_IN else "error"
+        return 200, {"state": state, "detail": f"{exc.kind}: {exc}"[:300]}
+    return 200, {"state": "available", "detail": ""}
+
+
 def chat_routes() -> dict:
-    return {("POST", COMPLETIONS_PATH): handle_completion}
+    return {("POST", COMPLETIONS_PATH): handle_completion, ("GET", PROBE_PATH): handle_probe}
