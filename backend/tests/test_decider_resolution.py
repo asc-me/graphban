@@ -519,3 +519,18 @@ def test_decider_roles_read_route(client, auth):
     assert set(roles) == set(JOBS)
     for x in roles.values():
         assert x["source"] == "none" and x["head"] == "" and x["gate_passed"] is False
+
+
+def test_decider_roles_route_lists_tier_scorers_for_tier_only(client, auth, db):
+    from app.models import TierScorer
+    db.add(TierScorer(name="tier-scorer-20261130-ab12cd34", s0={"pass": True, "metrics": {"auc": 0.746}}))
+    db.add(TierScorer(name="tier-scorer-20261101-00ff00ff", s0={"pass": False, "metrics": {"auc": 0.6}}))
+    db.commit()
+    r = client.get("/api/platform/credentials/decider-roles?project_id=core", headers=auth)
+    assert r.status_code == 200, r.text
+    sc = r.json()["scorers"]
+    assert set(sc) == {"delegation.tier"}
+    by = {s["name"]: s for s in sc["delegation.tier"]}
+    assert by["tier-scorer-20261130-ab12cd34"]["auc"] == 0.746
+    assert by["tier-scorer-20261130-ab12cd34"]["gate_passed"] is True
+    assert by["tier-scorer-20261101-00ff00ff"]["gate_passed"] is False

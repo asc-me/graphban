@@ -447,7 +447,8 @@ def get_decider_roles(project_id: str = "core", db: Session = Depends(get_db),
     """Each decider job's pointers (project / org / platform) and what it resolves to."""
     authz.require_readable(db, user.id, project_id)
     return {"project_id": project_id,
-            "roles": platform_svc.decider_roles_view(db, project_id)}
+            "roles": platform_svc.decider_roles_view(db, project_id),
+            "scorers": {"delegation.tier": platform_svc.tier_scorers_view(db)}}
 
 
 @router.put("/credentials/decider-roles")

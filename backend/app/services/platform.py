@@ -885,6 +885,21 @@ def decider_roles_view(db: Session, project_id: str) -> list[dict]:
     return out
 
 
+def tier_scorers_view(db: Session) -> list[dict]:
+    """Stored tier scorers a `delegation.tier` pointer can name (GRPH-P107 S3): name, the
+    held-out-month AUC and whether its gate passed (`s0.pass`), newest first."""
+    rows = db.scalars(select(TierScorer).order_by(TierScorer.created_at.desc())).all()
+    out = []
+    for r in rows:
+        s0 = r.s0 or {}
+        auc = (s0.get("metrics") or {}).get("auc")
+        out.append({"name": r.name, "job": r.job, "auc": auc,
+                    "gate_passed": bool(s0.get("pass")),
+                    "cheap_model": r.cheap_model or "",
+                    "created_at": r.created_at.isoformat() if r.created_at else None})
+    return out
+
+
 # ---- The shared answer store (GRPH-P105 D5) ----------------------------------------------
 
 

@@ -25,7 +25,7 @@ import { CredentialsPanel } from "@/features/settings/CredentialsPanel";
 import { SettingsView } from "@/features/settings/SettingsView";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { api } from "@/lib/api";
-import type { Credential, DeciderRoleView, Project } from "@/lib/types";
+import type { Credential, DeciderRoleView, Project, TierScorerView } from "@/lib/types";
 
 const cred = (over: Partial<Credential> = {}): Credential => ({
   id: "cred_a", kind: "anthropic", label: "Primary", base_url: "", model: "claude-x",
@@ -46,6 +46,7 @@ const proj = (id: string, over: Partial<Project> = {}): Project => ({
 
 let projectList: Project[] = [];
 let deciderRoles: DeciderRoleView[] = [];
+let deciderScorers: Record<string, TierScorerView[]> = {};
 const role = (over: Partial<DeciderRoleView>): DeciderRoleView => ({
   role: "memory.decide", project: null, org: null, platform: null, source: "none",
   credential_id: null, head: "", gate_passed: false, calibration: {}, ...over,
@@ -115,7 +116,7 @@ vi.mock("@/lib/api", () => ({
           base_url: "http://ms-s1-ubt:8090", chat_model: "", embed_model: "", auth: false },
       ],
     })),
-    deciderRoles: vi.fn(async () => ({ project_id: "core", roles: deciderRoles })),
+    deciderRoles: vi.fn(async () => ({ project_id: "core", roles: deciderRoles, scorers: deciderScorers })),
     machineHarnesses: vi.fn(async () => []),
     reindexStatus: vi.fn(async () => ({ running: false, tables: [] })),
     config: vi.fn(async () => ({ hosted_mode: false, signup_mode: "closed" })),
@@ -167,6 +168,7 @@ beforeEach(() => {
   state.credentials = [];
   projectList = [proj("core"), proj("web")];
   deciderRoles = [];
+  deciderScorers = {};
   vi.clearAllMocks();
 });
 
@@ -864,5 +866,25 @@ describe("the model-load reading (why OLLAMA_KEEP_ALIVE is not a field here)", (
     const tier = screen.getByTestId("decider-pointer-delegation.tier");
     expect(tier).toHaveTextContent("none");
     expect(tier).not.toHaveTextContent("gate");
+  });
+
+  it("offers stored scorers on the delegation.tier pointer only, with AUC and gate state", async () => {
+    deciderRoles = [role({ role: "memory.decide" }), role({ role: "delegation.tier" })];
+    deciderScorers = { "delegation.tier": [
+      { name: "tier-scorer-20261130-ab12cd34", job: "delegation.tier", auc: 0.746,
+        gate_passed: true, cheap_model: "x:y", created_at: null },
+      { name: "tier-scorer-20261101-00ff00ff", job: "delegation.tier", auc: 0.61,
+        gate_passed: false, cheap_model: "x:y", created_at: null },
+    ] };
+    show();
+    const tier = await screen.findByTestId("decider-pointer-delegation.tier");
+    const good = within(tier).getByTestId("decider-scorer-tier-scorer-20261130-ab12cd34");
+    expect(good).toHaveTextContent("AUC 0.746");
+    expect(good).toHaveTextContent("gate passed");
+    const bad = within(tier).getByTestId("decider-scorer-tier-scorer-20261101-00ff00ff");
+    expect(bad).toHaveTextContent("AUC 0.61");
+    expect(bad).toHaveTextContent("gate not passed");
+    const mem = screen.getByTestId("decider-pointer-memory.decide");
+    expect(within(mem).queryByTestId(/decider-scorer-/)).toBeNull();
   });
 });
