@@ -244,10 +244,11 @@ def health(port: int, token: str, host: str = DEFAULT_HOST, timeout: float = 3.0
 
     Only a token-authenticated health answer is RUNNING. A listener that answers anything
     else — a different HTTP server, a raw TCP socket, garbage — is TAKEN."""
-    req = urllib.request.Request(f"http://{host}:{port}{HEALTH_PATH}",
-                                 headers={"Authorization": f"Bearer {token}"})
+    req = urllib.request.Request(  # noqa: S310 - fixed http URL built here, never a caller scheme
+        f"http://{host}:{port}{HEALTH_PATH}",
+        headers={"Authorization": f"Bearer {token}"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - http only
             return RUNNING if _is_ours(resp.status, resp.read()) else TAKEN
     except urllib.error.HTTPError as exc:
         body = exc.read() if hasattr(exc, "read") else b""
@@ -290,7 +291,8 @@ def external_addresses() -> list[str]:
         pass
     out: list[str] = []
     for addr in found:
-        if addr.startswith("127.") or addr == "0.0.0.0" or addr in out:
+        # Filtering it OUT of a list of dialable addresses, never binding to it.
+        if addr.startswith("127.") or addr == "0.0.0.0" or addr in out:  # nosec B104
             continue
         out.append(addr)
     return out
