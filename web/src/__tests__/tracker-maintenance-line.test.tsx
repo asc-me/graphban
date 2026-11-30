@@ -122,6 +122,10 @@ describe("the unscoped list", () => {
     renderTracker();
     const trigger = await screen.findByTestId("unscoped-count");
     await waitFor(() => expect(trigger).toHaveTextContent("2 unscoped"));
+    expect(trigger).toHaveAttribute(
+      "aria-label",
+      "2 unscoped fixes: open fixes with no PRD and no line. Opens a list.",
+    );
     expect(trigger.className).toContain("text-[#e0b34a]");
     await user.click(trigger);
     const pop = screen.getByRole("dialog", { name: "Unscoped fixes" });

@@ -24,7 +24,7 @@ export function putRefusalText(key: string, err: unknown): string {
 }
 
 /**
- * "N unscoped" beside the Maintenance chip: fixes with no PRD and no line. It opens a small
+ * "N unscoped" beside the Maintenance chip: open fixes with no PRD and no line. It opens a small
  * list, one action per row and no bulk move. Zero is shown; a failed read says so and is never
  * drawn as 0.
  */
@@ -108,7 +108,7 @@ export function UnscopedFixes({
         data-testid="unscoped-count"
         aria-expanded={open}
         aria-label={
-          n === null ? label : `${n} unscoped fixes: fixes with no PRD and no line. Opens a list.`
+          n === null ? label : `${n} unscoped fixes: open fixes with no PRD and no line. Opens a list.`
         }
         onClick={() => setOpen((o) => !o)}
         className={cn(
