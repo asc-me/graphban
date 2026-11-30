@@ -1017,14 +1017,37 @@ def _grill_decider_questions(n_answers: int) -> list:
     return qs
 
 
+#: Ceiling on the serialized grill decider state (`json.dumps(state)`), under laya's
+#: MAX_STATE_CHARS of 50,000, which refuses a larger state with 413 (GRPH-2070).
+GRILL_DECIDER_STATE_MAX_CHARS = 48_000
+
+
 def _grill_decider_state(prd: Prd, answers: list[str]) -> dict:
-    return {
+    """The decider state for a grill. Only the PRD body is shortened, cut from the end,
+    to keep `json.dumps(state)` within GRILL_DECIDER_STATE_MAX_CHARS: a head reads only
+    the front of the state, where the answers sit, so a trimmed tail is never read."""
+    body = prd.body or ""
+    state = {
         "dimensions": dict(DIMENSIONS),
         # D2 order: answers before the body. A head keeps only the first max_len tokens of
         # the serialized state, so a body first leaves no answer in the window (GRPH-2050).
         "author_answers": {str(i): a for i, a in enumerate(answers, 1)},
-        "prd_under_question": {"title": prd.title, "body": prd.body or ""},
+        "prd_under_question": {"title": prd.title, "body": body},
     }
+    if len(json.dumps(state)) <= GRILL_DECIDER_STATE_MAX_CHARS:
+        return state
+    # The serialized length grows monotonically with the body prefix (escapes included),
+    # so find the longest prefix that fits by bisection.
+    lo, hi = 0, len(body)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        state["prd_under_question"]["body"] = body[:mid]
+        if len(json.dumps(state)) <= GRILL_DECIDER_STATE_MAX_CHARS:
+            lo = mid
+        else:
+            hi = mid - 1
+    state["prd_under_question"]["body"] = body[:lo]
+    return state
 
 
 def _grill_abstains(band):

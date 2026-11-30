@@ -136,3 +136,33 @@ def test_state_puts_answers_before_the_prd_body(db, prd):
     assert list(state) == ["dimensions", "author_answers", "prd_under_question"]
     text = json.dumps(state)
     assert text.index(json.dumps(answers[0])) < text.index(json.dumps(prd.body))
+
+
+def test_large_prd_body_is_trimmed_to_fit_the_state_ceiling(db):
+    """GRPH-2070: laya refuses a state over 50,000 chars with 413, so only the body is cut
+    from the end until `json.dumps(state)` fits; answers and title are never shortened.
+    Sabotage: remove the trim and the length assertion fails."""
+    body = ("# Big\n\n" + "line of a long \"quoted\" spec é\n" * 8000)[:200_000]
+    body = body + "x" * (200_000 - len(body))
+    assert len(body) == 200_000
+    p = prd_svc.create_prd(db, title="Big PRD", project_id="core", body=body)
+    answers = ["Hosted mode is out. We ship later.", "Retry once, then surface the error."]
+    state = prd_svc._grill_decider_state(p, answers)
+    text = json.dumps(state)
+    assert len(text) <= prd_svc.GRILL_DECIDER_STATE_MAX_CHARS == 48_000
+    assert len(text) > prd_svc.GRILL_DECIDER_STATE_MAX_CHARS - 50  # the longest prefix that fits
+    assert state["author_answers"] == {"1": answers[0], "2": answers[1]}
+    assert state["dimensions"] == dict(prd_svc.DIMENSIONS)
+    assert state["prd_under_question"]["title"] == "Big PRD"
+    trimmed = state["prd_under_question"]["body"]
+    assert trimmed and len(trimmed) < len(body) and body.startswith(trimmed)
+
+
+def test_small_prd_state_is_untrimmed(db, prd):
+    answers = ["Hosted mode is out. We ship later.", "Retry once, then surface the error."]
+    state = prd_svc._grill_decider_state(prd, answers)
+    assert state == {
+        "dimensions": dict(prd_svc.DIMENSIONS),
+        "author_answers": {"1": answers[0], "2": answers[1]},
+        "prd_under_question": {"title": prd.title, "body": prd.body},
+    }
