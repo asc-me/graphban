@@ -49,6 +49,24 @@ def _serve(script: list):
     return httpd, Handler, f"http://127.0.0.1:{httpd.server_address[1]}/v1"
 
 
+@pytest.fixture
+def stopped_bridge():
+    """(socket, url) of a bridge that is DOWN: a port bound but never listening, held for the
+    whole test, so a connect is refused (ECONNREFUSED) deterministically.
+
+    Not `_serve` + `server_close()`, and not bind-then-close: a freed port can be bound by a
+    parallel worker's server (or polled by a leaked `serve_forever` thread on a reused fd),
+    which accepts and drops the call — a ReadError, not a stopped bridge. A socket bound
+    without SO_REUSEADDR keeps the port ours until the test ends."""
+    import socket
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    try:
+        yield sock, f"http://127.0.0.1:{sock.getsockname()[1]}/v1"
+    finally:
+        sock.close()
+
 def _completion(text="graded", usage=None):
     out = {"object": "chat.completion", "model": "claude",
            "choices": [{"index": 0, "finish_reason": "stop",
@@ -137,9 +155,8 @@ def test_a_reply_with_no_text_answer_is_an_error_never_an_empty_answer(client):
         httpd.server_close()
 
 
-def test_a_stopped_bridge_is_unreachable_and_retryable_not_a_stub_verdict(client):
-    httpd, _, url = _serve([])
-    httpd.server_close()  # the bridge is down
+def test_a_stopped_bridge_is_unreachable_and_retryable_not_a_stub_verdict(client, stopped_bridge):
+    _, url = stopped_bridge
     chat = providers.build_chat("local_harness", base_url=url, api_key="t", model="claude")
     with pytest.raises(errors.Unavailable) as exc:
         chat.chat(system="s", context="", question="q")
@@ -506,3 +523,120 @@ def test_an_unreadable_bridge_source_is_never_read_as_agreement(tmp_path):
     # And the pin tests turn that into a FAILURE, distinct from a pass and from a skip.
     with pytest.raises(pytest.fail.Exception, match="COULD NOT BE READ"):
         _wire_or_fail(tmp_path / "missing" / "harness.py")
+
+
+# --------------------------------------------------------------- grading (GRPH-2060)
+
+def _graded_on_the_harness(db, harness_project, url: str):
+    """A PLH PRD with one answer, its `grill.classify` role on the harness at `url`."""
+    from app.models import Prd
+    from app.services import prds as prd_svc
+
+    db.get(Credential, "cred_lh").base_url = url
+    db.commit()
+    platform_svc.set_project_roles(db, "plh", {"grill.classify": {"credential_id": "cred_lh"}})
+    prd = Prd(id=f"plh-{uuid.uuid4().hex[:6]}", project_id="plh", number=1, title="Spec",
+              body="## D1\n\nwork")
+    db.add(prd)
+    db.commit()
+    prd_svc.record_grill_turns(db, prd.id, [{"role": "user", "text": "an answer"}],
+                               via="test", actor="test")
+    db.commit()
+    return prd
+
+
+def test_with_the_bridge_stopped_grading_reports_unreachable_not_a_stub_verdict(
+        db, harness_project, stopped_bridge):
+    """Acceptance (Failure modes). Sabotage: grade with `_stub_classification` whenever
+    `_classify_dimensions` returns None and a dimension is recorded `graded_by=stub`."""
+    from app.models import GrillDimension
+    from app.services import prds as prd_svc
+
+    _, url = stopped_bridge
+    prd = _graded_on_the_harness(db, harness_project, url)
+
+    out = prd_svc.classify_grill(db, prd)
+
+    assert out["graded"] is False
+    assert "local_harness is unreachable" in out["ungraded_reason"], out["ungraded_reason"]
+    assert "usage limit" not in out["ungraded_reason"]
+    assert not db.scalars(select(GrillDimension).where(
+        GrillDimension.prd_id == prd.id)).all(), "a stopped bridge produced a stub verdict"
+
+
+def test_a_usage_limit_while_grading_reads_as_a_usage_limit_not_a_broken_bridge(
+        db, harness_project):
+    from app.services import prds as prd_svc
+
+    httpd, _, url = _serve([(429, {"error": {"type": "usage_limit",
+                                             "message": "5-hour limit reached"}})])
+    try:
+        prd = _graded_on_the_harness(db, harness_project, url)
+        out = prd_svc.classify_grill(db, prd)
+    finally:
+        httpd.server_close()
+    assert out["graded"] is False
+    assert "local_harness hit its usage limit" in out["ungraded_reason"]
+    assert "unreachable" not in out["ungraded_reason"]
+
+
+def test_the_bridge_coming_up_is_the_next_call_succeeding_with_no_retry_state(
+        client, stopped_bridge):
+    """Unreachable until the bridge is up, then the next call answers: nothing to reset."""
+    sock, url = stopped_bridge
+    chat = providers.build_chat("local_harness", base_url=url, api_key="t", model="claude")
+    with pytest.raises(errors.Unavailable) as exc:
+        chat.chat(system="s", context="", question="q")
+    assert providers.failure_kind(exc.value) == providers.UNREACHABLE
+
+    script = [(200, _completion("up now"))]
+
+    class Up(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            status, payload = script.pop(0)
+            raw = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *_a):
+            pass
+
+    # The bridge comes up on the SAME port: the held socket starts listening — no window in
+    # which another process could take the port.
+    up = HTTPServer(sock.getsockname(), Up, bind_and_activate=False)
+    up.socket.close()
+    up.socket = sock
+    up.server_activate()
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    try:
+        assert chat.chat(system="s", context="", question="q") == "up now"
+    finally:
+        up.shutdown()
+        up.server_close()
+
+
+@pytest.mark.parametrize("kind,expected", [
+    ("usage_limit", "usage_limit"), ("not_signed_in", "not_signed_in"),
+    ("timeout", "timeout"), ("harness_error", "provider_error"), ("busy", "provider_error")])
+def test_a_typed_bridge_error_is_classified_by_its_type_never_guessed(client, kind, expected):
+    httpd, _, url = _serve([(503, {"error": {"type": kind, "message": "x"}})])
+    try:
+        chat = providers.build_chat("local_harness", base_url=url, api_key="t", model="claude")
+        with pytest.raises(errors.Unavailable) as exc:
+            chat.chat(system="s", context="", question="q")
+    finally:
+        httpd.server_close()
+    assert providers.failure_kind(exc.value) == expected
+
+
+def test_an_untyped_429_is_never_called_a_usage_limit():
+    import httpx
+
+    resp = httpx.Response(429, request=httpx.Request("POST", "http://x"), text="slow down")
+    err = errors.Unavailable("x returned HTTP 429")
+    err.__cause__ = httpx.HTTPStatusError("429", request=resp.request, response=resp)
+    assert providers.failure_kind(err) == providers.PROVIDER_ERROR
