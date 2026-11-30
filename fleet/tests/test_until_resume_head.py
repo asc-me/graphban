@@ -314,26 +314,49 @@ def test_a_clean_leftover_resume_worktree_is_resumed_on_the_first_cycle(
     assert any(name == "resume_reclaimed" for name, _ in events), events
 
 
-@pytest.mark.parametrize("why", ["dirty", "other_branch"])
+@pytest.mark.parametrize("why", ["dirty", "other_branch", "not_tip"])
 def test_a_dirty_or_foreign_leftover_is_reported_once_with_what_is_in_it(
     git_repo: Path, tmp_path: Path, scripts, monkeypatch, why,
 ):
-    """GRPH-2048. A leftover that is dirty, or on another branch, is left alone. The miss
-    names the path and what is there, and two cycles report it once — not a `worktree
-    add` failure per cycle.
+    """GRPH-2048. A leftover that is dirty, on another branch, or whose HEAD is not the
+    branch tip is left alone. The miss names the path and what is there, and two cycles
+    report it once — not a `worktree add` failure per cycle.
+
+    `not_tip` (GRPH-2063): a registered, clean, childless leftover of the branch whose
+    HEAD `holds_branch_tip` does not match the local tip. A symbolic HEAD on the branch
+    resolves to that tip in any static git state, so the arm guards a moving ref (a
+    commit landing between the checks); the check is stubbed false for this one path,
+    and every other path still asks git.
 
     Sabotage: append to `wave.resume_misses` unconditionally in `_resume_miss_once`; the
     second cycle records it again. Drop the `_free_resume_path` call; the miss is git's
-    bare "already exists".
+    bare "already exists". Rewrite the `holds_branch_tip` guard in `_free_resume_path`
+    to `if False and ...` (not_tip); the clean leftover is removed and resumed.
     """
     workspace = tmp_path / "ws"
     branch, leftover = _leftover_resume(git_repo, workspace)
     if why == "dirty":
         (leftover / "unsaved.py").write_text("x\n")
         expect = "unsaved.py"
-    else:
+    elif why == "other_branch":
         _git(leftover, "checkout", "-q", "-b", "gb/elsewhere")
         expect = "gb/elsewhere"
+    else:
+        from gbfleet import worktree as wt_mod
+
+        real = wt_mod.holds_branch_tip
+        asked: list[Path] = []
+
+        def not_the_tip(repo, br, path):
+            if Path(path).resolve() == leftover.resolve():
+                asked.append(Path(path))
+                return False
+            return real(repo, br, path)
+
+        monkeypatch.setattr(wt_mod, "holds_branch_tip", not_the_tip)
+        assert _git(leftover, "status", "--porcelain") == ""
+        assert _git(leftover, "symbolic-ref", "--short", "HEAD") == branch
+        expect = "whose HEAD is not the branch tip"
     events = _capture_emit(monkeypatch)
     from gbfleet.supervisor import _start
     from tests.test_supervisor import _factory as sup_factory, _seats, _server
@@ -359,5 +382,9 @@ def test_a_dirty_or_foreign_leftover_is_reported_once_with_what_is_in_it(
     assert "already exists" not in miss, miss
     assert sum(1 for name, _ in events if name == "resume_miss") == 1, events
     assert leftover.exists()
+    assert porcelain_lists_worktree(_git(git_repo, "worktree", "list", "--porcelain"), leftover)
     if why == "dirty":
         assert (leftover / "unsaved.py").exists()
+    if why == "not_tip":
+        assert asked, "the not-tip arm was never reached"
+        assert (leftover / "wip.py").read_text() == "keep-me\n"
