@@ -650,17 +650,19 @@ def bridge_lines(port: int | None = None) -> list[dict]:
 
     port = harness.stored_port() if port is None else port
     token = harness.stored_token()
-    state = harness.health(port, token or "-")
+    if not token:
+        # Never installed here: whatever happens to listen on the port is not our business,
+        # and a stranger there must not fail a doctor run on a machine without a bridge.
+        return []
+    state = harness.health(port, token)
     if state == harness.NOT_RUNNING:
-        if not token:
-            return []
         return [_line("local", UNKNOWN, "harness bridge",
                       f"not running on port {port} — start it with `gban harness serve`")]
     if state == harness.TAKEN:
         return [_line("local", FAIL, "harness bridge",
                       f"port {port} is taken by something else: {harness.port_holder(port)} — "
                       f"not the bridge")]
-    if state == harness.BAD_TOKEN or not token:
+    if state == harness.BAD_TOKEN:
         return [_line("local", FAIL, "harness bridge",
                       f"a bridge on port {port} refused this machine's stored token — "
                       f"reinstall the bridge so the server and the bridge share one")]

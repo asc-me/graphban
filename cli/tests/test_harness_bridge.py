@@ -168,3 +168,11 @@ def test_doctor_bridge_not_running_and_not_installed(home):
     harness.mint_token()
     lines = doctor.bridge_lines(port)
     assert lines[0]["status"] == doctor.UNKNOWN and "gban harness serve" in lines[0]["detail"]
+
+
+def test_doctor_says_nothing_about_the_port_when_no_bridge_is_installed(home):
+    raw = socket.socket(); raw.bind(("127.0.0.1", 0)); raw.listen()
+    try:
+        assert doctor.bridge_lines(raw.getsockname()[1]) == []
+    finally:
+        raw.close()
