@@ -232,6 +232,22 @@ export interface Machine {
   last_reported_at: string;
 }
 
+/** GET /machines/harnesses (GRPH-P106 Detection): per offered harness reported on one of the
+ * caller's machines on the server's own host, its best state. `available` alone is selectable;
+ * otherwise `detail` is the reason and `command` (when set) is what fixes it. */
+export interface HarnessOffer {
+  name: string;
+  label: string;
+  installed: boolean;
+  version: string;
+  same_host: boolean;
+  available: boolean;
+  state: "available" | "not_signed_in" | "bridge_not_running" | "error";
+  command: string;
+  detail: string;
+  machine: string;
+}
+
 /** GET /setup/instance — booleans only; the server never sends a secret's value. */
 export interface InstancePosture {
   jwt_secret_set: boolean;

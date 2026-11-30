@@ -128,6 +128,12 @@ export function useMachines() {
   return useQuery({ queryKey: ["machines"], queryFn: () => api.machines() });
 }
 
+/** The harnesses AI settings and the new-project wizard may offer (GRPH-P106). Retries off:
+ * a failed read offers nothing, which is the shared-machine answer anyway. */
+export function useHarnessOffer(enabled = true) {
+  return useQuery({ queryKey: ["machine-harnesses"], queryFn: () => api.harnessOffer(), enabled, retry: false });
+}
+
 export function useRemoveMachine() {
   const qc = useQueryClient();
   return useMutation({

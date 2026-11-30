@@ -7,6 +7,11 @@
  * created after the project exists (GRPH-1749). The model choice is applied right after
  * that, through the same writer the Quick Start model step uses.
  *
+ * The Model step also offers one choice per harness this server detects on its own host
+ * (GRPH-P106 Settings UI): an available one is selectable and stores a `local_harness`
+ * credential; one not signed in or with no bridge is shown greyed with its reason and fix.
+ * With none detected the step is exactly the three base choices, and nothing preselects one.
+ *
  * The identity accent is a solid colour or an ombre, plus a tile pattern (GRPH-1750).
  * The second colour, the pattern and the live tile all paint through `projectFill`.
  */
@@ -27,8 +32,8 @@ import { type GraphicSpec, HeroDrawing, LogoMark, prefersReducedMotion, WizardKe
 import { api } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { projectFill } from "@/lib/projectFill";
-import { keys, useConfirmSetup } from "@/lib/queries";
-import type { ProjectPattern } from "@/lib/types";
+import { keys, useConfirmSetup, useHarnessOffer } from "@/lib/queries";
+import type { HarnessOffer, ProjectPattern } from "@/lib/types";
 
 export { PROJECT_ACCENTS, PROJECT_ACCENT_SWATCHES, radioArrows };
 
@@ -41,18 +46,42 @@ const STEP_LABEL: Record<Step, string> = {
   model: "Model",
   review: "Review",
 };
-type Model = "offline" | "ollama" | "claude";
-const MODELS: { id: Model; title: string; sub: string; desc: string }[] = [
+type BaseModel = "offline" | "ollama" | "claude";
+/** A harness choice is `harness:<name>`, `<name>` being the offer's harness (`claude`, `grok`). */
+type Model = BaseModel | `harness:${string}`;
+type ModelChoice = { id: Model; title: string; sub: string; desc: string; disabled?: boolean; reason?: string; command?: string };
+const MODELS: { id: BaseModel; title: string; sub: string; desc: string }[] = [
   { id: "offline", title: "Offline", sub: "stub", desc: "Runs as is. Chat is canned and nothing gets graded." },
   { id: "ollama", title: "Local", sub: "Ollama", desc: "A model server on your network." },
   { id: "claude", title: "Cloud", sub: "Claude", desc: "Your Anthropic API key." },
 ];
-const MODEL_IDS = MODELS.map((m) => m.id);
-const MODEL_LABEL: Record<Model, string> = {
+const MODEL_LABEL: Record<BaseModel, string> = {
   offline: "Offline · stub",
   ollama: "Local · Ollama",
   claude: "Cloud · Claude",
 };
+
+const HARNESS_PREFIX = "harness:";
+const harnessName = (m: Model) => (m.startsWith(HARNESS_PREFIX) ? m.slice(HARNESS_PREFIX.length) : "");
+
+/** One choice per offered harness, after the base three. Only an `available` one selects. */
+export function harnessChoices(offers: HarnessOffer[] | undefined): ModelChoice[] {
+  return (offers ?? []).map((h) => ({
+    id: `${HARNESS_PREFIX}${h.name}` as Model,
+    title: "Local",
+    sub: h.label,
+    desc: h.available ? `${h.label} on this machine, through its harness bridge. No API key.` : `${h.label} is installed but can’t answer yet.`,
+    disabled: !h.available,
+    reason: h.available ? undefined : h.detail || h.state.replace(/_/g, " "),
+    command: h.available ? undefined : h.command || undefined,
+  }));
+}
+
+function modelLabel(m: Model, choices: ModelChoice[]): string {
+  if (!harnessName(m)) return MODEL_LABEL[m as BaseModel];
+  const c = choices.find((x) => x.id === m);
+  return `Local · ${c?.sub ?? harnessName(m)}`;
+}
 const LINE_CHOICES: { value: boolean; title: string; desc: string }[] = [
   {
     value: true,
@@ -104,6 +133,7 @@ export function graphicFor(o: {
   repoOk: boolean;
   line: boolean;
   model: Model;
+  choices: ModelChoice[];
   busy: boolean;
   created: boolean;
   failed: boolean;
@@ -127,10 +157,11 @@ export function graphicFor(o: {
     return { spec: { kind: "single", from: "FIXES", to: lineTag, broken: true }, caption: "LINE · NONE · FIXES STAY UNSCOPED" };
   }
   if (o.step === "model") {
-    const sel = MODELS.findIndex((m) => m.id === o.model);
+    const fan = o.choices.filter((m) => !m.disabled);
+    const sel = Math.max(0, fan.findIndex((m) => m.id === o.model));
     return {
-      spec: { kind: "fan", from: T, to: MODELS.map((m) => m.sub.toUpperCase()), sel },
-      caption: `MODEL · ${MODELS[sel].sub.toUpperCase()}`,
+      spec: { kind: "fan", from: T, to: fan.map((m) => m.sub.toUpperCase()), sel },
+      caption: `MODEL · ${fan[sel].sub.toUpperCase()}`,
     };
   }
   return { spec: { kind: "single", from: "YOU", to: T }, caption: o.busy ? `CREATING · ${T}` : `REVIEW · ${T}` };
@@ -247,7 +278,17 @@ export function NewProjectWizard({
   const tagValid = TAG_RE.test(tagField.tag);
   const identityOk = !!name.trim() && tagValid && tagField.status.kind === "ok";
   const repoOk = !repo.trim() || REMOTE_RE.test(repo.trim());
-  const modelOk = model === "offline" || (model === "ollama" ? !!ollamaUrl.trim() : claudeKey.trim().length > 8);
+  // Detection is read only while the wizard is open; a failed read offers no harness (D1).
+  const harnessOffer = useHarnessOffer(open);
+  const choices: ModelChoice[] = React.useMemo(() => [...MODELS, ...harnessChoices(harnessOffer.data)], [harnessOffer.data]);
+  const selectable = choices.filter((c) => !c.disabled).map((c) => c.id);
+  const modelOk =
+    model === "offline" ||
+    (harnessName(model)
+      ? selectable.includes(model)
+      : model === "ollama"
+        ? !!ollamaUrl.trim()
+        : claudeKey.trim().length > 8);
   const okFor: Record<Step, boolean> = { identity: identityOk, repo: repoOk, line: true, model: modelOk, review: true };
   const idx = STEPS.indexOf(step);
   const reachable = (k: Step) => STEPS.slice(0, STEPS.indexOf(k)).every((x) => okFor[x]);
@@ -287,7 +328,10 @@ export function NewProjectWizard({
         setLineMade(true);
       }
       failedAt = "followup";
-      if (model === "ollama") await saveModelCredential(id, "ollama", { base_url: normalizeAddress(ollamaUrl) });
+      if (harnessName(model)) {
+        const sub = choices.find((c) => c.id === model)?.sub ?? harnessName(model);
+        await saveModelCredential(id, "local_harness", { model: harnessName(model), label: `${sub} (local harness)` });
+      } else if (model === "ollama") await saveModelCredential(id, "ollama", { base_url: normalizeAddress(ollamaUrl) });
       else if (model === "claude") await saveModelCredential(id, "anthropic", { api_key: claudeKey.trim() });
       else await confirm.mutateAsync({ projectId: id, body: { decision: "offline" } });
       await qc.invalidateQueries({ queryKey: keys.projects });
@@ -355,11 +399,11 @@ export function NewProjectWizard({
     ["ACCENT", accentSummary(ombre, accent, accent2, pattern), "identity", false],
     ["REPOSITORY", repo.trim() || "None yet", "repo", true],
     ["MAINTENANCE LINE", line ? `${T}-L1 · Maintenance` : "Not now", "line", line],
-    ["MODEL", MODEL_LABEL[model], "model", false],
+    ["MODEL", modelLabel(model, choices), "model", false],
   ];
   const sentAccent2 = ombre ? accent2 : null;
   const fill = projectFill({ accent, accent2: sentAccent2, pattern });
-  const graphic = graphicFor({ step, name, tag: T, repo, repoOk, line, model, busy, created: ready, failed: !!error && !createdId });
+  const graphic = graphicFor({ step, name, tag: T, repo, repoOk, line, model, choices, busy, created: ready, failed: !!error && !createdId });
 
   function applyTheme(next: ProjectThemeValue) {
     setAccent(next.accent);
@@ -552,28 +596,39 @@ export function NewProjectWizard({
 
             {!ready && step === "model" && (
               <div role="radiogroup" aria-label="Model" className="flex flex-col gap-2">
-                {MODELS.map((m) => {
+                {choices.map((m) => {
                   const on = model === m.id;
+                  const reasonId = m.disabled ? `pw-model-why-${m.id.replace(/[^a-z0-9-]/gi, "-")}` : undefined;
                   return (
                     <div
                       key={m.id}
                       data-testid={`pw-model-${m.id}`}
-                      className={cn("flex flex-col rounded-[10px] border", on ? "border-accent/45 bg-accent/5" : "border-line bg-surface")}
+                      className={cn(
+                        "flex flex-col rounded-[10px] border",
+                        on ? "border-accent/45 bg-accent/5" : "border-line bg-surface",
+                        m.disabled && "opacity-60",
+                      )}
                     >
                       <button
                         type="button"
                         role="radio"
                         aria-checked={on}
+                        disabled={m.disabled}
+                        aria-describedby={reasonId}
                         tabIndex={on ? 0 : -1}
-                        onClick={() => setModel(m.id)}
+                        onClick={() => !m.disabled && setModel(m.id)}
                         onKeyDown={(e) =>
                           radioArrows(e, {
-                            values: MODEL_IDS,
+                            values: choices.map((c) => c.id),
                             current: model,
                             set: setModel,
+                            disabled: (v) => !selectable.includes(v),
                           })
                         }
-                        className="grid grid-cols-[16px_minmax(0,1fr)] items-center gap-x-3 gap-y-[3px] px-3.5 py-3 text-left text-fg"
+                        className={cn(
+                          "grid grid-cols-[16px_minmax(0,1fr)] items-center gap-x-3 gap-y-[3px] px-3.5 py-3 text-left text-fg",
+                          m.disabled && "cursor-not-allowed",
+                        )}
                       >
                         <RadioDot on={on} />
                         <span className="flex items-baseline gap-2">
@@ -583,6 +638,17 @@ export function NewProjectWizard({
                         <span />
                         <span className="text-[12px] leading-snug text-muted">{m.desc}</span>
                       </button>
+                      {m.disabled && (
+                        <p id={reasonId} className="flex flex-wrap items-center gap-1.5 pb-3 pl-[42px] pr-3.5 text-[11.5px] text-faint">
+                          <span>{m.reason}</span>
+                          {m.command && (
+                            <>
+                              <span>· run</span>
+                              <code className="rounded bg-bg px-1 font-mono text-[11px] text-fg-2">{m.command}</code>
+                            </>
+                          )}
+                        </p>
+                      )}
                       {on && m.id === "ollama" && (
                         <div className="pw-anim flex flex-col gap-1.5 pb-3 pl-[42px] pr-3.5" style={still ? undefined : { animation: "pwReveal .24s ease-out" }}>
                           <label htmlFor="pw-ollama" className={cn(LABEL, "mb-0")}>

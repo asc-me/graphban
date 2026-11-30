@@ -96,12 +96,12 @@ const GLYPH: Record<SetupStatus, { g: string; word: string; cls: string }> = {
 /** Store a provider credential and point the project at it. Shared with the New project wizard. */
 export async function saveModelCredential(
   projectId: string,
-  kind: "ollama" | "anthropic",
-  body: { base_url?: string; api_key?: string },
+  kind: "ollama" | "anthropic" | "local_harness",
+  body: { base_url?: string; api_key?: string; model?: string; label?: string },
 ) {
   const created = await api.createCredential(projectId, {
     kind,
-    label: kind === "ollama" ? "Ollama (quick start)" : "Claude (quick start)",
+    label: kind === "ollama" ? "Ollama (quick start)" : kind === "anthropic" ? "Claude (quick start)" : "Local harness",
     ...body,
   });
   await api.setProjectCredential(projectId, { credential_id: created.id });
