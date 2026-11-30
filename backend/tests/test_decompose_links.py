@@ -355,3 +355,61 @@ def test_a_section_whose_clauses_were_all_built_is_clauseless_for_links(
     for section, proposal in by.items():
         assert _STORE not in [d["section"] for d in proposal["depends_on"]], section
     assert any(s["depends_on"] == _STORE for s in dry["links_skipped"])
+
+
+# ── GRPH-2079: a role name reaches no module through a test that names it ─────────────
+
+_DELEGATION = "backend/app/services/delegation.py"
+_TIER_TEST = "backend/tests/test_tier_decider.py"
+_SCORER = "8. S3 — Settings shows a scorer pointer"
+
+
+def _p107_s3(client, auth, monkeypatch, s3_text):
+    """P107's S3 shape: a web slice whose one backend word is a role name."""
+    from app.db import SessionLocal
+    from app.services import code_graph
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    body = (f"# Scorers\n\n## {_SCORER}\n\n{s3_text}\n\nAcceptance:\n\n"
+            "- the settings page lists a scorer pointer per role.\n\n"
+            "## Acceptance\n- each role shows its scorer\n")
+    prd = client.post("/api/prds", json={"title": "Scorers", "body": body},
+                      headers=auth).json()
+    db = SessionLocal()
+    try:
+        pid = db.get(prd_svc.Prd, prd["id"]).project_id
+        code_graph.describe_code(db, project_id=pid, nodes=[
+            {"path": _DELEGATION, "kind": "file", "summary": "delegation tier suggestion"},
+            {"path": _TIER_TEST, "kind": "file",
+             "summary": "the delegation.tier decider resolves and scores a tier"},
+            {"path": "web/src/features/settings/CredentialsPanel.tsx", "kind": "file",
+             "summary": "AI providers settings page"},
+        ], edges=[{"src": _TIER_TEST, "dst": _DELEGATION, "type": "imports"}])
+    finally:
+        db.close()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return {p["section"]: p for p in dry["proposals"]}[_SCORER]
+
+
+def test_a_role_name_places_no_module_through_a_test_that_names_it(client, auth, monkeypatch):
+    """`delegation.tier` is a role; the test naming it imports delegation.py, which is not work.
+
+    Sabotage: dropping the role-name guard on the mention route puts delegation.py back,
+    with the evidence "the code graph's entry for `backend/tests/test_tier_decider.py`".
+    """
+    s3 = _p107_s3(client, auth, monkeypatch,
+                  "Settings → AI providers lists scorers for the `delegation.tier` role.")
+    paths = set(s3["touchpoints"]) | {e["path"] for e in s3["touchpoint_evidence"]}
+    assert _DELEGATION not in paths, s3["touchpoint_evidence"]
+    assert not [e for e in s3["touchpoint_evidence"]
+                if _DELEGATION in e["evidence"] or "delegation.tier" in e["evidence"]], \
+        s3["touchpoint_evidence"]
+
+
+def test_a_section_naming_the_module_by_path_still_gets_it(client, auth, monkeypatch):
+    s3 = _p107_s3(client, auth, monkeypatch,
+                  "Settings lists scorers for the `delegation.tier` role; "
+                  f"`{_DELEGATION}` gains the scorer list.")
+    paths = {e["path"] for e in s3["touchpoint_evidence"]}
+    assert _DELEGATION in paths, s3["touchpoint_evidence"]
+

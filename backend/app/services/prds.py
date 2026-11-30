@@ -5537,6 +5537,12 @@ def _resolve_named_things(nodes, text: str, edges=None,
             if not hits:
                 if plain:
                     continue
+                if dotted and _PLAIN_WORD.fullmatch(member):
+                    # GRPH-2079. The same role name reaches no file through a mention
+                    # either: a test whose entry names `delegation.tier` depends on
+                    # `delegation.py`, and the section said nothing about that module. A
+                    # rule id (`merge.done_predicates`) is not a plain word after the dot.
+                    continue
                 mentioners = sorted({p for p, entry in described if _whole_token(entry, low)})
                 if depends is None:
                     depends = _dependency_map(edges)
