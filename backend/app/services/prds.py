@@ -6653,7 +6653,7 @@ def _path_stating_section(order: list[str], texts: dict[str, str], path: str,
 
 def propose_creation_links(
     order: list[str], evidence: dict[str, list[dict]], texts: dict[str, str],
-    existing: list[dict], no_acceptance=frozenset(),
+    existing: list[dict], no_acceptance=frozenset(), unowned: list[dict] | None = None,
 ) -> list[dict]:
     """Edges to the section that CREATES a command or record another section runs (GRPH-1957).
 
@@ -6685,6 +6685,12 @@ def propose_creation_links(
     decisions" mentioned `gban harness serve` first and so owned `cli/src/gban/harness.py`.
     Below a heading naming the thing and a bold label defining it, a section whose own text
     names the path beside the thing ("X lives in `path`") owns it over document order.
+
+    When EVERY section creating a path is in `no_acceptance` and none other defines it, the
+    path has no drainable owner (GRPH-2049). No entry keeps `create: True` — falling back to
+    the first row handed the create to an item sign-off refuses, and the reply read as
+    though the file had an owner. Each entry is marked `unowned: True` instead, and one row
+    per such path is appended to `unowned` (decompose's `unowned_creates`).
     """
     rank = {s: i for i, s in enumerate(order)}
     creators: dict[str, list[tuple[str, dict]]] = {}
@@ -6697,6 +6703,9 @@ def propose_creation_links(
     edges: list[dict] = []
 
     def link(dep: str, target: str, why: str, matched: str) -> None:
+        # `target in no_acceptance` is still reachable once no clause-less section can own a
+        # path create (GRPH-2049): a new record's introducer (the GRPH-1988 loop below) is
+        # any section whose evidence lists it, clause-less or not.
         if dep == target or (dep, target) in seen or target in no_acceptance:
             return
         seen.add((dep, target))
@@ -6724,7 +6733,22 @@ def propose_creation_links(
                     row = (definer, entry)
                     rows.insert(0, row)
                 named = [row]
-        owner, _entry = (named or eligible or rows)[0]
+        if not (named or eligible):
+            for _section, entry in rows:
+                entry["create"] = False
+                entry["unowned"] = True
+                entry.pop("creates", None)
+                said = re.sub(r"^create:\s*", "", entry["evidence"])
+                entry["evidence"] = (f"{said}; no section creating it has an acceptance "
+                                     "clause, so no drainable item owns this create")
+            if unowned is not None:
+                unowned.append({
+                    "path": path, "creates": name, "sections": [r[0] for r in rows],
+                    "reason": (f"every section that would create `{path}` for `{name}` has "
+                               "no acceptance clause, so sign-off refuses each of them and "
+                               "no drainable item owns the create")})
+            continue
+        owner, _entry = (named or eligible)[0]
         owned.append((path, name, owner))
         for section, entry in rows:
             if section == owner:
@@ -7106,13 +7130,15 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     overrides = touchpoints or {}
     section_evidence: dict[str, list[dict]] = {
         s: propose_touchpoints(db, prd, s, bodies.get(s, "").strip()) for s in wanted}
+    # GRPH-2049. Paths only clause-less sections would create: reported, never assigned.
+    unowned_creates: list[dict] = []
     creation_texts = {
         s: "\n".join([bodies.get(s, ""), *combined.get(s, [])]) for s in wanted}
     edges = [*edges, *propose_creation_links(
         universe,
         {s: ev for s, ev in section_evidence.items()
          if not [t for t in (overrides.get(s) or []) if isinstance(t, str) and t.strip()]},
-        creation_texts, edges, clauseless)]
+        creation_texts, edges, clauseless, unowned_creates)]
     # Overrides land before the cycle cut, so a link a caller adds cannot sneak a cycle
     # past the check.
     edges, ignored = apply_link_overrides(edges, drop_links, add_links, universe, proposed)
@@ -7629,14 +7655,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # a stored rendering would rot the moment the project is retagged. Displayed keys render;
     # stored ids freeze — and this dict is read, not stored.
     #
-    # `links`, `link_cycles`, `links_skipped` and `unfiled_section_clauses` are returned and
-    # not declared on decompose_prd's outputSchema: the manifest is at its ceiling, and the ratchet checks
-    # that declared keys are emitted, not that emitted keys are declared. An empty list
-    # means looked and found none.
+    # `links`, `link_cycles`, `links_skipped`, `unfiled_section_clauses` and `unowned_creates`
+    # are returned and not declared on decompose_prd's outputSchema: the manifest is at its
+    # ceiling, and the ratchet checks that declared keys are emitted, not that emitted keys
+    # are declared. An empty list means looked and found none.
     _strip_split_scratch(proposals)
     return {"prd_id": prd.key, "proposals": proposals, "created": created,
             "unassigned_clauses": unassigned, "unfiled_section_clauses": unfiled_clauses,
-            "no_acceptance": no_acceptance,
+            "no_acceptance": no_acceptance, "unowned_creates": unowned_creates,
             "no_touchpoints": no_touchpoints, "ui_items": ui_items,
             "ui_skipped": ui_skipped, "ui_without_design": ui_without_design,
             "split_remainders": split_remainders, "unfiled_pieces": unfiled_pieces,

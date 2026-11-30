@@ -149,3 +149,92 @@ def test_p106_shape_bridge_owns_the_harness_create_and_nothing_waits_on_scope(
     assert scope[_HARNESS]["create"] is False
     assert scope[_HARNESS]["created_by"] == "Bridge"
     assert "Bridge" in [d["section"] for d in by["Settings UI"]["depends_on"]]
+
+
+# ── GRPH-2049: every creator clause-less, the owner fell through to rows[0] ──────────────
+#
+# `(named or eligible or rows)[0]`: with every section creating `x/y.py` clause-less,
+# `eligible` was empty and A got `create: True` for a file no drainable item makes.
+
+
+def test_a_path_only_clauseless_sections_create_has_no_owner_and_is_reported():
+    order = ["A", "B"]
+    ev = {s: [_create("x/y.py", "gban widget")] for s in order}
+    texts = {"A": "`gban widget` runs.", "B": "names `gban widget`."}
+    unowned: list[dict] = []
+    edges = prd_svc.propose_creation_links(order, ev, texts, [], {"A", "B"}, unowned)
+    assert edges == []
+    for s in order:
+        entry = ev[s][0]
+        assert entry["create"] is False and entry["unowned"] is True, s
+        assert "created_by" not in entry and "creates" not in entry
+        assert "no drainable item owns" in entry["evidence"]
+    assert [(u["path"], u["creates"], u["sections"]) for u in unowned] == [
+        ("x/y.py", "gban widget", ["A", "B"])]
+    assert "no acceptance clause" in unowned[0]["reason"]
+
+
+def test_a_clauseless_definer_still_yields_to_a_drainable_creator():
+    # One clause-less creator and one with acceptance: the drainable one owns it, nothing
+    # is reported unowned.
+    order = ["A", "B"]
+    ev = {s: [_create("x/y.py", "gban widget")] for s in order}
+    texts = {"A": "`gban widget` runs.", "B": "names `gban widget`."}
+    unowned: list[dict] = []
+    prd_svc.propose_creation_links(order, ev, texts, [], {"A"}, unowned)
+    assert ev["B"][0]["create"] is True and ev["A"][0]["created_by"] == "B"
+    assert unowned == []
+
+
+def test_a_clauseless_record_introducer_is_never_depended_on():
+    # Pins the `target in no_acceptance` term of link(): a new record's introducer is any
+    # section listing it, so a clause-less one still reaches link() as a target.
+    order = ["Scope", "Threads"]
+    ev = {"Scope": [{"path": "backend/app/models.py", "evidence": "x",
+                     "records": ["messages"]}],
+          "Threads": [{"path": "backend/app/services/threads.py", "evidence": "x"}]}
+    texts = {"Scope": "Messages are new records.", "Threads": "A thread holds messages."}
+    assert prd_svc.propose_creation_links(order, ev, texts, [], {"Scope"}) == []
+    # Without the exclusion the edge is proposed: the pin is the set.
+    edges = prd_svc.propose_creation_links(order, ev, texts, [])
+    assert [(e["section"], e["depends_on"]) for e in edges] == [("Threads", "Scope")]
+
+
+_UNOWNED_PRD = """\
+# Widgets
+
+## Scope and decisions
+- **D1 — A widget command.** `gban widget` lives in `cli/src/gban/widget.py`.
+
+## Notes
+`gban widget` lives in `cli/src/gban/widget.py` too.
+
+## Other
+Unrelated work on the board.
+
+## Acceptance
+### Other
+- the board shows unrelated work
+"""
+
+
+def test_decompose_reports_an_unowned_create_rather_than_assigning_it(
+        client, auth, monkeypatch):
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    created = [_create("cli/src/gban/widget.py", "gban widget")]
+    real = prd_svc.propose_touchpoints
+
+    def fake(db, prd, section, body):
+        if section in ("Scope and decisions", "Notes"):
+            return [dict(e) for e in created]
+        return real(db, prd, section, body)
+    monkeypatch.setattr(prd_svc, "propose_touchpoints", fake)
+    prd = client.post("/api/prds", json={"title": "Widgets", "body": _UNOWNED_PRD},
+                      headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    assert {"Scope and decisions", "Notes"} <= set(dry["no_acceptance"])
+    assert [(u["path"], sorted(u["sections"])) for u in dry["unowned_creates"]] == [
+        ("cli/src/gban/widget.py", ["Notes", "Scope and decisions"])]
+    for p in dry["proposals"]:
+        for e in p["touchpoint_evidence"]:
+            assert not e.get("create"), (p["section"], e)
