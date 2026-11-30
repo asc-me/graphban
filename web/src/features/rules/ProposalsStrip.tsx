@@ -23,7 +23,9 @@ import {
 import { relTime } from "@/lib/relTime";
 import type { ProposalDecision, RuleProposal } from "@/lib/types";
 
+import { ImportReport } from "./ImportReport";
 import { useCanWriteRules } from "./LibraryRuleControls";
+import { Sheet } from "./RefusalPanels";
 import { Citation } from "./StageProposals";
 
 const MONO = "font-mono";
@@ -84,7 +86,7 @@ function Card({
             onChange={(e) => onPick(e.target.checked)}
           />
         )}
-        <span className={cn(MONO, "text-meta uppercase text-muted-2")}>{p.kind}</span>
+        {!(p.loosens && /tighten/i.test(p.kind)) && <span className={cn(MONO, "text-meta uppercase text-muted-2")}>{p.kind}</span>}
         <span className="text-body font-semibold text-fg">{proposalTitle(p)}</span>
         <span className={cn(MONO, "text-meta text-muted-2")}>{p.rule_id}</span>
         {stage && (
@@ -315,4 +317,42 @@ export function ProposalsStrip({ stageFilter, onClearFilter }: { stageFilter: st
       {dismissing && <DismissSheet p={dismissing} projectId={activeId} onClose={() => setDismissing(null)} />}
     </section>
   );
+}
+
+/**
+ * The Proposals window (GRPH-2072): open proposals, then the latest import run's report. It sits
+ * in a side sheet beside the stage map, never above it, and scrolls inside itself.
+ */
+export function ProposalsSheet({
+  stageFilter,
+  onClearFilter,
+  onClose,
+  returnTo,
+}: {
+  stageFilter: string | null;
+  onClearFilter: () => void;
+  onClose: () => void;
+  returnTo?: React.RefObject<HTMLElement | null>;
+}) {
+  const { activeId } = useProjectCtx();
+  const { data: proposals } = useRuleProposals(activeId);
+  const { data: dismissed } = useDismissedProposals(activeId);
+  const empty = !(proposals ?? []).some((p) => p.status === "open") && !(dismissed ?? []).length;
+  return (
+    <Sheet label="Proposals" kicker="PROPOSED RULES" title="Proposals" onClose={onClose} returnTo={returnTo} testId="proposals-sheet">
+      <ProposalsStrip stageFilter={stageFilter} onClearFilter={onClearFilter} />
+      {empty && (
+        <p className="text-small text-muted" data-testid="proposals-empty">
+          No open proposals.
+        </p>
+      )}
+      <ImportReport />
+    </Sheet>
+  );
+}
+
+/** The open-proposal count for the header button. */
+export function useOpenProposalCount(projectId: string): number | undefined {
+  const { data } = useRuleProposals(projectId);
+  return data?.filter((p) => p.status === "open").length;
 }

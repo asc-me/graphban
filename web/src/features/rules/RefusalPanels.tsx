@@ -80,7 +80,7 @@ export function useDialogBehavior<T extends HTMLElement>(
   return { ref, onKeyDown };
 }
 
-function Sheet({
+export function Sheet({
   label,
   kicker,
   title,
