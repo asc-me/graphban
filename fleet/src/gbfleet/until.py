@@ -420,7 +420,13 @@ def run(
             wave.lock = acquired
             leftover: list[Child] = []
             occupied: set[str] = set()
-            if acquired.takeover:
+            # GRPH-2068. Not only on a takeover. A run that exits cleanly leaves running
+            # every child that still holds an item (`_stop_children_holding_nothing`), and
+            # its last `persist()` names them. The next run takes the lock with no
+            # takeover, so gating recovery on one dropped those children from the record at
+            # the `persist()` below: never watched, reaped or published again. A roster
+            # that names anything, or that cannot be read, is recovered either way.
+            if acquired.takeover or adopt_mod.has_records(repo, state):
                 recovered = adopt_mod.recover(repo, workspace, state)
                 leftover, occupied, notes = recovered
                 for note in notes:
