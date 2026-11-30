@@ -27,7 +27,8 @@ from app.services.credential_retry import DECIDE_FAIL_PREFIX as _DECIDE_FAIL_PRE
 from app.providers import probe
 from app.providers import registry as provider_registry
 from app.providers.base import ChatModel, Extractor
-from app.models import Credential, DeciderAnswer, DeploymentConfig, PlatformConfig, Project
+from app.models import (Credential, DeciderAnswer, DeploymentConfig, PlatformConfig, Project,
+                        TierScorer)
 from app.security import secrets
 
 
@@ -379,11 +380,34 @@ def _from_credential(cred: Credential, source: str, model_override: str = "",
     )
 
 
+def _scorer_loader(db: Session | None):
+    """Read a stored tier scorer by name as a plain dict (GRPH-P107 D2)."""
+    def load(name: str) -> dict | None:
+        row = db.get(TierScorer, name) if db is not None else None
+        if row is None:
+            return None
+        return {"feature_names": row.feature_names, "means": row.means, "scales": row.scales,
+                "coefficients": row.coefficients, "intercept": row.intercept}
+    return load
+
+
+def check_decider_credential(cred: Credential, role: str) -> None:
+    """Refuse a credential that cannot serve this decider role: it must serve `decide`, and a
+    `tier_scorer` serves `delegation.tier` only (GRPH-P107 D1)."""
+    if not provider_registry.serves_decide(cred.kind):
+        raise ValueError(
+            f"{cred.id} is a {cred.kind} credential, which does not serve the decider role")
+    if cred.kind == "tier_scorer" and role != "delegation.tier":
+        raise ValueError(
+            f"{cred.id} is a tier_scorer credential, which serves only the delegation.tier "
+            f"role, not {role}")
+
+
 def _from_decider_credential(cred: Credential, source: str, *,
                              fell_back_from: str = "",
                              project_id: str = "",
                              role_config: dict | None = None,
-                             head: str = "") -> Resolved:
+                             head: str = "", db: Session | None = None) -> Resolved:
     """Build a Decider adapter from a credential. `chat` is None — a systemone
     credential is not a chat model, and routing it through `build_chat` would
     silently construct a StubChat (PRD-45 D4). `head` is a role pointer's named head
@@ -392,6 +416,7 @@ def _from_decider_credential(cred: Credential, source: str, *,
     decider = providers.build_decider(
         cred.kind, base_url=cred.base_url,
         api_key=secrets.decrypt(cred.api_key), model=model, project_id=project_id,
+        loader=_scorer_loader(db) if cred.kind == "tier_scorer" else None,
     )
     return Resolved(
         provider_id=cred.kind,
@@ -587,11 +612,8 @@ def set_project_roles(db: Session, project_id: str, roles: dict) -> Project:
             cred = credential_in_scope(db, cred_id, scope)
             if cred is None:
                 raise LookupError(cred_id)
-            if name in DECIDER_ROLES and not provider_registry.serves_decide(cred.kind):
-                raise ValueError(
-                    f"{cred_id} is a {cred.kind} credential, which does not serve "
-                    "the decider role"
-                )
+            if name in DECIDER_ROLES or cred.kind == "tier_scorer":
+                check_decider_credential(cred, name)
             if name in HARNESS_EXCLUDED_ROLES and provider_registry.is_local_harness(cred.kind):
                 raise ValueError(
                     f"{cred_id} is a local harness credential, which the {name} role is "
@@ -670,7 +692,7 @@ def _resolve_role_spec(db: Session, spec: dict, scope: str, source: str,
     if usable(cred) and provider_registry.serves_decide(cred.kind):
         return _from_decider_credential(cred, source, project_id=project_id,
                                         role_config=_role_config(spec),
-                                        head=str(spec.get("head") or ""))
+                                        head=str(spec.get("head") or ""), db=db)
     return _no_decider("role_unusable", cred_id)
 
 
@@ -703,7 +725,7 @@ def resolve_decider(db: Session, project_id: str, role: str = MEMORY_DECIDE) -> 
         pointer = getattr(project, "decider_credential_id", None) if project is not None else None
         cred = credential_in_scope(db, pointer, scope)
         if usable(cred) and provider_registry.serves_decide(cred.kind):
-            return _from_decider_credential(cred, "project", project_id=project_id)
+            return _from_decider_credential(cred, "project", project_id=project_id, db=db)
         # The project asked for something it is not getting.
         wanted = pointer or ""
         if wanted:
@@ -730,7 +752,7 @@ def resolve_decider(db: Session, project_id: str, role: str = MEMORY_DECIDE) -> 
         # somewhere to fall to, so it falls.
         if default is not None:
             return _from_decider_credential(default, "deployment", fell_back_from=wanted,
-                                            project_id=project_id)
+                                            project_id=project_id, db=db)
 
     if scope:
         plat = db.get(DeploymentConfig, "")
@@ -805,11 +827,7 @@ def _clean_decider_roles(db: Session, scope: str, roles: dict) -> dict:
             cred = credential_in_scope(db, cred_id, scope)
             if cred is None:
                 raise LookupError(cred_id)
-            if not provider_registry.serves_decide(cred.kind):
-                raise ValueError(
-                    f"{cred_id} is a {cred.kind} credential, which does not serve "
-                    "the decider role"
-                )
+            check_decider_credential(cred, role)
         if entry:
             cleaned[role] = entry
     return cleaned
@@ -944,6 +962,7 @@ def set_project_decider(db: Session, project_id: str, *,
                 f"{decider_credential_id} is a {cred.kind} credential, which does not serve "
                 "the decider role. A decider credential must have serves containing 'decide'."
             )
+        check_decider_credential(cred, MEMORY_DECIDE)
         if cred.state == UNPROVEN:
             raise ValueError(
                 f"{decider_credential_id} has never been validated, so it cannot be the "
@@ -1319,6 +1338,8 @@ def _probe_state(kind: str, base_url: str, api_key: str, model: str) -> str:
     endpoint" and "unreachable", because refusing a save over a briefly-down host would break a
     correct edit for a reason that has nothing to do with the edit.
     """
+    if kind == "tier_scorer":
+        return "valid"  # in-process: nothing to ask, nothing to be unreachable
     known = probe.known_models(kind, base_url or "", api_key or "")
     if known is None:
         return UNPROVEN
@@ -1547,6 +1568,7 @@ def set_scope_defaults(db: Session, scope: str, *, default_credential_id: str | 
                     "serve the decider role. A decider credential must have serves containing "
                     "'decide'."
                 )
+            check_decider_credential(cred, MEMORY_DECIDE)
             if cred.state == UNPROVEN:
                 raise ValueError(
                     f"{decider_credential_id} has never been validated, so it cannot be the "
