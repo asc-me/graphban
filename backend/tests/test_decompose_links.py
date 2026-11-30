@@ -291,3 +291,67 @@ def test_a_clauseless_section_stating_the_path_still_never_owns_the_create(
     for section, proposal in by.items():
         assert _SCOPE not in [d["section"] for d in proposal["depends_on"]], section
     assert "Bridge" in [d["section"] for d in by["Settings UI"]["depends_on"]]
+
+
+# ── GRPH-2047: every clause filtered as already built is clause-less too ─────────────────
+#
+# A section whose standing items were built against an earlier text is filed for its
+# `uncovered_clauses` only (GRPH-2036). When none of those is a clause decompose maps to
+# the section, the filter leaves it nothing and it is filed blocked for no acceptance. The
+# clause-less set used to be read BEFORE that filter, so the same section still owned the
+# widget create and Reader waited on it: GRPH-2045's deadlock by another road.
+_STORE = "Store"
+_WIDGET = "cli/src/gban/widget.py"
+_BUILT_PRD = f"""\
+# Widgets
+
+## {_STORE}
+`gban widget` lives in `{_WIDGET}`. It writes each widget.
+
+## Reader
+Reads what the {_STORE} section writes, through `gban widget`.
+
+## Acceptance
+### {_STORE}
+- a widget is written
+### Reader
+- a widget is read back
+"""
+
+
+def test_a_section_whose_clauses_were_all_built_is_clauseless_for_links(
+        client, auth, monkeypatch):
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    real_tps = prd_svc.propose_touchpoints
+
+    def fake_tps(db, prd, section, body):
+        if section in (_STORE, "Reader"):
+            return [_create(_WIDGET, "gban widget")]
+        return real_tps(db, prd, section, body)
+    monkeypatch.setattr(prd_svc, "propose_touchpoints", fake_tps)
+    real_cov = prd_svc.coverage
+
+    def built_cov(db, prd):
+        # Store's items are done against an earlier text; the one clause they lack is no
+        # longer a clause of the section, so the follow-up filter keeps nothing.
+        cov = real_cov(db, prd)
+        for p in cov["sections"]:
+            if p["section"] == _STORE:
+                p.update(covering_count=1, uncovered_clauses=["a widget was archived"])
+        return cov
+    monkeypatch.setattr(prd_svc, "coverage", built_cov)
+
+    prd = client.post("/api/prds", json={"title": "Widgets", "body": _BUILT_PRD},
+                      headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = {p["section"]: p for p in dry["proposals"]}
+    assert set(by) == {_STORE, "Reader"}
+    assert by[_STORE]["blocked"] is True
+    assert dry["no_acceptance"] == [_STORE]
+    # It owns no create, and nothing waits on it.
+    owners = [s for s, p in by.items()
+              for e in p["touchpoint_evidence"] if e["path"] == _WIDGET and e.get("create")]
+    assert owners == ["Reader"]
+    for section, proposal in by.items():
+        assert _STORE not in [d["section"] for d in proposal["depends_on"]], section
+    assert any(s["depends_on"] == _STORE for s in dry["links_skipped"])
