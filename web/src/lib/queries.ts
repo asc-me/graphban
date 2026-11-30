@@ -128,10 +128,11 @@ export function useMachines() {
   return useQuery({ queryKey: ["machines"], queryFn: () => api.machines() });
 }
 
-/** AI settings: the local harnesses this server may offer (GRPH-P106). Keyed under
- *  `machines` so a machine removal refreshes it too. */
-export function useHarnessOffer() {
-  return useQuery({ queryKey: ["machines", "harnesses"], queryFn: () => api.machineHarnesses() });
+/** The local harnesses this server may offer — AI settings and the new-project wizard's Model
+ *  step (GRPH-P106). Keyed under `machines` so a machine removal refreshes it too; `enabled`
+ *  lets the wizard read it only while open. */
+export function useHarnessOffer(enabled = true) {
+  return useQuery({ queryKey: ["machines", "harnesses"], queryFn: () => api.machineHarnesses(), enabled });
 }
 
 export function useRemoveMachine() {

@@ -28,6 +28,7 @@ vi.mock("@/features/ProjectContext", () => ({
 vi.mock("@/lib/queries", () => ({
   keys: { projects: ["projects"] },
   useConfirmSetup: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useHarnessOffer: () => ({ data: [] }),
 }));
 
 function renderDialog() {
