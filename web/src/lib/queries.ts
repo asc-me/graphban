@@ -128,6 +128,12 @@ export function useMachines() {
   return useQuery({ queryKey: ["machines"], queryFn: () => api.machines() });
 }
 
+/** AI settings: the local harnesses this server may offer (GRPH-P106). Keyed under
+ *  `machines` so a machine removal refreshes it too. */
+export function useHarnessOffer() {
+  return useQuery({ queryKey: ["machines", "harnesses"], queryFn: () => api.machineHarnesses() });
+}
+
 export function useRemoveMachine() {
   const qc = useQueryClient();
   return useMutation({

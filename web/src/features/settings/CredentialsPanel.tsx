@@ -30,6 +30,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useProjectCtx } from "@/features/ProjectContext";
+import { LocalHarnessesPanel } from "@/features/settings/LocalHarnessesPanel";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { keys, useCredentials, useDeciderRoles, useModelLoads, useProjects, useReindexStatus } from "@/lib/queries";
@@ -700,6 +701,7 @@ export function CredentialsPanel() {
   return (
     <div className="flex flex-col gap-6">
       <ModelLoadReading projectId={projectId} />
+      <LocalHarnessesPanel />
       <section className="flex flex-col gap-3">
         <header className="flex items-center justify-between">
           <div>
