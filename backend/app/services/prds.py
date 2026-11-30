@@ -3912,6 +3912,24 @@ def _rebaselined_clauses(prd: Prd, bodies: dict[str, str], sections: list[str],
 _LIST_LINE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*?)\s*$")
 
 
+def _follow_up_clauses(p: dict, clauses: list[str], body: str, parse_acceptance
+                       ) -> tuple[list[str], str, set[str]]:
+    """The clauses and body decompose files for coverage row `p`, and what it dropped.
+
+    A section whose standing items were built against an earlier text is filed for its
+    `uncovered_clauses` only (GRPH-2036): every other clause is delivered, and its list line
+    leaves the body. Decompose reads this once, so the clause-less set its links are
+    inferred against is the set it files blocked (GRPH-2047).
+    """
+    follow_up = list(p["uncovered_clauses"]) if p["covering_count"] else []
+    if not follow_up:
+        return clauses, body, set()
+    keep = {_norm_clause(c) for c in follow_up}
+    delivered = {_norm_clause(c) for c in [*clauses, *parse_acceptance(body)[0]]} - keep
+    return ([c for c in clauses if _norm_clause(c) in keep],
+            _drop_clause_lines(body, delivered).strip(), delivered)
+
+
 def _drop_clause_lines(body: str, drop: set[str]) -> str:
     """`body` without the list lines whose text is one of `drop` (normalised)."""
     kept = []
@@ -7118,9 +7136,16 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     ]
     edges, links_skipped = propose_section_links(universe, bodies, proposed)
     # GRPH-2045. A section no clause maps to is filed blocked and sign-off refuses it, so
-    # it is never what another section waits on, and never owns a create.
-    clauseless = {s for s in wanted
-                  if not combined.get(s) and not parse_acceptance(bodies.get(s, "").strip())[0]}
+    # it is never what another section waits on, and never owns a create. Read off the
+    # same clauses and body the proposal loop files (GRPH-2047): a follow-up section whose
+    # every clause was delivered against an earlier text is filed blocked too, so it is
+    # clause-less here as well, and this set IS `no_acceptance`.
+    by_name = {p["section"]: p for p in cov["sections"]}
+    filed_text = {s: _follow_up_clauses(by_name[s], combined.get(s, []),
+                                        bodies.get(s, "").strip(), parse_acceptance)
+                  for s in wanted}
+    clauseless = {s for s, (cl, body, _d) in filed_text.items()
+                  if not cl and not parse_acceptance(body)[0]}
     links_skipped = [*links_skipped, *(
         {**e, "reason": f'"{e["depends_on"]}" has no acceptance clause, so it can never be '
                         "signed off; a section waiting on it would never drain"}
@@ -7158,26 +7183,16 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if edge.get("existing"):
             entry["items"] = [key for _iid, key in covering.get(edge["depends_on"], [])]
         depends_by_section.setdefault(edge["section"], []).append(entry)
-    for p in cov["sections"]:
-        if not include_prose and not p["implementable"]:
-            continue
-        # Already covered by tracked work (a closure is not). A section whose done items
-        # were built against an earlier text is covered only for the clauses they carry
-        # (GRPH-2036): the rest is proposed as a follow-up.
+    # `wanted` already holds exactly the sections to propose: implementable (or prose
+    # asked for), not covered by tracked work — a section whose done items were built
+    # against an earlier text is covered only for the clauses they carry (GRPH-2036) — and
+    # never the acceptance list, which is split across items. One list, so the clause-less
+    # set and `no_acceptance` cannot be computed over different sections (GRPH-2047).
+    for p in (by_name[s] for s in wanted):
         follow_up = list(p["uncovered_clauses"]) if p["covering_count"] else []
-        if p["covering_count"] and not follow_up:
-            continue
-        if _section_key(p["section"]) in _ACCEPTANCE_SECTION_KEYS:
-            continue  # the acceptance list is split across items, never an item itself
-        body = bodies.get(p["section"], "").strip()
-        clauses = combined.get(p["section"], [])
+        clauses, body, _delivered = filed_text[p["section"]]
         follows: list[str] = []
         if follow_up:
-            keep = {_norm_clause(c) for c in follow_up}
-            delivered = {_norm_clause(c)
-                         for c in [*clauses, *parse_acceptance(body)[0]]} - keep
-            clauses = [c for c in clauses if _norm_clause(c) in keep]
-            body = _drop_clause_lines(body, delivered).strip()
             follows = [row.key for row in sorted(
                 db.scalars(select(Item).where(Item.prd_id == prd.id,
                                               Item.prd_section == p["section"])),
@@ -7186,9 +7201,9 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             body = (f"Follows {', '.join(follows)} (done), built against an earlier text of "
                     f"this section. This item carries only the acceptance they do not.\n\n"
                     f"{body}")
-        no_clause = False
-        if not clauses and not parse_acceptance(body)[0]:
-            no_clause = True
+        # One predicate, decided above: the set links were inferred against (GRPH-2047).
+        no_clause = p["section"] in clauseless
+        if no_clause:
             no_acceptance.append(p["section"])
         gate = None
         gate_text = ""
