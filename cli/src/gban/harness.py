@@ -20,7 +20,7 @@ import json
 import secrets
 import shutil
 import socket
-import subprocess
+import subprocess  # nosec B404 - fixed argv, no shell
 import sys
 import urllib.error
 import urllib.request
@@ -102,7 +102,7 @@ def port_holder(port: int) -> str:
     lsof = shutil.which("lsof")
     if lsof:
         try:
-            done = subprocess.run([lsof, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpc"],
+            done = subprocess.run([lsof, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpc"],  # nosec B603
                                   capture_output=True, text=True, timeout=10)
         except (OSError, subprocess.SubprocessError):
             done = None
