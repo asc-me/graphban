@@ -3860,6 +3860,67 @@ def _is_resolved(it) -> bool:
     return it.status == "done" and bool(it.resolution)
 
 
+def _norm_clause(text: str) -> str:
+    return " ".join((text or "").split()).lower().rstrip(".;:")
+
+
+def _rebaselined_clauses(prd: Prd, bodies: dict[str, str], sections: list[str],
+                         by_section: dict[str, list], owners: list[str]) -> dict[str, list[str]]:
+    """`{section: [clause]}` — acceptance the section states now that no done item carries
+    (GRPH-2036).
+
+    Only for a section whose every standing item is delivered AND drifted: the section was
+    edited after each was created, so each description holds the OLD text. A done item
+    covers the clauses it was created with, not the edited section. Counting it as covering
+    the whole section made a rebaseline that adds acceptance to a built section
+    undecomposable, and the new clauses read as delivered. An open item still covers its
+    section (it can be re-read before it is built), and an `agrees`, `acknowledged` or
+    `unknown` item still covers it as before: only `drifted` says the copy is stale.
+    A prose-only edit adds no clause, so it leaves nothing here.
+    """
+    candidates = []
+    for s in sections:
+        standing = [it for it in by_section.get(s, []) if not _is_resolved(it)]
+        if standing and all(
+                it.delivered and section_drift(it, prd.body or "")["state"] == "drifted"
+                for it in standing):
+            candidates.append(s)
+    if not candidates:
+        return {}
+    combined, *_rest = claim_subheading_clauses(prd.body or "", candidates, bodies, owners)
+    from app.services.fleet import parse_acceptance
+
+    out: dict[str, list[str]] = {}
+    for s in candidates:
+        blob = _norm_clause("\n".join(
+            it.description or "" for it in by_section.get(s, []) if not _is_resolved(it)))
+        clauses = [*combined.get(s, []), *parse_acceptance(bodies.get(s, ""))[0]]
+        seen: set[str] = set()
+        missing = []
+        for c in clauses:
+            n = _norm_clause(c)
+            if n and n not in seen and n not in blob:
+                seen.add(n)
+                missing.append(c)
+        if missing:
+            out[s] = missing
+    return out
+
+
+_LIST_LINE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*?)\s*$")
+
+
+def _drop_clause_lines(body: str, drop: set[str]) -> str:
+    """`body` without the list lines whose text is one of `drop` (normalised)."""
+    kept = []
+    for line in (body or "").splitlines():
+        m = _LIST_LINE.match(line)
+        if m and _norm_clause(m.group(1)) in drop:
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
 def coverage(db: Session, prd: Prd) -> dict:
     """Per-section task rollup + gaps for a PRD, plus occupancy (GRPH-651).
 
@@ -3879,6 +3940,14 @@ def coverage(db: Session, prd: Prd) -> dict:
     by_section: dict[str, list] = {}
     for it in items:
         by_section.setdefault(it.prd_section or "", []).append(it)
+    # The sections a clause could be routed to, as decompose reckons them without
+    # `include_prose`: buildable or already carrying work, never the acceptance list.
+    clause_owners = [
+        s for s in sections
+        if (classify_section(s, bodies.get(s, ""))[0] or by_section.get(s))
+        and _section_key(s) not in _ACCEPTANCE_SECTION_KEYS
+    ]
+    rebaselined = _rebaselined_clauses(prd, bodies, clause_owners, by_section, clause_owners)
     per = []
     for s in sections:
         its = by_section.get(s, [])
@@ -3907,7 +3976,13 @@ def coverage(db: Session, prd: Prd) -> dict:
             "covering_count": sum(1 for it in its if not _is_resolved(it)),
             "by_status": dict(counts),
             # Framing prose is never a gap — only buildable sections can lack work (AL-96).
-            "gap": implementable and not any(not _is_resolved(it) for it in its),
+            # A section whose done items were all built against an earlier text, and which
+            # now states acceptance none of them carries, is a gap too (GRPH-2036).
+            "gap": implementable and (not any(not _is_resolved(it) for it in its)
+                                      or bool(rebaselined.get(s))),
+            # Acceptance the section states now that is on no item (GRPH-2036). Filled
+            # only when every standing item is done and drifted; [] otherwise.
+            "uncovered_clauses": list(rebaselined.get(s, [])),
             # Occupancy, not a task count (GRPH-651). Empty is not a gap.
             "empty": section_is_empty(bodies.get(s, "")),
             "high_fidelity": sum(1 for it in its if it.fidelity == "high"),
@@ -6958,7 +7033,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     proposals = []
     wanted = [
         p["section"] for p in cov["sections"]
-        if (include_prose or p["implementable"]) and not p["covering_count"]
+        if (include_prose or p["implementable"])
+        and (not p["covering_count"] or p["uncovered_clauses"])
         and _section_key(p["section"]) not in _ACCEPTANCE_SECTION_KEYS
     ]
     # Every section a clause could belong to, covered or not: a clause of a section filed
@@ -7019,12 +7095,31 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     for p in cov["sections"]:
         if not include_prose and not p["implementable"]:
             continue
-        if p["covering_count"]:  # already covered by tracked work (a closure is not)
+        # Already covered by tracked work (a closure is not). A section whose done items
+        # were built against an earlier text is covered only for the clauses they carry
+        # (GRPH-2036): the rest is proposed as a follow-up.
+        follow_up = list(p["uncovered_clauses"]) if p["covering_count"] else []
+        if p["covering_count"] and not follow_up:
             continue
         if _section_key(p["section"]) in _ACCEPTANCE_SECTION_KEYS:
             continue  # the acceptance list is split across items, never an item itself
         body = bodies.get(p["section"], "").strip()
         clauses = combined.get(p["section"], [])
+        follows: list[str] = []
+        if follow_up:
+            keep = {_norm_clause(c) for c in follow_up}
+            delivered = {_norm_clause(c)
+                         for c in [*clauses, *parse_acceptance(body)[0]]} - keep
+            clauses = [c for c in clauses if _norm_clause(c) in keep]
+            body = _drop_clause_lines(body, delivered).strip()
+            follows = [row.key for row in sorted(
+                db.scalars(select(Item).where(Item.prd_id == prd.id,
+                                              Item.prd_section == p["section"])),
+                key=lambda r: r.number or 0)
+                if row.key in p["item_ids"] and not _is_resolved(row)]
+            body = (f"Follows {', '.join(follows)} (done), built against an earlier text of "
+                    f"this section. This item carries only the acceptance they do not.\n\n"
+                    f"{body}")
         no_clause = False
         if not clauses and not parse_acceptance(body)[0]:
             no_clause = True
@@ -7274,7 +7369,12 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             body, heading=p["section"], named_design=design is not None)
         proposals.append({
             "section": p["section"],
-            "title": f"Implement: {p['section']}",
+            "title": (f"Implement: {p['section']} — acceptance added since {', '.join(follows)}"
+                      if follows else f"Implement: {p['section']}"),
+            # GRPH-2036. The done items this follows, and the clauses none of them carries.
+            # Both empty for a section that had no standing work.
+            "follows": follows,
+            "uncovered_clauses": follow_up,
             "description": described,
             "touchpoints": tps,
             "touchpoint_evidence": tp_evidence,
