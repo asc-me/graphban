@@ -283,7 +283,7 @@ def create_credential(body: CredentialIn, project_id: str = "core",
     try:
         cred = platform_svc.create_credential(
             db, scope, kind=body.kind, label=body.label, base_url=body.base_url,
-            api_key=body.api_key, model=body.model)
+            api_key=body.api_key, model=body.model, user=user)
     except ValueError as e:
         # 422, not 500: the provider answered and said no. GRPH-485's rule, unchanged.
         raise HTTPException(422, str(e)) from None

@@ -74,6 +74,13 @@ def build_chat(provider: str = "stub", *, base_url: str = "", api_key: str = "",
 
         return llm_meter.metered(anthropic_provider.chat(api_key=api_key, model=model),
                                  provider="anthropic", project_id=project_id)
+    if registry.is_local_harness(provider):
+        # GRPH-P106: the host's harness bridge. Its own adapter (non-streaming, a timeout
+        # above the bridge's, typed bridge errors); metered as a local subscription.
+        from app.providers import llm_meter, local_harness
+
+        return llm_meter.metered(local_harness.chat(base_url, api_key, model),
+                                 provider=provider, model=model, project_id=project_id)
     if registry.is_openai_compat(provider):
         from app.providers import llm_meter, openai_compat
 
@@ -102,6 +109,13 @@ def build_extractor(provider: str = "stub", *, base_url: str = "", api_key: str 
 
         return llm_meter.metered(anthropic_provider.extractor(api_key=api_key, model=model),
                                  provider="anthropic", project_id=project_id)
+    if registry.is_local_harness(provider):
+        # GRPH-P106: the host's harness bridge. Its own adapter (non-streaming, a timeout
+        # above the bridge's, typed bridge errors); metered as a local subscription.
+        from app.providers import llm_meter, local_harness
+
+        return llm_meter.metered(local_harness.extractor(base_url, api_key, model),
+                                 provider=provider, model=model, project_id=project_id)
     if registry.is_openai_compat(provider):
         from app.providers import llm_meter, openai_compat
 
