@@ -136,3 +136,10 @@ def test_the_probe_takes_the_harness_slot_and_a_full_queue_is_busy(home, monkeyp
     status, got = harness.handle_probe({"name": "claude"},
                                        run=lambda *a: ran.append(a) or (0, CLAUDE_TEXT, ""))
     assert got["state"] == "error" and got["detail"].startswith("busy:") and not ran
+
+
+def test_the_report_waits_past_the_bridges_own_probe_give_up():
+    # GRPH-2075: the machine report's client wait must outlast the bridge's
+    # probe timeout, or a working bridge that is still running a real one-shot
+    # probe reads as `bridge_not_running`. Pinned as a relationship, not a literal.
+    assert machine.PROBE_TIMEOUT_SECONDS > harness.PROBE_TIMEOUT
