@@ -32,17 +32,76 @@ const MONO = "font-mono";
 export const LOOSENS_WHY = "This loosens a rule, so it can't join a batch. Adopt it on its own with a reason.";
 export const DISMISS_NOTE = "Dismissing needs a reason. It is kept with the proposal; the proposer is not notified.";
 
+export const STAGE_ORDER = ["spec", "plan", "build", "review", "merge", "release", "learn"];
+
 /** The stage a proposal belongs to, lowercase, or "" when it names none. */
 export function proposalStage(p: RuleProposal): string {
-  const s = p.draft?.stage;
+  const s = p.stage ?? p.draft?.stage;
   return typeof s === "string" ? s.toLowerCase() : "";
 }
 
 export function proposalTitle(p: RuleProposal): string {
+  if (p.label) return p.label;
   const title = typeof p.draft?.title === "string" ? p.draft.title : "";
   if (title) return title;
   const params = Object.keys(p.params ?? {}).length ? JSON.stringify(p.params) : "";
   return params ? `${p.rule_id} → ${params}` : p.rule_id;
+}
+
+export type Change = "turn_on" | "tighten" | "loosen" | "new_rule";
+const CHANGE_CHIP: Record<Change, string> = { turn_on: "Turn on", tighten: "Tighten", loosen: "Loosen", new_rule: "New rule" };
+const CHANGE_VERB: Record<Change, string> = { turn_on: "turn on", tighten: "tighten", loosen: "loosen", new_rule: "add" };
+
+/** The four-way change a proposal makes. The server's `loosens` verdict always wins. */
+export function proposalChange(p: RuleProposal): Change {
+  if (p.loosens) return "loosen";
+  if (p.change) return p.change;
+  return p.kind === "new_rule" ? "new_rule" : p.kind === "turn_on" ? "turn_on" : "tighten";
+}
+
+/** A rule value in words: a list as a bulleted list, a scalar as `name: value`. Never JSON. */
+function ParamsView({ params, testId }: { params: Record<string, unknown> | undefined; testId?: string }) {
+  const entries = Object.entries(params ?? {});
+  if (!entries.length) return <span className="text-muted-2">no settings</span>;
+  return (
+    <ul className="list-none" data-testid={testId}>
+      {entries.map(([k, v]) => (
+        <li key={k}>
+          {Array.isArray(v) ? (
+            <>
+              <span className="text-muted-2">{k}</span>
+              <ul className={cn(MONO, "ml-3 list-disc")}>
+                {v.map((x, i) => (
+                  <li key={i}>{String(x)}</li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <>
+              <span className="text-muted-2">{k}:</span> <span className={MONO}>{String(v)}</span>
+            </>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function valueSide(label: string, v: { on: boolean; params: Record<string, unknown>; source?: string } | null | undefined, testId: string) {
+  return (
+    <div data-testid={testId}>
+      <div className={cn(MONO, "text-meta uppercase text-muted-2")}>
+        {label}
+        {v?.source ? ` · ${v.source}` : ""}
+      </div>
+      {v && !v.on && label === "Today" ? <span className="text-muted-2">off</span> : <ParamsView params={v?.params} />}
+    </div>
+  );
+}
+
+/** What a batch will do, in words: "turn on Engine evidence (Build), add Areas (Plan)". */
+export function batchSummary(ps: RuleProposal[]): string {
+  return ps.map((p) => `${CHANGE_VERB[proposalChange(p)]} ${proposalTitle(p)}${proposalStage(p) ? ` (${proposalStage(p)[0].toUpperCase()}${proposalStage(p).slice(1)})` : ""}`).join(", ");
 }
 
 /** "dismissed by Alex · 2d ago — “dup of R-4”"; while the ledger is unread, no name is guessed. */
@@ -72,37 +131,44 @@ function Card({
   const [error, setError] = React.useState<string | null>(null);
   const why = reason.trim();
   const stage = proposalStage(p);
+  const change = proposalChange(p);
   const explainId = `loosens-why-${p.id}`;
   return (
     <li className="border-b border-line py-2" data-testid={`proposal-${p.id}`}>
       <div className="flex flex-wrap items-center gap-2">
-        {canAct && (
-          <input
-            type="checkbox"
-            aria-label={`Select proposal ${p.id}`}
-            aria-describedby={p.loosens ? explainId : undefined}
-            disabled={p.loosens}
-            checked={picked && !p.loosens}
-            onChange={(e) => onPick(e.target.checked)}
-          />
+        {canAct && !p.loosens && (
+          <input type="checkbox" aria-label={`Select proposal ${p.id}`} checked={picked} onChange={(e) => onPick(e.target.checked)} />
         )}
-        {!(p.loosens && /tighten/i.test(p.kind)) && <span className={cn(MONO, "text-meta uppercase text-muted-2")}>{p.kind}</span>}
-        <span className="text-body font-semibold text-fg">{proposalTitle(p)}</span>
-        <span className={cn(MONO, "text-meta text-muted-2")}>{p.rule_id}</span>
         {stage && (
           <span className={cn(MONO, "rounded-[6px] border border-control px-1 text-meta text-fg-2")} data-testid="stage-chip">
             {stage}
           </span>
         )}
-        {p.loosens && (
-          <span className={cn(MONO, "rounded-[6px] border border-accent px-1 text-meta text-accent")} data-testid="loosens-flag">
-            LOOSENS
-          </span>
-        )}
-        <span className="text-small text-muted" data-testid="proposer">
-          proposed by {p.proposer_kind === "agent" ? `Agent ${p.proposer}` : p.proposer}
+        <span className="text-body font-semibold text-fg">{proposalTitle(p)}</span>
+        <span
+          className={cn(
+            MONO,
+            "rounded-[6px] border px-1 text-meta",
+            change === "loosen" ? "border-amber-500 text-amber-300" : "border-control text-fg-2",
+          )}
+          data-testid="direction-chip"
+          data-change={change}
+        >
+          {CHANGE_CHIP[change]}
         </span>
       </div>
+      {p.effect && (
+        <p className="mt-1 text-small text-fg" data-testid="effect">
+          {p.effect}
+        </p>
+      )}
+      {(p.current || p.proposed) && (
+        <div className="mt-1 flex flex-wrap items-start gap-3 text-small text-fg-2" data-testid="values">
+          {valueSide("Today", p.current, "value-current")}
+          <span aria-hidden>→</span>
+          {valueSide("Proposed", p.proposed, "value-proposed")}
+        </div>
+      )}
       {p.loosens && (
         <p id={explainId} className="mt-1 text-small text-muted">
           {LOOSENS_WHY}
@@ -115,25 +181,32 @@ function Card({
           </li>
         ))}
       </ul>
+      <div className={cn(MONO, "mt-1 text-meta text-muted-2")} data-testid="proposer">
+        {p.rule_id} · proposed by {p.proposer_kind === "agent" ? `Agent ${p.proposer}` : p.proposer}
+      </div>
       {canAct && (
         <div className="mt-1 flex flex-wrap items-center gap-2">
-          <Input
-            aria-label={`Reason for proposal ${p.id}`}
-            placeholder="Reason"
-            value={reason}
-            onChange={(e) => setReason(e.target.value)}
-            className="h-7 max-w-xs"
-          />
-          <Button
-            size="sm"
-            disabled={!why || adopt.isPending}
-            onClick={() => {
-              setError(null);
-              adopt.mutate({ ids: [p.id], reason: why }, { onError: (e) => setError(errorDetail(e, "Adopt refused")) });
-            }}
-          >
-            Adopt
-          </Button>
+          {p.loosens && (
+            <>
+              <Input
+                aria-label={`Reason for proposal ${p.id}`}
+                placeholder="Reason"
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                className="h-7 max-w-xs"
+              />
+              <Button
+                size="sm"
+                disabled={!why || adopt.isPending}
+                onClick={() => {
+                  setError(null);
+                  adopt.mutate({ ids: [p.id], reason: why }, { onError: (e) => setError(errorDetail(e, "Adopt refused")) });
+                }}
+              >
+                Adopt
+              </Button>
+            </>
+          )}
           <Button size="sm" variant="ghost" onClick={onDismiss}>
             Dismiss
           </Button>
@@ -210,10 +283,15 @@ export function ProposalsStrip({ stageFilter, onClearFilter }: { stageFilter: st
   const allOpen = (proposals ?? []).filter((p) => p.status === "open");
   const shown = stageFilter ? allOpen.filter((p) => proposalStage(p) === stageFilter.toLowerCase()) : allOpen;
   const gone = dismissed ?? [];
+  const rank = (st: string) => (STAGE_ORDER.indexOf(st) === -1 ? STAGE_ORDER.length : STAGE_ORDER.indexOf(st));
+  const byStage = new Map<string, RuleProposal[]>();
+  for (const p of shown) byStage.set(proposalStage(p), [...(byStage.get(proposalStage(p)) ?? []), p]);
+  const groups = [...byStage.entries()].sort((a, b) => rank(a[0]) - rank(b[0]));
   if (!allOpen.length && !gone.length) return null;
 
   // Ticks survive a stage filter: a batch adopts every ticked card, shown or not.
-  const ids = allOpen.filter((p) => !p.loosens && picked.has(p.id)).map((p) => p.id);
+  const pickedProposals = allOpen.filter((p) => !p.loosens && picked.has(p.id));
+  const ids = pickedProposals.map((p) => p.id);
   const why = reason.trim();
   return (
     <section aria-label="Proposals" className="flex-none border-b border-line px-4 py-2" data-testid="proposals-strip">
@@ -236,23 +314,30 @@ export function ProposalsStrip({ stageFilter, onClearFilter }: { stageFilter: st
       {open && (
         <div className="max-h-[40vh] overflow-y-auto">
           <ul className="list-none">
-            {shown.map((p) => (
-              <Card
-                key={p.id}
-                p={p}
-                projectId={activeId}
-                canAct={canAct}
-                picked={picked.has(p.id)}
-                onPick={(on) =>
-                  setPicked((s) => {
-                    const n = new Set(s);
-                    if (on) n.add(p.id);
-                    else n.delete(p.id);
-                    return n;
-                  })
-                }
-                onDismiss={() => setDismissing(p)}
-              />
+            {groups.map(([stage, ps]) => (
+              <li key={stage || "none"} data-testid={`stage-group-${stage || "none"}`}>
+                <div className={cn(MONO, "mt-2 text-meta uppercase tracking-[0.07em] text-muted-2")}>{stage || "Other"}</div>
+                <ul className="list-none">
+                  {ps.map((p) => (
+                    <Card
+                      key={p.id}
+                      p={p}
+                      projectId={activeId}
+                      canAct={canAct}
+                      picked={picked.has(p.id)}
+                      onPick={(on) =>
+                        setPicked((s) => {
+                          const n = new Set(s);
+                          if (on) n.add(p.id);
+                          else n.delete(p.id);
+                          return n;
+                        })
+                      }
+                      onDismiss={() => setDismissing(p)}
+                    />
+                  ))}
+                </ul>
+              </li>
             ))}
           </ul>
           {gone.length > 0 && (
@@ -281,6 +366,9 @@ export function ProposalsStrip({ stageFilter, onClearFilter }: { stageFilter: st
       )}
       {canAct && ids.length > 0 && (
         <div className="sticky bottom-0 mt-2 flex flex-wrap items-center gap-2 bg-surface-2 py-2" data-testid="batch-bar">
+          <p className="w-full text-small text-fg" data-testid="batch-summary">
+            Adopt {ids.length}: {batchSummary(pickedProposals)}
+          </p>
           <Input
             aria-label="Batch reason"
             placeholder="One reason for the batch"

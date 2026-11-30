@@ -214,8 +214,9 @@ describe("RulesView setup wizard", () => {
       expect(el.querySelector('[data-testid="import-report"],[data-testid="proposals-strip"]')).toBeNull();
     }
     expect(screen.getByTestId("rules-map-area")).toHaveAttribute("data-map-pct", "100");
-    // A loosening has no enabled checkbox in the window.
-    expect(await screen.findByLabelText("Select proposal 1")).toBeDisabled();
+    // A loosening has no checkbox at all in the window (GRPH-2083).
+    expect(await screen.findByLabelText("Select proposal 2")).toBeEnabled();
+    expect(screen.queryByLabelText("Select proposal 1")).toBeNull();
     expect(screen.getByLabelText("Select proposal 2")).toBeEnabled();
     expect(screen.queryByLabelText(/Adopt finding/)).toBeNull();
   });

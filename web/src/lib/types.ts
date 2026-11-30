@@ -4061,9 +4061,23 @@ export interface RuleProposal {
   loosens: boolean;
   status: string;
   folded: boolean;
+  /** GRPH-2083: what a card reads, computed by the server on the project and org reads. */
+  stage?: string | null;
+  label?: string | null;
+  current?: ProposalValue | null;
+  proposed?: ProposalValue | null;
+  change?: "turn_on" | "tighten" | "loosen" | "new_rule" | null;
+  effect?: string | null;
   created_at: string;
   decided_by?: string | null;
   decided_reason?: string | null;
+}
+
+/** A rule's value as a proposal card shows it; `source` is project / org / platform default / off. */
+export interface ProposalValue {
+  on: boolean;
+  params: Record<string, unknown>;
+  source?: string;
 }
 
 /** One finding of a rules import run (GRPH-1951 / P92 D3). */
