@@ -443,6 +443,120 @@ def test_until_ticks_the_leftover_pid(
         sleeper.wait(timeout=10)
 
 
+def test_until_adopts_a_child_a_clean_exit_left_running_and_reaps_it(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """GRPH-2068. Run 1 exits cleanly (`cap`) with a child that still holds an item left
+    running on purpose, and its last persist names that child. Run 2 takes the lock with NO
+    takeover. It must still adopt that child, keep it in the roster, and reap it when it
+    exits. Sabotage: gate `adopt_mod.recover` on `acquired.takeover` alone again; the child
+    is never ticked and the roster is rewritten without it.
+    """
+    from gbfleet import spawn as spawn_mod
+    from gbfleet import until as until_mod
+    from gbfleet.until import run
+    from tests.test_until import KEY, _clients
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    sleeper = subprocess.Popen(
+        [str(scripts["python"]), str(scripts["sleeper"])],
+        cwd=str(git_repo),
+        **spawn_kwargs(),
+    )
+    try:
+        def _tok(_pid: int) -> str:
+            return "tok"
+
+        def _alive(pid: int) -> bool:
+            return pid == sleeper.pid and sleeper.poll() is None
+
+        monkeypatch.setattr(adopt, "process_start_token", _tok)
+        monkeypatch.setattr(adopt, "pid_is_alive", _alive)
+        monkeypatch.setattr(spawn_mod, "process_start_token", _tok)
+        monkeypatch.setattr(spawn_mod, "pid_is_alive", _alive)
+        tree = create(git_repo, workspace / "wave-1", "wave", "1")
+        path = adopt.children_path(git_repo, state)
+        # Run 1, exiting cleanly: it holds the lock, writes its roster naming the child it
+        # left running, and releases the lock the ordinary way.
+        with hold(git_repo, state) as first:
+            assert first.takeover is None
+            save(path, [Snapshot(
+                pid=sleeper.pid, start_token="tok",
+                worktree=str(tree.path), branch=tree.branch, adapter="fake",
+                slot="1", base=tree.base, log_dir=str(tmp_path / "logs"),
+                started_wall=time.time(), held_items=["GRPH-9"],
+            )])
+
+        locks: list = []
+        real_hold = until_mod.hold
+
+        def spy_hold(*a, **k):
+            cm = real_hold(*a, **k)
+
+            class _Spy:
+                def __enter__(self_inner):
+                    got = cm.__enter__()
+                    locks.append(got)
+                    return got
+
+                def __exit__(self_inner, *exc):
+                    return cm.__exit__(*exc)
+
+            return _Spy()
+
+        monkeypatch.setattr(until_mod, "hold", spy_hold)
+
+        ticked: list = []
+        roster_while_live: list[list[int]] = []
+        real_watch = until_mod.watch_tick
+
+        def capture_watch(wave, children, limits, supervisor, **kwargs):
+            ticked.extend(c for c in children if c not in ticked)
+            return real_watch(wave, children, limits, supervisor, **kwargs)
+
+        monkeypatch.setattr(until_mod, "watch_tick", capture_watch)
+
+        def sleep_fn(_dt: float) -> None:
+            ours = [c for c in ticked if c.attached and c.pid == sleeper.pid]
+            if not ours:
+                return
+            if sleeper.poll() is None:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                roster_while_live.append(
+                    [int(r["pid"]) for r in data.get("children") or []])
+                sleeper.kill()
+                sleeper.wait(timeout=10)
+                return
+            if ours[0].reaped:
+                raise _StopLoop()
+
+        planner, supervisor = _clients(workspace)
+        try:
+            run(
+                git_repo, _factory(scripts, "works_then_exits"),
+                planner, supervisor, api_key=KEY, server="http://gb.invalid",
+                adapter="fake", state=state, workspace=workspace, poll=0,
+                sleep=sleep_fn, empty_ticks=50, limits=Limits(max_workers=1),
+            )
+        except _StopLoop:
+            pass
+        assert locks and locks[0].takeover is None, "run 2 was meant to start with no takeover"
+        attached = [c for c in ticked if c.attached and c.pid == sleeper.pid]
+        assert attached, (
+            f"run 2 never adopted the child run 1 left running (pid {sleeper.pid}); ticked "
+            f"{[(c.pid, c.attached, c.branch) for c in ticked]}"
+        )
+        assert roster_while_live and sleeper.pid in roster_while_live[0], (
+            f"run 2 rewrote the roster without the live child: {roster_while_live}")
+        assert attached[0].reaped, "run 2 adopted the child but never reaped it when it exited"
+        assert not tree.path.exists(), "the left-running child's tree outlived it"
+    finally:
+        if sleeper.poll() is None:
+            sleeper.kill()
+            sleeper.wait(timeout=10)
+
+
 def test_mcp_ticks_the_leftover_pid(
     git_repo: Path, tmp_path: Path, scripts, monkeypatch,
 ):
