@@ -4183,13 +4183,13 @@ export interface LinkOversight {
   threads: OversightThread[];
 }
 
-/** One decider job's pointer and what it resolves to (GRPH-P105 S1). `source: "none"` with an
- *  empty `head` is a role with no pointer. */
 /** A stored tier scorer a `delegation.tier` pointer can name (GRPH-P107 S3). */
 export type TierScorerView = {
   name: string; job: string; auc: number | null; gate_passed: boolean;
   cheap_model: string; created_at: string | null;
 };
+/** One decider job's pointer and what it resolves to (GRPH-P105 S1). `source: "none"` with an
+ *  empty `head` is a role with no pointer. */
 export type DeciderRoleView = {
   role: string;
   project: Record<string, unknown> | null;

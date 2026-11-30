@@ -531,8 +531,8 @@ function DeciderPointers({ projectId }: { projectId: string }) {
                 <ul className="ml-auto flex flex-col gap-0.5" data-testid={`decider-scorers-${r.role}`}>
                   {(scorers[r.role] ?? []).map((sc) => (
                     <li key={sc.name} className="flex items-center gap-2" data-testid={`decider-scorer-${sc.name}`}>
-                      <span className="font-mono text-[11px] text-fg-2">{sc.name}</span>
-                      <span className={cn(chip, "text-faint")}>AUC {sc.auc ?? "—"}</span>
+                      <span className="font-mono text-small text-fg-2">{sc.name}</span>
+                      <span className={cn(chip, "text-faint")}>AUC {sc.auc == null ? "—" : sc.auc.toFixed(3)}</span>
                       <span className={cn(chip, sc.gate_passed ? "text-emerald-300" : "text-amber-300")}>
                         {sc.gate_passed ? "gate passed" : "gate not passed"}
                       </span>

@@ -882,7 +882,7 @@ describe("the model-load reading (why OLLAMA_KEEP_ALIVE is not a field here)", (
     expect(good).toHaveTextContent("AUC 0.746");
     expect(good).toHaveTextContent("gate passed");
     const bad = within(tier).getByTestId("decider-scorer-tier-scorer-20261101-00ff00ff");
-    expect(bad).toHaveTextContent("AUC 0.61");
+    expect(bad).toHaveTextContent("AUC 0.610");
     expect(bad).toHaveTextContent("gate not passed");
     const mem = screen.getByTestId("decider-pointer-memory.decide");
     expect(within(mem).queryByTestId(/decider-scorer-/)).toBeNull();
