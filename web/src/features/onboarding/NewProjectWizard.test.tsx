@@ -39,6 +39,7 @@ const api = vi.hoisted(() => ({
   createLine: vi.fn(),
   createCredential: vi.fn(),
   setProjectCredential: vi.fn(),
+  useHarness: vi.fn(),
 }));
 vi.mock("@/lib/api", () => ({ api }));
 const setActiveId = vi.hoisted(() => vi.fn());
@@ -276,6 +277,24 @@ describe("harness choices on the Model step (GRPH-P106)", () => {
       expect(api.createCredential).toHaveBeenCalledWith("core", expect.objectContaining({ kind: "local_harness", model: "claude", api_key: "gbh_secret" })),
     );
     expect(api.setProjectCredential).toHaveBeenCalledWith("core", { credential_id: "c9" });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("with the bridge token held by the server, Local · Claude Code needs no token field (GRPH-2084)", async () => {
+    const user = userEvent.setup();
+    harnessOffer.data = [offer("claude", "Claude Code", "available", { token_held: true })];
+    api.useHarness.mockResolvedValue({ project_id: "core", credential_id: "c7", state: "valid" });
+    renderWizard();
+    await toModel(user);
+    await user.click(screen.getByTestId("pw-model-harness:claude").querySelector('[role="radio"]')!);
+    expect(screen.queryByLabelText("Bridge token")).toBeNull();
+    expect(next()).toBeEnabled();
+    await user.click(next());
+    expect(screen.getByTestId("pw-summary")).toHaveTextContent("Local · Claude Code");
+    await user.click(screen.getByRole("button", { name: /create project/i }));
+    await waitFor(() => expect(api.useHarness).toHaveBeenCalledWith("core", "claude"));
+    expect(api.useHarness).toHaveBeenCalledTimes(1);
+    expect(api.createCredential).not.toHaveBeenCalled();
     expect(confirm).not.toHaveBeenCalled();
   });
 

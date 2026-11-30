@@ -40,6 +40,9 @@ class ReportIn(BaseModel):
     harnesses: list[HarnessIn | str] = Field(default_factory=list)
     project: str = ""
     lines: list[LineIn]
+    # The bridge token from `harness.json` (GRPH-2084). Kept, encrypted, only from a same-host
+    # report; never echoed back.
+    bridge_token: str = ""
 
 
 @router.post("/report")
@@ -67,6 +70,24 @@ def list_harnesses(db: Session = Depends(get_db), user: User = Depends(get_curre
     """What AI settings and the wizard may offer: per harness, its state across this user's
     machines that are the server's own host. Selectable only when `available`."""
     return svc.harness_offer(db, user)
+
+
+@router.post("/harnesses/{name}/use")
+def use_harness(name: str, project_id: str, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user)):
+    """One click: point `project_id`'s chat at harness `name` through the bridge token this
+    server holds from a same-host `gban` report (GRPH-2084). 422 when the harness is not
+    `available` or no token is held (the client falls back to pasting it)."""
+    authz.require_writable(db, user.id, project_id)
+    try:
+        cred = svc.use_harness(db, user, project_id, name)
+    except svc.NoBridgeToken as e:
+        raise HTTPException(422, str(e)) from None
+    except LookupError:
+        raise HTTPException(404, "no such project") from None
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+    return {"project_id": project_id, "credential_id": cred.id, "state": cred.state}
 
 
 @router.delete("/{machine_row_id}", status_code=204)

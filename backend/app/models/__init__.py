@@ -601,6 +601,9 @@ class Machine(Base):
     gban_version: Mapped[str] = mapped_column(String, default="")
     gbfleet_version: Mapped[str] = mapped_column(String, default="")
     harnesses: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # The harness bridge token `gban` read from `harness.json` (GRPH-2084), kept only from a
+    # same-host report and only as `secrets.encrypt` output. Never returned by any read.
+    bridge_token: Mapped[str] = mapped_column(String, default="", server_default="")
     projects: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     state: Mapped[str] = mapped_column(String, default="clean")  # clean | failed, of the latest report
     fail_count: Mapped[int] = mapped_column(Integer, default=0)

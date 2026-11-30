@@ -246,6 +246,9 @@ export interface HarnessOffer {
   command: string;
   detail: string;
   machine: string;
+  /** The server holds this machine's bridge token (GRPH-2084), so "Use" needs no paste. A
+   *  boolean only: the token itself is never sent to the browser. Absent from an older server. */
+  token_held?: boolean;
 }
 
 /** GET /setup/instance — booleans only; the server never sends a secret's value. */

@@ -263,6 +263,7 @@ export function NewProjectWizard({
     setModel("offline");
     setOllamaUrl("http://host.docker.internal:11434");
     setClaudeKey("");
+    setBridgeToken("");
     setError("");
     setCreatedId("");
     setBusy(false);
@@ -286,10 +287,12 @@ export function NewProjectWizard({
   const harnessOffer = useHarnessOffer(open);
   const choices: ModelChoice[] = React.useMemo(() => [...MODELS, ...harnessChoices(harnessOffer.data)], [harnessOffer.data]);
   const selectable = choices.filter((c) => !c.disabled).map((c) => c.id);
+  // The server holds the bridge token from `gban`'s report (GRPH-2084): no paste needed.
+  const tokenHeld = (m: Model) => !!harnessOffer.data?.find((h) => h.name === harnessName(m))?.token_held;
   const modelOk =
     model === "offline" ||
     (harnessName(model)
-      ? selectable.includes(model) && !!bridgeToken.trim()
+      ? selectable.includes(model) && (tokenHeld(model) || !!bridgeToken.trim())
       : model === "ollama"
         ? !!ollamaUrl.trim()
         : claudeKey.trim().length > 8);
@@ -332,7 +335,9 @@ export function NewProjectWizard({
         setLineMade(true);
       }
       failedAt = "followup";
-      if (harnessName(model)) {
+      if (harnessName(model) && tokenHeld(model)) {
+        await api.useHarness(id, harnessName(model));
+      } else if (harnessName(model)) {
         const sub = choices.find((c) => c.id === model)?.sub ?? harnessName(model);
         await saveModelCredential(id, "local_harness", {
           model: harnessName(model),
@@ -673,7 +678,7 @@ export function NewProjectWizard({
                           <p className="text-[11.5px] text-faint">Under compose this is host.docker.internal. Natively it is localhost.</p>
                         </div>
                       )}
-                      {on && !!harnessName(m.id) && (
+                      {on && !!harnessName(m.id) && !tokenHeld(m.id) && (
                         <div className="pw-anim flex flex-col gap-1.5 pb-3 pl-[42px] pr-3.5" style={still ? undefined : { animation: "pwReveal .24s ease-out" }}>
                           <label htmlFor="pw-bridge-token" className={cn(LABEL, "mb-0")}>
                             Bridge token

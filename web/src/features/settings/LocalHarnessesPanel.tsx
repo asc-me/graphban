@@ -15,6 +15,10 @@
  * host reported a supported harness — and how to change that (`gban doctor`). A failed read is
  * an error, never an empty list.
  *
+ * **"Use" is one click when the server holds the bridge token** (GRPH-2084): `gban doctor` on
+ * the host reports it, and `POST /machines/harnesses/<name>/use` builds the credential from it.
+ * Only a server without one (an older `gban`) still shows the "Bridge token" paste field.
+ *
  * **"Use" points the active project's chat at a new `local_harness` credential.** Not the
  * deployment default: that gate refuses a credential nobody has validated, and a harness
  * credential has no model listing to validate against. The project pointer is what grill
@@ -60,6 +64,11 @@ function HarnessRow({
 
   const use = useMutation({
     mutationFn: async () => {
+      // The server holds the bridge token from `gban`'s report (GRPH-2084): one call, no paste.
+      if (h.token_held) {
+        await api.useHarness(projectId, h.name);
+        return;
+      }
       const cred = await api.createCredential(projectId, {
         kind: LOCAL_HARNESS, label: h.label, base_url: "", api_key: token.trim(), model: h.name,
       });
@@ -80,6 +89,8 @@ function HarnessRow({
         <span className="ml-auto">
           {active ? (
             <span className="font-mono text-[10.5px] uppercase tracking-wide text-accent">in use by {projectId}</span>
+          ) : h.available && h.token_held ? (
+            <Button disabled={use.isPending} onClick={() => use.mutate()}>Use {h.label}</Button>
           ) : h.available ? (
             <Button onClick={() => setOpen((v) => !v)} aria-expanded={open}>Use {h.label}</Button>
           ) : null}
@@ -95,7 +106,8 @@ function HarnessRow({
           )}
         </p>
       )}
-      {open && h.available && !active && (
+      {h.token_held && error && <p className="mt-1.5 text-small text-rose-300" role="alert">{error}</p>}
+      {open && h.available && !h.token_held && !active && (
         <div className="mt-3 flex flex-col gap-2 border-t border-line pt-3">
           <label className="block">
             <span className="mb-1 block text-[10.5px] uppercase tracking-wide text-faint">Bridge token</span>
