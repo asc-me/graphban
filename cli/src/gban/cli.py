@@ -844,8 +844,13 @@ def cmd_fleet(args) -> int:
         if rest is None:
             return EXIT_REFUSED
     argv = [binary, *rest]
+    takes = _takes_server_flags(rest)
+    if takes == "after--" and "--" not in argv:
+        # `service install` hands what follows `--` to `until`; with none, the flags would
+        # be `service install`'s own, and it takes neither.
+        argv.append("--")
     url = config.resolve(args.server, config.URL_ENV, "url")
-    if url and "--server" not in argv:
+    if takes and url and "--server" not in argv:
         argv += ["--server", url]
     named = _named_project(args, rest)
     project = named or config.resolve(args.project, config.PROJECT_ENV, "project")
@@ -858,7 +863,7 @@ def cmd_fleet(args) -> int:
             print(f"{PROG}: using project {here!r} (this directory), not {project!r} "
                   f"(the login default). Pass --project to choose.", file=sys.stderr)
             project = here
-    if project and "--project" not in argv:
+    if takes and project and "--project" not in argv:
         argv += ["--project", project]
     # Its exit code, unchanged. `gban` adds nothing and explains nothing: the supervisor's
     # message is the one its own tests pin.
@@ -869,6 +874,28 @@ def cmd_fleet(args) -> int:
     # session — a doctor PASS that does not predict `gban fleet` is the original lie.
     return subprocess.run(argv, env=doctor_mod.child_environment(
         doctor_mod.resolve_supervisor_key(project))).returncode
+
+
+# The gbfleet commands that take `--server` and `--project` (GRPH-2038). argparse refuses a
+# flag a command does not declare, so appending them to `service status` or `ps` broke the
+# command outright. A command missing here that needs them says so itself (`required`), and
+# the caller can pass them by hand; a flag it never takes cannot be passed at all.
+_SERVER_FLAG_COMMANDS = frozenset({
+    ("up",), ("doctor",), ("surface",), ("mcp",), ("until",),
+    ("drain", "create"), ("bench", "compare"), ("bench", "adopt"), ("bench", "run"),
+    ("harness", "grid"), ("prd-coverage",), ("fleet-status",), ("decompose",),
+})
+
+
+def _takes_server_flags(rest: list[str]) -> str:
+    """"yes" when the gbfleet command in `rest` takes the flags, "after--" when they belong
+    to the `until` args after its `--` (`service install`), "" when it takes neither."""
+    words = [a for a in rest[:2] if not a.startswith("-")]
+    if tuple(words[:2]) == ("service", "install"):
+        return "after--"
+    if tuple(words[:1]) in _SERVER_FLAG_COMMANDS or tuple(words[:2]) in _SERVER_FLAG_COMMANDS:
+        return "yes"
+    return ""
 
 
 def _named_project(args, rest: list[str]) -> str:
