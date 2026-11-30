@@ -77,12 +77,12 @@ def use_harness(name: str, project_id: str, db: Session = Depends(get_db),
                 user: User = Depends(get_current_user)):
     """One click: point `project_id`'s chat at harness `name` through the bridge token this
     server holds from a same-host `gban` report (GRPH-2084). 422 when the harness is not
-    `available`, 409 when no token is held (the client falls back to pasting it)."""
+    `available` or no token is held (the client falls back to pasting it)."""
     authz.require_writable(db, user.id, project_id)
     try:
         cred = svc.use_harness(db, user, project_id, name)
     except svc.NoBridgeToken as e:
-        raise HTTPException(409, str(e)) from None
+        raise HTTPException(422, str(e)) from None
     except LookupError:
         raise HTTPException(404, "no such project") from None
     except ValueError as e:

@@ -174,8 +174,9 @@ def payload(project: str, lines: list[dict]) -> dict:
 def send(url: str, project: str, lines: list[dict]) -> list[dict]:
     """Deliver the report. Returns the line to append when it could not be delivered, else []."""
     try:
-        body = payload(project, lines)
+        # The session first: without one there is nothing to send, so nothing is probed.
         client = authenticated(url, act="report")
+        body = payload(project, lines)
         try:
             client.call("POST", "/api/machines/report", body)
         except Refused as exc:

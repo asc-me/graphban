@@ -131,7 +131,8 @@ def test_use_is_refused_when_no_token_is_held(client, auth, monkeypatch, no_prob
     _report(client, auth, token=None)  # an older gban that does not send it
     assert client.get("/api/machines/harnesses", headers=auth).json()[0]["token_held"] is False
     r = _use(client, auth)
-    assert r.status_code == 409, r.text
+    assert r.status_code == 422, r.text
+    assert "no bridge token" in r.json()["detail"]
 
 
 def test_use_is_refused_for_another_users_project(client, auth, monkeypatch, no_probe):
