@@ -654,10 +654,19 @@ def bridge_lines(port: int | None = None) -> list[dict]:
         # Never installed here: whatever happens to listen on the port is not our business,
         # and a stranger there must not fail a doctor run on a machine without a bridge.
         return []
+    configured = harness.configured_hosts()
+    if configured:
+        try:
+            harness.bind_hosts(configured)
+        except harness.Refused as exc:
+            # A configured wildcard or LAN address: the bridge refuses to start on it.
+            return [_line("local", FAIL, "harness bridge", f"configured hosts refused: {exc}")]
     state = harness.health(port, token)
     if state == harness.NOT_RUNNING:
-        return [_line("local", UNKNOWN, "harness bridge",
-                      f"not running on port {port} — start it with `gban harness serve`")]
+        how = ("the service is installed but the bridge is not answering — see "
+               f"{harness.log_paths()[1]}" if harness.installed() else
+               "install the service with `gban harness install`, or run `gban harness serve`")
+        return [_line("local", UNKNOWN, "harness bridge", f"not running on port {port} — {how}")]
     if state == harness.TAKEN:
         return [_line("local", FAIL, "harness bridge",
                       f"port {port} is taken by something else: {harness.port_holder(port)} — "

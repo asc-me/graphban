@@ -172,7 +172,7 @@ INVOCATIONS = {
 #: not a REST route) is `test_codemap.py`; `scan` also talks MCP (`scans_due`/`record_scan`)
 #: and is `test_scan.py`.
 NOT_DRIVEN_HERE = {"login", "doctor", "fleet", "setup", "swamp", "stack", "code", "update",
-                   "scan"}
+                   "scan", "harness"}  # harness: no server call — the bridge is host-local
 
 
 def _documented() -> list[re.Pattern]:

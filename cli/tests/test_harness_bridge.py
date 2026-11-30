@@ -81,7 +81,7 @@ def test_a_taken_port_exits_naming_port_and_holder(home, monkeypatch):
     monkeypatch.setattr(harness, "port_holder", lambda p: "squatter (pid 4242)")
     err = io.StringIO()
     try:
-        code = harness.serve(port=port, token="gbh_t", stream=err)
+        code = harness.serve(host="127.0.0.1", port=port, token="gbh_t", stream=err)
     finally:
         holder.close()
     assert code == 1

@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from gban import codemap, codemap_service, config, doctor as doctor_mod, machine as machine_mod, playbooks, rules as rules_mod, scan as scan_mod, setup as setup_mod, stackmap, swamp as swamp_mod
+from gban import codemap, codemap_service, config, doctor as doctor_mod, harness as harness_mod, machine as machine_mod, playbooks, rules as rules_mod, scan as scan_mod, setup as setup_mod, stackmap, swamp as swamp_mod
 from gban.client import (EXIT_NO_SESSION, EXIT_NO_SUPERVISOR, EXIT_REFUSED, EXIT_UNREACHABLE,
                        Client, NoSession,
                        Refused, Unreachable, authenticated, login, pair_poll,
@@ -159,6 +159,25 @@ def _parser() -> argparse.ArgumentParser:
                             help=f"minute of each hour for the incremental refresh (default :{codemap_service.DEFAULT_HOURLY_MINUTE:02d})")
             sp.add_argument("--nightly-at", default=None, metavar="HH:MM",
                             help="local time of the full reconcile (default 03:00)")
+
+    hcmd = sub.add_parser(
+        "harness", help="the host-side bridge that lets the server use a local harness",
+        description=("`serve` runs the bridge; `install` makes it a user-level service "
+                     "(launchd / systemd) that restarts it when it cannot bind. It binds "
+                     "loopback, plus the Docker bridge address on Linux — never 0.0.0.0, a "
+                     "LAN or a Wi-Fi interface — and every request needs the bridge token."))
+    hdo = hcmd.add_subparsers(dest="harness_act", required=True)
+    for name, text in (("serve", "run the bridge in the foreground (what the service runs)"),
+                       ("install", "mint the token, write and load the service"),
+                       ("uninstall", "stop and remove the service (the token stays)"),
+                       ("status", "is the service installed, and is the bridge answering")):
+        hp = hdo.add_parser(name, help=text)
+        if name in ("serve", "install"):
+            hp.add_argument("--port", type=int, default=None,
+                            help=f"port (default: the stored one, else {harness_mod.DEFAULT_PORT})")
+            hp.add_argument("--host", action="append", default=None, metavar="ADDR",
+                            help="address to bind, repeatable; loopback or the Docker gateway "
+                                 "only (default: loopback, plus the Docker gateway on Linux)")
 
     scan_cmd = sub.add_parser(
         "scan", help="run the installed code-health scanners at a sha and record them",
@@ -1062,6 +1081,33 @@ def cmd_rules(args) -> int:
     return EXIT_REFUSED if rules_mod.failed(run) else 0
 
 
+def cmd_harness(args) -> int:
+    """`harness serve|install|uninstall|status` (GRPH-P106 Bridge). Needs no session: the
+    bridge's credential is its own token."""
+    h = harness_mod
+    try:
+        if args.harness_act == "serve":
+            return h.serve(port=args.port, hosts=args.host)
+        if args.harness_act == "install":
+            unit, warnings = h.install(port=args.port, hosts=args.host)
+            for warning in warnings:
+                print(f"{PROG}: warning: {warning}", file=sys.stderr)
+            print(f"{PROG}: installed {unit}; bridge on port {h.stored_port()}, token in "
+                  f"{h.state_path()}")
+            return 0
+        if args.harness_act == "uninstall":
+            removed = h.uninstall()
+            print(f"{PROG}: removed {', '.join(removed) if removed else 'nothing (not installed)'}")
+            return 0
+        print(f"{PROG}: service {'installed' if h.installed() else 'not installed'}")
+        for line in doctor_mod.bridge_lines():
+            print(f"{line['status']}  {line['name']}: {line['detail']}")
+        return 0
+    except h.Refused as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+
+
 def cmd_update(args) -> int:
     return 0  # the poll itself runs in main(), forced for this verb
 
@@ -1069,12 +1115,13 @@ def cmd_update(args) -> int:
 COMMANDS = {"update": cmd_update, "login": cmd_login, "logout": cmd_logout, "whoami": cmd_whoami,
             "doctor": cmd_doctor, "setup": cmd_setup, "fleet": cmd_fleet, "seats": cmd_seats,
             "agents": cmd_agents, "keys": cmd_keys, "swamp": cmd_swamp, "stack": cmd_stack, "code": cmd_code, "scan": cmd_scan,
-            "rules": cmd_rules}
+            "rules": cmd_rules, "harness": cmd_harness}
 
 
 def _poll(args) -> None:
     """The hourly poll every command rides. Never fails the command itself."""
-    if args.command == "logout":
+    if args.command in ("logout", "harness"):
+        # `harness serve` runs under a service: it must not rewrite agent files on a start.
         return
     url = config.resolve(args.server, config.URL_ENV, "url")
     if not url:
