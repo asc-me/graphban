@@ -116,6 +116,7 @@ vi.mock("@/lib/api", () => ({
       ],
     })),
     deciderRoles: vi.fn(async () => ({ project_id: "core", roles: deciderRoles })),
+    machineHarnesses: vi.fn(async () => []),
     reindexStatus: vi.fn(async () => ({ running: false, tables: [] })),
     config: vi.fn(async () => ({ hosted_mode: false, signup_mode: "closed" })),
     createCredential: (p: string, body: Record<string, unknown>) => createCredential(p, body),

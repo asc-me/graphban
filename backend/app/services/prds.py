@@ -1,6 +1,7 @@
 """PRD tracker service (Phase 3): CRUD, version snapshots, item links, AI commands."""
 from __future__ import annotations
 
+import contextvars
 import fnmatch
 import hashlib
 import itertools
@@ -22,6 +23,7 @@ from app.models import (
 from app.services import items as items_svc
 from app import errors
 from app.config import settings
+from app import providers
 from app.providers import llm_meter
 from app.services import keys
 from app.services import events as events_svc
@@ -1084,11 +1086,20 @@ def _decider_grill_verdicts(db: Session, prd: Prd, answers: list[str]) -> tuple[
     return out, resolved.model or "decider"
 
 
+#: The exception the last `_classify_dimensions` call raised, for `classify_grill` to name.
+#: A context variable, not a parameter: the grader is stubbed by signature across the suite.
+_grader_failure: contextvars.ContextVar[BaseException | None] = contextvars.ContextVar(
+    "grill_grader_failure", default=None)
+
+
 def _classify_dimensions(db: Session, prd: Prd, history: list[dict]) -> dict | None:
     """Ask the project's chat model to grade the four dimensions. Returns
     {dimension: {outcome, note, ...}}, or None when no real model is configured or the
     reply can't be parsed — the caller then falls back to the stub rule rather than
-    guessing."""
+    guessing.
+
+    A call that RAISED leaves its exception in `_grader_failure`, so the caller can say what
+    the grader did — unreachable, at its usage limit — instead of a reason that fits both."""
     _r = platform_svc.resolve_role(db, prd.project_id, "grill.classify")
     provider, chat = _r.provider_id, _r.chat
     if provider == "stub":
@@ -1109,8 +1120,9 @@ def _classify_dimensions(db: Session, prd: Prd, history: list[dict]) -> dict | N
                 # depended on when the classifier happened to run.
                 temperature=0,
             )
-    except Exception:  # noqa: BLE001 — a model outage must not break the grill
+    except Exception as exc:  # noqa: BLE001 — a model outage must not break the grill
         logger.exception("grill classify: chat call failed")
+        _grader_failure.set(exc)
         return None
     match = re.search(r"\{.*\}", raw or "", re.DOTALL)
     if match is None:
@@ -1203,7 +1215,9 @@ def classify_grill(db: Session, prd: Prd) -> dict:
     answers = sum(1 for t in history if t["role"] == "user")
     decided = _decider_grill_verdicts(db, prd, _numbered_answers(history)) \
         if _numbered_answers(history) else None
+    _grader_failure.set(None)
     verdicts = decided[0] if decided else _classify_dimensions(db, prd, history)
+    failure = _grader_failure.get()
     if verdicts is None:
         # No usable verdict. The stub's mechanical rule applies ONLY when the stub is
         # genuinely what this instance has — falling back to it after a REAL model failed
@@ -1213,9 +1227,15 @@ def classify_grill(db: Session, prd: Prd) -> dict:
         if _grader_id(db, prd) != "stub":
             logger.warning("grill classify: unusable verdict for %s; leaving dimensions "
                            "unchanged rather than applying the offline bar", prd.id)
+            grader = _grader_id(db, prd)
+            # Name what the grader did when the call raised (GRPH-P106 Failure modes): a
+            # stopped harness bridge reads as unreachable and a usage limit as a usage
+            # limit — two different things to do, which one shared sentence hid.
+            what = (f"the grader could not be asked: {providers.describe_failure(grader, failure)}"
+                    if failure is not None else
+                    f"the {grader} grader could not be asked, or returned something unusable")
             reason = (
-                f"the {_grader_id(db, prd)} grader could not be asked, or returned "
-                "something unusable. The outcomes below are the previous round's — "
+                f"{what}. The outcomes below are the previous round's — "
                 "this answer has NOT been judged. Check the project's chat model "
                 "before answering again."
             )

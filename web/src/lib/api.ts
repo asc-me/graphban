@@ -1,5 +1,5 @@
 import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight } from "@/lib/types";
-import type { HarnessOffer, Machine, InstancePosture, Credential, CredentialIn, DeciderRoleView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ShellCounts } from "@/lib/types";
+import type { Machine, HarnessOffer, InstancePosture, Credential, CredentialIn, DeciderRoleView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ShellCounts } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
  * localStorage so a reload can silently re-auth. On a 401 the client attempts one
@@ -604,7 +604,8 @@ export const api = {
       body: JSON.stringify(body),
     }),
   machines: () => request<Machine[]>("/machines"),
-  harnessOffer: () => request<HarnessOffer[]>("/machines/harnesses"),
+  /** GRPH-P106 Detection: what AI settings may offer — per harness, its best same-host state. */
+  machineHarnesses: () => request<HarnessOffer[]>("/machines/harnesses"),
   removeMachine: (id: string) =>
     request<void>(`/machines/${encodeURIComponent(id)}`, { method: "DELETE" }),
   tagCheck: (tag: string) =>

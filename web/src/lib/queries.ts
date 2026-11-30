@@ -128,10 +128,11 @@ export function useMachines() {
   return useQuery({ queryKey: ["machines"], queryFn: () => api.machines() });
 }
 
-/** The harnesses AI settings and the new-project wizard may offer (GRPH-P106). Retries off:
- * a failed read offers nothing, which is the shared-machine answer anyway. */
+/** The local harnesses this server may offer — AI settings and the new-project wizard's Model
+ *  step (GRPH-P106). Keyed under `machines` so a machine removal refreshes it too; `enabled`
+ *  lets the wizard read it only while open. */
 export function useHarnessOffer(enabled = true) {
-  return useQuery({ queryKey: ["machine-harnesses"], queryFn: () => api.harnessOffer(), enabled, retry: false });
+  return useQuery({ queryKey: ["machines", "harnesses"], queryFn: () => api.machineHarnesses(), enabled });
 }
 
 export function useRemoveMachine() {
