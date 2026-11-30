@@ -1018,8 +1018,10 @@ def _grill_decider_questions(n_answers: int) -> list:
 def _grill_decider_state(prd: Prd, answers: list[str]) -> dict:
     return {
         "dimensions": dict(DIMENSIONS),
-        "prd_under_question": {"title": prd.title, "body": prd.body or ""},
+        # D2 order: answers before the body. A head keeps only the first max_len tokens of
+        # the serialized state, so a body first leaves no answer in the window (GRPH-2050).
         "author_answers": {str(i): a for i, a in enumerate(answers, 1)},
+        "prd_under_question": {"title": prd.title, "body": prd.body or ""},
     }
 
 

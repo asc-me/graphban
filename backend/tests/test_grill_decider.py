@@ -126,3 +126,13 @@ def test_nonexistent_citation_is_refused_like_chat(db, prd, monkeypatch):
     for d in _graders(db, prd).values():
         assert d["outcome"] == "unanswered"
         assert "cited answer 9 does not exist" in d["note"]
+
+
+def test_state_puts_answers_before_the_prd_body(db, prd):
+    """GRPH-2050: a head keeps the first max_len tokens of the serialized state, so the
+    numbered answers must come before the PRD body (D2's order)."""
+    answers = ["Hosted mode is out. We ship later.", "Retry once, then surface the error."]
+    state = prd_svc._grill_decider_state(prd, answers)
+    assert list(state) == ["dimensions", "author_answers", "prd_under_question"]
+    text = json.dumps(state)
+    assert text.index(json.dumps(answers[0])) < text.index(json.dumps(prd.body))
