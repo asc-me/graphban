@@ -644,7 +644,7 @@ export function NewProjectWizard({
                           {m.command && (
                             <>
                               <span>· run</span>
-                              <code className="rounded bg-bg px-1 font-mono text-[11px] text-fg-2">{m.command}</code>
+                              <code className="rounded bg-bg px-1 font-mono text-small text-fg-2">{m.command}</code>
                             </>
                           )}
                         </p>
