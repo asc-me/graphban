@@ -44,9 +44,11 @@ vi.mock("@/lib/api", () => ({ api }));
 const setActiveId = vi.hoisted(() => vi.fn());
 vi.mock("@/features/ProjectContext", () => ({ useProjectCtx: () => ({ setActiveId }) }));
 const confirm = vi.hoisted(() => vi.fn());
+const harnessOffer = vi.hoisted(() => ({ data: [] as unknown[] }));
 vi.mock("@/lib/queries", () => ({
   keys: { projects: ["projects"] },
   useConfirmSetup: () => ({ mutateAsync: confirm, isPending: false }),
+  useHarnessOffer: () => harnessOffer,
 }));
 
 function renderWizard(onOpenChange = vi.fn()) {
@@ -93,6 +95,7 @@ async function toRepo(user: ReturnType<typeof userEvent.setup>) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  harnessOffer.data = [];
   mockReducedMotion(false);
   api.tagSuggestion.mockResolvedValue({ tag: "CORE" });
   api.tagCheck.mockResolvedValue({ tag: "CORE", available: true, reason: "" });
@@ -222,6 +225,76 @@ describe("New project wizard", () => {
     await waitFor(() => expect(api.createCredential).toHaveBeenCalledWith("core", expect.objectContaining({ kind: "ollama" })));
     expect(api.setProjectCredential).toHaveBeenCalledWith("core", { credential_id: "c1" });
   });
+
+describe("harness choices on the Model step (GRPH-P106)", () => {
+  const offer = (name: string, label: string, state: string, extra: Record<string, unknown> = {}) => ({
+    name, label, installed: true, version: "1.0", same_host: true, available: state === "available",
+    state, command: "", detail: "", machine: "laptop", ...extra,
+  });
+
+  async function toModel(user: ReturnType<typeof userEvent.setup>) {
+    await toRepo(user);
+    await user.click(next());
+    await user.click(next());
+  }
+
+  it("with no harness detected shows exactly the three base choices, Offline selected", async () => {
+    const user = userEvent.setup();
+    renderWizard();
+    await toModel(user);
+    const radios = screen.getAllByRole("radio").filter((r) => r.closest('[aria-label="Model"]'));
+    expect(radios.map((r) => r.closest("[data-testid]")?.getAttribute("data-testid"))).toEqual([
+      "pw-model-offline", "pw-model-ollama", "pw-model-claude",
+    ]);
+    expect(screen.getByTestId("pw-model-offline").querySelector('[role="radio"]')).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("offers an available harness without preselecting it, and stores a local_harness credential", async () => {
+    const user = userEvent.setup();
+    harnessOffer.data = [offer("claude", "Claude Code", "available")];
+    api.createCredential.mockResolvedValue({ id: "c9", state: "valid" });
+    api.setProjectCredential.mockResolvedValue({});
+    renderWizard();
+    await toModel(user);
+    const radio = screen.getByTestId("pw-model-harness:claude").querySelector('[role="radio"]')!;
+    expect(radio).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByTestId("pw-model-offline").querySelector('[role="radio"]')).toHaveAttribute("aria-checked", "true");
+    await user.click(radio);
+    expect(caption()).toBe("MODEL · CLAUDE CODE");
+    await user.click(next());
+    expect(screen.getByTestId("pw-summary")).toHaveTextContent("Local · Claude Code");
+    await user.click(screen.getByRole("button", { name: /create project/i }));
+    await waitFor(() =>
+      expect(api.createCredential).toHaveBeenCalledWith("core", expect.objectContaining({ kind: "local_harness", model: "claude" })),
+    );
+    expect(api.setProjectCredential).toHaveBeenCalledWith("core", { credential_id: "c9" });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("shows a harness whose bridge is stopped, not selectable, naming gban harness serve", async () => {
+    const user = userEvent.setup();
+    harnessOffer.data = [
+      offer("claude", "Claude Code", "bridge_not_running", { command: "gban harness serve", detail: "the harness bridge is not running" }),
+      offer("grok", "Grok CLI", "not_signed_in", { detail: "sign in to Grok CLI, then run `gban doctor`" }),
+    ];
+    renderWizard();
+    await toModel(user);
+    const card = screen.getByTestId("pw-model-harness:claude");
+    const radio = card.querySelector('[role="radio"]')!;
+    expect(radio).toBeDisabled();
+    expect(card).toHaveTextContent("the harness bridge is not running");
+    expect(card).toHaveTextContent("gban harness serve");
+    await user.click(radio);
+    expect(radio).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByTestId("pw-model-harness:grok")).toHaveTextContent("sign in to Grok CLI");
+    // Arrow keys skip the greyed choices: from Cloud · Claude it wraps to Offline.
+    screen.getByTestId("pw-model-offline").querySelector<HTMLElement>('[role="radio"]')!.focus();
+    await user.keyboard("{ArrowUp}");
+    expect(screen.getByTestId("pw-model-claude").querySelector('[role="radio"]')).toHaveAttribute("aria-checked", "true");
+    await user.keyboard("{ArrowDown}");
+    expect(screen.getByTestId("pw-model-offline").querySelector('[role="radio"]')).toHaveAttribute("aria-checked", "true");
+  });
+});
 
   it("shows the error line on a failed create and keeps the values", async () => {
     const user = userEvent.setup();
