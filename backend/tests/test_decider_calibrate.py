@@ -688,3 +688,37 @@ def test_regrade_writes_nothing_and_excludes_a_prd_with_no_verdict(db, monkeypat
     assert rg["not_regraded"] == ["prd_g3"] and "prd_g3" not in rg["keys"]
     rep = cal._run_grill_head("http://fake", "h", rows, _fake_head(_grill_handler()), regrade=rg)
     assert rep.n_rows == 7 and rep.metrics["not_regraded"] == 1
+
+
+# ---- GRPH-2046: the export keeps the request builder's key order ----------------------------
+
+def test_grill_export_keeps_the_job_state_key_order(db, tmp_path):
+    from app.models import Prd
+    from app.services import prds as prds_svc
+
+    _seed_grill(db, 1)
+    rows = cal._load_grill_rows(db)
+    prd = db.get(Prd, "prd_g0")
+    answers = ["We defer scope. More.", "Failures retry once."]
+    path = tmp_path / "g.jsonl"
+    cal._write_export(str(path), rows)
+    line = json.loads(path.read_text().splitlines()[0])
+    assert list(line["state"]) == list(prds_svc._grill_decider_state(prd, answers))
+    assert list(line["state"]) != sorted(line["state"])
+    # questions too: the same text the request carries, nested keys included
+    assert json.dumps(line["questions"]) == json.dumps(rows[0].questions)
+
+
+def test_tier_export_keeps_the_job_state_key_order(db, tmp_path):
+    from app.models import Item
+    from app.services import delegation as delegation_svc
+
+    _seed_tier(db)
+    pairs = cal._load_tier_rows(db)
+    path = tmp_path / "t.jsonl"
+    cal._write_export(str(path), [r for r, _ in pairs])
+    line = json.loads(path.read_text().splitlines()[0])
+    item = db.query(Item).filter(Item.title == line["state"]["title"]).one()
+    assert list(line["state"]) == list(delegation_svc._tier_state(db, item))
+    assert list(line["state"]) != sorted(line["state"])
+    assert json.dumps(line["questions"]) == json.dumps(pairs[0][0].questions)
