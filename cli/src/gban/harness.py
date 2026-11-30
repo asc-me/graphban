@@ -29,8 +29,9 @@ from pathlib import Path
 
 from gban import config
 
-#: Chosen not to clash with what docker-compose.yml publishes (5432, 8000, 8080).
-DEFAULT_PORT = 8795
+#: Chosen not to clash with what docker-compose.yml publishes (5432, 8000, 8080); the same
+#: default the machine report probes (GRPH-2040 `machine.BRIDGE_DEFAULT_PORT`).
+DEFAULT_PORT = 18765
 DEFAULT_HOST = "127.0.0.1"
 #: The health route's answer carries this, so a stranger answering 200 is not "ours".
 SERVICE = "gban-harness"
