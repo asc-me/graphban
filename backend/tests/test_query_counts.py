@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -24,7 +24,15 @@ from app.services import delegation as dsvc
 from app.services import fleet as fleet_svc
 from app.services import links as links_svc
 
-T0 = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
+#: GRPH-2069. Rows sit this far behind the clock `measured()` reads, never at a calendar
+#: date: a pinned 2026-09-01 left `WINDOW_DAYS` (90) on 2026-11-30, `measured` came back
+#: empty and the snapshots differed.
+AGE = timedelta(days=10)
+
+
+def _t0() -> datetime:
+    return dsvc._now() - AGE
+
 MEASURED_MAX = 8
 FINISHED_BY_MODEL_MAX = 3
 FLEET_STATUS_MAX = 22
@@ -87,6 +95,7 @@ def seeded(client, auth, db):
         links_svc.create_link(db, a=items[i], b=items[i - 1], type_="code", project_id=proj)
 
     def delegations(n, start=0):
+        T0 = _t0()
         for i in range(start, start + n):
             db.add(Delegation(id=f"d{i}", project_id=proj, item_id=items[i % 50],
                               delegated_by=agents[0], agent_id=agents[i % 20], linked_by="seat",
@@ -158,6 +167,7 @@ def _register(client, auth, proj, n, start):
 
 
 def _diversify(db, proj, agent_ids, start):
+    T0 = _t0()
     items = list(db.scalars(select(Item).where(Item.project_id == proj)
                             .order_by(Item.number)).all())
     for j, aid in enumerate(agent_ids):
@@ -198,6 +208,7 @@ def _seed_real_fleet(db, proj, agent_ids, minter, start):
     dismissed, and the rest of the seats stay open."""
     from app.models import Enrolment
 
+    T0 = _t0()
     items = list(db.scalars(select(Item).where(Item.project_id == proj)
                             .order_by(Item.number)).all())
     for j, aid in enumerate(agent_ids):
