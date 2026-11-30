@@ -1409,6 +1409,89 @@ def _reclaim_idle_worktree(
     return True
 
 
+def _same_path(a: Path, b: Path) -> bool:
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except OSError:
+        return wt_mod.worktree_key(a) == wt_mod.worktree_key(b)
+
+
+def _shown_paths(lines: Sequence[str], limit: int = 5) -> str:
+    shown = ", ".join(lines[:limit])
+    if len(lines) > limit:
+        shown += f", and {len(lines) - limit} more"
+    return shown
+
+
+def _free_resume_path(
+    repo: Path, path: Path, branch: str, children: Sequence[Child],
+) -> str:
+    """Make `path` usable for `git worktree add <path> <branch>`, or say why not (GRPH-2048).
+
+    "" when the path is free: absent, an empty directory, or a leftover `-resume`
+    checkout of `branch` from an earlier resume that is clean, has no live child,
+    and whose HEAD is the branch tip — that one is removed (never forced, the ref
+    stays) so the resume re-adds it. Anything else is left where it is and the
+    reason names the path and what is in it: a dirty tree, another branch, a
+    running child, or a directory that is not a worktree of this clone. `git
+    worktree add` on any of those fails "already exists" on every cycle.
+    """
+    path = Path(path)
+    if not path.exists():
+        return ""
+    try:
+        want = path.resolve()
+    except OSError:
+        want = path
+    if want not in wt_mod.registered_worktrees(repo):
+        try:
+            entries = sorted(p.name for p in path.iterdir())
+        except OSError as exc:
+            return f"{path} already exists and cannot be read ({exc}); not resuming {branch}"
+        if not entries:
+            return ""
+        return (
+            f"{path} already exists and is not a worktree of this clone "
+            f"(holds {_shown_paths(entries)}); not resuming {branch}"
+        )
+    on = wt_mod._git(path, "symbolic-ref", "--short", "-q", "HEAD", check=False).strip()
+    if on != branch:
+        if not on:
+            head = wt_mod._git(path, "rev-parse", "--short", "HEAD", check=False).strip()
+            on = f"a detached HEAD at {head or 'an unreadable commit'}"
+        return f"{path} is a leftover worktree on {on}, not {branch}; not resuming {branch}"
+    if _live_child_owns(path, children):
+        return f"{path} is in use by a running child; not resuming {branch} there"
+    changes = wt_mod.porcelain(path) + [f"seat file {s}" for s in wt_mod.seats_present(path)]
+    if changes:
+        return (
+            f"{path} is a leftover worktree of {branch} with uncommitted changes "
+            f"({_shown_paths([c.strip() for c in changes])}); not resuming {branch}"
+        )
+    if not wt_mod.holds_branch_tip(repo, branch, path):
+        return (
+            f"{path} is a leftover worktree of {branch} whose HEAD is not the branch tip; "
+            f"not resuming {branch}"
+        )
+    try:
+        wt_mod.remove_worktree(repo, path)
+    except wt_mod.GitError as exc:
+        return f"{path}: could not remove the leftover worktree of {branch} ({exc})"
+    return ""
+
+
+def _resume_miss_once(wave: Wave, detail: str, **fields) -> None:
+    """Record a resume miss, and emit it, only the first time this wave sees it (GRPH-2048).
+
+    The drain retries the same resume every cycle. The same leftover path repeated
+    hundreds of times reads as noise; once, with its reason, is what an owner acts on.
+    """
+    if detail in wave.resume_misses:
+        return
+    wave.resume_misses.append(detail)
+    observe.emit("resume_miss", detail=detail, **fields)
+
+
 def _worktree_in_resume_error(detail: str) -> str:
     """The path from git's 'already used by worktree at', or ""."""
     marker = "already used by worktree at "
@@ -1559,16 +1642,37 @@ def _start(
                 if orphan is not None:
                     slot = orphan.branch.rsplit("-", 1)[-1] or slot
                     agent_slot = f"{wave_name}-{slot}"
+                    target = workspace / f"{wave_name}-{slot}-resume"
+                    # GRPH-2048. An earlier resume's checkout at this path, or
+                    # elsewhere, holds the branch. A clean idle one is taken back;
+                    # anything else is said once, with what is in it.
+                    holder = wt_mod.worktree_holding(repo, orphan.branch)
+                    why = ""
+                    held_here = holder is not None and _same_path(holder, target)
+                    if holder is not None and not held_here:
+                        if _reclaim_idle_worktree(repo, orphan.branch, holder, started):
+                            observe.emit(
+                                "resume_reclaimed", item=seat.item or "",
+                                branch=orphan.branch, worktree=str(holder),
+                            )
+                        else:
+                            why = f"{orphan.branch}: already used by worktree at {holder}"
+                    if not why:
+                        why = _free_resume_path(repo, target, orphan.branch, started)
+                        if not why and held_here:
+                            observe.emit(
+                                "resume_reclaimed", item=seat.item or "",
+                                branch=orphan.branch, worktree=str(target),
+                            )
                     try:
-                        tree = wt_mod.resume(
-                            repo, workspace / f"{wave_name}-{slot}-resume", orphan,
-                        )
+                        if why:
+                            raise wt_mod.ResumeFailed(why)
+                        tree = wt_mod.resume(repo, target, orphan)
                         wave.resumed.append(orphan.branch)
                         taken.add(orphan.branch)
                     except wt_mod.ResumeFailed as exc:
                         # Do not abort. Spawn from HEAD; leave the leftover ref listed.
-                        wave.resume_misses.append(str(exc))
-                        observe.emit("resume_miss", detail=str(exc), branch=orphan.branch)
+                        _resume_miss_once(wave, str(exc), branch=orphan.branch)
             while tree is None:
                 slot = str(slot_n)
                 slot_n += 1
