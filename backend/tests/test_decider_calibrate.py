@@ -722,3 +722,111 @@ def test_tier_export_keeps_the_job_state_key_order(db, tmp_path):
     assert list(line["state"]) == list(delegation_svc._tier_state(db, item))
     assert list(line["state"]) != sorted(line["state"])
     assert json.dumps(line["questions"]) == json.dumps(pairs[0][0].questions)
+
+
+# ---- GRPH-P107 S2: --job tier --fit -------------------------------------------------------
+
+def _seed_fit_corpus(db, *, linear: bool, n=500, seed=7):
+    """`n` cheap first attempts over 100 days. Linear: signed_off iff effort beats the
+    touchpoint count (plus a little noise); otherwise the label is a coin flip. Returns the
+    ids of the newer half, which the test freezes as the holdout."""
+    import random
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import AttemptTelemetry, Item, Project
+
+    rng = random.Random(seed)
+    db.add(Project(id="p_f", name="F", tag="FF"))
+    db.flush()
+    now = datetime.now(timezone.utc)
+    holdout = []
+    for i in range(n):
+        effort, tps = rng.randint(1, 6), rng.randint(1, 6)
+        good = (effort - tps + rng.gauss(0, 0.4)) > 0 if linear else rng.random() < 0.5
+        db.add(Item(id=f"fi{i}", project_id="p_f", number=i + 1, title=f"t{i}", description="d",
+                    touchpoints=[f"backend/app/m{j}.py" for j in range(tps)], effort=effort,
+                    tags=["x"] * rng.randint(0, 3)))
+        db.flush()
+        db.add(AttemptTelemetry(
+            id=f"fa{i}", project_id="p_f", item_id=f"fi{i}", attempt_no=1, vendor="claude",
+            model="sonnet", tier_requested="cheap", lane="backend",
+            outcome="signed_off" if good else "bounced", wall_seconds=10,
+            chosen_source="matrix", derived_at=now - timedelta(days=100 * (n - i) / n)))
+        if i >= n // 2:
+            holdout.append(f"fa{i}")
+    # routed to frontier by the decider: bounced with the OPPOSITE of the linear rule, so a
+    # leak into the fit would show; never a label
+    db.add(Item(id="fi_f", project_id="p_f", number=n + 1, title="routed", touchpoints=["a/b"],
+                effort=6))
+    db.flush()
+    db.add(AttemptTelemetry(id="fa_f", project_id="p_f", item_id="fi_f", attempt_no=1,
+                            tier_requested="frontier", outcome="bounced",
+                            chosen_source="decider", derived_at=now))
+    db.commit()
+    return set(holdout)
+
+
+def test_fit_recovers_a_linear_label_and_stores_a_passing_scorer(db):
+    ids = _seed_fit_corpus(db, linear=True)
+    rep, name, scorer = cal._fit_tier(db, ids=ids, ids_hash="h", cheap_adapter_model="claude:sonnet")
+    from app.models import TierScorer
+
+    assert name and name.startswith("tier-scorer-")
+    assert rep.metrics["auc"] > 0.9 and rep.passed, rep.fail_reasons
+    top2 = sorted(scorer["coefficients"], key=lambda k: -abs(scorer["coefficients"][k]))[:2]
+    assert set(top2) == {"effort", "touchpoint_count"}
+    assert scorer["coefficients"]["effort"] > 0 > scorer["coefficients"]["touchpoint_count"]
+    row = db.get(TierScorer, name)
+    assert row is not None and row.s0["pass"] is True
+    assert row.corpus["n_holdout"] == len(ids) and row.corpus["holdout_ids_hash"] == "h"
+    # a stored scorer is the one the decider serves
+    from app.providers import tier_scorer
+    assert tier_scorer.score(
+        {k: getattr(row, k) for k in ("feature_names", "means", "scales", "coefficients",
+                                      "intercept")},
+        {"effort": 6, "touchpoints": ["backend/a.py"]}) > 0.5
+
+
+def test_fit_is_deterministic(db):
+    ids = _seed_fit_corpus(db, linear=True)
+    _, n1, _ = cal._fit_tier(db, ids=ids, ids_hash="h", cheap_adapter_model="c:m", store=False)
+    _, n2, _ = cal._fit_tier(db, ids=ids, ids_hash="h", cheap_adapter_model="c:m", store=False)
+    assert n1 == n2
+
+
+def test_fit_on_random_labels_stores_a_scorer_marked_not_passed(db):
+    ids = _seed_fit_corpus(db, linear=False)
+    rep, name, scorer = cal._fit_tier(db, ids=ids, ids_hash="h", cheap_adapter_model="claude:sonnet")
+    from app.models import TierScorer
+
+    assert not rep.passed
+    row = db.get(TierScorer, name)
+    assert row is not None and row.s0["pass"] is False and row.s0["wired"] is False
+
+
+def test_fit_keeps_the_holdout_and_frontier_routed_rows_out(db, monkeypatch):
+    ids = _seed_fit_corpus(db, linear=True)
+    seen = {}
+    real = cal._fit_scorer
+
+    def spy(rows, **kw):
+        seen["keys"] = {r.key for r in rows}
+        return real(rows, **kw)
+
+    monkeypatch.setattr(cal, "_fit_scorer", spy)
+    cal._fit_tier(db, ids=ids, ids_hash="h", cheap_adapter_model="c:m", store=False)
+    assert seen["keys"] and not (seen["keys"] & ids)
+    assert "fa_f" not in seen["keys"]
+
+
+def test_fit_state_carries_the_cheap_model_from_the_attempt_row(db):
+    _seed_fit_corpus(db, linear=True, n=4)
+    row = cal._load_tier_rows(db, scorer=True)[0][0]
+    assert row.state["cheap_model"] == "claude:sonnet" and row.state["project"] == "p_f"
+    assert "cheap_model" not in cal._load_tier_rows(db)[0][0].state
+
+
+def test_fit_needs_a_holdout_file(capsys):
+    class A:
+        shard_ids_file = None
+    assert cal._run_fit(A()) == 2

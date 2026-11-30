@@ -1,0 +1,50 @@
+# Fitting a tier scorer (GRPH-P107 S2)
+
+A **tier scorer** is a logistic regression over an item's own stored fields that answers the
+`delegation.tier` question ("will a cheap-tier child's first attempt be signed off?"). It is
+fitted by a person running one script, stored as data, and pointed at by hand. Nothing fits,
+replaces or wires a scorer automatically.
+
+## 1. Fit and measure
+
+From the box, with a frozen tier holdout file (attempt ids, one per line, or a JSON list /
+`{"holdout_ids": [...]}`):
+
+```bash
+cd backend && python ../scripts/decider_calibrate.py --job tier --fit \
+    --shard-ids-file tier-holdout.json
+```
+
+- `--fit` needs `--job tier` and `--shard-ids-file`; it needs no decider endpoint.
+- It fits (pure Python and numpy, L2-regularised, deterministic) on **every labelled first
+  attempt outside the holdout file**. A first delegation the decider routed to `frontier`
+  is never a cheap label, and a row in the holdout file is never in the fit.
+- The cheap model of each fitted row is the `vendor:model` on that attempt's own
+  `attempt_telemetry` row, not the tier map's current entry.
+- It then runs the tier measure (P105 D6) on the holdout and prints the **scorer name**, the
+  held-out-month **AUC**, the accept/reject **thresholds**, the **abstain band** and the
+  largest coefficients. `--json` prints the same as JSON.
+
+The scorer is named `tier-scorer-<yyyymmdd>-<8 hex of the coefficients' hash>`, so the name
+pins the numbers. A scorer whose measure did not pass is still stored, with `s0.pass` false and
+the reasons; it must not be gated as passed.
+
+## 2. Where it is stored
+
+In the `tier_scorers` table (see [data model](data-model.md)): feature names, means, scales,
+coefficients, intercept, the cheap `adapter:model` it was measured against, the `corpus` (fit
+row count, holdout row count, date range, hash of the holdout ids file) and the `s0` result.
+
+## 3. Pointing the role at it
+
+Fitting does not wire anything. To use a passing scorer, a person:
+
+1. Creates a credential of kind `tier_scorer` (it is accepted on `delegation.tier` only).
+2. `PUT /api/platform/credentials/decider-roles` with
+   `{"roles": {"delegation.tier": {"credential_id": "<that credential>", "head": "<scorer name>",
+   "thresholds": {"accept": <accept>, "reject": <reject>}, "abstain_band": [<low>, <high>],
+   "gate_passed": true, "calibrated_head": "<scorer name>", "cheap_model": "<cheap adapter:model>"}}}`,
+   copying the numbers the script printed. See the [API reference](api-reference.md).
+
+Replacing a scorer means fitting a new one and pointing the role at its new name; the gate
+re-opens whenever `head` and `calibrated_head` differ.

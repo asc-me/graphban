@@ -38,6 +38,10 @@ Usage::
     # JSON output for piping:
     cd backend && python ../scripts/decider_calibrate.py --json
 
+    # Fit a tier scorer (no endpoint needed):
+    cd backend && python ../scripts/decider_calibrate.py --job tier --fit \\
+        --shard-ids-file tier-holdout.json
+
     # Review-pass `contradicts` calibration (needs conflict-labelled shards):
     cd backend && python ../scripts/decider_calibrate.py --review-pass --json
 """
@@ -1241,9 +1245,14 @@ def _tier_label_eligible(source: str | None, tier_requested: str | None) -> bool
     return (source or "") != "decider"
 
 
-def _load_tier_rows(db, *, project_id: str | None = None) -> list[tuple[JobRow, dict]]:
+def _load_tier_rows(db, *, project_id: str | None = None,
+                    scorer: bool = False) -> list[tuple[JobRow, dict]]:
     """First-attempt cheap rows with a finished outcome, labelled signed_off vs the rest.
-    Returns `(row, meta)` so the report can split a held-out month and sum wall clock."""
+    Returns `(row, meta)` so the report can split a held-out month and sum wall clock.
+
+    `scorer=True` builds the tier scorer's state (GRPH-P107 D3): the head state plus kind,
+    fidelity, tags, PRD and line membership, project, and the cheap `vendor:model` recorded on
+    the attempt's own telemetry row — never the tier map's current entry."""
     from sqlalchemy import select
     from app.models import AttemptTelemetry, Item
 
@@ -1262,8 +1271,16 @@ def _load_tier_rows(db, *, project_id: str | None = None) -> list[tuple[JobRow, 
         item = db.get(Item, t.item_id)
         if item is None:
             continue
+        state = _tier_state(item, db, lane=t.lane)
+        if scorer:
+            state.update({
+                "kind": item.kind or "", "fidelity": item.fidelity or "",
+                "tags": list(item.tags or []), "prd": bool(item.prd_id),
+                "line": bool(item.line_id), "project": item.project_id or "",
+                "cheap_model": f"{t.vendor}:{t.model}" if t.vendor and t.model else "",
+            })
         out.append((
-            JobRow(key=t.id, state=_tier_state(item, db, lane=t.lane),
+            JobRow(key=t.id, state=state,
                    questions=questions, label=(t.outcome == "signed_off"),
                    when=_naive_utc(t.derived_at)),
             {"when": _naive_utc(t.derived_at), "wall_s": t.wall_seconds or 0},
@@ -1301,7 +1318,13 @@ def _run_tier_head(endpoint: str, head: str, rows: list[tuple[JobRow, dict]],
         scored.append((float(p), bool(row.label), meta))
     rep.n_rows = len(scored)
     rep.latency_p50_ms, rep.latency_p95_ms = _latency_stats(latencies)
+    return _measure_tier(rep, scored, cheap_adapter_model)
 
+
+def _measure_tier(rep: JobReport, scored: list[tuple[float, bool, dict]],
+                  cheap_adapter_model: str | None) -> JobReport:
+    """P105 D6's tier measure over `(score, label, meta)` triples, shared by a head run and a
+    scorer fit."""
     # Held-out month: the newest 30 days are measured, the rest set the thresholds. With no
     # dated split possible the whole corpus does both, and the report says so.
     dated = [s for s in scored if s[2]["when"] is not None]
@@ -1345,6 +1368,138 @@ def _run_tier_head(endpoint: str, head: str, rows: list[tuple[JobRow, dict]],
         why.append("the tier map has no cheap adapter:model to pin the measurement to")
     rep.passed = not why
     return rep
+
+
+# -- tier scorer fit (GRPH-P107 S2, D4) -----------------------------------------------------
+
+_SCORER_L2 = 1.0
+_SCORER_ITERS = 100
+
+
+def _fit_logistic(X, y, l2: float = _SCORER_L2):
+    """L2-regularised logistic regression on standardised columns, by Newton steps. The
+    intercept is not penalised. No random seed anywhere, so the same corpus gives the same
+    numbers. Returns `(coefficients, intercept)` over the columns of `X`."""
+    import numpy as np
+
+    n, d = X.shape
+    A = np.hstack([X, np.ones((n, 1))])
+    w = np.zeros(d + 1)
+    reg = np.eye(d + 1) * l2
+    reg[d, d] = 0.0
+    for _ in range(_SCORER_ITERS):
+        z = np.clip(A @ w, -30, 30)
+        p = 1.0 / (1.0 + np.exp(-z))
+        grad = A.T @ (p - y) + reg @ w
+        hess = (A * (p * (1 - p))[:, None]).T @ A + reg + np.eye(d + 1) * 1e-9
+        step = np.linalg.solve(hess, grad)
+        w = w - step
+        if float(np.max(np.abs(step))) < 1e-8:
+            break
+    return w[:d], float(w[d])
+
+
+def _fit_scorer(rows: list[JobRow], *, l2: float = _SCORER_L2) -> dict:
+    """Fit a scorer over labelled rows, in the stored shape `providers.tier_scorer.score`
+    reads. A feature with no variance in the fit set carries no signal and is left out."""
+    import numpy as np
+    from app.providers import tier_scorer
+
+    feats = [tier_scorer.features(r.state) for r in rows]
+    names = sorted({k for f in feats for k in f})
+    X = np.array([[f.get(k, 0.0) for k in names] for f in feats], dtype=float)
+    y = np.array([1.0 if r.label else 0.0 for r in rows])
+    means = X.mean(axis=0)
+    scales = X.std(axis=0)
+    keep = [i for i in range(len(names)) if scales[i] > 1e-12]
+    names = [names[i] for i in keep]
+    Z = (X[:, keep] - means[keep]) / scales[keep]
+    coefs, intercept = _fit_logistic(Z, y, l2)
+    return {
+        "feature_names": names,
+        "means": {k: float(means[i]) for k, i in zip(names, keep)},
+        "scales": {k: float(scales[i]) for k, i in zip(names, keep)},
+        "coefficients": {k: float(c) for k, c in zip(names, coefs)},
+        "intercept": float(intercept),
+    }
+
+
+def _fit_tier(db, *, ids: set[str], ids_hash: str, project_id: str | None = None,
+              cheap_adapter_model: str | None = None, store: bool = True):
+    """D4: fit on every labelled first attempt outside the frozen holdout (a first delegation
+    the decider routed to `frontier` is never a label — `_tier_label_eligible`), measure on
+    the holdout with P105 D6's tier measure, and store the scorer with its result. Returns
+    `(report, scorer_name, scorer_dict)`. Never points a role at the scorer."""
+    from datetime import datetime, timezone
+    from app.models import TierScorer
+    from app.providers import tier_scorer
+
+    pairs = _load_tier_rows(db, project_id=project_id, scorer=True)
+    fit_rows = [r for r, _ in pairs if r.key not in ids]
+    held = [(r, m) for r, m in pairs if r.key in ids]
+    rep = JobReport(job="tier", head="(unfitted)", cheap_adapter_model=cheap_adapter_model)
+    if len({bool(r.label) for r in fit_rows}) < 2:
+        rep.fail_reasons.append(f"{len(fit_rows)} fit rows do not hold both outcomes")
+        return rep, None, None
+    scorer = _fit_scorer(fit_rows)
+    day = datetime.now(timezone.utc).strftime("%Y%m%d")
+    name = tier_scorer.scorer_name(scorer["coefficients"], scorer["intercept"], day)
+    rep.head = name
+    scored = [(tier_scorer.score(scorer, r.state), bool(r.label), m) for r, m in held]
+    rep.n_rows = len(scored)
+    _measure_tier(rep, scored, cheap_adapter_model)
+    when = [m["when"] for _, m in pairs if m["when"] is not None]
+    scorer["name"] = name
+    scorer["corpus"] = {
+        "n_fit": len(fit_rows), "n_holdout": len(held), "holdout_ids_hash": ids_hash,
+        "date_from": min(when).isoformat() if when else None,
+        "date_to": max(when).isoformat() if when else None,
+    }
+    scorer["s0"] = _job_report_dict(rep)
+    if store:
+        db.merge(TierScorer(
+            name=name, job=tier_scorer.JOB, feature_names=scorer["feature_names"],
+            means=scorer["means"], scales=scorer["scales"],
+            coefficients=scorer["coefficients"], intercept=scorer["intercept"],
+            cheap_model=cheap_adapter_model or "", corpus=scorer["corpus"], s0=scorer["s0"]))
+        db.commit()
+    return rep, name, scorer
+
+
+def _run_fit(args) -> int:
+    """`--job tier --fit`: print the scorer name, held-out-month AUC, thresholds and abstain
+    band, and store the scorer."""
+    import hashlib
+
+    if not args.shard_ids_file:
+        print("--fit needs --shard-ids-file: the frozen tier holdout the fit must stay out of.")
+        return 2
+    ids = _load_id_set(args.shard_ids_file)
+    ids_hash = hashlib.sha256(Path(args.shard_ids_file).read_bytes()).hexdigest()[:16]
+    db = _get_session()
+    try:
+        cheap = _cheap_adapter_model(db, args.project)
+        rep, name, scorer = _fit_tier(db, ids=ids, ids_hash=ids_hash, project_id=args.project,
+                                      cheap_adapter_model=cheap)
+    finally:
+        db.close()
+    if name is None:
+        print(f"Not fitted: {'; '.join(rep.fail_reasons)}")
+        return 1
+    top = sorted(scorer["coefficients"].items(), key=lambda kv: -abs(kv[1]))[:5]
+    if args.json:
+        print(json.dumps({"scorer": name, "stored": True, "pass": rep.passed,
+                          "auc": rep.metrics.get("auc"),
+                          "accept_threshold": rep.accept_threshold,
+                          "reject_threshold": rep.reject_threshold,
+                          "abstain_band": [rep.abstain_low, rep.abstain_high],
+                          "corpus": scorer["corpus"], "top_coefficients": dict(top),
+                          "fail_reasons": rep.fail_reasons}, indent=2))
+    else:
+        print(f"Scorer: {name}\nStored in tier_scorers (not wired to any role).\n")
+        print(_format_job_report(rep))
+        print("\nLargest coefficients: " + ", ".join(f"{k}={v:+.3f}" for k, v in top))
+    return 0
 
 
 # -- shared output --------------------------------------------------------------------------
@@ -1512,7 +1667,17 @@ def main() -> None:
         help="With --job grill|tier, also write the job's labelled corpus as JSON Lines, one "
              "{key, state, questions, label} per row (tier adds `when`), `state` and "
              "`questions` being exactly what the job's request sends.")
+    parser.add_argument(
+        "--fit", action="store_true",
+        help="With --job tier, fit a tier scorer (GRPH-P107 D4) on every labelled first attempt "
+             "outside --shard-ids-file, measure it on that holdout and store it. Needs no "
+             "endpoint and does not point any role at the scorer.")
     args = parser.parse_args()
+    if args.fit:
+        if args.job != "tier":
+            parser.error("--fit needs --job tier")
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+        sys.exit(_run_fit(args))
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
