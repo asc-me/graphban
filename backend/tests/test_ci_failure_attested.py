@@ -89,6 +89,71 @@ def test_mode_failed_posts_the_failed_receipt(monkeypatch):
     assert call["evidence"][0]["predicates"][0]["passed"] is False
 
 
+# ---- a job killed by its timeout is a timeout, not a missing test (GRPH-1968) ----------
+
+_KILLED = {"jobs": [
+    {"name": "Backend tests (SQLite) (2/3)", "conclusion": "failure",
+     "startedAt": "2026-11-30T13:09:00Z", "completedAt": "2026-11-30T13:24:12Z",
+     "steps": [{"name": "Set up job", "conclusion": "success"},
+               {"name": "pytest (this shard)", "conclusion": "cancelled"},
+               {"name": "Post Run actions/checkout@v4", "conclusion": "skipped"}]},
+    {"name": "Backend tests (SQLite) (1/3)", "conclusion": "failure",
+     "startedAt": "2026-11-30T13:09:00Z", "completedAt": "2026-11-30T13:13:00Z",
+     "steps": [{"name": "pytest (this shard)", "conclusion": "failure"}]},
+    {"name": "Frontend", "conclusion": "success", "steps": []},
+]}
+_TIMEOUT_LOG = ("##[error]The job running on runner ubuntu-srv-3 has exceeded the maximum "
+                "execution time of 15 minutes.\n##[error]The operation was canceled.\n")
+
+
+def test_a_timed_out_job_is_named_a_timeout_in_the_receipt():
+    """Sabotage: return [] from `killed_jobs` and the receipt names the job and no cause,
+    which is what gbfleet turned into "no pytest FAILED lines found"."""
+    killed = attest_ci.killed_jobs(json.dumps(_KILLED), _TIMEOUT_LOG)
+    assert killed == ["Backend tests (SQLite) (2/3) timed out in step 'pytest (this shard)' "
+                      "after 15.2 min — killed by its 15-minute timeout-minutes, not a test "
+                      "failure"]
+    r = attest_ci.failed_attestation(commit=HEAD, branch="gb/x", jobs=["backend-sqlite"],
+                                     tests=[], killed=killed)
+    assert "timed out: Backend tests (SQLite) (2/3)" in r["predicates"][0]["detail"]
+
+
+def test_a_job_that_failed_a_test_is_not_called_a_timeout():
+    killed = attest_ci.killed_jobs(json.dumps({"jobs": [_KILLED["jobs"][1]]}), "")
+    assert killed == []
+
+
+def test_unreadable_jobs_json_names_nothing():
+    assert attest_ci.killed_jobs("not json") == []
+    assert attest_ci.killed_jobs('{"jobs": "x"}') == []
+
+
+def test_mode_failed_writes_the_timeout_to_the_run_summary(monkeypatch, tmp_path):
+    sent = []
+    monkeypatch.setattr(attest_ci, "_call", lambda url, key, args, **kw: sent.append(args))
+    monkeypatch.setenv("GRAPHBAN_URL", "http://gb.invalid")
+    monkeypatch.setenv("GRAPHBAN_GATE_KEY", "k")
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    jobs = tmp_path / "jobs.json"
+    jobs.write_text(json.dumps(_KILLED))
+    log = tmp_path / "failed.log"
+    log.write_text(_TIMEOUT_LOG)
+    rc = attest_ci.main(["--commit", HEAD, "--branch", "gb/x", "--mode", "failed",
+                         "--needs-json", json.dumps({"backend-sqlite": {"result": "failure"}}),
+                         "--log-file", str(log), "--jobs-file", str(jobs),
+                         "--text", "GRPH-1 fix"])
+    assert rc == 0
+    assert "timed out" in sent[0]["evidence"][0]["predicates"][0]["detail"]
+    assert "Backend tests (SQLite) (2/3) timed out" in summary.read_text()
+
+
+def test_the_failure_step_reads_the_jobs_it_names_timeouts_from():
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["ci"]["steps"]
+    run = next(s for s in steps if "--mode failed" in (s.get("run") or ""))["run"]
+    assert "--json jobs > jobs.json" in run and "--jobs-file jobs.json" in run
+
+
 def test_the_failure_step_runs_only_when_ci_failed():
     steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["ci"]["steps"]
     step = next(s for s in steps if "--mode failed" in (s.get("run") or ""))

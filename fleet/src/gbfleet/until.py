@@ -5224,6 +5224,34 @@ _FAILED_LINE = re.compile(r"^\s*(?:\d{4}-\d\d-\d\dT[\d:.]+Z\s+)?(FAILED\s+\S.*)$
 _TALLY_LINE = re.compile(r"=+\s*(\d+ failed.*?)\s*=+\s*$|^(\d+ failed, .*)$")
 
 
+#: What an Actions log says when the runner killed the job rather than a step failing: the
+#: `timeout-minutes` message, and the `##[error]The operation was canceled.` the running step
+#: ends on (GRPH-1968: the SQLite job's log ended at pytest 99% with exactly that).
+_TIMEOUT_LINE = re.compile(r"has exceeded the maximum execution time of (\d+) minutes?")
+_CANCELED_LINE = re.compile(r"##\[error\]The operation was cancell?ed\.")
+
+
+def job_killed(log: str, verdict: str = "") -> str:
+    """Why a red job has no FAILED line because it never got to fail one, or "" (GRPH-1968).
+
+    A job cancelled by its own `timeout-minutes` ends mid-pytest: no FAILED line and no
+    tally, which used to read as "log read, no pytest FAILED lines found" — a sentence that
+    sends the reader hunting for a test failure that does not exist. The bound is named when
+    the log carries it; a cancel with no stated bound says it may be either.
+    """
+    m = _TIMEOUT_LINE.search(log or "")
+    if m:
+        return (f"timed out — the job hit its {m.group(1)}-minute timeout-minutes and was "
+                "cancelled before pytest finished; no test failed, the job ran out of time")
+    if verdict.upper() == "TIMED_OUT":
+        return ("timed out — the job hit its timeout-minutes and was cancelled before pytest "
+                "finished; no test failed, the job ran out of time")
+    if _CANCELED_LINE.search(log or "") or verdict.upper() == "CANCELLED":
+        return ("cancelled before pytest finished (`The operation was canceled.`) — a "
+                "timeout-minutes kill or a manual/superseding cancel, not a test failure")
+    return ""
+
+
 def _failed_tests_from_log(log: str, max_lines: int = 10, max_bytes: int = 2048) -> str:
     """The pytest `FAILED <nodeid> - <message>` lines of a job log plus its last tally line."""
     log = _ANSI.sub("", log).replace("\r", "")
@@ -5281,8 +5309,13 @@ def failed_test_summary(repo: Path, branch: str) -> str:
                          f"(gh api: {(got.stderr or '').strip()[:200]})")
             continue
         body = _failed_tests_from_log(got.stdout or "")
-        parts.append(f"{name}:\n{body}" if body
-                     else f"{name}: log read, no pytest FAILED lines found")
+        killed = job_killed(_ANSI.sub("", got.stdout or ""), verdict)
+        if body:
+            parts.append(f"{name}:\n{body}")
+        elif killed:
+            parts.append(f"{name}: {killed}")
+        else:
+            parts.append(f"{name}: log read, no pytest FAILED lines found")
     return "\n".join(parts) or "failing test names unavailable: no failed check in the rollup"
 
 

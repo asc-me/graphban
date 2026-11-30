@@ -185,14 +185,18 @@ def _is_full_run(config) -> bool:
     """
     if config.option.keyword or config.option.markexpr:
         return False
-    # A CI shard ran a slice of the files. The full-coverage demand belongs to the unsharded
-    # job (SQLite), which still runs every file.
-    from tests import sharding
-
-    if sharding.parse(sharding.env_value()) not in (None, (1, 1)):
+    # A CI shard ran a slice of the files. The full-coverage demand belongs to the job that
+    # merges every SQLite shard's observations (`schema_probe.py merge`, GRPH-1968).
+    if _is_shard():
         return False
     ini = config.getini("testpaths") or []
     return all(arg in ("", ".", *ini) for arg in config.args)
+
+
+def _is_shard() -> bool:
+    from tests import sharding
+
+    return sharding.parse(sharding.env_value()) not in (None, (1, 1))
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -201,6 +205,10 @@ def pytest_sessionfinish(session, exitstatus):
         schema_probe.dump()
         return
     schema_probe.dump()                  # serial run: this process is both halves
+    if _is_shard():
+        # The CI shards are judged together by a later job (`schema_probe.py merge`,
+        # GRPH-1968), which needs the manifest this shard ran against beside its calls.
+        schema_probe.dump_declared()
     failures = schema_probe.report(_is_full_run(config))
     if failures:
         config._gb_schema_failures = failures

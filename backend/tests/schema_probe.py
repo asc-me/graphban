@@ -91,7 +91,14 @@ def report(full_run: bool) -> list[str]:
     """Aggregate every worker's observations and return failure lines (empty = conforms)."""
     directory = os.environ.get(ENV_DIR)
     files = sorted(pathlib.Path(directory).glob("*.json")) if directory else []
+    return judge(files, _declared, full_run)
 
+
+def judge(files, declared, full_run: bool) -> list[str]:
+    """The verdict over observation `files` against `declared` (a dict, or a callable giving
+    one — called only when there is something to judge, so a selection that recorded nothing
+    never imports the app). Shared by `report` (one pytest process) and `merge` (the SQLite
+    shards' observations combined in a later CI job, GRPH-1968)."""
     emitted: dict[str, set[str]] = {}
     for f in files:
         try:
@@ -112,7 +119,8 @@ def report(full_run: bool) -> list[str]:
                 "or the probe failed to install — both are failures here, because a probe "
                 "with no data would otherwise report a clean manifest."]
 
-    declared = _declared()
+    if callable(declared):
+        declared = declared()
     lines: list[str] = []
     for name in sorted(declared):
         if name not in emitted:
@@ -125,7 +133,7 @@ def report(full_run: bool) -> list[str]:
         # judge it. A shard or a selection sees whichever calls its slice makes: `heartbeat`
         # with nothing claimed omits the item block, and a shard that only heartbeats that
         # way read as a broken schema (GRPH-1528: one added shard weight re-balanced the
-        # Postgres shards and turned one red). The unsharded job keeps the full check.
+        # Postgres shards and turned one red). The SQLite shards' merge keeps the full check.
         missing = sorted(declared[name] - emitted[name]) if full_run else []
         if missing:
             lines.append(f"  {name}: declares {', '.join(missing)} — never emitted by any of "
@@ -140,3 +148,75 @@ def report(full_run: bool) -> list[str]:
 
 def make_dir() -> str:
     return tempfile.mkdtemp(prefix="gb-schema-probe-")
+
+
+# ---- the SQLite shards, judged together (GRPH-1968) -----------------------------------
+#
+# The SQLite job was the one unsharded backend run, kept whole so this ratchet saw every
+# call. Whole, it outgrew its 15-minute bound under the runners' normal load. It is now
+# sharded like Postgres; each shard records what it saw and the MANIFEST it was judged
+# against, and a later job merges them with `python3 tests/schema_probe.py merge`. The union
+# over shards is the union over one process's workers — the rule was always "some call
+# somewhere in the run", and pid-named files were already merged across processes — so the
+# full check is the same check. The manifest travels with the observations so the merge job
+# needs no install: plain python3, no app import.
+
+#: The manifest's file in the probe directory. Not `*.json`, so `report`'s glob never reads
+#: it as observations.
+DECLARED_FILE = "declared.manifest"
+
+
+def dump_declared() -> None:
+    """Write the declared manifest beside the observations (controller only)."""
+    directory = os.environ.get(ENV_DIR)
+    if not directory:
+        return
+    path = pathlib.Path(directory) / DECLARED_FILE
+    path.write_text(json.dumps({k: sorted(v) for k, v in _declared().items()}),
+                    encoding="utf-8")
+
+
+def merge(root: pathlib.Path, shards: int) -> list[str]:
+    """Judge the shards' observations under `root` (one subdirectory per shard) as ONE full
+    run. Fails closed: a missing shard, a shard without its manifest, or shards that disagree
+    on the manifest is a failure, never a smaller union judged as if it were whole."""
+    dirs = sorted(d for d in root.iterdir() if d.is_dir()) if root.is_dir() else []
+    if len(dirs) != shards:
+        return [f"schema probe: expected {shards} shard directories under {root}, found "
+                f"{len(dirs)} ({', '.join(d.name for d in dirs) or 'none'}) — a missing "
+                "shard's calls would read as tools never exercised, or worse, hide them"]
+    manifests = []
+    for d in dirs:
+        try:
+            manifests.append(json.loads((d / DECLARED_FILE).read_text(encoding="utf-8")))
+        except (OSError, ValueError) as e:
+            return [f"schema probe: shard {d.name} has no readable manifest ({e})"]
+    if any(m != manifests[0] for m in manifests[1:]):
+        return ["schema probe: the shards were judged against different manifests — they did "
+                "not run the same commit, so their union is not one run"]
+    files = sorted(f for d in dirs for f in d.glob("*.json"))
+    declared = {k: set(v) for k, v in manifests[0].items()}
+    return judge(files, declared, full_run=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    m = sub.add_parser("merge", help="judge the CI shards' observations as one full run")
+    m.add_argument("root", type=pathlib.Path)
+    m.add_argument("--shards", type=int, required=True)
+    args = ap.parse_args(argv)
+    failures = merge(args.root, args.shards)
+    for line in failures:
+        print(line)
+    if failures:
+        return 1
+    print(f"outputSchema conformance (GRPH-495): {args.shards} shards merged, every declared "
+          "tool exercised and every declared key emitted")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

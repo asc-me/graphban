@@ -148,21 +148,33 @@ jobs:
   # implying one. Where the measured work is smaller than the checkout + setup + install a
   # job pays before it starts, the bound is a stated 10-minute floor rather than 2x nothing.
   backend-sqlite:
-    name: Backend tests (SQLite)
+    name: Backend tests (SQLite) (${{ matrix.shard }}/3)
     needs: changes
     if: needs.changes.outputs.backend == 'true' && needs.changes.outputs.stamp_only != 'true'
     runs-on: [self-hosted, graphban-ci]
-    # Measured 190.36s (3.2 min) for `.venv/bin/python -m pytest -q -n auto` with
-    # PYTEST_XDIST_AUTO_NUM_WORKERS=4 — 8419 passed, 44 skipped — plus under a minute of
-    # `uv venv` + `uv pip install -e ".[dev]"`. 2x is ~6.4 min; the bound is 15 because
-    # these hosts run up to six jobs at once (docs/ci-runners.md), a contention factor a
-    # quiet-seat measurement cannot contain. No single test came near the 300s per-test
-    # ceiling: the slowest was 23.98s.
+    # Sharded 3 ways like backend-postgres (GRPH-1968). Unsharded, this job outgrew its bound:
+    # a lone run on gb/line-696 took 13.2 min at 12:40Z on 2026-11-30, and with four runs
+    # overlapping on the ubuntu-srv runners between 13:14Z and 13:24Z (main bbf29c37,
+    # gb/line-700, fleet-0.18.47, cli-0.8.24) all four were cancelled by this limit at
+    # 15.1-15.3 min with pytest at 99% — red with no FAILED line (runs 45907109154 and
+    # 45910684910 on gb/line-535 were the same). The quiet-seat figure the old bound was set
+    # from (190.36s for `pytest -q -n auto`, 4 workers, 2026-11-25 on darwin) is ~4x under
+    # what these runners take, so that measurement is not what sizes this one. A third of the
+    # files by measured weight (tests/sharding.py) puts each leg's pytest near 4 min of the
+    # lone 13.2, plus the ~1 min checkout+install every leg pays: ~5 min, a third of the
+    # 15-minute bound, leaving the overlap that took the whole job past 15 a ~3x margin
+    # before a leg nears it. Those per-leg figures are derived from the 13.2-min run, not
+    # yet measured per leg; the first runs of this shape are the measurement to check.
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     defaults:
       run:
         working-directory: backend
     env:
+      GRAPHBAN_TEST_SHARD: ${{ matrix.shard }}/3
       # One worker per core would be 16 here, on a host shared with other jobs. Four matches
       # the hosted runners this suite was tuned on (see backend-postgres).
       PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
@@ -190,7 +202,44 @@ jobs:
         run: .venv/bin/python scripts/lock_constraints.py check uv.lock --strict
       # -n auto: one worker per core, each with its own database (see tests/conftest.py).
       # The suite is serial otherwise and the runner has cores going spare.
-      - run: .venv/bin/python -m pytest -q -n auto
+      # GB_SCHEMA_PROBE_DIR is a known path so the every-tool ratchet's observations (and the
+      # manifest this shard ran against) can leave the job: see backend-sqlite-ratchet.
+      - name: pytest (this shard)
+        env:
+          GB_SCHEMA_PROBE_DIR: ${{ runner.temp }}/schema-probe
+        run: |
+          mkdir -p "$GB_SCHEMA_PROBE_DIR"
+          .venv/bin/python -m pytest -q -n auto
+      - uses: actions/upload-artifact@v4
+        with:
+          name: schema-probe-sqlite-${{ matrix.shard }}
+          path: ${{ runner.temp }}/schema-probe
+          if-no-files-found: error
+          retention-days: 1
+
+  # The every-tool ratchet (GRPH-495) needs the WHOLE suite's calls, which is why SQLite used
+  # to stay unsharded. Its rule is a union — each declared key emitted by some call somewhere
+  # in the run — and the probe already merged pid-named files across xdist workers, so the
+  # three shards' files merged here are the same evidence one process would have produced.
+  # `merge` fails closed on a missing shard, a missing manifest or shards on different
+  # manifests. No install: the shards ship the manifest, so this is plain python3.
+  backend-sqlite-ratchet:
+    name: Backend every-tool ratchet (SQLite shards merged)
+    needs: [changes, backend-sqlite]
+    if: needs.changes.outputs.backend == 'true' && needs.changes.outputs.stamp_only != 'true'
+    runs-on: [self-hosted, graphban-ci]
+    # Not measured: the work is reading three small artifacts and a few hundred JSON keys, far
+    # below the checkout this job pays first, so the bound is the stated 10-minute floor.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: schema-probe-sqlite-*
+          path: ${{ runner.temp }}/schema-probe
+      - name: Every declared tool exercised, every declared key emitted, across all shards
+        working-directory: backend
+        run: python3 tests/schema_probe.py merge "$RUNNER_TEMP/schema-probe" --shards 3
 
   backend-postgres:
     # Proves what SQLite cannot: the full Alembic chain from empty, and the real
@@ -210,9 +259,9 @@ jobs:
     timeout-minutes: 15
     # Three runners, one third of the test FILES each (tests/sharding.py packs them by measured
     # time). The three shards run in parallel on separate self-hosted runners. A
-    # shard is not a full run, so the every-tool ratchet (GRPH-495) is left to the unsharded
-    # SQLite job, which still runs every file. `ci.needs` sees one result for the matrix: any
-    # shard failing fails it.
+    # shard is not a full run, so the every-tool ratchet (GRPH-495) is left to
+    # backend-sqlite-ratchet, which merges every SQLite shard's observations. `ci.needs` sees
+    # one result for the matrix: any shard failing fails it.
     strategy:
       fail-fast: false
       matrix:
@@ -566,7 +615,7 @@ jobs:
     # Every job defined above must appear here. A job that runs but is not needed by this
     # gate is worse than no job: it burns the minutes and reports nowhere.
     # `test_ci_gate_covers_every_job` in the backend suite is what enforces that.
-    needs: [changes, refusal-ratchet, backend-sqlite, backend-postgres, backend-packaging, frontend, fleet, cli-tests, windows]
+    needs: [changes, refusal-ratchet, backend-sqlite, backend-sqlite-ratchet, backend-postgres, backend-packaging, frontend, fleet, cli-tests, windows]
     # `always()` so a failed/skipped suite still runs the gate (otherwise a broken
     # filter looks like a green PR). Fork PRs are excluded: this job talks to the
     # LAN ledger on ubuntu-srv, and a public repo must not run untrusted checkout
@@ -645,6 +694,9 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           gh run view "$RUN_ID" --log-failed > failed.log 2>/dev/null || : > failed.log
+          # GRPH-1968: a job killed by its timeout-minutes has no FAILED line; its conclusion
+          # and its cancelled step are how the receipt names it a timeout.
+          gh run view "$RUN_ID" --json jobs > jobs.json 2>/dev/null || echo '{}' > jobs.json
           python3 scripts/attest_ci.py --mode failed \
             --commit "$HEAD_SHA" \
             --base "$BASE_SHA" \
@@ -652,6 +704,7 @@ jobs:
             --run-url "$RUN_URL" \
             --needs-json "$NEEDS_JSON" \
             --log-file failed.log \
+            --jobs-file jobs.json \
             --title "$PR_TITLE" \
             --body "$PR_BODY"
       - name: Attest the items this green run vouches for
