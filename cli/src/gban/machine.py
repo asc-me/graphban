@@ -35,7 +35,8 @@ BRIDGE_FILE = "harness.json"
 BRIDGE_DEFAULT_PORT = 18765
 PROBE_CACHE_FILE = "harness_probe.json"
 PROBE_TTL_SECONDS = 60  # display only: a real request never waits on a probe
-PROBE_TIMEOUT_SECONDS = 3
+# The bridge runs one real one-shot answer per probe (it gives up at 30 s); wait past that.
+PROBE_TIMEOUT_SECONDS = 40
 # (name, binary, offered as a provider). Codex is detected and reported, never offered (D6).
 HARNESSES = (("claude", "claude", True), ("grok", "grok", True), ("codex", "codex", False))
 PROBE_STATES = ("available", "not_signed_in", "bridge_not_running", "error", "not_probed")
