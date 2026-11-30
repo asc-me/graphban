@@ -40,7 +40,7 @@ Usage::
 
     # Fit a tier scorer (no endpoint needed):
     cd backend && python ../scripts/decider_calibrate.py --job tier --fit \\
-        --shard-ids-file tier-holdout.json
+        --shard-ids-file tier-holdout.json --cheap-model claude:sonnet
 
     # Review-pass `contradicts` calibration (needs conflict-labelled shards):
     cd backend && python ../scripts/decider_calibrate.py --review-pass --json
@@ -1251,8 +1251,10 @@ def _load_tier_rows(db, *, project_id: str | None = None,
     Returns `(row, meta)` so the report can split a held-out month and sum wall clock.
 
     `scorer=True` builds the tier scorer's state (GRPH-P107 D3): the head state plus kind,
-    fidelity, tags, PRD and line membership, project, and the cheap `vendor:model` recorded on
-    the attempt's own telemetry row — never the tier map's current entry."""
+    fidelity, tags, PRD and line membership, project, and the cheap model recorded on the
+    attempt's own telemetry row — never the tier map's current entry. The cheap model is keyed
+    `adapter_launched:model`, the way the tier map keys a cell (`harness:effective_model`) and
+    so the way serving sends it (GRPH-2085); a row with no `adapter_launched` carries none."""
     from sqlalchemy import select
     from app.models import AttemptTelemetry, Item
 
@@ -1277,7 +1279,7 @@ def _load_tier_rows(db, *, project_id: str | None = None,
                 "kind": item.kind or "", "fidelity": item.fidelity or "",
                 "tags": list(item.tags or []), "prd": bool(item.prd_id),
                 "line": bool(item.line_id), "project": item.project_id or "",
-                "cheap_model": f"{t.vendor}:{t.model}" if t.vendor and t.model else "",
+                "cheap_model": _fit_cheap_model(t),
             })
         out.append((
             JobRow(key=t.id, state=state,
@@ -1288,14 +1290,51 @@ def _load_tier_rows(db, *, project_id: str | None = None,
     return out
 
 
-def _cheap_adapter_model(db, project_id: str | None) -> str | None:
-    """The fleet tier map's `cheap` adapter:model the run was measured against (D4)."""
+def _fit_cheap_model(t) -> str:
+    """A telemetry row's cheap model as the tier map keys a cell: `adapter:model`. The vendor
+    is not the key — serving sends `harness:effective_model` (`delegation._cheap_models`), so a
+    `vendor:model` feature would never fire. No launched adapter, no key."""
+    adapter = (t.adapter_launched or "").strip()
+    model = (t.model or "").strip()
+    return f"{adapter}:{model}" if adapter and model else ""
+
+
+def _cheap_adapter_models(db, project_id: str | None) -> list[str]:
+    """Every `cheap` adapter:model cell of the fleet tier map, in the map's order."""
     from app.services import fleet_matrix
 
+    out: list[str] = []
     for cell in fleet_matrix.payload(db, project_id).get("cells", []):
         if cell.get("tier") == "cheap" and cell.get("effective_model"):
-            return f"{cell['harness']}:{cell['effective_model']}"
-    return None
+            key = f"{cell['harness']}:{cell['effective_model']}"
+            if key not in out:
+                out.append(key)
+    return out
+
+
+def _cheap_adapter_model(db, project_id: str | None) -> str | None:
+    """The fleet tier map's `cheap` adapter:model the run was measured against (D4)."""
+    cells = _cheap_adapter_models(db, project_id)
+    return cells[0] if cells else None
+
+
+def _fit_cheap_pin(db, project_id: str | None, requested: str | None) -> tuple[str | None, str | None]:
+    """The cheap adapter:model a fitted scorer is pinned to, or `(None, refusal)`.
+
+    `--cheap-model` wins. Without it, a tier map with exactly one cheap cell pins that cell;
+    with several the fit refuses and names them, because the scorer scores every item as if
+    that one model builds it and must be the model the drain's `--tier cheap=` launches."""
+    if requested:
+        adapter, sep, model = requested.strip().partition(":")
+        if not sep or not adapter or not model:
+            return None, f"--cheap-model must be adapter:model, got {requested!r}"
+        return requested.strip(), None
+    cells = _cheap_adapter_models(db, project_id)
+    if len(cells) > 1:
+        return None, ("the tier map holds more than one cheap cell (" + ", ".join(cells)
+                      + "); pass --cheap-model <adapter:model> naming the one the drain's "
+                      "--tier cheap= launches")
+    return (cells[0] if cells else None), None
 
 
 def _run_tier_head(endpoint: str, head: str, rows: list[tuple[JobRow, dict]],
@@ -1478,7 +1517,11 @@ def _run_fit(args) -> int:
     ids_hash = hashlib.sha256(Path(args.shard_ids_file).read_bytes()).hexdigest()[:16]
     db = _get_session()
     try:
-        cheap = _cheap_adapter_model(db, args.project)
+        cheap, refusal = _fit_cheap_pin(db, getattr(args, "project", None),
+                                        getattr(args, "cheap_model", None))
+        if refusal:
+            print(f"Not fitted, nothing stored: {refusal}")
+            return 2
         rep, name, scorer = _fit_tier(db, ids=ids, ids_hash=ids_hash, project_id=args.project,
                                       cheap_adapter_model=cheap)
     finally:
@@ -1567,7 +1610,7 @@ def _run_job(args, heads: list[str], client: httpx.Client) -> int:
         else:
             tier_rows = _load_tier_rows(db, project_id=args.project)
             plain = [r for r, _ in tier_rows]
-            cheap = _cheap_adapter_model(db, args.project)
+            cheap = getattr(args, "cheap_model", None) or _cheap_adapter_model(db, args.project)
     finally:
         db.close()
     if getattr(args, "shard_ids_file", None):
@@ -1672,6 +1715,12 @@ def main() -> None:
         help="With --job tier, fit a tier scorer (GRPH-P107 D4) on every labelled first attempt "
              "outside --shard-ids-file, measure it on that holdout and store it. Needs no "
              "endpoint and does not point any role at the scorer.")
+    parser.add_argument(
+        "--cheap-model", default=None, metavar="ADAPTER:MODEL",
+        help="With --job tier, the cheap adapter:model (a tier map cell, e.g. claude:sonnet) "
+             "the scorer is pinned to and measured against. It must be the model the drain's "
+             "--tier cheap= launches. --fit refuses without it when the tier map holds more "
+             "than one cheap cell.")
     args = parser.parse_args()
     if args.fit:
         if args.job != "tier":
