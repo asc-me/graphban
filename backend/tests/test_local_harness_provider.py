@@ -262,3 +262,125 @@ def test_the_assistant_role_is_never_offered_the_harness(db, harness_project):
     # A thread defaulted from a harness-backed project does not run on the harness.
     provider, _chat = platform_svc.resolve_chat_for(db, "plh", "local_harness")
     assert provider == "stub"
+
+
+# --------------------------------------------------------------- validation (GRPH-2064)
+
+def _bridge(token="bridge-tok"):
+    """A bridge's health half: token-gated `GET /health` at the ROOT, the bridge's own shapes."""
+
+    class Handler(BaseHTTPRequestHandler):
+        hits: list = []
+
+        def do_GET(self):
+            type(self).hits.append(self.path)
+            if self.headers.get("Authorization") != f"Bearer {token}":
+                status, payload = 401, {"error": {"type": "unauthorized",
+                                                  "message": "missing or wrong bridge token"}}
+            elif self.path == "/health":
+                status, payload = 200, {"service": "gban-harness", "ok": True}
+            else:
+                status, payload = 404, {"error": {"type": "not_found", "message": self.path}}
+            raw = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *_a):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, Handler, f"http://127.0.0.1:{httpd.server_address[1]}/v1"
+
+
+def test_the_probe_asks_the_bridges_token_gated_health_route():
+    """Sabotage: drop the `harness` branch in probe.known_models and this is None."""
+    from app.providers import probe
+
+    httpd, H, url = _bridge()
+    try:
+        assert probe.known_models("local_harness", url, "bridge-tok") == frozenset(
+            {"claude", "grok"})
+        # A wrong token is our bridge refusing us: cannot be asked, never a catalog.
+        assert probe.known_models("local_harness", url, "wrong") is None
+        assert probe.known_models("local_harness", url, "") is None
+    finally:
+        httpd.server_close()
+    assert H.hits[0] == "/health"  # the root, not /v1/health
+    # A stopped bridge is "cannot be asked", never a refusal.
+    assert probe.known_models("local_harness", url, "bridge-tok") is None
+
+
+def test_a_harness_credential_whose_bridge_answers_is_valid_on_create(
+        client, auth, monkeypatch):
+    from app.services import machines as machines_svc
+
+    monkeypatch.setattr(machines_svc, "is_same_host", lambda request: True)
+    _report(client, auth, [_h("claude")])
+    httpd, _, url = _bridge()
+    try:
+        r = _create(client, auth, "claude", base_url=url)
+    finally:
+        httpd.server_close()
+    assert r.status_code == 201, r.text
+    db = SessionLocal()
+    try:
+        assert db.get(Credential, r.json()["id"]).state == "valid"
+    finally:
+        db.close()
+
+
+def test_the_retry_loop_does_not_strand_a_harness_whose_bridge_is_running(db, harness_project):
+    """Acceptance. Before: `known_models` was None for this kind on every attempt, so after
+    MAX_ATTEMPTS the row went `unreachable` and the project fell back to the stub."""
+    from datetime import timedelta
+
+    from app.services import credential_retry
+
+    httpd, _, url = _bridge()
+    cred = db.get(Credential, "cred_lh")
+    cred.base_url = url
+    harness_project.credential_id = "cred_lh"
+    db.commit()
+    now = credential_retry._now()
+    try:
+        for i in range(credential_retry.MAX_ATTEMPTS + 1):
+            credential_retry.run_once(db, now + timedelta(hours=3 * i))
+    finally:
+        httpd.server_close()
+    db.refresh(cred)
+    assert cred.state == "valid"
+    r = platform_svc.resolve_role(db, "plh", "grill.classify")
+    assert (r.provider_id, r.model) == ("local_harness", "claude")
+
+
+def test_test_connection_revalidates_an_unreachable_harness(db, harness_project):
+    from app.services import credential_retry
+
+    httpd, _, url = _bridge()
+    cred = db.get(Credential, "cred_lh")
+    cred.base_url, cred.state = url, "unreachable"
+    cred.validation_attempts = credential_retry.MAX_ATTEMPTS
+    db.commit()
+    try:
+        assert credential_retry.retry_now(db, "cred_lh", "") == "valid"
+    finally:
+        httpd.server_close()
+
+
+def test_a_bridge_holding_a_different_token_is_not_valid(db, harness_project):
+    from app.services import credential_retry
+
+    httpd, _, url = _bridge(token="someone-elses")
+    cred = db.get(Credential, "cred_lh")
+    cred.base_url = url
+    db.commit()
+    try:
+        credential_retry.run_once(db)
+    finally:
+        httpd.server_close()
+    db.refresh(cred)
+    assert cred.state == "pending_validation"
