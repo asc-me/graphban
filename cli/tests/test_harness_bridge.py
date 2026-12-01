@@ -176,3 +176,80 @@ def test_doctor_says_nothing_about_the_port_when_no_bridge_is_installed(home):
         assert doctor.bridge_lines(raw.getsockname()[1]) == []
     finally:
         raw.close()
+
+
+# --- GRPH-2097: `serve` mints the token on a machine that never ran `install` -------------
+
+class _StubServer:
+    def __init__(self):
+        self.served = False
+
+    def serve_forever(self):
+        self.served = True
+
+    def shutdown(self):
+        pass
+
+    def server_close(self):
+        pass
+
+
+def _stub_bind(monkeypatch):
+    bound: list = []
+
+    def fake_bind(host, port, handler):
+        s = _StubServer()
+        bound.append((host, port, s))
+        return s
+
+    monkeypatch.setattr(harness, "bind", fake_bind)
+    return bound
+
+
+def test_serve_on_an_empty_home_mints_a_private_token_and_starts(home, monkeypatch):
+    import os
+    import stat
+    bound = _stub_bind(monkeypatch)
+    out, err = io.StringIO(), io.StringIO()
+    assert not harness.state_path().exists()
+    code = harness.serve(host="127.0.0.1", port=_free_port(), stream=err, out=out)
+    assert code == 0
+    token = harness.stored_token()
+    assert token.startswith("gbh_")
+    if os.name != "nt":  # POSIX modes mean nothing on Windows (it reports 0o666)
+        assert stat.S_IMODE(os.stat(harness.state_path()).st_mode) == 0o600
+    line = out.getvalue()
+    assert str(harness.state_path()) in line and "minted" in line
+    assert token not in line and token not in err.getvalue()
+    assert bound and bound[0][2].served
+    assert "no bridge token" not in err.getvalue()
+
+
+def test_serve_keeps_a_stored_token_byte_for_byte(home, monkeypatch):
+    _stub_bind(monkeypatch)
+    harness.mint_token(port=12345)
+    before = harness.state_path().read_bytes()
+    out = io.StringIO()
+    assert harness.serve(host="127.0.0.1", stream=io.StringIO(), out=out) == 0
+    assert harness.state_path().read_bytes() == before
+    assert out.getvalue() == ""
+
+
+def test_serve_with_an_explicit_empty_token_still_refuses(home, monkeypatch):
+    monkeypatch.setattr(harness, "bind", lambda *a, **k: pytest.fail("bound a socket"))
+    err = io.StringIO()
+    assert harness.serve(host="127.0.0.1", port=_free_port(), token="", stream=err) == 1
+    assert "no bridge token" in err.getvalue()
+    assert not harness.stored_token()
+
+
+def test_install_still_mints_then_reuses(home, monkeypatch):
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(harness.Path, "home", classmethod(lambda cls: home))
+    kw = dict(kind="systemd", path_env="/usr/bin", gban=["/opt/gban"],
+              run=lambda c: (0, ""), platform="darwin")
+    harness.install(**kw)
+    first = harness.stored_token()
+    assert first.startswith("gbh_")
+    harness.install(**kw)
+    assert harness.stored_token() == first
