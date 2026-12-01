@@ -85,7 +85,8 @@ def stored_port() -> int:
 
 
 def mint_token(port: int | None = None) -> str:
-    """A fresh token, stored owner-only. Called at install; the value becomes the
+    """A fresh token, stored owner-only. Called at install, or by `serve` when none is
+    stored (GRPH-2097); the value becomes the
     `local_harness` credential's key on the server."""
     token = "gbh_" + secrets.token_urlsafe(32)
     payload = _state()
@@ -375,15 +376,27 @@ def make_handler(token: str, routes: dict | None = None):
 
 def serve(host: str | None = None, port: int | None = None, token: str | None = None,
           routes: dict | None = None, stream=None, hosts: list[str] | None = None,
-          platform: str | None = None, gateway=docker_gateway, ready=None) -> int:
+          platform: str | None = None, gateway=docker_gateway, ready=None,
+          out=None) -> int:
     """Run the bridge until interrupted, on every address `bind_hosts` allows.
 
-    Exit 1 — and the service starts it again — when no token is configured, an address is
-    refused, the port is taken (naming its holder) or an address cannot be bound yet.
+    With no stored token it mints one first (GRPH-2097) — the same `ensure_token`, state
+    file and mode `install` uses — and says so on `out` (stdout), naming the state file and
+    never the token. The UI names `gban harness serve` as the way to start the bridge, so it
+    must work on a machine that never ran `install`.
+
+    Exit 1 — and the service starts it again — when an explicit token is empty, an address
+    is refused, the port is taken (naming its holder) or an address cannot be bound yet.
     `ready(servers)` is called once everything is bound (tests stop the bridge with it)."""
     stream = stream or sys.stderr
+    explicit_port = port
     port = stored_port() if port is None else port
-    token = stored_token() if token is None else token
+    if token is None:
+        token = stored_token()
+        if not token:
+            token = ensure_token(explicit_port)
+            print(f"gban harness: minted a new bridge token, stored in {state_path()}",
+                  file=out or sys.stdout)
     if not token:
         print("gban harness: no bridge token — install the bridge first (it mints one)",
               file=stream)
