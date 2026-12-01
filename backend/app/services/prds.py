@@ -6294,6 +6294,32 @@ def touchpoint_area(path: str) -> str:
     return path.split("/", 1)[0]
 
 
+#: Trees that hold documentation only. Docs travel with the code they describe: CI's
+#: docs-completeness check fails a PR that adds a route or a column without
+#: `docs/api-reference.md` and `docs/data-model.md`, so a backend + web section that
+#: names them is still two areas, not three (GRPH-2111).
+_DOC_AREAS = frozenset({"docs"})
+
+
+def _is_doc_area(area: str) -> bool:
+    """A documentation-only tree, or a markdown file at the repo root (`README.md`)."""
+    return area in _DOC_AREAS or ("/" not in area and area.lower().endswith(".md"))
+
+
+def size_areas(touchpoints: list[str]) -> set[str]:
+    """The areas the `touchpoint_areas` size signal counts.
+
+    Documentation areas are not counted when the section also has code touchpoints;
+    a section whose only touchpoints are docs counts them as one area.
+    """
+    areas = {touchpoint_area(p) for p in touchpoints}
+    areas.discard("")
+    code = {a for a in areas if not _is_doc_area(a)}
+    if code:
+        return code
+    return {"docs"} if areas else set()
+
+
 def section_groups(text: str) -> list[tuple[str, str]]:
     """`(heading, body)` pieces of one section.
 
@@ -6355,8 +6381,7 @@ def measure_size(body: str, clauses: list[str], touchpoints: list[str]) -> dict:
     `oversized` false means every signal was measured and none exceeded — not
     that the section was skipped.
     """
-    areas = {touchpoint_area(p) for p in touchpoints}
-    areas.discard("")
+    areas = size_areas(touchpoints)
     signals = [
         {"signal": "acceptance_clauses", "value": len(clauses),
          "threshold": OVERSIZED_CLAUSES},

@@ -548,8 +548,10 @@ Acceptance:
 - A `response_needed` row still links to Triage as before (`web/src/__tests__/alerts.test.tsx`).
 - `pnpm typecheck` and the web tests pass."""
 
-# The caller's list, as one decompose got it: thirteen paths across three trees, in an
-# order that interleaves them so "in the order given" is a real assertion.
+# The caller's list, as one decompose got it: thirteen paths across backend, web and
+# docs, in an order that interleaves them so "in the order given" is a real assertion.
+# docs/ is not an area of its own (GRPH-2111), so the fleet path is the third tree that
+# makes the section oversized and the split offered; no piece names it.
 _P99_GIVEN = [
     "backend/app/routers/fleet.py",
     "web/src/components/shell/AlertsBell.tsx",
@@ -564,6 +566,7 @@ _P99_GIVEN = [
     "docs/mcp.md",
     "web/src/lib/api.ts",
     "backend/tests/test_alerts.py",
+    "fleet/gbfleet/until.py",
 ]
 # What each piece's own text names, in `_P99_GIVEN` order.
 _P99_SERVER = [
@@ -585,6 +588,7 @@ _P99_UNPLACED = [
     "docs/mcp.md",
     "web/src/lib/api.ts",
     "backend/tests/test_alerts.py",
+    "fleet/gbfleet/until.py",
 ]
 
 
@@ -701,6 +705,7 @@ def test_a_piece_key_gives_one_piece_its_own_paths(client, auth):
         "docs/mcp.md",
         "web/src/lib/api.ts",
         "backend/tests/test_alerts.py",
+        "fleet/gbfleet/until.py",
     ]
 
 
@@ -715,7 +720,7 @@ def test_a_piece_no_given_path_names_says_where_they_went(client, auth):
         # Three trees, so the section is oversized and the split is offered; only the
         # Bell piece names none of them.
         _P99_S3_HEADING: ["backend/app/routers/fleet.py", "docs/api-reference.md",
-                          "web/src/lib/api.ts"],
+                          "web/src/lib/api.ts", "fleet/gbfleet/until.py"],
     })
     by = {s["heading"]: s for s in s3["sub_items"]}
     assert by["Bell"]["touchpoints"] == []
@@ -3094,3 +3099,66 @@ def test_unresolved_nouns_reads_names_and_noun_phrases():
     assert nouns[:1] == ["license_accepted_at"]
     assert "sign-up form" in nouns and "users table" in nouns
     assert "start.sh" not in nouns
+
+
+_LICENSE_HEADING = "License acceptance"
+_LICENSE_BODY = """\
+A user accepts the licence before the first run. The server stores when they accepted, and the web settings page shows it.
+
+Acceptance:
+- Accepting the licence records the time on the user.
+- The settings page shows the accepted time."""
+
+
+def _license_section(client, auth, touchpoints: list[str]) -> dict:
+    """The GRPH-P109 shape: two clauses, a small body, and the caller's paths."""
+    from app.db import SessionLocal
+
+    body = f"# Licence\n\n## {_LICENSE_HEADING}\n{_LICENSE_BODY}\n"
+    prd = client.post("/api/prds", json={"title": "Licence", "body": body},
+                      headers=auth).json()
+    db = SessionLocal()
+    try:
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]),
+                                touchpoints={_LICENSE_HEADING: touchpoints})
+    finally:
+        db.close()
+    return next(p for p in out["proposals"] if p["section"] == _LICENSE_HEADING)
+
+
+def _areas(proposal: dict) -> dict:
+    return next(s for s in proposal["size"] if s["signal"] == "touchpoint_areas")
+
+
+def test_docs_travel_with_the_code_and_are_not_a_third_area(client, auth):
+    """backend + web + the docs CI requires for them is two areas, not oversized (GRPH-2111)."""
+    section = _license_section(client, auth, [
+        "backend/app/routers/users.py", "web/src/pages/Settings.tsx",
+        "docs/api-reference.md", "docs/data-model.md",
+    ])
+    assert _areas(section)["value"] == 2
+    assert section["oversized"] is False
+    assert section["oversized_reason"] == ""
+    assert "oversized section refused" not in (section["blocker"] or "")
+
+
+def test_a_third_code_tree_is_still_oversized(client, auth):
+    section = _license_section(client, auth, [
+        "backend/app/routers/users.py", "web/src/pages/Settings.tsx",
+        "fleet/gbfleet/cli.py",
+    ])
+    assert _areas(section)["value"] == 3
+    assert _areas(section)["exceeded"] is True
+    # No piece to split on, so it comes back refused and blocked for the area count.
+    assert "touchpoint_areas 3 > 2" in section["split_refused"]
+    assert "oversized section refused" in section["blocker"]
+
+
+def test_a_docs_only_section_counts_one_area():
+    assert prd_svc.size_areas(["docs/api-reference.md", "docs/data-model.md"]) == {"docs"}
+    size = prd_svc.measure_size("small", ["one"], ["docs/api-reference.md", "docs/mcp.md"])
+    assert next(s for s in size["size"] if s["signal"] == "touchpoint_areas")["value"] == 1
+    assert size["oversized"] is False
+    # A root markdown file is documentation too, and alone it is still one area.
+    assert prd_svc.size_areas(["README.md", "docs/mcp.md"]) == {"docs"}
+    assert prd_svc.size_areas(["README.md", "backend/app/x.py"]) == {"backend"}
