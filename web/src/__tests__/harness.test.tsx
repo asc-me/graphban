@@ -565,6 +565,35 @@ describe("Harness page", () => {
     expect(screen.getByTestId("harness-review-below-floor")).toHaveTextContent("3 of 5");
   });
 
+  it("folds the reviewer spellings into one row per pair and names a model-less reviewer (GRPH-2095)", async () => {
+    const f = (vendor: string, model: string, group: { vendor: string; model: string }, checked: number) => ({
+      kind: "review" as const, family: "F" as const, label: "by touchpoint overlap",
+      key: { vendor, model, binary_version: "", capability: "A4", size_band: "S" },
+      group, checked, below_floor: checked < 5,
+      f1: { rate: 1, n: 1, false_bounce: 0, confirmed: 1 },
+      f2: { rate: 0.5, n: 2, miss: 1, miss_unconfirmed: 0, confirmed: 1, label: "by touchpoint overlap" },
+      f3: { unclassified: null, n: 0, other: 0 },
+    });
+    harness.mockResolvedValueOnce(
+      report({
+        review_cells: [
+          f("grok", "grok-4.7", { vendor: "xai", model: "grok-4.7" }, 3),
+          f("xai", "grok-4.7", { vendor: "xai", model: "grok-4.7" }, 3),
+          f("xai", "", { vendor: "xai", model: "" }, 2),
+        ],
+      }),
+    );
+    show();
+    await screen.findAllByTestId("harness-review-cell");
+    const pairs = screen.getAllByTestId("harness-review-pair").map((el) => el.textContent);
+    expect(pairs).toEqual(["xai:grok-4.7", "xai · model not reported"]);
+    expect(pairs.some((p) => p?.startsWith("grok"))).toBe(false);
+    const [folded] = screen.getAllByTestId("harness-review-cell");
+    expect(folded).toHaveTextContent("6 checked verdicts");
+    expect(within(folded).queryByTestId("harness-review-below-floor")).toBeNull();
+    expect(within(folded).getByTestId("harness-f2")).toHaveTextContent("F2 miss 2/4");
+  });
+
   it("composes the profile and policy editors on the performance tab", async () => {
     show();
     await screen.findAllByTestId("harness-grid-cell");

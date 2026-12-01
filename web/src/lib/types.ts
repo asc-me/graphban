@@ -3191,6 +3191,15 @@ export interface HarnessReviewCell {
   family: "F";
   label: string;
   key: HarnessCellKey;
+  /**
+   * The reviewer pair the row is labelled with (GRPH-2095): the vendor folded onto its company
+   * spelling (`grok` is `xai`), an empty model a `model not reported` row. Absent on a response
+   * that predates the field.
+   */
+  group?: { vendor: string; model: string };
+  model_reported?: boolean;
+  /** The raw reviewer_vendor : reviewer_model spellings this row folds. */
+  members?: { vendor: string; model: string }[];
   checked: number;
   below_floor: boolean;
   f1: { rate: number | null; n: number; false_bounce: number; confirmed: number };

@@ -6,7 +6,7 @@ import { PlannerError, TableSkeleton } from "@/components/planner/PlannerStates"
 import { CapacityPanel } from "@/features/harness/CapacityPanel";
 import { Recommendations, defaultVisibleCount } from "@/features/harness/Recommendations";
 import { GuidanceTab } from "@/features/harness/GuidanceTab";
-import { PerformanceGrid } from "@/features/harness/PerformanceGrid";
+import { PerformanceGrid, groupOf, rowName } from "@/features/harness/PerformanceGrid";
 import { EffortCurve } from "@/features/harness/EffortCurve";
 import { SurfaceReport } from "@/features/harness/Surface";
 import { accentMap, pairKey } from "@/features/harness/look";
@@ -45,10 +45,11 @@ export function HarnessView() {
   const guidanceServed = !!guidance && (guidance.routing.length > 0 || !!guidance.served_text || !!guidance.fleet_status_text);
   const { data: cards } = useHarnessCards(activeId);
   const { data: fleetData, refetch: refetchFleet } = useFleet(activeId);
-  // One colour per harness : model on every tab — the grid, the curve and the guidance picks.
+  // The guidance picks' colours. The grid and the curve each build theirs from the folded
+  // pair (GRPH-2088), so this map is keyed on the folded pair too and a pair keeps one colour.
   const accents = useMemo(
     () => accentMap([
-      ...(data?.cells ?? []).map((c) => pairKey(c.key.vendor, c.key.model)),
+      ...(data?.cells ?? []).map((c) => pairKey(groupOf(c).vendor, groupOf(c).model)),
       ...(guidance?.routing ?? []).map((r) => r.pick),
     ]),
     [data?.cells, guidance?.routing],
@@ -238,11 +239,54 @@ function ChangesTab({ activeId }: { activeId: string }) {
   );
 }
 
+const reviewGroupOf = (c: HarnessReviewCell) => c.group ?? { vendor: c.key.vendor, model: c.key.model };
+const share = (num: number, den: number) => (den ? Math.round((num / den) * 1000) / 1000 : null);
+
+/**
+ * One cell per folded reviewer pair, function and size band (GRPH-2095). The server already
+ * buckets on the folded pair; a payload holding two spellings of one pair (`grok` and `xai`)
+ * is summed here so it still shows as one row, its rates recomputed from the summed counts.
+ */
+function foldReviewCells(cells: HarnessReviewCell[], floor: number): HarnessReviewCell[] {
+  const out = new Map<string, HarnessReviewCell>();
+  for (const cell of cells) {
+    const g = reviewGroupOf(cell);
+    const k = [g.vendor, g.model, cell.key.capability, cell.key.size_band].join("\u0000");
+    const prev = out.get(k);
+    if (!prev) {
+      out.set(k, { ...cell, group: g });
+      continue;
+    }
+    const f1 = { false_bounce: prev.f1.false_bounce + cell.f1.false_bounce, confirmed: prev.f1.confirmed + cell.f1.confirmed };
+    const f1n = f1.false_bounce + f1.confirmed;
+    const f2 = {
+      miss: prev.f2.miss + cell.f2.miss,
+      miss_unconfirmed: prev.f2.miss_unconfirmed + cell.f2.miss_unconfirmed,
+      confirmed: prev.f2.confirmed + cell.f2.confirmed,
+    };
+    const f2n = f2.miss + f2.miss_unconfirmed + f2.confirmed;
+    const f3 = { n: prev.f3.n + cell.f3.n, other: prev.f3.other + cell.f3.other };
+    const checked = prev.checked + cell.checked;
+    out.set(k, {
+      ...prev,
+      checked,
+      below_floor: checked < floor,
+      members: [...(prev.members ?? [prev.key]), ...(cell.members ?? [cell.key])].map((m) => ({ vendor: m.vendor, model: m.model })),
+      f1: { ...f1, n: f1n, rate: share(f1.confirmed, f1n) },
+      f2: { ...prev.f2, ...f2, n: f2n, rate: share(f2.miss + f2.miss_unconfirmed, f2n) },
+      f3: { ...f3, unclassified: share(f3.other, f3.n) },
+    });
+  }
+  return [...out.values()];
+}
+
 /**
  * Review competence (F1–F3) is measured on CHECKED VERDICTS, not finished builds, so it is a
- * different count and stays out of the build grid. One line per reviewer : model.
+ * different count and stays out of the build grid. One line per folded reviewer : model, named
+ * as the grid names it — `xai · model not reported` rather than a bare vendor.
  */
 function ReviewQuality({ cells, floor }: { cells: HarnessReviewCell[]; floor: number }) {
+  const rows = useMemo(() => foldReviewCells(cells, floor), [cells, floor]);
   return (
     <section className="rounded-[12px] border border-line-2 bg-surface px-4 py-3.5" data-testid="harness-review-quality">
       <div className="mb-2.5 flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
@@ -250,13 +294,13 @@ function ReviewQuality({ cells, floor }: { cells: HarnessReviewCell[]; floor: nu
         <span className="text-[12px] text-faint">Review competence, counted on checked verdicts — not on builds.</span>
       </div>
       <div className="flex flex-col divide-y divide-line-2/60">
-        {cells.map((cell) => (
+        {rows.map((cell) => (
           <div
-            key={`f:${cell.key.vendor}:${cell.key.model}:${cell.key.capability}:${cell.key.size_band}`}
+            key={`f:${reviewGroupOf(cell).vendor}:${reviewGroupOf(cell).model}:${cell.key.capability}:${cell.key.size_band}`}
             data-testid="harness-review-cell"
             className="flex flex-wrap items-baseline gap-x-4 gap-y-1 py-2 font-mono text-small"
           >
-            <span className="text-fg">{cell.key.vendor}{cell.key.model ? `:${cell.key.model}` : ""}</span>
+            <span className="text-fg" data-testid="harness-review-pair">{rowName(reviewGroupOf(cell))}</span>
             <span className="text-faint">{cell.key.capability} · {cell.key.size_band}</span>
             <span data-testid="harness-f1" className="text-muted">
               F1 {cell.f1.rate === null ? "—" : `${Math.round(cell.f1.rate * 100)}%`} n={cell.f1.n}
