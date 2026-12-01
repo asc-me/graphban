@@ -23,6 +23,7 @@ const report: ImportRunReport = {
       proposal: { id: 7, status: "open" } as never },
     { id: 12, bucket: "proposed", stage: "Plan", quote: "uncited rule", source: { path: "CODEOWNERS" }, label: null, text: null, proposal_id: null, guidance_id: null, refused: "a proposal must cite its source", proposal: null },
     { id: 11, bucket: "external", stage: "Plan", quote: "CI required", source: { path: "CONTRIBUTING.md" }, label: null, text: null, proposal_id: null, guidance_id: null, proposal: null },
+    { id: 14, bucket: "gap", stage: "Plan", quote: "prefer small PRs", source: { path: "CONTRIBUTING.md" }, label: null, text: null, proposal_id: null, guidance_id: 2, proposal: null },
     { id: 13, bucket: "notice", stage: "Build", quote: "build.engine_evidence: no finding at c3 still supports it", source: { path: ".github/workflows/ci.yml" }, label: "source gone", text: "The rule is unchanged: only a person loosens or removes a rule.", proposal_id: null, guidance_id: null, proposal: null },
   ],
 };
@@ -64,6 +65,8 @@ describe("ImportReport", () => {
     expect(refused.getByText(/refused: a proposal must cite its source/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /Drift/ }));
     expect(screen.getByText("source gone:")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /Guidance, no rule yet \(1\)/ }));
+    expect(screen.getByText("prefer small PRs")).toBeInTheDocument();
     expect(screen.queryByText("serialise migrations")).toBeNull();
     expect(screen.queryByText(/Proposed rules/)).toBeNull();
   });
