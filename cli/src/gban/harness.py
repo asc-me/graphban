@@ -987,17 +987,25 @@ class GrokHarness(HarnessAdapter):
                 "--tools", "", "--reasoning-effort", "low",
                 *([self.system_flag, system] if system else [])]
 
-    @staticmethod
-    def auth_path() -> str:
+    #: The variable the platform's home lookup reads: Windows resolves the home directory
+    #: from USERPROFILE and ignores HOME; POSIX reads HOME.
+    HOME_VAR = "USERPROFILE" if os.name == "nt" else "HOME"
+
+    @classmethod
+    def auth_path(cls) -> str:
         """The user's sign-in file: the caller's GROK_AUTH_PATH, else ~/.grok/auth.json
-        under the real HOME. A missing file is simply signed out — grok says so itself."""
+        under the real home. A missing file is simply signed out — grok says so itself."""
         given = os.environ.get("GROK_AUTH_PATH", "").strip()
         if given:
             return given
-        return str(Path(os.path.expanduser("~")) / ".grok" / "auth.json")
+        real = os.environ.get(cls.HOME_VAR, "").strip() or str(Path.home())
+        return str(Path(real) / ".grok" / "auth.json")
 
     def env(self, home):
-        return {**os.environ, "HOME": str(home), "GROK_AUTH_PATH": self.auth_path()}
+        # Both HOME and USERPROFILE point at the empty dir, so neither platform's lookup
+        # reaches the user's config.
+        return {**os.environ, "HOME": str(home), "USERPROFILE": str(home),
+                "GROK_AUTH_PATH": self.auth_path()}
 
 
 HARNESS_ADAPTERS: dict[str, HarnessAdapter] = {a.name: a for a in (ClaudeHarness(), GrokHarness())}

@@ -108,7 +108,7 @@ def test_grok_runs_with_a_fresh_empty_home_and_the_users_auth(home, monkeypatch,
                                                              given):
     real_home = tmp_path / "realhome"
     real_home.mkdir()
-    monkeypatch.setenv("HOME", str(real_home))
+    monkeypatch.setenv(harness.GrokHarness.HOME_VAR, str(real_home))
     if given:
         monkeypatch.setenv("GROK_AUTH_PATH", "/elsewhere/auth.json")
     else:
@@ -122,6 +122,7 @@ def test_grok_runs_with_a_fresh_empty_home_and_the_users_auth(home, monkeypatch,
     assert status == 200
     env = seen["env"]
     assert env["HOME"] != str(real_home) and env["HOME"] != seen["cwd"]
+    assert env["USERPROFILE"] == env["HOME"]  # Windows reads USERPROFILE, not HOME
     assert seen["listing"] == []  # empty: no skills, MCP servers, plugins or hooks
     assert not os.path.exists(env["HOME"])  # removed after the call
     assert env["GROK_AUTH_PATH"] == ("/elsewhere/auth.json" if given else
@@ -140,7 +141,7 @@ def test_a_fake_grok_binary_sees_the_isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv(config.HOME_ENV, str(tmp_path / "gban"))
     real_home = tmp_path / "realhome"
     real_home.mkdir()
-    monkeypatch.setenv("HOME", str(real_home))
+    monkeypatch.setenv(harness.GrokHarness.HOME_VAR, str(real_home))
     monkeypatch.delenv("GROK_AUTH_PATH", raising=False)
     record = tmp_path / "seen.json"
     bindir = tmp_path / "bin"
