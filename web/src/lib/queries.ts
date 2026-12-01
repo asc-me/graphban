@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
 import { api, type OwnerCloseBody } from "./api";
-import { httpsAddress, probeTrust } from "@/lib/https";
+import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
 
@@ -2218,13 +2218,17 @@ export function useHttpsCertificate() {
 /**
  * Where the secure address of this box is, seen from this page (P83 D6). `onHttp`: the page is
  * open over plain http. `address`: the https:// address, only when the box says HTTPS is ready
- * (never guessed from a failed read). `trusted` is "unknown" until a probe from this browser succeeds.
+ * (never guessed from a failed read), on the port the box reports (WEB_HTTPS_PORT, GRPH-2098) —
+ * 8443 only when it reports none. `trusted` is "unknown" until a probe of that same address from
+ * this browser succeeds.
  */
 export function useSecureAddress(probe = false) {
   const status = useHttpsStatus();
   const onHttp = typeof window !== "undefined" && window.location.protocol === "http:";
   const available = !!status.data?.ready && status.data.names.length > 0;
-  const address = available ? httpsAddress(window.location) : null;
+  const address = available
+    ? httpsAddress(window.location, reportedHttpsPort(status.data))
+    : null;
   const trust = useQuery({
     queryKey: ["https-trust", address],
     queryFn: () => probeTrust(address as string),

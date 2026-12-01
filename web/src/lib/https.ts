@@ -11,7 +11,8 @@ export const DEFAULT_HTTPS_PORT = 8443;
 /**
  * The HTTPS address of this box. On an https page that is this page's own origin, port included.
  * On a plain-http page the HTTPS listener is on its own port (P83 D1), which this API does not
- * report yet; `httpsPort` overrides it, otherwise the shipped default (8443) is assumed.
+ * may not report; `httpsPort` (see `reportedHttpsPort`) overrides it, otherwise the shipped
+ * default (8443) is assumed.
  */
 export function httpsAddress(
   loc: Pick<Location, "protocol" | "hostname" | "origin"> = window.location,
@@ -19,6 +20,28 @@ export function httpsAddress(
 ): string {
   if (loc.protocol === "https:") return loc.origin;
   return httpsPort === 443 ? `https://${loc.hostname}` : `https://${loc.hostname}:${httpsPort}`;
+}
+
+/**
+ * The HTTPS port the box reports in GET /api/https (GRPH-1664: compose forwards WEB_HTTPS_PORT to
+ * the api), or undefined when it has not reported one. `https_port` wins; otherwise the port is
+ * read off `https_url`. The host is never taken from the server: its `https_url` names the
+ * certificate's primary name, which need not be the host this page was opened on (GRPH-2098).
+ */
+export function reportedHttpsPort(
+  status: { https_port?: number | null; https_url?: string | null } | null | undefined,
+): number | undefined {
+  if (!status) return undefined;
+  if (typeof status.https_port === "number" && status.https_port > 0) return status.https_port;
+  if (status.https_url) {
+    try {
+      const u = new URL(status.https_url);
+      if (u.protocol === "https:") return u.port ? Number(u.port) : 443;
+    } catch {
+      /* not a URL: fall through to unreported */
+    }
+  }
+  return undefined;
 }
 
 /** Opens the HTTPS address from this browser. Any rejection or timeout is "unknown". */
