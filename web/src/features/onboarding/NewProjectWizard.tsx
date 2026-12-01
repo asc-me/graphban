@@ -24,7 +24,16 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useProjectCtx } from "@/features/ProjectContext";
-import { saveModelCredential } from "@/features/onboarding/QuickStartDialog";
+import {
+  HARNESS_TOKEN_PATH,
+  type HarnessId,
+  harnessChoices,
+  harnessName,
+  harnessTokenHeld,
+  saveModelCredential,
+  storeLocalHarness,
+  useHarnessOffer,
+} from "@/features/onboarding/harnessChoices";
 import { normalizeAddress } from "@/features/onboarding/quickStartProgress";
 import { PROJECT_ACCENTS, PROJECT_ACCENT_SWATCHES } from "@/features/onboarding/projectAccents";
 import { TagField, useTagField } from "@/features/onboarding/TagField";
@@ -32,8 +41,8 @@ import { type GraphicSpec, HeroDrawing, LogoMark, prefersReducedMotion, WizardKe
 import { api } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { projectFill } from "@/lib/projectFill";
-import { keys, useConfirmSetup, useHarnessOffer } from "@/lib/queries";
-import type { HarnessOffer, ProjectPattern } from "@/lib/types";
+import { keys, useConfirmSetup } from "@/lib/queries";
+import type { ProjectPattern } from "@/lib/types";
 
 export { PROJECT_ACCENTS, PROJECT_ACCENT_SWATCHES, radioArrows };
 
@@ -47,8 +56,8 @@ const STEP_LABEL: Record<Step, string> = {
   review: "Review",
 };
 type BaseModel = "offline" | "ollama" | "claude";
-/** A harness choice is `harness:<name>`, `<name>` being the offer's harness (`claude`, `grok`). */
-type Model = BaseModel | `harness:${string}`;
+/** A harness choice is `harness:<name>` (see `harnessChoices.ts`). */
+type Model = BaseModel | HarnessId;
 type ModelChoice = { id: Model; title: string; sub: string; desc: string; disabled?: boolean; reason?: string; command?: string };
 const MODELS: { id: BaseModel; title: string; sub: string; desc: string }[] = [
   { id: "offline", title: "Offline", sub: "stub", desc: "Runs as is. Chat is canned and nothing gets graded." },
@@ -60,24 +69,6 @@ const MODEL_LABEL: Record<BaseModel, string> = {
   ollama: "Local · Ollama",
   claude: "Cloud · Claude",
 };
-
-const HARNESS_PREFIX = "harness:";
-/** Where `gban harness install` stores the bridge token (`gban.harness.state_path`). */
-const HARNESS_TOKEN_PATH = "~/.graphban/harness.json";
-const harnessName = (m: Model) => (m.startsWith(HARNESS_PREFIX) ? m.slice(HARNESS_PREFIX.length) : "");
-
-/** One choice per offered harness, after the base three. Only an `available` one selects. */
-export function harnessChoices(offers: HarnessOffer[] | undefined): ModelChoice[] {
-  return (offers ?? []).map((h) => ({
-    id: `${HARNESS_PREFIX}${h.name}` as Model,
-    title: "Local",
-    sub: h.label,
-    desc: h.available ? `${h.label} on this machine, through its harness bridge. No API key.` : `${h.label} is installed but can’t answer yet.`,
-    disabled: !h.available,
-    reason: h.available ? undefined : h.detail || h.state.replace(/_/g, " "),
-    command: h.available ? undefined : h.command || undefined,
-  }));
-}
 
 function modelLabel(m: Model, choices: ModelChoice[]): string {
   if (!harnessName(m)) return MODEL_LABEL[m as BaseModel];
@@ -288,7 +279,7 @@ export function NewProjectWizard({
   const choices: ModelChoice[] = React.useMemo(() => [...MODELS, ...harnessChoices(harnessOffer.data)], [harnessOffer.data]);
   const selectable = choices.filter((c) => !c.disabled).map((c) => c.id);
   // The server holds the bridge token from `gban`'s report (GRPH-2084): no paste needed.
-  const tokenHeld = (m: Model) => !!harnessOffer.data?.find((h) => h.name === harnessName(m))?.token_held;
+  const tokenHeld = (m: Model) => harnessTokenHeld(harnessOffer.data, m);
   const modelOk =
     model === "offline" ||
     (harnessName(model)
@@ -335,16 +326,8 @@ export function NewProjectWizard({
         setLineMade(true);
       }
       failedAt = "followup";
-      if (harnessName(model) && tokenHeld(model)) {
-        await api.useHarness(id, harnessName(model));
-      } else if (harnessName(model)) {
-        const sub = choices.find((c) => c.id === model)?.sub ?? harnessName(model);
-        await saveModelCredential(id, "local_harness", {
-          model: harnessName(model),
-          label: `${sub} (local harness)`,
-          api_key: bridgeToken.trim(),
-        });
-      } else if (model === "ollama") await saveModelCredential(id, "ollama", { base_url: normalizeAddress(ollamaUrl) });
+      if (harnessName(model)) await storeLocalHarness(id, model, harnessOffer.data, bridgeToken);
+      else if (model === "ollama") await saveModelCredential(id, "ollama", { base_url: normalizeAddress(ollamaUrl) });
       else if (model === "claude") await saveModelCredential(id, "anthropic", { api_key: claudeKey.trim() });
       else await confirm.mutateAsync({ projectId: id, body: { decision: "offline" } });
       await qc.invalidateQueries({ queryKey: keys.projects });
