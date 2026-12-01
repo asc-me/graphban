@@ -3509,6 +3509,33 @@ class BenchBaseline(Base):
     posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class BenchRequest(Base):
+    """A person's request that the line's drain benchmark every available harness (GRPH-P108 D1).
+
+    At most one open (`queued` or `running`) request per project. The drain claims it as a lease
+    and records per-pair progress on `pairs`; a lapsed lease returns it to `queued`.
+    """
+
+    __tablename__ = "bench_requests"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    requested_by: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    suite: Mapped[str] = mapped_column(String(32), default="all")
+    #: queued | running | done | failed | cancelled
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)
+    claimed_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: `[{vendor, model, state, baseline_id, failure, skip_reason}]`; state is pending, running,
+    #: done, failed or skipped.
+    pairs: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    #: Set only when `failed`: why the drain could not start.
+    failure: Mapped[str] = mapped_column(Text, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class BenchSuite(Base):
     """The repo suite's version counter for one project (GRPH-P98 §3, GRPH-1857).
 
