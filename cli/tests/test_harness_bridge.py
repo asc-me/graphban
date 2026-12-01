@@ -216,7 +216,8 @@ def test_serve_on_an_empty_home_mints_a_private_token_and_starts(home, monkeypat
     assert code == 0
     token = harness.stored_token()
     assert token.startswith("gbh_")
-    assert stat.S_IMODE(os.stat(harness.state_path()).st_mode) == 0o600
+    if os.name != "nt":  # POSIX modes mean nothing on Windows (it reports 0o666)
+        assert stat.S_IMODE(os.stat(harness.state_path()).st_mode) == 0o600
     line = out.getvalue()
     assert str(harness.state_path()) in line and "minted" in line
     assert token not in line and token not in err.getvalue()
