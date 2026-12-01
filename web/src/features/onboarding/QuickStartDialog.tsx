@@ -574,7 +574,7 @@ function SectionsPanel({
                     type="button"
                     data-section={s}
                     data-status={marks[s].status}
-                    className="flex items-center gap-1.5 rounded-md border border-line-2 px-2 py-1 text-[12px] hover:bg-surface-2"
+                    className="flex items-center gap-1.5 rounded-md border border-control px-2 py-1 text-[12px] hover:bg-surface-2"
                     onClick={() => onOpen(s)}
                   >
                     <span className={g.cls} aria-hidden>
