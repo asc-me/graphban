@@ -24,6 +24,16 @@ import { ConceptsPanel, conceptCaption } from "@/features/onboarding/ConceptsPan
 import { InviteeLinkCard } from "@/features/onboarding/InviteeLinkCard";
 import { StartupPromptRows } from "@/features/onboarding/StartupPrompts";
 import { TagField, useTagField } from "@/features/onboarding/TagField";
+import {
+  HARNESS_TOKEN_PATH,
+  type HarnessId,
+  harnessChoices,
+  harnessName,
+  harnessTokenHeld,
+  saveModelCredential,
+  storeLocalHarness,
+  useHarnessOffer,
+} from "@/features/onboarding/harnessChoices";
 import { postureView, type PostureWarning } from "@/features/onboarding/posture";
 import { PROJECT_ACCENTS } from "@/features/onboarding/projectAccents";
 import { api } from "@/lib/api";
@@ -56,7 +66,8 @@ import {
 } from "./quickStartProgress";
 
 type Where = "this_computer" | "dedicated_server";
-type ModelChoice = "offline" | "ollama" | "claude";
+/** The three base choices, plus one per harness this server detects (GRPH-2096). */
+type ModelChoice = "offline" | "ollama" | "claude" | HarnessId;
 type Screen = QsStep | "finish" | "welcome" | "sections" | "concepts" | "prompts";
 
 /** Guides Help can open the dialog on directly (GRPH-1512). */
@@ -92,21 +103,6 @@ const GLYPH: Record<SetupStatus, { g: string; word: string; cls: string }> = {
   pending: { g: "◌", word: "pending", cls: "text-muted" },
   unknown: { g: "?", word: "unknown", cls: "text-faint" },
 };
-
-/** Store a provider credential and point the project at it. Shared with the New project wizard. */
-export async function saveModelCredential(
-  projectId: string,
-  kind: "ollama" | "anthropic" | "local_harness",
-  body: { base_url?: string; api_key?: string; model?: string; label?: string },
-) {
-  const created = await api.createCredential(projectId, {
-    kind,
-    label: kind === "ollama" ? "Ollama (quick start)" : kind === "anthropic" ? "Claude (quick start)" : "Local harness",
-    ...body,
-  });
-  await api.setProjectCredential(projectId, { credential_id: created.id });
-  return created;
-}
 
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -276,6 +272,8 @@ export function QuickStartDialog({
               offline={!!qs.setup?.offline}
               credentials={qs.credentials}
               where={pendingWhere?.where ?? storedWhere(qs.setup?.steps.find((s) => s.step === 0)) ?? "this_computer"}
+              hosted={hosted}
+              onConnect={() => go("connect")}
               onDone={advance}
               onBack={back}
               onFinishLater={onFinishLater}
@@ -293,6 +291,9 @@ export function QuickStartDialog({
               route={route}
               onRoute={setRoute}
             >
+              {!hosted && (storedWhere(whereStep) ?? pendingWhere?.where ?? "this_computer") === "this_computer" && (
+                <HarnessReturn modelDone={qs.marks.model.status === "done"} onModel={() => go("model")} />
+              )}
               <Advanced>
                 <Hint lead="Key scope.">This key is pinned to this project. Mint a global key under Settings → Keys.</Hint>
                 <Hint lead="Tool tiers.">The key sees the core tools; add tiers (fleet, prd) when you set up delegation.</Hint>
@@ -675,6 +676,9 @@ function Choice({
   onChange,
   title,
   sub,
+  disabled,
+  describedBy,
+  testId,
   children,
 }: {
   name: string;
@@ -683,12 +687,18 @@ function Choice({
   onChange: (v: string) => void;
   title: string;
   sub?: string;
+  /** Shown but not selectable (an installed harness that can't answer yet). */
+  disabled?: boolean;
+  describedBy?: string;
+  testId?: string;
   children?: React.ReactNode;
 }) {
   return (
     <label
+      data-testid={testId}
       className={cn(
-        "flex cursor-pointer gap-2.5 rounded-[10px] border p-3 transition-colors",
+        "flex gap-2.5 rounded-[10px] border p-3 transition-colors",
+        disabled ? "cursor-not-allowed opacity-70" : "cursor-pointer",
         checked ? "border-accent bg-[rgba(198,242,78,0.05)]" : "border-line-2 bg-surface-2",
       )}
     >
@@ -697,6 +707,8 @@ function Choice({
         name={name}
         value={value}
         checked={checked}
+        disabled={disabled}
+        aria-describedby={describedBy}
         onChange={() => onChange(value)}
         className="mt-0.5 accent-[#c6f24e] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
       />
@@ -1128,11 +1140,31 @@ function ProjectStep({
 
 // ── ② Model ────────────────────────────────────────────────────────────────────────────
 
+/**
+ * On ③, once `gban setup` has reported a harness this server can use and ② is not done yet,
+ * one line names it and leads back to ② (GRPH-2096, P106 Detection).
+ */
+function HarnessReturn({ modelDone, onModel }: { modelDone: boolean; onModel: () => void }) {
+  const offer = useHarnessOffer(!modelDone);
+  const ready = (offer.data ?? []).filter((h) => h.available);
+  if (modelDone || ready.length === 0) return null;
+  return (
+    <p data-testid="qs-harness-return" className="mt-3 text-[12px] text-muted">
+      {ready.map((h) => h.label).join(" and ")} on this computer can answer now.{" "}
+      <button type="button" className="text-accent underline underline-offset-2" onClick={onModel}>
+        Back to ② Model to pick it
+      </button>
+    </p>
+  );
+}
+
 function ModelStep({
   projectId,
   offline,
   credentials,
   where,
+  hosted,
+  onConnect,
   onDone,
   onBack,
   onFinishLater,
@@ -1141,6 +1173,9 @@ function ModelStep({
   offline: boolean;
   credentials: Credential[];
   where: Where;
+  hosted: boolean;
+  /** Jump to ③, where `gban setup` reports this computer's harnesses. */
+  onConnect: () => void;
   onDone: () => void;
   onBack: () => void;
   onFinishLater: () => void;
@@ -1149,9 +1184,23 @@ function ModelStep({
   const confirm = useConfirmSetup();
   const serving = servingChat(credentials, projectId);
   const posture = useInstancePosture();
+  // Harnesses this server detects on its own host; a failed read offers none (P106 D1).
+  const harnessOffer = useHarnessOffer(true);
+  const harnesses = React.useMemo(() => harnessChoices(harnessOffer.data), [harnessOffer.data]);
+  const servingHarness: ModelChoice | null =
+    serving?.kind === "local_harness" && serving.model ? (`harness:${serving.model}` as HarnessId) : null;
+  // A harness is never preselected unless it is already what serves this project.
   const [choice, setChoice] = React.useState<ModelChoice>(
-    offline ? "offline" : serving?.kind === "ollama" ? "ollama" : serving?.kind === "anthropic" ? "claude" : "offline",
+    offline
+      ? "offline"
+      : serving?.kind === "ollama"
+        ? "ollama"
+        : serving?.kind === "anthropic"
+          ? "claude"
+          : (servingHarness ?? "offline"),
   );
+  // A local_harness credential's key IS the bridge token; only asked for when the server lacks it.
+  const [bridgeToken, setBridgeToken] = React.useState("");
   const [ollamaUrl, setOllamaUrl] = React.useState(where === "this_computer" ? "http://host.docker.internal:11434" : "");
   const [claudeKey, setClaudeKey] = React.useState("");
   const [result, setResult] = React.useState<{ status: SetupStatus; text: string } | null>(null);
@@ -1195,6 +1244,29 @@ function ModelStep({
 
   async function next() {
     setError("");
+    if (harnessName(choice) && choice !== servingHarness) {
+      const picked = harnesses.find((h) => h.id === choice);
+      if (!picked || picked.disabled) {
+        setError(`${picked?.sub ?? harnessName(choice)} can’t answer yet. Pick another model or fix it first.`);
+        return;
+      }
+      if (!harnessTokenHeld(harnessOffer.data, choice) && !bridgeToken.trim()) {
+        setError("Paste the bridge token first.");
+        return;
+      }
+      setBusy(true);
+      try {
+        await storeLocalHarness(projectId, choice, harnessOffer.data, bridgeToken);
+        await qc.invalidateQueries({ queryKey: ["credentials", projectId] });
+      } catch (e) {
+        setError(`Could not store ${picked.sub}: ${errText(e)}`);
+        return;
+      } finally {
+        setBusy(false);
+      }
+      onDone();
+      return;
+    }
     if (choice === "offline" && !offline) {
       try {
         // A recorded decision, not an unset default.
@@ -1223,7 +1295,69 @@ function ModelStep({
         <Choice name="qs-model" value="claude" checked={choice === "claude"} onChange={pick} title="Cloud" sub="Claude">
           <span className="mt-1 block text-[11.5px] text-faint">Your Anthropic API key.</span>
         </Choice>
+        {harnesses.map((h) => {
+          const whyId = `qs-model-${harnessName(h.id)}-why`;
+          return (
+            <Choice
+              key={h.id}
+              name="qs-model"
+              value={h.id}
+              checked={choice === h.id}
+              onChange={pick}
+              title={h.title}
+              sub={h.sub}
+              disabled={h.disabled}
+              describedBy={h.disabled ? whyId : undefined}
+              testId={`qs-model-${h.id}`}
+            >
+              <span className="mt-1 block text-[11.5px] text-faint">{h.desc}</span>
+              {h.disabled && (
+                <span id={whyId} className="mt-1 block text-[11.5px] text-st-review">
+                  {h.reason}
+                  {h.command && (
+                    <>
+                      {" · run "}
+                      <code className="rounded bg-bg px-1 font-mono text-small text-fg-2">{h.command}</code>
+                    </>
+                  )}
+                </span>
+              )}
+            </Choice>
+          );
+        })}
       </fieldset>
+
+      {where === "this_computer" && !hosted && harnesses.length === 0 && (
+        <p data-testid="qs-harness-note" className="mt-2 text-[11.5px] text-faint">
+          Claude Code or Grok on this computer appear here after <code className="font-mono">gban setup</code> (step ③) with
+          the harness bridge running.{" "}
+          <button type="button" className="text-accent underline underline-offset-2" onClick={onConnect}>
+            Go to ③
+          </button>
+          , then come back here.
+        </p>
+      )}
+
+      {!!harnessName(choice) && !harnessTokenHeld(harnessOffer.data, choice) && choice !== servingHarness && (
+        <div className="mt-3">
+          <label htmlFor="qs-bridge-token" className="mb-1.5 block font-mono text-[10px] uppercase tracking-wide text-faint">
+            Bridge token
+          </label>
+          <Input
+            id="qs-bridge-token"
+            type="password"
+            autoComplete="off"
+            value={bridgeToken}
+            onChange={(e) => setBridgeToken(e.target.value)}
+            placeholder="gbh_…"
+            spellCheck={false}
+          />
+          <p className="mt-1.5 text-[11.5px] text-faint">
+            The <code className="font-mono">token</code> in <code className="font-mono">{HARNESS_TOKEN_PATH}</code> on this host,
+            minted by <code className="font-mono">gban harness install</code>. Graphban never reads the harness&apos;s own sign-in.
+          </p>
+        </div>
+      )}
 
       {choice === "ollama" && (
         <div className="mt-3">
