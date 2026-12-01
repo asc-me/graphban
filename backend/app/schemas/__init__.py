@@ -16,6 +16,7 @@ from app.services import tool_tiers as tool_tiers_svc
 from app.services import items as items_svc
 from app.services import preferences as prefs_svc
 from app.services import projects as projects_svc
+from app.security.emails import check_new_account_email
 
 
 class ORMModel(BaseModel):
@@ -66,6 +67,12 @@ class RegisterIn(BaseModel):
     # Hosted onboarding (AL-74b): a valid org-invite token lets a user sign up even
     # when open self-serve registration is closed, and auto-joins them to the org.
     invite_token: str | None = None
+
+    # A new account email must be able to receive mail (GRPH-2102). Input schemas only:
+    # LoginIn and every *Out keep plain EmailStr so an existing account still signs in.
+    # `before` so it runs ahead of EmailStr: email-validator refuses .test/.invalid/
+    # .localhost with a message that does not name the domain, and this one does.
+    _email_receivable = field_validator("email", mode="before")(check_new_account_email)
 
     @field_validator("password")
     @classmethod
@@ -366,6 +373,9 @@ class InviteCreate(BaseModel):
     email: EmailStr
     role: str = "member"  # admin | member (owner is never invitable)
 
+    # The invitee will register with this address, so it is a new account email too.
+    _email_receivable = field_validator("email", mode="before")(check_new_account_email)
+
 
 class InviteOut(ORMModel):
     id: str
@@ -397,6 +407,8 @@ class MyInviteOut(BaseModel):
 class PlatformInviteCreate(BaseModel):
     email: EmailStr
     plan: str | None = None  # optional preset, e.g. seed a design partner onto `team`
+
+    _email_receivable = field_validator("email", mode="before")(check_new_account_email)
 
 
 # ---- Additional-org requests (hosted-only, AL-92) ----

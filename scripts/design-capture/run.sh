@@ -23,8 +23,10 @@ trap cleanup EXIT
 
 api() {  # port db extra-env…
   local port=$1 db=$2; shift 2
-  # exec: the recorded pid must be the server itself, or cleanup kills only a subshell and leaks it
-  (cd "$REPO/backend" && exec env DATABASE_URL="sqlite:///$DC_WORK/$db" SEED_ON_START=true JWT_SECRET="$SECRET" "$@" \
+  # exec: the recorded pid must be the server itself, or cleanup kills only a subshell and leaks it.
+  # ALLOW_PLACEHOLDER_EMAILS: the demo users below sign up on @example.com, which sign-up refuses by default.
+  (cd "$REPO/backend" && exec env DATABASE_URL="sqlite:///$DC_WORK/$db" SEED_ON_START=true JWT_SECRET="$SECRET" \
+    ALLOW_PLACEHOLDER_EMAILS=true "$@" \
     "$PY" -m uvicorn app.main:app --port "$port" >"$DC_WORK/api-$port.log" 2>&1) & pids+=($!)
 }
 web() {  # port api-port

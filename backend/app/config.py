@@ -60,6 +60,16 @@ class Settings(BaseSettings):
     #   closed      — no signup at all, invite or not
     signup_mode: str = "open"
 
+    # Placeholder email domains (GRPH-2102). A NEW account email — sign-up, an org or
+    # platform invite — is refused when its domain is reserved for documentation or
+    # testing (example.com/.net/.org and subdomains; the .example, .test, .invalid and
+    # .localhost TLDs — RFC 2606 / RFC 6761), because nothing sent there is delivered and
+    # the account can never get a reset, invite or alert. True turns the check off for
+    # local demos and the test suites. Login and server-provisioned accounts
+    # (bootstrap/seed) are never checked, so an existing account on such a domain still
+    # signs in.
+    allow_placeholder_emails: bool = False
+
     # bcrypt work factor for NEW password hashes. 12 is bcrypt's own default and what every
     # deployment keeps; a stored hash carries its cost, so lowering this never weakens an
     # existing hash. The test suite runs at 4 (bcrypt's minimum): at 12 one login check is
