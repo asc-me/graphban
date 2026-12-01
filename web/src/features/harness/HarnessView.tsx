@@ -12,8 +12,8 @@ import { SurfaceReport } from "@/features/harness/Surface";
 import { accentMap, pairKey } from "@/features/harness/look";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { cn } from "@/lib/cn";
-import { useFleet, useHarness, useHarnessCards, useHarnessGuidance } from "@/lib/queries";
-import type { HarnessReport, HarnessReviewCell } from "@/lib/types";
+import { useBenchRequest, useCreateBenchRequest, useFleet, useHarness, useHarnessCards, useHarnessGuidance } from "@/lib/queries";
+import type { BenchPair, BenchRequest, HarnessReport, HarnessReviewCell } from "@/lib/types";
 
 type TabId = "performance" | "guidance" | "changes" | "capacity";
 
@@ -140,6 +140,7 @@ export function HarnessView() {
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-12 pt-[18px]">
+        {tab === "performance" && <BenchPanel projectId={activeId} />}
         {tab === "performance" && (
           <PerformanceTab
             data={data}
@@ -278,6 +279,66 @@ function ReviewQuality({ cells, floor }: { cells: HarnessReviewCell[]; floor: nu
           </div>
         ))}
       </div>
+    </section>
+  );
+}
+
+const BENCH_OPEN = new Set(["queued", "running"]);
+
+function pairLine(p: BenchPair): string {
+  const name = `${p.vendor}:${p.model}`;
+  if (p.state === "done") return `${name} — baseline ${p.baseline_id ?? "recorded"}`;
+  if (p.state === "failed") return `${name} — failed: ${p.failure || "no reason given"}`;
+  if (p.state === "skipped") return `${name} — skipped: ${p.skip_reason || "no reason given"}`;
+  if (p.state === "running") return `${name} — running`;
+  return `${name} — pending`;
+}
+
+function benchHeadline(r: BenchRequest): string {
+  if (r.status === "queued") return "Waiting for the line to be idle.";
+  if (r.status === "running") {
+    return r.current ? `Running ${r.current.vendor}:${r.current.model}.` : "Running.";
+  }
+  if (r.status === "failed") return `Failed: ${r.failure || "no reason given"}`;
+  if (r.status === "cancelled") return "Cancelled.";
+  return "Done.";
+}
+
+/** GRPH-P108 S3: the Benchmark harnesses button and the open or latest request beside it. */
+function BenchPanel({ projectId }: { projectId: string }) {
+  const { data } = useBenchRequest(projectId);
+  const create = useCreateBenchRequest(projectId);
+  const req = data?.request ?? null;
+  const open = !!req && BENCH_OPEN.has(req.status);
+  return (
+    <section className="mb-3 flex flex-wrap items-start gap-4 rounded-[12px] border border-line-2 bg-surface px-4 py-3" data-testid="bench-panel">
+      <button
+        type="button"
+        data-testid="bench-button"
+        disabled={open || create.isPending}
+        onClick={() => create.mutate()}
+        className="h-[30px] rounded-[8px] border border-control bg-surface-2 px-3 text-[12px] disabled:opacity-50"
+      >
+        Benchmark harnesses
+      </button>
+      {create.isError && (
+        <span className="text-[12px] text-faint" data-testid="bench-error">The request was not created.</span>
+      )}
+      {req && (
+        <div className="flex min-w-0 flex-1 flex-col gap-1 text-[12px]" data-testid="bench-request" data-status={req.status}>
+          <div className="text-fg" data-testid="bench-status">
+            <span className="font-mono">{req.status}</span> — {benchHeadline(req)}
+            {req.finished_at && <span className="ml-2 text-faint">finished {req.finished_at}</span>}
+          </div>
+          {req.pairs.length > 0 && (
+            <ul className="flex flex-col font-mono text-small text-muted">
+              {req.pairs.map((p) => (
+                <li key={`${p.vendor}:${p.model}`} data-testid="bench-pair" data-state={p.state}>{pairLine(p)}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
     </section>
   );
 }
