@@ -8,7 +8,8 @@
  *  - single   — repo / review / maintenance: a hub on the left feeding one target tile.
  *               `lit` once there is something real to connect (a valid remote, a created
  *               project, a maintenance line).
- *  - fan      — model: the hub fans out to OFFLINE / OLLAMA / CLAUDE, the chosen one drawn.
+ *  - fan      — model: the hub fans out to OFFLINE / OLLAMA / CLAUDE, the chosen one drawn
+ *               (lit and still under reduced motion).
  *  - broken   — the line amber, dashed, stalled halfway. A failed create, or fixes with no
  *               maintenance line (GRPH-1749).
  *
@@ -72,7 +73,7 @@ export function prefersReducedMotion(): boolean {
 
 export function LogoMark({ size = 18, color = C.accent }: { size?: number; color?: string }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" data-testid="logo-mark">
       <GbGlyphPaths color={color} />
     </svg>
   );
@@ -191,6 +192,9 @@ export function HeroDrawing({ spec, still }: { spec: GraphicSpec; still: boolean
         );
       } else if (lit) {
         kids.push(<path key={`lit${i}`} data-lit="" d={d} fill="none" stroke={C.accent} strokeWidth={1.6} strokeLinecap="round" />);
+      } else if (still && sel !== undefined && sel === i) {
+        // A still frame keeps the chosen branch lit: the choice reads without the motion.
+        kids.push(<path key={`sel${i}`} data-lit="" d={d} fill="none" stroke={C.accent} strokeWidth={1.6} strokeLinecap="round" />);
       } else if (active && !still) {
         // Under reduced motion the travelling stroke and its rider are dropped: their resting
         // frame is invisible anyway (dashoffset 1, opacity 0).

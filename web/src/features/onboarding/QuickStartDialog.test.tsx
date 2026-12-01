@@ -231,7 +231,7 @@ describe("who lands in the dialog", () => {
     renderFrame();
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Quick start")).toBeInTheDocument();
-    expect(within(dialog).getByRole("heading", { name: "Welcome to Graphban" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("heading", { name: "Welcome to Graphban." })).toBeInTheDocument();
   });
 
   it("a backfilled user does not: no dialog and no chip", async () => {
@@ -297,8 +297,8 @@ describe("every mark comes from GET …/setup", () => {
     const chip = await screen.findByRole("button", { name: /Finish setup/ });
     expect(chip).toHaveTextContent("Finish setup 0/4");
     await user.click(chip);
-    expect(await screen.findByRole("heading", { name: "Sections" })).toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "Welcome to Graphban" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Where do you want to start?" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Welcome to Graphban." })).not.toBeInTheDocument();
   });
 
   it("the DOM never holds two project-name inputs, and a project made in the dialog records the workspace confirmation", async () => {
@@ -364,8 +364,10 @@ describe("every mark comes from GET …/setup", () => {
     srv.projects = [CORE];
     srv.statuses = { 0: "done", 1: "unknown", 2: "unknown" };
     srv.reasons = { 1: "could not check: OperationalError", 2: "could not check: Timeout" };
+    const user = userEvent.setup();
     renderFrame();
-    await screen.findByRole("dialog");
+    // Welcome and Sections carry no step strip; a step screen does.
+    await enter(user, "where");
     await waitFor(() => expect(railItem("project").dataset.status).toBe("unknown"));
     expect(within(railItem("project")).queryByText("✓")).not.toBeInTheDocument();
     expect(within(railItem("project")).getByText("?")).toBeInTheDocument();
@@ -852,10 +854,11 @@ describe("step ① posture check (GRPH-1365)", () => {
   });
 });
 
-describe("two-pane hero (GRPH-1509)", () => {
+describe("two-pane hero (GRPH-1509, GRPH-2099)", () => {
   const all = stepsFor(false);
   const marksOf = (status: SetupStatus) =>
     Object.fromEntries(all.map((s) => [s, { status }])) as Parameters<typeof Hero>[0]["marks"];
+  const animated = (el: HTMLElement) => [...el.querySelectorAll<SVGElement>("*")].filter((n) => !!n.style.animation);
 
   for (const step of all) {
     for (const status of ["done", "pending", "unknown"] as const) {
@@ -867,19 +870,116 @@ describe("two-pane hero (GRPH-1509)", () => {
         // Flow only for a pending step that is waiting on something live; never done/unknown.
         const live = status === "pending" && (step === "connect" || step === "first_job");
         expect(hero.getAttribute("data-flowing")).toBe(live ? "true" : "false");
-        expect(hero.querySelector(".qs-hero-flow") !== null).toBe(live);
-        // No amber anywhere in the hero.
-        expect(hero.innerHTML.toLowerCase()).not.toMatch(/e0b34a|amber/);
+        expect(animated(hero).length > 0).toBe(live);
       });
     }
   }
 
-  it("the dialog is 960px with the hero beside the steps", async () => {
+  for (const screenName of ["welcome", "sections", "where", "project", "model", "connect", "first_job"] as const) {
+    it(`${screenName} draws the wizard graphic and the logo, not the old arc`, () => {
+      const { getByTestId } = render(<Hero steps={all} marks={marksOf("pending")} screen={screenName} />);
+      const hero = getByTestId("qs-hero");
+      expect(within(hero).getByTestId("pw-hero")).toBeInTheDocument();
+      expect(within(hero).getByTestId("logo-mark")).toBeInTheDocument();
+      expect(hero).toHaveTextContent("Graphban");
+      expect(hero.innerHTML).not.toContain("M10 100 C 90 100");
+    });
+  }
+
+  it("the hero's caption names the step and the choice", () => {
+    const { getByTestId, rerender } = render(<Hero steps={all} marks={marksOf("pending")} screen="welcome" />);
+    expect(getByTestId("qs-caption")).toHaveTextContent("WELCOME");
+    rerender(<Hero steps={all} marks={marksOf("pending")} screen="sections" />);
+    for (const l of ["SETUP", "CONCEPTS", "LAYOUT"]) expect(within(getByTestId("pw-hero")).getByText(l)).toBeInTheDocument();
+    rerender(<Hero steps={all} marks={marksOf("pending")} screen="where" where="this_computer" />);
+    expect(getByTestId("qs-caption")).toHaveTextContent("WHERE · THIS COMPUTER");
+  });
+
+  it("under prefers-reduced-motion no hero element carries an animation", () => {
+    // jsdom has no matchMedia; this one answers "reduce" for the reduced-motion query.
+    const had = window.matchMedia;
+    window.matchMedia = ((q: string) =>
+      ({ matches: q.includes("reduce"), media: q, addEventListener: vi.fn(), removeEventListener: vi.fn() }) as unknown as MediaQueryList);
+    try {
+      for (const screenName of ["connect", "first_job", "where", "model", "welcome"] as const) {
+        const { getByTestId, unmount } = render(<Hero steps={all} marks={marksOf("pending")} screen={screenName} />);
+        expect(animated(getByTestId("qs-hero"))).toEqual([]);
+        expect(getByTestId("qs-hero").getAttribute("data-flowing")).toBe("false");
+        unmount();
+      }
+    } finally {
+      window.matchMedia = had;
+    }
+  });
+
+  it("the dialog is a fixed-height 960px frame with the hero beside the steps", async () => {
     renderFrame();
     const dialog = await screen.findByRole("dialog");
     expect(dialog.className).toContain("max-w-[960px]");
+    expect(dialog.className).toContain("h-[min(640px,92vh)]");
+    expect(dialog.className).not.toContain("max-h-[92vh]");
     expect(within(dialog).getByTestId("qs-hero")).toBeInTheDocument();
-    expect(within(dialog).getByRole("heading", { name: "Welcome to Graphban" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("heading", { name: "Welcome to Graphban." })).toBeInTheDocument();
+  });
+
+  it("on Where, Project and Model the footer is the pinned bar outside the scrolling body", async () => {
+    srv.projects = [CORE];
+    srv.statuses = { 0: "done", 1: "done" };
+    srv.details = { 0: "this_computer" };
+    const user = userEvent.setup();
+    renderFrame();
+    await enter(user, "where");
+    for (const heading of ["Where is Graphban running?", "Confirm your project", "Pick a model"]) {
+      await screen.findByRole("heading", { name: heading });
+      const body = screen.getByTestId("qs-body");
+      const footer = screen.getByTestId("qs-footer");
+      expect(body.className).toContain("overflow-y-auto");
+      expect(body.contains(footer)).toBe(false);
+      expect(footer.parentElement).toBe(body.parentElement);
+      const next = within(footer).getByRole("button", { name: "Next →" });
+      expect(within(footer).getByRole("button", { name: "← Back" })).toBeInTheDocument();
+      expect(within(body).queryByRole("button", { name: "Next →" })).toBeNull();
+      if (heading !== "Pick a model") await user.click(next);
+    }
+  });
+
+  it("Model with Ollama chosen fans OFFLINE / OLLAMA / CLAUDE with OLLAMA lit; Where on a server lights SERVER", async () => {
+    srv.projects = [CORE];
+    srv.statuses = { 0: "done", 1: "done" };
+    const user = userEvent.setup();
+    renderFrame();
+    await enter(user, "model");
+    await screen.findByRole("heading", { name: "Pick a model" });
+    await user.click(screen.getByRole("radio", { name: /Ollama/ }));
+    const hero = () => screen.getByTestId("pw-hero");
+    await waitFor(() => expect(screen.getByTestId("qs-caption")).toHaveTextContent("MODEL · OLLAMA"));
+    for (const l of ["OFFLINE", "OLLAMA", "CLAUDE"]) expect(within(hero()).getByText(l)).toBeInTheDocument();
+    const on = hero().querySelectorAll("[data-on]");
+    expect(on).toHaveLength(1);
+    expect(within(hero()).getByText("OLLAMA").getAttribute("fill")).toBe("var(--color-accent)");
+    expect(within(hero()).getByText("OFFLINE").getAttribute("fill")).not.toBe("var(--color-accent)");
+
+    await user.click(screen.getByRole("button", { name: "← Back" }));
+    await user.click(screen.getByRole("button", { name: "← Back" }));
+    await screen.findByRole("heading", { name: "Where is Graphban running?" });
+    await user.click(screen.getByRole("radio", { name: /On a dedicated server/ }));
+    await waitFor(() => expect(screen.getByTestId("qs-caption")).toHaveTextContent("WHERE · SERVER"));
+    expect(within(hero()).getByText("THIS COMPUTER")).toBeInTheDocument();
+    expect(within(hero()).getByText("SERVER").getAttribute("fill")).toBe("var(--color-accent)");
+  });
+
+  it("Model fans one more branch per offered harness (GRPH-2096)", async () => {
+    srv.projects = [CORE];
+    srv.statuses = { 0: "done", 1: "done" };
+    srv.harnesses = [
+      { name: "claude", label: "Claude Code", installed: true, version: "1", same_host: true, state: "available", available: true, command: "", detail: "", machine: "m", token_held: true },
+    ];
+    const user = userEvent.setup();
+    renderFrame();
+    await enter(user, "model");
+    await user.click(await waitFor(() => screen.getByTestId("qs-model-harness:claude").querySelector("input")!));
+    await waitFor(() => expect(screen.getByTestId("qs-caption")).toHaveTextContent("MODEL · CLAUDE CODE"));
+    expect(within(screen.getByTestId("pw-hero")).getByText("CLAUDE")).toBeInTheDocument();
   });
 });
 
@@ -891,23 +991,56 @@ describe("Welcome and Sections (GRPH-1510)", () => {
     srv.details = { 0: "this_computer" };
     const user = userEvent.setup();
     renderFrame();
-    expect(await screen.findByRole("heading", { name: "Welcome to Graphban" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Welcome to Graphban." })).toBeInTheDocument();
     expect(screen.getByText(/or from Help once you're done/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Get started →" }));
     const list = await screen.findByRole("list", { name: "Sections" });
     await waitFor(() => expect(list.querySelector('[data-section="where"]')).toHaveAttribute("data-status", "done"));
     expect(list.querySelector('[data-section="project"]')).toHaveAttribute("data-status", "unknown");
     expect(list.querySelector('[data-section="model"]')).toHaveAttribute("data-status", "pending");
-    expect(within(list).getByText("Tour")).toBeInTheDocument();
+    expect(within(list).getByText("Layout walkthrough")).toBeInTheDocument();
     expect(within(list).getByText("Graphban concepts")).toBeInTheDocument();
     expect(within(list).queryByText("NEW")).not.toBeInTheDocument();
+  });
+
+  it("Welcome is the design's: the WELCOME eyebrow and no step strip (GRPH-2099)", async () => {
+    srv.projects = [CORE];
+    renderFrame();
+    await screen.findByRole("heading", { name: "Welcome to Graphban." });
+    expect(screen.getByText("WELCOME")).toBeInTheDocument();
+    expect(screen.getByText(/Three short sections get you running/)).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Setup steps" })).not.toBeInTheDocument();
+    const footer = screen.getByTestId("qs-footer");
+    expect(within(footer).getByRole("button", { name: "Finish later" })).toBeInTheDocument();
+    expect(within(footer).getByRole("button", { name: "Get started →" })).toBeInTheDocument();
+  });
+
+  it("Sections is three numbered cards, and Start initial setup opens the first unfinished step (GRPH-2099)", async () => {
+    srv.projects = [CORE];
+    srv.onboarding = { quickstart_dismissed_at: "2026-11-01T00:00:00Z" };
+    srv.statuses = { 0: "done", 1: "done" };
+    srv.details = { 0: "this_computer" };
+    const user = userEvent.setup();
+    renderFrame();
+    await user.click(await screen.findByRole("button", { name: /Finish setup/ }));
+    const list = await screen.findByRole("list", { name: "Sections" });
+    expect(screen.queryByRole("list", { name: "Setup steps" })).not.toBeInTheDocument();
+    const cards = [...list.children] as HTMLElement[];
+    expect(cards).toHaveLength(3);
+    expect(cards[0]).toHaveTextContent(/^1Initial setup/);
+    await waitFor(() => expect(cards[0]).toHaveTextContent("1 OF 4 DONE")); // ⓪ is not counted, as on the chip
+    expect(cards[1]).toHaveTextContent(/^2Graphban concepts.*6 CONCEPTS$/);
+    expect(cards[2]).toHaveTextContent(/^3Layout walkthrough.*~2 MIN$/);
+    await user.click(screen.getByRole("button", { name: "Start initial setup →" }));
+    expect(await screen.findByRole("heading", { name: "Pick a model" })).toBeInTheDocument();
+    expect(railItem("model")).toHaveAttribute("aria-current", "step");
   });
 
   it("with zero projects, Get started opens Sections in the same dialog (GRPH-1542)", async () => {
     srv.projects = [];
     const user = userEvent.setup();
     renderFrame();
-    await screen.findByRole("heading", { name: "Welcome to Graphban" });
+    await screen.findByRole("heading", { name: "Welcome to Graphban." });
     await user.click(screen.getByRole("button", { name: "Get started →" }));
     expect(await screen.findByRole("list", { name: "Sections" })).toBeInTheDocument();
     expect(screen.getByRole("dialog")).toBeInTheDocument();
@@ -917,11 +1050,11 @@ describe("Welcome and Sections (GRPH-1510)", () => {
     srv.projects = [];
     const user = userEvent.setup();
     renderFrame();
-    await screen.findByRole("heading", { name: "Welcome to Graphban" });
+    await screen.findByRole("heading", { name: "Welcome to Graphban." });
     await user.click(screen.getByRole("button", { name: "Finish later" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     await user.click(screen.getByRole("button", { name: "Create your project" }));
-    expect(await screen.findByRole("heading", { name: "Sections" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Where do you want to start?" })).toBeInTheDocument();
   });
 
   it("the setup chip reopens on Sections, not Welcome", async () => {
@@ -930,19 +1063,19 @@ describe("Welcome and Sections (GRPH-1510)", () => {
     const user = userEvent.setup();
     renderFrame();
     await user.click(await screen.findByRole("button", { name: /Finish setup/ }));
-    expect(await screen.findByRole("heading", { name: "Sections" })).toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "Welcome to Graphban" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Where do you want to start?" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Welcome to Graphban." })).not.toBeInTheDocument();
   });
 
   it("closing from Welcome and reopening from the chip lands on Sections", async () => {
     srv.projects = [CORE];
     const user = userEvent.setup();
     renderFrame();
-    await screen.findByRole("heading", { name: "Welcome to Graphban" });
+    await screen.findByRole("heading", { name: "Welcome to Graphban." });
     await user.click(screen.getByRole("button", { name: "Finish later" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     await user.click(await screen.findByRole("button", { name: /Finish setup/ }));
-    expect(await screen.findByRole("heading", { name: "Sections" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Where do you want to start?" })).toBeInTheDocument();
   });
 
   it("Tour closes the dialog and starts the app tour at stop 1", async () => {
@@ -951,9 +1084,9 @@ describe("Welcome and Sections (GRPH-1510)", () => {
     const user = userEvent.setup();
     renderFrame();
     await user.click(await screen.findByRole("button", { name: /Finish setup/ }));
-    await screen.findByRole("heading", { name: "Sections" });
+    await screen.findByRole("heading", { name: "Where do you want to start?" });
     await user.click(document.querySelector('[data-section="tour"]') as HTMLElement);
-    await waitFor(() => expect(screen.queryByRole("heading", { name: "Sections" })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Where do you want to start?" })).not.toBeInTheDocument());
     expect(await screen.findByTestId("app-tour")).toHaveTextContent("Stop 1 / 8");
   });
 });
@@ -969,7 +1102,7 @@ describe("Graphban concepts (GRPH-1511)", () => {
     const user = userEvent.setup();
     renderFrame();
     await user.click(await screen.findByRole("button", { name: /Finish setup/ }));
-    await screen.findByRole("heading", { name: "Sections" });
+    await screen.findByRole("heading", { name: "Where do you want to start?" });
     await user.click(document.querySelector('[data-section="concepts"]') as HTMLElement);
 
     for (let i = 0; i < 6; i++) {
@@ -998,7 +1131,7 @@ describe("Graphban concepts (GRPH-1511)", () => {
     expect(await screen.findByRole("heading", { name: "Rules." })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Next →" }));
     await user.click(screen.getByRole("button", { name: "Finish concepts" }));
-    expect(await screen.findByRole("heading", { name: "Sections" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Where do you want to start?" })).toBeInTheDocument();
 
     // Nothing above wrote anything.
     expect(api.confirmSetup).not.toHaveBeenCalled();
