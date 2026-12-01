@@ -27,7 +27,7 @@ def home(tmp_path, monkeypatch):
 
 
 def replay(fx: dict):
-    return lambda argv, stdin, cwd, timeout: (fx["code"], fx["stdout"], fx["stderr"])
+    return lambda argv, stdin, cwd, timeout, env=None: (fx["code"], fx["stdout"], fx["stderr"])
 
 
 def call(model: str, run, timeout=None) -> tuple[int, dict]:
@@ -79,14 +79,14 @@ UNRECOGNISED = [
 @pytest.mark.parametrize("model", ["claude", "grok"])
 @pytest.mark.parametrize("code,out,err", UNRECOGNISED)
 def test_unrecognised_output_is_a_harness_error(home, model, code, out, err):
-    status, got = call(model, lambda *a: (code, out, err))
+    status, got = call(model, lambda *a, **k: (code, out, err))
     assert status == 502 and got["error"]["type"] == harness.HARNESS_ERROR
     assert got["error"]["type"] not in (harness.USAGE_LIMIT, harness.NOT_SIGNED_IN)
 
 
 @pytest.mark.parametrize("model", ["claude", "grok"])
 def test_a_hang_is_a_timeout_not_signed_out(home, model):
-    def hang(argv, stdin, cwd, timeout):
+    def hang(argv, stdin, cwd, timeout, env=None):
         raise subprocess.TimeoutExpired(argv[0], timeout)
     status, got = call(model, hang, timeout=3)
     assert status == 504 and got["error"]["type"] == harness.TIMEOUT
@@ -98,3 +98,18 @@ def test_an_answer_that_mentions_login_is_still_an_answer(home):
     status, got = call("claude", lambda *a: (0, out, ""))
     assert status == 200
     assert got["choices"][0]["message"]["content"] == "Not logged in · Please run /login"
+
+
+def test_grok_with_no_auth_file_is_not_signed_in_not_a_crash(home, monkeypatch, tmp_path):
+    # GRPH-2092: the isolated run points GROK_AUTH_PATH at a file that may not exist; grok
+    # then prints its signed-out output, which still classifies as not_signed_in.
+    monkeypatch.setenv("GROK_AUTH_PATH", str(tmp_path / "missing" / "auth.json"))
+    seen = {}
+
+    def run(argv, stdin, cwd, timeout, env=None):
+        seen["env"] = env
+        fx = fixture("grok_not_signed_in")
+        return fx["code"], fx["stdout"], fx["stderr"]
+    status, got = call("grok", run)
+    assert seen["env"]["GROK_AUTH_PATH"] == str(tmp_path / "missing" / "auth.json")
+    assert status == 401 and got["error"]["type"] == harness.NOT_SIGNED_IN

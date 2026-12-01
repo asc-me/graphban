@@ -29,6 +29,7 @@ only when the harness reported it — or a typed provider error, never an empty 
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import hmac
 import ipaddress
@@ -874,6 +875,14 @@ class HarnessAdapter:
     def stdin(self, prompt: str) -> str | None:
         return None
 
+    #: A run that needs its own HOME (a harness that loads the user's skills, MCP servers,
+    #: plugins and hooks from HOME whatever its flags say) gets a fresh empty one.
+    isolate_home: bool = False
+
+    def env(self, home: Path) -> dict | None:
+        """The environment for one run, given its empty HOME; None keeps the caller's."""
+        return None
+
     def prompt(self, system: str, prompt: str) -> str:
         if system and not self.system_flag:
             return f"{system}\n\n{prompt}"
@@ -964,11 +973,31 @@ class GrokHarness(HarnessAdapter):
     #: (fixtures/harness/grok_not_signed_in.json).
     signed_out = ("Not signed in.", "Error: Not signed in.")
 
+    #: Grok 1.0.89 loads the user's MCP servers, skills, plugins and hooks from HOME even
+    #: in an empty directory, and with them it read a skill instead of answering (`max turns
+    #: reached`) — so it runs with an empty HOME and only the sign-in file pointed at
+    #: (GRPH-2092).
+    isolate_home = True
+
     def argv(self, binary, system, prompt_file):
-        # --prompt-file keeps the prompt off argv; one turn, no subagents, no web.
+        # --prompt-file keeps the prompt off argv; one turn, no subagents, no web, no
+        # built-in tools; low reasoning effort (measured: 17–26s instead of 60–141s).
         return [binary, "--prompt-file", str(prompt_file), "--output-format", "json",
                 "--max-turns", "1", "--no-subagents", "--disable-web-search",
+                "--tools", "", "--reasoning-effort", "low",
                 *([self.system_flag, system] if system else [])]
+
+    @staticmethod
+    def auth_path() -> str:
+        """The user's sign-in file: the caller's GROK_AUTH_PATH, else ~/.grok/auth.json
+        under the real HOME. A missing file is simply signed out — grok says so itself."""
+        given = os.environ.get("GROK_AUTH_PATH", "").strip()
+        if given:
+            return given
+        return str(Path(os.path.expanduser("~")) / ".grok" / "auth.json")
+
+    def env(self, home):
+        return {**os.environ, "HOME": str(home), "GROK_AUTH_PATH": self.auth_path()}
 
 
 HARNESS_ADAPTERS: dict[str, HarnessAdapter] = {a.name: a for a in (ClaudeHarness(), GrokHarness())}
@@ -984,9 +1013,10 @@ def adapter_for(model) -> HarnessAdapter:
     return HARNESS_ADAPTERS[name]
 
 
-def _exec(argv: list[str], stdin: str | None, cwd: str, timeout: float) -> tuple[int, str, str]:
+def _exec(argv: list[str], stdin: str | None, cwd: str, timeout: float,
+          env: dict | None = None) -> tuple[int, str, str]:
     done = subprocess.run(  # nosec B603 - fixed argv from an adapter, no shell
-        argv, input=stdin if stdin is not None else "", capture_output=True, text=True,
+        argv, input=stdin if stdin is not None else "", capture_output=True, text=True, env=env,
         # The harness prints UTF-8 (Claude's sign-in text carries a '·'); the locale
         # default (cp1252 on Windows) would garble it past the captured fixture's text.
         encoding="utf-8", errors="replace", cwd=cwd, timeout=timeout, check=False)
@@ -995,17 +1025,24 @@ def _exec(argv: list[str], stdin: str | None, cwd: str, timeout: float) -> tuple
 
 def run_harness(adapter: HarnessAdapter, system: str, prompt: str,
                 timeout: float | None = None, run=_exec) -> tuple[str, dict | None]:
-    """One fresh print-mode run in a fresh empty directory, removed afterwards."""
+    """One fresh print-mode run in a fresh empty directory, removed afterwards. An adapter
+    that isolates HOME also gets a fresh empty HOME, removed afterwards; any other runs
+    with the caller's environment unchanged."""
     timeout = configured_timeout() if timeout is None else timeout
     binary = adapter.find()
     text = adapter.prompt(system, prompt)
-    with tempfile.TemporaryDirectory(prefix="gban-harness-") as cwd:
+    with contextlib.ExitStack() as stack:
+        cwd = stack.enter_context(tempfile.TemporaryDirectory(prefix="gban-harness-"))
+        extra = {}
+        if adapter.isolate_home:
+            home = stack.enter_context(tempfile.TemporaryDirectory(prefix="gban-harness-home-"))
+            extra["env"] = adapter.env(Path(home))
         prompt_file = Path(cwd) / ".prompt"
         prompt_file.write_text(text)
         try:
             code, out, err = run(adapter.argv(binary, system if adapter.system_flag else "",
                                               prompt_file),
-                                 adapter.stdin(text), cwd, timeout)
+                                 adapter.stdin(text), cwd, timeout, **extra)
         except subprocess.TimeoutExpired:
             raise HarnessError(TIMEOUT, f"{adapter.name} did not answer within "
                                         f"{timeout:g}s") from None
