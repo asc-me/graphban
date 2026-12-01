@@ -6,6 +6,7 @@ and, for a stall, why each open item is not moving.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 DRAINED = "drained"
@@ -46,6 +47,55 @@ class OpenItem:
     missing: tuple[str, ...] = ()
     #: Who holds it when `live` (claimed_by or review_claimed_by).
     held_by: str = ""
+    #: The item's current head has a FAILED `suite_green` (GRPH-2104): "<sha12>: failing
+    #: jobs: ...". Empty when the head is green, in progress, unattested or unknown.
+    ci_red: str = ""
+
+
+#: The predicate CI attests (`scripts/attest_ci.py`).
+_SUITE = "suite_green"
+_FAILING_JOBS = re.compile(r"failing jobs: ([^;]+)")
+
+
+def _attestations(row: dict) -> list[dict]:
+    return [e for e in row.get("evidence") or []
+            if isinstance(e, dict) and e.get("kind") == "attestation"
+            and str(e.get("commit") or "").strip()]
+
+
+def _suite_rows(ev: dict) -> list[dict]:
+    return [p for p in ev.get("predicates") or []
+            if isinstance(p, dict) and p.get("name") == _SUITE]
+
+
+def ci_red_on_head(row: dict) -> str:
+    """`"<head sha12>: failing jobs: <jobs>"` when the item's CURRENT head has a failed
+    `suite_green` and no passing one, else "" (GRPH-2104).
+
+    The head is the row's `head_commit` when served, else the commit of its newest
+    attestation: CI posts one (`ci_in_progress` first) at every head it runs on, so a push
+    after a red run moves the head and the old failure stops answering for it. Read from the
+    row alone, so the notice costs no second server read per item.
+    """
+    atts = _attestations(row)
+    head = str(row.get("head_commit") or "").strip().lower()
+    if not head and atts:
+        head = str(atts[-1].get("commit")).strip().lower()
+    if not head:
+        return ""
+    failed = ""
+    for ev in atts:
+        if str(ev.get("commit")).strip().lower() != head:
+            continue
+        for pred in _suite_rows(ev):
+            if pred.get("passed"):
+                return ""
+            failed = str(pred.get("detail") or "") or "failed"
+    if not failed:
+        return ""
+    m = _FAILING_JOBS.search(failed)
+    jobs = m.group(1).strip() if m else "unnamed"
+    return f"{head[:12]}: failing jobs: {jobs}"
 
 
 #: The most of an item's blocker a stall reason carries (GRPH-1945).
@@ -86,6 +136,10 @@ def _reason_for(item: OpenItem, held: list[dict], dependency_holds: list[dict],
     for line in review_waits:
         if line.startswith(f"{NEEDS_PERSON}{item.id}:"):
             return "needs a person: " + line[len(f"{NEEDS_PERSON}{item.id}:"):].strip()
+    if item.status == "review" and item.ci_red:
+        # GRPH-2104. A reviewer cannot sign a red head (`pr_ci_not_green`); a bounce can.
+        return f"CI red on {item.ci_red} \u2014 bounce it to the builder"
+    for line in review_waits:
         if line.startswith(f"{item.id}:"):
             return line.split(":", 1)[1].strip()
     if item.status == "review":
