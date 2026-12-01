@@ -3007,3 +3007,90 @@ def test_place_level_clauses_prefers_the_piece_stating_the_subject():
     # a clause no piece's prose covers stays unplaced.
     stray = "AI settings exports the monthly billing report as a CSV download."
     assert prd_svc.place_level_clauses([stray], pieces) == {"": [stray]}
+
+
+# ── GRPH-2105: the section that states the behaviour owns its clause ────────────────────
+
+_P109_LICENSE = "License acceptance"
+_P109_REGISTRATION = "Registration"
+_P109_BODIES = {
+    _P109_LICENSE: (
+        "- The sign-up form and the invite-accept form gain a required checkbox, \"I agree "
+        "to the license terms\". The server refuses the request (422) when it isn't "
+        "ticked.\n"
+        "- `users` gains `license_version_accepted` and `license_accepted_at`.\n"
+        "- After sign-in, an account whose accepted version isn't the current one is sent "
+        "to an accept screen. Accepting records the version and time. Declining signs "
+        "out.\n"),
+    _P109_REGISTRATION: (
+        "- On account creation (D2's covered paths), the box writes a registration row to a "
+        "local outbox: name, email, created-at date, deployment identifier, the "
+        "`product_updates` opt-in, and the license version accepted. A background sender "
+        "posts each pending row to the intake over HTTPS and marks it sent on a 2xx.\n"
+        "- The deployment identifier is the box's existing instance identity, minted once "
+        "if absent. It is not derived from hostname or IP.\n"
+        "- **Accounts that weren't registered at sign-up (owner decision).** Existing "
+        "accounts and the `start.sh` / `graphban init` operator account are registered "
+        "when they accept the license at their next interactive sign-in (D3). Demo seed "
+        "accounts are sample data and are never registered.\n"
+        "- **No opt-out for operators (owner decision).** Registration is always sent. "
+        "There is no setting to disable it. An offline or air-gapped box keeps its rows "
+        "pending (shown in Settings) rather than dropping them.\n"
+        "- The sign-up form tells the person, under the checkboxes, that their name and "
+        "email are sent to register this installation. The registration is never hidden.\n"),
+}
+_P109_ACCEPT_SCREEN = (
+    "An existing account with no accepted version, or an older one, signs in and lands on "
+    "the accept screen. Every other app route redirects there until it accepts, and "
+    "declining signs out.")
+
+
+def test_p109_the_accept_screen_clause_goes_to_the_section_that_states_it():
+    """Registration shares more of the clause's words; License acceptance says it."""
+    titles = [_P109_LICENSE, _P109_REGISTRATION]
+    # The shape of the bug: Registration's whole-body word cover is the higher one.
+    want = prd_svc._content_words(_P109_ACCEPT_SCREEN)
+    cover = {t: len(want & set(prd_svc._content_tokens(f"{t}\n{_P109_BODIES[t]}",
+                                                       prose_only=True)))
+             for t in titles}
+    assert cover[_P109_REGISTRATION] >= cover[_P109_LICENSE], cover
+    assert prd_svc._clause_section(_P109_ACCEPT_SCREEN, "", titles, _P109_BODIES) \
+        == _P109_LICENSE
+    assert prd_svc.clause_sections(_P109_ACCEPT_SCREEN, "", titles, _P109_BODIES) \
+        == [_P109_LICENSE]
+
+
+def test_a_section_with_no_touchpoints_names_what_the_graph_did_not_place(client, auth,
+                                                                         monkeypatch):
+    _quiet_semantic(monkeypatch)
+    body = (f"# P109\n\n## {_P109_LICENSE}\n{_P109_BODIES[_P109_LICENSE]}\n"
+            "## Acceptance\n- sign-up without the license box ticked is refused with 422\n")
+    prd = client.post("/api/prds", json={"title": "P109", "body": body}, headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    lic = {p["section"]: p for p in dry["proposals"]}[_P109_LICENSE]
+    assert lic["touchpoints"] == []
+    nouns = lic["unresolved_nouns"]
+    assert nouns, lic
+    assert "sign-up form" in nouns and "users" in nouns, nouns
+    assert "sign-up form" in lic["blocker"]
+
+
+def test_unresolved_nouns_is_empty_when_the_section_has_touchpoints(client, auth,
+                                                                   monkeypatch):
+    _quiet_semantic(monkeypatch)
+    body = ("# X\n\n## Widgets\nChange `backend/app/services/widgets.py` so the users table "
+            "keeps widgets.\n\n## Acceptance\n- widgets are kept\n")
+    prd = client.post("/api/prds", json={"title": "X", "body": body}, headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    widgets = {p["section"]: p for p in dry["proposals"]}["Widgets"]
+    assert widgets["touchpoints"] == ["backend/app/services/widgets.py"]
+    assert widgets["unresolved_nouns"] == []
+
+
+def test_unresolved_nouns_reads_names_and_noun_phrases():
+    nouns = prd_svc.unresolved_nouns(
+        "The sign-up form gains a box; the users table gains `license_accepted_at`. "
+        "Existing accounts and the `start.sh` operator account are registered.")
+    assert nouns[:1] == ["license_accepted_at"]
+    assert "sign-up form" in nouns and "users table" in nouns
+    assert "start.sh" not in nouns
