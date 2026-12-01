@@ -8,80 +8,77 @@
  * new commit still supports) and `source moved` (the same rule, cited from another file). They
  * are shown with no checkbox: nothing files, nothing changes, and only a person loosens a rule.
  */
+import * as React from "react";
+
 import { useProjectCtx } from "@/features/ProjectContext";
 import { useImportRun, useImportRuns } from "@/lib/queries";
 import type { ImportFinding } from "@/lib/types";
 
-export const BUCKET_LABEL: Record<ImportFinding["bucket"], string> = {
-  proposed: "Proposed rules",
-  external: "EXTERNAL — held outside Graphban, not verified",
-  gap: "Guidance (no primitive yet)",
-  notice: "Drift (shown, never acted on)",
-};
-const BUCKETS: ImportFinding["bucket"][] = ["proposed", "external", "gap", "notice"];
+function Collapsible({ label, count, testId, children }: { label: string; count: number; testId: string; children: React.ReactNode }) {
+  const [open, setOpen] = React.useState(false);
+  if (count === 0) return null;
+  return (
+    <section aria-label={label} data-testid={testId}>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="text-small font-semibold text-fg"
+      >
+        {open ? "▾" : "▸"} {label} ({count})
+      </button>
+      {open && <ul className="mt-1 list-none space-y-0.5">{children}</ul>}
+    </section>
+  );
+}
 
 function Report({ projectId, runId }: { projectId: string; runId: number }) {
   const q = useImportRun(projectId, runId);
   const run = q.data;
   if (!run) return null;
 
-  const filed = run.findings.filter((f) => !f.refused);
+  // A proposed finding with a card is shown in the cards above, never again here.
   const refused = run.findings.filter((f) => f.refused);
-  const stages = Array.from(new Set(filed.map((f) => f.stage)));
+  const filed = run.findings.filter((f) => !f.refused);
+  const guidance = filed.filter((f) => f.bucket === "gap");
+  const external = filed.filter((f) => f.bucket === "external");
+  const drift = filed.filter((f) => f.bucket === "notice");
 
   return (
-    <div data-testid="import-report" className="space-y-3 border-t border-line pt-3 text-small text-fg-2">
+    <div data-testid="import-report" className="space-y-2 border-t border-line pt-3 text-small text-fg-2">
       <div className="font-mono text-meta text-muted-2">
-        import run {run.id} · commit {run.commit.slice(0, 8)} · by {run.created_by}
+        Import run {run.id} · commit {run.commit.slice(0, 8)} · by {run.created_by}
       </div>
-      <p className="text-muted">Proposed findings are adopted from the open proposals above, never here.</p>
-      {run.sources_unread.length > 0 && (
-        <section aria-label="Unread sources">
-          <h4 className="font-semibold text-fg">Unread sources</h4>
-          <ul>
-            {run.sources_unread.map((s) => (
-              <li key={s.path} className="font-mono text-meta">
-                {s.path}{s.reason ? ` — ${s.reason}` : ""}
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-      {stages.map((stage) => (
-        <section key={stage} aria-label={`Stage ${stage}`}>
-          <h4 className="font-semibold text-fg">{stage}</h4>
-          {BUCKETS.map((b) => {
-            const fs = filed.filter((f) => f.stage === stage && f.bucket === b);
-            if (!fs.length) return null;
-            return (
-              <div key={b} className="ml-3">
-                <h5 className="text-meta uppercase text-muted-2">{BUCKET_LABEL[b]}</h5>
-                <ul className="space-y-1">
-                  {fs.map((f) => (
-                    <li key={f.id}>
-                      <FindingLine f={f} showText={b !== "proposed"} />
-                      {f.proposal && f.proposal.status !== "open" && <span> · {f.proposal.status}</span>}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            );
-          })}
-        </section>
-      ))}
-      {refused.length > 0 && (
-        <section aria-label="Refused" data-testid="import-refused">
-          <h4 className="font-semibold text-fg">Refused</h4>
-          <ul className="space-y-1">
-            {refused.map((f) => (
-              <li key={f.id}>
-                <FindingLine f={f} showText={false} />
-                <span className="text-danger"> · refused: {f.refused}</span>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
+      <Collapsible label="Unread sources" count={run.sources_unread.length} testId="import-unread">
+        {run.sources_unread.map((s) => (
+          <li key={s.path} className="truncate font-mono text-meta">
+            {s.path}{s.reason ? ` — ${s.reason}` : ""}
+          </li>
+        ))}
+      </Collapsible>
+      <Collapsible label="Guidance, no rule yet" count={guidance.length} testId="import-guidance">
+        {guidance.map((f) => (
+          <li key={f.id} className="truncate"><FindingLine f={f} showText /></li>
+        ))}
+      </Collapsible>
+      <Collapsible label="External, not verified" count={external.length} testId="import-external">
+        {external.map((f) => (
+          <li key={f.id} className="truncate"><FindingLine f={f} showText /></li>
+        ))}
+      </Collapsible>
+      <Collapsible label="Drift" count={drift.length} testId="import-drift">
+        {drift.map((f) => (
+          <li key={f.id} className="truncate"><FindingLine f={f} showText /></li>
+        ))}
+      </Collapsible>
+      <Collapsible label="Refused" count={refused.length} testId="import-refused">
+        {refused.map((f) => (
+          <li key={f.id} className="truncate">
+            <FindingLine f={f} showText={false} />
+            <span className="text-danger"> · refused: {f.refused}</span>
+          </li>
+        ))}
+      </Collapsible>
     </div>
   );
 }

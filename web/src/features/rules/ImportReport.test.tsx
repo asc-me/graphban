@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api } from "@/lib/api";
@@ -33,24 +34,37 @@ beforeEach(() => {
   vi.mocked(api.adoptImportRun).mockResolvedValue([]);
 });
 
+function renderReport() {
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ImportReport />
+    </QueryClientProvider>,
+  );
+}
+
 describe("ImportReport", () => {
-  it("shows unread sources and buckets, lists refused findings apart, and has no adopt path of its own", async () => {
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <ImportReport />
-      </QueryClientProvider>,
-    );
-    expect(await screen.findByText(/docs\/adr\/1.md — missing permission/)).toBeInTheDocument();
-    expect(screen.getByText("Proposed rules")).toBeInTheDocument();
-    expect(screen.getByText("EXTERNAL — held outside Graphban, not verified")).toBeInTheDocument();
-    expect(screen.getByText("Drift (shown, never acted on)")).toBeInTheDocument();
-    expect(screen.getByText("source gone:")).toBeInTheDocument();
-    // The refused finding sits under "Refused" with its text, never inside the Proposed bucket.
-    const refused = within(screen.getByTestId("import-refused"));
-    expect(refused.getByText(/refused: a proposal must cite its source/)).toBeInTheDocument();
-    expect(screen.getByLabelText("Stage Plan")).not.toHaveTextContent("uncited rule");
-    // One adopt path: no checkbox, no batch bar here.
+  it("shows a header line and collapsed sections with counts, and has no adopt path", async () => {
+    renderReport();
+    expect(await screen.findByText("Import run 3 · commit abc12345 · by alex")).toBeInTheDocument();
+    for (const name of ["Unread sources (1)", "Refused (1)", "External, not verified (1)", "Drift (1)"]) {
+      expect(screen.getByRole("button", { name: new RegExp(name.replace(/[()]/g, "\\$&")) })).toHaveAttribute("aria-expanded", "false");
+    }
+    expect(screen.queryByText(/docs\/adr\/1.md/)).toBeNull();
     expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
     expect(screen.queryByRole("button", { name: /adopt/i })).toBeNull();
+  });
+
+  it("does not list proposed findings again, and opens a section on click", async () => {
+    renderReport();
+    await screen.findByTestId("import-report");
+    await userEvent.click(screen.getByRole("button", { name: /Unread sources/ }));
+    expect(screen.getByText(/docs\/adr\/1.md — missing permission/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /Refused/ }));
+    const refused = within(screen.getByTestId("import-refused"));
+    expect(refused.getByText(/refused: a proposal must cite its source/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /Drift/ }));
+    expect(screen.getByText("source gone:")).toBeInTheDocument();
+    expect(screen.queryByText("serialise migrations")).toBeNull();
+    expect(screen.queryByText(/Proposed rules/)).toBeNull();
   });
 });
