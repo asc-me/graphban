@@ -186,3 +186,74 @@ def test_a_drain_with_no_line_never_takes_the_request(
         git_repo, tmp_path, scripts, state, monkeypatch):
     _r, ticks = _drain(git_repo, tmp_path, scripts, state, monkeypatch, line=None, prd=None)
     assert ticks == []
+
+
+def _busy_line(git_repo, tmp_path, scripts, state, monkeypatch, **kw):
+    """A line drain whose line holds a ready item GRPH-1, with a queued request on the box.
+
+    Every bench-request offer is recorded with what the drain had in hand at that moment."""
+    box = FakeBox(_queued())
+    offers: list[dict] = []
+    real_tick = until._bench_request_tick
+
+    def tick(planner, **k):
+        offers.append({"delegated": list(delegations)})
+        return real_tick(box, **{**k, "matrix": MATRIX, "available": lambda h: None,
+                                 "run_pair": lambda h, m: (f"bnb_{m}", "")})
+
+    monkeypatch.setattr(until, "_bench_request_tick", tick)
+    delegations: list[dict] = []
+    backlog = [{"id": "GRPH-1", "status": "next", "line_id": "GRPH-L1",
+                "description": "## Acceptance\n- ok\n", "touchpoints": ["a.py"]}]
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(workspace, maintenance_line=LINE, clusters=1,
+                                   cluster_items=[["GRPH-1"]], backlog=backlog,
+                                   delegations=delegations, **kw)
+    result = run(git_repo, _factory(scripts, "works_then_exits"), planner, supervisor,
+                 api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
+                 workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=3,
+                 line="", limits=until.Limits(max_workers=1, max_children=2))
+    return result, box, offers, delegations
+
+
+def test_a_line_with_a_ready_item_builds_it_and_does_not_claim(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """D2/G3: maintenance work goes first. The line's item stays ready on every poll, so the
+    drain builds it (and rebuilds it until its cap) and never claims the queued request."""
+    result, box, offers, delegations = _busy_line(git_repo, tmp_path, scripts, state,
+                                                  monkeypatch, sticky_clusters=True)
+    assert [d["id"] for d in delegations][:1] == ["GRPH-1"], delegations
+    assert result.spawned >= 1, result.as_json()
+    assert box.claims == 0 and offers == [], offers
+    assert box.status == "queued"
+
+
+def test_the_request_waits_until_the_built_item_has_left_the_line(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """The same line once its item has been taken: the request is claimed only after the
+    item was delegated and built, never on the poll that had it ready."""
+    result, box, offers, delegations = _busy_line(git_repo, tmp_path, scripts, state,
+                                                  monkeypatch)
+    assert [d["id"] for d in delegations] == ["GRPH-1"], delegations
+    assert result.spawned == 1, result.as_json()
+    assert offers and all(o["delegated"] for o in offers), offers
+    # Later idle polls offer again and the box answers that nothing is queued.
+    assert box.claims == len(offers) and box.status == "done"
+    assert {p["model"] for p in box.pairs} == {"sonnet", "opus", "grok-4"}
+
+
+IDLE = dict(line="", prd=None, need=0, live=[], rows=[], delegate_refused=[])
+
+
+@pytest.mark.parametrize("busy", [
+    {"need": 1},                       # a ready item on the line
+    {"rows": [{"id": "GRPH-1"}]},      # an item waiting for review
+    {"live": [object()]},              # a live child
+    {"delegate_refused": ["GRPH-1"]},  # a refused delegation still being retried
+    {"line": None},                    # not a line drain
+    {"prd": "GRPH-P1"},                # a --prd drain
+])
+def test_any_maintenance_work_or_a_prd_drain_is_not_idle(busy):
+    """Sabotage: drop any clause from `_line_idle_for_bench` and its case here fails."""
+    assert until._line_idle_for_bench(**IDLE) is True
+    assert until._line_idle_for_bench(**{**IDLE, **busy}) is False

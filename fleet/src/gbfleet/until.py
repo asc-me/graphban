@@ -1855,10 +1855,9 @@ def _loop(
             continue
         wave.merge_pending = []
 
-        # GRPH-2090 (GRPH-P108 D2). Nothing built, nothing in review, nothing live: a `--line`
-        # drain takes the box's bench request. A `--prd` drain never does.
-        if (line is not None and not prd and not live and not rows
-                and not wave.delegate_refused
+        # GRPH-2090 (GRPH-P108 D2). An idle `--line` drain takes the box's bench request.
+        if (_line_idle_for_bench(line=line, prd=prd, need=need, live=live, rows=rows,
+                                 delegate_refused=wave.delegate_refused)
                 and _bench_request_tick(planner, agent_id=agent_id, matrix=matrix, server=server,
                                         api_key=api_key, repo=repo)):
             empty = 0
@@ -1904,6 +1903,17 @@ def _loop(
             wave.reason = "idle"
             return _leave("idle", 0, review=reviews, outside=outside)
         sleep(poll)
+
+
+def _line_idle_for_bench(*, line: str | None, prd: str | None, need: int, live, rows,
+                         delegate_refused) -> bool:
+    """GRPH-P108 D2: maintenance work always goes first (G3).
+
+    Only a `--line` drain (never `--prd`), and only when nothing is ready to build (`need`),
+    nothing waits for review (`rows`), no child is live and no delegation was refused.
+    """
+    return (line is not None and not prd and need <= 0 and not live and not rows
+            and not delegate_refused)
 
 
 def _bench_request_tick(planner: Graphban, *, agent_id: str, matrix, server: str,
