@@ -1861,6 +1861,9 @@ def _loop(
                 and _bench_request_tick(planner, agent_id=agent_id, matrix=matrix, server=server,
                                         api_key=api_key, repo=repo)):
             empty = 0
+            # Sleep even after a bench tick: a request the box hands back to this same agent
+            # must not turn the drain into a hot loop of claim calls (GRPH-2090 bounce).
+            sleep(poll)
             continue
 
         empty += 1

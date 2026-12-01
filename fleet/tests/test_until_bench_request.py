@@ -130,6 +130,60 @@ def test_a_reclaimed_request_runs_only_the_unsettled_pairs():
     assert "sonnet" not in ran and set(ran) == {"opus", "grok-4"}
 
 
+def test_a_pair_the_tier_map_no_longer_names_is_skipped_so_the_request_finishes():
+    stale = {"vendor": "openai", "model": "gpt-old", "state": "pending", "baseline_id": "",
+             "failure": "", "skip_reason": ""}
+    box = FakeBox(_queued(pairs=[stale]))
+    ran = []
+    until._bench_request_tick(
+        box, agent_id="A", matrix=MATRIX, server="s", api_key="k", repo=None,
+        available=lambda h: None, run_pair=lambda h, m: (ran.append(m) or "b", ""))
+    by = {(p["vendor"], p["model"]): p for p in box.pairs}
+    old = by[("openai", "gpt-old")]
+    assert old["state"] == "skipped" and old["skip_reason"] == request_mod.STALE_REASON
+    assert "gpt-old" not in ran
+    assert box.status == "done"
+
+
+def test_a_running_stale_pair_left_by_a_lapsed_lease_is_settled_too():
+    stale = {"vendor": "openai", "model": "gpt-old", "state": "running", "baseline_id": "",
+             "failure": "", "skip_reason": ""}
+    box = FakeBox(_queued(pairs=[stale]))
+    until._bench_request_tick(box, agent_id="A", matrix=MATRIX, server="s", api_key="k",
+                              repo=None, available=lambda h: None,
+                              run_pair=lambda h, m: ("b", ""))
+    assert box.status == "done"
+
+
+def test_a_bench_tick_still_sleeps_so_a_same_agent_reclaim_cannot_hot_loop(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    # The box hands the same request back to the same agent on every claim (claimed=True).
+    ticks: list[int] = []
+    sleeps: list[float] = []
+
+    def tick(planner, **k):
+        ticks.append(1)
+        if len(ticks) > 20:  # a drain that never sleeps would spin here forever
+            raise AssertionError("bench ticks ran back to back without a sleep")
+        return True
+
+    monkeypatch.setattr(until, "_bench_request_tick", tick)
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) >= 3:
+            raise KeyboardInterrupt
+
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(workspace, maintenance_line=LINE)
+    with pytest.raises(KeyboardInterrupt):
+        run(git_repo, _factory(scripts, "works_then_exits"), planner, supervisor,
+            api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
+            workspace=workspace, poll=7, sleep=sleep, empty_ticks=3, line="", prd=None)
+    # Every bench tick is followed by a poll-length sleep, never a straight re-claim.
+    assert len(ticks) <= len(sleeps) and 7 in sleeps
+
+
 def test_no_open_request_or_a_409_is_not_a_claim():
     assert until._bench_request_tick(FakeBox(None), agent_id="A", matrix=MATRIX, server="s",
                                      api_key="k", repo=None) is False

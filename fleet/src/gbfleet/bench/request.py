@@ -24,6 +24,8 @@ HEARTBEAT_SECONDS = 60.0
 LEASE_SECONDS = 300
 #: A pair's `bench run` is bounded; a hung child must not hold the line forever.
 PAIR_TIMEOUT = 4 * 3600.0
+#: Skip reason for a pair on the request that this drain's tier map does not name.
+STALE_REASON = "no longer in this drain's tier map"
 
 
 def pairs_of(matrix) -> list[tuple[str, str]]:
@@ -60,6 +62,17 @@ def run_request(request: dict, *, agent_id: str, client, matrix,
                if p.get("state") in ("done", "failed", "skipped")}
     cells = [(h, _vendor_of(h, matrix), m) for h, m in pairs_of(matrix)]
     todo = [(h, v, m) for h, v, m in cells if (v, m) not in settled]
+    # A pair already on a re-claimed request that this drain's tier map no longer names (a
+    # tier-map edit, or another machine's map) is settled as skipped: the box marks the request
+    # `done` only once every pair on it is settled, so leaving it would hold the request open.
+    mine = {(v, m) for _h, v, m in cells}
+    stale = []
+    for p in request.get("pairs") or []:
+        key = (p.get("vendor"), p.get("model"))
+        if key not in settled and key not in mine and key not in {(s["vendor"], s["model"]) for s in stale}:
+            stale.append(_pair(key[0], key[1], "skipped", skip_reason=STALE_REASON))
+    if stale:
+        client.bench_request_progress(rid, agent_id, stale)
     if not cells:
         client.bench_request_progress(
             rid, agent_id, [], failure="the tier map names no harness and model pair to run")

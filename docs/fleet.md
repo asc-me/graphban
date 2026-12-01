@@ -198,7 +198,11 @@ nothing in review, no live child and no refused delegation. Maintenance work alw
 so a line that is never idle leaves the request `queued`. The claim is a lease, heartbeated while
 the drain works. A second drain that loses the atomic claim gets 409 and carries on with its own
 cycle. A drain that stops mid-run lets the lease lapse; the request returns to `queued`, the next
-idle line drain takes it, and the pairs already settled are kept and only the rest run.
+idle line drain takes it, and the pairs already settled are kept and only the rest run. A pair
+already on the request that this drain's tier map no longer names (the map was edited, or the
+first drain ran on another machine) is settled as `skipped` with the reason `no longer in this
+drain's tier map`, so the request can still finish. The drain sleeps its poll interval after a
+bench tick, as after any other.
 
 **What it runs.** Each `(harness, model)` cell of the project's tier map, cheap and frontier
 alike, one pair at a time. A pair whose harness `gbfleet doctor` does not report available on the
