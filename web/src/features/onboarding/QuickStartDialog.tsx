@@ -14,6 +14,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { ChevronRight } from "lucide-react";
 import * as React from "react";
+import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -36,6 +37,7 @@ import {
 } from "@/features/onboarding/harnessChoices";
 import { postureView, type PostureWarning } from "@/features/onboarding/posture";
 import { PROJECT_ACCENTS } from "@/features/onboarding/projectAccents";
+import { type GraphicSpec, HeroDrawing, LogoMark, prefersReducedMotion, WizardKeyframes } from "@/features/onboarding/WizardGraphic";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import {
@@ -185,21 +187,45 @@ export function QuickStartDialog({
     : undefined;
   const advance = () => go(isLast ? "finish" : steps[idx + 1]);
 
+  // What the hero draws for the two choice steps: the step reports its live selection.
+  const [pick, setPick] = React.useState<HeroPick>({});
+  const pickWhere = React.useCallback((where: Where) => setPick((p) => (p.where === where ? p : { ...p, where })), []);
+  const pickModel = React.useCallback(
+    (model: { labels: string[]; sel: number }) =>
+      setPick((p) => (p.model && p.model.sel === model.sel && p.model.labels.join() === model.labels.join() ? p : { ...p, model })),
+    [],
+  );
+  const heroWhere = pick.where ?? pendingWhere?.where ?? storedWhere(whereStep) ?? inferWhere(window.location.origin).where;
+  // The footer bar is pinned under the scrolling body; each step's Footer portals into it.
+  const [footerSlot, setFooterSlot] = React.useState<HTMLElement | null>(null);
+  const strip = screen !== "welcome" && screen !== "sections";
+
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onFinishLater()}>
       <DialogContent
         overlayClassName="bg-black/30 backdrop-blur-none"
-        className="max-h-[92vh] max-w-[960px] overflow-y-auto p-0"
+        className="flex h-[min(640px,92vh)] max-w-[960px] flex-col overflow-hidden p-0"
         aria-describedby="qs-desc"
         // With no project the page behind is an empty shell, so a stray focus or pointer move
         // outside must not dismiss the dialog (GRPH-1542); Esc, ✕ and Finish later still do.
         onFocusOutside={projects.length === 0 ? (e) => e.preventDefault() : undefined}
         onInteractOutside={projects.length === 0 ? (e) => e.preventDefault() : undefined}
       >
-        <div className="flex min-h-0">
-        <Hero steps={steps} marks={qs.marks} screen={screen} conceptIndex={concept} />
-        <div className="min-w-0 flex-1">
-        <div className="border-b border-line px-5 pb-3 pt-4">
+        <WizardKeyframes />
+        <FooterSlot.Provider value={footerSlot}>
+        <div className="flex min-h-0 flex-1">
+        <Hero
+          steps={steps}
+          marks={qs.marks}
+          screen={screen}
+          conceptIndex={concept}
+          hosted={hosted}
+          where={heroWhere}
+          model={pick.model}
+          projectTag={project?.tag ?? ""}
+        />
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <div className={cn("flex-none px-5 pt-4", strip ? "border-b border-line pb-3" : "pb-1")}>
           <DialogTitle className="font-mono text-small uppercase tracking-[0.08em] text-faint">
             Quick start
           </DialogTitle>
@@ -207,14 +233,23 @@ export function QuickStartDialog({
             Set up Graphban in a few steps. A step is marked done only when the server can show it.
             Press Escape to finish later.
           </DialogDescription>
-          <Rail steps={steps} marks={qs.marks} current={screen} />
-          <UnknownRows steps={steps} marks={qs.marks} />
+          {strip && <Rail steps={steps} marks={qs.marks} current={screen} />}
+          {screen !== "welcome" && <UnknownRows steps={steps} marks={qs.marks} />}
         </div>
 
-        <div className="px-5 py-4">
+        <div data-testid="qs-body" className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
           {screen === "welcome" && <WelcomePanel onStart={() => go("sections")} onFinishLater={onFinishLater} />}
           {screen === "sections" && (
-            <SectionsPanel steps={steps} marks={qs.marks} onOpen={go} onTour={takeTour} onConcepts={() => { setConcept(0); go("concepts"); }} onFinishLater={onFinishLater} />
+            <SectionsPanel
+              steps={steps}
+              marks={qs.marks}
+              onOpen={go}
+              chip={qs.chip}
+              onStart={() => go(qs.firstUnfinished)}
+              onTour={takeTour}
+              onConcepts={() => { setConcept(0); go("concepts"); }}
+              onFinishLater={onFinishLater}
+            />
           )}
           {screen === "concepts" && (
             <ConceptsPanel
@@ -245,6 +280,7 @@ export function QuickStartDialog({
               onBack={back}
               onFinishLater={onFinishLater}
               first={idx === 0}
+              onPick={pickWhere}
             />
           )}
           {screen === "project" && (
@@ -274,6 +310,7 @@ export function QuickStartDialog({
               where={pendingWhere?.where ?? storedWhere(qs.setup?.steps.find((s) => s.step === 0)) ?? "this_computer"}
               hosted={hosted}
               onConnect={() => go("connect")}
+              onPick={pickModel}
               onDone={advance}
               onBack={back}
               onFinishLater={onFinishLater}
@@ -328,8 +365,10 @@ export function QuickStartDialog({
             />
           )}
         </div>
+        <div ref={setFooterSlot} data-testid="qs-footer" className="flex-none border-t border-line px-5 py-3 empty:hidden" />
         </div>
         </div>
+        </FooterSlot.Provider>
       </DialogContent>
     </Dialog>
   );
@@ -338,6 +377,9 @@ export function QuickStartDialog({
 // ── Hero ───────────────────────────────────────────────────────────────────────────────
 
 export type HeroState = "done" | "pending" | "unknown";
+
+/** The live choice on the two choice steps, reported up by the step so the hero can draw it. */
+type HeroPick = { where?: Where; model?: { labels: string[]; sel: number } };
 
 /** The hero shows the same fact as the rail, for the current screen. Finish rolls the steps up. */
 export function heroState(steps: QsStep[], marks: Record<QsStep, StepMark>, screen: Screen): HeroState {
@@ -351,53 +393,100 @@ export function heroState(steps: QsStep[], marks: Record<QsStep, StepMark>, scre
 // first call, First job counting. Unknown and done never move.
 const LIVE_STEPS: Screen[] = ["connect", "first_job"];
 
-// Theme tokens (index.css @theme): lit accent, muted line, static grey. No amber.
-const HERO_STROKE: Record<HeroState, string> = {
-  done: "var(--color-accent)",
-  pending: "var(--color-line)",
-  unknown: "var(--color-faint)",
-};
+/** The model fan's branches: the three base choices, then one per offered harness (GRPH-2096). */
+const MODEL_BRANCHES = ["OFFLINE", "OLLAMA", "CLAUDE"];
+const WHERE_BRANCHES: Record<Where, string> = { this_computer: "THIS COMPUTER", dedicated_server: "SERVER" };
+
+/**
+ * The left panel's drawing and caption for one screen, after the "Quick Start v2" design:
+ * each step's branches are its choices, the chosen one lit, the caption `<STEP> · <CHOICE>`.
+ */
+export function heroGraphic(o: {
+  screen: Screen;
+  state: HeroState;
+  where: Where;
+  model?: { labels: string[]; sel: number };
+  projectTag: string;
+  conceptIndex: number;
+}): { spec: GraphicSpec; caption: string } {
+  const lit = o.state === "done";
+  const state = o.state.toUpperCase();
+  switch (o.screen) {
+    case "welcome":
+      return { spec: { kind: "single", from: "YOU", to: "GRAPHBAN" }, caption: "WELCOME · GRAPHBAN" };
+    case "sections":
+      return { spec: { kind: "fan", from: "YOU", to: ["SETUP", "CONCEPTS", "LAYOUT"], sel: 0 }, caption: "SECTIONS · SETUP" };
+    case "where": {
+      const keys = Object.keys(WHERE_BRANCHES) as Where[];
+      return {
+        spec: { kind: "fan", from: "GRAPHBAN", to: keys.map((k) => WHERE_BRANCHES[k]), sel: keys.indexOf(o.where) },
+        caption: `WHERE · ${WHERE_BRANCHES[o.where]}`,
+      };
+    }
+    case "project": {
+      const tag = o.projectTag.toUpperCase();
+      return { spec: { kind: "pulse", label: tag || "NEW PROJECT" }, caption: `PROJECT · ${tag || "NEW"}` };
+    }
+    case "model": {
+      const labels = o.model?.labels.length ? o.model.labels : MODEL_BRANCHES;
+      const sel = Math.min(Math.max(0, o.model?.sel ?? 0), labels.length - 1);
+      return { spec: { kind: "fan", from: "GRAPHBAN", to: labels, sel }, caption: `MODEL · ${labels[sel]}` };
+    }
+    case "connect":
+      return { spec: { kind: "single", from: "AGENT", to: "GRAPHBAN", lit }, caption: `CONNECT · ${state}` };
+    case "first_job":
+      return { spec: { kind: "single", from: "AGENT", to: "FIRST JOB", lit }, caption: `FIRST JOB · ${state}` };
+    case "concepts":
+      return { spec: { kind: "single", from: "YOU", to: "GRAPHBAN" }, caption: conceptCaption(o.conceptIndex) };
+    case "prompts":
+      return { spec: { kind: "single", from: "YOU", to: "AGENT" }, caption: "PROMPTS · START-UP" };
+    case "finish":
+      return { spec: { kind: "single", from: "YOU", to: "GRAPHBAN", lit }, caption: `SETUP · ${state}` };
+  }
+}
 
 export function Hero({
   steps,
   marks,
   screen,
   conceptIndex = 0,
+  hosted = false,
+  where = "this_computer",
+  model,
+  projectTag = "",
 }: {
   steps: QsStep[];
   marks: Record<QsStep, StepMark>;
   screen: Screen;
   conceptIndex?: number;
+  hosted?: boolean;
+  where?: Where;
+  model?: { labels: string[]; sel: number };
+  projectTag?: string;
 }) {
   const state = heroState(steps, marks, screen);
   const flowing = state === "pending" && LIVE_STEPS.includes(screen);
-  const caption =
-    screen === "concepts"
-      ? conceptCaption(conceptIndex)
-      : screen === "finish" || screen === "welcome" || screen === "sections" || screen === "prompts"
-        ? "Setup"
-        : STEP_META[screen].label;
+  // Read once per mount, as the New project wizard does: a still frame has no animation at all.
+  const [reduced] = React.useState(prefersReducedMotion);
+  const { spec, caption } = heroGraphic({ screen, state, where, model, projectTag, conceptIndex });
   return (
     <aside
       aria-hidden
       data-testid="qs-hero"
       data-hero-state={state}
-      data-flowing={flowing ? "true" : "false"}
-      className="hidden w-[380px] flex-none flex-col justify-between border-r border-line bg-surface-2 p-6 min-[1000px]:flex"
+      data-flowing={flowing && !reduced ? "true" : "false"}
+      className="relative hidden w-[380px] flex-none overflow-hidden border-r border-line bg-bg min-[1000px]:block"
     >
-      <svg viewBox="0 0 320 120" className="w-full" fill="none">
-        <path
-          d="M10 100 C 90 100, 90 20, 160 20 S 230 100, 310 100"
-          stroke={HERO_STROKE[state]}
-          strokeWidth="3"
-          strokeLinecap="round"
-          strokeDasharray={state === "pending" ? "4 8" : undefined}
-          className={flowing ? "qs-hero-flow" : undefined}
-        />
-      </svg>
-      <p className="font-mono text-small uppercase tracking-[0.08em] text-faint">
+      <div className="absolute inset-0">
+        <HeroDrawing spec={spec} still={reduced || !flowing} />
+      </div>
+      <div className="absolute left-[22px] top-5 flex items-center gap-2">
+        <LogoMark />
+        <span className="text-lead font-medium tracking-tight text-accent">Graphban</span>
+        {!hosted && <span className="font-mono text-[10px] tracking-wide text-faint">LOCAL</span>}
+      </div>
+      <p data-testid="qs-caption" className="absolute bottom-5 left-[22px] right-[22px] font-mono text-[10.5px] uppercase tracking-wide text-faint-2">
         {caption}
-        {screen === "concepts" ? "" : ` · ${state.toUpperCase()}`}
       </p>
     </aside>
   );
@@ -407,15 +496,16 @@ export function Hero({
 
 function WelcomePanel({ onStart, onFinishLater }: { onStart: () => void; onFinishLater: () => void }) {
   return (
-    <section aria-labelledby="qs-welcome-h">
-      <h2 id="qs-welcome-h" className="text-[16px] font-semibold">
-        Welcome to Graphban
+    <section aria-labelledby="qs-welcome-h" className="pt-6">
+      <p className="font-mono text-[10.5px] uppercase tracking-[0.12em] text-accent">WELCOME</p>
+      <h2 id="qs-welcome-h" className="mt-2 text-[24px] font-semibold tracking-tight">
+        Welcome to Graphban.
       </h2>
-      <p className="mt-2 text-[13px] text-muted">
-        A few short sections get you set up, show you around and explain the ideas behind it. Do them in any order, and
-        come back to any of them from Finish setup, or from Help once you&apos;re done.
+      <p className="mt-3 max-w-[460px] text-[13px] text-muted">
+        Three short sections get you running: initial setup, the ideas behind Graphban, and a walk around the layout. Do
+        them in any order, and come back to any of them from Finish setup, or from Help once you&apos;re done.
       </p>
-      <div className="mt-5 flex items-center gap-2 border-t border-line pt-4">
+      <FooterBar>
         <Button variant="ghost" size="sm" type="button" onClick={onFinishLater}>
           Finish later
         </Button>
@@ -423,93 +513,112 @@ function WelcomePanel({ onStart, onFinishLater }: { onStart: () => void; onFinis
         <Button size="sm" type="button" onClick={onStart}>
           Get started →
         </Button>
-      </div>
+      </FooterBar>
     </section>
+  );
+}
+
+function SectionCardHead({ n, title, meta, children }: { n: number; title: string; meta: string; children?: React.ReactNode }) {
+  return (
+    <span className="flex w-full items-start gap-3">
+      <span aria-hidden className="mt-px flex h-5 w-5 flex-none items-center justify-center rounded-full border border-line-2 font-mono text-[10.5px] text-faint">
+        {n}
+      </span>
+      <span className="min-w-0 flex-1 text-[13px]">
+        <span className="font-semibold">{title}</span>
+        {children}
+      </span>
+      <span className="flex-none font-mono text-[10px] uppercase tracking-wide text-faint">{meta}</span>
+    </span>
   );
 }
 
 function SectionsPanel({
   steps,
   marks,
+  chip,
   onOpen,
+  onStart,
   onTour,
   onConcepts,
   onFinishLater,
 }: {
   steps: QsStep[];
   marks: Record<QsStep, StepMark>;
+  chip: { done: number; total: number };
   onOpen: (s: QsStep) => void;
+  /** Start initial setup: the first unfinished step. */
+  onStart: () => void;
   onConcepts: () => void;
   /** Absent until a project exists for the tour to point at. */
   onTour?: () => void;
   onFinishLater: () => void;
 }) {
-  const row = "flex w-full items-center gap-3 rounded-[10px] border border-control px-3 py-2 text-left";
+  const card = "block w-full rounded-[10px] border border-control px-3.5 py-3 text-left";
   return (
     <section aria-labelledby="qs-sections-h">
-      <h2 id="qs-sections-h" className="text-[16px] font-semibold">
-        Sections
+      <h2 id="qs-sections-h" className="text-[18px] font-semibold tracking-tight">
+        Where do you want to start?
       </h2>
-      <ul className="mt-3 space-y-2" aria-label="Sections">
-        {steps.map((s) => {
-          const g = GLYPH[marks[s].status];
-          return (
-            <li key={s}>
-              <button
-                type="button"
-                data-section={s}
-                data-status={marks[s].status}
-                className={cn(row, "hover:bg-surface-2")}
-                onClick={() => onOpen(s)}
-              >
-                <span className={g.cls} aria-hidden>
-                  {g.g}
-                </span>
-                <span className="flex-1 text-[13px]">
-                  <span className="font-mono text-faint">{STEP_META[s].num}</span> {STEP_META[s].label}
-                  <span className="sr-only"> — {g.word}</span>
-                </span>
-                <span className="font-mono text-[10px] uppercase tracking-wide text-faint" aria-hidden>
-                  {g.word}
-                </span>
-              </button>
-            </li>
-          );
-        })}
+      <ol className="mt-4 space-y-2.5" aria-label="Sections">
+        <li data-card="setup" className={card}>
+          <SectionCardHead n={1} title="Initial setup" meta={`${chip.done} OF ${chip.total} DONE`}>
+            <span className="block text-[12px] text-muted">Where it runs, your project, a model, your agent and a first job.</span>
+          </SectionCardHead>
+          <ul className="mt-2.5 flex flex-wrap gap-1.5 pl-8" aria-label="Setup steps to open">
+            {steps.map((s) => {
+              const g = GLYPH[marks[s].status];
+              return (
+                <li key={s}>
+                  <button
+                    type="button"
+                    data-section={s}
+                    data-status={marks[s].status}
+                    className="flex items-center gap-1.5 rounded-md border border-control px-2 py-1 text-[12px] hover:bg-surface-2"
+                    onClick={() => onOpen(s)}
+                  >
+                    <span className={g.cls} aria-hidden>
+                      {g.g}
+                    </span>
+                    <span className="font-mono text-faint">{STEP_META[s].num}</span> {STEP_META[s].label}
+                    <span className="sr-only"> — {g.word}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </li>
+        <li>
+          <button type="button" data-section="concepts" data-card="concepts" className={cn(card, "hover:bg-surface-2")} onClick={onConcepts}>
+            <SectionCardHead n={2} title="Graphban concepts" meta="6 CONCEPTS">
+              <span className="block text-[12px] text-muted">The loop, the tracker, specs, memory, the code graph and rules.</span>
+            </SectionCardHead>
+          </button>
+        </li>
         <li>
           <button
             type="button"
             data-section="tour"
-            className={cn(row, onTour ? "hover:bg-surface-2" : "opacity-60")}
+            data-card="tour"
+            className={cn(card, onTour ? "hover:bg-surface-2" : "opacity-60")}
             disabled={!onTour}
             onClick={onTour}
           >
-            <span className="flex-1 text-[13px]">
-              <span className="font-semibold">Tour</span>
-              <span className="block text-[12px] text-muted">
-                Eight stops around the app, ending at Organization. About two minutes.
-              </span>
-            </span>
-            <span className="font-mono text-[10px] uppercase tracking-wide text-faint">~2 MIN</span>
+            <SectionCardHead n={3} title="Layout walkthrough" meta="~2 MIN">
+              <span className="block text-[12px] text-muted">Eight stops around the app, ending at Organization.</span>
+            </SectionCardHead>
           </button>
         </li>
-        <li>
-          <button type="button" data-section="concepts" className={cn(row, "hover:bg-surface-2")} onClick={onConcepts}>
-            <span className="flex-1 text-[13px]">
-              <span className="font-semibold">Graphban concepts</span>
-              <span className="block text-[12px] text-muted">
-                The loop, the tracker, specs, memory, the code graph and rules.
-              </span>
-            </span>
-            <span className="font-mono text-[10px] uppercase tracking-wide text-faint">6 CONCEPTS</span>
-          </button>
-        </li>
-      </ul>
-      <div className="mt-5 flex items-center border-t border-line pt-4">
+      </ol>
+      <FooterBar>
         <Button variant="ghost" size="sm" type="button" onClick={onFinishLater}>
           Finish later
         </Button>
-      </div>
+        <div className="flex-1" />
+        <Button size="sm" type="button" onClick={onStart}>
+          Start initial setup →
+        </Button>
+      </FooterBar>
     </section>
   );
 }
@@ -528,11 +637,17 @@ function Rail({ steps, marks, current }: { steps: QsStep[]; marks: Record<QsStep
             aria-current={cur ? "step" : undefined}
             data-step={s}
             data-status={marks[s].status}
-            className={cn(
-              "min-w-0 flex-1 border-t-2 pt-1.5",
-              cur ? "border-accent" : "border-line-2",
-            )}
+            className="min-w-0 flex-1"
           >
+            {/* The step's progress segment: lit on the current step, brighter once the server shows it done. */}
+            <span
+              aria-hidden
+              data-seg=""
+              className={cn(
+                "mb-1.5 block h-[3px] rounded-full",
+                cur ? "bg-accent" : marks[s].status === "done" ? "bg-line-hover" : "bg-line-2",
+              )}
+            />
             <div className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wide">
               <span className={cur ? "text-accent" : "text-faint"}>{STEP_META[s].num}</span>
               <span className={g.cls} aria-hidden>
@@ -581,6 +696,19 @@ function UnknownRows({ steps, marks }: { steps: QsStep[]; marks: Record<QsStep, 
 
 // ── Shared bits ────────────────────────────────────────────────────────────────────────
 
+/** The dialog's pinned footer bar; null outside the dialog frame (a step rendered alone). */
+const FooterSlot = React.createContext<HTMLElement | null>(null);
+
+/**
+ * A screen's action row. Inside the dialog it renders into the footer bar under the scrolling
+ * body, so Back and Next sit in the same place on every step; alone, it renders in place.
+ */
+function FooterBar({ children }: { children: React.ReactNode }) {
+  const slot = React.useContext(FooterSlot);
+  if (slot) return createPortal(<div className="flex items-center gap-2">{children}</div>, slot);
+  return <div className="mt-5 flex items-center gap-2 border-t border-line pt-4">{children}</div>;
+}
+
 function Footer({
   onFinishLater,
   onBack,
@@ -601,7 +729,7 @@ function Footer({
   busy?: boolean;
 }) {
   return (
-    <div className="mt-5 flex items-center gap-2 border-t border-line pt-4">
+    <FooterBar>
       <Button variant="ghost" size="sm" type="button" onClick={onFinishLater}>
         Finish later
       </Button>
@@ -624,7 +752,7 @@ function Footer({
       >
         {nextLabel}
       </Button>
-    </div>
+    </FooterBar>
   );
 }
 
@@ -790,6 +918,7 @@ function WhereStep({
   onBack,
   onFinishLater,
   first,
+  onPick,
 }: {
   projectId: string;
   stored: Where | null;
@@ -799,11 +928,14 @@ function WhereStep({
   onBack: () => void;
   onFinishLater: () => void;
   first: boolean;
+  /** Tells the hero which branch to light. */
+  onPick?: (where: Where) => void;
 }) {
   const origin = window.location.origin;
   const inferred = inferWhere(origin);
   const [where, setWhere] = React.useState<Where>(pending?.where ?? stored ?? inferred.where);
   const [address, setAddress] = React.useState(pending?.address || inferred.address);
+  React.useEffect(() => onPick?.(where), [where, onPick]);
   const [error, setError] = React.useState("");
   const confirm = useConfirmSetup();
 
@@ -1165,6 +1297,7 @@ function ModelStep({
   where,
   hosted,
   onConnect,
+  onPick,
   onDone,
   onBack,
   onFinishLater,
@@ -1176,6 +1309,8 @@ function ModelStep({
   hosted: boolean;
   /** Jump to ③, where `gban setup` reports this computer's harnesses. */
   onConnect: () => void;
+  /** Tells the hero the fan's branches (the base three, then each offered harness) and the chosen one. */
+  onPick?: (model: { labels: string[]; sel: number }) => void;
   onDone: () => void;
   onBack: () => void;
   onFinishLater: () => void;
@@ -1206,6 +1341,12 @@ function ModelStep({
   const [result, setResult] = React.useState<{ status: SetupStatus; text: string } | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
+
+  React.useEffect(() => {
+    const ids: ModelChoice[] = ["offline", "ollama", "claude", ...harnesses.map((h) => h.id)];
+    const labels = [...MODEL_BRANCHES, ...harnesses.map((h) => h.sub.toUpperCase())];
+    onPick?.({ labels, sel: Math.max(0, ids.indexOf(choice)) });
+  }, [choice, harnesses, onPick]);
 
   function pick(v: string) {
     setChoice(v as ModelChoice);
