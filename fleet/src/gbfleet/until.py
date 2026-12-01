@@ -2034,7 +2034,8 @@ def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None
             blocker=str(row.get("blocker") or ""),
             parked=bool(tags & PERSON_WAIT_TAGS),
             missing=_missing_for_build(row) if status != "done" else (),
-            held_by=holder))
+            held_by=holder,
+            ci_red=outcome_mod.ci_red_on_head(row) if status == "review" else ""))
     return items
 
 
