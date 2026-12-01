@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronsLeft, ChevronsRight, X } from "lucide-react";
 
 import { cn } from "@/lib/cn";
@@ -38,11 +38,26 @@ interface Column {
 }
 
 const SEP = "\u0000";
-const rowKeyOf = (c: HarnessCell) => `${c.key.vendor}${SEP}${c.key.model}`;
+/** The label of a row whose vendor reported no model (GRPH-2088). */
+export const MODEL_NOT_REPORTED = "model not reported";
+/**
+ * The vendor group and model a cell is shown under. The server folds the vendor spellings
+ * (`grok` is `xai`, `qwen` is `alibaba`) onto `group`; the stored `key` keeps the raw spelling.
+ * A payload that predates the field is shown as its key.
+ */
+export const groupOf = (c: HarnessCell) => c.group ?? { vendor: c.key.vendor, model: c.key.model };
+const rowKeyOf = (c: HarnessCell) => {
+  const g = groupOf(c);
+  return `${g.vendor}${SEP}${g.model}`;
+};
 const isUnattributed = (r: { vendor: string; model: string }) => !r.vendor && !r.model;
-/** "vendor:model", the vendor alone when there is no model, "Unattributed" when neither. */
+/** "vendor:model", "vendor · model not reported" with no model, "Unattributed" when neither. */
 export const rowName = (r: { vendor: string; model: string }) =>
-  isUnattributed(r) ? "Unattributed" : r.model ? (r.vendor ? `${r.vendor}:${r.model}` : r.model) : r.vendor;
+  isUnattributed(r)
+    ? "Unattributed"
+    : r.model
+      ? (r.vendor ? `${r.vendor}:${r.model}` : r.model)
+      : `${r.vendor} · ${MODEL_NOT_REPORTED}`;
 const UNATTRIBUTED_HINT = "Finished attempts whose agent declared no vendor or model.";
 
 /** Column widths from the design: a family summary is wider than one function. */
@@ -165,10 +180,11 @@ export function PerformanceGrid({
     for (const c of data.cells) {
       const rk = rowKeyOf(c);
       if (!rowMap.has(rk)) {
+        const g = groupOf(c);
         rowMap.set(rk, {
-          key: rk, vendor: c.key.vendor, model: c.key.model, runs: 0,
-          maker: isUnattributed(c.key) ? "Unattributed" : modelVendor(c.key.vendor, c.key.model),
-          family: isUnattributed(c.key) ? "Unattributed" : modelFamily(c.key.vendor, c.key.model),
+          key: rk, vendor: g.vendor, model: g.model, runs: 0,
+          maker: isUnattributed(g) ? "Unattributed" : modelVendor(g.vendor, g.model),
+          family: isUnattributed(g) ? "Unattributed" : modelFamily(g.vendor, g.model),
         });
       }
     }
@@ -243,7 +259,15 @@ export function PerformanceGrid({
     for (const c of loose) columns.push({ id: c, kind: "leaf", family: "" });
     if ([...grid.keys()].some((k) => k.endsWith(`${SEP}other`))) columns.push({ id: "other", kind: "leaf", family: "" });
 
-    const allRows = [...rowMap.values()].sort((a, b) => Number(isUnattributed(a)) - Number(isUnattributed(b)));
+    // Unattributed last; otherwise one vendor's rows sit together under its group header, in
+    // the order the payload served them, with its model-not-reported row after its models.
+    const vendorOrder = [...new Set([...rowMap.values()].map((r) => r.vendor))];
+    const allRows = [...rowMap.values()].sort(
+      (a, b) =>
+        Number(isUnattributed(a)) - Number(isUnattributed(b)) ||
+        vendorOrder.indexOf(a.vendor) - vendorOrder.indexOf(b.vendor) ||
+        Number(!a.model) - Number(!b.model),
+    );
     return { rows: allRows, columns, grid };
   }, [data.cells, catalog, data.floor, effort]);
 
@@ -501,11 +525,27 @@ export function PerformanceGrid({
             })}
           </div>
 
-          {visibleRows.map((row) => {
+          {visibleRows.map((row, i) => {
             const accent = accents.get(pairKey(row.vendor, row.model));
+            // A vendor group: one header, its models (and its model-not-reported row) beneath.
+            const grouped = !!row.vendor;
+            const opensGroup = grouped && (i === 0 || visibleRows[i - 1].vendor !== row.vendor);
+            const groupRuns = visibleRows.filter((r) => r.vendor === row.vendor).reduce((n, r) => n + r.runs, 0);
             return (
+              <Fragment key={row.key}>
+              {opensGroup && (
+                <div
+                  role="row"
+                  data-testid="harness-grid-group"
+                  data-vendor={row.vendor}
+                  className="flex items-baseline gap-2 border-b border-line-2/60 bg-surface-2/40 px-3.5 py-1.5"
+                >
+                  <span role="rowheader" className="font-mono text-[12px] font-medium text-fg">{row.vendor}</span>
+                  <span className="font-mono text-meta text-faint">{groupRuns} runs</span>
+                </div>
+              )}
               <div
-                key={row.key}
+                data-vendor={row.vendor}
                 role="row"
                 data-testid="harness-grid-row"
                 className="grid border-b border-line-2/60 transition-[grid-template-columns] duration-300 last:border-b-0"
@@ -515,15 +555,20 @@ export function PerformanceGrid({
                   {isUnattributed(row) ? (
                     <div className="font-mono text-[12px] text-muted" title={UNATTRIBUTED_HINT}>Unattributed</div>
                   ) : (
-                    <>
-                      <div className="flex items-center gap-[7px]">
-                        <span className="size-[7px] flex-none rounded-[2px]" style={{ background: accent }} data-testid="harness-row-accent" />
-                        <span className="truncate font-mono text-[12px] text-fg">{row.vendor || row.model}</span>
-                      </div>
-                      {row.model && row.vendor && (
-                        <div className="truncate pl-3.5 font-mono text-[10.5px] text-muted" title={row.model}>{row.model}</div>
+                    <div className="flex items-center gap-[7px]">
+                      <span className="size-[7px] flex-none rounded-[2px]" style={{ background: accent }} data-testid="harness-row-accent" />
+                      {row.model ? (
+                        <span className="truncate font-mono text-[12px] text-fg" title={row.model}>{row.model}</span>
+                      ) : (
+                        <span
+                          className="truncate font-mono text-[12px] italic text-muted"
+                          data-testid="harness-row-model-not-reported"
+                          title={`Attempts that named ${row.vendor} and no model.`}
+                        >
+                          {MODEL_NOT_REPORTED}
+                        </span>
                       )}
-                    </>
+                    </div>
                   )}
                   <div className="pl-3.5 font-mono text-meta text-faint">{row.runs} runs</div>
                 </div>
@@ -612,6 +657,7 @@ export function PerformanceGrid({
                   );
                 })}
               </div>
+              </Fragment>
             );
           })}
           {visibleRows.length === 0 && (

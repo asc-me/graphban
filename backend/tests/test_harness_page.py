@@ -479,3 +479,74 @@ def test_a_family_rollup_is_labelled_and_a_thin_leaf_is_grey_beside_it(
     assert leaf["kind"] == "leaf" and leaf["key"]["capability"] == "B5"
     assert leaf["label"] != "family rollup"
     assert leaf["below_floor"] is True and leaf["finished"] == 4
+
+
+# ---- GRPH-2088: one vendor is one group on the grid -----------------------------------------
+
+def _group(report, vendor):
+    hits = [g for g in report["vendor_groups"] if g["vendor"] == vendor]
+    assert len(hits) == 1, (vendor, [g["vendor"] for g in report["vendor_groups"]])
+    return hits[0]
+
+
+def test_grok_and_xai_spellings_render_as_one_xai_group_with_one_model_row(
+        client, key, db, proj, auth):
+    """Sabotage: drop the `canonical_vendor` fold in `display_vendor` and `grok` is its own
+    group beside `xai`. The stored rollup keeps both raw spellings."""
+    planner = _agent(client, key, "planner")
+    grok = _attempt(client, key, db, planner, "g1", vendor="xai", model="grok-4.7")
+    grok.vendor = "grok"
+    db.commit()
+    _attempt(client, key, db, planner, "x1", vendor="xai", model="grok-4.7")
+    qwen = _attempt(client, key, db, planner, "q1", vendor="alibaba", model="qwen-code")
+    qwen.vendor = "qwen"
+    db.commit()
+    _attempt(client, key, db, planner, "a1", vendor="alibaba", model="qwen-code")
+
+    report = _report(client, auth, proj)
+    vendors = [g["vendor"] for g in report["vendor_groups"]]
+    assert "grok" not in vendors and "qwen" not in vendors
+    xai = _group(report, "xai")
+    assert [r["model"] for r in xai["rows"]] == ["grok-4.7"]
+    assert xai["rows"][0]["runs"] == 2
+    assert xai["rows"][0]["members"] == [{"vendor": "grok", "model": "grok-4.7"},
+                                         {"vendor": "xai", "model": "grok-4.7"}]
+    alibaba = _group(report, "alibaba")
+    assert [r["model"] for r in alibaba["rows"]] == ["qwen-code"]
+    assert alibaba["rows"][0]["runs"] == 2
+    # Every cell carries the group it is shown under; its stored key is the raw spelling.
+    grok_cells = [c for c in report["cells"] if c["key"]["vendor"] == "grok"]
+    assert grok_cells and all(c["group"] == {"vendor": "xai", "model": "grok-4.7"}
+                              for c in grok_cells)
+    assert sorted({r.vendor for r in db.scalars(select(HarnessRollup)).all()}) == [
+        "alibaba", "grok", "qwen", "xai"]
+
+
+def test_a_vendor_without_a_model_is_a_row_inside_that_vendor_group(
+        client, key, db, proj, auth):
+    """A model-less attempt is `model not reported` under its vendor, never a peer vendor row.
+    An empty vendor stays apart from every company."""
+    planner = _agent(client, key, "planner")
+    _attempt(client, key, db, planner, "m1", vendor="xai", model="grok-4.7")
+    bare = _attempt(client, key, db, planner, "m2", vendor="xai", model="grok-4.7")
+    bare.model = ""
+    db.commit()
+    nothing = _attempt(client, key, db, planner, "m3", vendor="xai", model="grok-4.7")
+    nothing.vendor, nothing.model = "", ""
+    db.commit()
+
+    report = _report(client, auth, proj)
+    xai = _group(report, "xai")
+    assert [(r["model"], r["label"], r["model_reported"]) for r in xai["rows"]] == [
+        ("grok-4.7", "grok-4.7", True), ("", "model not reported", False)]
+    assert xai["runs"] == 2
+    assert [g["vendor"] for g in report["vendor_groups"]] == ["xai", ""]
+
+
+def test_display_vendor_keeps_unknowns_apart():
+    assert hsvc.display_vendor("grok") == "xai"
+    assert hsvc.display_vendor("qwen-code") == "alibaba"
+    assert hsvc.display_vendor("qwen") == "alibaba"
+    assert hsvc.display_vendor("claude") == "anthropic"
+    assert hsvc.display_vendor("undeclared") == "undeclared"
+    assert hsvc.display_vendor("") == ""
