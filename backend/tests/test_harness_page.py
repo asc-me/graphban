@@ -550,3 +550,41 @@ def test_display_vendor_keeps_unknowns_apart():
     assert hsvc.display_vendor("claude") == "anthropic"
     assert hsvc.display_vendor("undeclared") == "undeclared"
     assert hsvc.display_vendor("") == ""
+
+
+# ---- GRPH-2095: Verdict quality folds the vendor spellings the grid folds ---------------------
+
+def test_review_cells_fold_the_vendor_spellings_and_name_a_model_less_reviewer(
+        client, auth, proj, db):
+    """Sabotage: bucket `review_cells` on the raw `reviewer_vendor` and `grok` and `xai`
+    come back as two rows for one reviewer, and this fails."""
+    from app.models import HarnessReviewCheck
+
+    reviewers = [("grok", "grok-4.7"), ("xai", "grok-4.7"), ("xai", ""), ("xai", None),
+                 ("undeclared", "grok-4.7"), ("", "grok-4.7"), (None, "")]
+    for i, (vendor, model) in enumerate(reviewers):
+        db.add(HarnessReviewCheck(
+            id=f"hrc_fold_{i}", project_id=proj, delegation_id=f"d_fold_{i}",
+            reviewer_agent_id="r", reviewer_vendor=vendor, reviewer_model=model,
+            verdict="signed_off", kind="confirmed", capabilities=["A1"], size_band="S"))
+    db.commit()
+
+    rows = {(c["group"]["vendor"], c["group"]["model"]): c
+            for c in _report(client, auth, proj)["review_cells"]}
+    assert sorted(rows) == [("", ""), ("", "grok-4.7"), ("undeclared", "grok-4.7"),
+                            ("xai", ""), ("xai", "grok-4.7")]
+
+    pair = rows[("xai", "grok-4.7")]
+    assert pair["checked"] == 2
+    assert pair["key"]["vendor"] == "xai"
+    assert pair["members"] == [{"vendor": "grok", "model": "grok-4.7"},
+                               {"vendor": "xai", "model": "grok-4.7"}]
+    assert pair["model_reported"] is True
+
+    bare = rows[("xai", "")]
+    assert bare["checked"] == 2 and bare["model_reported"] is False
+    # `undeclared` and an empty vendor stay apart from every vendor.
+    assert rows[("undeclared", "grok-4.7")]["checked"] == 1
+    assert rows[("", "grok-4.7")]["checked"] == 1
+    assert not any(c["key"]["vendor"] == "grok"
+                   for c in _report(client, auth, proj)["review_cells"])

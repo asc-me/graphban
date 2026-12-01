@@ -2564,14 +2564,21 @@ def review_cells(db: Session, project_ids: list[str]) -> list[dict]:
     buckets: dict[tuple, dict] = {}
     for check in checks:
         caps = [c for c in (check.capabilities or []) if c in CAPABILITY_LEAVES] or [FAMILY_OTHER]
+        raw = {"vendor": check.reviewer_vendor or "", "model": check.reviewer_model or ""}
         for cap in caps:
-            key = (check.reviewer_vendor or "", check.reviewer_model or "", cap,
-                   check.size_band or "")
+            # GRPH-2095: one row per DISPLAY pair, as the grid and the curve show it — `grok`
+            # and `xai` reviewing with one model are one reviewer. These cells are computed from
+            # the checks on every read and stored nowhere, so folding the bucket rewrites no
+            # rollup key; the raw spellings a row folds are served as its `members`.
+            key = (display_vendor(raw["vendor"]), raw["model"], cap, check.size_band or "")
             cell = buckets.setdefault(key, {
                 "checked": 0, "bounced": 0, "signed_off": 0,
                 "false_bounce": 0, "bounce_confirmed": 0, "unclassified": 0,
                 "miss": 0, "miss_unconfirmed": 0, "signoff_confirmed": 0,
+                "members": [],
             })
+            if raw not in cell["members"]:
+                cell["members"].append(raw)
             cell["checked"] += 1
             if check.verdict == "bounced":
                 cell["bounced"] += 1
@@ -2606,6 +2613,11 @@ def review_cells(db: Session, project_ids: list[str]) -> list[dict]:
             "label": "by touchpoint overlap",
             "key": {"vendor": vendor, "model": model, "binary_version": "",
                     "capability": cap, "size_band": band},
+            # The pair the row is labelled with; an empty model under a vendor is a
+            # `model not reported` row, never a bare vendor (GRPH-2088's grid shape).
+            "group": {"vendor": vendor, "model": model},
+            "model_reported": bool(model),
+            "members": sorted(cell["members"], key=lambda m: (m["vendor"], m["model"])),
             "checked": n,
             "below_floor": below,
             "f1": {"rate": f1, "n": precision_den, "false_bounce": cell["false_bounce"],
