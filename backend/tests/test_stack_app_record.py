@@ -323,7 +323,7 @@ def test_no_key_is_401(client):
 
 
 def test_a_non_member_key_cannot_write_403(client, auth):
-    reg = client.post("/api/auth/register", json={
+    reg = client.post("/api/auth/register", json={"accept_license": True,
         "name": "Sam Rivers", "email": "sam-topology@example.com", "handle": "samtopo",
         "password": "pw123456",
     })
@@ -488,7 +488,8 @@ def test_alembic_stays_single_head_with_0140_in_the_chain():
     # on 0146 (GRPH-1137, decision waits) on 0145 (GRPH-1134, item done_at)
     # on 0144 (GRPH-1133, per-user UI preferences) on 0143
     # (GRPH-1127, scan finding grain); linear through 0140.
-    assert script.get_heads() == ["0245"]
+    assert script.get_heads() == ["0246"]
+    assert script.get_revision("0246").down_revision == "0245"  # GRPH-2107, license acceptance
     assert script.get_revision("0243").down_revision == "0242"  # GRPH-2084, machine bridge token
     assert script.get_revision("0241").down_revision == "0240"  # GRPH-2016, tier basis
     assert script.get_revision("0240").down_revision == "0239"  # GRPH-2022, decider answers

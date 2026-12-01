@@ -138,7 +138,7 @@ def test_use_is_refused_when_no_token_is_held(client, auth, monkeypatch, no_prob
 def test_use_is_refused_for_another_users_project(client, auth, monkeypatch, no_probe):
     _same_host(monkeypatch)
     _report(client, auth)
-    other = client.post("/api/auth/register", json={
+    other = client.post("/api/auth/register", json={"accept_license": True,
         "name": "Other Person", "handle": "otherp", "email": "other@example.com",
         "password": "correct horse battery"})
     assert other.status_code == 201, other.text

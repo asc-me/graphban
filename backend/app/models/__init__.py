@@ -97,6 +97,11 @@ class User(Base):
     # started. It is progress of the DIALOG only — a setup step's tick is read from server
     # state (services/setup.py), never from this.
     onboarding: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # The shipped license this person agreed to, and when (GRPH-2107). NULL = nothing on
+    # record (an account from before acceptance existed). Compared against
+    # `security/license.py:CURRENT_VERSION`; a mismatch sends the web app to the accept screen.
+    license_version_accepted: Mapped[str | None] = mapped_column(String, nullable=True)
+    license_accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     memberships: Mapped[list[Membership]] = relationship(back_populates="user")
     api_keys: Mapped[list[ApiKey]] = relationship(back_populates="user")

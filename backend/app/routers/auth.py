@@ -3,6 +3,7 @@ from typing import Literal
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -14,6 +15,7 @@ from app.schemas import (MeOut, ProfileIn, LoginIn, PasswordChangeIn, PasswordRe
                          PasswordResetRequestIn, PreferencesIn, PreferencesOut,
                          RefreshIn, RegisterIn, TokenOut, UserOut)
 from app.security.deps import get_current_user
+from app.security import license as license_svc
 from app.security.jwt import create_access_token, create_refresh_token, decode_token
 from app.security.net import client_ip
 from app.security.passwords import hash_password, verify_password
@@ -61,6 +63,11 @@ def register(body: RegisterIn, db: Session = Depends(get_db)):
     # `closed` admits nobody, invite or not — the kill switch.
     if settings.signup_mode == "closed":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "registration is closed")
+    # The license box is enforced here, not only in the form (GRPH-2107): sign-up and the
+    # invite-accept sign-up both come through this route.
+    if not body.accept_license:
+        raise _refuse("accept_license", "license_required",
+                      message="You must agree to the license terms to create an account.")
     invite = None
     if body.invite_token:
         invite = orgs_svc._validate_pending(orgs_svc.invite_by_token(db, body.invite_token))
@@ -84,6 +91,7 @@ def register(body: RegisterIn, db: Session = Depends(get_db)):
         initials=initials,
         password_hash=hash_password(body.password),
     )
+    license_svc.record_acceptance(user)
     db.add(user)
     db.commit()
     if invite is not None:
@@ -237,7 +245,30 @@ def _me_out(db: Session, user: User) -> MeOut:
     return MeOut(id=user.id, name=user.name, handle=user.handle, email=user.email,
                  avatar=user.avatar, avatar2=user.avatar2,
                  avatar_pattern=user.avatar_pattern, initials=user.initials,
-                 api_keys=_api_key_summary(db, user))
+                 api_keys=_api_key_summary(db, user),
+                 license_version_accepted=user.license_version_accepted,
+                 license_accepted_at=user.license_accepted_at,
+                 license_version_current=license_svc.CURRENT_VERSION,
+                 license_current=license_svc.is_current(user))
+
+
+@router.get("/license", response_class=PlainTextResponse)
+def license_text():
+    """The shipped license text the sign-up checkbox links to (GRPH-2107). Public: it is
+    read before an account exists. `X-License-Version` names the version agreeing records."""
+    return PlainTextResponse(license_svc.license_text(),
+                             headers={"X-License-Version": license_svc.CURRENT_VERSION})
+
+
+@router.post("/me/license", response_model=MeOut)
+def accept_license(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Agree to the current license (GRPH-2107): records the version and the time.
+    Declining has no route — the web app signs the person out. Agents never call this:
+    acceptance is a person's act, so it takes a session token, not an API key."""
+    license_svc.record_acceptance(user)
+    db.commit()
+    db.refresh(user)
+    return _me_out(db, user)
 
 
 @router.get("/me", response_model=MeOut)

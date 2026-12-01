@@ -34,7 +34,7 @@ def test_applied_names_profile_version_and_exception(client, org):
 
 
 def test_outsider_is_refused(client, org):
-    stranger = client.post("/api/auth/register", json={
+    stranger = client.post("/api/auth/register", json={"accept_license": True,
         "email": "stranger@elsewhere.example", "password": "pw-stranger-1", "name": "S", "handle": "stranger"})
     assert stranger.status_code in (200, 201), stranger.text
     stranger = {"Authorization": f"Bearer {stranger.json()['access_token']}"}

@@ -104,7 +104,7 @@ def test_one_user_cannot_change_another_users_password(client, tokens):
     """The route reads the user from the TOKEN and takes no id, so there is no parameter to
     point at somebody else. Asserted anyway: the property is 'no such surface exists', and
     that is worth pinning against a future refactor that adds one for convenience."""
-    victim = client.post("/api/auth/register", json={
+    victim = client.post("/api/auth/register", json={"accept_license": True,
         "name": "Victim", "email": "victim@example.com", "handle": "victim",
         "password": "victim-password",
     })

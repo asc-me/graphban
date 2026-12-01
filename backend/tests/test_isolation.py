@@ -24,7 +24,7 @@ def _register(client):
     handle = "stranger_" + uuid.uuid4().hex[:6]
     r = client.post(
         "/api/auth/register",
-        json={"name": "Stranger", "email": f"{handle}@example.com",
+        json={"accept_license": True, "name": "Stranger", "email": f"{handle}@example.com",
               "handle": handle, "password": "graphban"},
     )
     assert r.status_code in (200, 201), r.text
