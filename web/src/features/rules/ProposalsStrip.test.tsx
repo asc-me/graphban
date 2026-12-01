@@ -8,7 +8,7 @@ import { api } from "@/lib/api";
 import type { Event, RuleProposal } from "@/lib/types";
 
 import { adoptedLine } from "./RuleHistory";
-import { ProposalsStrip } from "./ProposalsStrip";
+import { CHECKBOX_NOTE, LOOSENS_WHY, ProposalsStrip } from "./ProposalsStrip";
 
 vi.mock("@/lib/api", () => ({
   api: {
@@ -79,12 +79,16 @@ describe("ProposalsStrip", () => {
     expect(screen.queryByTestId("proposal-1")).toBeNull();
   });
 
-  it("a loosening has no checkbox, has its own Adopt with a reason, and leaves the others usable", async () => {
+  it("a loosening shows a disabled checkbox, has its own Adopt with a reason, and leaves the others usable", async () => {
     vi.mocked(api.adoptRuleProposals).mockResolvedValue([]);
     view();
     await screen.findByTestId("proposal-3");
-    expect(screen.queryByLabelText("Select proposal 3")).toBeNull();
-    expect(screen.getByTestId("proposal-3")).toHaveTextContent("can't join a batch");
+    const box = screen.getByLabelText("Select proposal 3");
+    expect(box).toBeDisabled();
+    expect(box).toHaveAttribute("aria-disabled", "true");
+    expect(box).toHaveAttribute("title", LOOSENS_WHY);
+    expect(screen.getByTestId("proposal-3")).toHaveTextContent(LOOSENS_WHY);
+    expect(screen.getByTestId("checkbox-note")).toHaveTextContent(CHECKBOX_NOTE);
     expect(screen.getByLabelText("Select proposal 1")).toBeEnabled();
     const adopt = within(screen.getByTestId("proposal-3")).getByRole("button", { name: "Adopt" });
     expect(adopt).toHaveTextContent("Adopt");

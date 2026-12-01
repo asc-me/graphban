@@ -29,7 +29,8 @@ import { Sheet } from "./RefusalPanels";
 import { Citation } from "./StageProposals";
 
 const MONO = "font-mono";
-export const LOOSENS_WHY = "This loosens a rule, so it can't join a batch. Adopt it on its own with a reason.";
+export const LOOSENS_WHY = "Loosens a rule, so it is adopted on its own with its own reason.";
+export const CHECKBOX_NOTE = "Tick tightenings to adopt them together under one reason. Loosenings are adopted one at a time.";
 export const DISMISS_NOTE = "Dismissing needs a reason. It is kept with the proposal; the proposer is not notified.";
 
 export const STAGE_ORDER = ["spec", "plan", "build", "review", "merge", "release", "learn"];
@@ -136,9 +137,21 @@ function Card({
   return (
     <li className="border-b border-line py-2" data-testid={`proposal-${p.id}`}>
       <div className="flex flex-wrap items-center gap-2">
-        {canAct && !p.loosens && (
-          <input type="checkbox" aria-label={`Select proposal ${p.id}`} checked={picked} onChange={(e) => onPick(e.target.checked)} />
-        )}
+        {canAct &&
+          (p.loosens ? (
+            <input
+              type="checkbox"
+              aria-label={`Select proposal ${p.id}`}
+              aria-disabled="true"
+              aria-describedby={explainId}
+              title={LOOSENS_WHY}
+              checked={false}
+              disabled
+              readOnly
+            />
+          ) : (
+            <input type="checkbox" aria-label={`Select proposal ${p.id}`} checked={picked} onChange={(e) => onPick(e.target.checked)} />
+          ))}
         {stage && (
           <span className={cn(MONO, "rounded-[6px] border border-control px-1 text-meta text-fg-2")} data-testid="stage-chip">
             {stage}
@@ -313,6 +326,11 @@ export function ProposalsStrip({ stageFilter, onClearFilter }: { stageFilter: st
       </div>
       {open && (
         <div className="max-h-[40vh] overflow-y-auto">
+          {canAct && allOpen.length > 0 && (
+            <p className="mt-1 text-small text-muted" data-testid="checkbox-note">
+              {CHECKBOX_NOTE}
+            </p>
+          )}
           <ul className="list-none">
             {groups.map(([stage, ps]) => (
               <li key={stage || "none"} data-testid={`stage-group-${stage || "none"}`}>
