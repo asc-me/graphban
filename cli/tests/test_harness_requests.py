@@ -4,8 +4,10 @@ when the harness reported it, and a typed provider error (never an empty answer)
 from __future__ import annotations
 
 import json
+import os
 import socket
 import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -31,9 +33,9 @@ def home(tmp_path, monkeypatch):
 
 
 def fake(code=0, out="", err="", calls=None, raises=None):
-    def run(argv, stdin, cwd, timeout):
+    def run(argv, stdin, cwd, timeout, **kw):
         if calls is not None:
-            calls.append({"argv": argv, "stdin": stdin, "cwd": cwd, "timeout": timeout})
+            calls.append({"argv": argv, "stdin": stdin, "cwd": cwd, "timeout": timeout, **kw})
         if raises is not None:
             raise raises
         return code, out, err
@@ -87,6 +89,77 @@ def test_grok_system_prompt_uses_its_own_flag_and_prompt_file(home):
     assert argv[0] == "/bin/grok"
     assert argv[argv.index("--system-prompt-override") + 1] == "You grade answers."
     assert "--prompt-file" in argv and calls[0]["stdin"] is None
+
+
+def test_grok_argv_turns_tools_off_and_reasoning_low(home):
+    # GRPH-2092: no built-in tools and low reasoning, alongside the one-turn flags.
+    calls = []
+    harness.handle_completion(body(model="grok"), run=fake(out=json.dumps({"text": "ok"}),
+                                                            calls=calls))
+    argv = calls[0]["argv"]
+    assert argv[argv.index("--tools") + 1] == ""
+    assert argv[argv.index("--reasoning-effort") + 1] == "low"
+    assert argv[argv.index("--max-turns") + 1] == "1"
+    assert "--no-subagents" in argv and "--disable-web-search" in argv
+
+
+@pytest.mark.parametrize("given", [True, False])
+def test_grok_runs_with_a_fresh_empty_home_and_the_users_auth(home, monkeypatch, tmp_path,
+                                                             given):
+    real_home = tmp_path / "realhome"
+    real_home.mkdir()
+    monkeypatch.setenv(harness.GrokHarness.HOME_VAR, str(real_home))
+    if given:
+        monkeypatch.setenv("GROK_AUTH_PATH", "/elsewhere/auth.json")
+    else:
+        monkeypatch.delenv("GROK_AUTH_PATH", raising=False)
+    seen = {}
+
+    def run(argv, stdin, cwd, timeout, env=None):
+        seen.update(env=env, listing=sorted(os.listdir(env["HOME"])), cwd=cwd)
+        return 0, json.dumps({"text": "ok"}), ""
+    status, _ = harness.handle_completion(body(model="grok"), run=run)
+    assert status == 200
+    env = seen["env"]
+    assert env["HOME"] != str(real_home) and env["HOME"] != seen["cwd"]
+    assert env["USERPROFILE"] == env["HOME"]  # Windows reads USERPROFILE, not HOME
+    assert seen["listing"] == []  # empty: no skills, MCP servers, plugins or hooks
+    assert not os.path.exists(env["HOME"])  # removed after the call
+    assert env["GROK_AUTH_PATH"] == ("/elsewhere/auth.json" if given else
+                                     str(real_home / ".grok" / "auth.json"))
+    assert env.get("PATH") == os.environ.get("PATH")
+
+
+def test_claude_runs_with_the_callers_environment_unchanged(home):
+    calls = []
+    harness.handle_completion(body(), run=fake(out=CLAUDE_OK, calls=calls))
+    assert "env" not in calls[0]  # nothing passed: subprocess inherits the caller's env
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake binary is a POSIX script")
+def test_a_fake_grok_binary_sees_the_isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path / "gban"))
+    real_home = tmp_path / "realhome"
+    real_home.mkdir()
+    monkeypatch.setenv(harness.GrokHarness.HOME_VAR, str(real_home))
+    monkeypatch.delenv("GROK_AUTH_PATH", raising=False)
+    record = tmp_path / "seen.json"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    script = bindir / "grok"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"open({str(record)!r}, 'w').write(json.dumps({{'HOME': os.environ['HOME'],"
+        " 'AUTH': os.environ.get('GROK_AUTH_PATH')}))\n"
+        "sys.stdout.write(json.dumps({'text': '{\"grade\": \"yes\"}'}))\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}")
+    text, _ = harness.run_harness(harness.GrokHarness(), "You grade.", "Grade this.")
+    assert text == '{"grade": "yes"}'
+    seen = json.loads(record.read_text())
+    assert seen["HOME"] != str(real_home) and not os.path.exists(seen["HOME"])
+    assert seen["AUTH"] == str(real_home / ".grok" / "auth.json")
 
 
 def test_a_harness_without_a_system_flag_gets_it_prepended():
