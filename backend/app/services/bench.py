@@ -601,3 +601,230 @@ def remove_tasks(db: Session, *, project_id: str, body: dict) -> dict:
         db.delete(r)
     db.flush()
     return get_suite(db, project_id)
+
+
+# --- Bench requests (GRPH-P108 S1) -----------------------------------------------------------
+
+REQUEST_OPEN = ("queued", "running")
+PAIR_SETTLED = ("done", "failed", "skipped")
+PAIR_STATES = ("pending", "running") + PAIR_SETTLED
+DEFAULT_LEASE_SECONDS = 300
+MAX_LEASE_SECONDS = 3600
+MAX_PAIRS = 200
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _aware(dt: datetime | None) -> datetime | None:
+    if dt is not None and dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def request_dict(req) -> dict:
+    pairs = list(req.pairs or [])
+    current = next((p for p in pairs if p.get("state") == "running"), None)
+    return {"id": req.id, "project_id": req.project_id, "requested_by": req.requested_by,
+            "suite": req.suite, "status": req.status, "claimed_by": req.claimed_by,
+            "lease_expires_at": req.lease_expires_at.isoformat() if req.lease_expires_at else None,
+            "pairs": pairs,
+            "current": ({"vendor": current["vendor"], "model": current["model"]}
+                        if current else None),
+            "failure": req.failure or "",
+            "created_at": req.created_at.isoformat() if req.created_at else None,
+            "started_at": req.started_at.isoformat() if req.started_at else None,
+            "finished_at": req.finished_at.isoformat() if req.finished_at else None}
+
+
+def _lapse(db: Session, project_id: str) -> None:
+    """A running request whose lease has passed goes back to `queued`; settled pairs stay."""
+    from app.models import BenchRequest
+
+    now = _now()
+    for req in db.scalars(select(BenchRequest).where(
+            BenchRequest.project_id == project_id, BenchRequest.status == "running")).all():
+        exp = _aware(req.lease_expires_at)
+        if exp is None or exp <= now:
+            req.status = "queued"
+            req.claimed_by = None
+            req.lease_expires_at = None
+            # The pair that was mid-run was not finished: it runs again.
+            req.pairs = [({**p, "state": "pending"} if p.get("state") == "running" else p)
+                         for p in (req.pairs or [])]
+    db.flush()
+
+
+def _open_request(db: Session, project_id: str):
+    from app.models import BenchRequest
+
+    return db.scalar(select(BenchRequest).where(
+        BenchRequest.project_id == project_id, BenchRequest.status.in_(REQUEST_OPEN))
+        .order_by(BenchRequest.created_at.desc()))
+
+
+def create_request(db: Session, *, project_id: str, user_id: str) -> dict:
+    """Create the project's request, or return the one already open (D1)."""
+    from app.models import BenchRequest
+
+    _lapse(db, project_id)
+    existing = _open_request(db, project_id)
+    if existing is not None:
+        return request_dict(existing)
+    req = BenchRequest(id=str(uuid.uuid4()), project_id=project_id, requested_by=user_id,
+                       suite="all", status="queued", pairs=[], created_at=_now())
+    db.add(req)
+    db.flush()
+    return request_dict(req)
+
+
+def read_request(db: Session, project_id: str) -> dict | None:
+    """The open request, else the latest one, else None."""
+    from app.models import BenchRequest
+
+    _lapse(db, project_id)
+    req = _open_request(db, project_id) or db.scalar(
+        select(BenchRequest).where(BenchRequest.project_id == project_id)
+        .order_by(BenchRequest.created_at.desc()))
+    return request_dict(req) if req is not None else None
+
+
+def _get(db: Session, project_id: str, request_id: str):
+    from app.models import BenchRequest
+
+    req = db.get(BenchRequest, request_id)
+    if req is None or req.project_id != project_id:
+        raise AttemptRefused("bench request not found", status=404)
+    return req
+
+
+def cancel_request(db: Session, *, project_id: str, request_id: str) -> dict:
+    _lapse(db, project_id)
+    req = _get(db, project_id, request_id)
+    if req.status not in REQUEST_OPEN:
+        raise AttemptRefused(f"request is already {req.status}", status=409)
+    req.status = "cancelled"
+    req.claimed_by = None
+    req.lease_expires_at = None
+    req.finished_at = _now()
+    db.flush()
+    return request_dict(req)
+
+
+def _line_drain(db: Session, project_id: str, agent_id: str) -> None:
+    """Only an agent on a line-scoped seat in this project may take a request (D2)."""
+    from app.models import Agent, Enrolment
+
+    agent = db.get(Agent, agent_id) if agent_id else None
+    if agent is None or agent.project_id != project_id:
+        raise AttemptRefused("agent_id must name an agent on this project", status=422)
+    seat = db.get(Enrolment, agent.enrolment_id) if agent.enrolment_id else None
+    if seat is None or not seat.line_id:
+        raise AttemptRefused("only a line drain may claim a bench request", status=403)
+
+
+def _lease(body: dict) -> int:
+    n = body.get("lease_seconds", DEFAULT_LEASE_SECONDS)
+    if not isinstance(n, int) or isinstance(n, bool) or not (1 <= n <= MAX_LEASE_SECONDS):
+        raise AttemptRefused(f"lease_seconds must be 1 to {MAX_LEASE_SECONDS}", status=422)
+    return n
+
+
+def claim_request(db: Session, *, project_id: str, body: dict) -> dict:
+    """Claim the queued request as a lease. 409 when another drain holds it (D2)."""
+    from datetime import timedelta
+
+    from sqlalchemy import update
+
+    from app.models import BenchRequest
+
+    agent_id = _text(body, "agent_id")
+    _line_drain(db, project_id, agent_id)
+    lease = _lease(body)
+    _lapse(db, project_id)
+    req = _open_request(db, project_id)
+    if req is None:
+        return {"claimed": False, "request": None}
+    if req.status == "running":
+        if req.claimed_by == agent_id:
+            req.lease_expires_at = _now() + timedelta(seconds=lease)
+            db.flush()
+            return {"claimed": True, "request": request_dict(req)}
+        raise AttemptRefused("another drain holds this request", status=409)
+    now = _now()
+    # Atomic: only one claimant moves queued to running.
+    won = db.execute(update(BenchRequest).where(
+        BenchRequest.id == req.id, BenchRequest.status == "queued").values(
+        status="running", claimed_by=agent_id, started_at=req.started_at or now,
+        lease_expires_at=now + timedelta(seconds=lease))).rowcount
+    if won != 1:
+        db.rollback()
+        raise AttemptRefused("another drain holds this request", status=409)
+    db.refresh(req)
+    return {"claimed": True, "request": request_dict(req)}
+
+
+def _held(db: Session, project_id: str, request_id: str, agent_id: str):
+    _lapse(db, project_id)
+    req = _get(db, project_id, request_id)
+    if req.status != "running" or req.claimed_by != agent_id:
+        raise AttemptRefused("this drain does not hold the request", status=409)
+    return req
+
+
+def heartbeat_request(db: Session, *, project_id: str, request_id: str, body: dict) -> dict:
+    from datetime import timedelta
+
+    req = _held(db, project_id, request_id, _text(body, "agent_id"))
+    req.lease_expires_at = _now() + timedelta(seconds=_lease(body))
+    db.flush()
+    return request_dict(req)
+
+
+def _pair(raw) -> dict:
+    if not isinstance(raw, dict):
+        raise AttemptRefused("every pair must be an object", status=422)
+    state = raw.get("state", "pending")
+    if state not in PAIR_STATES:
+        raise AttemptRefused(f"pair state must be one of {', '.join(PAIR_STATES)}", status=422)
+    out = {"vendor": _text(raw, "vendor"), "model": _text(raw, "model"), "state": state,
+           "baseline_id": raw.get("baseline_id") or None,
+           "failure": str(raw.get("failure") or ""),
+           "skip_reason": str(raw.get("skip_reason") or "")}
+    from app.services.fleet import canonical_vendor
+
+    out["vendor"] = canonical_vendor(out["vendor"])
+    return out
+
+
+def record_progress(db: Session, *, project_id: str, request_id: str, body: dict) -> dict:
+    """Upsert pairs by (vendor, model). Done once every pair is settled; `failed` when the drain
+    says it could not start at all (`failure`)."""
+    req = _held(db, project_id, request_id, _text(body, "agent_id"))
+    raw = body.get("pairs", [])
+    if not isinstance(raw, list) or len(raw) > MAX_PAIRS:
+        raise AttemptRefused(f"pairs must be a list of at most {MAX_PAIRS}", status=422)
+    pairs = [dict(p) for p in (req.pairs or [])]
+    index = {(p["vendor"], p["model"]): i for i, p in enumerate(pairs)}
+    for item in raw:
+        p = _pair(item)
+        key = (p["vendor"], p["model"])
+        if key in index:
+            pairs[index[key]] = p
+        else:
+            index[key] = len(pairs)
+            pairs.append(p)
+    if len(pairs) > MAX_PAIRS:
+        raise AttemptRefused(f"a request has at most {MAX_PAIRS} pairs", status=422)
+    req.pairs = pairs
+    failure = body.get("failure")
+    now = _now()
+    if isinstance(failure, str) and failure.strip():
+        req.status, req.failure, req.finished_at = "failed", failure.strip(), now
+        req.claimed_by, req.lease_expires_at = None, None
+    elif pairs and all(p["state"] in PAIR_SETTLED for p in pairs):
+        req.status, req.finished_at = "done", now
+        req.claimed_by, req.lease_expires_at = None, None
+    db.flush()
+    return request_dict(req)
