@@ -1029,7 +1029,7 @@ describe("Harness grid", () => {
       await screen.findByTestId("harness-grid");
       await user.click(screen.getByRole("button", { name: /^Expand Change shape/ }));
       await user.click(gridCell(/^alibaba A1:/));
-      expect(screen.getByTestId("harness-panel-title").textContent).toBe("alibaba");
+      expect(screen.getByTestId("harness-panel-title").textContent).toBe("alibaba · model not reported");
     });
 
     it("the effort filter restricts the cell numbers to that band, counted on the leaves", async () => {

@@ -3149,6 +3149,12 @@ export interface HarnessBaseline {
 
 export interface HarnessCell {
   key: HarnessCellKey;
+  /**
+   * The vendor group and model the grid shows this cell under (GRPH-2088): the vendor folded
+   * onto its company spelling (`grok` is `xai`). `key` keeps the stored spelling. Absent on a
+   * response that predates the field.
+   */
+  group?: { vendor: string; model: string };
   baseline?: HarnessBaseline | null;
   /** `baseline` on a row only a bench baseline covers: its natural n is 0. */
   layer?: "baseline";
@@ -3284,6 +3290,8 @@ export interface HarnessReport {
   generated_at: string;
   cells: HarnessCell[];
   below_floor_count: number;
+  /** One group per display vendor, with a row per model and one for no model (GRPH-2088). */
+  vendor_groups?: HarnessVendorGroup[];
   coverage?: { attempts: number; with_leaf: number; rate: number | null };
   capability_set?: {
     leaves: string[];
@@ -3296,6 +3304,20 @@ export interface HarnessReport {
   unavailable?: HarnessUnavailable[];
   /** Absent on a response that predates the field. The page must not read that as a match. */
   surface?: HarnessSurface;
+}
+
+export interface HarnessVendorGroup {
+  vendor: string;
+  runs: number;
+  rows: {
+    model: string;
+    /** The model, or `model not reported` when the vendor named none. */
+    label: string;
+    model_reported: boolean;
+    runs: number;
+    /** The stored vendor:model pairs this row folds. */
+    members: { vendor: string; model: string }[];
+  }[];
 }
 
 export interface HarnessUnavailable {

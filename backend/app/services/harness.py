@@ -1155,6 +1155,8 @@ def report(db: Session, project_id: str, *, window_days: int | None = None,
     out["scope"] = "project"
     from app.services import bench as bench_svc
     bench_svc.attach_baselines(db, project_id, out["cells"], versions=versions)
+    # A baseline-only row is appended after `_shape`; group it with the rest.
+    out["vendor_groups"] = _vendor_groups(out["cells"])
     out["capability_set"] = capability_catalog()
     out["coverage"] = _coverage(db, [project_id], cutoff)
     out["review_cells"] = review_cells(db, [project_id])
@@ -1268,6 +1270,7 @@ def _shape(rows: list, *, window: int, versions: str, per_project: bool = False,
             _apply_fact(leaf, fact)
         leaves.append(leaf)
     out = _as_grid(leaves)
+    groups = _vendor_groups(out)
     return {
         "window_days": window,
         "versions": versions,
@@ -1280,7 +1283,71 @@ def _shape(rows: list, *, window: int, versions: str, per_project: bool = False,
         # whose every cell is thin is the ordinary state of a small instance, and the page has
         # to be able to say so instead of looking empty.
         "below_floor_count": sum(1 for c in out if c["below_floor"]),
+        # GRPH-2088: the grid's rows, one vendor group per company with its models beneath.
+        "vendor_groups": groups,
     }
+
+
+#: Display-only spellings `fleet.canonical_vendor` does not fold. `qwen` is the brand a child
+#: reports for Alibaba's models; it is folded where the grid groups rows and nowhere else, so a
+#: gate comparison never learns a company from it.
+_DISPLAY_VENDOR = {"qwen": "alibaba"}
+
+#: The row label for attempts whose vendor reported no model.
+MODEL_NOT_REPORTED = "model not reported"
+
+
+def display_vendor(vendor: str) -> str:
+    """The vendor group a cell is shown under (GRPH-2088).
+
+    `fleet.canonical_vendor` folds the adapter and brand spellings (`grok` → `xai`, `qwen-code`
+    → `alibaba`). An empty vendor and `undeclared` stay as they are, apart from every company.
+    The stored rollup key is untouched: guidance cards join on the raw spelling (GRPH-1090).
+    """
+    from app.services import fleet as fleet_svc
+
+    folded = fleet_svc.canonical_vendor(vendor or "")
+    if not isinstance(folded, str):
+        return ""
+    return _DISPLAY_VENDOR.get(folded.strip().lower(), folded)
+
+
+def _group_of(cell: dict) -> dict:
+    return {"vendor": display_vendor(cell["key"]["vendor"]), "model": cell["key"]["model"] or ""}
+
+
+def _vendor_groups(cells: list[dict]) -> list[dict]:
+    """Stamp each served cell with its display `group` and list the grid's vendor groups.
+
+    One group per display vendor; beneath it one row per model, and one row labelled
+    `model not reported` for the attempts that named a vendor and no model. The raw
+    vendor:model pairs a row folds are kept as its `members`, so nothing is hidden.
+    """
+    groups: dict[str, dict[str, dict]] = {}
+    for cell in cells:
+        group = _group_of(cell)
+        cell["group"] = group
+        for leaf in cell.get("leaves") or []:
+            leaf["group"] = dict(group)
+        row = groups.setdefault(group["vendor"], {}).setdefault(group["model"], {
+            "model": group["model"],
+            "label": group["model"] or (MODEL_NOT_REPORTED if group["vendor"] else "unattributed"),
+            "model_reported": bool(group["model"]),
+            "runs": 0,
+            "members": [],
+        })
+        member = {"vendor": cell["key"]["vendor"], "model": cell["key"]["model"]}
+        if member not in row["members"]:
+            row["members"].append(member)
+        counted = cell.get("leaves") or [cell]
+        row["runs"] += sum(c["finished"] for c in counted)
+    out = []
+    for vendor in sorted(groups, key=lambda v: (not v, v.lower())):
+        rows = sorted(groups[vendor].values(), key=lambda r: (not r["model"], r["model"].lower()))
+        for row in rows:
+            row["members"].sort(key=lambda m: (m["vendor"], m["model"]))
+        out.append({"vendor": vendor, "runs": sum(r["runs"] for r in rows), "rows": rows})
+    return out
 
 
 def _sum_sampling(members: list[dict]) -> dict:
