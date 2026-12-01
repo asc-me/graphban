@@ -59,6 +59,10 @@ os.environ["CI_PULL_SECONDS"] = "0"
 # `auth` login cost ~180 ms — the single largest fixture cost in the suite (measured
 # 2026-11-01: 157 s of 334 s of fixture setup on a third of the suite). Production keeps 12.
 os.environ["BCRYPT_ROUNDS"] = "4"
+# Placeholder email domains (GRPH-2102): the suite signs up ~112 `@example.com` accounts,
+# so it runs with the check off. test_signup_email_domains turns it back on to prove the
+# default blocks.
+os.environ["ALLOW_PLACEHOLDER_EMAILS"] = "true"
 
 
 def _database_per_worker() -> None:

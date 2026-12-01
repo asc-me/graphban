@@ -23,7 +23,11 @@ To run a team server on a Mac or a Linux box **without Docker**, see
 ## First run — create your account
 
 Open the web app and, on the sign-in screen, choose **Create an account**. Register with a
-name, handle, email, and password. A new account lands in the **Quick start** dialog:
+name, handle, email, and password. Use an email address that can receive mail: a reserved
+placeholder domain (`example.com`/`.net`/`.org`, or a `.example`, `.test`, `.invalid` or
+`.localhost` address) is refused, because password resets, invites and alerts could never
+reach it. A local demo can turn the check off with `ALLOW_PLACEHOLDER_EMAILS=true`
+([configuration](configuration.md)). A new account lands in the **Quick start** dialog:
 
 0. **Where is Graphban running?** *(self-host only)* — on the computer you code on, or on a
    dedicated server (with its address). The dialog pre-selects an answer from the address you

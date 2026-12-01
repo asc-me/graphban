@@ -96,6 +96,39 @@ describe("login page (GRPH-912)", () => {
     expect(alert.textContent).not.toMatch(/[{}\[\]]|"detail"|"loc"/);
   });
 
+  it("shows the placeholder-domain refusal from the server, naming the domain (GRPH-2102)", async () => {
+    auth.register.mockRejectedValue(
+      new Error(
+        JSON.stringify({
+          detail: [
+            {
+              type: "value_error",
+              loc: ["body", "email"],
+              msg:
+                "Value error, example.com is a reserved placeholder domain that cannot receive mail; " +
+                "use an email address that can receive mail",
+            },
+          ],
+        }),
+      ),
+    );
+    await renderLogin();
+    await userEvent.click(screen.getByRole("button", { name: /create an account/i }));
+    await userEvent.type(screen.getByLabelText("Name"), "Ann");
+    await userEvent.type(screen.getByLabelText("Handle"), "ann");
+    await userEvent.type(screen.getByLabelText("Email"), "ann@example.com");
+    await userEvent.type(screen.getByLabelText("Password"), "correct-horse-1");
+    await userEvent.click(screen.getByRole("button", { name: /create account/i }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "example.com is a reserved placeholder domain that cannot receive mail; use an email address that can receive mail.",
+    );
+    expect(alert.textContent).not.toMatch(/value error|[{}\[\]]/i);
+    await waitFor(() =>
+      expect(auth.register).toHaveBeenCalledWith("Ann", "ann@example.com", "ann", "correct-horse-1"),
+    );
+  });
+
   it("sabotage: an unassociated label would fail the getByLabel test above", () => {
     expect(loginSrc).toMatch(/htmlFor="login-email"/);
     expect(loginSrc).toMatch(/htmlFor="login-password"/);
