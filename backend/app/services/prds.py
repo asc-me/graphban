@@ -5337,7 +5337,7 @@ _NOT_A_NOUN = frozenset({
     "on", "in", "at", "to", "for", "from", "with", "without", "by", "of", "as", "into",
     "when", "if", "after", "before", "so", "but", "which", "that", "who",
 })
-_SENTENCE_END = re.compile(r"[.!?](?=\s)|\n")
+_PHRASE_SENTENCE_END = re.compile(r"[.!?](?=\s)|\n")
 
 
 def _passing_mention(raw: str, token: str) -> bool:
@@ -5368,9 +5368,9 @@ def _passing_mention(raw: str, token: str) -> bool:
                 and not body[i + 1:close].lower().startswith(f"{token.lower()} "):
             continue
         seen = True
-        ends = [m.end() for m in _SENTENCE_END.finditer(body, 0, i)]
+        ends = [m.end() for m in _PHRASE_SENTENCE_END.finditer(body, 0, i)]
         s_start = ends[-1] if ends else 0
-        nxt = _SENTENCE_END.search(body, close + 1)
+        nxt = _PHRASE_SENTENCE_END.search(body, close + 1)
         s_end = nxt.start() if nxt else len(body)
         det = _DETERMINER_BEFORE.search(body[s_start:i])
         if not det:
