@@ -932,6 +932,14 @@ export const api = {
     if (opts.versions) q.set("versions", opts.versions);
     return request<HarnessReport>(`/harness?${q.toString()}`);
   },
+  /** GRPH-P108: the open bench request, else the latest, else null. */
+  benchRequest: (projectId: string) =>
+    request<{ request: import("@/lib/types").BenchRequest | null }>(
+      `/bench/requests?project_id=${encodeURIComponent(projectId)}`),
+  /** GRPH-P108: ask for a benchmark; returns the open request if one exists. */
+  createBenchRequest: (projectId: string) =>
+    request<import("@/lib/types").BenchRequest>(
+      `/bench/requests?project_id=${encodeURIComponent(projectId)}`, { method: "POST" }),
   harnessGuidance: (projectId: string, opts: { windowDays?: number } = {}) => {
     const q = new URLSearchParams({ project_id: projectId });
     if (opts.windowDays) q.set("window_days", String(opts.windowDays));

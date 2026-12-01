@@ -26,6 +26,7 @@ export const keys = {
     ["harness-guidance", projectId, windowDays ?? null] as const,
   harnessCapacity: (projectId: string) => ["harness-capacity", projectId] as const,
   harnessLadder: (projectId: string) => ["harness-ladder", projectId] as const,
+  benchRequest: (projectId: string) => ["bench-request", projectId] as const,
   harnessCards: (projectId: string) => ["harness-cards", projectId] as const,
   lessons: (projectId: string, filters?: LessonFilters) =>
     ["lessons", projectId, filters ?? {}] as const,
@@ -1794,6 +1795,30 @@ export function useSaveHarnessLadder(projectId?: string) {
 }
 
 /** PRD-38 D7: the drafted recommendations, and the mark that quiets one until its numbers move. */
+/** The open bench request, else the latest; polls while one is open. */
+export function useBenchRequest(projectId?: string) {
+  return useQuery({
+    queryKey: keys.benchRequest(projectId ?? ""),
+    queryFn: () => api.benchRequest(projectId!),
+    enabled: !!projectId,
+    retry: false,
+    refetchInterval: (q) => {
+      const st = q.state.data?.request?.status;
+      return st === "queued" || st === "running" ? 5000 : false;
+    },
+  });
+}
+
+export function useCreateBenchRequest(projectId?: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.createBenchRequest(projectId!),
+    onSuccess: (request) => {
+      qc.setQueryData(keys.benchRequest(projectId ?? ""), { request });
+    },
+  });
+}
+
 export function useHarnessCards(projectId?: string) {
   return useQuery({
     queryKey: keys.harnessCards(projectId ?? ""),

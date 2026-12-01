@@ -4218,3 +4218,30 @@ export type DeciderRoleView = {
   gate_passed: boolean;
   calibration: Record<string, unknown>;
 };
+
+/** GRPH-P108: one harness:model pair of a bench request. */
+export interface BenchPair {
+  vendor: string;
+  model: string;
+  state: "pending" | "running" | "done" | "failed" | "skipped";
+  baseline_id: string | null;
+  failure: string;
+  skip_reason: string;
+}
+
+/** GRPH-P108: a person's request that the line's drain benchmark the harnesses. */
+export interface BenchRequest {
+  id: string;
+  project_id: string;
+  requested_by: string;
+  suite: string;
+  status: "queued" | "running" | "done" | "failed" | "cancelled";
+  claimed_by: string | null;
+  lease_expires_at: string | null;
+  pairs: BenchPair[];
+  current: { vendor: string; model: string } | null;
+  failure: string;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
