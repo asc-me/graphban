@@ -626,3 +626,43 @@ def test_a_list_param_that_loses_a_pinned_entry_is_weakening_and_adding_is_not()
     assert RO._loses_entries({"predicates": []}, pinned) is True
     assert RO._loses_entries({"predicates": ["suite_green", "scans_clean", "extra"]}, pinned) is False
     assert RO._loses_entries({"predicates": ["suite_green", "scans_clean"]}, pinned) is False
+
+
+def _register_repo_path_rule(rid, params):
+    """A repo-path rule whose pack template carries Graphban's own paths (GRPH-2087)."""
+    T.register(T.LibraryRule(
+        id=rid, stage="build", title=rid, summary="s", enforcement="enforced",
+        enforcer=R.Enforcer("doc", "x"), default_on=False, default_params=params))
+
+
+def test_drift_measures_a_state_only_engine_evidence_pin_against_the_blanked_default(client, org):
+    _register_repo_path_rule(T.ENGINE_EVIDENCE_RULE,
+                             {"path": "alembic/versions/", "engine": "postgres"})
+    P.CURRENT.profiles["ev"] = {"id": "ev", "version": "1",
+                                "rules": {T.ENGINE_EVIDENCE_RULE: {"state": "on"}}}
+    try:
+        r = _apply(client, org, "ev")
+        assert r.status_code == 200, r.text
+        d = client.get(_url(org, "profiles/ev/drift"), headers=org["owner"]).json()
+        assert not any("pinned params" in x["detail"] for x in d["drift"]), d["drift"]
+        assert d["state"] == "clean" and d["drift"] == []
+    finally:
+        P.CURRENT.profiles.pop("ev")
+
+
+def test_drift_measures_a_generated_files_pin_against_the_blanked_default(client, org):
+    # A profile apply refuses this rule (`_repo_specific_pins`), so pin it below that level —
+    # an org toggle on and locked with no params — and read drift against a profile naming it.
+    _register_repo_path_rule(T.GENERATED_FILES_RULE, {"paths": [".agents/skills/"]})
+    P.CURRENT.profiles["gen"] = {"id": "gen", "version": "1",
+                                 "rules": {T.GENERATED_FILES_RULE: {"state": "on"}}}
+    try:
+        assert _apply(client, org, "gen").status_code == 422
+        r = _org_toggle(org, T.GENERATED_FILES_RULE,
+                        {"on": True, "locked": True, "reason": "pin"})
+        assert r.status_code == 200, r.text
+        d = client.get(_url(org, "profiles/gen/drift"), headers=org["owner"]).json()
+        assert not any("pinned params" in x["detail"] for x in d["drift"]), d["drift"]
+        assert d["state"] == "clean" and d["drift"] == []
+    finally:
+        P.CURRENT.profiles.pop("gen")
