@@ -61,3 +61,96 @@ def test_a_fresh_symbol_keeps_its_file():
     live, gone = prd_svc._live_nodes(nodes)
     assert [n.path for n in live] == ["a/b.py"]
     assert gone == {"a/c.py"}
+
+
+# ── GRPH-2105: a command named in passing is not a command to create ──────────────────
+
+_P109_REGISTRATION = (
+    "Registration\n"
+    "- **Accounts that weren't registered at sign-up (owner decision).** Existing accounts "
+    "and the `start.sh` / `graphban init` operator account are registered when they accept "
+    "the license at their next interactive sign-in (D3).\n"
+)
+
+
+def _p109_graph_nodes():
+    return [
+        SimpleNamespace(path=".cursor/plugins/graphban/plugin.json", kind="file",
+                        name="plugin.json", summary="the cursor plugin manifest"),
+        SimpleNamespace(path=".cursor/plugins/graphban/mcp.json", kind="file",
+                        name="mcp.json", summary="the cursor plugin mcp config"),
+        SimpleNamespace(path=".cursor/plugins/graphban/hooks.json", kind="file",
+                        name="hooks.json", summary="the cursor plugin hooks"),
+        SimpleNamespace(path="cli/src/graphban/init.py", kind="file", name="init.py",
+                        summary="the graphban init command"),
+        SimpleNamespace(path="start.sh", kind="file", name="start.sh",
+                        summary="starts the stack and runs graphban init"),
+    ]
+
+
+def test_a_command_named_in_passing_places_nothing():
+    """"The `start.sh` / `graphban init` operator account" says which account (P109)."""
+    nodes = _p109_graph_nodes()
+    assert prd_svc._resolve_named_things(nodes, _P109_REGISTRATION) == []
+
+
+def test_a_command_named_in_passing_is_no_touchpoint_and_no_create(client, auth, monkeypatch):
+    from app.db import SessionLocal
+    from app.services import code_graph
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    body = f"# P109\n\n## {_P109_REGISTRATION}\n## Acceptance\n- accounts are registered\n"
+    prd = client.post("/api/prds", json={"title": "P109", "body": body}, headers=auth).json()
+    db = SessionLocal()
+    pid = db.get(prd_svc.Prd, prd["id"]).project_id
+    code_graph.describe_code(db, project_id=pid, nodes=[
+        {"path": n.path, "kind": n.kind, "name": n.name, "summary": n.summary}
+        for n in _p109_graph_nodes()])
+    db.close()
+
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    reg = {p["section"]: p for p in dry["proposals"]}["Registration"]
+    evidence = reg["touchpoint_evidence"]
+    assert not any(t.startswith(".cursor/") for t in reg["touchpoints"]), reg["touchpoints"]
+    assert "start.sh" not in reg["touchpoints"], evidence
+    assert not any(e.get("create") for e in evidence), evidence
+    assert not any(e.get("creates") == "graphban init" for e in evidence)
+    assert dry["unowned_creates"] == []
+
+
+def test_a_command_the_section_changes_still_places_its_file():
+    """The control: "Add a `graphban init --json` flag" asks for a change to the command."""
+    nodes = _p109_graph_nodes()
+    placed = prd_svc._resolve_named_things(
+        nodes, "Init output\nAdd a `graphban init --json` flag that prints the account.")
+    assert [(path, create) for _o, path, _e, create in placed] == [
+        ("cli/src/graphban/init.py", False)]
+    # The command in the heading is the section's subject.
+    placed = prd_svc._resolve_named_things(
+        nodes, "The `graphban init` command\nIt prints the operator account.")
+    assert [path for _o, path, _e, _c in placed] == ["cli/src/graphban/init.py"]
+
+
+def test_a_new_command_is_created_beside_siblings_outside_dot_directories():
+    """The dot-directory holds more `graphban` files, and is still never the home."""
+    nodes = _p109_graph_nodes()
+    created = prd_svc._resolve_named_things(
+        nodes, "Doctor\nAdd the `graphban doctor` command, which checks the box.")
+    assert [(path, create) for _o, path, _e, create in created] == [
+        ("cli/src/graphban/doctor.py", True)]
+    only_dot = [n for n in nodes if n.path.startswith(".cursor/")]
+    assert prd_svc._resolve_named_things(
+        only_dot, "Doctor\nAdd the `graphban doctor` command.") == []
+
+
+def test_passing_mention_reads_the_phrase_not_the_sentence():
+    """A change verb outside the noun phrase ("the server creates itself (the …)") does
+    not make the command the thing being changed."""
+    d2 = ("Scope\n- Accounts the server creates itself (the `start.sh` / `graphban init` "
+          "operator, the demo seed) are exempt.")
+    assert prd_svc._passing_mention(d2, "graphban init")
+    assert prd_svc._passing_mention(d2, "start.sh")
+    assert not prd_svc._passing_mention("S\nRun `graphban init` on the box.", "graphban init")
+    assert not prd_svc._passing_mention(
+        "S\nThe `graphban init` command gains a `--json` flag.", "graphban init")
+    assert not prd_svc._passing_mention("S\nNothing here.", "graphban init")

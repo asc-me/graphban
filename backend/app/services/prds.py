@@ -4773,7 +4773,22 @@ def _pairs(tokens: list[str]) -> set[tuple[str, str]]:
 _BODY_COVER_FLOOR = 1 / 3
 
 
-def _body_cover(clause: str, titles: list[str], bodies: dict[str, str]) -> str | None:
+#: A sentence or list-item boundary in section prose.
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def _sentence_cover(want: set[str], body: str) -> float:
+    """The share of `want` the body's single best sentence restates (GRPH-2105)."""
+    if not want:
+        return 0.0
+    best = 0
+    for sentence in _SENTENCE_BREAK.split(body or ""):
+        best = max(best, len(want & set(_content_tokens(sentence, prose_only=True))))
+    return best / len(want)
+
+
+def _body_cover(clause: str, titles: list[str], bodies: dict[str, str],
+                by_sentence: bool = False) -> str | None:
     """The section whose own prose restates `clause`, or None when the text does not say.
 
     The heading subject is what a clause names when the author wrote the acceptance list
@@ -4792,17 +4807,26 @@ def _body_cover(clause: str, titles: list[str], bodies: dict[str, str]) -> str |
     if not want:
         return None
     texts = {t: _content_tokens(f"{t}\n{bodies.get(t, '')}", prose_only=True) for t in titles}
-    scored = sorted(((len(want & set(texts[t])) / len(want), t) for t in titles), reverse=True)
+    cover = {t: len(want & set(texts[t])) / len(want) for t in titles}
+    # GRPH-2105. Whole-section cover rewards a long section for sharing common words: on
+    # P109 Registration (0.55) outscored License acceptance (0.45) for "…signs in and
+    # lands on the accept screen … declining signs out", which only License acceptance
+    # states, in one sentence. With `by_sentence` the best single sentence is added, so the
+    # section that says the behaviour outranks one that only echoes its words.
+    scored = sorted(((cover[t] + (_sentence_cover(want, bodies.get(t, "")) if by_sentence
+                                  else 0.0), t) for t in titles), reverse=True)
     # A decisions list restates the whole PRD in brief, so it echoes every clause; the
     # section that specifies the surface the clause tests is the owner whenever one
     # clears the floor. On P106 D5 and D6 outscored Settings UI for "AI settings lists
     # the Grok CLI as available" (GRPH-2034).
     built = [(ratio, t) for ratio, t in scored if not _is_decisions_list(bodies.get(t, ""))]
-    if built and built[0][0] >= _BODY_COVER_FLOOR:
+    if built and any(cover[t] >= _BODY_COVER_FLOOR for _r, t in built):
         scored = built
-    best = scored[0]
-    if best[0] < _BODY_COVER_FLOOR:
+    # The floor is read on whole-section cover, as it was measured; the ranking is above.
+    scored = [(ratio, t) for ratio, t in scored if cover[t] >= _BODY_COVER_FLOOR]
+    if not scored:
         return None
+    best = scored[0]
     tied = [t for ratio, t in scored if ratio == best[0]]
     if len(tied) == 1:
         return best[1]
@@ -4914,11 +4938,11 @@ def _clause_section(clause: str, group: str, titles: list[str],
             # section whose prose specifies that owns it (GRPH-2034).
             rest = _after_precondition(clause, hit)
             if rest is not None:
-                return _body_cover(rest, titles, bodies) or hit
+                return _body_cover(rest, titles, bodies, by_sentence=True) or hit
         return hit
     if bodies is None:
         return hit
-    return _body_cover(clause, titles, bodies) or hit
+    return _body_cover(clause, titles, bodies, by_sentence=True) or hit
 
 
 #: A clause's lead: "**Sabotage (S1, S2, S4):**" or "**S1, S2:**" before the clause text.
@@ -5292,6 +5316,85 @@ def _named_things(text: str) -> list[tuple[str, str]]:
     return out
 
 
+#: A verb that asks for a change to what follows it (GRPH-2105): `_WRITE_CUE` plus the
+#: words a section uses about a command or file it changes.
+_CHANGE_CUE = re.compile(
+    _WRITE_CUE.pattern + r"|\b(?:extends?|extending|renames?|renaming|removes?|removing|"
+    r"teach(?:es)?|gains?|gives?|fix(?:es)?|rewrites?|moves?|wires?|introduces?|new)\b",
+    re.IGNORECASE)
+#: A determiner that opens a noun phrase: "the `start.sh` / `graphban init` operator".
+_DETERMINER_BEFORE = re.compile(
+    r"\b(?:the|a|an|its|their|this|that|each|every|any|our|your)\s+"
+    r"(?:`[^`\n]+`\s*(?:/|,|and|or)\s*)*$", re.IGNORECASE)
+#: What follows a token in a noun phrase: more tokens, then the noun the token modifies.
+_NOUN_AFTER = re.compile(r"^(?:\s*(?:/|,|and|or)\s*`[^`\n]+`)*\s+([a-z][a-z-]*)\b")
+#: Words after a token that make it the subject of a clause, not a modifier of a noun.
+_NOT_A_NOUN = frozenset({
+    "is", "are", "was", "were", "be", "has", "have", "does", "do", "can", "will", "must",
+    "should", "may", "now", "also", "still", "never", "always", "only", "then", "runs",
+    "lives", "reads", "writes", "prints", "opens", "files", "returns", "takes", "accepts",
+    "exits", "fails", "refuses", "gets", "sends", "posts", "calls", "starts", "stops",
+    "on", "in", "at", "to", "for", "from", "with", "without", "by", "of", "as", "into",
+    "when", "if", "after", "before", "so", "but", "which", "that", "who",
+})
+_SENTENCE_END = re.compile(r"[.!?](?=\s)|\n")
+
+
+def _passing_mention(raw: str, token: str) -> bool:
+    """Whether every backticked mention of `token` only says WHICH thing (GRPH-2105).
+
+    P109's Registration says "the `start.sh` / `graphban init` operator account are
+    registered when…": the two tokens modify "operator account", and the section changes
+    neither. A mention is passing when it sits in a noun phrase — a determiner before it,
+    the noun it modifies after it — and no change verb governs that phrase (within three
+    words either side). A token in the heading (the first line), or in a phrase a change
+    verb governs ("Add a `graphban init --json` flag"), is not passing. False when the
+    token is not backticked.
+    """
+    body = _FENCED_BLOCK.sub(" ", raw or "")
+    heading, _, _rest = body.partition("\n")
+    needle = f"`{token}"
+    if needle.lower() in heading.lower():
+        return False
+    low = body.lower()
+    seen = False
+    start = 0
+    while (i := low.find(needle.lower(), start)) >= 0:
+        close = body.find("`", i + 1)
+        if close < 0:
+            return False
+        start = close + 1
+        if body[i + 1:close].strip().lower() != token.lower() \
+                and not body[i + 1:close].lower().startswith(f"{token.lower()} "):
+            continue
+        seen = True
+        ends = [m.end() for m in _SENTENCE_END.finditer(body, 0, i)]
+        s_start = ends[-1] if ends else 0
+        nxt = _SENTENCE_END.search(body, close + 1)
+        s_end = nxt.start() if nxt else len(body)
+        det = _DETERMINER_BEFORE.search(body[s_start:i])
+        if not det:
+            return False
+        after = _NOUN_AFTER.match(body[close + 1:s_end])
+        if not after or after.group(1).lower() in _NOT_A_NOUN:
+            return False
+        # The noun phrase is the object or subject of a change: "Add a `graphban init
+        # --json` flag", "the `graphban init` command gains a flag". A verb elsewhere in
+        # the sentence is about something else ("Accounts the server creates itself (the
+        # `graphban init` operator)").
+        # An opening parenthesis or a comma starts a new phrase the verb does not reach.
+        before = re.split(r"[(,;:]", body[s_start:s_start + det.start()])[-1].split()[-3:]
+        rest = body[close + 1 + after.end(1):s_end].split()[:3]
+        if _CHANGE_CUE.search(" ".join(before)) or _CHANGE_CUE.search(" ".join(rest)):
+            return False
+    return seen
+
+
+def _is_dot_path(path: str) -> bool:
+    """Whether any segment of `path` is a dot-directory (`.cursor/`, `.claude/`, …)."""
+    return any(seg.startswith(".") and seg not in {".", ".."} for seg in path.split("/"))
+
+
 def _sibling_dirs(nodes, name: str) -> list[str]:
     """Directories in the graph whose own name is `name`, densest first.
 
@@ -5554,6 +5657,9 @@ def _resolve_named_things(nodes, text: str, edges=None,
                                       f"for `{via}` names it, and that file depends on this "
                                       "one"), False))
                 continue
+            if tier == 1 and "." in token and _passing_mention(text, token):
+                # GRPH-2105: a file name in a noun phrase says which thing, not a change.
+                continue
             why = {
                 0: f"the section names `{token}`, a symbol this file defines",
                 1: f"the section names `{token}`, which is this file",
@@ -5562,7 +5668,13 @@ def _resolve_named_things(nodes, text: str, edges=None,
         elif kind == "command":
             match = _CLI_COMMAND.match(token)
             program, sub = match.group(1), match.group(2)
-            dirs = _sibling_dirs(nodes, program)
+            if _passing_mention(text, token):
+                # GRPH-2105. "The `graphban init` operator account" says which account;
+                # it asks for no change to the command.
+                continue
+            # A product command's subcommand never lives in an editor's or agent
+            # harness's dot-directory: `.cursor/plugins/graphban` is a plugin folder.
+            dirs = [d for d in _sibling_dirs(nodes, program) if not _is_dot_path(d)]
             if not dirs:
                 continue
             existing = [p for p in stems.get(sub.lower(), []) if _dir_of(p) in dirs]
@@ -6073,9 +6185,13 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
         if not path or _is_read_only_path(raw, path):
             continue
         base = path.rsplit("/", 1)[-1]
+        if path == base and _passing_mention(raw, base):
+            # A root file named only to say which thing ("the `start.sh` operator
+            # account") is not one the section changes (GRPH-2105).
+            continue
         if path.lower() in text:
             named.setdefault(path, f"path `{path}` named in the section")
-        elif _file_name_in_text(base.lower(), bare_text):
+        elif _file_name_in_text(base.lower(), bare_text) and not _passing_mention(raw, base):
             # The bare name, written with no directory: one inside a full path names
             # that path's file and no other of the same name (GRPH-2024).
             named.setdefault(path, f"file name `{base}` named in the section")
@@ -6114,8 +6230,9 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
             continue
         if score >= _TP_SCORE_FLOOR:
             add(path, f"code search matched the section (score {score:.2f})")
-        elif path.lower() in text or _file_name_in_text(path.rsplit("/", 1)[-1].lower(),
-                                                         bare_text):
+        elif path.lower() in text or (
+                _file_name_in_text(path.rsplit("/", 1)[-1].lower(), bare_text)
+                and not _passing_mention(raw, path.rsplit("/", 1)[-1])):
             add(path, (f"code search matched the section (score {score:.2f}); "
                        "kept because the section also names the path"))
     paths = list(found)
@@ -6394,6 +6511,56 @@ _NO_TP_UNNAMED_BY_PIECE = (
     "proposal names them. Give this piece its own with "
     "`touchpoints={\"<section> \u2014 <piece heading>\": [...]}`."
 )
+
+
+#: A code-ish noun phrase in prose: "the sign-up form", "the `users` table", "Settings box".
+_CODEISH_NOUN = re.compile(
+    r"(?<![\w-])((?:`[^`\n]+`|[A-Za-z][\w-]*))\s+"
+    r"(forms?|tables?|screens?|pages?|views?|panels?|dialogs?|boxe?s?|columns?|fields?|"
+    r"endpoints?|routes?|models?|services?|buttons?|checkbox(?:es)?|settings|profiles?|"
+    r"outbox|queues?|commands?|flags?)\b")
+_NOUN_LEAD_STOP = frozenset({
+    "the", "a", "an", "this", "that", "its", "their", "each", "every", "any", "one", "no",
+    "same", "other", "own", "and", "or", "of", "to", "in", "on", "is", "are", "be", "it",
+    "from", "with", "for", "by", "at", "as", "into", "via", "new", "required", "unticked",
+    "ticked", "existing", "public", "local",
+})
+_UNRESOLVED_MAX = 20
+
+
+def unresolved_nouns(text: str) -> list[str]:
+    """The code-ish nouns a section names that the code graph placed nowhere (GRPH-2105).
+
+    Called for a section that came back with no touchpoints, so every noun it names went
+    unplaced: P109's License acceptance names "the sign-up form", "the invite-accept form"
+    and "`users`", and the planner reading the blocker needs those words to type the
+    `touchpoints` the graph could not. Backticked names first, then noun phrases, in text
+    order, deduplicated.
+    """
+    body = _FENCED_BLOCK.sub(" ", text or "")
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def keep(noun: str) -> None:
+        noun = " ".join(noun.replace("`", "").split())
+        if noun and noun.lower() not in seen and len(out) < _UNRESOLVED_MAX:
+            seen.add(noun.lower())
+            out.append(noun)
+
+    for token, _kind in _named_things(body):
+        if not _passing_mention(f"\n{body}", token):
+            keep(token)
+    for match in _CODEISH_NOUN.finditer(body):
+        lead = match.group(1)
+        if lead.lower() in _NOUN_LEAD_STOP:
+            continue
+        keep(f"{lead} {match.group(2)}")
+    for span in _BACKTICK_SPAN.finditer(body):
+        token = span.group(1).strip()
+        if (_CODE_NAME.match(token) or _named_repo_paths(span.group(0), set())) \
+                and not _passing_mention(f"\n{body}", token):
+            keep(token)
+    return out
 
 
 def _piece_blocker(prd_key: str, no_clause: bool, no_touchpoints: bool, gate_blocker: str,
@@ -7290,7 +7457,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         no_tp = not tps
         if no_tp:
             no_touchpoints.append(p["section"])
+        unplaced_nouns = unresolved_nouns(body) if no_tp else []
         blocker = _piece_blocker(prd.key, no_clause, no_tp, gate["blocker"] if gate else "")
+        if unplaced_nouns:
+            blocker = (f"{blocker}\nthe code graph placed none of: "
+                       f"{', '.join(unplaced_nouns)}").strip()
         size = measure_size(body, clauses, tps)
         groups = section_groups(body)
         preamble, real = split_pieces(groups)
@@ -7508,6 +7679,9 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "description": described,
             "touchpoints": tps,
             "touchpoint_evidence": tp_evidence,
+            # GRPH-2105. What the section names that the graph placed nowhere, so the
+            # planner can pass `touchpoints`. [] when the section has touchpoints.
+            "unresolved_nouns": unplaced_nouns,
             # A split refused for having no pieces blocks: nobody can do a wall of text as
             # one child. One refused because its pieces partition nothing is offered whole
             # (GRPH-1938) — the section's item carries every clause and path already.
