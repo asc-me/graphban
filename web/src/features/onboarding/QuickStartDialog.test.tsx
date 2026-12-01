@@ -56,7 +56,18 @@ const srv = vi.hoisted(() => ({
   setupFails: false,
   // Extra fields merged into a step (e.g. step 5's last_call).
   extras: {} as Record<number, Record<string, unknown>>,
+  // GET /machines/harnesses: null = the read fails (GRPH-2096).
+  harnesses: [] as unknown[] | null,
+  credentials: [] as unknown[],
 }));
+
+function harnessCredential(projectId: string, name: string) {
+  return {
+    id: "c-h", kind: "local_harness", label: `${name} (local harness)`, base_url: "", model: name, key_set: true,
+    state: "valid", last_error: "", serves: "chat", used_by: [projectId], falling_back: [],
+    is_default: false, is_fallback: false, is_embed: false,
+  };
+}
 
 function setupBody(projectId: string): ProjectSetup {
   return {
@@ -115,7 +126,18 @@ vi.mock("@/lib/api", () => ({
       srv.repoPatches.push(body);
       return { id };
     }),
-    credentials: vi.fn(async () => ({ credentials: [] })),
+    credentials: vi.fn(async () => ({ credentials: srv.credentials })),
+    machineHarnesses: vi.fn(async () => {
+      if (!srv.harnesses) throw new Error("503 machines down");
+      return srv.harnesses;
+    }),
+    // The server stores a local_harness credential with the token it holds and points the project at it.
+    useHarness: vi.fn(async (projectId: string, name: string) => {
+      srv.credentials = [harnessCredential(projectId, name)];
+      return { project_id: projectId, credential_id: "c-h", state: "valid" };
+    }),
+    createCredential: vi.fn(async () => ({ id: "c-new", state: "valid" })),
+    setProjectCredential: vi.fn(async () => ({})),
     createProject: vi.fn(async (body: { name: string }) => {
       const p = { id: "p-new", tag: "NEW", name: body.name, accent: "#c6f24e" };
       srv.projects = [p];
@@ -198,6 +220,8 @@ beforeEach(() => {
   srv.minted = [];
   srv.setupFails = false;
   srv.extras = {};
+  srv.harnesses = [];
+  srv.credentials = [];
 });
 
 // ── Trigger (D6) ─────────────────────────────────────────────────────────────────────
@@ -1045,5 +1069,129 @@ describe("GRPH-1552 humanizeTimestamps", () => {
     expect(out).not.toMatch(/T13:06|891806/);
     expect(out).toMatch(/Nov 1[23], 2026/);
     expect(humanizeTimestamps("no stamp here")).toBe("no stamp here");
+  });
+});
+
+// ── ② Model offers a local harness (GRPH-2096) ─────────────────────────────────────
+
+describe("② Model offers this computer's harnesses (GRPH-2096)", () => {
+  const offer = (name: string, label: string, state: string, extra: Record<string, unknown> = {}) => ({
+    name, label, installed: true, version: "1.0", same_host: true, state, available: state === "available",
+    command: "", detail: "", machine: "laptop", ...extra,
+  });
+
+  async function openModel(user: ReturnType<typeof userEvent.setup>) {
+    srv.projects = [CORE];
+    srv.statuses = { 0: "done", 1: "done" };
+    renderFrame();
+    await enter(user, "model");
+    await screen.findByRole("heading", { name: "Pick a model" });
+  }
+
+  function modelRadios() {
+    const set = screen.getByRole("group", { name: "Model" });
+    return within(set).getAllByRole("radio") as HTMLInputElement[];
+  }
+  function labelsOf(radios: HTMLInputElement[]) {
+    return radios.map((r) => {
+      const spans = r.parentElement!.querySelectorAll("span.block");
+      return `${spans[0].textContent} · ${spans[1].textContent}`;
+    });
+  }
+
+  it("lists an available harness as selectable and one whose bridge is down as not, naming the fix; the default is unchanged", async () => {
+    srv.harnesses = [
+      offer("claude", "Claude Code", "available", { token_held: true }),
+      offer("grok", "Grok CLI", "bridge_not_running", { command: "gban harness serve", detail: "the harness bridge is not running" }),
+    ];
+    const user = userEvent.setup();
+    await openModel(user);
+    await waitFor(() => expect(modelRadios()).toHaveLength(5));
+    expect(labelsOf(modelRadios())).toEqual(["Offline · Stub", "Local · Ollama", "Cloud · Claude", "Local · Claude Code", "Local · Grok CLI"]);
+    expect(screen.getByRole("radio", { name: /Offline/ })).toBeChecked();
+    const claude = screen.getByTestId("qs-model-harness:claude").querySelector("input")!;
+    const grok = screen.getByTestId("qs-model-harness:grok").querySelector("input")!;
+    expect(claude).toBeEnabled();
+    expect(claude).not.toBeChecked();
+    expect(grok).toBeDisabled();
+    expect(screen.getByTestId("qs-model-harness:grok")).toHaveTextContent("the harness bridge is not running");
+    expect(screen.getByTestId("qs-model-harness:grok")).toHaveTextContent("gban harness serve");
+    expect(screen.queryByTestId("qs-harness-note")).not.toBeInTheDocument();
+  });
+
+  it("choosing Local · Claude Code and pressing Next stores it through the wizard's one-click writer, and ② reads done", async () => {
+    srv.harnesses = [offer("claude", "Claude Code", "available", { token_held: true })];
+    const { api } = await import("@/lib/api");
+    const user = userEvent.setup();
+    await openModel(user);
+    const claude = await waitFor(() => screen.getByTestId("qs-model-harness:claude").querySelector("input")!);
+    await user.click(claude);
+    expect(claude).toBeChecked();
+    // The server holds the bridge token: no paste box.
+    expect(screen.queryByLabelText("Bridge token")).not.toBeInTheDocument();
+    expect(railItem("model").dataset.status).toBe("pending");
+    await user.click(screen.getByRole("button", { name: "Next →" }));
+    await waitFor(() => expect(api.useHarness).toHaveBeenCalledWith("core", "claude"));
+    expect(api.useHarness).toHaveBeenCalledTimes(1);
+    expect(srv.confirms).not.toContainEqual({ decision: "offline" });
+    await waitFor(() => expect(railItem("model").dataset.status).toBe("done"));
+  });
+
+  it("without a held token, the pasted bridge token is the local_harness credential's key, the wizard's payload", async () => {
+    srv.harnesses = [offer("claude", "Claude Code", "available", { token_held: false })];
+    const { api } = await import("@/lib/api");
+    const user = userEvent.setup();
+    await openModel(user);
+    await user.click(await waitFor(() => screen.getByTestId("qs-model-harness:claude").querySelector("input")!));
+    await user.type(screen.getByLabelText("Bridge token"), "gbh_secret");
+    await user.click(screen.getByRole("button", { name: "Next →" }));
+    await waitFor(() =>
+      expect(api.createCredential).toHaveBeenCalledWith("core", {
+        kind: "local_harness",
+        label: "Claude Code (local harness)",
+        model: "claude",
+        api_key: "gbh_secret",
+      }),
+    );
+    expect(api.setProjectCredential).toHaveBeenCalledWith("core", { credential_id: "c-new" });
+  });
+
+  for (const [name, harnesses] of [["an empty offer", []], ["a failed read", null]] as const) {
+    it(`with ${name}, shows exactly the three choices with Offline selected`, async () => {
+      srv.harnesses = harnesses === null ? null : [...harnesses];
+      const user = userEvent.setup();
+      await openModel(user);
+      expect(labelsOf(modelRadios())).toMatchInlineSnapshot(`
+        [
+          "Offline · Stub",
+          "Local · Ollama",
+          "Cloud · Claude",
+        ]
+      `);
+      expect(screen.getByRole("radio", { name: /Offline/ })).toBeChecked();
+    });
+  }
+
+  it("on this computer with no harness reported, names gban setup and leads to ③; ③ leads back once one is reported", async () => {
+    srv.details = { 0: "this_computer" };
+    const user = userEvent.setup();
+    await openModel(user);
+    const note = await screen.findByTestId("qs-harness-note");
+    expect(note).toHaveTextContent("appear here after gban setup (step ③)");
+    srv.harnesses = [offer("claude", "Claude Code", "available", { token_held: true })];
+    await user.click(within(note).getByRole("button", { name: "Go to ③" }));
+    await screen.findByRole("heading", { name: "Connect your agent" });
+    const back = await screen.findByTestId("qs-harness-return");
+    await user.click(within(back).getByRole("button", { name: /Back to ② Model/ }));
+    await screen.findByRole("heading", { name: "Pick a model" });
+    expect(await screen.findByTestId("qs-model-harness:claude")).toBeInTheDocument();
+  });
+
+  it("on a dedicated server, the note is not shown", async () => {
+    srv.details = { 0: "dedicated_server at https://gb.example" };
+    const user = userEvent.setup();
+    await openModel(user);
+    expect(screen.getAllByRole("radio")).toBeTruthy();
+    expect(screen.queryByTestId("qs-harness-note")).not.toBeInTheDocument();
   });
 });
