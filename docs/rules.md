@@ -140,9 +140,11 @@ template added. The primitive API is 1.7.0 (a `list` param type).
 A per-project library rule (stage Build, level `checked`: only the supervisor honours it) with
 one param, `paths`: exact paths, `/`-ending prefixes, or globs (`client/generated/**`). A change
 outside an item's touchpoints that matches one of them is logged as `generated_files_allowed`
-and does not hold the PR; any other undeclared file does. The default is the list the supervisor
-always had (`AGENTS.md`, `.claude/agents/`, `.agents/skills/`, `backend/tests/shard_weights.json`, …),
-so nothing changes on upgrade. The supervisor reads the resolved rule at reap time; when it cannot
+and does not hold the PR; any other undeclared file does. The platform default is empty
+(GRPH-2086): the pack template still ships the list the supervisor always had (`AGENTS.md`,
+`.claude/agents/`, `.agents/skills/`, `backend/tests/shard_weights.json`, …), but those are
+Graphban's own files, so a project that has not set `paths` reads `[]`, and Graphban's own project
+(`agentledger`) carries that list as a project value (migration 0244). The supervisor reads the resolved rule at reap time; when it cannot
 (server down, rule absent from the pack, a client not allowed `get_rule_toggles`) it uses that list and emits `generated_files_rule_unread`
 with the reason. The rule reaches a box through the signed rule-pack feed (primitive
 `generated_files`, level `checked`, enforcer the supervisor; template `build.generated_files`,
@@ -349,9 +351,10 @@ Notices are shown in the run's report on the Rules page and never acted on: no r
 nothing is filed. Loosening or removing a rule stays a person's act. A source the run could not
 read is not called gone, and it makes the run unclean, so the command exits non-zero.
 
-`build.engine_evidence` and `build.generated_files` ship platform defaults that name
-Graphban's own paths (`alembic/versions/`, `.agents/skills/`, ...). On a project that has not set
-either itself, an import neither compares against nor merges with that default: it files the
+`build.engine_evidence` and `build.generated_files` ship pack-template params that name
+Graphban's own paths (`alembic/versions/`, `.agents/skills/`, ...). Their platform default blanks
+those params (`paths: []`; `path: ""`, `engine: ""`; GRPH-2086), so no project inherits them as
+its value. On a project that has not set either itself, an import neither compares against nor merges with that default: it files the
 project's first value, measured as turning the rule on with the source's params (a tighten for
 engine evidence, a flagged loosening for generated files). A project that set its own engine path
 still gets the gap: only a person changes it.

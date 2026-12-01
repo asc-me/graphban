@@ -565,19 +565,130 @@ def test_undeclared_warned_observation_names_the_files_and_the_rule():
         F._observation_receipt("undeclared_warned", branch="b", base=None, url=None,
                                commit=None, reason="")
 
-def test_generated_files_default_is_todays_list_and_a_list_param_is_accepted(library):
-    # GRPH-1424: absent from the pack -> today's list; registered -> its default_params paths.
-    assert "AGENTS.md" in T.generated_files(None, None)
+#: GRPH-2086: the params Graphban's own pack templates ship — this repository's own paths.
+_REPO_GENERATED = [".agents/skills/", ".claude/agents/", "AGENTS.md",
+                   "backend/tests/shard_weights.json"]
+_REPO_ENGINE = {"path": "alembic/versions/", "engine": "postgres"}
+
+
+def _register_repo_path_rules():
     T.register(T.LibraryRule(
         id=T.GENERATED_FILES_RULE, stage="build", title="Generated files", summary="",
         enforcement="checked", enforcer=R.Enforcer("graphban_source", "fleet/src/gbfleet/supervisor.py"),
-        default_on=True, default_params={"paths": list(T.GENERATED_FILES_DEFAULT)}))
-    assert T.generated_files(None, None) == T.GENERATED_FILES_DEFAULT
+        default_on=True, default_params={"paths": list(_REPO_GENERATED)}))
+    T.register(T.LibraryRule(
+        id=T.ENGINE_EVIDENCE_RULE, stage="build", title="Engine evidence", summary="",
+        enforcement="enforced", enforcer=R.Enforcer("graphban_source", "app/services/items.py"),
+        default_on=False, default_params=dict(_REPO_ENGINE)))
+
+
+def test_generated_files_default_is_empty_and_a_list_param_is_accepted(library):
+    # GRPH-2086: absent from the pack -> nothing; registered with Graphban's own list as its
+    # template params -> still nothing: that list is this repo's, not the project's.
+    assert T.generated_files(None, None) == [] == T.GENERATED_FILES_DEFAULT
+    _register_repo_path_rules()
+    assert T.generated_files(None, None) == []
     rule = T.LIBRARY[T.GENERATED_FILES_RULE]
     assert T._check_params(rule, {"paths": ["client/generated/**"]}) == {
         "paths": ["client/generated/**"]}
     with pytest.raises(Exception):
         T._check_params(rule, {"paths": "client/generated/**"})
+
+
+def test_a_fresh_project_inherits_no_repo_paths_as_its_value(library):
+    # GRPH-2086: a project (and org) that set neither rule reads them empty / unset, sourced
+    # `platform default`, however the installed pack's templates spell Graphban's own paths.
+    _register_repo_path_rules()
+    with _db() as db:
+        gen = T.resolve(db, T.GENERATED_FILES_RULE, "core")
+        eng = T.resolve(db, T.ENGINE_EVIDENCE_RULE, "core")
+        assert T.generated_files(db, "core") == []
+    assert gen["params"] == {"value": {"paths": []}, "source": "platform default"}
+    assert gen["inherited"]["params"] == {"paths": []}
+    assert eng["on"] == {"value": False, "source": "platform default"}
+    assert eng["params"] == {"value": {"path": "", "engine": ""}, "source": "platform default"}
+    assert eng["inherited"]["params"] == {"path": "", "engine": ""}
+    # The template's keys and types still govern what a person may set.
+    rule = T.LIBRARY[T.ENGINE_EVIDENCE_RULE]
+    assert T._check_params(rule, {"path": "db/migrations/"}) == {
+        "path": "db/migrations/", "engine": ""}
+    with pytest.raises(Exception):
+        T._check_params(rule, {"path": ["db/"]})
+    with pytest.raises(Exception):
+        T._check_params(rule, {"paths": "db/"})
+
+
+def test_a_projects_own_value_still_wins_over_the_blank_default(client, library):
+    _register_repo_path_rules()
+    auth = _login(client, "alex@ascme-labs.com")
+    r = client.put(f"/api/rules/toggles/{T.GENERATED_FILES_RULE}", params={"project_id": "core"},
+                   json={"params": {"paths": ["client/generated/**"]}, "reason": "own"},
+                   headers=auth)
+    assert r.status_code == 200, r.text
+    with _db() as db:
+        st = T.resolve(db, T.GENERATED_FILES_RULE, "core")
+        assert T.generated_files(db, "core") == ["client/generated/**"]
+    assert st["params"]["source"] == "project"
+
+
+def _migration_0244():
+    import importlib.util
+    import pathlib
+
+    path = (pathlib.Path(__file__).parents[1] / "alembic" / "versions"
+            / "0244_graphban_repo_path_rules.py")
+    spec = importlib.util.spec_from_file_location("mig_0244", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run_migration(fn):
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    from app.db import engine
+    with engine.begin() as conn:
+        with Operations.context(MigrationContext.configure(conn)):
+            fn()
+
+
+def test_graphbans_own_project_keeps_its_values_as_project_rows(client, library):
+    # GRPH-2086: migration 0244 writes this repo's old values onto Graphban's own project, so
+    # its holds do not change while every other project reads the blank default.
+    from sqlalchemy import delete
+
+    from app.models import Project, RuleToggle
+
+    _register_repo_path_rules()
+    mig = _migration_0244()
+    with _db() as db:
+        created = db.get(Project, mig.PROJECT) is None
+        if created:
+            db.add(Project(id=mig.PROJECT, name="Graphban", tag="GBX"))
+            db.commit()
+    try:
+        _run_migration(mig.upgrade)
+        _run_migration(mig.upgrade)  # idempotent: a second run adds no second row
+        with _db() as db:
+            assert db.query(RuleToggle).filter(RuleToggle.project_id == mig.PROJECT).count() == 2
+            gen = T.resolve(db, T.GENERATED_FILES_RULE, mig.PROJECT)
+            eng = T.resolve(db, T.ENGINE_EVIDENCE_RULE, mig.PROJECT)
+            assert "AGENTS.md" in T.generated_files(db, mig.PROJECT)
+            assert T.generated_files(db, "core") == []
+        assert gen["params"]["source"] == "project"
+        assert eng["params"] == {"value": _REPO_ENGINE, "source": "project"}
+        assert eng["on"]["source"] == "platform default"  # `on` is untouched
+        assert not T.repo_path_default(T.GENERATED_FILES_RULE, gen)
+        _run_migration(mig.downgrade)
+        with _db() as db:
+            assert db.query(RuleToggle).filter(RuleToggle.project_id == mig.PROJECT).count() == 0
+    finally:
+        with _db() as db:
+            db.execute(delete(RuleToggle).where(RuleToggle.project_id == mig.PROJECT))
+            if created:
+                db.execute(delete(Project).where(Project.id == mig.PROJECT))
+            db.commit()
 
 
 # ---- GRPH-1631: what a Reset would inherit ---------------------------------------------------
