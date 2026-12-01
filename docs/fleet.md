@@ -186,6 +186,32 @@ spawns nothing. A task whose estimate exceeds a `fleet_policy.caps` value (`per_
 (`repo suite has 0 tasks; run gbfleet bench harvest or use --suite template`); `--suite all`
 reports an empty suite as 0 tasks and never skips it.
 
+### The bench request (`Benchmark harnesses`)
+
+A person with write access presses **Benchmark harnesses** on the Harness performance page. That
+records one bench request on the box (`queued`); a project has at most one open request. The box
+runs nothing. A `gbfleet until --line` drain takes it, and only a line drain: a `--prd` drain
+never claims one.
+
+**When a line drain takes it.** On a poll cycle where the line is idle: nothing ready to build,
+nothing in review, no live child and no refused delegation. Maintenance work always goes first,
+so a line that is never idle leaves the request `queued`. The claim is a lease, heartbeated while
+the drain works. A second drain that loses the atomic claim gets 409 and carries on with its own
+cycle. A drain that stops mid-run lets the lease lapse; the request returns to `queued`, the next
+idle line drain takes it, and the pairs already settled are kept and only the rest run.
+
+**What it runs.** Each `(harness, model)` cell of the project's tier map, cheap and frontier
+alike, one pair at a time. A pair whose harness `gbfleet doctor` does not report available on the
+drain's machine is recorded as `skipped` with doctor's reason. Every other pair runs
+`gbfleet bench run --suite all --adapter <harness>:<model>` exactly as a person would, so
+`fleet_policy.caps` still skips an over-cap task with the cap named.
+
+**What it records.** On the request: the pair being run (`running`), each finished pair's
+baseline id (`done`) or failure (`failed`; no baseline is posted, so the grid row keeps what it
+had), and each skip with its reason. The request is `done` once every pair is settled, however
+many failed, and `failed` only when the drain could not start at all (the tier map names no
+pair). `gbfleet` does not change how a baseline is scored or shown.
+
 ## Reading an empty result
 
 "No ready work to partition" means nothing is ready, not that everything is done. "Nothing

@@ -1855,6 +1855,15 @@ def _loop(
             continue
         wave.merge_pending = []
 
+        # GRPH-2090 (GRPH-P108 D2). Nothing built, nothing in review, nothing live: a `--line`
+        # drain takes the box's bench request. A `--prd` drain never does.
+        if (line is not None and not prd and not live and not rows
+                and not wave.delegate_refused
+                and _bench_request_tick(planner, agent_id=agent_id, matrix=matrix, server=server,
+                                        api_key=api_key, repo=repo)):
+            empty = 0
+            continue
+
         empty += 1
         if empty >= empty_ticks:
             if ci_stuck and not rows:
@@ -1895,6 +1904,55 @@ def _loop(
             wave.reason = "idle"
             return _leave("idle", 0, review=reviews, outside=outside)
         sleep(poll)
+
+
+def _bench_request_tick(planner: Graphban, *, agent_id: str, matrix, server: str,
+                        api_key: str, repo: Path, available=None, run_pair=None) -> bool:
+    """Claim and run the project's open bench request, if there is one (GRPH-2090).
+
+    True when a request was claimed and worked, so the caller does not count the tick as empty.
+    A 409 (another drain holds it), a refusal or an unreachable box is False: the drain carries
+    on with its own cycle and tries again on the next idle one.
+    """
+    from .bench import request as request_mod
+
+    try:
+        req = planner.claim_bench_request(agent_id, lease_seconds=request_mod.LEASE_SECONDS)
+    except (ObservationRefused, NotPermitted) as exc:
+        observe.emit("bench-request", detail=f"not claimed: {exc}"[:200])
+        return False
+    if not req:
+        return False
+    rid = str(req["id"])
+    mat = matrix if matrix is not None else matrix_mod.load()
+
+    def beat() -> None:
+        try:
+            planner.bench_request_heartbeat(rid, agent_id, lease_seconds=request_mod.LEASE_SECONDS)
+        except ObservationRefused as exc:
+            observe.emit("bench-request", detail=f"heartbeat refused: {exc}"[:200])
+
+    if available is None:
+        from .adapters import resolve as resolve_adapter
+
+        def available(harness: str) -> str | None:
+            try:
+                resolve_adapter(harness)
+            except AdapterError as exc:
+                return str(exc)
+            return None
+    if run_pair is None:
+        run_pair = request_mod.make_pair_runner(
+            server=server, project=planner.project_id, api_key=api_key, repo=str(repo),
+            list_results=lambda: planner.list_bench_results(planner.project_id),
+            heartbeat=beat)
+    try:
+        request_mod.run_request(req, agent_id=agent_id, client=planner, matrix=mat,
+                                available=available, run_pair=run_pair, heartbeat=beat)
+    except ObservationRefused as exc:
+        # The lease lapses and the request returns to `queued`; settled pairs are kept (D2).
+        observe.emit("bench-request", detail=f"stopped: {exc}"[:200])
+    return True
 
 
 def _merge_pending(merger, wave: Wave) -> list[str]:

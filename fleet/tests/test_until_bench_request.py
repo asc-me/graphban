@@ -1,0 +1,188 @@
+"""GRPH-2090 — an idle `--line` drain runs the box's bench request (GRPH-P108 D2 to D4)."""
+from __future__ import annotations
+
+import pytest
+
+from gbfleet import until
+from gbfleet.bench import request as request_mod
+from gbfleet.client import ObservationRefused, _is_bench_request_act
+from gbfleet.matrix import Matrix, Row  # noqa: F401
+from gbfleet.until import run
+
+from tests.test_supervisor import KEY, _factory
+from tests.test_until import _clients
+
+LINE = {"id": "GRPH-L1", "key": "GRPH-L1"}
+
+
+class _Row:
+    def __init__(self, harness, tier, model, vendor):
+        self.harness, self.tier, self.model, self.vendor = harness, tier, model, vendor
+
+
+class _Matrix:
+    def __init__(self, *cells):
+        self.rows = tuple(_Row(*c) for c in cells)
+        self.path = None
+
+
+MATRIX = _Matrix(("claude", "cheap", "sonnet", "anthropic"),
+                 ("claude", "frontier", "opus", "anthropic"),
+                 ("grok", "cheap", "grok-4", "xai"))
+
+
+class FakeBox:
+    """The request routes the drain calls, with the server's settling rule."""
+
+    def __init__(self, request=None, claim_error=None):
+        self.request = request
+        self.claim_error = claim_error
+        self.claims = 0
+        self.beats = 0
+        self.status = request["status"] if request else None
+        self.pairs: list[dict] = list((request or {}).get("pairs") or [])
+        self.failure = ""
+        self.project_id = "P"
+
+    def claim_bench_request(self, agent_id, *, lease_seconds=300):
+        self.claims += 1
+        if self.claim_error:
+            raise self.claim_error
+        if self.request is None or self.status != "queued":
+            return None
+        self.status = "running"
+        return {**self.request, "pairs": list(self.pairs)}
+
+    def bench_request_heartbeat(self, request_id, agent_id, *, lease_seconds=300):
+        self.beats += 1
+        return {}
+
+    def bench_request_progress(self, request_id, agent_id, pairs, *, failure=""):
+        index = {(p["vendor"], p["model"]): i for i, p in enumerate(self.pairs)}
+        for p in pairs:
+            key = (p["vendor"], p["model"])
+            if key in index:
+                self.pairs[index[key]] = p
+            else:
+                index[key] = len(self.pairs)
+                self.pairs.append(p)
+        if failure:
+            self.status, self.failure = "failed", failure
+        elif self.pairs and all(p["state"] in ("done", "failed", "skipped") for p in self.pairs):
+            self.status = "done"
+        return {}
+
+    def list_bench_results(self, project_id):
+        return []
+
+
+def _queued(**kw):
+    return {"id": "R1", "status": "queued", "pairs": [], **kw}
+
+
+def test_idle_line_runs_one_bench_per_available_pair_and_skips_the_rest():
+    box = FakeBox(_queued())
+    ran: list[tuple[str, str]] = []
+
+    def run_pair(harness, model):
+        ran.append((harness, model))
+        return f"bnb_{model}", ""
+
+    claimed = until._bench_request_tick(
+        box, agent_id="A", matrix=MATRIX, server="s", api_key="k", repo=None,
+        available=lambda h: None if h == "claude" else "grok is not installed",
+        run_pair=run_pair)
+    assert claimed is True
+    # Two tier-map cells on the available harness run, one pair each, one at a time.
+    assert ran == [("claude", "sonnet"), ("claude", "opus")]
+    by = {(p["vendor"], p["model"]): p for p in box.pairs}
+    assert by[("anthropic", "sonnet")]["baseline_id"] == "bnb_sonnet"
+    assert by[("anthropic", "opus")]["state"] == "done"
+    skipped = by[("xai", "grok-4")]
+    assert skipped["state"] == "skipped" and skipped["skip_reason"] == "grok is not installed"
+    assert box.status == "done"
+
+
+def test_a_failed_pair_is_named_and_does_not_stop_the_others():
+    box = FakeBox(_queued())
+
+    def run_pair(harness, model):
+        if model == "sonnet":
+            return None, "bench run exited 1: boom"
+        return "bnb_ok", ""
+
+    until._bench_request_tick(box, agent_id="A", matrix=MATRIX, server="s", api_key="k",
+                              repo=None, available=lambda h: None, run_pair=run_pair)
+    by = {p["model"]: p for p in box.pairs}
+    assert by["sonnet"]["state"] == "failed" and "boom" in by["sonnet"]["failure"]
+    assert by["opus"]["state"] == "done"
+    assert box.status == "done"
+
+
+def test_a_reclaimed_request_runs_only_the_unsettled_pairs():
+    settled = {"vendor": "anthropic", "model": "sonnet", "state": "done", "baseline_id": "b0",
+               "failure": "", "skip_reason": ""}
+    box = FakeBox(_queued(pairs=[settled]))
+    ran = []
+    until._bench_request_tick(
+        box, agent_id="A", matrix=MATRIX, server="s", api_key="k", repo=None,
+        available=lambda h: None, run_pair=lambda h, m: (ran.append(m) or "b", ""))
+    assert "sonnet" not in ran and set(ran) == {"opus", "grok-4"}
+
+
+def test_no_open_request_or_a_409_is_not_a_claim():
+    assert until._bench_request_tick(FakeBox(None), agent_id="A", matrix=MATRIX, server="s",
+                                     api_key="k", repo=None) is False
+    lost = FakeBox(_queued(), claim_error=ObservationRefused("409", status=409))
+    assert until._bench_request_tick(lost, agent_id="A", matrix=MATRIX, server="s",
+                                     api_key="k", repo=None) is False
+
+
+def test_an_empty_tier_map_fails_the_request():
+    box = FakeBox(_queued())
+    until._bench_request_tick(box, agent_id="A", matrix=_Matrix(), server="s", api_key="k",
+                              repo=None, available=lambda h: None, run_pair=lambda h, m: ("b", ""))
+    assert box.status == "failed" and "tier map" in box.failure
+
+
+def test_pairs_are_distinct_cheap_and_frontier_cells():
+    m = _Matrix(("claude", "cheap", "sonnet", "a"), ("claude", "cheap", "sonnet", "a"),
+                ("claude", "other", "x", "a"), ("claude", "frontier", "opus", "a"))
+    assert request_mod.pairs_of(m) == [("claude", "sonnet"), ("claude", "opus")]
+
+
+def test_request_paths_are_permitted_only_for_the_known_acts():
+    assert _is_bench_request_act("/api/bench/requests/R1/heartbeat")
+    assert _is_bench_request_act("/api/bench/requests/R1/progress")
+    assert not _is_bench_request_act("/api/bench/requests/R1/cancel")
+    assert not _is_bench_request_act("/api/bench/requests//progress")
+    assert not _is_bench_request_act("/x/api/bench/requests/R1/progress")
+
+
+def _drain(git_repo, tmp_path, scripts, state, monkeypatch, *, line, prd, **kw):
+    ticks: list[dict] = []
+    monkeypatch.setattr(until, "_bench_request_tick",
+                        lambda planner, **k: ticks.append(k) or False)
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(workspace, **kw)
+    result = run(git_repo, _factory(scripts, "works_then_exits"), planner, supervisor,
+                 api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
+                 workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=3,
+                 line=line, prd=prd)
+    return result, ticks
+
+
+def test_an_idle_line_drain_offers_the_request_and_a_prd_drain_never_does(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    _r, ticks = _drain(git_repo, tmp_path, scripts, state, monkeypatch, line="", prd=None,
+                       maintenance_line=LINE)
+    assert ticks, "an idle line drain takes the bench request"
+    _r, ticks = _drain(git_repo, tmp_path / "p", scripts, state, monkeypatch, line=None,
+                       prd="GRPH-P1", prds={"GRPH-P1": "GRPH-P1"})
+    assert ticks == []
+
+
+def test_a_drain_with_no_line_never_takes_the_request(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    _r, ticks = _drain(git_repo, tmp_path, scripts, state, monkeypatch, line=None, prd=None)
+    assert ticks == []

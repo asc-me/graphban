@@ -85,9 +85,19 @@ DRAIN_NOTICES_PATH = "/api/fleet/drain-notices"
 # gate, and nothing is written either way. `gban.doctor.PROBE_BODY` is the same body.
 OBSERVATION_PROBE_ITEM = "__gbfleet_probe_no_such_item__"
 OBSERVATION_PROBE = {"item_id": OBSERVATION_PROBE_ITEM, "kind": "cut_from"}
+BENCH_REQUESTS_PATH = "/api/bench/requests"
 ALLOWED_PATHS: frozenset[str] = frozenset(
     {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, SUITE_ADOPT_PATH,
-     BENCH_RUNS_PATH, BENCH_RESULTS_PATH, BENCH_SEAT_PATH})
+     BENCH_RUNS_PATH, BENCH_RESULTS_PATH, BENCH_SEAT_PATH,
+     BENCH_REQUESTS_PATH + "/claim"})
+
+
+def _is_bench_request_act(path: str) -> bool:
+    """`/api/bench/requests/<id>/heartbeat|progress`: the id is part of the path (GRPH-2090)."""
+    head, _, rest = path.partition(BENCH_REQUESTS_PATH + "/")
+    parts = rest.split("/")
+    return (not head and len(parts) == 2 and bool(parts[0])
+            and parts[1] in ("heartbeat", "progress"))
 
 #: Short on purpose. This is a measurement posted beside real work; a supervisor waiting on it
 #: is a supervisor not starting a child.
@@ -343,6 +353,34 @@ class Graphban:
             raise ObservationRefused(f"{BENCH_SEAT_PATH}: no seat in the reply")
         return got
 
+    def claim_bench_request(self, agent_id: str, *, lease_seconds: int = 300,
+                            timeout: float = 30.0) -> dict | None:
+        """Take the queued bench request as a lease (GRPH-2090). None when there is none.
+
+        A 409 (another drain holds it) is `ObservationRefused` with status 409; the caller
+        carries on with its own cycle.
+        """
+        got = self._post(BENCH_REQUESTS_PATH + "/claim",
+                         {"agent_id": agent_id, "lease_seconds": lease_seconds},
+                         timeout=timeout, strict=True)
+        if not isinstance(got, dict) or not got.get("claimed"):
+            return None
+        return got.get("request")
+
+    def bench_request_heartbeat(self, request_id: str, agent_id: str, *,
+                                lease_seconds: int = 300, timeout: float = 30.0) -> dict:
+        path = f"{BENCH_REQUESTS_PATH}/{request_id}/heartbeat"
+        return self._post(path, {"agent_id": agent_id, "lease_seconds": lease_seconds},
+                          timeout=timeout, strict=True) or {}
+
+    def bench_request_progress(self, request_id: str, agent_id: str, pairs: list[dict],
+                               *, failure: str = "", timeout: float = 30.0) -> dict:
+        """Record pairs by (vendor, model); `failure` ends the request as failed."""
+        path = f"{BENCH_REQUESTS_PATH}/{request_id}/progress"
+        return self._post(path, {"agent_id": agent_id, "pairs": pairs,
+                                 "failure": failure or None},
+                          timeout=timeout, strict=True) or {}
+
     def post_bench_result(self, body: dict, *, timeout: float = 30.0) -> dict:
         """Store one baseline record. Raises ObservationRefused."""
         got = self._post(BENCH_RESULTS_PATH, body, timeout=timeout, strict=True)
@@ -376,7 +414,7 @@ class Graphban:
 
     def _post(self, path: str, payload: dict, *, timeout: float,
               strict: bool = False) -> dict | None:
-        if path not in ALLOWED_PATHS:
+        if path not in ALLOWED_PATHS and not _is_bench_request_act(path):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "
                 "A REST surface on a credential with authority is widened deliberately or "
