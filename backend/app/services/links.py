@@ -14,6 +14,7 @@ from app.services import events as events_svc
 from app.services import keys
 
 LINK_TYPES = ["dependency", "code", "semantic", "tag", "found_during"]
+DEPENDENCY_CYCLE_RULE = "plan.dependency_links_are_acyclic"
 
 
 def create_link(
@@ -22,11 +23,58 @@ def create_link(
 ) -> Link:
     if type_ not in LINK_TYPES:
         raise ValueError(f"invalid link type: {type_}")
+    if type_ == "dependency":
+        # GRPH-2114. Two dependency links pointing at each other (GRPH-2107 <-> GRPH-2108)
+        # leave neither item ever ready, and the drain stalls until a person finds the edge.
+        path = dependency_path(db, b, a)
+        if path is not None:
+            raise Refused(
+                409,
+                f"{cycle_message(db, path, a, b)}. Nothing was written.",
+                rule_id=DEPENDENCY_CYCLE_RULE,
+                hint="remove the reversed dependency with unlink_items if it is the wrong one",
+            )
     link = Link(project_id=project_id, a=a, b=b, type=type_, reason=reason, confidence=confidence)
     db.add(link)
     db.commit()
     db.refresh(link)
     return link
+
+
+def dependency_path(db: Session, start: str, target: str) -> list[str] | None:
+    """The chain of dependency links from `start` to `target`, both ends included, or None
+    when `target` is not reachable. Breadth-first, so the path returned is a shortest one."""
+    if start == target:
+        return [start]
+    parent: dict[str, str] = {start: start}
+    frontier = [start]
+    while frontier:
+        rows = db.execute(select(Link.a, Link.b).where(
+            Link.type == "dependency", Link.a.in_(frontier))).all()
+        frontier = []
+        for src, dst in rows:
+            if dst in parent:
+                continue
+            parent[dst] = src
+            if dst == target:
+                path = [dst]
+                while path[-1] != start:
+                    path.append(parent[path[-1]])
+                return list(reversed(path))
+            frontier.append(dst)
+    return None
+
+
+def _label(db: Session, item_id: str) -> str:
+    item = db.get(Item, item_id)
+    return item.key if item is not None else item_id
+
+
+def cycle_message(db: Session, path: list[str], a: str, b: str) -> str:
+    """'B → … → A already exists; a dependency A → B would form a cycle', by display key."""
+    chain = " → ".join(_label(db, i) for i in path)
+    return (f"{chain} already exists; a dependency {_label(db, a)} → {_label(db, b)} "
+            "would form a cycle")
 
 
 def delete_link(

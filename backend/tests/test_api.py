@@ -146,7 +146,7 @@ def test_register_then_create_first_project(client):
     # A brand-new user (as after a full data wipe) can register and stand up a workspace.
     r = client.post(
         "/api/auth/register",
-        json={"name": "Sam Rivers", "email": "sam@example.com", "handle": "sam", "password": "pw123456"},
+        json={"accept_license": True, "name": "Sam Rivers", "email": "sam@example.com", "handle": "sam", "password": "pw123456"},
     )
     assert r.status_code == 201, r.text
     hdr = {"Authorization": f"Bearer {r.json()['access_token']}"}

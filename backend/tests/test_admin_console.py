@@ -241,7 +241,7 @@ def test_invite_carries_the_org_it_actually_produced(client, operator, monkeypat
     monkeypatch.setattr(settings, "signup_mode", "invite_only")
     inv = client.post("/api/admin/invites", json={"email": "founder@harbor.dev", "plan": "team"},
                       headers=operator).json()
-    assert client.post("/api/auth/register", json={
+    assert client.post("/api/auth/register", json={"accept_license": True,
         "name": "Fou Nder", "handle": "harborfounder", "email": "founder@harbor.dev",
         "password": "sup3rsecret", "invite_token": _token(inv),
     }).status_code == 201

@@ -47,7 +47,7 @@ node "$HERE/onboard.mjs" http://localhost:5198
 for u in "Sam Park:sampark:sam@example.com" "Rui Tan:ruitan:rui@example.com"; do
   IFS=: read -r n h e <<<"$u"
   curl -fsS -X POST localhost:8767/api/auth/register -H 'content-type: application/json' \
-    -d "{\"name\":\"$n\",\"handle\":\"$h\",\"email\":\"$e\",\"password\":\"graphban1\"}" >/dev/null
+    -d "{\"name\":\"$n\",\"handle\":\"$h\",\"email\":\"$e\",\"password\":\"graphban1\",\"accept_license\":true}" >/dev/null
 done
 TOK=$(curl -fsS -X POST localhost:8767/api/auth/login -H 'content-type: application/json' \
   -d '{"email":"rui@example.com","password":"graphban1"}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["access_token"])')

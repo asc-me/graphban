@@ -1077,7 +1077,7 @@ def test_another_users_seat_is_an_unknown_seat_and_its_item_still_404s(client, a
     row.item_id = db.scalar(fleet_svc.select(Item.id).where(Item.key == item)) or item
     db.commit()
 
-    r = client.post("/api/auth/register", json={
+    r = client.post("/api/auth/register", json={"accept_license": True,
         "name": "Other Person", "email": "other-1648@example.com", "handle": "other1648",
         "password": "other-password"})
     assert r.status_code == 201, r.text

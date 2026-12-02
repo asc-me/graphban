@@ -56,7 +56,7 @@ def test_approved_code_yields_credential_for_approver_once(client, auth):
 
 
 def test_identity_is_the_approvers_not_a_guess(client, auth):
-    other = client.post("/api/auth/register", json={
+    other = client.post("/api/auth/register", json={"accept_license": True,
         "name": "Other Person", "handle": "otherp", "email": "other@example.com",
         "password": "correct horse battery"})
     assert other.status_code == 201, other.text

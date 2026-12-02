@@ -277,6 +277,11 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "typed wait or a blocking-fix filing; a note naming none of these is refused, so no "
          "blocker can gate a drain after what it waited on has landed.",
          "enforced", _src("app/services/items.py", "refuse_unnamed_blocker"), "code"),
+    Rule("plan.dependency_links_are_acyclic", "plan", "Dependency links form no cycle",
+         "A dependency link a → b is refused when b already depends on a, directly or through "
+         "other dependency links; two items waiting on each other never become ready. A "
+         "blocker naming such an item is skipped with a note on the item instead.",
+         "enforced", _src("app/services/links.py", "create_link"), "code"),
     Rule("agents.operating_loop", "build", "Operating loop",
          "Agents follow the operating loop and invariants in AGENTS.md.",
          "advisory", Enforcer("doc", "AGENTS.md"), "repo_file", channel="doc"),
