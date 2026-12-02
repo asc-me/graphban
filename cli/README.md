@@ -94,6 +94,35 @@ role the key does not permit is the server's refusal, printed in the server's ow
 widening a ceiling means minting a different credential, and keeping those two acts apart is
 the point of having a ceiling. It lands on the agent's next poll.
 
+## Installing a server on this computer
+
+```bash
+gban server install              # latest release, this computer only
+gban server install --lan        # also reachable from your local network
+gban server install --version 2026.12.8 --web-port 9080 --api-port 9000
+```
+
+One command from `gban` to a running local Graphban (GRPH-P110). Docker with the Compose
+plugin is a prerequisite; without it the command stops before downloading anything. It:
+
+1. checks Docker, Compose, and that the web and API ports are free;
+2. downloads the release asset `graphban-<version>.tar.gz` and verifies its published sha256
+   before unpacking — never a git clone — into `~/.graphban/server/current`
+   (`$GBAN_SERVER_HOME` moves it);
+3. generates `JWT_SECRET`, `SECRET_ENCRYPTION_KEY` and `POSTGRES_PASSWORD` into
+   `~/.graphban/server/.env` at mode 600. They are never printed, and the file is **never
+   rewritten**: a re-run only appends a generated secret that is missing. `gban` hands it to
+   Compose with `--env-file`, so there is nothing to source;
+4. starts the stack with the web and API ports on `127.0.0.1` (all interfaces only with
+   `--lan`; the database port is not published) and waits for `/health`;
+5. opens the web app so you create your account there, then waits up to 15 minutes for the
+   pairing code it prints to be approved in the quick-start dialog;
+6. runs `gban setup` and the harness bridge step against the new server, and prints the URL,
+   version, data directory, bind address and each harness's state.
+
+Running it again is safe: an existing install is started (repair), not re-downloaded,
+upgraded or re-keyed. Upgrades go through Settings → This box → Updates.
+
 ## Enabling delegation on a project
 
 ```bash
