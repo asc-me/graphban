@@ -6326,31 +6326,62 @@ def section_groups(text: str) -> list[tuple[str, str]]:
     A piece starts at a `###` sub-heading or a line that opens with a bold label.
     Text before the first piece has heading `""`. Fewer than two headed pieces
     means there is nothing to split — the section is one child.
+
+    A piece opened by a bold LIST ITEM is that item: its line, kept whole with the
+    bold lead, and the lines nested under it (GRPH-2121). The next line at its
+    indentation or shallower ends it, and what follows goes back to the `""` text that
+    frames every piece. Before, the piece ran to the next bold line, so on P110 the
+    "Otherwise: no new secrets…" sibling of "**Env file present…**" — and steps 6, 8, 9
+    and 10 of "Install command" — were read as one piece's prose, and the bold lead was
+    cut out of the body it named. A bold item nested inside a piece's own item is part
+    of that piece, not a piece of its own.
     """
     groups: list[tuple[str, list[str]]] = [("", [])]
+    target = groups[0][1]
+    # Indentation of the list item that opened the current piece; None when the piece
+    # is a `###` heading or a bold paragraph, which run to the next piece as before.
+    item_indent: int | None = None
     in_fence = False
     for line in (text or "").splitlines():
         stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if item_indent is not None and stripped and not in_fence and indent <= item_indent:
+            # The piece's own list item has ended: a sibling or a shallower line.
+            item_indent = None
+            target = groups[0][1]
+            if target and target[-1].strip():
+                target.append("")
         if stripped.startswith("```"):
             in_fence = not in_fence
-            groups[-1][1].append(line)
+            target.append(line)
             continue
         if not in_fence:
             sub = _SUBHEADING.match(stripped)
             if sub:
                 groups.append((sub.group(1).strip(), []))
+                target = groups[-1][1]
+                item_indent = None
                 continue
             bold = _BOLD_GROUP.match(stripped)
-            if bold:
+            if bold and item_indent is None:
                 label = bold.group(1).strip().rstrip(".:")
-                rest = (bold.group(2) or "").strip()
-                groups.append((label, [rest] if rest else []))
+                if _LIST_MARKER.match(stripped):
+                    groups.append((label, [stripped]))
+                    item_indent = indent
+                else:
+                    rest = (bold.group(2) or "").strip()
+                    groups.append((label, [rest] if rest else []))
+                target = groups[-1][1]
                 continue
-        groups[-1][1].append(line)
+        target.append(line)
     out = [(heading, "\n".join(lines).strip()) for heading, lines in groups]
     if out and out[0][0] == "" and not out[0][1]:
         out = out[1:]
     return out
+
+
+#: A list item's marker: "- ", "* ", "+ ", "1. ", "1) ".
+_LIST_MARKER = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 
 
 #: The heading a section's unheaded lead takes when it is split off as a piece of its own.
@@ -6452,18 +6483,28 @@ def claim_subheading_clauses(
     return combined, section_level, per_heading, unassigned, unfiled
 
 
-def place_level_clauses(clauses: list[str], pieces: list[tuple[str, str]]) -> dict[str, list[str]]:
+def place_level_clauses(clauses: list[str], pieces: list[tuple[str, str]],
+                        preamble: str = "") -> dict[str, list[str]]:
     """Each section-level clause onto the one piece whose own text exercises it.
 
-    `pieces` is `(heading, body)` without the section's preamble: the preamble belongs to
-    every piece, so counting it decides nothing. Placement is `_body_cover` run over the
-    pieces instead of the sections — the clause moves to the piece whose prose restates a
-    third of it and restates it more than any other piece. A clause that clears no piece,
-    or ties two, is under key `""`: unplaced, reported, never copied onto all of them.
-    That copy is GRPH-1938 — on P92 D2 five pieces each carried the same three clauses.
+    `pieces` is `(heading, body)` without the section's preamble. Placement is
+    `_body_cover` run over the pieces instead of the sections — the clause moves to the
+    piece whose prose restates a third of it and restates it more than any other piece. A
+    clause that clears no piece, or ties two, is under key `""`: unplaced, reported, never
+    copied onto all of them. That copy is GRPH-1938 — on P92 D2 five pieces each carried
+    the same three clauses.
+
+    The `preamble` — the section's text that is no piece's — competes as key `""` too
+    (GRPH-2121). On P110 "Failure modes" the unheaded bullet "Docker missing or stopped:
+    stop before downloading anything" is what "Docker missing: exits non-zero before any
+    download" tests; with the bullet out of the running, the clause went to whichever
+    piece also said "exit non-zero". A clause the preamble says best is the remainder's.
     """
     titles = [heading for heading, _body in pieces]
     bodies = dict(pieces)
+    if preamble.strip() and "" not in bodies:
+        titles.append("")
+        bodies[""] = preamble
     texts = {t: _pairs(_content_tokens(f"{t}\n{bodies.get(t, '')}", prose_only=True))
              for t in titles}
     out: dict[str, list[str]] = {}
@@ -7509,7 +7550,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             # GRPH-1938. A section-level clause goes to the ONE piece whose own text
             # restates it, not onto every piece. Copied onto all of them, five children
             # raced the same acceptance, which partitions nothing.
-            placed = place_level_clauses(level, real)
+            placed = place_level_clauses(level, real, preamble)
             unplaced = placed.pop("", [])
             drafts: list[dict] = []
             for heading, gbody in real:
