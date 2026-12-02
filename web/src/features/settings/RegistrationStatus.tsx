@@ -37,7 +37,7 @@ function Stat({ label, value, tone }: { label: string; value: number; tone?: "wa
       <div className="font-mono text-[10px] uppercase tracking-wide text-faint">{label}</div>
       <div
         className={cn(
-          "mt-1 text-[20px] font-semibold tabular-nums",
+          "mt-1 text-title font-semibold tabular-nums",
           tone === "warn" && value > 0 && "text-st-review",
           tone === "bad" && value > 0 && "text-st-blocked",
         )}
