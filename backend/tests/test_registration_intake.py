@@ -113,3 +113,54 @@ def test_rate_limited_per_deployment_with_429(client, db, monkeypatch):
     # Another deployment is not held behind this one's limit.
     assert client.post(URL, json=_event(deployment_id="dep_2")).status_code == 202
     assert _count(db) == 3
+
+
+def _latest_opt_event(db, deployment_id="dep_1", email="lee@example.com"):
+    db.expire_all()
+    row = db.scalars(select(RegistrationIntake).where(
+        RegistrationIntake.deployment_id == deployment_id,
+        RegistrationIntake.email == email,
+        RegistrationIntake.event.in_(intake_svc.OPT_EVENTS))
+        .order_by(RegistrationIntake.received_at.desc(), RegistrationIntake.id.desc())).first()
+    return row.event if row else None
+
+
+def test_on_off_on_in_one_day_leaves_the_intake_opted_in(client, db):
+    """GRPH-2116: the second same-day opt-in, sent after an opt-out, is a reversal, not a
+    retry; the intake's latest opt state must follow it. Still one row per key."""
+    client.post(URL, json=_event())
+    assert client.post(URL, json=_event(event="updates_opt_in")).json()["duplicate"] is False
+    assert client.post(URL, json=_event(event="updates_opt_out")).json()["duplicate"] is False
+    assert _latest_opt_event(db) == "updates_opt_out"
+    # Mark everything forwarded, so the reversal must reopen its row for forwarding.
+    for r in db.scalars(select(RegistrationIntake)).all():
+        r.forwarded_at = r.received_at
+    db.commit()
+
+    r = client.post(URL, json=_event(event="updates_opt_in"))
+    assert r.status_code == 202
+    assert r.json()["duplicate"] is False
+    assert _latest_opt_event(db) == "updates_opt_in"
+    opt_in = db.scalar(select(RegistrationIntake).where(
+        RegistrationIntake.event == "updates_opt_in"))
+    assert opt_in.forwarded_at is None
+    assert _count(db) == 3
+
+    # A true retry of that post changes nothing and makes no row.
+    r = client.post(URL, json=_event(event="updates_opt_in"))
+    assert r.json()["duplicate"] is True
+    assert _count(db) == 3
+    assert _latest_opt_event(db) == "updates_opt_in"
+
+    # And off again flips it back, still on the same rows.
+    assert client.post(URL, json=_event(event="updates_opt_out")).json()["duplicate"] is False
+    assert _latest_opt_event(db) == "updates_opt_out"
+    assert _count(db) == 3
+
+
+def test_a_retried_opt_out_is_still_a_retry(client, db):
+    client.post(URL, json=_event(event="updates_opt_in"))
+    client.post(URL, json=_event(event="updates_opt_out"))
+    assert client.post(URL, json=_event(event="updates_opt_out")).json()["duplicate"] is True
+    assert _count(db) == 2
+    assert _latest_opt_event(db) == "updates_opt_out"
