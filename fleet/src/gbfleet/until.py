@@ -814,16 +814,29 @@ def notify_adapter_dead(planner: Graphban, wave: Wave, prd: str | None, *,
     if not dead:
         return None
     open_items = [{"item": "adapter", "reason": why} for _name, why in sorted(dead.items())]
+    drain = service_drain(prd)
     if prd:
+        # Deduped by the server, as `notify_outcome` is: a service restarts `until` every
+        # poll, and a still-dead adapter must not fire the operator's hook every cycle.
         try:
-            planner.post_drain_notice(prd=prd, outcome=outcome_mod.STALLED,
-                                      open_items=open_items)
+            got = planner.post_drain_notice(prd=prd, outcome=outcome_mod.STALLED,
+                                            open_items=open_items)
         except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
             observe.emit("drain_notice_failed", detail=str(exc))
+            return None
+        if not got.get("changed"):
+            return None
+    elif drain is not None:
+        # A `--line` drain has no PRD to post against: the service's last recorded notice
+        # is the dedupe. The same stall again is not a new notice.
+        from . import service as service_mod
+
+        last = service_mod.last_notice(drain["service"]) or {}
+        if last.get("outcome") == outcome_mod.STALLED and last.get("open") == open_items:
+            return None
     notice = {"prd": prd or None, "outcome": outcome_mod.STALLED, "open": open_items,
               "reason": "; ".join(why for _name, why in sorted(dead.items())),
               "sent_at": datetime.now(timezone.utc).isoformat()}
-    drain = service_drain(prd)
     if drain is not None:
         from . import service as service_mod
 
@@ -2269,9 +2282,10 @@ def _finish(
             outside = [str(r["id"]) for r in beyond]
         except (NotPermitted, ToolFailed, ServerUnreachable):
             review = []
-    if wave.adapters.dead:
+    if reason == outcome_mod.ADAPTER_DEAD:
         # GRPH-2118. The dead adapter is the notice, on a `--line` drain too: an outcome
-        # classified from the items alone read `review-unsigned` for three hours.
+        # classified from the items alone read `review-unsigned` for three hours. Only when
+        # no lane was left: a run that fell back to a live adapter reports its real outcome.
         notify_adapter_dead(planner, wave, None if line else prd, on_notice=on_notice)
     elif prd and not line:
         notify_outcome(planner, wave, reason, prd, on_notice=on_notice, read=read)

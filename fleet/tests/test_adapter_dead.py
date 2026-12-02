@@ -97,7 +97,7 @@ def test_a_dead_adapter_falls_back_to_the_other_tiers_adapter(
     git_repo: Path, tmp_path: Path, scripts, state: Path,
 ):
     workspace = tmp_path / "ws"
-    planner, supervisor = _clients(workspace, review=[dict(REVIEW_ROW)])
+    planner, supervisor = _clients(workspace, review=[{**REVIEW_ROW, "prd_id": "GRPH-P1"}])
     _hide_marked(supervisor)
     calls: list[str] = []
     dead = _refusing(tmp_path, scripts, "qwen-code", calls)
@@ -111,18 +111,28 @@ def test_a_dead_adapter_falls_back_to_the_other_tiers_adapter(
             return works
         return dead
 
+    posted: list[dict] = []
+    notices: list[dict] = []
+    planner.post_drain_notice = lambda **p: (posted.append(p), {"changed": True})[1]
     result = run(
         git_repo, dead, planner, supervisor, api_key=KEY, server="http://gb.invalid",
         adapter="qwen-code", state=state, workspace=workspace, poll=0,
         sleep=lambda _: None, empty_ticks=3,
         limits=Limits(max_workers=1, max_children=10, registration_window=10),
         tiers=TierTable.parse(["frontier=claude:opus"]), launch_for=launch_for,
+        prd="GRPH-P1", on_notice=notices.append,
     )
     summary = result.as_json()
     assert calls[:ADAPTER_DEAD_AFTER] == ["qwen-code"] * ADAPTER_DEAD_AFTER, calls
     # The next child — and every later one — is on the working adapter.
     assert calls[ADAPTER_DEAD_AFTER:] and set(calls[ADAPTER_DEAD_AFTER:]) == {"claude"}, calls
     assert result.reason != ADAPTER_DEAD, summary
+    # The fallback worked, so the PRD's notice is its real outcome, not an adapter stall.
+    assert posted, summary
+    for p in posted:
+        assert all(o["item"] != "adapter" for o in p["open_items"]), posted
+    for n in notices:
+        assert all(o["item"] != "adapter" for o in n["open"]), notices
     assert set(summary["adapters_dead"]) == {"qwen-code"}
     assert "claude" in summary["vendors_launched"] or any(
         c.adapter == "claude" for c in result.wave.spawned)
@@ -182,3 +192,68 @@ def test_the_unregistered_exit_event_carries_the_childs_last_line(
             raise AssertionError("an unregistered child must raise")
     rows = [r.gbfleet for r in caplog.records if r.message == "child_exit_unregistered"]
     assert rows and rows[0]["said"] == REFUSAL, rows
+
+
+class _Server:
+    """Answers `changed` only when the notice differs from the last one, as the server does."""
+
+    def __init__(self):
+        self.last = None
+        self.posts: list[dict] = []
+
+    def call(self, tool, /, **kw):
+        return {"results": []} if tool == "search_items" else {}
+
+    def post_drain_notice(self, **p):
+        self.posts.append(p)
+        key = (p["outcome"], tuple((o["item"], o["reason"]) for o in p["open_items"]))
+        changed, self.last = key != self.last, key
+        return {"changed": changed}
+
+
+def _dead_wave():
+    from gbfleet.until import Wave
+
+    wave = Wave()
+    wave.adapters.unregistered("qwen-code", "x")
+    wave.adapters.unregistered("qwen-code", "y")
+    wave.adapters.unregistered("qwen-code", REFUSAL)
+    assert wave.adapters.is_dead("qwen-code")
+    return wave
+
+
+def test_a_still_dead_adapter_on_a_prd_drain_fires_the_hook_once():
+    """A service restarts `until` every poll; the same stall must not re-fire `--on-notify`."""
+    from gbfleet import until as until_mod
+
+    server, hooks = _Server(), []
+    for _ in range(3):
+        until_mod._finish(_dead_wave(), ADAPTER_DEAD, 1, 0, server, review=[], waits=[],
+                          outside=[], prd="GRPH-P1", on_notice=hooks.append)
+    assert len(server.posts) == 3 and len(hooks) == 1, (server.posts, hooks)
+    assert hooks[0]["outcome"] == STALLED
+
+
+def test_a_still_dead_adapter_on_a_line_service_fires_the_hook_once(monkeypatch, tmp_path):
+    """A `--line` drain has no PRD to post to: the service's last notice is the dedupe."""
+    from gbfleet import service as service_mod
+    from gbfleet import until as until_mod
+
+    monkeypatch.setattr(service_mod, "CONFIG_DIR", tmp_path)
+    monkeypatch.setenv(until_mod._SERVICE_NAME_ENV, "drain")
+    monkeypatch.setenv(until_mod._SERVICE_EVERY_ENV, "300")
+    server, hooks = _Server(), []
+    for _ in range(3):
+        until_mod._finish(_dead_wave(), ADAPTER_DEAD, 1, 0, server, review=[], waits=[],
+                          outside=[], line="L1", on_notice=hooks.append)
+    assert server.posts == [] and len(hooks) == 1, hooks
+    assert service_mod.last_notice("drain")["outcome"] == STALLED
+
+
+def test_a_dead_adapter_with_a_live_fallback_posts_the_real_outcome():
+    from gbfleet import until as until_mod
+
+    server, hooks = _Server(), []
+    until_mod._finish(_dead_wave(), "idle", 0, 0, server, review=[], waits=[], outside=[],
+                      prd="GRPH-P1", on_notice=hooks.append)
+    assert [p["outcome"] for p in server.posts] == ["drained"], server.posts
