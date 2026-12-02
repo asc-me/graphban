@@ -15,6 +15,7 @@ interface AuthState {
     password: string,
     acceptLicense: boolean,
     inviteToken?: string,
+    productUpdates?: boolean,
   ) => Promise<void>;
   completePasswordReset: (token: string, newPassword: string) => Promise<void>;
   logout: () => void;
@@ -58,8 +59,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       password: string,
       acceptLicense: boolean,
       inviteToken?: string,
+      productUpdates = false,
     ) => {
-      const u = await api.register(name, email, handle, password, acceptLicense, inviteToken);
+      const u = await api.register(name, email, handle, password, acceptLicense, inviteToken, productUpdates);
       setUser(u);
     },
     [],

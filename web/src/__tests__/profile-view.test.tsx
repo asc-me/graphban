@@ -90,6 +90,20 @@ describe("ProfileView", () => {
     expect(setUser).toHaveBeenCalledWith(expect.objectContaining({ name: "Ada L", avatar_pattern: "stripes" }));
   });
 
+  it("toggles product updates through the same save (GRPH-2109)", async () => {
+    current = { ...BASE, product_updates: true };
+    vi.mocked(api.updateMe).mockResolvedValue({ ...BASE, product_updates: false });
+    mount();
+    const user = userEvent.setup();
+    const box = screen.getByRole("checkbox", { name: /product updates/i });
+    expect(box).toBeChecked();
+    await user.click(box);
+    expect(screen.getByText(/Changed: product updates/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.updateMe).toHaveBeenCalledWith({ product_updates: false }));
+    expect(setUser).toHaveBeenCalledWith(expect.objectContaining({ product_updates: false }));
+  });
+
   it("Discard restores the saved values", async () => {
     mount();
     const user = userEvent.setup();

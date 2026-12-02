@@ -37,7 +37,8 @@ from app.models import RegistrationOutbox, SyncLink, User
 logger = logging.getLogger("graphban.registration")
 
 #: The events the intake contract names. `registration` once per account; the opt-in
-#: change events (GRPH-2109 sends the later toggles) never share a row with it.
+#: change events (`set_product_updates` sends the later toggles, GRPH-2109) never share a
+#: row with it.
 EVENTS = ("registration", "updates_opt_in", "updates_opt_out")
 #: pending → sent on a 2xx; → failed on a 4xx other than 429 (the intake said the row
 #: itself is wrong, so resending the same bytes cannot help).
@@ -126,6 +127,76 @@ def enqueue_registration(db: Session, user: User, *, product_updates: bool = Fal
     db.add_all(rows)
     db.flush()
     return rows
+
+
+def _latest(db: Session, user: User) -> RegistrationOutbox | None:
+    return db.scalar(select(RegistrationOutbox)
+                     .where(RegistrationOutbox.user_id == user.id)
+                     .order_by(RegistrationOutbox.created_at.desc(),
+                               RegistrationOutbox.id.desc()).limit(1))
+
+
+def product_updates(db: Session, user: User) -> bool:
+    """Whether `user` is opted in to product-update emails now (GRPH-2109).
+
+    The state is the outbox itself: the `product_updates` snapshot on the account's newest
+    row. An account with no row (never registered, or a demo seed) is not opted in.
+    """
+    if not user.id:
+        return False
+    latest = _latest(db, user)
+    return bool(latest is not None and latest.product_updates)
+
+
+def set_product_updates(db: Session, user: User, on: bool, *,
+                        now: datetime | None = None) -> RegistrationOutbox | None:
+    """Change `user`'s opt-in from their profile (GRPH-2109). Queues `updates_opt_in` (adds
+    the contact to the Resend audience) or `updates_opt_out` (removes it) through the same
+    outbox. The account stays registered: its `registration` row is never removed.
+
+    - Unchanged state writes nothing.
+    - A change that reverses a toggle still `pending` (never sent) deletes that row instead
+      of queuing its opposite, so the audience is not told about a change that cancelled out.
+    - An account with no `registration` row yet that has agreed to the license is registered
+      now, with the opt-in after it. One that has not agreed: `ValueError("license_required")`
+      (registration follows acceptance, never precedes it).
+    - A demo seed account is never registered, so it cannot opt in: `ValueError("demo_account")`.
+
+    Returns the row written, or None when nothing was queued. Flushes; the caller commits.
+    """
+    on = bool(on)
+    if is_demo_seed(user):
+        raise ValueError("demo_account")
+    if not is_registered(db, user):
+        if not user.license_version_accepted:
+            raise ValueError("license_required")
+        rows = enqueue_registration(db, user, product_updates=on, now=now)
+        return rows[-1] if rows else None
+    if product_updates(db, user) == on:
+        return None
+    latest = _latest(db, user)
+    if (latest is not None and latest.status == "pending"
+            and latest.event == ("updates_opt_out" if on else "updates_opt_in")):
+        db.delete(latest)
+        db.flush()
+        prev = _latest(db, user)
+        if prev is not None and prev.event == "registration":
+            # The cancelled row was the opt-in queued with the registration: the audience
+            # was never told either way, so the snapshot just follows the person.
+            prev.product_updates = on
+            db.flush()
+            return None
+        if product_updates(db, user) == on:
+            return None
+    now = now or _now()
+    row = RegistrationOutbox(
+        user_id=user.id, event="updates_opt_in" if on else "updates_opt_out",
+        name=user.name or "", email=user.email, date=now.date().isoformat(),
+        deployment_id=deployment_id(db), license_version=user.license_version_accepted or "",
+        product_updates=on, status="pending", attempts=0, last_error="", created_at=now)
+    db.add(row)
+    db.flush()
+    return row
 
 
 def wire_body(row: RegistrationOutbox) -> dict:

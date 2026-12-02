@@ -48,6 +48,8 @@ export interface User {
   license_accepted_at?: string | null;
   license_version_current?: string;
   license_current?: boolean;
+  /** Ascme Labs product-update emails opt-in (GRPH-2109), `GET /auth/me` only. */
+  product_updates?: boolean;
 }
 
 /** `PATCH /auth/me` body: every field optional, all-or-nothing. */
@@ -58,6 +60,8 @@ export interface ProfilePatch {
   avatar?: string;
   avatar2?: string | null;
   avatar_pattern?: ProjectPattern;
+  /** Opt in/out of product-update emails (GRPH-2109). */
+  product_updates?: boolean;
 }
 
 /** `GET /auth/me/handle-check`. */
