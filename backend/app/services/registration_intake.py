@@ -16,6 +16,14 @@ The list itself: `registration` rows whose `date` falls in year Y are `Registrat
 the Resend audience is the intake deployment's job, and the credentials for it live only
 there (D6). `forwarded_at` stays NULL until a row has been forwarded, so "not forwarded yet"
 never reads as "nothing to forward".
+
+Opt-in order (GRPH-2116): the key has no sequence, so on→off→on in one UTC day would find the
+first `updates_opt_in` row and drop the second as a retry, leaving `updates_opt_out` as the
+intake's last word. A box sends one account's rows in order and holds later ones behind a row
+still retrying, so a true retry is always that account's LATEST opt event. When the matching
+row is not the latest — the opposite event arrived after it — the post is a new reversal: the
+row is refreshed (`received_at` now, `forwarded_at` cleared so it is forwarded again) and the
+post counts as created. Still one row per key.
 """
 from __future__ import annotations
 
@@ -26,7 +34,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import RegistrationIntake
+from app.models import RegistrationIntake, utcnow
 from app.services.registration import EVENTS, WIRE_FIELDS
 
 #: Posts accepted per deployment_id per minute. A box sends one row per account plus one per
@@ -86,12 +94,35 @@ def _existing(db: Session, f: dict) -> RegistrationIntake | None:
         RegistrationIntake.date == f["date"]))
 
 
+OPT_EVENTS = ("updates_opt_in", "updates_opt_out")
+
+
+def _latest_opt(db: Session, f: dict) -> RegistrationIntake | None:
+    """This (deployment_id, email)'s most recently received opt-in/opt-out row."""
+    return db.scalars(select(RegistrationIntake).where(
+        RegistrationIntake.deployment_id == f["deployment_id"],
+        RegistrationIntake.email == f["email"],
+        RegistrationIntake.event.in_(OPT_EVENTS))
+        .order_by(RegistrationIntake.received_at.desc(), RegistrationIntake.id.desc())
+        .limit(1)).first()
+
+
 def accept(db: Session, body: object) -> tuple[RegistrationIntake, bool]:
     """Store one event. Returns (row, created): `created` is False for a retry of an event
-    already stored, which is still an accept. Commits."""
+    already stored, which is still an accept. An opt event whose row exists but is no longer
+    this account's latest opt event is a reversal, not a retry: the row is refreshed so it is
+    the latest again (see module doc). Commits."""
     f = validate(body)
     row = _existing(db, f)
     if row is not None:
+        if f["event"] in OPT_EVENTS:
+            latest = _latest_opt(db, f)
+            if latest is not None and latest.id != row.id:
+                row.name, row.license_version = f["name"], f["license_version"]
+                row.received_at = utcnow()
+                row.forwarded_at = None
+                db.commit()
+                return row, True
         return row, False
     row = RegistrationIntake(**f)
     db.add(row)
