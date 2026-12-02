@@ -257,7 +257,9 @@ class _Forge:
     def __init__(self, *, state="OPEN", draft=True, head=REVIEWED, mergeable="MERGEABLE",
                  status="CLEAN", fork=False, has_pr=True, merge_ok=True, ready_ok=True,
                  lands=True, url="https://github.com/o/r/pull/9", listed=None, base="main",
-                 files=()):
+                 files=(), merge_err="GraphQL: Base branch was modified",
+                 lands_on_error=False):
+        self.merge_err, self.lands_on_error = merge_err, lands_on_error
         self.pr = {"number": 9, "url": url, "state": state, "isDraft": draft,
                    "mergeable": mergeable, "mergeStateStatus": status, "headRefOid": head,
                    "headRefName": "gb/w-1", "baseRefName": base, "isCrossRepository": fork,
@@ -292,7 +294,10 @@ class _Forge:
             return subprocess.CompletedProcess(argv, 0, "", "")
         if verb == "pr merge":
             if not self.merge_ok:
-                return subprocess.CompletedProcess(argv, 1, "", "GraphQL: Base branch was modified")
+                if self.lands_on_error:
+                    self.pr["state"] = "MERGED"
+                    self.pr["mergeCommit"] = {"oid": MERGE_OID}
+                return subprocess.CompletedProcess(argv, 1, "", self.merge_err)
             if self.lands:
                 self.pr["state"] = "MERGED"
                 self.pr["mergeCommit"] = {"oid": MERGE_OID}
@@ -629,6 +634,32 @@ def test_a_refused_merge_is_skipped_with_the_forge_reason(gh):
 
     assert got.skipped and not got.ok
     assert "gh pr merge failed" in got.reason and "Base branch was modified" in got.reason
+
+
+def test_a_merge_already_in_progress_that_landed_is_recorded_as_merged(gh):
+    """GRPH-2113. GitHub answers "Merge already in progress" with a non-zero exit while the
+    merge completes. A re-read that shows MERGED is the success path, not a reopen.
+
+    Sabotage: drop the re-read after a failed `gh pr merge` — this returns skipped."""
+    forge = _Forge(draft=False, merge_ok=False, lands_on_error=True,
+                   merge_err="GraphQL: Merge already in progress (mergePullRequest)")
+
+    got = _merge(forge, gh)
+
+    assert got.ok and not got.skipped and got.commit == MERGE_OID, got.reason
+    assert "merged" in got.checked
+    assert forge.verbs()[-2:] == ["pr merge", "pr view"]
+
+
+def test_a_failed_merge_whose_pr_is_still_open_keeps_the_forge_reason(gh):
+    forge = _Forge(draft=False, merge_ok=False,
+                   merge_err="GraphQL: Merge already in progress (mergePullRequest)")
+
+    got = _merge(forge, gh)
+
+    assert got.skipped and not got.ok and not got.commit
+    assert got.reason == ("gh pr merge failed: "
+                          "GraphQL: Merge already in progress (mergePullRequest)")
 
 
 def test_not_clean_is_reported_with_the_status_named(gh):

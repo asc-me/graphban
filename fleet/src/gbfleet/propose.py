@@ -1948,6 +1948,14 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                       reason=f"gh could not run: {exc}")
     if done.returncode != 0:
+        # GRPH-2113: "Merge already in progress" exits non-zero while the merge lands anyway.
+        # Re-read the PR before calling it a failure; a MERGED PR is the success path's answer.
+        again, _ = view(repo, selector)
+        if again is not None and str(again.get("state") or "").upper() == "MERGED":
+            commit = _merge_commit(again)
+            return Merged(item=item_id, selector=selector, url=url, commit=commit,
+                          ok=bool(commit), checked=tuple(checked) + ("merged",),
+                          reason="" if commit else "merged, but gh reported no merge commit")
         tail = (done.stderr or done.stdout or "").strip().splitlines()
         return Merged(item=item_id, selector=selector, url=url, skipped=True,
                       checked=tuple(checked),
