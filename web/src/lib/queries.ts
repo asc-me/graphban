@@ -60,6 +60,7 @@ export const keys = {
   rulePackAvailable: ["rule-pack-available"] as const,
   /** No project id: log export is one config for the whole box (PRD-47 S15). */
   logExport: ["log-export"] as const,
+  registrationStatus: ["registration-status"] as const,
   orgGitops: (orgId: string) => ["org-gitops", orgId] as const,
 };
 
@@ -1257,6 +1258,18 @@ export function useUsage(rangeDays = 30) {
   return useQuery({
     queryKey: ["usage", rangeDays],
     queryFn: () => api.usage(rangeDays),
+  });
+}
+
+/** Registration outbox delivery for this box (GRPH-2110). Never cached past a render: a stale
+ *  "0 pending" after the intake went down is the state this panel exists to show. */
+export function useRegistrationStatus() {
+  return useQuery({
+    queryKey: keys.registrationStatus,
+    queryFn: () => api.registrationStatus(),
+    staleTime: 0,
+    retry: false,
+    refetchInterval: 60_000,
   });
 }
 

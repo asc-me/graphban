@@ -12,6 +12,7 @@ import { CredentialsPanel } from "@/features/settings/CredentialsPanel";
 import { HttpsPanel } from "@/features/settings/HttpsPanel";
 import { GitopsPanel } from "@/features/settings/GitopsPanel";
 import { LogExportPanel } from "@/features/settings/LogExportPanel";
+import { RegistrationStatusPanel } from "@/features/settings/RegistrationStatus";
 import { UpdatesPanel } from "@/features/settings/UpdatesPanel";
 import { ApiKeysPanel } from "@/features/settings/ApiKeysPanel";
 import { CloudOrgLinkPanel } from "@/features/settings/CloudOrgLinkPanel";
@@ -54,6 +55,9 @@ const SELF_HOST_NAV: { group: string; items: { to: string; label: string; end?: 
       // single shared thing — the same mismatch GRPH-625 fixed for credentials. Exported
       // records span projects, so each record names its project instead (GRPH-966).
       { to: settingsPath("deployment/log-export"), label: "Log export" },
+      // Delivery of account registrations to Ascme Labs (GRPH-2110, P109 "Failure modes"):
+      // pending count, last error, rows the intake refused.
+      { to: settingsPath("deployment/registration"), label: "Registration" },
     ],
   },
   {
@@ -127,6 +131,7 @@ function SelfHostPane({ pathname }: { pathname: string }) {
   if (pathname.startsWith(settingsPath("deployment/https"))) return <HttpsPanel />;
   if (pathname.startsWith(settingsPath("deployment/updates"))) return <UpdatesPanel />;
   if (pathname.startsWith(settingsPath("deployment/log-export"))) return <LogExportPanel />;
+  if (pathname.startsWith(settingsPath("deployment/registration"))) return <RegistrationStatusPanel />;
   if (pathname.startsWith(settingsPath("deployment/sync"))) return <SyncLinkPanel />;
   if (pathname.startsWith(settingsPath("project/mcp"))) return <McpToolsView />;
   if (pathname.startsWith(settingsPath("project/integrations"))) return <IntegrationsPanel />;
@@ -237,6 +242,10 @@ function HostedPane({ pathname }: { pathname: string }) {
     // Redirect, not the panel: the API 403s every log-export route on a hosted instance, so a
     // tenant who typed the URL would get a form that can only fail. Falling through to the
     // catch-all below is worse — that is AI providers wearing a log-export URL.
+    return <Navigate to={settingsPath("deployment/providers")} replace />;
+  }
+  if (pathname.startsWith(settingsPath("deployment/registration"))) {
+    // The API 403s this on hosted: the operator reads it at /admin/registration, not a tenant.
     return <Navigate to={settingsPath("deployment/providers")} replace />;
   }
   if (pathname.startsWith(settingsPath("deployment/sync"))) return <CloudOrgLinkPanel />;

@@ -266,3 +266,47 @@ def send_due(db: Session, *, now: datetime | None = None,
     if out["retrying"] or out["failed"]:
         logger.info("registration send: %s", out)
     return out
+
+
+def status(db: Session, *, failed_limit: int = 20) -> dict:
+    """What Settings → This box → Registration shows (GRPH-2110, P109 "Failure modes").
+
+    - `pending`: rows not yet accepted by the intake (still being retried);
+    - `last_error` / `last_attempt_error_at`: the newest error on a PENDING row — why the
+      backlog is not draining. Empty when nothing pending has failed an attempt;
+    - `next_attempt_at`: the earliest retry due among pending rows;
+    - `failed`: rows the intake refused (a 4xx other than 429), with the reason. Never retried.
+      Listed by event and date only: the account's email stays off this surface.
+
+    Read-only; never touches the network, so the panel cannot block on an offline intake.
+    """
+    from sqlalchemy import func
+
+    counts = dict(db.execute(select(RegistrationOutbox.status, func.count())
+                             .group_by(RegistrationOutbox.status)).all())
+    errored = db.scalar(select(RegistrationOutbox)
+                        .where(RegistrationOutbox.status == "pending",
+                               RegistrationOutbox.last_error != "")
+                        .order_by(RegistrationOutbox.attempts.desc(),
+                                  RegistrationOutbox.created_at.desc()).limit(1))
+    nxt = db.scalar(select(func.min(RegistrationOutbox.next_attempt_at))
+                    .where(RegistrationOutbox.status == "pending"))
+    failed = db.scalars(select(RegistrationOutbox)
+                        .where(RegistrationOutbox.status == "failed")
+                        .order_by(RegistrationOutbox.created_at.desc())
+                        .limit(failed_limit)).all()
+
+    def iso(dt):
+        dt = _aware(dt)
+        return dt.isoformat() if dt else None
+
+    return {
+        "pending": int(counts.get("pending", 0)),
+        "sent": int(counts.get("sent", 0)),
+        "failed_count": int(counts.get("failed", 0)),
+        "last_error": errored.last_error if errored else "",
+        "last_error_attempts": int(errored.attempts or 0) if errored else 0,
+        "next_attempt_at": iso(nxt),
+        "failed": [{"id": r.id, "event": r.event, "date": r.date, "reason": r.last_error}
+                   for r in failed],
+    }

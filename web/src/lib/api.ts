@@ -140,6 +140,18 @@ import type {
   HandleCheck,
 } from "./types";
 
+/** `services/registration.py:status` — what Settings → This box → Registration shows. */
+export type RegistrationStatus = {
+  pending: number;
+  sent: number;
+  failed_count: number;
+  /** The newest error on a row still pending; "" when nothing pending has failed an attempt. */
+  last_error: string;
+  last_error_attempts: number;
+  next_attempt_at: string | null;
+  failed: { id: number; event: string; date: string; reason: string }[];
+};
+
 const REFRESH_KEY = "al_refresh";
 
 let accessToken: string | null = null;
@@ -726,6 +738,9 @@ export const api = {
       clearTimeout(timer);
     }
   },
+  /** Registration delivery for Settings → This box (GRPH-2110). Self-host only; hosted
+   *  operators read the same summary at `/admin/registration`. */
+  registrationStatus: () => request<RegistrationStatus>("/settings/registration"),
   // Log export is the deployment's, so none of these takes a project id (PRD-47 S15). One
   // collector, one exporter, one queue for the box — see `LogExportConfig` in types.ts.
   logExport: () => request<LogExportView>("/settings/log-export"),

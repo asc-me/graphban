@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 429 of the 429. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 431 of the 431. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
@@ -562,6 +562,7 @@ to move its telemetry.
 | PATCH | `/api/settings/log-export` | JWT | Save. `422` on a protocol or compression this deployment does not define — the config is wrong, not the server. Cannot move the export cursors. Turning export on for the first time starts from the current high-water mark rather than back-filling the ledger, and says so in `notes.catch_up` |
 | POST | `/api/settings/log-export/test-batch` | JWT | `Send test batch`. Always `200` with a result: a collector that cannot be reached is the ANSWER, not an error in this API. `ok` is true only when records were accepted, and then reports `records` and `latency_ms`. A portless endpoint is `error: "no_port"` with its own sentence rather than a generic connection failure; `grpc` is `unsupported` with the reason. Overrides let an unsaved endpoint be probed. Written as a `kind="test"` batch row, so it shows as `last_batch` but never counts toward `sent_24h` |
 | GET | `/api/settings/log-export/sample` | JWT | The sample record under redaction choices the caller has NOT saved (`redact_summaries`, `redact_client_ips`, `mask_api_keys`). A separate call rather than a client-side replay of the rules, so the redaction logic has one owner and the panel cannot disagree with the exporter |
+| GET | `/api/settings/registration` | JWT | Settings → This box → Registration (P109 "Failure modes"): the same summary as `/api/admin/registration` — `pending`, `sent`, `failed_count`, `last_error`, `last_error_attempts`, `next_attempt_at`, and `failed` rows the intake refused (a 4xx other than 429) with the reason. Read-only and network-free, so an offline intake cannot block the panel. Same operator gate as the rest of this table; 403 on hosted, where `/api/admin/registration` is the platform operator's view |
 
 ## Galaxy (hosted only, PRD-21 D3)
 
@@ -735,6 +736,7 @@ which is what keeps the cross-tenant isolation guarantee honest.
 | GET | `/api/admin/forwarded-chain` | What the proxies in front actually sent: the `X-Forwarded-For` chain, which hop `client_ip` resolved to, and whether the app's scheme matches `X-Forwarded-Proto`. Reflects only the caller's own request |
 | GET | `/api/admin/org-requests` | Pending additional-org requests |
 | POST | `/api/admin/org-requests/{id}` | Approve or deny one |
+| GET | `/api/admin/registration` | Account-registration outbox delivery (P109 "Failure modes"): `pending`, `sent`, `failed_count`, the newest `last_error` on a pending row with its `last_error_attempts`, the earliest `next_attempt_at`, and `failed` — rows the intake refused with a 4xx other than 429, by `event`, `date` and `reason` (never the account's email). Hosted sends through the same outbox and intake as self-host; this is the operator's view of it. Read-only; never touches the network |
 
 Org plan assignment, Stripe Checkout, the customer portal, and the Stripe webhook are
 not on this product — they live on the Graphban control plane (GBC-35). There is no
