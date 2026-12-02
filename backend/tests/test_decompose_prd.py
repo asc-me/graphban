@@ -709,28 +709,31 @@ def test_a_piece_key_gives_one_piece_its_own_paths(client, auth):
     ]
 
 
-def test_a_piece_no_given_path_names_says_where_they_went(client, auth):
-    """A piece left with nothing is blocked for the reason that is true.
+def test_a_piece_no_given_path_names_inherits_the_given_list(client, auth):
+    """A piece whose text names none of the given paths inherits the section's list.
 
-    "the code graph proposed none" is a different absence from "the caller gave paths
-    and this piece named none of them", and only the second one is actionable from the
-    reply: it names `unassigned_touchpoints` and the key that places them.
+    GRPH-1910 left such a piece empty and blocked; GRPH-2123 found that made passing
+    touchpoints worse than passing none (the inferred list IS inherited, GRPH-1906), and
+    a piece with no touchpoints cannot open a PR. The piece that names paths still gets
+    only those, so the distribution is untouched where the text decides.
     """
+    given = ["backend/app/routers/fleet.py", "docs/api-reference.md",
+             "web/src/lib/api.ts", "fleet/gbfleet/until.py"]
     s3 = _p99_section(client, auth, {
         # Three trees, so the section is oversized and the split is offered; only the
         # Bell piece names none of them.
-        _P99_S3_HEADING: ["backend/app/routers/fleet.py", "docs/api-reference.md",
-                          "web/src/lib/api.ts", "fleet/gbfleet/until.py"],
+        _P99_S3_HEADING: given,
     })
     by = {s["heading"]: s for s in s3["sub_items"]}
-    assert by["Bell"]["touchpoints"] == []
-    assert by["Bell"]["blocker"]
-    assert "none of the paths given for this section is named by this piece" in by["Bell"]["blocker"]
-    assert "unassigned_touchpoints" in by["Bell"]["blocker"]
-    # The piece that did name a path is not blocked, so the message is not blanket prose.
+    assert by["Bell"]["touchpoints"] == given
+    assert by["Bell"]["touchpoints_inherited"] is True
+    assert "no touchpoints" not in by["Bell"]["blocker"]
     assert by["Server"]["blocker"] == ""
+    assert by["Server"]["touchpoints_inherited"] is False
     assert by["Server"]["touchpoints"] == [
         "backend/app/routers/fleet.py", "docs/api-reference.md"]
+    # Every given path is on an item now.
+    assert s3["unassigned_touchpoints"] == []
 
 
 def test_unassigned_touchpoints_is_null_when_nothing_was_distributed(client, auth):
@@ -1293,9 +1296,14 @@ def test_p92_d2_places_each_section_clause_on_one_piece(client, auth, monkeypatc
     assert len(_starting(subs[target]["clauses"], _D2_FIXTURE_REPO)) == 1
     assert len(_starting(subs["Guidance plus gap"]["clauses"], _D2_LAYERING)) == 1
     assert not _starting(placed, _D2_SELF_MERGE)
-    assert len(_starting(d2["unplaced_clauses"], _D2_SELF_MERGE)) == 1
+    # Placed on no named piece, so it is the remainder's — and, being on an offered
+    # piece, it is not also listed as unplaced (GRPH-2123).
+    rem = [s for s in subs.values() if s.get("remainder")]
+    assert len(rem) == 1
+    assert len(_starting(rem[0]["clauses"], _D2_SELF_MERGE)) == 1
+    assert d2["unplaced_clauses"] == []
     # Every one of the section's clauses is accounted for exactly once.
-    assert sorted(placed + d2["unplaced_clauses"]) == sorted(d2["acceptance"])
+    assert sorted(placed + rem[0]["clauses"]) == sorted(d2["acceptance"])
 
     # The two decision bullets, and the bucket that resolved no path and got no clause,
     # are constraints on the others: not offered, carried in every piece's text.
