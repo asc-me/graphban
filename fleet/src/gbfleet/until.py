@@ -273,6 +273,9 @@ class Report:
         # reads the same way, which is how a process that died on the exception
         # used to leave the summary.
         payload["spawn_failed"] = list(self.wave.spawn_failed) if self.wave else []
+        # GRPH-2118. Always present. adapter -> why this run stopped spawning it (the
+        # adapter and the last line its child printed). Empty means none was called dead.
+        payload["adapters_dead"] = dict(self.wave.adapters.dead) if self.wave else {}
         # GRPH-1024. Always present, zero included. `held_in_base` is how many items
         # this wave refused to rebuild because their work is already in the base;
         # `in_base` names each one and the signal it believed. Zero means it looked
@@ -765,8 +768,72 @@ def _skip_exhausted(wave: Wave, check):
     def wrapped(row):
         if row.harness in wave.vendor_out:
             return False, f"exhausted: {wave.vendor_out[row.harness]}"[:160]
+        if wave.adapters.is_dead(row.harness):
+            return False, f"dead: {wave.adapters.dead[row.harness]}"[:160]
         return check(row)
     return wrapped
+
+
+def _live_lane(wave: Wave, chosen: tuple[str, str], factory, *, adapter: str,
+               tiers: TierTable | None, launch_for, launch_factory):
+    """`(factory, chosen)` on an adapter this run has not called dead, or None (GRPH-2118).
+
+    `chosen` itself when it is alive. Otherwise the first other configured lane that is:
+    the `--tier` lanes in name order, then the run's own `--adapter`. A build child and a
+    review child fall back the same way — the other tier's adapter is still an adapter the
+    operator configured for this drain, and a worker seat builds and reviews alike.
+    """
+    if not wave.adapters.is_dead(chosen[0]):
+        return factory, chosen
+    if tiers is not None and launch_for is not None:
+        for _name, lane in sorted(tiers.lanes.items()):
+            if lane.adapter and not wave.adapters.is_dead(lane.adapter):
+                return launch_for(lane.adapter, lane.model), (lane.adapter, lane.model)
+    if adapter and not wave.adapters.is_dead(adapter):
+        return launch_factory, (adapter, "")
+    return None
+
+
+def _fall_back(wave: Wave, chosen: tuple[str, str], picked: tuple[str, str], item: str) -> None:
+    if picked[0] != chosen[0]:
+        observe.emit("adapter_fallback", item=item or "", detail=(
+            f"{chosen[0]} is dead this run ({wave.adapters.dead.get(chosen[0], '')}); "
+            f"spawning on {picked[0]}"))
+
+
+def notify_adapter_dead(planner: Graphban, wave: Wave, prd: str | None, *,
+                        on_notice: Callable[[dict], None] | None = None) -> dict | None:
+    """A `stalled` notice naming every adapter this run called dead (GRPH-2118).
+
+    Recorded for `gbfleet service status` whenever this runs as a service — a `--line`
+    drain included, which has no PRD to post against — and posted to the server when the
+    run has a PRD. Each dead adapter is one open row, reason = the adapter and the last line
+    its child printed, so the status reads `adapter: qwen-code: [API Error: 403 ...]`.
+    """
+    dead = dict(wave.adapters.dead)
+    if not dead:
+        return None
+    open_items = [{"item": "adapter", "reason": why} for _name, why in sorted(dead.items())]
+    if prd:
+        try:
+            planner.post_drain_notice(prd=prd, outcome=outcome_mod.STALLED,
+                                      open_items=open_items)
+        except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
+            observe.emit("drain_notice_failed", detail=str(exc))
+    notice = {"prd": prd or None, "outcome": outcome_mod.STALLED, "open": open_items,
+              "reason": "; ".join(why for _name, why in sorted(dead.items())),
+              "sent_at": datetime.now(timezone.utc).isoformat()}
+    drain = service_drain(prd)
+    if drain is not None:
+        from . import service as service_mod
+
+        service_mod.record_notice(drain["service"], notice)
+    if on_notice is not None:
+        try:
+            on_notice(notice)
+        except Exception as exc:  # noqa: BLE001 - a hook never stops the drain
+            observe.emit("drain_notice_hook_failed", detail=str(exc))
+    return notice
 
 
 def _records_for(wave: Wave, adapter: str, matrix) -> list:
@@ -1057,6 +1124,12 @@ def _loop(
         # nothing must not be left for the next cycle to adopt. A child that holds
         # an item stays; its lease is the work.
         _stop_children_holding_nothing(wave, children, supervisor, planner, base)
+        # GRPH-2118. A failing exit while every configured adapter is dead is the adapter's
+        # doing: `review-unsigned` or `spawn_failed` would send the operator to the items.
+        if code != 0 and wave.adapters.dead and _live_lane(
+                wave, (adapter, ""), launch_factory, adapter=adapter, tiers=tiers,
+                launch_for=launch_for, launch_factory=launch_factory) is None:
+            reason = outcome_mod.ADAPTER_DEAD
         return _finish(wave, reason, code, minted, planner, prd=prd, line=line,
                        on_notice=on_notice, **kw)
     # GRPH-846, GRPH-880. Built whether or not `merge` was asked for, and inert when it was not:
@@ -1315,7 +1388,12 @@ def _loop(
             unheld_at_reap = [r for r in rows_for_reap
                               if not review_held(r) and not review_needs_person(r)]
             for child in finished:
-                if unheld_at_reap and not child.held_items:
+                if child.agent_id is None and wave.adapters.is_dead(child.adapter):
+                    # GRPH-2118. Its adapter is dead, not the review: the streak that killed
+                    # it is not reviewers failing. The next reviewer starts on a fallback
+                    # lane, or `_leave` exits naming the adapter.
+                    review_fails = 0
+                elif unheld_at_reap and not child.held_items:
                     review_fails += 1
                 elif child.held_items:
                     review_fails = 0
@@ -1625,6 +1703,14 @@ def _loop(
                         )
                     else:
                         observe.emit("resolve_refused", item=seed, detail=res.refused)
+                # GRPH-2118. Never spawn on an adapter this run called dead.
+                live_lane = _live_lane(wave, chosen, factory, adapter=adapter, tiers=tiers,
+                                       launch_for=launch_for, launch_factory=launch_factory)
+                if live_lane is None:
+                    _withdraw_spawn(seed, want or "cheap")
+                    return _leave(outcome_mod.ADAPTER_DEAD, 1, waits=waits)
+                _fall_back(wave, chosen, live_lane[1], seed)
+                factory, chosen = live_lane
                 # GRPH-732: the child is told what it is, because only this side knows.
                 if chosen[0]:
                     seat = replace(seat, declare=matrix_mod.declaration(chosen[0], chosen[1], want or None, matrix))
@@ -1685,6 +1771,14 @@ def _loop(
                         )
                     else:
                         observe.emit("resolve_refused", item=seed, detail=res.refused)
+                # GRPH-2118. Never spawn on an adapter this run called dead.
+                live_lane = _live_lane(wave, chosen, factory, adapter=adapter, tiers=tiers,
+                                       launch_for=launch_for, launch_factory=launch_factory)
+                if live_lane is None:
+                    _withdraw_spawn(seed, want or "cheap")
+                    return _leave(outcome_mod.ADAPTER_DEAD, 1, waits=waits)
+                _fall_back(wave, chosen, live_lane[1], seed)
+                factory, chosen = live_lane
                 # GRPH-732: the child is told what it is, because only this side knows.
                 if chosen[0]:
                     seat = replace(seat, declare=matrix_mod.declaration(chosen[0], chosen[1], want or None, matrix))
@@ -1771,8 +1865,18 @@ def _loop(
             if minted_one:
                 minted += 1
                 mint_left -= 1
-            if adapter:
-                seat = replace(seat, declare=matrix_mod.declaration(adapter, "", None, matrix))
+            # GRPH-2118. A dead review adapter falls back to another configured lane.
+            review_lane = _live_lane(wave, (adapter, ""), launch_factory, adapter=adapter,
+                                     tiers=tiers, launch_for=launch_for,
+                                     launch_factory=launch_factory)
+            if review_lane is None:
+                return _leave(outcome_mod.ADAPTER_DEAD, 1, review=reviews, waits=waits,
+                              outside=outside)
+            _fall_back(wave, (adapter, ""), review_lane[1], "")
+            review_factory, review_chosen = review_lane
+            if review_chosen[0]:
+                seat = replace(seat, declare=matrix_mod.declaration(
+                    review_chosen[0], review_chosen[1], None, matrix))
             _cap_children(wave, limits)
             before = len(wave.spawned)
             kids = len(children)
@@ -1782,7 +1886,7 @@ def _loop(
             waiting_ids = tuple(str(r.get("id")) for r in pr_waiting if r.get("id"))
             if waiting_ids:
                 seat = replace(seat, review_skip=waiting_ids)
-            failover(seat, "", "", launch_factory, (adapter, ""))
+            failover(seat, "", "", review_factory, review_chosen)
             if len(children) > kids:
                 review_spawned.append(children[-1])
             if len(wave.spawned) == before:
@@ -2165,7 +2269,11 @@ def _finish(
             outside = [str(r["id"]) for r in beyond]
         except (NotPermitted, ToolFailed, ServerUnreachable):
             review = []
-    if prd and not line:
+    if wave.adapters.dead:
+        # GRPH-2118. The dead adapter is the notice, on a `--line` drain too: an outcome
+        # classified from the items alone read `review-unsigned` for three hours.
+        notify_adapter_dead(planner, wave, None if line else prd, on_notice=on_notice)
+    elif prd and not line:
         notify_outcome(planner, wave, reason, prd, on_notice=on_notice, read=read)
     return Report(
         ok=exit_code == 0,
