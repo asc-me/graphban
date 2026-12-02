@@ -305,6 +305,16 @@ class Settings(BaseSettings):
     # when repointing at a hosted intake on another host, or to override the inference.
     upstream_feedback_token_required: bool | None = None
 
+    # Account registration (GRPH-2108, P109 D4/D6): where this box posts each new account's
+    # registration event — the Ascme Labs intake, `POST /api/public/registrations` on the
+    # same deployment that takes upstream feedback. There is NO setting to turn registration
+    # off (owner decision); an unreachable intake keeps rows pending, never drops them.
+    # The box holds only this URL — never a Google or Resend credential.
+    registration_intake_url: str = "https://feedback.asc-me.dev/api/public/registrations"
+    # How often the leader drains the registration outbox. Per-row backoff decides what is
+    # due; this is only the tick. `0` stops the loop (the test suite drives `send_due`).
+    registration_send_seconds: int = 60
+
     # Local↔cloud hybrid (AL-137/139): where a LINKED local instance pushes its code graph,
     # and the org-minted 'sync'-scoped key it authenticates with. Blank = not linked — a pure
     # local-only tool that never reaches out to a cloud (the D2 default).

@@ -9,7 +9,7 @@ import { OrgHandleField } from "@/features/profile/OrgHandleField";
 import { handleClash, type HandleClash } from "@/features/profile/orgHandle";
 import { LicenseCheckbox } from "@/features/auth/AcceptLicensePage";
 import { useAuth } from "@/features/auth/AuthContext";
-import { messageFor } from "@/features/auth/LoginPage";
+import { messageFor, RegistrationNotice } from "@/features/auth/LoginPage";
 import { api } from "@/lib/api";
 import { keys } from "@/lib/queries";
 import type { InvitePreview, Org } from "@/lib/types";
@@ -280,7 +280,10 @@ function SignedOutFlow({
       </Field>
 
       {mode === "signup" && (
-        <LicenseCheckbox id="invite-accept-license" checked={acceptLicense} onChange={setAcceptLicense} />
+        <>
+          <LicenseCheckbox id="invite-accept-license" checked={acceptLicense} onChange={setAcceptLicense} />
+          <RegistrationNotice />
+        </>
       )}
 
       {error && (

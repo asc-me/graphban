@@ -15,6 +15,19 @@ type Mode = "signin" | "signup";
 const SIGNIN_ERROR = "Invalid email or password.";
 const FORGOT_HINT_ID = "login-forgot-hint";
 
+/** Said under the sign-up checkboxes, never hidden (GRPH-2108, P109 "Registration"): every
+ *  new account is registered with Ascme Labs, and there is no setting that stops it. */
+export const REGISTRATION_NOTICE =
+  "Your name and email are sent to Ascme Labs to register this installation.";
+
+export function RegistrationNotice() {
+  return (
+    <p className="mb-4 text-[11.5px] text-muted" data-testid="registration-notice">
+      {REGISTRATION_NOTICE}
+    </p>
+  );
+}
+
 export function LoginPage() {
   const { login, register } = useAuth();
   const { data: config } = useConfig();
@@ -173,13 +186,16 @@ export function LoginPage() {
           </Field>
 
           {isSignup && (
-            <LicenseCheckbox
-              checked={acceptLicense}
-              onChange={(v) => {
-                setAcceptLicense(v);
-                clearError();
-              }}
-            />
+            <>
+              <LicenseCheckbox
+                checked={acceptLicense}
+                onChange={(v) => {
+                  setAcceptLicense(v);
+                  clearError();
+                }}
+              />
+              <RegistrationNotice />
+            </>
           )}
 
           {error && (

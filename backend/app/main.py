@@ -309,11 +309,18 @@ async def lifespan(app: FastAPI):
         logger.info("ci pull loop started")
         ci_pull_task = asyncio.create_task(_ci_pull_loop())
 
+    # Registration sender (GRPH-2108): leader-only, `0` stops it (the suite drives
+    # `registration.send_due`). There is no setting that turns registration itself off —
+    # a stopped loop leaves rows pending, never drops them.
+    registration_task = None
+    if is_leader and settings.registration_send_seconds > 0:
+        registration_task = asyncio.create_task(_registration_send_loop())
+
     try:
         yield
     finally:
         for task in (retry_task, export_task, judge_task, update_task, grant_task, sweep_task,
-                     tls_task, flush_task, proposal_task, ci_pull_task):
+                     tls_task, flush_task, proposal_task, ci_pull_task, registration_task):
             if task is not None:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -459,6 +466,29 @@ def _ci_pull_pass() -> None:
         ci_pull.run_once(db)
     finally:
         db.close()
+
+
+def _registration_send_pass() -> None:
+    """One registration outbox drain, session included (GRPH-2108)."""
+    from app.services import registration
+
+    db = SessionLocal()
+    try:
+        registration.send_due(db)
+    finally:
+        db.close()
+
+
+async def _registration_send_loop() -> None:
+    """Post due registration rows to the intake. Same properties as `_ci_pull_loop`."""
+    while True:
+        try:
+            await asyncio.to_thread(_registration_send_pass)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — silence here is the failure
+            logger.warning("registration send pass failed", exc_info=True)
+        await asyncio.sleep(settings.registration_send_seconds)
 
 
 async def _ci_pull_loop() -> None:
