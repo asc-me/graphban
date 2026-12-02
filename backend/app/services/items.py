@@ -4088,23 +4088,6 @@ def drop_stale_blocker_dependencies(db: Session, item: Item) -> int:
     return dropped
 
 
-def _depends_through_links(db: Session, start: str, target: str) -> bool:
-    """True when `start` reaches `target` through dependency links."""
-    seen = {start}
-    frontier = [start]
-    while frontier:
-        nxt = db.scalars(select(Link.b).where(
-            Link.type == "dependency", Link.a.in_(frontier))).all()
-        frontier = []
-        for b in nxt:
-            if b == target:
-                return True
-            if b not in seen:
-                seen.add(b)
-                frontier.append(b)
-    return False
-
-
 def record_blocker_dependencies(db: Session, item: Item) -> list[str]:
     """Link this item to every item its blocker text names (GRPH-1530).
 
@@ -4117,6 +4100,7 @@ def record_blocker_dependencies(db: Session, item: Item) -> list[str]:
     if (not text or blocker_names_person_or_decision(text)
             or text.endswith(BLOCKING_FIX_BLOCKER_SUFFIX)):
         return []
+    from app.services import links as links_svc
     from app.services.waits import wait_tags_on
     if wait_tags_on(item):
         return []
@@ -4131,8 +4115,15 @@ def record_blocker_dependencies(db: Session, item: Item) -> list[str]:
         existing = db.scalar(select(Link).where(
             Link.type == "dependency", Link.a == item.id, Link.b == other.id))
         if existing is None:
-            # GRPH-1867. A link that closes a cycle would stall the drain: skip it.
-            if _depends_through_links(db, other.id, item.id):
+            # GRPH-1867. A link that closes a cycle would stall the drain: skip it,
+            # and say so on the item (GRPH-2114) so the skip is not silent.
+            path = links_svc.dependency_path(db, other.id, item.id)
+            if path is not None:
+                detail = (f"blocker dependency on {other.key} skipped as a cycle: "
+                          f"{links_svc.cycle_message(db, path, item.id, other.id)}")
+                if not any((e or {}).get("detail") == detail for e in (item.evidence or [])):
+                    item.evidence = append_evidence(item.evidence, [
+                        {"kind": "note", "detail": detail}])
                 continue
             db.add(Link(
                 project_id=item.project_id, a=item.id, b=other.id,
