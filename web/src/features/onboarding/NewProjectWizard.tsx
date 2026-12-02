@@ -38,6 +38,7 @@ import {
   type HarnessId,
   harnessChoices,
   harnessName,
+  harnessStatusRow,
   harnessTokenHeld,
   saveModelCredential,
   storeLocalHarness,
@@ -295,6 +296,8 @@ export function NewProjectWizard({
     const d = deploymentDefaultChoice(dflt);
     return [...(d ? [d] : []), ...MODELS, ...harnessChoices(harnessOffer.data)];
   }, [dflt, harnessOffer.data]);
+  // With no harness offered, one non-selectable row says why (GRPH-2120).
+  const harnessStatus = harnessStatusRow(harnessOffer);
   const model: Model = picked ?? (dflt ? DEFAULT_CHOICE : "offline");
   const selectable = choices.filter((c) => !c.disabled).map((c) => c.id);
   // The server holds the bridge token from `gban`'s report (GRPH-2084): no paste needed.
@@ -724,6 +727,27 @@ export function NewProjectWizard({
                     </div>
                   );
                 })}
+              </div>
+            )}
+            {!ready && step === "model" && harnessStatus && (
+              <div
+                data-testid="pw-model-harness-status"
+                data-state={harnessStatus.kind}
+                aria-disabled="true"
+                className="mt-2 flex flex-col gap-[3px] rounded-[10px] border border-dashed border-line bg-surface px-3.5 py-3 pl-[42px] opacity-80"
+              >
+                <span className="text-[13.5px] font-semibold text-fg-2">{harnessStatus.title}</span>
+                <span className="text-[12px] leading-snug text-muted">{harnessStatus.desc}</span>
+                {harnessStatus.commands && (
+                  <span className="mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px] text-faint">
+                    {harnessStatus.commands.map((c, i) => (
+                      <React.Fragment key={c}>
+                        {i > 0 && <span>then</span>}
+                        <code className="rounded bg-bg px-1 font-mono text-small text-fg-2">{c}</code>
+                      </React.Fragment>
+                    ))}
+                  </span>
+                )}
               </div>
             )}
 

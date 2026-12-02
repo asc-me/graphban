@@ -45,7 +45,7 @@ vi.mock("@/lib/api", () => ({ api }));
 const setActiveId = vi.hoisted(() => vi.fn());
 vi.mock("@/features/ProjectContext", () => ({ useProjectCtx: () => ({ setActiveId }) }));
 const confirm = vi.hoisted(() => vi.fn());
-const harnessOffer = vi.hoisted(() => ({ data: [] as unknown[] }));
+const harnessOffer = vi.hoisted(() => ({ data: [] as unknown[] | undefined, isLoading: false, isError: false }));
 const scopeDefault = vi.hoisted(() => ({ data: { default: null } as { default: unknown } }));
 vi.mock("@/lib/queries", () => ({
   keys: { projects: ["projects"] },
@@ -99,6 +99,8 @@ async function toRepo(user: ReturnType<typeof userEvent.setup>) {
 beforeEach(() => {
   vi.clearAllMocks();
   harnessOffer.data = [];
+  harnessOffer.isLoading = false;
+  harnessOffer.isError = false;
   scopeDefault.data = { default: null };
   mockReducedMotion(false);
   api.tagSuggestion.mockResolvedValue({ tag: "CORE" });
@@ -253,6 +255,44 @@ describe("harness choices on the Model step (GRPH-P106)", () => {
     expect(screen.getByTestId("pw-model-offline").querySelector('[role="radio"]')).toHaveAttribute("aria-checked", "true");
   });
 
+  it("with no harness detected shows a non-selectable 'No locally installed harness detected' row naming the install command (GRPH-2120)", async () => {
+    const user = userEvent.setup();
+    renderWizard();
+    await toModel(user);
+    const row = screen.getByTestId("pw-model-harness-status");
+    expect(row).toHaveTextContent("No locally installed harness detected");
+    expect(row).toHaveAttribute("aria-disabled", "true");
+    expect(row.querySelector('[role="radio"], input')).toBeNull();
+    expect(row.closest('[role="radiogroup"]')).toBeNull();
+    expect(row).toHaveTextContent("gban harness install");
+    expect(row).toHaveTextContent("gban harness serve");
+    expect(row).not.toHaveTextContent("Couldn't check");
+  });
+
+  it("a failed harness read shows 'Couldn't check for a locally installed harness', not 'none detected' (GRPH-2120)", async () => {
+    const user = userEvent.setup();
+    harnessOffer.data = undefined;
+    harnessOffer.isError = true;
+    renderWizard();
+    await toModel(user);
+    const row = screen.getByTestId("pw-model-harness-status");
+    expect(row).toHaveTextContent("Couldn't check for a locally installed harness");
+    expect(row).not.toHaveTextContent("No locally installed harness detected");
+    expect(row).toHaveAttribute("aria-disabled", "true");
+    expect(row.querySelector('[role="radio"], input')).toBeNull();
+  });
+
+  it("while the harness read loads shows a non-selectable 'Checking…' row (GRPH-2120)", async () => {
+    const user = userEvent.setup();
+    harnessOffer.data = undefined;
+    harnessOffer.isLoading = true;
+    renderWizard();
+    await toModel(user);
+    const row = screen.getByTestId("pw-model-harness-status");
+    expect(row).toHaveTextContent("Checking for a locally installed harness…");
+    expect(row).toHaveAttribute("aria-disabled", "true");
+  });
+
   it("offers an available harness without preselecting it, and stores a local_harness credential", async () => {
     const user = userEvent.setup();
     harnessOffer.data = [offer("claude", "Claude Code", "available")];
@@ -260,6 +300,8 @@ describe("harness choices on the Model step (GRPH-P106)", () => {
     api.setProjectCredential.mockResolvedValue({});
     renderWizard();
     await toModel(user);
+    expect(screen.queryByTestId("pw-model-harness-status")).toBeNull();
+    expect(screen.queryByText("No locally installed harness detected")).toBeNull();
     const radio = screen.getByTestId("pw-model-harness:claude").querySelector('[role="radio"]')!;
     expect(radio).toHaveAttribute("aria-checked", "false");
     expect(screen.getByTestId("pw-model-offline").querySelector('[role="radio"]')).toHaveAttribute("aria-checked", "true");
