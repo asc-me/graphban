@@ -13,13 +13,13 @@ from becoming the isolation hole that Phase 6 (AL-76) exists to prevent:
 Every mutation is recorded to the event ledger, attributed to the acting operator.
 """
 from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import get_db
-from sqlalchemy import func, select
-
-from app.models import Event, OrgInvite, OrgMembership, OrgRequest, Organization, User
+from app.models import Event, Organization, OrgInvite, OrgMembership, OrgRequest, User
+from app.routers.settings import _operator as box_operator
 from app.schemas import (
     AdminActivityOut,
     AdminInviteOut,
@@ -36,9 +36,8 @@ from app.schemas import (
 )
 from app.security.deps import get_current_user
 from app.services import events as events_svc
-from app.services import handles
+from app.services import handles, quotas
 from app.services import orgs as orgs_svc
-from app.services import quotas
 from app.services import registration as registration_svc
 
 
@@ -54,20 +53,12 @@ def require_platform_admin(
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_platform_admin)])
 
 
-def require_box_operator(user: User = Depends(get_current_user)) -> User:
-    """A logged-in operator on a SELF-HOST box — the gate the other "This box" panels use
-    (`routers/settings.py:_operator`). On hosted, the same summary is platform-admin only, on
-    `GET /admin/registration` below: a tenant never sees the instance's outbox."""
-    if settings.hosted_mode:
-        raise HTTPException(403, "This is a hosted instance: its operator sees registration "
-                                 "delivery, not a tenant of it.")
-    return user
-
-
 #: Settings → This box → Registration on a self-host box (GRPH-2110). Its own router because
-#: `router` above is hosted-only by design (AL-91).
+#: `router` above is hosted-only by design (AL-91). Gated by the same self-host operator check the
+#: other "This box" panels use (`routers/settings.py:_operator`); on hosted the summary is
+#: platform-admin only, on `GET /admin/registration` below — a tenant never sees the outbox.
 box_router = APIRouter(prefix="/settings", tags=["settings"],
-                       dependencies=[Depends(require_box_operator)])
+                       dependencies=[Depends(box_operator)])
 
 
 @box_router.get("/registration")
