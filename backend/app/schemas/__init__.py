@@ -70,6 +70,9 @@ class RegisterIn(BaseModel):
     # "I agree to the license terms" (GRPH-2107). Defaults to False so an omitted box is
     # refused by the router with a field-level 422, never a silent account.
     accept_license: bool = False
+    # Ascme Labs product-update emails (GRPH-2109): an unchecked box on sign-up and invite
+    # sign-up. True queues `updates_opt_in` after the registration; False queues nothing.
+    product_updates: bool = False
 
     # A new account email must be able to receive mail (GRPH-2102). Input schemas only:
     # LoginIn and every *Out keep plain EmailStr so an existing account still signs in.
@@ -116,6 +119,8 @@ class MeOut(UserOut):
     license_accepted_at: datetime | None = None
     license_version_current: str = ""
     license_current: bool = False
+    # Product-update emails opt-in as it stands now (GRPH-2109); changed via PATCH /auth/me.
+    product_updates: bool = False
 
 
 class ProfileIn(BaseModel):
@@ -128,6 +133,9 @@ class ProfileIn(BaseModel):
     avatar: str | None = None
     avatar2: str | None = None
     avatar_pattern: str | None = None
+    # Opt in/out of Ascme Labs product-update emails (GRPH-2109). A change queues
+    # `updates_opt_in` / `updates_opt_out` through the registration outbox.
+    product_updates: bool | None = None
 
 
 # ---- Per-user UI preferences (PRD-60 D1 / GRPH-1133) ----

@@ -28,6 +28,31 @@ export function RegistrationNotice() {
   );
 }
 
+/** "Email me Graphban product updates" (GRPH-2109, P109 "Product updates"): unchecked by
+ *  default on sign-up and invite sign-up, changeable later in the profile. */
+export function ProductUpdatesCheckbox({
+  checked,
+  onChange,
+  id = "product-updates",
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  id?: string;
+}) {
+  return (
+    <div className="mb-4 flex items-start gap-2 text-[12px] text-muted">
+      <input
+        id={id}
+        type="checkbox"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+        className="mt-0.5 h-3.5 w-3.5 accent-accent"
+      />
+      <label htmlFor={id}>Email me Graphban product updates from Ascme Labs</label>
+    </div>
+  );
+}
+
 export function LoginPage() {
   const { login, register } = useAuth();
   const { data: config } = useConfig();
@@ -39,6 +64,7 @@ export function LoginPage() {
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
   const [acceptLicense, setAcceptLicense] = React.useState(false);
+  const [productUpdates, setProductUpdates] = React.useState(false);
   const [sent, setSent] = React.useState(false);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -63,7 +89,7 @@ export function LoginPage() {
     setError("");
     try {
       if (isSignup) {
-        await register(name.trim(), email.trim(), handle.trim(), password, acceptLicense);
+        await register(name.trim(), email.trim(), handle.trim(), password, acceptLicense, undefined, productUpdates);
       } else {
         await login(email.trim(), password);
       }
@@ -194,6 +220,7 @@ export function LoginPage() {
                   clearError();
                 }}
               />
+              <ProductUpdatesCheckbox checked={productUpdates} onChange={setProductUpdates} />
               <RegistrationNotice />
             </>
           )}

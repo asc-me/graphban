@@ -97,7 +97,8 @@ def register(body: RegisterIn, db: Session = Depends(get_db)):
     db.flush()
     # Registered with Ascme Labs in the same transaction (GRPH-2108): the row is queued
     # here and sent in the background, so sign-up never waits on the intake.
-    registration_svc.enqueue_registration(db, user)
+    # The product-updates box (GRPH-2109) rides the same rows: ticked adds `updates_opt_in`.
+    registration_svc.enqueue_registration(db, user, product_updates=body.product_updates)
     db.commit()
     if invite is not None:
         if invite.kind == "platform":
@@ -254,7 +255,8 @@ def _me_out(db: Session, user: User) -> MeOut:
                  license_version_accepted=user.license_version_accepted,
                  license_accepted_at=user.license_accepted_at,
                  license_version_current=license_svc.CURRENT_VERSION,
-                 license_current=license_svc.is_current(user))
+                 license_current=license_svc.is_current(user),
+                 product_updates=registration_svc.product_updates(db, user))
 
 
 @router.get("/license", response_class=PlainTextResponse)
@@ -349,6 +351,8 @@ def update_me(body: ProfileIn, user: User = Depends(get_current_user),
                 code, org = problem
                 extra = {"org": org} if code == "handle_taken" and org else {}
                 raise _refuse("handle", code, **extra)
+    if "product_updates" in changed and changed["product_updates"] is None:
+        raise _refuse("product_updates", "product_updates_invalid")
     for f in ("avatar", "avatar_pattern"):
         if f in changed and changed[f] is None:
             raise _refuse(f, f"{f}_invalid")
@@ -373,6 +377,15 @@ def update_me(body: ProfileIn, user: User = Depends(get_current_user),
                     OrgMembership.user_id == user.id, OrgMembership.handle == old_handle)):
                 m.handle = new_handle
         user.handle = new_handle
+    if "product_updates" in changed:
+        # Opting in adds the contact to the Resend audience, opting out removes it — sent
+        # through the registration outbox, after the profile fields above (GRPH-2109).
+        try:
+            registration_svc.set_product_updates(db, user, changed["product_updates"])
+        except ValueError as exc:
+            db.rollback()
+            code = "license_required" if str(exc) == "license_required" else "product_updates_unavailable"
+            raise _refuse("product_updates", code) from None
     db.commit()
     db.refresh(user)
     return _me_out(db, user)

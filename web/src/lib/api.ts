@@ -349,6 +349,7 @@ export const api = {
     password: string,
     acceptLicense: boolean,
     inviteToken?: string,
+    productUpdates = false,
   ): Promise<User> {
     const data = await request<{ access_token: string; refresh_token: string }>(
       "/auth/register",
@@ -362,6 +363,8 @@ export const api = {
           invite_token: inviteToken ?? null,
           // The server refuses a sign-up without it (422, GRPH-2107); the box is not the gate.
           accept_license: acceptLicense,
+          // Ascme Labs product-update emails (GRPH-2109): an unchecked box unless ticked.
+          product_updates: productUpdates,
         }),
       },
       false,

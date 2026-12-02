@@ -8,6 +8,8 @@ export interface ProfileDraft {
   avatar: string;
   avatar2: string;
   pattern: ProjectPattern;
+  /** Product-update emails opt-in (GRPH-2109). */
+  productUpdates: boolean;
 }
 
 export function draftFrom(u: User): ProfileDraft {
@@ -18,6 +20,7 @@ export function draftFrom(u: User): ProfileDraft {
     avatar: u.avatar,
     avatar2: u.avatar2 ?? "",
     pattern: u.avatar_pattern ?? "none",
+    productUpdates: u.product_updates ?? false,
   };
 }
 
@@ -47,6 +50,7 @@ const LABELS: [keyof ProfileDraft, string][] = [
   ["avatar", "colour"],
   ["avatar2", "second colour"],
   ["pattern", "pattern"],
+  ["productUpdates", "product updates"],
 ];
 
 /** Names what changed, for the save bar. */
@@ -63,5 +67,6 @@ export function patchFrom(saved: ProfileDraft, draft: ProfileDraft): ProfilePatc
   if (saved.avatar !== draft.avatar) p.avatar = draft.avatar;
   if (saved.avatar2 !== draft.avatar2) p.avatar2 = draft.avatar2 || null;
   if (saved.pattern !== draft.pattern) p.avatar_pattern = draft.pattern;
+  if (saved.productUpdates !== draft.productUpdates) p.product_updates = draft.productUpdates;
   return p;
 }

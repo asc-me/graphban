@@ -102,7 +102,7 @@ describe("sign-up license box", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "You must agree to the license terms to create an account.",
     );
-    expect(auth.register).toHaveBeenCalledWith("Ann", "ann@example.org", "ann", "correct-horse-1", false);
+    expect(auth.register).toHaveBeenCalledWith("Ann", "ann@example.org", "ann", "correct-horse-1", false, undefined, false);
   });
 
   it("ticked: the sign-up carries the acceptance", async () => {
@@ -111,7 +111,28 @@ describe("sign-up license box", () => {
     await userEvent.click(screen.getByRole("checkbox", { name: /I agree to the license terms/ }));
     await userEvent.click(screen.getByRole("button", { name: /^create account$/i }));
     await waitFor(() =>
-      expect(auth.register).toHaveBeenCalledWith("Ann", "ann@example.org", "ann", "correct-horse-1", true),
+      expect(auth.register).toHaveBeenCalledWith("Ann", "ann@example.org", "ann", "correct-horse-1", true, undefined, false),
+    );
+  });
+});
+
+describe("sign-up product-updates box (GRPH-2109)", () => {
+  it("is unchecked, and ticking it carries the opt-in", async () => {
+    auth.register.mockResolvedValue(undefined);
+    const { LoginPage } = await import("@/features/auth/LoginPage");
+    wrap(<LoginPage />);
+    await userEvent.click(screen.getByRole("button", { name: /create an account/i }));
+    await userEvent.type(screen.getByLabelText("Name"), "Ann");
+    await userEvent.type(screen.getByLabelText("Handle"), "ann");
+    await userEvent.type(screen.getByLabelText("Email"), "ann@example.org");
+    await userEvent.type(screen.getByLabelText("Password"), "correct-horse-1");
+    const box = screen.getByRole("checkbox", { name: /product updates/i });
+    expect(box).not.toBeChecked();
+    await userEvent.click(screen.getByRole("checkbox", { name: /I agree to the license terms/ }));
+    await userEvent.click(box);
+    await userEvent.click(screen.getByRole("button", { name: /^create account$/i }));
+    await waitFor(() =>
+      expect(auth.register).toHaveBeenCalledWith("Ann", "ann@example.org", "ann", "correct-horse-1", true, undefined, true),
     );
   });
 });
@@ -145,7 +166,7 @@ describe("invite-accept license box", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "You must agree to the license terms to create an account.",
     );
-    expect(auth.register).toHaveBeenCalledWith("Ann", "ann@example.org", "ann", "correct-horse-1", false, "tok");
+    expect(auth.register).toHaveBeenCalledWith("Ann", "ann@example.org", "ann", "correct-horse-1", false, "tok", false);
   });
 
   it("ticked: registers with the acceptance and the token", async () => {
@@ -154,7 +175,37 @@ describe("invite-accept license box", () => {
     await userEvent.click(screen.getByRole("checkbox", { name: /I agree to the license terms/ }));
     await userEvent.click(screen.getByRole("button", { name: /create account/i }));
     await waitFor(() =>
-      expect(auth.register).toHaveBeenCalledWith("Ann", "ann@example.org", "ann", "correct-horse-1", true, "tok"),
+      expect(auth.register).toHaveBeenCalledWith("Ann", "ann@example.org", "ann", "correct-horse-1", true, "tok", false),
+    );
+  });
+});
+
+describe("invite-accept product-updates box (GRPH-2109)", () => {
+  it("is unchecked, and ticking it carries the opt-in with the token", async () => {
+    auth.register.mockResolvedValue(undefined);
+    vi.spyOn(api, "previewInvite").mockResolvedValue({
+      kind: "org", org_name: "Acme", email: "ann@example.org", role: "member", invited_by: "Bo",
+    } as never);
+    const { InviteAcceptPage } = await import("@/features/onboarding/InviteAcceptPage");
+    wrap(
+      <Routes>
+        <Route path="/invite/:token" element={<InviteAcceptPage />} />
+        <Route path="/" element={<p>home</p>} />
+      </Routes>,
+      "/invite/tok",
+    );
+    await screen.findByRole("button", { name: /create account/i });
+    const [, nameEl, handleEl, passwordEl] = Array.from(document.querySelectorAll("form input"));
+    await userEvent.type(nameEl as HTMLElement, "Ann");
+    await userEvent.type(handleEl as HTMLElement, "ann");
+    await userEvent.type(passwordEl as HTMLElement, "correct-horse-1");
+    const box = screen.getByRole("checkbox", { name: /product updates/i });
+    expect(box).not.toBeChecked();
+    await userEvent.click(screen.getByRole("checkbox", { name: /I agree to the license terms/ }));
+    await userEvent.click(box);
+    await userEvent.click(screen.getByRole("button", { name: /create account/i }));
+    await waitFor(() =>
+      expect(auth.register).toHaveBeenCalledWith("Ann", "ann@example.org", "ann", "correct-horse-1", true, "tok", true),
     );
   });
 });
