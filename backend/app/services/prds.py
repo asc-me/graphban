@@ -4547,6 +4547,29 @@ _ANAPHORIC_OPENING = re.compile(
 )
 
 
+#: A clause the author marked as walked by a person after merge, not built (GRPH-2122):
+#: "Walk item (not build acceptance): …", "Walk: …", either bold or plain.
+_WALK_CLAUSE = re.compile(r"^[\s*_]*walk(?:[\s*_]+item\b|[\s*_]*:)", re.IGNORECASE)
+#: The tag and blocker the one walk item of a PRD is filed with.
+_WALK_TAG = "walk"
+_WALK_BLOCKER = "waiting on the owner to walk it"
+
+
+def is_walk_clause(clause: str) -> bool:
+    return bool(_WALK_CLAUSE.match(clause))
+
+
+def walk_clauses(body: str) -> list[str]:
+    """The acceptance clauses marked as a walk, in document order (GRPH-2122).
+
+    A walk is met by a person on a live system after merge. On a fleet build item no
+    reviewer can meet it, and P95's burned ~100 reviewer seats (GRPH-1830), so these never
+    route to a section: `acceptance_routes` drops them and decompose files them on one
+    walk item of their own.
+    """
+    return [clause for clause, _group in acceptance_clauses(body) if is_walk_clause(clause)]
+
+
 def acceptance_routes(body: str) -> list[tuple[str, str, str, str]]:
     """`(clause, group, route_clause, route_group)` for every acceptance clause.
 
@@ -4555,9 +4578,14 @@ def acceptance_routes(body: str) -> list[tuple[str, str, str, str]]:
     its antecedent does: on GRPH-P106 that clause went to the one section that happened to
     name the Grok CLI, and that section's whole acceptance became a sentence with no
     meaning of its own (GRPH-2030). Every other clause routes as itself.
+
+    A walk clause (`is_walk_clause`) is not build acceptance and is left out: no section
+    owns it, and decompose files it on the PRD's walk item instead (GRPH-2122).
     """
     out: list[tuple[str, str, str, str]] = []
     for clause, group in acceptance_clauses(body):
+        if is_walk_clause(clause):
+            continue
         if out and _ANAPHORIC_OPENING.match(clause):
             _c, _g, route, route_group = out[-1]
         else:
@@ -7334,6 +7362,40 @@ def _covering_items(db: Session, prd: Prd, cov: dict,
     return out
 
 
+def _file_walk_item(db: Session, prd: Prd, walks: list[str], build_ids: list[str],
+                    links_svc) -> str | None:
+    """File (or reuse) the PRD's one walk item and make it depend on `build_ids`.
+
+    `blocked` on the owner: no fleet seat can walk a live system, so it is never claimable
+    (GRPH-2122). A rerun reuses the walk item already filed for the PRD rather than filing
+    a second, and links it to whatever this call built. Returns its key, or None.
+    """
+    if not walks:
+        return None
+    item = db.scalars(select(Item).where(
+        Item.prd_id == prd.id, Item.blocker == _WALK_BLOCKER)).first()
+    if item is None:
+        description = (
+            f"The walk of {prd.key}: acceptance a person meets on a live system after the "
+            "build items merge. Not build acceptance, so no fleet seat claims it.\n\n"
+            "## Acceptance\n" + "\n".join(f"- {c}" for c in walks))
+        item = items_svc.create_item(
+            db, title=f"Walk: {prd.title}", description=description,
+            project_id=prd.project_id, status="backlog", tags=["prd", _WALK_TAG],
+            kind="chore", prd_id=prd.id,
+            reporter={"name": "Spec", "handle": "prd", "avatar": "#c9b8ff"},
+        )
+        item.status, item.blocker = "blocked", _WALK_BLOCKER
+        db.commit()
+    for build_id in build_ids:
+        links_svc.create_link(
+            db, a=item.id, b=build_id, type_="dependency",
+            reason=f"decompose_prd: the walk of {prd.key} waits on its build items",
+            project_id=prd.project_id,
+        )
+    return item.key
+
+
 def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool = False,
               touchpoints: dict[str, list[str]] | None = None,
               splits: dict[str, list[str]] | None = None,
@@ -7832,6 +7894,9 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # not run, so nobody looked — not "every piece landed".
     split_remainders: list[dict] = []
     unfiled_pieces: list[dict] | None = None
+    # GRPH-2122. Walk clauses never reach a build item; `walk_item` is null unless create ran.
+    walks = walk_clauses(prd.body or "")
+    walk_item: str | None = None
     if create:
         if prd.status != "approved":
             raise DecomposeRequiresApproval(
@@ -7956,6 +8021,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                         project_id=prd.project_id,
                     )
                 created.append(item.id)
+        walk_item = _file_walk_item(db, prd, walks, created, links_svc)
     # Rendered, as in `coverage` above. NOT the same as the `prd_id=prd.id` written onto each
     # created item further up: that column holds the frozen id deliberately (GRPH-319), because
     # a stored rendering would rot the moment the project is retagged. Displayed keys render;
@@ -7972,4 +8038,5 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "no_touchpoints": no_touchpoints, "ui_items": ui_items,
             "ui_skipped": ui_skipped, "ui_without_design": ui_without_design,
             "split_remainders": split_remainders, "unfiled_pieces": unfiled_pieces,
-            "links": links, "link_cycles": link_cycles, "links_skipped": links_skipped}
+            "links": links, "link_cycles": link_cycles, "links_skipped": links_skipped,
+            "walk_clauses": walks, "walk_item": walk_item}
