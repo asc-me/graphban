@@ -17,7 +17,8 @@ WORKING = "working"
 _DRAINED_REASONS = frozenset({"no-open-items", "prd-closed"})
 #: Exits that are stalled outright. `review-needs-person` (GRPH-1830) waits on a person: no
 #: further cycle can move it, so it is a stall to report, not work in flight.
-_STALLED_REASONS = frozenset({"stalled", "review-unsigned", "review-needs-person", "stuck"})
+_STALLED_REASONS = frozenset({"stalled", "review-unsigned", "review-needs-person", "stuck",
+                              "adapter-dead"})
 #: The exit `until --prd` takes instead of `idle` while the PRD still has unfinished build
 #: items (GRPH-1962). Unlike `idle`, a ready item does not make it `working`: the cycle
 #: already looked and did not move it.
@@ -192,3 +193,55 @@ def classify(reason: str, items: list[OpenItem], *, spawned: int = 0,
                               review_waits or [], delegate_refused or [])
             for i in open_items})
     return Outcome(WORKING)
+
+
+#: GRPH-2118. Consecutive children of one adapter that exit without registering before the
+#: drain calls that adapter dead for the run. One is a flake; three in a row is a vendor that
+#: refuses every call (a 403 on the model), and every further spawn burns a seat to say so.
+ADAPTER_DEAD_AFTER = 3
+#: The exit `until` takes when every adapter it could spawn on is dead.
+ADAPTER_DEAD = "adapter-dead"
+
+
+@dataclass
+class AdapterHealth:
+    """Per-adapter never-registered streaks for one run (GRPH-2118).
+
+    A registered child resets its adapter's streak; only CONSECUTIVE unregistered exits
+    count. `dead` maps an adapter to the reason it was marked, and is never cleared within
+    the run: the account that answered 403 three times does not start answering by itself.
+    """
+
+    after: int = ADAPTER_DEAD_AFTER
+    streak: dict[str, int] = field(default_factory=dict)
+    last_said: dict[str, str] = field(default_factory=dict)
+    dead: dict[str, str] = field(default_factory=dict)
+
+    def registered(self, adapter: str) -> None:
+        if adapter:
+            self.streak[adapter] = 0
+
+    def unregistered(self, adapter: str, said: str = "") -> str | None:
+        """Count one exit. Returns the dead reason the first time the streak reaches `after`."""
+        if not adapter:
+            return None
+        self.streak[adapter] = self.streak.get(adapter, 0) + 1
+        if said:
+            self.last_said[adapter] = said
+        if adapter in self.dead or self.streak[adapter] < self.after:
+            return None
+        reason = dead_adapter_reason(adapter, self.last_said.get(adapter, ""),
+                                     self.streak[adapter])
+        self.dead[adapter] = reason
+        return reason
+
+    def is_dead(self, adapter: str) -> bool:
+        return bool(adapter) and adapter in self.dead
+
+
+def dead_adapter_reason(adapter: str, said: str, count: int = ADAPTER_DEAD_AFTER) -> str:
+    """`qwen-code: [API Error: 403 Access to model denied...]` — the adapter and its own words."""
+    said = _short_blocker(said)
+    if said:
+        return f"{adapter}: {said}"
+    return f"{adapter}: {count} children in a row exited without registering and printed nothing"

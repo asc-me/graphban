@@ -39,6 +39,7 @@ from . import adapters
 from .adapters import explain_exit
 from .client import (Graphban, NotPermitted, ObservationRefused, ProtocolError,
                      ServerUnreachable, ToolFailed)
+from . import drain_outcome as outcome_mod
 from . import headroom as headroom_mod
 from gbagent.config import SetupFailed, prepare
 from .headroom import Headroom
@@ -52,7 +53,7 @@ from . import touchpoints as tp_mod
 from .observe import NEVER_REGISTERED, ChildRecord
 from .seat import Seat, instruction_for
 from .spawn import (
-    REGISTRATION_WINDOW, Child, Launch, LaunchFailed, Reason, VendorLimit,
+    REGISTRATION_WINDOW, Child, Launch, LaunchFailed, NeverRegistered, Reason, VendorLimit,
     await_registration, build_holdings, review_holdings,
     spawn, stop,
 )
@@ -409,6 +410,10 @@ class Wave:
     vendor_out: dict[str, str] = field(default_factory=dict)
     #: GRPH-1372. `VendorLimit`s seen per adapter this wave; the second one ends the walk.
     vendor_limits: dict[str, int] = field(default_factory=dict)
+    #: GRPH-2118. Consecutive never-registered exits per adapter, and the adapters this run
+    #: called dead after `ADAPTER_DEAD_AFTER` of them. `until` stops spawning a dead adapter
+    #: and falls back to another configured one; reported in the terminal JSON.
+    adapters: outcome_mod.AdapterHealth = field(default_factory=outcome_mod.AdapterHealth)
     #: GRPH-1372. Adapters a child was started on, and adapters tried that never started
     #: one, in order. Both always reported, so "the wave continued" names who it continued on.
     vendors_launched: list[str] = field(default_factory=list)
@@ -1786,6 +1791,8 @@ def _start(
                 _report_event(wave, ledger, seat, "spawn_failed", text)
                 raise LaunchFailed(text) from exc
             _report_event(wave, ledger, seat, "registered")
+            if started:
+                wave.adapters.registered(started[-1].adapter)
         except ResumeBlocked as blocked:
             wave.resume_blocked.append({
                 "item": blocked.item,
@@ -1796,6 +1803,8 @@ def _start(
             continue
         except (LaunchFailed, wt_mod.GitError, wt_mod.BranchExists, SetupFailed) as exc:
             wave.failures.append(f"{agent_slot}: {exc}")
+            if isinstance(exc, NeverRegistered):
+                _count_unregistered(wave, exc)
             vendor_limit = isinstance(exc, VendorLimit)
             if tree is not None and tree.path.exists() and not any(
                 c.worktree == tree.path for c in started
@@ -1826,6 +1835,14 @@ def _start(
             break
 
     return started
+
+
+def _count_unregistered(wave: Wave, exc: NeverRegistered) -> None:
+    """One child of `exc.adapter` never registered; the third in a row marks it dead (GRPH-2118)."""
+    dead = wave.adapters.unregistered(exc.adapter, exc.said)
+    if dead:
+        observe.emit("adapter_dead", adapter=exc.adapter, detail=dead,
+                     streak=wave.adapters.streak.get(exc.adapter, 0))
 
 
 def _instruction_file(tree: Worktree, seat: Seat, wave_name: str,
