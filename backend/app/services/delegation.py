@@ -1219,6 +1219,39 @@ def refuse_bound_collision(db: Session, *, agent: Agent, item: Item) -> None:
             detail={"held_by": ", ".join(holders), "areas": pairs})
 
 
+def _predecessor_on_worktree(db: Session, *, agent: Agent, row: Delegation,
+                             lease_seconds: int, now: datetime) -> bool:
+    """Is `row` the open, unclaimed delegation of this caller's own previous run (GRPH-2117)?
+
+    A service drain registers a NEW supervisor agent on every restart, so the run that
+    delegated an item and the run that comes back to it are different ids on the same
+    worktree. D14 only let the row's own delegator withdraw it, which left the restarted
+    drain refused by itself until the lease ran out.
+
+    The previous run counts as this caller when, and only when: the row is unclaimed (no
+    child has linked to it); its delegator is a planner or all-in-one agent registered on
+    the caller's own non-empty worktree; and that delegator has no live presence. A live
+    planner's row, a row on another worktree, or a row a child has claimed is still refused.
+    """
+    from app.services import fleet as fleet_svc
+
+    if row.agent_id or row.closed_reason or row.outcome:
+        return False
+    worktree = (agent.worktree or "").strip()
+    if not worktree:
+        return False
+    prev = db.get(Agent, row.delegated_by)
+    if prev is None or prev.id == agent.id:
+        return False
+    if (prev.worktree or "").strip() != worktree:
+        return False
+    if prev.project_id != agent.project_id:
+        return False
+    if prev.active_role not in ("planner", fleet_svc.ALL_IN_ONE):
+        return False
+    return fleet_svc.presence_state(prev, lease_seconds=lease_seconds, now=now) == "offline"
+
+
 def withdraw(db: Session, *, agent: Agent, item: Item) -> str | None:
     """Close this caller's open delegation on `item` and open nothing (GRPH-1753).
 
@@ -1320,8 +1353,10 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
     tier_basis = _first_delegation_tier_basis(db, item, tier)
     withdrew: str | None = None
     for row in _open_rows(db, item):
-        if row.delegated_by == agent.id:
+        if row.delegated_by == agent.id or _predecessor_on_worktree(
+                db, agent=agent, row=row, lease_seconds=lease_seconds, now=now):
             # D14: the owner withdraws by re-delegating. Nothing else can know its child died.
+            # GRPH-2117: a restarted drain on the same worktree is the same owner.
             row.closed_reason = "withdrawn"
             row.closed_at = now
             withdrew = row.id
