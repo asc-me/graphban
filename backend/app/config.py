@@ -315,6 +315,15 @@ class Settings(BaseSettings):
     # due; this is only the tick. `0` stops the loop (the test suite drives `send_due`).
     registration_send_seconds: int = 60
 
+    # Registration FORWARDER (GRPH-2115): runs only on the INTAKE deployment
+    # (feedback.asc-me.dev). Its sheet and audience credentials are deliberately NOT settings
+    # (D6): `registration_intake.forwarder_credentials()` reads them from that deployment's
+    # environment, so a box's config never carries a field for them. Until all four are set,
+    # rows stay `forwarded_at IS NULL` and the intake still answers 202.
+    # How often the intake's leader forwards unforwarded rows. `0` stops the loop (the test
+    # suite drives `registration_intake.forward_due`).
+    registration_forward_seconds: int = 60
+
     # Local↔cloud hybrid (AL-137/139): where a LINKED local instance pushes its code graph,
     # and the org-minted 'sync'-scoped key it authenticates with. Blank = not linked — a pure
     # local-only tool that never reaches out to a cloud (the D2 default).
