@@ -315,12 +315,21 @@ async def lifespan(app: FastAPI):
     registration_task = None
     if is_leader and settings.registration_send_seconds > 0:
         registration_task = asyncio.create_task(_registration_send_loop())
+    # Registration forwarder (GRPH-2115): INTAKE deployment only — it starts only where the
+    # sheet and Resend credentials are set (never on a box), leader-only, `0` stops it.
+    forward_task = None
+    if is_leader and settings.registration_forward_seconds > 0:
+        from app.services import registration_intake
+
+        if registration_intake.forwarder_configured():
+            forward_task = asyncio.create_task(_registration_forward_loop())
 
     try:
         yield
     finally:
         for task in (retry_task, export_task, judge_task, update_task, grant_task, sweep_task,
-                     tls_task, flush_task, proposal_task, ci_pull_task, registration_task):
+                     tls_task, flush_task, proposal_task, ci_pull_task, registration_task,
+                     forward_task):
             if task is not None:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -489,6 +498,29 @@ async def _registration_send_loop() -> None:
         except Exception:  # noqa: BLE001 — silence here is the failure
             logger.warning("registration send pass failed", exc_info=True)
         await asyncio.sleep(settings.registration_send_seconds)
+
+
+def _registration_forward_pass() -> None:
+    """One intake → sheet/audience forward, session included (GRPH-2115)."""
+    from app.services import registration_intake
+
+    db = SessionLocal()
+    try:
+        registration_intake.forward_due(db)
+    finally:
+        db.close()
+
+
+async def _registration_forward_loop() -> None:
+    """Forward accepted intake rows. Same properties as `_registration_send_loop`."""
+    while True:
+        try:
+            await asyncio.to_thread(_registration_forward_pass)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — silence here is the failure
+            logger.warning("registration forward pass failed", exc_info=True)
+        await asyncio.sleep(settings.registration_forward_seconds)
 
 
 async def _ci_pull_loop() -> None:
