@@ -31,14 +31,17 @@ import hashlib
 import json
 import os
 import re
+import ipaddress
 import shutil
+import socket
 import subprocess
 import time
 import tomllib
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
-from gban import config, doctor as doctor_mod, gitignore
+from gban import config, doctor as doctor_mod, gitignore, harness as harness_mod, machine as machine_mod
 from gban.client import Client, Refused, Unreachable
 from gban.doctor import FAIL, PASS, UNKNOWN, _line
 
@@ -845,6 +848,118 @@ def supervisor(install: bool) -> list[dict]:
     return [_line("local", UNKNOWN, "supervisor",
                   f"{why}. Delegation records fine without it; the supervisor is what runs "
                   "the child on this machine")]
+
+
+# ---- the harness bridge (GRPH-2125) ------------------------------------------------------------
+#
+# Part of setup, not a command somebody must remember: when the server is on this computer and
+# a harness CLI is here, setup installs the bridge service, waits for it to answer its health
+# call, and asks it which harness can answer. The machine report the caller sends next carries
+# the bridge token (GRPH-2084), so the server's `/machines/harnesses` offers the harness before
+# anybody opens the wizard. A missing CLI, or one not signed in, is a line in the summary with
+# the command that fixes it — never a failed setup. Only the server's own host may use the
+# bridge (P106 D1), so a server elsewhere gets nothing installed here.
+
+_LOCAL_NAMES = frozenset({"localhost", "host.docker.internal"})
+
+
+def _local_addresses() -> set[str]:
+    found = set(harness_mod.external_addresses())
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            found.add(info[4][0])
+    except OSError:
+        pass
+    return found
+
+
+def server_is_local(url: str, resolve=socket.getaddrinfo, local=_local_addresses) -> bool:
+    """Whether `url` names a server on this computer: loopback, `localhost`, this machine's
+    own name, or a name that resolves only to one of this machine's addresses."""
+    host = (urllib.parse.urlsplit(url or "").hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host in _LOCAL_NAMES or host.endswith(".localhost"):
+        return True
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return True
+    except ValueError:
+        pass
+    if host == socket.gethostname().lower().rstrip("."):
+        return True
+    try:
+        addrs = {info[4][0] for info in resolve(host, None)}
+    except (OSError, UnicodeError):
+        return False
+    if not addrs:
+        return False
+    mine = local()
+    for addr in addrs:
+        try:
+            if ipaddress.ip_address(addr).is_loopback:
+                continue
+        except ValueError:
+            return False
+        if addr not in mine:
+            return False
+    return True
+
+
+def harness_step(url: str, install: bool = True, *, local: bool | None = None,
+                 which=None, installer=None, healthy=None, prober=None) -> list[dict]:
+    """Install, start and check the harness bridge when the server is on this computer.
+
+    Returns summary lines. Nothing here is a FAIL except a bridge port held by something else
+    or a bridge holding another token: no harness, a harness not signed in, and a service
+    manager that refused the unit leave setup succeeding and say what to do next."""
+    if not (server_is_local(url) if local is None else local):
+        return []
+    found = [name for name, binary, offered in machine_mod.HARNESSES if offered and (which or shutil.which)(binary)]
+    if not found:
+        return [_line("local", UNKNOWN, "harness", f"{harness_mod.NO_HARNESS} — {harness_mod.ADD_LATER}")]
+    names = ", ".join(found)
+    if not install:
+        return [_line("local", UNKNOWN, "harness bridge",
+                      f"found {names}; not installing the bridge because --no-install was given "
+                      "— `gban harness install` when you want the server to offer it")]
+    try:
+        unit, warnings = (installer or harness_mod.install)()
+    except harness_mod.Refused as exc:
+        return [_line("local", UNKNOWN, "harness bridge",
+                      f"found {names} but could not install the bridge service: {exc} — "
+                      "`gban harness serve` runs it by hand")]
+    lines = [_line("local", UNKNOWN, "harness bridge", w) for w in warnings]
+    port, token = harness_mod.stored_port(), harness_mod.stored_token()
+    state = (healthy or harness_mod.wait_healthy)(port, token)
+    if state == harness_mod.TAKEN:
+        return lines + [_line("local", FAIL, "harness bridge",
+                              f"port {port} is taken by something else: "
+                              f"{harness_mod.port_holder(port)} — not the bridge")]
+    if state == harness_mod.BAD_TOKEN:
+        return lines + [_line("local", FAIL, "harness bridge",
+                              f"a bridge on port {port} refused this machine's stored token — "
+                              "`gban harness uninstall`, stop the other bridge, then setup again")]
+    if state != harness_mod.RUNNING:
+        return lines + [_line("local", UNKNOWN, "harness bridge",
+                              f"installed {unit} but nothing answers on port {port} yet — see "
+                              f"{harness_mod.log_paths()[1]}")]
+    lines.append(_line("local", PASS, "harness bridge",
+                       f"installed {unit}; running on port {port}, token accepted"))
+    probe = prober or machine_mod.probe
+    for name in found:
+        got = probe(name)
+        if got["state"] == "available":
+            lines.append(_line("local", PASS, f"harness {name}",
+                               "signed in; the server offers it once this machine reports"))
+        elif got["state"] == "not_signed_in":
+            lines.append(_line("local", UNKNOWN, f"harness {name}",
+                               f"installed but not signed in — {harness_mod.SIGN_IN[name]}, "
+                               "then `gban doctor` to report it"))
+        else:
+            lines.append(_line("local", UNKNOWN, f"harness {name}",
+                               f"the bridge could not ask it: {got.get('detail') or got['state']}"))
+    return lines
 
 
 # ---- the skills -------------------------------------------------------------------------------
