@@ -6,7 +6,9 @@
  * - An `available` harness is selectable as "Local · <label>".
  * - One installed but not signed in, or with its bridge down, is shown but not selectable,
  *   with the reason and the command that fixes it.
- * - With no offer (empty, or a failed read) there are no rows, and nothing preselects one.
+ * - With no offer there are no harness rows, and nothing preselects one. Instead one
+ *   non-selectable status row says why (GRPH-2120): still checking, none detected (with the
+ *   commands that make one appear), or the read failed — a failed read never reads as "none".
  *
  * It also holds the "Deployment default" choice (GRPH-2119): when the caller's scope has a
  * default chat credential, a project with no credential of its own resolves to it, so both
@@ -87,6 +89,45 @@ export function harnessChoices(offers: HarnessOffer[] | undefined): HarnessChoic
     reason: h.available ? undefined : h.detail || h.state.replace(/_/g, " "),
     command: h.available ? undefined : h.command || undefined,
   }));
+}
+
+/** The commands that make a harness appear in the offer, run on this server's computer. */
+export const HARNESS_SETUP_COMMANDS = ["gban harness install", "gban harness serve"] as const;
+
+/** A non-selectable row explaining why no harness is offered (GRPH-2120). */
+export type HarnessStatusRow = {
+  kind: "loading" | "empty" | "error";
+  title: string;
+  desc: string;
+  commands?: readonly string[];
+};
+
+/**
+ * The status row for the harness offer read, or null when it offered at least one harness.
+ * Loading, empty and failed are three distinct rows: a failed read must not look like none.
+ */
+export function harnessStatusRow(offer: {
+  data?: HarnessOffer[];
+  isLoading?: boolean;
+  isError?: boolean;
+}): HarnessStatusRow | null {
+  if (offer.data && offer.data.length > 0) return null;
+  if (offer.isError)
+    return {
+      kind: "error",
+      title: "Couldn't check for a locally installed harness",
+      desc: "The harness check on this server failed. Try again later, or pick another model.",
+    };
+  if (!offer.data)
+    return offer.isLoading
+      ? { kind: "loading", title: "Checking for a locally installed harness…", desc: "Looking for Claude Code or Grok on this server's computer." }
+      : null;
+  return {
+    kind: "empty",
+    title: "No locally installed harness detected",
+    desc: "On this server's computer, run these to make Claude Code or Grok appear here:",
+    commands: HARNESS_SETUP_COMMANDS,
+  };
 }
 
 /** The server holds this harness's bridge token from `gban`'s report (GRPH-2084): no paste needed. */

@@ -33,6 +33,7 @@ import {
   type HarnessId,
   harnessChoices,
   harnessName,
+  harnessStatusRow,
   harnessTokenHeld,
   saveModelCredential,
   storeLocalHarness,
@@ -1327,6 +1328,8 @@ function ModelStep({
   // Harnesses this server detects on its own host; a failed read offers none (P106 D1).
   const harnessOffer = useHarnessOffer(true);
   const harnesses = React.useMemo(() => harnessChoices(harnessOffer.data), [harnessOffer.data]);
+  // With no harness offered, one non-selectable row says why (GRPH-2120).
+  const harnessStatus = harnessStatusRow(harnessOffer);
   const servingHarness: ModelChoice | null =
     serving?.kind === "local_harness" && serving.model ? (`harness:${serving.model}` as HarnessId) : null;
   // The scope default a project with no pointer of its own inherits (GRPH-2119). Shown first
@@ -1499,6 +1502,27 @@ function ModelStep({
             </Choice>
           );
         })}
+        {harnessStatus && (
+          <div
+            data-testid="qs-model-harness-status"
+            data-state={harnessStatus.kind}
+            aria-disabled="true"
+            className="flex flex-col rounded-[10px] border border-dashed border-line-2 bg-surface-2 p-3 opacity-70"
+          >
+            <span className="block text-[13px] font-semibold text-fg">{harnessStatus.title}</span>
+            <span className="mt-1 block text-[11.5px] text-faint">{harnessStatus.desc}</span>
+            {harnessStatus.commands && (
+              <span className="mt-1 block text-[11.5px] text-faint">
+                {harnessStatus.commands.map((c, i) => (
+                  <React.Fragment key={c}>
+                    {i > 0 && " then "}
+                    <code className="rounded bg-bg px-1 font-mono text-small text-fg-2">{c}</code>
+                  </React.Fragment>
+                ))}
+              </span>
+            )}
+          </div>
+        )}
       </fieldset>
 
       {where === "this_computer" && !hosted && harnesses.length === 0 && (

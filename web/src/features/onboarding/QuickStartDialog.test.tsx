@@ -1254,6 +1254,7 @@ describe("② Model offers this computer's harnesses (GRPH-2096)", () => {
     expect(screen.getByTestId("qs-model-harness:grok")).toHaveTextContent("the harness bridge is not running");
     expect(screen.getByTestId("qs-model-harness:grok")).toHaveTextContent("gban harness serve");
     expect(screen.queryByTestId("qs-harness-note")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("qs-model-harness-status")).not.toBeInTheDocument();
   });
 
   it("choosing Local · Claude Code and pressing Next stores it through the wizard's one-click writer, and ② reads done", async () => {
@@ -1308,6 +1309,37 @@ describe("② Model offers this computer's harnesses (GRPH-2096)", () => {
       expect(screen.getByRole("radio", { name: /Offline/ })).toBeChecked();
     });
   }
+
+  it("with an empty offer, shows a non-selectable 'No locally installed harness detected' row naming the install command (GRPH-2120)", async () => {
+    srv.harnesses = [];
+    const user = userEvent.setup();
+    await openModel(user);
+    const row = await waitFor(() => {
+      const r = screen.getByTestId("qs-model-harness-status");
+      expect(r.dataset.state).toBe("empty");
+      return r;
+    });
+    expect(row).toHaveTextContent("No locally installed harness detected");
+    expect(row).toHaveAttribute("aria-disabled", "true");
+    expect(row.querySelector("input")).toBeNull();
+    expect(row).toHaveTextContent("gban harness install");
+    expect(row).toHaveTextContent("gban harness serve");
+  });
+
+  it("with a failed read, shows 'Couldn't check for a locally installed harness', distinct from none detected (GRPH-2120)", async () => {
+    srv.harnesses = null;
+    const user = userEvent.setup();
+    await openModel(user);
+    const row = await waitFor(() => {
+      const r = screen.getByTestId("qs-model-harness-status");
+      expect(r.dataset.state).toBe("error");
+      return r;
+    });
+    expect(row).toHaveTextContent("Couldn't check for a locally installed harness");
+    expect(row).not.toHaveTextContent("No locally installed harness detected");
+    expect(row).toHaveAttribute("aria-disabled", "true");
+    expect(row.querySelector("input")).toBeNull();
+  });
 
   it("on this computer with no harness reported, names gban setup and leads to ③; ③ leads back once one is reported", async () => {
     srv.details = { 0: "this_computer" };
