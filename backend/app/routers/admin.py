@@ -39,6 +39,7 @@ from app.services import events as events_svc
 from app.services import handles
 from app.services import orgs as orgs_svc
 from app.services import quotas
+from app.services import registration as registration_svc
 
 
 def require_platform_admin(
@@ -51,6 +52,29 @@ def require_platform_admin(
 
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_platform_admin)])
+
+
+def require_box_operator(user: User = Depends(get_current_user)) -> User:
+    """A logged-in operator on a SELF-HOST box — the gate the other "This box" panels use
+    (`routers/settings.py:_operator`). On hosted, the same summary is platform-admin only, on
+    `GET /admin/registration` below: a tenant never sees the instance's outbox."""
+    if settings.hosted_mode:
+        raise HTTPException(403, "This is a hosted instance: its operator sees registration "
+                                 "delivery, not a tenant of it.")
+    return user
+
+
+#: Settings → This box → Registration on a self-host box (GRPH-2110). Its own router because
+#: `router` above is hosted-only by design (AL-91).
+box_router = APIRouter(prefix="/settings", tags=["settings"],
+                       dependencies=[Depends(require_box_operator)])
+
+
+@box_router.get("/registration")
+def box_registration_status(db: Session = Depends(get_db)):
+    """Registration outbox delivery (P109 "Failure modes"): pending count, last error, rows the
+    intake refused. Read-only; never waits on the intake."""
+    return registration_svc.status(db)
 
 
 def _invite_out(db: Session, invite: OrgInvite) -> AdminInviteOut:
@@ -128,6 +152,13 @@ def forwarded_chain(request: Request):
         ),
         "trusted_proxy": settings.trusted_proxy,
     }
+
+
+@router.get("/registration")
+def registration_status(db: Session = Depends(get_db)):
+    """Hosted: the same registration delivery summary, for the platform operator. Hosted boxes
+    send through the same outbox and intake as self-host (P109 "Failure modes")."""
+    return registration_svc.status(db)
 
 
 @router.get("/me", response_model=AdminWhoamiOut)
