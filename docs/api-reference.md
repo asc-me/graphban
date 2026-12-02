@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 428 of the 428. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 429 of the 429. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
@@ -40,7 +40,7 @@ Five public surfaces are mounted on the org host: `/{path_id}/feedback`,
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
 | POST | `/api/auth/login` | none | Email + password → access + refresh tokens |
-| POST | `/api/auth/register` | none | Create a user → tokens. `accept_license: true` is required (GRPH-2107): without it 422 `{detail: {field: "accept_license", code: "license_required", message}}` and no account is made. Records the current license version and time on the account. The invite-accept sign-up comes through here too |
+| POST | `/api/auth/register` | none | Create a user → tokens. `accept_license: true` is required (GRPH-2107): without it 422 `{detail: {field: "accept_license", code: "license_required", message}}` and no account is made. Records the current license version and time on the account. The invite-accept sign-up comes through here too. Queues the account's registration with Ascme Labs in the same transaction (GRPH-2108; sent in the background, never waited on) |
 | GET | `/api/auth/license` | none | The shipped license text (`text/plain`) the sign-up box links to; `X-License-Version` names the version agreeing records |
 | POST | `/api/auth/refresh` | none | Refresh token → new tokens |
 | POST | `/api/auth/password-reset` | none | Ask for a reset link. **Always 202 with the same body**, registered address or not — otherwise it is an account-enumeration oracle. Rate-limited on its own bucket so reset attempts cannot lock the account out of `login` |
@@ -56,7 +56,7 @@ Five public surfaces are mounted on the org host: `/{path_id}/feedback`,
 | POST | `/api/auth/logout` | JWT | Bump `token_version`, so every access AND refresh token issued so far — on any device — stops validating immediately. What `gb logout` calls, which is why criterion 3 of PRD-40 checks the token against the server rather than checking that a file was deleted |
 | POST | `/api/auth/me/password` | JWT | Change the caller's password. Bumps `token_version`, so every previously issued token stops working, including the caller's, and returns a fresh pair so the caller stays signed in |
 | GET | `/api/auth/me` | JWT | Current user: `id`, `name`, `handle`, `email`, `avatar`, `avatar2`, `avatar_pattern`, `initials`, and `api_keys` (`{count, projects}`: how many keys the caller holds and the names of the projects they are bound to), and license acceptance (GRPH-2107): `license_version_accepted`, `license_accepted_at`, `license_version_current`, `license_current` (false sends the web app to the accept screen) |
-| POST | `/api/auth/me/license` | JWT | Agree to the license version that ships now: records the version and time, returns the `GET /api/auth/me` body. A session token only — API keys and agent credentials are never gated on acceptance. Declining has no route; the web app signs out |
+| POST | `/api/auth/me/license` | JWT | Agree to the license version that ships now: records the version and time, returns the `GET /api/auth/me` body. An account never registered (one that predates registration, or the `start.sh` / `graphban init` operator) is registered on this acceptance; the demo seed accounts never are (GRPH-2108). A session token only — API keys and agent credentials are never gated on acceptance. Declining has no route; the web app signs out |
 | PATCH | `/api/auth/me` | JWT | `{name?, handle?, initials?, avatar?, avatar2?, avatar_pattern?}`, all or nothing (GRPH-1788). A refusal is 422 `{detail: {field, code, org?}}`: `handle_taken` (carries the org name, never a user id; an in-use handle and a held one answer identically), `handle_reserved`, `handle_invalid`, `name_required`, `initials_invalid`, `avatar_invalid`, `avatar2_invalid`, `avatar_pattern_invalid`. Hosted mode checks a new handle against every org the caller belongs to and writes 30-day holds on the old one; self-host checks the box. An unchanged handle is never re-validated. `avatar2` equal to `avatar` is stored null |
 | GET | `/api/auth/me/handle-check` | JWT | `?handle=` returns `{handle, available, code, org}` for the caller's own orgs only. Rate-limited per user (429 past 30 a minute) |
 | GET | `/api/auth/me/memberships` | JWT | Current user's project access |
@@ -785,6 +785,7 @@ See [MCP tools](mcp.md) for the tool catalog.
 | POST | `/api/public/requests/{request_id}/vote` | Anonymous upvote on a published row. Sets `gb_vote` cookie; unpublished → 404 |
 | GET | `/api/public/slugs/validate` | Check a vanity slug without claiming it |
 | POST | `/api/public/github/webhook` | Inbound GitHub issue → tracker item |
+| POST | `/api/public/registrations` | Registration intake (GRPH-2108, P109), served on the Ascme Labs deployment every box posts to (`REGISTRATION_INTAKE_URL`). Body is exactly `{event, deployment_id, email, name, date, license_version}`; `event` is `registration`, `updates_opt_in` or `updates_opt_out`; `date` is `YYYY-MM-DD`. **202** `{accepted: true, duplicate}`, idempotent on (deployment_id, email, event, date): a retry is accepted and writes no second row. **422** `{detail: {field, code: "malformed", message}}` for an unknown, missing or bad field. **429** when the address or the `deployment_id` is over its rate; the box retries it |
 | POST | `/api/public/attachments` | Upload a screenshot for a feedback submission. Returns its id and public url |
 | GET | `/api/public/attachments/{id}` | Serve those bytes. The id is the capability |
 | GET | `/api/public/widget-config` | What the embedded widget needs before it renders, including whether to show Turnstile |

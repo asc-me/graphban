@@ -164,6 +164,15 @@ describe("login page first visitor (GRPH-1581)", () => {
     expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument();
   });
 
+  it("sign-up says the account is registered with Ascme Labs; sign-in does not (GRPH-2108)", async () => {
+    await renderWithConfig(false);
+    expect(
+      screen.getByText("Your name and email are sent to Ascme Labs to register this installation."),
+    ).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /^sign in$/i }));
+    expect(screen.queryByTestId("registration-notice")).not.toBeInTheDocument();
+  });
+
   it("sabotage: the source must default off config.has_users", () => {
     expect(loginSrc).toMatch(/config\?\.has_users === false \? "signup" : "signin"/);
   });

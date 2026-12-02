@@ -15,6 +15,7 @@ from secrets import token_urlsafe
 
 from fastapi import (
     APIRouter,
+    Body,
     Depends,
     File,
     Header,
@@ -44,6 +45,7 @@ from app.services import duplicates as dup_svc
 from app.services import items as items_svc
 from app.services import requests as req_svc
 from app.services import ratelimit
+from app.services import registration_intake as reg_intake
 from app.services import roadmap as roadmap_svc
 from app.services import spam
 from app.services.platform import get_config, mint_ingest_token, update_surface_flags
@@ -197,6 +199,29 @@ async def github_webhook(request: FastAPIRequest, db: Session = Depends(get_db))
     if url:
         items_svc.update_item(db, item.id, github_url=url)
     return {"created_item": item.id, "project_id": project_id, "github_url": url}
+
+
+@router.post("/registrations", status_code=202)
+def accept_registration(request: FastAPIRequest, body: dict = Body(...),
+                        db: Session = Depends(get_db)):
+    """Registration intake (GRPH-2108, P109 "Registration"). Served on the Ascme Labs
+    deployment; every box posts here (`REGISTRATION_INTAKE_URL`).
+
+    Body: exactly `{event, deployment_id, email, name, date, license_version}`. 202 on
+    accept — a retry of an event already stored is accepted too (`duplicate: true`) and
+    writes nothing. 422 names the malformed field; 429 when this deployment_id (or this
+    address) is over its rate, which the box retries.
+    """
+    _rate_or_429(db, request, None, default=60)
+    try:
+        fields = reg_intake.validate(body)
+    except reg_intake.Malformed as e:
+        raise HTTPException(422, {"field": e.field, "code": "malformed", "message": str(e)})
+    if not ratelimit.allow(f"registration:{fields['deployment_id']}",
+                           reg_intake.RATE_PER_DEPLOYMENT):
+        raise HTTPException(429, "too many registrations from this deployment, retry later")
+    _row, created = reg_intake.accept(db, fields)
+    return {"accepted": True, "duplicate": not created}
 
 
 @router.get("/duplicates", response_model=list[DuplicateHit])

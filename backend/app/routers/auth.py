@@ -16,6 +16,7 @@ from app.schemas import (MeOut, ProfileIn, LoginIn, PasswordChangeIn, PasswordRe
                          RefreshIn, RegisterIn, TokenOut, UserOut)
 from app.security.deps import get_current_user
 from app.security import license as license_svc
+from app.services import registration as registration_svc
 from app.security.jwt import create_access_token, create_refresh_token, decode_token
 from app.security.net import client_ip
 from app.security.passwords import hash_password, verify_password
@@ -93,6 +94,10 @@ def register(body: RegisterIn, db: Session = Depends(get_db)):
     )
     license_svc.record_acceptance(user)
     db.add(user)
+    db.flush()
+    # Registered with Ascme Labs in the same transaction (GRPH-2108): the row is queued
+    # here and sent in the background, so sign-up never waits on the intake.
+    registration_svc.enqueue_registration(db, user)
     db.commit()
     if invite is not None:
         if invite.kind == "platform":
@@ -266,6 +271,10 @@ def accept_license(user: User = Depends(get_current_user), db: Session = Depends
     Declining has no route — the web app signs the person out. Agents never call this:
     acceptance is a person's act, so it takes a session token, not an API key."""
     license_svc.record_acceptance(user)
+    # An account never registered at sign-up (it predates registration, or the server made
+    # it: the start.sh / graphban init operator) is registered on this, its first interactive
+    # acceptance (GRPH-2108). A no-op for an account already registered.
+    registration_svc.enqueue_registration(db, user)
     db.commit()
     db.refresh(user)
     return _me_out(db, user)

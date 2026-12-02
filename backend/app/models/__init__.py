@@ -2702,6 +2702,11 @@ class SyncLink(Base):
     last_floors: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     last_redacted_models: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_snapshot_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    #: This box's stable identity for registration (GRPH-2108, P109). Minted once by
+    #: `services/registration.py:deployment_id` — the console `deployment_id` above when the
+    #: box is already linked, else a fresh uuid — and never changed after, so every
+    #: registration from this box names the same deployment. Never derived from hostname/IP.
+    instance_id: Mapped[str] = mapped_column(String, default="", server_default="")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
@@ -4994,3 +4999,63 @@ class PrdLinkMessage(Base):
     outcome_item_id: Mapped[str] = mapped_column(String, default="", server_default="")
     decided_by: Mapped[str] = mapped_column(String, default="", server_default="")
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class RegistrationOutbox(Base):
+    """BOX side (GRPH-2108, P109 "Registration"): one event this box owes the Ascme Labs
+    registration intake.
+
+    Written in the same transaction that creates the account (or records a sign-in license
+    acceptance for an account never registered), so sign-up never waits on the network.
+    `services/registration.py:send_due` posts pending rows and marks them sent on a 2xx.
+    `name`/`email`/`date` are a snapshot at enqueue: the intake is idempotent on
+    (deployment_id, email, event, date), so a retry must send the same bytes.
+    `product_updates` is the opt-in as it stood when the row was written; it is NOT sent —
+    the opt-in travels as its own `updates_opt_in` event so the two never share a meaning.
+    """
+
+    __tablename__ = "registration_outbox"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    event: Mapped[str] = mapped_column(String)  # registration|updates_opt_in|updates_opt_out
+    name: Mapped[str] = mapped_column(String, default="")
+    email: Mapped[str] = mapped_column(String)
+    date: Mapped[str] = mapped_column(String(10))  # ISO YYYY-MM-DD, UTC
+    deployment_id: Mapped[str] = mapped_column(String)
+    license_version: Mapped[str] = mapped_column(String, default="")
+    product_updates: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False)
+    status: Mapped[str] = mapped_column(String, default="pending", index=True)  # pending|sent|failed
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_error: Mapped[str] = mapped_column(Text, default="", server_default="")
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class RegistrationIntake(Base):
+    """INTAKE side (GRPH-2108): one event accepted by `POST /api/public/registrations` on
+    the Ascme Labs-run deployment. The unique key IS the contract's idempotency key, so a
+    retried post lands on the row it already wrote instead of a second one. Rows with
+    `event='registration'` and a `date` in year Y are the `Registrations <Y>` list.
+    `forwarded_at` is when the row reached the sheet/audience; NULL = not yet forwarded
+    (no forwarder configured on this deployment, or it has not run) — never "nothing to do".
+    """
+
+    __tablename__ = "registration_intake"
+    __table_args__ = (
+        UniqueConstraint("deployment_id", "email", "event", "date",
+                         name="uq_registration_intake_event"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event: Mapped[str] = mapped_column(String)
+    deployment_id: Mapped[str] = mapped_column(String, index=True)
+    email: Mapped[str] = mapped_column(String)
+    name: Mapped[str] = mapped_column(String, default="")
+    date: Mapped[str] = mapped_column(String(10))
+    license_version: Mapped[str] = mapped_column(String, default="")
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    forwarded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
