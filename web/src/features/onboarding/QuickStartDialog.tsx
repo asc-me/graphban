@@ -26,6 +26,9 @@ import { InviteeLinkCard } from "@/features/onboarding/InviteeLinkCard";
 import { StartupPromptRows } from "@/features/onboarding/StartupPrompts";
 import { TagField, useTagField } from "@/features/onboarding/TagField";
 import {
+  DEFAULT_CHOICE,
+  type DefaultId,
+  deploymentDefaultChoice,
   HARNESS_TOKEN_PATH,
   type HarnessId,
   harnessChoices,
@@ -34,6 +37,7 @@ import {
   saveModelCredential,
   storeLocalHarness,
   useHarnessOffer,
+  useScopeDefaultCredential,
 } from "@/features/onboarding/harnessChoices";
 import { postureView, type PostureWarning } from "@/features/onboarding/posture";
 import { PROJECT_ACCENTS } from "@/features/onboarding/projectAccents";
@@ -68,8 +72,9 @@ import {
 } from "./quickStartProgress";
 
 type Where = "this_computer" | "dedicated_server";
-/** The three base choices, plus one per harness this server detects (GRPH-2096). */
-type ModelChoice = "offline" | "ollama" | "claude" | HarnessId;
+/** The three base choices, plus one per harness this server detects (GRPH-2096), plus the
+ *  scope's default credential first when one is set (GRPH-2119). */
+type ModelChoice = "offline" | "ollama" | "claude" | HarnessId | DefaultId;
 type Screen = QsStep | "finish" | "welcome" | "sections" | "concepts" | "prompts";
 
 /** Guides Help can open the dialog on directly (GRPH-1512). */
@@ -1324,16 +1329,24 @@ function ModelStep({
   const harnesses = React.useMemo(() => harnessChoices(harnessOffer.data), [harnessOffer.data]);
   const servingHarness: ModelChoice | null =
     serving?.kind === "local_harness" && serving.model ? (`harness:${serving.model}` as HarnessId) : null;
-  // A harness is never preselected unless it is already what serves this project.
-  const [choice, setChoice] = React.useState<ModelChoice>(
-    offline
-      ? "offline"
-      : serving?.kind === "ollama"
-        ? "ollama"
-        : serving?.kind === "anthropic"
-          ? "claude"
-          : (servingHarness ?? "offline"),
-  );
+  // The scope default a project with no pointer of its own inherits (GRPH-2119). Shown first
+  // and preselected when set, whatever its state: resolution still returns an unusable one.
+  const scopeDefault = useScopeDefaultCredential(true);
+  const dflt = scopeDefault.data?.default ?? null;
+  const defaultChoice = React.useMemo(() => deploymentDefaultChoice(dflt), [dflt]);
+  const servingChoice: ModelChoice | null =
+    serving?.kind === "ollama" ? "ollama" : serving?.kind === "anthropic" ? "claude" : servingHarness;
+  const ownPointer = !!serving?.used_by.includes(projectId);
+  // A harness is never preselected unless it is already what serves this project. A recorded
+  // "offline" and the project's own credential both outrank the default it would inherit.
+  const initial: ModelChoice = offline
+    ? "offline"
+    : defaultChoice && !ownPointer
+      ? DEFAULT_CHOICE
+      : (servingChoice ?? "offline");
+  // `null` until the person picks: the scope default loads after the step mounts.
+  const [picked, setChoice] = React.useState<ModelChoice | null>(null);
+  const choice: ModelChoice = picked ?? initial;
   // A local_harness credential's key IS the bridge token; only asked for when the server lacks it.
   const [bridgeToken, setBridgeToken] = React.useState("");
   const [ollamaUrl, setOllamaUrl] = React.useState(where === "this_computer" ? "http://host.docker.internal:11434" : "");
@@ -1343,10 +1356,11 @@ function ModelStep({
   const [error, setError] = React.useState("");
 
   React.useEffect(() => {
-    const ids: ModelChoice[] = ["offline", "ollama", "claude", ...harnesses.map((h) => h.id)];
-    const labels = [...MODEL_BRANCHES, ...harnesses.map((h) => h.sub.toUpperCase())];
+    const first: ModelChoice[] = defaultChoice ? [DEFAULT_CHOICE] : [];
+    const ids: ModelChoice[] = [...first, "offline", "ollama", "claude", ...harnesses.map((h) => h.id)];
+    const labels = [...(defaultChoice ? ["DEFAULT"] : []), ...MODEL_BRANCHES, ...harnesses.map((h) => h.sub.toUpperCase())];
     onPick?.({ labels, sel: Math.max(0, ids.indexOf(choice)) });
-  }, [choice, harnesses, onPick]);
+  }, [choice, defaultChoice, harnesses, onPick]);
 
   function pick(v: string) {
     setChoice(v as ModelChoice);
@@ -1427,6 +1441,25 @@ function ModelStep({
       </h2>
       <fieldset className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
         <legend className="sr-only">Model</legend>
+        {defaultChoice && (
+          <Choice
+            name="qs-model"
+            value={DEFAULT_CHOICE}
+            checked={choice === DEFAULT_CHOICE}
+            onChange={pick}
+            title={defaultChoice.title}
+            sub={defaultChoice.sub}
+            describedBy={defaultChoice.reason ? "qs-model-default-why" : undefined}
+            testId="qs-model-default"
+          >
+            <span className="mt-1 block text-[11.5px] text-faint">{defaultChoice.desc}</span>
+            {defaultChoice.reason && (
+              <span id="qs-model-default-why" className="mt-1 block text-[11.5px] text-st-review">
+                {defaultChoice.reason}
+              </span>
+            )}
+          </Choice>
+        )}
         <Choice name="qs-model" value="offline" checked={choice === "offline"} onChange={pick} title="Offline" sub="Stub">
           <span className="mt-1 block text-[11.5px] text-faint">Runs as is. Chat is canned and nothing gets graded.</span>
         </Choice>

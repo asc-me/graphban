@@ -1509,6 +1509,22 @@ def delete_credential(db: Session, credential_id: str, scope: str) -> None:
     db.commit()
 
 
+def scope_default_credential(db: Session, scope: str) -> dict | None:
+    """The scope's default chat credential, reduced to what a model picker shows (GRPH-2119).
+
+    The New project wizard and Quick start run before a project exists, so they cannot read
+    `list_credentials` through one. This is the same row `resolve_chat` falls back to for a
+    project with no pointer of its own — including an unreachable one, which resolution still
+    returns, so the picker must not hide it either. The api_key is never part of it.
+    """
+    row = db.get(DeploymentConfig, scope or "")
+    cred = credential_in_scope(db, row.default_credential_id if row else None, scope or "")
+    if cred is None:
+        return None
+    return {"id": cred.id, "kind": cred.kind, "label": cred.label or "",
+            "model": cred.model or "", "state": cred.state}
+
+
 def set_scope_defaults(db: Session, scope: str, *, default_credential_id: str | None = ...,
                        fallback_credential_id: str | None = ...,
                        embed_credential_id: str | None = ...,

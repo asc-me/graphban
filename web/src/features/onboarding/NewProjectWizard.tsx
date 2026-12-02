@@ -12,6 +12,11 @@
  * credential; one not signed in or with no bridge is shown greyed with its reason and fix.
  * With none detected the step is exactly the three base choices, and nothing preselects one.
  *
+ * When the caller's scope has a default credential (GRPH-2119) it is the FIRST choice,
+ * "Deployment default · <name>", and preselected: a project with no credential of its own
+ * resolves to it, so offering Offline first would describe a project that does not exist.
+ * Choosing it writes nothing and records no `offline` decision.
+ *
  * The identity accent is a solid colour or an ombre, plus a tile pattern (GRPH-1750).
  * The second colour, the pattern and the live tile all paint through `projectFill`.
  */
@@ -25,6 +30,10 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { Input } from "@/components/ui/input";
 import { useProjectCtx } from "@/features/ProjectContext";
 import {
+  DEFAULT_CHOICE,
+  type DefaultId,
+  deploymentDefaultChoice,
+  deploymentDefaultLabel,
   HARNESS_TOKEN_PATH,
   type HarnessId,
   harnessChoices,
@@ -33,6 +42,7 @@ import {
   saveModelCredential,
   storeLocalHarness,
   useHarnessOffer,
+  useScopeDefaultCredential,
 } from "@/features/onboarding/harnessChoices";
 import { normalizeAddress } from "@/features/onboarding/quickStartProgress";
 import { PROJECT_ACCENTS, PROJECT_ACCENT_SWATCHES } from "@/features/onboarding/projectAccents";
@@ -42,7 +52,7 @@ import { api } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { projectFill } from "@/lib/projectFill";
 import { keys, useConfirmSetup } from "@/lib/queries";
-import type { ProjectPattern } from "@/lib/types";
+import type { ProjectPattern, ScopeDefaultCredential } from "@/lib/types";
 
 export { PROJECT_ACCENTS, PROJECT_ACCENT_SWATCHES, radioArrows };
 
@@ -56,8 +66,8 @@ const STEP_LABEL: Record<Step, string> = {
   review: "Review",
 };
 type BaseModel = "offline" | "ollama" | "claude";
-/** A harness choice is `harness:<name>` (see `harnessChoices.ts`). */
-type Model = BaseModel | HarnessId;
+/** A harness choice is `harness:<name>`; `default` inherits the scope default (see `harnessChoices.ts`). */
+type Model = BaseModel | HarnessId | DefaultId;
 type ModelChoice = { id: Model; title: string; sub: string; desc: string; disabled?: boolean; reason?: string; command?: string };
 const MODELS: { id: BaseModel; title: string; sub: string; desc: string }[] = [
   { id: "offline", title: "Offline", sub: "stub", desc: "Runs as is. Chat is canned and nothing gets graded." },
@@ -70,7 +80,8 @@ const MODEL_LABEL: Record<BaseModel, string> = {
   claude: "Cloud · Claude",
 };
 
-function modelLabel(m: Model, choices: ModelChoice[]): string {
+function modelLabel(m: Model, choices: ModelChoice[], dflt?: ScopeDefaultCredential | null): string {
+  if (m === DEFAULT_CHOICE) return deploymentDefaultLabel(dflt);
   if (!harnessName(m)) return MODEL_LABEL[m as BaseModel];
   const c = choices.find((x) => x.id === m);
   return `Local · ${c?.sub ?? harnessName(m)}`;
@@ -225,7 +236,8 @@ export function NewProjectWizard({
   const [repo, setRepo] = React.useState("");
   const [line, setLine] = React.useState(false);
   const [lineMade, setLineMade] = React.useState(false);
-  const [model, setModel] = React.useState<Model>("offline");
+  // `null` until the person picks: the preselect follows the scope default, which loads late.
+  const [picked, setModel] = React.useState<Model | null>(null);
   const [ollamaUrl, setOllamaUrl] = React.useState("http://host.docker.internal:11434");
   const [claudeKey, setClaudeKey] = React.useState("");
   // A local_harness credential's key IS the bridge token: the bridge refuses any call without it.
@@ -251,7 +263,7 @@ export function NewProjectWizard({
     setRepo("");
     setLine(false);
     setLineMade(false);
-    setModel("offline");
+    setModel(null);
     setOllamaUrl("http://host.docker.internal:11434");
     setClaudeKey("");
     setBridgeToken("");
@@ -276,12 +288,20 @@ export function NewProjectWizard({
   const repoOk = !repo.trim() || REMOTE_RE.test(repo.trim());
   // Detection is read only while the wizard is open; a failed read offers no harness (D1).
   const harnessOffer = useHarnessOffer(open);
-  const choices: ModelChoice[] = React.useMemo(() => [...MODELS, ...harnessChoices(harnessOffer.data)], [harnessOffer.data]);
+  // The scope default this project would inherit (GRPH-2119); a failed read offers none.
+  const scopeDefault = useScopeDefaultCredential(open);
+  const dflt = scopeDefault.data?.default ?? null;
+  const choices: ModelChoice[] = React.useMemo(() => {
+    const d = deploymentDefaultChoice(dflt);
+    return [...(d ? [d] : []), ...MODELS, ...harnessChoices(harnessOffer.data)];
+  }, [dflt, harnessOffer.data]);
+  const model: Model = picked ?? (dflt ? DEFAULT_CHOICE : "offline");
   const selectable = choices.filter((c) => !c.disabled).map((c) => c.id);
   // The server holds the bridge token from `gban`'s report (GRPH-2084): no paste needed.
   const tokenHeld = (m: Model) => harnessTokenHeld(harnessOffer.data, m);
   const modelOk =
     model === "offline" ||
+    model === DEFAULT_CHOICE ||
     (harnessName(model)
       ? selectable.includes(model) && (tokenHeld(model) || !!bridgeToken.trim())
       : model === "ollama"
@@ -329,7 +349,8 @@ export function NewProjectWizard({
       if (harnessName(model)) await storeLocalHarness(id, model, harnessOffer.data, bridgeToken);
       else if (model === "ollama") await saveModelCredential(id, "ollama", { base_url: normalizeAddress(ollamaUrl) });
       else if (model === "claude") await saveModelCredential(id, "anthropic", { api_key: claudeKey.trim() });
-      else await confirm.mutateAsync({ projectId: id, body: { decision: "offline" } });
+      // The deployment default needs no write and is not "offline": a project with no pointer inherits it.
+      else if (model !== DEFAULT_CHOICE) await confirm.mutateAsync({ projectId: id, body: { decision: "offline" } });
       await qc.invalidateQueries({ queryKey: keys.projects });
       setReady(true);
     } catch {
@@ -395,7 +416,7 @@ export function NewProjectWizard({
     ["ACCENT", accentSummary(ombre, accent, accent2, pattern), "identity", false],
     ["REPOSITORY", repo.trim() || "None yet", "repo", true],
     ["MAINTENANCE LINE", line ? `${T}-L1 · Maintenance` : "Not now", "line", line],
-    ["MODEL", modelLabel(model, choices), "model", false],
+    ["MODEL", modelLabel(model, choices, dflt), "model", false],
   ];
   const sentAccent2 = ombre ? accent2 : null;
   const fill = projectFill({ accent, accent2: sentAccent2, pattern });
@@ -594,7 +615,7 @@ export function NewProjectWizard({
               <div role="radiogroup" aria-label="Model" className="flex flex-col gap-2">
                 {choices.map((m) => {
                   const on = model === m.id;
-                  const reasonId = m.disabled ? `pw-model-why-${m.id.replace(/[^a-z0-9-]/gi, "-")}` : undefined;
+                  const reasonId = m.reason ? `pw-model-why-${m.id.replace(/[^a-z0-9-]/gi, "-")}` : undefined;
                   return (
                     <div
                       key={m.id}
@@ -634,7 +655,7 @@ export function NewProjectWizard({
                         <span />
                         <span className="text-[12px] leading-snug text-muted">{m.desc}</span>
                       </button>
-                      {m.disabled && (
+                      {!!m.reason && (
                         <p id={reasonId} className="flex flex-wrap items-center gap-1.5 pb-3 pl-[42px] pr-3.5 text-[11.5px] text-faint">
                           <span>{m.reason}</span>
                           {m.command && (

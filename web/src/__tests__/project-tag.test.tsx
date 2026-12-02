@@ -29,6 +29,7 @@ vi.mock("@/lib/queries", () => ({
   keys: { projects: ["projects"] },
   useConfirmSetup: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useHarnessOffer: () => ({ data: [] }),
+  useScopeDefaultCredential: () => ({ data: { default: null } }),
 }));
 
 function renderDialog() {
