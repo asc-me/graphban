@@ -129,22 +129,12 @@ def test_a_failure_leaves_the_account_unforwarded_for_the_next_pass(client, db):
 
 def test_without_credentials_rows_stay_unforwarded_and_intake_still_202(client, db,
                                                                          monkeypatch):
-    for k in ("registration_sheet_id", "registration_google_sa_json",
-              "registration_resend_api_key", "registration_resend_audience_id"):
-        monkeypatch.setattr(settings, k, "")
+    for k in intake_svc.FORWARDER_ENV:
+        monkeypatch.delenv(k, raising=False)
     assert client.post(URL, json=_event()).status_code == 202
     assert not intake_svc.forwarder_configured()
     assert intake_svc.forward_due(db) == {"forwarded": 0, "held": 0, "skipped": 1}
     assert len(_unforwarded(db)) == 1
-
-
-def test_no_forwarder_credential_has_a_default():
-    from app.config import Settings
-
-    fresh = Settings(_env_file=None)
-    for k in ("registration_sheet_id", "registration_google_sa_json",
-              "registration_resend_api_key", "registration_resend_audience_id"):
-        assert getattr(fresh, k) == ""
 
 
 def test_a_box_never_sends_a_forwarder_credential():
@@ -172,3 +162,16 @@ def test_resend_audience_add_resubscribes_and_remove_tolerates_gone():
     assert seen == [("POST", "/audiences/aud_1/contacts"),
                     ("PATCH", "/audiences/aud_1/contacts/lee@example.com"),
                     ("DELETE", "/audiences/aud_1/contacts/lee@example.com")]
+
+
+def test_forwarder_credentials_are_env_only_and_never_settings(monkeypatch):
+    """D6: no forwarder credential is a `Settings` field (so none has a default a box ships);
+    the forwarder reads them from the intake deployment's environment, all four or nothing."""
+    names = " ".join(type(settings).model_fields).lower()
+    for word in ("google", "resend", "sheet"):
+        assert word not in names
+    for k in intake_svc.FORWARDER_ENV:
+        monkeypatch.setenv(k, "x")
+    assert intake_svc.forwarder_configured()
+    monkeypatch.setenv("REGISTRATION_RESEND_API_KEY", "")
+    assert not intake_svc.forwarder_configured()

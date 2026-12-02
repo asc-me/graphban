@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from datetime import date as date_cls
@@ -41,7 +42,6 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.config import settings
 from app.models import RegistrationIntake, utcnow
 from app.services.registration import EVENTS, WIRE_FIELDS
 
@@ -165,7 +165,7 @@ def registrations_for_year(db: Session, year: int) -> list[RegistrationIntake]:
 #   - `updates_opt_in` / `updates_opt_out`: adds / removes the contact in the Resend
 #     product-updates audience, then writes `yes` / `no` into that account's sheet row's
 #     `product_updates` column;
-# then stamps `forwarded_at`. The credentials are settings set only on that deployment (D6);
+# then stamps `forwarded_at`. The credentials are env vars set only on that deployment (D6);
 # with any of them missing nothing is forwarded and rows stay NULL.
 #
 # Once-only: the sheet itself is the dedup key. Before appending, the pass reads the tab and
@@ -198,9 +198,20 @@ class Audience(Protocol):
     def remove(self, email: str) -> None: ...
 
 
+# The forwarder's credentials are read from the INTAKE deployment's environment, never from
+# `Settings` (D6): a box's config model has no field that could hold a Google or Resend secret.
+FORWARDER_ENV = ("REGISTRATION_SHEET_ID", "REGISTRATION_GOOGLE_SA_JSON",
+                 "REGISTRATION_RESEND_API_KEY", "REGISTRATION_RESEND_AUDIENCE_ID")
+
+
+def forwarder_credentials() -> dict[str, str] | None:
+    """The four forwarder values from the environment, or None unless every one is set."""
+    vals = {k: os.environ.get(k, "").strip() for k in FORWARDER_ENV}
+    return vals if all(vals.values()) else None
+
+
 def forwarder_configured() -> bool:
-    return all((settings.registration_sheet_id, settings.registration_google_sa_json,
-                settings.registration_resend_api_key, settings.registration_resend_audience_id))
+    return forwarder_credentials() is not None
 
 
 class GoogleSheet:
@@ -325,14 +336,15 @@ def forward_due(db: Session, *, sheet: Sheet | None = None, audience: Audience |
         return out
     client = None
     if sheet is None or audience is None:
-        if not forwarder_configured():
+        creds = forwarder_credentials()
+        if creds is None:
             out["skipped"] = len(rows)
             return out
         client = httpx.Client(timeout=_TIMEOUT)
-        sheet = sheet or GoogleSheet(settings.registration_sheet_id,
-                                     settings.registration_google_sa_json, client)
-        audience = audience or ResendAudience(settings.registration_resend_api_key,
-                                              settings.registration_resend_audience_id, client)
+        sheet = sheet or GoogleSheet(creds["REGISTRATION_SHEET_ID"],
+                                     creds["REGISTRATION_GOOGLE_SA_JSON"], client)
+        audience = audience or ResendAudience(creds["REGISTRATION_RESEND_API_KEY"],
+                                              creds["REGISTRATION_RESEND_AUDIENCE_ID"], client)
     tabs: dict[str, list[list[str]]] = {}  # this pass's read of each tab, kept current
     held: set[tuple[str, str]] = set()
 

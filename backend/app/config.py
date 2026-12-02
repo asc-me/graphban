@@ -316,15 +316,10 @@ class Settings(BaseSettings):
     registration_send_seconds: int = 60
 
     # Registration FORWARDER (GRPH-2115): runs only on the INTAKE deployment
-    # (feedback.asc-me.dev). It writes accepted `registration_intake` rows to the yearly
-    # Google Sheet and applies opt-in/opt-out to the Resend product-updates audience. Every
-    # credential here is empty by default and is set ONLY in that deployment's environment
-    # (D6) — a box never has them and never sends them. Until all four are set, rows stay
-    # `forwarded_at IS NULL` and the intake still answers 202.
-    registration_sheet_id: str = ""            # the spreadsheet id (from its URL)
-    registration_google_sa_json: str = ""      # service-account key JSON (secret)
-    registration_resend_api_key: str = ""      # Resend API key (secret)
-    registration_resend_audience_id: str = ""  # the product-updates audience id
+    # (feedback.asc-me.dev). Its sheet and audience credentials are deliberately NOT settings
+    # (D6): `registration_intake.forwarder_credentials()` reads them from that deployment's
+    # environment, so a box's config never carries a field for them. Until all four are set,
+    # rows stay `forwarded_at IS NULL` and the intake still answers 202.
     # How often the intake's leader forwards unforwarded rows. `0` stops the loop (the test
     # suite drives `registration_intake.forward_due`).
     registration_forward_seconds: int = 60
