@@ -6590,20 +6590,13 @@ def _compose_task(prd: Prd, body: str, clauses: list[str], context: str, gate_te
     return described
 
 
-#: The two reasons a piece can come back with no touchpoint, which are not the same
-#: absence: the graph had nothing to propose, or the caller's own list named nothing
-#: this piece could claim. Only the second one is actionable from the reply alone
-#: (GRPH-1910), so it says where the paths went and what to type instead.
+#: Why a piece comes back with no touchpoint: the graph had nothing to propose. A piece
+#: whose text names none of the caller's paths inherits them (GRPH-2123), so a caller's
+#: list never leaves a piece empty.
 _NO_TP_PROPOSED = (
     "no touchpoints: the code graph proposed none for this section, so the "
     "planner cannot cluster it and gbfleet cannot open its PR. Set "
     "`touchpoints` (files it changes) on the item."
-)
-_NO_TP_UNNAMED_BY_PIECE = (
-    "no touchpoints: none of the paths given for this section is named by this "
-    "piece, so nothing was copied onto it — `unassigned_touchpoints` on the "
-    "proposal names them. Give this piece its own with "
-    "`touchpoints={\"<section> \u2014 <piece heading>\": [...]}`."
 )
 
 
@@ -7623,13 +7616,18 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 # keyed to that piece. Copying all of it onto every piece is why the Bell
                 # child could edit the migration and the Server child the bell.
                 override = _piece_override(overrides, p["section"], heading)
-                unnamed_by_piece = False
                 inherited = False
                 if override is not None:
                     sub_tps = override
                 elif given:
                     sub_tps = _piece_given(f"{heading}\n{gbody}", given)
-                    unnamed_by_piece = not sub_tps
+                    # GRPH-2123. A piece whose text names none of the caller's paths
+                    # inherits the section's list, as it would the inferred one below
+                    # (GRPH-1906). Left empty, passing touchpoints made a piece worse
+                    # than passing none: no touchpoints means no PR.
+                    inherited = not sub_tps
+                    if inherited:
+                        sub_tps = list(given)
                 else:
                     sub_tps = [e["path"] for e in propose_touchpoints(
                         db, prd, f"{p['section']} {heading}", piece)]
@@ -7647,7 +7645,6 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 drafts.append({"heading": heading, "gbody": gbody, "own": own,
                                "acceptance": own + inline,
                                "tps": sub_tps, "inherited": inherited,
-                               "unnamed": unnamed_by_piece,
                                # A path of its own: resolved from its text, or typed for
                                # it. Borrowed from the section, or none, is not its own.
                                "own_tp": bool(sub_tps) and not inherited})
@@ -7710,8 +7707,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                         prd, piece, sub_clauses, context, gate_text, design_text),
                     "blocker": _piece_blocker(
                         prd.key, sub_no_clause, not sub_tps,
-                        gate["blocker"] if gate else "",
-                        _NO_TP_UNNAMED_BY_PIECE if d["unnamed"] else ""),
+                        gate["blocker"] if gate else ""),
                     # Piece text the remainder is built from. Stripped before the reply.
                     "_gbody": gbody,
                     "_own_clauses": sub_clauses,
@@ -7839,7 +7835,10 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             # never copied onto every piece, and filed on the split's remainder. Pieces with
             # no clause and no path of their own, carried as framing on every other piece.
             # Both null when the section was not split.
-            "unplaced_clauses": unplaced,
+            # GRPH-2123. A clause the remainder carries is placed, so it is not listed
+            # here too: this names only what no offered piece carries.
+            "unplaced_clauses": (None if unplaced is None else [
+                c for c in unplaced if not any(c in s["clauses"] for s in sub_items)]),
             "folded_pieces": folded,
             # Filing scratch, stripped before the reply. The remainder is built at create
             # time, once `splits` says which pieces were not named.
