@@ -2886,6 +2886,16 @@ export type ShellCounts = {
 };
 
 /** A deployment credential (PRD-25). `used_by` and `falling_back` are DERIVED server-side. */
+/** GET /platform/credentials/scope-default (GRPH-2119): the caller's own scope default chat
+ *  credential, for a model picker that runs before a project exists. Never carries the key. */
+export type ScopeDefaultCredential = {
+  id: string;
+  kind: string;
+  label: string;
+  model: string;
+  state: Credential["state"];
+};
+
 export type Credential = {
   id: string;
   kind: string;

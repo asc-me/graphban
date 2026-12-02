@@ -59,6 +59,8 @@ const srv = vi.hoisted(() => ({
   // GET /machines/harnesses: null = the read fails (GRPH-2096).
   harnesses: [] as unknown[] | null,
   credentials: [] as unknown[],
+  // GET /platform/credentials/scope-default (GRPH-2119).
+  scopeDefault: null as Record<string, unknown> | null,
 }));
 
 function harnessCredential(projectId: string, name: string) {
@@ -127,6 +129,7 @@ vi.mock("@/lib/api", () => ({
       return { id };
     }),
     credentials: vi.fn(async () => ({ credentials: srv.credentials })),
+    scopeDefaultCredential: vi.fn(async () => ({ default: srv.scopeDefault })),
     machineHarnesses: vi.fn(async () => {
       if (!srv.harnesses) throw new Error("503 machines down");
       return srv.harnesses;
@@ -222,6 +225,7 @@ beforeEach(() => {
   srv.extras = {};
   srv.harnesses = [];
   srv.credentials = [];
+  srv.scopeDefault = null;
 });
 
 // ── Trigger (D6) ─────────────────────────────────────────────────────────────────────
@@ -1326,5 +1330,58 @@ describe("② Model offers this computer's harnesses (GRPH-2096)", () => {
     await openModel(user);
     expect(screen.getAllByRole("radio")).toBeTruthy();
     expect(screen.queryByTestId("qs-harness-note")).not.toBeInTheDocument();
+  });
+});
+
+// ── ② Model offers the deployment default first (GRPH-2119) ────────────────────────
+
+describe("② Model offers the scope's default credential first (GRPH-2119)", () => {
+  async function openModel(user: ReturnType<typeof userEvent.setup>) {
+    srv.projects = [CORE];
+    srv.statuses = { 0: "done", 1: "done" };
+    renderFrame();
+    await enter(user, "model");
+    await screen.findByRole("heading", { name: "Pick a model" });
+  }
+  const modelRadios = () => within(screen.getByRole("group", { name: "Model" })).getAllByRole("radio") as HTMLInputElement[];
+
+  it("shows Deployment default first and checked, and Next records no offline decision and stores nothing", async () => {
+    srv.scopeDefault = { id: "cred_team", kind: "anthropic", label: "Team Claude", model: "claude-x", state: "valid" };
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.createCredential).mockClear();
+    vi.mocked(api.setProjectCredential).mockClear();
+    const user = userEvent.setup();
+    await openModel(user);
+    await waitFor(() => expect(modelRadios()).toHaveLength(4));
+    const first = modelRadios()[0];
+    expect(first.value).toBe("default");
+    expect(first).toBeChecked();
+    expect(screen.getByTestId("qs-model-default")).toHaveTextContent("Deployment default");
+    expect(screen.getByTestId("qs-model-default")).toHaveTextContent("Team Claude");
+    expect(screen.getByRole("radio", { name: /Offline/ })).not.toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Next →" }));
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Pick a model" })).not.toBeInTheDocument());
+    expect(srv.confirms).not.toContainEqual({ decision: "offline" });
+    expect(api.createCredential).not.toHaveBeenCalled();
+    expect(api.setProjectCredential).not.toHaveBeenCalled();
+  });
+
+  it("an unreachable default is still first and checked, with its state as the reason", async () => {
+    srv.scopeDefault = { id: "cred_down", kind: "anthropic", label: "", model: "claude-x", state: "unreachable" };
+    const user = userEvent.setup();
+    await openModel(user);
+    await waitFor(() => expect(modelRadios()).toHaveLength(4));
+    expect(modelRadios()[0]).toBeChecked();
+    expect(modelRadios()[0]).toBeEnabled();
+    expect(screen.getByTestId("qs-model-default")).toHaveTextContent("anthropic/claude-x");
+    expect(screen.getByTestId("qs-model-default")).toHaveTextContent("unreachable");
+  });
+
+  it("with no default, Offline is checked and the base three are all there is", async () => {
+    const user = userEvent.setup();
+    await openModel(user);
+    await waitFor(() => expect(modelRadios()).toHaveLength(3));
+    expect(screen.getByRole("radio", { name: /Offline/ })).toBeChecked();
+    expect(screen.queryByTestId("qs-model-default")).not.toBeInTheDocument();
   });
 });

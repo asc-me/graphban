@@ -7,12 +7,54 @@
  * - One installed but not signed in, or with its bridge down, is shown but not selectable,
  *   with the reason and the command that fixes it.
  * - With no offer (empty, or a failed read) there are no rows, and nothing preselects one.
+ *
+ * It also holds the "Deployment default" choice (GRPH-2119): when the caller's scope has a
+ * default chat credential, a project with no credential of its own resolves to it, so both
+ * Model steps show it FIRST and preselect it. Choosing it writes nothing — the project
+ * inherits. An unusable default is still shown and preselected (resolution still returns
+ * it), with its state as the reason.
  */
 import { api } from "@/lib/api";
-import { useHarnessOffer } from "@/lib/queries";
-import type { HarnessOffer } from "@/lib/types";
+import { useHarnessOffer, useScopeDefaultCredential } from "@/lib/queries";
+import type { HarnessOffer, ScopeDefaultCredential } from "@/lib/types";
 
-export { useHarnessOffer };
+export { useHarnessOffer, useScopeDefaultCredential };
+
+/** The choice id for "inherit the scope's default credential". */
+export const DEFAULT_CHOICE = "default";
+export type DefaultId = typeof DEFAULT_CHOICE;
+
+export type DefaultModelChoice = {
+  id: DefaultId;
+  title: string;
+  sub: string;
+  desc: string;
+  /** The default's state when it is not `valid` — shown, never used to hide or disable it. */
+  reason?: string;
+};
+
+/** How a scope default names itself: its label, else `kind/model`, else its kind. */
+export function defaultCredentialName(d: ScopeDefaultCredential): string {
+  if (d.label.trim()) return d.label.trim();
+  return d.model ? `${d.kind}/${d.model}` : d.kind;
+}
+
+/** The "Deployment default" choice, or null when the scope has no default. */
+export function deploymentDefaultChoice(d: ScopeDefaultCredential | null | undefined): DefaultModelChoice | null {
+  if (!d) return null;
+  return {
+    id: DEFAULT_CHOICE,
+    title: "Deployment default",
+    sub: defaultCredentialName(d),
+    desc: "What this deployment already uses. Nothing to store: the project inherits it.",
+    reason: d.state === "valid" ? undefined : d.state.replace(/_/g, " "),
+  };
+}
+
+/** The Review / summary label for the default choice. */
+export function deploymentDefaultLabel(d: ScopeDefaultCredential | null | undefined): string {
+  return d ? `Deployment default · ${defaultCredentialName(d)}` : "Deployment default";
+}
 
 export const HARNESS_PREFIX = "harness:";
 /** Where `gban harness install` stores the bridge token (`gban.harness.state_path`). */

@@ -137,6 +137,16 @@ export function useHarnessOffer(enabled = true) {
   return useQuery({ queryKey: ["machines", "harnesses"], queryFn: () => api.machineHarnesses(), enabled });
 }
 
+/** The caller's scope default chat credential (GRPH-2119), read by the wizard and Quick start
+ *  Model steps before a project exists. Under `credentials` so a credential write refreshes it. */
+export function useScopeDefaultCredential(enabled = true) {
+  return useQuery({
+    queryKey: ["credentials", "scope-default"],
+    queryFn: () => api.scopeDefaultCredential(),
+    enabled,
+  });
+}
+
 export function useRemoveMachine() {
   const qc = useQueryClient();
   return useMutation({

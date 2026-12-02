@@ -215,6 +215,26 @@ def list_credentials(project_id: str = "core", db: Session = Depends(get_db),
         db, platform_svc.scope_for(db, project_id))}
 
 
+@router.get("/credentials/scope-default")
+def scope_default(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """The caller's own scope default chat credential, for a picker that runs before a
+    project exists (GRPH-2119): `{"default": {id, kind, label, model, state} | null}`.
+
+    The scope is never named by the caller (see `list_credentials`). Self-hosted it is the
+    deployment; hosted it is the one org the caller belongs to — the org a new project of
+    theirs lands in. A caller in no org, or in several (who must name one at create time),
+    gets null: there is no single default to show.
+    """
+    if not settings.hosted_mode:
+        scope = ""
+    else:
+        orgs = authz.org_ids_for_user(db, user.id)
+        if len(orgs) != 1:
+            return {"default": None}
+        scope = orgs[0]
+    return {"default": platform_svc.scope_default_credential(db, scope)}
+
+
 class CredentialIn(BaseModel):
     kind: str
     label: str = ""
