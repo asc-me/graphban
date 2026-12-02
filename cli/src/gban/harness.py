@@ -715,6 +715,32 @@ def installed(kind: str = "", platform: str | None = None) -> bool:
         return False
 
 
+#: What the setup step and the wizard row say when no harness CLI is on this computer
+#: (GRPH-2120, GRPH-2125): one wording, so the terminal and the browser agree.
+NO_HARNESS = "No locally installed harness detected"
+#: How to add one after the install, in the summary beside NO_HARNESS.
+ADD_LATER = ("install Claude Code or Grok on this computer and sign in, then run "
+             "`gban harness install` (or `gban setup` again) — the server offers it from then on")
+#: The command that fixes a harness that is installed but not signed in. Taken from what
+#: each CLI says when it is signed out (fixtures/harness/*_not_signed_in.json).
+SIGN_IN = {"claude": "run `claude` and type `/login`",
+           "grok": "run `grok login` (`grok login --device-code` without a browser)"}
+
+
+def wait_healthy(port: int, token: str, timeout: float = 15.0, check=None,
+                 sleep=time.sleep, clock=time.monotonic) -> str:
+    """Poll `health` until the just-loaded service answers, or `timeout` passes. Returns the
+    last state. Only NOT_RUNNING is waited on: TAKEN and BAD_TOKEN will not change by
+    waiting."""
+    check = check or health
+    end = clock() + timeout
+    while True:
+        state = check(port, token)
+        if state != NOT_RUNNING or clock() >= end:
+            return state
+        sleep(0.5)
+
+
 # --------------------------------------------------------------------------- requests
 #
 # The request-handling half (GRPH-2053). `POST /v1/chat/completions` takes an

@@ -499,6 +499,11 @@ def cmd_setup(args) -> int:
         return EXIT_REFUSED
     lines, code, made = setup_mod.run(client, url, project, Path.cwd(), scope=args.scope,
                                       install=not args.no_install)
+    # The bridge before the report, so the report carries its token (GRPH-2125).
+    bridge = setup_mod.harness_step(url, install=not args.no_install)
+    lines += bridge
+    if any(l["status"] == doctor_mod.FAIL for l in bridge):
+        code = 1
     if not args.no_report:
         lines += machine_mod.send(url, project, lines)
     human = [doctor_mod.render(lines)]
@@ -529,7 +534,11 @@ def _setup_auto(args, url: str, client) -> int:
         print(f"{PROG}: matched no repository here. `{PROG} setup --project <id>` from inside "
               f"one names it directly.", file=sys.stderr)
         return EXIT_REFUSED
-    lines, worst, done = list(notes), 0, {}
+    # Once per machine, not per project, and before the reports so they carry its token.
+    bridge = setup_mod.harness_step(url, install=not args.no_install)
+    lines, worst, done = list(notes) + bridge, 0, {}
+    if any(l["status"] == doctor_mod.FAIL for l in bridge):
+        worst = 1
     for pid, repo in sorted(found.items()):
         lines.append(doctor_mod._line("match", doctor_mod.PASS, pid, str(repo)))
         got, code, made = setup_mod.run(client, url, pid, repo, scope=args.scope,
