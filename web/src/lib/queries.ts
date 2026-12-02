@@ -1373,6 +1373,15 @@ export function useMe() {
   return useQuery({ queryKey: keys.me, queryFn: api.me });
 }
 
+/** Agree to the current license (GRPH-2107). The caller hands the returned user to AuthContext. */
+export function useAcceptLicense() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.acceptLicense(),
+    onSuccess: (u) => qc.setQueryData(keys.me, u),
+  });
+}
+
 export function useProjects() {
   return useQuery({ queryKey: keys.projects, queryFn: () => api.projects() });
 }

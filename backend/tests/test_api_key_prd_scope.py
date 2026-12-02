@@ -315,7 +315,7 @@ def test_minting_with_an_unknown_prd_is_refused_and_mints_nothing(client, auth, 
 def test_minting_for_a_prd_the_user_cannot_see_is_404(client, auth, other_proj, db):
     """A second user cannot mint against the first user's PRD — the key would out-rank them."""
     foreign = _prd(client, auth, other_proj, "private")
-    r = client.post("/api/auth/register", json={
+    r = client.post("/api/auth/register", json={"accept_license": True,
         "name": "Eve", "email": "eve@example.com", "handle": "eve", "password": "pw-eve-12345"})
     assert r.status_code == 201, r.text
     eve = {"Authorization": f"Bearer {r.json()['access_token']}"}

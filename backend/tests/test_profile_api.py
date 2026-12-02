@@ -131,7 +131,7 @@ def test_handle_check_only_covers_my_orgs(client, tenants):  # noqa: F811
 
 def test_signup_duplicate_message_stays_generic(client, monkeypatch):
     monkeypatch.setattr(settings, "signup_mode", "open")
-    r = client.post("/api/auth/register", json={
+    r = client.post("/api/auth/register", json={"accept_license": True,
         "name": "X Y", "email": "alex@ascme-labs.com", "handle": "whoever-1",
         "password": "longenoughpw1"})
     assert r.status_code == 409

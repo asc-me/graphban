@@ -404,7 +404,7 @@ def test_unreadable_sibling_is_unread_project_never_tag_or_text(client, auth, db
     )
     other = client.post(
         "/api/auth/register",
-        json={"name": "Other User", "email": "other-pr2@example.com",
+        json={"accept_license": True, "name": "Other User", "email": "other-pr2@example.com",
               "handle": "otherpr2", "password": "pw123456"},
     )
     assert other.status_code == 201, other.text

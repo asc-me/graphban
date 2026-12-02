@@ -14,7 +14,8 @@ def _login(client):
 
 def _stranger(client):
     """A signed-in user who owns no project: not an instance admin."""
-    body = {"name": "Sam Rowe", "email": "sam@example.com", "handle": "samrowe", "password": "c0rrect-horse-battery"}
+    body = {"name": "Sam Rowe", "email": "sam@example.com", "handle": "samrowe", "password": "c0rrect-horse-battery",
+            "accept_license": True}
     r = client.post("/api/auth/register", json=body)
     assert r.status_code in (200, 201), r.text
     tok = client.post("/api/auth/login", json={"email": body["email"], "password": body["password"]}).json()["access_token"]

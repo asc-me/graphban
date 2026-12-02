@@ -59,7 +59,7 @@ def _login(client, email, password=SEED_PW):
 
 
 def _register(client, email, handle=None, **extra):
-    return client.post("/api/auth/register", json={
+    return client.post("/api/auth/register", json={"accept_license": True,
         "name": "Ann Example", "handle": handle or "u" + uuid.uuid4().hex[:8],
         "email": email, "password": "sup3rsecret", **extra,
     })

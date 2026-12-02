@@ -7,6 +7,7 @@ import { cn } from "@/lib/cn";
 import { api } from "@/lib/api";
 import { useConfig } from "@/lib/queries";
 
+import { LicenseCheckbox } from "./AcceptLicensePage";
 import { useAuth } from "./AuthContext";
 
 type Mode = "signin" | "signup";
@@ -24,6 +25,7 @@ export function LoginPage() {
   const [handle, setHandle] = React.useState("");
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
+  const [acceptLicense, setAcceptLicense] = React.useState(false);
   const [sent, setSent] = React.useState(false);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -48,7 +50,7 @@ export function LoginPage() {
     setError("");
     try {
       if (isSignup) {
-        await register(name.trim(), email.trim(), handle.trim(), password);
+        await register(name.trim(), email.trim(), handle.trim(), password, acceptLicense);
       } else {
         await login(email.trim(), password);
       }
@@ -169,6 +171,16 @@ export function LoginPage() {
               aria-invalid={authFailed || undefined}
             />
           </Field>
+
+          {isSignup && (
+            <LicenseCheckbox
+              checked={acceptLicense}
+              onChange={(v) => {
+                setAcceptLicense(v);
+                clearError();
+              }}
+            />
+          )}
 
           {error && (
             <p className="mb-4 text-[12px] text-st-blocked" role="alert">
@@ -297,6 +309,11 @@ export function messageFor(err: unknown, fallback: string): string {
   try {
     const detail = (JSON.parse(raw) as { detail?: unknown })?.detail;
     if (typeof detail === "string") return detail;
+    // A field-level refusal: `{detail: {field, code, message}}` (e.g. the license box, GRPH-2107).
+    if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+      const m = (detail as { message?: unknown }).message;
+      if (typeof m === "string" && m) return m;
+    }
     if (Array.isArray(detail)) {
       const msgs = detail
         .map((d) => (d && typeof d === "object" && typeof d.msg === "string" ? d.msg : ""))

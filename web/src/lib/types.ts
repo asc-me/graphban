@@ -42,6 +42,12 @@ export interface User {
   initials: string;
   /** `GET /auth/me` only. */
   api_keys?: { count: number; projects: string[] };
+  /** License acceptance (GRPH-2107), `GET /auth/me` only. `license_current: false` sends the
+   *  app to the accept screen; absent (an older server) is not treated as a refusal. */
+  license_version_accepted?: string | null;
+  license_accepted_at?: string | null;
+  license_version_current?: string;
+  license_current?: boolean;
 }
 
 /** `PATCH /auth/me` body: every field optional, all-or-nothing. */

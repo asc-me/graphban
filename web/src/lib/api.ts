@@ -347,13 +347,22 @@ export const api = {
     email: string,
     handle: string,
     password: string,
+    acceptLicense: boolean,
     inviteToken?: string,
   ): Promise<User> {
     const data = await request<{ access_token: string; refresh_token: string }>(
       "/auth/register",
       {
         method: "POST",
-        body: JSON.stringify({ name, email, handle, password, invite_token: inviteToken ?? null }),
+        body: JSON.stringify({
+          name,
+          email,
+          handle,
+          password,
+          invite_token: inviteToken ?? null,
+          // The server refuses a sign-up without it (422, GRPH-2107); the box is not the gate.
+          accept_license: acceptLicense,
+        }),
       },
       false,
     );
@@ -508,6 +517,8 @@ export const api = {
     request<{ keys_revoked: number; leases_released: number; reservations_released: number }>(
       "/fleet/end-wave", { method: "POST", body: JSON.stringify({ project_id: projectId, wave }) }),
   me: () => request<User>("/auth/me"),
+  /** Agree to the license version that ships now (GRPH-2107). Returns the updated user. */
+  acceptLicense: () => request<User>("/auth/me/license", { method: "POST" }),
   /** Every pending PRD-link request and open pair thread in the org (GRPH-P104 S5). */
   linkOversight: (orgId: string) =>
     request<LinkOversight>(`/orgs/${encodeURIComponent(orgId)}/link-oversight`),

@@ -125,7 +125,7 @@ describe("login page (GRPH-912)", () => {
     );
     expect(alert.textContent).not.toMatch(/value error|[{}\[\]]/i);
     await waitFor(() =>
-      expect(auth.register).toHaveBeenCalledWith("Ann", "ann@example.com", "ann", "correct-horse-1"),
+      expect(auth.register).toHaveBeenCalledWith("Ann", "ann@example.com", "ann", "correct-horse-1", false),
     );
   });
 

@@ -2,6 +2,7 @@ import { Navigate, Route, Routes, useLocation, useParams } from "react-router-do
 
 import { ConsoleRedirect } from "@/components/ConsoleRedirect";
 import { AppFrame, ShellBootSkeleton } from "@/components/shell/AppFrame";
+import { AcceptLicensePage } from "@/features/auth/AcceptLicensePage";
 import { useAuth } from "@/features/auth/AuthContext";
 import { LoginPage } from "@/features/auth/LoginPage";
 import { ResetPasswordPage } from "@/features/auth/ResetPasswordPage";
@@ -110,6 +111,16 @@ function AuthedApp() {
     return <ShellBootSkeleton />;
   }
   if (!user) return <LoginPage />;
+  // License acceptance (GRPH-2107): an account whose accepted version is not the one that
+  // ships now sees only the accept screen. `=== false`: an absent field is not a refusal.
+  if (user.license_current === false) {
+    return (
+      <Routes>
+        <Route path="/accept-license" element={<AcceptLicensePage />} />
+        <Route path="*" element={<Navigate to="/accept-license" replace />} />
+      </Routes>
+    );
+  }
   const hosted = config?.hosted_mode ?? false;
 
   return (

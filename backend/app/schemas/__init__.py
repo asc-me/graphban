@@ -67,6 +67,9 @@ class RegisterIn(BaseModel):
     # Hosted onboarding (AL-74b): a valid org-invite token lets a user sign up even
     # when open self-serve registration is closed, and auto-joins them to the org.
     invite_token: str | None = None
+    # "I agree to the license terms" (GRPH-2107). Defaults to False so an omitted box is
+    # refused by the router with a field-level 422, never a silent account.
+    accept_license: bool = False
 
     # A new account email must be able to receive mail (GRPH-2102). Input schemas only:
     # LoginIn and every *Out keep plain EmailStr so an existing account still signs in.
@@ -107,6 +110,12 @@ class UserOut(ORMModel):
 class MeOut(UserOut):
     """`GET /auth/me`: the profile plus a summary of the caller's API keys (GRPH-1788)."""
     api_keys: dict = {"count": 0, "projects": []}
+    # License acceptance (GRPH-2107): what this account agreed to, when, and what ships now.
+    # `license_current: false` sends the web app to the accept screen.
+    license_version_accepted: str | None = None
+    license_accepted_at: datetime | None = None
+    license_version_current: str = ""
+    license_current: bool = False
 
 
 class ProfileIn(BaseModel):
