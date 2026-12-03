@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from gban import codemap, codemap_service, config, doctor as doctor_mod, harness as harness_mod, machine as machine_mod, playbooks, rules as rules_mod, scan as scan_mod, setup as setup_mod, stackmap, swamp as swamp_mod
+from gban import codemap, codemap_service, config, doctor as doctor_mod, harness as harness_mod, machine as machine_mod, playbooks, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
 from gban.client import (EXIT_NO_SESSION, EXIT_NO_SUPERVISOR, EXIT_REFUSED, EXIT_UNREACHABLE,
                        Client, NoSession,
                        Refused, Unreachable, authenticated, login, pair_poll,
@@ -159,6 +159,26 @@ def _parser() -> argparse.ArgumentParser:
                             help=f"minute of each hour for the incremental refresh (default :{codemap_service.DEFAULT_HOURLY_MINUTE:02d})")
             sp.add_argument("--nightly-at", default=None, metavar="HH:MM",
                             help="local time of the full reconcile (default 03:00)")
+
+    srv = sub.add_parser(
+        "server", help="install a Graphban server on this computer",
+        description=("`install` checks Docker, git and GitHub, clones the release tag and "
+                     "verifies it against the tag's commit, deploys it with that clone's "
+                     "`deploy.sh --local` into a compose directory like ubuntu-srv's, generates "
+                     "the deployment secrets (never printed), publishes the ports on 127.0.0.1, "
+                     "installs the compose update helper, opens the web app for your first "
+                     "account, then runs `gban setup` and the harness bridge step. Running it "
+                     "again repairs or reports; it never upgrades, resets data or rewrites the "
+                     "env file."))
+    srv_do = srv.add_subparsers(dest="server_act", required=True)
+    srv_install = srv_do.add_parser("install", help="install, start and sign in a local server")
+    srv_install.add_argument("--version", default="", dest="release",
+                             help="a published release (default: the latest)")
+    srv_install.add_argument("--lan", action="store_true",
+                             help="listen on all interfaces, reachable from your local network "
+                                  "(default: this computer only)")
+    srv_install.add_argument("--web-port", type=int, default=server_mod.DEFAULT_WEB_PORT)
+    srv_install.add_argument("--api-port", type=int, default=server_mod.DEFAULT_API_PORT)
 
     hcmd = sub.add_parser(
         "harness", help="the host-side bridge that lets the server use a local harness",
@@ -1117,6 +1137,23 @@ def cmd_harness(args) -> int:
         return EXIT_REFUSED
 
 
+def cmd_server(args) -> int:
+    """`server install` (GRPH-P110). Installs only on this computer; never a remote host."""
+    opts = server_mod.Options(version=args.release, lan=args.lan, web_port=args.web_port,
+                              api_port=args.api_port)
+    say = (lambda text: print(f"{PROG}: {text}", file=sys.stderr))
+    try:
+        res = server_mod.install(opts, say=say)
+    except server_mod.Stop as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return exc.code
+    _out({"ok": res.code == 0, "version": res.version, "url": res.web_url, "root": res.root,
+          "bind": res.bind, "lan": opts.lan, "web_port": res.web_port,
+          "api_port": res.api_port, "helper": res.helper, "lines": res.lines},
+         server_mod.summary(res, opts), args.as_json)
+    return res.code
+
+
 def cmd_update(args) -> int:
     return 0  # the poll itself runs in main(), forced for this verb
 
@@ -1124,12 +1161,12 @@ def cmd_update(args) -> int:
 COMMANDS = {"update": cmd_update, "login": cmd_login, "logout": cmd_logout, "whoami": cmd_whoami,
             "doctor": cmd_doctor, "setup": cmd_setup, "fleet": cmd_fleet, "seats": cmd_seats,
             "agents": cmd_agents, "keys": cmd_keys, "swamp": cmd_swamp, "stack": cmd_stack, "code": cmd_code, "scan": cmd_scan,
-            "rules": cmd_rules, "harness": cmd_harness}
+            "rules": cmd_rules, "harness": cmd_harness, "server": cmd_server}
 
 
 def _poll(args) -> None:
     """The hourly poll every command rides. Never fails the command itself."""
-    if args.command in ("logout", "harness"):
+    if args.command in ("logout", "harness", "server"):
         # `harness serve` runs under a service: it must not rewrite agent files on a start.
         return
     url = config.resolve(args.server, config.URL_ENV, "url")
