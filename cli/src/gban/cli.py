@@ -161,7 +161,7 @@ def _parser() -> argparse.ArgumentParser:
                             help="local time of the full reconcile (default 03:00)")
 
     srv = sub.add_parser(
-        "server", help="install a Graphban server on this computer",
+        "server", help="install and manage a Graphban server on this computer",
         description=("`install` checks Docker, git and GitHub, clones the release tag and "
                      "verifies it against the tag's commit, deploys it with that clone's "
                      "`deploy.sh --local` into a compose directory like ubuntu-srv's, generates "
@@ -179,6 +179,18 @@ def _parser() -> argparse.ArgumentParser:
                                   "(default: this computer only)")
     srv_install.add_argument("--web-port", type=int, default=server_mod.DEFAULT_WEB_PORT)
     srv_install.add_argument("--api-port", type=int, default=server_mod.DEFAULT_API_PORT)
+    srv_do.add_parser("status", help="containers, health, version, directories, bind address "
+                                     "and ports (from the env file), update helper, bridge")
+    srv_do.add_parser("stop", help="stop the stack (data and env file untouched)")
+    srv_do.add_parser("start", help="start the stack; re-checks the env file's ports first")
+    srv_un = srv_do.add_parser(
+        "uninstall", help="remove the stack, the update helper and the bridge service; keeps "
+                          "the data volume and the env file unless --delete-data")
+    srv_un.add_argument("--delete-data", action="store_true",
+                        help="also delete the database volume, the env file and the install "
+                             "directory (asks first)")
+    srv_un.add_argument("--yes", action="store_true",
+                        help="answer yes to the --delete-data question (for scripts)")
 
     hcmd = sub.add_parser(
         "harness", help="the host-side bridge that lets the server use a local harness",
@@ -1137,8 +1149,60 @@ def cmd_harness(args) -> int:
         return EXIT_REFUSED
 
 
+def _confirm_delete(args) -> bool:
+    if args.yes:
+        return True
+    if not sys.stdin.isatty():
+        print(f"{PROG}: --delete-data deletes the database; pass --yes to confirm without a "
+              "terminal", file=sys.stderr)
+        return False
+    print(f"{PROG}: --delete-data deletes the database volume {server_mod.VOLUME}, the env file "
+          f"(its password) and {server_mod.root()}. This cannot be undone.", file=sys.stderr)
+    try:
+        answer = input("     type `delete` to confirm: ")
+    except EOFError:
+        return False
+    return answer.strip() == "delete"
+
+
+def cmd_server_lifecycle(args) -> int:
+    """`server status / stop / start / uninstall` (GRPH-2126)."""
+    say = (lambda text: print(f"{PROG}: {text}", file=sys.stderr))
+    act = args.server_act
+    try:
+        if act == "status":
+            st = server_mod.status()
+            _out(st, server_mod.render_status(st), args.as_json)
+            return 0 if st["healthy"] else 1
+        if act == "stop":
+            server_mod.stop()
+            _out({"stopped": True}, f"{PROG}: stopped (data and env file untouched)", args.as_json)
+            return 0
+        if act == "start":
+            got = server_mod.start(say=say)
+            _out({"started": True, **got}, f"{PROG}: running at {got['url']} "
+                 f"(web {got['web']}, API {got['api']})", args.as_json)
+            return 0
+        got = server_mod.uninstall(delete_data=args.delete_data,
+                                   confirm=lambda: _confirm_delete(args))
+    except server_mod.Stop as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return exc.code
+    human = f"{PROG}: removed the stack" + "".join(f"\n     removed {r}" for r in got["removed"])
+    if got["data_kept"]:
+        human += (f"\n     kept the data volume {got['volume']} and the env file {got['env_file']}"
+                  " — `gban server install` reuses them; `gban server uninstall --delete-data` "
+                  "for a fresh start")
+    else:
+        human += "\n     deleted the data volume and the env file"
+    _out(got, human, args.as_json)
+    return 0
+
+
 def cmd_server(args) -> int:
     """`server install` (GRPH-P110). Installs only on this computer; never a remote host."""
+    if args.server_act != "install":
+        return cmd_server_lifecycle(args)
     opts = server_mod.Options(version=args.release, lan=args.lan, web_port=args.web_port,
                               api_port=args.api_port)
     say = (lambda text: print(f"{PROG}: {text}", file=sys.stderr))

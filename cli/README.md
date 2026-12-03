@@ -134,6 +134,21 @@ cloning anything (there is no offline install). macOS and Linux only. It:
 Running it again is safe: an existing install is started (repair), not re-cloned, upgraded
 or re-keyed. Upgrades go through Settings → This box → Updates.
 
+```bash
+gban server status               # containers, health, version, directories, bind:port, helper, bridge
+gban server stop                 # stop the stack; data and env file untouched
+gban server start                # re-adds a missing WEB_PORT/API_PORT, re-checks the ports, starts
+gban server uninstall            # removes the stack, the update helper and the bridge service
+gban server uninstall --delete-data   # …and the database volume and env file (asks first)
+```
+
+`status` reads the ports from the env file only and prints each with its bind address
+(`127.0.0.1:8080`, or `0.0.0.0:8080` after `--lan`). `start` treats a port held by this
+install's own containers as free; anything else holding it is "Port taken", naming the holder.
+`uninstall` keeps the data volume **and** the env file (the database password lives there),
+so a later `gban server install` reuses both and says so; `--delete-data` asks first
+(`--yes` answers for a script) and then removes them too.
+
 ## Enabling delegation on a project
 
 ```bash

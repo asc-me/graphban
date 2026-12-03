@@ -708,3 +708,193 @@ def summary(res: Result, opts: Options) -> str:
     for line in harness:
         out.append(f"     {line['name']}: {line['status']} — {line['detail']}")
     return "\n".join(out)
+
+
+# ---- lifecycle: status / stop / start / uninstall (GRPH-2126) ----------------------------------
+
+
+def _require_install(home: Path) -> Path:
+    """The env file is what an install is. Without it there is nothing to start or read."""
+    env = env_path(home)
+    if not env.is_file():
+        raise Stop(f"no Graphban installed by gban here ({env} does not exist). "
+                   "Run `gban server install`.", code=1)
+    return env
+
+
+def installed_bind(home: Path) -> str:
+    """The bind address the last install wrote into gban's override: all interfaces only
+    with `--lan`, else this computer. An unreadable override reads as the default."""
+    try:
+        text = (home / OVERRIDE).read_text(encoding="utf-8")
+    except OSError:
+        return bind_host(False)
+    return bind_host("\"0.0.0.0:" in text)  # nosec B104 - reading the override, not binding
+
+
+def ensure_ports(home: Path) -> list[str]:
+    """Append a missing WEB_PORT / API_PORT with its default (owner, 2026-12-03). Nothing else
+    in the env file changes — not even a missing secret; that is `install`'s repair."""
+    path = _require_install(home)
+    have = read_env(path)
+    missing = [(k, v) for k, v in (("WEB_PORT", DEFAULT_WEB_PORT), ("API_PORT", DEFAULT_API_PORT))
+               if k not in have]
+    if missing:
+        text = path.read_text(encoding="utf-8")
+        with path.open("a", encoding="utf-8") as fh:
+            if text and not text.endswith("\n"):
+                fh.write("\n")
+            fh.write("".join(f"{k}={v}\n" for k, v in missing))
+    return [k for k, _ in missing]
+
+
+def containers(home: Path) -> list[dict]:
+    """`docker compose ps` for this install's project: name, service, state, health."""
+    got = _run(compose_argv(home, "ps", "-a", "--format", "json"))
+    rows: list[dict] = []
+    if got.returncode != 0:
+        return rows
+    for raw in (got.stdout or "").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            continue
+        for row in parsed if isinstance(parsed, list) else [parsed]:
+            if isinstance(row, dict):
+                rows.append({"name": row.get("Name", ""), "service": row.get("Service", ""),
+                             "state": row.get("State", ""), "health": row.get("Health", "")})
+    return rows
+
+
+def helper_state(home: Path) -> str:
+    kind = helper_kind()
+    unit = helper_unit_path(kind)
+    if not unit.exists():
+        return "not installed — Settings → Updates cannot install; `gban server install` adds it"
+    if kind == "launchd":
+        code, _ = _svc_run(["launchctl", "print", f"{harness_mod._gui_domain()}/{HELPER_LABEL}"])
+    else:
+        code, _ = _svc_run(["systemctl", "--user", "is-active", "--quiet", HELPER_UNIT])
+    if code != 0:
+        return f"installed ({unit}) but not running"
+    if not _socket_ready(socket_path(home)):
+        return f"running ({unit}) but its socket {socket_path(home)} is missing"
+    return f"running ({unit})"
+
+
+def _bridge_kind() -> str:
+    return "launchd" if _platform() == "darwin" else "systemd"
+
+
+def bridge_state() -> str:
+    kind = _bridge_kind()
+    if not harness_mod.unit_path(kind).exists():
+        return "not installed"
+    code, _ = (_svc_run(["launchctl", "print", f"{harness_mod._gui_domain()}/{harness_mod.LABEL}"])
+               if kind == "launchd" else
+               _svc_run(["systemctl", "--user", "is-active", "--quiet", harness_mod.UNIT]))
+    return (f"running ({harness_mod.unit_path(kind)})" if code == 0 else
+            f"installed ({harness_mod.unit_path(kind)}) but not running")
+
+
+def status() -> dict:
+    """Everything `gban server status` prints. Ports come from the env file only."""
+    home = root()
+    env = _require_install(home)
+    web, api = env_ports(env)
+    bind = installed_bind(home)
+    return {"root": str(home), "version": installed_version(home),
+            "compose_dir": str(compose_dir(home)), "source_dir": str(src_dir(home)),
+            "env_file": str(env), "bind": bind,
+            "web": f"{bind}:{web}", "api": f"{bind}:{api}", "web_port": web, "api_port": api,
+            "url": f"http://localhost:{web}",
+            "healthy": _healthy(f"http://127.0.0.1:{api}/health"),
+            "containers": containers(home), "helper": helper_state(home),
+            "bridge": bridge_state()}
+
+
+def render_status(st: dict) -> str:
+    out = [f"gban: Graphban {st['version']} — {'healthy' if st['healthy'] else 'NOT healthy'} "
+           f"at {st['url']}",
+           f"     compose directory {st['compose_dir']}",
+           f"     source directory  {st['source_dir']}",
+           f"     web {st['web']}, API {st['api']}"
+           + (" — reachable from your local network" if st["bind"] == "0.0.0.0"  # nosec B104
+              else " — this computer only"),
+           f"     update helper: {st['helper']}",
+           f"     harness bridge: {st['bridge']}"]
+    if not st["containers"]:
+        out.append("     containers: none (stopped and removed, or never started) — "
+                   "`gban server start`")
+    for c in st["containers"]:
+        out.append(f"     container {c['service'] or c['name']}: {c['state']}"
+                   + (f" ({c['health']})" if c["health"] else ""))
+    return "\n".join(out)
+
+
+def stop() -> None:
+    home = root()
+    _require_install(home)
+    got = _run(compose_argv(home, "stop"))
+    if got.returncode != 0:
+        raise Stop(f"`docker compose stop` failed:\n{_tail(got)}", code=1)
+
+
+def start(say=lambda text: None) -> dict:
+    """Start the installed stack. Re-adds a missing port, re-checks both against the machine
+    (this install's own containers count as free), then waits for `/health`."""
+    home = root()
+    env = _require_install(home)
+    added = ensure_ports(home)
+    if added:
+        say(f"added {', '.join(added)} with the default into {env}")
+    web, api = env_ports(env)
+    bind = installed_bind(home)
+    check_ports(web, api, bind != "127.0.0.1")
+    start_stack(home)
+    if not wait_health(api):
+        raise Stop("the stack did not become healthy. It is left in place: `gban server "
+                   f"status`, and `{' '.join(compose_argv(home, 'logs'))}`", code=1)
+    return {"url": f"http://localhost:{web}", "web": f"{bind}:{web}", "api": f"{bind}:{api}"}
+
+
+def remove_helper() -> list[str]:
+    kind = helper_kind()
+    unit = helper_unit_path(kind)
+    if kind == "launchd":
+        _svc_run(["launchctl", "bootout", f"{harness_mod._gui_domain()}/{HELPER_LABEL}"])
+    else:
+        _svc_run(["systemctl", "--user", "disable", "--now", HELPER_UNIT])
+    removed = []
+    if unit.exists():
+        unit.unlink()
+        removed.append(str(unit))
+    if kind == "systemd":
+        _svc_run(["systemctl", "--user", "daemon-reload"])
+    return removed
+
+
+def uninstall(delete_data: bool = False, confirm=lambda: False) -> dict:
+    """Stop and remove the stack, the update-helper service and the bridge service. The data
+    volume and the env file (the database password lives there) stay unless `delete_data`,
+    and `confirm()` must say yes first. A refused confirmation removes nothing."""
+    home = root()
+    env = env_path(home)
+    if delete_data and not confirm():
+        raise Stop("not confirmed; nothing was removed", code=1)
+    if env.is_file():
+        got = _run(compose_argv(home, "down", "--remove-orphans", *(["-v"] if delete_data else [])))
+        if got.returncode != 0:
+            raise Stop(f"`docker compose down` failed:\n{_tail(got)}", code=1)
+    removed = remove_helper()
+    removed += harness_mod.uninstall(kind=_bridge_kind(), run=_svc_run)
+    if delete_data:
+        _run(["docker", "volume", "rm", "-f", VOLUME])
+        if home.exists():
+            shutil.rmtree(home)
+            removed.append(str(home))
+    return {"removed": removed, "data_kept": not delete_data,
+            "env_file": "" if delete_data else str(env), "volume": "" if delete_data else VOLUME}
