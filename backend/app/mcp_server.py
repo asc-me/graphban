@@ -4592,6 +4592,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             # fix. A stalled agent's move is to SAY so, not to unblock itself.
             "answers_since_progress": stalled["answers_since_progress"],
             "stalled": stalled["stalled"],
+            # Which dimension, and the questions it last asked (GRPH-2131), so a planner
+            # can put them in front of the owner instead of a bare count.
+            "stalled_dimension": stalled["dimension"],
+            "stalled_questions": stalled["questions"],
         }
     if name == "grill_prd":
         prd = prd_svc.get_prd(db, args["prd_id"])
