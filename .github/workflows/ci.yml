@@ -364,10 +364,13 @@ jobs:
       - run: uv pip install . -c "$RUNNER_TEMP/lock-constraints.txt"
       - name: The installed wheel's packages equal uv.lock
         run: .venv/bin/python scripts/lock_constraints.py check uv.lock --strict
+      # Both checks below run from a fresh empty directory, never /tmp: a script on stdin puts
+      # the cwd first on sys.path, and a stray /tmp/app.py on a runner shadowed the installed
+      # wheel ("'app' is not a package", GRPH-2132). An empty dir leaves site-packages' `app`.
       - name: The installed wheel ships the refusal coverage
         run: |
           rm app/data/refusal_coverage.json
-          cd /tmp && "$GITHUB_WORKSPACE/backend/.venv/bin/python" - <<'EOF'
+          cd "$(mktemp -d)" && "$GITHUB_WORKSPACE/backend/.venv/bin/python" - <<'EOF'
           import os
           from app.services import rules
           got = rules.refusal_coverage()
@@ -380,7 +383,7 @@ jobs:
           rm app/data/gban_skills.json
           want=$(python3 -c "import tomllib; print(tomllib.load(open('../cli/pyproject.toml','rb'))['project']['version'])")
           n=$(find ../cli/src/gban/skills -mindepth 1 -maxdepth 1 -type d | wc -l)
-          cd /tmp && WANT="$want" WANT_N="$n" "$GITHUB_WORKSPACE/backend/.venv/bin/python" - <<'EOF'
+          cd "$(mktemp -d)" && WANT="$want" WANT_N="$n" "$GITHUB_WORKSPACE/backend/.venv/bin/python" - <<'EOF'
           import os
           from app.services import rules
           got = rules.shipped_skills()
