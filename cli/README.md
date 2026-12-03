@@ -102,26 +102,37 @@ gban server install --lan        # also reachable from your local network
 gban server install --version 2026.12.8 --web-port 9080 --api-port 9000
 ```
 
-One command from `gban` to a running local Graphban (GRPH-P110). Docker with the Compose
-plugin is a prerequisite; without it the command stops before downloading anything. It:
+One command from `gban` to a running local Graphban (GRPH-P110). It builds a compose box
+exactly like ubuntu-srv, so Settings → This box → Updates works on it. Docker with the Compose
+plugin, `git` and GitHub are prerequisites; without any of them the command stops before
+cloning anything (there is no offline install). macOS and Linux only. It:
 
-1. checks Docker, Compose, and that the web and API ports are free;
-2. downloads the release asset `graphban-<version>.tar.gz` and verifies its published sha256
-   before unpacking — never a git clone — into `~/.graphban/server/current`
-   (`$GBAN_SERVER_HOME` moves it);
-3. generates `JWT_SECRET`, `SECRET_ENCRYPTION_KEY` and `POSTGRES_PASSWORD` into
-   `~/.graphban/server/.env` at mode 600. They are never printed, and the file is **never
-   rewritten**: a re-run only appends a generated secret that is missing. `gban` hands it to
-   Compose with `--env-file`, so there is nothing to source;
-4. starts the stack with the web and API ports on `127.0.0.1` (all interfaces only with
-   `--lan`; the database port is not published) and waits for `/health`;
-5. opens the web app so you create your account there, then waits up to 15 minutes for the
-   pairing code it prints to be approved in the quick-start dialog;
-6. runs `gban setup` and the harness bridge step against the new server, and prints the URL,
-   version, data directory, bind address and each harness's state.
+1. checks Docker, Compose, `git`, GitHub, and that the web and API ports are free;
+2. resolves the release (the latest, or `--version`) and reads the tag's commit from the
+   GitHub API;
+3. clones `https://github.com/asc-me/graphban.git` at that tag into
+   `~/.graphban/server/src` (`$GBAN_SERVER_HOME` moves the whole tree) and checks HEAD is the
+   tag's commit — a mismatch removes the clone and installs nothing;
+4. deploys with that clone's `scripts/deploy.sh --local` into `~/.graphban/server/compose`
+   (ubuntu-srv's `~/agentledger`; the clone is its `~/graphban-src`);
+5. writes `compose/.env` at mode 600: generated `JWT_SECRET`, `SECRET_ENCRYPTION_KEY` and
+   `POSTGRES_PASSWORD` (never printed), `WEB_PORT` / `API_PORT` (ports live only here),
+   `GRAPHBAN_APPLY_DIR`, and `COMPOSE_FILE` / `COMPOSE_PROJECT_NAME` so the helper's own
+   deploys build the same stack. It is **never rewritten**: a re-run only appends a missing
+   generated secret or port. `gban` hands it to Compose with `--env-file`;
+6. publishes the web and API ports on `127.0.0.1` (all interfaces only with `--lan`; the
+   database port is not published) through `~/.graphban/server/gban-compose.yml`, and waits
+   for `/health`;
+7. installs the compose update helper (`scripts/graphban_compose_host.py`) as a systemd user
+   unit on Linux or a launchd LaunchAgent on macOS, on an owner-only socket in
+   `~/.graphban/server/apply`;
+8. prints the sign-up URL and tries to open a browser (no browser, e.g. over SSH, is normal),
+   then waits up to 15 minutes for the pairing code it prints to be approved;
+9. runs `gban setup` and the harness bridge step against the new server, and prints the
+   version, directories, bind address and ports, update-helper state and each harness.
 
-Running it again is safe: an existing install is started (repair), not re-downloaded,
-upgraded or re-keyed. Upgrades go through Settings → This box → Updates.
+Running it again is safe: an existing install is started (repair), not re-cloned, upgraded
+or re-keyed. Upgrades go through Settings → This box → Updates.
 
 ## Enabling delegation on a project
 

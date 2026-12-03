@@ -1,36 +1,42 @@
 """`gban server install` — one command from `gban` to a running local Graphban (GRPH-P110).
 
-Checks Docker, downloads the published release asset and verifies its checksum, unpacks it
-into a `gban`-owned directory (`<root>/current`, the layout the box updater swaps), generates
-the deployment secrets into `<root>/.env` at mode 600, starts the stack bound to this computer
-only, waits for `/health`, opens the web app for the first sign-up, waits for the browser
-pairing approval, then runs `gban setup` and the harness bridge step against the new server.
+The box it builds is a compose box exactly like ubuntu-srv (owner, 2026-12-02):
+
+- `<root>/src` is a git clone of the public repo at the release tag — ubuntu-srv's
+  `~/graphban-src`. Its HEAD is checked against the tag's commit read from the GitHub API
+  before anything runs from it; a mismatch removes the clone and stops.
+- `<root>/compose` is the compose directory `deploy.sh --local` syncs the tag into and builds —
+  ubuntu-srv's `~/agentledger`. Its `.env` is the env file, and the only place ports live.
+- `<root>/apply/apply.sock` is the compose update helper's socket
+  (`scripts/graphban_compose_host.py`, run as a systemd user unit or a launchd LaunchAgent),
+  so Settings → This box → Updates → Install works with no new updater code.
 
 Three rules hold throughout:
 
 - **No default secret, and no secret printed.** The env file is created once, at mode 600,
   with random values. Nothing here writes a secret to stdout or stderr.
 - **The env file is never rewritten once it exists.** A re-run only APPENDS a generated secret
-  that is missing; every other byte, including the person's own edits, stays as it was.
+  that is missing, or a missing `WEB_PORT` / `API_PORT` with its default; every other byte,
+  including the person's own edits, stays as it was.
 - **This computer only.** The web and API ports are published on 127.0.0.1 unless `--lan` is
   given; the database port is not published at all. The command never reaches another host.
 
-The compose override that carries the bind is `gban`'s own file and is rewritten on every
-run; the person's settings belong in the env file, which `gban` passes to Compose itself
-(`--env-file`), so nobody has to source it.
+The bind lives in `<root>/gban-compose.yml`, gban's own override, written on every run and kept
+OUTSIDE the compose directory: `deploy.sh` syncs that directory with `--delete`. The env file
+names it in `COMPOSE_FILE` (and the project in `COMPOSE_PROJECT_NAME`), so the helper's
+`deploy.sh` run on an update builds the same project with the same bind as `gban` does.
 """
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import os
+import plistlib
 import secrets as secrets_mod
 import shutil
 import socket
-import subprocess
-import tarfile
-import tempfile
+import subprocess  # nosec B404 - fixed argv, no shell
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -38,25 +44,36 @@ import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from gban import config, doctor as doctor_mod, machine as machine_mod, setup as setup_mod
+from gban import config, doctor as doctor_mod, harness as harness_mod, machine as machine_mod, setup as setup_mod
 from gban.client import NoSession, Refused, Unreachable, authenticated, pair_poll, pair_start
 from gban.doctor import UNKNOWN, _line
 
 ROOT_ENV = "GBAN_SERVER_HOME"
 REPO = "asc-me/graphban"
-LATEST_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
-TAG_URL = f"https://api.github.com/repos/{REPO}/releases/tags/{{tag}}"
+REPO_URL = f"https://github.com/{REPO}.git"
+API = f"https://api.github.com/repos/{REPO}"
+LATEST_URL = f"{API}/releases/latest"
+TAG_URL = f"{API}/releases/tags/{{tag}}"
+COMMIT_URL = f"{API}/commits/{{tag}}"
 #: The Compose project name. Not the repo's `agentledger`, so a developer's checkout stack on
 #: the same laptop is never the one this command starts, stops or reads.
 PROJECT = "graphban-local"
+#: The Postgres volume: `<project>_<the compose file's frozen volume key>`.
+VOLUME = f"{PROJECT}_agentledger_pgdata"
 DEFAULT_WEB_PORT = 8080
 DEFAULT_API_PORT = 8000
-HTTPS_PORT = 8443
-HEALTH_TIMEOUT = 600.0  # the first `up` builds the images
+HEALTH_TIMEOUT = 600.0  # a first deploy builds the images
 PAIR_TIMEOUT = 15 * 60.0  # owner, 2026-12-02
+HELPER_WAIT = 10.0
 DOCKER_URL = "https://docs.docker.com/get-docker/"
+GIT_URL = "https://git-scm.com/downloads"
 OVERRIDE = "gban-compose.yml"
+INSTALLED = ".installed"  # written once the stack has been healthy
 SECRET_NAMES = ("JWT_SECRET", "SECRET_ENCRYPTION_KEY", "POSTGRES_PASSWORD")
+HELPER_LABEL = "dev.graphban.compose-host"
+HELPER_UNIT = "graphban-compose-host.service"
+REUSING = ("Reusing data from a previous install (use `gban server uninstall --delete-data` "
+           "for a fresh start)")
 
 
 class Stop(Exception):
@@ -83,13 +100,39 @@ class Result:
     version: str = ""
     root: str = ""
     bind: str = ""
+    web_port: int = DEFAULT_WEB_PORT
+    api_port: int = DEFAULT_API_PORT
+    helper: str = ""
 
 
-# ---- seams the tests replace ------------------------------------------------------------------
+# ---- layout -----------------------------------------------------------------------------------
 
 
 def root() -> Path:
     return Path(os.environ.get(ROOT_ENV) or (config.home() / "server"))
+
+
+def src_dir(home: Path) -> Path:
+    return home / "src"
+
+
+def compose_dir(home: Path) -> Path:
+    return home / "compose"
+
+
+def env_path(home: Path) -> Path:
+    return compose_dir(home) / ".env"
+
+
+def apply_dir(home: Path) -> Path:
+    return home / "apply"
+
+
+def socket_path(home: Path) -> Path:
+    return apply_dir(home) / "apply.sock"
+
+
+# ---- seams the tests replace ------------------------------------------------------------------
 
 
 def _which(name: str) -> str | None:
@@ -97,25 +140,24 @@ def _which(name: str) -> str | None:
 
 
 def _run(argv: list[str], **kw) -> subprocess.CompletedProcess:
-    return subprocess.run(argv, capture_output=True, text=True, **kw)
+    return subprocess.run(argv, capture_output=True, text=True, check=False, **kw)  # nosec B603
 
 
 def _fetch_json(url: str) -> dict:
+    """GitHub's API, https only (bandit B310: no file:// or custom scheme can reach urlopen)."""
+    if not url.startswith("https://api.github.com/"):
+        raise ValueError(f"refusing to fetch {url!r}: only the GitHub API over https")
     req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
                                                "User-Agent": "gban"})
-    with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 - fixed https URL
+    with urllib.request.urlopen(req, timeout=30) as resp:  # nosec B310 - https only, checked above
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _download(url: str, dest: Path) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": "gban"})
-    with urllib.request.urlopen(req, timeout=300) as resp, dest.open("wb") as out:  # noqa: S310
-        shutil.copyfileobj(resp, out)
-
-
 def _healthy(url: str) -> bool:
+    if not url.startswith("http://127.0.0.1:"):
+        return False  # our own loopback only (bandit B310)
     try:
-        with urllib.request.urlopen(url, timeout=5) as resp:  # noqa: S310 - our own loopback
+        with urllib.request.urlopen(url, timeout=5) as resp:  # nosec B310 - loopback http, checked above
             return resp.status == 200
     except (urllib.error.URLError, OSError, ValueError):
         return False
@@ -137,113 +179,124 @@ def _port_free(port: int, host: str) -> bool:
     return True
 
 
+def _socket_ready(path: Path) -> bool:
+    return path.exists()
+
+
+_svc_run = harness_mod._svc_run
 _sleep = time.sleep
 _clock = time.monotonic
+
+
+def _platform() -> str:
+    return sys.platform
 
 
 # ---- 1. prerequisites -------------------------------------------------------------------------
 
 
-def check_docker() -> None:
-    """Docker and Compose, before anything is downloaded."""
+def check_platform() -> None:
+    plat = _platform()
+    if plat != "darwin" and not plat.startswith("linux"):
+        raise Stop(f"`gban server install` supports macOS and Linux; this is {plat}. "
+                   "Run Graphban with Docker Compose from a clone instead (`start.sh`).")
+
+
+def check_tools() -> None:
+    """Docker, Compose and git, before anything is cloned."""
     if not _which("docker"):
         raise Stop(f"Docker is not installed. Install Docker Desktop (or Docker Engine with the "
                    f"Compose plugin) — {DOCKER_URL} — then run `gban server install` again.")
-    info = _run(["docker", "info", "--format", "{{.ServerVersion}}"])
-    if info.returncode != 0:
+    if _run(["docker", "info", "--format", "{{.ServerVersion}}"]).returncode != 0:
         raise Stop("Docker is installed but not running. Start Docker, then run "
                    "`gban server install` again.")
-    compose = _run(["docker", "compose", "version", "--short"])
-    if compose.returncode != 0:
+    if _run(["docker", "compose", "version", "--short"]).returncode != 0:
         raise Stop(f"Docker Compose is missing (`docker compose version` failed). Install the "
                    f"Compose plugin — {DOCKER_URL} — then run `gban server install` again.")
+    if not _which("git"):
+        raise Stop(f"git is not installed. Install it — {GIT_URL} — then run "
+                   "`gban server install` again.")
 
 
-def check_ports(opts: Options) -> None:
-    host = "0.0.0.0" if opts.lan else "127.0.0.1"  # noqa: S104 - only with --lan
-    for label, port, flag in (("web", opts.web_port, "--web-port"),
-                              ("API", opts.api_port, "--api-port")):
-        if not _port_free(port, host):
-            raise Stop(f"the {label} port {port} is already in use on this computer. Free it, "
-                       f"or pass {flag} <another port>.")
+def _own_ports() -> set[int]:
+    """Ports this install's own containers publish: those count as free (owner, 2026-12-03)."""
+    got = _run(["docker", "compose", "-p", PROJECT, "ps", "--format", "json"])
+    ports: set[int] = set()
+    if got.returncode != 0:
+        return ports
+    for raw in (got.stdout or "").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            rows = json.loads(raw)
+        except ValueError:
+            continue
+        for row in rows if isinstance(rows, list) else [rows]:
+            for pub in (row.get("Publishers") or []) if isinstance(row, dict) else []:
+                if isinstance(pub, dict) and pub.get("PublishedPort"):
+                    ports.add(int(pub["PublishedPort"]))
+    return ports
 
 
-# ---- 2. the release ---------------------------------------------------------------------------
+def check_ports(web_port: int, api_port: int, lan: bool) -> None:
+    host = bind_host(lan)
+    own = None
+    for label, port, flag in (("web", web_port, "--web-port"), ("API", api_port, "--api-port")):
+        if _port_free(port, host):
+            continue
+        own = _own_ports() if own is None else own
+        if port in own:
+            continue
+        holder = harness_mod.port_holder(port)
+        raise Stop(f"Port taken: the {label} port {port} is held by {holder or 'another program'}. "
+                   f"Free it, or pass {flag} <another port>.")
 
 
-def asset_name(version: str) -> str:
-    return f"graphban-{version}.tar.gz"
+# ---- 2/3. the release and the verified clone --------------------------------------------------
 
 
-def find_release(version: str) -> tuple[str, str, str]:
-    """(tag, asset URL, expected sha256) for `version`, or the latest published one."""
-    url = TAG_URL.format(tag=version) if version else LATEST_URL
+def _github(url: str, what: str) -> dict:
     try:
-        body = _fetch_json(url)
+        return _fetch_json(url)
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise Stop(f"could not read the release {version or '(latest)'} from GitHub: {exc}") from exc
+        raise Stop(f"GitHub is not reachable ({what}: {exc}). `gban server install` needs "
+                   "GitHub; there is no offline install.") from exc
+
+
+def find_release(version: str) -> tuple[str, str]:
+    """(tag, the tag's commit sha) for `version`, or the latest published release."""
+    body = _github(TAG_URL.format(tag=version) if version else LATEST_URL,
+                   f"release {version or 'latest'}")
     tag = str(body.get("tag_name") or "").strip()
     if not tag:
         raise Stop(f"GitHub returned no release for {version or 'latest'}")
-    assets = {a.get("name"): a for a in body.get("assets") or [] if isinstance(a, dict)}
-    want = asset_name(tag)
-    asset = assets.get(want)
-    if not asset or not asset.get("browser_download_url"):
-        raise Stop(f"release {tag} has no {want} — GitHub's source zip is not a release")
-    digest = str(asset.get("digest") or "")
-    expected = digest.split(":", 1)[1].strip().lower() if digest.startswith("sha256:") else ""
-    if not expected:
-        side = assets.get(want + ".sha256")
-        if side and side.get("browser_download_url"):
-            with tempfile.TemporaryDirectory() as tmp:
-                path = Path(tmp) / "sum"
-                try:
-                    _download(side["browser_download_url"], path)
-                except (urllib.error.URLError, OSError) as exc:
-                    raise Stop(f"could not download the checksum for {want}: {exc}") from exc
-                expected = (path.read_text(encoding="utf-8").split() or [""])[0].lower()
-    if len(expected) != 64:
-        raise Stop(f"release {tag} publishes no sha256 for {want}; not installing an "
-                   "unverified download")
-    return tag, asset["browser_download_url"], expected
+    sha = str(_github(COMMIT_URL.format(tag=tag), f"commit of {tag}").get("sha") or "").strip()
+    if len(sha) != 40:
+        raise Stop(f"GitHub returned no commit for the tag {tag}")
+    return tag, sha
 
 
-def fetch_verified(url: str, expected: str, dest: Path) -> None:
-    """Download to `dest` and check it. A failure or a mismatch deletes the partial file."""
-    try:
-        _download(url, dest)
-        digest = hashlib.sha256(dest.read_bytes()).hexdigest()
-    except (urllib.error.URLError, OSError) as exc:
-        dest.unlink(missing_ok=True)
-        raise Stop(f"the download failed: {exc}. Nothing was installed.") from exc
-    if digest != expected:
-        dest.unlink(missing_ok=True)
-        raise Stop(f"checksum mismatch for {dest.name}: expected {expected}, got {digest}. "
-                   "The download was deleted; nothing was installed.")
-
-
-def unpack(tarball: Path, dest: Path) -> None:
-    """Unpack into `dest` (`<root>/current`). The tarball's one top-level directory becomes it.
-    A release that cannot be started with Compose is refused and nothing is left behind."""
-    staging = Path(tempfile.mkdtemp(prefix=".unpack-", dir=dest.parent))
-    try:
-        with tarfile.open(tarball, "r:gz") as tf:
-            tf.extractall(staging, filter="data")
-        tops = [p for p in staging.iterdir() if p.is_dir()]
-        if len(tops) != 1:
-            raise Stop(f"{tarball.name} is not a release: expected one top-level directory")
-        if not (tops[0] / "docker-compose.yml").is_file():
-            raise Stop(f"{tarball.name} carries no docker-compose.yml, so this release cannot "
-                       "be started with Docker Compose. Nothing was installed.")
-        tops[0].rename(dest)
-    except tarfile.TarError as exc:
-        raise Stop(f"{tarball.name} could not be unpacked: {exc}. Nothing was installed.") from exc
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
+def clone_verified(src: Path, tag: str, sha: str) -> None:
+    """Clone the repo at `tag` into `src` and check HEAD is `sha`. On any failure the clone is
+    removed and nothing is installed."""
+    if src.exists():
+        shutil.rmtree(src)  # a clone no install ever finished with
+    got = _run(["git", "clone", "--quiet", "--branch", tag, REPO_URL, str(src)])
+    if got.returncode != 0:
+        shutil.rmtree(src, ignore_errors=True)
+        tail = (got.stderr or got.stdout or "").strip().splitlines()[-1:] or [""]
+        raise Stop(f"the clone of {REPO_URL} at {tag} failed: {tail[0]}. Nothing was installed.")
+    head = _run(["git", "-C", str(src), "rev-parse", "HEAD"])
+    have = (head.stdout or "").strip()
+    if head.returncode != 0 or have != sha:
+        shutil.rmtree(src, ignore_errors=True)
+        raise Stop(f"the cloned HEAD {have or '(unreadable)'} is not the commit GitHub publishes "
+                   f"for {tag} ({sha}). The clone was removed; nothing was installed.")
 
 
 def installed_version(home: Path) -> str:
-    path = home / "current" / "backend" / "app" / "version.py"
+    path = compose_dir(home) / "backend" / "app" / "version.py"
     try:
         for line in path.read_text(encoding="utf-8").splitlines():
             if line.startswith("__version__"):
@@ -253,7 +306,7 @@ def installed_version(home: Path) -> str:
     return "unknown"
 
 
-# ---- 4. secrets -------------------------------------------------------------------------------
+# ---- 5. the env file --------------------------------------------------------------------------
 
 
 def _generate(name: str) -> str:
@@ -262,58 +315,80 @@ def _generate(name: str) -> str:
     return secrets_mod.token_urlsafe(48 if name == "JWT_SECRET" else 32)
 
 
-def _keys(text: str) -> set[str]:
-    out = set()
+def read_env(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return out
     for raw in text.splitlines():
         line = raw.strip()
         if line.startswith("export "):
             line = line[len("export "):]
         if line and not line.startswith("#") and "=" in line:
-            out.add(line.split("=", 1)[0].strip())
+            key, value = line.split("=", 1)
+            out[key.strip()] = value.strip().strip("\"'")
     return out
 
 
-def ensure_env(path: Path) -> list[str]:
-    """Create the env file at mode 600, or append only the generated secrets it lacks.
-    Returns the names added. Never returns or prints a value."""
+def env_ports(path: Path) -> tuple[int, int]:
+    env = read_env(path)
+
+    def num(key: str, default: int) -> int:
+        try:
+            return int(env.get(key, ""))
+        except ValueError:
+            return default
+    return num("WEB_PORT", DEFAULT_WEB_PORT), num("API_PORT", DEFAULT_API_PORT)
+
+
+def ensure_env(home: Path, opts: Options) -> list[str]:
+    """Create the env file at mode 600, or append only what it lacks of the generated secrets
+    and the two ports. Returns the names added. Never returns or prints a value."""
+    path = env_path(home)
+    ports = {"WEB_PORT": str(opts.web_port), "API_PORT": str(opts.api_port)}
     if not path.exists():
+        compose = compose_dir(home)
+        files = os.pathsep.join([str(compose / "docker-compose.yml"), str(home / OVERRIDE)])
         body = ("# Written once by `gban server install`. Yours to edit: gban never rewrites "
-                "this file,\n# it only adds a generated secret that is missing.\n")
+                "this file;\n# it only adds a generated secret, WEB_PORT or API_PORT that is "
+                "missing. Ports live here.\n")
         body += "".join(f"{name}={_generate(name)}\n" for name in SECRET_NAMES)
+        body += "".join(f"{k}={v}\n" for k, v in ports.items())
+        body += (f"GRAPHBAN_APPLY_DIR={apply_dir(home)}\n"
+                 f"COMPOSE_PROJECT_NAME={PROJECT}\n"
+                 f"COMPOSE_FILE={files}\n")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(body)
         os.chmod(path, 0o600)
-        return list(SECRET_NAMES)
+        return [*SECRET_NAMES, *ports]
     text = path.read_text(encoding="utf-8")
-    missing = [name for name in SECRET_NAMES if name not in _keys(text)]
+    have = read_env(path)
+    missing = [(n, _generate(n)) for n in SECRET_NAMES if n not in have]
+    missing += [(k, v) for k, v in ports.items() if k not in have]
     if missing:
         with path.open("a", encoding="utf-8") as fh:
             if text and not text.endswith("\n"):
                 fh.write("\n")
-            fh.write("".join(f"{name}={_generate(name)}\n" for name in missing))
-    return missing
+            fh.write("".join(f"{name}={value}\n" for name, value in missing))
+    return [name for name, _ in missing]
 
 
-# ---- 5/6. compose -----------------------------------------------------------------------------
+# ---- 6/7. compose -----------------------------------------------------------------------------
 
 
-def bind_host(opts: Options) -> str:
-    return "0.0.0.0" if opts.lan else "127.0.0.1"  # noqa: S104 - only with --lan
+def bind_host(lan: bool) -> str:
+    return "0.0.0.0" if lan else "127.0.0.1"  # nosec B104 - all interfaces only with --lan
 
 
-def web_url(opts: Options) -> str:
-    return f"http://localhost:{opts.web_port}"
-
-
-def override_text(opts: Options) -> str:
-    """gban's own compose override: the published ports, and what the base file does not
-    forward to the API. `!override` replaces the base file's port list rather than adding to
-    it, which is the only way to take the all-interfaces binding away."""
-    host = bind_host(opts)
-    url = web_url(opts)
+def override_text(lan: bool) -> str:
+    """gban's own compose override: the bind, and what the base file does not forward to the
+    API. `!override` replaces the base file's port list rather than adding to it, which is the
+    only way to take the all-interfaces binding away. Ports come from the env file."""
+    host = bind_host(lan)
     return "\n".join([
-        "# Written by `gban server install` on every run. Put settings in the env file.",
+        "# Written by `gban server install` on every run. Ports live in the env file.",
         "services:",
         "  db:",
         "    ports: !reset []",
@@ -321,36 +396,58 @@ def override_text(opts: Options) -> str:
         "    environment:",
         "      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:?run gban server install}",
         "      REQUIRE_STRONG_SECRET: \"true\"",
-        f"      PUBLIC_WEB_URL: {url}",
-        f"      CORS_ORIGINS: {url}",
+        "      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:${WEB_PORT:-8080}}",
         "    ports: !override",
-        f"      - \"{host}:{opts.api_port}:8000\"",
+        f"      - \"{host}:${{API_PORT:-8000}}:8000\"",
         "  web:",
         "    ports: !override",
-        f"      - \"{host}:{opts.web_port}:80\"",
-        f"      - \"{host}:{HTTPS_PORT}:8443\"",
+        f"      - \"{host}:${{WEB_PORT:-8080}}:80\"",
+        f"      - \"{host}:${{WEB_HTTPS_PORT:-8443}}:8443\"",
         "",
     ])
 
 
 def compose_argv(home: Path, *act: str) -> list[str]:
-    current = home / "current"
-    return ["docker", "compose", "-p", PROJECT, "--project-directory", str(current),
-            "--env-file", str(home / ".env"), "-f", str(current / "docker-compose.yml"),
+    compose = compose_dir(home)
+    return ["docker", "compose", "-p", PROJECT, "--project-directory", str(compose),
+            "--env-file", str(env_path(home)), "-f", str(compose / "docker-compose.yml"),
             "-f", str(home / OVERRIDE), *act]
 
 
-def start_stack(home: Path, opts: Options) -> None:
-    (home / OVERRIDE).write_text(override_text(opts), encoding="utf-8")
-    got = _run(compose_argv(home, "up", "-d", "--build"))
+def _tail(got: subprocess.CompletedProcess, n: int = 5) -> str:
+    return "\n".join((got.stderr or got.stdout or "").strip().splitlines()[-n:])
+
+
+def deploy(home: Path, tag: str) -> None:
+    """The clone's own `deploy.sh --local` into the compose directory — the path the update
+    helper takes on every later update. It syncs the tag and runs `docker compose up --build`
+    there, which reads COMPOSE_FILE / COMPOSE_PROJECT_NAME from the env file beside it."""
+    src = src_dir(home)
+    got = _run(["bash", str(src / "scripts" / "deploy.sh"), "--local", "--dir",
+                str(compose_dir(home)), tag], cwd=str(src))
     if got.returncode != 0:
-        tail = "\n".join((got.stderr or got.stdout or "").strip().splitlines()[-5:])
-        raise Stop(f"`docker compose up` failed:\n{tail}\n     see "
+        raise Stop(f"`deploy.sh --local` failed:\n{_tail(got)}\n     the stack is left in place: "
+                   f"`gban server status`, and `{' '.join(compose_argv(home, 'logs'))}`", code=1)
+
+
+def start_stack(home: Path) -> None:
+    got = _run(compose_argv(home, "up", "-d"))
+    if got.returncode != 0:
+        raise Stop(f"`docker compose up` failed:\n{_tail(got)}\n     see "
                    f"`{' '.join(compose_argv(home, 'logs'))}`", code=1)
 
 
-def wait_health(opts: Options, timeout: float = HEALTH_TIMEOUT) -> bool:
-    url = f"http://127.0.0.1:{opts.api_port}/health"
+def stack_present(home: Path) -> bool:
+    got = _run(compose_argv(home, "ps", "-a", "-q"))
+    return got.returncode == 0 and bool((got.stdout or "").strip())
+
+
+def volume_present() -> bool:
+    return _run(["docker", "volume", "inspect", VOLUME]).returncode == 0
+
+
+def wait_health(api_port: int, timeout: float = HEALTH_TIMEOUT) -> bool:
+    url = f"http://127.0.0.1:{api_port}/health"
     end = _clock() + timeout
     while True:
         if _healthy(url):
@@ -360,7 +457,102 @@ def wait_health(opts: Options, timeout: float = HEALTH_TIMEOUT) -> bool:
         _sleep(2.0)
 
 
-# ---- 7. first account -------------------------------------------------------------------------
+# ---- 8. the compose update helper -------------------------------------------------------------
+
+
+def helper_kind() -> str:
+    return "launchd" if _platform() == "darwin" else "systemd"
+
+
+def helper_unit_path(kind: str) -> Path:
+    if kind == "launchd":
+        return Path.home() / "Library" / "LaunchAgents" / f"{HELPER_LABEL}.plist"
+    return Path.home() / ".config" / "systemd" / "user" / HELPER_UNIT
+
+
+def _python(kind: str) -> str:
+    if kind == "systemd" and Path("/usr/bin/python3").is_file():
+        return "/usr/bin/python3"  # what the shipped unit names
+    return sys.executable
+
+
+def _unit_arg(path: Path | str) -> str:
+    text = str(path)
+    return f'"{text}"' if any(c.isspace() for c in text) else text
+
+
+def render_helper_systemd(home: Path, shipped: str, path_env: str) -> str:
+    """The shipped `scripts/graphban-compose-host.service`, pointed at this install's clone,
+    compose directory and socket, with this shell's PATH (deploy.sh needs docker, git, rsync)."""
+    text = (shipped.replace("/usr/bin/python3", _python("systemd"))
+            .replace("%h/graphban-src", _unit_arg(src_dir(home)))
+            .replace("%h/agentledger", _unit_arg(compose_dir(home)))
+            .replace("%h/.graphban-apply/apply.sock", _unit_arg(socket_path(home))))
+    return text.replace("[Service]\n", f"[Service]\nEnvironment=PATH={path_env}\n", 1)
+
+
+def render_helper_launchd(home: Path, path_env: str) -> str:
+    """The shipped LaunchAgent template (`data/graphban-compose-host.plist`) with its @…@
+    values filled. Parsed and dumped by plistlib, so a path is never spliced into XML."""
+    template = (Path(__file__).resolve().parent / "data" / "graphban-compose-host.plist").read_bytes()
+    values = {"@PYTHON@": _python("launchd"), "@REPO@": str(src_dir(home)),
+              "@DIR@": str(compose_dir(home)), "@SOCKET@": str(socket_path(home)),
+              "@PATH@": path_env, "@LOG@": str(apply_dir(home) / "helper.log")}
+
+    def fill(node):
+        if isinstance(node, str):
+            for key, value in values.items():
+                node = node.replace(key, value)
+            return node
+        if isinstance(node, list):
+            return [fill(v) for v in node]
+        if isinstance(node, dict):
+            return {k: fill(v) for k, v in node.items()}
+        return node
+    return plistlib.dumps(fill(plistlib.loads(template)), sort_keys=True).decode("utf-8")
+
+
+def install_helper(home: Path) -> str:
+    """Write and load the helper unit. Returns its state line for the summary. A helper that
+    will not start never fails the install, and never reads as working."""
+    kind = helper_kind()
+    path_env = os.environ.get("PATH", "")
+    apply = apply_dir(home)
+    apply.mkdir(parents=True, exist_ok=True)
+    os.chmod(apply, 0o700)
+    if kind == "launchd":
+        text = render_helper_launchd(home, path_env)
+    else:
+        shipped = (src_dir(home) / "scripts" / HELPER_UNIT).read_text(encoding="utf-8")
+        text = render_helper_systemd(home, shipped, path_env)
+    unit = helper_unit_path(kind)
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text(text, encoding="utf-8")
+    if kind == "launchd":
+        domain = harness_mod._gui_domain()
+        _svc_run(["launchctl", "bootout", f"{domain}/{HELPER_LABEL}"])
+        code, out = _svc_run(["launchctl", "bootstrap", domain, str(unit)])
+        if code != 0:  # bootout is asynchronous; one retry
+            code, out = _svc_run(["launchctl", "bootstrap", domain, str(unit)])
+    else:
+        _svc_run(["systemctl", "--user", "daemon-reload"])
+        code, out = _svc_run(["systemctl", "--user", "enable", "--now", HELPER_UNIT])
+        if code == 0:
+            _svc_run(["systemctl", "--user", "restart", HELPER_UNIT])
+    retry = "re-run `gban server install` to retry"
+    if code != 0:
+        return (f"not running — the service manager refused {unit}: {out}. Settings → Updates "
+                f"cannot install until it runs; {retry}")
+    end = _clock() + HELPER_WAIT
+    while not _socket_ready(socket_path(home)):
+        if _clock() >= end:
+            return (f"installed {unit} but its socket {socket_path(home)} has not appeared. "
+                    f"Settings → Updates cannot install until it runs; {retry}")
+        _sleep(0.5)
+    return f"running ({unit}); Settings → This box → Updates can install"
+
+
+# ---- 9. first account -------------------------------------------------------------------------
 
 
 def _signed_in(url: str):
@@ -373,16 +565,18 @@ def _signed_in(url: str):
 
 
 def pair(url: str, say) -> object:
-    """Open the sign-up page and wait for the pairing approval. Returns a session client.
-    Raises Stop after PAIR_TIMEOUT: the server stays up and a re-run resumes here."""
+    """Print the sign-up URL, try a browser, and wait for the pairing approval. Returns a
+    session client. Raises Stop after PAIR_TIMEOUT: the server stays up and a re-run resumes
+    here."""
     client = _signed_in(url)
     if client is not None:
         say(f"already signed in to {url}")
         return client
     started = pair_start(url)
     opened = _open_browser(url)
-    say(("opened " if opened else "open ") + f"{url} in your browser and create your account "
-        "there.\n     Then open the quick-start dialog and enter this code to sign in this "
+    say(f"create your account at {url}" + ("" if opened else
+        " (no browser opened here — open that address in any browser; over SSH that is normal)")
+        + ".\n     Then open the quick-start dialog and enter this code to sign in this "
         f"computer:\n\n       {started.get('user_code', '')}\n\n     waiting up to "
         f"{int(PAIR_TIMEOUT // 60)} minutes…")
     end = _clock() + PAIR_TIMEOUT
@@ -401,7 +595,7 @@ def pair(url: str, say) -> object:
                "to continue", code=1)
 
 
-# ---- 8/9. setup and the harness bridge ---------------------------------------------------------
+# ---- 10/11. setup and the harness bridge -------------------------------------------------------
 
 
 def setup_here(client, url: str) -> tuple[list[dict], int, str]:
@@ -428,8 +622,7 @@ def setup_here(client, url: str) -> tuple[list[dict], int, str]:
         lines.append(_line("setup", UNKNOWN, "project",
                            why or "no project yet — create one in the web app (New project), "
                            "then `gban setup`"))
-    bridge = setup_mod.harness_step(url, install=True)
-    lines += bridge
+    lines += setup_mod.harness_step(url, install=True)
     lines += machine_mod.send(url, project, lines)
     return lines, code, project
 
@@ -439,38 +632,60 @@ def setup_here(client, url: str) -> tuple[list[dict], int, str]:
 
 def install(opts: Options, say=lambda text: None) -> Result:
     """Every step in order. Raises Stop for a refusal before or during the stack's start."""
+    check_platform()
     home = root()
-    res = Result(root=str(home), bind=bind_host(opts), web_url=web_url(opts))
-    check_docker()
-    existing = (home / ".env").is_file() and (home / "current").is_dir()
-    if existing:
+    res = Result(root=str(home), bind=bind_host(opts.lan))
+    check_tools()
+    env = env_path(home)
+    existing = env.is_file()
+    deployed = (compose_dir(home) / "docker-compose.yml").is_file()
+    if existing and (home / INSTALLED).is_file():
+        if not volume_present():
+            raise Stop(f"the database volume {VOLUME} is gone, but the env file {env} is still "
+                       "here: the data is lost. gban will not create an empty database over it. "
+                       "For a fresh start: `gban server uninstall`, then `gban server install`.",
+                       code=1)
+        if not stack_present(home):
+            say(REUSING)
+    web_port, api_port = env_ports(env) if existing else (opts.web_port, opts.api_port)
+    check_ports(web_port, api_port, opts.lan)
+    tag = ""
+    if deployed:
         res.version = installed_version(home)
         say(f"existing install at {home} (version {res.version}); not upgrading — "
             "Settings → This box → Updates does that")
+        if not (src_dir(home) / ".git").exists():  # the helper's clone is gone: repair it
+            home_tag, sha = find_release(res.version)
+            say(f"cloning {REPO_URL} at {home_tag} again for the update helper")
+            clone_verified(src_dir(home), home_tag, sha)
     else:
-        check_ports(opts)
-        tag, url, expected = find_release(opts.version)
+        tag, sha = find_release(opts.version)
         home.mkdir(parents=True, exist_ok=True)
         os.chmod(home, 0o700)
-        if (home / "current").exists():
-            shutil.rmtree(home / "current")  # an unpack with no env file: never started
-        tarball = home / f".{asset_name(tag)}.part"
-        say(f"downloading {asset_name(tag)}")
-        fetch_verified(url, expected, tarball)
-        try:
-            unpack(tarball, home / "current")
-        finally:
-            tarball.unlink(missing_ok=True)
+        say(f"cloning {REPO_URL} at {tag}")
+        clone_verified(src_dir(home), tag, sha)
         res.version = tag
-    added = ensure_env(home / ".env")
+    compose_dir(home).mkdir(parents=True, exist_ok=True)
+    apply_dir(home).mkdir(parents=True, exist_ok=True)
+    os.chmod(apply_dir(home), 0o700)
+    added = ensure_env(home, opts)
     if added:
-        say(f"generated {', '.join(added)} into {home / '.env'} (mode 600)")
-    say("starting the stack")
-    start_stack(home, opts)
-    if not wait_health(opts):
-        raise Stop(f"the stack did not become healthy. It is left in place: `gban server "
+        say(f"wrote {', '.join(added)} into {env} (mode 600)")
+    res.web_port, res.api_port = env_ports(env)
+    res.web_url = f"http://localhost:{res.web_port}"
+    (home / OVERRIDE).write_text(override_text(opts.lan), encoding="utf-8")
+    if tag:
+        say(f"deploying {tag} into {compose_dir(home)} (the first build takes a few minutes)")
+        deploy(home, tag)
+    else:
+        say("starting the stack")
+        start_stack(home)
+    if not wait_health(res.api_port):
+        raise Stop("the stack did not become healthy. It is left in place: `gban server "
                    f"status`, and `{' '.join(compose_argv(home, 'logs'))}`", code=1)
+    (home / INSTALLED).touch()
     say(f"healthy at {res.web_url}")
+    res.helper = install_helper(home)
     client = pair(res.web_url, say)
     lines, code, _project = setup_here(client, res.web_url)
     res.lines = lines
@@ -479,12 +694,15 @@ def install(opts: Options, say=lambda text: None) -> Result:
 
 
 def summary(res: Result, opts: Options) -> str:
+    home = Path(res.root)
     out = [doctor_mod.render(res.lines)] if res.lines else []
     harness = [l for l in res.lines if l["name"].startswith("harness")]
     out += ["", f"gban: Graphban {res.version} is running at {res.web_url}",
-            f"     data directory {res.root}",
-            f"     bound to {res.bind}" + (" — reachable from your local network" if opts.lan
-                                           else " — this computer only")]
+            f"     compose directory {compose_dir(home)}",
+            f"     source directory  {src_dir(home)}",
+            f"     web {res.bind}:{res.web_port}, API {res.bind}:{res.api_port}"
+            + (" — reachable from your local network" if opts.lan else " — this computer only"),
+            f"     update helper: {res.helper}"]
     if not harness:
         out.append("     harness: none checked")
     for line in harness:

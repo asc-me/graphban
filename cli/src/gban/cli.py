@@ -162,11 +162,14 @@ def _parser() -> argparse.ArgumentParser:
 
     srv = sub.add_parser(
         "server", help="install a Graphban server on this computer",
-        description=("`install` checks Docker, downloads the published release and verifies "
-                     "its checksum, generates the deployment secrets (never printed), starts "
-                     "the stack on 127.0.0.1, opens the web app for your first account, then "
-                     "runs `gban setup` and the harness bridge step. Running it again repairs "
-                     "or reports; it never upgrades, resets data or rewrites the env file."))
+        description=("`install` checks Docker, git and GitHub, clones the release tag and "
+                     "verifies it against the tag's commit, deploys it with that clone's "
+                     "`deploy.sh --local` into a compose directory like ubuntu-srv's, generates "
+                     "the deployment secrets (never printed), publishes the ports on 127.0.0.1, "
+                     "installs the compose update helper, opens the web app for your first "
+                     "account, then runs `gban setup` and the harness bridge step. Running it "
+                     "again repairs or reports; it never upgrades, resets data or rewrites the "
+                     "env file."))
     srv_do = srv.add_subparsers(dest="server_act", required=True)
     srv_install = srv_do.add_parser("install", help="install, start and sign in a local server")
     srv_install.add_argument("--version", default="", dest="release",
@@ -1145,7 +1148,8 @@ def cmd_server(args) -> int:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return exc.code
     _out({"ok": res.code == 0, "version": res.version, "url": res.web_url, "root": res.root,
-          "bind": res.bind, "lan": opts.lan, "lines": res.lines},
+          "bind": res.bind, "lan": opts.lan, "web_port": res.web_port,
+          "api_port": res.api_port, "helper": res.helper, "lines": res.lines},
          server_mod.summary(res, opts), args.as_json)
     return res.code
 
