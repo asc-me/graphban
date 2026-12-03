@@ -829,11 +829,54 @@ def stall(db: Session, prd_id: str) -> dict:
             GrillTurn.seq >= since,
         )
     ) or 0
+    stalled = answers >= STALL_AFTER_ANSWERS
+    # Which dimension is going nowhere, and what it last asked (GRPH-2131). "stalled: true"
+    # alone left the planner nothing to show the owner but a count; the questions are the
+    # thing an owner can answer, defer, or call out of scope.
+    dimension = None
+    questions: list[str] = []
+    if stalled:
+        done = completion(db, prd_id)
+        if done["outstanding"]:
+            dimension = done["outstanding"][0]
+            questions = _last_questions(db, prd_id, window, done["dimensions"][dimension])
     return {
         "answers_since_progress": answers,
-        "stalled": answers >= STALL_AFTER_ANSWERS,
+        "stalled": stalled,
         "since_seq": since,
+        "dimension": dimension,
+        "questions": questions,
     }
+
+
+_QUESTION = re.compile(r"[^?\n]*\?")
+
+
+def _questions_in(text: str | None) -> list[str]:
+    """The sentences of `text` that end in a question mark, list markers stripped."""
+    out = []
+    for m in _QUESTION.finditer(text or ""):
+        q = re.sub(r"^[\s\-*>\d.)]+", "", m.group(0)).strip()
+        q = re.split(r"(?<=[.!;:])\s+", q)[-1].strip()
+        if len(q) > 1:
+            out.append(q)
+    return out
+
+
+def _last_questions(db: Session, prd_id: str, window: int, dim: dict, n: int = 3) -> list[str]:
+    """The last `n` questions this interrogation asked about a stalled dimension.
+
+    The conversation's own questions (agent turns in the window) come first; a grill run
+    through `grill_prd` records none, so the grader's note on the dimension — where it
+    says what is still open — is next, and the dimension's standing question last.
+    """
+    asked = [q for t in grill_turns(db, prd_id, since=window) if t.role == "agent"
+             for q in _questions_in(t.text)]
+    if not asked:
+        asked = _questions_in(dim.get("note"))
+    if not asked:
+        asked = [dim.get("question") or ""]
+    return [q for q in asked if q][-n:]
 
 
 def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason: str = "") -> dict:
@@ -1287,6 +1330,7 @@ def classify_grill(db: Session, prd: Prd) -> dict:
         t for t in grill_turns(db, prd.id, since=grill_window(db, prd.id))
         if t.role == "user" and (t.text or "").strip()
     ]
+    graded = _scope_rebaseline_decisions(db, prd, graded, answer_turns)
     for name, verdict in graded.items():
         if existing.get(name) == "deferred" and verdict["outcome"] != "deferred":
             continue
@@ -1301,6 +1345,75 @@ def classify_grill(db: Session, prd: Prd) -> dict:
     # someone to notice the standard is met (AL-300).
     sync_status(db, prd)
     return completion(db, prd.id)
+
+
+# ---- a rebaseline's decisions are judged in its own scope (GRPH-2131) ----------------
+# Found re-grilling GRPH-P110 after a correction: three dimensions closed, and
+# `open_decisions` never did. Every recorded answer was an owner decision already folded
+# into the body, and every grading round found the next, finer one to ask — env-file port
+# defaults, then how `--lan` displays, then re-validation on re-run. Over a whole PRD there
+# is always a next decision, so a rebaseline could never be earned and the text it was
+# correcting stayed governing.
+#
+# A fresh grill is untouched: it still needs the grader to call `open_decisions` settled.
+SCOPED_ON_REBASELINE = ("open_decisions",)
+
+
+def rebaseline_scope(db: Session, prd: Prd) -> list[str]:
+    """The sections a pending rebaseline's correction touches: those whose text differs
+    from the governing baseline, and those the rebaseline reason names. Empty when no
+    rebaseline is pending — there is no correction to scope to."""
+    pending = prd.pending_rebaseline or {}
+    if not pending:
+        return []
+    base = baseline_of(db, prd.id)
+    if base is None:
+        return []
+    diff = diff_sections(base.body or "", prd.body or "")
+    touched = set(diff["modified"]) | set(diff["added"]) | {new for _old, new in diff["renamed"]}
+    reason = f" {_words(pending.get('reason'))} "
+    for title in parse_sections(prd.body or ""):
+        if _words(title) and f" {_words(title)} " in reason:
+            touched.add(title)
+    return [t for t in parse_sections(prd.body or "") if t in touched]
+
+
+def _scope_rebaseline_decisions(db: Session, prd: Prd, graded: dict,
+                                answer_turns: list[GrillTurn]) -> dict:
+    """On a pending rebaseline, close a decision dimension the grader left open once the
+    questions in the correction's scope are answered and folded.
+
+    "Answered and folded" is exact, not a judgement: every answer of this interrogation
+    is in the body word for word (`answer_in_body`), and at least one of them is in a
+    section the correction touches. What the grader still asks past that is finer grain
+    than what was answered; it is kept on the note as optional follow-ups, not counted
+    as outstanding. With no answers, an unfolded answer, or no scope, nothing changes —
+    the floor and the laundering guard of GRPH-322 stand.
+    """
+    scope = rebaseline_scope(db, prd)
+    if not scope or not answer_turns:
+        return graded
+    body_words = f" {_words(prd.body)} "
+    if not all(answer_in_body(t.text, body_words) for t in answer_turns):
+        return graded
+    bodies = section_bodies(prd.body or "")
+    scope_words = f" {_words(' '.join(bodies.get(s, '') for s in scope))} "
+    in_scope = [i for i, t in enumerate(answer_turns, 1) if answer_in_body(t.text, scope_words)]
+    if not in_scope:
+        return graded
+    out = dict(graded)
+    for name in SCOPED_ON_REBASELINE:
+        verdict = out.get(name)
+        if verdict is not None and verdict.get("outcome") != "unanswered":
+            continue
+        follow = _questions_in((verdict or {}).get("note"))
+        note = ("rebaseline: the decisions in the correction's scope ("
+                + ", ".join(scope) + ") are answered and folded into the body")
+        if follow:
+            note += "; optional follow-ups: " + " ".join(follow)
+        out[name] = {"outcome": "resolved", "note": note, "answered_by": in_scope[-1],
+                     "optional_followups": follow}
+    return out
 
 
 def section_digest(body: str) -> dict[str, str]:
