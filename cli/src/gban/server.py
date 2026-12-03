@@ -46,7 +46,7 @@ from pathlib import Path
 
 from gban import config, doctor as doctor_mod, harness as harness_mod, machine as machine_mod, setup as setup_mod
 from gban.client import NoSession, Refused, Unreachable, authenticated, pair_poll, pair_start
-from gban.doctor import UNKNOWN, _line
+from gban.doctor import PASS, UNKNOWN, _line
 
 ROOT_ENV = "GBAN_SERVER_HOME"
 REPO = "asc-me/graphban"
@@ -72,6 +72,9 @@ INSTALLED = ".installed"  # written once the stack has been healthy
 SECRET_NAMES = ("JWT_SECRET", "SECRET_ENCRYPTION_KEY", "POSTGRES_PASSWORD")
 HELPER_LABEL = "dev.graphban.compose-host"
 HELPER_UNIT = "graphban-compose-host.service"
+NOT_SET_UP = ("server is up, this machine is not set up yet; re-run `gban server install` "
+              "to continue")
+RETRY = "re-run `gban server install` to retry"
 REUSING = ("Reusing data from a previous install (use `gban server uninstall --delete-data` "
            "for a fresh start)")
 
@@ -539,7 +542,7 @@ def install_helper(home: Path) -> str:
         code, out = _svc_run(["systemctl", "--user", "enable", "--now", HELPER_UNIT])
         if code == 0:
             _svc_run(["systemctl", "--user", "restart", HELPER_UNIT])
-    retry = "re-run `gban server install` to retry"
+    retry = RETRY
     if code != 0:
         return (f"not running — the service manager refused {unit}: {out}. Settings → Updates "
                 f"cannot install until it runs; {retry}")
@@ -572,7 +575,10 @@ def pair(url: str, say) -> object:
     if client is not None:
         say(f"already signed in to {url}")
         return client
-    started = pair_start(url)
+    try:
+        started = pair_start(url)
+    except (Refused, Unreachable) as exc:  # the server is up; only this machine's sign-in waits
+        raise Stop(f"{NOT_SET_UP} (pairing could not start: {exc})", code=1) from exc
     opened = _open_browser(url)
     say(f"create your account at {url}" + ("" if opened else
         " (no browser opened here — open that address in any browser; over SSH that is normal)")
@@ -587,12 +593,13 @@ def pair(url: str, say) -> object:
             got = pair_poll(url, started.get("device_code", ""))
         except Refused:
             break
+        except Unreachable:
+            continue  # a blip while the person signs up; the deadline still holds
         if got.get("status") == "approved" and got.get("refresh_token"):
             config.save_session(got["refresh_token"], user=got.get("email") or "")
             config.save_settings(url=url)
             return authenticated(url, act="server install")
-    raise Stop("server is up, this machine is not set up yet; re-run `gban server install` "
-               "to continue", code=1)
+    raise Stop(NOT_SET_UP, code=1)
 
 
 # ---- 10/11. setup and the harness bridge -------------------------------------------------------
@@ -696,7 +703,15 @@ def install(opts: Options, say=lambda text: None) -> Result:
 def summary(res: Result, opts: Options) -> str:
     home = Path(res.root)
     out = [doctor_mod.render(res.lines)] if res.lines else []
-    harness = [l for l in res.lines if l["name"].startswith("harness")]
+    harness = [l for l in res.lines if l["name"].startswith("harness") or l["name"] == "report"]
+    # A harness step that failed (bridge will not bind, report refused) never fails the install,
+    # but it is named with its retry command and the harness is said NOT to be offered.
+    # A harness CLI that is merely not signed in is not a failed step; a bridge warning beside a
+    # bridge that came up is not one either.
+    bridge = [l for l in harness if l["name"] == "harness bridge"]
+    bridge_up = any(l["status"] == PASS for l in bridge)
+    failed = [l for l in harness if l["status"] != PASS
+              and (l["name"] == "report" or (l["name"] == "harness bridge" and not bridge_up))]
     out += ["", f"gban: Graphban {res.version} is running at {res.web_url}",
             f"     compose directory {compose_dir(home)}",
             f"     source directory  {src_dir(home)}",
@@ -706,7 +721,11 @@ def summary(res: Result, opts: Options) -> str:
     if not harness:
         out.append("     harness: none checked")
     for line in harness:
-        out.append(f"     {line['name']}: {line['status']} — {line['detail']}")
+        out.append(f"     {line['name']}: {line['status']} — {line['detail']}"
+                   + (f" ({RETRY})" if line in failed else ""))
+    if failed:
+        out.append("     the local harness is NOT available to the server until "
+                   f"{', '.join(dict.fromkeys(l['name'] for l in failed))} is fixed; {RETRY}")
     return "\n".join(out)
 
 
