@@ -1579,6 +1579,12 @@ class Prd(Base):
     grill_progress_seq: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
+    # The questions the latest `grill_prd` round asked, and where in the transcript it
+    # asked them (GRPH-2184): `{"from_seq": <seq of the next turn then>, "questions": [...]}`.
+    # NOT a turn — `grill_prd` writes no turn (GRPH-513/1123). It is what lets `completion`
+    # hold the grill while a question that was put to the author has no answer yet, instead
+    # of completing on dimensions a grader judged resolved from earlier answers.
+    grill_round: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     updated: Mapped[str] = mapped_column(String, default="")  # display date from design
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(

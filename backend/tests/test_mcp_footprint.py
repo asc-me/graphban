@@ -259,7 +259,7 @@ CEILING = 19020
 # whatever its role, and a directive the agent has no verb to answer is the person-relay the
 # PRD exists to remove. A tier would not have helped this number (CEILING measures every tier).
 # Already at the bone: one-line descriptions, three to six properties, a two-field outputSchema.
-MEASURED_TOKENS = 19007  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+MEASURED_TOKENS = 19006  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming

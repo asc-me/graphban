@@ -143,6 +143,13 @@ out that its answers are not counting.
 The questions come from the current interrogation (GRPH-1123): `grill_history` since
 `grill_window`, packed by `grill_context`, asked under `GRILL_CHAT_SYSTEM`. That is the prompt
 that stops once the four dimensions are answered or deferred. The tool still writes no turn.
+
+It does remember the round (GRPH-2184): the questions it asked are kept on the PRD as
+`grill_round`, and the grill cannot complete while one has no answer — even when every dimension
+grades resolved. Answers after the round cover its questions in order, one each, or one per list
+item when an author answers several at once; deferring a question in words answers it. A later
+round carries forward what is still open. `grill_prd`, `answer_grill` and the grill state report
+them as `outstanding_questions`. Only a key that can write the PRD's project leaves a round.
 The one-shot editor command (`POST /api/prds/{id}/ai` with `command=grill`) stays on the
 body-only prompt, which has no transcript and cannot know when to stop.
 

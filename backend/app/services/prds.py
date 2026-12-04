@@ -593,10 +593,14 @@ def _stub_grill(db: Session, prd: Prd) -> str:
     dimensions, and a stop line when nothing is left. A fresh PRD still gets one
     bullet per dimension, which is what the questions eval counts.
     """
-    outstanding = set(completion(db, prd.id)["outstanding"])
-    if not outstanding:
+    done = completion(db, prd.id)
+    outstanding = set(done["outstanding"])
+    if not outstanding and not done["outstanding_questions"]:
         return _GRILL_STOP
-    lines = [f"- {question}" for name, question in DIMENSIONS.items() if name in outstanding]
+    # A question the last round asked is still the author's to answer (GRPH-2184).
+    lines = [f"- {question}" for question in done["outstanding_questions"]]
+    lines += [f"- {question}" for name, question in DIMENSIONS.items()
+              if name in outstanding and question not in done["outstanding_questions"]]
     thin = [
         section for section in parse_sections(prd.body)
         if len(section_bodies(prd.body).get(section, "").strip()) < 40
@@ -918,6 +922,70 @@ def _last_questions(db: Session, prd_id: str, window: int, dim: dict, n: int = 3
     return [q for q in asked if q][-n:]
 
 
+# ---- the latest grill_prd round (GRPH-2184) ------------------------------------------
+# Found re-grilling GRPH-P111: `grill_prd` asked three questions, the owner agreed to all
+# three, and the answers were relayed one at a time. After the SECOND `answer_grill` every
+# dimension graded resolved — the grader took `contracts` as settled by earlier answers —
+# the grill completed, and the body froze with the third decision never folded. `grill_prd`
+# writes no turn, so nothing on the server knew a third question was still open.
+#
+# So the round is remembered beside the PRD (not as a turn), and answers after it are
+# counted against its questions in order. One answer covers one question, or as many as
+# it has list items when an author answers several at once ("1. … 2. … 3. …"). Deferring a
+# question in words is an answer to it. A matching of content would be a second grader;
+# this is deliberately the mechanical floor under the one we have.
+
+_ANSWER_PART = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])\s+\S", re.MULTILINE)
+
+
+def _answer_covers(text: str | None) -> int:
+    """How many of a round's questions one answer counts for: its list items, else one."""
+    return max(1, len(_ANSWER_PART.findall(text or "")))
+
+
+def remember_grill_round(db: Session, prd_id: str, text: str) -> list[str]:
+    """Record the questions a `grill_prd` round just asked. Returns them.
+
+    Not a turn: `turns_recorded` stays the transcript (GRPH-513). Questions the previous
+    round asked and nobody answered are carried into this one, ahead of the new ones: a
+    later round that forgets to ask again — or says stop — does not answer them.
+    """
+    prd = db.get(Prd, prd_id)
+    if prd is None:
+        return []
+    carried = unanswered_round_questions(db, prd_id)
+    questions = carried + [q for q in _questions_in(text) if q not in carried]
+    last = db.scalar(select(func.max(GrillTurn.seq)).where(GrillTurn.prd_id == prd_id))
+    prd.grill_round = (
+        {"from_seq": 0 if last is None else last + 1, "questions": questions}
+        if questions else None
+    )
+    db.commit()
+    return questions
+
+
+def unanswered_round_questions(db: Session, prd_id: str) -> list[str]:
+    """The latest `grill_prd` round's questions no answer has reached yet, in order.
+
+    A round asked before the current evidence window (a rebaseline moved it) holds
+    nothing: that interrogation is over.
+    """
+    prd = db.get(Prd, prd_id)
+    round_ = (getattr(prd, "grill_round", None) or {}) if prd is not None else {}
+    questions = [q for q in (round_.get("questions") or []) if q]
+    if not questions:
+        return []
+    since = int(round_.get("from_seq") or 0)
+    if since < grill_window(db, prd_id):
+        return []
+    covered = sum(
+        _answer_covers(t.text)
+        for t in grill_turns(db, prd_id, since=since)
+        if t.role == "user" and (t.text or "").strip()
+    )
+    return questions[covered:]
+
+
 def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason: str = "") -> dict:
     """Is this PRD's grill finished, and if not, what is outstanding?
 
@@ -959,12 +1027,17 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
             GrillTurn.seq >= grill_window(db, prd_id),
         )
     ) or 0
+    open_questions = unanswered_round_questions(db, prd_id)
     return {
         "dimensions": dimensions,
         "outstanding": outstanding,
         "deferred": sorted(n for n, d in dimensions.items() if d["outcome"] == "deferred"),
         "answers": answered,
-        "complete": bool(answered) and not outstanding,
+        # Questions the latest `grill_prd` round put to the author that no answer has
+        # reached yet (GRPH-2184). They hold completion even when every dimension grades
+        # resolved: a grader reading earlier answers is not the author answering this one.
+        "outstanding_questions": open_questions,
+        "complete": bool(answered) and not outstanding and not open_questions,
         # FALSE means the outcomes above are stale — the grader could not be asked this
         # round, so nothing was re-judged. A caller that cannot tell this from a thin
         # answer will keep answering into a void (GRPH-485).
@@ -3402,6 +3475,7 @@ def grill_state(db: Session, prd_id: str) -> dict:
         "dimensions": done["dimensions"],
         "outstanding": done["outstanding"],
         "deferred": done["deferred"],
+        "outstanding_questions": done["outstanding_questions"],
         "complete": done["complete"],
         # Carried so a plain GET can tell "the grader was down" from "your answer was
         # thin" (GRPH-485). `answer_grill` has returned these since; every other reader

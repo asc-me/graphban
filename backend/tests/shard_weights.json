@@ -198,6 +198,7 @@
 "tests/test_grill_mode.py": 0.43,
 "tests/test_grill_prd_reads_the_transcript.py": 0.26,
 "tests/test_grill_provenance.py": 1.15,
+"tests/test_grill_round_holds_completion.py": 0.6,
 "tests/test_grill_stall.py": 0.47,
 "tests/test_grill_state.py": 0.85,
 "tests/test_grill_timeout.py": 0.2,
