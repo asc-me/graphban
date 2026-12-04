@@ -240,7 +240,7 @@ def test_a_drain_alert_names_its_run_or_none(client, auth, key, prd, db, pushes)
 
     assert _post(client, key, prd, "stalled").status_code == 200
     assert client.get("/api/me/alerts", headers=auth).json()["alerts"][0]["run_id"] is None
-    p = db.get(Prd, prd.id if hasattr(prd, "id") else prd)
+    p = prd
     db.add(Run(id="run_old", project_id=p.project_id, name="x", scope_kind="prd", scope_id=p.id,
                started_at=utcnow() - timedelta(hours=2), outcome="stalled"))
     db.add(Run(id="run_new", project_id=p.project_id, name="x", scope_kind="prd", scope_id=p.id,
