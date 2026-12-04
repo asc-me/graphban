@@ -55,7 +55,7 @@ _LANG = {".py": "python", ".ts": "ts", ".tsx": "ts", ".js": "js", ".jsx": "js",
          ".md": "markdown", ".json": "json", ".toml": "toml", ".yml": "yaml",
          ".yaml": "yaml", ".sh": "shell", ".css": "css", ".html": "html", ".sql": "sql"}
 _LANG.update({".mjs": "js", ".cjs": "js", ".mts": "ts", ".cts": "ts", ".rs": "rust"})
-_LANG.update({".rb": "ruby"})
+_LANG.update({".rb": "ruby", ".cs": "csharp"})
 _LANG.update({".java": "java", ".kt": "kotlin", ".kts": "kotlin"})
 # JVM sources: a package declaration, an import (Java `import static`, Kotlin `as` alias,
 # either's `.*`), and the top-level names a Kotlin file declares (GRPH-2204).
@@ -692,8 +692,57 @@ def ruby_imports(path: str, text: str, known: set[str]) -> tuple[set[str], int]:
     return found, unresolved
 
 
+_CS_COMMENTS = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
+_CS_NAMESPACE = re.compile(r"^[ \t]*namespace[ \t]+([\w.]+)", re.M)
+_CS_USING = re.compile(
+    r"^[ \t]*(?:global[ \t]+)?using[ \t]+(static[ \t]+)?(?:\w+[ \t]*=[ \t]*)?([\w.]+)[ \t]*;", re.M)
+_CS_ROOT_NS = re.compile(r"<RootNamespace>\s*([^<\s]+)\s*</RootNamespace>")
+_DOTNET_SUFFIXES = (".cs", ".csproj")
+
+
+def dotnet_index(texts: dict[str, str]) -> dict[str, set[str]]:
+    """Namespace -> the C# files declaring it. A file with no declaration takes the
+    `RootNamespace` of the nearest `.csproj` above it (default: the project file's name)."""
+    roots: dict[str, str] = {}
+    for path, text in texts.items():
+        if path.endswith(".csproj"):
+            m = _CS_ROOT_NS.search(text)
+            roots[posixpath.dirname(path)] = m.group(1) if m else posixpath.basename(path)[:-len(".csproj")]
+    index: dict[str, set[str]] = {}
+    for path in sorted(texts):
+        if not path.endswith(".cs"):
+            continue
+        names = set(_CS_NAMESPACE.findall(_CS_COMMENTS.sub("", texts[path])))
+        if not names:
+            d = posixpath.dirname(path)
+            while True:
+                if d in roots:
+                    names = {roots[d]}
+                    break
+                if not d:
+                    break
+                d = posixpath.dirname(d)
+        for ns in names:
+            index.setdefault(ns, set()).add(path)
+    return index
+
+
+def dotnet_imports(path: str, text: str, index: dict[str, set[str]]) -> tuple[set[str], int]:
+    """(import targets, unresolved count). A `using` of a namespace outside the repo is neither."""
+    found: set[str] = set()
+    for m in _CS_USING.finditer(_CS_COMMENTS.sub("", text)):
+        spec = m.group(2)
+        if spec in index:
+            found |= index[spec]
+        elif m.group(1):  # `using static Ns.Type;` names a type: link its namespace
+            found |= index.get(spec.rpartition(".")[0], set())
+    found.discard(path)
+    return found, 0
+
+
 def file_imports(path: str, text: str, roots: dict[str, str], known: set[str],
-                 resolver: TsResolver, jvm: dict[str, str] | None = None) -> tuple[set[str], int]:
+                 resolver: TsResolver, jvm: dict[str, str] | None = None,
+                 dotnet: dict[str, set[str]] | None = None) -> tuple[set[str], int]:
     """(import targets, unresolved count) for one file; ((), 0) for a file not parsed."""
     suffix = posixpath.splitext(path)[1].lower()
     if suffix == ".py":
@@ -706,6 +755,8 @@ def file_imports(path: str, text: str, roots: dict[str, str], known: set[str],
         return ts_imports(path, text, resolver)
     if suffix in _JVM_SUFFIXES:
         return jvm_imports(path, text, jvm or {})
+    if suffix == ".cs":
+        return dotnet_imports(path, text, dotnet or {})
     return set(), 0
 
 
@@ -727,10 +778,11 @@ def build(repo: Path, rev: str = "HEAD") -> dict:
     roots = package_roots(sorted(known))
     resolver = TsResolver(known, {p: texts[p] for p in TsResolver.config_paths(known)})
     jvm = jvm_index(texts)
+    dotnet = dotnet_index(texts)
     edges: list[dict] = []
     unresolved: dict[str, int] = {}
     for path, text in sorted(texts.items()):
-        dsts, missed = file_imports(path, text, roots, known, resolver, jvm)
+        dsts, missed = file_imports(path, text, roots, known, resolver, jvm, dotnet)
         if missed:
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
@@ -1004,6 +1056,14 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict],
         jvm_blobs = read_blobs(repo, [h for h in jvm_shas if jvm_big.get(h, 0) <= MAX_BYTES])
         jvm = jvm_index({p: t for p in jvm_paths if shas[p] in jvm_blobs
                          and (t := decode(jvm_blobs[shas[p]])) is not None})
+    dotnet: dict[str, set[str]] = {}
+    if any(p.endswith(".cs") for p in want):  # the index needs every namespace declaration
+        cs_paths = [p for p in sorted(known) if p.endswith(_DOTNET_SUFFIXES)]
+        cs_shas = [shas[p] for p in cs_paths]
+        cs_big = blob_sizes(repo, cs_shas)
+        cs_blobs = read_blobs(repo, [h for h in cs_shas if cs_big.get(h, 0) <= MAX_BYTES])
+        dotnet = dotnet_index({p: t for p in cs_paths if shas[p] in cs_blobs
+                               and (t := decode(cs_blobs[shas[p]])) is not None})
     unresolved: dict[str, int] = {}
     nodes: dict[str, dict] = {}
     edges: list[dict] = []
@@ -1038,7 +1098,7 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict],
         nodes[path] = node
         if text is None:
             continue  # too large: its imports are not read
-        dsts, missed = file_imports(path, text, roots, known, resolver, jvm)
+        dsts, missed = file_imports(path, text, roots, known, resolver, jvm, dotnet)
         if missed:
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
