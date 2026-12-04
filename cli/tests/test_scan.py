@@ -971,7 +971,8 @@ def test_go_semgrep_absent_is_tool_missing_not_clean(tmp_path, monkeypatch):
 
 def test_staticcheck_unused_finding_and_missing_tool(tmp_path, monkeypatch):
     repo = _go_repo(tmp_path)
-    line = json.dumps({"code": "U1000", "severity": "warning", "message": "func unused is unused",
+    # Real staticcheck shape: `-fail` defaults to all, so a finding's severity is "error".
+    line = json.dumps({"code": "U1000", "severity": "error", "message": "func unused is unused",
                        "location": {"file": "main.go", "line": 5, "column": 6}})
     _installed(monkeypatch, _GO_TOOLS)
     srv = Server()
@@ -1212,3 +1213,17 @@ def test_go_sum_joins_the_components_one_osv_run(tmp_path, monkeypatch):
     osv = next(s for s in scan.SCANNERS if s.id == "osv-scanner" and s.kind == "gosum")
     argv = scan.resolve_argv(osv, comp)
     assert argv[-4:] == ["--lockfile", str(comp / "pom.xml"), "--lockfile", str(comp / "go.sum")]
+
+
+def test_staticcheck_load_failure_is_incomplete_not_clean(tmp_path, monkeypatch):
+    repo = _go_repo(tmp_path)
+    line = json.dumps({"code": "compile", "severity": "error", "message": "could not import fmt",
+                       "location": {"file": "main.go", "line": 1, "column": 1}})
+    _installed(monkeypatch, _GO_TOOLS)
+    srv = Server()
+    scan.run_scan(repo, codemap.head(repo), srv,
+                  run=_runner(_go_outputs(staticcheck=(1, line + "\n", ""))))
+    rec = _by(srv)["staticcheck"]
+    assert rec["result"] == "incomplete"
+    assert all("U1000" not in f["summary"] for f in rec["findings"])
+    assert "could not load the packages" in rec["findings"][0]["summary"]

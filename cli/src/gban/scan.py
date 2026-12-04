@@ -308,7 +308,10 @@ def parse_semgrep(out: str, rc: int) -> list[dict]:
 
 
 def parse_staticcheck(out: str, rc: int) -> list[dict]:
-    """staticcheck -f json: one JSON object per line. Empty output is a finished, clean run."""
+    """staticcheck -f json: one JSON object per line. Empty output is a finished, clean run.
+
+    `-fail` defaults to all, so every real finding carries `"severity": "error"`: severity says
+    nothing about a load failure. A package that would not load is reported under code `compile`."""
     found = []
     for line in out.splitlines():
         if not line.strip():
@@ -316,7 +319,7 @@ def parse_staticcheck(out: str, rc: int) -> list[dict]:
         row = _json(line)
         if not isinstance(row, dict):
             raise Unreadable("unexpected staticcheck line")
-        if row.get("code") == "compile" or row.get("severity") == "error":
+        if row.get("code") == "compile":
             raise ReadNothing(f"staticcheck could not load the packages: {str(row.get('message'))[:120]}")
         loc = row.get("location") or {}
         found.append({"summary": f"{row.get('code')}: {row.get('message')}",
