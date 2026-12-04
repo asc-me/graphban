@@ -687,7 +687,8 @@ def _is_dockerfile(path: Path) -> bool:
 
 def _is_manifest(path: Path) -> bool:
     name = path.name.lower()
-    if name in ("package.json", "pyproject.toml", "go.mod", "cargo.toml", "gemfile"):
+    if name in ("package.json", "pyproject.toml", "go.mod", "cargo.toml", "gemfile",
+                "composer.json"):
         return True
     return name.startswith("requirements") and name.endswith(".txt")
 
@@ -731,6 +732,8 @@ def packages_in(path: Path, text: str) -> list[tuple[str, int]]:
         return _packages_gomod(text)
     if name == "gemfile":
         return _packages_gemfile(text)
+    if name == "composer.json":
+        return _packages_composer(text)
     if name.startswith("requirements") and name.endswith(".txt"):
         return _packages_requirements(text)
     return []
@@ -746,6 +749,24 @@ def _packages_requirements(text: str) -> list[tuple[str, int]]:
         if pkg:
             out.append((pkg, lineno))
     return out
+
+
+def _packages_composer(text: str) -> list[tuple[str, int]]:
+    """Composer `require` / `require-dev` package names; `php` and `ext-*` are not packages."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    names: list[str] = []
+    for key in ("require", "require-dev"):
+        block = data.get(key)
+        if isinstance(block, dict):
+            names.extend(str(n) for n in block
+                         if str(n).lower() != "php"
+                         and not str(n).lower().startswith(("ext-", "lib-")))
+    return [(name, _line_of(text, name)) for name in names]
 
 
 def _packages_json(text: str) -> list[tuple[str, int]]:
@@ -905,10 +926,60 @@ def _is_named_manifest(path: Path) -> bool:
     name = path.name.lower()
     if name in ("package.json", "cargo.toml"):
         return True
-    if name in ("pyproject.toml", "go.mod"):
+    if name in ("pyproject.toml", "go.mod", "composer.json"):
         text = _read_text(path)
         return text is not None and _manifest_name(path, text) is not None
     return False
+
+
+def _gowork_uses(text: str) -> list[tuple[str, int]]:
+    """`(directory, line)` for each `use` directive of a go.work, single or block form."""
+    out: list[tuple[str, int]] = []
+    in_block = False
+    for number, raw in enumerate(text.splitlines(), start=1):
+        line = raw.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if in_block:
+            if line == ")":
+                in_block = False
+                continue
+            target = line
+        elif line.startswith("use") and line[3:].strip() == "(":
+            in_block = True
+            continue
+        elif line.startswith("use") and line[3:4] in (" ", "\t"):
+            target = line[3:].strip()
+        else:
+            continue
+        target = target.strip().strip('"').strip("`").strip()
+        if target:
+            out.append((target, number))
+    return out
+
+
+def _declare_gowork(builder: _Builder, path: Path) -> None:
+    """Each module a go.work lists is a component, named by its go.mod module path."""
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    # A listed module whose go.mod already declared it (a named manifest) is still this
+    # file's doing on the map: go.work produced something whenever a `use` lands on a
+    # component, so coverage does not report a read workspace as producing nothing.
+    for target, _line in _gowork_uses(text):
+        directory = _inside(builder.repo, path, target)
+        if directory is None:
+            continue
+        if directory not in builder.by_dir:
+            gomod = builder.repo / directory / "go.mod" if directory else builder.repo / "go.mod"
+            mod_text = _read_text(gomod)
+            name = _gomod_module(mod_text) if mod_text is not None else None
+            if name:
+                builder.add_component(name, directory, name, _provenance(
+                    _rel(gomod, builder.repo), "manifest", _line_of(mod_text, name)))
+        if directory in builder.by_dir:
+            builder.produced.add(_rel(path, builder.repo))
 
 
 def _is_deploy(path: Path) -> bool:
@@ -924,7 +995,6 @@ _UNSUPPORTED_NAMES = {
     "build.gradle.kts": "Gradle build file: not parsed",
     "settings.gradle": "Gradle build file: not parsed",
     "settings.gradle.kts": "Gradle build file: not parsed",
-    "composer.json": "Composer manifest: not parsed",
     "setup.py": "setup.py: not parsed",
     "setup.cfg": "setup.cfg: not parsed",
     "pipfile": "Pipfile: not parsed",
@@ -986,7 +1056,7 @@ def _manifest_name(path: Path, text: str) -> str | None:
                     if got:
                         return got
             return None
-        if name == "package.json":
+        if name in ("package.json", "composer.json"):
             data = json.loads(text)
             if isinstance(data, dict) and isinstance(data.get("name"), str):
                 got = data["name"].strip()
@@ -2115,6 +2185,7 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
         dockerfiles: list[Path] = []
         named: list[Path] = []
         manifests: list[Path] = []
+        goworks: list[Path] = []
         templates: list[Path] = []
         deploys: list[Path] = []
         sources: list[Path] = []
@@ -2139,6 +2210,9 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             elif _is_manifest(path):
                 builder.files_read.append(rel)
                 manifests.append(path)
+            elif path.name.lower() == "go.work":
+                builder.files_read.append(rel)
+                goworks.append(path)
             elif path.name == ".env.example":
                 builder.files_read.append(rel)
                 templates.append(path)
@@ -2157,6 +2231,8 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             _walk_compose(builder, path)
         for path in named:
             _declare_manifest_component(builder, path)
+        for path in goworks:
+            _declare_gowork(builder, path)
         for path in dockerfiles:
             _walk_dockerfile(builder, path)
         for path in manifests:

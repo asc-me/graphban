@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tomllib
 from pathlib import Path
@@ -1170,7 +1171,6 @@ _UNSUPPORTED_FIXTURE = {
     "java/pom.xml": "<project><artifactId>svc</artifactId></project>\n",
     "gradle/build.gradle": "plugins { id 'java' }\n",
     "gradlekts/build.gradle.kts": "plugins { java }\n",
-    "php/composer.json": '{"name": "acme/php", "require": {"stripe/stripe-php": "^10"}}\n',
     "dotnet/Api.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
     "legacy/setup.py": "from setuptools import setup\nsetup(name='legacy')\n",
     "pipenv/Pipfile": "[packages]\nrequests = '*'\n",
@@ -1190,6 +1190,9 @@ def _unsupported_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "web").mkdir(parents=True)
     (repo / "web" / "package.json").write_text('{"name": "web"}\n')
+    (repo / "php").mkdir()
+    (repo / "php" / "composer.json").write_text(
+        '{"name": "acme/php", "require": {"stripe/stripe-php": "^10"}}\n')
     for rel, text in _UNSUPPORTED_FIXTURE.items():
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text)
@@ -1206,12 +1209,13 @@ def test_recognised_but_unsupported_files_are_unread_with_a_reason(tmp_path):
     record, _warnings, line = stackmap.build_record(repo)
     unread = {entry["path"]: entry["reason"] for entry in record["coverage"]["unread"]}
     assert set(unread) == set(_UNSUPPORTED_FIXTURE)
+    assert "php/composer.json" not in unread  # Composer is parsed (GRPH-2195)
     assert all(reason for reason in unread.values())
     assert "Kubernetes" in unread["k8s/deploy.yaml"]
     assert "Terraform" in unread["infra/main.tf"]
     assert ".env.example" in unread[".env.sample"]
     # The files a parser did read are not unread, and the stderr line names each unread.
-    assert record["coverage"]["files_read"] == ["web/package.json"]
+    assert record["coverage"]["files_read"] == ["php/composer.json", "web/package.json"]
     assert f"{len(_UNSUPPORTED_FIXTURE)} unread" in line
     for rel in _UNSUPPORTED_FIXTURE:
         assert f"unread {rel}: " in line
@@ -1303,6 +1307,51 @@ def test_a_refusal_naming_more_than_coverage_is_not_retried(isolated, monkeypatc
     assert len(fake_server["requests"]) == 1
 
 
+def test_go_workspace_modules_are_components_and_cite_their_files(tmp_path):
+    """GRPH-2193: every module go.work lists is a component named by its go.mod path."""
+    repo = tmp_path / "gows"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "go-workspace", repo)
+    _commit(repo)
+    record, _, coverage = stackmap.build_record(repo)
+    by_dir = {node["dir"]: node["id"] for node in record["components"]}
+    assert by_dir["worker"] == "github.com/acme/platform/worker"
+    assert by_dir["libs/shared"] == "github.com/acme/platform/shared"
+    assert by_dir["api"] == "api"  # compose named it first
+    shared = _node(record, "components", "github.com/acme/platform/shared")
+    assert shared["provenance"] == {"file": "libs/shared/go.mod", "rule": "manifest", "line": 1}
+    assert _node(record, "infrastructure", "db")["provenance"]["file"] == "compose.yml"
+    assert "go.work" in record["coverage"]["files_read"]
+    assert "go.work" not in record["coverage"]["produced_nothing"]
+    assert "go.work" not in coverage
+
+
+def test_go_work_use_directives_parse_single_and_block_forms():
+    """GRPH-2193: `use ./x`, a `use (...)` block, comments and quotes all name directories."""
+    text = ('go 1.22\n'
+            'use ./tools // codegen\n'
+            'use (\n'
+            '\t./api\n'
+            '\t"./worker"\n'
+            '\t// ./disabled\n'
+            ')\n'
+            'replace example.com/x => ./x\n')
+    assert stackmap._gowork_uses(text) == [("./tools", 2), ("./api", 4), ('./worker', 5)]
+
+
+def test_a_go_work_listing_no_mapped_module_produced_nothing(tmp_path):
+    """A go.work whose `use` targets have no go.mod declares nothing and says so."""
+    repo = tmp_path / "gows"
+    (repo / "ghost").mkdir(parents=True)
+    (repo / "go.work").write_text("go 1.22\nuse ./ghost\nuse ../outside\n", encoding="utf-8")
+    (repo / "ghost" / "main.go").write_text("package main\n", encoding="utf-8")
+    (repo / "web").mkdir()
+    (repo / "web" / "package.json").write_text('{"name": "web"}\n', encoding="utf-8")
+    _commit(repo)
+    record, _, _ = stackmap.build_record(repo)
+    assert [n["dir"] for n in record["components"]] == ["web"]
+    assert record["coverage"]["produced_nothing"] == ["go.work"]
+
+
 def test_test_fixture_manifests_are_not_components(tmp_path):
     """A fixture repo under tests/ (a yarn workspace, a pom.xml) is test data, not a
     deployable of the repo that carries it: no component, no unread row (GRPH-2185)."""
@@ -1322,3 +1371,26 @@ def test_test_fixture_manifests_are_not_components(tmp_path):
     assert [n["dir"] for n in record["components"]] == ["app"]
     assert "fixtures" not in canonical(record)
     assert "fixtures" not in json.dumps(coverage)
+
+
+def test_composer_manifests_are_components_named_by_name_field(tmp_path):
+    """GRPH-2195: each composer.json is a component named by its `name`, citing the file."""
+    repo = tmp_path / "php"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "php", repo)
+    _commit(repo)
+    record, _, coverage = stackmap.build_record(repo)
+    web = _node(record, "components", "acme/web")
+    assert web["dir"] == "app"
+    assert web["provenance"] == {"file": "app/composer.json", "rule": "manifest", "line": 2}
+    worker = _node(record, "components", "acme/worker")
+    assert worker["provenance"]["file"] == "worker/composer.json"
+    assert _node(record, "infrastructure", "db")["provenance"]["file"] == "compose.yml"
+    assert "app/composer.json" in record["coverage"]["files_read"]
+    assert "app/composer.json" not in record["coverage"]["unread"]
+    assert "composer.json" not in coverage
+
+
+def test_composer_packages_skip_php_and_extensions():
+    text = '{"require": {"php": "^8", "ext-json": "*", "a/b": "1"}, "require-dev": {"c/d": "2"}}'
+    names = [n for n, _ in stackmap.packages_in(Path("composer.json"), text)]
+    assert names == ["a/b", "c/d"]

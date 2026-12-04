@@ -137,6 +137,14 @@ export function AlertsBell() {
   const hrefOf = (a: AlertRow) => {
     const tag = tagOf(a);
     // A drain notice opens its PRD page, not a Triage row (P99).
+    if ((a.kind === "drain_drained" || a.kind === "drain_stalled") && a.run_id) {
+      return hosted && tag ? projectPath(tag, `runs/${encodeURIComponent(a.run_id)}`) : `/runs/${encodeURIComponent(a.run_id)}`;
+    }
+    // No run to open (an alert written before runs existed): the Runs list for its PRD.
+    if ((a.kind === "drain_drained" || a.kind === "drain_stalled") && a.prd_id) {
+      const q = `?scope=${encodeURIComponent(`prd:${a.prd_id}`)}`;
+      return hosted && tag ? projectPath(tag, `runs${q}`) : `/runs${q}`;
+    }
     if ((a.kind === "drain_drained" || a.kind === "drain_stalled") && a.prd) {
       return hosted && tag ? projectPath(tag, `prds/${a.prd}`) : `/prds/${a.prd}`;
     }

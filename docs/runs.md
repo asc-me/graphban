@@ -19,3 +19,14 @@ now `done`; PR count is built items with a recorded PR.
 **Retention.** Runs are kept 90 days after they end (`LLM_SPAN_RETENTION_DAYS`), then deleted
 by the boot-time pass and hidden from the list in the meantime. Agent call detail expires after
 7 days (`AGENT_CALL_RETENTION_DAYS`), so an older run's timeline reads "call detail expired".
+
+**Run detail.** Opening a row (`GET /api/runs/{id}`, `/runs/:runId`) shows a timeline of claims,
+reviews, bounces and merges read from the run's agents' calls; the children it spawned (vendor,
+model, wall clock, outcome) from attempt telemetry; and a "left behind" section. A run that
+started before call retention (7 days) shows "call detail expired", not an empty timeline.
+
+**Left-behind checks.** Orphaned branches, unsigned reviews, red CI on the run's PRs and offline
+agents still holding work each run when the report is read: no snapshot, no telemetry stream.
+Each answers `ran, found N`, `ran, found nothing` or `could not run: <why>` (for example
+`CI pull refused (403)`). A check that raises is `could not run`, never `found nothing`, and
+"Nothing left behind" appears only when every check ran and found nothing.
