@@ -6333,6 +6333,11 @@ def issue_enrolment(db: Session, *, project_id: str, role: str, wave: str | None
         bound_only=bool(bound_only),
         expires_at=datetime.now(timezone.utc) + timedelta(minutes=ENROLMENT_TTL_MINUTES),
     )
+    from app.services import runs as runs_svc
+
+    row.run_id = runs_svc.open_for_seat(
+        db, project_id=project_id, wave=wave, minted_by=minted_by, issued_by=issued_by,
+        prd_id=prd_id, line_id=line_id).id
     db.add(row)
     db.commit()
     db.refresh(row)

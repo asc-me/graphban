@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app import tagging
 from app.models import Alert, Item, Link, OrgMembership, Prd, Project, utcnow
 from app.security.authz import readable_project_ids
+from app.services import runs as runs_svc
 
 KIND = "response_needed"
 #: Drain notice outcomes (GRPH-1913, P99) -> the alert kind each writes.
@@ -115,6 +116,8 @@ def post_drain_notice(db: Session, project_id: str, prd: Prd, outcome: str,
         changed = True
         ids.append(new.id)
         push.append(new.id)
+    runs_svc.close_from_alert(db, project_id=prd.project_id, prd_id=prd.id, outcome=outcome,
+                              text=body)  # GRPH-2214: the alert closes its run
     db.commit()
     return {"alerts": ids, "push": push, "changed": changed}
 
