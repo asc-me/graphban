@@ -168,7 +168,7 @@ describe("Project home", () => {
     renderHome();
     expect(await screen.findByRole("link", { name: /Tracker/ }))
       .toHaveAttribute("href", "/p/CORE/tracker");
-    expect(screen.getByRole("link", { name: /PRDs/ })).toHaveAttribute("href", "/p/CORE/prds");
+    expect(screen.getByRole("link", { name: /^Specs/ })).toHaveAttribute("href", "/p/CORE/prds");
     expect(screen.getByRole("link", { name: /Triage/ })).toHaveAttribute("href", "/p/CORE/triage");
   });
 
@@ -255,8 +255,8 @@ describe("Project home", () => {
     expect(link(/Tracker/)).toHaveTextContent("1 in progress");
     expect(link(/Triage/)).toHaveAttribute("href", "/p/CORE/triage");
     expect(link(/Triage/)).toHaveTextContent("5 waiting");
-    expect(link(/PRDs/)).toHaveAttribute("href", "/p/CORE/prds");
-    expect(link(/PRDs/)).toHaveTextContent("1 docs");
+    expect(link(/^Specs/)).toHaveAttribute("href", "/p/CORE/prds");
+    expect(link(/^Specs/)).toHaveTextContent("1 docs");
     expect(link(/Code graph/)).toHaveAttribute("href", "/p/CORE/code");
     expect(link(/Code graph/)).toHaveTextContent("40 nodes");
     expect(link(/^Memory/)).toHaveAttribute("href", "/p/CORE/memory");
