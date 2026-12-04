@@ -193,7 +193,7 @@ export function ItemRow({
         {item.effort > 0 && (
           <span
             className="whitespace-nowrap rounded-md bg-surface-4 px-1.5 py-0.5 font-mono text-[10px] text-muted-2"
-            title="Effort"
+            title="effort"
           >
             {item.effort} pts
           </span>
