@@ -44,9 +44,11 @@ import { formatCount } from "@/lib/format";
  * attention" focal number on purpose — that reversal of GRPH-925 was decided
  * 2026-10-22, and it is the layout, not a regression.
  *
- * Counts come from `useDashboard` and `useCounts`, plus the code-map `node_count` and
- * the fleet `online` integer. None of them is a list `.length` (GRPH-431). A read that
- * has not answered is `—`, never `0`.
+ * Every measure another surface also shows — agents online, triage waiting, blocked, in
+ * progress, memory to review, shards, code nodes — comes from the counts read first
+ * (GRPH-2143), the same integer the sidebar and the page it links to read. The dashboard
+ * and the code map are fallbacks for a server that predates a field. None of them is a list
+ * `.length` (GRPH-431). A read that has not answered is `—`, never `0`.
  */
 
 const AGENT_INFO_DISMISSED_KEY = "al.dashboard.agentLoopInfoDismissed";
@@ -109,25 +111,27 @@ export function ProjectHome() {
   const countsOk = counts !== undefined;
   const mapOk = mapQ.data !== undefined;
 
-  // Dashboard wins the figure. The shell count is the fallback when that field was
-  // not in a successful payload, and it is also its own measurement: a dashboard 0
-  // must not hide a non-zero shell count inside the empty-project check.
+  // The counts read defines each shared measure once (GRPH-2143); it wins the figure.
+  // The dashboard is the fallback when that field was not in a successful payload, and it
+  // is also its own measurement: a 0 on one must not hide a non-zero on the other inside
+  // the empty-project check.
   const dashItems = num(dashOk, dash?.items_total);
   const countItems = num(countsOk, counts?.items);
-  const items = firstNum(dashItems, countItems);
+  const items = firstNum(countItems, dashItems);
   const dashInFlight = num(dashOk, dash?.in_progress_count);
-  const countInFlight = num(countsOk, counts?.items_in_progress);
-  const inFlight = firstNum(dashInFlight, countInFlight);
-  const blocked = num(dashOk, dash?.blocked_count);
-  const shards = num(dashOk, dash?.shard_count);
-  const nodes = num(mapOk, mapQ.data?.node_count);
-  // The server's one "live" definition, the same field the sidebar badge reads.
-  const online = num(countsOk, counts?.live_agents);
+  const countInFlight = firstNum(num(countsOk, counts?.in_progress), num(countsOk, counts?.items_in_progress));
+  const inFlight = firstNum(countInFlight, dashInFlight);
+  const blocked = firstNum(num(countsOk, counts?.blocked), num(dashOk, dash?.blocked_count));
+  const shards = firstNum(num(countsOk, counts?.shards), num(dashOk, dash?.shard_count));
+  const nodes = firstNum(num(countsOk, counts?.code_nodes), num(mapOk, mapQ.data?.node_count));
+  // The server's one "online" definition, the same field the Fleet and Live badges read.
+  const online = firstNum(num(countsOk, counts?.agents_online), num(countsOk, counts?.live_agents));
   const requests = num(dashOk, dash?.requests_total);
   const prds = num(dashOk, dash?.prd_count);
-  const triageNew = num(countsOk, counts?.triage_new);
+  // What the Triage page counts as waiting — not the "new requests" subset of it.
+  const triageWaiting = num(countsOk, counts?.triage_waiting);
   const lessons = num(countsOk, counts?.lessons_published);
-  const review = num(countsOk, counts?.review);
+  const review = firstNum(num(countsOk, counts?.memory_to_review), num(countsOk, counts?.review));
 
   // Page-wide empty only when every read answered and every one of them is zero.
   // A hole in that set is "not measured", which must not wear the empty project's clothes.
@@ -135,7 +139,7 @@ export function ProjectHome() {
   // call anywhere would hide an empty project. It is not a measurement of this one.
   const measured = [
     dashItems, countItems, dashInFlight, countInFlight,
-    blocked, shards, nodes, online, requests, prds, triageNew, lessons, review,
+    blocked, shards, nodes, online, requests, prds, triageWaiting, lessons, review,
   ];
   const fresh =
     measured.every((n) => n === 0);
@@ -196,7 +200,7 @@ export function ProjectHome() {
             />
           )}
 
-          {mapOk && nodes === 0 && <NoGraphYet tag={active.tag} hosted={hosted} />}
+          {nodes === 0 && <NoGraphYet tag={active.tag} hosted={hosted} />}
 
           <StartupPromptsWidget />
 
@@ -243,7 +247,7 @@ export function ProjectHome() {
           <JumpTo
             to={to}
             inFlight={inFlight}
-            triageNew={triageNew}
+            triageWaiting={triageWaiting}
             prds={prds}
             nodes={nodes}
             review={review}
@@ -298,11 +302,11 @@ function StatGrid({
 }) {
   const cells: { label: string; value: number | null; tone?: string }[] = [
     { label: "Items", value: items },
-    { label: "In flight", value: inFlight, tone: toneFor("flight", inFlight) },
+    { label: "In progress", value: inFlight, tone: toneFor("flight", inFlight) },
     { label: "Blocked", value: blocked, tone: toneFor("blocked", blocked) },
     { label: "Memory shards", value: shards },
     { label: "Graph nodes", value: nodes },
-    { label: "Agents live", value: online, tone: toneFor("live", online) },
+    { label: "Agents online", value: online, tone: toneFor("live", online) },
   ];
   return (
     <div className="mt-4 grid grid-cols-2 gap-px overflow-hidden rounded-[13px] border border-line bg-line sm:grid-cols-3 lg:grid-cols-6">
@@ -460,7 +464,7 @@ type JumpProps = {
   to: (sub: string) => string;
   pending?: boolean;
   inFlight?: number | null;
-  triageNew?: number | null;
+  triageWaiting?: number | null;
   prds?: number | null;
   nodes?: number | null;
   review?: number | null;
@@ -483,11 +487,11 @@ const WORK_SURFACES = ["tracker", "triage", "prds", "code"] as const;
 const AGENTS_SURFACES = ["memory", "lessons", "fleet", "live"] as const;
 
 function JumpTo({
-  to, pending, inFlight, triageNew, prds, nodes, review, lessons, online,
+  to, pending, inFlight, triageWaiting, prds, nodes, review, lessons, online,
 }: JumpProps) {
   const bySub = new Map<string, JumpTile>([
-    ["tracker", { sub: "tracker", icon: <ListChecks size={14} />, label: "Tracker", meta: metaText(inFlight ?? null, (n) => `${n} in flight`), live: isLive(inFlight) }],
-    ["triage", { sub: "triage", icon: <Radar size={14} />, label: "Triage", meta: metaText(triageNew ?? null, (n) => `${n} new`), live: isLive(triageNew) }],
+    ["tracker", { sub: "tracker", icon: <ListChecks size={14} />, label: "Tracker", meta: metaText(inFlight ?? null, (n) => `${n} in progress`), live: isLive(inFlight) }],
+    ["triage", { sub: "triage", icon: <Radar size={14} />, label: "Triage", meta: metaText(triageWaiting ?? null, (n) => `${n} waiting`), live: isLive(triageWaiting) }],
     ["prds", { sub: "prds", icon: <BarChart3 size={14} />, label: "PRDs", meta: metaText(prds ?? null, (n) => `${n} docs`), live: isLive(prds) }],
     ["code", {
       sub: "code",
@@ -503,7 +507,7 @@ function JumpTo({
   ]);
   // One server integer. Filtering `agents` here would be a list length (GRPH-431).
   bySub.set("fleet", { sub: "fleet", icon: <Users size={14} />, label: "Fleet", meta: metaText(online ?? null, (n) => `${n} online`), live: isLive(online) });
-  bySub.set("live", { sub: "live", icon: <Activity size={14} />, label: "Live", meta: metaText(online ?? null, (n) => `${n} on now`), live: isLive(online) });
+  bySub.set("live", { sub: "live", icon: <Activity size={14} />, label: "Live", meta: metaText(online ?? null, (n) => `${n} online`), live: isLive(online) });
 
   const groups: { heading: string; hint: string; subs: readonly string[] }[] = [
     {

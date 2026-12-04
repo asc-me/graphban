@@ -371,6 +371,7 @@ def shell_counts(db: Session, project_id: str | None) -> dict:
             "items": 0, "items_in_progress": 0, "requests": 0, "review": 0,
             "triage_new": 0, "lessons_published": 0,
             **{k: 0 for k in BADGE_FIELDS},
+            **{k: 0 for k in MEASURE_FIELDS},
         }
 
     def _count(model, **where) -> int:
@@ -386,16 +387,34 @@ def shell_counts(db: Session, project_id: str | None) -> dict:
     auto = mem_svc.auto_triaged_shards(db, project_id=project_id)
     review = len(candidates) + sum(1 for s in auto if s.scoring_source in ("trusted", "agent"))
 
+    from app.models import MemoryShard
+    from app.services import triage as triage_svc
+
+    in_progress = _count(Item, status="in_progress")
+    badges = badge_counts(db, project_id)
     return {
         "items": _count(Item),
-        "items_in_progress": _count(Item, status="in_progress"),
+        "items_in_progress": in_progress,
         "requests": _count(Request),
         "review": review,
         "triage_new": req_svc.untriaged_count(db, project_id),
         "lessons_published": mem_svc.count_published_lessons(db, project_id),
-        **badge_counts(db, project_id),
+        **badges,
+        # The canonical measures (GRPH-2143). Every surface that shows one of these reads it
+        # here, so two pages cannot disagree about it; a surface showing a scoped variant
+        # names the scope in its label.
+        "agents_online": badges["live_agents"],
+        "triage_waiting": triage_svc.waiting_count(db, project_id),
+        "blocked": _count(Item, status="blocked"),
+        "in_progress": in_progress,
+        "memory_to_review": review,
+        "shards": _count(MemoryShard),
     }
 
+
+#: The canonical measures GRPH-2143 defines once for every surface that shows them.
+MEASURE_FIELDS = ("agents_online", "triage_waiting", "blocked", "in_progress",
+                  "memory_to_review", "shards")
 
 #: The fields GRPH-1132 added for the sidebar badges, in the order the nav draws them.
 BADGE_FIELDS = ("items_open", "requests_untriaged", "code_nodes", "mcp_tools",

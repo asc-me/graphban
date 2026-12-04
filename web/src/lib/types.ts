@@ -2883,6 +2883,15 @@ export type ShellCounts = {
   fleet_agents: number;
   outposts: number;
   live_agents: number;
+  /** The canonical measures (GRPH-2143), each defined once server-side. Optional so a server
+   *  that predates them reads as "not reported", never as zero. */
+  agents_online?: number;
+  /** The Triage page's "waiting" number; null when a triage source failed (unread, not 0). */
+  triage_waiting?: number | null;
+  blocked?: number;
+  in_progress?: number;
+  memory_to_review?: number;
+  shards?: number;
 };
 
 /** A deployment credential (PRD-25). `used_by` and `falling_back` are DERIVED server-side. */
