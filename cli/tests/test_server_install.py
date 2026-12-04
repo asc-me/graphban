@@ -347,6 +347,24 @@ def test_a_taken_https_port_stops_before_anything_is_cloned_or_deployed(world, m
 
 
 @POSIX
+def test_a_rerun_checks_the_https_port_from_the_env_file_not_the_default(world, monkeypatch, capsys):
+    """The env file governs: a configured WEB_HTTPS_PORT is the one checked, not 8443 or the flag."""
+    assert _install() == 0
+    lines = [l for l in world.env.read_text().splitlines() if not l.startswith("WEB_HTTPS_PORT=")]
+    world.env.write_text("\n".join(lines) + "\nWEB_HTTPS_PORT=9443\n")
+    deploys = len(world.deploys())
+    monkeypatch.setattr(server_mod, "_port_free", lambda port, host: port != 9443)
+    monkeypatch.setattr(harness_mod, "port_holder", lambda port: "nginx (pid 5)")
+    capsys.readouterr()
+
+    assert _install() != 0
+    err = capsys.readouterr().err
+    assert "Port taken: the HTTPS port 9443 is held by nginx (pid 5)" in err
+    assert "pass --https-port" in err
+    assert len(world.deploys()) == deploys, "stopped before anything is deployed"
+
+
+@POSIX
 def test_https_port_flag_is_written_to_the_env_file_checked_and_shown(world, monkeypatch, capsys):
     monkeypatch.setattr(server_mod, "_port_free", lambda port, host: port != 8443)
     assert _install("--https-port", "9443") == 0

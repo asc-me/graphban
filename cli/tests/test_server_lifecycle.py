@@ -276,6 +276,22 @@ def test_start_with_the_https_port_held_by_another_process_names_it(world, monke
     assert not [r for r in world.runs if r[:2] == ["docker", "compose"] and "up" in r]
 
 
+def test_start_checks_the_https_port_from_the_env_file_not_the_default(world, monkeypatch, capsys):
+    _installed(world)
+    world.stack = False
+    lines = [l for l in world.env.read_text().splitlines() if not l.startswith("WEB_HTTPS_PORT=")]
+    world.env.write_text("\n".join(lines) + "\nWEB_HTTPS_PORT=9443\n")
+    monkeypatch.setattr(server_mod, "_port_free", lambda port, host: port != 9443)
+    monkeypatch.setattr(harness_mod, "port_holder", lambda port: "nginx (pid 42)")
+    capsys.readouterr()
+
+    assert _srv("start") != 0
+
+    err = capsys.readouterr().err
+    assert "Port taken: the HTTPS port 9443" in err and "--https-port" in err
+    assert not [r for r in world.runs if r[:2] == ["docker", "compose"] and "up" in r]
+
+
 def test_start_re_adds_a_missing_https_port_with_its_default(world):
     _installed(world)
     kept = [l for l in world.env.read_text().splitlines() if not l.startswith("WEB_HTTPS_PORT=")]
