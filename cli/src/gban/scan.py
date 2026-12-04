@@ -343,12 +343,18 @@ def uncovered(root: Path, path: str) -> dict[str, list[str]]:
     return gaps
 
 
-def plan_gaps(root: Path, components: list[dict]) -> list[dict]:
-    """One row per component x category with an uncovered ecosystem: {path, component, category, ecosystems}."""
+def plan_gaps(root: Path, components: list[dict], *, only_due: bool = True) -> list[dict]:
+    """One row per component x category with an uncovered ecosystem: {path, component, category, ecosystems}.
+
+    `only_due` keeps the categories due at the component; False lists every open gap.
+    """
     rows = []
     for comp in components:
         path = comp["path"]
+        due = due_categories(comp)
         for category, ecos in sorted(uncovered(root, path).items()):
+            if only_due and category not in due:
+                continue
             rows.append({"component": comp.get("component") or path, "path": path,
                          "category": category, "ecosystems": ecos})
     return rows
@@ -402,8 +408,20 @@ def uv_export_argv(out: Path) -> list[str]:
             "--format", "requirements-txt", "-o", str(out)]
 
 
-def plan(root: Path, components: list[dict]) -> list[dict]:
-    """One row per component x applicable scanner: {path, component, scanner, installed}."""
+#: The categories `gban scan` can record. Any other due category (tests, stub, coverage, work)
+#: has another producer, so it never makes a component due for `gban scan` (GRPH-2169).
+PRODUCED_CATEGORIES = frozenset(sc.category for sc in SCANNERS)
+
+
+def due_categories(comp: dict) -> frozenset[str]:
+    """The categories this run should rescan at a component. A component the server named
+    without categories (an older server) is due for all of them."""
+    due = comp.get("due")
+    return PRODUCED_CATEGORIES if due is None else frozenset(due) & PRODUCED_CATEGORIES
+
+
+def applicable(root: Path, components: list[dict]) -> list[dict]:
+    """One row per component x applicable scanner, due or not: {path, component, scanner, installed}."""
     rows = []
     for comp in components:
         path = comp["path"]
@@ -413,6 +431,15 @@ def plan(root: Path, components: list[dict]) -> list[dict]:
                 rows.append({"component": comp.get("component") or path, "path": path,
                              "scanner": sc, "installed": resolve_argv(sc, root / path) is not None})
     return rows
+
+
+def plan(root: Path, components: list[dict]) -> list[dict]:
+    """The applicable scanners whose category is due at their component (GRPH-2169).
+
+    A scanner whose category is current is not rerun: one due category never reruns them all.
+    """
+    due = {c["path"]: due_categories(c) for c in components}
+    return [r for r in applicable(root, components) if r["scanner"].category in due[r["path"]]]
 
 
 def execute(sc: Scanner, comp: Path, run: Runner, timeout: int) -> tuple[str, Outcome | None]:
@@ -525,12 +552,18 @@ class Worktree:
             pass
 
 
+#: The local empty reason: the server named due cells, but none in a category `gban scan` records.
+NOTHING_PRODUCED_DUE = "nothing_gban_scan_produces_is_due"
+
 EMPTY_REASON_WORDS = {
     "unmapped": "the project has no stack record, so there are no components to scan "
                 "(run `gban stack map`)",
     "has_findings": "every due cell already holds findings at this sha; none is due a rescan",
     "coverage_not_computable": "the only cells left are coverage the server cannot compute",
     "all_clean_or_not_applicable": "every component is clean or not applicable at this sha",
+    NOTHING_PRODUCED_DUE: "the only due categories are ones `gban scan` does not record "
+                          "(tests, stub, coverage, work); every security, deadcode and refactor "
+                          "cell is current",
 }
 
 
@@ -558,9 +591,22 @@ def _components_and_reason(call, sha: str) -> tuple[list[dict], str | None]:
             raise ScanError(f"scans_due timed out after {exc.timeout:g}s (retried once)") from exc
     seen: dict[str, dict] = {}
     for row in due.get("due", []):
-        if row.get("path"):
-            seen.setdefault(row["path"], {"component": row.get("component"), "path": row["path"]})
-    return list(seen.values()), (None if seen else (due.get("empty_reason") or ""))
+        if not row.get("path"):
+            continue
+        comp = seen.setdefault(row["path"], {"component": row.get("component"), "path": row["path"],
+                                             "due": set()})
+        cat = row.get("category")
+        if cat is None:
+            comp["due"] = None  # an older server names no category: every category is due
+        elif comp["due"] is not None:
+            comp["due"] |= {cat}
+    # A component due only in categories another producer records is not due for us (GRPH-2169).
+    picked = [c for c in seen.values() if due_categories(c)]
+    if picked:
+        return picked, None
+    if seen:
+        return [], NOTHING_PRODUCED_DUE
+    return [], (due.get("empty_reason") or "")
 
 
 def record(call, sha: str, row: dict, status: str, outcome: Outcome | None) -> None:
@@ -582,7 +628,10 @@ def record(call, sha: str, row: dict, status: str, outcome: Outcome | None) -> N
 
 def retire_unplanned(call, sha: str, components: list[dict], rows: list[dict],
                      out: Callable[[str], None], gaps: list[dict] = ()) -> int:
-    """Retire each scanner with a current row at a component path that this run did not plan.
+    """Retire each scanner with a current row at a component path that no longer applies there.
+
+    `rows`/`gaps` are every scanner and gap that applies, not only the due ones: a scanner
+    skipped because its category is current keeps its row (GRPH-2169).
 
     A scanner that no longer applies (a component dropped Python, a scanner left SCANNERS)
     would otherwise hold the cell at its last row forever (GRPH-1846). A planned scanner that
@@ -700,6 +749,10 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
             wt.link_node_modules(comp["path"])
         rows = plan(root, components)
         gaps = plan_gaps(root, components)
+        # The retire pass keeps every scanner and gap that still applies, due or current:
+        # a scanner skipped because its category is current is not retired (GRPH-2169).
+        keep_rows = applicable(root, components)
+        keep_gaps = plan_gaps(root, components, only_due=False)
         if dry_run:
             for r in rows:
                 out(f"{r['path']}\t{r['scanner'].id}\t{'installed' if r['installed'] else 'not installed'}")
@@ -727,5 +780,5 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
                 continue
             counts["recorded"] += 1
             counts["tool_missing"] += 1
-        counts["retired"] = retire_unplanned(call, target, components, rows, out, gaps)
+        counts["retired"] = retire_unplanned(call, target, components, keep_rows, out, keep_gaps)
     return counts
