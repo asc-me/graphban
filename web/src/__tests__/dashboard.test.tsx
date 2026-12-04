@@ -150,10 +150,10 @@ describe("Dashboard (PRD-47 S3)", () => {
     expect(tile("Graph nodes")).toHaveTextContent("40");
     expect(tile("Agents online")).toHaveTextContent("2");
     expect(tile("Agents online").querySelector(".text-st-done")).toHaveTextContent("2");
-    // PRDs and MCP calls left the grid. PRDs remains a jump tile.
-    expect(within(grid).queryByText("PRDs")).not.toBeInTheDocument();
+    // PRDs and MCP calls left the grid. Specs remains a jump tile.
+    expect(within(grid).queryByText("Specs")).not.toBeInTheDocument();
     expect(within(grid).queryByText("MCP calls")).not.toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /PRDs/ })).toHaveTextContent("2 docs");
+    expect(screen.getByRole("link", { name: /Specs/ })).toHaveTextContent("2 docs");
 
     for (const t of Array.from(grid.children)) {
       expect(t.querySelector("svg")).not.toBeInTheDocument();
@@ -198,7 +198,7 @@ describe("Dashboard (PRD-47 S3)", () => {
     await screen.findByText("Where the stream stands.");
     const jump = screen.getByRole("region", { name: "Jump to" });
     const names = within(jump).getAllByRole("link").map((a) => a.textContent!.match(/^[A-Za-z ]+?(?=\d|—|not|$)/)![0].trim());
-    expect(names).toEqual(["Tracker", "Triage", "PRDs", "Code graph", "Memory", "Lessons", "Fleet", "Live"]);
+    expect(names).toEqual(["Tracker", "Triage", "Specs", "Code graph", "Memory", "Lessons", "Fleet", "Live"]);
   });
 
   it("segments the status bar by what is there and keeps the full vocabulary in the legend", async () => {
@@ -324,7 +324,7 @@ describe("an empty project is not a measured one", () => {
     await screen.findByText("Items", { selector: "span" });
     expect(screen.queryByText("Nothing to summarise yet")).not.toBeInTheDocument();
     expect(screen.getByText("Memory shards")).toBeInTheDocument();
-    expect(screen.getByText("PRDs")).toBeInTheDocument();
+    expect(screen.getByText("Specs")).toBeInTheDocument();
   });
 
   it.each([

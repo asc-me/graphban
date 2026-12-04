@@ -42,7 +42,7 @@ export function RoadmapView() {
         ) : phases.length === 0 ? (
           <PlannerEmpty
             title="No milestones in this project"
-            description="PRDs still live under PRDs."
+            description="Nothing is planned by phase yet. Each spec is still in Specs."
           />
         ) : (
           <RoadmapBoard phases={phases} />
