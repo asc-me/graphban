@@ -295,7 +295,13 @@ def project_counts(project_id: str, db: Session = Depends(get_db),
     """The badge numbers the app shell renders — a few integers instead of the four full
     collections it used to fetch on every route (GRPH-431). `triage_new` and
     `lessons_published` are the Project Home Jump-to populations (GRPH-1064); the rest of
-    the sidebar's badges ride along as `projects.BADGE_FIELDS` (GRPH-1132)."""
+    the sidebar's badges ride along as `projects.BADGE_FIELDS` (GRPH-1132).
+
+    `projects.MEASURE_FIELDS` (GRPH-2143) are the measures more than one surface shows —
+    `agents_online`, `triage_waiting`, `blocked`, `in_progress`, `memory_to_review`,
+    `shards`, plus `code_nodes` — each defined here once, so Home, the sidebar and the page a
+    number links to read the same integer. `triage_waiting` is null when a triage source
+    failed: unread, not zero."""
     authz.require_readable(db, user.id, project_id)
     return projects_svc.shell_counts(db, project_id)
 

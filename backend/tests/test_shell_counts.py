@@ -110,6 +110,8 @@ def test_no_project_counts_nothing(db):
         "triage_new": 0, "lessons_published": 0,
         "items_open": 0, "requests_untriaged": 0, "code_nodes": 0, "mcp_tools": 0,
         "fleet_agents": 0, "outposts": 0, "live_agents": 0,
+        "agents_online": 0, "triage_waiting": 0, "blocked": 0, "in_progress": 0,
+        "memory_to_review": 0, "shards": 0,
     }
 
 
@@ -125,10 +127,13 @@ def test_the_counts_endpoint_is_small(client, auth):
         # The sidebar badges (GRPH-1132).
         "items_open", "requests_untriaged", "code_nodes", "mcp_tools",
         "fleet_agents", "outposts", "live_agents",
+        # The canonical measures (GRPH-2143).
+        "agents_online", "triage_waiting", "blocked", "in_progress",
+        "memory_to_review", "shards",
     }
     assert all(isinstance(v, int) for v in r.json().values())
-    # 13 integers with their names. Still bytes, not the megabytes this replaced.
-    assert len(r.content) < 400, f"counts payload grew to {len(r.content)} bytes"
+    # 19 integers with their names. Still bytes, not the megabytes this replaced.
+    assert len(r.content) < 600, f"counts payload grew to {len(r.content)} bytes"
 
 
 def test_shard_limit_caps_live_shards_not_rows_read(db):
@@ -341,3 +346,50 @@ def test_jump_counts_are_aggregates_whatever_the_queue_length(db):
 
     assert len(aggregates("requests", after)) >= 2, after
     assert aggregates("memory_shards", after), after
+
+
+def test_each_measure_is_defined_once_with_exact_values(db):
+    """GRPH-2143: one measure, one number. Home, the sidebar and the page a figure links to
+    read these fields, so each is pinned to an exact value from known rows — and, where a page
+    has its own read, to that page's number."""
+    from app.models import Agent
+    from app.services import items as items_svc
+    from app.services import requests as req_svc
+    from app.services import triage as triage_svc
+
+    pid = "gr2143"
+    from app.models import Project
+    db.add(Project(id=pid, name="Counts", tag="CNT"))
+    db.commit()
+
+    made = [items_svc.create_item(db, title=f"m{i}", project_id=pid) for i in range(6)]
+    for it in made[:2]:
+        items_svc.update_item(db, it.id, status="in_progress")
+    for it in made[2:5]:
+        items_svc.update_item(db, it.id, status="blocked", blocker="needs a person")
+    for i in range(3):
+        req_svc.create_request(db, type_="feedback", title=f"q {i}", project_id=pid)
+    for i in range(2):
+        mem_svc.add_memory(db, text_body=f"candidate shard {i}", project_id=pid, status="candidate")
+    mem_svc.add_memory(db, text_body="published shard one", project_id=pid,
+                       status="published", auto_triage=False)
+    now = dt.datetime.now(dt.timezone.utc)
+    db.add(Agent(id="a-live", project_id=pid, number=1, label="live one", last_seen_at=now))
+    db.add(Agent(id="a-gone", project_id=pid, number=2, label="gone one", last_seen_at=now - dt.timedelta(days=30)))
+    db.commit()
+
+    c = proj_svc.shell_counts(db, pid)
+
+    assert c["agents_online"] == 1  # the stale agent is registered, not online
+    assert c["agents_online"] == c["live_agents"]
+    assert c["blocked"] == 3
+    assert c["in_progress"] == 2
+    assert c["memory_to_review"] == 2 == c["review"]
+    assert c["shards"] == 3
+    assert c["code_nodes"] == 0
+    # Waiting is the Triage page's own `all` count — every non-receipt row it lists —
+    # not the "new requests" subset Home used to show.
+    feed = triage_svc.feed(db, pid)
+    assert c["triage_waiting"] == feed["counts"]["all"]
+    assert c["triage_waiting"] >= 3 + 3  # three untriaged requests and three blockers
+    assert c["triage_new"] == 3

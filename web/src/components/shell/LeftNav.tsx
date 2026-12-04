@@ -17,9 +17,9 @@ import {
 import type { ShellCounts } from "@/lib/types";
 import { adminPath, consoleHref, orgPath, projectPath, settingsPath, tagFromPath, usableHttpUrl, viewSegment } from "@/lib/routes";
 
-/** The `ShellCounts` field each page's badge restates (GRPH-P59 §D4, GRPH-1132). */
+/** The `ShellCounts` field each page's badge restates (GRPH-P59 §D4, GRPH-1132, GRPH-2143). */
 type CountKey = Extract<keyof ShellCounts,
-  "items_open" | "requests_untriaged" | "code_nodes" | "mcp_tools" | "fleet_agents" | "outposts" | "live_agents" | "review">;
+  "items_open" | "requests_untriaged" | "agents_online" | "live_agents" | "memory_to_review" | "review">;
 type Page = {
   view: string;
   icon: React.ReactNode;
@@ -27,6 +27,13 @@ type Page = {
   /** One line under the label in a flyout (`Sidebar Nav.dc.html`). */
   desc: string;
   count?: CountKey;
+  /** Read when `count` is absent from the payload: a server that predates GRPH-2143. */
+  fallback?: CountKey;
+  /** What the badge counts, for its tooltip and `aria-label` ("open items"). Required with
+   *  `count`: a bare number in a sidebar does not say what it is (GRPH-2143). */
+  measure?: string;
+  /** Shown after the number ("2 online"). */
+  suffix?: string;
   /** The count reads as presence ("2 live"), so it is green. */
   live?: boolean;
   hostedOnly?: boolean;
@@ -45,8 +52,8 @@ export const SECTIONS: SectionDef[] = [
   {
     key: "plan", label: "Plan", icon: <ClipboardCheck size={16} />, pages: [
       { view: "triage", icon: <Radar size={15} />, label: "Triage", desc: "Overlaps and duplicates before work starts" },
-      { view: "tracker", icon: <ListChecks size={15} />, label: "Tracker", desc: "One linear stream of work", count: "items_open" },
-      { view: "requests", icon: <Star size={15} />, label: "Requests", desc: "Submissions from the public form", count: "requests_untriaged" },
+      { view: "tracker", icon: <ListChecks size={15} />, label: "Tracker", desc: "One linear stream of work", count: "items_open", measure: "open items" },
+      { view: "requests", icon: <Star size={15} />, label: "Requests", desc: "Submissions from the public form", count: "requests_untriaged", measure: "untriaged requests" },
       { view: "prds", icon: <BarChart3 size={15} />, label: "Specs", desc: "PRDs, the preamble and set constraints" },
       { view: "roadmap", icon: <Map size={15} />, label: "Roadmap", desc: "MVP → Post-MVP → Later" },
     ],
@@ -54,20 +61,20 @@ export const SECTIONS: SectionDef[] = [
   {
     key: "build", label: "Build", icon: <Hammer size={16} />, pages: [
       { view: "links", icon: <LinkIcon size={15} />, label: "Links", desc: "Typed relations between items and requests" },
-      { view: "code", icon: <Workflow size={15} />, label: "Code graph", desc: "Modules, files and symbols agents changed", count: "code_nodes" },
+      { view: "code", icon: <Workflow size={15} />, label: "Code graph", desc: "Modules, files and symbols agents changed" },
       { view: "stack", icon: <Layers size={15} />, label: "Stack", desc: "Languages, frameworks and services" },
       { view: "rules", icon: <GitBranch size={15} />, label: "Rules", desc: "What may move work, and what holds each rule" },
-      { view: "mcp-tools", icon: <Plug size={15} />, label: "MCP Tools", desc: "How agents connect and call tools", count: "mcp_tools", hostedOnly: true },
-      { view: "fleet", icon: <Users size={15} />, label: "Fleet", desc: "Who works here and what they spawn as", count: "fleet_agents" },
-      { view: "outposts", icon: <Server size={15} />, label: "Outposts", desc: "Machines your agents run on", count: "outposts" },
+      { view: "mcp-tools", icon: <Plug size={15} />, label: "MCP Tools", desc: "How agents connect and call tools", hostedOnly: true },
+      { view: "fleet", icon: <Users size={15} />, label: "Fleet", desc: "Who works here and what they spawn as", count: "agents_online", fallback: "live_agents", measure: "agents online", suffix: "online", live: true },
+      { view: "outposts", icon: <Server size={15} />, label: "Outposts", desc: "Machines your agents run on" },
     ],
   },
   {
     key: "observe", label: "Observe", icon: <Activity size={16} />, pages: [
-      { view: "memory", icon: <Brain size={15} />, label: "Memory", desc: "Candidates waiting to be published", count: "review" },
+      { view: "memory", icon: <Brain size={15} />, label: "Memory", desc: "Candidates waiting to be published", count: "memory_to_review", fallback: "review", measure: "memories to review" },
       { view: "lessons", icon: <BookOpen size={15} />, label: "Lessons", desc: "Published memory, scored for usefulness" },
       { view: "activity", icon: <History size={15} />, label: "Activity", desc: "Every accepted mutation, attributed" },
-      { view: "live", icon: <Radio size={15} />, label: "Live", desc: "Who is on the project right now", count: "live_agents", live: true },
+      { view: "live", icon: <Radio size={15} />, label: "Live", desc: "Who is on the project right now", count: "agents_online", fallback: "live_agents", measure: "agents online", suffix: "live", live: true },
       { view: "harness", icon: <Gauge size={15} />, label: "Harness", desc: "Which agent can review which change" },
     ],
   },
@@ -103,16 +110,32 @@ function prefersReducedMotion(): boolean {
 
 const EASE = "cubic-bezier(.2,.8,.2,1)";
 
+function badgeCount(page: Page, counts: ShellCounts | undefined): number | undefined {
+  if (!page.count || !counts) return undefined;
+  const n = counts[page.count] ?? (page.fallback ? counts[page.fallback] : undefined);
+  return typeof n === "number" ? n : undefined;
+}
+
 /**
  * A page's badge text, or undefined when there is no number to show. Absent is not zero:
  * while the counts load, after a failed read, or from a server without the field, nothing
  * renders — a `0` is drawn only when a read succeeded and said 0.
+ *
+ * A badge is only ever a number that needs attention — open items, people waiting, who is
+ * online now — never a lifetime total like every agent ever registered (GRPH-2143).
  */
 export function badgeText(page: Page, counts: ShellCounts | undefined): string | undefined {
-  const n = page.count && counts ? counts[page.count] : undefined;
-  if (typeof n !== "number") return undefined;
+  const n = badgeCount(page, counts);
+  if (n === undefined) return undefined;
   const text = n.toLocaleString("en-US");
-  return page.live ? `${text} live` : text;
+  return page.suffix ? `${text} ${page.suffix}` : text;
+}
+
+/** The badge's tooltip and `aria-label`: the number and what it counts ("12 open items"). */
+export function badgeLabel(page: Page, counts: ShellCounts | undefined): string | undefined {
+  const n = badgeCount(page, counts);
+  if (n === undefined) return undefined;
+  return `${n.toLocaleString("en-US")} ${page.measure ?? page.label.toLowerCase()}`;
 }
 
 type Tip = { group?: string; label: string; meta?: string; live?: boolean; top: number };
@@ -239,6 +262,7 @@ export function LeftNav({ hosted = false }: { hosted?: boolean }) {
   }, [toggle]);
 
   const meta = (p: Page) => badgeText(p, counts);
+  const metaLabel = (p: Page) => badgeLabel(p, counts);
   const viewPath = (v: string) =>
     hosted ? (homeTag ? projectPath(homeTag, v) : `/${v}`) : `/${v}`;
   const dashboardPath = hosted ? (homeTag ? projectPath(homeTag) : null) : "/home";
@@ -419,6 +443,7 @@ export function LeftNav({ hosted = false }: { hosted?: boolean }) {
                           icon={p.icon}
                           label={p.label}
                           count={meta(p)}
+                          countLabel={metaLabel(p)}
                           live={p.live}
                         />
                       ))}
@@ -489,6 +514,7 @@ export function LeftNav({ hosted = false }: { hosted?: boolean }) {
           tag={active?.tag ?? homeTag ?? undefined}
           viewPath={viewPath}
           meta={meta}
+          metaLabel={metaLabel}
           reduce={reduce}
           onPick={() => closeFly()}
         />
@@ -579,9 +605,10 @@ const SectionFlyout = React.forwardRef<HTMLDivElement, {
   tag?: string;
   viewPath: (v: string) => string;
   meta: (p: Page) => string | undefined;
+  metaLabel: (p: Page) => string | undefined;
   reduce: boolean;
   onPick: () => void;
-}>(function SectionFlyout({ open, top, section, tag, viewPath, meta, reduce, onPick }, ref) {
+}>(function SectionFlyout({ open, top, section, tag, viewPath, meta, metaLabel, reduce, onPick }, ref) {
   return (
     <div
       ref={ref}
@@ -621,7 +648,12 @@ const SectionFlyout = React.forwardRef<HTMLDivElement, {
                 <span className="text-small leading-[1.4] text-muted [text-wrap:pretty]">{p.desc}</span>
               </span>
               {n != null && (
-                <span className={cn("mt-0.5 font-mono text-[10px]", p.live ? "text-st-done" : "text-faint")}>
+                <span
+                  data-badge
+                  title={metaLabel(p)}
+                  aria-label={metaLabel(p)}
+                  className={cn("mt-0.5 font-mono text-[10px]", p.live ? "text-st-done" : "text-faint")}
+                >
                   {n}
                 </span>
               )}
@@ -832,6 +864,7 @@ function NavItem({
   icon,
   label,
   count,
+  countLabel,
   live,
   end,
   dashboard,
@@ -851,6 +884,8 @@ function NavItem({
   utility?: boolean;
   /** Badge text from `badgeText`; undefined renders no badge. */
   count?: string;
+  /** From `badgeLabel`: what the badge counts, as its tooltip and `aria-label`. */
+  countLabel?: string;
   /** Presence ("2 live") reads green. */
   live?: boolean;
   /** Match this path exactly. A prefix would light the parent on every child page. */
@@ -862,7 +897,12 @@ function NavItem({
     dashboard ? "h-[33px] font-medium" : utility ? "h-[31px]" : "h-[29px]",
   );
   const badge = count != null && (
-    <span data-badge className={cn("font-mono text-[10px]", live ? "text-st-done" : "text-faint")}>
+    <span
+      data-badge
+      title={countLabel}
+      aria-label={countLabel}
+      className={cn("font-mono text-[10px]", live ? "text-st-done" : "text-faint")}
+    >
       {count}
     </span>
   );

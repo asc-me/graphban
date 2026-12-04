@@ -32,7 +32,7 @@ vi.mock("@/lib/api", () => ({
     })),
     projects: vi.fn(async () => [project]),
     counts: vi.fn(async () => ({
-      items: 41, items_in_progress: 3, requests: 7, review: 5, triage_new: 4, lessons_published: 6,
+      items: 41, items_in_progress: 3, requests: 7, review: 5, triage_new: 4, lessons_published: 6, triage_waiting: 9,
       items_open: 41, requests_untriaged: 7, code_nodes: 2184, mcp_tools: 24, fleet_agents: 3, outposts: 2, live_agents: 2,
     })),
     // Collections the shell chrome asks for. Empty on purpose: the redirect tests assert on
@@ -266,21 +266,21 @@ describe("P28 Home", () => {
     wrap(<HomeView />, "/home");
     expect(await screen.findByRole("heading", { name: "Core" })).toBeInTheDocument();
     expect(await screen.findByText("41")).toBeInTheDocument();
-    expect(screen.getByText("In flight")).toBeInTheDocument();
+    expect(screen.getByText("In progress")).toBeInTheDocument();
     expect(screen.queryByText("Needs attention")).not.toBeInTheDocument();
     expect(screen.queryByText("Inventory")).not.toBeInTheDocument();
     expect(screen.queryByText("Memory waiting for review")).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Cross-project dependencies" })).not.toBeInTheDocument();
 
     const jump = screen.getByRole("region", { name: "Jump to" });
-    expect(jump).toHaveTextContent("3 in flight");
-    expect(jump).toHaveTextContent("4 new");
+    expect(jump).toHaveTextContent("3 in progress");
+    expect(jump).toHaveTextContent("9 waiting");
     expect(jump).toHaveTextContent("4 docs");
-    expect(jump).toHaveTextContent("12 nodes");
+    expect(jump).toHaveTextContent("2184 nodes"); // the counts read, the same integer as the sidebar (GRPH-2143)
     expect(jump).toHaveTextContent("5 to review");
     expect(jump).toHaveTextContent("6 published");
     expect(jump).toHaveTextContent("2 online");
-    expect(jump).toHaveTextContent("2 on now");
+    expect(jump).toHaveTextContent("2 online");
   });
 
   it("wires jump tiles to flat self-host paths", async () => {
