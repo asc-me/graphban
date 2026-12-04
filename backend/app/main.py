@@ -154,6 +154,10 @@ async def lifespan(app: FastAPI):
         from app.providers import llm_meter
 
         llm_meter.purge_expired()
+        from app.services import runs as runs_svc
+
+        with SessionLocal() as _rdb:
+            runs_svc.purge_expired(_rdb)
     except Exception:  # noqa: BLE001
         logger.warning("llm span retention pass failed; spans keep accumulating until "
                        "the next boot", exc_info=True)
@@ -810,6 +814,8 @@ from app.routers import setup as setup_routes  # noqa: E402
 app.include_router(setup_routes.router, prefix=API)
 from app.routers import machines as machines_routes  # noqa: E402
 app.include_router(machines_routes.router, prefix=API)
+from app.routers import runs as runs_routes  # noqa: E402
+app.include_router(runs_routes.router, prefix=API)
 from app.routers import me_alerts as me_alerts_routes  # noqa: E402
 app.include_router(me_alerts_routes.router, prefix=API)
 from app.routers import https as https_routes  # noqa: E402

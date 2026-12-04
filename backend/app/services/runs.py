@@ -8,12 +8,13 @@ A fact with no record serializes as `NOT_RECORDED`, never a blank or a zero.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.models import Agent, Enrolment, Run, utcnow
+from app.config import settings
+from app.models import Agent, AttemptTelemetry, Enrolment, Item, Run, utcnow
 
 NOT_RECORDED = "not recorded"
 #: What a run reads as when every seat agent has left presence and no exit alert closed it.
@@ -112,3 +113,103 @@ def run_dict(db: Session, run: Run) -> dict:
                    (ENDED_NO_EXIT if st == ENDED_NO_EXIT else None),
         "exit_reason": run.exit_reason or NOT_RECORDED,
     }
+
+
+# ---- the Runs report (GRPH-2215) ---------------------------------------------------------
+
+#: Runs are kept this long after they END (matches `llm_span_retention_days`), then deleted.
+#: 0 or negative keeps everything, as the span pass does.
+RUNNING = "running"
+
+
+def retention_days() -> int:
+    return int(getattr(settings, "llm_span_retention_days", 90))
+
+
+def _retention_cutoff(now: datetime | None = None) -> datetime | None:
+    days = retention_days()
+    if days <= 0:
+        return None
+    return (now or datetime.now(timezone.utc)) - timedelta(days=days)
+
+
+def purge_expired(db: Session, *, now: datetime | None = None) -> int:
+    """Delete runs that ended more than the retention window ago. An open run is never deleted
+    here: it has no end yet. Commits."""
+    cutoff = _retention_cutoff(now)
+    if cutoff is None:
+        return 0
+    res = db.execute(delete(Run).where(Run.closed_at.is_not(None), Run.closed_at < cutoff))
+    db.commit()
+    return int(res.rowcount or 0)
+
+
+def _counts(db: Session, run: Run) -> dict:
+    """Items built / reviewed / bounced / merged, PR count and tokens, read from the records
+    the run's seats already wrote. A count with no record behind it is `NOT_RECORDED`."""
+    rows = db.execute(select(Enrolment.id, Agent.id).outerjoin(
+        Agent, Agent.enrolment_id == Enrolment.id).where(Enrolment.run_id == run.id)).all()
+    seat_ids = [r[0] for r in rows]
+    agent_ids = [r[1] for r in rows if r[1]]
+    if not seat_ids:
+        return {k: NOT_RECORDED for k in ("items_built", "items_reviewed", "items_bounced",
+                                          "items_merged", "pr_count", "tokens")}
+    built = list(db.scalars(select(Item).where(Item.project_id == run.project_id,
+                                               Item.built_by.in_(agent_ids)))) if agent_ids else []
+    reviewed = db.scalar(select(func.count()).select_from(Item).where(
+        Item.project_id == run.project_id, Item.reviewed_by.in_(agent_ids))) if agent_ids else 0
+    atts = list(db.scalars(select(AttemptTelemetry).where(
+        AttemptTelemetry.enrolment_id.in_(seat_ids))))
+    bounced = sum(1 for a in atts if a.outcome == "bounced")
+    reported = [a for a in atts if a.tokens_in is not None or a.tokens_out is not None]
+    tokens = sum((a.tokens_in or 0) + (a.tokens_out or 0) for a in reported) if reported \
+        else NOT_RECORDED
+    return {
+        "items_built": len(built),
+        "items_reviewed": int(reviewed or 0),
+        "items_bounced": bounced,
+        # `done` is the server's own merge-complete state: sign-off follows a green PR.
+        "items_merged": sum(1 for i in built if i.status == "done"),
+        "pr_count": sum(1 for i in built if i.pr or _is_pr(i.github_url)),
+        "tokens": tokens,
+    }
+
+
+def _is_pr(url: str | None) -> bool:
+    from app.services import items as items_svc
+
+    return bool(url) and items_svc.is_pr_url(url)
+
+
+def report_row(db: Session, run: Run) -> dict:
+    d = run_dict(db, run)
+    # "running" only while a seat agent is inside presence; `state` already derives that.
+    d["outcome"] = RUNNING if d["state"] == "open" else d["state"]
+    d["scope"] = (f"{run.scope_kind}:{run.scope_id}" if run.scope_kind and run.scope_id
+                  else NOT_RECORDED)
+    d.update(_counts(db, run))
+    return d
+
+
+def list_runs(db: Session, project_id: str, *, outcome: str | None = None,
+              scope: str | None = None, machine: str | None = None, limit: int = 200,
+              now: datetime | None = None) -> dict:
+    """Every run in the project's ledger, newest first. Runs that ended past retention are
+    not listed even before the purge deletes them."""
+    stmt = select(Run).where(Run.project_id == project_id)
+    cutoff = _retention_cutoff(now)
+    if cutoff is not None:
+        stmt = stmt.where(or_(Run.closed_at.is_(None), Run.closed_at >= cutoff))
+    if machine:
+        stmt = stmt.where(Run.machine == machine)
+    if scope:
+        stmt = stmt.where(Run.scope_id == scope.split(":", 1)[-1])
+    runs = list(db.scalars(stmt.order_by(Run.started_at.desc())))
+    rows = [report_row(db, r) for r in runs]
+    if outcome:
+        rows = [r for r in rows if r["outcome"] == outcome]
+    machines = sorted({r.machine for r in runs if r.machine})
+    scopes = sorted({f"{r.scope_kind}:{r.scope_id}" for r in runs if r.scope_kind and r.scope_id})
+    return {"runs": rows[:max(1, limit)], "total": len(rows), "machines": machines,
+            "scopes": scopes, "retention_days": retention_days(),
+            "call_detail_retention_days": int(settings.agent_call_retention_days)}

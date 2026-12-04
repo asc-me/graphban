@@ -4310,3 +4310,35 @@ export interface BenchRequest {
   started_at: string | null;
   finished_at: string | null;
 }
+
+/** One row of the Runs report (GRPH-2215). A fact with no record reads "not recorded". */
+export interface RunRow {
+  id: string;
+  name: string;
+  scope: string;
+  scope_kind: string;
+  scope_id: string;
+  machine: string;
+  started_at: string;
+  closed_at: string | null;
+  /** running | drained | stalled | stopped | expired | "ended, no exit recorded" */
+  outcome: string;
+  exit_reason: string;
+  items_built: number | string;
+  items_reviewed: number | string;
+  items_bounced: number | string;
+  items_merged: number | string;
+  pr_count: number | string;
+  tokens: number | string;
+}
+
+export interface RunsReport {
+  runs: RunRow[];
+  total: number;
+  machines: string[];
+  scopes: string[];
+  retention_days: number;
+  call_detail_retention_days: number;
+}
+
+export interface RunsFilter { outcome?: string; scope?: string; machine?: string }

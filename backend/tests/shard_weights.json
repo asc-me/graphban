@@ -437,6 +437,7 @@
 "tests/test_rules_recommend_fleet.py": 1.38,
 "tests/test_rules_registry.py": 0.7,
 "tests/test_runs.py": 2.5,
+"tests/test_runs_api.py": 2.5,
 "tests/test_sabotage_evidence.py": 0.41,
 "tests/test_scaling_tripwire.py": 0.38,
 "tests/test_scan_ci.py": 23.83,

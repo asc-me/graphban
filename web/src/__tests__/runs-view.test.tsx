@@ -1,0 +1,81 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { ProjectProvider } from "@/features/ProjectContext";
+import { RunsView } from "@/features/runs/RunsView";
+import { api } from "@/lib/api";
+import type { RunRow, RunsReport } from "@/lib/types";
+
+const project = {
+  id: "core", tag: "CORE", name: "Core", accent: "#c6f24e", visibility: "private",
+  description: "", share_global_memory: false, auto_extract: true, mcp_enabled: true,
+  embed_model: "", credential_id: null, model_override: "",
+  memory_auto_reject: true, memory_write_mode: "review", memory_llm_judge: false,
+  agent_adjudication: false, allow_self_review: false,
+};
+
+const row = (over: Partial<RunRow> = {}): RunRow => ({
+  id: "run_1", name: "wave-15", scope: "prd:GRPH-P112", scope_kind: "prd", scope_id: "GRPH-P112",
+  machine: "mac-1", started_at: "2026-12-04T10:00:00Z", closed_at: "2026-12-04T11:00:00Z",
+  outcome: "drained", exit_reason: "all items done", items_built: 3, items_reviewed: 2,
+  items_bounced: 1, items_merged: 2, pr_count: 3, tokens: 12345, ...over,
+});
+const report = (runs: RunRow[]): RunsReport => ({
+  runs, total: runs.length, machines: ["mac-1"], scopes: ["prd:GRPH-P112"],
+  retention_days: 90, call_detail_retention_days: 7,
+});
+
+vi.mock("@/lib/api", () => ({
+  setActiveProjectId: vi.fn(),
+  api: {
+    projects: vi.fn(async () => [project]),
+    config: vi.fn(async () => ({ hosted_mode: false, signup_mode: "closed" })),
+    runs: vi.fn(),
+  },
+}));
+
+function renderRuns() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={["/runs"]}>
+        <ProjectProvider>
+          <Routes><Route path="/runs" element={<RunsView />} /></Routes>
+        </ProjectProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+describe("RunsView", () => {
+  beforeEach(() => { vi.clearAllMocks(); });
+  afterEach(() => cleanup());
+
+  it("lists a run with its outcome, machine and exit reason", async () => {
+    vi.mocked(api.runs).mockResolvedValue(report([row()]));
+    renderRuns();
+    expect(await screen.findByText("wave-15")).toBeTruthy();
+    expect(screen.getAllByText("mac-1").length).toBeGreaterThan(0);
+    expect(screen.getByText("all items done")).toBeTruthy();
+    expect(screen.getByText("12,345")).toBeTruthy();
+  });
+
+  it("renders an error state, not an empty list, when the read fails", async () => {
+    vi.mocked(api.runs).mockRejectedValue(new Error("boom"));
+    renderRuns();
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByText("Runs unavailable")).toBeTruthy();
+    expect(screen.queryByText("No runs")).toBeNull();
+  });
+
+  it("passes the chosen filter to the server", async () => {
+    vi.mocked(api.runs).mockResolvedValue(report([row()]));
+    renderRuns();
+    await screen.findByText("wave-15");
+    fireEvent.change(screen.getByLabelText("Machine"), { target: { value: "mac-1" } });
+    await waitFor(() =>
+      expect(vi.mocked(api.runs).mock.calls.some((c) => c[1]?.machine === "mac-1")).toBe(true));
+  });
+});
