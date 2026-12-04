@@ -142,8 +142,13 @@ def _which(name: str) -> str | None:
     return shutil.which(name)
 
 
-def _run(argv: list[str], **kw) -> subprocess.CompletedProcess:
-    return subprocess.run(argv, capture_output=True, text=True, check=False, **kw)  # nosec B603
+def _run(argv: list[str], merged: bool = False, **kw) -> subprocess.CompletedProcess:
+    """`merged` runs a step with stderr folded into stdout, so its output reads in the order it
+    was written — a failed step's message (`_tail`) then shows the real error, not whichever
+    stream happened to be non-empty (GRPH-2134)."""
+    streams = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT} if merged \
+        else {"capture_output": True}
+    return subprocess.run(argv, text=True, check=False, **streams, **kw)  # nosec B603
 
 
 def _fetch_json(url: str) -> dict:
@@ -285,11 +290,11 @@ def clone_verified(src: Path, tag: str, sha: str) -> None:
     removed and nothing is installed."""
     if src.exists():
         shutil.rmtree(src)  # a clone no install ever finished with
-    got = _run(["git", "clone", "--quiet", "--branch", tag, REPO_URL, str(src)])
+    got = _run(["git", "clone", "--quiet", "--branch", tag, REPO_URL, str(src)], merged=True)
     if got.returncode != 0:
         shutil.rmtree(src, ignore_errors=True)
-        tail = (got.stderr or got.stdout or "").strip().splitlines()[-1:] or [""]
-        raise Stop(f"the clone of {REPO_URL} at {tag} failed: {tail[0]}. Nothing was installed.")
+        raise Stop(f"the clone of {REPO_URL} at {tag} failed:\n{_tail(got)}\n     "
+                   "Nothing was installed.")
     head = _run(["git", "-C", str(src), "rev-parse", "HEAD"])
     have = (head.stdout or "").strip()
     if head.returncode != 0 or have != sha:
@@ -418,7 +423,11 @@ def compose_argv(home: Path, *act: str) -> list[str]:
 
 
 def _tail(got: subprocess.CompletedProcess, n: int = 5) -> str:
-    return "\n".join((got.stderr or got.stdout or "").strip().splitlines()[-n:])
+    """The last `n` lines of a step's output. A step run `merged` has it all on stdout, in order;
+    otherwise both streams are kept — picking one (`stderr or stdout`) hid a Docker error on
+    stdout behind git's progress line on stderr (GRPH-2134)."""
+    out = "\n".join(s.strip() for s in (got.stdout, got.stderr) if s and s.strip())
+    return "\n".join(out.splitlines()[-n:])
 
 
 def deploy(home: Path, tag: str) -> None:
@@ -427,14 +436,14 @@ def deploy(home: Path, tag: str) -> None:
     there, which reads COMPOSE_FILE / COMPOSE_PROJECT_NAME from the env file beside it."""
     src = src_dir(home)
     got = _run(["bash", str(src / "scripts" / "deploy.sh"), "--local", "--dir",
-                str(compose_dir(home)), tag], cwd=str(src))
+                str(compose_dir(home)), tag], cwd=str(src), merged=True)
     if got.returncode != 0:
         raise Stop(f"`deploy.sh --local` failed:\n{_tail(got)}\n     the stack is left in place: "
                    f"`gban server status`, and `{' '.join(compose_argv(home, 'logs'))}`", code=1)
 
 
 def start_stack(home: Path) -> None:
-    got = _run(compose_argv(home, "up", "-d"))
+    got = _run(compose_argv(home, "up", "-d"), merged=True)
     if got.returncode != 0:
         raise Stop(f"`docker compose up` failed:\n{_tail(got)}\n     see "
                    f"`{' '.join(compose_argv(home, 'logs'))}`", code=1)
@@ -857,7 +866,7 @@ def render_status(st: dict) -> str:
 def stop() -> None:
     home = root()
     _require_install(home)
-    got = _run(compose_argv(home, "stop"))
+    got = _run(compose_argv(home, "stop"), merged=True)
     if got.returncode != 0:
         raise Stop(f"`docker compose stop` failed:\n{_tail(got)}", code=1)
 
@@ -905,7 +914,8 @@ def uninstall(delete_data: bool = False, confirm=lambda: False) -> dict:
     if delete_data and not confirm():
         raise Stop("not confirmed; nothing was removed", code=1)
     if env.is_file():
-        got = _run(compose_argv(home, "down", "--remove-orphans", *(["-v"] if delete_data else [])))
+        got = _run(compose_argv(home, "down", "--remove-orphans", *(["-v"] if delete_data else [])),
+                   merged=True)
         if got.returncode != 0:
             raise Stop(f"`docker compose down` failed:\n{_tail(got)}", code=1)
     removed = remove_helper()

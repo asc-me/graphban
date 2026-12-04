@@ -129,6 +129,54 @@ def test_a_clone_that_fails_removes_what_it_left_and_installs_nothing(world, mon
     assert world.deploys() == [] and not world.env.exists() and world.svc == []
 
 
+# ---- a failed step names its real error (GRPH-2134) --------------------------------------------
+
+_REAL_RUN = server_mod._run  # captured at import, before a World replaces it
+_DOCKER_ERR = "Error response from daemon: Bind for 0.0.0.0:8080 failed: port is already allocated"
+
+
+def test_a_failed_deploy_names_its_stdout_error_not_its_stderr_progress(world, monkeypatch, capsys):
+    """git's progress line on stderr, Docker's error on stdout (deploy.sh's `2>&1`): the Stop
+    message shows the error. `stderr or stdout` showed only the progress line."""
+    run = world._run
+
+    def failing_deploy(argv, **kw):
+        if argv[0] == "bash" and argv[1].endswith("deploy.sh"):
+            world.runs.append(list(argv))
+            return subprocess.CompletedProcess(
+                argv, 1, f"Building api\n{_DOCKER_ERR}\n", "Preparing worktree (detached HEAD b35e3152)\n")
+        return run(argv, **kw)
+    monkeypatch.setattr(server_mod, "_run", failing_deploy)
+    assert _install() != 0
+    err = capsys.readouterr().err
+    assert "`deploy.sh --local` failed" in err and _DOCKER_ERR in err
+
+
+_STEPS = {
+    "clone": lambda home: server_mod.clone_verified(home / "clone", "v0", "abc"),
+    "deploy": lambda home: server_mod.deploy(home, "v0"),
+    "compose up": lambda home: server_mod.start_stack(home),
+    "compose stop": lambda home: server_mod.stop(),
+    "compose down": lambda home: server_mod.uninstall(),
+}
+
+
+@pytest.mark.parametrize("step", sorted(_STEPS))
+def test_every_step_reports_its_merged_output_in_written_order(world, monkeypatch, step):
+    """Every step `_tail` reports on runs for real here: a script writes a progress line to stderr,
+    then the real error to stdout, and exits 1. The Stop message carries both, in that order."""
+    assert _install() == 0
+    real = _REAL_RUN
+    script = f"echo 'Preparing worktree (detached HEAD b35e3152)' >&2; echo '{_DOCKER_ERR}'; exit 1"
+    monkeypatch.setattr(server_mod, "_run", lambda argv, **kw: real(
+        ["bash", "-c", script], **{k: v for k, v in kw.items() if k != "cwd"}))
+    with pytest.raises(server_mod.Stop) as stop:
+        _STEPS[step](server_mod.root())
+    msg = str(stop.value)
+    assert _DOCKER_ERR in msg, msg
+    assert msg.index("Preparing worktree") < msg.index(_DOCKER_ERR), msg
+
+
 # ---- the stack never became healthy ------------------------------------------------------------
 
 
