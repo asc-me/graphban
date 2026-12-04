@@ -127,12 +127,13 @@ def test_the_counts_endpoint_is_small(client, auth):
         # The sidebar badges (GRPH-1132).
         "items_open", "requests_untriaged", "code_nodes", "mcp_tools",
         "fleet_agents", "outposts", "live_agents",
-        # The canonical measures (GRPH-2143).
-        "agents_online", "triage_waiting", "blocked", "in_progress",
+        # The canonical measures (GRPH-2143). `triage_waiting` is `?include=` only: it costs
+        # a Triage render and this read is fetched on every route.
+        "agents_online", "blocked", "in_progress",
         "memory_to_review", "shards",
     }
     assert all(isinstance(v, int) for v in r.json().values())
-    # 19 integers with their names. Still bytes, not the megabytes this replaced.
+    # 18 integers with their names. Still bytes, not the megabytes this replaced.
     assert len(r.content) < 600, f"counts payload grew to {len(r.content)} bytes"
 
 
@@ -378,7 +379,7 @@ def test_each_measure_is_defined_once_with_exact_values(db):
     db.add(Agent(id="a-gone", project_id=pid, number=2, label="gone one", last_seen_at=now - dt.timedelta(days=30)))
     db.commit()
 
-    c = proj_svc.shell_counts(db, pid)
+    c = proj_svc.shell_counts(db, pid, include={"triage_waiting"})
 
     assert c["agents_online"] == 1  # the stale agent is registered, not online
     assert c["agents_online"] == c["live_agents"]
@@ -393,3 +394,72 @@ def test_each_measure_is_defined_once_with_exact_values(db):
     assert c["triage_waiting"] == feed["counts"]["all"]
     assert c["triage_waiting"] >= 3 + 3  # three untriaged requests and three blockers
     assert c["triage_new"] == 3
+
+
+def _statements(db, fn):
+    from sqlalchemy import event
+
+    from app.db import engine
+
+    seen: list[str] = []
+
+    def hook(conn, cursor, statement, parameters, context, executemany):
+        seen.append(statement)
+
+    event.listen(engine, "before_cursor_execute", hook)
+    try:
+        fn()
+    finally:
+        event.remove(engine, "before_cursor_execute", hook)
+    return seen
+
+
+def test_the_shell_read_stays_flat_as_items_blockers_and_collisions_grow(db):
+    """GRPH-2143 bounce: `triage_waiting` runs the Triage page's blocker and collision reads,
+    which grow with the item count, and the shell fetches `/counts` on every route. So the
+    default read must not compute it, and its statement count must not move when items,
+    blockers, dependency links and colliding touchpoints are added. Sabotage: compute
+    `triage_waiting` unconditionally in `shell_counts` and this fails."""
+    from app.models import Project
+    from app.services import items as items_svc
+
+    pid = "gr2143b"
+    db.add(Project(id=pid, name="Budget", tag="BUD"))
+    db.commit()
+
+    def seed(n: int, tag: str):
+        made = [items_svc.create_item(db, title=f"{tag}{i}", project_id=pid,
+                                      touchpoints=[f"src/{tag}/shared.py"])
+                for i in range(n)]
+        for it in made[: n // 2]:
+            items_svc.update_item(db, it.id, status="blocked", blocker=made[-1].key)
+        items_svc.update_item(db, made[-1].id, status="next")
+
+    seed(4, "a")
+    proj_svc.shell_counts(db, pid)  # warm the identity map
+    before = _statements(db, lambda: proj_svc.shell_counts(db, pid))
+    seed(30, "b")
+    seed(30, "c")
+    after = _statements(db, lambda: proj_svc.shell_counts(db, pid))
+    assert len(before) == len(after), (
+        f"the shell's counts read grew from {len(before)} to {len(after)} statements "
+        f"after 60 more items, blockers and collisions")
+
+    c = proj_svc.shell_counts(db, pid)
+    assert "triage_waiting" not in c  # not asked for: absent, never a 0 or a null
+    assert c["blocked"] == 2 + 15 + 15
+    asked = proj_svc.shell_counts(db, pid, include={"triage_waiting"})
+    from app.services import triage as triage_svc
+    assert asked["triage_waiting"] == triage_svc.feed(db, pid)["counts"]["all"]
+    assert asked["triage_waiting"] >= 32
+
+
+def test_the_counts_endpoint_includes_triage_waiting_only_when_asked(client, auth):
+    plain = client.get("/api/projects/core/counts", headers=auth)
+    assert plain.status_code == 200, plain.text
+    assert "triage_waiting" not in plain.json()
+    asked = client.get("/api/projects/core/counts?include=triage_waiting", headers=auth)
+    assert asked.status_code == 200, asked.text
+    assert isinstance(asked.json()["triage_waiting"], int)
+    bad = client.get("/api/projects/core/counts?include=everything", headers=auth)
+    assert bad.status_code == 422

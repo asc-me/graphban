@@ -2868,6 +2868,9 @@ export interface OrgOverview {
  *  the Lessons catalog total. Both come from this payload (GRPH-1064) — the tiles
  *  must not fetch the lists and call `.length`.
  */
+/** Measures `/counts` computes only when named in `?include=` (GRPH-2143). */
+export type CountsInclude = "triage_waiting";
+
 export type ShellCounts = {
   items: number;
   items_in_progress: number;
@@ -2886,7 +2889,8 @@ export type ShellCounts = {
   /** The canonical measures (GRPH-2143), each defined once server-side. Optional so a server
    *  that predates them reads as "not reported", never as zero. */
   agents_online?: number;
-  /** The Triage page's "waiting" number; null when a triage source failed (unread, not 0). */
+  /** The Triage page's "waiting" number; null when a triage source failed (unread, not 0).
+   *  Present only when the read asked for it (`include: ["triage_waiting"]`). */
   triage_waiting?: number | null;
   blocked?: number;
   in_progress?: number;

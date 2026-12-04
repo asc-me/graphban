@@ -3,7 +3,7 @@ import * as React from "react";
 
 import { api, type OwnerCloseBody } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
-import type { MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
+import type { CountsInclude, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
 
 export const keys = {
@@ -1582,11 +1582,15 @@ export function useShards(projectId?: string, limit?: number) {
  * `useCandidateShards` and `useShards` purely to read `.length` off them, so every route paid
  * for the whole project: 765 KB of items, 740 KB of shards, 621 KB of candidates (GRPH-431).
  * Anything that needs the rows themselves still fetches them — this is only for counting.
+ *
+ * `include` asks for a measure the server computes only on request (`triage_waiting`, which
+ * runs the Triage page's reads). Home passes it; the shell must not (GRPH-2143).
  */
-export function useCounts(projectId?: string) {
+export function useCounts(projectId?: string, include: readonly CountsInclude[] = []) {
   return useQuery({
-    queryKey: keys.counts(projectId),
-    queryFn: () => api.counts(projectId!),
+    // A prefix of `keys.counts(projectId)`, so invalidating the shell's counts refreshes these too.
+    queryKey: include.length ? [...keys.counts(projectId), ...include] : keys.counts(projectId),
+    queryFn: () => api.counts(projectId!, include),
     enabled: !!projectId,
   });
 }

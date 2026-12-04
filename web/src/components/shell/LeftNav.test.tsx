@@ -186,4 +186,21 @@ describe("GRPH-2143 Home and the sidebar read one counts fixture", { timeout: 20
     expect(sidebar()).not.toHaveTextContent("1,027");
     expect(within(build).getByRole("link", { name: /^Code graph/ }).querySelector("[data-badge]")).toBeNull();
   });
+
+  it("only Home asks the counts read for triage_waiting; the shell's per-route read does not", async () => {
+    // `triage_waiting` runs the Triage page's blocker and collision reads server-side, and the
+    // shell fetches `/counts` on every route. So the sidebar's read leaves it out and Home,
+    // the one surface that shows it, names it in `include`.
+    const mock = await counts();
+    mock.mockResolvedValue(COUNTS);
+    renderShell();
+    await screen.findByText("Agents online", { selector: "span" }, LANDED);
+    await waitFor(() => expect(mock).toHaveBeenCalledTimes(2), LANDED);
+    const includes = mock.mock.calls.map((c) => [...((c[1] as readonly string[] | undefined) ?? [])]);
+    expect(includes).toContainEqual([]);
+    expect(includes).toContainEqual(["triage_waiting"]);
+    for (const [, include] of mock.mock.calls) {
+      for (const name of (include as readonly string[] | undefined) ?? []) expect(name).toBe("triage_waiting");
+    }
+  });
 });

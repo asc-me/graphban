@@ -359,8 +359,16 @@ def retag_project(db: Session, project_id: str, new_tag: str) -> Project:
 #                       `groupOutposts` does it, unspecified hosts as one bucket.
 #   live_agents         Live — those rows not offline: seen inside the presence TTL on a
 #                       credential that is not revoked (`fleet.list_agents`' rule, in SQL).
-def shell_counts(db: Session, project_id: str | None) -> dict:
-    """The integers the shell draws, without the collections it used to draw them from."""
+def shell_counts(db: Session, project_id: str | None, *,
+                 include: tuple[str, ...] | frozenset[str] = ()) -> dict:
+    """The integers the shell draws, without the collections it used to draw them from.
+
+    `include` names the measures in `ON_REQUEST_FIELDS`: defined here like every other, but
+    priced like a page render rather than a COUNT, so they are computed only for a caller that
+    asks. The app shell fetches this read on every route and must stay one statement per
+    figure whatever the project holds (GRPH-431); Home asks for `triage_waiting` (GRPH-2143).
+    A field not asked for is absent, never 0 or null — null means a source failed.
+    """
     from app.services import memory as mem_svc
     from app.services import requests as req_svc
 
@@ -392,6 +400,11 @@ def shell_counts(db: Session, project_id: str | None) -> dict:
 
     in_progress = _count(Item, status="in_progress")
     badges = badge_counts(db, project_id)
+    on_request: dict = {}
+    if "triage_waiting" in include:
+        # The Triage page's own `all` count: it runs that page's blocker and collision reads,
+        # which grow with the item count — Home's price, not every route's.
+        on_request["triage_waiting"] = triage_svc.waiting_count(db, project_id)
     return {
         "items": _count(Item),
         "items_in_progress": in_progress,
@@ -404,7 +417,7 @@ def shell_counts(db: Session, project_id: str | None) -> dict:
         # here, so two pages cannot disagree about it; a surface showing a scoped variant
         # names the scope in its label.
         "agents_online": badges["live_agents"],
-        "triage_waiting": triage_svc.waiting_count(db, project_id),
+        **on_request,
         "blocked": _count(Item, status="blocked"),
         "in_progress": in_progress,
         "memory_to_review": review,
@@ -415,6 +428,10 @@ def shell_counts(db: Session, project_id: str | None) -> dict:
 #: The canonical measures GRPH-2143 defines once for every surface that shows them.
 MEASURE_FIELDS = ("agents_online", "triage_waiting", "blocked", "in_progress",
                   "memory_to_review", "shards")
+
+#: Measures computed only when a caller names them in `include` (the read's `?include=`):
+#: each costs a page render, not a COUNT, and the shell fetches this read on every route.
+ON_REQUEST_FIELDS = frozenset({"triage_waiting"})
 
 #: The fields GRPH-1132 added for the sidebar badges, in the order the nav draws them.
 BADGE_FIELDS = ("items_open", "requests_untriaged", "code_nodes", "mcp_tools",

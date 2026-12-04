@@ -32,7 +32,7 @@ import {
   useOrgs,
 } from "@/lib/queries";
 import { consoleHref, orgPath, projectPath, tagFromPath } from "@/lib/routes";
-import type { DashboardData, GalaxyEdge, RequestType, ShellCounts } from "@/lib/types";
+import type { CountsInclude, DashboardData, GalaxyEdge, RequestType, ShellCounts } from "@/lib/types";
 import { formatCount } from "@/lib/format";
 
 /**
@@ -50,6 +50,9 @@ import { formatCount } from "@/lib/format";
  * and the code map are fallbacks for a server that predates a field. None of them is a list
  * `.length` (GRPH-431). A read that has not answered is `—`, never `0`.
  */
+
+/** The on-request measures Home shows (see `useCounts`). Module-level so the key is stable. */
+const HOME_COUNTS: readonly CountsInclude[] = ["triage_waiting"];
 
 const AGENT_INFO_DISMISSED_KEY = "al.dashboard.agentLoopInfoDismissed";
 
@@ -93,7 +96,9 @@ export function ProjectHome() {
     hosted && active?.tag ? projectPath(active.tag, sub) : `/${sub.replace(/^\/+/, "")}`;
 
   const dashQ = useDashboard(projectId) as Read<DashboardData>;
-  const countsQ = useCounts(projectId) as Read<ShellCounts>;
+  // Home is the one surface that shows `triage_waiting`, so it alone pays for it; the shell's
+  // per-route counts read leaves it out (GRPH-2143).
+  const countsQ = useCounts(projectId, HOME_COUNTS) as Read<ShellCounts>;
   const mapQ = useCodeMap(projectId) as Read<{ node_count?: number }>;
   const orgsQ = useOrgs(hosted);
   const galaxyQ = useGalaxy(hosted ? orgsQ.data?.[0]?.id : undefined);
