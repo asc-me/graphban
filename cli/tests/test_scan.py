@@ -25,8 +25,10 @@ def _repo(tmp_path: Path) -> Path:
 
 
 class Server:
-    def __init__(self, paths=("pkg/",), refuse=(), repo_url=None, empty_reason=None):
+    def __init__(self, paths=("pkg/",), refuse=(), repo_url=None, empty_reason=None,
+                 categories=("security", "deadcode", "refactor")):
         self.paths = paths
+        self.categories = categories  # the due categories scans_due names at every path
         self.empty_reason = empty_reason
         self.repo_url = repo_url  # the project's, as get_context reports it (GRPH-2167)
         self.refuse = set(refuse)  # scanner ids whose record the server refuses
@@ -43,7 +45,8 @@ class Server:
             if self.due_timeouts:
                 self.due_timeouts -= 1
                 raise TimedOut("could not reach: timed out", 120.0)
-            return {"due": [{"component": "pkg", "path": p, "category": "security"} for p in self.paths],
+            return {"due": [{"component": "pkg", "path": p, "category": c}
+                            for p in self.paths for c in self.categories],
                     "empty_reason": self.empty_reason}
         if tool == "scan_status":
             return {"scans": [{"path": args["path"], "current": True, "scan_id": f"cs_{r['scanner_id']}",
@@ -793,3 +796,77 @@ def test_cli_with_project_named_scans_a_foreign_repo(tmp_path, monkeypatch, caps
     assert main(["--project", "p", "scan", "--dry-run", "--sha", codemap.head(repo),
                  "--repo", str(repo)]) == 0
     assert "--project was named" in capsys.readouterr().out
+
+
+# --- GRPH-2169: plan only the scanners whose category is due ---------------------------------
+
+_ALL_PY = {"pip-audit", "bandit", "vulture", "radon"}
+
+
+def _planned(tmp_path, monkeypatch, categories, capsys):
+    repo = _repo(tmp_path)
+    _installed(monkeypatch, _ALL_PY)
+    srv = Server(categories=categories)
+    counts = scan.run_scan(repo, codemap.head(repo), srv, dry_run=True, out=print)
+    lines = [l for l in capsys.readouterr().out.splitlines() if l.startswith("pkg/\t")]
+    return counts, sorted({l.split("\t")[1] for l in lines})
+
+
+def test_only_tests_and_stub_due_plans_nothing(tmp_path, monkeypatch, capsys):
+    counts, planned = _planned(tmp_path, monkeypatch, ("tests", "stub"), capsys)
+    assert planned == []
+    assert counts["empty_reason"] == scan.NOTHING_PRODUCED_DUE
+    assert "tests, stub" in scan.empty_reason_words(counts["empty_reason"])
+
+
+def test_only_security_due_plans_only_security_scanners(tmp_path, monkeypatch, capsys):
+    counts, planned = _planned(tmp_path, monkeypatch, ("security", "tests", "stub"), capsys)
+    assert planned == ["bandit", "pip-audit"]
+    assert "empty_reason" not in counts
+
+
+def test_due_categories_pick_their_scanners(tmp_path, monkeypatch, capsys):
+    _, planned = _planned(tmp_path, monkeypatch, ("refactor", "coverage"), capsys)
+    assert planned == ["radon"]
+
+
+def test_unproducible_categories_never_make_a_component_due():
+    srv_rows = [{"component": "a", "path": "a/", "category": c}
+                for c in ("tests", "stub", "coverage", "work")]
+    srv_rows.append({"component": "b", "path": "b/", "category": "deadcode"})
+    comps = scan.components_from_server(lambda t, a, timeout=None: {"due": srv_rows}, "sha")
+    assert [c["path"] for c in comps] == ["b/"]
+    assert scan.due_categories(comps[0]) == {"deadcode"}
+
+
+def test_a_row_without_category_is_due_for_every_scanner():
+    comps = scan.components_from_server(
+        lambda t, a, timeout=None: {"due": [{"component": "a", "path": "a/"}]}, "sha")
+    assert scan.due_categories(comps[0]) == scan.PRODUCED_CATEGORIES
+
+
+def test_a_current_category_runs_nothing_and_its_row_is_not_retired(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    _installed(monkeypatch, _ALL_PY)
+    srv = Server(categories=("security",))
+    srv.current = [{"scanner_id": "vulture", "category": "deadcode", "result": "complete"},
+                   {"scanner_id": "radon", "category": "refactor", "result": "complete"}]
+    ran = []
+
+    def run(argv, cwd, timeout):
+        ran.append(argv[0])
+        return _CLEAN_PY[argv[0]]
+    counts = scan.run_scan(repo, codemap.head(repo), srv, run=run)
+    assert sorted(ran) == ["bandit", "pip-audit"]
+    assert sorted(r["scanner_id"] for r in srv.records) == ["bandit", "pip-audit"]
+    assert counts["retired"] == 0
+
+
+def test_a_gap_in_a_current_category_is_neither_recorded_nor_reset(tmp_path, monkeypatch):
+    repo = _mixed_repo(tmp_path, {"a.py": "x = 1\n", "yarn.lock": "# yarn\n"})
+    _installed(monkeypatch, {"bandit", "vulture", "radon"})
+    srv = Server(categories=("deadcode",))
+    srv.current = [{"scanner_id": "ecosystem-gap-security", "category": "security",
+                    "result": "tool_missing"}]
+    scan.run_scan(repo, codemap.head(repo), srv, run=_runner(_CLEAN_PY))
+    assert [r["scanner_id"] for r in srv.records] == ["vulture"]
