@@ -53,7 +53,19 @@ const openView = async (v: "ents" | "routing" | "overview") =>
   userEvent.click(await screen.findByTestId(`capacity-view-${v}`));
 const tile = (key: string) => screen.getAllByTestId("capacity-summary-tile").find((t) => t.dataset.key === key)!;
 
+// The reset label is relative to now: a reset later today shows as a time, a later day as a date.
+// Pin only Date to a mid-month instant so the label is the same on every day CI runs (GRPH-2094).
+const NOW = new Date("2026-11-15T12:00:00Z");
+
 describe("CapacityPanel", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("warns when the review reserve rests only on unknown, or is empty", async () => {
     capacity.mockResolvedValueOnce({ ...base, review_reserve: { vendors: ["anthropic", "openai"],
       empty: false, empty_for: [], only_unknown: true, only_unknown_for: ["anthropic"],
