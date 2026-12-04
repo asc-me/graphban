@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 433 of the 433. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 434 of the 434. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
@@ -458,6 +458,12 @@ works.
 
 Only keys carrying a `fleet_wave` tag are swept by **End wave**. A hand-minted credential is
 somebody's long-lived key, and revoking it would be a surprise that button never promised.
+
+## Runs (GRPH-2215)
+
+| Method | Path | Auth | Notes |
+| --- | --- | --- | --- |
+| GET | `/api/runs` | JWT | The Runs report: one row per supervisor drain in this box's ledger, newest first, whichever machine ran it. `project_id` required; `outcome` (`running`, `drained`, `stalled`, `stopped`, `expired`, `ended, no exit recorded`), `scope` (`prd:<id>` or `line:<id>`) and `machine` filter; `limit` ≤ 500. An open run reads `running` only while one of its agents is inside presence. A fact with no record reads `not recorded`. Runs that ended more than `LLM_SPAN_RETENTION_DAYS` (90) ago are not listed and are deleted at boot. No MCP tool. |
 
 ## PRDs
 
