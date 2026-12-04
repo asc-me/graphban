@@ -889,12 +889,25 @@ export function useRuleObservations(projectId: string, ruleId: string, enabled =
   });
 }
 
-export function useRuleGuidance(projectId: string) {
+/** A project's guidance by status: `adopted` (the default) for the notes under a stage, `open`
+ * for the proposals a person still has to adopt or dismiss (GRPH-2137). */
+export function useRuleGuidance(projectId: string, status: "adopted" | "open" = "adopted") {
   return useQuery({
-    queryKey: ["rule-guidance", projectId],
-    queryFn: () => api.ruleGuidance(projectId),
+    queryKey: ["rule-guidance", projectId, status],
+    queryFn: () => api.ruleGuidance(projectId, status),
     enabled: !!projectId,
     retry: false,
+  });
+}
+
+/** A person adopts or dismisses one open guidance row (`rules.person_adopts`). */
+export function useDecideRuleGuidance(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { id: number; decision: "adopt" | "dismiss" }) => api.decideRuleGuidance(projectId, v.id, v.decision),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["rule-guidance", projectId] });
+    },
   });
 }
 
