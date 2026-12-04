@@ -302,7 +302,9 @@ def project_counts(project_id: str, include: str | None = None,
     `agents_online`, `triage_waiting`, `blocked`, `in_progress`, `memory_to_review`,
     `shards`, plus `code_nodes` — each defined here once, so Home, the sidebar and the page a
     number links to read the same integer. `triage_waiting` is null when a triage source
-    failed: unread, not zero.
+    failed: unread, not zero. `memory_to_review` is the Memory page's "Needs a decision"
+    count and `shards` excludes rejected shards, as Usage's per-project figure does
+    (GRPH-2209).
 
     `triage_waiting` costs the Triage page's blocker and collision reads, so it is returned
     only for `?include=triage_waiting` (Home asks; the shell, fetching on every route, does

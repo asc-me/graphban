@@ -420,8 +420,15 @@ def shell_counts(db: Session, project_id: str | None, *,
         **on_request,
         "blocked": _count(Item, status="blocked"),
         "in_progress": in_progress,
-        "memory_to_review": review,
-        "shards": _count(MemoryShard),
+        # The Memory page's "Needs a decision" queue, row for row (GRPH-2209):
+        # `memory.score_candidates` scores every live candidate that has an embedding, one row
+        # each, and `queue_counts["needs_decision"]` is that length. `review` above also folds
+        # in recent auto-actions (AL-287), a population no Memory queue shows, so a badge
+        # reading it said 230 above a page saying 227.
+        "memory_to_review": sum(1 for s in candidates if s.embedding is not None),
+        # Every shard not rejected — the set Usage's per-project "shards" counts (GRPH-2209).
+        "shards": db.scalar(select(func.count()).select_from(MemoryShard).where(
+            MemoryShard.project_id == project_id, MemoryShard.status != "rejected")) or 0,
     }
 
 
