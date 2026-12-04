@@ -34,6 +34,7 @@ import {
 import { consoleHref, orgPath, projectPath, tagFromPath } from "@/lib/routes";
 import type { CountsInclude, DashboardData, GalaxyEdge, RequestType, ShellCounts } from "@/lib/types";
 import { formatCount } from "@/lib/format";
+import { relTime } from "@/lib/relTime";
 
 /**
  * Project home for both deployments (GRPH-1067).
@@ -366,12 +367,20 @@ function ActivityList({
           className="flex items-center gap-2.5 px-1 py-2 transition-colors first:pt-0 last:pb-0 hover:bg-surface-2"
         >
           <span
+            aria-hidden
             className="h-1.5 w-1.5 flex-none rounded-full"
             style={{ background: STATUS_META[it.status].color }}
           />
-          <span className="w-[46px] flex-none font-mono text-[10px] text-faint">{it.id}</span>
+          {/* GRPH-2145: a key never breaks mid-key ("GRPH-" / "2135"); the column fits GRPH-A00000. */}
+          <span data-testid="activity-key" className="min-w-[78px] flex-none whitespace-nowrap font-mono text-[10px] text-faint">
+            {it.id}
+          </span>
           <span className="min-w-0 flex-1 truncate text-body text-fg-2">{it.title}</span>
-          <span className="flex-none font-mono text-[10px] text-faint-2">{it.date}</span>
+          {/* The event: the status the item moved to, named — the dot alone said nothing. */}
+          <span className="flex-none whitespace-nowrap text-small text-muted">{STATUS_META[it.status].label}</span>
+          <span data-testid="activity-when" className="flex-none whitespace-nowrap font-mono text-[10px] text-faint-2">
+            {relTime(it.updated_at) ?? it.date}
+          </span>
         </Link>
       ))}
     </div>
