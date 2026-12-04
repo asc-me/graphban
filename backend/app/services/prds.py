@@ -365,6 +365,45 @@ def best_prd_for_request(db: Session, req: Request, *, threshold: float = SUGGES
     return {"prd_id": best[0].key, "title": best[0].title, "score": round(best[1], 4)}
 
 
+def best_prd_for_requests(db: Session, requests: list[Request], *,
+                          threshold: float = SUGGESTION_THRESHOLD) -> dict[str, dict | None]:
+    """`best_prd_for_request` for every request in `requests`, keyed by request id
+    (GRPH-2152), with each open PRD's sections embedded once for the whole batch.
+
+    The per-request form re-read the project's PRDs and re-embedded every section of every
+    one of them for each request it scored: the triage feed paid PRDs x sections x requests
+    embedder calls, each one a span write, to suggest one PRD per row. Same scores, same
+    ties (`max` keeps the first best PRD in the same SELECT order), same None on a provider
+    failure — here for the whole batch, which is what the per-request form did on every row
+    when the embedder was down.
+    """
+    from app.providers import get_embedder
+
+    if not requests:
+        return {}
+    by_project: dict[str, list[Prd]] = {}
+    for pid in {r.project_id for r in requests}:
+        by_project[pid] = [p for p in db.scalars(select(Prd).where(Prd.project_id == pid)).all()
+                           if p.close_record is None]
+    try:
+        embedder = get_embedder()
+        sections = {p.id: _section_vectors(embedder, p)
+                    for prds in by_project.values() for p in prds}
+        out: dict[str, dict | None] = {}
+        for req in requests:
+            prds = by_project[req.project_id]
+            rv = _request_vector(embedder, req) if prds else None
+            best = max(((p, _score(sections[p.id], rv)) for p in prds),
+                       key=lambda x: x[1], default=None)
+            out[req.id] = (None if best is None or best[1] < threshold else
+                           {"prd_id": best[0].key, "title": best[0].title,
+                            "score": round(best[1], 4)})
+    except Exception:  # noqa: BLE001
+        logging.getLogger("graphban.prds").warning("best prd unavailable", exc_info=True)
+        return {r.id: None for r in requests}
+    return out
+
+
 # ---- AI commands ----
 _COMMANDS = {
     "expand": "Expand the section under the cursor into 1-2 well-written paragraphs. Return only the new markdown.",
