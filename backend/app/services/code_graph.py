@@ -553,10 +553,14 @@ def map_pin(db: Session, project_id: str, paths: list[str] | None = None) -> dic
     paths = [str(p).strip() for p in (paths or []) if str(p).strip()]
     if len(paths) > PIN_PATHS_MAX:
         raise ValueError(f"at most {PIN_PATHS_MAX} paths; read get_code_map for more")
-    counts = dict(db.execute(
-        select(func.coalesce(CodeNode.revision, ""), func.count())
-        .where(*_live_nodes(project_id)).group_by(func.coalesce(CodeNode.revision, ""))
-    ).all())
+    # Grouped on the raw column and folded here: grouping on `coalesce(revision, '')` binds
+    # the '' twice, and Postgres then refuses the select list as ungrouped.
+    counts: dict[str, int] = {}
+    for rev, n in db.execute(
+        select(CodeNode.revision, func.count())
+        .where(*_live_nodes(project_id)).group_by(CodeNode.revision)
+    ).all():
+        counts[rev or ""] = counts.get(rev or "", 0) + int(n)
     known = sorted(r for r in counts if r)
     unknown = int(counts.get("", 0))
     nodes = []
