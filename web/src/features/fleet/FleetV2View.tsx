@@ -46,7 +46,7 @@ export function FleetV2View() {
       />
       <FleetPageTabs active="harness" />
       <div className="min-h-0 flex-1 overflow-y-auto p-6">
-        <div className="max-w-[930px]" data-testid="fleet-v2-content">
+        <div data-testid="fleet-v2-content">
           {/* Design order: Harness catalog → Tier map → Allocation. */}
           <MatrixTable
             rows={data?.matrix?.rows ?? []}
