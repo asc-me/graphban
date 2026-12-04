@@ -11,6 +11,8 @@ def test_dashboard(client, auth):
     assert d["requests_total"] == 5
     assert d["mcp_calls"] > 0  # seeded starting counts
     assert len(d["recent_items"]) <= 6
+    # GRPH-2145: each row carries when it moved, so Home can print a relative time.
+    assert d["recent_items"] and all(r["updated_at"] for r in d["recent_items"])
 
 
 def test_roadmap_phases_and_progress(client, auth):

@@ -142,6 +142,25 @@ describe("Project home", () => {
     vi.mocked(api.orgGalaxy).mockResolvedValue(galaxy() as never);
   });
 
+  it("GRPH-2145: a Recent activity key never wraps mid-key, and the row says what and when", async () => {
+    const { api } = await import("@/lib/api");
+    const twoHoursAgo = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+    vi.mocked(api.dashboard).mockResolvedValue({
+      ...dash,
+      recent_items: [
+        { id: "GRPH-2135", title: "Ship the home", status: "review", date: "Oct 22", updated_at: twoHoursAgo },
+      ],
+    } as never);
+    renderHome();
+    const key = await screen.findByText("GRPH-2135");
+    expect(key).toHaveAttribute("data-testid", "activity-key");
+    expect(key).toHaveClass("whitespace-nowrap");
+    const row = key.closest("a")!;
+    expect(within(row).getByTestId("activity-when")).toHaveTextContent("2h ago");
+    // The event is named, not only coloured.
+    expect(within(row).getByText("Review")).toBeInTheDocument();
+  });
+
   it("routes into the surfaces that already exist", async () => {
     // D7 adds no capability — it gives the existing app a place in the hierarchy.
     renderHome();
