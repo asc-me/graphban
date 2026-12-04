@@ -16,9 +16,10 @@ Three rules hold throughout:
 - **No default secret, and no secret printed.** The env file is created once, at mode 600,
   with random values. Nothing here writes a secret to stdout or stderr.
 - **The env file is never rewritten once it exists.** A re-run only APPENDS a generated secret
-  that is missing, or a missing `WEB_PORT` / `API_PORT` with its default; every other byte,
+  that is missing, or a missing `WEB_PORT` / `API_PORT` / `WEB_HTTPS_PORT` with its default;
+  every other byte,
   including the person's own edits, stays as it was.
-- **This computer only.** The web and API ports are published on 127.0.0.1 unless `--lan` is
+- **This computer only.** The web, web HTTPS and API ports are published on 127.0.0.1 unless `--lan` is
   given; the database port is not published at all. The command never reaches another host.
 
 The bind lives in `<root>/gban-compose.yml`, gban's own override, written on every run and kept
@@ -62,6 +63,7 @@ PROJECT = "graphban-local"
 VOLUME = f"{PROJECT}_agentledger_pgdata"
 DEFAULT_WEB_PORT = 8080
 DEFAULT_API_PORT = 8000
+DEFAULT_HTTPS_PORT = 8443
 HEALTH_TIMEOUT = 600.0  # a first deploy builds the images
 PAIR_TIMEOUT = 15 * 60.0  # owner, 2026-12-02
 HELPER_WAIT = 10.0
@@ -93,6 +95,7 @@ class Options:
     lan: bool = False
     web_port: int = DEFAULT_WEB_PORT
     api_port: int = DEFAULT_API_PORT
+    https_port: int = DEFAULT_HTTPS_PORT
 
 
 @dataclass
@@ -105,6 +108,7 @@ class Result:
     bind: str = ""
     web_port: int = DEFAULT_WEB_PORT
     api_port: int = DEFAULT_API_PORT
+    https_port: int = DEFAULT_HTTPS_PORT
     helper: str = ""
 
 
@@ -247,10 +251,13 @@ def _own_ports() -> set[int]:
     return ports
 
 
-def check_ports(web_port: int, api_port: int, lan: bool) -> None:
+def check_ports(web_port: int, api_port: int, lan: bool,
+                https_port: int = DEFAULT_HTTPS_PORT) -> None:
+    """Every port the override publishes, on every run (GRPH-2133: the web HTTPS port too)."""
     host = bind_host(lan)
     own = None
-    for label, port, flag in (("web", web_port, "--web-port"), ("API", api_port, "--api-port")):
+    for label, port, flag in (("web", web_port, "--web-port"), ("API", api_port, "--api-port"),
+                              ("HTTPS", https_port, "--https-port")):
         if _port_free(port, host):
             continue
         own = _own_ports() if own is None else own
@@ -350,17 +357,26 @@ def env_ports(path: Path) -> tuple[int, int]:
     return num("WEB_PORT", DEFAULT_WEB_PORT), num("API_PORT", DEFAULT_API_PORT)
 
 
+def env_https_port(path: Path, default: int = DEFAULT_HTTPS_PORT) -> int:
+    """`WEB_HTTPS_PORT` from the env file, or `default` when it is missing or not a number."""
+    try:
+        return int(read_env(path).get("WEB_HTTPS_PORT", ""))
+    except ValueError:
+        return default
+
+
 def ensure_env(home: Path, opts: Options) -> list[str]:
     """Create the env file at mode 600, or append only what it lacks of the generated secrets
-    and the two ports. Returns the names added. Never returns or prints a value."""
+    and the three ports. Returns the names added. Never returns or prints a value."""
     path = env_path(home)
-    ports = {"WEB_PORT": str(opts.web_port), "API_PORT": str(opts.api_port)}
+    ports = {"WEB_PORT": str(opts.web_port), "API_PORT": str(opts.api_port),
+             "WEB_HTTPS_PORT": str(opts.https_port)}
     if not path.exists():
         compose = compose_dir(home)
         files = os.pathsep.join([str(compose / "docker-compose.yml"), str(home / OVERRIDE)])
         body = ("# Written once by `gban server install`. Yours to edit: gban never rewrites "
-                "this file;\n# it only adds a generated secret, WEB_PORT or API_PORT that is "
-                "missing. Ports live here.\n")
+                "this file;\n# it only adds a generated secret, WEB_PORT, API_PORT or "
+                "WEB_HTTPS_PORT that is missing. Ports live here.\n")
         body += "".join(f"{name}={_generate(name)}\n" for name in SECRET_NAMES)
         body += "".join(f"{k}={v}\n" for k, v in ports.items())
         body += (f"GRAPHBAN_APPLY_DIR={apply_dir(home)}\n"
@@ -664,7 +680,9 @@ def install(opts: Options, say=lambda text: None) -> Result:
         if not stack_present(home):
             say(REUSING)
     web_port, api_port = env_ports(env) if existing else (opts.web_port, opts.api_port)
-    check_ports(web_port, api_port, opts.lan)
+    # A missing WEB_HTTPS_PORT is about to be added from the flag, so that is the one to check.
+    https_port = env_https_port(env, opts.https_port) if existing else opts.https_port
+    check_ports(web_port, api_port, opts.lan, https_port)
     tag = ""
     if deployed:
         res.version = installed_version(home)
@@ -688,6 +706,7 @@ def install(opts: Options, say=lambda text: None) -> Result:
     if added:
         say(f"wrote {', '.join(added)} into {env} (mode 600)")
     res.web_port, res.api_port = env_ports(env)
+    res.https_port = env_https_port(env)
     res.web_url = f"http://localhost:{res.web_port}"
     (home / OVERRIDE).write_text(override_text(opts.lan), encoding="utf-8")
     if tag:
@@ -724,7 +743,8 @@ def summary(res: Result, opts: Options) -> str:
     out += ["", f"gban: Graphban {res.version} is running at {res.web_url}",
             f"     compose directory {compose_dir(home)}",
             f"     source directory  {src_dir(home)}",
-            f"     web {res.bind}:{res.web_port}, API {res.bind}:{res.api_port}"
+            f"     web {res.bind}:{res.web_port}, HTTPS {res.bind}:{res.https_port}, "
+            f"API {res.bind}:{res.api_port}"
             + (" — reachable from your local network" if opts.lan else " — this computer only"),
             f"     update helper: {res.helper}"]
     if not harness:
@@ -761,11 +781,13 @@ def installed_bind(home: Path) -> str:
 
 
 def ensure_ports(home: Path) -> list[str]:
-    """Append a missing WEB_PORT / API_PORT with its default (owner, 2026-12-03). Nothing else
-    in the env file changes — not even a missing secret; that is `install`'s repair."""
+    """Append a missing WEB_PORT / API_PORT / WEB_HTTPS_PORT with its default (owner,
+    2026-12-03). Nothing else in the env file changes — not even a missing secret; that is
+    `install`'s repair."""
     path = _require_install(home)
     have = read_env(path)
-    missing = [(k, v) for k, v in (("WEB_PORT", DEFAULT_WEB_PORT), ("API_PORT", DEFAULT_API_PORT))
+    missing = [(k, v) for k, v in (("WEB_PORT", DEFAULT_WEB_PORT), ("API_PORT", DEFAULT_API_PORT),
+                                   ("WEB_HTTPS_PORT", DEFAULT_HTTPS_PORT))
                if k not in have]
     if missing:
         text = path.read_text(encoding="utf-8")
@@ -833,11 +855,13 @@ def status() -> dict:
     home = root()
     env = _require_install(home)
     web, api = env_ports(env)
+    https = env_https_port(env)
     bind = installed_bind(home)
     return {"root": str(home), "version": installed_version(home),
             "compose_dir": str(compose_dir(home)), "source_dir": str(src_dir(home)),
             "env_file": str(env), "bind": bind,
-            "web": f"{bind}:{web}", "api": f"{bind}:{api}", "web_port": web, "api_port": api,
+            "web": f"{bind}:{web}", "api": f"{bind}:{api}", "https": f"{bind}:{https}",
+            "web_port": web, "api_port": api, "https_port": https,
             "url": f"http://localhost:{web}",
             "healthy": _healthy(f"http://127.0.0.1:{api}/health"),
             "containers": containers(home), "helper": helper_state(home),
@@ -849,7 +873,7 @@ def render_status(st: dict) -> str:
            f"at {st['url']}",
            f"     compose directory {st['compose_dir']}",
            f"     source directory  {st['source_dir']}",
-           f"     web {st['web']}, API {st['api']}"
+           f"     web {st['web']}, HTTPS {st['https']}, API {st['api']}"
            + (" — reachable from your local network" if st["bind"] == "0.0.0.0"  # nosec B104
               else " — this computer only"),
            f"     update helper: {st['helper']}",
@@ -872,7 +896,7 @@ def stop() -> None:
 
 
 def start(say=lambda text: None) -> dict:
-    """Start the installed stack. Re-adds a missing port, re-checks both against the machine
+    """Start the installed stack. Re-adds a missing port, re-checks all three against the machine
     (this install's own containers count as free), then waits for `/health`."""
     home = root()
     env = _require_install(home)
@@ -880,13 +904,15 @@ def start(say=lambda text: None) -> dict:
     if added:
         say(f"added {', '.join(added)} with the default into {env}")
     web, api = env_ports(env)
+    https = env_https_port(env)
     bind = installed_bind(home)
-    check_ports(web, api, bind != "127.0.0.1")
+    check_ports(web, api, bind != "127.0.0.1", https)
     start_stack(home)
     if not wait_health(api):
         raise Stop("the stack did not become healthy. It is left in place: `gban server "
                    f"status`, and `{' '.join(compose_argv(home, 'logs'))}`", code=1)
-    return {"url": f"http://localhost:{web}", "web": f"{bind}:{web}", "api": f"{bind}:{api}"}
+    return {"url": f"http://localhost:{web}", "web": f"{bind}:{web}", "api": f"{bind}:{api}",
+            "https": f"{bind}:{https}"}
 
 
 def remove_helper() -> list[str]:

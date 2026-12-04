@@ -291,7 +291,7 @@ def test_env_file_is_owner_only_has_no_default_secret_sets_the_apply_dir_and_non
 def test_a_rerun_leaves_an_edited_env_file_byte_identical_but_adds_what_is_missing(world, capsys):
     assert _install() == 0
     kept = [l for l in world.env.read_text().splitlines(keepends=True)
-            if not l.startswith(("POSTGRES_PASSWORD=", "API_PORT="))]
+            if not l.startswith(("POSTGRES_PASSWORD=", "API_PORT=", "WEB_HTTPS_PORT="))]
     edited = "".join(kept) + "# mine\nOPENAI_API_KEY=sk-mine\nJWT_SECRET_NOTE=keep"  # no final newline
     world.env.write_text(edited)
 
@@ -299,8 +299,10 @@ def test_a_rerun_leaves_an_edited_env_file_byte_identical_but_adds_what_is_missi
     after = world.env.read_text()
     assert after.startswith(edited + "\n"), "every existing byte is kept"
     added = after[len(edited) + 1:].splitlines()
-    assert [l.split("=", 1)[0] for l in added] == ["POSTGRES_PASSWORD", "API_PORT"]
+    assert [l.split("=", 1)[0] for l in added] == ["POSTGRES_PASSWORD", "API_PORT",
+                                                   "WEB_HTTPS_PORT"]
     assert "API_PORT=8000" in added, "a missing port comes back with its default"
+    assert "WEB_HTTPS_PORT=8443" in added, "the HTTPS port too (GRPH-2133)"
 
     assert _install() == 0
     assert world.env.read_text() == after, "a complete file is byte-identical on a re-run"
@@ -330,6 +332,49 @@ def test_reinstall_after_uninstall_reuses_the_kept_env_file_and_volume(world, ca
 
 
 # ---- refusals --------------------------------------------------------------------------------
+
+
+@POSIX
+def test_a_taken_https_port_stops_before_anything_is_cloned_or_deployed(world, monkeypatch, capsys):
+    """GRPH-2133: the override publishes WEB_HTTPS_PORT too, so it is checked like the others."""
+    monkeypatch.setattr(server_mod, "_port_free", lambda port, host: port != 8443)
+    monkeypatch.setattr(harness_mod, "port_holder", lambda port: "docker-proxy (pid 9)")
+    assert _install("--web-port", "8090", "--api-port", "8010") != 0
+    err = capsys.readouterr().err
+    assert "Port taken: the HTTPS port 8443 is held by docker-proxy (pid 9)" in err
+    assert "pass --https-port" in err
+    assert world.clones() == [] and world.deploys() == [], "stopped before clone or deploy"
+
+
+@POSIX
+def test_a_rerun_checks_the_https_port_from_the_env_file_not_the_default(world, monkeypatch, capsys):
+    """The env file governs: a configured WEB_HTTPS_PORT is the one checked, not 8443 or the flag."""
+    assert _install() == 0
+    lines = [l for l in world.env.read_text().splitlines() if not l.startswith("WEB_HTTPS_PORT=")]
+    world.env.write_text("\n".join(lines) + "\nWEB_HTTPS_PORT=9443\n")
+    deploys = len(world.deploys())
+    monkeypatch.setattr(server_mod, "_port_free", lambda port, host: port != 9443)
+    monkeypatch.setattr(harness_mod, "port_holder", lambda port: "nginx (pid 5)")
+    capsys.readouterr()
+
+    assert _install() != 0
+    err = capsys.readouterr().err
+    assert "Port taken: the HTTPS port 9443 is held by nginx (pid 5)" in err
+    assert "pass --https-port" in err
+    assert len(world.deploys()) == deploys, "stopped before anything is deployed"
+
+
+@POSIX
+def test_https_port_flag_is_written_to_the_env_file_checked_and_shown(world, monkeypatch, capsys):
+    monkeypatch.setattr(server_mod, "_port_free", lambda port, host: port != 8443)
+    assert _install("--https-port", "9443") == 0
+    assert _values(world.env)["WEB_HTTPS_PORT"] == "9443", "the HTTPS port lives in the env file"
+    assert '"127.0.0.1:${WEB_HTTPS_PORT:-8443}:8443"' in (world.root / server_mod.OVERRIDE).read_text()
+    assert "HTTPS 127.0.0.1:9443" in capsys.readouterr().out
+    before = world.env.read_text()
+    assert _install("--https-port", "9444") == 0
+    assert world.env.read_text() == before, "an existing WEB_HTTPS_PORT is never rewritten"
+
 
 
 @POSIX

@@ -32,7 +32,8 @@ class LifeWorld(World):
                      "Publishers": [{"PublishedPort": server_mod.env_ports(self.env)[1]}]},
                     {"Name": "graphban-local-web-1", "Service": "web", "State": "running",
                      "Health": "",
-                     "Publishers": [{"PublishedPort": server_mod.env_ports(self.env)[0]}]}]
+                     "Publishers": [{"PublishedPort": server_mod.env_ports(self.env)[0]},
+                                    {"PublishedPort": server_mod.env_https_port(self.env)}]}]
             out = "\n".join(json.dumps(r) for r in rows) if self.stack else ""
             return subprocess.CompletedProcess(argv, 0, out, "")
         if argv[:2] == ["docker", "compose"] and "down" in argv:
@@ -175,13 +176,14 @@ def test_status_prints_bind_address_with_ports_from_the_env_file(world, capsys):
     _installed(world)
     # Ports live only in the env file: edit them there and status follows.
     text = world.env.read_text().replace("WEB_PORT=8080", "WEB_PORT=9080")
+    text = text.replace("WEB_HTTPS_PORT=8443", "WEB_HTTPS_PORT=9443")
     world.env.write_text(text.replace("API_PORT=8000", "API_PORT=9000"))
     capsys.readouterr()
 
     assert _srv("status") == 0
 
     out = capsys.readouterr().out
-    assert "web 127.0.0.1:9080, API 127.0.0.1:9000" in out
+    assert "web 127.0.0.1:9080, HTTPS 127.0.0.1:9443, API 127.0.0.1:9000" in out
     assert "update helper: running" in out
     assert "harness bridge: running" in out
     assert str(world.root / "compose") in out and str(world.root / "src") in out
@@ -194,6 +196,7 @@ def test_status_with_lan_shows_all_interfaces(world, capsys):
     assert _srv("status", json_out=True) == 0
     st = json.loads(capsys.readouterr().out)
     assert st["web"] == "0.0.0.0:8080" and st["api"] == "0.0.0.0:8000"
+    assert st["https"] == "0.0.0.0:8443" and st["https_port"] == 8443
 
 
 def test_status_reports_stopped_services(world, capsys):
@@ -239,7 +242,8 @@ def test_start_with_a_port_held_by_another_process_names_it(world, monkeypatch, 
 def test_start_with_a_port_held_by_our_own_containers_proceeds(world, monkeypatch):
     _installed(world)
     assert world.stack
-    monkeypatch.setattr(server_mod, "_port_free", lambda port, host: port not in (8080, 8000))
+    monkeypatch.setattr(server_mod, "_port_free",
+                        lambda port, host: port not in (8080, 8000, 8443))
     monkeypatch.setattr(harness_mod, "port_holder", lambda port: "com.docker.backend (pid 7)")
 
     assert _srv("start") == 0
@@ -256,3 +260,44 @@ def test_start_re_adds_a_missing_port_and_changes_nothing_else(world):
 
     after = world.env.read_bytes()
     assert after == before + b"API_PORT=8000\n"
+
+
+def test_start_with_the_https_port_held_by_another_process_names_it(world, monkeypatch, capsys):
+    _installed(world)
+    world.stack = False
+    monkeypatch.setattr(server_mod, "_port_free", lambda port, host: port != 8443)
+    monkeypatch.setattr(harness_mod, "port_holder", lambda port: "nginx (pid 42)")
+    capsys.readouterr()
+
+    assert _srv("start") != 0
+
+    err = capsys.readouterr().err
+    assert "Port taken: the HTTPS port 8443" in err and "--https-port" in err
+    assert not [r for r in world.runs if r[:2] == ["docker", "compose"] and "up" in r]
+
+
+def test_start_checks_the_https_port_from_the_env_file_not_the_default(world, monkeypatch, capsys):
+    _installed(world)
+    world.stack = False
+    lines = [l for l in world.env.read_text().splitlines() if not l.startswith("WEB_HTTPS_PORT=")]
+    world.env.write_text("\n".join(lines) + "\nWEB_HTTPS_PORT=9443\n")
+    monkeypatch.setattr(server_mod, "_port_free", lambda port, host: port != 9443)
+    monkeypatch.setattr(harness_mod, "port_holder", lambda port: "nginx (pid 42)")
+    capsys.readouterr()
+
+    assert _srv("start") != 0
+
+    err = capsys.readouterr().err
+    assert "Port taken: the HTTPS port 9443" in err and "--https-port" in err
+    assert not [r for r in world.runs if r[:2] == ["docker", "compose"] and "up" in r]
+
+
+def test_start_re_adds_a_missing_https_port_with_its_default(world):
+    _installed(world)
+    kept = [l for l in world.env.read_text().splitlines() if not l.startswith("WEB_HTTPS_PORT=")]
+    world.env.write_text("\n".join(kept) + "\n")
+    before = world.env.read_bytes()
+
+    assert _srv("start") == 0
+
+    assert world.env.read_bytes() == before + b"WEB_HTTPS_PORT=8443\n"
