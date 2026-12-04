@@ -396,6 +396,40 @@ def test_rust_missing_mod_file_is_counted_unresolved(tmp_path):
     assert built["edges"] == [] and built["unresolved"] == {"src/lib.rs": 1}
 
 
+# --- GRPH-2205: Ruby `require_relative` and lib-rooted `require` ----------------------------
+
+_RUBY_FIXTURE = Path(__file__).parent / "fixtures" / "ruby"
+
+
+def _ruby_repo(tmp_path: Path) -> Path:
+    files = {str(p.relative_to(_RUBY_FIXTURE)): p.read_text()
+             for p in _RUBY_FIXTURE.rglob("*") if p.is_file()}
+    return _commit(tmp_path, files)
+
+
+def test_ruby_fixture_produces_exactly_the_in_repo_edges(tmp_path):
+    built = codemap.build(_ruby_repo(tmp_path))
+    assert _edges(built) == {
+        ("lib/app.rb", "lib/app/config.rb"), ("lib/app.rb", "lib/app/models/user.rb"),
+        ("lib/app.rb", "lib/app/version.rb"),
+        ("lib/app/config.rb", "lib/app/version.rb"),
+        ("lib/app/models/user.rb", "lib/app/config.rb"),
+        ("lib/app/models/user.rb", "lib/app/models/base.rb"),
+    }
+    assert built["unresolved"] == {}  # json, set, yaml, rails: external, no edge and no error
+
+
+def test_ruby_files_are_tagged_with_their_language(tmp_path):
+    built = codemap.build(_ruby_repo(tmp_path))
+    assert codemap.node_for("lib/app.rb", built["texts"]["lib/app.rb"], False)["lang"] == "ruby"
+
+
+def test_ruby_missing_require_relative_is_counted_unresolved(tmp_path):
+    repo = _commit(tmp_path, {"a.rb": "require_relative 'ghost'\nrequire 'rake'\n"})
+    built = codemap.build(repo)
+    assert built["edges"] == [] and built["unresolved"] == {"a.rb": 1}
+
+
 def _jvm_repo(tmp_path: Path) -> Path:
     src = Path(__file__).parent / "fixtures" / "jvm"
     for f in src.rglob("*"):
@@ -437,3 +471,36 @@ def test_jvm_external_import_makes_no_edge_and_no_error(tmp_path):
     main = "app/src/main/java/com/acme/app/Main.java"
     assert not any("org/other" in e["dst"] or "java/util" in e["dst"] for e in built["edges"])
     assert main not in built["unresolved"]
+
+
+# --- GRPH-2207: C# `using` resolves to files declaring the namespace -------------------------
+
+_DOTNET_FIXTURE = Path(__file__).parent / "fixtures" / "dotnet"
+
+
+def _dotnet_repo(tmp_path: Path) -> Path:
+    files = {str(p.relative_to(_DOTNET_FIXTURE)): p.read_text()
+             for p in _DOTNET_FIXTURE.rglob("*") if p.is_file()}
+    return _commit(tmp_path, files)
+
+
+def test_dotnet_fixture_produces_exactly_the_in_repo_edges(tmp_path):
+    built = codemap.build(_dotnet_repo(tmp_path))
+    assert _edges(built) == {
+        ("App/Program.cs", "Lib/Models/User.cs"), ("App/Program.cs", "Lib/Models/Order.cs"),
+        ("App/Program.cs", "Lib/Util/Strings.cs"),
+        ("Lib/Models/User.cs", "Lib/Util/Strings.cs"),
+    }
+    assert built["unresolved"] == {}  # System, Newtonsoft.Json: external, no edge and no error
+
+
+def test_dotnet_files_are_tagged_with_their_language(tmp_path):
+    built = codemap.build(_dotnet_repo(tmp_path))
+    assert codemap.node_for("App/Program.cs", built["texts"]["App/Program.cs"], False)["lang"] == "csharp"
+
+
+def test_dotnet_undeclared_namespace_takes_csproj_name(tmp_path):
+    repo = _commit(tmp_path, {
+        "Lib/Acme.Lib.csproj": "<Project/>", "Lib/Root.cs": "class Root {}\n",
+        "App/Main.cs": "using Acme.Lib;\nclass M {}\n"})
+    assert _edges(codemap.build(repo)) == {("App/Main.cs", "Lib/Root.cs")}

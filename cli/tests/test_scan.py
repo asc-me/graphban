@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -657,7 +658,7 @@ def test_go_component_with_one_py_file_is_not_clean_anywhere(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("marker,eco", [
-    ("Cargo.lock", "rust"), ("Gemfile.lock", "ruby"), ("composer.lock", "php"),
+    ("Gemfile.lock", "ruby"),
     ("build.gradle", "java"), ("app.csproj", "dotnet"), ("go.mod", "go")])
 def test_each_uncovered_ecosystem_is_detected(tmp_path, marker, eco):
     root = _manifestless(tmp_path, [marker])
@@ -1081,3 +1082,213 @@ def test_mixed_yarn_and_jvm_component_runs_each_scanner_once(tmp_path, monkeypat
     assert len(rows) == 1 and rows[0]["result"] == "complete" and rows[0]["findings"]
     for sid in ("semgrep", "complexity"):
         assert sum(r["scanner_id"] == sid for r in srv.records) == 1, sid
+
+
+# --- GRPH-2187: Rust scanners ----------------------------------------------------------------
+
+RUST_FIXTURE = Path(__file__).parent / "fixtures" / "rust"
+RUST_COMP = "."
+_RUST_TOOLS = {"osv-scanner", "semgrep", "lizard"}
+_RUST_OSV_OUT = (RUST_FIXTURE / "osv-scanner.json").read_text()
+
+
+def _rust_repo(tmp_path: Path) -> Path:
+    import shutil
+    repo = tmp_path / "repo"
+    shutil.copytree(RUST_FIXTURE, repo)
+    (repo / "osv-scanner.json").unlink()  # the mocked tool output is not part of the repo
+    _git(repo, "init", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init")
+    return repo
+
+
+def _rust_scan(tmp_path, monkeypatch, installed, outputs):
+    repo = _rust_repo(tmp_path)
+    _installed(monkeypatch, installed)
+    srv = Server(paths=(RUST_COMP,))
+    scan.run_scan(repo, codemap.head(repo), srv, run=_runner(outputs))
+    return srv
+
+
+def test_rust_dry_run_plans_osv_semgrep_lizard_and_names_deadcode_gap(tmp_path, monkeypatch, capsys):
+    repo = _rust_repo(tmp_path)
+    _installed(monkeypatch, set())
+    scan.run_scan(repo, codemap.head(repo), Server(paths=(RUST_COMP,)), dry_run=True, out=print)
+    out = capsys.readouterr().out
+    for sid in ("osv-scanner", "semgrep", "complexity"):
+        assert f"{RUST_COMP}\t{sid}\t" in out
+    assert f"{RUST_COMP}\tecosystem-gap-deadcode\tno scanner for rust" in out
+    assert "ecosystem-gap-security" not in out and "ecosystem-gap-refactor" not in out
+
+
+def test_rust_osv_scanner_reads_cargo_lock_and_never_runs_cargo(monkeypatch):
+    _installed(monkeypatch, {"osv-scanner"})
+    sc = next(s for s in scan.SCANNERS if s.kind == "rust" and s.id == "osv-scanner")
+    argv = scan.resolve_argv(sc, RUST_FIXTURE)
+    assert argv[0] == "osv-scanner" and argv.count("--lockfile") == 1
+    assert Path(argv[argv.index("--lockfile") + 1]).name == "Cargo.lock"
+    assert "cargo" not in argv
+
+
+def test_rust_workspace_member_crate_audits_the_workspace_root_cargo_lock(tmp_path, monkeypatch):
+    """A Cargo workspace keeps one Cargo.lock at its root: a member crate must still be audited."""
+    repo = tmp_path / "repo"
+    member = repo / "crates" / "core"
+    (member / "src").mkdir(parents=True)
+    (repo / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/core"]\n')
+    shutil.copy(RUST_FIXTURE / "Cargo.lock", repo / "Cargo.lock")
+    (member / "Cargo.toml").write_text('[package]\nname = "core"\nversion = "0.1.0"\nedition = "2021"\n')
+    (member / "src" / "lib.rs").write_text("pub fn f() {}\n")
+    _git(repo, "init", "-b", "main")
+    _installed(monkeypatch, {"osv-scanner"})
+    assert "rust" in scan.component_kinds(repo, "crates/core")
+    sc = next(s for s in scan.SCANNERS if s.kind == "rust" and s.id == "osv-scanner")
+    argv = scan.resolve_argv(sc, member)
+    assert argv is not None and argv.count("--lockfile") == 1
+    assert Path(argv[argv.index("--lockfile") + 1]) == repo / "Cargo.lock"
+
+
+def test_rust_cargo_lock_search_stops_at_the_repo_root(tmp_path, monkeypatch):
+    (tmp_path / "Cargo.lock").write_text("# outside the repo\n")
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "Cargo.toml").write_text('[package]\nname = "x"\nversion = "0.1.0"\n')
+    _git(repo, "init", "-b", "main")
+    _installed(monkeypatch, {"osv-scanner"})
+    sc = next(s for s in scan.SCANNERS if s.kind == "rust" and s.id == "osv-scanner")
+    assert scan.resolve_argv(sc, repo) is None
+
+
+def test_rust_osv_scanner_records_the_shared_finding_shape(tmp_path, monkeypatch):
+    srv = _rust_scan(tmp_path, monkeypatch, _RUST_TOOLS, {
+        "osv-scanner": (1, _RUST_OSV_OUT, ""), "semgrep": (0, _SEMGREP_CLEAN, ""),
+        "lizard": (0, _LIZARD_OK, "")})
+    rec = _by(srv)["osv-scanner"]
+    assert rec["category"] == "security" and rec["result"] == "complete"
+    (f,) = rec["findings"]
+    assert f["advisory_id"] == "GHSA-wcg3-cvx6-7396"
+    assert f["aliases"] == ["CVE-2020-26235", "RUSTSEC-2020-0071"]
+    assert (f["package"], f["installed_version"], f["fixed_version"]) == ("time", "0.1.43", "0.2.23")
+    assert f["severity"] == "med" and f["tool"] == "osv-scanner"
+
+
+def test_rust_unreachable_advisory_database_is_incomplete_for_dependencies_only(tmp_path, monkeypatch):
+    srv = _rust_scan(tmp_path, monkeypatch, _RUST_TOOLS, {
+        "osv-scanner": (127, "", "Get https://api.osv.dev/v1/querybatch: dial tcp: no such host"),
+        "semgrep": (0, _SEMGREP_CLEAN, ""), "lizard": (0, _LIZARD_OK, "")})
+    by = _by(srv)
+    assert by["osv-scanner"]["result"] == "incomplete"
+    assert by["osv-scanner"]["note"] == "advisory database unreachable"
+    assert by["semgrep"]["result"] == "complete" and by["complexity"]["result"] == "complete"
+
+
+def test_rust_semgrep_absent_is_tool_missing_not_clean(tmp_path, monkeypatch):
+    srv = _rust_scan(tmp_path, monkeypatch, _RUST_TOOLS - {"semgrep"}, {
+        "osv-scanner": (0, '{"results": []}', ""), "lizard": (0, _LIZARD_OK, "")})
+    by = _by(srv)
+    assert by["semgrep"]["result"] == "tool_missing" and by["semgrep"]["category"] == "security"
+    assert not by["semgrep"].get("findings")
+
+
+def test_php_only_lacks_a_dead_code_scanner(tmp_path):
+    assert scan.uncovered(_manifestless(tmp_path, ["composer.lock"]), "c") == {"deadcode": ["php"]}
+
+
+# --- GRPH-2190: PHP scanners -----------------------------------------------------------------
+
+PHP_FIXTURE = Path(__file__).parent / "fixtures" / "php"
+_PHP_TOOLS = {"osv-scanner", "semgrep", "lizard"}
+
+
+def _php_scan(tmp_path, monkeypatch, installed, outputs, **kw):
+    import shutil
+    repo = tmp_path / "repo"
+    shutil.copytree(PHP_FIXTURE, repo)
+    (repo / "osv-scanner.json").unlink()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init")
+    _installed(monkeypatch, installed)
+    srv = Server(paths=("./",))
+    scan.run_scan(repo, codemap.head(repo), srv, **kw) if kw else \
+        scan.run_scan(repo, codemap.head(repo), srv, run=_runner(outputs))
+    return srv
+
+
+def test_php_dry_run_plans_three_tools_and_names_dead_code_uncovered(tmp_path, monkeypatch, capsys):
+    _php_scan(tmp_path, monkeypatch, set(), {}, dry_run=True, out=print)
+    out = capsys.readouterr().out
+    for sid in ("osv-scanner", "semgrep", "complexity"):
+        assert f"\t{sid}\t" in out
+    assert "ecosystem-gap-deadcode" in out
+    assert "ecosystem-gap-security" not in out and "ecosystem-gap-refactor" not in out
+
+
+def test_php_osv_records_shared_finding_shape(tmp_path, monkeypatch):
+    out = (PHP_FIXTURE / "osv-scanner.json").read_text()
+    srv = _php_scan(tmp_path, monkeypatch, _PHP_TOOLS, {
+        "osv-scanner": (1, out, ""), "semgrep": (0, json.dumps({"results": [], "errors": []}), ""),
+        "lizard": (0, _LIZARD_LOW, "")})
+    (f,) = _by(srv)["osv-scanner"]["findings"]
+    assert f["advisory_id"] == "GHSA-fake-0000-php1" and f["aliases"] == ["CVE-2099-0001"]
+    assert (f["package"], f["installed_version"], f["fixed_version"]) == ("monolog/monolog", "2.0.0", "2.0.1")
+    assert f["severity"] == "med" and f["tool"] == "osv-scanner"
+
+
+def test_php_unreachable_database_is_incomplete_for_dependencies_only(tmp_path, monkeypatch):
+    srv = _php_scan(tmp_path, monkeypatch, _PHP_TOOLS, {
+        "osv-scanner": (127, "", "dial tcp: no such host"),
+        "semgrep": (0, json.dumps({"results": [], "errors": []}), ""), "lizard": (0, _LIZARD_LOW, "")})
+    by = _by(srv)
+    assert by["osv-scanner"]["result"] == "incomplete"
+    assert by["osv-scanner"]["note"] == "advisory database unreachable"
+    assert by["semgrep"]["result"] == "complete" and by["complexity"]["result"] == "complete"
+
+
+def test_php_semgrep_absent_is_tool_missing(tmp_path, monkeypatch):
+    srv = _php_scan(tmp_path, monkeypatch, _PHP_TOOLS - {"semgrep"}, {
+        "osv-scanner": (0, '{"results": []}', ""), "lizard": (0, _LIZARD_LOW, "")})
+    assert _by(srv)["semgrep"]["result"] == "tool_missing"
+
+
+def test_mixed_yarn_and_composer_component_runs_each_scanner_once(tmp_path, monkeypatch):
+    """The Laravel shape: package.json + yarn.lock + composer.json + composer.lock in one component.
+    One osv-scanner run reads both lockfiles, semgrep and lizard run once, and lizard skips vendor/,
+    so neither the yarn nor the composer findings are overwritten at the same cell (GRPH-2190)."""
+    import shutil
+    repo = _yarn_repo(tmp_path)
+    for f in ("composer.json", "composer.lock"):
+        shutil.copy(PHP_FIXTURE / f, repo / YARN_COMP / f)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "composer too")
+    assert {"yarn", "php", "js"} <= scan.component_kinds(repo, YARN_COMP)
+    _installed(monkeypatch, _YARN_TOOLS)
+    calls: list[list[str]] = []
+
+    def run(argv, cwd, timeout):
+        calls.append(argv)
+        return {"osv-scanner": (1, _OSV_OUT, ""), "semgrep": (0, _SEMGREP_CLEAN, ""),
+                "lizard": (0, _LIZARD_OK, ""), "knip": (0, "{}", "")}[Path(argv[0]).name]
+
+    srv = Server(paths=(YARN_COMP,))
+    scan.run_scan(repo, codemap.head(repo), srv, run=run)
+    for tool in ("osv-scanner", "semgrep", "lizard"):
+        assert sum(Path(a[0]).name == tool for a in calls) == 1, tool
+    (osv_argv, ) = [a for a in calls if a[0] == "osv-scanner"]
+    locks = {Path(osv_argv[i + 1]).name for i, a in enumerate(osv_argv) if a == "--lockfile"}
+    assert locks == {"yarn.lock", "composer.lock"}
+    (lizard_argv, ) = [a for a in calls if Path(a[0]).name == "lizard"]
+    assert "*/vendor/*" in lizard_argv and "*/node_modules/*" in lizard_argv
+    rows = [r for r in srv.records if r["scanner_id"] == "osv-scanner"]
+    assert len(rows) == 1 and rows[0]["result"] == "complete" and rows[0]["findings"]
+    for sid in ("semgrep", "complexity"):
+        assert sum(r["scanner_id"] == sid for r in srv.records) == 1, sid
+
+
+def test_php_osv_scanner_reads_composer_lock_and_never_runs_composer(monkeypatch):
+    _installed(monkeypatch, {"osv-scanner"})
+    sc = next(s for s in scan.SCANNERS if s.kind == "php" and s.id == "osv-scanner")
+    argv = scan.resolve_argv(sc, PHP_FIXTURE)
+    assert argv[argv.index("--lockfile") + 1] == str(PHP_FIXTURE / "composer.lock")
+    assert "composer" not in argv

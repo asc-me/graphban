@@ -298,7 +298,7 @@ def parse_semgrep(out: str, rc: int) -> list[dict]:
 class Scanner:
     id: str
     category: str
-    kind: str  # python | pydeps | pnpm | npm | yarn | js
+    kind: str  # python | pydeps | pnpm | npm | yarn | php | js
     argv: tuple[str, ...]
     binary: str
     ok_codes: tuple[int, ...]
@@ -306,7 +306,7 @@ class Scanner:
 
 
 _LIZARD_ARGV = ("lizard", "--csv", "-x", "*/node_modules/*", "-x", "*/dist/*",
-                "-x", "*/build/*", "-x", "*/target/*", ".")
+                "-x", "*/build/*", "-x", "*/target/*", "-x", "*/vendor/*", ".")
 
 #: Several kinds can share one scanner id (osv-scanner and semgrep for yarn and jvm, complexity for
 #: js and jvm). A component runs each id once: two runs under one (scanner_id, path) at one sha would
@@ -331,6 +331,17 @@ SCANNERS = (
             "osv-scanner", (0, 1), parse_osv_scanner),
     Scanner("semgrep", "security", "jvm", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
             "semgrep", (0, ), parse_semgrep),
+    # Rust (Cargo.lock): osv-scanner reads the lockfile, nothing runs cargo. semgrep covers Rust only
+    # where its community rules do. Dead code (cargo-udeps) needs a build, so it stays a named gap.
+    Scanner("osv-scanner", "security", "rust", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "rust", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
+            "semgrep", (0, ), parse_semgrep),
+    # composer components: osv-scanner reads composer.lock; semgrep is static security (GRPH-2190).
+    Scanner("osv-scanner", "security", "php", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "php", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
+            "semgrep", (0, ), parse_semgrep),
     Scanner("vulture", "deadcode", "python", ("vulture", ".", "--min-confidence", "80"),
             "vulture", (0, 3), parse_vulture),
     Scanner("knip", "deadcode", "js", ("knip", "--reporter", "json"), "knip", (0, 1), parse_knip),
@@ -340,9 +351,12 @@ SCANNERS = (
     # One lizard run per component (GRPH-2188): a JS + JVM component excludes both build trees.
     Scanner("complexity", "refactor", "js", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
     Scanner("complexity", "refactor", "jvm", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "rust", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "php", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
 )
 
 JVM_DEP_FILES = ("gradle.lockfile", "pom.xml")
+RUST_MARKERS = ("Cargo.lock", "Cargo.toml")
 
 
 def component_kinds(root: Path, path: str) -> set[str]:
@@ -367,6 +381,10 @@ def component_kinds(root: Path, path: str) -> set[str]:
             kinds.add("yarn")
     if any((comp / f).is_file() for f in JVM_DEP_FILES):
         kinds.add("jvm")
+    if any((comp / f).is_file() for f in RUST_MARKERS):
+        kinds.add("rust")
+    if (comp / "composer.json").exists() or (comp / "composer.lock").exists():
+        kinds.add("php")
     return kinds
 
 
@@ -405,8 +423,12 @@ ECOSYSTEM_COVERAGE: dict[str, dict[str, frozenset[str]]] = {
     "yarn": {"security": frozenset({"yarn"})},
     # Java/Kotlin: dead code has no tool, so it stays a named gap.
     "java": {"security": frozenset({"jvm"}), "deadcode": frozenset(), "refactor": frozenset({"jvm"})},
+    # Rust: cargo-udeps needs a build, so dead code stays a named gap.
+    "rust": {"security": frozenset({"rust"}), "deadcode": frozenset(), "refactor": frozenset({"rust"})},
+    # php: osv-scanner + semgrep + lizard; no dead-code tool, so deadcode stays an explicit gap.
+    "php": {"security": frozenset({"php"}), "deadcode": frozenset(), "refactor": frozenset({"php"})},
     **{eco: {"security": frozenset(), "deadcode": frozenset(), "refactor": frozenset()}
-       for eco in ("go", "rust", "ruby", "php", "dotnet")},
+       for eco in ("go", "ruby", "dotnet")},
 }
 
 GAP_PREFIX = "ecosystem-gap-"
@@ -509,14 +531,36 @@ def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
 
 def osv_lockfiles(comp: Path) -> list[Path]:
     """Every lockfile the component's one osv-scanner run reads: its yarn.lock (a JS component's own,
-    else the nearest workspace root's) and its gradle.lockfile / pom.xml."""
+    else the nearest workspace root's), its gradle.lockfile / pom.xml, and its Cargo.lock (a crate's
+    own, else its Cargo workspace root's), and its composer.lock (a PHP component's own, else the
+    nearest ancestor's)."""
     files: list[Path] = []
     if (comp / "package.json").exists():
         lock = next((p / "yarn.lock" for p in (comp, *comp.parents) if (p / "yarn.lock").is_file()), None)
         if lock is not None:
             files.append(lock)
     files += [comp / f for f in JVM_DEP_FILES if (comp / f).is_file()]
+    if any((comp / f).is_file() for f in RUST_MARKERS):
+        lock = cargo_lock(comp)
+        if lock is not None:
+            files.append(lock)
+    if (comp / "composer.json").exists() or (comp / "composer.lock").exists():
+        lock = next((p / "composer.lock" for p in (comp, *comp.parents) if (p / "composer.lock").is_file()),
+                    None)
+        if lock is not None:
+            files.append(lock)
     return files
+
+
+def cargo_lock(comp: Path) -> Path | None:
+    """The crate's Cargo.lock: its own, else the nearest Cargo workspace root's (a member crate has
+    none of its own). The walk stops at the repo root, so a lockfile outside the repo is never read."""
+    for p in (comp, *comp.parents):
+        if (p / "Cargo.lock").is_file():
+            return p / "Cargo.lock"
+        if (p / ".git").exists():
+            return None
+    return None
 
 
 UV_EXPORT_PLACEHOLDER = "<uv.lock export>"
