@@ -1001,7 +1001,8 @@ GRILL_CLASSIFY_SYSTEM = (
     "`deferred` (the author deliberately chose not to decide yet — legitimate), or "
     "`unanswered` (never put to them, answered evasively, or addressed only by the "
     "document itself). Hand-waving or 'we'll figure it out later' without explicitly "
-    "choosing to defer is `unanswered`.\n\n"
+    "choosing to defer is `unanswered`. `deferred` needs an answer that says it defers; "
+    "an answer that simply does not mention a dimension leaves it `unanswered`.\n\n"
     "For `resolved` and `deferred` you MUST name WHICH author answer settled it, by its "
     "number. If you cannot point at a specific answer, the honest verdict is "
     "`unanswered`.\n\n"
@@ -1369,6 +1370,7 @@ def classify_grill(db: Session, prd: Prd) -> dict:
         t for t in grill_turns(db, prd.id, since=grill_window(db, prd.id))
         if t.role == "user" and (t.text or "").strip()
     ]
+    graded = _require_explicit_deferral(graded, answer_turns)
     graded = _scope_rebaseline_decisions(db, prd, graded, answer_turns)
     for name, verdict in graded.items():
         if existing.get(name) == "deferred" and verdict["outcome"] != "deferred":
@@ -1384,6 +1386,56 @@ def classify_grill(db: Session, prd: Prd) -> dict:
     # someone to notice the standard is met (AL-300).
     sync_status(db, prd)
     return completion(db, prd.id)
+
+
+# ---- a deferral is something the author said (GRPH-2181) ------------------------------
+# Found grilling GRPH-P111: two answers that never mentioned the PRD's open questions came
+# back `deferred: ["open_decisions"]`, the grill completed, and the PRD approved with five
+# decisions that never reached the transcript. `deferred` completes a dimension and is
+# sticky, so a grader that reaches for it on silence approves a spec nobody was asked
+# about. A deferral has to be in the cited answer's words; otherwise it is `unanswered`.
+#
+# The phrases are the ones that say "I choose not to decide this now" outright. "We'll
+# figure it out later" is deliberately absent: the grader prompt already calls that
+# hand-waving, `unanswered`.
+_DEFERRAL_RE = re.compile(
+    r"\bdefer(?:s|red|ring|ral|rals)?\b"
+    r"|\bpostpon(?:e|es|ed|ing)\b"
+    r"|\b(?:leave|leaves|leaving|left|keep|keeps|keeping|kept)\s+(?:\w+\s+){0,3}?open\b"
+    r"|\bhold(?:ing)?\s+off\b"
+    r"|\bpark(?:s|ed|ing)?\s+(?:it|this|that|them)\b"
+    r"|\bnot\s+decid(?:e|ing)\s+(?:it\s+|this\s+|that\s+)?(?:yet|now|for\s+now)\b",
+    re.IGNORECASE)
+
+
+def answer_defers(text: str | None) -> bool:
+    """True when an author answer explicitly defers: "defer", "postpone", "leave X open",
+    "hold off", "park it", "not deciding yet"."""
+    return bool(_DEFERRAL_RE.search(text or ""))
+
+
+def _require_explicit_deferral(graded: dict, answer_turns: list[GrillTurn]) -> dict:
+    """Downgrade a `deferred` verdict to `unanswered` unless the answer it cites defers.
+
+    Applies to every grader — the decider, the chat model, anything standing in for them —
+    because the check is on the evidence, not on who produced the verdict."""
+    out = dict(graded)
+    for name, verdict in graded.items():
+        if verdict.get("outcome") != "deferred":
+            continue
+        cited = verdict.get("answered_by")
+        try:
+            idx = int(cited)
+        except (TypeError, ValueError):
+            idx = 0
+        text = answer_turns[idx - 1].text if 1 <= idx <= len(answer_turns) else None
+        if answer_defers(text):
+            continue
+        where = f"answer {idx}" if text is not None else "no cited answer"
+        out[name] = {"outcome": "unanswered",
+                     "note": f"graded deferred, but {where} does not defer it — "
+                             "a deferral must be said, not inferred"}
+    return out
 
 
 # ---- a rebaseline's decisions are judged in its own scope (GRPH-2131) ----------------

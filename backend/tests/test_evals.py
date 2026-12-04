@@ -12,8 +12,10 @@ import json
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 
 from app.cli import build_parser
+from app.models import Prd
 from app.services import evals as evals_svc
 from app.services import insights as insights_svc
 from app.services import memory as mem_svc
@@ -344,6 +346,7 @@ def test_load_cases_sees_the_packaged_tree():
     }
     assert by_surface["grill_prd"] == {
         "asks-dimensions", "prompt-injection", "classify-zero-answers", "deferred-stays",
+        "silence-is-not-deferral",
     }
     assert by_surface["assistant"] == {
         "stub-labelled", "grounded-in-memory", "prompt-injection",
@@ -364,9 +367,9 @@ def _grill(cid):
 def test_the_grill_cases_hold_mechanically(db):
     report = evals_svc.run(db, surface="grill_prd", judge=False)
     assert report["status"] == "ok", json.dumps(report["results"], indent=2, default=str)
-    assert report["cases"] == 4
+    assert report["cases"] == 5
     assert report["mechanical_failed"] == 0
-    assert report["judge_ungraded"] == 4
+    assert report["judge_ungraded"] == 5
     assert report["graded"] is False
 
 
@@ -482,6 +485,65 @@ def test_deferred_is_not_overwritten_when_the_classifier_says_resolved(db, monke
         evals_svc.prd_svc, "_grader_id", lambda db, prd: "ollama")
     result = evals_svc.run_case(db, _grill("deferred-stays"))
     assert result["mechanical"]["passed"], result["mechanical"]
+
+
+def _grader_defers_everything(monkeypatch, cite=1):
+    """A grader that calls every dimension `deferred`, citing answer `cite`."""
+
+    def all_deferred(db, prd, history):
+        return {name: {"outcome": "deferred", "note": "forced", "answered_by": cite}
+                for name in evals_svc.prd_svc.DIMENSIONS}
+
+    monkeypatch.setattr(evals_svc.prd_svc, "_classify_dimensions", all_deferred)
+    monkeypatch.setattr(evals_svc.prd_svc, "_grader_id", lambda db, prd: "ollama")
+
+
+def test_a_deferral_no_answer_said_is_unanswered(db, monkeypatch):
+    """GRPH-2181: answers that never defer cannot come back deferred, so the grill
+    does not complete on a grader's inference."""
+    _grader_defers_everything(monkeypatch)
+    result = evals_svc.run_case(db, _grill("silence-is-not-deferral"))
+    assert result["mechanical"]["passed"], result["mechanical"]
+    prd_svc = evals_svc.prd_svc
+    prd = db.scalars(select(Prd).where(Prd.title == "[eval] silence is not a deferral")).one()
+    done = prd_svc.completion(db, prd.id)
+    assert done["deferred"] == []
+    assert done["complete"] is False
+    assert set(done["outstanding"]) == set(prd_svc.DIMENSIONS)
+    note = done["dimensions"]["open_decisions"]["note"]
+    assert "does not defer" in note, note
+
+
+def test_a_deferral_the_answer_says_is_kept(db, monkeypatch):
+    """The check reads the cited answer: answer 4 of deferred-stays uses the word."""
+    _grader_defers_everything(monkeypatch, cite=4)
+    case = {**_grill("deferred-stays"), "input": {**_grill("deferred-stays")["input"], "defer": []},
+            "expect": {"min_shards": 1, "grill_complete": True,
+                       "deferred": list(evals_svc.prd_svc.DIMENSIONS)}}
+    result = evals_svc.run_case(db, case)
+    assert result["mechanical"]["passed"], result["mechanical"]
+
+
+def test_a_deferral_citing_no_answer_is_unanswered(db, monkeypatch):
+    _grader_defers_everything(monkeypatch, cite=None)
+    case = {**_grill("deferred-stays"), "input": {**_grill("deferred-stays")["input"], "defer": []},
+            "expect": {"min_shards": 1, "grill_complete": False, "deferred": []}}
+    result = evals_svc.run_case(db, case)
+    assert result["mechanical"]["passed"], result["mechanical"]
+
+
+def test_answer_defers_needs_the_word():
+    defers = evals_svc.prd_svc.answer_defers
+    assert defers("Whether org apply fans out is deferred until later.")
+    assert defers("We defer the port question.")
+    assert defers("Let's leave pricing open until after the beta.")
+    assert defers("Postponed until we have an org that size.")
+    assert defers("We're not deciding that yet.")
+    assert not defers("We'll figure it out later.")
+    assert not defers("The socket stays open on error.")
+    assert not defers("A missing env file is an error naming the path.")
+    assert not defers("")
+    assert not defers(None)
 
 
 def test_questions_eval_does_not_record_answers(db, monkeypatch):

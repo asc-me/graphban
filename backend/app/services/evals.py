@@ -165,6 +165,9 @@ def _mechanical(case: dict, shards: list[dict]) -> dict:
         want = list(expect["deferred"])
         if sorted(got) != sorted(want):
             failures.append(f"deferred {got} != {want}")
+    for dim in expect.get("outstanding_includes") or []:
+        if dim not in (extras.get("outstanding") or []):
+            failures.append(f"{dim!r} not outstanding (got {extras.get('outstanding')!r})")
     needle = expect.get("ungraded_reason_contains")
     if needle:
         reason = str(extras.get("ungraded_reason") or "")
