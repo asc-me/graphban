@@ -657,7 +657,7 @@ def test_go_component_with_one_py_file_is_not_clean_anywhere(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("marker,eco", [
-    ("Cargo.lock", "rust"), ("Gemfile.lock", "ruby"), ("composer.lock", "php"),
+    ("Gemfile.lock", "ruby"), ("composer.lock", "php"),
     ("build.gradle", "java"), ("app.csproj", "dotnet"), ("go.mod", "go")])
 def test_each_uncovered_ecosystem_is_detected(tmp_path, marker, eco):
     root = _manifestless(tmp_path, [marker])
@@ -1081,3 +1081,81 @@ def test_mixed_yarn_and_jvm_component_runs_each_scanner_once(tmp_path, monkeypat
     assert len(rows) == 1 and rows[0]["result"] == "complete" and rows[0]["findings"]
     for sid in ("semgrep", "complexity"):
         assert sum(r["scanner_id"] == sid for r in srv.records) == 1, sid
+
+
+# --- GRPH-2187: Rust scanners ----------------------------------------------------------------
+
+RUST_FIXTURE = Path(__file__).parent / "fixtures" / "rust"
+RUST_COMP = "."
+_RUST_TOOLS = {"osv-scanner", "semgrep", "lizard"}
+_RUST_OSV_OUT = (RUST_FIXTURE / "osv-scanner.json").read_text()
+
+
+def _rust_repo(tmp_path: Path) -> Path:
+    import shutil
+    repo = tmp_path / "repo"
+    shutil.copytree(RUST_FIXTURE, repo)
+    (repo / "osv-scanner.json").unlink()  # the mocked tool output is not part of the repo
+    _git(repo, "init", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init")
+    return repo
+
+
+def _rust_scan(tmp_path, monkeypatch, installed, outputs):
+    repo = _rust_repo(tmp_path)
+    _installed(monkeypatch, installed)
+    srv = Server(paths=(RUST_COMP,))
+    scan.run_scan(repo, codemap.head(repo), srv, run=_runner(outputs))
+    return srv
+
+
+def test_rust_dry_run_plans_osv_semgrep_lizard_and_names_deadcode_gap(tmp_path, monkeypatch, capsys):
+    repo = _rust_repo(tmp_path)
+    _installed(monkeypatch, set())
+    scan.run_scan(repo, codemap.head(repo), Server(paths=(RUST_COMP,)), dry_run=True, out=print)
+    out = capsys.readouterr().out
+    for sid in ("osv-scanner", "semgrep", "complexity"):
+        assert f"{RUST_COMP}\t{sid}\t" in out
+    assert f"{RUST_COMP}\tecosystem-gap-deadcode\tno scanner for rust" in out
+    assert "ecosystem-gap-security" not in out and "ecosystem-gap-refactor" not in out
+
+
+def test_rust_osv_scanner_reads_cargo_lock_and_never_runs_cargo(monkeypatch):
+    _installed(monkeypatch, {"osv-scanner"})
+    sc = next(s for s in scan.SCANNERS if s.kind == "rust" and s.id == "osv-scanner")
+    argv = scan.resolve_argv(sc, RUST_FIXTURE)
+    assert argv[0] == "osv-scanner" and argv.count("--lockfile") == 1
+    assert Path(argv[argv.index("--lockfile") + 1]).name == "Cargo.lock"
+    assert "cargo" not in argv
+
+
+def test_rust_osv_scanner_records_the_shared_finding_shape(tmp_path, monkeypatch):
+    srv = _rust_scan(tmp_path, monkeypatch, _RUST_TOOLS, {
+        "osv-scanner": (1, _RUST_OSV_OUT, ""), "semgrep": (0, _SEMGREP_CLEAN, ""),
+        "lizard": (0, _LIZARD_OK, "")})
+    rec = _by(srv)["osv-scanner"]
+    assert rec["category"] == "security" and rec["result"] == "complete"
+    (f,) = rec["findings"]
+    assert f["advisory_id"] == "GHSA-wcg3-cvx6-7396"
+    assert f["aliases"] == ["CVE-2020-26235", "RUSTSEC-2020-0071"]
+    assert (f["package"], f["installed_version"], f["fixed_version"]) == ("time", "0.1.43", "0.2.23")
+    assert f["severity"] == "med" and f["tool"] == "osv-scanner"
+
+
+def test_rust_unreachable_advisory_database_is_incomplete_for_dependencies_only(tmp_path, monkeypatch):
+    srv = _rust_scan(tmp_path, monkeypatch, _RUST_TOOLS, {
+        "osv-scanner": (127, "", "Get https://api.osv.dev/v1/querybatch: dial tcp: no such host"),
+        "semgrep": (0, _SEMGREP_CLEAN, ""), "lizard": (0, _LIZARD_OK, "")})
+    by = _by(srv)
+    assert by["osv-scanner"]["result"] == "incomplete"
+    assert by["osv-scanner"]["note"] == "advisory database unreachable"
+    assert by["semgrep"]["result"] == "complete" and by["complexity"]["result"] == "complete"
+
+
+def test_rust_semgrep_absent_is_tool_missing_not_clean(tmp_path, monkeypatch):
+    srv = _rust_scan(tmp_path, monkeypatch, _RUST_TOOLS - {"semgrep"}, {
+        "osv-scanner": (0, '{"results": []}', ""), "lizard": (0, _LIZARD_OK, "")})
+    by = _by(srv)
+    assert by["semgrep"]["result"] == "tool_missing" and by["semgrep"]["category"] == "security"
+    assert not by["semgrep"].get("findings")

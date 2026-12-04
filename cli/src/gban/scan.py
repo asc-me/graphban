@@ -331,6 +331,12 @@ SCANNERS = (
             "osv-scanner", (0, 1), parse_osv_scanner),
     Scanner("semgrep", "security", "jvm", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
             "semgrep", (0, ), parse_semgrep),
+    # Rust (Cargo.lock): osv-scanner reads the lockfile, nothing runs cargo. semgrep covers Rust only
+    # where its community rules do. Dead code (cargo-udeps) needs a build, so it stays a named gap.
+    Scanner("osv-scanner", "security", "rust", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "rust", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
+            "semgrep", (0, ), parse_semgrep),
     Scanner("vulture", "deadcode", "python", ("vulture", ".", "--min-confidence", "80"),
             "vulture", (0, 3), parse_vulture),
     Scanner("knip", "deadcode", "js", ("knip", "--reporter", "json"), "knip", (0, 1), parse_knip),
@@ -340,9 +346,11 @@ SCANNERS = (
     # One lizard run per component (GRPH-2188): a JS + JVM component excludes both build trees.
     Scanner("complexity", "refactor", "js", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
     Scanner("complexity", "refactor", "jvm", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "rust", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
 )
 
 JVM_DEP_FILES = ("gradle.lockfile", "pom.xml")
+RUST_MARKERS = ("Cargo.lock", "Cargo.toml")
 
 
 def component_kinds(root: Path, path: str) -> set[str]:
@@ -367,6 +375,8 @@ def component_kinds(root: Path, path: str) -> set[str]:
             kinds.add("yarn")
     if any((comp / f).is_file() for f in JVM_DEP_FILES):
         kinds.add("jvm")
+    if any((comp / f).is_file() for f in RUST_MARKERS):
+        kinds.add("rust")
     return kinds
 
 
@@ -405,8 +415,10 @@ ECOSYSTEM_COVERAGE: dict[str, dict[str, frozenset[str]]] = {
     "yarn": {"security": frozenset({"yarn"})},
     # Java/Kotlin: dead code has no tool, so it stays a named gap.
     "java": {"security": frozenset({"jvm"}), "deadcode": frozenset(), "refactor": frozenset({"jvm"})},
+    # Rust: cargo-udeps needs a build, so dead code stays a named gap.
+    "rust": {"security": frozenset({"rust"}), "deadcode": frozenset(), "refactor": frozenset({"rust"})},
     **{eco: {"security": frozenset(), "deadcode": frozenset(), "refactor": frozenset()}
-       for eco in ("go", "rust", "ruby", "php", "dotnet")},
+       for eco in ("go", "ruby", "php", "dotnet")},
 }
 
 GAP_PREFIX = "ecosystem-gap-"
@@ -516,6 +528,8 @@ def osv_lockfiles(comp: Path) -> list[Path]:
         if lock is not None:
             files.append(lock)
     files += [comp / f for f in JVM_DEP_FILES if (comp / f).is_file()]
+    if (comp / "Cargo.lock").is_file():
+        files.append(comp / "Cargo.lock")
     return files
 
 
