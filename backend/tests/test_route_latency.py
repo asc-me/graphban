@@ -23,9 +23,11 @@ shards, 1,000 links):
 from __future__ import annotations
 
 import random
+import re
 import time
 from collections import Counter
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from sqlalchemy import event
@@ -246,3 +248,71 @@ def test_the_indexed_partition_is_the_pairwise_one(trial, hards):
     merges = [m for c in want for m in c["because"]]
     for c in got:
         assert c["because"] == [m for m in merges if set(m["items"]) <= set(c["items"])]
+
+
+def test_similarity_products_stay_out_of_blas():
+    """The per-row cosine products in memory scoring and in duplicate detection are not
+    `@`. On Linux numpy's OpenBLAS runs each matrix-vector product across every core: CI
+    read 18–102 s of CPU for lessons/queues/scored with the route's own work at 0.1–0.3 s,
+    because ~2,000 small products per call each woke and spun a thread per core beside the
+    other jobs on the host. A test that calls BLAS cannot see that on macOS (Accelerate), so
+    this asserts the products go through `unit_sims` and that it is the same answer."""
+    import numpy as np
+
+    from app.services import duplicates, memory
+
+    rng = np.random.default_rng(3)
+    mat, q = rng.standard_normal((50, 384)), rng.standard_normal(384)
+    assert np.allclose(memory.unit_sims(mat, q), mat @ q, rtol=0, atol=1e-12)
+    for mod in (memory, duplicates):
+        src = Path(mod.__file__).read_text()
+        assert not re.search(r"\w\s@\s\(?\w", src.replace("mat @ unit", "")), mod.__name__
+
+
+def _plain_duplicates(db, requests, *, project_id, threshold):
+    """`find_duplicates_many` with the sieve passing every candidate through."""
+    from app.services import duplicates
+
+    real = duplicates._Sieve.near
+    duplicates._Sieve.near = lambda self, qv, na, t: self.normed
+    try:
+        return duplicates.find_duplicates_many(db, requests, project_id=project_id,
+                                               threshold=threshold)
+    finally:
+        duplicates._Sieve.near = real
+
+
+@pytest.mark.parametrize("threshold", [0.0, 0.3, 0.55, 0.7])
+def test_the_sieved_duplicates_are_the_plain_ones(client, auth, threshold):
+    """Same hits, same floats, same order with the numpy sieve as without it — and the
+    sieve hands the exact score only a fraction of the corpus at the default threshold."""
+    from app.db import SessionLocal
+    from app.models import Request
+    from app.services import duplicates
+    from sqlalchemy import select
+
+    p = _project(client, auth, f"Dup sieve {threshold}")
+    seed(p, items=400, shards=0, links=0, requests=40, nodes=50)
+    db = SessionLocal()
+    try:
+        reqs = db.scalars(select(Request).where(Request.project_id == p)).all()
+        passed = {"n": 0}
+        real = duplicates._Sieve.near
+
+        def counted(self, qv, na, t):
+            got = real(self, qv, na, t)
+            passed["n"] += len(got)
+            return got
+
+        duplicates._Sieve.near = counted
+        try:
+            got = duplicates.find_duplicates_many(db, reqs, project_id=p, threshold=threshold)
+        finally:
+            duplicates._Sieve.near = real
+        want = _plain_duplicates(db, reqs, project_id=p, threshold=threshold)
+    finally:
+        db.close()
+    assert got == want
+    assert any(want.values()), "no hits: the equivalence is vacuous"
+    if threshold == duplicates.DEFAULT_THRESHOLD:
+        assert passed["n"] < len(reqs) * 440 // 4, passed["n"]

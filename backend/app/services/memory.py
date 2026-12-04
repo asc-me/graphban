@@ -329,6 +329,20 @@ def _unit_rows(vectors: list[list[float]]) -> np.ndarray:
     return mat / norms
 
 
+def unit_sims(mat: np.ndarray, unit: np.ndarray) -> np.ndarray:
+    """Each row of `mat` dotted with `unit`: the cosine scores against a unit-normalised pool.
+
+    `np.einsum` rather than `mat @ unit` on purpose (GRPH-2212). `@` hands the product to
+    BLAS, and the OpenBLAS numpy ships on Linux runs every matrix-vector product on one
+    thread per core. These products are small (a pool of ~1,300 x 384) and the callers make
+    one per row — 2,000 per lessons call — so the threads spend the call waking, spinning
+    and contending: measured on numpy 2.5.4 in Linux, 1,333 of them took 0.04 s on an idle
+    8-core host and 40 s of CPU each with eight processes doing it at once, against 0.25 s
+    for this loop under the same load. A uvicorn worker beside other requests is the
+    second case. einsum without `optimize` stays in numpy's own single-threaded kernel."""
+    return np.einsum("ij,j->i", mat, unit)
+
+
 def _corroboration_pool(db: Session, project_id: str | None) -> VecPool:
     return VecPool(
         (s, list(s.embedding))
@@ -350,7 +364,7 @@ def _best_match(vec: list[float], pool: list[tuple[MemoryShard, list[float]]]) -
     if nq == 0:
         return None, 0.0
     mat = pool.matrix() if isinstance(pool, VecPool) else _unit_rows([v for _, v in pool])
-    sims = mat @ (q / nq)
+    sims = unit_sims(mat, q / nq)
     i = int(np.argmax(sims))
     score = float(sims[i])
     if score <= 0.0:
@@ -2318,7 +2332,7 @@ def published_cluster(
     except ValueError:  # ragged embedding dimensions: no single matrix
         mat = None
     if seed_norm and mat is not None and mat.shape[1] == seed.shape[0]:
-        sims = mat @ (seed / seed_norm)
+        sims = unit_sims(mat, seed / seed_norm)
         for i in np.flatnonzero(sims >= _SIM_STRONG):
             other = pool[int(i)][0]
             if other.id not in seen:
