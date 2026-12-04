@@ -193,7 +193,7 @@ describe("PRD document", () => {
     show("/prds/GRPH-P9");
     const user = userEvent.setup();
     await screen.findByTestId("spec-facts");
-    await user.click(within(screen.getByTestId("prd-editor-tabs")).getByRole("button", { name: /Requests/ }));
+    await user.click(within(screen.getByTestId("prd-editor-tabs")).getByRole("button", { name: /^Linked$/ }));
     expect(await screen.findByText("Build")).toBeInTheDocument();
     await user.click(screen.getByTestId("hide-done"));
     expect(screen.getByTestId("all-done")).toHaveTextContent("Every linked item is done.");

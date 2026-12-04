@@ -15,13 +15,15 @@ import { cn } from "@/lib/cn";
 import { errorDetail } from "@/lib/errors";
 import {
   useAdoptRuleProposals,
+  useDecideRuleGuidance,
   useDismissedProposals,
   useDismissRuleProposal,
   useProposalDecisions,
+  useRuleGuidance,
   useRuleProposals,
 } from "@/lib/queries";
 import { relTime } from "@/lib/relTime";
-import type { ProposalDecision, RuleProposal } from "@/lib/types";
+import type { ProposalDecision, RuleGuidance, RuleProposal } from "@/lib/types";
 
 import { ImportReport } from "./ImportReport";
 import { useCanWriteRules } from "./LibraryRuleControls";
@@ -234,6 +236,61 @@ function Card({
   );
 }
 
+/** One open guidance row (GRPH-2137): advisory text an agent filed with `propose_rule
+ * kind=guidance`. Adopt and Dismiss go to the guidance endpoints, which take no reason. */
+function GuidanceCard({ g, canAct, projectId }: { g: RuleGuidance; canAct: boolean; projectId: string }) {
+  const decide = useDecideRuleGuidance(projectId);
+  const [error, setError] = React.useState<string | null>(null);
+  const act = (decision: "adopt" | "dismiss") => {
+    setError(null);
+    decide.mutate({ id: g.id, decision }, { onError: (e) => setError(errorDetail(e, decision === "adopt" ? "Adopt refused" : "Dismiss refused")) });
+  };
+  const stage = g.stage.toLowerCase();
+  return (
+    <li className="border-b border-line py-2" data-testid={`guidance-proposal-${g.id}`}>
+      <div className="flex flex-wrap items-center gap-2">
+        {stage && (
+          <span className={cn(MONO, "rounded-[6px] border border-control px-1 text-meta text-fg-2")} data-testid="stage-chip">
+            {stage}
+          </span>
+        )}
+        <span className="text-body font-semibold text-fg">{g.label}</span>
+        <span className={cn(MONO, "rounded-[6px] border border-control px-1 text-meta text-fg-2")} data-testid="guidance-chip">
+          Guidance
+        </span>
+      </div>
+      <p className="mt-1 text-small text-fg" data-testid="guidance-text">
+        {g.text}
+      </p>
+      <ul className="mt-1 list-none text-small text-fg-2" aria-label="Citations">
+        {g.citations.map((c, i) => (
+          <li key={i}>
+            <Citation c={c} />
+          </li>
+        ))}
+      </ul>
+      <div className={cn(MONO, "mt-1 text-meta text-muted-2")} data-testid="proposer">
+        guidance #{g.id} · proposed by {g.proposer_kind === "agent" ? `Agent ${g.proposer}` : g.proposer}
+      </div>
+      {canAct && (
+        <div className="mt-1 flex flex-wrap items-center gap-2">
+          <Button size="sm" disabled={decide.isPending} onClick={() => act("adopt")}>
+            Adopt
+          </Button>
+          <Button size="sm" variant="ghost" disabled={decide.isPending} onClick={() => act("dismiss")}>
+            Dismiss
+          </Button>
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="mt-1 text-small text-danger" data-testid={`guidance-error-${g.id}`}>
+          {error}
+        </p>
+      )}
+    </li>
+  );
+}
+
 function DismissSheet({ p, projectId, onClose }: { p: RuleProposal; projectId: string; onClose: () => void }) {
   const dismiss = useDismissRuleProposal(projectId);
   const [reason, setReason] = React.useState("");
@@ -280,6 +337,7 @@ export function ProposalsStrip({ stageFilter, onClearFilter }: { stageFilter: st
   const { data: proposals } = useRuleProposals(activeId);
   const { data: dismissed } = useDismissedProposals(activeId);
   const { data: dismissals } = useProposalDecisions(activeId, "dismiss");
+  const { data: guidance } = useRuleGuidance(activeId, "open");
   const adopt = useAdoptRuleProposals(activeId);
   const [open, setOpen] = React.useState(true);
   const [picked, setPicked] = React.useState<Set<number>>(new Set());
@@ -295,12 +353,20 @@ export function ProposalsStrip({ stageFilter, onClearFilter }: { stageFilter: st
 
   const allOpen = (proposals ?? []).filter((p) => p.status === "open");
   const shown = stageFilter ? allOpen.filter((p) => proposalStage(p) === stageFilter.toLowerCase()) : allOpen;
+  const openGuidance = (guidance ?? []).filter((g) => g.status === "open");
+  const shownGuidance = stageFilter ? openGuidance.filter((g) => g.stage.toLowerCase() === stageFilter.toLowerCase()) : openGuidance;
   const gone = dismissed ?? [];
   const rank = (st: string) => (STAGE_ORDER.indexOf(st) === -1 ? STAGE_ORDER.length : STAGE_ORDER.indexOf(st));
-  const byStage = new Map<string, RuleProposal[]>();
-  for (const p of shown) byStage.set(proposalStage(p), [...(byStage.get(proposalStage(p)) ?? []), p]);
+  const byStage = new Map<string, { rules: RuleProposal[]; guides: RuleGuidance[] }>();
+  const slot = (st: string) => {
+    if (!byStage.has(st)) byStage.set(st, { rules: [], guides: [] });
+    return byStage.get(st)!;
+  };
+  for (const p of shown) slot(proposalStage(p)).rules.push(p);
+  for (const g of shownGuidance) slot(g.stage.toLowerCase()).guides.push(g);
   const groups = [...byStage.entries()].sort((a, b) => rank(a[0]) - rank(b[0]));
-  if (!allOpen.length && !gone.length) return null;
+  const openCount = allOpen.length + openGuidance.length;
+  if (!openCount && !gone.length) return null;
 
   // Ticks survive a stage filter: a batch adopts every ticked card, shown or not.
   const pickedProposals = allOpen.filter((p) => !p.loosens && picked.has(p.id));
@@ -316,7 +382,7 @@ export function ProposalsStrip({ stageFilter, onClearFilter }: { stageFilter: st
           className={cn(MONO, "text-meta tracking-[0.07em] text-muted-2")}
           data-testid="proposals-toggle"
         >
-          Proposals ({allOpen.length} open)
+          Proposals ({openCount} open)
         </button>
         {stageFilter && (
           <button type="button" onClick={onClearFilter} className="text-small text-accent underline" data-testid="proposals-filter">
@@ -332,7 +398,7 @@ export function ProposalsStrip({ stageFilter, onClearFilter }: { stageFilter: st
             </p>
           )}
           <ul className="list-none">
-            {groups.map(([stage, ps]) => (
+            {groups.map(([stage, { rules: ps, guides }]) => (
               <li key={stage || "none"} data-testid={`stage-group-${stage || "none"}`}>
                 <div className={cn(MONO, "mt-2 text-meta uppercase tracking-[0.07em] text-muted-2")}>{stage || "Other"}</div>
                 <ul className="list-none">
@@ -353,6 +419,9 @@ export function ProposalsStrip({ stageFilter, onClearFilter }: { stageFilter: st
                       }
                       onDismiss={() => setDismissing(p)}
                     />
+                  ))}
+                  {guides.map((g) => (
+                    <GuidanceCard key={`g-${g.id}`} g={g} projectId={activeId} canAct={canAct} />
                   ))}
                 </ul>
               </li>
@@ -443,7 +512,11 @@ export function ProposalsSheet({
   const { activeId } = useProjectCtx();
   const { data: proposals } = useRuleProposals(activeId);
   const { data: dismissed } = useDismissedProposals(activeId);
-  const empty = !(proposals ?? []).some((p) => p.status === "open") && !(dismissed ?? []).length;
+  const { data: guidance } = useRuleGuidance(activeId, "open");
+  const empty =
+    !(proposals ?? []).some((p) => p.status === "open") &&
+    !(guidance ?? []).some((g) => g.status === "open") &&
+    !(dismissed ?? []).length;
   return (
     <Sheet label="Proposals" kicker="PROPOSED RULES" title="Proposals" onClose={onClose} returnTo={returnTo} testId="proposals-sheet">
       <ProposalsStrip stageFilter={stageFilter} onClearFilter={onClearFilter} />
@@ -457,8 +530,10 @@ export function ProposalsSheet({
   );
 }
 
-/** The open-proposal count for the header button. */
+/** The open-proposal count for the header button: open rule proposals plus open guidance (GRPH-2137). */
 export function useOpenProposalCount(projectId: string): number | undefined {
   const { data } = useRuleProposals(projectId);
-  return data?.filter((p) => p.status === "open").length;
+  const { data: guidance } = useRuleGuidance(projectId, "open");
+  if (data === undefined && guidance === undefined) return undefined;
+  return (data ?? []).filter((p) => p.status === "open").length + (guidance ?? []).filter((g) => g.status === "open").length;
 }

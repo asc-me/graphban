@@ -1,12 +1,12 @@
 /** The Rules page opens the setup wizard and, after Apply, lands on the map with the changed rules highlighted (GRPH-1601). */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api } from "@/lib/api";
-import type { ImportRunReport, RuleFlowRule, RuleProposal, RulesFlow } from "@/lib/types";
+import type { ImportRunReport, RuleFlowRule, RuleGuidance, RuleProposal, RulesFlow } from "@/lib/types";
 
 import { RulesView } from "./RulesView";
 
@@ -16,6 +16,7 @@ vi.mock("@/lib/api", () => ({
     setRuleToggles: vi.fn(), me: vi.fn(), members: vi.fn(), pathCounts: vi.fn(), exclusiveAreasPreview: vi.fn(),
     ruleProfiles: vi.fn(), ruleProfileDrift: vi.fn(), ruleProfileUpdates: vi.fn(), applyRuleProfile: vi.fn(),
     acceptRuleProfileUpdate: vi.fn(), ruleProposals: vi.fn(), importRuns: vi.fn(), importRun: vi.fn(), events: vi.fn(),
+    ruleGuidance: vi.fn(), decideRuleGuidance: vi.fn(),
   },
 }));
 vi.mock("@/features/ProjectContext", () => ({
@@ -59,6 +60,7 @@ beforeEach(() => {
   vi.mocked(api.ruleProfileUpdates).mockResolvedValue({ project_id: "core", updates: [] });
   vi.mocked(api.ruleProposals).mockResolvedValue([]);
   vi.mocked(api.importRuns).mockResolvedValue([]);
+  vi.mocked(api.ruleGuidance).mockResolvedValue([]);
   vi.mocked(api.events).mockResolvedValue({ results: [], total: 0 } as never);
 });
 
@@ -234,5 +236,43 @@ describe("RulesView setup wizard", () => {
     expect(btn).toHaveTextContent("Proposals · 0");
     await user.click(btn);
     expect(await screen.findByTestId("proposals-empty")).toBeInTheDocument();
+  });
+
+  it("counts and lists open guidance with rule proposals; Adopt calls the guidance endpoint (GRPH-2137)", async () => {
+    const user = userEvent.setup();
+    let guidance: RuleGuidance[] = [{
+      id: 3, project_id: "core", kind: "guidance", stage: "Build", label: "Read status from the ledger",
+      text: "Read status from the ledger when you report it", citations: [{ kind: "item", ref: "GRPH-9" }],
+      proposer: "agent-7", proposer_kind: "agent", status: "open", created_at: "2026-01-01T00:00:00Z",
+    }];
+    vi.mocked(api.ruleProposals).mockImplementation(async (_p, status) => (status === "dismissed" ? [] : [proposal(1)]));
+    vi.mocked(api.ruleGuidance).mockImplementation(async (_p, status) => (status === "open" ? guidance.filter((g) => g.status === "open") : []));
+    vi.mocked(api.decideRuleGuidance).mockImplementation(async (_p, id) => {
+      guidance = guidance.map((g) => (g.id === id ? { ...g, status: "adopted" } : g));
+      return guidance.find((g) => g.id === id)!;
+    });
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={["/rules"]}>
+          <RulesView />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const btn = await screen.findByTestId("rules-open-proposals");
+    await waitFor(() => expect(btn).toHaveTextContent("Proposals · 2"));
+    await user.click(btn);
+    const sheet = await screen.findByTestId("proposals-sheet");
+    expect(await screen.findByTestId("proposal-1")).toBeInTheDocument();
+    const row = await screen.findByTestId("guidance-proposal-3");
+    expect(sheet).toContainElement(row);
+    expect(within(row).getByTestId("guidance-chip")).toHaveTextContent("Guidance");
+    expect(row).toHaveTextContent("Read status from the ledger when you report it");
+    expect(row).toHaveTextContent("build");
+    expect(row).toHaveTextContent("item GRPH-9");
+    expect(screen.getByText("Proposals (2 open)")).toBeInTheDocument();
+    await user.click(within(row).getByRole("button", { name: "Adopt" }));
+    expect(api.decideRuleGuidance).toHaveBeenCalledWith("core", 3, "adopt");
+    await waitFor(() => expect(screen.queryByTestId("guidance-proposal-3")).toBeNull());
+    await waitFor(() => expect(btn).toHaveTextContent("Proposals · 1"));
   });
 });

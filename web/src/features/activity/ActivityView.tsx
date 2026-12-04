@@ -31,6 +31,7 @@ import {
   toCsv,
   type GroupBy,
 } from "./model";
+import { formatCount } from "@/lib/format";
 
 const PAGE = 100;
 
@@ -164,8 +165,8 @@ export function ActivityView() {
         data ? (
           <div className="flex items-center gap-3">
             <span className="text-[11.5px] text-muted" title="Matching this selection, of everything the ledger holds for the projects you can read.">
-              <span className="font-mono text-fg">{data.total.toLocaleString()}</span>
-              {" "}of <span className="font-mono">{data.ledger_total.toLocaleString()}</span> recorded
+              <span className="font-mono text-fg">{formatCount(data.total)}</span>
+              {" "}of <span className="font-mono">{formatCount(data.ledger_total)}</span> recorded
             </span>
             <Button
               type="button"
@@ -175,7 +176,7 @@ export function ActivityView() {
               disabled={rows.length === 0}
               title={
                 data.has_more
-                  ? `Exports the ${rows.length} rows in this view. ${data.total.toLocaleString()} match — the rest are beyond this page.`
+                  ? `Exports the ${rows.length} rows in this view. ${formatCount(data.total)} match — the rest are beyond this page.`
                   : `Exports the ${rows.length} rows in this view.`
               }
             >
@@ -318,7 +319,7 @@ export function ActivityView() {
               />
             ) : (
               <PlannerFilteredEmpty
-                message={`Nothing in this selection. The ledger holds ${data.ledger_total.toLocaleString()} events overall, so this is the range or a filter, not an empty project.`}
+                message={`Nothing in this selection. The ledger holds ${formatCount(data.ledger_total)} events overall, so this is the range or a filter, not an empty project.`}
                 onClear={clearFilters}
               />
             )
@@ -351,7 +352,7 @@ export function ActivityView() {
               {data.has_more && (
                 <div className="flex flex-col items-center gap-1.5 py-2">
                   <p className="text-[12px] text-faint">
-                    {rows.length.toLocaleString()} of {data.total.toLocaleString()} matching events
+                    {formatCount(rows.length)} of {formatCount(data.total)} matching events
                     shown.
                   </p>
                   <Button type="button" variant="outline" size="sm" onClick={() => setLimit((l) => l + PAGE)}>
@@ -467,7 +468,7 @@ function SelfHostOtlpStrip() {
       return `${label}. Log export is off — nothing is being sent to a collector.`;
     }
     if (st.state === "exporting" && st.sent_24h != null) {
-      return `${label} — ${st.sent_24h.toLocaleString()} records sent in the last 24h.`;
+      return `${label} — ${formatCount(st.sent_24h)} records sent in the last 24h.`;
     }
   return `${label}. Open settings for the collector, send counts and queue depth.`;
   })();

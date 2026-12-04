@@ -1436,6 +1436,12 @@ export const api = {
     request<import("@/lib/types").RuleGuidance[]>(
       `/projects/${encodeURIComponent(projectId)}/rules/guidance?status=${encodeURIComponent(status)}`,
     ),
+  /** A person adopts or dismisses open guidance (GRPH-2137). The server takes no body. */
+  decideRuleGuidance: (projectId: string, guidanceId: number, decision: "adopt" | "dismiss") =>
+    request<import("@/lib/types").RuleGuidance>(
+      `/projects/${encodeURIComponent(projectId)}/rules/guidance/${guidanceId}/${decision}`,
+      { method: "POST" },
+    ),
   customRules: (projectId: string) =>
     request<import("@/lib/types").CustomRule[]>(`/projects/${encodeURIComponent(projectId)}/rules/custom`),
   /** The rule primitive contract (GRPH-1773): the primitives, their stage and params. */

@@ -162,6 +162,22 @@ _PREDICATIVE_SPAN = re.compile(
     rf"\b(?i:render)\s+(?:{_PREDICATIVE})\b(?={_CLAUSE_END})"
 )
 
+#: An attributive participle after the English verb `render` (GRPH-2163).
+#: "only to render adopted notes" and "render ordered lists" are the verb
+#: plus a participle that modifies the next word. GRPH-2137 was refused on
+#: `delegate` for the first. No Render subcommand ends in `-ed` or `-ing`
+#: (`services`, `deploys`, `jobs`, `login`, `psql`, `ssh`, `whoami`), so the
+#: shape cannot be a real Render command.
+#:
+#: The participle must be followed by another word. A participle that ends
+#: the clause is a complement, and `render dashed` still fires (GRPH-1814).
+#: This span covers `render` only, as `_PREDICATIVE_SPAN` does. `fly ordered`
+#: is not English that a UI item writes. Delete the scrub in `signals` and
+#: "render adopted notes" fires.
+_ATTRIBUTIVE_SPAN = re.compile(
+    r"\b(?i:render)\s+[a-z]+(?:ed|ing)\b(?=\s+[a-z])"
+)
+
 #: There is no sentence-subject exemption. "The Railway project will deploy"
 #: and "The Railway project will be ready" are a platform name followed by a
 #: word, which is the base matcher. Seven rounds of scrubbing that shape went
@@ -297,11 +313,14 @@ def signals(text: str | None) -> list[dict]:
                 continue
             # The legend span is variable width, so it cannot be a lookaround
             # on the pattern. The predicative complement is only the English
-            # verb `render`, so it is scrubbed before the search rather than
+            # verb `render`, as is the attributive participle (GRPH-2163), so
+            # each is scrubbed before the search rather than
             # added to the grammar list every platform shares. Other rules
             # see the original line: scrubbing must not hide them.
             if name == "platform-command":
-                haystack = _PREDICATIVE_SPAN.sub(" ", _LEGEND_SPAN.sub(" ", stripped))
+                haystack = _LEGEND_SPAN.sub(" ", stripped)
+                haystack = _PREDICATIVE_SPAN.sub(" ", haystack)
+                haystack = _ATTRIBUTIVE_SPAN.sub(" ", haystack)
             else:
                 haystack = stripped
             if pattern.search(haystack):
