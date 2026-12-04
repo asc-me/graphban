@@ -2319,3 +2319,12 @@ export function useLinkAct() {
     },
   });
 }
+
+/** One run's detail (GRPH-2216). Left-behind checks run on each read, so no long cache. */
+export function useRunDetail(projectId: string | undefined, runId: string | undefined) {
+  return useQuery({
+    queryKey: ["run", projectId, runId],
+    queryFn: () => api.runDetail(projectId!, runId!),
+    enabled: !!projectId && !!runId,
+  });
+}
