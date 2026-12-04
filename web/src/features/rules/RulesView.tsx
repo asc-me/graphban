@@ -16,7 +16,7 @@ import { cn } from "@/lib/cn";
 import { errorDetail } from "@/lib/errors";
 import { useCanvasListbox, type CanvasListNode } from "@/lib/graph/useGraphKeyboard";
 import { useGraphViewport, zoomAbout } from "@/lib/graph/useGraphViewport";
-import { useGitops, useRulePack, useRulePackAvailable, useRulesFlow, useUnmappedRefusals } from "@/lib/queries";
+import { useCounts, useGitops, useRulePack, useRulePackAvailable, useRulesFlow, useUnmappedRefusals } from "@/lib/queries";
 import { projectPath, settingsPath, tagFromPath } from "@/lib/routes";
 import { ObservingRules } from "./ObservingRules";
 import { ProposalsSheet, useOpenProposalCount } from "./ProposalsStrip";
@@ -173,6 +173,10 @@ export function RulesView() {
   const { data: gitops } = useGitops(activeId);
   const controlState = flow?.control.state ?? null;
   const fresh = !!flow && flow.model === null && controlState === "local";
+  // The banner names the condition, unmeasured; "new project" only when the project has no
+  // items at all — a 2,000-item project with no contract is not new (GRPH-2146).
+  const counts = useCounts(fresh ? activeId : undefined);
+  const freshLabel = counts.data?.items === 0 ? "NEW PROJECT" : "UNMEASURED";
   const orgName = useOrgName(gitops);
   const wizardDirty = React.useRef(false);
   const setWizardDirty = React.useCallback((d: boolean) => { wizardDirty.current = d; }, []);
@@ -184,7 +188,7 @@ export function RulesView() {
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="rules-view">
       <PlaceHeader
-        viewName={`Rules ${scope}`}
+        viewName="Rules"
         purpose={`How work moves through ${scope}, and what holds each step.`}
         action={
           <div className="flex flex-wrap items-center gap-2">
@@ -266,7 +270,7 @@ export function RulesView() {
           data-collapsed="true"
           className="mx-5 mt-1 flex flex-none items-center gap-2 overflow-hidden whitespace-nowrap text-small"
         >
-          <span className={cn(MONO, "text-meta font-semibold tracking-[0.07em] text-[#ff6b6b]")}>NEW PROJECT</span>
+          <span className={cn(MONO, "text-meta font-semibold tracking-[0.07em] text-[#ff6b6b]")}>{freshLabel}</span>
           <span className="truncate text-fg-2">Your delivery contract is unmeasured.</span>
           <button type="button" onClick={() => openQuick({ screen: "picker" })} data-testid="rules-fresh-quick" className="flex-none text-accent underline">
             Quick configure
@@ -280,7 +284,7 @@ export function RulesView() {
           className="mx-5 mt-3 flex flex-wrap items-center gap-3 rounded-[12px] bg-surface-2 px-3 py-2.5"
           style={{ border: "1px dotted #ff6b6b" }}
         >
-          <span className={cn(MONO, "text-[10px] font-semibold tracking-[0.07em] text-[#ff6b6b]")}>NEW PROJECT</span>
+          <span className={cn(MONO, "text-[10px] font-semibold tracking-[0.07em] text-[#ff6b6b]")}>{freshLabel}</span>
           <span className="flex-1 text-body text-fg-2">
             Your delivery contract is unmeasured. The server's own gates still apply.
           </span>

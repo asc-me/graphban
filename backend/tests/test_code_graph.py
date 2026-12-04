@@ -345,3 +345,110 @@ def test_stale_list_marks_only_named_paths(client, auth):
     fresh = {n["path"]: n["fresh"] for n in _mcp(client, key, "get_code_map", {})["nodes"]}
     assert fresh[MEM_NODE["path"]] is False
     assert fresh[ITEMS_NODE["path"]] is True
+
+
+# ── GRPH-2173: import edges are replaced, not only added ─────────────────────
+
+def _edge_set(project_id="core"):
+    from app.db import SessionLocal
+    from app.services import code_graph as cg
+    s = SessionLocal()
+    try:
+        return {(e.src, e.dst, e.type) for e in cg.list_edges(s, project_id)}
+    finally:
+        s.close()
+
+
+def _describe(**kw):
+    from app.db import SessionLocal
+    from app.services import code_graph as cg
+    s = SessionLocal()
+    try:
+        return cg.describe_code(s, project_id="core", **kw)
+    finally:
+        s.close()
+
+
+A, B, C = "pkg/a.py", "pkg/b.py", "pkg/c.py"
+
+
+def test_redescribing_a_changed_file_replaces_its_import_edges(client, auth):
+    _describe(nodes=[{"path": A, "content_hash": "h1"}],
+              edges=[{"src": A, "dst": B}, {"src": A, "dst": C}], revision="r1")
+    assert {(A, B, "imports"), (A, C, "imports")} <= _edge_set()
+    # a no longer imports b; c stays.
+    _describe(nodes=[{"path": A, "content_hash": "h2"}],
+              edges=[{"src": A, "dst": C}], revision="r2")
+    edges = _edge_set()
+    assert (A, B, "imports") not in edges
+    assert (A, C, "imports") in edges
+    # a now imports nothing.
+    _describe(nodes=[{"path": A, "content_hash": "h3"}], revision="r3")
+    assert not {e for e in _edge_set() if e[0] == A}
+
+
+def test_an_unchanged_restamp_keeps_import_edges(client, auth):
+    """The incremental map restamps every unchanged file at the new revision with no edges.
+    Those files' imports did not change, so they must survive."""
+    _describe(nodes=[{"path": A, "content_hash": "h1"}], edges=[{"src": A, "dst": B}], revision="r1")
+    _describe(nodes=[{"path": A, "content_hash": "h1"}], revision="r2")
+    assert (A, B, "imports") in _edge_set()
+
+
+def test_edges_posted_after_their_nodes_survive(client, auth):
+    """The map producer posts node batches, then edge batches. The edge batch names no node,
+    so it must not replace anything a previous edge chunk wrote."""
+    _describe(nodes=[{"path": A, "content_hash": "h1"}], revision="r1", producer="gban-codemap/1")
+    _describe(edges=[{"src": A, "dst": B}], revision="r1", producer="gban-codemap/1")
+    _describe(edges=[{"src": A, "dst": C}], revision="r1", producer="gban-codemap/1")
+    assert {(A, B, "imports"), (A, C, "imports")} <= _edge_set()
+
+
+def test_marking_a_node_stale_removes_its_import_edges(client, auth):
+    _describe(nodes=[{"path": A, "content_hash": "h1"}, {"path": B, "content_hash": "h1"}],
+              edges=[{"src": A, "dst": B}, {"src": B, "dst": C}], revision="r1")
+    res = _describe(stale=[A], revision="r2")
+    assert res["stale_paths"] == [A]
+    edges = _edge_set()
+    assert (A, B, "imports") not in edges
+    assert (B, C, "imports") in edges
+
+
+def test_sync_remove_and_prune_remove_import_edges(client, auth):
+    from app.db import SessionLocal
+    from app.services import code_graph as cg
+    _describe(nodes=[{"path": A, "content_hash": "h1"}, {"path": B, "content_hash": "h1"},
+                     {"path": C, "content_hash": "h1"}],
+              edges=[{"src": A, "dst": C}, {"src": B, "dst": C}, {"src": C, "dst": A}])
+    s = SessionLocal()
+    try:
+        assert cg.mark_paths_stale(s, "core", [A]) == 1
+        s.commit()
+    finally:
+        s.close()
+    assert (A, C, "imports") not in _edge_set()
+    # prune: only C is in the batch, so B goes stale and loses its import.
+    _describe(nodes=[{"path": C, "content_hash": "h1"}], prune=True)
+    edges = _edge_set()
+    assert (B, C, "imports") not in edges
+    assert (C, A, "imports") in edges
+
+
+def test_prune_with_an_explicit_stale_list_marks_both(client, auth):
+    """`prune` used to overwrite the `stale` argument with the pruned rows."""
+    _describe(nodes=[{"path": A}, {"path": B}, {"path": C}])
+    res = _describe(nodes=[{"path": A}, {"path": B}], prune=True, stale=[B])
+    assert res["stale_paths"] == sorted([B, C])
+
+
+def test_non_import_edges_are_never_removed(client, auth):
+    _describe(nodes=[{"path": A, "content_hash": "h1"}],
+              edges=[{"src": A, "dst": B, "type": "imports"},
+                     {"src": A, "dst": B, "type": "references"},
+                     {"src": A, "dst": C, "type": "tested_by"}], revision="r1")
+    _describe(nodes=[{"path": A, "content_hash": "h2"}], revision="r2")
+    edges = _edge_set()
+    assert (A, B, "imports") not in edges
+    assert {(A, B, "references"), (A, C, "tested_by")} <= edges
+    _describe(stale=[A], revision="r3")
+    assert {(A, B, "references"), (A, C, "tested_by")} <= _edge_set()

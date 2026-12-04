@@ -32,7 +32,6 @@ import { groupOutposts, hostHint, type Outpost } from "./outposts";
  */
 export function OutpostsView() {
   const { activeId, active } = useProjectCtx();
-  const scope = active?.tag || active?.name || activeId;
   const { data: config } = useConfig();
   const fleetQ = useFleet(activeId);
   const { data, isLoading } = fleetQ;
@@ -56,7 +55,7 @@ export function OutpostsView() {
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="outposts-view">
       <PlaceHeader
-        viewName={`Outposts ${scope}`}
+        viewName="Outposts"
         purpose="The machines your agents run on, what each has installed, and how to set up another."
         action={
           <Link to={catalogHref} className="text-[12px] text-muted transition-colors hover:text-fg-2">

@@ -308,3 +308,119 @@ def test_map_failure_still_scans_nightly(tmp_path, home, monkeypatch):
                          scan=lambda sha: shas.append(sha) or {"recorded": 1, "tool_missing": 0})
     assert rec["outcome"] == "failed" and rec["stage"] == "map"
     assert rec["scans"] == "ok" and shas == [target]
+
+
+# --- per-step retry at the current target (GRPH-2175) ---------------------------------------
+
+def test_failed_stack_post_is_retried_when_the_map_is_current(tmp_path, home):
+    work = _origin(tmp_path)
+    _compose(work, "alpha")
+    target = codemap.head(work)
+    attempts = []
+
+    def once_refused(record):
+        attempts.append(record["mapped_sha"])
+        if len(attempts) == 1:
+            raise Unreachable("stack endpoint down")
+
+    graph = PinnedGraph()
+    sid = svc.service_id(work.resolve())
+    rec = svc.record_run(sid, work, graph, (3, 0), datetime(2026, 1, 1, 10, 0),
+                         stack_post=once_refused, project="p1")
+    assert rec["outcome"] == "ok" and rec["stack"] == "failed" and rec["stack_sha"] == target
+    # origin has not moved: the map is current, but the stack's last attempt here failed
+    rec = svc.record_run(sid, work, graph, (3, 0), datetime(2026, 1, 1, 11, 0),
+                         stack_post=once_refused, project="p1")
+    assert rec["note"] == "current" and rec["nodes"] == 0
+    assert rec["stack"] == "ok" and rec["stack_retry"] is True  # sabotage: skipping it fails this
+    assert attempts == [target, target]
+    assert f"stack map: ok at {target[:12]}" in svc.status_lines(work, "systemd")
+    # once it succeeded at the target, a current run posts nothing again
+    rec = svc.record_run(sid, work, graph, (3, 0), datetime(2026, 1, 1, 12, 0),
+                         stack_post=once_refused, project="p1")
+    assert rec["note"] == "current" and "stack" not in rec and len(attempts) == 2
+
+
+def test_failed_scan_is_retried_hourly_at_the_same_target(tmp_path, home):
+    work = _origin(tmp_path)
+    target = codemap.head(work)
+    shas = []
+
+    def flaky(sha):
+        shas.append(sha)
+        if len(shas) == 1:
+            raise RuntimeError("scanner exploded")
+        return {"recorded": 2, "tool_missing": 0}
+
+    graph = PinnedGraph()
+    sid = svc.service_id(work.resolve())
+    rec = svc.record_run(sid, work, graph, (3, 0), datetime(2026, 1, 1, 10, 0), scan=flaky)
+    assert rec["mode"] == "full" and rec["scans"] == "failed" and rec["scans_sha"] == target
+    rec = svc.record_run(sid, work, graph, (3, 0), datetime(2026, 1, 1, 11, 0), scan=flaky)
+    assert rec["mode"] == "since" and rec["note"] == "current"
+    assert rec["scans"] == "ok" and rec["scans_retry"] is True and shas == [target, target]
+    rec = svc.record_run(sid, work, graph, (3, 0), datetime(2026, 1, 1, 12, 0), scan=flaky)
+    assert "scans" not in rec and len(shas) == 2
+
+
+def test_failed_edge_batch_is_not_current_next_run_reposts_edges(tmp_path, home):
+    work = _origin(tmp_path)  # pkg/src/mypkg/a.py imports b and c
+    target = codemap.head(work)
+    fail = {"edges": True}
+
+    class Flaky(PinnedGraph):
+        def __call__(self, tool, args):
+            if tool == "describe_code" and "edges" in args and fail["edges"]:
+                raise codemap.MapError("describe_code: boom")
+            return super().__call__(tool, args)
+
+    graph = Flaky()
+    sid = svc.service_id(work.resolve())
+    rec = svc.record_run(sid, work, graph, (23, 0), datetime(2026, 1, 1, 10, 0))
+    assert rec["mode"] == "since"  # an empty map falls back to a build, before the nightly
+    assert rec["outcome"] == "partial" and rec["map"] == "partial" and rec["sha"] == target
+    assert not graph.edges
+    # every node landed at the target, so the pin alone would read "current"
+    assert codemap.pinned_revision(graph("get_code_map", {"limit": 0}))[0] == target
+    fail["edges"] = False
+    rec = svc.record_run(sid, work, graph, (23, 0), datetime(2026, 1, 1, 11, 0))
+    assert rec["mode"] == "since" and rec["outcome"] == "ok"
+    assert "note" not in rec and "partial" in rec["repair"]  # sabotage: trusting the pin fails
+    assert ("pkg/src/mypkg/a.py", "pkg/src/mypkg/b.py", "imports") in graph.edges
+    rec = svc.record_run(sid, work, graph, (23, 0), datetime(2026, 1, 1, 12, 0))
+    assert rec["note"] == "current"
+
+
+def test_failed_stale_batch_is_not_current(tmp_path, home):
+    work = _origin(tmp_path)
+    graph = PinnedGraph()
+    graph.nodes["gone.py"] = {"path": "gone.py", "fresh": True, "content_hash": "sha256:x",
+                              "revision": "old", "summary": ""}
+    fail = {"stale": True}
+
+    class Flaky(PinnedGraph):
+        def __call__(self, tool, args):
+            if tool == "describe_code" and "stale" in args and fail["stale"]:
+                raise Unreachable("dropped")
+            return super().__call__(tool, args)
+
+    flaky = Flaky()
+    flaky.nodes = graph.nodes
+    sid = svc.service_id(work.resolve())
+    rec = svc.record_run(sid, work, flaky, (23, 0), datetime(2026, 1, 1, 10, 0))
+    assert rec["outcome"] == "partial" and flaky.nodes["gone.py"]["fresh"] is True
+    fail["stale"] = False
+    rec = svc.record_run(sid, work, flaky, (23, 0), datetime(2026, 1, 1, 11, 0))
+    assert rec["outcome"] == "ok" and "note" not in rec
+    assert flaky.nodes["gone.py"]["fresh"] is False
+
+
+def test_last_attempt_is_judged_at_its_own_sha():
+    recs = [{"sha": "a", "outcome": "partial", "map": "partial"},
+            {"sha": "b", "outcome": "ok", "map": "ok", "stack": "failed", "stack_sha": "b"},
+            {"outcome": "failed", "stage": "fetch"}]
+    assert svc.last_attempt(recs, "map", "a") == "partial"
+    assert svc.last_attempt(recs, "map", "b") == "ok"
+    assert svc.last_attempt(recs, "stack", "b") == "failed"
+    assert svc.last_attempt(recs, "stack", "a") == ""
+    assert svc.last_attempt(recs, "map", "c") == ""

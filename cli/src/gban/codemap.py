@@ -10,7 +10,11 @@ what HEAD tracks and posts every non-binary file as a node, stamped `revision=HE
 - A node's `summary` is sent ONLY for a file the graph does not have, or has with an empty
   summary. A hand-written summary is never resent, and `describe_code` keeps an omitted
   `summary`/`name`, so a rerun leaves it byte for byte.
-- Edges: Python absolute imports mapped through the package roots, and relative TS/TSX imports.
+- Edges: Python absolute imports mapped through the package roots and relative imports through
+  the importing file's package; TS/JS relative imports, tsconfig/jsconfig `baseUrl` + `paths`
+  aliases (`extends` followed one level) and package.json `imports` `#` aliases (GRPH-2172).
+- An import that is neither a bare external package nor resolved is counted per file in
+  `unresolved` ({path: count}), so a consumer can see where the map is partial.
 - Batches never carry `prune`: it would mark every node outside the batch stale. Paths in the
   graph but gone at HEAD are retired in one final `describe_code` call with `stale: [...]`.
 """
@@ -38,10 +42,19 @@ BINARY_SUFFIXES = {
 _LANG = {".py": "python", ".ts": "ts", ".tsx": "ts", ".js": "js", ".jsx": "js",
          ".md": "markdown", ".json": "json", ".toml": "toml", ".yml": "yaml",
          ".yaml": "yaml", ".sh": "shell", ".css": "css", ".html": "html", ".sql": "sql"}
+_LANG.update({".mjs": "js", ".cjs": "js", ".mts": "ts", ".cts": "ts"})
+# Every quoted specifier of an import/export-from, side-effect import, dynamic import() or
+# require(). Bare package names are matched too: they are classified, not dropped (GRPH-2172).
 _TS_IMPORT = re.compile(
-    r"""(?:import|export)\s[^'"]*?from\s*['"](\.[^'"]*)['"]|import\s*['"](\.[^'"]*)['"]"""
-    r"""|import\(\s*['"](\.[^'"]*)['"]\s*\)""")
-_TS_SUFFIXES = (".ts", ".tsx", ".js", ".jsx")
+    r"""(?:import|export)\s[^'"]*?from\s*['"]([^'"\n]+)['"]|import\s*['"]([^'"\n]+)['"]"""
+    r"""|import\(\s*['"]([^'"\n]+)['"]\s*\)|\brequire\(\s*['"]([^'"\n]+)['"]\s*\)""")
+# Files whose imports are parsed as TS/JS.
+_TS_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+# Extensions tried, in order, when a specifier names a module without one.
+_TS_RESOLVE = (".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+# A `.js`-style specifier may name its TS source (`./x.js` -> `./x.ts`).
+_JS_TO_TS = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
+_TS_CONFIGS = ("tsconfig.json", "jsconfig.json")
 
 
 class MapError(Exception):
@@ -161,37 +174,298 @@ def _py_target(module: str, roots: dict[str, str], known: set[str]) -> str | Non
     return None
 
 
-def python_edges(path: str, text: str, roots: dict[str, str], known: set[str]) -> set[str]:
+def _py_module_file(base: str, known: set[str]) -> str | None:
+    for cand in (base + ".py", base + "/__init__.py"):
+        if cand in known:
+            return cand
+    return None
+
+
+def _py_relative(path: str, node: ast.ImportFrom, known: set[str]) -> tuple[set[str], bool]:
+    """(targets, resolved) of `from .mod import x` relative to the importing file's package."""
+    pkg = posixpath.dirname(path)
+    for _ in range(node.level - 1):
+        if not pkg:
+            return set(), False  # climbs above the repo root
+        pkg = posixpath.dirname(pkg)
+    base = posixpath.join(pkg, *node.module.split(".")) if node.module else pkg
+    found: set[str] = set()
+    if node.module:
+        mod = _py_module_file(base, known)
+        if mod:
+            found.add(mod)
+    for alias in node.names:
+        if alias.name == "*":
+            continue
+        sub = _py_module_file(posixpath.join(base, alias.name), known)
+        if sub:
+            found.add(sub)
+    if not node.module and not found:
+        init = _py_module_file(base, known) if base else ("__init__.py" if "__init__.py" in known else None)
+        if init:
+            found.add(init)  # `from . import name`: an attribute of the package's __init__
+    return found, bool(found)
+
+
+def python_imports(path: str, text: str, roots: dict[str, str], known: set[str]) -> tuple[set[str], int]:
+    """(import targets, count of unresolved imports). An absolute import whose top-level name
+    is not a package of this repo is external and never counted."""
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
-        return set()
+        return set(), 0
     found: set[str] = set()
+    unresolved = 0
     for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level > 0:
+            targets, ok = _py_relative(path, node, known)
+            found |= targets
+            unresolved += not ok
+            continue
+        heads: list[str] = []
         mods: list[str] = []
         if isinstance(node, ast.Import):
-            mods = [a.name for a in node.names]
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            heads = mods = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            heads = [node.module]
             mods = [node.module] + [f"{node.module}.{a.name}" for a in node.names]
         for mod in mods:
             target = _py_target(mod, roots, known)
-            if target and target != path:
+            if target:
                 found.add(target)
-    return found
+        for mod in heads:
+            if mod.partition(".")[0] in roots and not _py_target(mod, roots, known):
+                unresolved += 1
+    found.discard(path)
+    return found, unresolved
 
 
-def ts_edges(path: str, text: str, known: set[str]) -> set[str]:
+def python_edges(path: str, text: str, roots: dict[str, str], known: set[str]) -> set[str]:
+    return python_imports(path, text, roots, known)[0]
+
+
+def strip_jsonc(text: str) -> str:
+    """JSON with comments and trailing commas (tsconfig) -> JSON."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        else:
+            out.append(c)
+            i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def _load_json(text: str | None) -> dict:
+    if text is None:
+        return {}
+    try:
+        data = json.loads(strip_jsonc(text))
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _first_target(value) -> str | None:
+    """A package.json `imports` value: a string, or the first string under its conditions."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        for v in value:
+            t = _first_target(v)
+            if t:
+                return t
+    if isinstance(value, dict):
+        for key in ("types", "import", "module", "default", "require", "node", "browser"):
+            if key in value:
+                t = _first_target(value[key])
+                if t:
+                    return t
+        for v in value.values():
+            t = _first_target(v)
+            if t:
+                return t
+    return None
+
+
+def _match_star(pattern: str, spec: str) -> str | None:
+    """The `*` capture of `spec` against a one-star pattern, '' for an exact match, else None."""
+    if "*" not in pattern:
+        return "" if pattern == spec else None
+    pre, _, post = pattern.partition("*")
+    if spec.startswith(pre) and spec.endswith(post) and len(spec) >= len(pre) + len(post):
+        return spec[len(pre):len(spec) - len(post)]
+    return None
+
+
+class TsResolver:
+    """Resolves TS/JS import specifiers to tracked paths, through the nearest tsconfig.json or
+    jsconfig.json (`baseUrl`, `paths`, `extends` one level) and package.json `imports`."""
+
+    def __init__(self, known: set[str], configs: dict[str, str]) -> None:
+        self.known = known
+        self.configs = configs
+        self._ts: dict[str, dict | None] = {}
+        self._pkg: dict[str, dict | None] = {}
+
+    @staticmethod
+    def config_paths(paths) -> list[str]:
+        """The tracked files a resolver reads: every package.json and tsconfig*/jsconfig*.json
+        (a `tsconfig.base.json` is only ever reached through `extends`)."""
+        return sorted(p for p in paths if (b := posixpath.basename(p)) == "package.json"
+                      or (b.startswith(("tsconfig", "jsconfig")) and b.endswith(".json")))
+
+    def _nearest(self, path: str, names: tuple[str, ...], cache: dict, load) -> dict | None:
+        d = posixpath.dirname(path)
+        seen: list[str] = []
+        found = None
+        while True:
+            if d in cache:
+                found = cache[d]
+                break
+            seen.append(d)
+            for name in names:
+                cand = posixpath.join(d, name) if d else name
+                if cand in self.configs:
+                    found = load(cand)
+                    break
+            if found is not None or not d:
+                break
+            d = posixpath.dirname(d)
+        for s in seen:
+            cache[s] = found
+        return found
+
+    def _load_ts(self, cfg_path: str) -> dict:
+        data = _load_json(self.configs.get(cfg_path))
+        cfg_dir = posixpath.dirname(cfg_path)
+        opts = data.get("compilerOptions") if isinstance(data.get("compilerOptions"), dict) else {}
+        base_url, base_dir = opts.get("baseUrl"), cfg_dir
+        paths, paths_dir = opts.get("paths"), cfg_dir
+        ext = data.get("extends")
+        if isinstance(ext, str) and ext.startswith("."):
+            parent_path = posixpath.normpath(posixpath.join(cfg_dir, ext))
+            if parent_path not in self.configs and not parent_path.endswith(".json"):
+                parent_path += ".json"
+            parent = _load_json(self.configs.get(parent_path))
+            popts = parent.get("compilerOptions") if isinstance(parent.get("compilerOptions"), dict) else {}
+            parent_dir = posixpath.dirname(parent_path)
+            if base_url is None and isinstance(popts.get("baseUrl"), str):
+                base_url, base_dir = popts["baseUrl"], parent_dir
+            if paths is None and isinstance(popts.get("paths"), dict):
+                paths, paths_dir = popts["paths"], parent_dir
+        base = (posixpath.normpath(posixpath.join(base_dir, base_url))
+                if isinstance(base_url, str) else None)
+        if base == ".":
+            base = ""
+        # `paths` targets are relative to baseUrl when set, else to the config declaring them.
+        root = base if base is not None else paths_dir
+        return {"base": base, "root": root,
+                "paths": paths if isinstance(paths, dict) else {}}
+
+    def _load_pkg(self, pkg_path: str) -> dict:
+        data = _load_json(self.configs.get(pkg_path))
+        imports = data.get("imports")
+        return {"dir": posixpath.dirname(pkg_path),
+                "imports": imports if isinstance(imports, dict) else {}}
+
+    def file(self, base: str) -> str | None:
+        """The tracked file a module path names: as is, with an extension, or its index."""
+        base = posixpath.normpath(base)
+        if base.startswith("../") or base == ".." or base.startswith("/"):
+            return None
+        stem, ext = posixpath.splitext(base)
+        cands = [base]
+        cands += [stem + alt for alt in _JS_TO_TS.get(ext, ())]
+        cands += [base + s for s in _TS_RESOLVE]
+        cands += [posixpath.join(base, "index" + s) for s in _TS_RESOLVE]
+        for cand in cands:
+            if cand in self.known:
+                return cand
+        return None
+
+    def resolve(self, path: str, spec: str) -> tuple[str | None, bool]:
+        """(target, external). external is True only for a bare package specifier that no
+        alias of this repo claims; an unresolved non-external specifier is a gap in the map."""
+        spec = spec.split("?", 1)[0].split("#", 1)[0] if not spec.startswith("#") else spec
+        if not spec:
+            return None, False
+        if spec.startswith("."):
+            return self.file(posixpath.join(posixpath.dirname(path), spec)), False
+        if spec.startswith("/"):
+            return None, True  # absolute: a server root, not a repo path
+        if spec.startswith("#"):
+            pkg = self._nearest(path, ("package.json",), self._pkg, self._load_pkg)
+            if not pkg:
+                return None, False
+            for key, value in sorted(pkg["imports"].items(), key=lambda kv: -len(kv[0])):
+                star = _match_star(key, spec)
+                target = _first_target(value) if star is not None else None
+                if target:
+                    return self.file(posixpath.join(pkg["dir"], target.replace("*", star))), False
+            return None, False
+        cfg = self._nearest(path, _TS_CONFIGS, self._ts, self._load_ts)
+        if cfg:
+            best = None
+            for pattern, targets in cfg["paths"].items():
+                star = _match_star(pattern, spec)
+                if star is not None and (best is None or len(pattern.partition("*")[0]) > len(best[0].partition("*")[0])):
+                    best = (pattern, targets, star)
+            if best:
+                _, targets, star = best
+                for t in targets if isinstance(targets, list) else [targets]:
+                    if isinstance(t, str):
+                        hit = self.file(posixpath.join(cfg["root"], t.replace("*", star)))
+                        if hit:
+                            return hit, False
+                return None, False  # an alias of this repo that names no tracked file
+            if cfg["base"] is not None:
+                hit = self.file(posixpath.join(cfg["base"], spec))
+                if hit:
+                    return hit, False
+        return None, True
+
+
+def ts_imports(path: str, text: str, resolver: TsResolver) -> tuple[set[str], int]:
+    """(import targets, count of unresolved non-external specifiers)."""
     found: set[str] = set()
+    unresolved = 0
     for m in _TS_IMPORT.finditer(text):
         spec = next(g for g in m.groups() if g)
-        base = posixpath.normpath(posixpath.join(posixpath.dirname(path), spec))
-        cands = [base] + [base + s for s in _TS_SUFFIXES] + [
-            posixpath.join(base, "index" + s) for s in _TS_SUFFIXES]
-        for cand in cands:
-            if cand in known and cand != path:
-                found.add(cand)
-                break
-    return found
+        target, external = resolver.resolve(path, spec)
+        if target:
+            if target != path:
+                found.add(target)
+        elif not external:
+            unresolved += 1
+    return found, unresolved
+
+
+def ts_edges(path: str, text: str, known: set[str], resolver: TsResolver | None = None) -> set[str]:
+    return ts_imports(path, text, resolver or TsResolver(known, {}))[0]
+
+
+def file_imports(path: str, text: str, roots: dict[str, str], known: set[str],
+                 resolver: TsResolver) -> tuple[set[str], int]:
+    """(import targets, unresolved count) for one file; ((), 0) for a file not parsed."""
+    suffix = posixpath.splitext(path)[1].lower()
+    if suffix == ".py":
+        return python_imports(path, text, roots, known)
+    if suffix in _TS_SUFFIXES:
+        return ts_imports(path, text, resolver)
+    return set(), 0
 
 
 def build(repo: Path, rev: str = "HEAD") -> dict:
@@ -207,18 +481,16 @@ def build(repo: Path, rev: str = "HEAD") -> dict:
             texts[path] = text
     known = set(texts)
     roots = package_roots(sorted(known))
+    resolver = TsResolver(known, {p: texts[p] for p in TsResolver.config_paths(known)})
     edges: list[dict] = []
+    unresolved: dict[str, int] = {}
     for path, text in sorted(texts.items()):
-        suffix = posixpath.splitext(path)[1].lower()
-        if suffix == ".py":
-            dsts, kind = python_edges(path, text, roots, known), "imports"
-        elif suffix in _TS_SUFFIXES:
-            dsts, kind = ts_edges(path, text, known), "imports"
-        else:
-            continue
-        edges.extend({"src": path, "dst": d, "type": kind} for d in sorted(dsts))
+        dsts, missed = file_imports(path, text, roots, known, resolver)
+        if missed:
+            unresolved[path] = missed
+        edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
     return {"revision": rev, "tracked": len(rows), "paths": [p for p, _ in rows],
-            "texts": texts, "edges": edges}
+            "texts": texts, "edges": edges, "unresolved": unresolved}
 
 
 def node_for(path: str, text: str, keep_summary: bool) -> dict:
@@ -272,7 +544,8 @@ def plan(built: dict, existing: dict[str, dict]) -> dict:
     alive = present_paths(built["paths"])
     gone = sorted(p for p, n in existing.items()
                   if "::" not in p and n.get("fresh", True) and p.rstrip("/") not in alive)
-    return {"nodes": nodes, "existing": len(existing), "new": new, "kept": kept, "gone": gone, "edges": built["edges"]}
+    return {"nodes": nodes, "existing": len(existing), "new": new, "kept": kept, "gone": gone,
+            "edges": built["edges"], "unresolved": dict(built.get("unresolved", {}))}
 
 
 def producer_marker() -> str:
@@ -419,7 +692,10 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict]) 
     roots = package_roots(sorted(known))
     changes = name_status(repo, pinned, target)
     want = [p for st, p, _ in changes if st != "D" and p in shas and not skipped(p)]
-    blobs = read_blobs(repo, [shas[p] for p in want])
+    cfgs = TsResolver.config_paths(known)
+    blobs = read_blobs(repo, [shas[p] for p in want] + [shas[p] for p in cfgs])
+    resolver = TsResolver(known, {p: t for p in cfgs if (t := decode(blobs[shas[p]])) is not None})
+    unresolved: dict[str, int] = {}
     nodes: dict[str, dict] = {}
     edges: list[dict] = []
     gone: list[str] = []
@@ -447,13 +723,9 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict]) 
             if src.get("name"):
                 node["name"] = src["name"]
         nodes[path] = node
-        suffix = posixpath.splitext(path)[1].lower()
-        if suffix == ".py":
-            dsts = python_edges(path, text, roots, known)
-        elif suffix in _TS_SUFFIXES:
-            dsts = ts_edges(path, text, known)
-        else:
-            dsts = set()
+        dsts, missed = file_imports(path, text, roots, known, resolver)
+        if missed:
+            unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
     gone_set = set(gone)
     restamp = [{"path": p, "kind": n.get("kind", "file"), "lang": n.get("lang", ""),
@@ -462,4 +734,4 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict]) 
                if p not in nodes and p not in gone_set and n.get("fresh", True)]
     return {"nodes": restamp + [nodes[p] for p in sorted(nodes)], "edges": edges,
             "gone": sorted(gone_set), "changed": len(nodes), "restamped": len(restamp),
-            "skipped": n_skipped, "counts": counts, "revision": target}
+            "skipped": n_skipped, "counts": counts, "revision": target, "unresolved": unresolved}

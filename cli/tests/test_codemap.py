@@ -191,3 +191,141 @@ def test_full_plan_restamps_skipped_lockfile_at_target():
                              "content_hash": "sha256:lock"}
     assert set(by) == {"a.py", "uv.lock"}
     assert planned["gone"] == ["deleted.lock"]
+
+
+# --- GRPH-2172: aliases, relative Python imports, .mjs/.cjs, unresolved counts --------------
+
+def _commit(tmp_path: Path, files: dict[str, str]) -> Path:
+    for name, body in files.items():
+        f = tmp_path / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(body.encode("utf-8"))
+    _git(tmp_path, "init", "-b", "main")
+    _git(tmp_path, "config", "core.autocrlf", "false")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-m", "init")
+    return tmp_path
+
+
+def _edges(built: dict) -> set[tuple[str, str]]:
+    return {(e["src"], e["dst"]) for e in built["edges"]}
+
+
+def test_tsconfig_paths_alias_resolves_through_extends(tmp_path):
+    repo = _commit(tmp_path, {
+        "web/tsconfig.base.json": '{\n  // shared\n  "compilerOptions": {"baseUrl": ".",\n'
+                                  '    "paths": {"@/*": ["./src/*"], "~lib": ["./src/lib/index.ts"],}}\n}\n',
+        "web/tsconfig.json": '{"extends": "./tsconfig.base", "compilerOptions": {"strict": true}}\n',
+        "web/src/lib/x.ts": "export const x = 1\n",
+        "web/src/lib/index.ts": "export * from './x'\n",
+        "web/src/app.tsx": "import { x } from '@/lib/x'\nimport * as l from '~lib'\n"
+                           "import React from 'react'\nexport default x\n",
+    })
+    built = codemap.build(repo)
+    edges = _edges(built)
+    assert ("web/src/app.tsx", "web/src/lib/x.ts") in edges
+    assert ("web/src/app.tsx", "web/src/lib/index.ts") in edges
+    assert ("web/src/lib/index.ts", "web/src/lib/x.ts") in edges
+    assert built["unresolved"] == {}  # `react` is a bare external package
+
+
+def test_jsconfig_base_url_and_package_imports_hash_alias(tmp_path):
+    repo = _commit(tmp_path, {
+        "app/jsconfig.json": '{"compilerOptions": {"baseUrl": "src"}}\n',
+        "app/package.json": '{"name": "app", "imports": {"#util/*": {"import": "./src/util/*.js"},'
+                            ' "#db": "./src/db.js"}}\n',
+        "app/src/util/fmt.js": "export const f = 1\n",
+        "app/src/db.js": "export const db = 1\n",
+        "app/src/widgets/w.js": "export const w = 1\n",
+        "app/src/main.js": "import { f } from '#util/fmt'\nimport { db } from '#db'\n"
+                           "import { w } from 'widgets/w'\nimport lodash from 'lodash'\n",
+    })
+    built = codemap.build(repo)
+    edges = _edges(built)
+    assert {("app/src/main.js", "app/src/util/fmt.js"), ("app/src/main.js", "app/src/db.js"),
+            ("app/src/main.js", "app/src/widgets/w.js")} <= edges
+    assert built["unresolved"] == {}
+
+
+def test_mjs_and_cjs_are_parsed_like_js(tmp_path):
+    repo = _commit(tmp_path, {
+        "tools/a.mjs": "import { b } from './b.mjs'\nexport const a = b\n",
+        "tools/b.mjs": "export const b = 1\n",
+        "tools/c.cjs": "const a = require('./a.mjs')\nconst d = require('./d')\n",
+        "tools/d.cjs": "module.exports = 1\n",
+        "tools/e.ts": "import { a } from './a.js'\n",
+        "tools/a.ts": "export const a = 1\n",
+    })
+    built = codemap.build(repo)
+    edges = _edges(built)
+    assert ("tools/a.mjs", "tools/b.mjs") in edges
+    assert ("tools/c.cjs", "tools/a.mjs") in edges
+    assert ("tools/c.cjs", "tools/d.cjs") in edges
+    assert ("tools/e.ts", "tools/a.ts") in edges  # TS ESM `.js` specifier names its source
+
+
+def test_python_relative_imports_resolve_in_the_importing_package(tmp_path):
+    repo = _commit(tmp_path, {
+        "src/pkg/__init__.py": "VALUE = 1\n",
+        "src/pkg/sib.py": "x = 1\n",
+        "src/pkg/sub/__init__.py": "",
+        "src/pkg/sub/mod.py": "from . import leaf\nfrom .. import sib\nfrom ..sib import x\n"
+                              "from .. import VALUE\nfrom ...nowhere import y\n",
+        "src/pkg/sub/leaf.py": "from .mod import *\n",
+        "src/pkg/other/__init__.py": "from ..sub import mod\n",
+    })
+    built = codemap.build(repo)
+    edges = _edges(built)
+    assert ("src/pkg/sub/mod.py", "src/pkg/sub/leaf.py") in edges
+    assert ("src/pkg/sub/mod.py", "src/pkg/sib.py") in edges
+    assert ("src/pkg/sub/mod.py", "src/pkg/__init__.py") in edges
+    assert ("src/pkg/sub/leaf.py", "src/pkg/sub/mod.py") in edges
+    assert ("src/pkg/other/__init__.py", "src/pkg/sub/mod.py") in edges
+    assert ("src/pkg/other/__init__.py", "src/pkg/sub/__init__.py") in edges
+    assert built["unresolved"] == {"src/pkg/sub/mod.py": 1}  # `...nowhere`
+
+
+def test_unresolved_imports_are_counted_per_file(tmp_path):
+    repo = _commit(tmp_path, {
+        "web/tsconfig.json": '{"compilerOptions": {"paths": {"@/*": ["./src/*"]}}}\n',
+        "web/src/a.ts": "import { gone } from './gone'\nimport { m } from '@/missing'\n"
+                        "import x from '#nope'\nimport r from 'react'\nimport { b } from './b'\n",
+        "web/src/b.ts": "export const b = 1\n",
+        "pkg/mypkg/__init__.py": "",
+        "pkg/mypkg/a.py": "import os\nimport mypkg.absent\nfrom mypkg import a\n",
+    })
+    built = codemap.build(repo)
+    assert built["unresolved"] == {"web/src/a.ts": 3, "pkg/mypkg/a.py": 1}
+    assert ("web/src/a.ts", "web/src/b.ts") in _edges(built)
+    planned = codemap.plan(built, {})
+    assert planned["unresolved"] == built["unresolved"]
+
+
+def test_alias_heavy_web_tree_gains_its_alias_edges(tmp_path):
+    """A small tree shaped like web/: most imports go through `@/`, and every one is an edge."""
+    files = {"web/tsconfig.json": '{"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["./src/*"]}}}\n',
+             "web/src/lib/api.ts": "export const api = 1\n",
+             "web/src/lib/queries.ts": "import { api } from '@/lib/api'\nexport const q = api\n"}
+    for i in range(20):
+        files[f"web/src/components/C{i}.tsx"] = (
+            "import { api } from '@/lib/api'\nimport { q } from '@/lib/queries'\n"
+            f"import {{ x }} from './C{(i + 1) % 20}'\nexport const x = 1\n")
+    built = codemap.build(_commit(tmp_path, files))
+    alias = {(s, d) for s, d in _edges(built) if d.startswith("web/src/lib/")}
+    assert len(alias) == 41  # 20 * 2 + queries -> api; all were dropped before GRPH-2172
+    assert len(built["edges"]) == 61
+    assert built["unresolved"] == {}
+
+
+def test_since_plan_resolves_aliases_and_counts_unresolved(tmp_path):
+    repo = _commit(tmp_path, {
+        "web/tsconfig.json": '{"compilerOptions": {"paths": {"@/*": ["./src/*"]}}}\n',
+        "web/src/lib/x.ts": "export const x = 1\n",
+    })
+    pinned = codemap.head(repo)
+    (repo / "web/src/app.ts").write_bytes(b"import { x } from '@/lib/x'\nimport y from '@/nope'\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "app")
+    planned = codemap.plan_since(repo, pinned, codemap.head(repo), {})
+    assert {"src": "web/src/app.ts", "dst": "web/src/lib/x.ts", "type": "imports"} in planned["edges"]
+    assert planned["unresolved"] == {"web/src/app.ts": 1}

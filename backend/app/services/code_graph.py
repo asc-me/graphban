@@ -286,7 +286,35 @@ def mark_paths_stale(db: Session, project_id: str, paths: list[str]) -> int:
     ).all()
     for node in rows:
         node.fresh = False
+    drop_imports_from(db, project_id, paths)
     return len(rows)
+
+
+def drop_imports_from(db: Session, project_id: str, srcs, keep: set[tuple[str, str]] | None = None) -> int:
+    """Delete the outgoing `imports` edges of `srcs`, except the (src, dst) pairs in `keep`
+    (GRPH-2173). Only `imports`: those are derived from a file's content, so they are the
+    producer's to replace. Every other edge type is a hand-made claim and is never touched.
+
+    Edges used to be add-only, so a removed import or a deleted file left its edge in the graph
+    for good, and neighbour and impact queries reported dependencies that no longer existed.
+    """
+    srcs = sorted({str(p).strip() for p in srcs if str(p).strip()})
+    if not srcs:
+        return 0
+    keep = keep or set()
+    rows = db.scalars(
+        select(CodeEdge).where(
+            CodeEdge.project_id == project_id,
+            CodeEdge.type == "imports",
+            CodeEdge.src.in_(srcs),
+        )
+    ).all()
+    n = 0
+    for edge in rows:
+        if (edge.src, edge.dst) not in keep:
+            db.delete(edge)
+            n += 1
+    return n
 
 
 def upsert_edge(db: Session, *, project_id: str, src: str, dst: str, type_: str = "imports") -> CodeEdge | None:
@@ -340,10 +368,28 @@ def describe_code(
     `producer` marks the batch as the code map producer's (`gban-codemap/<version>`). It stamps
     each node it upserts; a later batch WITHOUT it cannot change the revision or content_hash of
     a stamped node (GRPH-1845), and the paths kept are reported as `kept_revision`.
+
+    Import edges are replaced, not only added (GRPH-2173). A node described at a `revision`
+    whose `content_hash` changed has its outgoing `imports` edges replaced by the ones in this
+    batch (none in the batch = none kept); a node marked stale, by `stale` or `prune`, loses
+    its outgoing `imports`. Other edge types are never removed here.
     """
     nodes = nodes or []
     edges = edges or []
     seen_paths: set[str] = set()
+    # The hash each described path had BEFORE this batch (GRPH-2173). A path whose content
+    # changed at a revision has its import edges replaced by this batch's set; one whose
+    # content did not (the incremental map's restamp of every unchanged file) keeps them, since
+    # imports are a function of content and that batch carries none for it.
+    batch_paths = [str(n.get("path", "")).strip() for n in nodes]
+    batch_paths = [p for p in batch_paths if p]
+    old_hash: dict[str, str] = {}
+    if revision and batch_paths:
+        old_hash = dict(db.execute(
+            select(CodeNode.path, CodeNode.content_hash).where(
+                CodeNode.project_id == project_id, CodeNode.path.in_(batch_paths))
+        ).all())
+    replace_imports: set[str] = set()
 
     n_up = 0
     corrected: list[dict] = []
@@ -376,6 +422,17 @@ def describe_code(
             corrected.append({"path": path, "asked": asked, "stored": implied})
         seen_paths.add(path)
         n_up += 1
+        h = str(n.get("content_hash", "") or "")
+        if (revision and h and h != old_hash.get(path)
+                and path not in kept_rev and path not in retained):
+            replace_imports.add(path)
+
+    if replace_imports:
+        new_imports = {
+            (str(e.get("src", "")).strip(), str(e.get("dst", "")).strip())
+            for e in edges if str(e.get("type", "imports")) == "imports"
+        }
+        drop_imports_from(db, project_id, replace_imports, keep=new_imports)
 
     e_up = 0
     for e in edges:
@@ -391,16 +448,19 @@ def describe_code(
 
     stale_paths: list[str] = []
     if prune and seen_paths:
-        stale = db.scalars(
+        # `pruned`, not `stale`: reusing the name overwrote the `stale` argument, so a batch
+        # with both prune and stale paths fed CodeNode rows to the explicit-stale pass below.
+        pruned = db.scalars(
             select(CodeNode).where(
                 CodeNode.project_id == project_id,
                 CodeNode.path.notin_(seen_paths),
                 CodeNode.fresh.is_(True),
             )
         ).all()
-        for node in stale:
+        for node in pruned:
             node.fresh = False
             stale_paths.append(node.path)
+        drop_imports_from(db, project_id, [n.path for n in pruned])
 
     if stale:
         explicit = [str(p).strip() for p in stale if str(p).strip()]
@@ -412,6 +472,8 @@ def describe_code(
                 node.fresh = False
             if node.path not in stale_paths:
                 stale_paths.append(node.path)
+        # A vanished path imports nothing (GRPH-2173), whether or not it was ever described.
+        drop_imports_from(db, project_id, explicit)
 
     db.commit()
     # Echo the paths touched so the agent can verify the effect without a full
