@@ -267,6 +267,28 @@ function heartbeatLabel(at: string | null): string {
   return `${Math.floor(s / 86400)}d ago`;
 }
 
+/**
+ * Roster order (GRPH-2157): present agents first, then offline ones by most recently seen.
+ * Offline agents fade rather than vanish — they do not lead the list that answers "who is
+ * here now". A missing `last_seen_at` sorts last among the offline; ties keep server order.
+ */
+export function rosterOrder(agents: FleetAgent[]): FleetAgent[] {
+  const seen = (a: FleetAgent) => (a.last_seen_at ? Date.parse(a.last_seen_at) || 0 : 0);
+  return agents
+    .map((a, i) => ({ a, i }))
+    .sort((x, y) => {
+      const xo = x.a.state === "offline" ? 1 : 0;
+      const yo = y.a.state === "offline" ? 1 : 0;
+      if (xo !== yo) return xo - yo;
+      if (xo === 1) {
+        const d = seen(y.a) - seen(x.a);
+        if (d !== 0) return d;
+      }
+      return x.i - y.i;
+    })
+    .map(({ a }) => a);
+}
+
 function AgentRow({ a, onDismiss, onRetask, roles = [], dismissed }: {
   a: FleetAgent; onDismiss?: (id: string, undo?: boolean) => void;
   onRetask?: (id: string, role: string) => void; roles?: string[]; dismissed?: boolean;
@@ -278,6 +300,7 @@ function AgentRow({ a, onDismiss, onRetask, roles = [], dismissed }: {
   const reachable = ceiling.length ? roles.filter((r) => ceiling.includes(r)) : roles;
   return (
     <div
+      data-testid="agent-row"
       className={cn(
         "flex items-center gap-3 rounded-[11px] border border-line-2 bg-surface-2 px-3 py-2.5",
         // Offline agents FADE rather than vanish. One that died holding a branch is exactly
@@ -665,8 +688,8 @@ export function FleetView() {
   // Un-enrolled agents hold no seat: the single-agent posture, which is legitimate and simply
   // is not a fleet. Grouped BELOW rather than hidden — these are live processes doing work,
   // not history, so the disclosure is about order rather than concealment.
-  const fleetAgents = shownAgents.filter((a) => a.enrolled);
-  const soloAgents = shownAgents.filter((a) => !a.enrolled);
+  const fleetAgents = rosterOrder(shownAgents.filter((a) => a.enrolled));
+  const soloAgents = rosterOrder(shownAgents.filter((a) => !a.enrolled));
   // Already dead, so revoking only tidies the list. Deliberately NOT "never used" — see
   // clearExpiredCredentials.
   const expiredCreds = liveCreds.filter(
