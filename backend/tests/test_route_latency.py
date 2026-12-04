@@ -7,8 +7,14 @@ Time-to-first-byte on the box (about 2,090 items): `/api/links` 15.8 s, `/api/me
 Two assertions per route, on a fixture the size the box was measured at (2,000 items, 2,000
 shards, 1,000 links):
 
-- **Wall clock under 2 s.** The acceptance bar, and a ceiling the pre-change code is many
-  times above, so it fails on the defect rather than on a loaded runner.
+- **Under 2 s of the server's own time.** The acceptance bar, and a ceiling the pre-change
+  code is many times above. Measured as the CPU time the test process spends answering
+  (`time.process_time`: the app runs in this process, on a TestClient thread), not as wall
+  clock. On the shared CI hosts (up to six jobs at once, each with four xdist workers and its
+  own Postgres) the wall clock of the same call read 3–25 s while it was 0.1–0.6 s here: what
+  it measured was the host, not the route (AGENTS.md: a load-sensitive red is a test defect;
+  the fix asserts a cost, never a bigger budget or a retry). The database's side of the cost
+  is the next bullet's statement count, which no load can move.
 - **Statement count flat in the data.** The same call on a fixture a quarter the size runs the
   same number of statements (within a small constant for rows whose presence changes which
   branch runs). A per-row lookup is what made these slow, and a count is the load-insensitive
@@ -132,11 +138,11 @@ def _call(client, auth, url: str):
     from app.db import engine
 
     with _Count(engine) as count:
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         r = client.get(url, headers=auth)
-        elapsed = time.perf_counter() - t0
+        cpu = time.process_time() - t0
     assert r.status_code == 200, r.text
-    return r.json(), count, elapsed
+    return r.json(), count, cpu
 
 
 def _population(route: str, body) -> int:
@@ -162,14 +168,14 @@ def test_the_read_is_bounded_and_answers_inside_the_budget(client, auth, route):
          nodes=N_NODES, seed_=11)
 
     little, few, _ = _call(client, auth, ROUTES[route].format(p=small))
-    body, many, elapsed = _call(client, auth, ROUTES[route].format(p=big))
+    body, many, cpu = _call(client, auth, ROUTES[route].format(p=big))
 
     assert _population(route, body) > _population(route, little) > 0, route
     # Flat in the data: four times the rows cost no more statements. Before GRPH-2212 these
     # were 5,004 (links), 2,365 (queues), 3,285 (stale), 173 (scored) and 1,347 (lessons) on
     # the big project — a statement or more per row.
     assert many.n <= few.n + 2, (route, few.n, many.n, Counter(many.sql) - Counter(few.sql))
-    assert elapsed < BUDGET_S, (route, round(elapsed, 2))
+    assert cpu < BUDGET_S, (route, round(cpu, 2))
 
 
 def test_triage_asks_the_pair_test_only_of_pairs_that_can_relate(client, auth, monkeypatch):
