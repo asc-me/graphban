@@ -24,6 +24,7 @@ import { LessonsView } from "@/features/lessons/LessonsView";
 import { HarnessView } from "@/features/harness/HarnessView";
 import { LiveView } from "@/features/live/LiveView";
 import { RunsView } from "@/features/runs/RunsView";
+import { RunDetailView } from "@/features/runs/RunDetail";
 import { MemoryReviewView } from "@/features/memory/MemoryReviewView";
 import { InviteAcceptPage } from "@/features/onboarding/InviteAcceptPage";
 import { PrdEditorView } from "@/features/prds/PrdEditorView";
@@ -94,6 +95,7 @@ const PROJECT_VIEWS: [string, React.ReactNode][] = [
   ["activity", <ActivityView />],
   ["live", <LiveView />],
   ["runs", <RunsView />],
+  ["runs/:runId", <RunDetailView />],
   ["memory", <MemoryReviewView />],
   ["lessons", <LessonsView />],
   ["lessons/:id", <LessonsView />],

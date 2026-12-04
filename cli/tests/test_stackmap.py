@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tomllib
 from pathlib import Path
@@ -1301,3 +1302,69 @@ def test_a_refusal_naming_more_than_coverage_is_not_retried(isolated, monkeypatc
     assert main(["--server", fake_server["url"], "--project", "demo",
                  "stack", "map", "--repo", str(repo)]) == EXIT_REFUSED
     assert len(fake_server["requests"]) == 1
+
+
+def test_go_workspace_modules_are_components_and_cite_their_files(tmp_path):
+    """GRPH-2193: every module go.work lists is a component named by its go.mod path."""
+    repo = tmp_path / "gows"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "go-workspace", repo)
+    _commit(repo)
+    record, _, coverage = stackmap.build_record(repo)
+    by_dir = {node["dir"]: node["id"] for node in record["components"]}
+    assert by_dir["worker"] == "github.com/acme/platform/worker"
+    assert by_dir["libs/shared"] == "github.com/acme/platform/shared"
+    assert by_dir["api"] == "api"  # compose named it first
+    shared = _node(record, "components", "github.com/acme/platform/shared")
+    assert shared["provenance"] == {"file": "libs/shared/go.mod", "rule": "manifest", "line": 1}
+    assert _node(record, "infrastructure", "db")["provenance"]["file"] == "compose.yml"
+    assert "go.work" in record["coverage"]["files_read"]
+    assert "go.work" not in record["coverage"]["produced_nothing"]
+    assert "go.work" not in coverage
+
+
+def test_go_work_use_directives_parse_single_and_block_forms():
+    """GRPH-2193: `use ./x`, a `use (...)` block, comments and quotes all name directories."""
+    text = ('go 1.22\n'
+            'use ./tools // codegen\n'
+            'use (\n'
+            '\t./api\n'
+            '\t"./worker"\n'
+            '\t// ./disabled\n'
+            ')\n'
+            'replace example.com/x => ./x\n')
+    assert stackmap._gowork_uses(text) == [("./tools", 2), ("./api", 4), ('./worker', 5)]
+
+
+def test_a_go_work_listing_no_mapped_module_produced_nothing(tmp_path):
+    """A go.work whose `use` targets have no go.mod declares nothing and says so."""
+    repo = tmp_path / "gows"
+    (repo / "ghost").mkdir(parents=True)
+    (repo / "go.work").write_text("go 1.22\nuse ./ghost\nuse ../outside\n", encoding="utf-8")
+    (repo / "ghost" / "main.go").write_text("package main\n", encoding="utf-8")
+    (repo / "web").mkdir()
+    (repo / "web" / "package.json").write_text('{"name": "web"}\n', encoding="utf-8")
+    _commit(repo)
+    record, _, _ = stackmap.build_record(repo)
+    assert [n["dir"] for n in record["components"]] == ["web"]
+    assert record["coverage"]["produced_nothing"] == ["go.work"]
+
+
+def test_test_fixture_manifests_are_not_components(tmp_path):
+    """A fixture repo under tests/ (a yarn workspace, a pom.xml) is test data, not a
+    deployable of the repo that carries it: no component, no unread row (GRPH-2185)."""
+    repo = tmp_path / "carrier"
+    repo.mkdir()
+    (repo / "app").mkdir()
+    (repo / "app" / "package.json").write_text('{"name": "app"}\n', encoding="utf-8")
+    fixture = repo / "cli" / "tests" / "fixtures" / "yarn"
+    (fixture / "packages" / "web").mkdir(parents=True)
+    (fixture / "package.json").write_text('{"name": "fx", "workspaces": ["packages/*"]}\n',
+                                          encoding="utf-8")
+    (fixture / "packages" / "web" / "package.json").write_text('{"name": "web"}\n',
+                                                               encoding="utf-8")
+    (fixture / "pom.xml").write_text("<project/>\n", encoding="utf-8")
+    _commit(repo)
+    record, _, coverage = stackmap.build_record(repo)
+    assert [n["dir"] for n in record["components"]] == ["app"]
+    assert "fixtures" not in canonical(record)
+    assert "fixtures" not in json.dumps(coverage)

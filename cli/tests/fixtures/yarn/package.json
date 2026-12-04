@@ -1,0 +1,5 @@
+{
+  "name": "yarn-fixture",
+  "private": true,
+  "workspaces": ["packages/*"]
+}

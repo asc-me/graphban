@@ -359,3 +359,81 @@ def test_go_edges_through_go_mod_and_language_tag(tmp_path):
         assert graph.nodes[p]["lang"] == "go"
     # the in-module import of a package that does not exist is counted; stdlib/uuid are not
     assert codemap.build(repo)["unresolved"] == {"cmd/app/main.go": 1}
+
+
+# --- GRPH-2203: Rust `mod` declarations and `use crate/self/super` paths --------------------
+
+_RUST_FIXTURE = Path(__file__).parent / "fixtures" / "rust"
+
+
+def _rust_repo(tmp_path: Path) -> Path:
+    files = {str(p.relative_to(_RUST_FIXTURE)): p.read_text()
+             for p in _RUST_FIXTURE.rglob("*") if p.is_file()}
+    return _commit(tmp_path, files)
+
+
+def test_rust_fixture_produces_exactly_the_in_repo_edges(tmp_path):
+    built = codemap.build(_rust_repo(tmp_path))
+    assert _edges(built) == {
+        ("src/main.rs", "src/config.rs"), ("src/main.rs", "src/net/mod.rs"),
+        ("src/main.rs", "src/util/mod.rs"),
+        ("src/config.rs", "src/util/strings.rs"), ("src/config.rs", "src/util/math.rs"),
+        ("src/net/mod.rs", "src/net/client.rs"), ("src/net/mod.rs", "src/config.rs"),
+        ("src/net/client.rs", "src/net/client/helpers.rs"), ("src/net/client.rs", "src/net/mod.rs"),
+        ("src/util/mod.rs", "src/util/strings.rs"), ("src/util/mod.rs", "src/util/math.rs"),
+    }
+    assert built["unresolved"] == {}  # serde, std, tokio: external, no edge and no error
+
+
+def test_rust_files_are_tagged_with_their_language(tmp_path):
+    built = codemap.build(_rust_repo(tmp_path))
+    assert codemap.node_for("src/main.rs", built["texts"]["src/main.rs"], False)["lang"] == "rust"
+
+
+def test_rust_missing_mod_file_is_counted_unresolved(tmp_path):
+    repo = _commit(tmp_path, {"Cargo.toml": "[package]\n", "src/lib.rs": "mod ghost;\nuse rand::Rng;\n"})
+    built = codemap.build(repo)
+    assert built["edges"] == [] and built["unresolved"] == {"src/lib.rs": 1}
+
+
+def _jvm_repo(tmp_path: Path) -> Path:
+    src = Path(__file__).parent / "fixtures" / "jvm"
+    for f in src.rglob("*"):
+        if f.is_file():
+            dst = tmp_path / f.relative_to(src)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(f.read_bytes())
+    _git(tmp_path, "init", "-b", "main")
+    _git(tmp_path, "config", "core.autocrlf", "false")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-m", "init")
+    return tmp_path
+
+
+def test_jvm_fixture_has_every_in_repo_edge_and_no_other(tmp_path):
+    graph = FakeGraph()
+    _run(_jvm_repo(tmp_path), graph)
+    j, k = "app/src/main/java/com/acme/", "app/src/main/kotlin/com/acme/"
+    assert {(s, d) for s, d, t in graph.edges if t == "imports"} == {
+        (j + "app/Main.java", j + "util/Strings.java"),   # static import and nested type
+        (j + "app/Main.java", k + "core/Service.kt"),     # `com.acme.core.*`, used by name
+        (k + "core/Service.kt", j + "util/Clock.java"),   # `as` alias
+        (k + "core/Service.kt", j + "util/Strings.java"), # `com.acme.util.*`, used by name
+        (k + "core/Extra.kt", k + "core/Util.kt"),        # top-level function and class
+        (k + "core/Extra.kt", j + "app/Main.java"),       # package comes from the declaration
+    }
+
+
+def test_jvm_files_carry_their_language(tmp_path):
+    graph = FakeGraph()
+    _run(_jvm_repo(tmp_path), graph)
+    langs = {p: n["lang"] for p, n in graph.nodes.items()}
+    assert langs["app/src/main/java/com/acme/app/Main.java"] == "java"
+    assert langs["app/src/main/kotlin/com/acme/core/Service.kt"] == "kotlin"
+
+
+def test_jvm_external_import_makes_no_edge_and_no_error(tmp_path):
+    built = codemap.build(_jvm_repo(tmp_path))
+    main = "app/src/main/java/com/acme/app/Main.java"
+    assert not any("org/other" in e["dst"] or "java/util" in e["dst"] for e in built["edges"])
+    assert main not in built["unresolved"]
