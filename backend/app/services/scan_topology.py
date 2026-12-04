@@ -29,6 +29,15 @@ _PYTHON_MANIFESTS = frozenset({
     "Pipfile",
 })
 
+#: The path a repo-root component's cells are keyed to (GRPH-2178). A scan recorded at
+#: "." covers the whole repo; `""` is not a path record_scan accepts.
+ROOT_PATH = "."
+
+
+def is_root(prefix: str) -> bool:
+    """Is this cell prefix the repository root?"""
+    return (prefix or "").strip().rstrip("/") in ("", ROOT_PATH)
+
 
 @dataclass(frozen=True)
 class ScanCell:
@@ -51,7 +60,7 @@ def _cell_path_from_dir(directory: str) -> tuple[str, bool]:
     if d == ".":
         d = ""
     if not d:
-        return "", False
+        return ROOT_PATH, False
     base = d.rsplit("/", 1)[-1]
     if base in _SECURITY_BASENAMES or base in _PYTHON_MANIFESTS:
         return d, True
@@ -66,10 +75,10 @@ def _is_source_dir(directory: str, *, is_file_cell: bool) -> bool:
 
 
 def _under(prefix: str, path: str) -> bool:
+    if is_root(prefix):
+        return True
     pref = prefix.rstrip("/")
     p = (path or "").strip().removeprefix("./")
-    if not pref:
-        return p == pref
     return p == pref or p.startswith(pref + "/")
 
 
@@ -106,10 +115,8 @@ def scan_cells(db: Session, project_id: str) -> tuple[dict[str, Any], list[ScanC
         directory = comp.get("dir")
         if directory is None:
             continue
+        # A repo-root directory component is keyed to ROOT_PATH, never dropped (GRPH-2178).
         path, is_file = _cell_path_from_dir(str(directory))
-        if not path and not is_file:
-            # Repo-root directory component — source cell uses the dir label, not "".
-            path = ""
         if is_file:
             if path in seen_paths:
                 continue
@@ -124,13 +131,10 @@ def scan_cells(db: Session, project_id: str) -> tuple[dict[str, Any], list[ScanC
             continue
         if not _is_source_dir(str(directory), is_file_cell=False):
             continue
-        # Directory cell: reject empty path (root deployable uses lockfile paths for security).
-        if not path:
-            continue
         if path in seen_paths:
             continue
         seen_paths.add(path)
-        cid = raw_id or path.rstrip("/")
+        cid = raw_id or ("root" if is_root(path) else path.rstrip("/"))
         cells.append(ScanCell(
             id=cid,
             path=path,
@@ -176,7 +180,7 @@ def scan_cells(db: Session, project_id: str) -> tuple[dict[str, Any], list[ScanC
             if directory is None:
                 continue
             path, is_file = _cell_path_from_dir(str(directory))
-            if is_file or not path:
+            if is_file:
                 continue
             raw_id = str(comp.get("id") or "").strip()
             has_nodes = any(
