@@ -24,7 +24,7 @@ function Select({ label, value, onChange, options }: {
         aria-label={label}
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        className="rounded border border-line bg-surface px-1.5 py-1 text-fg"
+        className="rounded border border-control bg-surface px-1.5 py-1 text-fg"
       >
         <option value="">All</option>
         {options.map((o) => <option key={o} value={o}>{o}</option>)}
@@ -96,7 +96,7 @@ export function RunsView() {
             </thead>
             <tbody>{data.runs.map((r) => <Row key={r.id} r={r} />)}</tbody>
           </table>
-          <p className="mt-2 text-[11px] text-faint">
+          <p className="mt-2 text-small text-faint">
             Agent call detail expires after {data.call_detail_retention_days} days: an older
             run&apos;s timeline reads &ldquo;call detail expired&rdquo;.
           </p>

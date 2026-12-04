@@ -64,7 +64,11 @@ def test_filters_by_outcome_scope_and_machine(client, db, auth, proj):
     _run(db, proj, "a", closed_days=0, outcome="drained")
     _run(db, proj, "b", closed_days=0, outcome="stalled", machine="m2", scope=("line", "L1"))
     assert [r["id"] for r in _get(client, auth, proj, outcome="stalled")["runs"]] == ["b"]
-    assert [r["id"] for r in _get(client, auth, proj, machine="m2")["runs"]] == ["b"]
+    filtered = _get(client, auth, proj, machine="m2")
+    assert [r["id"] for r in filtered["runs"]] == ["b"]
+    # Picking a filter does not strip the other choices from the options.
+    assert filtered["machines"] == ["m1", "m2"]
+    assert filtered["scopes"] == ["line:L1", "prd:GRPH-P1"]
     assert [r["id"] for r in _get(client, auth, proj, scope="prd:GRPH-P1")["runs"]] == ["a"]
 
 

@@ -200,6 +200,11 @@ def list_runs(db: Session, project_id: str, *, outcome: str | None = None,
     cutoff = _retention_cutoff(now)
     if cutoff is not None:
         stmt = stmt.where(or_(Run.closed_at.is_(None), Run.closed_at >= cutoff))
+    # The filter options come from the unfiltered (retained) ledger, so picking one machine
+    # or scope does not strip the others from the choices.
+    opts = db.execute(stmt.with_only_columns(Run.machine, Run.scope_kind, Run.scope_id)).all()
+    machines = sorted({m for m, _, _ in opts if m})
+    scopes = sorted({f"{k}:{i}" for _, k, i in opts if k and i})
     if machine:
         stmt = stmt.where(Run.machine == machine)
     if scope:
@@ -208,8 +213,6 @@ def list_runs(db: Session, project_id: str, *, outcome: str | None = None,
     rows = [report_row(db, r) for r in runs]
     if outcome:
         rows = [r for r in rows if r["outcome"] == outcome]
-    machines = sorted({r.machine for r in runs if r.machine})
-    scopes = sorted({f"{r.scope_kind}:{r.scope_id}" for r in runs if r.scope_kind and r.scope_id})
     return {"runs": rows[:max(1, limit)], "total": len(rows), "machines": machines,
             "scopes": scopes, "retention_days": retention_days(),
             "call_detail_retention_days": int(settings.agent_call_retention_days)}
