@@ -1,7 +1,8 @@
 /**
  * The floating docs trigger sat on the rules dock's pinned Save row (GRPH-1729): it is hidden
  * while a stage is open in the dock and back when the dock closes. The "?" shortcut still opens
- * the docs; the agent-rail hiding (GRPH-923) and the planner-route offset are unchanged.
+ * the docs; the agent-rail hiding (GRPH-923) is unchanged. The planner-route offset is gone
+ * (GRPH-2138): the trigger sits in one reserved corner on every route.
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -114,7 +115,7 @@ describe("docs bubble and the rules dock (GRPH-1729)", () => {
     expect(await screen.findByRole("dialog", { name: "Docs" })).toBeInTheDocument();
   });
 
-  it("agent rail still hides the trigger and planner routes keep the raised offset", () => {
+  it("agent rail still hides the trigger, and the trigger sits in one corner on every route", () => {
     const rail = render(
       <MemoryRouter initialEntries={["/tracker"]}>
         <DocsReader agentOpen />
@@ -127,13 +128,14 @@ describe("docs bubble and the rules dock (GRPH-1729)", () => {
         <DocsReader />
       </MemoryRouter>,
     );
-    expect(screen.getByLabelText(TRIGGER)).toHaveClass("bottom-24");
+    // One corner everywhere (GRPH-2138): the planner-route lift put it on the tracker's rows.
+    expect(screen.getByLabelText(TRIGGER)).toHaveStyle({ bottom: "24px" });
     planner.unmount();
     render(
       <MemoryRouter initialEntries={["/dashboard"]}>
         <DocsReader />
       </MemoryRouter>,
     );
-    expect(screen.getByLabelText(TRIGGER)).toHaveClass("bottom-6");
+    expect(screen.getByLabelText(TRIGGER)).toHaveStyle({ bottom: "24px" });
   });
 });

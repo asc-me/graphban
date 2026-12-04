@@ -2,11 +2,11 @@ import { BookMarked, ExternalLink, Info, ThumbsDown, ThumbsUp, X } from "lucide-
 import * as React from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
-import { cn } from "@/lib/cn";
 import { useInputModality } from "@/lib/input-modality";
 
 import { TOUR_NEEDS_PROJECT, requestGuide, requestTour } from "@/features/tour/replay";
 import { GLOBAL_SHORTCUTS, docFor } from "./content";
+import { DOCS_TRIGGER } from "./trigger";
 
 const OPEN_EVENT = "graphban:open-docs";
 
@@ -58,7 +58,6 @@ export function DocsReader({ agentOpen = false, hasProject = true }: { agentOpen
   const [thanks, setThanks] = React.useState(false);
   const { pathname } = useLocation();
   const heldHidden = React.useSyncExternalStore(subscribeTriggerHolds, triggerHidden, triggerHidden);
-  const plannerRoute = /\/(home|tracker|prds|memory|requests)(\/|$)/.test(pathname);
   const navigate = useNavigate();
   const doc = docFor(pathname);
   const liveModality = useInputModality();
@@ -132,17 +131,20 @@ export function DocsReader({ agentOpen = false, hasProject = true }: { agentOpen
     <>
       {/* Floating trigger — hover lift only on fine pointers. Hidden while the agent rail
           is open so the last shard card stays readable (GRPH-923), and while a surface holds it
-          hidden — the rules dock's Save row sits right under it (GRPH-1729). */}
+          hidden — the rules dock's Save row sits right under it (GRPH-1729), the item drawer
+          (GRPH-2138). It stacks below every dialog overlay (z-50), never above one, and sits in
+          the same corner on every page: the shell reserves that corner below the content. */}
       {!agentOpen && !heldHidden && (
       <button
         onClick={() => openDocs("pointer")}
         title="Docs for this page"
         aria-label="Open docs for this page"
-        className={cn(
-          "gb-pressable fixed right-6 z-[55] flex h-[50px] w-[50px] items-center justify-center rounded-full [@media(hover:hover)_and_(pointer:fine)]:transition-transform [@media(hover:hover)_and_(pointer:fine)]:hover:-translate-y-0.5",
-          plannerRoute ? "bottom-24" : "bottom-6",
-        )}
+        className="gb-pressable fixed z-40 flex items-center justify-center rounded-full [@media(hover:hover)_and_(pointer:fine)]:transition-transform [@media(hover:hover)_and_(pointer:fine)]:hover:-translate-y-0.5"
         style={{
+          right: DOCS_TRIGGER.inset,
+          bottom: DOCS_TRIGGER.inset,
+          width: DOCS_TRIGGER.size,
+          height: DOCS_TRIGGER.size,
           background: "linear-gradient(150deg,#c6f24e,#8fd12e)",
           border: "1px solid rgba(198,242,78,.4)",
           boxShadow: "0 8px 24px rgba(198,242,78,.22)",
