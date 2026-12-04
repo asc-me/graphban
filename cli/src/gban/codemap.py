@@ -571,11 +571,22 @@ def go_modules(texts: dict[str, str]) -> dict[str, str]:
     return mods
 
 
-def go_imports(path: str, text: str, mods: dict[str, str], known: set[str]) -> tuple[set[str], int]:
+def go_packages(known: set[str]) -> dict[str, frozenset[str]]:
+    """{package directory: its non-test .go files}. Built once per map so each import is a
+    dict lookup, not a scan of every known path."""
+    pkgs: dict[str, set[str]] = {}
+    for k in known:
+        if k.endswith(".go") and not k.endswith("_test.go"):
+            pkgs.setdefault(posixpath.dirname(k), set()).add(k)
+    return {d: frozenset(files) for d, files in pkgs.items()}
+
+
+def go_imports(path: str, text: str, mods: dict[str, str],
+               pkgs: dict[str, frozenset[str]]) -> tuple[set[str], int]:
     """(import targets, unresolved count). An import resolves through the module path of the
-    nearest go.mod: it edges to every non-test .go file in the package directory. An import
-    outside the module path is external and never counted; one inside it that names no
-    package directory here is counted unresolved."""
+    nearest go.mod: it edges to every non-test .go file in the package directory (`pkgs`, from
+    `go_packages`). An import outside the module path is external and never counted; one
+    inside it that names no package directory here is counted unresolved."""
     root = None
     d = posixpath.dirname(path)
     while True:
@@ -599,8 +610,7 @@ def go_imports(path: str, text: str, mods: dict[str, str], known: set[str]) -> t
             continue
         pkg = posixpath.normpath(posixpath.join(root, spec[len(prefix):].lstrip("/")))
         pkg = "" if pkg == "." else pkg
-        files = {k for k in known if k.endswith(".go") and not k.endswith("_test.go")
-                 and posixpath.dirname(k) == pkg}
+        files = pkgs.get(pkg)
         if files:
             found |= files
         else:
@@ -802,11 +812,13 @@ def dotnet_imports(path: str, text: str, index: dict[str, set[str]]) -> tuple[se
 def file_imports(path: str, text: str, roots: dict[str, str], known: set[str],
                  resolver: TsResolver, go_mods: dict[str, str] | None = None,
                  jvm: dict[str, str] | None = None,
-                 dotnet: dict[str, set[str]] | None = None) -> tuple[set[str], int]:
+                 dotnet: dict[str, set[str]] | None = None,
+                 go_pkgs: dict[str, frozenset[str]] | None = None) -> tuple[set[str], int]:
     """(import targets, unresolved count) for one file; ((), 0) for a file not parsed."""
     suffix = posixpath.splitext(path)[1].lower()
     if suffix == ".go":
-        return go_imports(path, text, go_mods or {}, known)
+        return go_imports(path, text, go_mods or {},
+                          go_packages(known) if go_pkgs is None else go_pkgs)
     if suffix == ".py":
         return python_imports(path, text, roots, known)
     if suffix == ".rs":
@@ -840,12 +852,14 @@ def build(repo: Path, rev: str = "HEAD") -> dict:
     roots = package_roots(sorted(known))
     resolver = TsResolver(known, {p: texts[p] for p in TsResolver.config_paths(known)})
     go_mods = go_modules(texts)
+    go_pkgs = go_packages(known)
     jvm = jvm_index(texts)
     dotnet = dotnet_index(texts)
     edges: list[dict] = []
     unresolved: dict[str, int] = {}
     for path, text in sorted(texts.items()):
-        dsts, missed = file_imports(path, text, roots, known, resolver, go_mods, jvm, dotnet)
+        dsts, missed = file_imports(path, text, roots, known, resolver, go_mods, jvm, dotnet,
+                                     go_pkgs)
         if missed:
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
@@ -1112,6 +1126,7 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict],
                        + [shas[p] for p in cfgs + gomods if sizes.get(shas[p], 0) <= MAX_BYTES])
     go_mods = go_modules({p: t for p in gomods if shas[p] in blobs
                           and (t := decode(blobs[shas[p]])) is not None})
+    go_pkgs = go_packages(known)
     resolver = TsResolver(known, {p: t for p in cfgs if shas[p] in blobs
                                   and (t := decode(blobs[shas[p]])) is not None})
     jvm: dict[str, str] = {}
@@ -1164,7 +1179,8 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict],
         nodes[path] = node
         if text is None:
             continue  # too large: its imports are not read
-        dsts, missed = file_imports(path, text, roots, known, resolver, go_mods, jvm, dotnet)
+        dsts, missed = file_imports(path, text, roots, known, resolver, go_mods, jvm, dotnet,
+                                     go_pkgs)
         if missed:
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
