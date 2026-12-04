@@ -4,6 +4,7 @@ import { Avatar } from "@/components/ui/avatar";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { TargetActivity } from "@/features/activity/TargetActivity";
 import { AssistantPanel } from "@/features/assistant/AssistantPanel";
+import { useHideDocsTrigger } from "@/features/docs/DocsReader";
 import { LinkedCode } from "@/features/code/LinkedCode";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { CHECK_COLOR, PR_STATE_COLOR } from "@/lib/meta";
@@ -32,6 +33,8 @@ export function ItemDetailPanel({
   const { data: detail } = useItem(item.id, open);
   const evidence = detail?.evidence ?? [];
   const updateItem = useUpdateItem();
+  // The floating docs trigger would sit on the composer and timestamps (GRPH-2138).
+  useHideDocsTrigger(open);
   const linked = shards.filter((s) => s.item_id === item.id);
   const setFidelity = (f: Fidelity) => updateItem.mutate({ id: item.id, body: { fidelity: f } });
   const setReach = (r: Reach) => updateItem.mutate({ id: item.id, body: { reach: r } });
