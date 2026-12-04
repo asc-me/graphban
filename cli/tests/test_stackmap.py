@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tomllib
 from pathlib import Path
@@ -1301,3 +1302,19 @@ def test_a_refusal_naming_more_than_coverage_is_not_retried(isolated, monkeypatc
     assert main(["--server", fake_server["url"], "--project", "demo",
                  "stack", "map", "--repo", str(repo)]) == EXIT_REFUSED
     assert len(fake_server["requests"]) == 1
+
+
+def test_go_workspace_modules_are_components_and_cite_their_files(tmp_path):
+    """GRPH-2193: every module go.work lists is a component named by its go.mod path."""
+    repo = tmp_path / "gows"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "go-workspace", repo)
+    _commit(repo)
+    record, _, coverage = stackmap.build_record(repo)
+    by_dir = {node["dir"]: node["id"] for node in record["components"]}
+    assert by_dir["worker"] == "github.com/acme/platform/worker"
+    assert by_dir["libs/shared"] == "github.com/acme/platform/shared"
+    assert by_dir["api"] == "api"  # compose named it first
+    shared = _node(record, "components", "github.com/acme/platform/shared")
+    assert shared["provenance"] == {"file": "libs/shared/go.mod", "rule": "manifest", "line": 1}
+    assert _node(record, "infrastructure", "db")["provenance"]["file"] == "compose.yml"
+    assert "go.work" not in str(getattr(coverage, "unread", ""))

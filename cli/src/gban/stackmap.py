@@ -911,6 +911,50 @@ def _is_named_manifest(path: Path) -> bool:
     return False
 
 
+def _gowork_uses(text: str) -> list[tuple[str, int]]:
+    """`(directory, line)` for each `use` directive of a go.work, single or block form."""
+    out: list[tuple[str, int]] = []
+    in_block = False
+    for number, raw in enumerate(text.splitlines(), start=1):
+        line = raw.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if in_block:
+            if line == ")":
+                in_block = False
+                continue
+            target = line
+        elif line.startswith("use") and line[3:].strip() == "(":
+            in_block = True
+            continue
+        elif line.startswith("use") and line[3:4] in (" ", "\t"):
+            target = line[3:].strip()
+        else:
+            continue
+        target = target.strip().strip('"').strip("`").strip()
+        if target:
+            out.append((target, number))
+    return out
+
+
+def _declare_gowork(builder: _Builder, path: Path) -> None:
+    """Each module a go.work lists is a component, named by its go.mod module path."""
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    for target, _line in _gowork_uses(text):
+        directory = _inside(builder.repo, path, target)
+        if directory is None or directory in builder.by_dir:
+            continue
+        gomod = builder.repo / directory / "go.mod" if directory else builder.repo / "go.mod"
+        mod_text = _read_text(gomod)
+        name = _gomod_module(mod_text) if mod_text is not None else None
+        if name:
+            builder.add_component(name, directory, name, _provenance(
+                _rel(gomod, builder.repo), "manifest", _line_of(mod_text, name)))
+
+
 def _is_deploy(path: Path) -> bool:
     return path.name.lower() in _DEPLOY
 
@@ -2113,6 +2157,7 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
         dockerfiles: list[Path] = []
         named: list[Path] = []
         manifests: list[Path] = []
+        goworks: list[Path] = []
         templates: list[Path] = []
         deploys: list[Path] = []
         sources: list[Path] = []
@@ -2133,6 +2178,9 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             elif _is_manifest(path):
                 builder.files_read.append(rel)
                 manifests.append(path)
+            elif path.name.lower() == "go.work":
+                builder.files_read.append(rel)
+                goworks.append(path)
             elif path.name == ".env.example":
                 builder.files_read.append(rel)
                 templates.append(path)
@@ -2151,6 +2199,8 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             _walk_compose(builder, path)
         for path in named:
             _declare_manifest_component(builder, path)
+        for path in goworks:
+            _declare_gowork(builder, path)
         for path in dockerfiles:
             _walk_dockerfile(builder, path)
         for path in manifests:
