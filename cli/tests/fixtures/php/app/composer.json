@@ -1,0 +1,9 @@
+{
+  "name": "acme/web",
+  "require": {
+    "php": "^8.2",
+    "ext-json": "*",
+    "laravel/framework": "^11.0",
+    "predis/predis": "^2.0"
+  }
+}

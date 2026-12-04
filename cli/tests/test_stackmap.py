@@ -1171,7 +1171,6 @@ _UNSUPPORTED_FIXTURE = {
     "java/pom.xml": "<project><artifactId>svc</artifactId></project>\n",
     "gradle/build.gradle": "plugins { id 'java' }\n",
     "gradlekts/build.gradle.kts": "plugins { java }\n",
-    "php/composer.json": '{"name": "acme/php", "require": {"stripe/stripe-php": "^10"}}\n',
     "dotnet/Api.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
     "legacy/setup.py": "from setuptools import setup\nsetup(name='legacy')\n",
     "pipenv/Pipfile": "[packages]\nrequests = '*'\n",
@@ -1191,6 +1190,9 @@ def _unsupported_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "web").mkdir(parents=True)
     (repo / "web" / "package.json").write_text('{"name": "web"}\n')
+    (repo / "php").mkdir()
+    (repo / "php" / "composer.json").write_text(
+        '{"name": "acme/php", "require": {"stripe/stripe-php": "^10"}}\n')
     for rel, text in _UNSUPPORTED_FIXTURE.items():
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text)
@@ -1207,12 +1209,13 @@ def test_recognised_but_unsupported_files_are_unread_with_a_reason(tmp_path):
     record, _warnings, line = stackmap.build_record(repo)
     unread = {entry["path"]: entry["reason"] for entry in record["coverage"]["unread"]}
     assert set(unread) == set(_UNSUPPORTED_FIXTURE)
+    assert "php/composer.json" not in unread  # Composer is parsed (GRPH-2195)
     assert all(reason for reason in unread.values())
     assert "Kubernetes" in unread["k8s/deploy.yaml"]
     assert "Terraform" in unread["infra/main.tf"]
     assert ".env.example" in unread[".env.sample"]
     # The files a parser did read are not unread, and the stderr line names each unread.
-    assert record["coverage"]["files_read"] == ["web/package.json"]
+    assert record["coverage"]["files_read"] == ["php/composer.json", "web/package.json"]
     assert f"{len(_UNSUPPORTED_FIXTURE)} unread" in line
     for rel in _UNSUPPORTED_FIXTURE:
         assert f"unread {rel}: " in line
@@ -1368,3 +1371,26 @@ def test_test_fixture_manifests_are_not_components(tmp_path):
     assert [n["dir"] for n in record["components"]] == ["app"]
     assert "fixtures" not in canonical(record)
     assert "fixtures" not in json.dumps(coverage)
+
+
+def test_composer_manifests_are_components_named_by_name_field(tmp_path):
+    """GRPH-2195: each composer.json is a component named by its `name`, citing the file."""
+    repo = tmp_path / "php"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "php", repo)
+    _commit(repo)
+    record, _, coverage = stackmap.build_record(repo)
+    web = _node(record, "components", "acme/web")
+    assert web["dir"] == "app"
+    assert web["provenance"] == {"file": "app/composer.json", "rule": "manifest", "line": 2}
+    worker = _node(record, "components", "acme/worker")
+    assert worker["provenance"]["file"] == "worker/composer.json"
+    assert _node(record, "infrastructure", "db")["provenance"]["file"] == "compose.yml"
+    assert "app/composer.json" in record["coverage"]["files_read"]
+    assert "app/composer.json" not in record["coverage"]["unread"]
+    assert "composer.json" not in coverage
+
+
+def test_composer_packages_skip_php_and_extensions():
+    text = '{"require": {"php": "^8", "ext-json": "*", "a/b": "1"}, "require-dev": {"c/d": "2"}}'
+    names = [n for n, _ in stackmap.packages_in(Path("composer.json"), text)]
+    assert names == ["a/b", "c/d"]

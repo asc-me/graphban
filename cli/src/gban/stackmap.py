@@ -687,7 +687,8 @@ def _is_dockerfile(path: Path) -> bool:
 
 def _is_manifest(path: Path) -> bool:
     name = path.name.lower()
-    if name in ("package.json", "pyproject.toml", "go.mod", "cargo.toml", "gemfile"):
+    if name in ("package.json", "pyproject.toml", "go.mod", "cargo.toml", "gemfile",
+                "composer.json"):
         return True
     return name.startswith("requirements") and name.endswith(".txt")
 
@@ -731,6 +732,8 @@ def packages_in(path: Path, text: str) -> list[tuple[str, int]]:
         return _packages_gomod(text)
     if name == "gemfile":
         return _packages_gemfile(text)
+    if name == "composer.json":
+        return _packages_composer(text)
     if name.startswith("requirements") and name.endswith(".txt"):
         return _packages_requirements(text)
     return []
@@ -746,6 +749,24 @@ def _packages_requirements(text: str) -> list[tuple[str, int]]:
         if pkg:
             out.append((pkg, lineno))
     return out
+
+
+def _packages_composer(text: str) -> list[tuple[str, int]]:
+    """Composer `require` / `require-dev` package names; `php` and `ext-*` are not packages."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    names: list[str] = []
+    for key in ("require", "require-dev"):
+        block = data.get(key)
+        if isinstance(block, dict):
+            names.extend(str(n) for n in block
+                         if str(n).lower() != "php"
+                         and not str(n).lower().startswith(("ext-", "lib-")))
+    return [(name, _line_of(text, name)) for name in names]
 
 
 def _packages_json(text: str) -> list[tuple[str, int]]:
@@ -905,7 +926,7 @@ def _is_named_manifest(path: Path) -> bool:
     name = path.name.lower()
     if name in ("package.json", "cargo.toml"):
         return True
-    if name in ("pyproject.toml", "go.mod"):
+    if name in ("pyproject.toml", "go.mod", "composer.json"):
         text = _read_text(path)
         return text is not None and _manifest_name(path, text) is not None
     return False
@@ -974,7 +995,6 @@ _UNSUPPORTED_NAMES = {
     "build.gradle.kts": "Gradle build file: not parsed",
     "settings.gradle": "Gradle build file: not parsed",
     "settings.gradle.kts": "Gradle build file: not parsed",
-    "composer.json": "Composer manifest: not parsed",
     "setup.py": "setup.py: not parsed",
     "setup.cfg": "setup.cfg: not parsed",
     "pipfile": "Pipfile: not parsed",
@@ -1036,7 +1056,7 @@ def _manifest_name(path: Path, text: str) -> str | None:
                     if got:
                         return got
             return None
-        if name == "package.json":
+        if name in ("package.json", "composer.json"):
             data = json.loads(text)
             if isinstance(data, dict) and isinstance(data.get("name"), str):
                 got = data["name"].strip()
