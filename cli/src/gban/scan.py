@@ -364,6 +364,12 @@ SCANNERS = (
             "osv-scanner", (0, 1), parse_osv_scanner),
     Scanner("semgrep", "security", "jvm", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
             "semgrep", (0, ), parse_semgrep),
+    # Rust (Cargo.lock): osv-scanner reads the lockfile, nothing runs cargo. semgrep covers Rust only
+    # where its community rules do. Dead code (cargo-udeps) needs a build, so it stays a named gap.
+    Scanner("osv-scanner", "security", "rust", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "rust", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
+            "semgrep", (0, ), parse_semgrep),
     Scanner("vulture", "deadcode", "python", ("vulture", ".", "--min-confidence", "80"),
             "vulture", (0, 3), parse_vulture),
     Scanner("knip", "deadcode", "js", ("knip", "--reporter", "json"), "knip", (0, 1), parse_knip),
@@ -384,9 +390,11 @@ SCANNERS = (
     Scanner("staticcheck", "deadcode", "go", ("staticcheck", "-f", "json", "-checks", "U1000", "./..."),
             "staticcheck", (0, 1), parse_staticcheck),
     Scanner("complexity", "refactor", "go", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "rust", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
 )
 
 JVM_DEP_FILES = ("gradle.lockfile", "pom.xml")
+RUST_MARKERS = ("Cargo.lock", "Cargo.toml")
 
 
 def component_kinds(root: Path, path: str) -> set[str]:
@@ -415,6 +423,8 @@ def component_kinds(root: Path, path: str) -> set[str]:
             kinds.add("gosum")
     if any((comp / f).is_file() for f in JVM_DEP_FILES):
         kinds.add("jvm")
+    if any((comp / f).is_file() for f in RUST_MARKERS):
+        kinds.add("rust")
     return kinds
 
 
@@ -455,8 +465,10 @@ ECOSYSTEM_COVERAGE: dict[str, dict[str, frozenset[str]]] = {
            "refactor": frozenset({"go"})},
     # Java/Kotlin: dead code has no tool, so it stays a named gap.
     "java": {"security": frozenset({"jvm"}), "deadcode": frozenset(), "refactor": frozenset({"jvm"})},
+    # Rust: cargo-udeps needs a build, so dead code stays a named gap.
+    "rust": {"security": frozenset({"rust"}), "deadcode": frozenset(), "refactor": frozenset({"rust"})},
     **{eco: {"security": frozenset(), "deadcode": frozenset(), "refactor": frozenset()}
-       for eco in ("rust", "ruby", "php", "dotnet")},
+       for eco in ("ruby", "php", "dotnet")},
 }
 
 GAP_PREFIX = "ecosystem-gap-"
@@ -559,16 +571,32 @@ def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
 
 def osv_lockfiles(comp: Path) -> list[Path]:
     """Every lockfile the component's one osv-scanner run reads: its yarn.lock (a JS component's own,
-    else the nearest workspace root's), its gradle.lockfile / pom.xml and its go.sum."""
+    else the nearest workspace root's), its gradle.lockfile / pom.xml, its Cargo.lock (a crate's
+    own, else its Cargo workspace root's) and its go.sum."""
     files: list[Path] = []
     if (comp / "package.json").exists():
         lock = next((p / "yarn.lock" for p in (comp, *comp.parents) if (p / "yarn.lock").is_file()), None)
         if lock is not None:
             files.append(lock)
     files += [comp / f for f in JVM_DEP_FILES if (comp / f).is_file()]
+    if any((comp / f).is_file() for f in RUST_MARKERS):
+        lock = cargo_lock(comp)
+        if lock is not None:
+            files.append(lock)
     if (comp / "go.mod").is_file() and (comp / "go.sum").is_file():
         files.append(comp / "go.sum")
     return files
+
+
+def cargo_lock(comp: Path) -> Path | None:
+    """The crate's Cargo.lock: its own, else the nearest Cargo workspace root's (a member crate has
+    none of its own). The walk stops at the repo root, so a lockfile outside the repo is never read."""
+    for p in (comp, *comp.parents):
+        if (p / "Cargo.lock").is_file():
+            return p / "Cargo.lock"
+        if (p / ".git").exists():
+            return None
+    return None
 
 
 UV_EXPORT_PLACEHOLDER = "<uv.lock export>"
