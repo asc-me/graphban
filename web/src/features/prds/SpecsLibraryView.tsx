@@ -18,9 +18,30 @@ import { rowSyncMeta, SyncStoragePanel } from "./SyncStoragePanel";
 /**
  * Specs library (GRPH-1318 / GRPH-P66). One list of the project's PRDs, its preamble, and
  * the design set's constraints and screen prompts. The text filter narrows that loaded
- * list by id and title. Selecting a row stays on this page and opens the detail beside it.
- * Open leaves for the reader. A conflict row's only Open is Open conflict.
+ * list by id and title. Selecting a row stays on this page, marks the row selected, and
+ * opens the detail beside it. Open leaves for the reader; a PRD row carries its own Open,
+ * so reading a spec is one click. A conflict row's only Open is Open conflict.
+ *
+ * GRPH-2156: the PRD list has a header row and a named sort. The server lists PRDs by last
+ * update, newest first (`prds.list_prds`), and that is the default order, said in the header.
+ * One hash shows when the baseline equals the live body; both, marked changed, when they differ.
  */
+
+/** The selected row's highlight. Shared by every row so the panel's subject is never in doubt. */
+const SELECTED_ROW = "border-accent bg-surface-3 ring-1 ring-accent";
+
+type PrdSort = "updated" | "id";
+
+const SORT_LABEL: Record<PrdSort, string> = {
+  updated: "Last updated, newest first",
+  id: "ID, ascending",
+};
+
+function sortPrds(rows: SpecLibraryPrd[], sort: PrdSort): SpecLibraryPrd[] {
+  // "updated" is the server's order (updated_at desc); only id re-sorts.
+  if (sort === "updated") return rows;
+  return [...rows].sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
+}
 
 type Selection =
   | { kind: "preamble" }
@@ -100,6 +121,7 @@ export function SpecsLibraryView() {
   const navigate = useNavigate();
   const [filter, setFilter] = React.useState("");
   const [selected, setSelected] = React.useState<Selection | null>(null);
+  const [sort, setSort] = React.useState<PrdSort>("updated");
   const data = lib.data;
 
   function openConflict(id: string) {
@@ -134,6 +156,8 @@ export function SpecsLibraryView() {
         filter={filter}
         selected={selected}
         onSelect={setSelected}
+        sort={sort}
+        onSort={setSort}
         onOpenConflict={openConflict}
       />
     );
@@ -187,18 +211,22 @@ function LibraryBody({
   filter,
   selected,
   onSelect,
+  sort,
+  onSort,
   onOpenConflict,
 }: {
   data: SpecLibrary;
   filter: string;
   selected: Selection | null;
   onSelect: (s: Selection) => void;
+  sort: PrdSort;
+  onSort: (s: PrdSort) => void;
   onOpenConflict: (id: string) => void;
 }) {
   const q = filter.trim();
   const preambleHit = data.preamble != null && hit(q, data.preamble.title, [data.preamble.id]);
   const showPreambleAbsence = data.preamble == null && !q;
-  const prds = data.prds.filter((p) => hit(q, p.title, [p.id]));
+  const prds = sortPrds(data.prds.filter((p) => hit(q, p.title, [p.id])), sort);
   const constraints = data.documents.filter(
     (d) => d.kind === "constraints" && hit(q, d.title, [d.set_id, d.prd_id]),
   );
@@ -233,13 +261,18 @@ function LibraryBody({
         )}
         {prds.length > 0 && (
           <Group heading="PRDs">
-            <ul className="space-y-1.5">
+            <div role="grid" aria-label="PRDs" aria-rowcount={prds.length + 1} className="space-y-1.5">
+              <PrdHeader sort={sort} onSort={onSort} />
               {prds.map((p) => (
-                <li key={p.id}>
-                  <PrdRow prd={p} pressed={selected?.kind === "prd" && selected.id === p.id} onSelect={() => onSelect({ kind: "prd", id: p.id })} />
-                </li>
+                <PrdRow
+                  key={p.id}
+                  prd={p}
+                  selected={selected?.kind === "prd" && selected.id === p.id}
+                  onSelect={() => onSelect({ kind: "prd", id: p.id })}
+                  onOpenConflict={onOpenConflict}
+                />
               ))}
-            </ul>
+            </div>
           </Group>
         )}
         {(data.remote_prds ?? []).length > 0 && (
@@ -327,7 +360,7 @@ function RowButton({
       onClick={onClick}
       className={cn(
         "flex w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-[12px] border px-3 py-2 text-left",
-        pressed ? "border-control-hover bg-surface-3" : "border-control bg-surface-2 hover:border-control-hover",
+        pressed ? SELECTED_ROW : "border-control bg-surface-2 hover:border-control-hover",
       )}
     >
       {children}
@@ -343,29 +376,148 @@ function Title({ children }: { children: React.ReactNode }) {
   return <span className="min-w-0 flex-1 truncate text-[13.5px] text-fg-2">{children}</span>;
 }
 
-function PrdRow({ prd, pressed, onSelect }: { prd: SpecLibraryPrd; pressed: boolean; onSelect: () => void }) {
-  const meta = prdStatusMeta(prd.status);
-  const sync = rowSyncMeta(prd.sync_state);
+/** The PRD columns, shared by the header and every row so they line up. */
+const PRD_COLS =
+  "grid grid-cols-[5.5rem_minmax(0,1fr)_3.5rem_minmax(9rem,auto)_5.5rem_6.5rem_3.5rem] items-center gap-x-3";
+
+function PrdHeader({ sort, onSort }: { sort: PrdSort; onSort: (s: PrdSort) => void }) {
+  const next: PrdSort = sort === "updated" ? "id" : "updated";
   return (
-    <RowButton testId={`spec-row-prd-${prd.id}`} pressed={pressed} onClick={onSelect}>
-      <Id title={prd.id} />
-      <Title>{prd.title}</Title>
-      <span className="font-mono text-[10px] text-muted-2">{prd.version}</span>
-      {prd.baseline_hash ? (
-        <HashChip label="baseline" hash={prd.baseline_hash} />
-      ) : (
+    <div
+      role="row"
+      data-testid="prd-header"
+      className={cn(PRD_COLS, "px-3 pb-0.5 font-mono text-[10px] uppercase tracking-wide text-faint")}
+    >
+      <span role="columnheader" aria-sort={sort === "id" ? "ascending" : "none"}>
+        ID
+      </span>
+      <span role="columnheader" className="flex items-center gap-2 normal-case tracking-normal">
+        <span className="uppercase tracking-wide">Title</span>
+        <button
+          type="button"
+          data-testid="prd-sort"
+          aria-label={`Sorted by ${SORT_LABEL[sort]}. Sort by ${SORT_LABEL[next]}`}
+          onClick={() => onSort(next)}
+          className="rounded px-1 text-muted hover:text-fg-2"
+        >
+          Sorted by {SORT_LABEL[sort]} {sort === "updated" ? "\u2193" : "\u2191"}
+        </button>
+      </span>
+      <span role="columnheader">Ver</span>
+      <span role="columnheader">Hash</span>
+      <span role="columnheader">Status</span>
+      <span role="columnheader">Sync</span>
+      <span role="columnheader">
+        <span className="sr-only">Open</span>
+      </span>
+    </div>
+  );
+}
+
+/** One hash when the baseline is the live body; both, marked changed, when they differ. */
+function PrdHashes({ prd }: { prd: SpecLibraryPrd }) {
+  if (!prd.baseline_hash) {
+    return (
+      <span className="flex flex-wrap items-center gap-x-2">
+        <HashChip label="live" hash={prd.content_hash} />
         <span data-testid="no-baseline" className="font-mono text-[10.5px] text-faint">
           no baseline
         </span>
-      )}
+      </span>
+    );
+  }
+  if (prd.baseline_hash === prd.content_hash) {
+    return <HashChip label="baseline" hash={prd.baseline_hash} />;
+  }
+  return (
+    <span className="flex flex-wrap items-center gap-x-2">
+      <HashChip label="baseline" hash={prd.baseline_hash} />
       <HashChip label="live" hash={prd.content_hash} />
-      <span className="font-mono text-[10px] uppercase tracking-wide" style={{ color: meta.color }}>
+      <span data-testid="hash-changed" className="font-mono text-[10px] uppercase tracking-wide text-st-review">
+        changed
+      </span>
+    </span>
+  );
+}
+
+function PrdRow({
+  prd,
+  selected,
+  onSelect,
+  onOpenConflict,
+}: {
+  prd: SpecLibraryPrd;
+  selected: boolean;
+  onSelect: () => void;
+  onOpenConflict: (id: string) => void;
+}) {
+  const meta = prdStatusMeta(prd.status);
+  const sync = rowSyncMeta(prd.sync_state);
+  const conflict = prd.sync_state === "conflict";
+  return (
+    <div
+      role="row"
+      tabIndex={0}
+      data-testid={`spec-row-prd-${prd.id}`}
+      aria-selected={selected}
+      onClick={onSelect}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onSelect();
+        }
+      }}
+      className={cn(
+        PRD_COLS,
+        "cursor-pointer rounded-[12px] border px-3 py-2 text-left",
+        selected ? SELECTED_ROW : "border-control bg-surface-2 hover:border-control-hover",
+      )}
+    >
+      <span role="gridcell">
+        <Id title={prd.id} />
+      </span>
+      <span role="gridcell" className="min-w-0 truncate text-[13.5px] text-fg-2">
+        {prd.title}
+      </span>
+      <span role="gridcell" className="font-mono text-[10px] text-muted-2">
+        {prd.version}
+      </span>
+      <span role="gridcell">
+        <PrdHashes prd={prd} />
+      </span>
+      <span role="gridcell" className="font-mono text-[10px] uppercase tracking-wide" style={{ color: meta.color }}>
         {meta.label}
       </span>
-      <span data-testid={`row-sync-${prd.id}`} className={"font-mono text-[10px] " + sync.className}>
+      <span role="gridcell" data-testid={`row-sync-${prd.id}`} className={"font-mono text-[10px] " + sync.className}>
         {sync.label}
       </span>
-    </RowButton>
+      <span role="gridcell" className="text-right">
+        {conflict ? (
+          <button
+            type="button"
+            data-testid={`spec-row-open-${prd.id}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenConflict(prd.id);
+            }}
+            className="font-mono text-small text-danger underline-offset-2 hover:underline"
+          >
+            Conflict
+          </button>
+        ) : (
+          <Link
+            to={`/prds/${prd.id}`}
+            data-testid={`spec-row-open-${prd.id}`}
+            aria-label={`Open ${prd.id}`}
+            onClick={(e) => e.stopPropagation()}
+            className="font-mono text-small text-accent underline-offset-2 hover:underline"
+          >
+            Open
+          </Link>
+        )}
+      </span>
+    </div>
   );
 }
 
