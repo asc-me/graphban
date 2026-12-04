@@ -12,6 +12,7 @@ from app.services import prds as prds_svc
 from app.services import suggestions as S
 from app.services import threads as T
 from app.services.links import Caller
+from tests.prd_approve import ensure_acceptance
 
 
 @pytest.fixture()
@@ -112,6 +113,7 @@ def _approve(db, prd):
     window = prds_svc.grill_window(db, prd.id)
     prior = prds_svc.grill_history(db, prd.id, since=window)
     prds_svc.record_grill_turns(db, prd.id, prior + [{"role": "user", "text": "Answer."}])
+    ensure_acceptance(db, prd)
     for name in prds_svc.DIMENSIONS:
         prds_svc.set_dimension(db, prd.id, name, "resolved")
     prds_svc.sync_status(db, prd)

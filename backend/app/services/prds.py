@@ -627,7 +627,7 @@ def grill_questions(db: Session, prd_id: str) -> tuple[str, bool]:
     resolved = platform_svc.resolve_role(db, prd.project_id, "grill.converse")
     if resolved.provider_id == "stub":
         return _stub_grill(db, prd), False
-    return chat_with_retry(
+    text, retried = chat_with_retry(
         resolved.chat,
         provider=resolved.provider_id,
         model=getattr(resolved.chat, "model", ""),
@@ -635,6 +635,11 @@ def grill_questions(db: Session, prd_id: str) -> tuple[str, bool]:
         context=grill_context(prd, history),
         question=_grill_question(history),
     )
+    # The model reads the body and may not notice what decompose cannot read (GRPH-2219).
+    acceptance = acceptance_outstanding(db, prd)
+    if acceptance and ACCEPTANCE_QUESTION not in (text or ""):
+        text = f"{(text or '').rstrip()}\n\n- {acceptance}\n"
+    return text, retried
 
 
 # ---- server-owned grill state (AL-296 / PRD-15 D4) ---------------------------------
@@ -1028,6 +1033,11 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
         )
     ) or 0
     open_questions = unanswered_round_questions(db, prd_id)
+    acceptance = acceptance_outstanding(db, db.get(Prd, prd_id))
+    if acceptance:
+        # Structural, not a round question (GRPH-2219): no answer reaches it. Only a body
+        # with an acceptance list does. A round that already asked it is not listed twice.
+        open_questions = [q for q in open_questions if q != ACCEPTANCE_QUESTION] + [acceptance]
     return {
         "dimensions": dimensions,
         "outstanding": outstanding,
@@ -1044,6 +1054,77 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
         "graded": graded,
         "ungraded_reason": ungraded_reason,
     }
+
+
+# ---- the acceptance list (GRPH-2219) --------------------------------------------------
+# Found on GRPH-P112: acceptance was written inline in each section as "Acceptance: ..."
+# prose, with no `## Acceptance` section. The grill completed and froze v1.0, and then
+# nothing could add one: `update_prd(section=...)` edits only an existing section, a
+# whole-body replace is refused on an approved PRD, and a rebaseline cannot add sections.
+# `decompose_prd` filed every section as `no_acceptance`. So the grill holds HERE, while
+# the body can still be edited, until it carries acceptance decompose can read.
+
+#: The one question. Fixed text, so a round that asked it is recognised as having asked it.
+ACCEPTANCE_QUESTION = (
+    "What is this PRD's acceptance list (an `## Acceptance` section with one list item "
+    "per clause, each naming the section it accepts)?"
+)
+_INLINE_ACCEPTANCE = re.compile(
+    r"^[\s>*_\-+]*(?:\d+[.)]\s*)?[*_]*(?:acceptance(?:\s+criteria)?|done\s+criteria)[*_]*\s*:",
+    re.IGNORECASE,
+)
+
+
+def inline_acceptance_sections(body: str) -> list[str]:
+    """Sections (other than an acceptance section) carrying an inline "Acceptance:" line."""
+    return [
+        title for title, text in section_bodies(body or "").items()
+        if _section_key(title) not in _ACCEPTANCE_SECTION_KEYS
+        and any(_INLINE_ACCEPTANCE.match(line) for line in (text or "").splitlines())
+    ]
+
+
+def missing_acceptance(body: str) -> str:
+    """The outstanding acceptance question for this body, or "" when nothing is missing.
+
+    Missing means the body has implementable sections and decompose can read no
+    acceptance clause for any of them: none in an acceptance section (`acceptance_clauses`;
+    walk clauses are not build acceptance) and no inline list in a section of its own
+    (`parse_acceptance`, which decompose also files). A body with nothing to build —
+    framing only, or a template's empty placeholders — has nothing to accept.
+    """
+    from app.services.fleet import parse_acceptance
+
+    body = body or ""
+    implementable = [
+        text for title, text in section_bodies(body).items()
+        if _section_key(title) not in _ACCEPTANCE_SECTION_KEYS
+        and is_implementable_section(title, text) and not section_is_empty(text)
+    ]
+    if not implementable:
+        return ""
+    if any(not is_walk_clause(clause) for clause, _group in acceptance_clauses(body)):
+        return ""
+    if any(parse_acceptance(text)[0] for text in implementable):
+        return ""
+    inline = inline_acceptance_sections(body)
+    if not inline:
+        return ACCEPTANCE_QUESTION
+    named = ", ".join(f"**{t.replace('?', '')}**" for t in inline)
+    return (f"{ACCEPTANCE_QUESTION} Inline \"Acceptance:\" lines found in {named} "
+            "are not read by decompose; move them into that list.")
+
+
+def acceptance_outstanding(db: Session, prd: Prd | None) -> str:
+    """`missing_acceptance` for the grill that would first approve this PRD, else "".
+
+    Only the first grill holds on it. A rebaseline cannot add a section (GRPH-318), so a
+    PRD approved without an acceptance list would otherwise be one no rebaseline could
+    ever complete — the dead end this rule exists to prevent, moved one step later.
+    """
+    if prd is None or baseline_of(db, prd.id) is not None:
+        return ""
+    return missing_acceptance(prd.body)
 
 
 # ---- concluding the grill (AL-298 / PRD-15 D2) ---------------------------------------
@@ -3976,6 +4057,10 @@ _PROSE_SECTIONS = {
     # value is being trusted about absence. Matched narrowly: a section called plain
     # "Decisions" may well be design decisions that do need building.
     "decisionsfromgrilling",
+    # The acceptance list itself (GRPH-2219). It says how the other sections are judged,
+    # and decompose routes its clauses onto them (GRPH-1688); read as work it was a gap
+    # no item could close, and a section `close_prd` demanded a disposition for.
+    "acceptance", "acceptancecriteria", "donecriteria",
 }
 # A heading that joins two or more of these keys with "and" or "&" is framing even
 # when the concatenated key is not listed. "Goals and non-goals" keys to

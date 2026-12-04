@@ -196,6 +196,7 @@
 "tests/test_grill_evidence_window.py": 0.64,
 "tests/test_grill_goes_nowhere.py": 0.56,
 "tests/test_grill_mode.py": 0.43,
+"tests/test_grill_needs_acceptance.py": 0.6,
 "tests/test_grill_prd_reads_the_transcript.py": 0.26,
 "tests/test_grill_provenance.py": 1.15,
 "tests/test_grill_round_holds_completion.py": 0.6,
