@@ -83,6 +83,18 @@ export function ItemDetailPanel({
               <span className="font-mono text-[12px] text-[#e0b34a]">No PRD, no line</span>
             )}
             {item.severity === "security" && <SecurityChip />}
+            {item.reporter?.name && (
+              <span className="flex items-center gap-1.5 text-[12px] text-muted" data-testid="item-reporter">
+                <span className="font-mono text-[10px] uppercase tracking-wide text-faint">Reported by</span>
+                <Avatar
+                  initials={item.reporter.name.split(" ").map((p) => p[0]).slice(0, 2).join("")}
+                  color={item.reporter.avatar ?? "#a78bfa"}
+                  size={18}
+                />
+                <span className="text-fg-2">{item.reporter.name}</span>
+                <span className="font-mono text-[10px] text-faint">@{item.reporter.handle}</span>
+              </span>
+            )}
           </div>
 
           {/* A fix's provenance; "not recorded" is a real value and always shows. */}
@@ -224,9 +236,7 @@ export function ItemDetailPanel({
             </div>
           )}
 
-          <TargetActivity projectId={activeId} targetType="item" targetId={item.id} />
-
-          <Section label="Description">
+          <Section label="Description" testId="item-description-section">
             {detail?.description ? (
               <div data-testid="item-description">
                 <Markdown source={detail.description} />
@@ -235,6 +245,32 @@ export function ItemDetailPanel({
               <p className="text-[13px] leading-relaxed text-fg-2">{detail ? "No description." : "Loading…"}</p>
             )}
           </Section>
+
+          {evidence.length > 0 && (
+            <Section label="Proof of done">
+              <div className="space-y-2">
+                {evidence.map((e, i) => (
+                  <div key={i} className="rounded-[10px] border border-[rgba(95,208,122,0.25)] bg-[rgba(95,208,122,0.05)] p-2.5">
+                    <div className="mb-1 flex items-center gap-1.5">
+                      <BadgeCheck size={12} className="text-st-done" />
+                      <span className="font-mono text-[9px] uppercase tracking-wide text-st-done">{e.kind}</span>
+                    </div>
+                    {e.detail && <p className="text-[12px] leading-relaxed text-fg-2">{e.detail}</p>}
+                    {e.url && (
+                      <a
+                        href={e.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="mt-1 inline-flex items-center gap-1 font-mono text-[10.5px] text-accent hover:underline"
+                      >
+                        <ExternalLink size={10} /> {e.url}
+                      </a>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </Section>
+          )}
 
           {(item.touchpoints?.length > 0 || item.claimed_by) && (
             <Section label="Code neighborhood">
@@ -314,32 +350,6 @@ export function ItemDetailPanel({
             </Section>
           )}
 
-          {evidence.length > 0 && (
-            <Section label="Proof of done">
-              <div className="space-y-2">
-                {evidence.map((e, i) => (
-                  <div key={i} className="rounded-[10px] border border-[rgba(95,208,122,0.25)] bg-[rgba(95,208,122,0.05)] p-2.5">
-                    <div className="mb-1 flex items-center gap-1.5">
-                      <BadgeCheck size={12} className="text-st-done" />
-                      <span className="font-mono text-[9px] uppercase tracking-wide text-st-done">{e.kind}</span>
-                    </div>
-                    {e.detail && <p className="text-[12px] leading-relaxed text-fg-2">{e.detail}</p>}
-                    {e.url && (
-                      <a
-                        href={e.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="mt-1 inline-flex items-center gap-1 font-mono text-[10.5px] text-accent hover:underline"
-                      >
-                        <ExternalLink size={10} /> {e.url}
-                      </a>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </Section>
-          )}
-
           <Section label={`Linked memory · ${linked.length}`}>
             {linked.length === 0 ? (
               <p className="text-body text-faint">No shards linked to this item.</p>
@@ -355,34 +365,23 @@ export function ItemDetailPanel({
             )}
           </Section>
 
+          {/* After what the item is and what it touches: the log is history (GRPH-2157). */}
+          <TargetActivity projectId={activeId} targetType="item" targetId={item.id} collapseAfter={3} />
+
           <Section label="Assistant">
             <div className="h-[420px] min-w-0 overflow-hidden rounded-[11px] border border-line-2 bg-surface-2 p-2.5">
               <AssistantPanel entityType="item" entityId={item.id} projectId={item.project_id} entityTags={item.tags} />
             </div>
           </Section>
-
-          {item.reporter?.name && (
-            <div className="flex items-center gap-2.5 border-t border-line pt-4">
-              <Avatar
-                initials={item.reporter.name.split(" ").map((p) => p[0]).slice(0, 2).join("")}
-                color={item.reporter.avatar ?? "#a78bfa"}
-                size={26}
-              />
-              <div className="leading-tight">
-                <div className="text-body text-fg-2">{item.reporter.name}</div>
-                <div className="font-mono text-[10px] text-faint">@{item.reporter.handle}</div>
-              </div>
-            </div>
-          )}
         </div>
       </DialogContent>
     </Dialog>
   );
 }
 
-function Section({ label, children }: { label: string; children: React.ReactNode }) {
+function Section({ label, children, testId }: { label: string; children: React.ReactNode; testId?: string }) {
   return (
-    <div>
+    <div data-testid={testId}>
       <div className="mb-2 font-mono text-[10px] uppercase tracking-wide text-faint">{label}</div>
       {children}
     </div>
