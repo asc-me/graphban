@@ -531,3 +531,34 @@ def test_another_producers_row_is_never_retired(tmp_path, monkeypatch):
         "vulture": (0, "", ""), "radon": (0, "{}", "")}))
     retired = [r["scanner_id"] for r in srv.records if r["result"] == "retired"]
     assert retired == ["npm-audit"]
+
+
+# GRPH-2165: a scanner that read nothing is never clean.
+
+def _bandit_scan(tmp_path, monkeypatch, payload):
+    repo = _repo(tmp_path)
+    _installed(monkeypatch, {"bandit"})
+    srv = Server()
+    scan.run_scan(repo, codemap.head(repo), srv, run=_runner({"bandit": (0, json.dumps(payload), "")}))
+    return _by(srv)["bandit"]
+
+
+def test_bandit_parse_errors_are_incomplete_naming_files(tmp_path, monkeypatch):
+    errors = [{"filename": f"./m{i}.py", "reason": "syntax error while parsing AST from file"}
+              for i in range(5)]
+    r = _bandit_scan(tmp_path, monkeypatch, {"errors": errors, "results": []})
+    assert r["result"] == "incomplete"
+    assert "5 file(s)" in r["note"] and "./m0.py" in r["note"] and "./m2.py" in r["note"]
+    assert "./m4.py" not in r["note"] and "+2 more" in r["note"]
+
+
+def test_bandit_no_errors_no_results_is_clean(tmp_path, monkeypatch):
+    r = _bandit_scan(tmp_path, monkeypatch, {"errors": [], "results": []})
+    assert r["result"] == "complete" and r["findings"] == []
+
+
+@pytest.mark.parametrize("out", ["", "\n\n"])
+def test_js_complexity_empty_output_is_incomplete(tmp_path, monkeypatch, out):
+    srv = _js_scan(tmp_path, monkeypatch, {"lizard"}, {"lizard": (0, out, "")})
+    r = _by(srv)["complexity"]
+    assert r["result"] == "incomplete" and "no file was read" in r["note"]
