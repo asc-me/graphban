@@ -973,8 +973,12 @@ _SECRET_RE = re.compile(
 )
 _TOP_KEYS = frozenset({
     "project_id", "producer_id", "producer_version", "mapped_sha",
-    "components", "infrastructure", "external", "unresolved", "edges",
+    "components", "infrastructure", "external", "unresolved", "edges", "coverage",
 })
+_COVERAGE_LISTS = ("files_read", "produced_nothing")
+_COVERAGE_COUNTS = ("commented_template_keys_skipped", "sources_scanned", "raw_http_calls_mapped")
+_COVERAGE_KEYS = frozenset({*_COVERAGE_LISTS, *_COVERAGE_COUNTS, "unread"})
+_UNREAD_KEYS = frozenset({"path", "reason"})
 _NODE_KEYS = {
     "components": frozenset({"id", "dir", "label", "provenance", "env"}),
     "infrastructure": frozenset({"id", "label", "kind", "provenance", "env"}),
@@ -1118,6 +1122,8 @@ def _record_public(record) -> dict[str, Any]:
         "external": list(record.external_services or []),
         "unresolved": list(record.unresolved or []),
         "edges": list(record.edges or []),
+        # None = the producer reported no coverage; not the same as nothing unread.
+        "coverage": record.coverage if isinstance(record.coverage, dict) else None,
     }
 
 
@@ -1377,6 +1383,56 @@ def _check_keys(item: dict, allowed: frozenset, prefix: str, errors: list[dict[s
             _err(errors, f"{prefix}.{key}", "unknown field")
 
 
+def _string(value: Any, path: str, errors: list[dict[str, str]]) -> str | None:
+    if not isinstance(value, str):
+        _err(errors, path, "must be a string")
+        return None
+    if _looks_like_secret(value):
+        _err(errors, path, _SECRET_REASON)
+        return None
+    return value
+
+
+def _validate_coverage(raw: Any, errors: list[dict[str, str]]) -> dict | None:
+    """The producer's coverage (GRPH-2171): optional; when sent, checked whole."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        _err(errors, "coverage", "must be an object")
+        return None
+    _check_keys(raw, _COVERAGE_KEYS, "coverage", errors)
+    out: dict[str, Any] = {}
+    for key in _COVERAGE_LISTS:
+        value = raw.get(key, [])
+        if not isinstance(value, list):
+            _err(errors, f"coverage.{key}", "must be a list")
+            continue
+        out[key] = [s for i, v in enumerate(value)
+                    if (s := _string(v, f"coverage.{key}[{i}]", errors)) is not None]
+    unread = raw.get("unread", [])
+    out["unread"] = []
+    if not isinstance(unread, list):
+        _err(errors, "coverage.unread", "must be a list")
+    else:
+        for i, entry in enumerate(unread):
+            prefix = f"coverage.unread[{i}]"
+            if not isinstance(entry, dict):
+                _err(errors, prefix, "must be an object")
+                continue
+            _check_keys(entry, _UNREAD_KEYS, prefix, errors)
+            path = _string(entry.get("path"), f"{prefix}.path", errors)
+            reason = _string(entry.get("reason", ""), f"{prefix}.reason", errors)
+            if path is not None and reason is not None:
+                out["unread"].append({"path": path, "reason": reason})
+    for key in _COVERAGE_COUNTS:
+        value = raw.get(key, 0)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            _err(errors, f"coverage.{key}", "must be a non-negative integer")
+            continue
+        out[key] = value
+    return out
+
+
 def _validate_app_post(body: Any) -> tuple[list[dict[str, str]], dict | None]:
     """Every problem, sorted by path. A non-empty error list means store nothing."""
     errors: list[dict[str, str]] = []
@@ -1396,6 +1452,7 @@ def _validate_app_post(body: Any) -> tuple[list[dict[str, str]], dict | None]:
         _err(errors, "mapped_sha", "unknown is not a commit")
     if isinstance(body.get("project_id"), str) and _looks_like_secret(body["project_id"]):
         _err(errors, "project_id", _SECRET_REASON)
+    coverage = _validate_coverage(body.get("coverage"), errors)
 
     groups: dict[str, list] = {g: [] for g in _GROUPS}
     id_owner: dict[str, str] = {}
@@ -1572,6 +1629,7 @@ def _validate_app_post(body: Any) -> tuple[list[dict[str, str]], dict | None]:
         "external": groups["external"],
         "unresolved": groups["unresolved"],
         "edges": edges_norm,
+        "coverage": coverage,
     }
 
 
@@ -1608,6 +1666,7 @@ def replace_app_topology(db: Session, project_id: str, body: dict, *, posted_by:
         "external_services": list(norm["external"]),
         "unresolved": list(norm["unresolved"]),
         "edges": list(norm["edges"]),
+        "coverage": norm["coverage"],
     }
     updated = db.execute(
         update(AppTopology).where(AppTopology.project_id == project_id).values(**payload)
@@ -1626,6 +1685,7 @@ def replace_app_topology(db: Session, project_id: str, body: dict, *, posted_by:
             external_services=list(norm["external"]),
             unresolved=list(norm["unresolved"]),
             edges=list(norm["edges"]),
+            coverage=norm["coverage"],
         ))
     try:
         db.commit()

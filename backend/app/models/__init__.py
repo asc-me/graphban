@@ -2146,6 +2146,9 @@ class AppTopology(Base):
     external_services: Mapped[list] = mapped_column(JSON, default=list)
     unresolved: Mapped[list] = mapped_column(JSON, default=list)
     edges: Mapped[list] = mapped_column(JSON, default=list)
+    # What the producer read and did not read (GRPH-2171). None = not reported, which
+    # is not "complete": a consumer cannot tell a partial map from a full one without it.
+    coverage: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=None)
 
 
 class Milestone(Base):
