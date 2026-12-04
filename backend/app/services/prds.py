@@ -5359,7 +5359,11 @@ def _mention_cues(text: str) -> list[tuple[int, str]]:
     return out
 
 
-def _mention_role(text: str, needle: str) -> str:
+#: A blank line: the end of a paragraph, list block or heading block.
+_PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
+
+
+def _mention_role(text: str, needle: str, paragraph: bool = False) -> str:
     """'read' when every mention of `needle` is a read, 'write' otherwise, '' if absent.
 
     The cue is the nearest verb before the mention, however far back it sits, so
@@ -5372,6 +5376,13 @@ def _mention_role(text: str, needle: str) -> str:
     replaced"; inside 80 characters the row carried no evidence at all, so `AGENTS.md`,
     `CLAUDE.md`, `.cursorrules` and `CONTRIBUTING.md` all defaulted to write and came
     back as the section's only touchpoints — the symptom this item was filed for.
+
+    `paragraph=True` stops the reach at a blank line: only a verb in the mention's own
+    paragraph sets its role (GRPH-2183). That is the scope for a repository path the
+    section writes out in full. P111's D1 says "the non-empty-read check" in a bullet
+    of its preamble and D2 says "Files are read, never built" — both about the files
+    the tool reads in a user's repo — and every piece's "Fixture: `cli/tests/fixtures/go/`"
+    after them read as a read, so neither section kept one fixture directory.
     """
     if not needle:
         return ""
@@ -5379,6 +5390,7 @@ def _mention_role(text: str, needle: str) -> str:
     low = raw.lower()
     needle_l = needle.lower()
     cues = _mention_cues(raw)
+    breaks = [m.end() for m in _PARAGRAPH_BREAK.finditer(raw)] if paragraph else []
     # GRPH-2024. A verb inside a parenthetical is the aside's, not the sentence's: P105's
     # S1 says "(…, calibration it was read under) is shared by every job, with its model
     # in `backend/app/models/__init__.py`", and that "read" made every path after it a read.
@@ -5394,10 +5406,11 @@ def _mention_role(text: str, needle: str) -> str:
         after_ok = after >= len(low) or not low[after].isalnum()
         if before_ok and after_ok:
             role = "write"
+            floor = max((b for b in breaks if b <= i), default=0)
             for pos, kind in cues:
                 if pos >= i:
                     break
-                if any(a <= pos < b <= i for a, b in asides):
+                if pos < floor or any(a <= pos < b <= i for a, b in asides):
                     continue
                 role = kind
             roles.append(role)
@@ -5407,9 +5420,15 @@ def _mention_role(text: str, needle: str) -> str:
     return "read" if all(role == "read" for role in roles) else "write"
 
 
-def _is_read_only_path(text: str, path: str) -> bool:
-    """True when the section names `path` (or its file name) only as something it reads."""
-    role = _mention_role(text, path)
+def _is_read_only_path(text: str, path: str, outright: bool = False) -> bool:
+    """True when the section names `path` (or its file name) only as something it reads.
+
+    `outright`: the section writes `path` out in full, so only a read verb in the same
+    paragraph as each mention makes it a read (GRPH-2183).
+    """
+    role = _mention_role(text, path, paragraph=outright)
+    if outright:
+        return role == "read"
     if not role:
         base = path.rsplit("/", 1)[-1]
         if base and base != path:
@@ -6382,7 +6401,7 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
     creates: dict[str, str] = {}
 
     def add(path: str, evidence: str, create: bool = False, outright: bool = False) -> None:
-        if not path or path in found or _is_read_only_path(raw, path):
+        if not path or path in found or _is_read_only_path(raw, path, outright=outright):
             return
         if not create and not outright and path in gone:
             # The repository no longer has it (GRPH-2012): a stale node, an edge to one
