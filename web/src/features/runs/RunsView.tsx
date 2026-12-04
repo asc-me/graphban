@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 
 import { PlannerEmpty, PlannerError } from "@/components/planner/PlannerStates";
 import { PlaceHeader } from "@/components/shell/PlaceHeader";
@@ -34,9 +34,19 @@ function Select({ label, value, onChange, options }: {
   );
 }
 
-function Row({ r }: { r: RunRow }) {
+function Row({ r, focused }: { r: RunRow; focused: boolean }) {
+  // GRPH-2218: Fleet's "Run report" link lands on `?run=<id>`; that row is the report.
+  const ref = React.useRef<HTMLTableRowElement>(null);
+  React.useEffect(() => {
+    if (focused) ref.current?.scrollIntoView?.({ block: "center" });
+  }, [focused]);
   return (
-    <tr className="border-t border-line align-top">
+    <tr
+      ref={ref}
+      data-run-id={r.id}
+      aria-current={focused ? "true" : undefined}
+      className={focused ? "border-t border-line bg-surface-2 align-top" : "border-t border-line align-top"}
+    >
       <td className="px-2 py-1.5 font-medium text-fg"><Link to={`/runs/${encodeURIComponent(r.id)}`} className="underline">{r.name}</Link></td>
       <td className="px-2 py-1.5">{r.scope}</td>
       <td className="px-2 py-1.5">{r.machine}</td>
@@ -57,6 +67,8 @@ function Row({ r }: { r: RunRow }) {
 /** Observe Runs (GRPH-2215): one row per supervisor drain on this box, newest first. */
 export function RunsView() {
   const { activeId } = useProjectCtx();
+  const [params] = useSearchParams();
+  const focusRun = params.get("run");
   const [outcome, setOutcome] = React.useState("");
   const [scope, setScope] = React.useState("");
   const [machine, setMachine] = React.useState("");
@@ -95,7 +107,7 @@ export function RunsView() {
                 ))}
               </tr>
             </thead>
-            <tbody>{data.runs.map((r) => <Row key={r.id} r={r} />)}</tbody>
+            <tbody>{data.runs.map((r) => <Row key={r.id} r={r} focused={r.id === focusRun} />)}</tbody>
           </table>
           <p className="mt-2 text-small text-faint">
             Agent call detail expires after {data.call_detail_retention_days} days: an older

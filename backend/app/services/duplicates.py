@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -90,6 +91,7 @@ def find_duplicates_many(
     # `cosine_similarity`'s own arithmetic, with each vector's norm taken once instead of once
     # per comparison: the same operations in the same order, so the same float.
     normed = [(meta, v, math.sqrt(math.sumprod(v, v))) for meta, v in candidates]
+    sieve = _Sieve(normed)
     out: dict[str, list[dict]] = {}
     for req in requests:
         qv = by_id.get(req.id)
@@ -97,7 +99,7 @@ def find_duplicates_many(
             qv = embedder.embed(req.title)
         na = math.sqrt(math.sumprod(qv, qv))
         hits = []
-        for meta, v, nb in normed:
+        for meta, v, nb in sieve.near(qv, na, threshold):
             if meta["id"] == req.id:
                 continue
             score = 0.0 if na == 0 or nb == 0 else math.sumprod(qv, v) / (na * nb)
@@ -108,3 +110,40 @@ def find_duplicates_many(
             h["score"] = round(h["score"], 4)
         out[req.id] = hits[:top_k]
     return out
+
+
+#: How far under the threshold the numpy pass still hands a candidate to the exact score.
+#: A float64 cosine over a few thousand dimensions is off by ~1e-15; this is a million times
+#: that, so no candidate the exact score would keep is ever dropped.
+_SIEVE_SLACK = 1e-9
+
+
+class _Sieve:
+    """The candidates that can clear `threshold` for one query, in their original order
+    (GRPH-2212).
+
+    Scoring every request against every item with `math.sumprod` was most of a triage call
+    (100 requests x 2,100 candidates on the 2,000-item fixture). One numpy pass per query
+    finds the few candidates near or over the threshold; only those go on to the exact
+    `math.sumprod` score the caller already computes, so the hits, their floats and their
+    order are unchanged. `np.einsum` and not `@`: see `memory.unit_sims` for why a per-query
+    BLAS product is the wrong tool on Linux. Candidates whose dimension differs from the
+    query's (ragged embeddings) are always passed through, as the plain loop would see them.
+    """
+
+    def __init__(self, normed: list[tuple[dict, list[float], float]]):
+        self.normed = normed
+        dims = {len(v) for _, v, _ in normed}
+        self.dim = dims.pop() if len(dims) == 1 else None
+        if self.dim:
+            self.mat = np.asarray([v for _, v, _ in normed], dtype=np.float64)
+            norms = np.asarray([nb for _, _, nb in normed], dtype=np.float64)
+            self.norms = np.where(norms == 0, np.inf, norms)  # a zero vector scores 0.0
+
+    def near(self, qv: list[float], na: float, threshold: float):
+        if not self.dim or len(qv) != self.dim or na == 0:
+            return self.normed
+        approx = np.einsum("ij,j->i", self.mat, np.asarray(qv, dtype=np.float64))
+        approx /= self.norms * na
+        keep = np.flatnonzero(approx >= threshold - _SIEVE_SLACK)
+        return [self.normed[int(i)] for i in keep]

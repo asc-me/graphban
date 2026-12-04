@@ -11,7 +11,7 @@ import type { FleetOverview, LiveBoard, ShellCounts } from "@/lib/types";
 
 /**
  * GRPH-2209 — on Fleet and Live the sidebar badge and the page's own online number come from
- * the same read. The 2026-12-04 re-walk saw Fleet's header "2 of 52,241 online" beside a badge
+ * the same read. The 2026-12-04 re-walk saw Fleet's header "2 online now" beside a badge
  * reading "1 online", and Live's "ONLINE 2" beside "1 live": `/counts` and the page's read
  * were polled on different clocks. Here the two sources disagree on purpose — `/counts` says
  * 1, the page's read says 2 — so a badge still reading `agents_online` from `/counts` fails.
@@ -105,7 +105,7 @@ describe("GRPH-2209 the online badge reads the page's own source", { timeout: 20
   it("on Fleet, the Fleet badge matches the header's online count, not /counts", async () => {
     renderAt("/p/CORE/fleet", <FleetPageTabs active="manage" />);
     const tabs = await screen.findByTestId("fleet-page-tabs", {}, LANDED);
-    await waitFor(() => expect(tabs).toHaveTextContent("2 of 52,241 online"), LANDED);
+    await waitFor(() => expect(tabs).toHaveTextContent("2 online now"), LANDED);
     await waitFor(() => expect(badge("build", /^Fleet/)).toHaveTextContent("2 online"), LANDED);
     expect(badge("build", /^Fleet/)).toHaveAttribute("aria-label", "2 agents online");
     expect(sidebar()).not.toHaveTextContent("1 online");
