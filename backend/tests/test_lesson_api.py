@@ -696,3 +696,87 @@ def test_org_reach_sibling_lesson_apply_works(client, auth, db):
     ])
     kinds = [o.kind for o in _outcomes(db, shard.id)]
     assert "applied" in kinds
+
+
+# ---- list_lessons cost (GRPH-2136) ------------------------------------------------------
+
+
+class _QueryCount:
+    """Statements the engine runs while the block is open."""
+
+    def __init__(self, db):
+        self.engine, self.n = db.get_bind(), 0
+
+    def _hit(self, *a, **k):
+        self.n += 1
+
+    def __enter__(self):
+        from sqlalchemy import event
+
+        event.listen(self.engine, "before_cursor_execute", self._hit)
+        return self
+
+    def __exit__(self, *exc):
+        from sqlalchemy import event
+
+        event.remove(self.engine, "before_cursor_execute", self._hit)
+
+
+def _seed_published(db, pid, n, start=0):
+    import uuid
+
+    from app.config import settings
+
+    dim = settings.embed_dim
+    for i in range(start, start + n):
+        vec = [0.0] * dim
+        vec[i % dim] = 1.0  # orthogonal enough that clusters stay small
+        db.add(MemoryShard(
+            id=f"LSN-{uuid.uuid4().hex[:12]}", project_id=pid,
+            text=f"lesson {i}", status="published", origin="user:ascme",
+            embedding=vec,
+        ))
+    db.commit()
+
+
+def _list_queries(client, auth, db, pid):
+    with _QueryCount(db) as c:
+        r = client.get(f"/api/memory/lessons?project_id={pid}&limit=0", headers=auth)
+    assert r.status_code == 200, r.text
+    return r.json(), c.n
+
+
+def test_list_lessons_query_count_does_not_grow_with_lessons(client, auth, db):
+    """600 published lessons cost the same statements as 5: the cluster scan's sibling
+    lookup and pool load happen once per listing, not once per lesson (GRPH-2136)."""
+    pid = client.post("/api/projects", json={"name": "Lessons Perf"}, headers=auth).json()["id"]
+    _seed_published(db, pid, 5)
+    small, small_n = _list_queries(client, auth, db, pid)
+    assert small["total"] == 5
+
+    _seed_published(db, pid, 595, start=5)
+    big, big_n = _list_queries(client, auth, db, pid)
+    assert big["total"] == 600
+    assert len(big["results"]) == 600
+    assert all(r["eligibility"]["cluster_scan"] == "scanned" for r in big["results"])
+    assert big_n == small_n, (small_n, big_n)
+
+
+def test_list_lessons_cluster_matches_single_shard_scan(client, auth, db):
+    """The shared pool must not change who clusters with whom."""
+    shards, _p2, _p3 = _three_eligible(client, auth, db)
+    a, b = _vec_pair(0.90)
+    for s, v in zip(shards, (a, b, a)):
+        s.embedding = v
+    db.commit()
+    listed = {r["id"]: r for r in client.get(
+        "/api/memory/lessons?project_id=core", headers=auth,
+    ).json()["results"]}
+    for s in shards:
+        if s.id not in listed:
+            continue
+        solo = mem_svc.published_cluster(
+            db, s, readable_project_ids={"core"}, viewer_project_id="core",
+        )
+        elig = mem_svc.org_eligibility(s, solo["members"], scan=solo["scan"])
+        assert listed[s.id]["eligibility"] == elig

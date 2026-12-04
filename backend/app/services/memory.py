@@ -2196,8 +2196,14 @@ def published_cluster(
     *,
     readable_project_ids: set[str],
     viewer_project_id: str | None,
+    cache: dict | None = None,
 ) -> dict:
     """Eligibility/transferability scan. Not retrieval.
+
+    `cache` lets a caller judging many shards (list_lessons) share the sibling-id
+    lookup and the sibling pool — loaded and unit-normalised once per sibling set —
+    instead of re-reading every published embedding per row (GRPH-2136: 585 lessons
+    took over 50 s that way). Same members, same order, with or without it.
 
     A missing scan is cluster_scope_unmeasured, not independence 1. Unreadable
     members are counted, never serialised as text/source/origin/tag.
@@ -2211,7 +2217,11 @@ def published_cluster(
             "counted_project_ids": [shard.project_id] if shard.project_id else [],
         }
 
-    sibling_ids = sibling_project_ids(db, shard.project_id)
+    cache = {} if cache is None else cache
+    siblings_by = cache.setdefault("siblings", {})
+    if shard.project_id not in siblings_by:
+        siblings_by[shard.project_id] = frozenset(sibling_project_ids(db, shard.project_id))
+    sibling_ids = siblings_by[shard.project_id]
     if not sibling_ids:
         return {
             "members": [shard],
@@ -2220,21 +2230,44 @@ def published_cluster(
             "counted_project_ids": [shard.project_id] if shard.project_id else [],
         }
 
-    pool = list(db.scalars(
-        select(MemoryShard).where(
-            MemoryShard.status == "published",
-            MemoryShard.project_id.in_(sibling_ids),
+    pools = cache.setdefault("pools", {})
+    pool = pools.get(sibling_ids)
+    if pool is None:
+        pool = VecPool(
+            (s, list(s.embedding))
+            for s in db.scalars(
+                select(MemoryShard).where(
+                    MemoryShard.status == "published",
+                    MemoryShard.project_id.in_(sibling_ids),
+                )
+            ).all()
+            if s.embedding is not None
         )
-    ).all())
-    seed_vec = list(shard.embedding)
+        pools[sibling_ids] = pool
     members = [shard]
     seen = {shard.id}
-    for other in pool:
-        if other.id in seen or other.embedding is None:
-            continue
-        if cosine_similarity(seed_vec, list(other.embedding)) >= _SIM_STRONG:
-            members.append(other)
-            seen.add(other.id)
+    seed = np.asarray(list(shard.embedding), dtype=np.float64)
+    seed_norm = float(np.linalg.norm(seed))
+    try:
+        mat = pool.matrix() if pool else None
+    except ValueError:  # ragged embedding dimensions: no single matrix
+        mat = None
+    if seed_norm and mat is not None and mat.shape[1] == seed.shape[0]:
+        sims = mat @ (seed / seed_norm)
+        for i in np.flatnonzero(sims >= _SIM_STRONG):
+            other = pool[int(i)][0]
+            if other.id not in seen:
+                members.append(other)
+                seen.add(other.id)
+    elif pool:
+        # Ragged dimensions cannot form one matrix; compare pairwise as before.
+        seed_vec = list(shard.embedding)
+        for other, vec in pool:
+            if other.id in seen or len(vec) != len(seed_vec):
+                continue
+            if cosine_similarity(seed_vec, vec) >= _SIM_STRONG:
+                members.append(other)
+                seen.add(other.id)
 
     counted = []
     for m in members:
@@ -2523,11 +2556,13 @@ def list_lessons(
     outcomes_by = _outcomes_for(db, [r.id for r in rows])
     overridden_ids = _promote_overrides(db, [r.id for r in rows])
     computed = []
+    cluster_cache: dict = {}  # one sibling lookup and pool per sibling set, not per row
     for shard in rows:
         cluster = published_cluster(
             db, shard,
             readable_project_ids=readable_project_ids,
             viewer_project_id=project_id,
+            cache=cluster_cache,
         )
         computed.append(_lesson_row(
             shard, outcomes_by.get(shard.id, []), cluster, now=now,
