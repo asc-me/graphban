@@ -279,6 +279,91 @@ def component_kinds(root: Path, path: str) -> set[str]:
     return kinds
 
 
+#: Ecosystems a component can hold, told apart by lockfile/manifest at the component root (GRPH-2166).
+#: (name, file names, globs). `python` and `js` are the code languages SCANNERS read; the rest name
+#: dependency or code ecosystems with no scanner for some category.
+ECOSYSTEM_MARKERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+    ("python", ("pyproject.toml", "setup.py", "uv.lock"), ("requirements*.txt", "*.py")),
+    ("js", ("package.json", ), ()),
+    ("npm", ("package-lock.json", "pnpm-lock.yaml"), ()),
+    ("yarn", ("yarn.lock", ), ()),
+    ("go", ("go.mod", ), ()),
+    ("rust", ("Cargo.lock", "Cargo.toml"), ()),
+    ("ruby", ("Gemfile.lock", "Gemfile"), ()),
+    ("php", ("composer.lock", "composer.json"), ()),
+    ("java", ("pom.xml", "build.gradle", "build.gradle.kts"), ()),
+    ("dotnet", (), ("*.csproj", )),
+)
+
+#: ecosystem -> category -> the scanner kinds that cover it. An empty set: no scanner exists, so
+#: one finished scanner for another ecosystem must not make the category read clean. A category
+#: absent for an ecosystem is not claimed by it (JS code security is not modelled; see GRPH-1827).
+ECOSYSTEM_COVERAGE: dict[str, dict[str, frozenset[str]]] = {
+    "python": {"security": frozenset({"python"}), "deadcode": frozenset({"python"}),
+               "refactor": frozenset({"python"})},
+    "js": {"deadcode": frozenset({"js"}), "refactor": frozenset({"js"})},
+    "npm": {"security": frozenset({"pnpm", "npm"})},
+    "yarn": {"security": frozenset()},
+    **{eco: {"security": frozenset(), "deadcode": frozenset(), "refactor": frozenset()}
+       for eco in ("go", "rust", "ruby", "php", "java", "dotnet")},
+}
+
+GAP_PREFIX = "ecosystem-gap-"
+
+
+def gap_scanner_id(category: str) -> str:
+    """The row an uncovered ecosystem is recorded under: one per category per component."""
+    return GAP_PREFIX + category
+
+
+def component_ecosystems(root: Path, path: str) -> set[str]:
+    """Every ecosystem present in a component, by lockfile/manifest at its root."""
+    comp = root / path
+    if not comp.is_dir():
+        return set()
+    found: set[str] = set()
+    for eco, names, globs in ECOSYSTEM_MARKERS:
+        if any((comp / n).exists() for n in names) or any(next(comp.glob(g), None) for g in globs):
+            found.add(eco)
+    if "python" not in found and any(comp.rglob("*.py")):
+        found.add("python")  # same rule as component_kinds: nested Python is still Python
+    if "js" in found and (root / "pnpm-lock.yaml").exists():
+        found.add("npm")  # a workspace lockfile at the repo root covers the component
+    return found
+
+
+def uncovered(root: Path, path: str) -> dict[str, list[str]]:
+    """category -> the ecosystems in the component that no planned scanner kind covers."""
+    kinds = component_kinds(root, path)
+    gaps: dict[str, list[str]] = {}
+    for eco in sorted(component_ecosystems(root, path)):
+        for category, covering in ECOSYSTEM_COVERAGE.get(eco, {}).items():
+            if not covering & kinds:
+                gaps.setdefault(category, []).append(eco)
+    return gaps
+
+
+def plan_gaps(root: Path, components: list[dict]) -> list[dict]:
+    """One row per component x category with an uncovered ecosystem: {path, component, category, ecosystems}."""
+    rows = []
+    for comp in components:
+        path = comp["path"]
+        for category, ecos in sorted(uncovered(root, path).items()):
+            rows.append({"component": comp.get("component") or path, "path": path,
+                         "category": category, "ecosystems": ecos})
+    return rows
+
+
+def record_gap(call, sha: str, row: dict) -> None:
+    """`tool_missing` naming each ecosystem: the merged category cannot read clean (GRPH-2166)."""
+    names = ", ".join(row["ecosystems"])
+    call("record_scan", {"scanner_id": gap_scanner_id(row["category"]), "path": row["path"],
+                         "scanned_sha": sha, "category": row["category"], "result": "tool_missing",
+                         "note": f"no {row['category']} scanner for {names} in {row['path']}: "
+                                 f"that part of the component was not scanned"},
+                 timeout=RECORD_TIMEOUT)
+
+
 def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
     """The command to run, or None when the scanner is not installed."""
     if scanner.id == "knip":
@@ -475,7 +560,7 @@ def record(call, sha: str, row: dict, status: str, outcome: Outcome | None) -> N
 
 
 def retire_unplanned(call, sha: str, components: list[dict], rows: list[dict],
-                     out: Callable[[str], None]) -> int:
+                     out: Callable[[str], None], gaps: list[dict] = ()) -> int:
     """Retire each scanner with a current row at a component path that this run did not plan.
 
     A scanner that no longer applies (a component dropped Python, a scanner left SCANNERS)
@@ -484,6 +569,7 @@ def retire_unplanned(call, sha: str, components: list[dict], rows: list[dict],
     SCANNERS are retired; another producer's row (stubscan) is left alone (GRPH-1851).
     """
     planned = {(r["path"], r["scanner"].id) for r in rows}
+    planned |= {(g["path"], gap_scanner_id(g["category"])) for g in gaps}
     own = {sc.id for sc in SCANNERS}  # another producer's rows are never ours to retire
     retired = 0
     for comp in components:
@@ -493,6 +579,19 @@ def retire_unplanned(call, sha: str, components: list[dict], rows: list[dict],
             seen: set[str] = set()
             for s in status.get("scans", []):
                 sid = s.get("scanner_id")
+                if (sid and sid.startswith(GAP_PREFIX) and s.get("current") and sid not in seen
+                        and (path, sid) not in planned and s.get("scan_id")):
+                    # The server retires only SCANNERS ids: a closed gap is re-recorded
+                    # not_applicable at this sha every run, so it neither blocks nor goes stale.
+                    seen.add(sid)
+                    args = {"scanner_id": sid, "path": path, "scanned_sha": sha,
+                            "result": "not_applicable",
+                            "note": f"every ecosystem in {path} has a {sid[len(GAP_PREFIX):]} scanner"}
+                    if s.get("category"):
+                        args["category"] = s["category"]
+                    call("record_scan", args, timeout=RECORD_TIMEOUT)
+                    out(f"{path}\t{sid}\tnot_applicable")
+                    continue
                 if (not s.get("current") or not sid or sid in seen or (path, sid) in planned
                         or sid not in own
                         or s.get("result") == "retired" or not s.get("scan_id")):
@@ -527,9 +626,12 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
         for comp in components:
             wt.link_node_modules(comp["path"])
         rows = plan(root, components)
+        gaps = plan_gaps(root, components)
         if dry_run:
             for r in rows:
                 out(f"{r['path']}\t{r['scanner'].id}\t{'installed' if r['installed'] else 'not installed'}")
+            for g in gaps:
+                out(f"{g['path']}\t{gap_scanner_id(g['category'])}\tno scanner for {', '.join(g['ecosystems'])}")
             return {**counts, "dry_run": True}
         for r in rows:
             status, outcome = execute(r["scanner"], root / r["path"], run, timeout)
@@ -543,5 +645,14 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
             counts["recorded"] += 1
             if status in ("tool_missing", "incomplete"):
                 counts[status] += 1
-        counts["retired"] = retire_unplanned(call, target, components, rows, out)
+        for g in gaps:
+            try:
+                record_gap(call, target, g)
+            except codemap.MapError as exc:
+                counts["failed"] += 1
+                out(f"{g['path']}\t{gap_scanner_id(g['category'])}\trecord failed: {exc}")
+                continue
+            counts["recorded"] += 1
+            counts["tool_missing"] += 1
+        counts["retired"] = retire_unplanned(call, target, components, rows, out, gaps)
     return counts
