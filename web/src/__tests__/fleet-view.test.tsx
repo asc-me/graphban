@@ -685,7 +685,7 @@ describe("Fleet view", () => {
     expect(screen.queryByRole("button", { name: "End wave" })).not.toBeInTheDocument();
   });
 
-  it("lists only running drains, each linking to the Runs page", async () => {
+  it("lists only running drains, each linking to its own run report", async () => {
     runsData = { runs: [
       { id: "r1", name: "wave-9 drain", scope: "core", outcome: "running" },
       { id: "r2", name: "old drain", scope: "core", outcome: "drained" },
@@ -697,7 +697,8 @@ describe("Fleet view", () => {
     const list = await screen.findByTestId("running-drains");
     expect(list.textContent).toContain("wave-9 drain");
     expect(list.textContent).not.toContain("old drain");
-    expect(screen.getByRole("link", { name: "Run report" })).toHaveAttribute("href", "/runs");
+    expect(screen.getByRole("link", { name: "Run report for wave-9 drain" })).toHaveAttribute("href", "/runs?run=r1");
+    expect(screen.queryByRole("link", { name: /old drain/ })).not.toBeInTheDocument();
     runsData = { runs: [] };
   });
 

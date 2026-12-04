@@ -36,11 +36,11 @@ vi.mock("@/lib/api", () => ({
   },
 }));
 
-function renderRuns() {
+function renderRuns(url = "/runs") {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <MemoryRouter initialEntries={["/runs"]}>
+      <MemoryRouter initialEntries={[url]}>
         <ProjectProvider>
           <Routes><Route path="/runs" element={<RunsView />} /></Routes>
         </ProjectProvider>
@@ -52,6 +52,17 @@ function renderRuns() {
 describe("RunsView", () => {
   beforeEach(() => { vi.clearAllMocks(); });
   afterEach(() => cleanup());
+
+  it("marks the run Fleet linked to with ?run= as the current report (GRPH-2218)", async () => {
+    vi.mocked(api.runs).mockResolvedValue(report([
+      row({ id: "run_a", name: "drain-a", outcome: "running", closed_at: null }),
+      row({ id: "run_b", name: "drain-b" }),
+    ]));
+    const { container } = renderRuns("/runs?run=run_a");
+    await screen.findByText("drain-a");
+    expect(container.querySelector('tr[data-run-id="run_a"]')).toHaveAttribute("aria-current", "true");
+    expect(container.querySelector('tr[data-run-id="run_b"]')).not.toHaveAttribute("aria-current");
+  });
 
   it("lists a run with its outcome, machine and exit reason", async () => {
     vi.mocked(api.runs).mockResolvedValue(report([row()]));

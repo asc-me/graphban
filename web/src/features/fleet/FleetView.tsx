@@ -1003,7 +1003,11 @@ export function FleetView() {
                 <li key={r.id} className="flex items-center gap-2 text-small">
                   <span className="font-medium text-fg">{r.name}</span>
                   <span className="font-mono text-faint">{r.scope}</span>
-                  <Link to={viewHref("runs")} className="ml-auto text-muted hover:text-fg-2">
+                  <Link
+                    to={`${viewHref("runs")}?run=${encodeURIComponent(r.id)}`}
+                    aria-label={`Run report for ${r.name}`}
+                    className="ml-auto text-muted hover:text-fg-2"
+                  >
                     Run report
                   </Link>
                 </li>
