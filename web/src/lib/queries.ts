@@ -1590,7 +1590,8 @@ export function useCounts(projectId?: string, include: readonly CountsInclude[] 
   return useQuery({
     // A prefix of `keys.counts(projectId)`, so invalidating the shell's counts refreshes these too.
     queryKey: include.length ? [...keys.counts(projectId), ...include] : keys.counts(projectId),
-    queryFn: () => api.counts(projectId!, include),
+    // The shell's read passes no `include` at all, so its call is the plain one.
+    queryFn: () => (include.length ? api.counts(projectId!, include) : api.counts(projectId!)),
     enabled: !!projectId,
   });
 }
