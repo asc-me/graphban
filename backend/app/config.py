@@ -9,6 +9,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # an exposed deploy.
 DEFAULT_JWT_SECRET = "dev-secret-change-me-in-production-0123456789abcdef"  # nosec B105
 
+# The dev SPA origin `app_base_url` falls back to. It is the Vite dev server's address, not
+# any box's: a surface that names "this deployment's address" must not print it (GRPH-2148).
+DEFAULT_APP_BASE_URL = "http://localhost:5173"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
@@ -448,7 +452,7 @@ class Settings(BaseSettings):
     # nothing that already went out needs to be reachable from a different address.
     smtp_from: str = "Graphban <no-reply@graphban.dev>"
     smtp_starttls: bool = True
-    app_base_url: str = "http://localhost:5173"
+    app_base_url: str = DEFAULT_APP_BASE_URL
     invite_expiry_days: int = 14
 
     # Rate limiting + observability (Phase 5). REDIS_URL, when set, backs rate limits

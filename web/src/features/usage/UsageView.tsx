@@ -74,6 +74,12 @@ export function UsageView() {
   }
 
   const peak = Math.max(1, ...data.chart.buckets.map((b) => b.value));
+  const stackPeak = Math.max(
+    1,
+    ...data.chart.buckets.map((_, i) =>
+      visibleProjects.reduce((sum, p) => sum + (p.series[i]?.value ?? 0), 0),
+    ),
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="usage-view">
@@ -124,33 +130,38 @@ export function UsageView() {
           {data.chart.note && (
             <p className="mb-2 text-[11.5px] leading-snug text-st-review">{data.chart.note}</p>
           )}
-          <div className="flex h-24 items-end gap-px" role="img" aria-label="MCP calls per day">
+          {/* GRPH-2148: each day is a full-height column. Under `items-end` a column sized to its
+              content has no height, so its bars' percentage heights resolved to 0 and the plot
+              drew nothing. Bars stack against the tallest day's stacked total. */}
+          <div className="flex h-24 items-stretch gap-px" role="img" aria-label="MCP calls per day">
             {data.chart.buckets.map((b, i) => (
               <div
                 key={i}
-                className="relative flex min-w-0 flex-1 flex-col justify-end"
+                className="relative flex h-full min-w-0 flex-1 flex-col-reverse"
                 title={`${b.value} calls`}
+                data-testid="usage-day"
               >
                 {visibleProjects.map((p, pi) => {
                   const v = p.series[i]?.value ?? 0;
                   if (!v) return null;
-                  const projectPeak = Math.max(
-                    1,
-                    ...visibleProjects.flatMap((pp) => pp.series.map((s) => s.value)),
-                  );
                   return (
                     <span
                       key={p.id}
-                      className="w-full"
+                      className="w-full shrink-0"
+                      data-testid="usage-day-bar"
                       style={{
-                        height: `${(v / projectPeak) * 100}%`,
+                        height: `${(v / stackPeak) * 100}%`,
                         backgroundColor: projectColor(pi),
                       }}
                     />
                   );
                 })}
                 {!visibleProjects.length && b.value > 0 && (
-                  <span className="w-full bg-accent" style={{ height: `${(b.value / peak) * 100}%` }} />
+                  <span
+                    className="w-full shrink-0 bg-accent"
+                    data-testid="usage-day-bar"
+                    style={{ height: `${(b.value / peak) * 100}%` }}
+                  />
                 )}
               </div>
             ))}
@@ -261,7 +272,15 @@ function IdentityStrip({
       data-testid="usage-identity"
     >
       <span className="capitalize text-fg">{identity.mode}</span>
-      <span>{identity.host || window.location.host}</span>
+      {/* GRPH-2148: an empty host means no public URL is configured (the server never sends
+          its dev default), so name the address this browser reached instead. */}
+      {identity.host ? (
+        <span>{identity.host}</span>
+      ) : (
+        <span title="No public URL is configured for this deployment; showing the address this browser is using.">
+          {window.location.origin} · no public URL set
+        </span>
+      )}
       <span className="font-mono text-[10.5px]">
         {identity.version}
         {identity.git_sha ? ` · ${identity.git_sha.slice(0, 7)}` : ""}
