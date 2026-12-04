@@ -435,15 +435,19 @@ def refresh(repo: Path, call, mode: str, stack_post=None, project: str = "", sca
         return rec
     rec.update(fetch_ok=True, sha=target, ref=ref)
     state = {"done": 0}
-    total = 0
+    progress: dict = {}
     scanned = False
     try:
         counted = _counting(call, state)
-        current = call("get_code_map", {"limit": 0})
-        existing = {n["path"]: n for n in current.get("nodes", [])}
-        pinned, why = codemap.pinned_revision(current)
         prior = last_attempt(records or [], "map", target)
-        if mode == "since" and pinned == target and prior in ("", "ok"):
+        # Pinned at the target but the last map attempt there did not finish: an edge or stale
+        # batch failed after the nodes landed, and the pin says nothing about them.
+        repair = ("" if mode != "since" or prior in ("", "ok")
+                  else f"the last map attempt at {target[:12]} was {prior}")
+        # Reads the pin only; a run whose origin has not moved posts nothing (GRPH-2177).
+        result = codemap.refresh_since(repo, counted, target, full=mode == "full", repair=repair,
+                                       progress=progress)
+        if result["status"] == "current":
             rec.update(outcome="ok", map="ok", nodes=0, note="current")
             if stack_post is not None and last_attempt(records or [], "stack", target) == "failed":
                 rec.update(stack_step(repo, target, project, stack_post), stack_retry=True)
@@ -451,30 +455,20 @@ def refresh(repo: Path, call, mode: str, stack_post=None, project: str = "", sca
                 rec.update(scan_step(target, scan), scans_retry=True)
                 scanned = True
             return rec
-        if mode == "since" and pinned == target:
-            # Every node landed at the target but an edge or stale batch did not: the pin says
-            # nothing about them, so rebuild at the target and re-post everything.
-            reason = f"the last map attempt at {target[:12]} was {prior}"
-            rec["repair"] = reason
-        else:
-            reason = "" if mode == "full" else codemap.fallback_reason(repo, pinned, why, target)
-        if mode == "full" or reason:
-            built = codemap.build(repo, target)
-            planned = codemap.plan(built, existing)
-        else:
-            built = {"revision": target}
-            planned = codemap.plan_since(repo, pinned, target, existing)
-        total = len(planned["nodes"])
-        codemap.apply(counted, built, planned)
-        rec.update(outcome="ok", map="ok", nodes=total)
+        if repair and result.get("reason") == repair:
+            rec["repair"] = repair
+        rec.update(outcome="ok", map="ok", nodes=progress.get("total", 0))
+        if result.get("planned", {}).get("too_large"):
+            rec["too_large"] = len(result["planned"]["too_large"])
         if stack_post is not None:
             rec.update(stack_step(repo, target, project, stack_post))
     except codemap.MapError as exc:
-        _failed(rec, "map", str(exc), state["done"], total)
+        _failed(rec, "map", str(exc), state["done"], progress.get("total", 0))
     except (_client.Unreachable, _client.Refused, _client.NoSession) as exc:
         # The server is down, refused the key, or there is no session: still one log line,
         # recorded as failed (or partial), so status never reads the previous run as current.
-        _failed(rec, "server", f"{type(exc).__name__}: {exc}", state["done"], total)
+        _failed(rec, "server", f"{type(exc).__name__}: {exc}", state["done"],
+                progress.get("total", 0))
     # Nightly, and after the map whatever it did: only a fetch failure stops the run. An hourly
     # run retries a scan whose last attempt at this target failed.
     if scan is not None and not scanned and (
