@@ -225,11 +225,115 @@ def parse_lizard(out: str, rc: int) -> list[dict]:
     return _cap(found)
 
 
+#: Why an advisory lookup failed, as osv-scanner prints it when it cannot reach its database.
+ADVISORY_UNREACHABLE = "advisory database unreachable"
+_UNREACHABLE = re.compile(
+    r"no such host|connection refused|network is unreachable|dial tcp|i/o timeout|timeout awaiting"
+    r"|TLS handshake|context deadline exceeded|temporary failure in name resolution|rate limit"
+    r"|\b429\b|could not connect|failed to (?:fetch|download)|Client\.Timeout", re.I)
+
+
+def advisory_unreachable(text: str) -> bool:
+    return bool(_UNREACHABLE.search(text or ""))
+
+
+_OSV_SEVERITY = {"critical": "high", "high": "high", "moderate": "med", "medium": "med", "low": "low"}
+
+
+def _osv_fixed(vuln: dict, name: str) -> str | None:
+    for aff in vuln.get("affected") or []:
+        if (aff.get("package") or {}).get("name") not in (None, name):
+            continue
+        for rng in aff.get("ranges") or []:
+            for ev in rng.get("events") or []:
+                if ev.get("fixed"):
+                    return str(ev["fixed"])
+    return None
+
+
+def parse_osv_scanner(out: str, rc: int) -> list[dict]:
+    """osv-scanner --format json: one dependency finding in the shared shape per advisory group.
+
+    advisory_id is the GHSA (else OSV) id; CVE aliases ride alongside; the producing tool is named.
+    """
+    data = _json(out)
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, list):
+        raise Unreadable("no results list")
+    found = []
+    for res in results:
+        for pkg in res.get("packages") or []:
+            info = pkg.get("package") or {}
+            name, version = info.get("name"), info.get("version")
+            vulns = {v.get("id"): v for v in pkg.get("vulnerabilities") or [] if v.get("id")}
+            groups = [g.get("ids") or [] for g in pkg.get("groups") or []] or [[i] for i in vulns]
+            for ids in groups:
+                members = [vulns[i] for i in ids if i in vulns]
+                if not members:
+                    continue
+                every = {v["id"] for v in members}
+                for v in members:
+                    every.update(v.get("aliases") or [])
+                primary = next((i for i in ids if str(i).startswith("GHSA-")), ids[0])
+                cves = sorted(i for i in every if str(i).startswith("CVE-"))
+                fixed = next((f for f in (_osv_fixed(v, name) for v in members) if f), None)
+                sev = next((str((v.get("database_specific") or {}).get("severity", "")).lower()
+                            for v in members if (v.get("database_specific") or {}).get("severity")), "")
+                row = {"summary": f"{name} {version}: {primary}" + (f" ({', '.join(cves)})" if cves else ""),
+                       "advisory_id": primary, "aliases": cves, "package": name,
+                       "installed_version": version, "severity": _OSV_SEVERITY.get(sev, "high"),
+                       "dependency": "direct", "tool": "osv-scanner"}
+                if fixed:
+                    row["fixed_version"] = fixed
+                found.append(row)
+    return _cap(found)
+
+
+_SEMGREP_SEVERITY = {"ERROR": "high", "WARNING": "med", "INFO": "low"}
+
+
+def parse_semgrep(out: str, rc: int) -> list[dict]:
+    """semgrep --json: the bandit-shaped record. The rule id stays in the summary, never an advisory id."""
+    data = _json(out)
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise Unreadable("no results list")
+    errors = data.get("errors") or []
+    if errors:
+        paths = [str(e.get("path", "?")) if isinstance(e, dict) else str(e) for e in errors]
+        more = f" (+{len(paths) - 3} more)" if len(paths) > 3 else ""
+        raise ReadNothing(f"semgrep could not scan {len(paths)} file(s): {', '.join(paths[:3])}{more}")
+    found = []
+    for r in data["results"]:
+        extra = r.get("extra") or {}
+        found.append({"summary": f"{r.get('check_id')}: {extra.get('message')}",
+                      "path": f"{r.get('path')}:{(r.get('start') or {}).get('line')}",
+                      "severity": _SEMGREP_SEVERITY.get(str(extra.get("severity", "")).upper(), "low"),
+                      "tool": "semgrep"})
+    return _cap(found)
+
+
+def parse_staticcheck(out: str, rc: int) -> list[dict]:
+    """staticcheck -f json: one JSON object per line. Empty output is a finished, clean run."""
+    found = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        row = _json(line)
+        if not isinstance(row, dict):
+            raise Unreadable("unexpected staticcheck line")
+        if row.get("code") == "compile" or row.get("severity") == "error":
+            raise ReadNothing(f"staticcheck could not load the packages: {str(row.get('message'))[:120]}")
+        loc = row.get("location") or {}
+        found.append({"summary": f"{row.get('code')}: {row.get('message')}",
+                      "path": f"{loc.get('file')}:{loc.get('line')}", "severity": "low"})
+    return _cap(found)
+
+
 @dataclass(frozen=True)
 class Scanner:
     id: str
     category: str
-    kind: str  # python | pydeps | pnpm | npm | js
+    kind: str  # python | pydeps | pnpm | npm | js | go | gosum
     argv: tuple[str, ...]
     binary: str
     ok_codes: tuple[int, ...]
@@ -255,6 +359,19 @@ SCANNERS = (
     Scanner("complexity", "refactor", "js",
             ("lizard", "--csv", "-x", "*/node_modules/*", "-x", "*/dist/*", "."),
             "lizard", (0, ), parse_lizard),
+    # Go (GRPH-2186). osv-scanner is the one dependency audit, over go.sum; semgrep is the user's
+    # own install (never bundled) and its absence is tool_missing for static security.
+    Scanner("osv-scanner", "security", "gosum",
+            ("osv-scanner", "scan", "source", "--format", "json", "--lockfile", "go.sum"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "go",
+            ("semgrep", "scan", "--config", "p/default", "--json", "--quiet", "--metrics", "off",
+             "--include", "*.go", "."),
+            "semgrep", (0, 1), parse_semgrep),
+    Scanner("staticcheck", "deadcode", "go", ("staticcheck", "-f", "json", "-checks", "U1000", "./..."),
+            "staticcheck", (0, 1), parse_staticcheck),
+    Scanner("complexity", "refactor", "go",
+            ("lizard", "--csv", "-l", "go", "-x", "*/vendor/*", "."), "lizard", (0, ), parse_lizard),
 )
 
 
@@ -276,6 +393,10 @@ def component_kinds(root: Path, path: str) -> set[str]:
             kinds.add("pnpm")
         elif (comp / "package-lock.json").exists():
             kinds.add("npm")
+    if (comp / "go.mod").exists():
+        kinds.add("go")
+        if (comp / "go.sum").exists():
+            kinds.add("gosum")
     return kinds
 
 
@@ -304,8 +425,10 @@ ECOSYSTEM_COVERAGE: dict[str, dict[str, frozenset[str]]] = {
     "js": {"deadcode": frozenset({"js"}), "refactor": frozenset({"js"})},
     "npm": {"security": frozenset({"pnpm", "npm"})},
     "yarn": {"security": frozenset()},
+    "go": {"security": frozenset({"go"}), "deadcode": frozenset({"go"}),
+           "refactor": frozenset({"go"})},
     **{eco: {"security": frozenset(), "deadcode": frozenset(), "refactor": frozenset()}
-       for eco in ("go", "rust", "ruby", "php", "java", "dotnet")},
+       for eco in ("rust", "ruby", "php", "java", "dotnet")},
 }
 
 GAP_PREFIX = "ecosystem-gap-"
@@ -476,6 +599,9 @@ def _finish(sc: Scanner, argv: list[str], comp: Path, run: Runner, timeout: int)
     except OSError as exc:
         return "incomplete", Outcome("incomplete", note=f"{sc.id} could not run: {exc}")
     if rc not in sc.ok_codes:
+        if sc.id == "osv-scanner" and advisory_unreachable(f"{err}\n{out}"):
+            # Only the dependency category is incomplete; every other scanner records on its own.
+            return "incomplete", Outcome("incomplete", note=ADVISORY_UNREACHABLE)
         return "incomplete", Outcome("incomplete", note=f"{sc.id} exited {rc}: {(err or out).strip()[:200]}")
     try:
         findings = sc.parse(out, rc)
