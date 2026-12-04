@@ -1051,3 +1051,33 @@ def test_jvm_semgrep_absent_is_tool_missing_not_clean(tmp_path, monkeypatch):
     by = _by(srv)
     assert by["semgrep"]["result"] == "tool_missing" and by["semgrep"]["category"] == "security"
     assert not by["semgrep"].get("findings")
+
+
+def test_mixed_yarn_and_jvm_component_runs_each_scanner_once(tmp_path, monkeypatch):
+    """A component with yarn.lock and pom.xml/gradle.lockfile: one osv-scanner run reads every
+    lockfile, so a later JVM row never overwrites the yarn findings at the same cell (GRPH-2188)."""
+    import shutil
+    repo = _yarn_repo(tmp_path)
+    for f in ("pom.xml", "gradle.lockfile"):
+        shutil.copy(JVM_FIXTURE / "app" / f, repo / YARN_COMP / f)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "jvm too")
+    _installed(monkeypatch, _YARN_TOOLS)
+    calls: list[list[str]] = []
+
+    def run(argv, cwd, timeout):
+        calls.append(argv)
+        return {"osv-scanner": (1, _OSV_OUT, ""), "semgrep": (0, _SEMGREP_CLEAN, ""),
+                "lizard": (0, _LIZARD_OK, ""), "knip": (0, "{}", "")}[Path(argv[0]).name]
+
+    srv = Server(paths=(YARN_COMP,))
+    scan.run_scan(repo, codemap.head(repo), srv, run=run)
+    for tool in ("osv-scanner", "semgrep", "lizard"):
+        assert sum(Path(a[0]).name == tool for a in calls) == 1, tool
+    (osv_argv, ) = [a for a in calls if a[0] == "osv-scanner"]
+    locks = {Path(osv_argv[i + 1]).name for i, a in enumerate(osv_argv) if a == "--lockfile"}
+    assert locks == {"yarn.lock", "pom.xml", "gradle.lockfile"}
+    rows = [r for r in srv.records if r["scanner_id"] == "osv-scanner"]
+    assert len(rows) == 1 and rows[0]["result"] == "complete" and rows[0]["findings"]
+    for sid in ("semgrep", "complexity"):
+        assert sum(r["scanner_id"] == sid for r in srv.records) == 1, sid

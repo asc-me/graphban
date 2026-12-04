@@ -305,6 +305,12 @@ class Scanner:
     parse: Callable[[str, int], list[dict]]
 
 
+_LIZARD_ARGV = ("lizard", "--csv", "-x", "*/node_modules/*", "-x", "*/dist/*",
+                "-x", "*/build/*", "-x", "*/target/*", ".")
+
+#: Several kinds can share one scanner id (osv-scanner and semgrep for yarn and jvm, complexity for
+#: js and jvm). A component runs each id once: two runs under one (scanner_id, path) at one sha would
+#: let the later row overwrite the earlier one's findings (GRPH-2188). The run covers every kind.
 SCANNERS = (
     # pydeps: only a component with a Python dependency manifest; pip-audit has nothing to read otherwise.
     Scanner("pip-audit", "security", "pydeps", ("pip-audit", "-f", "json", "--progress-spinner", "off"),
@@ -331,12 +337,9 @@ SCANNERS = (
     Scanner("radon", "refactor", "python", ("radon", "cc", "-j", "-n", "C", "."),
             "radon", (0, ), parse_radon),
     # radon is Python-only: lizard covers JS/TS components. Same id the server maps to refactor.
-    Scanner("complexity", "refactor", "js",
-            ("lizard", "--csv", "-x", "*/node_modules/*", "-x", "*/dist/*", "."),
-            "lizard", (0, ), parse_lizard),
-    Scanner("complexity", "refactor", "jvm",
-            ("lizard", "--csv", "-x", "*/build/*", "-x", "*/target/*", "."),
-            "lizard", (0, ), parse_lizard),
+    # One lizard run per component (GRPH-2188): a JS + JVM component excludes both build trees.
+    Scanner("complexity", "refactor", "js", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "jvm", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
 )
 
 JVM_DEP_FILES = ("gradle.lockfile", "pom.xml")
@@ -484,17 +487,12 @@ def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
     if shutil.which(scanner.binary) is None:
         return None
     argv = list(scanner.argv)
-    if scanner.id == "osv-scanner" and scanner.kind == "jvm":
-        files = [comp / f for f in JVM_DEP_FILES if (comp / f).is_file()]
+    if scanner.id == "osv-scanner":
+        files = osv_lockfiles(comp)
         if not files:
             return None
         for f in files:
             argv += ["--lockfile", str(f)]
-    elif scanner.id == "osv-scanner":
-        lock = next((p / "yarn.lock" for p in (comp, *comp.parents) if (p / "yarn.lock").is_file()), None)
-        if lock is None:
-            return None
-        argv += ["--lockfile", str(lock)]
     elif scanner.id == "semgrep":
         argv.append(".")
     if scanner.id == "pip-audit":
@@ -507,6 +505,18 @@ def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
         else:
             argv.append(".")  # local-project mode reads the component's manifest
     return argv
+
+
+def osv_lockfiles(comp: Path) -> list[Path]:
+    """Every lockfile the component's one osv-scanner run reads: its yarn.lock (a JS component's own,
+    else the nearest workspace root's) and its gradle.lockfile / pom.xml."""
+    files: list[Path] = []
+    if (comp / "package.json").exists():
+        lock = next((p / "yarn.lock" for p in (comp, *comp.parents) if (p / "yarn.lock").is_file()), None)
+        if lock is not None:
+            files.append(lock)
+    files += [comp / f for f in JVM_DEP_FILES if (comp / f).is_file()]
+    return files
 
 
 UV_EXPORT_PLACEHOLDER = "<uv.lock export>"
@@ -539,8 +549,10 @@ def applicable(root: Path, components: list[dict]) -> list[dict]:
     for comp in components:
         path = comp["path"]
         kinds = component_kinds(root, path)
+        seen: set[str] = set()
         for sc in SCANNERS:
-            if sc.kind in kinds:
+            if sc.kind in kinds and sc.id not in seen:
+                seen.add(sc.id)
                 rows.append({"component": comp.get("component") or path, "path": path,
                              "scanner": sc, "installed": resolve_argv(sc, root / path) is not None})
     return rows
