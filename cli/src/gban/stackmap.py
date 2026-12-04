@@ -610,7 +610,8 @@ class _Snapshot:
                     stderr=subprocess.DEVNULL,
                 )
             proc = self._proc
-            assert proc.stdin is not None and proc.stdout is not None
+            if proc.stdin is None or proc.stdout is None:
+                return None
             proc.stdin.write(oid.encode("ascii") + b"\n")
             proc.stdin.flush()
             header = proc.stdout.readline().split()
