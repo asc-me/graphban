@@ -14,6 +14,13 @@ the same trade `gbfleet service` makes, and the unit is checked for the literal 
 written. **A failed run is recorded as failed, never as current**, and there is no in-run retry:
 the next cycle is the retry. Every run appends one JSON line to a log under the gban state dir,
 and `status` reads that log back; it never claims "current" for a map that has not run.
+
+**Each step's last attempt is judged at its sha (GRPH-2175).** The log records the map, stack and
+scan steps each with the sha it ran at. A map pinned at the target is "current" only when the last
+map attempt at that target succeeded: a run whose edge or stale batch failed after every node
+landed leaves the nodes stamped at the target, so the next run rebuilds and re-posts edges rather
+than reading the pin. A stack post or scan whose last attempt at the current target failed is
+retried on the next hourly run even when the map itself is current.
 """
 from __future__ import annotations
 
@@ -367,12 +374,14 @@ def stack_step(repo: Path, target: str, project: str, post) -> dict:
             added = True
             record, _warnings, _coverage = stackmap.build_record(work, project_id=project)
             if record.get("mapped_sha") != target:
-                return {"stack": "failed", "stack_reason": "record is not at the target sha"}
+                return {"stack": "failed", "stack_sha": target,
+                        "stack_reason": "record is not at the target sha"}
             post(record)
         except (codemap.MapError, stackmap.MapError) as exc:
-            return {"stack": "failed", "stack_reason": str(exc)}
+            return {"stack": "failed", "stack_sha": target, "stack_reason": str(exc)}
         except (_client.Unreachable, _client.Refused, _client.NoSession) as exc:
-            return {"stack": "failed", "stack_reason": f"{type(exc).__name__}: {exc}"}
+            return {"stack": "failed", "stack_sha": target,
+                    "stack_reason": f"{type(exc).__name__}: {exc}"}
         return {"stack": "ok", "stack_sha": target}
     finally:
         if added:
@@ -390,14 +399,31 @@ def scan_step(target: str, scan) -> dict:
     except Exception as exc:  # a scan failure is recorded; it never changes the map outcome
         stage = "server" if isinstance(exc, (_client.Unreachable, _client.Refused,
                                              _client.NoSession)) else "scan"
-        return {"scans": "failed", "scans_stage": stage,
+        return {"scans": "failed", "scans_sha": target, "scans_stage": stage,
                 "scans_reason": f"{type(exc).__name__}: {exc}"}
     return {"scans": "ok", "scans_sha": target, "scans_recorded": counts.get("recorded", 0),
             "scans_tool_missing": counts.get("tool_missing", 0)}
 
 
-def refresh(repo: Path, call, mode: str, stack_post=None, project: str = "", scan=None) -> dict:
-    """One run. Never raises for a map failure: the outcome says what happened."""
+def last_attempt(records: list[dict], step: str, target: str) -> str:
+    """The result of `step`'s last attempt at `target` ("ok", "partial", "failed"), or "" when
+    the log holds none. `step` is "map", "stack" or "scans"; each is judged at its own sha."""
+    for rec in reversed(records or []):
+        if step == "map":
+            if rec.get("sha") != target or not rec.get("outcome"):
+                continue
+            return str(rec.get("map") or rec["outcome"])
+        if rec.get(step) and (rec.get(f"{step}_sha") or rec.get("sha")) == target:
+            return str(rec[step])
+    return ""
+
+
+def refresh(repo: Path, call, mode: str, stack_post=None, project: str = "", scan=None,
+            records: list[dict] | None = None) -> dict:
+    """One run. Never raises for a map failure: the outcome says what happened.
+
+    `records` is the run log so far: a step whose last attempt at this run's target failed is
+    retried even when the map is current (GRPH-2175)."""
     rec: dict = {"mode": mode, "outcome": "failed"}
     try:
         ref, target = codemap.default_target(repo)
@@ -410,15 +436,28 @@ def refresh(repo: Path, call, mode: str, stack_post=None, project: str = "", sca
     rec.update(fetch_ok=True, sha=target, ref=ref)
     state = {"done": 0}
     total = 0
+    scanned = False
     try:
         counted = _counting(call, state)
         current = call("get_code_map", {"limit": 0})
         existing = {n["path"]: n for n in current.get("nodes", [])}
         pinned, why = codemap.pinned_revision(current)
-        if mode == "since" and pinned == target:
-            rec.update(outcome="ok", nodes=0, note="current")
+        prior = last_attempt(records or [], "map", target)
+        if mode == "since" and pinned == target and prior in ("", "ok"):
+            rec.update(outcome="ok", map="ok", nodes=0, note="current")
+            if stack_post is not None and last_attempt(records or [], "stack", target) == "failed":
+                rec.update(stack_step(repo, target, project, stack_post), stack_retry=True)
+            if scan is not None and last_attempt(records or [], "scans", target) == "failed":
+                rec.update(scan_step(target, scan), scans_retry=True)
+                scanned = True
             return rec
-        reason = "" if mode == "full" else codemap.fallback_reason(repo, pinned, why, target)
+        if mode == "since" and pinned == target:
+            # Every node landed at the target but an edge or stale batch did not: the pin says
+            # nothing about them, so rebuild at the target and re-post everything.
+            reason = f"the last map attempt at {target[:12]} was {prior}"
+            rec["repair"] = reason
+        else:
+            reason = "" if mode == "full" else codemap.fallback_reason(repo, pinned, why, target)
         if mode == "full" or reason:
             built = codemap.build(repo, target)
             planned = codemap.plan(built, existing)
@@ -427,7 +466,7 @@ def refresh(repo: Path, call, mode: str, stack_post=None, project: str = "", sca
             planned = codemap.plan_since(repo, pinned, target, existing)
         total = len(planned["nodes"])
         codemap.apply(counted, built, planned)
-        rec.update(outcome="ok", nodes=total)
+        rec.update(outcome="ok", map="ok", nodes=total)
         if stack_post is not None:
             rec.update(stack_step(repo, target, project, stack_post))
     except codemap.MapError as exc:
@@ -436,9 +475,13 @@ def refresh(repo: Path, call, mode: str, stack_post=None, project: str = "", sca
         # The server is down, refused the key, or there is no session: still one log line,
         # recorded as failed (or partial), so status never reads the previous run as current.
         _failed(rec, "server", f"{type(exc).__name__}: {exc}", state["done"], total)
-    # Nightly only, and after the map whatever it did: only a fetch failure stops the run.
-    if scan is not None and mode == "full":
+    # Nightly, and after the map whatever it did: only a fetch failure stops the run. An hourly
+    # run retries a scan whose last attempt at this target failed.
+    if scan is not None and not scanned and (
+            mode == "full" or last_attempt(records or [], "scans", target) == "failed"):
         rec.update(scan_step(target, scan))
+        if mode != "full":
+            rec["scans_retry"] = True
     return rec
 
 
@@ -446,13 +489,15 @@ def _failed(rec: dict, stage: str, reason: str, done: int, total: int) -> None:
     rec.update(stage=stage, reason=reason, nodes_done=done, nodes_total=total)
     if done > 0:
         rec["outcome"] = "partial"
+    rec["map"] = rec["outcome"]
 
 
 def record_run(sid: str, repo: Path, call, nightly: tuple[int, int],
                now: datetime | None = None, stack_post=None, project: str = "", scan=None) -> dict:
     now = now or datetime.now()
-    mode = choose_mode(now, nightly, read_log(sid))
-    rec = refresh(repo, call, mode, stack_post, project, scan)
+    records = read_log(sid)
+    mode = choose_mode(now, nightly, records)
+    rec = refresh(repo, call, mode, stack_post, project, scan, records)
     rec["ts"] = now.timestamp()
     rec["at"] = now.isoformat(timespec="seconds")
     append_log(sid, rec)

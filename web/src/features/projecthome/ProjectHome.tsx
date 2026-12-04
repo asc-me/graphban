@@ -33,6 +33,7 @@ import {
 } from "@/lib/queries";
 import { consoleHref, orgPath, projectPath, tagFromPath } from "@/lib/routes";
 import type { DashboardData, GalaxyEdge, RequestType, ShellCounts } from "@/lib/types";
+import { formatCount } from "@/lib/format";
 
 /**
  * Project home for both deployments (GRPH-1067).
@@ -280,7 +281,7 @@ function Figure({ value, tone }: { value: number | null; tone?: string }) {
       className={`mt-2 text-[22px] font-semibold leading-none tracking-tight ${unknown ? "text-faint" : (tone ?? "text-fg")}`}
       title={unknown ? "Not read — the request failed" : undefined}
     >
-      {unknown ? "—" : value.toLocaleString()}
+      {unknown ? "—" : formatCount(value)}
     </div>
   );
 }
@@ -471,9 +472,9 @@ function isLive(value: number | null | undefined): boolean {
   return typeof value === "number" && value > 0;
 }
 
-function metaText(value: number | null | undefined, phrase: (n: number) => string): ReactNode {
+function metaText(value: number | null | undefined, phrase: (n: string) => string): ReactNode {
   if (value === null || value === undefined) return "—";
-  return phrase(value);
+  return phrase(formatCount(value));
 }
 
 type JumpTile = { sub: string; label: string; icon: ReactNode; meta: ReactNode; live: boolean };

@@ -7,8 +7,9 @@ import { FleetPage } from "@/features/fleet/FleetPage";
 vi.mock("@/features/ProjectContext", () => ({
   useProjectCtx: () => ({ active: { id: "core", name: "Core", tag: "core" }, activeId: "core", projects: [] }),
 }));
+const fleet = vi.hoisted(() => ({ total: 3, online: 2 }));
 vi.mock("@/lib/queries", () => ({
-  useFleet: () => ({ data: { total: 3, online: 2, matrix: { rows: [{ harness: "claude" }] } } }),
+  useFleet: () => ({ data: { total: fleet.total, online: fleet.online, matrix: { rows: [{ harness: "claude" }] } } }),
 }));
 // The bodies are covered by fleet-view / fleet-v2; this file is about the page around them.
 vi.mock("@/features/fleet/FleetView", async () => {
@@ -42,6 +43,16 @@ describe("Fleet page tabs", () => {
     expect(screen.getByRole("tab", { name: /Fleet management/ })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("tab", { name: /Fleet management/ })).toHaveTextContent("2 of 3 online");
     expect(screen.getByRole("tab", { name: /Harness config/ })).toHaveTextContent("1 in catalog");
+  });
+
+  it("groups a large fleet's count with a comma (GRPH-2139)", () => {
+    fleet.total = 52113;
+    try {
+      renderAt("/fleet");
+      expect(screen.getByRole("tab", { name: /Fleet management/ })).toHaveTextContent("2 of 52,113 online");
+    } finally {
+      fleet.total = 3;
+    }
   });
 
   it("reads the tab from the URL, so a reload keeps it", () => {

@@ -627,6 +627,34 @@ def test_a_clause_final_complement_after_render_is_ui_prose():
         assert found and any(s["rule"] == "platform-command" for s in found), command
 
 
+# GRPH-2163. Built from parts so this item's own text stays clean of the phrase.
+_DRAW = "ren" + "der"
+
+
+def test_render_before_an_attributive_participle_is_ui_prose():
+    """GRPH-2163. GRPH-2137 was refused on `delegate` because "only to [draw-verb]
+    adopted notes" read as the Render CLI plus a subcommand. `adopted` is a
+    participle modifying `notes`. No Render subcommand ends in `-ed` or `-ing`.
+
+    Sabotage: drop `_ATTRIBUTIVE_SPAN` from the platform-command scrub and the
+    first sentence fires.
+    """
+    for prose in (f"The rules page should load only to {_DRAW} adopted notes",
+                  f"{_DRAW} ordered lists",
+                  f"{_DRAW} the chart",
+                  f"the rail should {_DRAW} matching rows"):
+        assert not _platform_command(prose), prose
+
+    # A clause-final participle is still a complement GRPH-1814 does not name,
+    # and the real commands still fire, in prose, backticks or a fence.
+    for command in (f"{_DRAW} dashed", f"{_DRAW} dashed.",
+                    f"Run `{_DRAW} deploys create` to ship it",
+                    f"Run `{_DRAW} services create`",
+                    f"```sh\n{_DRAW} services delete srv\n```",
+                    f"{_DRAW} deploy"):
+        assert _platform_command(command), command
+
+
 def test_a_capitalised_word_after_a_platform_name_is_not_a_subcommand():
     """GRPH-1187. Every one of these CLIs takes a lowercase subcommand. Compiling the whole
     pattern with `re.I` let `[a-z]` match `E`, so the UI label in "render Edit" read as a CLI

@@ -56,6 +56,40 @@ describe("OutpostsView", () => {
     );
   }
 
+  // GRPH-2146: the title does not repeat the tag; the chip carries it.
+  it("the heading is Outposts, with the tag only in the chip", () => {
+    show();
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(/^Outposts$/);
+    expect(screen.getByTestId("place-header-tag")).toHaveTextContent("CORE");
+  });
+
+  // GRPH-2144: an unread host list is not an empty one.
+  it("the Hosts tab does not say 'none yet' while the hosts read is pending", () => {
+    fleet.data = null;
+    fleet.isLoading = true;
+    const view = show();
+    const tab = screen.getByRole("tab", { name: /Hosts/ });
+    try {
+      expect(tab).not.toHaveTextContent(/none yet/);
+      expect(tab).toHaveTextContent(/loading/);
+    } finally {
+      fleet.isLoading = false; // the mock is shared; a failure here must not leak into later tests
+    }
+
+    fleet.data = {
+      agents: ["a", "b", "c", "d", "e"].map((h, i) =>
+        agent({ id: String(i), key: `A${i}`, capabilities: { host: `box-${h}` } })),
+    };
+    view.rerender(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <OutpostsView />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole("tab", { name: /Hosts/ })).toHaveTextContent("5 checked in");
+  });
+
   it("says nobody has registered rather than listing zero outposts", () => {
     fleet.data = { agents: [] };
     render(

@@ -354,12 +354,21 @@ export function MemoryReviewView() {
   })();
 
   const counts = queuesQ.data;
-  const countOf = (id: QueueId): { text: string; failed: boolean; title?: string } => {
+  /** GRPH-2144: a queue's count from its own rows, for the four queues whose row source is the
+   *  same population `/memory/queues` counts. `unvetted` is not (its rows are recent auto-actions),
+   *  so it waits for the count. Null while that source has not answered. */
+  const rowCount = (id: QueueId): number | null =>
+    id === "unvetted" ? null : all[id]?.length ?? null;
+  const countOf = (id: QueueId): { text: string; failed: boolean; loading?: boolean; title?: string } => {
     if (queuesQ.isError) return { text: "failed", failed: true, title: "Queue counts did not load" };
     const c = counts?.[QUEUE_BY_ID[id].key];
-    if (!c) return { text: "—", failed: false };
-    if (c.state === "failed" || c.count == null) return { text: "failed", failed: true, title: c.error || "This queue's source failed" };
-    return { text: c.count.toLocaleString(), failed: false };
+    if (c && (c.state === "failed" || c.count == null)) return { text: "failed", failed: true, title: c.error || "This queue's source failed" };
+    if (c?.count != null) return { text: c.count.toLocaleString(), failed: false };
+    // Not counted yet: the rows, once read, are the count.
+    const n = rowCount(id);
+    if (n != null) return { text: n.toLocaleString(), failed: false };
+    // An unread count is a loading state — never "none", never 0, never a bare dash.
+    return { text: "…", failed: false, loading: true, title: "Counting…" };
   };
   const hintOf = (id: QueueId, hint: string) => {
     if (id !== "dupes" || !clustersQ.data) return hint;
@@ -368,7 +377,7 @@ export function MemoryReviewView() {
   };
   const queueTotal = (() => {
     const c = counts?.[def.key];
-    return c && c.state === "ok" && c.count != null ? c.count : null;
+    return c && c.state === "ok" && c.count != null ? c.count : rowCount(queue);
   })();
 
   const agents = [...new Set(pool.map((r) => r.agent))].slice(0, 6);
@@ -421,7 +430,9 @@ export function MemoryReviewView() {
                 </span>
                 <span
                   title={c.title}
-                  className={cn("text-[22px] font-semibold leading-none tracking-tight", c.failed ? "text-st-blocked" : "text-fg")}
+                  data-testid={`queue-count-${q.id}`}
+                  aria-busy={c.loading || undefined}
+                  className={cn("text-[22px] font-semibold leading-none tracking-tight", c.failed ? "text-st-blocked" : c.loading ? "text-faint" : "text-fg")}
                 >
                   {c.text}
                 </span>
@@ -548,10 +559,14 @@ export function MemoryReviewView() {
             )}
 
             <div className="flex flex-wrap items-center gap-2.5 px-3 py-2.5 text-small text-faint">
-              <span>
+              <span data-testid="memory-footer-count">
                 {searching
                   ? `${list.length} matches`
-                  : `Showing ${shown.length} of ${queueTotal != null ? queueTotal.toLocaleString() : list.length}`}
+                  : listFailed
+                    ? "Did not load"
+                    : awaitingFirstPayload
+                      ? "Loading…"
+                      : `Showing ${shown.length} of ${queueTotal != null ? queueTotal.toLocaleString() : list.length}`}
               </span>
               <span className="flex-1" />
               <span className="font-mono text-meta">J/K move · X select · ⏎ first action</span>
@@ -648,7 +663,9 @@ function RowView({
           ))}
         </div>
       </div>
-      <span data-testid="row-class" className="font-mono text-meta text-muted">{r.shard.shard_class || "—"}</span>
+      <span data-testid="row-class" className="font-mono text-micro tracking-wide text-muted" title={r.shard.shard_class ? undefined : "Unclassified"}>
+        {r.shard.shard_class ? r.shard.shard_class.toUpperCase() : "—"}
+      </span>
       <span className={cn("text-right font-mono text-small", confCls)} title={r.conf == null ? "Not scored" : confBand(r.conf) ?? undefined}>
         {r.conf == null ? "—" : r.conf.toFixed(2)}
       </span>

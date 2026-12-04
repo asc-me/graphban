@@ -147,7 +147,7 @@ async function openTab(id: string) {
 }
 
 function labelFor(id: string) {
-  return { preview: "Preview", requests: "Requests", assistant: "Assistant", grill: "Grill", coverage: "Coverage",
+  return { preview: "Preview", requests: "Linked", assistant: "Assistant", grill: "Grill", coverage: "Coverage",
            acceptance: "Acceptance", history: "History" }[id] as string;
 }
 
@@ -220,7 +220,7 @@ describe("the Linked control (GRPH-1171)", () => {
     const btn = screen.getByTestId("prd-linked-button");
     expect(btn).toHaveTextContent("Linked · 0 items · 0 requests");
     await user.click(btn);
-    const requests = within(screen.getByTestId("prd-editor-tabs")).getByRole("button", { name: /Requests/ });
+    const requests = within(screen.getByTestId("prd-editor-tabs")).getByRole("button", { name: /^Linked$/ });
     expect(requests.className).toContain("bg-surface-4");
   });
 });
