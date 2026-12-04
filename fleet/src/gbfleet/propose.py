@@ -318,14 +318,58 @@ def existing_any(repo: Path, branch: str) -> dict:
     return _existing_any(repo, branch)[0]
 
 
-def _existing_any(repo: Path, branch: str) -> tuple[dict, str]:
+def _history_ref(repo: Path, branch: str, head: str) -> str:
+    """The local ref that stands for this branch's history, or "" when none resolves."""
+    for ref in ([head] if head else [branch, f"origin/{branch}"]):
+        if not ref:
+            continue
+        try:
+            done = subprocess.run(["git", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
+                                  cwd=str(repo), capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if done.returncode == 0:
+            return ref
+    return ""
+
+
+def _not_this_branch(repo: Path, row: dict, ref: str) -> bool:
+    """True only when a CLOSED or MERGED row's head is provably outside `ref`'s history.
+
+    GRPH-2221: wave numbers restart per clone and per drain, so `gb/wave-21` can come back
+    and `gh pr list --head gb/wave-21` then answers with a PR merged months ago from another
+    branch of that name. That PR is not this branch's, and reusing it means no PR — and no
+    CI — for the new head. A closed or merged PR whose head IS in this history is still this
+    branch's (GRPH-1031). An OPEN PR follows the ref and is always this branch's. A row with
+    no head, or a history that cannot be read, keeps the old answer: unknown is not unrelated.
+    """
+    state = str(row.get("state") or "").upper()
+    if state not in ("CLOSED", "MERGED") or not ref:
+        return False
+    oid = _oid(str(row.get("headRefOid") or ""))
+    if not oid:
+        return False
+    try:
+        done = subprocess.run(["git", "merge-base", "--is-ancestor", oid, ref],
+                              cwd=str(repo), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    # 0: an ancestor. 1: not one. 128: the commit is not here at all — and every commit in
+    # `ref`'s history is, because `ref` resolved — so it is not in this history either.
+    return done.returncode != 0
+
+
+def _existing_any(repo: Path, branch: str, head: str = "") -> tuple[dict, str]:
     """`(pr, rate-limit line)`. The line is set only for a GraphQL rate limit (GRPH-1752).
 
     Any other failure is `({}, "")`, which is what `existing_any` has always returned
     when `gh` did not exit zero. `propose` must not open a PR on the rate-limit line.
+
+    A closed or merged PR from an earlier branch that only shares this name is skipped
+    (GRPH-2221); see `_not_this_branch`.
     """
     done = _gh(repo, "pr", "list", "--head", branch, "--state", "all",
-               "--json", "url,state,number", "--limit", "20")
+               "--json", "url,state,number,headRefOid", "--limit", "20")
     if _graphql_rate_limited(done):
         return {}, _rate_limit_line(done)
     if done.returncode != 0:
@@ -339,6 +383,12 @@ def _existing_any(repo: Path, branch: str) -> tuple[dict, str]:
     found = [r for r in rows if isinstance(r, dict) and r.get("url")]
     if not found:
         return {}, ""
+    if any(_oid(str(r.get("headRefOid") or "")) and str(r.get("state") or "").upper()
+           in ("CLOSED", "MERGED") for r in found):
+        ref = _history_ref(repo, branch, head)
+        found = [r for r in found if not _not_this_branch(repo, r, ref)]
+        if not found:
+            return {}, ""
     order = {"OPEN": 0, "CLOSED": 1, "MERGED": 2}
     found.sort(key=lambda r: order.get(str(r.get("state") or "").upper(), 9))
     row = found[0]
@@ -580,7 +630,7 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
         if already:
             return Proposed(branch=branch, url=already, skipped=True,
                             reason="already proposed")
-        prior, limited = _existing_any(repo, branch)
+        prior, limited = _existing_any(repo, branch, head)
         if limited:
             return _limited(branch, "pr list", limited)
         if prior:
