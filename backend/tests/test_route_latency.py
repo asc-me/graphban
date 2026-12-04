@@ -22,8 +22,8 @@ shards, 1,000 links):
 """
 from __future__ import annotations
 
+import ast
 import random
-import re
 import time
 from collections import Counter
 from datetime import timedelta
@@ -265,8 +265,10 @@ def test_similarity_products_stay_out_of_blas():
     mat, q = rng.standard_normal((50, 384)), rng.standard_normal(384)
     assert np.allclose(memory.unit_sims(mat, q), mat @ q, rtol=0, atol=1e-12)
     for mod in (memory, duplicates):
-        src = Path(mod.__file__).read_text()
-        assert not re.search(r"\w\s@\s\(?\w", src.replace("mat @ unit", "")), mod.__name__
+        tree = ast.parse(Path(mod.__file__).read_text())
+        matmuls = [n.lineno for n in ast.walk(tree)
+                   if isinstance(n, (ast.BinOp, ast.AugAssign)) and isinstance(n.op, ast.MatMult)]
+        assert not matmuls, (mod.__name__, matmuls)
 
 
 def _plain_duplicates(db, requests, *, project_id, threshold):
