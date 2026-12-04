@@ -40,6 +40,9 @@ class _Gh:
 
     def __call__(self, argv, **kw):
         self.calls.append(argv)
+        if argv[0] == "git":
+            # REPO is not a repository: no history to ask, so propose keeps its old answer.
+            return subprocess.CompletedProcess(argv, 128, "", "fatal: not a git repository")
         verb = " ".join(argv[1:3])
         ok = lambda out="": subprocess.CompletedProcess(argv, 0, out, "")  # noqa: E731
         if verb == "pr view":
