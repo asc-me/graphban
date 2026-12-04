@@ -501,7 +501,7 @@ function PrdRow({
               e.stopPropagation();
               onOpenConflict(prd.id);
             }}
-            className="font-mono text-[11px] text-danger underline-offset-2 hover:underline"
+            className="font-mono text-small text-danger underline-offset-2 hover:underline"
           >
             Conflict
           </button>
@@ -511,7 +511,7 @@ function PrdRow({
             data-testid={`spec-row-open-${prd.id}`}
             aria-label={`Open ${prd.id}`}
             onClick={(e) => e.stopPropagation()}
-            className="font-mono text-[11px] text-accent underline-offset-2 hover:underline"
+            className="font-mono text-small text-accent underline-offset-2 hover:underline"
           >
             Open
           </Link>
