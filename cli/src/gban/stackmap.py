@@ -943,16 +943,22 @@ def _declare_gowork(builder: _Builder, path: Path) -> None:
     if text is None:
         builder.skip_unreadable(path)
         return
+    # A listed module whose go.mod already declared it (a named manifest) is still this
+    # file's doing on the map: go.work produced something whenever a `use` lands on a
+    # component, so coverage does not report a read workspace as producing nothing.
     for target, _line in _gowork_uses(text):
         directory = _inside(builder.repo, path, target)
-        if directory is None or directory in builder.by_dir:
+        if directory is None:
             continue
-        gomod = builder.repo / directory / "go.mod" if directory else builder.repo / "go.mod"
-        mod_text = _read_text(gomod)
-        name = _gomod_module(mod_text) if mod_text is not None else None
-        if name:
-            builder.add_component(name, directory, name, _provenance(
-                _rel(gomod, builder.repo), "manifest", _line_of(mod_text, name)))
+        if directory not in builder.by_dir:
+            gomod = builder.repo / directory / "go.mod" if directory else builder.repo / "go.mod"
+            mod_text = _read_text(gomod)
+            name = _gomod_module(mod_text) if mod_text is not None else None
+            if name:
+                builder.add_component(name, directory, name, _provenance(
+                    _rel(gomod, builder.repo), "manifest", _line_of(mod_text, name)))
+        if directory in builder.by_dir:
+            builder.produced.add(_rel(path, builder.repo))
 
 
 def _is_deploy(path: Path) -> bool:
