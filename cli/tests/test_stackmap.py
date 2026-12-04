@@ -542,6 +542,73 @@ def test_ignored_and_untracked_files_are_not_mapped(tmp_path):
     assert [n["dir"] for n in record["components"]] == ["app"]
 
 
+def test_map_reads_the_stamped_commit_not_the_working_tree(tmp_path):
+    """GRPH-2176: an uncommitted edit is not the topology of the commit stamped."""
+    repo = tmp_path / "dirty"
+    repo.mkdir()
+    (repo / "compose.yml").write_text(
+        "services:\n  api:\n    image: node:22\n", encoding="utf-8")
+    sha = _commit(repo)
+    committed, _, _ = stackmap.build_record(repo)
+    (repo / "compose.yml").write_text(
+        "services:\n  api:\n    image: node:22\n  cache:\n    image: redis:7\n",
+        encoding="utf-8")
+    _git(repo, "add", "compose.yml")  # staged is not committed either
+    record, _, _ = stackmap.build_record(repo)
+    assert record["mapped_sha"] == sha
+    assert canonical(record) == canonical(committed)
+    assert "redis" not in canonical(record)
+    (repo / "compose.yml").unlink()  # deleted on disk, still in the commit
+    assert canonical(stackmap.build_record(repo)[0]) == canonical(committed)
+
+
+def test_untracked_files_are_never_read(tmp_path, monkeypatch):
+    repo = tmp_path / "untracked"
+    repo.mkdir()
+    (repo / "app").mkdir()
+    (repo / "app" / "Dockerfile").write_text("FROM node:22\n", encoding="utf-8")
+    _commit(repo)
+    (repo / "compose.yml").write_text(
+        "services:\n  db:\n    image: postgres:16\n", encoding="utf-8")
+    (repo / "app" / "package.json").write_text(
+        '{"name": "app", "dependencies": {"stripe": "1"}}', encoding="utf-8")
+    opened: list[str] = []
+    real = Path.read_text
+
+    def spy(self, *args, **kwargs):
+        opened.append(str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", spy)
+    record, _, _ = stackmap.build_record(repo)
+    assert not [p for p in opened if str(repo.resolve()) in str(Path(p).resolve())]
+    text = canonical(record)
+    assert "postgres" not in text and "stripe" not in text
+    assert "compose.yml" not in record["coverage"]["files_read"]
+    assert record["coverage"]["files_read"] == ["app/Dockerfile"]
+
+
+def test_the_sdk_overlay_is_read_at_the_stamped_commit(tmp_path):
+    repo = tmp_path / "overlay-dirty"
+    repo.mkdir()
+    (repo / "requirements.txt").write_text("posthog==1\n", encoding="utf-8")
+    (repo / "Dockerfile").write_text("FROM python:3.12\n", encoding="utf-8")
+    _commit(repo)
+    overlay = repo / ".graphban"
+    overlay.mkdir()
+    (overlay / "stack-sdks.toml").write_text(
+        '[[sdk]]\nid = "posthog"\npackages = ["posthog"]\nnode = "posthog"\n'
+        'group = "external"\nlabel = "PostHog"\nprotocol = "https"\n',
+        encoding="utf-8",
+    )
+    record, _, _ = stackmap.build_record(repo)
+    assert not any(n["id"] == "posthog" for n in record["external"])
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "overlay")
+    record, _, _ = stackmap.build_record(repo)
+    assert _node(record, "external", "posthog")["label"] == "PostHog"
+
+
 def _root_template_repo(tmp_path, compose: str | None) -> Path:
     repo = tmp_path / "rooted"
     repo.mkdir()

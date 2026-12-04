@@ -30,6 +30,7 @@ What this refuses to do, on purpose:
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import re
@@ -396,9 +397,10 @@ def producer_version() -> str:
         return "0"
 
 
-def _read_table(path: Path) -> dict[str, list[dict]]:
+def _read_table(path: Path, text: str | None = None) -> dict[str, list[dict]]:
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        source = path.read_text(encoding="utf-8") if text is None else text
+        data = tomllib.loads(source)
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise MapError(f"{path.name} is not readable TOML ({exc.__class__.__name__})") from exc
     out: dict[str, list[dict]] = {"image": [], "sdk": [], "env": []}
@@ -414,11 +416,16 @@ def _read_table(path: Path) -> dict[str, list[dict]]:
     return out
 
 
+_OVERLAY = ".graphban/stack-sdks.toml"
+
+
 def load_table(repo: Path | None = None) -> dict[str, list[dict]]:
     """Shipped rows, with `.graphban/stack-sdks.toml` in front of them when present.
 
     Project rows are first so a package listed there wins over the shipped row.
     An empty shipped table is a broken package, not a repo that calls nothing.
+    Inside `build_record` the overlay is read at the mapped commit, like every
+    other file (GRPH-2176).
     """
     path = _shipped_path()
     if not path.is_file():
@@ -428,10 +435,19 @@ def load_table(repo: Path | None = None) -> dict[str, list[dict]]:
         raise MapError("known-SDK table shipped with no rows")
     if repo is None:
         return shipped
-    overlay = repo / ".graphban" / "stack-sdks.toml"
-    if not overlay.is_file():
-        return shipped
-    extra = _read_table(overlay)
+    overlay = repo / _OVERLAY
+    snapshot = _SNAPSHOT.get()
+    if snapshot is not None:
+        if not snapshot.has(_OVERLAY):
+            return shipped
+        text = snapshot.read(_OVERLAY)
+        if text is None:
+            raise MapError(f"{overlay.name} is not readable TOML (too large or not UTF-8)")
+        extra = _read_table(overlay, text)
+    else:
+        if not overlay.is_file():
+            return shipped
+        extra = _read_table(overlay)
     return {group: extra[group] + shipped[group] for group in shipped}
 
 
@@ -516,47 +532,133 @@ def _rel(path: Path, repo: Path) -> str:
     return "" if text == "." else text
 
 
-def _skipped(path: Path, repo: Path) -> bool:
-    try:
-        parts = path.resolve().relative_to(repo.resolve()).parts
-    except ValueError:
-        return True
-    return any(part in _SKIP_DIRS or part.endswith(".egg-info") for part in parts)
+class _Snapshot:
+    """The files of one commit, read from git's object store (GRPH-2176).
 
+    The record is stamped with a commit, so it reads that commit's tree: never the
+    working directory. An uncommitted edit to a compose file, Dockerfile or
+    manifest is not HEAD's topology, and an untracked file is in no commit. A walk
+    of the working directory also read ignored build output: six packed releases
+    under `dist-release/` each drew their `backend/` as a deployable of this repo.
 
-def _tracked(repo: Path) -> list[Path] | None:
-    """The files git tracks under `repo`, sorted, or None when git cannot say.
-
-    The record is stamped with HEAD, so it reads what HEAD's tree names. A walk of
-    the working directory also read ignored build output: six packed releases under
-    `dist-release/` each drew their `backend/` as a deployable of this repo.
+    Only regular blobs are listed. A symlink or a submodule is not a file of this
+    tree. Contents come through one `git cat-file --batch`, opened on first read.
     """
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(repo), "ls-files", "-z", "--cached"],
-            capture_output=True, timeout=60, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if proc.returncode != 0:
-        return None
-    names = sorted(n for n in proc.stdout.decode("utf-8", "replace").split("\0") if n)
-    return [repo / name for name in names]
+
+    def __init__(self, repo: Path, sha: str, entries: dict[str, tuple[str, int]]) -> None:
+        self.repo = repo
+        self.sha = sha
+        #: repo-relative POSIX path -> (blob id, size in bytes)
+        self.entries = entries
+        self._proc: subprocess.Popen[bytes] | None = None
+
+    @classmethod
+    def at(cls, repo: Path, sha: str) -> _Snapshot | None:
+        """The tree of `sha`, or None when git cannot list it."""
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo), "ls-tree", "-r", "-l", "-z", "--full-tree", sha],
+                capture_output=True, timeout=60, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode != 0:
+            return None
+        entries: dict[str, tuple[str, int]] = {}
+        for raw in proc.stdout.split(b"\0"):
+            if not raw or b"\t" not in raw:
+                continue
+            meta, name = raw.split(b"\t", 1)
+            parts = meta.split()
+            if len(parts) != 4 or parts[1] != b"blob" or parts[0] not in (b"100644", b"100755"):
+                continue
+            try:
+                size = int(parts[3])
+            except ValueError:
+                continue
+            entries[name.decode("utf-8", "replace")] = (parts[2].decode("ascii"), size)
+        return cls(repo, sha, entries)
+
+    def names(self) -> list[str]:
+        return sorted(self.entries)
+
+    def has(self, rel: str) -> bool:
+        return rel in self.entries
+
+    def read(self, rel: str) -> str | None:
+        """The UTF-8 text of `rel` at this commit, or None: absent, too large, or not text."""
+        entry = self.entries.get(rel)
+        if entry is None:
+            return None
+        oid, size = entry
+        if size > _MAX_BYTES:
+            return None
+        data = self._blob(oid)
+        if data is None:
+            return None
+        try:
+            return data.decode("utf-8")
+        except UnicodeError:
+            return None
+
+    def _blob(self, oid: str) -> bytes | None:
+        try:
+            if self._proc is None:
+                self._proc = subprocess.Popen(
+                    ["git", "-C", str(self.repo), "cat-file", "--batch"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            proc = self._proc
+            if proc.stdin is None or proc.stdout is None:
+                return None
+            proc.stdin.write(oid.encode("ascii") + b"\n")
+            proc.stdin.flush()
+            header = proc.stdout.readline().split()
+            if len(header) != 3 or header[1] != b"blob":
+                return None
+            size = int(header[2])
+            data = proc.stdout.read(size)
+            proc.stdout.read(1)  # the newline after each object
+            return data if len(data) == size else None
+        except (OSError, ValueError):
+            self.close()
+            return None
+
+    def close(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+            proc.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+
+
+#: The commit `build_record` is mapping; `_read_text` reads through it when set.
+_SNAPSHOT: contextvars.ContextVar[_Snapshot | None] = contextvars.ContextVar(
+    "stackmap_snapshot", default=None)
 
 
 def _iter_files(repo: Path):
     """Files under `repo`, pruning dependency and VCS directories.
 
-    Git's tracked files when it can list them (see `_tracked`), else a walk.
-    Both are sorted so two runs read in the same order when the filesystem does
-    not.
+    The mapped commit's files when a snapshot is active (see `_Snapshot`), else a
+    walk. Both are sorted so two runs read in the same order when the filesystem
+    does not.
     """
-    tracked = _tracked(repo)
-    if tracked is not None:
-        for path in tracked:
-            if _skipped(path, repo) or path.is_symlink() or not path.is_file():
+    snapshot = _SNAPSHOT.get()
+    if snapshot is not None:
+        for name in snapshot.names():
+            parts = name.split("/")
+            if any(part in _SKIP_DIRS or part.endswith(".egg-info") for part in parts):
                 continue
-            yield path
+            yield repo / name
         return
     for dirpath, dirnames, filenames in os.walk(repo):
         dirnames[:] = sorted(
@@ -591,6 +693,14 @@ def _is_manifest(path: Path) -> bool:
 
 
 def _read_text(path: Path) -> str | None:
+    """The file's text: at the mapped commit inside `build_record`, else from disk."""
+    snapshot = _SNAPSHOT.get()
+    if snapshot is not None:
+        try:
+            rel = path.relative_to(snapshot.repo).as_posix()
+        except ValueError:
+            rel = _rel(path, snapshot.repo)
+        return snapshot.read(rel)
     try:
         if path.stat().st_size > _MAX_BYTES:
             return None
@@ -1953,77 +2063,85 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
     stderr. Source files are not in the read count.
     """
     repo = find_root(start)
-    # HEAD first: the files read are HEAD's tracked files, so a repo with no commit
-    # has nothing to map for a reason worth naming.
+    # HEAD first: the files read are HEAD's blobs, so a repo with no commit has
+    # nothing to map for a reason worth naming.
     sha = _sha(repo)
-    table = load_table(repo)
-    builder = _Builder(repo, project_id.strip(), table)
-    files = sorted(_iter_files(repo), key=lambda path: _rel(path, repo))
-    compose: list[Path] = []
-    dockerfiles: list[Path] = []
-    named: list[Path] = []
-    manifests: list[Path] = []
-    templates: list[Path] = []
-    deploys: list[Path] = []
-    sources: list[Path] = []
-    for path in files:
-        rel = _rel(path, repo)
-        if _is_source(path, rel):
-            sources.append(path)
-        if _is_compose(path):
-            builder.files_read.append(rel)
-            compose.append(path)
-        elif _is_dockerfile(path):
-            builder.files_read.append(rel)
-            dockerfiles.append(path)
-        elif _is_named_manifest(path):
-            builder.files_read.append(rel)
-            named.append(path)
-            manifests.append(path)
-        elif _is_manifest(path):
-            builder.files_read.append(rel)
-            manifests.append(path)
-        elif path.name == ".env.example":
-            builder.files_read.append(rel)
-            templates.append(path)
-        elif _is_deploy(path):
-            builder.files_read.append(rel)
-            deploys.append(path)
-        else:
-            reason = _unsupported_reason(path)
-            if reason is not None:
-                builder.unread[rel] = reason
-    # Compose first, so a service keeps the id it was given. Named manifests
-    # next, so a Dockerfile in that directory attaches to the package instead
-    # of naming the directory and blocking the manifest. A Dockerfile with no
-    # package still becomes its own component.
-    for path in compose:
-        _walk_compose(builder, path)
-    for path in named:
-        _declare_manifest_component(builder, path)
-    for path in dockerfiles:
-        _walk_dockerfile(builder, path)
-    for path in manifests:
-        _walk_manifest(builder, path)
-    for path in named:
-        _walk_internal(builder, path)
-    for path in templates:
-        _note_template(builder, path)
-    for path in templates:
-        _walk_env_template(builder, path)
-    for path in deploys:
-        _walk_deploy(builder, path)
-    # LAST, and against a snapshot: a host any parser rule already drew stays as it drew
-    # it (GRPH-1464). Hosts this pass opens are not in the snapshot, so two files calling
-    # one new host are one node with two provenances, the same as the parser's edges.
-    mapped = builder._ids()
-    builder.sources_scanned = len(sources)
-    for path in sources:
-        builder.raw_http_edges += _walk_source(builder, path, mapped)
-    if not (builder.components or builder.infra or builder.external or builder.unresolved):
-        raise MapError(
-            "nothing to map: no compose service, Dockerfile, package, or known dependency")
-    return builder.finish(sha), builder.warnings, builder.coverage_line()
+    snapshot = _Snapshot.at(repo, sha)
+    if snapshot is None:
+        raise MapError(f"could not list the files of {sha[:12]}")
+    token = _SNAPSHOT.set(snapshot)
+    try:
+        table = load_table(repo)
+        builder = _Builder(repo, project_id.strip(), table)
+        files = sorted(_iter_files(repo), key=lambda path: _rel(path, repo))
+        compose: list[Path] = []
+        dockerfiles: list[Path] = []
+        named: list[Path] = []
+        manifests: list[Path] = []
+        templates: list[Path] = []
+        deploys: list[Path] = []
+        sources: list[Path] = []
+        for path in files:
+            rel = _rel(path, repo)
+            if _is_source(path, rel):
+                sources.append(path)
+            if _is_compose(path):
+                builder.files_read.append(rel)
+                compose.append(path)
+            elif _is_dockerfile(path):
+                builder.files_read.append(rel)
+                dockerfiles.append(path)
+            elif _is_named_manifest(path):
+                builder.files_read.append(rel)
+                named.append(path)
+                manifests.append(path)
+            elif _is_manifest(path):
+                builder.files_read.append(rel)
+                manifests.append(path)
+            elif path.name == ".env.example":
+                builder.files_read.append(rel)
+                templates.append(path)
+            elif _is_deploy(path):
+                builder.files_read.append(rel)
+                deploys.append(path)
+            else:
+                reason = _unsupported_reason(path)
+                if reason is not None:
+                    builder.unread[rel] = reason
+        # Compose first, so a service keeps the id it was given. Named manifests
+        # next, so a Dockerfile in that directory attaches to the package instead
+        # of naming the directory and blocking the manifest. A Dockerfile with no
+        # package still becomes its own component.
+        for path in compose:
+            _walk_compose(builder, path)
+        for path in named:
+            _declare_manifest_component(builder, path)
+        for path in dockerfiles:
+            _walk_dockerfile(builder, path)
+        for path in manifests:
+            _walk_manifest(builder, path)
+        for path in named:
+            _walk_internal(builder, path)
+        for path in templates:
+            _note_template(builder, path)
+        for path in templates:
+            _walk_env_template(builder, path)
+        for path in deploys:
+            _walk_deploy(builder, path)
+        # LAST, and against a snapshot: a host any parser rule already drew stays as it drew
+        # it (GRPH-1464). Hosts this pass opens are not in the snapshot, so two files calling
+        # one new host are one node with two provenances, the same as the parser's edges.
+        mapped = builder._ids()
+        builder.sources_scanned = len(sources)
+        for path in sources:
+            builder.raw_http_edges += _walk_source(builder, path, mapped)
+        if not (builder.components or builder.infra or builder.external or builder.unresolved):
+            raise MapError(
+                "nothing to map: no compose service, Dockerfile, package, or known dependency")
+        return builder.finish(sha), builder.warnings, builder.coverage_line()
+    finally:
+        _SNAPSHOT.reset(token)
+        snapshot.close()
 
 
 def canonical(record: dict) -> str:
