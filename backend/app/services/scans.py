@@ -261,7 +261,9 @@ def _infer_category(scanner_id: str, category: str | None) -> str:
 
 
 def _under(prefix: str, path: str) -> bool:
-    """Is `path` inside component prefix `prefix`?"""
+    """Is `path` inside component prefix `prefix`? Every path is inside the repo root."""
+    if topo_svc.is_root(prefix):
+        return True
     pref = prefix.rstrip("/")
     p = path.removeprefix("./")
     return p == pref or p.startswith(pref + "/") or _match(pref + "/**", p) or _match(prefix, p)

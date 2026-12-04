@@ -460,9 +460,10 @@ def test_this_repo_compose_maps_without_leaking_defaults():
     assert _node(record, "infrastructure", stackmap.LOCAL_NODE)["kind"] == "local"
     assert _edge(record, "api", stackmap.LOCAL_NODE, "https")["env"] == "OLLAMA_BASE_URL"
     # Only tracked files: ignored build output (dist-release/, …) never draws a deployable.
-    # package.json is a component even with no known SDK, so the capture tool is here too.
+    # package.json is a component even with no known SDK, so the capture tool is here too,
+    # and so are the published Python packages no compose file builds (GRPH-2178).
     assert sorted(n["dir"] for n in record["components"]) == [
-        "backend", "scripts/design-capture", "web",
+        "backend", "cli", "fleet", "scripts/design-capture", "web",
     ]
     for secret in (
         "dev-secret-change-me",
@@ -857,6 +858,50 @@ def test_a_dockerfile_uses_the_package_name_and_keeps_its_image(tmp_path):
     assert _edge(record, "@acme/web", "postgres", "postgres")["provenance"]["file"] == "web/Dockerfile"
     assert not [e for e in record["edges"] if e["from"] == "app" and e["to"] == "postgres"]
     assert _edge(record, "ops", "redis", "redis")
+
+
+def test_python_and_go_packages_are_components_with_no_compose_or_dockerfile(tmp_path):
+    """GRPH-2178: shaped like this repo — cli/ and fleet/ are published Python packages
+    that no compose file or Dockerfile builds. They are on the map, not absent."""
+    repo = tmp_path / "mono"
+    repo.mkdir()
+    (repo / "backend").mkdir()
+    (repo / "backend" / "pyproject.toml").write_text(
+        '[project]\nname = "agentledger-backend"\n', encoding="utf-8")
+    (repo / "compose.yml").write_text(
+        "services:\n  api:\n    build: ./backend\n", encoding="utf-8")
+    (repo / "cli").mkdir()
+    (repo / "cli" / "pyproject.toml").write_text(
+        '[project]\nname = "graphban-cli"\ndependencies = ["httpx>=0.27"]\n', encoding="utf-8")
+    (repo / "fleet").mkdir()
+    (repo / "fleet" / "pyproject.toml").write_text(
+        '[tool.poetry]\nname = "graphban-fleet"\n', encoding="utf-8")
+    (repo / "svc").mkdir()
+    (repo / "svc" / "go.mod").write_text(
+        "// the service\nmodule github.com/acme/svc\n\ngo 1.22\n", encoding="utf-8")
+    # A tool-config-only pyproject (ruff, pytest) names no package and is not a component.
+    (repo / "pyproject.toml").write_text("[tool.ruff]\nline-length = 100\n", encoding="utf-8")
+    _commit(repo)
+    record, _, _coverage = stackmap.build_record(repo)
+    by_dir = {node["dir"]: node["id"] for node in record["components"]}
+    assert by_dir == {
+        "backend": "api",
+        "cli": "graphban-cli",
+        "fleet": "graphban-fleet",
+        "svc": "github.com/acme/svc",
+    }
+    cli = _node(record, "components", "graphban-cli")
+    assert cli["provenance"] == {"file": "cli/pyproject.toml", "rule": "manifest", "line": 2}
+    assert _node(record, "components", "github.com/acme/svc")["provenance"]["line"] == 2
+
+
+def test_a_root_package_is_a_component_keyed_to_the_root(tmp_path):
+    repo = tmp_path / "single"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text('[project]\nname = "solo"\n', encoding="utf-8")
+    _commit(repo)
+    record, _, _coverage = stackmap.build_record(repo)
+    assert [(n["id"], n["dir"]) for n in record["components"]] == [("solo", "")]
 
 
 def test_a_comment_url_survives_a_later_equals_and_reaches_the_reader(tmp_path):

@@ -896,8 +896,19 @@ def _vendor_from_env(name: str) -> tuple[str, str]:
 
 
 def _is_named_manifest(path: Path) -> bool:
-    """package.json and Cargo.toml are components even when no dependency is known."""
-    return path.name.lower() in ("package.json", "cargo.toml")
+    """A package manifest is a component even when no dependency is known (GRPH-2178).
+
+    package.json and Cargo.toml always are. pyproject.toml is when it names a package
+    (`[project]` or `[tool.poetry]` name) — a tool-config-only pyproject is not a package —
+    and go.mod is when it declares a `module`. Neither needs a compose file or a Dockerfile.
+    """
+    name = path.name.lower()
+    if name in ("package.json", "cargo.toml"):
+        return True
+    if name in ("pyproject.toml", "go.mod"):
+        text = _read_text(path)
+        return text is not None and _manifest_name(path, text) is not None
+    return False
 
 
 def _is_deploy(path: Path) -> bool:
@@ -961,6 +972,20 @@ def _unsupported_reason(path: Path) -> str | None:
 def _manifest_name(path: Path, text: str) -> str | None:
     name = path.name.lower()
     try:
+        if name == "go.mod":
+            return _gomod_module(text)
+        if name == "pyproject.toml":
+            data = tomllib.loads(text)
+            if not isinstance(data, dict):
+                return None
+            tool = data.get("tool")
+            poetry = tool.get("poetry") if isinstance(tool, dict) else None
+            for block in (data.get("project"), poetry):
+                if isinstance(block, dict) and isinstance(block.get("name"), str):
+                    got = block["name"].strip()
+                    if got:
+                        return got
+            return None
         if name == "package.json":
             data = json.loads(text)
             if isinstance(data, dict) and isinstance(data.get("name"), str):
@@ -982,6 +1007,16 @@ def _manifest_name(path: Path, text: str) -> str | None:
                         return got or None
     except (ValueError, tomllib.TOMLDecodeError):
         return None
+    return None
+
+
+def _gomod_module(text: str) -> str | None:
+    """The module path a go.mod declares, or None."""
+    for raw in text.splitlines():
+        line = raw.split("//", 1)[0].strip()
+        if line.startswith("module") and line[6:7] in (" ", "\t"):
+            got = line[6:].strip().strip('"').strip("`").strip()
+            return got or None
     return None
 
 
@@ -1876,7 +1911,7 @@ def _walk_env_template(builder: _Builder, path: Path) -> None:
 
 
 def _declare_manifest_component(builder: _Builder, path: Path) -> None:
-    """Every package.json and Cargo.toml is a component, named from its manifest."""
+    """Every named package manifest is a component, named from its manifest."""
     text = _read_text(path)
     if text is None:
         builder.skip_unreadable(path)
