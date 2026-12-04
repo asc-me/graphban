@@ -180,22 +180,26 @@ describe("Fleet view", () => {
     expect(screen.queryByText("0 planner")).not.toBeInTheDocument();
   });
 
-  it("shows an orphaned branch on the agent's row", () => {
+  it("shows an orphaned branch on the agent's row", async () => {
     // The fleet released the ITEM by itself. The BRANCH is state only a human can resolve, so
     // it cannot live in a log.
     fleet.data = { ...BASE, total: 1, online: 1,
                    agents: [{ ...AGENT, state: "offline", branch_orphaned: true }] };
+    const user = userEvent.setup();
     renderView();
+    await user.click(screen.getByRole("button", { name: "Show offline (1)" }));
     expect(screen.getByText("branch orphaned")).toBeInTheDocument();
   });
 
-  it("says when an agent was last heard from, not just that it is offline", () => {
+  it("says when an agent was last heard from, not just that it is offline", async () => {
     // `offline` alone cannot tell a process that died thirty seconds ago from one gone for
     // a week, and those call for opposite responses — wait, or clean up after it.
     fleet.data = { ...BASE, total: 1, online: 0,
                    agents: [{ ...AGENT, state: "offline", holdings: [{ id: "GB-1", title: "held work", status: "in_progress" }],
                               last_seen_at: new Date(Date.now() - 3 * 3600_000).toISOString() }] };
+    const user = userEvent.setup();
     renderView();
+    await user.click(screen.getByRole("button", { name: "Show offline (1)" }));
     expect(screen.getByText("3h ago")).toBeInTheDocument();
   });
 
@@ -226,7 +230,7 @@ describe("Fleet view", () => {
     expect(screen.getByText("verifying · rework")).toBeInTheDocument();
   });
 
-  it("does not render a dead agent's frozen item as work in flight", () => {
+  it("does not render a dead agent's frozen item as work in flight", async () => {
     // The absence-reads-as-clean case, at the last place it can still mislead: the server
     // says `stale`, and the row must not present that like an activity.
     fleet.data = { ...BASE, total: 1, online: 0,
@@ -234,19 +238,23 @@ describe("Fleet view", () => {
                               holdings: [{ id: "GB-1", title: "held work", status: "in_progress",
                                            phase: "stale", phase_basis: "agent offline",
                                            bounced: false }] }] };
+    const user = userEvent.setup();
     renderView();
+    await user.click(screen.getByRole("button", { name: "Show offline (1)" }));
     const label = screen.getByText("stale");
     expect(label).toBeInTheDocument();
     expect(label.className).toContain("italic");
     expect(screen.queryByText("building")).not.toBeInTheDocument();
   });
 
-  it("distinguishes an agent that never reported from one that stopped", () => {
+  it("distinguishes an agent that never reported from one that stopped", async () => {
     // A registered agent with no heartbeat has not run yet. Rendering that as silence,
     // identically to one that ran and died, loses the only difference that matters.
     fleet.data = { ...BASE, total: 1, online: 0,
                    agents: [{ ...AGENT, state: "offline", holdings: [{ id: "GB-1", title: "held work", status: "in_progress" }], last_seen_at: null }] };
+    const user = userEvent.setup();
     renderView();
+    await user.click(screen.getByRole("button", { name: "Show offline (1)" }));
     expect(screen.getByText("no heartbeat yet")).toBeInTheDocument();
   });
 
@@ -261,7 +269,7 @@ describe("Fleet view", () => {
 
     expect(screen.queryByText("opus @ macbook:wt-2")).not.toBeInTheDocument();
 
-    await user.click(screen.getByText(/Show 1 gone/));
+    await user.click(screen.getByRole("button", { name: "Show offline (1)" }));
     expect(screen.getByText("opus @ macbook:wt-2")).toBeInTheDocument();
     expect(screen.getByText("offline")).toBeInTheDocument();
   });
@@ -679,35 +687,79 @@ describe("Fleet view", () => {
     expect(screen.getByRole("button", { name: "End wave" })).toBeInTheDocument();
   });
 
-  it("collapses agents that are gone, but never one that still holds something", async () => {
-    // Two thirds of the roster was dead agents holding nothing — the tab answering "who is
-    // here now" was mostly answering "who was ever here".
-    //
-    // The line is HOLDING, not presence. "Offline agents fade rather than vanish" was written
-    // for the agent that died mid-work: a lease nobody can finish, or a branch only a human
-    // can resolve. Hiding THAT would be the bug this collapse must not introduce.
-    const agent = (id: string, state: string, extra = {}) => ({
-      ...AGENT, id, key: id, state, holdings: [], branch_orphaned: false, ...extra,
+  describe("offline agents (GRPH-2213)", () => {
+    // Fleets are ephemeral: the roster opens on who is here NOW. Every offline agent — even
+    // one still holding work — is behind "Show offline", and a notice names the holders so a
+    // lease nobody can finish is not hidden silently.
+    const agent = (id: string, state: string, daysAgo: number, extra = {}) => ({
+      ...AGENT, id, key: id, state, holdings: [], branch_orphaned: false,
+      last_seen_at: new Date(Date.now() - daysAgo * 86_400_000).toISOString(), ...extra,
     });
-    fleet.data = {
+    const mixed = () => ({
       ...BASE,
       agents: [
-        agent("GB-A1", "working"),
-        agent("GB-A2", "offline"),
-        agent("GB-A3", "offline", { holdings: [{ id: "GB-7", title: "x", status: "in_progress" }] }),
-        agent("GB-A4", "offline", { branch_orphaned: true }),
+        agent("GB-IDLE", "offline", 1),                                     // offline, idle, most recent
+        agent("GB-A1", "working", 0),                                        // online
+        agent("GB-HOLD", "offline", 9,
+              { holdings: [{ id: "GB-7", title: "x", status: "in_progress" }] }),
+        agent("GB-ORPH", "offline", 61, { branch_orphaned: true }),
       ],
-    };
-    const user = userEvent.setup();
-    renderView();
+    });
+    const rowIds = () => screen.queryAllByTestId("agent-row").map(
+      (r) => ["GB-A1", "GB-IDLE", "GB-HOLD", "GB-ORPH"].find((id) => r.textContent?.includes(id)));
 
-    expect(screen.getByText("GB-A1")).toBeInTheDocument();            // live
-    expect(screen.getByText("GB-A3")).toBeInTheDocument();            // dead, holding an item
-    expect(screen.getByText("GB-A4")).toBeInTheDocument();            // dead, orphaned branch
-    expect(screen.queryByText("GB-A2")).not.toBeInTheDocument();      // dead, holding nothing
+    it("lists only agents that are not offline by default", () => {
+      fleet.data = mixed();
+      renderView();
+      expect(rowIds()).toEqual(["GB-A1"]);
+      expect(screen.getByRole("button", { name: "Show offline (3)" }))
+        .toHaveAttribute("aria-expanded", "false");
+    });
 
-    await user.click(screen.getByText(/Show 1 gone/));
-    expect(screen.getByText("GB-A2")).toBeInTheDocument();
+    it("lists every offline agent behind the toggle, holders first", async () => {
+      fleet.data = mixed();
+      const user = userEvent.setup();
+      renderView();
+      await user.click(screen.getByRole("button", { name: "Show offline (3)" }));
+      expect(rowIds()).toEqual(["GB-A1", "GB-HOLD", "GB-ORPH", "GB-IDLE"]);
+      await user.click(screen.getByRole("button", { name: "Hide offline (3)" }));
+      expect(rowIds()).toEqual(["GB-A1"]);
+    });
+
+    it("starts with the toggle off on every page load", async () => {
+      fleet.data = mixed();
+      const user = userEvent.setup();
+      const first = renderView();
+      await user.click(screen.getByRole("button", { name: "Show offline (3)" }));
+      expect(rowIds()).toContain("GB-IDLE");
+      first.unmount();
+      renderView();
+      expect(rowIds()).toEqual(["GB-A1"]);
+      expect(screen.getByRole("button", { name: "Show offline (3)" })).toBeInTheDocument();
+    });
+
+    it("names offline agents still holding work, and the notice opens the toggle", async () => {
+      fleet.data = mixed();
+      const user = userEvent.setup();
+      renderView();
+      const notice = screen.getByTestId("offline-holding-notice");
+      expect(notice).toHaveTextContent("2 offline agents still hold work");
+      await user.click(notice);
+      expect(rowIds()).toEqual(["GB-A1", "GB-HOLD", "GB-ORPH", "GB-IDLE"]);
+      expect(screen.queryByTestId("offline-holding-notice")).toBeNull();
+    });
+
+    it("shows no notice when no offline agent holds anything", () => {
+      fleet.data = { ...BASE, agents: [agent("GB-A1", "working", 0), agent("GB-IDLE", "offline", 1)] };
+      renderView();
+      expect(screen.queryByTestId("offline-holding-notice")).toBeNull();
+    });
+
+    it("no longer says offline agents fade rather than vanish", () => {
+      fleet.data = mixed();
+      renderView();
+      expect(screen.queryByText(/fade rather than vanish/)).toBeNull();
+    });
   });
 
   it("names the tab for what it carries: connections, not just the agent roster", async () => {
@@ -1324,7 +1376,7 @@ describe("FleetView collapsed offline agents (GRPH-1229)", () => {
   it("drops a collapsed row once it is dismissed", async () => {
     const user = userEvent.setup();
     renderView();
-    await user.click(screen.getByRole("button", { name: /Show 2 gone/ }));
+    await user.click(screen.getByRole("button", { name: "Show offline (2)" }));
     await screen.findByText("gone 7");
     // The roster holds only the two collapsed rows, in page order.
     await user.click(screen.getAllByRole("button", { name: "Dismiss" })[0]);
@@ -1342,7 +1394,7 @@ describe("FleetView collapsed offline agents (GRPH-1229)", () => {
                                                agents: [gone(7), gone(8)] });
     const user = userEvent.setup();
     renderView();
-    await user.click(screen.getByRole("button", { name: /Show 3 gone/ }));
+    await user.click(screen.getByRole("button", { name: "Show offline (3)" }));
     await screen.findByRole("button", { name: /Load more \(2 of 3\)/ });
     await user.click(screen.getAllByRole("button", { name: "Dismiss" })[0]);
     await screen.findByRole("button", { name: /Load more \(1 of 2\)/ });
@@ -1356,7 +1408,7 @@ describe("FleetView collapsed offline agents (GRPH-1229)", () => {
   it("forgets the previous project's collapsed rows on a project switch", async () => {
     const user = userEvent.setup();
     const view = renderView();
-    await user.click(screen.getByRole("button", { name: /Show 2 gone/ }));
+    await user.click(screen.getByRole("button", { name: "Show offline (2)" }));
     await screen.findByText("gone 7");
     ctx.activeId = "other";
     view.rerender(
@@ -1386,15 +1438,17 @@ describe("FleetView orphaned-branch group (GRPH-1237)", () => {
     renderView();
     expect(screen.queryByText("orphan 1")).toBeNull();
     expect(api.fleetCollapsed).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: /Show 3 offline agents with only an orphaned branch/ }));
+    expect(screen.getByTestId("offline-holding-notice")).toHaveTextContent("3 offline agents still hold work");
+    await user.click(screen.getByRole("button", { name: "Show offline (3)" }));
     await screen.findByText("orphan 1");
     expect(api.fleetCollapsed).toHaveBeenCalledWith("core", 0, 100, "orphaned");
-    expect(screen.getByRole("button", { name: /Hide 3 offline agents/ })).toBeInTheDocument();
+    expect(api.fleetCollapsed).not.toHaveBeenCalledWith("core", 0, 100, "quiet");
+    expect(screen.getByRole("button", { name: "Hide offline (3)" })).toBeInTheDocument();
   });
 });
 
 describe("FleetView roster order (GRPH-2157)", () => {
-  it("renders the online agent's row first, ahead of offline agents", () => {
+  it("renders the online agent's row first, ahead of offline agents", async () => {
     const agent = (id: string, state: string, daysAgo: number) => ({
       ...AGENT, id, key: id, state, branch_orphaned: true,
       last_seen_at: new Date(Date.now() - daysAgo * 86_400_000).toISOString(),
@@ -1402,7 +1456,9 @@ describe("FleetView roster order (GRPH-2157)", () => {
     fleet.data = { ...BASE, total: 3, online: 1,
                    agents: [agent("GB-OLD", "offline", 61), agent("GB-MID", "offline", 12),
                             agent("GB-LIVE", "working", 0)] };
+    const user = userEvent.setup();
     renderView();
+    await user.click(screen.getByRole("button", { name: "Show offline (2)" }));
     const rows = screen.getAllByTestId("agent-row");
     expect(rows[0]).toHaveTextContent("GB-LIVE");
     expect(rows[1]).toHaveTextContent("GB-MID");
