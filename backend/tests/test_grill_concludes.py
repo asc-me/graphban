@@ -100,7 +100,10 @@ def test_a_real_model_verdict_is_recorded(client, auth, prd, monkeypatch):
                       "answered_by": 1},
         "open_decisions": {"outcome": "unanswered", "note": "not discussed"},
     }))
-    _apply(client, auth, prd, _qa(2))
+    # A deferral has to be in the cited answer's words (GRPH-2181), so answer 1 says it.
+    qa = _qa(2)
+    qa[1] = {"role": "user", "text": "Local only; the contract is deferred until after the prototype."}
+    _apply(client, auth, prd, qa)
 
     state = _state(client, auth, prd)
     assert state["dimensions"]["contracts"]["outcome"] == "deferred"
