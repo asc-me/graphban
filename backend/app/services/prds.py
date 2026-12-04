@@ -5789,6 +5789,35 @@ def _module_file(stems: dict[str, list[str]], module: str) -> str:
     return hits[0] if len(hits) == 1 else ""
 
 
+def _registered_command(program: str, sub: str, dirs: list[str],
+                        symbols: dict[str, list[str]],
+                        described: list[tuple[str, str]]) -> tuple[str, str] | None:
+    """`(path, how)` for a file in `dirs` the code graph says already holds `program sub`.
+
+    A command is registered when the graph holds its handler (`cmd_stack` in `cli.py`) or a
+    file there whose entry names the command (`stackmap.py`: "`gban stack map` ..."). The
+    file whose entry names it is the implementation and wins over the dispatcher; among
+    several, the one whose stem carries the subcommand (`stackmap`) wins. None when the
+    graph says nothing about the command, which is then still a create (GRPH-2182).
+    """
+    phrase = re.compile(rf"(?<![\w-]){re.escape(program.lower())}\s+{re.escape(sub.lower())}"
+                        r"(?![\w-])")
+    in_dirs = set(dirs)
+    naming = sorted({p for p, entry in described
+                     if _dir_of(p) in in_dirs and not _definition_rank(p)
+                     and phrase.search(entry)})
+    if naming:
+        path = min(naming, key=lambda p: (sub.lower().replace("-", "_")
+                                          not in _node_stem(p).lower().replace("-", "_"),
+                                          len(p), p))
+        return path, "already implements: the code graph's entry for it names the command"
+    handler = f"cmd_{sub.lower().replace('-', '_')}"
+    handlers = sorted({p for p in symbols.get(handler, []) if _dir_of(p) in in_dirs})
+    if handlers:
+        return handlers[0], f"already registers: the code graph holds its handler `{handler}`"
+    return None
+
+
 def _resolve_named_things(nodes, text: str, edges=None,
                           creates: dict[str, str] | None = None,
                           qualifiers: dict[str, str] | None = None,
@@ -5914,6 +5943,15 @@ def _resolve_named_things(nodes, text: str, edges=None,
                 out.append((3, best(existing),
                             f"the section names the command `{token}`, which this file "
                             "defines", False))
+                continue
+            registered = _registered_command(program, sub, dirs, symbols, described)
+            if registered:
+                # GRPH-2182. `gban stack map` lives in `stackmap.py`, registered in
+                # `cli.py`: no module is named for the subcommand, and none is missing.
+                # A command the graph says is registered is an edit, never a create.
+                path, how = registered
+                out.append((3, path, f"the section names the command `{token}`, which "
+                                     f"this file {how}", False))
                 continue
             directory = dirs[0]
             created = f"{directory}/{sub}{_sibling_extension(nodes, directory)}"
