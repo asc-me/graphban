@@ -794,6 +794,60 @@ def _is_deploy(path: Path) -> bool:
     return path.name.lower() in _DEPLOY
 
 
+#: Files this producer recognises as dependency, build or deploy configuration but has no
+#: parser for. Each is reported as `unread` in the coverage, never silently skipped: a map
+#: built beside an unread pom.xml is a partial map, and the record has to say so (GRPH-2171).
+_UNSUPPORTED_NAMES = {
+    "pom.xml": "Maven manifest: not parsed",
+    "build.gradle": "Gradle build file: not parsed",
+    "build.gradle.kts": "Gradle build file: not parsed",
+    "settings.gradle": "Gradle build file: not parsed",
+    "settings.gradle.kts": "Gradle build file: not parsed",
+    "composer.json": "Composer manifest: not parsed",
+    "setup.py": "setup.py: not parsed",
+    "setup.cfg": "setup.cfg: not parsed",
+    "pipfile": "Pipfile: not parsed",
+    "chart.yaml": "Helm chart: not parsed",
+    "procfile": "Procfile: not parsed",
+    "serverless.yml": "Serverless Framework config: not parsed",
+    "serverless.yaml": "Serverless Framework config: not parsed",
+    "app.yaml": "App Engine config: not parsed",
+    "mix.exs": "Mix manifest: not parsed",
+    "build.sbt": "sbt build file: not parsed",
+}
+_UNSUPPORTED_SUFFIXES = {
+    ".csproj": ".NET project file: not parsed",
+    ".fsproj": ".NET project file: not parsed",
+    ".vbproj": ".NET project file: not parsed",
+    ".tf": "Terraform: not parsed",
+    ".tf.json": "Terraform: not parsed",
+}
+_K8S_KIND = re.compile(r"^kind:\s*[A-Za-z]", re.MULTILINE)
+_K8S_API = re.compile(r"^apiVersion:\s*\S", re.MULTILINE)
+
+
+def _unsupported_reason(path: Path) -> str | None:
+    """Why a recognised file is not read, or None when it is not one this names.
+
+    Called only for files no parser claimed. `.env` itself is not a template and not
+    a manifest (see the module docstring), so it is not listed; every other `.env.*`
+    is a template this producer does not read — only `.env.example` is.
+    """
+    name = path.name.lower()
+    if name in _UNSUPPORTED_NAMES:
+        return _UNSUPPORTED_NAMES[name]
+    for suffix, reason in _UNSUPPORTED_SUFFIXES.items():
+        if name.endswith(suffix):
+            return reason
+    if path.name.startswith(".env.") and path.name != ".env.example":
+        return "env template: only .env.example is read"
+    if name.endswith((".yml", ".yaml")):
+        text = _read_text(path)
+        if text is not None and _K8S_KIND.search(text) and _K8S_API.search(text):
+            return "Kubernetes manifest: not parsed"
+    return None
+
+
 def _manifest_name(path: Path, text: str) -> str | None:
     name = path.name.lower()
     try:
@@ -1019,6 +1073,9 @@ class _Builder:
         self.warnings: list[str] = []
         self.files_read: list[str] = []
         self.produced: set[str] = set()
+        #: Recognised files this run did not read, path → reason (GRPH-2171). A file a
+        #: parser claimed but could not open lands here too, and leaves `files_read`.
+        self.unread: dict[str, str] = {}
         self.commented_skipped = 0
         #: The raw-HTTP pass (GRPH-1464): source files it read, and edges it added.
         self.sources_scanned = 0
@@ -1132,15 +1189,41 @@ class _Builder:
         if isinstance(file, str) and file:
             self.produced.add(file)
 
+    def skip_unreadable(self, path: Path) -> None:
+        """A file a parser claimed but could not open: a warning, and `unread`, not `read`."""
+        rel = _rel(path, self.repo)
+        self.warnings.append(f"skipped unreadable {rel}")
+        if rel in self.files_read:
+            self.files_read.remove(rel)
+        self.unread[rel] = "unreadable: too large, not UTF-8, or could not be opened"
+
+    def coverage(self) -> dict:
+        """What was read, what produced nothing, and what was not read — posted with the
+        record, so a consumer can tell a partial map from a complete one (GRPH-2171)."""
+        read = sorted(set(self.files_read))
+        return {
+            "files_read": read,
+            "produced_nothing": [name for name in read if name not in self.produced],
+            "unread": [{"path": path, "reason": self.unread[path]}
+                       for path in sorted(self.unread)],
+            "commented_template_keys_skipped": self.commented_skipped,
+            "sources_scanned": self.sources_scanned,
+            "raw_http_calls_mapped": self.raw_http_edges,
+        }
+
     def coverage_line(self) -> str:
-        empty = len([name for name in self.files_read if name not in self.produced])
-        return (
-            f"coverage: {len(self.files_read)} files read, "
-            f"{empty} produced nothing, "
+        cov = self.coverage()
+        line = (
+            f"coverage: {len(cov['files_read'])} files read, "
+            f"{len(cov['produced_nothing'])} produced nothing, "
+            f"{len(cov['unread'])} unread, "
             f"{self.commented_skipped} commented template keys skipped; "
             f"{self.sources_scanned} source files scanned for raw HTTP calls, "
             f"{self.raw_http_edges} call(s) mapped"
         )
+        for entry in cov["unread"]:
+            line += f"\n  unread {entry['path']}: {entry['reason']}"
+        return line
 
     def _note_env(self, node: dict, env: str) -> None:
         if not env or not _IDENT.fullmatch(env):
@@ -1298,6 +1381,7 @@ class _Builder:
             "external": nodes(self.external),
             "unresolved": nodes(self.unresolved),
             "edges": edges,
+            "coverage": self.coverage(),
         }
         if self.project_id:
             record["project_id"] = self.project_id
@@ -1376,7 +1460,7 @@ def _env_files(service: Marked, compose: Path, repo: Path) -> list[str]:
 def _walk_compose(builder: _Builder, path: Path) -> None:
     text = _read_text(path)
     if text is None:
-        builder.warnings.append(f"skipped unreadable {_rel(path, builder.repo)}")
+        builder.skip_unreadable(path)
         return
     file = _rel(path, builder.repo)
     services = _service_map(parse_yaml_subset(text))
@@ -1461,7 +1545,7 @@ def _walk_compose(builder: _Builder, path: Path) -> None:
 def _walk_dockerfile(builder: _Builder, path: Path) -> None:
     text = _read_text(path)
     if text is None:
-        builder.warnings.append(f"skipped unreadable {_rel(path, builder.repo)}")
+        builder.skip_unreadable(path)
         return
     file = _rel(path, builder.repo)
     directory = _rel(path.parent, builder.repo)
@@ -1493,7 +1577,7 @@ def _walk_dockerfile(builder: _Builder, path: Path) -> None:
 def _walk_manifest(builder: _Builder, path: Path) -> None:
     text = _read_text(path)
     if text is None:
-        builder.warnings.append(f"skipped unreadable {_rel(path, builder.repo)}")
+        builder.skip_unreadable(path)
         return
     found = packages_in(path, text)
     if not found:
@@ -1622,7 +1706,7 @@ def _root_consumers(builder: _Builder, file: str,
 def _walk_env_template(builder: _Builder, path: Path) -> None:
     text = _read_text(path)
     if text is None:
-        builder.warnings.append(f"skipped unreadable {_rel(path, builder.repo)}")
+        builder.skip_unreadable(path)
         return
     file = _rel(path, builder.repo)
     directory = _rel(path.parent, builder.repo)
@@ -1685,7 +1769,7 @@ def _declare_manifest_component(builder: _Builder, path: Path) -> None:
     """Every package.json and Cargo.toml is a component, named from its manifest."""
     text = _read_text(path)
     if text is None:
-        builder.warnings.append(f"skipped unreadable {_rel(path, builder.repo)}")
+        builder.skip_unreadable(path)
         return
     file = _rel(path, builder.repo)
     directory = _rel(path.parent, builder.repo)
@@ -1726,7 +1810,7 @@ def _walk_deploy(builder: _Builder, path: Path) -> None:
         return
     text = _read_text(path)
     if text is None:
-        builder.warnings.append(f"skipped unreadable {_rel(path, builder.repo)}")
+        builder.skip_unreadable(path)
         return
     node_id, label = spec
     file = _rel(path, builder.repo)
@@ -1862,9 +1946,11 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
     """The record, warnings, and a coverage line.
 
     Two calls on the same tree return equal records. The record carries no
-    timestamp and no env value. The coverage line is not part of the record:
-    exit 0 with a short map is not a complete topology, and the line says what
-    was read and what produced nothing. Source files are not in that count.
+    timestamp and no env value. The record carries `coverage` (GRPH-2171): what
+    was read, what produced nothing, and every recognised file that was not read,
+    with a reason. Exit 0 with a short map is not a complete topology; a non-empty
+    `unread` says the map is partial. The returned line is the same coverage for
+    stderr. Source files are not in the read count.
     """
     repo = find_root(start)
     # HEAD first: the files read are HEAD's tracked files, so a repo with no commit
@@ -1903,6 +1989,10 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
         elif _is_deploy(path):
             builder.files_read.append(rel)
             deploys.append(path)
+        else:
+            reason = _unsupported_reason(path)
+            if reason is not None:
+                builder.unread[rel] = reason
     # Compose first, so a service keeps the id it was given. Named manifests
     # next, so a Dockerfile in that directory attaches to the package instead
     # of naming the directory and blocking the manifest. A Dockerfile with no
@@ -1941,8 +2031,36 @@ def canonical(record: dict) -> str:
     return json.dumps(record, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
 
 
-def post_record(url: str, api_key: str, record: dict) -> dict:
-    """One POST. The login session is not a project-write key, so it is not sent."""
-    from gban.client import Client
+def _refused_coverage(exc: Exception) -> bool:
+    """A server that predates GRPH-2171 refuses `coverage` as an unknown field."""
+    detail = getattr(exc, "detail", "")
+    if getattr(exc, "status", None) != 422 or not isinstance(detail, str):
+        return False
+    try:
+        reasons = json.loads(detail)
+    except ValueError:
+        return False
+    return (isinstance(reasons, list) and bool(reasons)
+            and all(isinstance(r, dict) and r.get("path") == "coverage" for r in reasons))
 
-    return Client(url, api_key=api_key).call("POST", _POST_PATH, record)
+
+def post_record(url: str, api_key: str, record: dict) -> dict:
+    """One POST. The login session is not a project-write key, so it is not sent.
+
+    A server older than the `coverage` field refuses the record for that field alone;
+    the post is retried once without it, and the receipt says the coverage did not
+    reach the server (`coverage_posted: false`) rather than passing for a full post.
+    """
+    from gban.client import Client, Refused
+
+    client = Client(url, api_key=api_key)
+    try:
+        return client.call("POST", _POST_PATH, record)
+    except Refused as exc:
+        if "coverage" not in record or not _refused_coverage(exc):
+            raise
+    bare = {key: value for key, value in record.items() if key != "coverage"}
+    receipt = client.call("POST", _POST_PATH, bare)
+    if isinstance(receipt, dict):
+        receipt = {**receipt, "coverage_posted": False}
+    return receipt

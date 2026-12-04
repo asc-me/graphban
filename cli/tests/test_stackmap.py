@@ -1050,3 +1050,142 @@ def test_raw_http_calls_reads_each_language_shape(line, host):
 ])
 def test_raw_http_calls_skips_what_is_not_a_call_to_a_named_host(line):
     assert stackmap.raw_http_calls(line) == []
+
+
+# ---- coverage: unread files and the posted field (GRPH-2171) ---------------------------------
+
+_UNSUPPORTED_FIXTURE = {
+    "java/pom.xml": "<project><artifactId>svc</artifactId></project>\n",
+    "gradle/build.gradle": "plugins { id 'java' }\n",
+    "gradlekts/build.gradle.kts": "plugins { java }\n",
+    "php/composer.json": '{"name": "acme/php", "require": {"stripe/stripe-php": "^10"}}\n',
+    "dotnet/Api.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+    "legacy/setup.py": "from setuptools import setup\nsetup(name='legacy')\n",
+    "pipenv/Pipfile": "[packages]\nrequests = '*'\n",
+    "k8s/deploy.yaml": ("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n"
+                        "spec:\n  template:\n    spec:\n      containers:\n"
+                        "        - image: postgres:16\n"),
+    "chart/Chart.yaml": "apiVersion: v2\nname: app\nversion: 0.1.0\n",
+    "infra/main.tf": 'resource "aws_s3_bucket" "b" {}\n',
+    "Procfile": "web: gunicorn app:app\n",
+    "fn/serverless.yml": "service: fn\nprovider:\n  name: aws\n",
+    ".env.sample": "STRIPE_SECRET_KEY=\n",
+    ".env.template": "DATABASE_URL=\n",
+}
+
+
+def _unsupported_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "web").mkdir(parents=True)
+    (repo / "web" / "package.json").write_text('{"name": "web"}\n')
+    for rel, text in _UNSUPPORTED_FIXTURE.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
+    # Not recognised as configuration: a plain YAML file and a workflow are not unread.
+    (repo / "docs.yml").write_text("title: docs\n")
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text("on: push\njobs: {}\n")
+    _commit(repo)
+    return repo
+
+
+def test_recognised_but_unsupported_files_are_unread_with_a_reason(tmp_path):
+    repo = _unsupported_repo(tmp_path)
+    record, _warnings, line = stackmap.build_record(repo)
+    unread = {entry["path"]: entry["reason"] for entry in record["coverage"]["unread"]}
+    assert set(unread) == set(_UNSUPPORTED_FIXTURE)
+    assert all(reason for reason in unread.values())
+    assert "Kubernetes" in unread["k8s/deploy.yaml"]
+    assert "Terraform" in unread["infra/main.tf"]
+    assert ".env.example" in unread[".env.sample"]
+    # The files a parser did read are not unread, and the stderr line names each unread.
+    assert record["coverage"]["files_read"] == ["web/package.json"]
+    assert f"{len(_UNSUPPORTED_FIXTURE)} unread" in line
+    for rel in _UNSUPPORTED_FIXTURE:
+        assert f"unread {rel}: " in line
+
+
+def test_the_record_carries_the_coverage_as_a_field(tmp_path):
+    repo = _unsupported_repo(tmp_path)
+    record, _, _ = stackmap.build_record(repo)
+    coverage = record["coverage"]
+    assert set(coverage) == {
+        "files_read", "produced_nothing", "unread", "commented_template_keys_skipped",
+        "sources_scanned", "raw_http_calls_mapped",
+    }
+    assert coverage["produced_nothing"] == []
+    assert [e["path"] for e in coverage["unread"]] == sorted(_UNSUPPORTED_FIXTURE)
+    # Deterministic: the same tree is the same record, coverage included.
+    assert canonical(stackmap.build_record(repo)[0]) == canonical(record)
+
+
+def test_only_supported_files_report_nothing_unread(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    _write_app(repo)
+    _commit(repo)
+    record, _, line = stackmap.build_record(repo)
+    assert record["coverage"]["unread"] == []
+    assert record["coverage"]["files_read"]
+    assert " 0 unread" in line
+    assert "\n  unread" not in line
+
+
+def test_an_unreadable_manifest_is_unread_not_read(tmp_path):
+    repo = tmp_path / "app"
+    (repo / "web").mkdir(parents=True)
+    (repo / "web" / "package.json").write_text('{"name": "web"}\n')
+    (repo / "api").mkdir()
+    (repo / "api" / "package.json").write_bytes(b'{"name": "\xff\xfe"}\n')
+    _commit(repo)
+    record, warnings, _ = stackmap.build_record(repo)
+    assert "skipped unreadable api/package.json" in warnings
+    assert "api/package.json" not in record["coverage"]["files_read"]
+    assert [e["path"] for e in record["coverage"]["unread"]] == ["api/package.json"]
+
+
+def test_a_post_sends_the_coverage(isolated, monkeypatch, capsys, fake_server):
+    repo, _ = _mapped_app(isolated, monkeypatch)
+    (repo / "pom.xml").write_text("<project/>\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "pom")
+    fake_server["reply"] = lambda body: body
+    assert main(["--server", fake_server["url"], "--project", "demo",
+                 "stack", "map", "--repo", str(repo)]) == 0
+    sent = fake_server["requests"][0][2]
+    assert sent["coverage"]["unread"] == [{"path": "pom.xml",
+                                           "reason": "Maven manifest: not parsed"}]
+    assert "does not store coverage" not in capsys.readouterr().err
+
+
+def test_a_server_without_coverage_gets_the_record_without_it_and_says_so(
+        isolated, monkeypatch, capsys, fake_server):
+    repo, _ = _mapped_app(isolated, monkeypatch)
+
+    def reply(body):
+        if "coverage" in body:
+            fake_server["status"] = 422
+            return {"detail": [{"path": "coverage", "reason": "unknown field"}]}
+        fake_server["status"] = 200
+        return body
+
+    fake_server["reply"] = reply
+    assert main(["--server", fake_server["url"], "--project", "demo",
+                 "stack", "map", "--repo", str(repo)]) == 0
+    assert len(fake_server["requests"]) == 2
+    retried = fake_server["requests"][1][2]
+    assert "coverage" not in retried
+    captured = capsys.readouterr()
+    assert captured.out == canonical(retried)
+    assert "does not store coverage" in captured.err
+
+
+def test_a_refusal_naming_more_than_coverage_is_not_retried(isolated, monkeypatch, capsys,
+                                                            fake_server):
+    repo, _ = _mapped_app(isolated, monkeypatch)
+    fake_server["status"] = 422
+    fake_server["reply"] = {"detail": [{"path": "coverage", "reason": "unknown field"},
+                                       {"path": "edges[0].to", "reason": "unresolved node"}]}
+    assert main(["--server", fake_server["url"], "--project", "demo",
+                 "stack", "map", "--repo", str(repo)]) == EXIT_REFUSED
+    assert len(fake_server["requests"]) == 1

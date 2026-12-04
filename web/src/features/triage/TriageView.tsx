@@ -105,6 +105,9 @@ export function TriageView() {
     [feedQ.data, hidden],
   );
   const shown = useMemo(() => live.filter((r) => inTab(r, tab)), [live, tab]);
+  // An answered receipt is listed but not waiting — the same rule as the server's
+  // `triage_waiting`, which Home's Triage tile reads (GRPH-2143).
+  const waitingCount = live.filter((r) => r.kind !== "answered").length;
   // A ticket key selects the question row that blocks it; a wait key selects itself.
   const resolvedSel = useMemo(() => {
     if (!selId) return null;
@@ -284,7 +287,7 @@ export function TriageView() {
 
       <div className="flex flex-wrap items-center gap-4 border-b border-line px-6 py-2.5 text-muted">
         <span className="flex items-baseline gap-2">
-          <span className="text-[22px] font-semibold leading-none text-fg">{loading || failedRead ? "—" : live.length}</span>
+          <span className="text-[22px] font-semibold leading-none text-fg">{loading || failedRead ? "—" : waitingCount}</span>
           <span className="text-small">waiting</span>
           <span className="font-mono text-meta text-faint-2">{processed.length} processed this session</span>
         </span>

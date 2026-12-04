@@ -25,8 +25,9 @@ def _repo(tmp_path: Path) -> Path:
 
 
 class Server:
-    def __init__(self, paths=("pkg/",), refuse=()):
+    def __init__(self, paths=("pkg/",), refuse=(), repo_url=None):
         self.paths = paths
+        self.repo_url = repo_url  # the project's, as get_context reports it (GRPH-2167)
         self.refuse = set(refuse)  # scanner ids whose record the server refuses
         self.records: list[dict] = []
         self.timeouts: list[tuple] = []
@@ -35,6 +36,8 @@ class Server:
 
     def __call__(self, tool, args, timeout=None):
         self.timeouts.append((tool, timeout))
+        if tool == "get_context":
+            return {"project_id": "agentledger", "repo_url": self.repo_url}
         if tool == "scans_due":
             if self.due_timeouts:
                 self.due_timeouts -= 1
@@ -562,3 +565,205 @@ def test_js_complexity_empty_output_is_incomplete(tmp_path, monkeypatch, out):
     srv = _js_scan(tmp_path, monkeypatch, {"lizard"}, {"lizard": (0, out, "")})
     r = _by(srv)["complexity"]
     assert r["result"] == "incomplete" and "no file was read" in r["note"]
+
+
+# GRPH-2166: an ecosystem with no scanner for a category keeps that category from reading clean.
+
+def _mixed_repo(tmp_path: Path, files: dict[str, str]) -> Path:
+    (tmp_path / "pkg").mkdir()
+    for name, text in files.items():
+        (tmp_path / "pkg" / name).write_text(text)
+    _git(tmp_path, "init", "-b", "main")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-m", "init")
+    return tmp_path
+
+
+_CLEAN_PY = {"pip-audit": (0, json.dumps({"dependencies": []}), ""),
+             "bandit": (0, json.dumps({"results": []}), ""),
+             "vulture": (0, "", ""), "radon": (0, "{}", "")}
+
+
+def _merged(records: list[dict]) -> dict[str, str]:
+    """The server's category merge in miniature: any blocked or incomplete row wins over clean."""
+    out: dict[str, str] = {}
+    for r in records:
+        cat, res = r["category"], r["result"]
+        if res != "complete" or r.get("findings"):
+            out[cat] = "not_clean"
+        else:
+            out.setdefault(cat, "clean")
+    return out
+
+
+def test_python_plus_yarn_component_security_is_not_clean(tmp_path, monkeypatch):
+    repo = _mixed_repo(tmp_path, {"a.py": "x = 1\n", "pyproject.toml": "[project]\nname='p'\n",
+                                  "yarn.lock": "# yarn\n"})
+    _installed(monkeypatch, {"pip-audit", "bandit", "vulture", "radon"})
+    srv = Server()
+    counts = scan.run_scan(repo, codemap.head(repo), srv, run=_runner(_CLEAN_PY))
+    gap = _by(srv)["ecosystem-gap-security"]
+    assert gap["result"] == "tool_missing" and gap["category"] == "security"
+    assert "yarn" in gap["note"]
+    assert _by(srv)["bandit"]["result"] == "complete" and _by(srv)["pip-audit"]["result"] == "complete"
+    merged = _merged(srv.records)
+    assert merged["security"] == "not_clean"
+    # yarn has no deadcode/refactor claim of its own: the Python scanners decide those.
+    assert merged["deadcode"] == "clean" and merged["refactor"] == "clean"
+    assert counts["tool_missing"] == 1
+
+
+def test_go_component_with_one_py_file_is_not_clean_anywhere(tmp_path, monkeypatch):
+    repo = _mixed_repo(tmp_path, {"go.mod": "module x\n", "main.go": "package main\n",
+                                  "tool.py": "x = 1\n"})
+    _installed(monkeypatch, {"bandit", "vulture", "radon"})
+    srv = Server()
+    scan.run_scan(repo, codemap.head(repo), srv, run=_runner(_CLEAN_PY))
+    by = _by(srv)
+    for cat in ("security", "deadcode", "refactor"):
+        assert by[f"ecosystem-gap-{cat}"]["result"] == "tool_missing"
+        assert "go" in by[f"ecosystem-gap-{cat}"]["note"]
+    assert _merged(srv.records) == {"security": "not_clean", "deadcode": "not_clean",
+                                    "refactor": "not_clean"}
+
+
+@pytest.mark.parametrize("marker,eco", [
+    ("Cargo.lock", "rust"), ("Gemfile.lock", "ruby"), ("composer.lock", "php"),
+    ("pom.xml", "java"), ("build.gradle", "java"), ("app.csproj", "dotnet"), ("go.mod", "go")])
+def test_each_uncovered_ecosystem_is_detected(tmp_path, marker, eco):
+    root = _manifestless(tmp_path, [marker])
+    gaps = scan.uncovered(root, "c")
+    assert gaps == {"security": [eco], "deadcode": [eco], "refactor": [eco]}
+
+
+def test_covered_js_ecosystems_have_no_gap(tmp_path):
+    assert scan.uncovered(_manifestless(tmp_path, ["package.json", "pnpm-lock.yaml"]), "c") == {}
+
+
+def test_package_lock_and_yarn_lock_flags_only_yarn(tmp_path):
+    root = _manifestless(tmp_path, ["package.json", "package-lock.json", "yarn.lock"])
+    assert scan.uncovered(root, "c") == {"security": ["yarn"]}
+
+
+def test_pure_python_component_still_reads_clean(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    _installed(monkeypatch, {"pip-audit", "bandit", "vulture", "radon"})
+    srv = Server()
+    scan.run_scan(repo, codemap.head(repo), srv, run=_runner(_CLEAN_PY))
+    assert not [r for r in srv.records if r["scanner_id"].startswith("ecosystem-gap-")]
+    assert _merged(srv.records) == {"security": "clean", "deadcode": "clean", "refactor": "clean"}
+
+
+def test_closed_gap_is_recorded_not_applicable_never_retired(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    _installed(monkeypatch, {"pip-audit", "bandit", "vulture", "radon"})
+    srv = Server()
+    srv.current = [{"scanner_id": "ecosystem-gap-security", "category": "security",
+                    "result": "tool_missing"}]
+    counts = scan.run_scan(repo, codemap.head(repo), srv, run=_runner(_CLEAN_PY))
+    gap = _by(srv)["ecosystem-gap-security"]
+    # The server refuses to retire a non-SCANNERS id; not_applicable neither blocks nor reads clean.
+    assert gap["result"] == "not_applicable" and gap["scanned_sha"] == codemap.head(repo)
+    assert counts["retired"] == 0
+
+
+def test_open_gap_is_not_reset_by_the_retire_pass(tmp_path, monkeypatch):
+    repo = _mixed_repo(tmp_path, {"a.py": "x = 1\n", "yarn.lock": "# yarn\n"})
+    _installed(monkeypatch, {"bandit", "vulture", "radon"})
+    srv = Server()
+    srv.current = [{"scanner_id": "ecosystem-gap-security", "category": "security",
+                    "result": "tool_missing"}]
+    scan.run_scan(repo, codemap.head(repo), srv, run=_runner(_CLEAN_PY))
+    rows = [r for r in srv.records if r["scanner_id"] == "ecosystem-gap-security"]
+    assert [r["result"] for r in rows] == ["tool_missing"]
+
+
+def test_dry_run_lists_gaps(tmp_path, monkeypatch, capsys):
+    repo = _mixed_repo(tmp_path, {"a.py": "x = 1\n", "yarn.lock": "# yarn\n"})
+    _installed(monkeypatch, set())
+    srv = Server()
+    scan.run_scan(repo, codemap.head(repo), srv, dry_run=True, out=print)
+    assert "pkg/\tecosystem-gap-security\tno scanner for yarn" in capsys.readouterr().out
+    assert not srv.records
+
+
+# --- GRPH-2167: the repo scanned must be the project's ---------------------------------------
+
+def _origin(repo: Path, url: str) -> Path:
+    _git(repo, "remote", "add", "origin", url)
+    return repo
+
+
+def test_a_foreign_repo_is_refused_before_planning_naming_both(tmp_path):
+    repo = _origin(_repo(tmp_path), "git@github.com:someone/basedrate.git")
+    srv = Server(repo_url="github.com/asc-me/agentledger")
+    with pytest.raises(scan.ScanError) as exc:
+        scan.run_scan(repo, codemap.head(repo), srv, dry_run=True, out=lambda s: None)
+    assert "github.com/someone/basedrate" in str(exc.value)
+    assert "github.com/asc-me/agentledger" in str(exc.value)
+    assert [t for t, _ in srv.timeouts] == ["get_context"]  # nothing planned, nothing recorded
+    assert srv.records == []
+
+
+def test_a_repo_with_no_origin_is_refused_when_the_project_names_one(tmp_path):
+    repo = _repo(tmp_path)
+    srv = Server(repo_url="github.com/asc-me/agentledger")
+    with pytest.raises(scan.ScanError, match="no origin remote"):
+        scan.run_scan(repo, codemap.head(repo), srv, dry_run=True, out=lambda s: None)
+    assert "scans_due" not in [t for t, _ in srv.timeouts]
+
+
+def test_the_projects_own_repo_matches_on_owner_name_across_remote_forms(tmp_path):
+    repo = _origin(_repo(tmp_path), "git@github.com-work:Asc-Me/AgentLedger.git")
+    srv = Server(repo_url="github.com/asc-me/agentledger")
+    lines: list[str] = []
+    counts = scan.run_scan(repo, codemap.head(repo), srv, dry_run=True, run=_runner({}),
+                           out=lines.append)
+    assert counts["dry_run"] and "scans_due" in [t for t, _ in srv.timeouts]
+    assert not any("could not confirm" in ln or "anyway" in ln for ln in lines)
+
+
+def test_a_named_project_scans_a_foreign_repo_with_a_note(tmp_path):
+    repo = _origin(_repo(tmp_path), "https://github.com/someone/basedrate")
+    srv = Server(repo_url="github.com/asc-me/agentledger")
+    lines: list[str] = []
+    counts = scan.run_scan(repo, codemap.head(repo), srv, dry_run=True, run=_runner({}),
+                           out=lines.append, project_named=True)
+    assert counts["dry_run"]
+    assert any("scanning it anyway because --project was named" in ln for ln in lines)
+
+
+def test_no_repo_url_proceeds_and_says_it_could_not_confirm(tmp_path):
+    repo = _origin(_repo(tmp_path), "https://github.com/someone/basedrate")
+    srv = Server(repo_url=None)
+    lines: list[str] = []
+    counts = scan.run_scan(repo, codemap.head(repo), srv, dry_run=True, run=_runner({}),
+                           out=lines.append)
+    assert counts["dry_run"] and "scans_due" in [t for t, _ in srv.timeouts]
+    assert any("could not confirm" in ln and "no repo_url" in ln and "agentledger" in ln
+               for ln in lines)
+
+
+def _cli_env(monkeypatch, srv):
+    monkeypatch.setenv(config.URL_ENV, "http://example.invalid")
+    monkeypatch.setenv("GBFLEET_API_KEY", "k")
+    monkeypatch.delenv(config.PROJECT_ENV, raising=False)
+    monkeypatch.setattr(codemap, "mcp_caller", lambda client, project: srv)
+
+
+def test_cli_refuses_a_foreign_repo_without_project(tmp_path, monkeypatch, capsys):
+    repo = _origin(_repo(tmp_path), "https://github.com/someone/basedrate")
+    srv = Server(repo_url="github.com/asc-me/agentledger")
+    _cli_env(monkeypatch, srv)
+    assert main(["scan", "--dry-run", "--repo", str(repo)]) != 0
+    err = capsys.readouterr().err
+    assert "github.com/someone/basedrate" in err and "github.com/asc-me/agentledger" in err
+
+
+def test_cli_with_project_named_scans_a_foreign_repo(tmp_path, monkeypatch, capsys):
+    repo = _origin(_repo(tmp_path), "https://github.com/someone/basedrate")
+    srv = Server(repo_url="github.com/asc-me/agentledger")
+    _cli_env(monkeypatch, srv)
+    assert main(["--project", "p", "scan", "--dry-run", "--sha", codemap.head(repo),
+                 "--repo", str(repo)]) == 0
+    assert "--project was named" in capsys.readouterr().out

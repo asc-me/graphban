@@ -1,5 +1,5 @@
 import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight } from "@/lib/types";
-import type { Machine, HarnessOffer, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts } from "@/lib/types";
+import type { Machine, HarnessOffer, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
  * localStorage so a reload can silently re-auth. On a 401 the client attempts one
@@ -865,7 +865,13 @@ export const api = {
   item: (id: string) => request<ItemDetail>(`/items/${encodeURIComponent(id)}`),
   // The shell's badge numbers. It used to fetch four whole collections to call `.length` on
   // them — 2.1 MB on every route to draw three badges and a stat (GRPH-431).
-  counts: (projectId: string) => request<ShellCounts>(`/projects/${projectId}/counts`),
+  // `include` names measures the server prices like a page render (GRPH-2143:
+  // `triage_waiting`), so only the view that shows one asks; the shell's per-route read stays
+  // one COUNT per figure.
+  counts: (projectId: string, include: readonly CountsInclude[] = []) =>
+    request<ShellCounts>(
+      `/projects/${projectId}/counts${include.length ? `?include=${include.join(",")}` : ""}`,
+    ),
   line: (projectId: string) => request<MaintenanceLine | null>(`/projects/${encodeURIComponent(projectId)}/line`),
   unscopedFixes: (projectId: string) =>
     request<UnscopedFixes>(`/projects/${encodeURIComponent(projectId)}/line/unscoped_fixes`),

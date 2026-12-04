@@ -6,8 +6,12 @@ import {
   GRAPHBAN_BOX,
   prepareStackMap,
   SERVICES_NOT_MAPPED,
+  STACK_FIT_MARGIN,
+  stackInitialCamera,
+  stackMapBounds,
   UNMAPPED_BOX,
 } from "@/lib/stack/layout";
+import { fitViewport, MAX_ZOOM, MIN_ZOOM } from "@/lib/graph/useGraphViewport";
 import type { StackNode, StackTopology } from "@/lib/types";
 
 /** Minimal node with the fields buildStackLayout reads. */
@@ -757,5 +761,57 @@ describe("buildStackLayout — generated topologies keep every edge off other bo
   it("is deterministic", () => {
     const again = buildStackLayout(generated);
     expect(again.edges.map((e) => e.points)).toEqual(layout.edges.map((e) => e.points));
+  });
+});
+
+describe("stackInitialCamera — Stack opens fitted to the canvas width (GRPH-2154)", () => {
+  const layout = buildStackLayout(topo);
+  const { width: W, height: H } = layout;
+  const bounds = stackMapBounds(layout)!;
+  const range = { min: MIN_ZOOM, max: MAX_ZOOM };
+  // The walk's canvas: wide and short, far wider than the layout's own aspect.
+  const canvasW = 1512;
+  const canvasH = 520;
+  const s = Math.min(canvasW / W, canvasH / H); // `meet`: CSS px per viewBox unit
+
+  /** Where a world x lands on screen, in CSS px from the canvas's left edge. */
+  const screenX = (wx: number, cam: { k: number; x: number }) =>
+    (wx * cam.k + cam.x - W / 2) * s + canvasW / 2;
+
+  it("the map's bounding box spans the canvas width, within the margin", () => {
+    expect(canvasW / canvasH).toBeGreaterThan(W / H); // the letterboxed case
+    const cam = stackInitialCamera(bounds, W, H, canvasW, canvasH, range)!;
+    const left = screenX(bounds.x, cam);
+    const right = screenX(bounds.x + bounds.w, cam);
+    const marginPx = STACK_FIT_MARGIN * s;
+    expect(left).toBeCloseTo(marginPx, 3);
+    expect(right).toBeCloseTo(canvasW - marginPx, 3);
+    // Within the margin: at least 90% of the canvas width is map.
+    expect((right - left) / canvasW).toBeGreaterThan(0.9);
+  });
+
+  it("is a larger scale than the old fit to the viewBox, which filled only the middle band", () => {
+    const cam = stackInitialCamera(bounds, W, H, canvasW, canvasH, range)!;
+    const old = fitViewport(layout.fitPoints, W, H, 60);
+    expect(cam.k).toBeGreaterThan(old.k * 1.5);
+    // The old fit drew the map inside the viewBox's middle band of the canvas.
+    const oldSpan = screenX(bounds.x + bounds.w, old) - screenX(bounds.x, old);
+    expect(oldSpan / canvasW).toBeLessThan(0.6);
+  });
+
+  it("top-aligns a map taller than the canvas so the ring labels show, and Fit holds the height", () => {
+    const cam = stackInitialCamera(bounds, W, H, canvasW, canvasH, range)!;
+    const visH = canvasH / s;
+    const visTop = (H - visH) / 2;
+    if (bounds.h * cam.k > visH - STACK_FIT_MARGIN * 2) {
+      expect(bounds.y * cam.k + cam.y).toBeCloseTo(visTop + STACK_FIT_MARGIN, 6);
+    }
+    const whole = stackInitialCamera(bounds, W, H, canvasW, canvasH, range, { whole: true })!;
+    expect(bounds.h * whole.k).toBeLessThanOrEqual(visH - STACK_FIT_MARGIN * 2 + 1e-6);
+    expect(whole.k).toBeLessThanOrEqual(cam.k);
+  });
+
+  it("returns null for an unmeasured canvas, so the view falls back to the whole-map fit", () => {
+    expect(stackInitialCamera(bounds, W, H, 0, 0, range)).toBeNull();
   });
 });

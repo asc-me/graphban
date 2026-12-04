@@ -28,9 +28,11 @@ const { dashboardSpy } = vi.hoisted(() => ({ dashboardSpy: vi.fn() }));
 
 const countsPopulated = {
   items: 11, items_in_progress: 4, requests: 5, review: 2, triage_new: 1, lessons_published: 3, live_agents: 2,
+  triage_waiting: 1,
 };
 const countsZero = {
   items: 0, items_in_progress: 0, requests: 0, review: 0, triage_new: 0, lessons_published: 0, live_agents: 0,
+  triage_waiting: 0,
 };
 const mapOf = (node_count: number) => ({
   nodes: [], edges: [], node_count, edge_count: 0, outbound: [],
@@ -140,14 +142,14 @@ describe("Dashboard (PRD-47 S3)", () => {
 
     const tile = (label: string) => within(grid).getByText(label).parentElement!;
     expect(tile("Items")).toHaveTextContent("11");
-    expect(tile("In flight")).toHaveTextContent("4");
-    expect(tile("In flight").querySelector(".text-accent")).toHaveTextContent("4");
+    expect(tile("In progress")).toHaveTextContent("4");
+    expect(tile("In progress").querySelector(".text-accent")).toHaveTextContent("4");
     expect(tile("Blocked")).toHaveTextContent("1");
     expect(tile("Blocked").querySelector(".text-st-blocked")).toHaveTextContent("1");
     expect(tile("Memory shards")).toHaveTextContent("7");
     expect(tile("Graph nodes")).toHaveTextContent("40");
-    expect(tile("Agents live")).toHaveTextContent("2");
-    expect(tile("Agents live").querySelector(".text-st-done")).toHaveTextContent("2");
+    expect(tile("Agents online")).toHaveTextContent("2");
+    expect(tile("Agents online").querySelector(".text-st-done")).toHaveTextContent("2");
     // PRDs and MCP calls left the grid. PRDs remains a jump tile.
     expect(within(grid).queryByText("PRDs")).not.toBeInTheDocument();
     expect(within(grid).queryByText("MCP calls")).not.toBeInTheDocument();
@@ -162,7 +164,7 @@ describe("Dashboard (PRD-47 S3)", () => {
     const { api } = await import("@/lib/api");
     vi.mocked(api.counts).mockRejectedValue(new Error("boom"));
     renderDashboard();
-    const tile = (await screen.findByText("Agents live", { selector: "span" })).parentElement!;
+    const tile = (await screen.findByText("Agents online", { selector: "span" })).parentElement!;
     expect(tile).toHaveTextContent("—");
     expect(tile).not.toHaveTextContent("0");
     expect(tile.querySelector("[title]")).toHaveAttribute("title", "Not read — the request failed");
@@ -327,7 +329,7 @@ describe("an empty project is not a measured one", () => {
 
   it.each([
     { field: "lessons_published" as const, value: 4, meta: "4 published" },
-    { field: "triage_new" as const, value: 2, meta: "2 new" },
+    { field: "triage_waiting" as const, value: 2, meta: "2 waiting" },
     { field: "review" as const, value: 6, meta: "6 to review" },
   ])("still draws the home when only counts.$field is non-zero", async ({ field, value, meta }) => {
     const { api } = await import("@/lib/api");
@@ -350,9 +352,9 @@ describe("an empty project is not a measured one", () => {
 
     await screen.findByText("Items", { selector: "span" });
     expect(screen.queryByText("Nothing to summarise yet")).not.toBeInTheDocument();
-    // The figure prefers the dashboard's measured 0. The shell's 8 still blocks the
-    // empty project, which is what deleting that clause would bring back.
-    expect(screen.getByText("Items", { selector: "span" }).parentElement).toHaveTextContent("0");
+    // The counts read wins the figure (GRPH-2143). The dashboard's 0 is still its own
+    // measurement and must not make the project read as empty.
+    expect(screen.getByText("Items", { selector: "span" }).parentElement).toHaveTextContent("8");
   });
 
   it("is not empty when the shell says work is in flight and the dashboard said 0", async () => {
@@ -364,9 +366,8 @@ describe("an empty project is not a measured one", () => {
 
     await screen.findByText("Items", { selector: "span" });
     expect(screen.queryByText("Nothing to summarise yet")).not.toBeInTheDocument();
-    // The figure prefers the dashboard's measured 0. The shell's 3 still blocks the
-    // empty project, which is what deleting that clause would bring back.
-    expect(screen.getByText("In flight").parentElement).toHaveTextContent("0");
+    // The counts read wins the figure (GRPH-2143), the same integer every surface reads.
+    expect(screen.getByText("In progress").parentElement).toHaveTextContent("3");
   });
 
   it("still draws the home when only the code graph answered with nodes", async () => {
@@ -390,7 +391,7 @@ describe("an empty project is not a measured one", () => {
 
     await screen.findByText("Items", { selector: "span" });
     expect(screen.queryByText("Nothing to summarise yet")).not.toBeInTheDocument();
-    expect(screen.getByText("Agents live").parentElement).toHaveTextContent("1");
+    expect(screen.getByText("Agents online").parentElement).toHaveTextContent("1");
   });
 
   it("names a failed fetch instead of reporting an empty project", async () => {

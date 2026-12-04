@@ -353,6 +353,26 @@ def feed(db: Session, project_id: str) -> dict:
             "waiting_on_person": on_person}
 
 
+def waiting_count(db: Session, project_id: str) -> int | None:
+    """The Triage page's "waiting" number without building its rows (GRPH-2143).
+
+    The same three sources `feed` counts under `all` — untriaged requests, blockers and
+    collisions; answered receipts are listed but not waiting. Requests are one COUNT rather
+    than `_request_rows`, which runs a duplicate search per request: every untriaged request
+    is one row there, so the count is the same. None when a source fails: a number that left
+    one source out would read as a smaller queue, not as an unread one.
+    """
+    now = utcnow()
+    try:
+        return (req_svc.untriaged_count(db, project_id)
+                + len(_blocker_rows(db, project_id, now))
+                + len(_collision_rows(db, project_id, now)))
+    except Exception:  # noqa: BLE001 — unknown, never a short count
+        logger.warning("triage waiting count failed", exc_info=True)
+        db.rollback()
+        return None
+
+
 # ---- Console team-triage decisions (GRPH-1679) ----
 #
 # A manager decides in the console; the box that owns the item reads the decision on each sync,

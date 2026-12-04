@@ -15,6 +15,13 @@ what HEAD tracks and posts every non-binary file as a node, stamped `revision=HE
   aliases (`extends` followed one level) and package.json `imports` `#` aliases (GRPH-2172).
 - An import that is neither a bare external package nor resolved is counted per file in
   `unresolved` ({path: count}), so a consumer can see where the map is partial.
+- A file over MAX_BYTES (1 MB, the stack map's cap) is never read: it is recorded as a node
+  marked `too_large` (summary, unless one is hand-written) with `git-blob:<sha>` as its hash,
+  and none of its imports are parsed (GRPH-2177).
+- `--since` reads the pin, not the map: `POST /api/agent/code/map/pin` returns the pinned
+  revision and the nodes at the paths the diff touches; it posts the changed files, then moves
+  every unchanged node with one `describe_code(advance_from=<pin>)` (GRPH-2177). A server
+  without either falls back to `get_code_map limit:0` and a re-stamp of every node.
 - Batches never carry `prune`: it would mark every node outside the batch stale. Paths in the
   graph but gone at HEAD are retired in one final `describe_code` call with `stale: [...]`.
 """
@@ -29,6 +36,9 @@ import subprocess
 from pathlib import Path
 
 BATCH = 80
+MAX_BYTES = 1_000_000  # matches stackmap._MAX_BYTES
+PIN_TOOL = "code_map_pin"  # routed by `mcp_caller` to POST /api/agent/code/map/pin
+PIN_PATHS_MAX = 2000  # the server's cap on `paths` (code_graph.PIN_PATHS_MAX)
 SKIP_PREFIXES = ("dist-release/",)
 LOCKFILES = {
     "uv.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
@@ -94,6 +104,30 @@ def skipped(path: str) -> bool:
     name = posixpath.basename(path)
     return (path.startswith(SKIP_PREFIXES) or name in LOCKFILES
             or posixpath.splitext(name)[1].lower() in BINARY_SUFFIXES)
+
+
+def blob_sizes(repo: Path, shas: list[str]) -> dict[str, int]:
+    """Blob size by sha, through one `git cat-file --batch-check`: nothing is read."""
+    if not shas:
+        return {}
+    unique = sorted(set(shas))
+    raw = _git(repo, "cat-file", "--batch-check=%(objectname) %(objectsize)",
+               stdin=("\n".join(unique) + "\n").encode()).decode()
+    out: dict[str, int] = {}
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            out[parts[0]] = int(parts[1])
+    return out
+
+
+def too_large_node(path: str, sha: str, size: int, keep_summary: bool) -> dict:
+    """A file over MAX_BYTES: recorded, never read, its imports not parsed (GRPH-2177)."""
+    node = {"path": path, "kind": "file", "lang": _LANG.get(posixpath.splitext(path)[1].lower(), ""),
+            "content_hash": f"git-blob:{sha}", "too_large": size}
+    if not keep_summary:
+        node["summary"] = f"too_large: {size} bytes, over the {MAX_BYTES} byte cap; imports not read"
+    return node
 
 
 def read_blobs(repo: Path, shas: list[str]) -> dict[str, bytes]:
@@ -473,13 +507,16 @@ def build(repo: Path, rev: str = "HEAD") -> dict:
     rev = head(repo, rev)
     rows = tracked(repo, rev)
     wanted = [(p, s) for p, s in rows if not skipped(p)]
-    blobs = read_blobs(repo, [s for _, s in wanted])
+    sizes = blob_sizes(repo, [s for _, s in wanted])
+    large = {p: (s, sizes[s]) for p, s in wanted if sizes.get(s, 0) > MAX_BYTES}
+    small = [(p, s) for p, s in wanted if p not in large]
+    blobs = read_blobs(repo, [s for _, s in small])
     texts: dict[str, str] = {}
-    for path, sha in wanted:
+    for path, sha in small:
         text = decode(blobs[sha])
         if text is not None:
             texts[path] = text
-    known = set(texts)
+    known = set(texts) | set(large)
     roots = package_roots(sorted(known))
     resolver = TsResolver(known, {p: texts[p] for p in TsResolver.config_paths(known)})
     edges: list[dict] = []
@@ -490,7 +527,14 @@ def build(repo: Path, rev: str = "HEAD") -> dict:
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
     return {"revision": rev, "tracked": len(rows), "paths": [p for p, _ in rows],
-            "texts": texts, "edges": edges, "unresolved": unresolved}
+            "texts": texts, "large": large, "edges": edges, "unresolved": unresolved}
+
+
+def hand_summary(old: dict | None) -> bool:
+    """Whether a stored node has a summary to keep. The `too_large` marker is the mapper's own,
+    so a file that shrinks under the cap gets a real one (GRPH-2177)."""
+    text = ((old or {}).get("summary") or "").strip()
+    return bool(text) and not text.startswith("too_large:")
 
 
 def node_for(path: str, text: str, keep_summary: bool) -> dict:
@@ -525,18 +569,24 @@ def plan(built: dict, existing: dict[str, dict]) -> dict:
     nodes, kept, new = [], 0, 0
     for path in sorted(texts):
         old = existing.get(path)
-        has_summary = bool(old and (old.get("summary") or "").strip())
+        has_summary = hand_summary(old)
         if old:
             kept += has_summary
         else:
             new += 1
         nodes.append(node_for(path, texts[path], keep_summary=has_summary))
+    large = built.get("large", {})
+    for path, (sha, size) in sorted(large.items()):
+        old = existing.get(path)
+        has_summary = hand_summary(old)
+        new += not old
+        nodes.append(too_large_node(path, sha, size, keep_summary=has_summary))
     # A tracked path the mapper skips (lockfile, binary, SKIP_PREFIXES) is never described, so a
     # full run would leave it at its old revision. Restamp a fresh one at the target, keeping its
     # kind/lang/content_hash, as `plan_since` does. A gone path or retired node is never restamped.
     tracked_set = set(built["paths"])
     for path, old in sorted(existing.items()):
-        if (path in texts or path not in tracked_set or "::" in path
+        if (path in texts or path in large or path not in tracked_set or "::" in path
                 or not old.get("fresh", True) or not (old.get("content_hash") or "")):
             continue
         nodes.append({"path": path, "kind": old.get("kind", "file"), "lang": old.get("lang", ""),
@@ -575,7 +625,33 @@ def apply(call, built: dict, planned: dict, batch: int = BATCH) -> dict:
     if planned["gone"]:
         reply = call("describe_code", {"stale": planned["gone"], "revision": rev, "producer": prod})
         marked = reply.get("marked_stale", len(planned["gone"]))
-    return {"nodes": len(nodes), "edges": len(edges), "marked_stale": marked}
+    out = {"nodes": len(nodes), "edges": len(edges), "marked_stale": marked}
+    if planned.get("advance_from"):
+        # Last, so the pin moves only once every change has landed (GRPH-2177).
+        reply = call("describe_code", {"advance_from": planned["advance_from"], "revision": rev,
+                                       "producer": prod})
+        if "advanced" in reply:
+            out["advanced"] = reply["advanced"]
+        else:
+            # A server that cannot advance ignored the argument: re-stamp every node instead.
+            posted = {n["path"] for n in nodes} | set(planned["gone"])
+            restamp = restamp_nodes(existing_map(call), posted)
+            for i in range(0, len(restamp), batch):
+                call("describe_code", {"nodes": restamp[i:i + batch], "revision": rev,
+                                       "producer": prod})
+            out["nodes"] += len(restamp)
+            out["restamped"] = len(restamp)
+    return out
+
+
+def restamp_nodes(existing: dict[str, dict], exclude: set[str]) -> list[dict]:
+    """Hash-only re-stamps of every live node not in `exclude`: fresh, hashed, not a `::`
+    symbol, so exactly the nodes `pinned_revision` judges (GRPH-2177)."""
+    return [{"path": p, "kind": n.get("kind", "file"), "lang": n.get("lang", ""),
+             "content_hash": n["content_hash"]}
+            for p, n in sorted(existing.items())
+            if p not in exclude and n.get("fresh", True) and (n.get("content_hash") or "")
+            and "::" not in p]
 
 
 def mcp_caller(client, project: str):
@@ -586,6 +662,14 @@ def mcp_caller(client, project: str):
         counter[0] += 1
         if project:
             args = {**args, "project_id": project}
+        if tool == PIN_TOOL:
+            from gban.client import Refused
+            try:
+                return client.call("POST", "/api/agent/code/map/pin", args, timeout=timeout)
+            except Refused as exc:
+                if getattr(exc, "status", None) in (404, 405):
+                    return {}  # an older server: the caller falls back to get_code_map
+                raise MapError(f"{tool}: {exc}") from exc
         reply = client.call("POST", "/api/mcp", {
             "jsonrpc": "2.0", "id": counter[0], "method": "tools/call",
             "params": {"name": tool, "arguments": args}}, timeout=timeout)
@@ -683,18 +767,27 @@ def name_status(repo: Path, pinned: str, target: str) -> list[tuple[str, str, st
     return rows
 
 
-def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict]) -> dict:
-    """The incremental plan: changed files re-described, deleted and renamed-from paths stale,
-    every other fresh node re-stamped (hash only) so the whole map ends pinned at `target`."""
+def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict],
+               restamp: bool = True, changes: list[tuple[str, str, str]] | None = None) -> dict:
+    """The incremental plan: changed files re-described, deleted and renamed-from paths stale.
+
+    `existing` needs only the nodes at the paths the diff touches. With `restamp` (an older
+    server, `existing` the whole map) every other live node is re-stamped (hash only) so the
+    map ends pinned at `target`; without it the plan carries `advance_from`, and `apply` moves
+    them all in one call (GRPH-2177)."""
     rows = tracked(repo, target)
     shas = dict(rows)
     known = {p for p, _ in rows if not skipped(p)}
     roots = package_roots(sorted(known))
-    changes = name_status(repo, pinned, target)
+    changes = name_status(repo, pinned, target) if changes is None else changes
     want = [p for st, p, _ in changes if st != "D" and p in shas and not skipped(p)]
     cfgs = TsResolver.config_paths(known)
-    blobs = read_blobs(repo, [shas[p] for p in want] + [shas[p] for p in cfgs])
-    resolver = TsResolver(known, {p: t for p in cfgs if (t := decode(blobs[shas[p]])) is not None})
+    sizes = blob_sizes(repo, [shas[p] for p in want] + [shas[p] for p in cfgs])
+    large = {p for p in want if sizes.get(shas[p], 0) > MAX_BYTES}
+    blobs = read_blobs(repo, [shas[p] for p in want if p not in large]
+                       + [shas[p] for p in cfgs if sizes.get(shas[p], 0) <= MAX_BYTES])
+    resolver = TsResolver(known, {p: t for p in cfgs if shas[p] in blobs
+                                  and (t := decode(blobs[shas[p]])) is not None})
     unresolved: dict[str, int] = {}
     nodes: dict[str, dict] = {}
     edges: list[dict] = []
@@ -708,30 +801,106 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict]) 
                 gone.append(path)
             continue
         counts["renamed" if old_path else "added" if st == "A" else "modified"] += 1
-        text = decode(blobs[shas[path]]) if shas.get(path) in blobs else None
         if old_path and old_path in existing:
             gone.append(old_path)
-        if text is None:
-            n_skipped += 1
-            continue
         old = existing.get(path)
         src = existing.get(old_path) if old_path else None
-        node = node_for(path, text, keep_summary=bool(old and (old.get("summary") or "").strip()))
+        if path in large:
+            node = too_large_node(path, shas[path], sizes[shas[path]], keep_summary=hand_summary(old))
+            text = None
+        else:
+            text = decode(blobs[shas[path]]) if shas.get(path) in blobs else None
+            if text is None:
+                n_skipped += 1
+                continue
+            node = node_for(path, text, keep_summary=hand_summary(old))
         if src and not old:
-            if (src.get("summary") or "").strip():
+            if hand_summary(src):
                 node["summary"] = src["summary"]
             if src.get("name"):
                 node["name"] = src["name"]
         nodes[path] = node
+        if text is None:
+            continue  # too large: its imports are not read
         dsts, missed = file_imports(path, text, roots, known, resolver)
         if missed:
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
     gone_set = set(gone)
-    restamp = [{"path": p, "kind": n.get("kind", "file"), "lang": n.get("lang", ""),
-                "content_hash": n.get("content_hash", "")}
-               for p, n in sorted(existing.items())
-               if p not in nodes and p not in gone_set and n.get("fresh", True)]
-    return {"nodes": restamp + [nodes[p] for p in sorted(nodes)], "edges": edges,
-            "gone": sorted(gone_set), "changed": len(nodes), "restamped": len(restamp),
-            "skipped": n_skipped, "counts": counts, "revision": target, "unresolved": unresolved}
+    stamps = restamp_nodes(existing, set(nodes) | gone_set) if restamp else []
+    out = {"nodes": stamps + [nodes[p] for p in sorted(nodes)], "edges": edges,
+           "gone": sorted(gone_set), "changed": len(nodes), "restamped": len(stamps),
+           "skipped": n_skipped, "too_large": sorted(large), "counts": counts,
+           "revision": target, "unresolved": unresolved}
+    if not restamp:
+        out["advance_from"] = pinned
+    return out
+
+
+def read_pin(call, paths: list[str] | None = None) -> dict | None:
+    """The pin reply (revision, revisions, live_nodes, nodes at `paths`), or None from a
+    server without `/api/agent/code/map/pin` (GRPH-2177)."""
+    reply = call(PIN_TOOL, {"paths": list(paths)} if paths else {})
+    return reply if isinstance(reply, dict) and "live_nodes" in reply else None
+
+
+def pin_revision(pin: dict) -> tuple[str | None, str]:
+    """`pinned_revision` for a pin reply: the server already judged the live nodes only."""
+    if pin.get("revision"):
+        return pin["revision"], ""
+    if not pin.get("live_nodes"):
+        return None, "the map is empty"
+    distinct = int((pin.get("revisions") or {}).get("distinct") or 0)
+    if distinct > 1:
+        return None, f"the map is mixed ({distinct} revisions)"
+    return None, "the map has no pinned revision"
+
+
+def refresh_since(repo: Path, call, target: str, *, full: bool = False, repair: str = "",
+                  dry_run: bool = False, progress: dict | None = None) -> dict:
+    """Bring the map to `target` at the cost of the change, not the repo (GRPH-2177).
+
+    Reads the pin; at `target` it returns `status: current` having read nothing else and posted
+    nothing. Otherwise it diffs from the pin, reads only the nodes the diff touches, posts those
+    and moves the rest with one advance. `full` (the nightly reconcile), an unusable pin, or
+    `repair` (a reason the map is not trusted even though pinned at `target`) take the full
+    path: build at `target`, read the whole map, post every file. `progress["total"]` is set to
+    the node count before anything is posted."""
+    progress = {} if progress is None else progress
+    pin = read_pin(call)
+    existing: dict[str, dict] | None = None
+    if pin is None:
+        current = call("get_code_map", {"limit": 0})
+        existing = {n["path"]: n for n in current.get("nodes", [])}
+        pinned, why = pinned_revision(current)
+    else:
+        pinned, why = pin_revision(pin)
+    out: dict = {"pinned": pinned, "target": target}
+    if not full and pinned == target and not repair:
+        return {**out, "status": "current"}
+    reason = "" if full else (repair if pinned == target else
+                              fallback_reason(repo, pinned, why, target))
+    if full or reason:
+        existing = existing_map(call) if existing is None else existing
+        built = build(repo, target)
+        planned = plan(built, existing)
+        out.update(status="full", reason=reason, built=built, planned=planned)
+    else:
+        changes = name_status(repo, pinned, target)
+        restamp = existing is not None
+        if existing is None:
+            touched = sorted({p for _, p, _ in changes} | {o for _, _, o in changes if o})
+            if len(touched) > PIN_PATHS_MAX:
+                existing, restamp = existing_map(call), False
+            elif touched:
+                sub = read_pin(call, touched) or {}
+                existing = {n["path"]: n for n in sub.get("nodes", [])}
+            else:
+                existing = {}
+        planned = plan_since(repo, pinned, target, existing, restamp=restamp, changes=changes)
+        built = {"revision": target}
+        out.update(status="since", planned=planned, built=built)
+    progress["total"] = len(planned["nodes"])
+    if not dry_run:
+        out["done"] = apply(call, built, planned)
+    return out

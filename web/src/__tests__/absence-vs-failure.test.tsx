@@ -81,6 +81,7 @@ const homeDash = {
 };
 const homeCounts = {
   items: 4, items_in_progress: 1, requests: 1, review: 2, triage_new: 1, lessons_published: 3, live_agents: 1,
+  triage_waiting: 1,
 };
 
 function show(ui: React.ReactElement) {
