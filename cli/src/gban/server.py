@@ -251,6 +251,32 @@ def _own_ports() -> set[int]:
     return ports
 
 
+def _docker_holder(port: int) -> str:
+    """The running container publishing `port`, named with its compose project — or "".
+
+    On Linux a published port belongs to a root `docker-proxy` (or to iptables alone), which
+    `lsof` as the user cannot see; Docker itself can say who publishes it (GRPH-2135)."""
+    got = _run(["docker", "ps", "--filter", f"publish={port}", "--format",
+                '{{.Names}}\t{{.Label "com.docker.compose.project"}}'])
+    if got.returncode != 0:
+        return ""
+    for raw in (got.stdout or "").splitlines():
+        name, _, project = raw.strip().partition("\t")
+        if name:
+            project = project.strip()
+            return (f"Docker container {name} (compose project {project})" if project
+                    else f"Docker container {name}")
+    return ""
+
+
+def _holder(port: int) -> str:
+    """lsof's name for the holder when it has one (`cmd (pid N)`), else Docker's."""
+    named = harness_mod.port_holder(port)
+    if "(pid " in named:
+        return named
+    return _docker_holder(port) or named
+
+
 def check_ports(web_port: int, api_port: int, lan: bool,
                 https_port: int = DEFAULT_HTTPS_PORT) -> None:
     """Every port the override publishes, on every run (GRPH-2133: the web HTTPS port too)."""
@@ -263,7 +289,7 @@ def check_ports(web_port: int, api_port: int, lan: bool,
         own = _own_ports() if own is None else own
         if port in own:
             continue
-        holder = harness_mod.port_holder(port)
+        holder = _holder(port)
         raise Stop(f"Port taken: the {label} port {port} is held by {holder or 'another program'}. "
                    f"Free it, or pass {flag} <another port>.")
 
