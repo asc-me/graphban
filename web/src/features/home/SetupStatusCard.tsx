@@ -1,7 +1,7 @@
 import * as React from "react";
 
 import { Button } from "@/components/ui/button";
-import { MachineState } from "@/features/settings/MachinesPanel";
+import { MachineState, STALE_DAYS, isStaleAt } from "@/features/settings/MachinesPanel";
 import { useProjectSetup, useSecureAddress } from "@/lib/queries";
 import { relTime } from "@/lib/relTime";
 import type { SetupMachineReport, SetupStep } from "@/lib/types";
@@ -80,14 +80,38 @@ export function SetupStatusCard({ projectId }: { projectId: string }) {
   );
 
   if (step.status === "done") {
+    const dismissRow = (
+      <div className="mt-3"><Button variant="ghost" size="sm" onClick={dismiss}>Dismiss</Button></div>
+    );
+    if (step.proof === "machine_report") {
+      // A clean report is proof only while it is recent (GRPH-2150): an old one is history, so the
+      // banner names the last clean report and its age instead of saying "verified".
+      const name = step.machine ?? "a machine";
+      const report = step.machines?.find((m) => m.machine === step.machine && m.state === "clean");
+      const at = report && Number.isFinite(Date.parse(report.at)) ? report.at : null;
+      if (!at || isStaleAt(at)) {
+        const age = at ? relTime(at) : null;
+        return (
+          <section data-testid="setup-status-card" data-state={at ? "stale" : "unknown"} className="mb-4 rounded-lg border border-line p-4">
+            <p className="text-[13px] font-semibold text-muted">
+              {at
+                ? <>Last clean report: {name}, {age} — older than {STALE_DAYS} days, so not current.</>
+                : <>Last clean report: {name}, time unknown — not current proof.</>}{" "}
+              Run <code>gban doctor</code> to report again.
+            </p>
+            <CommandBlock command="gban doctor" />
+            {jobBlock}
+            {dismissRow}
+          </section>
+        );
+      }
+    }
     const how = step.proof === "machine_report" ? `${step.machine ?? "a machine"} reported clean` : "first call seen";
     return (
       <section data-testid="setup-status-card" data-state="verified" className="mb-4 rounded-lg border border-line p-4">
         <p className="text-[13px] font-semibold text-accent">✓ Agent connection verified — {how}</p>
         {jobBlock}
-        {jobBlock ? (
-          <div className="mt-3"><Button variant="ghost" size="sm" onClick={dismiss}>Dismiss</Button></div>
-        ) : null}
+        {dismissRow}
       </section>
     );
   }
@@ -180,7 +204,8 @@ function MachineReportRow({ row }: { row: SetupMachineReport }) {
         <p className={`text-[13px] ${tone}`}>
           {row.machine}: last report {when} had {what}
         </p>
-        <MachineState machine={{ state: row.state, fail_count: row.fails, unknowns: row.unknowns }} />
+        <MachineState machine={{ state: row.state, fail_count: row.fails, unknowns: row.unknowns }}
+          staleSince={isStaleAt(row.at) ? row.at : null} />
       </div>
       <CommandBlock command="gban doctor" />
       {row.failing.length ? (
