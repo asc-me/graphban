@@ -335,6 +335,12 @@ class Scanner:
     parse: Callable[[str, int], list[dict]]
 
 
+_LIZARD_ARGV = ("lizard", "--csv", "-x", "*/node_modules/*", "-x", "*/dist/*",
+                "-x", "*/build/*", "-x", "*/target/*", "-x", "*/vendor/*", ".")
+
+#: Several kinds can share one scanner id (osv-scanner and semgrep for yarn and jvm, complexity for
+#: js and jvm). A component runs each id once: two runs under one (scanner_id, path) at one sha would
+#: let the later row overwrite the earlier one's findings (GRPH-2188). The run covers every kind.
 SCANNERS = (
     # pydeps: only a component with a Python dependency manifest; pip-audit has nothing to read otherwise.
     Scanner("pip-audit", "security", "pydeps", ("pip-audit", "-f", "json", "--progress-spinner", "off"),
@@ -350,29 +356,34 @@ SCANNERS = (
             "osv-scanner", (0, 1), parse_osv_scanner),
     Scanner("semgrep", "security", "yarn", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
             "semgrep", (0, ), parse_semgrep),
+    # Java/Kotlin (gradle.lockfile / pom.xml): osv-scanner reads the files, nothing runs Maven or Gradle.
+    Scanner("osv-scanner", "security", "jvm", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "jvm", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
+            "semgrep", (0, ), parse_semgrep),
     Scanner("vulture", "deadcode", "python", ("vulture", ".", "--min-confidence", "80"),
             "vulture", (0, 3), parse_vulture),
     Scanner("knip", "deadcode", "js", ("knip", "--reporter", "json"), "knip", (0, 1), parse_knip),
     Scanner("radon", "refactor", "python", ("radon", "cc", "-j", "-n", "C", "."),
             "radon", (0, ), parse_radon),
     # radon is Python-only: lizard covers JS/TS components. Same id the server maps to refactor.
-    Scanner("complexity", "refactor", "js",
-            ("lizard", "--csv", "-x", "*/node_modules/*", "-x", "*/dist/*", "."),
-            "lizard", (0, ), parse_lizard),
-    # Go (GRPH-2186). osv-scanner is the one dependency audit, over go.sum; semgrep is the user's
-    # own install (never bundled) and its absence is tool_missing for static security.
-    Scanner("osv-scanner", "security", "gosum",
-            ("osv-scanner", "scan", "source", "--format", "json", "--lockfile", "go.sum"),
+    # One lizard run per component (GRPH-2188): a JS + JVM component excludes both build trees.
+    Scanner("complexity", "refactor", "js", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "jvm", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    # Go (GRPH-2186). osv-scanner is the one dependency audit; osv_lockfiles adds go.sum to the
+    # component's one run. semgrep is the user's own install (never bundled) and its absence is
+    # tool_missing for static security.
+    Scanner("osv-scanner", "security", "gosum", ("osv-scanner", "scan", "source", "--format", "json"),
             "osv-scanner", (0, 1), parse_osv_scanner),
     Scanner("semgrep", "security", "go",
-            ("semgrep", "scan", "--config", "p/default", "--json", "--quiet", "--metrics", "off",
-             "--include", "*.go"),
+            ("semgrep", "scan", "--config", "p/default", "--json", "--quiet", "--metrics", "off"),
             "semgrep", (0, 1), parse_semgrep),
     Scanner("staticcheck", "deadcode", "go", ("staticcheck", "-f", "json", "-checks", "U1000", "./..."),
             "staticcheck", (0, 1), parse_staticcheck),
-    Scanner("complexity", "refactor", "go",
-            ("lizard", "--csv", "-l", "go", "-x", "*/vendor/*", "."), "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "go", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
 )
+
+JVM_DEP_FILES = ("gradle.lockfile", "pom.xml")
 
 
 def component_kinds(root: Path, path: str) -> set[str]:
@@ -399,6 +410,8 @@ def component_kinds(root: Path, path: str) -> set[str]:
         kinds.add("go")
         if (comp / "go.sum").exists():
             kinds.add("gosum")
+    if any((comp / f).is_file() for f in JVM_DEP_FILES):
+        kinds.add("jvm")
     return kinds
 
 
@@ -422,7 +435,7 @@ ECOSYSTEM_MARKERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("rust", ("Cargo.lock", "Cargo.toml"), ()),
     ("ruby", ("Gemfile.lock", "Gemfile"), ()),
     ("php", ("composer.lock", "composer.json"), ()),
-    ("java", ("pom.xml", "build.gradle", "build.gradle.kts"), ()),
+    ("java", ("pom.xml", "build.gradle", "build.gradle.kts", "gradle.lockfile"), ()),
     ("dotnet", (), ("*.csproj", )),
 )
 
@@ -437,8 +450,10 @@ ECOSYSTEM_COVERAGE: dict[str, dict[str, frozenset[str]]] = {
     "yarn": {"security": frozenset({"yarn"})},
     "go": {"security": frozenset({"go"}), "deadcode": frozenset({"go"}),
            "refactor": frozenset({"go"})},
+    # Java/Kotlin: dead code has no tool, so it stays a named gap.
+    "java": {"security": frozenset({"jvm"}), "deadcode": frozenset(), "refactor": frozenset({"jvm"})},
     **{eco: {"security": frozenset(), "deadcode": frozenset(), "refactor": frozenset()}
-       for eco in ("rust", "ruby", "php", "java", "dotnet")},
+       for eco in ("rust", "ruby", "php", "dotnet")},
 }
 
 GAP_PREFIX = "ecosystem-gap-"
@@ -519,11 +534,12 @@ def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
     if shutil.which(scanner.binary) is None:
         return None
     argv = list(scanner.argv)
-    if scanner.id == "osv-scanner" and scanner.kind == "yarn":
-        lock = next((p / "yarn.lock" for p in (comp, *comp.parents) if (p / "yarn.lock").is_file()), None)
-        if lock is None:
+    if scanner.id == "osv-scanner":
+        files = osv_lockfiles(comp)
+        if not files:
             return None
-        argv += ["--lockfile", str(lock)]
+        for f in files:
+            argv += ["--lockfile", str(f)]
     elif scanner.id == "semgrep":
         argv.append(".")
     if scanner.id == "pip-audit":
@@ -536,6 +552,20 @@ def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
         else:
             argv.append(".")  # local-project mode reads the component's manifest
     return argv
+
+
+def osv_lockfiles(comp: Path) -> list[Path]:
+    """Every lockfile the component's one osv-scanner run reads: its yarn.lock (a JS component's own,
+    else the nearest workspace root's), its gradle.lockfile / pom.xml and its go.sum."""
+    files: list[Path] = []
+    if (comp / "package.json").exists():
+        lock = next((p / "yarn.lock" for p in (comp, *comp.parents) if (p / "yarn.lock").is_file()), None)
+        if lock is not None:
+            files.append(lock)
+    files += [comp / f for f in JVM_DEP_FILES if (comp / f).is_file()]
+    if (comp / "go.mod").is_file() and (comp / "go.sum").is_file():
+        files.append(comp / "go.sum")
+    return files
 
 
 UV_EXPORT_PLACEHOLDER = "<uv.lock export>"
@@ -568,8 +598,10 @@ def applicable(root: Path, components: list[dict]) -> list[dict]:
     for comp in components:
         path = comp["path"]
         kinds = component_kinds(root, path)
+        seen: set[str] = set()
         for sc in SCANNERS:
-            if sc.kind in kinds:
+            if sc.kind in kinds and sc.id not in seen:
+                seen.add(sc.id)
                 rows.append({"component": comp.get("component") or path, "path": path,
                              "scanner": sc, "installed": resolve_argv(sc, root / path) is not None})
     return rows

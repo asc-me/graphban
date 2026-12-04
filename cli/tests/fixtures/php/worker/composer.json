@@ -1,0 +1,6 @@
+{
+  "name": "acme/worker",
+  "require": {
+    "php": "^8.2"
+  }
+}

@@ -1,0 +1,7 @@
+services:
+  api:
+    build: ./api
+    environment:
+      DATABASE_URL: postgres://db:5432/app
+  db:
+    image: postgres:16

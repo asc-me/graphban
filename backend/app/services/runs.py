@@ -216,3 +216,154 @@ def list_runs(db: Session, project_id: str, *, outcome: str | None = None,
     return {"runs": rows[:max(1, limit)], "total": len(rows), "machines": machines,
             "scopes": scopes, "retention_days": retention_days(),
             "call_detail_retention_days": int(settings.agent_call_retention_days)}
+
+
+# ---- the run detail (GRPH-2216) ----------------------------------------------------------
+
+CALL_DETAIL_EXPIRED = "call detail expired"
+#: tool -> timeline kind. Claims, reviews, bounces and merges (`sign_off` is the server's own
+#: merge-complete step, as in `_counts`).
+TIMELINE_TOOLS = {
+    "claim_next": "claim", "claim_cluster": "claim", "next_cluster": "claim",
+    "claim_item": "claim", "claim_review": "review", "bounce": "bounce", "sign_off": "merge",
+}
+CHECK_NAMES = ("orphaned_branches", "unsigned_reviews", "red_ci", "offline_agents")
+
+
+def _seats(db: Session, run: Run) -> tuple[list[str], list[str]]:
+    rows = db.execute(select(Enrolment.id, Agent.id).outerjoin(
+        Agent, Agent.enrolment_id == Enrolment.id).where(Enrolment.run_id == run.id)).all()
+    return [r[0] for r in rows], [r[1] for r in rows if r[1]]
+
+
+def _built(db: Session, run: Run, agent_ids: list[str]) -> list[Item]:
+    if not agent_ids:
+        return []
+    return list(db.scalars(select(Item).where(Item.project_id == run.project_id,
+                                              Item.built_by.in_(agent_ids))))
+
+
+def _timeline(db: Session, run: Run, agent_ids: list[str], now: datetime | None) -> dict:
+    """Claims, reviews, bounces and merges from the run's agents' calls. Call rows are swept
+    at `agent_call_retention_days`; a run that started before that cutoff says so rather than
+    showing an empty (or short) timeline as if nothing happened."""
+    from app.models import AgentCall
+
+    days = int(settings.agent_call_retention_days)
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=days) if days > 0 else None
+    started = _aware(run.started_at)
+    expired = cutoff is not None and started is not None and started < cutoff
+    events: list[dict] = []
+    if agent_ids:
+        stmt = select(AgentCall).where(AgentCall.agent_id.in_(agent_ids),
+                                       AgentCall.tool.in_(list(TIMELINE_TOOLS)),
+                                       AgentCall.ok.is_(True)).order_by(AgentCall.ts)
+        for c in db.scalars(stmt):
+            ts = _aware(c.ts)
+            events.append({"ts": ts.isoformat() if ts else NOT_RECORDED,
+                           "kind": TIMELINE_TOOLS[c.tool], "agent_id": c.agent_id,
+                           "item": c.target or NOT_RECORDED})
+    return {"events": events, "call_detail": CALL_DETAIL_EXPIRED if expired else "available",
+            "note": CALL_DETAIL_EXPIRED if expired else None}
+
+
+def _children(db: Session, seat_ids: list[str]) -> list[dict]:
+    if not seat_ids:
+        return []
+    rows = db.scalars(select(AttemptTelemetry).where(
+        AttemptTelemetry.enrolment_id.in_(seat_ids)).order_by(AttemptTelemetry.id))
+    return [{
+        "id": a.id, "item_id": a.item_id or NOT_RECORDED,
+        "vendor": a.vendor or NOT_RECORDED, "model": a.model or NOT_RECORDED,
+        "wall_seconds": a.wall_seconds if a.wall_seconds is not None else NOT_RECORDED,
+        "outcome": a.outcome or NOT_RECORDED,
+    } for a in rows]
+
+
+def _check_orphaned_branches(db: Session, run: Run, agent_ids: list[str]) -> list[str]:
+    return [f"{i.id}: {i.branch}" for i in _built(db, run, agent_ids)
+            if i.branch and i.status != "done" and not (i.pr or _is_pr(i.github_url))]
+
+
+def _check_unsigned_reviews(db: Session, run: Run, agent_ids: list[str]) -> list[str]:
+    if not agent_ids:
+        return []
+    items = db.scalars(select(Item).where(
+        Item.project_id == run.project_id, Item.status == "review",
+        Item.built_by.in_(agent_ids)))
+    return [f"{i.id}: in review, not signed off" for i in items]
+
+
+def _check_red_ci(db: Session, run: Run, agent_ids: list[str]) -> list[str]:
+    from app.services import ci_pull
+
+    prs = [i for i in _built(db, run, agent_ids) if i.pr or _is_pr(i.github_url)]
+    red: list[str] = []
+    unanswered = 0
+    for i in prs:
+        verdicts = [q.get("passed") for a in (i.evidence or []) if isinstance(a, dict)
+                    and a.get("kind") == "attestation"
+                    for q in (a.get("predicates") or [])
+                    if isinstance(q, dict) and q.get("name") == "suite_green"]
+        if not verdicts:
+            unanswered += 1
+        elif verdicts[-1] is False:
+            red.append(f"{i.id}: suite_green failed")
+    err = ci_pull.last_error()
+    if unanswered and err:
+        raise RuntimeError(f"CI pull refused ({err})")
+    return red
+
+
+def _check_offline_agents(db: Session, run: Run, agent_ids: list[str]) -> list[str]:
+    from app.services import fleet as fleet_svc
+
+    if not agent_ids:
+        return []
+    out = []
+    for a in db.scalars(select(Agent).where(Agent.id.in_(agent_ids))):
+        if fleet_svc.presence_state(a) != "offline":
+            continue
+        held = list(db.scalars(select(Item.id).where(
+            Item.project_id == run.project_id, Item.claimed_by == a.id,
+            Item.status.in_(("in_progress", "review")))))
+        if held:
+            out.append(f"{a.id} holds {', '.join(held)}")
+    return out
+
+
+CHECKS = {
+    "orphaned_branches": _check_orphaned_branches,
+    "unsigned_reviews": _check_unsigned_reviews,
+    "red_ci": _check_red_ci,
+    "offline_agents": _check_offline_agents,
+}
+
+
+def left_behind(db: Session, run: Run, agent_ids: list[str]) -> dict:
+    """Each check runs now, on read. `ran, found N` | `ran, found nothing` | `could not run:
+    <why>`. A check that raises is `could not run`, never `found nothing`; `nothing_left_behind`
+    is true only when every check ran and found nothing."""
+    checks = []
+    for name in CHECK_NAMES:
+        try:
+            found = list(CHECKS[name](db, run, agent_ids))
+        except Exception as exc:  # noqa: BLE001 — a failing check must not read as clean
+            db.rollback()
+            why = str(exc) or exc.__class__.__name__
+            checks.append({"name": name, "state": "could_not_run", "found": [],
+                           "result": f"could not run: {why}"})
+            continue
+        checks.append({"name": name, "state": "found" if found else "nothing", "found": found,
+                       "result": f"ran, found {len(found)}" if found else "ran, found nothing"})
+    return {"checks": checks, "nothing_left_behind": all(c["state"] == "nothing" for c in checks)}
+
+
+def get_run(db: Session, project_id: str, run_id: str, *, now: datetime | None = None) -> dict | None:
+    run = db.get(Run, run_id)
+    if run is None or run.project_id != project_id:
+        return None
+    seat_ids, agent_ids = _seats(db, run)
+    return {"run": report_row(db, run), "timeline": _timeline(db, run, agent_ids, now),
+            "children": _children(db, seat_ids), "left_behind": left_behind(db, run, agent_ids),
+            "call_detail_retention_days": int(settings.agent_call_retention_days)}
