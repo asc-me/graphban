@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { fileURLToPath, URL } from "node:url";
 
 import tailwindcss from "@tailwindcss/vite";
@@ -6,8 +7,18 @@ import { defineConfig } from "vite";
 
 const API_TARGET = process.env.VITE_API_PROXY ?? "http://localhost:8000";
 
+// The bundle's own release (GRPH-2154). package.json is stamped with the product version on
+// every release, so the web build reports it instead of Stack reading "web unknown" whenever
+// the API cannot see the SPA's version.txt (it is served by a separate container).
+const WEB_VERSION: string = JSON.parse(
+  readFileSync(fileURLToPath(new URL("./package.json", import.meta.url)), "utf-8"),
+).version;
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  define: {
+    "import.meta.env.VITE_WEB_VERSION": JSON.stringify(WEB_VERSION ?? ""),
+  },
   resolve: {
     alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
   },

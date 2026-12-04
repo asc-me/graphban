@@ -896,3 +896,85 @@ export function buildStackLayout(topo: StackTopology, opts: StackLayoutOptions =
 
   return { width, height, boxes, rings, hostFrames: columnHostFrames, edges, lane, fitPoints };
 }
+
+// ── Initial camera (GRPH-2154) ──────────────────────────────────────────────
+
+/** Headroom above a ring frame for its circled-number label (drawn at `r.y - 12`). */
+const RING_LABEL_HEADROOM = 28;
+
+/** Screen-space margin, in viewBox units, between the map and the canvas edge. */
+export const STACK_FIT_MARGIN = 24;
+
+/**
+ * Bounding box of everything drawn: every box, and every ring frame with its label.
+ * The ring frames are part of the map, so a camera that framed only the boxes would
+ * cut the ownership labels off at the edge.
+ */
+export function stackMapBounds(layout: Pick<StackLayout, "fitPoints" | "rings">): Box | null {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (const p of layout.fitPoints) {
+    xs.push(p.x);
+    ys.push(p.y);
+  }
+  for (const r of layout.rings) {
+    xs.push(r.x, r.x + r.w);
+    ys.push(r.y - RING_LABEL_HEADROOM, r.y + r.h);
+  }
+  if (!xs.length) return null;
+  const x = Math.min(...xs);
+  const y = Math.min(...ys);
+  return { x, y, w: Math.max(1, Math.max(...xs) - x), h: Math.max(1, Math.max(...ys) - y) };
+}
+
+export interface StackCamera {
+  k: number;
+  x: number;
+  y: number;
+}
+
+/**
+ * The camera Stack opens at: the map's bounding box fitted to the canvas WIDTH.
+ *
+ * The `<svg>` keeps `viewBox="0 0 W H"` with `xMidYMid meet`, so on a canvas wider than the
+ * layout's aspect the viewBox is letterboxed into the middle of it. Fitting the map to the
+ * viewBox (the generic `fitViewport`) then fills only that middle band, and on a wide, short
+ * canvas the labels drew about 4px tall. This fits to the region the canvas actually shows,
+ * in viewBox units, and lets a map taller than the canvas run off the bottom (top-aligned, so
+ * the ownership labels show) — the canvas pans, a label nobody can read does not help.
+ *
+ * `whole` also holds the height, for the Fit button: the entire map, filling the canvas
+ * rather than the letterboxed viewBox.
+ *
+ * `canvasW`/`canvasH` are the element's CSS pixels; a zero size (not measured yet, or jsdom)
+ * returns null so the caller can fall back to the whole-map fit.
+ */
+export function stackInitialCamera(
+  bounds: Box | null,
+  W: number,
+  H: number,
+  canvasW: number,
+  canvasH: number,
+  range: { min: number; max: number },
+  opts: { margin?: number; whole?: boolean } = {},
+): StackCamera | null {
+  const margin = opts.margin ?? STACK_FIT_MARGIN;
+  if (!bounds || !(canvasW > 0) || !(canvasH > 0) || !(W > 0) || !(H > 0)) return null;
+  // `meet`: one viewBox unit is `s` CSS pixels, and the canvas shows visW x visH units,
+  // centred on the viewBox.
+  const s = Math.min(canvasW / W, canvasH / H);
+  const visW = canvasW / s;
+  const visH = canvasH / s;
+  const visLeft = (W - visW) / 2;
+  const visTop = (H - visH) / 2;
+  const widthK = (visW - margin * 2) / bounds.w;
+  // `whole` (the Fit button) also holds the height, so the entire map is on screen.
+  const rawK = opts.whole ? Math.min(widthK, (visH - margin * 2) / bounds.h) : widthK;
+  const k = Math.max(range.min, Math.min(range.max, rawK));
+  const x = visLeft + visW / 2 - (bounds.x + bounds.w / 2) * k;
+  const fitsTall = bounds.h * k <= visH - margin * 2;
+  const y = fitsTall
+    ? visTop + visH / 2 - (bounds.y + bounds.h / 2) * k
+    : visTop + margin - bounds.y * k;
+  return { k, x, y };
+}
