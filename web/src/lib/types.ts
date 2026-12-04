@@ -4082,6 +4082,9 @@ export interface AlertRow {
   /** Empty on a drain notice (P99): it has no wait. */
   wait: string | null;
   ticket: string | null;
+  /** A drain notice's run and PRD id (GRPH-2217); `run_id` is null when no run can be resolved. */
+  run_id?: string | null;
+  prd_id?: string | null;
   prd: string | null;
   asked_by: string | null;
   created_at: string | null;

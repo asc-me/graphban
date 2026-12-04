@@ -70,7 +70,7 @@ export function RunsView() {
   const [params] = useSearchParams();
   const focusRun = params.get("run");
   const [outcome, setOutcome] = React.useState("");
-  const [scope, setScope] = React.useState("");
+  const [scope, setScope] = React.useState(params.get("scope") ?? "");
   const [machine, setMachine] = React.useState("");
   const { data, isLoading, isError, refetch } = useRuns(activeId, {
     outcome: outcome || undefined, scope: scope || undefined, machine: machine || undefined,

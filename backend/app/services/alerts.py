@@ -13,7 +13,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app import tagging
-from app.models import Alert, Item, Link, OrgMembership, Prd, Project, utcnow
+from app.models import Alert, Item, Link, OrgMembership, Prd, Project, Run, utcnow
 from app.security.authz import readable_project_ids
 from app.services import runs as runs_svc
 
@@ -209,6 +209,19 @@ class _Lookup:
         return self._drain[key]
 
 
+def _run_for_drain(db: Session, row: Alert) -> str | None:
+    """The run a drain notice came from (GRPH-2217): the PRD's latest run that the alert's
+    outcome closed, else its latest run. None when the PRD has no run (an alert older than runs)."""
+    runs = list(db.scalars(select(Run).where(
+        Run.project_id == row.project_id, Run.scope_kind == "prd", Run.scope_id == row.prd_id,
+    ).order_by(Run.started_at.desc())))
+    outcome = row.kind.removeprefix("drain_")
+    for run in runs:
+        if run.outcome == outcome:
+            return run.id
+    return runs[0].id if runs else None
+
+
 def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dict:
     """One alert as the bell renders it. `lookup` carries a list's shared reads; without it
     this row's own are made here."""
@@ -223,7 +236,8 @@ def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dic
             "question": row.title, "body": row.body, "wait": None, "ticket": None,
             "prd": tagging.render(project.tag, "prd", prd.number)
             if project is not None and prd is not None else None,
-            "asked_by": None,
+            "asked_by": None, "run_id": _run_for_drain(db, row),
+            "prd_id": row.prd_id,
             "created_at": row.created_at.isoformat() if row.created_at else None,
             "read": row.read_at is not None,
         }

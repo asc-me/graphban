@@ -232,3 +232,19 @@ def test_a_stall_stays_while_another_open_build_item_remains(client, auth, key, 
     assert _listed_kinds(client, auth) == ["drain_stalled"]
     _close(client, auth, two)
     assert _rows(db, prd) == []  # only the walk is left open: not build work
+
+
+def test_a_drain_alert_names_its_run_or_none(client, auth, key, prd, db, pushes):
+    """GRPH-2217: the bell links a drain notice to its run; no run resolves to null."""
+    from app.models import Run
+
+    assert _post(client, key, prd, "stalled").status_code == 200
+    assert client.get("/api/me/alerts", headers=auth).json()["alerts"][0]["run_id"] is None
+    p = db.get(Prd, prd.id if hasattr(prd, "id") else prd)
+    db.add(Run(id="run_old", project_id=p.project_id, name="x", scope_kind="prd", scope_id=p.id,
+               started_at=utcnow() - timedelta(hours=2), outcome="stalled"))
+    db.add(Run(id="run_new", project_id=p.project_id, name="x", scope_kind="prd", scope_id=p.id,
+               started_at=utcnow() - timedelta(hours=1), outcome="drained"))
+    db.commit()
+    [a] = client.get("/api/me/alerts", headers=auth).json()["alerts"]
+    assert a["run_id"] == "run_old" and a["prd_id"] == p.id
