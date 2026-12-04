@@ -55,7 +55,7 @@ describe("the graph reports one node count", () => {
 
   it("derives the caption and the accessible name from the same memo", () => {
     const src = source();
-    expect(src).toContain("${counts.drawn} nodes · ${counts.edges} edges");
+    expect(src).toContain("${formatCount(counts.drawn)} nodes · ${formatCount(counts.edges)} edges");
 
     // EACH SURFACE IS CHECKED SEPARATELY, and a sabotage is why. Counting occurrences of
     // `counts.undescribed` across the whole file cannot tell "both surfaces have it" from
