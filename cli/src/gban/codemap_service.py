@@ -40,6 +40,7 @@ from pathlib import Path
 
 from gban import client as _client
 from gban import codemap, config, stackmap
+from gban import scan as scan_mod
 
 API_KEY_ENV = "GBFLEET_API_KEY"  # what `gban code map` reads (doctor.SUPERVISOR_KEY_ENV)
 DEFAULT_HOURLY_MINUTE = 17
@@ -401,8 +402,18 @@ def scan_step(target: str, scan) -> dict:
                                              _client.NoSession)) else "scan"
         return {"scans": "failed", "scans_sha": target, "scans_stage": stage,
                 "scans_reason": f"{type(exc).__name__}: {exc}"}
-    return {"scans": "ok", "scans_sha": target, "scans_recorded": counts.get("recorded", 0),
-            "scans_tool_missing": counts.get("tool_missing", 0)}
+    if "empty_reason" in counts:
+        # Nothing planned is not ok: name why (GRPH-2168). Not "failed" either: a retry at the
+        # same sha would plan the same nothing.
+        return {"scans": "empty", "scans_sha": target,
+                "scans_empty_reason": counts.get("empty_reason") or ""}
+    rec = {"scans": "ok", "scans_sha": target, "scans_recorded": counts.get("recorded", 0),
+           "scans_tool_missing": counts.get("tool_missing", 0),
+           "scans_incomplete": counts.get("incomplete", 0),
+           "scans_failed": counts.get("failed", 0)}
+    if rec["scans_incomplete"] or rec["scans_failed"]:
+        rec["scans"] = "partial"
+    return rec
 
 
 def last_attempt(records: list[dict], step: str, target: str) -> str:
@@ -584,10 +595,16 @@ def _stack_line(records: list[dict]) -> list[str]:
 def _scans_line(records: list[dict]) -> list[str]:
     """The scan step's own state: the last run that ran it."""
     for rec in reversed(records):
-        if rec.get("scans") == "ok":
-            return [f"scans: ok, {rec.get('scans_recorded', 0)} recorded, "
-                    f"{rec.get('scans_tool_missing', 0)} tool_missing at "
-                    f"{str(rec.get('scans_sha', ''))[:12]}"]
+        if rec.get("scans") in ("ok", "partial"):
+            incomplete, failed = rec.get("scans_incomplete", 0), rec.get("scans_failed", 0)
+            # Never "ok" while a row did not finish or was not recorded (GRPH-2168).
+            word = "ok" if rec["scans"] == "ok" and not (incomplete or failed) else "partial"
+            return [f"scans: {word}, {rec.get('scans_recorded', 0)} recorded, "
+                    f"{rec.get('scans_tool_missing', 0)} tool_missing, {incomplete} incomplete, "
+                    f"{failed} failed at {str(rec.get('scans_sha', ''))[:12]}"]
+        if rec.get("scans") == "empty":
+            return [f"scans: planned nothing at {str(rec.get('scans_sha', ''))[:12]}: "
+                    f"{scan_mod.empty_reason_words(rec.get('scans_empty_reason'))}"]
         if rec.get("scans") == "failed":
             return [f"scans: failed: {rec.get('scans_reason', '')}"]
     return []
