@@ -250,6 +250,17 @@ def test_mcp_get_context_and_list_projects(client, auth):
     assert all({"id", "name", "accent"} <= set(p) for p in projects)
 
 
+def test_mcp_get_context_reports_the_project_repo_url(client, auth):
+    """GRPH-2167: `gban scan` reads the project's repo_url here; null is unset, not any repo."""
+    key = client.post("/api/api-keys", json={"name": "repo", "project_id": "core"},
+                      headers=auth).json()["plaintext"]
+    assert client.patch("/api/projects/core", json={"repo_url": None}, headers=auth).status_code == 200
+    assert _mcp(client, key, "get_context", {})["repo_url"] is None
+    assert client.patch("/api/projects/core", json={"repo_url": "https://GitHub.com/Acme/Shop.git"},
+                        headers=auth).status_code == 200
+    assert _mcp(client, key, "get_context", {})["repo_url"] == "github.com/acme/shop"
+
+
 def test_mcp_search_items_matches_tags(client, auth):
     # Seeded items carry tags; search by tag must find them (was a description/behavior mismatch).
     key = client.post("/api/api-keys", json={"name": "srch"}, headers=auth).json()["plaintext"]

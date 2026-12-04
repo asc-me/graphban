@@ -609,9 +609,55 @@ def retire_unplanned(call, sha: str, components: list[dict], rows: list[dict],
     return retired
 
 
+def _owner_name(normalized: str) -> str:
+    """`owner/name` of a `host/owner/name` remote: the host is dropped, so an ssh alias
+    (`github.com-work`) or an https remote of the same repo still match."""
+    return normalized.split("/", 1)[1] if "/" in normalized else normalized
+
+
+def origin_remote(repo: Path) -> str:
+    """The checkout's origin URL, normalized (`host/owner/name`). "" when there is none."""
+    from gban.setup import normalize_remote  # setup pulls in the rest of the CLI; only this needs it
+    try:
+        return normalize_remote(codemap._git(repo, "remote", "get-url", "origin").decode())
+    except codemap.MapError:
+        return ""
+
+
+def check_repo(repo: Path, call, *, project_named: bool = False,
+               out: Callable[[str], None] = print) -> None:
+    """Refuse to scan a checkout that is not the configured project's repository (GRPH-2167).
+
+    The plan comes from the project's `scans_due`, not from the repo, so scanning another
+    codebase would record its `backend/` as this project's component. A `--project` named for
+    this run is the person saying the pairing is right, and it is let through with a note.
+    A project with no `repo_url` cannot be checked: the scan goes ahead and says so.
+    """
+    ctx = call("get_context", {}, timeout=RECORD_TIMEOUT)
+    project = ctx.get("project_id") or "the configured project"
+    want = (ctx.get("repo_url") or "").strip().lower()
+    if not want:
+        why = ("the server does not report repo_url" if "repo_url" not in ctx
+               else "the project has no repo_url")
+        out(f"could not confirm {repo} belongs to project {project}: {why}")
+        return
+    have = origin_remote(repo)
+    if have and _owner_name(have) == _owner_name(want):
+        return
+    seen = f"origin {have}" if have else "no origin remote"
+    if project_named:
+        out(f"{repo} has {seen}, not project {project}'s {want}; scanning it anyway because "
+            f"--project was named")
+        return
+    raise ScanError(f"{repo} has {seen}, but project {project} is {want}: refusing to scan "
+                    f"another repository onto it. Pass --project to scan it there anyway.")
+
+
 def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: Runner = run_process,
-             timeout: int = DEFAULT_TIMEOUT, out: Callable[[str], None] = print) -> dict:
+             timeout: int = DEFAULT_TIMEOUT, out: Callable[[str], None] = print,
+             project_named: bool = False) -> dict:
     """Plan and run every scanner at `sha`. Returns counts; raises ScanError/MapError when components or the worktree fail."""
+    check_repo(repo, call, project_named=project_named, out=out)
     if sha:
         target = codemap.head(repo, sha)
     else:

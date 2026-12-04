@@ -70,6 +70,7 @@
 "tests/test_code_graph.py": 1.72,
 "tests/test_code_graph_analysis.py": 2.23,
 "tests/test_code_map_bounded.py": 3.05,
+"tests/test_code_map_pin.py": 1.2,
 "tests/test_code_map_revision.py": 0.49,
 "tests/test_code_node_kinds.py": 0.84,
 "tests/test_code_push.py": 0.6,

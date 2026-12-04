@@ -105,6 +105,12 @@ function impactLabel(a: AlertRow): string {
   return "Question";
 }
 
+/** Pill tone per alert: a finished drain is not a failure, so it does not wear the blocked red (GRPH-2151). */
+export function impactTone(a: AlertRow): string {
+  if (a.kind === "drain_drained") return "border-st-done/40 bg-st-done/[0.08] text-st-done";
+  return "border-st-blocked/40 bg-st-blocked/[0.08] text-st-blocked";
+}
+
 /**
  * The bell (GRPH-1527, P75 D4): unread alert count and a panel, newest first. A failed read
  * shows "could not load alerts" — never 0, which would tell a person nothing is waiting on them.
@@ -152,6 +158,17 @@ export function AlertsBell() {
     place();
     window.addEventListener("resize", place);
     return () => window.removeEventListener("resize", place);
+  }, [open]);
+  // Escape closes the panel and returns focus to the bell (GRPH-2151).
+  React.useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setOpen(false);
+      btnRef.current?.focus();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
   }, [open]);
   const failed = q.isError && !q.data;
   const unread = q.data?.unread ?? 0;
@@ -205,7 +222,7 @@ export function AlertsBell() {
               <div className="flex items-center gap-1.5">
                 <span
                   data-testid="alert-impact"
-                  className="flex-none rounded-md border border-st-blocked/40 bg-st-blocked/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-st-blocked"
+                  className={`flex-none rounded-md border px-1.5 py-0.5 font-mono text-[10px] ${impactTone(a)}`}
                 >
                   {impactLabel(a)}
                 </span>
