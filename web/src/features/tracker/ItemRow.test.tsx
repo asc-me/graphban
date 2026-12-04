@@ -1,0 +1,116 @@
+import { render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { ItemRow, TAGS_CELL_PX, fitTags } from "@/features/tracker/ItemRow";
+import type { Item } from "@/lib/types";
+
+const NOW = new Date("2026-12-04T12:00:00Z");
+
+const item = (over: Partial<Item> = {}): Item => ({
+  id: "GRPH-51",
+  project_id: "core",
+  title: "A row",
+  status: "next",
+  tags: ["fleet"],
+  touchpoints: [],
+  effort: 2,
+  sort_order: 0,
+  blocker: "",
+  date: "Jan 1",
+  reporter: { name: "Alex Cain", handle: "alex", avatar: "#a78bfa" },
+  pr: null,
+  github_url: "",
+  assignee: "",
+  claimed_by: null,
+  prd_id: null,
+  prd_section: "",
+  fidelity: "low",
+  reach: "repo",
+  created_at: "2026-11-01T00:00:00Z",
+  updated_at: "2026-12-04T09:00:00Z",
+  done_at: null,
+  ...over,
+});
+
+const noop = () => {};
+const drag = { onDragStart: noop, onDragEnter: noop, onDragEnd: noop, onDragOver: noop };
+
+function renderRow(it: Item) {
+  return render(
+    <ItemRow
+      item={it}
+      selected={false}
+      onSelect={noop}
+      onStatus={noop}
+      onMoveUp={noop}
+      onMoveDown={noop}
+      canMoveUp={false}
+      canMoveDown={false}
+      dragHandlers={drag}
+      dragging={false}
+      dragOver={false}
+    />,
+  );
+}
+
+describe("ItemRow Updated cell (GRPH-2208)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("shows the time since updated_at, not the stored date string", () => {
+    renderRow(item());
+    const cell = screen.getByTestId("row-updated");
+    expect(cell).toHaveTextContent("3h ago");
+    expect(cell).not.toHaveTextContent("Jan 1");
+  });
+
+  it("reads a zone-less SQLite timestamp as UTC", () => {
+    renderRow(item({ updated_at: "2026-12-04T09:00:00" }));
+    expect(screen.getByTestId("row-updated")).toHaveTextContent("3h ago");
+  });
+
+  it("is empty, not a stale date, when there is no timestamp", () => {
+    renderRow(item({ updated_at: "" }));
+    expect(screen.getByTestId("row-updated")).toHaveTextContent("");
+  });
+});
+
+describe("ItemRow tags (GRPH-2208)", () => {
+  const LONG = ["product-strategy", "hosted-saas-tenant", "observability-pipeline", "maintenance-window"];
+
+  it("drops tags that do not fit whole and counts them in a +N chip", () => {
+    renderRow(item({ tags: LONG }));
+    const cell = screen.getByTestId("row-tags");
+    const shown = within(cell).queryAllByTestId("row-tag").map((t) => t.textContent);
+    const more = within(cell).getByTestId("row-tag-more");
+    // Every shown chip is a whole tag, in order, and the count covers the rest.
+    expect(shown).toEqual(LONG.slice(0, shown.length));
+    expect(more).toHaveTextContent(`+${LONG.length - shown.length}`);
+    expect(shown.length).toBeLessThan(LONG.length);
+    // Chips never wrap inside themselves.
+    for (const chip of within(cell).getAllByText(/./)) expect(chip.className).toContain("whitespace-nowrap");
+  });
+
+  it("the shown chips and the +N chip fit the cell", () => {
+    const { shown, hidden } = fitTags(LONG);
+    const chip = (s: string) => Math.ceil(s.length * 6.2) + 14;
+    const widths = [...shown.map(chip), ...(hidden ? [chip(`+${hidden}`)] : [])];
+    const total = widths.reduce((a, w) => a + w, 0) + (widths.length - 1) * 6;
+    expect(total).toBeLessThanOrEqual(TAGS_CELL_PX);
+    expect(shown.length + hidden).toBe(LONG.length);
+  });
+
+  it("shows short tags whole with no +N chip", () => {
+    renderRow(item({ tags: ["ui", "bug", "fleet"] }));
+    expect(screen.getAllByTestId("row-tag").map((t) => t.textContent)).toEqual(["ui", "bug", "fleet"]);
+    expect(screen.queryByTestId("row-tag-more")).toBeNull();
+  });
+
+  it("drops a single tag too wide for the cell instead of clipping it", () => {
+    const huge = "x".repeat(40);
+    expect(fitTags([huge])).toEqual({ shown: [], hidden: 1 });
+  });
+});
