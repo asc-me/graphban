@@ -34,7 +34,7 @@ function mount() {
 
 const drain = (id: string, kind: string, title: string) => ({
   id, kind, project: "prj_other", project_tag: "OTH", title, question: title, body: "", wait: null,
-  ticket: null, prd: "OTH-P7", asked_by: null, created_at: null, read: false, impact: "drain", drain: "unknown",
+  ticket: null, prd_id: "prd_7", prd: "OTH-P7", asked_by: null, created_at: null, read: false, impact: "drain", drain: "unknown",
 });
 
 afterEach(() => cleanup());
@@ -54,6 +54,21 @@ describe("AlertsBell (GRPH-2151)", () => {
     expect(drained.className).not.toContain("st-blocked");
     expect(drained.className).toContain("text-st-done");
     expect(drained.className).not.toBe(stalled.className);
+  });
+
+  it("a drain notice links to its run, else the Runs list for its PRD (GRPH-2217)", async () => {
+    state.feed = {
+      unread: 2,
+      alerts: [
+        { ...drain("al_a", "drain_drained", "with run"), run_id: "run_1" },
+        { ...drain("al_b", "drain_stalled", "no run"), run_id: null },
+      ],
+    };
+    mount();
+    await userEvent.click(await screen.findByRole("button", { name: /alerts/i }));
+    const hrefs = (await screen.findAllByRole("link")).map((l) => l.getAttribute("href"));
+    expect(hrefs).toContain("/p/OTH/runs/run_1");
+    expect(hrefs).toContain("/p/OTH/runs?scope=prd%3Aprd_7");
   });
 
   it("Escape closes the panel and returns focus to the bell", async () => {
