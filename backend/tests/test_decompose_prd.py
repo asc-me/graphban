@@ -1515,6 +1515,48 @@ def test_a_command_with_no_module_is_a_create_beside_its_siblings():
     assert prd_svc._resolve_named_things(nodes, "Run `docker compose up`.") == []
 
 
+def test_a_registered_command_is_never_a_create():
+    """GRPH-2182: P111's D2 names `gban stack map --dry-run`, which `cli.py` registers and
+    `stackmap.py` implements. No `stack.py` exists and none should be proposed.
+
+    The control is the GRPH-1957 case in the same graph: `gban rules import`, which nothing
+    registers, is still a create beside its siblings.
+    """
+    nodes = [
+        _ns("cli/src/gban/cli.py", name="cli.py", summary="The `gban` acts."),
+        _ns("cli/src/gban/cli.py::cmd_stack", kind="symbol", name="cmd_stack"),
+        _ns("cli/src/gban/cli.py::cmd_code", kind="symbol", name="cmd_code"),
+        _ns("cli/src/gban/stackmap.py", name="stackmap.py",
+            summary="Builds and posts the app topology for `gban stack map`."),
+        _ns("cli/src/gban/codemap.py", name="codemap.py", summary="Walks the repo."),
+        _ns("cli/src/gban/scan.py", name="scan.py", summary="`gban scan`."),
+    ]
+    out = prd_svc._resolve_named_things(nodes, "Run `gban stack map --dry-run`.")
+    assert [(path, create) for _o, path, _e, create in out] == [
+        ("cli/src/gban/stackmap.py", False)], out
+    assert not out[0][2].startswith("create:")
+
+    # Only the handler says `gban code` is registered: the dispatcher, not a new `code.py`.
+    out = prd_svc._resolve_named_things(nodes, "Then `gban code map` refreshes it.")
+    assert [(path, create) for _o, path, _e, create in out] == [
+        ("cli/src/gban/cli.py", False)], out
+    assert "cmd_code" in out[0][2]
+
+    creates: dict[str, str] = {}
+    out = prd_svc._resolve_named_things(nodes, "Run `gban rules import --prose`.",
+                                        creates=creates)
+    assert [(path, create) for _o, path, _e, create in out] == [
+        ("cli/src/gban/rules.py", True)], out
+    assert creates == {"cli/src/gban/rules.py": "gban rules"}
+
+    # A summary that names `gban stackmap` or `gban stack-foo` does not register `gban stack`.
+    near = [_ns("cli/src/gban/cli.py", name="cli.py", summary="The `gban` acts."),
+            _ns("cli/src/gban/other.py", summary="Like `gban stack-foo` and gban stackmap.")]
+    out = prd_svc._resolve_named_things(near, "Run `gban stack map`.")
+    assert [(path, create) for _o, path, _e, create in out] == [
+        ("cli/src/gban/stack.py", True)], out
+
+
 def test_a_named_page_resolves_to_where_the_graph_puts_it():
     """"The report on the Rules page" places D3, which names no path and no symbol.
 
