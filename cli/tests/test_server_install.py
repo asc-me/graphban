@@ -46,6 +46,7 @@ class World:
         self.installs: list[str] = []
         self.missing: set[str] = set()
         self.docker_running = True
+        self.docker_ps = ""
         self.head = SHA
         self.volume = True
         self.stack = False
@@ -113,6 +114,8 @@ class World:
                 fh.write(f'__version__ = "{VERSION}"\n')
             self.stack = True
             return self._done(argv)
+        if argv[:2] == ["docker", "ps"]:
+            return self._done(argv, 0, self.docker_ps)
         if argv[:3] == ["docker", "volume", "inspect"]:
             return self._done(argv, 0 if self.volume else 1)
         if argv[:2] == ["docker", "compose"] and "ps" in argv:
@@ -344,6 +347,32 @@ def test_a_taken_https_port_stops_before_anything_is_cloned_or_deployed(world, m
     assert "Port taken: the HTTPS port 8443 is held by docker-proxy (pid 9)" in err
     assert "pass --https-port" in err
     assert world.clones() == [] and world.deploys() == [], "stopped before clone or deploy"
+
+
+@POSIX
+def test_a_port_lsof_cannot_name_is_named_by_docker(world, monkeypatch, capsys):
+    """GRPH-2135: a port published by another compose stack is held by a root docker-proxy
+    (or iptables), invisible to lsof; Docker names the container and its compose project."""
+    monkeypatch.setattr(server_mod, "_port_free", lambda port, host: port != 8080)
+    monkeypatch.setattr(harness_mod, "port_holder", lambda port: (
+        "another process (could not identify it: lsof found no listener it can name)"))
+    world.docker_ps = "agentledger-web-1\tagentledger\n"
+    assert _install() != 0
+    err = capsys.readouterr().err
+    assert ("Port taken: the web port 8080 is held by Docker container agentledger-web-1 "
+            "(compose project agentledger)") in err
+    assert ["docker", "ps", "--filter", "publish=8080"] == next(
+        r for r in world.runs if r[:2] == ["docker", "ps"])[:4]
+    assert world.clones() == [] and world.deploys() == []
+
+
+@POSIX
+def test_a_port_neither_lsof_nor_docker_can_name_says_so(world, monkeypatch, capsys):
+    monkeypatch.setattr(server_mod, "_port_free", lambda port, host: port != 8080)
+    monkeypatch.setattr(harness_mod, "port_holder", lambda port: (
+        "another process (could not identify it: lsof found no listener it can name)"))
+    assert _install() != 0
+    assert "held by another process (could not identify it" in capsys.readouterr().err
 
 
 @POSIX
