@@ -46,9 +46,7 @@ export function FleetPageTabs({ active }: { active: FleetTab }) {
     );
 
   const manageMeta = data
-    ? data.total === 0
-      ? "no agents"
-      : `${formatCount(data.online)} of ${formatCount(data.total)} online`
+    ? `${formatCount(data.online)} online now`
     : isError
       ? "unavailable"
       : "…";

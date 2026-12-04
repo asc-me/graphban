@@ -23,6 +23,7 @@ const api = vi.hoisted(() => ({
   saveFleetPolicy: vi.fn(),
   fleetCollapsed: vi.fn(),
 }));
+let runsData: { runs: Array<Record<string, unknown>> } = { runs: [] };
 vi.mock("@/lib/api", () => ({ api }));
 
 const ctx = vi.hoisted(() => ({ activeId: "core" }));
@@ -35,6 +36,7 @@ const fleet = vi.hoisted(() => ({ data: null as unknown, isError: false, refetch
 vi.mock("@/lib/queries", () => ({
   useFleet: () => fleet,
   useConfig: () => ({ data: { hosted_mode: false } }),
+  useRuns: () => ({ data: runsData }),
 }));
 
 function renderView() {
@@ -471,6 +473,7 @@ describe("Fleet view", () => {
     const user = userEvent.setup();
     renderView();
 
+    await user.click(screen.getByRole("button", { pressed: false, name: /^Wave/ }));
     await user.click(screen.getByRole("button", { name: "End wave" }));
 
     // Names SEATS as well as keys now: a wave owns seats, and under enrolment they are the
@@ -553,6 +556,7 @@ describe("Fleet view", () => {
     const user = userEvent.setup();
     renderView();
 
+    await user.click(screen.getByRole("button", { pressed: false, name: /^Wave/ }));
     await user.click(screen.getByRole("button", { name: "End wave" }));
     await screen.findByRole("button", { name: "End wave-2" });   // newest by default
 
@@ -589,6 +593,7 @@ describe("Fleet view", () => {
     const user = userEvent.setup();
     renderView();
 
+    await user.click(screen.getByRole("button", { pressed: false, name: /^Wave/ }));
     await user.click(screen.getByRole("button", { name: "End wave" }));
     await screen.findByText((_, el) => el?.tagName === "P" && /revoke 7 seats/.test(el.textContent ?? ""));
 
@@ -680,9 +685,41 @@ describe("Fleet view", () => {
     expect(screen.queryByRole("button", { name: "End wave" })).not.toBeInTheDocument();
   });
 
+  it("lists only running drains, each linking to its own run report", async () => {
+    runsData = { runs: [
+      { id: "r1", name: "wave-9 drain", scope: "core", outcome: "running" },
+      { id: "r2", name: "old drain", scope: "core", outcome: "drained" },
+    ] };
+    fleet.data = { ...BASE, online: 1, total: 9, agents: [{ ...AGENT }] };
+    const user = userEvent.setup();
+    renderView();
+    await user.click(screen.getByRole("button", { pressed: false, name: /^Wave/ }));
+    const list = await screen.findByTestId("running-drains");
+    expect(list.textContent).toContain("wave-9 drain");
+    expect(list.textContent).not.toContain("old drain");
+    expect(screen.getByRole("link", { name: "Run report for wave-9 drain" })).toHaveAttribute("href", "/runs?run=r1");
+    expect(screen.queryByRole("link", { name: /old drain/ })).not.toBeInTheDocument();
+    runsData = { runs: [] };
+  });
+
+  it("shows online now / seen this week, never a lifetime total", async () => {
+    fleet.data = { ...BASE, online: 1, total: 57, agents: [{ ...AGENT }] };
+    renderView();
+    expect(await screen.findByText(/1 online now · 1 seen this week/)).toBeInTheDocument();
+    expect(screen.queryByText(/57/)).not.toBeInTheDocument();
+  });
+
+  it("does not offer End wave on the roster tab", async () => {
+    fleet.data = { ...BASE, waves: ["wave-1"] };
+    renderView();
+    expect(screen.queryByRole("button", { name: "End wave" })).not.toBeInTheDocument();
+  });
+
   it("shows End wave as soon as one does", async () => {
     fleet.data = { ...BASE, total: 3, agents: [AGENT], waves: ["wave-4"] };
+    const user = userEvent.setup();
     renderView();
+    await openWave(user);
 
     expect(screen.getByRole("button", { name: "End wave" })).toBeInTheDocument();
   });
