@@ -329,3 +329,33 @@ def test_since_plan_resolves_aliases_and_counts_unresolved(tmp_path):
     planned = codemap.plan_since(repo, pinned, codemap.head(repo), {})
     assert {"src": "web/src/app.ts", "dst": "web/src/lib/x.ts", "type": "imports"} in planned["edges"]
     assert planned["unresolved"] == {"web/src/app.ts": 1}
+
+
+def _go_repo(tmp_path: Path) -> Path:
+    import shutil
+    src = Path(__file__).parent / "fixtures" / "go"
+    dst = tmp_path / "go"
+    shutil.copytree(src, dst)
+    _git(dst, "init", "-b", "main")
+    _git(dst, "config", "core.autocrlf", "false")
+    _git(dst, "add", "-A")
+    _git(dst, "commit", "-m", "init")
+    return dst
+
+
+def test_go_edges_through_go_mod_and_language_tag(tmp_path):
+    graph = FakeGraph()
+    repo = _go_repo(tmp_path)
+    _run(repo, graph)
+    expected = {
+        ("cmd/app/main.go", "internal/util/util.go", "imports"),
+        ("cmd/app/main.go", "internal/util/name.go", "imports"),
+        ("cmd/app/main.go", "pkg/greet/greet.go", "imports"),
+        ("pkg/greet/greet.go", "internal/util/util.go", "imports"),
+        ("pkg/greet/greet.go", "internal/util/name.go", "imports"),
+    }
+    assert graph.edges == expected
+    for p in ("cmd/app/main.go", "internal/util/util.go", "pkg/greet/greet.go"):
+        assert graph.nodes[p]["lang"] == "go"
+    # the in-module import of a package that does not exist is counted; stdlib/uuid are not
+    assert codemap.build(repo)["unresolved"] == {"cmd/app/main.go": 1}
