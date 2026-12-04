@@ -16,6 +16,7 @@ from collections import namedtuple
 import pytest
 
 from app.services import prds as prd_svc
+from tests.prd_approve import ensure_acceptance
 
 Resolved = namedtuple("Resolved", "provider_id chat")
 
@@ -89,6 +90,7 @@ def approved(db):
         prd_svc.record_grill_turns(
             db, prd.id, prd_svc.grill_history(db, prd.id) + [{"role": "user", "text": f"a{i}"}],
             via="agent", actor="agent:t")
+    ensure_acceptance(db, prd)
     for name in prd_svc.DIMENSIONS:
         prd_svc.set_dimension(db, prd.id, name, "resolved")
     prd_svc.sync_status(db, prd)

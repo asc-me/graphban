@@ -15,6 +15,7 @@ import pytest
 from app.services import items as items_svc
 from app.services import prds as prd_svc
 from tests import attest
+from tests.prd_approve import ensure_acceptance
 
 BODY = (
     "# Spec\n\n"
@@ -22,6 +23,8 @@ BODY = (
     "## Baseline\n\nFreeze the spec at approval.\n\n"
     "## Judging\n\nClassify each completed item against the goal.\n"
 )
+# A grill completes only on a body with an acceptance list (GRPH-2219).
+BODY += "\n## Acceptance\n\n- Baseline: built as the section says.\n- Judging: built as the section says.\n"
 
 
 @pytest.fixture()
@@ -51,6 +54,7 @@ AGENT = "agent:auditor"
 def approved(db):
     prd = prd_svc.create_prd(db, title="Spec", project_id="core", body=BODY)
     prd_svc.record_grill_turns(db, prd.id, [{"role": "user", "text": "An answer."}])
+    ensure_acceptance(db, prd)
     for name in prd_svc.DIMENSIONS:
         prd_svc.set_dimension(db, prd.id, name, "resolved")
     prd_svc.sync_status(db, prd)
@@ -260,6 +264,7 @@ def test_there_is_no_invalidation_tool_because_the_hold_rides_on_the_item(client
     prd_svc.update_prd(db, approved.id, body=BODY.replace("Classify each completed item "
                                                           "against the goal.", "Rewritten."))
     prd_svc.record_grill_turns(db, approved.id, [{"role": "user", "text": "New answer."}])
+    ensure_acceptance(db, approved)
     for name in prd_svc.DIMENSIONS:
         prd_svc.set_dimension(db, approved.id, name, "resolved")
     prd_svc.sync_status(db, approved)

@@ -44,7 +44,8 @@ def _call(client, key, tool, args):
 def _prd(client, auth):
     return client.post("/api/prds", json={
         "title": "A spec to grill", "project_id": "core",
-        "body": "# A spec\n\n## D1 — the thing\n\nbuild the thing.\n",
+        "body": "# A spec\n\n## D1 — the thing\n\nbuild the thing.\n\n"
+                "## Acceptance\n\n- D1 — the thing is built.\n",
     }, headers=auth).json()
 
 

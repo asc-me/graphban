@@ -16,6 +16,8 @@ import pytest
 from app.services import prds as prd_svc
 
 BODY = "# Spec\n\n## Decisions\n\nNone yet.\n\n## Scope\n\nThe tool.\n"
+# A grill completes only on a body with an acceptance list (GRPH-2219).
+BODY += "\n## Acceptance\n\n- Decisions: built as the section says.\n- Scope: built as the section says.\n"
 
 
 @pytest.fixture()
