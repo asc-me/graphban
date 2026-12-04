@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 434 of the 434. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 435 of the 435. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
@@ -464,6 +464,7 @@ somebody's long-lived key, and revoking it would be a surprise that button never
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
 | GET | `/api/runs` | JWT | The Runs report: one row per supervisor drain in this box's ledger, newest first, whichever machine ran it. `project_id` required; `outcome` (`running`, `drained`, `stalled`, `stopped`, `expired`, `ended, no exit recorded`), `scope` (`prd:<id>` or `line:<id>`) and `machine` filter; `limit` ≤ 500. An open run reads `running` only while one of its agents is inside presence. A fact with no record reads `not recorded`. Runs that ended more than `LLM_SPAN_RETENTION_DAYS` (90) ago are not listed and are deleted at boot. No MCP tool. |
+| GET | `/api/runs/{run_id}` | JWT | One run's report (GRPH-2216): `run` (the list row), `timeline` (claims, reviews, bounces, merges by the run's agents; call detail past `AGENT_CALL_RETENTION_DAYS` (7) reads `call detail expired`), `children` (vendor, model, wall clock, outcome per seat) and `left_behind` — orphaned branches, unsigned reviews, red CI on its PRs, offline agents still holding work — each check run at read time and reading `ran, found N`, `ran, found nothing` or `could not run: <why>`. `project_id` required; 404 for an unknown run or one in another project. No MCP tool. |
 
 ## PRDs
 

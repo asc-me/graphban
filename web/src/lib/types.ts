@@ -4342,3 +4342,21 @@ export interface RunsReport {
 }
 
 export interface RunsFilter { outcome?: string; scope?: string; machine?: string }
+
+/** The run detail (GRPH-2216). */
+export interface RunTimelineEvent { ts: string; kind: "claim" | "review" | "bounce" | "merge"; agent_id: string; item: string }
+export interface RunChild { id: string; item_id: string; vendor: string; model: string; wall_seconds: number | string; outcome: string }
+export interface LeftBehindCheck {
+  name: string;
+  state: "found" | "nothing" | "could_not_run";
+  found: string[];
+  /** "ran, found N" | "ran, found nothing" | "could not run: <why>" */
+  result: string;
+}
+export interface RunDetail {
+  run: RunRow;
+  timeline: { events: RunTimelineEvent[]; call_detail: string; note: string | null };
+  children: RunChild[];
+  left_behind: { checks: LeftBehindCheck[]; nothing_left_behind: boolean };
+  call_detail_retention_days: number;
+}

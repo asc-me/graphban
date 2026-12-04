@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 
 import { PlannerEmpty, PlannerError } from "@/components/planner/PlannerStates";
 import { PlaceHeader } from "@/components/shell/PlaceHeader";
@@ -47,7 +47,7 @@ function Row({ r, focused }: { r: RunRow; focused: boolean }) {
       aria-current={focused ? "true" : undefined}
       className={focused ? "border-t border-line bg-surface-2 align-top" : "border-t border-line align-top"}
     >
-      <td className="px-2 py-1.5 font-medium text-fg">{r.name}</td>
+      <td className="px-2 py-1.5 font-medium text-fg"><Link to={`/runs/${encodeURIComponent(r.id)}`} className="underline">{r.name}</Link></td>
       <td className="px-2 py-1.5">{r.scope}</td>
       <td className="px-2 py-1.5">{r.machine}</td>
       <td className="px-2 py-1.5">{when(r.started_at)}</td>
