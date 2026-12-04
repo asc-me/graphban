@@ -99,7 +99,7 @@ the point of having a ceiling. It lands on the agent's next poll.
 ```bash
 gban server install              # latest release, this computer only
 gban server install --lan        # also reachable from your local network
-gban server install --version 2026.12.8 --web-port 9080 --api-port 9000
+gban server install --version 2026.12.8 --web-port 9080 --api-port 9000 --https-port 9443
 ```
 
 One command from `gban` to a running local Graphban (GRPH-P110). It builds a compose box
@@ -107,7 +107,9 @@ exactly like ubuntu-srv, so Settings → This box → Updates works on it. Docke
 plugin, `git` and GitHub are prerequisites; without any of them the command stops before
 cloning anything (there is no offline install). macOS and Linux only. It:
 
-1. checks Docker, Compose, `git`, GitHub, and that the web and API ports are free;
+1. checks Docker, Compose, `git`, GitHub, and that all three ports are free — web
+   (`WEB_PORT`, default 8080, `--web-port`), API (`API_PORT`, 8000, `--api-port`) and the web
+   container's HTTPS port (`WEB_HTTPS_PORT`, 8443, `--https-port`);
 2. resolves the release (the latest, or `--version`) and reads the tag's commit from the
    GitHub API;
 3. clones `https://github.com/asc-me/graphban.git` at that tag into
@@ -116,11 +118,12 @@ cloning anything (there is no offline install). macOS and Linux only. It:
 4. deploys with that clone's `scripts/deploy.sh --local` into `~/.graphban/server/compose`
    (ubuntu-srv's `~/agentledger`; the clone is its `~/graphban-src`);
 5. writes `compose/.env` at mode 600: generated `JWT_SECRET`, `SECRET_ENCRYPTION_KEY` and
-   `POSTGRES_PASSWORD` (never printed), `WEB_PORT` / `API_PORT` (ports live only here),
+   `POSTGRES_PASSWORD` (never printed), `WEB_PORT` / `API_PORT` / `WEB_HTTPS_PORT` (ports live
+   only here),
    `GRAPHBAN_APPLY_DIR`, and `COMPOSE_FILE` / `COMPOSE_PROJECT_NAME` so the helper's own
    deploys build the same stack. It is **never rewritten**: a re-run only appends a missing
    generated secret or port. `gban` hands it to Compose with `--env-file`;
-6. publishes the web and API ports on `127.0.0.1` (all interfaces only with `--lan`; the
+6. publishes the web, HTTPS and API ports on `127.0.0.1` (all interfaces only with `--lan`; the
    database port is not published) through `~/.graphban/server/gban-compose.yml`, and waits
    for `/health`;
 7. installs the compose update helper (`scripts/graphban_compose_host.py`) as a systemd user
@@ -137,13 +140,14 @@ or re-keyed. Upgrades go through Settings → This box → Updates.
 ```bash
 gban server status               # containers, health, version, directories, bind:port, helper, bridge
 gban server stop                 # stop the stack; data and env file untouched
-gban server start                # re-adds a missing WEB_PORT/API_PORT, re-checks the ports, starts
+gban server start                # re-adds a missing WEB_PORT/API_PORT/WEB_HTTPS_PORT, re-checks all three, starts
 gban server uninstall            # removes the stack, the update helper and the bridge service
 gban server uninstall --delete-data   # …and the database volume and env file (asks first)
 ```
 
-`status` reads the ports from the env file only and prints each with its bind address
-(`127.0.0.1:8080`, or `0.0.0.0:8080` after `--lan`). `start` treats a port held by this
+`status` reads the three ports from the env file only and prints each with its bind address
+(`127.0.0.1:8080`, or `0.0.0.0:8080` after `--lan`). `install` and `start` check every port on
+every run and treat a port held by this
 install's own containers as free; anything else holding it is "Port taken", naming the holder.
 `uninstall` keeps the data volume **and** the env file (the database password lives there),
 so a later `gban server install` reuses both and says so; `--delete-data` asks first

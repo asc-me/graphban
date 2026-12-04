@@ -179,6 +179,8 @@ def _parser() -> argparse.ArgumentParser:
                                   "(default: this computer only)")
     srv_install.add_argument("--web-port", type=int, default=server_mod.DEFAULT_WEB_PORT)
     srv_install.add_argument("--api-port", type=int, default=server_mod.DEFAULT_API_PORT)
+    srv_install.add_argument("--https-port", type=int, default=server_mod.DEFAULT_HTTPS_PORT,
+                             help="the web container's HTTPS port (WEB_HTTPS_PORT)")
     srv_do.add_parser("status", help="containers, health, version, directories, bind address "
                                      "and ports (from the env file), update helper, bridge")
     srv_do.add_parser("stop", help="stop the stack (data and env file untouched)")
@@ -1181,7 +1183,7 @@ def cmd_server_lifecycle(args) -> int:
         if act == "start":
             got = server_mod.start(say=say)
             _out({"started": True, **got}, f"{PROG}: running at {got['url']} "
-                 f"(web {got['web']}, API {got['api']})", args.as_json)
+                 f"(web {got['web']}, HTTPS {got['https']}, API {got['api']})", args.as_json)
             return 0
         got = server_mod.uninstall(delete_data=args.delete_data,
                                    confirm=lambda: _confirm_delete(args))
@@ -1204,7 +1206,7 @@ def cmd_server(args) -> int:
     if args.server_act != "install":
         return cmd_server_lifecycle(args)
     opts = server_mod.Options(version=args.release, lan=args.lan, web_port=args.web_port,
-                              api_port=args.api_port)
+                              api_port=args.api_port, https_port=args.https_port)
     say = (lambda text: print(f"{PROG}: {text}", file=sys.stderr))
     try:
         res = server_mod.install(opts, say=say)
@@ -1213,7 +1215,7 @@ def cmd_server(args) -> int:
         return exc.code
     _out({"ok": res.code == 0, "version": res.version, "url": res.web_url, "root": res.root,
           "bind": res.bind, "lan": opts.lan, "web_port": res.web_port,
-          "api_port": res.api_port, "helper": res.helper, "lines": res.lines},
+          "api_port": res.api_port, "https_port": res.https_port, "helper": res.helper, "lines": res.lines},
          server_mod.summary(res, opts), args.as_json)
     return res.code
 
