@@ -443,6 +443,17 @@ jobs:
       # on. Four keeps them inside their budgets on a host shared with other jobs.
       - run: pnpm test --maxWorkers=4
       - name: Canvas perf bench
+        # BENCH_BUDGETS=report (GRPH-2179): the frame/paint/hit budgets are logged, not gating,
+        # here. These self-hosted runners have no GPU (WebGL is software-rasterised) and share
+        # the host with other jobs, so a wall-clock frame time measures the host's load as much
+        # as the renderer. The bench intermittently failed on diffs that cannot reach it
+        # (ubuntu-srv-ci-2/-3, rog-om-01-ci-3). A draw call also returns on submit: 125 WebGL
+        # pan frames left ~13s of rasterisation queued, which landed in whichever synchronous
+        # call came next. The bench now drains that queue itself and logs it as `drain`. Node
+        # and edge counts, the 2x DPR probe and the 2D/WebGL pixel diff still gate this step.
+        # The budgets still gate a local `pnpm bench`.
+        env:
+          BENCH_BUDGETS: report
         run: |
           # Chromium's system libraries are installed on the runner hosts once (apt on
           # ubuntu-srv, pacman on rog-om-01), so this only fetches the browser.
