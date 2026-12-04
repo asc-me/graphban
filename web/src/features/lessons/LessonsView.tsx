@@ -144,7 +144,9 @@ function LessonListPage() {
   const published = data?.total ?? 0;
   const hasMore = data?.has_more ?? false;
 
-  const [activeQueue, setActiveQueue] = React.useState<QueueKey>("dropping");
+  // The queue the user picked; until they pick, the page opens on the first queue
+  // in QUEUE_ORDER that has rows, and on Dropping only when every queue is empty (GRPH-2210).
+  const [pickedQueue, setActiveQueue] = React.useState<QueueKey | null>(null);
   const [selected, setSelected] = React.useState<Set<string>>(new Set());
   const [focusedIdx, setFocusedIdx] = React.useState(0);
   const [sweepError, setSweepError] = React.useState<string | null>(null);
@@ -164,6 +166,8 @@ function LessonListPage() {
     return map;
   }, [all, overlapIds]);
 
+  const activeQueue: QueueKey =
+    pickedQueue ?? QUEUE_ORDER.find((k) => queueRows[k].length > 0) ?? "dropping";
   const rows = queueRows[activeQueue];
   const overlapPlan = React.useMemo(() => buildOverlapPlan(all), [all]);
   const overlapSweep = React.useMemo(() => {

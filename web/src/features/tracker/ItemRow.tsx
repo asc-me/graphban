@@ -13,7 +13,32 @@ import { LineBadges, NeedsLine, type LineInfo } from "./LineBadges";
 import { QuestionStateBadge } from "./QuestionStateBadge";
 import { ReporterAvatar } from "./TrackerBoard";
 import { CHECK_COLOR, PR_STATE_COLOR, STATUS_META, STATUS_ORDER } from "@/lib/meta";
+import { relTime } from "@/lib/relTime";
 import type { Item, Status } from "@/lib/types";
+
+/** The Tags cell's width in px; the header slot and the row share it. */
+export const TAGS_CELL_PX = 168;
+const TAG_GAP_PX = 6; // gap-1.5
+/** A chip's width: font-mono 10px runs ~6px a glyph, rounded up; px-1.5 each side and a 1px border. */
+function chipPx(label: string): number {
+  return Math.ceil(label.length * 6.2) + 14;
+}
+
+/**
+ * The tags that fit the cell whole, and how many were dropped (GRPH-2208). A tag that does
+ * not fit is dropped, never clipped, and a "+N" chip counts what was dropped — the chip's own
+ * width is reserved before it is decided that a tag fits.
+ */
+export function fitTags(tags: string[], budget = TAGS_CELL_PX): { shown: string[]; hidden: number } {
+  for (let k = tags.length; k >= 0; k--) {
+    const hidden = tags.length - k;
+    const widths = tags.slice(0, k).map(chipPx);
+    if (hidden > 0) widths.push(chipPx(`+${hidden}`));
+    const total = widths.reduce((a, w) => a + w, 0) + Math.max(0, widths.length - 1) * TAG_GAP_PX;
+    if (total <= budget) return { shown: tags.slice(0, k), hidden };
+  }
+  return { shown: [], hidden: tags.length };
+}
 
 /** "#42" for an issue/PR URL, else the hostname. */
 function ghRef(url: string): string {
@@ -178,15 +203,30 @@ export function ItemRow({
         )}
       </span>
 
-      <div className="flex w-[168px] flex-none items-center justify-end gap-1.5 overflow-hidden">
-        {item.tags.slice(0, 3).map((t) => (
-          <span
-            key={t}
-            className="rounded-md border border-line-2 bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-muted"
-          >
-            {t}
-          </span>
-        ))}
+      <div className="flex w-[168px] flex-none items-center justify-end gap-1.5 overflow-hidden" data-testid="row-tags">
+        {(() => {
+          const { shown, hidden } = fitTags(item.tags);
+          const chip =
+            "flex-none whitespace-nowrap rounded-md border border-line-2 bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-muted";
+          return (
+            <>
+              {shown.map((t) => (
+                <span key={t} data-testid="row-tag" className={chip}>
+                  {t}
+                </span>
+              ))}
+              {hidden > 0 && (
+                <span
+                  data-testid="row-tag-more"
+                  className={chip}
+                  title={item.tags.slice(shown.length).join(", ")}
+                >
+                  +{hidden}
+                </span>
+              )}
+            </>
+          );
+        })()}
       </div>
 
       <span className="flex w-[48px] flex-none justify-end">
@@ -223,8 +263,12 @@ export function ItemRow({
         )}
       </span>
 
-      <span className="w-[52px] flex-none text-right font-mono text-[10px] text-faint-2">
-        {item.date}
+      <span
+        data-testid="row-updated"
+        className="w-[52px] flex-none whitespace-nowrap text-right font-mono text-[10px] text-faint-2"
+        title={item.updated_at || undefined}
+      >
+        {relTime(item.updated_at) ?? ""}
       </span>
 
       <span className="flex w-[22px] flex-none">
