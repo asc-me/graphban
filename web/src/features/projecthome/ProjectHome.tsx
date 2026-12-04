@@ -377,7 +377,7 @@ function ActivityList({
           </span>
           <span className="min-w-0 flex-1 truncate text-body text-fg-2">{it.title}</span>
           {/* The event: the status the item moved to, named — the dot alone said nothing. */}
-          <span className="flex-none whitespace-nowrap text-[11px] text-muted">{STATUS_META[it.status].label}</span>
+          <span className="flex-none whitespace-nowrap text-small text-muted">{STATUS_META[it.status].label}</span>
           <span data-testid="activity-when" className="flex-none whitespace-nowrap font-mono text-[10px] text-faint-2">
             {relTime(it.updated_at) ?? it.date}
           </span>
