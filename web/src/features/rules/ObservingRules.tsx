@@ -267,7 +267,7 @@ export function ObservingRules({ stageId, ruleIds }: { stageId: string; ruleIds:
   const { activeId } = useProjectCtx();
   const { data: toggles } = useRuleToggles(activeId);
   const { data: custom } = useCustomRules(activeId);
-  const { data: guidance } = useRuleGuidance(activeId);
+  const { data: guidance } = useRuleGuidance(activeId, "adopted");
   const here = stageId.toLowerCase();
   const sameStage = (s: unknown) => typeof s === "string" && s.toLowerCase() === here;
 

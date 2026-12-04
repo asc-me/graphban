@@ -13,6 +13,7 @@ import { CHECKBOX_NOTE, LOOSENS_WHY, ProposalsStrip } from "./ProposalsStrip";
 vi.mock("@/lib/api", () => ({
   api: {
     ruleProposals: vi.fn(), adoptRuleProposals: vi.fn(), dismissRuleProposal: vi.fn(), events: vi.fn(), me: vi.fn(), members: vi.fn(),
+    ruleGuidance: vi.fn(), decideRuleGuidance: vi.fn(),
   },
 }));
 vi.mock("@/features/ProjectContext", () => ({
@@ -49,6 +50,7 @@ function view(stageFilter: string | null = null) {
 beforeEach(() => {
   vi.resetAllMocks();
   canWrite.value = true;
+  vi.mocked(api.ruleGuidance).mockResolvedValue([]);
   vi.mocked(api.ruleProposals).mockImplementation(async (_p, status) =>
     status === "dismissed"
       ? [prop({ id: 8, status: "dismissed" })] // the list route sends no decided_by / decided_at / decided_reason
