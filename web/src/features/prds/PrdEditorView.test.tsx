@@ -126,6 +126,10 @@ describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
     for (const name of ["Expand", "Generate risks", "Summarize"]) {
       expect(screen.getByRole("button", { name })).toBeDisabled();
     }
+    // GRPH-2210: Grill was left lit on a closed PRD, which the server refuses to grill.
+    const grill = screen.getByTestId("prd-grill");
+    expect(grill).toBeDisabled();
+    expect(grill).toHaveAttribute("title", "A closed PRD takes no edits");
     const save = screen.getByTestId("prd-save");
     expect(save).toBeDisabled();
     expect(save).not.toHaveTextContent("Saved");
@@ -135,5 +139,6 @@ describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
     await show("draft");
     expect(screen.getByTestId("prd-source")).not.toHaveAttribute("readonly");
     expect(screen.getByRole("button", { name: "Expand" })).toBeEnabled();
+    expect(screen.getByTestId("prd-grill")).toBeEnabled();
   });
 });
