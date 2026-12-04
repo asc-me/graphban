@@ -1318,3 +1318,24 @@ def test_go_workspace_modules_are_components_and_cite_their_files(tmp_path):
     assert shared["provenance"] == {"file": "libs/shared/go.mod", "rule": "manifest", "line": 1}
     assert _node(record, "infrastructure", "db")["provenance"]["file"] == "compose.yml"
     assert "go.work" not in str(getattr(coverage, "unread", ""))
+
+
+def test_test_fixture_manifests_are_not_components(tmp_path):
+    """A fixture repo under tests/ (a yarn workspace, a pom.xml) is test data, not a
+    deployable of the repo that carries it: no component, no unread row (GRPH-2185)."""
+    repo = tmp_path / "carrier"
+    repo.mkdir()
+    (repo / "app").mkdir()
+    (repo / "app" / "package.json").write_text('{"name": "app"}\n', encoding="utf-8")
+    fixture = repo / "cli" / "tests" / "fixtures" / "yarn"
+    (fixture / "packages" / "web").mkdir(parents=True)
+    (fixture / "package.json").write_text('{"name": "fx", "workspaces": ["packages/*"]}\n',
+                                          encoding="utf-8")
+    (fixture / "packages" / "web" / "package.json").write_text('{"name": "web"}\n',
+                                                               encoding="utf-8")
+    (fixture / "pom.xml").write_text("<project/>\n", encoding="utf-8")
+    _commit(repo)
+    record, _, coverage = stackmap.build_record(repo)
+    assert [n["dir"] for n in record["components"]] == ["app"]
+    assert "fixtures" not in canonical(record)
+    assert "fixtures" not in json.dumps(coverage)
