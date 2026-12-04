@@ -669,9 +669,9 @@ def test_covered_js_ecosystems_have_no_gap(tmp_path):
     assert scan.uncovered(_manifestless(tmp_path, ["package.json", "pnpm-lock.yaml"]), "c") == {}
 
 
-def test_package_lock_and_yarn_lock_flags_only_yarn(tmp_path):
+def test_package_lock_and_yarn_lock_is_covered_by_the_yarn_scanners(tmp_path):
     root = _manifestless(tmp_path, ["package.json", "package-lock.json", "yarn.lock"])
-    assert scan.uncovered(root, "c") == {"security": ["yarn"]}
+    assert scan.uncovered(root, "c") == {}
 
 
 def test_pure_python_component_still_reads_clean(tmp_path, monkeypatch):
@@ -887,7 +887,7 @@ def _go_repo(tmp_path: Path) -> Path:
 
 
 _GO_TOOLS = {"osv-scanner", "semgrep", "lizard", "staticcheck"}
-_OSV_OUT = json.dumps({"results": [{"source": {"path": "go.sum", "type": "lockfile"}, "packages": [{
+_GO_OSV_OUT = json.dumps({"results": [{"source": {"path": "go.sum", "type": "lockfile"}, "packages": [{
     "package": {"name": "github.com/gogo/protobuf", "version": "1.3.1", "ecosystem": "Go"},
     "vulnerabilities": [
         {"id": "GHSA-c3h9-896r-86jm", "aliases": ["CVE-2021-3121"],
@@ -896,15 +896,15 @@ _OSV_OUT = json.dumps({"results": [{"source": {"path": "go.sum", "type": "lockfi
                        "ranges": [{"events": [{"introduced": "0"}, {"fixed": "1.3.2"}]}]}]},
         {"id": "GO-2021-0053", "aliases": ["CVE-2021-3121", "GHSA-c3h9-896r-86jm"]}],
     "groups": [{"ids": ["GHSA-c3h9-896r-86jm", "GO-2021-0053"]}]}]}]})
-_SEMGREP_OUT = json.dumps({"results": [{
+_GO_SEMGREP_OUT = json.dumps({"results": [{
     "check_id": "go.lang.security.audit.x", "path": "main.go", "start": {"line": 3},
     "extra": {"message": "bad call", "severity": "ERROR"}}], "errors": []})
-_LIZARD_OUT = "1,1,5,0,1,\"main@3-3@main.go\",\"main.go\",\"main\",\"main()\",3,3\n"
+_GO_LIZARD_OUT = "1,1,5,0,1,\"main@3-3@main.go\",\"main.go\",\"main\",\"main()\",3,3\n"
 
 
 def _go_outputs(**over):
-    out = {"osv-scanner": (1, _OSV_OUT, ""), "semgrep": (0, json.dumps({"results": [], "errors": []}), ""),
-           "staticcheck": (0, "", ""), "lizard": (0, _LIZARD_OUT, "")}
+    out = {"osv-scanner": (1, _GO_OSV_OUT, ""), "semgrep": (0, json.dumps({"results": [], "errors": []}), ""),
+           "staticcheck": (0, "", ""), "lizard": (0, _GO_LIZARD_OUT, "")}
     out.update(over)
     return out
 
@@ -927,7 +927,8 @@ def test_osv_findings_use_the_shared_dependency_shape(tmp_path, monkeypatch):
     rec = _by(srv)["osv-scanner"]
     assert rec["result"] == "complete" and rec["category"] == "security"
     (f,) = rec["findings"]
-    assert f["advisory_id"] == "GHSA-c3h9-896r-86jm" and f["aliases"] == ["CVE-2021-3121"]
+    assert f["advisory_id"] == "GHSA-c3h9-896r-86jm"
+    assert f["aliases"] == ["CVE-2021-3121", "GO-2021-0053"]
     assert (f["package"], f["installed_version"], f["fixed_version"]) == (
         "github.com/gogo/protobuf", "1.3.1", "1.3.2")
     assert f["severity"] == "high" and f["tool"] == "osv-scanner"
@@ -951,14 +952,14 @@ def test_semgrep_finding_keeps_the_bandit_record_and_no_advisory_id(tmp_path, mo
     _installed(monkeypatch, _GO_TOOLS)
     srv = Server()
     scan.run_scan(repo, codemap.head(repo), srv,
-                  run=_runner(_go_outputs(semgrep=(1, _SEMGREP_OUT, ""))))
+                  run=_runner(_go_outputs(semgrep=(1, _GO_SEMGREP_OUT, ""))))
     (f,) = _by(srv)["semgrep"]["findings"]
     assert f["summary"] == "go.lang.security.audit.x: bad call"
     assert f["path"] == "main.go:3" and f["severity"] == "high"
     assert "advisory_id" not in f
 
 
-def test_semgrep_absent_is_tool_missing_not_clean(tmp_path, monkeypatch):
+def test_go_semgrep_absent_is_tool_missing_not_clean(tmp_path, monkeypatch):
     repo = _go_repo(tmp_path)
     _installed(monkeypatch, _GO_TOOLS - {"semgrep"})
     srv = Server()
@@ -990,3 +991,105 @@ def test_go_lizard_empty_read_is_incomplete(tmp_path, monkeypatch):
     srv = Server()
     scan.run_scan(repo, codemap.head(repo), srv, run=_runner(_go_outputs(lizard=(0, "", ""))))
     assert _by(srv)["complexity"]["result"] == "incomplete"
+# --- GRPH-2185: yarn scanners ----------------------------------------------------------------
+
+FIXTURE = Path(__file__).parent / "fixtures" / "yarn"
+YARN_COMP = "packages/web/"
+
+
+def _yarn_repo(tmp_path: Path) -> Path:
+    import shutil
+    repo = tmp_path / "repo"
+    shutil.copytree(FIXTURE, repo)
+    (repo / "osv-scanner.json").unlink()  # the mocked tool output is not part of the repo
+    _git(repo, "init", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init")
+    return repo
+
+
+def _yarn_scan(tmp_path, monkeypatch, installed, outputs):
+    repo = _yarn_repo(tmp_path)
+    _installed(monkeypatch, installed)
+    srv = Server(paths=(YARN_COMP,))
+    scan.run_scan(repo, codemap.head(repo), srv, run=_runner(outputs))
+    return srv
+
+
+_YARN_TOOLS = {"osv-scanner", "semgrep", "lizard", "knip"}
+_OSV_OUT = (FIXTURE / "osv-scanner.json").read_text()
+_LIZARD_OK = _LIZARD_LOW
+_SEMGREP_CLEAN = json.dumps({"results": [], "errors": []})
+
+
+def test_yarn_dry_run_plans_osv_semgrep_lizard_and_names_no_gap(tmp_path, monkeypatch, capsys):
+    repo = _yarn_repo(tmp_path)
+    _installed(monkeypatch, set())
+    scan.run_scan(repo, codemap.head(repo), Server(paths=(YARN_COMP,)), dry_run=True, out=print)
+    out = capsys.readouterr().out
+    for sid in ("osv-scanner", "semgrep", "complexity"):
+        assert f"{YARN_COMP}\t{sid}\t" in out
+    assert "ecosystem-gap" not in out  # yarn security is covered; deadcode/refactor by the JS tools
+
+
+def test_yarn_component_without_lock_gets_no_yarn_scanners(tmp_path):
+    root = _manifestless(tmp_path, ["package.json"])
+    assert "yarn" not in scan.component_kinds(root, "c")
+
+
+def test_osv_scanner_records_the_shared_finding_shape(tmp_path, monkeypatch):
+    srv = _yarn_scan(tmp_path, monkeypatch, _YARN_TOOLS, {
+        "osv-scanner": (1, _OSV_OUT, ""), "semgrep": (0, _SEMGREP_CLEAN, ""),
+        "lizard": (0, _LIZARD_OK, "")})
+    rec = _by(srv)["osv-scanner"]
+    assert rec["category"] == "security" and rec["result"] == "complete"
+    (f,) = rec["findings"]
+    assert f["advisory_id"] == "GHSA-35jh-r3h4-6jhm" and f["aliases"] == ["CVE-2021-23337"]
+    assert (f["package"], f["installed_version"], f["fixed_version"]) == ("lodash", "4.17.15", "4.17.21")
+    assert f["severity"] == "high" and f["tool"] == "osv-scanner"
+
+
+def test_osv_scanner_clean_run_is_complete_with_no_findings(tmp_path, monkeypatch):
+    srv = _yarn_scan(tmp_path, monkeypatch, _YARN_TOOLS, {
+        "osv-scanner": (0, '{"results": []}', ""), "semgrep": (0, _SEMGREP_CLEAN, ""),
+        "lizard": (0, _LIZARD_OK, "")})
+    rec = _by(srv)["osv-scanner"]
+    assert rec["result"] == "complete" and rec["findings"] == []
+
+
+def test_unreachable_advisory_database_is_incomplete_for_dependencies_only(tmp_path, monkeypatch):
+    srv = _yarn_scan(tmp_path, monkeypatch, _YARN_TOOLS, {
+        "osv-scanner": (127, "", "Get https://api.osv.dev/v1/querybatch: dial tcp: no such host"),
+        "semgrep": (0, _SEMGREP_CLEAN, ""), "lizard": (0, _LIZARD_OK, "")})
+    by = _by(srv)
+    assert by["osv-scanner"]["result"] == "incomplete"
+    assert by["osv-scanner"]["note"] == "advisory database unreachable"
+    assert by["semgrep"]["result"] == "complete" and by["complexity"]["result"] == "complete"
+
+
+def test_semgrep_absent_is_tool_missing_not_clean(tmp_path, monkeypatch):
+    srv = _yarn_scan(tmp_path, monkeypatch, _YARN_TOOLS - {"semgrep"}, {
+        "osv-scanner": (0, '{"results": []}', ""), "lizard": (0, _LIZARD_OK, "")})
+    by = _by(srv)
+    assert by["semgrep"]["result"] == "tool_missing" and by["semgrep"]["category"] == "security"
+    assert "findings" not in by["semgrep"] or not by["semgrep"]["findings"]
+
+
+def test_semgrep_finding_keeps_the_bandit_record_shape(tmp_path, monkeypatch):
+    hit = json.dumps({"results": [{"check_id": "javascript.lang.eval", "path": "packages/web/index.ts",
+                                   "start": {"line": 7}, "extra": {"message": "eval is unsafe",
+                                                                     "severity": "ERROR"}}],
+                      "errors": []})
+    srv = _yarn_scan(tmp_path, monkeypatch, _YARN_TOOLS, {
+        "osv-scanner": (0, '{"results": []}', ""), "semgrep": (0, hit, ""), "lizard": (0, _LIZARD_OK, "")})
+    (f,) = _by(srv)["semgrep"]["findings"]
+    assert f["summary"] == "javascript.lang.eval: eval is unsafe"
+    assert f["path"] == "packages/web/index.ts:7" and f["severity"] == "high"
+    assert "advisory_id" not in f  # a rule id is never an advisory id
+
+
+def test_semgrep_scan_errors_are_incomplete(tmp_path, monkeypatch):
+    bad = json.dumps({"results": [], "errors": [{"type": "ParseError"}]})
+    srv = _yarn_scan(tmp_path, monkeypatch, _YARN_TOOLS, {
+        "osv-scanner": (0, '{"results": []}', ""), "semgrep": (0, bad, ""), "lizard": (0, _LIZARD_OK, "")})
+    assert _by(srv)["semgrep"]["result"] == "incomplete"

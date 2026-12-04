@@ -1456,3 +1456,116 @@ def test_a_graphql_blip_on_pr_ready_is_not_final(gh):
     assert not got.ok and not got.skipped and not got.final
     assert got.reason.startswith("gh pr ready hit a forge transient")
     assert "gh pr ready failed" not in got.reason
+
+
+# ---- GRPH-2221: a reused branch name is not the old branch ---------------------------------
+
+_REAL_RUN = subprocess.run
+
+
+class _GhOverGit(_Gh):
+    """`_Gh` for `gh`, the real `git` for `git` — the ancestry question is asked of a repo."""
+
+    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None):
+        if argv[0] == "git":
+            return _REAL_RUN(argv, cwd=cwd, capture_output=capture_output, text=text,
+                             timeout=timeout)
+        return super().__call__(argv, cwd=cwd, capture_output=capture_output, text=text,
+                                timeout=timeout)
+
+
+def _git(repo: Path, *args: str) -> str:
+    return _REAL_RUN(["git", "-c", "commit.gpgsign=false", *args], cwd=str(repo),
+                     capture_output=True, text=True, check=True).stdout.strip()
+
+
+@pytest.fixture()
+def wave_repo(tmp_path):
+    """A repo whose `gb/wave-21` has two commits; returns (repo, first, head)."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "base")
+    _git(repo, "checkout", "-q", "-b", "gb/wave-21")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "first")
+    first = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "second")
+    return repo, first, _git(repo, "rev-parse", "HEAD")
+
+
+UNRELATED = "0123456789abcdef0123456789abcdef01234567"
+
+
+@pytest.mark.parametrize("with_head", [False, True])
+def test_a_merged_pr_from_an_earlier_branch_of_the_same_name_is_not_reused(
+        gh, wave_repo, with_head):
+    """GRPH-2221. #952 merged in October from an older `gb/wave-21`; the new `gb/wave-21`
+    got no PR, so CI never ran. Sabotage: drop the ancestry check — this skips as merged."""
+    repo, _, head = wave_repo
+    fake = gh(_GhOverGit(listed=[{
+        "url": "https://github.com/o/r/pull/952", "state": "MERGED", "number": 952,
+        "headRefOid": UNRELATED,
+    }]))
+
+    got = propose_mod.propose(repo, "gb/wave-21", "origin/main", title="t", body="b",
+                              head=head if with_head else "")
+
+    assert got.ok and got.url.endswith("/pull/7"), got.reason
+    assert any(c[1:3] == ["pr", "create"] for c in fake.calls), "reused an unrelated PR"
+
+
+def test_a_closed_pr_from_an_earlier_branch_of_the_same_name_is_not_reopened(gh, wave_repo):
+    repo, _, _ = wave_repo
+    fake = gh(_GhOverGit(listed=[{
+        "url": "https://github.com/o/r/pull/952", "state": "CLOSED", "number": 952,
+        "headRefOid": UNRELATED,
+    }]))
+
+    got = propose_mod.propose(repo, "gb/wave-21", "origin/main", title="t", body="b")
+
+    assert got.ok and got.url.endswith("/pull/7"), got.reason
+    assert not any(c[1:3] == ["pr", "reopen"] for c in fake.calls), "reopened #952"
+
+
+def test_a_closed_pr_whose_head_is_in_this_history_is_still_reopened(gh, wave_repo):
+    """GRPH-1031 still holds: a bounced item's own closed PR, whose head the branch has
+    since moved past, is this branch's PR — reopen it, do not open a sibling."""
+    repo, first, _ = wave_repo
+    fake = gh(_GhOverGit(listed=[{
+        "url": "https://github.com/o/r/pull/3", "state": "CLOSED", "number": 3,
+        "headRefOid": first,
+    }]))
+
+    got = propose_mod.propose(repo, "gb/wave-21", "origin/main", title="t", body="b")
+
+    assert got.ok and "reopened existing PR #3" in got.reason
+    assert not any(c[1:3] == ["pr", "create"] for c in fake.calls), "opened a sibling"
+
+
+def test_a_merged_pr_whose_head_is_this_head_is_not_given_a_sibling(gh, wave_repo):
+    repo, _, head = wave_repo
+    fake = gh(_GhOverGit(listed=[{
+        "url": "https://github.com/o/r/pull/3", "state": "MERGED", "number": 3,
+        "headRefOid": head,
+    }]))
+
+    got = propose_mod.propose(repo, "gb/wave-21", "origin/main", title="t", body="b")
+
+    assert got.skipped and "already merged as PR #3" in got.reason
+    assert not any(c[1:3] == ["pr", "create"] for c in fake.calls), "opened a sibling"
+
+
+def test_an_unrelated_old_pr_does_not_hide_this_branchs_own_closed_pr(gh, wave_repo):
+    repo, first, _ = wave_repo
+    gh(_GhOverGit(listed=[
+        {"url": "https://github.com/o/r/pull/952", "state": "CLOSED", "number": 952,
+         "headRefOid": UNRELATED},
+        {"url": "https://github.com/o/r/pull/3", "state": "CLOSED", "number": 3,
+         "headRefOid": first},
+    ]))
+
+    got = propose_mod.propose(repo, "gb/wave-21", "origin/main", title="t", body="b")
+
+    assert got.ok and got.url.endswith("/pull/3"), got.reason

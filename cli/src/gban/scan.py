@@ -225,19 +225,7 @@ def parse_lizard(out: str, rc: int) -> list[dict]:
     return _cap(found)
 
 
-#: Why an advisory lookup failed, as osv-scanner prints it when it cannot reach its database.
-ADVISORY_UNREACHABLE = "advisory database unreachable"
-_UNREACHABLE = re.compile(
-    r"no such host|connection refused|network is unreachable|dial tcp|i/o timeout|timeout awaiting"
-    r"|TLS handshake|context deadline exceeded|temporary failure in name resolution|rate limit"
-    r"|\b429\b|could not connect|failed to (?:fetch|download)|Client\.Timeout", re.I)
-
-
-def advisory_unreachable(text: str) -> bool:
-    return bool(_UNREACHABLE.search(text or ""))
-
-
-_OSV_SEVERITY = {"critical": "high", "high": "high", "moderate": "med", "medium": "med", "low": "low"}
+_OSV_SEVERITY = {"critical": "critical", "high": "high", "moderate": "med", "medium": "med", "low": "low"}
 
 
 def _osv_fixed(vuln: dict, name: str) -> str | None:
@@ -252,9 +240,12 @@ def _osv_fixed(vuln: dict, name: str) -> str | None:
 
 
 def parse_osv_scanner(out: str, rc: int) -> list[dict]:
-    """osv-scanner --format json: one dependency finding in the shared shape per advisory group.
+    """`osv-scanner --format json`: one shared dependency finding per vulnerable package x advisory.
 
-    advisory_id is the GHSA (else OSV) id; CVE aliases ride alongside; the producing tool is named.
+    The advisory id (GHSA preferred, else the OSV id) is the primary key; CVE and other ids are
+    carried as aliases. The producing tool, package and installed version ride on every finding.
+    Records osv-scanner groups as one advisory (Go reports GO-… and GHSA-… for the same flaw), so
+    a group is one finding, not one per record.
     """
     data = _json(out)
     results = data.get("results") if isinstance(data, dict) else None
@@ -264,25 +255,28 @@ def parse_osv_scanner(out: str, rc: int) -> list[dict]:
     for res in results:
         for pkg in res.get("packages") or []:
             info = pkg.get("package") or {}
-            name, version = info.get("name"), info.get("version")
-            vulns = {v.get("id"): v for v in pkg.get("vulnerabilities") or [] if v.get("id")}
-            groups = [g.get("ids") or [] for g in pkg.get("groups") or []] or [[i] for i in vulns]
-            for ids in groups:
-                members = [vulns[i] for i in ids if i in vulns]
-                if not members:
-                    continue
-                every = {v["id"] for v in members}
-                for v in members:
-                    every.update(v.get("aliases") or [])
-                primary = next((i for i in ids if str(i).startswith("GHSA-")), ids[0])
-                cves = sorted(i for i in every if str(i).startswith("CVE-"))
-                fixed = next((f for f in (_osv_fixed(v, name) for v in members) if f), None)
-                sev = next((str((v.get("database_specific") or {}).get("severity", "")).lower()
+            name, version = str(info.get("name")), str(info.get("version"))
+            vulns = {str(v.get("id")): v for v in pkg.get("vulnerabilities") or []}
+            grouped = [[str(i) for i in g.get("ids") or [] if str(i) in vulns] for g in pkg.get("groups") or []]
+            seen = {i for g in grouped for i in g}
+            groups = [g for g in grouped if g] + [[i] for i in vulns if i not in seen]
+            for group in groups:
+                members = [vulns[i] for i in group]
+                ids: list[str] = []
+                for vuln in members:
+                    for i in [str(vuln.get("id"))] + [str(a) for a in vuln.get("aliases") or []]:
+                        if i not in ids:
+                            ids.append(i)
+                primary = next((i for i in ids if i.startswith("GHSA-")), ids[0])
+                aliases = [i for i in ids if i != primary]
+                sev = next((str((v.get("database_specific") or {}).get("severity")).lower()
                             for v in members if (v.get("database_specific") or {}).get("severity")), "")
-                row = {"summary": f"{name} {version}: {primary}" + (f" ({', '.join(cves)})" if cves else ""),
-                       "advisory_id": primary, "aliases": cves, "package": name,
-                       "installed_version": version, "severity": _OSV_SEVERITY.get(sev, "high"),
-                       "dependency": "direct", "tool": "osv-scanner"}
+                text = next((v.get("summary") for v in members if v.get("summary")), "")
+                row = {"summary": f"{name} {version}: {primary} {text}".strip(),
+                       "advisory_id": primary, "aliases": aliases, "package": name,
+                       "installed_version": version, "tool": "osv-scanner",
+                       "severity": _OSV_SEVERITY.get(sev, "med")}
+                fixed = next((f for f in (_osv_fixed(v, name) for v in members) if f), None)
                 if fixed:
                     row["fixed_version"] = fixed
                 found.append(row)
@@ -293,17 +287,18 @@ _SEMGREP_SEVERITY = {"ERROR": "high", "WARNING": "med", "INFO": "low"}
 
 
 def parse_semgrep(out: str, rc: int) -> list[dict]:
-    """semgrep --json: the bandit-shaped record. The rule id stays in the summary, never an advisory id."""
+    """`semgrep --json`: the bandit record shape, `<rule id>: <message>` at `file:line`.
+
+    A rule id is a rule id, never an advisory id (owner decision 2026-12-04)."""
     data = _json(out)
-    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, list):
         raise Unreadable("no results list")
     errors = data.get("errors") or []
     if errors:
-        paths = [str(e.get("path", "?")) if isinstance(e, dict) else str(e) for e in errors]
-        more = f" (+{len(paths) - 3} more)" if len(paths) > 3 else ""
-        raise ReadNothing(f"semgrep could not scan {len(paths)} file(s): {', '.join(paths[:3])}{more}")
+        raise ReadNothing(f"semgrep could not scan part of the component ({len(errors)} error(s))")
     found = []
-    for r in data["results"]:
+    for r in results:
         extra = r.get("extra") or {}
         found.append({"summary": f"{r.get('check_id')}: {extra.get('message')}",
                       "path": f"{r.get('path')}:{(r.get('start') or {}).get('line')}",
@@ -333,7 +328,7 @@ def parse_staticcheck(out: str, rc: int) -> list[dict]:
 class Scanner:
     id: str
     category: str
-    kind: str  # python | pydeps | pnpm | npm | js | go | gosum
+    kind: str  # python | pydeps | pnpm | npm | yarn | js | go | gosum
     argv: tuple[str, ...]
     binary: str
     ok_codes: tuple[int, ...]
@@ -350,6 +345,11 @@ SCANNERS = (
     Scanner("npm-audit", "security", "pnpm", ("pnpm", "audit", "--json"), "pnpm", (0, 1), parse_pnpm_audit),
     # package-lock.json components (no pnpm lockfile). Same id as the pnpm row: one history per component.
     Scanner("npm-audit", "security", "npm", ("npm", "audit", "--json"), "npm", (0, 1), parse_npm_audit),
+    # yarn.lock components: osv-scanner is the one dependency audit (GRPH-2185); semgrep is static security.
+    Scanner("osv-scanner", "security", "yarn", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "yarn", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
+            "semgrep", (0, ), parse_semgrep),
     Scanner("vulture", "deadcode", "python", ("vulture", ".", "--min-confidence", "80"),
             "vulture", (0, 3), parse_vulture),
     Scanner("knip", "deadcode", "js", ("knip", "--reporter", "json"), "knip", (0, 1), parse_knip),
@@ -366,7 +366,7 @@ SCANNERS = (
             "osv-scanner", (0, 1), parse_osv_scanner),
     Scanner("semgrep", "security", "go",
             ("semgrep", "scan", "--config", "p/default", "--json", "--quiet", "--metrics", "off",
-             "--include", "*.go", "."),
+             "--include", "*.go"),
             "semgrep", (0, 1), parse_semgrep),
     Scanner("staticcheck", "deadcode", "go", ("staticcheck", "-f", "json", "-checks", "U1000", "./..."),
             "staticcheck", (0, 1), parse_staticcheck),
@@ -393,11 +393,21 @@ def component_kinds(root: Path, path: str) -> set[str]:
             kinds.add("pnpm")
         elif (comp / "package-lock.json").exists():
             kinds.add("npm")
+        if _yarn_lock(comp, root) is not None:
+            kinds.add("yarn")
     if (comp / "go.mod").exists():
         kinds.add("go")
         if (comp / "go.sum").exists():
             kinds.add("gosum")
     return kinds
+
+
+def _yarn_lock(comp: Path, root: Path) -> Path | None:
+    """The component's yarn.lock, else the workspace root's (workspaces share one lockfile)."""
+    for base in (comp, root):
+        if (base / "yarn.lock").is_file():
+            return base / "yarn.lock"
+    return None
 
 
 #: Ecosystems a component can hold, told apart by lockfile/manifest at the component root (GRPH-2166).
@@ -424,7 +434,7 @@ ECOSYSTEM_COVERAGE: dict[str, dict[str, frozenset[str]]] = {
                "refactor": frozenset({"python"})},
     "js": {"deadcode": frozenset({"js"}), "refactor": frozenset({"js"})},
     "npm": {"security": frozenset({"pnpm", "npm"})},
-    "yarn": {"security": frozenset()},
+    "yarn": {"security": frozenset({"yarn"})},
     "go": {"security": frozenset({"go"}), "deadcode": frozenset({"go"}),
            "refactor": frozenset({"go"})},
     **{eco: {"security": frozenset(), "deadcode": frozenset(), "refactor": frozenset()}
@@ -452,6 +462,8 @@ def component_ecosystems(root: Path, path: str) -> set[str]:
         found.add("python")  # same rule as component_kinds: nested Python is still Python
     if "js" in found and (root / "pnpm-lock.yaml").exists():
         found.add("npm")  # a workspace lockfile at the repo root covers the component
+    if "js" in found and (root / "yarn.lock").exists():
+        found.add("yarn")  # a yarn workspace member shares the root lockfile
     return found
 
 
@@ -507,6 +519,13 @@ def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
     if shutil.which(scanner.binary) is None:
         return None
     argv = list(scanner.argv)
+    if scanner.id == "osv-scanner" and scanner.kind == "yarn":
+        lock = next((p / "yarn.lock" for p in (comp, *comp.parents) if (p / "yarn.lock").is_file()), None)
+        if lock is None:
+            return None
+        argv += ["--lockfile", str(lock)]
+    elif scanner.id == "semgrep":
+        argv.append(".")
     if scanner.id == "pip-audit":
         # A bare `pip-audit` audits the environment it is installed in (gban's own venv), not the
         # component: a clean row from it would describe the wrong thing. Mirror scripts/scan_ci.py.
@@ -589,6 +608,10 @@ def execute(sc: Scanner, comp: Path, run: Runner, timeout: int) -> tuple[str, Ou
     return _finish(sc, argv, comp, run, timeout)
 
 
+_UNREACHABLE = re.compile(r"dial tcp|no such host|connection refused|timeout|rate limit|\b429\b|"
+                          r"network is unreachable|failed to (fetch|download)|could not resolve", re.I)
+
+
 def _finish(sc: Scanner, argv: list[str], comp: Path, run: Runner, timeout: int) -> tuple[str, Outcome | None]:
     try:
         rc, out, err = run(argv, comp, timeout)
@@ -599,9 +622,8 @@ def _finish(sc: Scanner, argv: list[str], comp: Path, run: Runner, timeout: int)
     except OSError as exc:
         return "incomplete", Outcome("incomplete", note=f"{sc.id} could not run: {exc}")
     if rc not in sc.ok_codes:
-        if sc.id == "osv-scanner" and advisory_unreachable(f"{err}\n{out}"):
-            # Only the dependency category is incomplete; every other scanner records on its own.
-            return "incomplete", Outcome("incomplete", note=ADVISORY_UNREACHABLE)
+        if sc.id == "osv-scanner" and _UNREACHABLE.search(f"{err}\n{out}"):
+            return "incomplete", Outcome("incomplete", note="advisory database unreachable")
         return "incomplete", Outcome("incomplete", note=f"{sc.id} exited {rc}: {(err or out).strip()[:200]}")
     try:
         findings = sc.parse(out, rc)
