@@ -340,6 +340,10 @@ class Scanner:
 
 _LIZARD_ARGV = ("lizard", "--csv", "-x", "*/node_modules/*", "-x", "*/dist/*",
                 "-x", "*/build/*", "-x", "*/target/*", "-x", "*/vendor/*", ".")
+#: Every semgrep row shares one argv and one set of exit codes: a component that is several kinds
+#: (Go + Rust, yarn + JVM) runs semgrep once, so the command must not depend on which kind's row
+#: comes first in SCANNERS. Without --error semgrep exits 0 whether or not it found anything.
+_SEMGREP_ARGV = ("semgrep", "scan", "--config", "auto", "--json", "--quiet")
 
 #: Several kinds can share one scanner id (osv-scanner and semgrep for yarn and jvm, complexity for
 #: js and jvm). A component runs each id once: two runs under one (scanner_id, path) at one sha would
@@ -357,19 +361,16 @@ SCANNERS = (
     # yarn.lock components: osv-scanner is the one dependency audit (GRPH-2185); semgrep is static security.
     Scanner("osv-scanner", "security", "yarn", ("osv-scanner", "scan", "source", "--format", "json"),
             "osv-scanner", (0, 1), parse_osv_scanner),
-    Scanner("semgrep", "security", "yarn", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
-            "semgrep", (0, ), parse_semgrep),
+    Scanner("semgrep", "security", "yarn", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
     # Java/Kotlin (gradle.lockfile / pom.xml): osv-scanner reads the files, nothing runs Maven or Gradle.
     Scanner("osv-scanner", "security", "jvm", ("osv-scanner", "scan", "source", "--format", "json"),
             "osv-scanner", (0, 1), parse_osv_scanner),
-    Scanner("semgrep", "security", "jvm", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
-            "semgrep", (0, ), parse_semgrep),
+    Scanner("semgrep", "security", "jvm", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
     # Rust (Cargo.lock): osv-scanner reads the lockfile, nothing runs cargo. semgrep covers Rust only
     # where its community rules do. Dead code (cargo-udeps) needs a build, so it stays a named gap.
     Scanner("osv-scanner", "security", "rust", ("osv-scanner", "scan", "source", "--format", "json"),
             "osv-scanner", (0, 1), parse_osv_scanner),
-    Scanner("semgrep", "security", "rust", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
-            "semgrep", (0, ), parse_semgrep),
+    Scanner("semgrep", "security", "rust", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
     Scanner("vulture", "deadcode", "python", ("vulture", ".", "--min-confidence", "80"),
             "vulture", (0, 3), parse_vulture),
     Scanner("knip", "deadcode", "js", ("knip", "--reporter", "json"), "knip", (0, 1), parse_knip),
@@ -384,9 +385,7 @@ SCANNERS = (
     # tool_missing for static security.
     Scanner("osv-scanner", "security", "gosum", ("osv-scanner", "scan", "source", "--format", "json"),
             "osv-scanner", (0, 1), parse_osv_scanner),
-    Scanner("semgrep", "security", "go",
-            ("semgrep", "scan", "--config", "p/default", "--json", "--quiet", "--metrics", "off"),
-            "semgrep", (0, 1), parse_semgrep),
+    Scanner("semgrep", "security", "go", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
     Scanner("staticcheck", "deadcode", "go", ("staticcheck", "-f", "json", "-checks", "U1000", "./..."),
             "staticcheck", (0, 1), parse_staticcheck),
     Scanner("complexity", "refactor", "go", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),

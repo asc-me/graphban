@@ -953,7 +953,7 @@ def test_semgrep_finding_keeps_the_bandit_record_and_no_advisory_id(tmp_path, mo
     _installed(monkeypatch, _GO_TOOLS)
     srv = Server()
     scan.run_scan(repo, codemap.head(repo), srv,
-                  run=_runner(_go_outputs(semgrep=(1, _GO_SEMGREP_OUT, ""))))
+                  run=_runner(_go_outputs(semgrep=(0, _GO_SEMGREP_OUT, ""))))
     (f,) = _by(srv)["semgrep"]["findings"]
     assert f["summary"] == "go.lang.security.audit.x: bad call"
     assert f["path"] == "main.go:3" and f["severity"] == "high"
@@ -1335,3 +1335,21 @@ def test_rust_semgrep_absent_is_tool_missing_not_clean(tmp_path, monkeypatch):
     by = _by(srv)
     assert by["semgrep"]["result"] == "tool_missing" and by["semgrep"]["category"] == "security"
     assert not by["semgrep"].get("findings")
+
+
+def test_go_and_rust_component_runs_one_semgrep_with_one_argv(tmp_path, monkeypatch):
+    """semgrep is one scanner id: a Go + Rust component runs it once, and every kind's row asks for
+    the same command, so the run never depends on which row SCANNERS lists first."""
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "Cargo.toml").write_text('[package]\nname = "x"\nversion = "0.1.0"\n')
+    (repo / "go.mod").write_text("module example.com/x\n")
+    _git(repo, "init", "-b", "main")
+    assert {"go", "rust"} <= scan.component_kinds(repo, ".")
+    rows = [s for s in scan.SCANNERS if s.id == "semgrep"]
+    assert {s.kind for s in rows} >= {"go", "rust", "yarn", "jvm"}
+    assert len({(s.argv, s.ok_codes) for s in rows}) == 1
+    _installed(monkeypatch, {"semgrep"})
+    planned = [r for r in scan.applicable(repo, [{"path": "."}]) if r["scanner"].id == "semgrep"]
+    assert len(planned) == 1
+    assert scan.resolve_argv(planned[0]["scanner"], repo) == [*scan._SEMGREP_ARGV, "."]
