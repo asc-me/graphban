@@ -99,9 +99,72 @@ def list_links(db: Session, project_id: str | None = None) -> list[Link]:
     the row's project, which is where they were always written."""
     stmt = select(Link)
     if project_id:
-        mine = select(Item.id).where(Item.project_id == project_id)
-        stmt = stmt.where(or_(Link.project_id == project_id, Link.a.in_(mine), Link.b.in_(mine)))
+        stmt = stmt.where(_touching(project_id))
     return list(db.scalars(stmt.order_by(Link.id)).all())
+
+
+def _touching(project_id: str):
+    mine = select(Item.id).where(Item.project_id == project_id)
+    return or_(Link.project_id == project_id, Link.a.in_(mine), Link.b.in_(mine))
+
+
+def list_links_rendered(db: Session, project_id: str | None, readable: list[str]) -> list[dict]:
+    """`list_links` as the Links page renders it: each endpoint under its project's current
+    tag, or `items.HIDDEN_REF` outside the viewer's `readable` scope, and `b_status` — the far
+    endpoint's status when it is an item the viewer can read (GRPH-1063).
+
+    Batched (GRPH-2212). It rendered each endpoint with `items.render_ref`, a `db.get` per
+    endpoint plus a lazy load of its project, and a third read for `b_status`: 5,004
+    statements for 1,000 links, 15.8 s on the box. The endpoints are now read in two
+    statements — the items and the requests the listed links name, each with its project —
+    and held in a dict, so the identity map (weak) cannot drop one between uses."""
+    from sqlalchemy.orm import selectinload
+
+    from app.models import Request
+    from app.services import items as items_svc
+
+    rows = list_links(db, project_id)
+    if not rows:
+        return []
+    ends = select(Link.a).union(select(Link.b))
+    if project_id:
+        ends = select(Link.a).where(_touching(project_id)).union(
+            select(Link.b).where(_touching(project_id)))
+    ends = ends.subquery()
+    items = {i.id: i for i in db.scalars(
+        select(Item).options(selectinload(Item.project)).where(Item.id.in_(select(ends.c[0]))))}
+    requests = {r.id: r for r in db.scalars(
+        select(Request).options(selectinload(Request.project))
+        .where(Request.id.in_(select(ends.c[0]))))}
+    readable_set = set(readable)
+    rendered: dict[str, str] = {}
+
+    def ref(stored_id: str) -> str:
+        """`items.render_ref`, from the rows read above — same order (item, then request),
+        same hidden and PRD-link rules."""
+        if stored_id in rendered:
+            return rendered[stored_id]
+        row = items.get(stored_id) or requests.get(stored_id)
+        if row is None:
+            out = stored_id
+        elif row.project_id in readable_set:
+            out = row.key
+        elif stored_id in items and prd_link_visible(db, row, readable):
+            out = row.key  # GRPH-1993: an accepted PRD link grants id/title/status
+        else:
+            out = items_svc.HIDDEN_REF
+        rendered[stored_id] = out
+        return out
+
+    def status(stored_id: str) -> str | None:
+        item = items.get(stored_id)
+        return item.status if item is not None and item.project_id in readable_set else None
+
+    return [
+        {"id": l.id, "a": ref(l.a), "b": ref(l.b), "type": l.type,
+         "confidence": l.confidence, "reason": l.reason, "b_status": status(l.b)}
+        for l in rows
+    ]
 
 
 def link_endpoints(
