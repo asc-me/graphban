@@ -4735,6 +4735,9 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             revision=str(args.get("revision", "")),
             stale=[str(x) for x in (args.get("stale") or [])],
             producer=str(args.get("producer") or ""),
+            # Undeclared on purpose (GRPH-2177): the code map producer's one-call pin move.
+            # The manifest ceiling cannot carry it, and a write ignores unknown extras.
+            advance_from=str(args.get("advance_from") or ""),
         )
     if name == "get_code_map":
         # Bounded BY DEFAULT (GRPH-146). An agent that omits `limit` gets a page rather than

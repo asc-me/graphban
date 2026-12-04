@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 432 of the 432. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 433 of the 433. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
@@ -297,13 +297,14 @@ box, a platform operator. Anyone else is refused `403` with `rule_id: sync.link_
 | GET | `/api/agent/code/map` | JWT |
 | GET | `/api/agent/code/analysis` | JWT — hubs, components, and optionally a path (PRD-20 D8) |
 | GET | `/api/agent/code/health` | **JWT or API key** — is the graph still true: coverage, stale nodes open work still claims, touchpoints resolving to nothing. Retires nothing; `ever_described` distinguishes "nothing stale" from "nothing described" |
+| POST | `/api/agent/code/map/pin` | **JWT or API key** — the map's pinned revision and the nodes at `paths`, without the map (GRPH-2177): what the hourly `gban code map --since` reads instead of `get_code_map limit:0`. Same project scoping as `code/health` |
 | GET | `/api/agent/code/neighbors` | JWT |
 | GET | `/api/agent/code/for` | JWT — code linked to an item/request (work→code) |
 | POST | `/api/agent/code/link` | JWT — link an item/request to a code path |
 | POST | `/api/agent/code/unlink` | JWT |
 
-`code/health` is the one `/api/agent/*` read an **agent key** may make, and it is not a
-widening (GRPH-405). Every input it computes is already agent-readable — `get_code_map`
+`code/health` and `code/map/pin` are the `/api/agent/*` reads an **agent key** may make, and
+neither is a widening (GRPH-405; `code/map/pin` returns only fields `get_code_map` already does). Every input it computes is already agent-readable — `get_code_map`
 returns each node's `fresh` flag and `get_backlog(fields="full")` returns `touchpoints` — so
 an agent could always join the two and reach these numbers. The gate withheld the
 convenience of the answer and charged two round trips for it, which is the wrong toll on an

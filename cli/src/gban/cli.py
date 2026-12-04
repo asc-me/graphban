@@ -717,34 +717,29 @@ def _code_map_since(args, start: Path, url: str, key: str, project: str) -> int:
     try:
         ref, target = codemap.default_target(start)
         call = codemap.mcp_caller(Client(url, api_key=key), project)
-        current = call("get_code_map", {"limit": 0})
-        existing = {n["path"]: n for n in current.get("nodes", [])}
-        pinned, why = codemap.pinned_revision(current)
-        if pinned == target:
+        # Reads the pin, not the map, and posts only what changed (GRPH-2177).
+        result = codemap.refresh_since(start, call, target, dry_run=args.dry_run)
+        if result["status"] == "current":
             print(f"{PROG}: current at {target}")
             return 0
-        reason = codemap.fallback_reason(start, pinned, why, target)
-        if reason:
-            print(f"{PROG}: {reason}; falling back to a full scan of {ref} {target}")
-            built = codemap.build(start, target)
-            planned = codemap.plan(built, existing)
+        planned = result["planned"]
+        if result["status"] == "full":
+            built = result["built"]
+            print(f"{PROG}: {result['reason']}; fell back to a full scan of {ref} {target}")
             print(f"{PROG}: target {target}: {built['tracked']} tracked, {len(planned['nodes'])} to describe, "
                   f"{len(planned['gone'])} gone, {len(planned['edges'])} edges")
-            if args.dry_run:
-                print(f"{PROG}: dry run, nothing written")
-                return 0
-            done = codemap.apply(call, built, planned)
         else:
-            planned = codemap.plan_since(start, pinned, target, existing)
             c = planned["counts"]
-            print(f"{PROG}: target {target} (since {pinned[:12]}): {c['added']} added, "
+            moved = (f"{planned['restamped']} re-stamped" if not planned.get("advance_from")
+                     else "the rest advanced in one call")
+            print(f"{PROG}: target {target} (since {result['pinned'][:12]}): {c['added']} added, "
                   f"{c['modified']} modified, {c['renamed']} renamed, {c['deleted']} deleted, "
-                  f"{planned['skipped']} skipped (binary), {planned['restamped']} re-stamped, "
-                  f"{len(planned['gone'])} gone, {len(planned['edges'])} edges")
-            if args.dry_run:
-                print(f"{PROG}: dry run, nothing written")
-                return 0
-            done = codemap.apply(call, {"revision": target}, planned)
+                  f"{planned['skipped']} skipped (binary), {len(planned['too_large'])} too large, "
+                  f"{moved}, {len(planned['gone'])} gone, {len(planned['edges'])} edges")
+        if args.dry_run:
+            print(f"{PROG}: dry run, nothing written")
+            return 0
+        done = result["done"]
     except codemap.MapError as exc:
         print(f"{PROG}: code map --since failed: {exc}", file=sys.stderr)
         return EXIT_REFUSED
