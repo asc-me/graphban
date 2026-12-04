@@ -1,4 +1,4 @@
-import { Activity, BarChart3, BookOpen, Brain, Building2, ChartLine, ChevronDown, ChevronsUpDown, ClipboardCheck, Gauge, GitBranch, Hammer, History, Layers, LayoutGrid, Link as LinkIcon, ListChecks, Map, MessageSquare, PanelLeftClose, PanelLeftOpen, Plug, Radar, Radio, Server, Settings, ShieldCheck, Star, Users, UsersRound, Workflow } from "lucide-react";
+import { Activity, BarChart3, BookOpen, Brain, Building2, ChartLine, ChevronDown, ChevronsUpDown, ClipboardCheck, Gauge, GitBranch, Hammer, History, Layers, LayoutGrid, Link as LinkIcon, ListChecks, Map, MessageSquare, PanelLeftClose, PanelLeftOpen, Plug, PlayCircle, Radar, Radio, Server, Settings, ShieldCheck, Star, Users, UsersRound, Workflow } from "lucide-react";
 import * as React from "react";
 import { Link, NavLink, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
@@ -80,6 +80,7 @@ export const SECTIONS: SectionDef[] = [
       { view: "lessons", icon: <BookOpen size={15} />, label: "Lessons", desc: "Published memory, scored for usefulness" },
       { view: "activity", icon: <History size={15} />, label: "Activity", desc: "Every accepted mutation, attributed" },
       { view: "live", icon: <Radio size={15} />, label: "Live", desc: "Who is on the project right now", count: "agents_online", fallback: "live_agents", measure: "agents online", measureOne: "agent online", suffix: "live", live: true },
+      { view: "runs", icon: <PlayCircle size={15} />, label: "Runs", desc: "Every supervisor drain on this box" },
       { view: "harness", icon: <Gauge size={15} />, label: "Harness", desc: "Which agent can review which change" },
     ],
   },

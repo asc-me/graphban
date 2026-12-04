@@ -3,7 +3,7 @@ import * as React from "react";
 
 import { api, type OwnerCloseBody } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
-import type { CountsInclude, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
+import type { CountsInclude, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
 
 export const keys = {
@@ -2151,6 +2151,16 @@ export function useLive(projectId?: string, user?: string | null) {
       return res;
     },
     refetchInterval: intervalMs,
+    enabled: !!projectId,
+  });
+}
+
+/** The Runs report (GRPH-2215). Polled slowly: a run changes at drain cadence, not per call. */
+export function useRuns(projectId: string | undefined, filter: RunsFilter = {}) {
+  return useQuery({
+    queryKey: ["runs", projectId, filter.outcome ?? "", filter.scope ?? "", filter.machine ?? ""],
+    queryFn: () => api.runs(projectId!, filter),
+    refetchInterval: 60_000,
     enabled: !!projectId,
   });
 }
