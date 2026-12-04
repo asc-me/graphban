@@ -838,12 +838,19 @@ def cmd_stack(args) -> int:
             else:
                 print(f"     {reason}", file=sys.stderr)
         return EXIT_REFUSED
-    sys.stdout.write(text)
     receipt = receipt if isinstance(receipt, dict) else {}
+    if receipt.get("coverage_posted") is False:
+        # Stdout is what the server took, and an older server took it without coverage.
+        text = stackmap.canonical({k: v for k, v in record.items() if k != "coverage"})
+    sys.stdout.write(text)
     sha = str(receipt.get("mapped_sha") or record.get("mapped_sha") or "")[:7]
     said = [f"{k} {receipt[k]}" for k in ("mapped_at", "posted_by") if receipt.get(k)]
     print(f"{PROG}: posted {receipt.get('project_id') or project} app map at {sha} to {url}"
           + (f" ({', '.join(said)})" if said else ""), file=sys.stderr)
+    if receipt.get("coverage_posted") is False:
+        print(f"{PROG}: this server does not store coverage yet; the coverage above was "
+              f"not posted, so the Stack view cannot tell this map is partial",
+              file=sys.stderr)
     return 0
 
 

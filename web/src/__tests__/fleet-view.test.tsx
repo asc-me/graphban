@@ -1391,3 +1391,20 @@ describe("FleetView orphaned-branch group (GRPH-1237)", () => {
     expect(screen.getByRole("button", { name: /Hide 3 offline agents/ })).toBeInTheDocument();
   });
 });
+
+describe("FleetView roster order (GRPH-2157)", () => {
+  it("renders the online agent's row first, ahead of offline agents", () => {
+    const agent = (id: string, state: string, daysAgo: number) => ({
+      ...AGENT, id, key: id, state, branch_orphaned: true,
+      last_seen_at: new Date(Date.now() - daysAgo * 86_400_000).toISOString(),
+    });
+    fleet.data = { ...BASE, total: 3, online: 1,
+                   agents: [agent("GB-OLD", "offline", 61), agent("GB-MID", "offline", 12),
+                            agent("GB-LIVE", "working", 0)] };
+    renderView();
+    const rows = screen.getAllByTestId("agent-row");
+    expect(rows[0]).toHaveTextContent("GB-LIVE");
+    expect(rows[1]).toHaveTextContent("GB-MID");
+    expect(rows[2]).toHaveTextContent("GB-OLD");
+  });
+});
