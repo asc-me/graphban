@@ -55,6 +55,7 @@ _LANG = {".py": "python", ".ts": "ts", ".tsx": "ts", ".js": "js", ".jsx": "js",
          ".md": "markdown", ".json": "json", ".toml": "toml", ".yml": "yaml",
          ".yaml": "yaml", ".sh": "shell", ".css": "css", ".html": "html", ".sql": "sql"}
 _LANG.update({".mjs": "js", ".cjs": "js", ".mts": "ts", ".cts": "ts", ".rs": "rust"})
+_LANG.update({".rb": "ruby"})
 _LANG.update({".java": "java", ".kt": "kotlin", ".kts": "kotlin"})
 # JVM sources: a package declaration, an import (Java `import static`, Kotlin `as` alias,
 # either's `.*`), and the top-level names a Kotlin file declares (GRPH-2204).
@@ -658,6 +659,39 @@ def rust_imports(path: str, text: str, known: set[str]) -> tuple[set[str], int]:
     return found, unresolved
 
 
+_RB_REQ = re.compile(r"""^[ \t]*(require_relative|require)[ \t(]+(['"])([^'"\n]+)\2""", re.M)
+
+
+def ruby_imports(path: str, text: str, known: set[str]) -> tuple[set[str], int]:
+    """(import targets, unresolved `require_relative` count). `require_relative` resolves from
+    the file's directory; `require` resolves only against a `lib/` directory above the file
+    (a gem or stdlib name matches nothing: external, no edge, never counted)."""
+    found: set[str] = set()
+    unresolved = 0
+    for m in _RB_REQ.finditer(text):
+        kind, spec = m.group(1), m.group(3)
+        name = spec if spec.endswith(".rb") else spec + ".rb"
+        if kind == "require_relative":
+            cand = posixpath.normpath(posixpath.join(posixpath.dirname(path), name))
+            if cand in known:
+                found.add(cand)
+            else:
+                unresolved += 1
+            continue
+        d = posixpath.dirname(path)
+        while True:
+            if posixpath.basename(d) == "lib":
+                cand = posixpath.join(d, name)
+                if cand in known:
+                    found.add(cand)
+                    break
+            if not d:
+                break
+            d = posixpath.dirname(d)
+    found.discard(path)
+    return found, unresolved
+
+
 def file_imports(path: str, text: str, roots: dict[str, str], known: set[str],
                  resolver: TsResolver, jvm: dict[str, str] | None = None) -> tuple[set[str], int]:
     """(import targets, unresolved count) for one file; ((), 0) for a file not parsed."""
@@ -666,6 +700,8 @@ def file_imports(path: str, text: str, roots: dict[str, str], known: set[str],
         return python_imports(path, text, roots, known)
     if suffix == ".rs":
         return rust_imports(path, text, known)
+    if suffix == ".rb":
+        return ruby_imports(path, text, known)
     if suffix in _TS_SUFFIXES:
         return ts_imports(path, text, resolver)
     if suffix in _JVM_SUFFIXES:

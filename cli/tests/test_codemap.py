@@ -366,6 +366,40 @@ def test_rust_missing_mod_file_is_counted_unresolved(tmp_path):
     assert built["edges"] == [] and built["unresolved"] == {"src/lib.rs": 1}
 
 
+# --- GRPH-2205: Ruby `require_relative` and lib-rooted `require` ----------------------------
+
+_RUBY_FIXTURE = Path(__file__).parent / "fixtures" / "ruby"
+
+
+def _ruby_repo(tmp_path: Path) -> Path:
+    files = {str(p.relative_to(_RUBY_FIXTURE)): p.read_text()
+             for p in _RUBY_FIXTURE.rglob("*") if p.is_file()}
+    return _commit(tmp_path, files)
+
+
+def test_ruby_fixture_produces_exactly_the_in_repo_edges(tmp_path):
+    built = codemap.build(_ruby_repo(tmp_path))
+    assert _edges(built) == {
+        ("lib/app.rb", "lib/app/config.rb"), ("lib/app.rb", "lib/app/models/user.rb"),
+        ("lib/app.rb", "lib/app/version.rb"),
+        ("lib/app/config.rb", "lib/app/version.rb"),
+        ("lib/app/models/user.rb", "lib/app/config.rb"),
+        ("lib/app/models/user.rb", "lib/app/models/base.rb"),
+    }
+    assert built["unresolved"] == {}  # json, set, yaml, rails: external, no edge and no error
+
+
+def test_ruby_files_are_tagged_with_their_language(tmp_path):
+    built = codemap.build(_ruby_repo(tmp_path))
+    assert codemap.node_for("lib/app.rb", built["texts"]["lib/app.rb"], False)["lang"] == "ruby"
+
+
+def test_ruby_missing_require_relative_is_counted_unresolved(tmp_path):
+    repo = _commit(tmp_path, {"a.rb": "require_relative 'ghost'\nrequire 'rake'\n"})
+    built = codemap.build(repo)
+    assert built["edges"] == [] and built["unresolved"] == {"a.rb": 1}
+
+
 def _jvm_repo(tmp_path: Path) -> Path:
     src = Path(__file__).parent / "fixtures" / "jvm"
     for f in src.rglob("*"):
