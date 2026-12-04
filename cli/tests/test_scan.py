@@ -658,7 +658,7 @@ def test_go_component_with_one_py_file_is_not_clean_anywhere(tmp_path, monkeypat
 
 @pytest.mark.parametrize("marker,eco", [
     ("Cargo.lock", "rust"), ("Gemfile.lock", "ruby"), ("composer.lock", "php"),
-    ("pom.xml", "java"), ("build.gradle", "java"), ("app.csproj", "dotnet"), ("go.mod", "go")])
+    ("build.gradle", "java"), ("app.csproj", "dotnet"), ("go.mod", "go")])
 def test_each_uncovered_ecosystem_is_detected(tmp_path, marker, eco):
     root = _manifestless(tmp_path, [marker])
     gaps = scan.uncovered(root, "c")
@@ -974,3 +974,80 @@ def test_semgrep_scan_errors_are_incomplete(tmp_path, monkeypatch):
     srv = _yarn_scan(tmp_path, monkeypatch, _YARN_TOOLS, {
         "osv-scanner": (0, '{"results": []}', ""), "semgrep": (0, bad, ""), "lizard": (0, _LIZARD_OK, "")})
     assert _by(srv)["semgrep"]["result"] == "incomplete"
+
+
+# --- GRPH-2188: Java and Kotlin scanners -----------------------------------------------------
+
+JVM_FIXTURE = Path(__file__).parent / "fixtures" / "jvm"
+JVM_COMP = "app/"
+_JVM_TOOLS = {"osv-scanner", "semgrep", "lizard"}
+_JVM_OSV_OUT = (JVM_FIXTURE / "osv-scanner.json").read_text()
+
+
+def _jvm_repo(tmp_path: Path) -> Path:
+    import shutil
+    repo = tmp_path / "repo"
+    shutil.copytree(JVM_FIXTURE, repo)
+    (repo / "osv-scanner.json").unlink()  # the mocked tool output is not part of the repo
+    _git(repo, "init", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init")
+    return repo
+
+
+def _jvm_scan(tmp_path, monkeypatch, installed, outputs):
+    repo = _jvm_repo(tmp_path)
+    _installed(monkeypatch, installed)
+    srv = Server(paths=(JVM_COMP,))
+    scan.run_scan(repo, codemap.head(repo), srv, run=_runner(outputs))
+    return srv
+
+
+def test_jvm_dry_run_plans_osv_semgrep_lizard_and_names_deadcode_gap(tmp_path, monkeypatch, capsys):
+    repo = _jvm_repo(tmp_path)
+    _installed(monkeypatch, set())
+    scan.run_scan(repo, codemap.head(repo), Server(paths=(JVM_COMP,)), dry_run=True, out=print)
+    out = capsys.readouterr().out
+    for sid in ("osv-scanner", "semgrep", "complexity"):
+        assert f"{JVM_COMP}\t{sid}\t" in out
+    assert f"{JVM_COMP}\tecosystem-gap-deadcode\tno scanner for java" in out
+    assert "ecosystem-gap-security" not in out and "ecosystem-gap-refactor" not in out
+
+
+def test_jvm_osv_scanner_reads_both_files_and_never_runs_a_build(tmp_path, monkeypatch):
+    _installed(monkeypatch, {"osv-scanner"})
+    sc = next(s for s in scan.SCANNERS if s.kind == "jvm" and s.id == "osv-scanner")
+    argv = scan.resolve_argv(sc, JVM_FIXTURE / "app")
+    assert argv[0] == "osv-scanner" and argv.count("--lockfile") == 2
+    assert not {"mvn", "gradle"} & set(argv)
+
+
+def test_jvm_osv_scanner_records_the_shared_finding_shape(tmp_path, monkeypatch):
+    srv = _jvm_scan(tmp_path, monkeypatch, _JVM_TOOLS, {
+        "osv-scanner": (1, _JVM_OSV_OUT, ""), "semgrep": (0, _SEMGREP_CLEAN, ""),
+        "lizard": (0, _LIZARD_OK, "")})
+    rec = _by(srv)["osv-scanner"]
+    assert rec["category"] == "security" and rec["result"] == "complete"
+    (f,) = rec["findings"]
+    assert f["advisory_id"] == "GHSA-5mg8-w23w-74h3" and f["aliases"] == ["CVE-2023-2976"]
+    assert (f["package"], f["installed_version"], f["fixed_version"]) == (
+        "com.google.guava:guava", "30.0-jre", "32.0.0-android")
+    assert f["severity"] == "high" and f["tool"] == "osv-scanner"
+
+
+def test_jvm_unreachable_advisory_database_is_incomplete_for_dependencies_only(tmp_path, monkeypatch):
+    srv = _jvm_scan(tmp_path, monkeypatch, _JVM_TOOLS, {
+        "osv-scanner": (127, "", "Get https://api.osv.dev/v1/querybatch: dial tcp: no such host"),
+        "semgrep": (0, _SEMGREP_CLEAN, ""), "lizard": (0, _LIZARD_OK, "")})
+    by = _by(srv)
+    assert by["osv-scanner"]["result"] == "incomplete"
+    assert by["osv-scanner"]["note"] == "advisory database unreachable"
+    assert by["semgrep"]["result"] == "complete" and by["complexity"]["result"] == "complete"
+
+
+def test_jvm_semgrep_absent_is_tool_missing_not_clean(tmp_path, monkeypatch):
+    srv = _jvm_scan(tmp_path, monkeypatch, _JVM_TOOLS - {"semgrep"}, {
+        "osv-scanner": (0, '{"results": []}', ""), "lizard": (0, _LIZARD_OK, "")})
+    by = _by(srv)
+    assert by["semgrep"]["result"] == "tool_missing" and by["semgrep"]["category"] == "security"
+    assert not by["semgrep"].get("findings")

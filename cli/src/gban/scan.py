@@ -320,6 +320,11 @@ SCANNERS = (
             "osv-scanner", (0, 1), parse_osv_scanner),
     Scanner("semgrep", "security", "yarn", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
             "semgrep", (0, ), parse_semgrep),
+    # Java/Kotlin (gradle.lockfile / pom.xml): osv-scanner reads the files, nothing runs Maven or Gradle.
+    Scanner("osv-scanner", "security", "jvm", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "jvm", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
+            "semgrep", (0, ), parse_semgrep),
     Scanner("vulture", "deadcode", "python", ("vulture", ".", "--min-confidence", "80"),
             "vulture", (0, 3), parse_vulture),
     Scanner("knip", "deadcode", "js", ("knip", "--reporter", "json"), "knip", (0, 1), parse_knip),
@@ -329,7 +334,12 @@ SCANNERS = (
     Scanner("complexity", "refactor", "js",
             ("lizard", "--csv", "-x", "*/node_modules/*", "-x", "*/dist/*", "."),
             "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "jvm",
+            ("lizard", "--csv", "-x", "*/build/*", "-x", "*/target/*", "."),
+            "lizard", (0, ), parse_lizard),
 )
+
+JVM_DEP_FILES = ("gradle.lockfile", "pom.xml")
 
 
 def component_kinds(root: Path, path: str) -> set[str]:
@@ -352,6 +362,8 @@ def component_kinds(root: Path, path: str) -> set[str]:
             kinds.add("npm")
         if _yarn_lock(comp, root) is not None:
             kinds.add("yarn")
+    if any((comp / f).is_file() for f in JVM_DEP_FILES):
+        kinds.add("jvm")
     return kinds
 
 
@@ -375,7 +387,7 @@ ECOSYSTEM_MARKERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("rust", ("Cargo.lock", "Cargo.toml"), ()),
     ("ruby", ("Gemfile.lock", "Gemfile"), ()),
     ("php", ("composer.lock", "composer.json"), ()),
-    ("java", ("pom.xml", "build.gradle", "build.gradle.kts"), ()),
+    ("java", ("pom.xml", "build.gradle", "build.gradle.kts", "gradle.lockfile"), ()),
     ("dotnet", (), ("*.csproj", )),
 )
 
@@ -388,8 +400,10 @@ ECOSYSTEM_COVERAGE: dict[str, dict[str, frozenset[str]]] = {
     "js": {"deadcode": frozenset({"js"}), "refactor": frozenset({"js"})},
     "npm": {"security": frozenset({"pnpm", "npm"})},
     "yarn": {"security": frozenset({"yarn"})},
+    # Java/Kotlin: dead code has no tool, so it stays a named gap.
+    "java": {"security": frozenset({"jvm"}), "deadcode": frozenset(), "refactor": frozenset({"jvm"})},
     **{eco: {"security": frozenset(), "deadcode": frozenset(), "refactor": frozenset()}
-       for eco in ("go", "rust", "ruby", "php", "java", "dotnet")},
+       for eco in ("go", "rust", "ruby", "php", "dotnet")},
 }
 
 GAP_PREFIX = "ecosystem-gap-"
@@ -470,7 +484,13 @@ def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
     if shutil.which(scanner.binary) is None:
         return None
     argv = list(scanner.argv)
-    if scanner.id == "osv-scanner":
+    if scanner.id == "osv-scanner" and scanner.kind == "jvm":
+        files = [comp / f for f in JVM_DEP_FILES if (comp / f).is_file()]
+        if not files:
+            return None
+        for f in files:
+            argv += ["--lockfile", str(f)]
+    elif scanner.id == "osv-scanner":
         lock = next((p / "yarn.lock" for p in (comp, *comp.parents) if (p / "yarn.lock").is_file()), None)
         if lock is None:
             return None
