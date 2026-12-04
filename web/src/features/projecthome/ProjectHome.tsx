@@ -506,7 +506,7 @@ function JumpTo({
   const bySub = new Map<string, JumpTile>([
     ["tracker", { sub: "tracker", icon: <ListChecks size={14} />, label: "Tracker", meta: metaText(inFlight ?? null, (n) => `${n} in progress`), live: isLive(inFlight) }],
     ["triage", { sub: "triage", icon: <Radar size={14} />, label: "Triage", meta: metaText(triageWaiting ?? null, (n) => `${n} waiting`), live: isLive(triageWaiting) }],
-    ["prds", { sub: "prds", icon: <BarChart3 size={14} />, label: "PRDs", meta: metaText(prds ?? null, (n) => `${n} docs`), live: isLive(prds) }],
+    ["prds", { sub: "prds", icon: <BarChart3 size={14} />, label: "Specs", meta: metaText(prds ?? null, (n) => `${n} docs`), live: isLive(prds) }],
     ["code", {
       sub: "code",
       icon: <Network size={14} />,
