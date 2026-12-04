@@ -382,6 +382,7 @@
 "tests/test_roster_bind_parameters.py": 0.98,
 "tests/test_roster_scoped.py": 3.86,
 "tests/test_roster_view.py": 0.22,
+"tests/test_route_latency.py": 11.6,
 "tests/test_routing.py": 7.9,
 "tests/test_routing_replay.py": 0.81,
 "tests/test_routing_rung_preference.py": 0.77,

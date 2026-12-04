@@ -133,7 +133,7 @@ def list_links_rendered(db: Session, project_id: str | None, readable: list[str]
     ends = ends.subquery()
     items = {i.id: i for i in db.scalars(
         select(Item).options(selectinload(Item.project)).where(Item.id.in_(select(ends.c[0]))))}
-    requests = {r.id: r for r in db.scalars(
+    reqs_by_id = {r.id: r for r in db.scalars(
         select(Request).options(selectinload(Request.project))
         .where(Request.id.in_(select(ends.c[0]))))}
     readable_set = set(readable)
@@ -144,7 +144,7 @@ def list_links_rendered(db: Session, project_id: str | None, readable: list[str]
         same hidden and PRD-link rules."""
         if stored_id in rendered:
             return rendered[stored_id]
-        row = items.get(stored_id) or requests.get(stored_id)
+        row = items.get(stored_id) or reqs_by_id.get(stored_id)
         if row is None:
             out = stored_id
         elif row.project_id in readable_set:
