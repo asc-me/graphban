@@ -56,6 +56,13 @@ describe("OutpostsView", () => {
     );
   }
 
+  // GRPH-2146: the title does not repeat the tag; the chip carries it.
+  it("the heading is Outposts, with the tag only in the chip", () => {
+    show();
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(/^Outposts$/);
+    expect(screen.getByTestId("place-header-tag")).toHaveTextContent("CORE");
+  });
+
   // GRPH-2144: an unread host list is not an empty one.
   it("the Hosts tab does not say 'none yet' while the hosts read is pending", () => {
     fleet.data = null;

@@ -292,6 +292,13 @@ describe("StackView", () => {
     vi.mocked(api.createItem).mockClear();
   });
 
+  // GRPH-2146: the title does not repeat the tag; the chip carries it.
+  it("the heading is Stack, with the tag only in the chip", async () => {
+    wrap(<StackView />);
+    expect(await screen.findByRole("heading", { level: 1 })).toHaveTextContent(/^Stack$/);
+    expect(screen.getByTestId("place-header-tag")).toHaveTextContent("CORE");
+  });
+
   it("renders host groups, empty states, and opens the inspector with provenance", async () => {
     const user = userEvent.setup();
     wrap(<StackView />);

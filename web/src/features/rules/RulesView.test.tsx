@@ -16,7 +16,7 @@ vi.mock("@/lib/api", () => ({
     setRuleToggles: vi.fn(), me: vi.fn(), members: vi.fn(), pathCounts: vi.fn(), exclusiveAreasPreview: vi.fn(),
     ruleProfiles: vi.fn(), ruleProfileDrift: vi.fn(), ruleProfileUpdates: vi.fn(), applyRuleProfile: vi.fn(),
     acceptRuleProfileUpdate: vi.fn(), ruleProposals: vi.fn(), importRuns: vi.fn(), importRun: vi.fn(), events: vi.fn(),
-    ruleGuidance: vi.fn(), decideRuleGuidance: vi.fn(),
+    ruleGuidance: vi.fn(), decideRuleGuidance: vi.fn(), counts: vi.fn(),
   },
 }));
 vi.mock("@/features/ProjectContext", () => ({
@@ -62,6 +62,7 @@ beforeEach(() => {
   vi.mocked(api.importRuns).mockResolvedValue([]);
   vi.mocked(api.ruleGuidance).mockResolvedValue([]);
   vi.mocked(api.events).mockResolvedValue({ results: [], total: 0 } as never);
+  vi.mocked(api.counts).mockResolvedValue({ items: 2017 } as never);
 });
 
 function proposal(id: number, loosens = false): RuleProposal {
@@ -274,5 +275,41 @@ describe("RulesView setup wizard", () => {
     expect(api.decideRuleGuidance).toHaveBeenCalledWith("core", 3, "adopt");
     await waitFor(() => expect(screen.queryByTestId("guidance-proposal-3")).toBeNull());
     await waitFor(() => expect(btn).toHaveTextContent("Proposals · 1"));
+  });
+});
+
+// GRPH-2146: the banner names the condition (unmeasured), not "new"; the title carries no tag.
+describe("RulesView unmeasured banner and heading", () => {
+  function show() {
+    vi.mocked(api.rulesFlow).mockResolvedValue({ ...flow, model: null } as unknown as RulesFlow);
+    return render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={["/rules"]}>
+          <RulesView />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+  }
+
+  it("a project with items and no contract reads UNMEASURED, not NEW PROJECT", async () => {
+    show();
+    const banner = await screen.findByTestId("rules-fresh-banner");
+    await waitFor(() => expect(api.counts).toHaveBeenCalledWith("core"));
+    await waitFor(() => expect(banner).toHaveTextContent("UNMEASURED"));
+    expect(banner).not.toHaveTextContent("NEW PROJECT");
+    expect(banner).toHaveTextContent("Your delivery contract is unmeasured");
+  });
+
+  it("says NEW PROJECT only when the project has no items", async () => {
+    vi.mocked(api.counts).mockResolvedValue({ items: 0 } as never);
+    show();
+    const banner = await screen.findByTestId("rules-fresh-banner");
+    await waitFor(() => expect(banner).toHaveTextContent("NEW PROJECT"));
+  });
+
+  it("the heading is Rules, with the tag only in the chip", async () => {
+    show();
+    expect(await screen.findByRole("heading", { level: 1 })).toHaveTextContent(/^Rules$/);
+    expect(screen.getByTestId("place-header-tag")).toHaveTextContent("CORE");
   });
 });

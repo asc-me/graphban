@@ -235,8 +235,7 @@ function liveMeta(l: StackLiveness) {
  * never-scanned-or-stale.
  */
 export function StackView() {
-  const { activeId, active } = useProjectCtx();
-  const scope = active?.tag || active?.name || activeId;
+  const { activeId } = useProjectCtx();
   const q = useStack(activeId);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   // Design default: overlay on. Absence of scans still reads as NOT SCANNED, not clean.
@@ -274,7 +273,7 @@ export function StackView() {
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="stack-view">
       <PlaceHeader
-        viewName={`Stack ${scope}`}
+        viewName="Stack"
         purpose="Derived architecture of what runs, where, and what each piece depends on — deployables and externals, not modules."
         action={
           <div className="flex items-center gap-2 print:hidden">
