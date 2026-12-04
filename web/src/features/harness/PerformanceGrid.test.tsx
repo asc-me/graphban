@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { EffortCurve } from "@/features/harness/EffortCurve";
 import { PerformanceGrid } from "@/features/harness/PerformanceGrid";
-import type { HarnessCell, HarnessReport } from "@/lib/types";
+import type { HarnessCell, HarnessReport, HarnessUnavailable } from "@/lib/types";
 
 /** A served leaf: its stored key, and the group the server shows it under (GRPH-2088). */
 const leaf = (vendor: string, model: string, group: string, finished: number, signed_off: number): HarnessCell => ({
@@ -74,5 +74,34 @@ describe("PerformanceGrid vendor groups (GRPH-2088)", () => {
     render(<EffortCurve cells={data.cells} floor={5} />);
     const names = screen.getAllByTestId("harness-effort-row").map((r) => r.querySelector("[title]")?.getAttribute("title"));
     expect(names).toEqual(["xai · model not reported", "xai:grok-4.7", "anthropic:opus"]);
+  });
+});
+
+describe("PerformanceGrid not-installed notices (GRPH-2153)", () => {
+  const caps = ["A1", "A4", "B1", "B2", "B3", "B4", "B5", "B7", "E3"];
+  const unavailable: HarnessUnavailable[] = caps.map((capability, i) => ({
+    vendor: "deepseek", model: "deepseek-flash", capability,
+    reason: "not installed", label: "adapter 'dsh' needs 'dsh', which is not on PATH",
+    control: "gbfleet doctor", drops: i + 1,
+  }));
+  const withUnavailable = { ...data, unavailable } as HarnessReport;
+
+  it("collapses nine not-installed cells for one model into one notice naming 9 cells and the summed drops", () => {
+    render(<PerformanceGrid data={withUnavailable} routing={[]} />);
+    const notices = screen.getAllByTestId("harness-unavailable");
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toHaveTextContent("deepseek:deepseek-flash");
+    expect(within(notices[0]).getByTestId("harness-unavailable-count")).toHaveTextContent(
+      "(affects 9 cells, dropped 45 times)",
+    );
+    expect(within(notices[0]).getByTestId("harness-unavailable-cells")).toHaveTextContent(caps.join(", "));
+    expect(notices[0]).toHaveTextContent("gbfleet doctor");
+  });
+
+  it("renders the performance grid before the notices", () => {
+    render(<PerformanceGrid data={withUnavailable} routing={[]} />);
+    const firstRow = screen.getAllByTestId("harness-grid-row")[0];
+    const notice = screen.getByTestId("harness-unavailable");
+    expect(firstRow.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });

@@ -6,7 +6,7 @@
 
 import { useProjectCtx } from "@/features/ProjectContext";
 import { cn } from "@/lib/cn";
-import { useAdoptedProposals, useCustomRules, useProposalDecisions, useRuleProposals } from "@/lib/queries";
+import { useAdoptedProposals, useCustomRules, useProposalDecisions, useRuleGuidance, useRuleProposals } from "@/lib/queries";
 import type { CustomRule, ProposalDecision, RuleProposal, RuleProposalCitation } from "@/lib/types";
 
 const MONO = "font-mono";
@@ -75,6 +75,7 @@ export function StageProposals({
   const { data: custom } = useCustomRules(activeId);
   const { data: adopted } = useAdoptedProposals(activeId);
   const { data: adoptions } = useProposalDecisions(activeId, "adopt");
+  const { data: guidance } = useRuleGuidance(activeId, "open");
 
   // The API carries the primitive's capitalised stage ("Plan"); RulesView's stage ids are lowercase.
   const here = stageId.toLowerCase();
@@ -82,6 +83,9 @@ export function StageProposals({
   const mine = (proposals.data ?? []).filter(
     (p) => p.status === "open" && (sameStage(p.draft?.stage) || ruleIds.includes(p.rule_id)),
   );
+  // Open guidance for this stage counts and lists with its rule proposals (GRPH-2137).
+  const guidanceHere = (guidance ?? []).filter((g) => g.status === "open" && sameStage(g.stage));
+  const total = mine.length + guidanceHere.length;
   const customHere = (custom ?? []).filter((r) => sameStage(r.stage));
   const failed = proposals.isError;
   return (
@@ -96,17 +100,30 @@ export function StageProposals({
               Retry
             </button>
           </>
-        ) : mine.length === 0 ? (
+        ) : total === 0 ? (
           <span>{proposals.isPending ? "…" : "No proposals"}</span>
         ) : (
           <>
-            <span>{mine.length} proposed ·</span>
+            <span>{total} proposed ·</span>
             <button type="button" className="text-accent underline" onClick={() => onReview?.(stageId)}>
               Review in proposals
             </button>
           </>
         )}
       </div>
+      {guidanceHere.length > 0 && (
+        <ul className="mt-1 list-none" data-testid="stage-open-guidance">
+          {guidanceHere.map((g) => (
+            <li key={g.id} className="py-1" data-testid={`stage-guidance-${g.id}`}>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={cn(MONO, "rounded-[6px] border border-control px-1 text-meta text-fg-2")}>Guidance</span>
+                <span className="text-body font-semibold text-fg">{g.label}</span>
+              </div>
+              <p className="text-small text-fg-2">{g.text}</p>
+            </li>
+          ))}
+        </ul>
+      )}
       {customHere.length > 0 && (
         <>
           <h3 className={cn(MONO, "mt-2 text-meta tracking-[0.07em] text-muted-2")}>CUSTOM RULES</h3>

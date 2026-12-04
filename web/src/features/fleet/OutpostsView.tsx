@@ -73,7 +73,10 @@ export function OutpostsView() {
           selected={tab === "hosts"}
           onClick={() => setTab("hosts")}
           label="Hosts"
-          meta={hasHosts ? `${outposts.length} checked in` : "none yet"}
+          meta={
+            // GRPH-2144: an unread host list is not an empty one — "none yet" only once read.
+            fleetQ.isError && !data ? "did not load" : !data ? "loading…" : hasHosts ? `${outposts.length} checked in` : "none yet"
+          }
         />
         <OpTab
           selected={tab === "setup"}

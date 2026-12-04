@@ -55,6 +55,7 @@ import { CodeChat } from "./CodeChat";
 import { CodeGraphCanvas, type CanvasControlApi } from "./CodeGraphCanvas";
 import { FleetLegend } from "./FleetLegend";
 import { hexagonPoints, kindShape } from "./kindShape";
+import { formatCount } from "@/lib/format";
 
 const KIND_META: Record<string, { label: string; color: string }> = {
   module: { label: "Module", color: "#c6f24e" },
@@ -417,7 +418,7 @@ export function CodeGraphView() {
       id: g.id,
       label: label(g.id, nodeByPath[g.id]?.name ?? ""),
       color: areaColor(g.id),
-      meta: `${g.members.length} nodes`,
+      meta: `${formatCount(g.members.length)} nodes`,
     }));
   }, [ids, membership, kindOf, nodeByPath]);
   const hullGroups = React.useMemo(
@@ -696,7 +697,7 @@ export function CodeGraphView() {
       id: a.id,
       label: a.caption ?? a.id,
       color: a.color,
-      meta: `${a.count} nodes`,
+      meta: `${formatCount(a.count)} nodes`,
     }));
   }, [canvasMode, scale, areas]);
   // One way into an area, from the Explore list and from the chips under find alike. On the
@@ -828,7 +829,7 @@ export function CodeGraphView() {
   const failed = mapQ.isError && map === undefined;
   const empty = !isLoading && !failed && nodes.length === 0;
 
-  const purpose = `The codebase as agents described it — modules, files, and symbols with typed relations. ${map ? `${counts.drawn} nodes · ${counts.edges} edges${counts.undescribed ? ` · ${counts.undescribed} referenced but not yet described` : ""}.` : ""}`;
+  const purpose = `The codebase as agents described it — modules, files, and symbols with typed relations. ${map ? `${formatCount(counts.drawn)} nodes · ${formatCount(counts.edges)} edges${counts.undescribed ? ` · ${formatCount(counts.undescribed)} referenced but not yet described` : ""}.` : ""}`;
 
   return (
     <div className="flex h-full min-h-0">
