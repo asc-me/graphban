@@ -383,7 +383,11 @@ def topology(db: Session, project_id: str) -> dict[str, Any]:
         judge = {"judge": "off", "decider_configured": False, "reason": "unavailable"}
 
     try:
-        roster = fleet_svc.fleet_status(db, project_id)
+        # The collapsed roster (GRPH-2152), the same one `/api/fleet` serves and OutpostsView
+        # groups: `online` and `total` stay exact (counted in SQL), and only the agents the
+        # Fleet page lists are built. The whole roster built all 52,113 agents on the box to
+        # draw a map that names a handful of hosts.
+        roster = fleet_svc.fleet_status(db, project_id, collapsed=True)
     except Exception:  # noqa: BLE001
         logger.exception("fleet_status failed for stack topology")
         roster = None

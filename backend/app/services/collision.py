@@ -179,6 +179,26 @@ def _partition(ids: list[str], areas: dict[str, list[str]],
     # which is a defensible clustering heuristic and a costly reservation rule — and until
     # now there was no way to tell which of the two you were looking at.
     merges: list[dict] = []
+    # The pair test reads nothing but the two area lists, so it is asked once per distinct
+    # (areas, areas) pair and not once per item pair (GRPH-2152). A project's open items share
+    # a few hundred touchpoint sets between them; at 1,200 open items the per-pair form was
+    # ~640k `why_match` calls and most of the Fleet and Triage reads' time.
+    from app.services import fleet as fleet_svc
+    keys = {i: tuple(areas[i] or ()) for i in ids}
+    memo: dict[tuple[tuple[str, ...], tuple[str, ...]], list[dict]] = {}
+
+    def pair_reasons(a: str, b: str) -> list[dict]:
+        k = (keys[a], keys[b])
+        hit = memo.get(k)
+        if hit is None:
+            hit = _reasons(areas[a], areas[b])
+            if not hit and hards is not None:
+                # GRPH-1742: distinct files under one exclusive prefix still collide.
+                hit = [{"a": p, "b": p, "rule": "exclusive-area"}
+                       for p in fleet_svc.shared_exclusive_prefixes(areas[a], areas[b], hards)]
+            memo[k] = hit
+        return [dict(r) for r in hit]
+
     for i in range(len(ids)):
         for j in range(i + 1, len(ids)):
             a, b = ids[i], ids[j]
@@ -187,12 +207,7 @@ def _partition(ids: list[str], areas: dict[str, list[str]],
                 # there is already in the list, and adding this pair would suggest a second
                 # independent reason where there is one.
                 continue
-            reasons = _reasons(areas[a], areas[b])
-            if not reasons and hards is not None:
-                # GRPH-1742: distinct files under one exclusive prefix still collide.
-                from app.services import fleet as fleet_svc
-                reasons = [{"a": p, "b": p, "rule": "exclusive-area"}
-                           for p in fleet_svc.shared_exclusive_prefixes(areas[a], areas[b], hards)]
+            reasons = pair_reasons(a, b)
             if not reasons:
                 continue
             merges.append({"items": sorted((a, b)), "on": reasons})

@@ -62,11 +62,16 @@ def _source(req: Request) -> str:
 
 def _request_rows(db: Session, project_id: str, now) -> list[dict]:
     rows = []
-    for req in req_svc.list_requests(db, project_id=project_id):
-        if not req_svc.is_untriaged(req):
-            continue
-        hits = dup_svc.find_duplicates(
-            db, req.title, project_id=project_id, exclude_request_id=req.id, top_k=1)
+    waiting = [r for r in req_svc.list_requests(db, project_id=project_id)
+               if req_svc.is_untriaged(r)]
+    # One read and one embedding of the corpus for the whole queue (GRPH-2152). Per request,
+    # `find_duplicates` and `best_prd_for_request` re-read and re-embedded every request, item
+    # and PRD section in the project: 109 waiting rows against 2,017 items was ~8 s on the box
+    # (and 135 s, 696k statements, on SQLite at that size). Same hits, same order.
+    dups = dup_svc.find_duplicates_many(db, waiting, project_id=project_id, top_k=1)
+    prds = prds_svc.best_prd_for_requests(db, waiting)
+    for req in waiting:
+        hits = dups.get(req.id) or []
         best = hits[0] if hits else None
         duplicate = None
         if best:
@@ -85,7 +90,7 @@ def _request_rows(db: Session, project_id: str, now) -> list[dict]:
         }
         # Omitted rather than null when nothing fits (or the embedder is down): the field is
         # advisory and its absence must not read as a verdict.
-        prd = prds_svc.best_prd_for_request(db, req)
+        prd = prds.get(req.id)
         if prd:
             row["suggested_prd"] = {"id": prd["prd_id"], "score": prd["score"]}
         rows.append(row)
