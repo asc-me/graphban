@@ -3327,6 +3327,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         return {
             "project_id": pid,
             "project_name": proj.name if proj else None,
+            # GRPH-2167. `gban scan` compares this to the checkout's origin before planning, so
+            # a key for this project cannot record another repository's scan on it. Null is
+            # "not set", never "any repo".
+            "repo_url": proj.repo_url if proj else None,
             "key_project_id": key.project_id,  # None => global key; agent should pass project_id
             # GRPH-1317. The roles this credential may hold. `planner` is what the
             # supervisor's observations route requires, and `gban doctor`/`gban setup` read

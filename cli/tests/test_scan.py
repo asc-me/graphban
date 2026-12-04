@@ -25,8 +25,9 @@ def _repo(tmp_path: Path) -> Path:
 
 
 class Server:
-    def __init__(self, paths=("pkg/",), refuse=()):
+    def __init__(self, paths=("pkg/",), refuse=(), repo_url=None):
         self.paths = paths
+        self.repo_url = repo_url  # the project's, as get_context reports it (GRPH-2167)
         self.refuse = set(refuse)  # scanner ids whose record the server refuses
         self.records: list[dict] = []
         self.timeouts: list[tuple] = []
@@ -35,6 +36,8 @@ class Server:
 
     def __call__(self, tool, args, timeout=None):
         self.timeouts.append((tool, timeout))
+        if tool == "get_context":
+            return {"project_id": "agentledger", "repo_url": self.repo_url}
         if tool == "scans_due":
             if self.due_timeouts:
                 self.due_timeouts -= 1
@@ -682,3 +685,85 @@ def test_dry_run_lists_gaps(tmp_path, monkeypatch, capsys):
     scan.run_scan(repo, codemap.head(repo), srv, dry_run=True, out=print)
     assert "pkg/\tecosystem-gap-security\tno scanner for yarn" in capsys.readouterr().out
     assert not srv.records
+
+
+# --- GRPH-2167: the repo scanned must be the project's ---------------------------------------
+
+def _origin(repo: Path, url: str) -> Path:
+    _git(repo, "remote", "add", "origin", url)
+    return repo
+
+
+def test_a_foreign_repo_is_refused_before_planning_naming_both(tmp_path):
+    repo = _origin(_repo(tmp_path), "git@github.com:someone/basedrate.git")
+    srv = Server(repo_url="github.com/asc-me/agentledger")
+    with pytest.raises(scan.ScanError) as exc:
+        scan.run_scan(repo, codemap.head(repo), srv, dry_run=True, out=lambda s: None)
+    assert "github.com/someone/basedrate" in str(exc.value)
+    assert "github.com/asc-me/agentledger" in str(exc.value)
+    assert [t for t, _ in srv.timeouts] == ["get_context"]  # nothing planned, nothing recorded
+    assert srv.records == []
+
+
+def test_a_repo_with_no_origin_is_refused_when_the_project_names_one(tmp_path):
+    repo = _repo(tmp_path)
+    srv = Server(repo_url="github.com/asc-me/agentledger")
+    with pytest.raises(scan.ScanError, match="no origin remote"):
+        scan.run_scan(repo, codemap.head(repo), srv, dry_run=True, out=lambda s: None)
+    assert "scans_due" not in [t for t, _ in srv.timeouts]
+
+
+def test_the_projects_own_repo_matches_on_owner_name_across_remote_forms(tmp_path):
+    repo = _origin(_repo(tmp_path), "git@github.com-work:Asc-Me/AgentLedger.git")
+    srv = Server(repo_url="github.com/asc-me/agentledger")
+    lines: list[str] = []
+    counts = scan.run_scan(repo, codemap.head(repo), srv, dry_run=True, run=_runner({}),
+                           out=lines.append)
+    assert counts["dry_run"] and "scans_due" in [t for t, _ in srv.timeouts]
+    assert not any("could not confirm" in ln or "anyway" in ln for ln in lines)
+
+
+def test_a_named_project_scans_a_foreign_repo_with_a_note(tmp_path):
+    repo = _origin(_repo(tmp_path), "https://github.com/someone/basedrate")
+    srv = Server(repo_url="github.com/asc-me/agentledger")
+    lines: list[str] = []
+    counts = scan.run_scan(repo, codemap.head(repo), srv, dry_run=True, run=_runner({}),
+                           out=lines.append, project_named=True)
+    assert counts["dry_run"]
+    assert any("scanning it anyway because --project was named" in ln for ln in lines)
+
+
+def test_no_repo_url_proceeds_and_says_it_could_not_confirm(tmp_path):
+    repo = _origin(_repo(tmp_path), "https://github.com/someone/basedrate")
+    srv = Server(repo_url=None)
+    lines: list[str] = []
+    counts = scan.run_scan(repo, codemap.head(repo), srv, dry_run=True, run=_runner({}),
+                           out=lines.append)
+    assert counts["dry_run"] and "scans_due" in [t for t, _ in srv.timeouts]
+    assert any("could not confirm" in ln and "no repo_url" in ln and "agentledger" in ln
+               for ln in lines)
+
+
+def _cli_env(monkeypatch, srv):
+    monkeypatch.setenv(config.URL_ENV, "http://example.invalid")
+    monkeypatch.setenv("GBFLEET_API_KEY", "k")
+    monkeypatch.delenv(config.PROJECT_ENV, raising=False)
+    monkeypatch.setattr(codemap, "mcp_caller", lambda client, project: srv)
+
+
+def test_cli_refuses_a_foreign_repo_without_project(tmp_path, monkeypatch, capsys):
+    repo = _origin(_repo(tmp_path), "https://github.com/someone/basedrate")
+    srv = Server(repo_url="github.com/asc-me/agentledger")
+    _cli_env(monkeypatch, srv)
+    assert main(["scan", "--dry-run", "--repo", str(repo)]) != 0
+    err = capsys.readouterr().err
+    assert "github.com/someone/basedrate" in err and "github.com/asc-me/agentledger" in err
+
+
+def test_cli_with_project_named_scans_a_foreign_repo(tmp_path, monkeypatch, capsys):
+    repo = _origin(_repo(tmp_path), "https://github.com/someone/basedrate")
+    srv = Server(repo_url="github.com/asc-me/agentledger")
+    _cli_env(monkeypatch, srv)
+    assert main(["--project", "p", "scan", "--dry-run", "--sha", codemap.head(repo),
+                 "--repo", str(repo)]) == 0
+    assert "--project was named" in capsys.readouterr().out
