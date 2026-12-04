@@ -167,7 +167,7 @@ function HostsTab({
   }
 
   return (
-    <div className="mx-auto flex max-w-[1080px] flex-col gap-3.5 p-5">
+    <div className="flex flex-col gap-3.5 p-5">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-[10px] border border-line bg-surface px-3 py-2">
         {stats.map((x) => (
           <span key={x.k} className="text-small text-muted">
@@ -268,7 +268,7 @@ function HostDefinitionFootnote() {
 
 function SetupTab() {
   return (
-    <div className="mx-auto flex max-w-[1080px] flex-col gap-6 p-5">
+    <div className="flex flex-col gap-6 p-5">
       <ThreeToolsSection />
       <SetUpThisMachineSection />
     </div>

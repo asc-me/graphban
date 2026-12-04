@@ -1167,7 +1167,8 @@ describe("Fleet.v1 stays the roster", () => {
     const outposts = screen.getByRole("link", { name: "Outposts" });
     expect(Boolean(perf.compareDocumentPosition(outposts) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
     const body = screen.getByTestId("fleet-content");
-    expect(body.className).toContain("max-w-[930px]");
+    // Full pane, like Tracker and Harness (GRPH-2155): no capped column.
+    expect(body.className).not.toMatch(/max-w-/);
     expect(body.className).not.toContain("mx-auto");
   });
 });

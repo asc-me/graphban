@@ -9,7 +9,6 @@ import {
   Network,
   Radar,
   Users,
-  X,
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { useState } from "react";
@@ -22,6 +21,7 @@ import {
   PlannerError,
 } from "@/components/planner/PlannerStates";
 import { ProjectTile } from "@/components/ProjectTile";
+import { DismissButton } from "@/components/ui/dismiss-button";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { STATUS_META, STATUS_ORDER, TYPE_META } from "@/lib/meta";
 import {
@@ -34,6 +34,8 @@ import {
 import { consoleHref, orgPath, projectPath, tagFromPath } from "@/lib/routes";
 import type { CountsInclude, DashboardData, GalaxyEdge, RequestType, ShellCounts } from "@/lib/types";
 import { formatCount } from "@/lib/format";
+import { HOME_COLUMN } from "@/lib/layout";
+import { cn } from "@/lib/cn";
 import { relTime } from "@/lib/relTime";
 
 /**
@@ -155,7 +157,7 @@ export function ProjectHome() {
   };
 
   return (
-    <div className="max-w-[1180px] px-6 pb-16 pt-6">
+    <div className={cn(HOME_COLUMN, "pb-16 pt-6")} data-home-column="">
       <div className="flex flex-wrap items-center gap-2.5">
         <ProjectTile project={active} size={32} />
         <h1 className="text-[19px] font-semibold tracking-[-0.3px]">{active.name}</h1>
@@ -596,23 +598,12 @@ function AgentLoopInfo({ to }: { to: (sub: string) => string }) {
   if (dismissed) return null;
   const tools = to("mcp-tools");
   return (
-    <div className="relative mb-6 mt-4 rounded-[14px] border border-purple/30 bg-purple/10 p-4">
-      <button
-        type="button"
-        aria-label="Dismiss"
-        className="absolute right-3 top-3 text-faint transition-colors hover:text-fg-2"
-        onClick={() => {
-          localStorage.setItem(AGENT_INFO_DISMISSED_KEY, "1");
-          setDismissed(true);
-        }}
-      >
-        <X size={14} />
-      </button>
+    <div className="mb-6 mt-4 rounded-[14px] border border-purple/30 bg-purple/10 p-4">
       <div className="flex items-start gap-3">
         <span className="mt-0.5 flex-none text-purple">
           <Bot size={16} />
         </span>
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <div className="text-[13px] font-semibold text-fg">Put agents on the backlog</div>
           <p className="mt-1 text-body leading-relaxed text-muted">
             Any MCP-connected agent can work the tracker as a queue:{" "}
@@ -630,6 +621,12 @@ function AgentLoopInfo({ to }: { to: (sub: string) => string }) {
             </Link>
           </div>
         </div>
+        <DismissButton
+          onClick={() => {
+            localStorage.setItem(AGENT_INFO_DISMISSED_KEY, "1");
+            setDismissed(true);
+          }}
+        />
       </div>
     </div>
   );
