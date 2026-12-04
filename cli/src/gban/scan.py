@@ -298,7 +298,7 @@ def parse_semgrep(out: str, rc: int) -> list[dict]:
 class Scanner:
     id: str
     category: str
-    kind: str  # python | pydeps | pnpm | npm | yarn | js
+    kind: str  # python | pydeps | pnpm | npm | yarn | php | js
     argv: tuple[str, ...]
     binary: str
     ok_codes: tuple[int, ...]
@@ -320,6 +320,11 @@ SCANNERS = (
             "osv-scanner", (0, 1), parse_osv_scanner),
     Scanner("semgrep", "security", "yarn", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
             "semgrep", (0, ), parse_semgrep),
+    # composer components: osv-scanner reads composer.lock; semgrep is static security (GRPH-2190).
+    Scanner("osv-scanner", "security", "php", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "php", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
+            "semgrep", (0, ), parse_semgrep),
     Scanner("vulture", "deadcode", "python", ("vulture", ".", "--min-confidence", "80"),
             "vulture", (0, 3), parse_vulture),
     Scanner("knip", "deadcode", "js", ("knip", "--reporter", "json"), "knip", (0, 1), parse_knip),
@@ -328,6 +333,9 @@ SCANNERS = (
     # radon is Python-only: lizard covers JS/TS components. Same id the server maps to refactor.
     Scanner("complexity", "refactor", "js",
             ("lizard", "--csv", "-x", "*/node_modules/*", "-x", "*/dist/*", "."),
+            "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "php",
+            ("lizard", "--csv", "-x", "*/node_modules/*", "-x", "*/dist/*", "-x", "*/vendor/*", "."),
             "lizard", (0, ), parse_lizard),
 )
 
@@ -352,6 +360,8 @@ def component_kinds(root: Path, path: str) -> set[str]:
             kinds.add("npm")
         if _yarn_lock(comp, root) is not None:
             kinds.add("yarn")
+    if (comp / "composer.json").exists() or (comp / "composer.lock").exists():
+        kinds.add("php")
     return kinds
 
 
@@ -388,8 +398,10 @@ ECOSYSTEM_COVERAGE: dict[str, dict[str, frozenset[str]]] = {
     "js": {"deadcode": frozenset({"js"}), "refactor": frozenset({"js"})},
     "npm": {"security": frozenset({"pnpm", "npm"})},
     "yarn": {"security": frozenset({"yarn"})},
+    # php: osv-scanner + semgrep + lizard; no dead-code tool, so deadcode stays an explicit gap.
+    "php": {"security": frozenset({"php"}), "deadcode": frozenset(), "refactor": frozenset({"php"})},
     **{eco: {"security": frozenset(), "deadcode": frozenset(), "refactor": frozenset()}
-       for eco in ("go", "rust", "ruby", "php", "java", "dotnet")},
+       for eco in ("go", "rust", "ruby", "java", "dotnet")},
 }
 
 GAP_PREFIX = "ecosystem-gap-"
@@ -471,7 +483,8 @@ def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
         return None
     argv = list(scanner.argv)
     if scanner.id == "osv-scanner":
-        lock = next((p / "yarn.lock" for p in (comp, *comp.parents) if (p / "yarn.lock").is_file()), None)
+        name = "composer.lock" if scanner.kind == "php" else "yarn.lock"
+        lock = next((p / name for p in (comp, *comp.parents) if (p / name).is_file()), None)
         if lock is None:
             return None
         argv += ["--lockfile", str(lock)]
