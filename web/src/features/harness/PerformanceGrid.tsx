@@ -2,7 +2,7 @@ import { Fragment, useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronsLeft, ChevronsRight, X } from "lucide-react";
 
 import { cn } from "@/lib/cn";
-import type { HarnessBaseline, HarnessCell, HarnessCost, HarnessReport, HarnessRoutingRow, HarnessSampling } from "@/lib/types";
+import type { HarnessBaseline, HarnessCell, HarnessCost, HarnessReport, HarnessRoutingRow, HarnessSampling, HarnessUnavailable } from "@/lib/types";
 import { TIER, accentMap, modelFamily, modelVendor, pairKey, pct, tierOf } from "@/features/harness/look";
 
 const EFFORTS = ["All", "S", "M", "L"] as const;
@@ -352,22 +352,6 @@ export function PerformanceGrid({
           </div>
         ))}
       </div>
-      {(data.unavailable ?? []).map((row) => (
-        <div
-          key={`${row.vendor}:${row.model}:${row.capability}:${row.reason}`}
-          data-testid="harness-unavailable"
-          className="rounded-[10px] border border-dashed border-line px-3 py-[9px] text-[12px] text-faint"
-        >
-          <span className="font-mono text-fg-2">{row.vendor}{row.model ? `:${row.model}` : ""}</span>
-          {" · "}
-          <span className="font-mono">{row.capability}</span>
-          {" · "}
-          <span data-testid="harness-unavailable-reason" className="font-mono">{row.label || row.reason}</span>
-          {" — "}greyed because it is {row.reason}, not because it is unmeasured. Control:{" "}
-          <span className="font-mono">{row.control}</span>
-          {row.drops ? ` · dropped ${row.drops} times` : ""}
-        </div>
-      ))}
 
       {openFilter && <div className="fixed inset-0 z-20" onClick={() => setOpenFilter(null)} aria-hidden />}
       <div className="flex flex-wrap items-center gap-2.5" data-testid="harness-grid-toolbar">
@@ -667,6 +651,8 @@ export function PerformanceGrid({
           )}
         </div>
       </div>
+
+      <UnavailableNotices rows={data.unavailable ?? []} />
 
       {selected && sel && selRow && selCol && (
         <CellPanel
@@ -979,4 +965,70 @@ function toldLines({
     }
     return `Not the pick for ${band}: gbfleet is told ${r.verdict} ${r.pick} (${r.evidence}).`;
   });
+}
+
+/** One notice per model and reason, not one per capability cell (GRPH-2153). */
+export interface UnavailableGroup {
+  vendor: string;
+  model: string;
+  reason: string;
+  label: string;
+  control: string;
+  capabilities: string[];
+  drops: number;
+}
+
+export function groupUnavailable(rows: HarnessUnavailable[]): UnavailableGroup[] {
+  const groups = new Map<string, UnavailableGroup>();
+  for (const r of rows) {
+    const key = [r.vendor, r.model, r.reason, r.label, r.control].join("\u0000");
+    const g = groups.get(key);
+    if (g) {
+      if (!g.capabilities.includes(r.capability)) g.capabilities.push(r.capability);
+      g.drops += r.drops || 0;
+    } else {
+      groups.set(key, {
+        vendor: r.vendor, model: r.model, reason: r.reason, label: r.label, control: r.control,
+        capabilities: [r.capability], drops: r.drops || 0,
+      });
+    }
+  }
+  return [...groups.values()];
+}
+
+/** Below the grid: the table the tab is named for comes first. */
+function UnavailableNotices({ rows }: { rows: HarnessUnavailable[] }) {
+  const groups = groupUnavailable(rows);
+  if (!groups.length) return null;
+  return (
+    <div data-testid="harness-unavailable-list" className="flex flex-col gap-1.5">
+      {groups.map((g) => {
+        const n = g.capabilities.length;
+        return (
+          <details
+            key={`${g.vendor}:${g.model}:${g.reason}:${g.label}:${g.control}`}
+            data-testid="harness-unavailable"
+            data-cells={n}
+            className="rounded-[10px] border border-dashed border-line px-3 py-[9px] text-[12px] text-faint"
+          >
+            <summary className="cursor-pointer">
+              <span className="font-mono text-fg-2">{g.vendor}{g.model ? `:${g.model}` : ""}</span>
+              {" — "}
+              <span data-testid="harness-unavailable-reason" className="font-mono">{g.label || g.reason}</span>
+              {" "}
+              <span data-testid="harness-unavailable-count">
+                (affects {n} cell{n === 1 ? "" : "s"}{g.drops ? `, dropped ${g.drops} times` : ""})
+              </span>
+              {" · "}
+              <span className="font-mono">{g.control}</span>
+            </summary>
+            <div className="mt-1.5 leading-[1.55]">
+              Greyed because it is {g.reason}, not because it is unmeasured. Cells:{" "}
+              <span data-testid="harness-unavailable-cells" className="font-mono">{g.capabilities.join(", ")}</span>
+            </div>
+          </details>
+        );
+      })}
+    </div>
+  );
 }
