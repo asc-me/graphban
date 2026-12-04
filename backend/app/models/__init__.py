@@ -1154,6 +1154,8 @@ class Enrolment(Base):
     #: and meaningless without `item_id`; both combinations are refused at mint.
     bound_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
                                              nullable=False)
+    #: The run this seat belongs to (GRPH-2214). NULL on seats minted before runs.
+    run_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     consumed_by: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -1162,6 +1164,32 @@ class Enrolment(Base):
     revoked: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
                                           nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Run(Base):
+    """One supervisor's drain, opened at its first seat mint (GRPH-2214, GRPH-P112).
+
+    Written by the server from records it already receives: the seat mint opens it, the
+    `drained`/`stalled` drain alert closes it. Every other fact is read by joining on the
+    run's seats. A NULL field is "not recorded" and is serialized as such, never as a blank
+    or a zero.
+    """
+
+    __tablename__ = "runs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    name: Mapped[str] = mapped_column(String)
+    #: `prd` | `line` | NULL (unscoped); `scope_id` is the stored id.
+    scope_kind: Mapped[str | None] = mapped_column(String, nullable=True)
+    scope_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    machine: Mapped[str | None] = mapped_column(String, nullable=True)
+    minted_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: `drained` | `stalled` | `stopped` | `expired` | NULL while open.
+    outcome: Mapped[str | None] = mapped_column(String, nullable=True)
+    exit_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class Agent(Base):
