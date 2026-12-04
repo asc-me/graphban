@@ -936,7 +936,7 @@ def topology(db: Session, project_id: str) -> dict[str, Any]:
         # collapses Graphban for it, and says why, rather than drawing it as ours.
         "graphban_source": _graphban_source(owner),
         # Always present. Omitting it when nothing was posted would read as "no services".
-        "mapping": _mapping_block(record, record_unreadable, project_head_sha(db, project_id)),
+        "mapping": mapping_for(db, project_id, record, record_unreadable),
         "app": None if record is None else _record_public(record),
     }
 
@@ -1006,6 +1006,11 @@ def project_head_sha(db: Session, project_id: str) -> str | None:
     mixed/unknown revisions among them is None, which reads as `freshness_unknown`. It is NOT the box's own build sha: that identifies Graphban, not
     the project's code.
     """
+    return _map_head(db, project_id)[0]
+
+
+def _map_head(db: Session, project_id: str) -> tuple[str | None, list]:
+    """`(revision or None, the nodes that pin it)` — see `project_head_sha`."""
     from app.services import code_graph
 
     try:
@@ -1020,14 +1025,150 @@ def project_head_sha(db: Session, project_id: str) -> str | None:
         # map. A file an agent described from its branch that the producer never stamped (a
         # file new on that branch) is an annotation, not a second revision of the map.
         stamped = [n for n in nodes if n.producer]
-        rev = code_graph.map_revision(stamped or nodes).get("revision")
+        pinning = stamped or nodes
+        rev = code_graph.map_revision(pinning).get("revision")
     except Exception:  # noqa: BLE001 — an unreadable graph is no head, not a crash
         logger.debug("code graph revision unreadable", exc_info=True)
-        return None
+        return None, []
     rev = (rev or "").strip()
     if not rev or rev in _NO_HEAD:
+        return None, []
+    return rev, pinning
+
+
+# ── Is the map's revision still the head? (GRPH-2174) ────────────────────────
+#
+# The head above is the code map's OWN revision. If the map producer stops (an expired
+# key, an uninstalled unit, a machine off), the map and the stack record freeze at the
+# same sha and agree with each other forever, so that comparison alone read "current"
+# indefinitely. Two things the box does know say otherwise: commits it has seen land on
+# the default branch (merge receipts, CI attestations on the base branch), and how long
+# ago the map was last refreshed.
+
+#: A map with no newer commit known reads `current` for this long after its last refresh.
+HEAD_CONFIRM_WINDOW_SECONDS = 48 * 3600
+#: Done items scanned, most recently updated first, for default-branch commits.
+_KNOWN_COMMIT_ITEMS = 200
+#: Branch names taken as the default branch when the project names no base branch. A
+#: guess can only make a map read `behind`, never `current`, so guessing is the safe side.
+_DEFAULT_BRANCH_GUESS = ("main", "master")
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _aware(value: Any) -> datetime | None:
+    if not isinstance(value, datetime):
         return None
-    return rev
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def newest_known_base_commit(db: Session, project_id: str) -> dict[str, Any] | None:
+    """The newest commit this box has seen land on the default branch, or None.
+
+    Sources: the gbfleet Merger's merge receipt (a `url` row with the merge `commit`), and
+    a CI attestation whose `branch` is the base branch. Receipts carry no timestamp of
+    their own, so a commit's `seen_at` is its item's last update — an upper bound. The
+    newest item wins; within an item, the last receipt does.
+    """
+    from app.models import Item, Project
+    from app.services.fleet import MERGE_RECEIPT_PREFIX
+
+    try:
+        project = db.get(Project, project_id)
+        base = (getattr(project, "gitops_base_branch", None) or "").strip()
+        branches = {base} if base else set(_DEFAULT_BRANCH_GUESS)
+        rows = db.scalars(
+            select(Item)
+            .where(Item.project_id == project_id, Item.status == "done")
+            .order_by(Item.updated_at.desc())
+            .limit(_KNOWN_COMMIT_ITEMS)
+        ).all()
+    except Exception:  # noqa: BLE001 — no read is no known commit, not a crash
+        logger.debug("known base commits unreadable", exc_info=True)
+        return None
+    best: dict[str, Any] | None = None
+    for item in rows:
+        found: dict[str, Any] | None = None
+        for e in item.evidence or []:
+            if not isinstance(e, dict):
+                continue
+            commit = str(e.get("commit") or "").strip()
+            if not commit:
+                continue
+            kind = e.get("kind")
+            if kind == "url" and str(e.get("detail") or "").startswith(MERGE_RECEIPT_PREFIX):
+                found = {"commit": commit, "source": "merge_receipt"}
+            elif kind == "attestation" and str(e.get("branch") or "").strip() in branches:
+                found = {"commit": commit, "source": "ci_attestation"}
+        if found is None:
+            continue
+        seen = _aware(item.updated_at)
+        if best is None or (seen is not None and (best["_seen"] is None or seen > best["_seen"])):
+            best = {**found, "item": item.key, "_seen": seen}
+    if best is None:
+        return None
+    seen = best.pop("_seen")
+    best["seen_at"] = _iso(seen)
+    best["_seen"] = seen
+    return best
+
+
+def head_status(db: Session, project_id: str, record=None, *,
+                now: datetime | None = None) -> dict[str, Any]:
+    """`current | behind | unconfirmed | unknown` for the code map's revision.
+
+    - `unknown`: the map has no single revision (`project_head_sha` is None).
+    - `behind`: a default-branch commit other than the map's revision was seen after the
+      map's last refresh. `commit` names it.
+    - `unconfirmed`: no newer commit is known, and the last refresh is older than
+      `HEAD_CONFIRM_WINDOW_SECONDS`. A producer that stopped looks exactly like this.
+    - `current`: refreshed within the window, and no newer commit known.
+
+    `refreshed_at` is the newest update to the nodes pinning the revision, or the stack
+    record's `mapped_at` when that record was mapped at the same revision.
+    """
+    now = _aware(now) or _utcnow()
+    rev = project_head_sha(db, project_id)
+    map_rev, nodes = _map_head(db, project_id) if rev is not None else (None, [])
+    if map_rev != rev:
+        nodes = []
+    out: dict[str, Any] = {
+        "state": "unknown",
+        "map_revision": rev,
+        "refreshed_at": None,
+        "refresh_age_seconds": None,
+        "confirm_window_seconds": HEAD_CONFIRM_WINDOW_SECONDS,
+        "commit": None,
+        "commit_source": None,
+        "commit_item": None,
+        "commit_seen_at": None,
+    }
+    if rev is None:
+        return out
+    stamps = [t for t in (_aware(getattr(n, "updated_at", None)) for n in nodes) if t]
+    if record is not None and (record.mapped_sha or "").strip() == rev:
+        mapped_at = _aware(record.mapped_at)
+        if mapped_at is not None:
+            stamps.append(mapped_at)
+    refreshed = max(stamps) if stamps else None
+    if refreshed is not None:
+        out["refreshed_at"] = refreshed.isoformat()
+        out["refresh_age_seconds"] = max(0, int((now - refreshed).total_seconds()))
+    known = newest_known_base_commit(db, project_id)
+    if known is not None and known["commit"] != rev:
+        seen = known["_seen"]
+        if refreshed is None or seen is None or seen > refreshed:
+            out.update(state="behind", commit=known["commit"],
+                       commit_source=known["source"], commit_item=known["item"],
+                       commit_seen_at=known["seen_at"])
+            return out
+    if refreshed is None or out["refresh_age_seconds"] > HEAD_CONFIRM_WINDOW_SECONDS:
+        out["state"] = "unconfirmed"
+        return out
+    out["state"] = "current"
+    return out
 
 
 def _looks_like_secret(value: str) -> bool:
@@ -1067,7 +1208,15 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat()
 
 
-def _mapping_block(record, unreadable: bool, head: str | None = None) -> dict[str, Any]:
+def mapping_for(db: Session, project_id: str, record, unreadable: bool, *,
+                now: datetime | None = None) -> dict[str, Any]:
+    """The `mapping` block with the head checked for staleness (GRPH-2174)."""
+    status = head_status(db, project_id, None if unreadable else record, now=now)
+    return _mapping_block(record, unreadable, status["map_revision"], status)
+
+
+def _mapping_block(record, unreadable: bool, head: str | None = None,
+                   head_check: dict[str, Any] | None = None) -> dict[str, Any]:
     """`mapped | stale | unmapped | freshness_unknown`.
 
     No record is `unmapped` even when the head is known — that is "nobody posted",
@@ -1075,7 +1224,16 @@ def _mapping_block(record, unreadable: bool, head: str | None = None) -> dict[st
     `freshness_unknown`, never `mapped`: staleness is the sha, and a missing sha
     is not a match. An unreadable record is the same state with empty fields, so
     a failed read cannot pass for a project that was never mapped.
+
+    `head_check` is `head_status` (GRPH-2174). When the map is `behind`, the head is
+    the newer commit, so a record at the map's own revision is `stale`. When the head
+    is `unconfirmed`, a matching record is `freshness_unknown`, never `mapped`.
     """
+    check = head_check or {}
+    head_state = check.get("state")
+    if head_state == "behind" and check.get("commit"):
+        head = check["commit"]
+    extra: dict[str, Any] = {} if head_check is None else {"head": dict(head_check)}
     empty = {
         "state": "freshness_unknown" if unreadable else "unmapped",
         "mapped_sha": None,
@@ -1087,15 +1245,18 @@ def _mapping_block(record, unreadable: bool, head: str | None = None) -> dict[st
         "posted_by": None,
     }
     if unreadable or record is None:
-        return empty
+        return {**empty, **extra}
     mapped = (record.mapped_sha or "").strip()
     if head is None:
         state = "freshness_unknown"
     elif head != mapped:
         state = "stale"
+    elif head_state == "unconfirmed":
+        state = "freshness_unknown"
     else:
         state = "mapped"
     return {
+        **extra,
         "state": state,
         "mapped_sha": mapped or None,
         "head_sha": head,
