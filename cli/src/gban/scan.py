@@ -521,16 +521,30 @@ def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
 
 def osv_lockfiles(comp: Path) -> list[Path]:
     """Every lockfile the component's one osv-scanner run reads: its yarn.lock (a JS component's own,
-    else the nearest workspace root's) and its gradle.lockfile / pom.xml."""
+    else the nearest workspace root's), its gradle.lockfile / pom.xml, and its Cargo.lock (a crate's
+    own, else its Cargo workspace root's)."""
     files: list[Path] = []
     if (comp / "package.json").exists():
         lock = next((p / "yarn.lock" for p in (comp, *comp.parents) if (p / "yarn.lock").is_file()), None)
         if lock is not None:
             files.append(lock)
     files += [comp / f for f in JVM_DEP_FILES if (comp / f).is_file()]
-    if (comp / "Cargo.lock").is_file():
-        files.append(comp / "Cargo.lock")
+    if any((comp / f).is_file() for f in RUST_MARKERS):
+        lock = cargo_lock(comp)
+        if lock is not None:
+            files.append(lock)
     return files
+
+
+def cargo_lock(comp: Path) -> Path | None:
+    """The crate's Cargo.lock: its own, else the nearest Cargo workspace root's (a member crate has
+    none of its own). The walk stops at the repo root, so a lockfile outside the repo is never read."""
+    for p in (comp, *comp.parents):
+        if (p / "Cargo.lock").is_file():
+            return p / "Cargo.lock"
+        if (p / ".git").exists():
+            return None
+    return None
 
 
 UV_EXPORT_PLACEHOLDER = "<uv.lock export>"

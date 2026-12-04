@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -1128,6 +1129,35 @@ def test_rust_osv_scanner_reads_cargo_lock_and_never_runs_cargo(monkeypatch):
     assert argv[0] == "osv-scanner" and argv.count("--lockfile") == 1
     assert Path(argv[argv.index("--lockfile") + 1]).name == "Cargo.lock"
     assert "cargo" not in argv
+
+
+def test_rust_workspace_member_crate_audits_the_workspace_root_cargo_lock(tmp_path, monkeypatch):
+    """A Cargo workspace keeps one Cargo.lock at its root: a member crate must still be audited."""
+    repo = tmp_path / "repo"
+    member = repo / "crates" / "core"
+    (member / "src").mkdir(parents=True)
+    (repo / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/core"]\n')
+    shutil.copy(RUST_FIXTURE / "Cargo.lock", repo / "Cargo.lock")
+    (member / "Cargo.toml").write_text('[package]\nname = "core"\nversion = "0.1.0"\nedition = "2021"\n')
+    (member / "src" / "lib.rs").write_text("pub fn f() {}\n")
+    _git(repo, "init", "-b", "main")
+    _installed(monkeypatch, {"osv-scanner"})
+    assert "rust" in scan.component_kinds(repo, "crates/core")
+    sc = next(s for s in scan.SCANNERS if s.kind == "rust" and s.id == "osv-scanner")
+    argv = scan.resolve_argv(sc, member)
+    assert argv is not None and argv.count("--lockfile") == 1
+    assert Path(argv[argv.index("--lockfile") + 1]) == repo / "Cargo.lock"
+
+
+def test_rust_cargo_lock_search_stops_at_the_repo_root(tmp_path, monkeypatch):
+    (tmp_path / "Cargo.lock").write_text("# outside the repo\n")
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "Cargo.toml").write_text('[package]\nname = "x"\nversion = "0.1.0"\n')
+    _git(repo, "init", "-b", "main")
+    _installed(monkeypatch, {"osv-scanner"})
+    sc = next(s for s in scan.SCANNERS if s.kind == "rust" and s.id == "osv-scanner")
+    assert scan.resolve_argv(sc, repo) is None
 
 
 def test_rust_osv_scanner_records_the_shared_finding_shape(tmp_path, monkeypatch):
