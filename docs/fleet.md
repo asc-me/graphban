@@ -13,7 +13,7 @@ It has two tabs: **Fleet management** and **Harness config**.
   read "not enrolled", "branch orphaned" or "holding nothing".
 - **Provision a wave**: mint one seat per agent. A seat grants a role for one session and expires;
   paste it into the agent's prompt, not its MCP config. A wave is one round of work: its name
-  becomes the branch prefix. **End wave** revokes every seat and releases every lease it
+  becomes the branch prefix. **End wave** (inside the Wave tab, behind a confirmation) revokes every seat and releases every lease it
   issued, is irreversible, and names which wave. A seat is not an API key: the key is minted on
   Settings → API keys. A wave key minted here is swept by End wave; a key you made yourself is never swept.
 - **Review queue**: items waiting for a second pair of eyes, with who built each.
@@ -234,3 +234,5 @@ runs and the notice still reaches the server.
 The command is run directly, not through a shell: split like a shell command line on Linux
 and macOS, and handed to CreateProcess as is on Windows. For
 pipes or redirects, ask for the shell yourself: `--on-notify "sh -c 'jq .outcome >> ~/drains.log'"`.
+
+Fleet shows only what is running: live agents, and running drains in the Wave tab, each linking to its report on the Runs page. Counts read "online now" and "seen this week"; there is no lifetime agent total.

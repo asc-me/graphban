@@ -12,7 +12,7 @@ import { api } from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import { errorDetail } from "@/lib/errors";
-import { useConfig, useFleet } from "@/lib/queries";
+import { useConfig, useFleet, useRuns } from "@/lib/queries";
 import { projectPath, settingsPath } from "@/lib/routes";
 import { FleetPageTabs } from "./FleetPageTabs";
 import { FLEET_ADAPTERS, INSTALL_CLI, INSTALL_SUPERVISOR } from "./install";
@@ -737,12 +737,22 @@ export function FleetView() {
 
   const liveWave = wave ?? waves[0] ?? "wave-1";
 
+  // GRPH-2218: "seen this week" replaces the lifetime total. Counted from the roster the
+  // server sent (live agents plus the recently seen), never from `data.total`.
+  const weekAgo = Date.now() - 7 * 24 * 3600 * 1000;
+  const seenThisWeek = agents.filter(
+    (a) => !a.dismissed && (a.state !== "offline" || (a.last_seen_at ? Date.parse(a.last_seen_at) >= weekAgo : false)),
+  ).length;
+  // Running drains only, each linked to its report on the Runs page.
+  const runsQ = useRuns(activeId, { outcome: "running" });
+  const runningRuns = (runsQ.data?.runs ?? []).filter((r) => r.outcome === "running");
+
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="fleet-v1">
       <PlaceHeader
         viewName="Fleet"
         purpose={data
-          ? `${formatCount(data.online)} of ${formatCount(data.total)} online · heartbeat every ${data.heartbeat_interval_seconds}s`
+          ? `${formatCount(data.online)} online now · ${formatCount(seenThisWeek)} seen this week · heartbeat every ${data.heartbeat_interval_seconds}s`
           : "Agents working this project, and what they hold."}
         action={
           <div className="flex items-center gap-3">
@@ -758,9 +768,6 @@ export function FleetView() {
             >
               Outposts
             </Link>
-            {waves.length > 0 && (
-              <Button onClick={askEndWave}>End wave</Button>
-            )}
           </div>
         }
       />
@@ -984,6 +991,31 @@ export function FleetView() {
 
         {tab === "wave" && (
           <>
+        <Section
+          title="Running drains"
+          desc="Supervisor runs that are running now. Finished runs are on the Runs page."
+        >
+          {runningRuns.length === 0 ? (
+            <div className="text-small text-muted">No drains running.</div>
+          ) : (
+            <ul className="space-y-1" data-testid="running-drains">
+              {runningRuns.map((r) => (
+                <li key={r.id} className="flex items-center gap-2 text-small">
+                  <span className="font-medium text-fg">{r.name}</span>
+                  <span className="font-mono text-faint">{r.scope}</span>
+                  <Link to={viewHref("runs")} className="ml-auto text-muted hover:text-fg-2">
+                    Run report
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Section>
+        {waves.length > 0 && (
+          <div className="mb-4">
+            <Button onClick={askEndWave}>End wave</Button>
+          </div>
+        )}
         <Section
           title="Provision a whole wave"
           desc="One seat per agent. A seat grants a role for one session and expires — paste it into the prompt, not the config. A WAVE is one round of work: its name becomes the branch prefix, and ending it revokes every seat and releases every lease it issued."
