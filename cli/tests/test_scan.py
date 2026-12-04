@@ -25,8 +25,9 @@ def _repo(tmp_path: Path) -> Path:
 
 
 class Server:
-    def __init__(self, paths=("pkg/",), refuse=(), repo_url=None):
+    def __init__(self, paths=("pkg/",), refuse=(), repo_url=None, empty_reason=None):
         self.paths = paths
+        self.empty_reason = empty_reason
         self.repo_url = repo_url  # the project's, as get_context reports it (GRPH-2167)
         self.refuse = set(refuse)  # scanner ids whose record the server refuses
         self.records: list[dict] = []
@@ -42,7 +43,8 @@ class Server:
             if self.due_timeouts:
                 self.due_timeouts -= 1
                 raise TimedOut("could not reach: timed out", 120.0)
-            return {"due": [{"component": "pkg", "path": p, "category": "security"} for p in self.paths]}
+            return {"due": [{"component": "pkg", "path": p, "category": "security"} for p in self.paths],
+                    "empty_reason": self.empty_reason}
         if tool == "scan_status":
             return {"scans": [{"path": args["path"], "current": True, "scan_id": f"cs_{r['scanner_id']}",
                                **r} for r in self.current]}
@@ -189,6 +191,30 @@ def test_dry_run_records_nothing(tmp_path, monkeypatch, capsys):
     assert srv.records == [] and counts["dry_run"]
     out = capsys.readouterr().out
     assert "vulture\tinstalled" in out and "radon\tnot installed" in out
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_cli_empty_plan_names_reason_and_exits_nonzero(tmp_path, monkeypatch, capsys, dry_run):
+    """GRPH-2168: scans_due naming no components is not success; say the server's reason."""
+    repo = _repo(tmp_path)
+    _installed(monkeypatch, {"vulture"})
+    srv = Server(paths=(), empty_reason="unmapped")
+    monkeypatch.setenv(config.URL_ENV, "http://example.invalid")
+    monkeypatch.setenv("GBFLEET_API_KEY", "k")
+    monkeypatch.setattr(codemap, "mcp_caller", lambda client, project: srv)
+    argv = ["--project", "p", "scan", "--sha", codemap.head(repo), "--repo", str(repo)]
+    argv += ["--dry-run"] if dry_run else []
+    assert main(argv) != 0
+    out, err = capsys.readouterr()
+    assert "planned nothing" in err and "no stack record" in err and "(unmapped)" in err
+    assert "recorded" not in out and srv.records == []
+
+
+def test_run_scan_empty_plan_without_reason(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    counts = scan.run_scan(repo, codemap.head(repo), Server(paths=()))
+    assert counts["empty_reason"] == "" and counts["recorded"] == 0
+    assert "no reason" in scan.empty_reason_words(counts["empty_reason"])
 
 
 def test_cli_summary_line(tmp_path, monkeypatch, capsys):

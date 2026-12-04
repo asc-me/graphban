@@ -771,6 +771,11 @@ def cmd_scan(args) -> int:
     except codemap.MapError as exc:
         print(f"{PROG}: scan failed: {exc}", file=sys.stderr)
         return EXIT_REFUSED
+    if "empty_reason" in counts:
+        print(f"{PROG}: scan planned nothing at {counts['sha']}: "
+              f"{scan_mod.empty_reason_words(counts['empty_reason'])}",
+              file=sys.stderr)
+        return EXIT_REFUSED
     if counts.get("dry_run"):
         print(f"{PROG}: dry run, nothing recorded at {counts['sha']}")
         return 0

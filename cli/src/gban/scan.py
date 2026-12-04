@@ -525,8 +525,29 @@ class Worktree:
             pass
 
 
+EMPTY_REASON_WORDS = {
+    "unmapped": "the project has no stack record, so there are no components to scan "
+                "(run `gban stack map`)",
+    "has_findings": "every due cell already holds findings at this sha; none is due a rescan",
+    "coverage_not_computable": "the only cells left are coverage the server cannot compute",
+    "all_clean_or_not_applicable": "every component is clean or not applicable at this sha",
+}
+
+
+def empty_reason_words(reason: str | None) -> str:
+    """The server's `empty_reason` for an empty `scans_due`, in words. Never blank (GRPH-2168)."""
+    if not reason:
+        return "the server named no components and gave no reason"
+    return f"{EMPTY_REASON_WORDS.get(reason, reason)} ({reason})"
+
+
 def components_from_server(call, sha: str) -> list[dict]:
     """Distinct Stack component paths, from the cells the server says it keys on."""
+    return _components_and_reason(call, sha)[0]
+
+
+def _components_and_reason(call, sha: str) -> tuple[list[dict], str | None]:
+    """The components, and the server's `empty_reason` when it named none."""
     try:
         due = call("scans_due", {"head_sha": sha}, timeout=SCANS_DUE_TIMEOUT)
     except TimedOut:
@@ -539,7 +560,7 @@ def components_from_server(call, sha: str) -> list[dict]:
     for row in due.get("due", []):
         if row.get("path"):
             seen.setdefault(row["path"], {"component": row.get("component"), "path": row["path"]})
-    return list(seen.values())
+    return list(seen.values()), (None if seen else (due.get("empty_reason") or ""))
 
 
 def record(call, sha: str, row: dict, status: str, outcome: Outcome | None) -> None:
@@ -663,10 +684,16 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
     else:
         _, target = codemap.default_target(repo)
     try:
-        components = components_from_server(call, target)
+        components, empty_reason = _components_and_reason(call, target)
     except codemap.MapError as exc:
         raise ScanError(f"server: {exc}") from exc
     counts = {"recorded": 0, "tool_missing": 0, "incomplete": 0, "failed": 0, "sha": target}
+    if not components:
+        # Nothing planned is not success: say why, and let the caller refuse (GRPH-2168).
+        counts["empty_reason"] = empty_reason or ""
+        if dry_run:
+            counts["dry_run"] = True
+        return counts
     wt = Worktree(repo, target)
     with wt as root:
         for comp in components:
