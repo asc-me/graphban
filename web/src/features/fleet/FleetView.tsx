@@ -18,6 +18,7 @@ import { FleetPageTabs } from "./FleetPageTabs";
 import { FLEET_ADAPTERS, INSTALL_CLI, INSTALL_SUPERVISOR } from "./install";
 import { WAVE_ROLES } from "./wave";
 import type { FleetAgent } from "@/lib/types";
+import { formatCount } from "@/lib/format";
 
 /**
  * Fleet.v1 — the original roster / wave / connections page (PRD-17 D5).
@@ -711,7 +712,7 @@ export function FleetView() {
       <PlaceHeader
         viewName="Fleet"
         purpose={data
-          ? `${data.online} of ${data.total} online · heartbeat every ${data.heartbeat_interval_seconds}s`
+          ? `${formatCount(data.online)} of ${formatCount(data.total)} online · heartbeat every ${data.heartbeat_interval_seconds}s`
           : "Agents working this project, and what they hold."}
         action={
           <div className="flex items-center gap-3">

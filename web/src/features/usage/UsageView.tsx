@@ -22,6 +22,7 @@ import type {
   UsageModelUsage,
   UsageProjectRow,
 } from "@/lib/types";
+import { formatCount } from "@/lib/format";
 
 const RANGES = [7, 30, 90] as const;
 
@@ -234,7 +235,7 @@ export function UsageView() {
                   <tr key={k.id} className="border-b border-line/60">
                     <td className="px-4 py-2 font-mono text-small">{k.name}</td>
                     <td className="px-4 py-2 text-muted">{k.owner}</td>
-                    <td className="px-4 py-2 text-right font-mono">{k.calls.toLocaleString()}</td>
+                    <td className="px-4 py-2 text-right font-mono">{formatCount(k.calls)}</td>
                     <td className="px-4 py-2 text-faint">
                       {k.last_seen ? new Date(k.last_seen).toLocaleString() : "—"}
                     </td>
@@ -277,12 +278,12 @@ function KpiCard({ kpi }: { kpi: UsageKpi }) {
       <div className="text-small text-faint">{kpi.label}</div>
       <div className="mt-1 flex items-baseline gap-2">
         <span className="font-mono text-title leading-none text-fg">
-          {kpi.value == null ? "—" : kpi.value.toLocaleString()}
+          {kpi.value == null ? "—" : formatCount(kpi.value)}
         </span>
         {kpi.delta != null && (
           <span className={cn("font-mono text-[10.5px]", kpi.delta >= 0 ? "text-st-done" : "text-st-blocked")}>
             {kpi.delta >= 0 ? "+" : ""}
-            {kpi.delta.toLocaleString()}
+            {formatCount(kpi.delta)}
           </span>
         )}
       </div>
@@ -338,12 +339,12 @@ function ProjectTable({ rows }: { rows: UsageProjectRow[] }) {
                 <span className="h-1 w-16 overflow-hidden rounded-sm bg-line">
                   <span className="block h-full bg-accent" style={{ width: `${(r.calls / maxCalls) * 100}%` }} />
                 </span>
-                <span className="w-10 font-mono">{r.calls}</span>
+                <span className="w-10 font-mono">{formatCount(r.calls)}</span>
               </div>
             </td>
-            <td className="px-4 py-2 text-right font-mono">{r.agents}</td>
-            <td className="px-4 py-2 text-right font-mono">{r.shards}</td>
-            <td className="px-4 py-2 text-right font-mono">{r.done}</td>
+            <td className="px-4 py-2 text-right font-mono">{formatCount(r.agents)}</td>
+            <td className="px-4 py-2 text-right font-mono">{formatCount(r.shards)}</td>
+            <td className="px-4 py-2 text-right font-mono">{formatCount(r.done)}</td>
           </tr>
         ))}
       </tbody>
@@ -366,7 +367,7 @@ function LimitsTable({ limits, note }: { limits: UsageLimitRow[]; note: string |
                 />
               </span>
               <span className="w-[150px] shrink-0 text-right font-mono text-[10.5px] text-muted">
-                {row.used.toLocaleString()} / {row.limit.toLocaleString()}
+                {formatCount(row.used)} / {formatCount(row.limit)}
               </span>
             </>
           ) : (
@@ -451,12 +452,12 @@ function ModelRow({ row, peak }: { row: UsageModelRow; peak: number }) {
         <span className="text-muted">{row.vendor}</span>
         <span className="ml-2 font-mono text-small text-accent">{row.model}</span>
       </td>
-      <td className="px-4 py-2 text-right font-mono">{row.spawns.toLocaleString()}</td>
+      <td className="px-4 py-2 text-right font-mono">{formatCount(row.spawns)}</td>
       <td className="px-4 py-2 text-right">
         {row.tokens == null ? (
           <NotReported
             label="not reported"
-            detail={`${row.spawns.toLocaleString()} spawns in this window, none carried a token count.`}
+            detail={`${formatCount(row.spawns)} spawns in this window, none carried a token count.`}
           />
         ) : (
           <div className="flex items-center justify-end gap-2">
@@ -466,7 +467,7 @@ function ModelRow({ row, peak }: { row: UsageModelRow; peak: number }) {
                 style={{ width: `${(row.tokens / peak) * 100}%` }}
               />
             </span>
-            <span className="w-20 font-mono">{row.tokens.toLocaleString()}</span>
+            <span className="w-20 font-mono">{formatCount(row.tokens)}</span>
             {partial && (
               <span className="w-[86px] text-right text-[10.5px] text-faint-2">
                 {row.tokens_reported}/{row.spawns} reported
