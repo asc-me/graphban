@@ -771,7 +771,8 @@ def cmd_scan(args) -> int:
         return EXIT_REFUSED
     try:
         call = codemap.mcp_caller(Client(url, api_key=key), project)
-        counts = scan_mod.run_scan(start, args.sha, call, dry_run=args.dry_run, timeout=args.timeout)
+        counts = scan_mod.run_scan(start, args.sha, call, dry_run=args.dry_run, timeout=args.timeout,
+                                   project_named=bool(args.project))
     except codemap.MapError as exc:
         print(f"{PROG}: scan failed: {exc}", file=sys.stderr)
         return EXIT_REFUSED
