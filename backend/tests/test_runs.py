@@ -108,3 +108,22 @@ def test_unrecorded_fields_read_not_recorded_never_blank(db, proj, prd):
     d = runs_svc.run_dict(db, _runs(db, proj)[0])
     assert d["machine"] == "not recorded" and d["exit_reason"] == "not recorded"
     assert d["closed_at"] is None
+
+
+def test_drain_alert_does_not_close_another_supervisors_abandoned_run(client, db, proj, prd,
+                                                                      key):
+    """Bounce repro (lesson m_7d1286d89d): supervisor A's run is abandoned (its seat agent is
+    offline); supervisor B drains the same PRD. B's alert closes B's run only — A's still
+    reads `ended, no exit recorded`, never `drained`."""
+    seat_a = _mint(db, proj, prd, minter="GRPH-A1", wave="wave")
+    db.add(Agent(id="GRPH-A9", number=9, project_id=proj, enrolment_id=seat_a.id,
+                 last_seen_at=utcnow() - timedelta(days=1)))
+    db.commit()
+    seat_b = _mint(db, proj, prd, minter="GRPH-A2", wave="wave")
+    r = client.post("/api/fleet/drain-notices", headers={"X-API-Key": key},
+                    json={"prd": prd.id, "outcome": "drained"})
+    assert r.status_code == 200
+    by_id = {run.id: runs_svc.run_dict(db, run)["state"] for run in _runs(db, proj)}
+    assert by_id[seat_b.run_id] == "drained"
+    assert by_id[seat_a.run_id] == "ended, no exit recorded"
+    assert sorted(by_id.values()) == ["drained", "ended, no exit recorded"]

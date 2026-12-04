@@ -60,12 +60,17 @@ def close_from_alert(db: Session, *, project_id: str, prd_id: str, outcome: str,
                      text: str) -> list[Run]:
     """Close the PRD's open run from its drain alert: outcome = the alert's kind, exit reason
     = its text. A `stalled` run a later `drained` follows is updated, not left stalled.
-    Does not commit."""
+
+    An open run whose seat agents have all left presence already reads `ended, no exit
+    recorded`: it is an ABANDONED supervisor's run, not the one that sent this alert, so the
+    alert does not rewrite it (another supervisor draining the same PRD must not turn it into
+    `drained`). Does not commit."""
     if outcome not in CLOSING_OUTCOMES:
         return []
     base = select(Run).where(Run.project_id == project_id, Run.scope_kind == "prd",
                              Run.scope_id == prd_id)
-    runs = list(db.scalars(base.where(Run.closed_at.is_(None))))
+    runs = [r for r in db.scalars(base.where(Run.closed_at.is_(None)))
+            if state(db, r) != ENDED_NO_EXIT]
     if not runs:
         last = db.scalars(base.order_by(Run.started_at.desc())).first()
         if last is not None and last.outcome == "stalled":
