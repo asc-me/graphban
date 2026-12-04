@@ -276,7 +276,7 @@ describe("P28 Home", () => {
     expect(jump).toHaveTextContent("3 in progress");
     expect(jump).toHaveTextContent("9 waiting");
     expect(jump).toHaveTextContent("4 docs");
-    expect(jump).toHaveTextContent("2184 nodes"); // the counts read, the same integer as the sidebar (GRPH-2143)
+    expect(jump).toHaveTextContent("2,184 nodes"); // the counts read, the same integer as the sidebar (GRPH-2143)
     expect(jump).toHaveTextContent("5 to review");
     expect(jump).toHaveTextContent("6 published");
     expect(jump).toHaveTextContent("2 online");
