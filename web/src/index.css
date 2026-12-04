@@ -280,6 +280,8 @@ body::before {
   width: 0;
   transform: translateX(100%);
   border-color: transparent;
+  /* A 1px left border kept the closed rail 1px wide; translated, it overflowed (GRPH-2155). */
+  border-left-width: 0;
 }
 .gb-agent-rail[data-motion="instant"] {
   transition-duration: 0ms;

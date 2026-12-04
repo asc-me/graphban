@@ -775,7 +775,7 @@ export function FleetView() {
       )}
 
       <div className="min-h-0 flex-1 overflow-y-auto p-6">
-       <div className="max-w-[930px]" data-testid="fleet-content">
+       <div data-testid="fleet-content">
         {error && <p className="mb-3 text-[12px] text-red-400">{error}</p>}
 
         {confirming && (

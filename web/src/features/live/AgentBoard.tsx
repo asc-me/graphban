@@ -379,7 +379,7 @@ export function AgentBoard({
   projectId?: string;
 }) {
   return (
-    <div className="mx-auto mt-5 flex max-w-5xl flex-col gap-5" aria-label="Agent board">
+    <div className="mt-5 flex flex-col gap-5" aria-label="Agent board">
       {users.map((u) => (
         <UserBlock key={u.user_id ?? "unattributed"} user={u} board={board} projectId={projectId} />
       ))}

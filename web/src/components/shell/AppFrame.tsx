@@ -282,7 +282,9 @@ function FrameBody({ hosted }: { hosted: boolean }) {
           setupChip={setupChip}
         />
         <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
-        <div className="flex min-h-0 flex-1">
+        {/* The closed agent rail is translated off the right edge. This row clips it, so a
+            hidden rail adds no horizontal scroll to the page (GRPH-2155). */}
+        <div className="flex min-h-0 flex-1 overflow-hidden" data-testid="frame-row">
           <LeftNav hosted={hosted} />
           <main id="main-content" className="relative flex min-w-0 flex-1 flex-col">
             {/* The project bar belongs to the project plane. On the org plane there is no

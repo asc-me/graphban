@@ -1,6 +1,7 @@
 import * as React from "react";
 
 import { Button } from "@/components/ui/button";
+import { DismissButton } from "@/components/ui/dismiss-button";
 import { MachineState } from "@/features/settings/MachinesPanel";
 import { useProjectSetup, useSecureAddress } from "@/lib/queries";
 import { relTime } from "@/lib/relTime";
@@ -85,9 +86,7 @@ export function SetupStatusCard({ projectId }: { projectId: string }) {
       <section data-testid="setup-status-card" data-state="verified" className="mb-4 rounded-lg border border-line p-4">
         <p className="text-[13px] font-semibold text-accent">✓ Agent connection verified — {how}</p>
         {jobBlock}
-        {jobBlock ? (
-          <div className="mt-3"><Button variant="ghost" size="sm" onClick={dismiss}>Dismiss</Button></div>
-        ) : null}
+        <div className="mt-3"><DismissButton onClick={dismiss} /></div>
       </section>
     );
   }
@@ -128,7 +127,7 @@ export function SetupStatusCard({ projectId }: { projectId: string }) {
       <div className="mt-3 flex items-center gap-2">
         <Button variant="outline" size="sm" onClick={requestConnectStep}>Verify with a key instead</Button>
         <Link className="text-[12px] text-muted underline" to={settingsPath("account/machines")}>Machines</Link>
-        <Button variant="ghost" size="sm" onClick={dismiss}>Dismiss</Button>
+        <DismissButton onClick={dismiss} />
         <span className="text-[12px] text-muted">Hides this card. Settings → Machines keeps the list.</span>
       </div>
     </section>
@@ -232,7 +231,7 @@ export function SecureAddressNote() {
         {" · "}
         <Link className="underline" to={settingsPath("deployment/https")}>HTTPS settings</Link>
       </p>
-      <Button variant="ghost" size="sm" onClick={dismiss}>Dismiss</Button>
+      <DismissButton onClick={dismiss} />
     </section>
   );
 }
