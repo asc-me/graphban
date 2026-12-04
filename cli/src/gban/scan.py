@@ -298,7 +298,7 @@ def parse_semgrep(out: str, rc: int) -> list[dict]:
 class Scanner:
     id: str
     category: str
-    kind: str  # python | pydeps | pnpm | npm | yarn | php | js
+    kind: str  # python | pydeps | pnpm | npm | yarn | php | ruby | js
     argv: tuple[str, ...]
     binary: str
     ok_codes: tuple[int, ...]
@@ -342,6 +342,11 @@ SCANNERS = (
             "osv-scanner", (0, 1), parse_osv_scanner),
     Scanner("semgrep", "security", "php", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
             "semgrep", (0, ), parse_semgrep),
+    # Ruby (Gemfile.lock): osv-scanner reads the lockfile, nothing runs bundler (GRPH-2189).
+    Scanner("osv-scanner", "security", "ruby", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "ruby", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
+            "semgrep", (0, ), parse_semgrep),
     Scanner("vulture", "deadcode", "python", ("vulture", ".", "--min-confidence", "80"),
             "vulture", (0, 3), parse_vulture),
     Scanner("knip", "deadcode", "js", ("knip", "--reporter", "json"), "knip", (0, 1), parse_knip),
@@ -353,6 +358,7 @@ SCANNERS = (
     Scanner("complexity", "refactor", "jvm", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
     Scanner("complexity", "refactor", "rust", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
     Scanner("complexity", "refactor", "php", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "ruby", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
 )
 
 JVM_DEP_FILES = ("gradle.lockfile", "pom.xml")
@@ -385,6 +391,8 @@ def component_kinds(root: Path, path: str) -> set[str]:
         kinds.add("rust")
     if (comp / "composer.json").exists() or (comp / "composer.lock").exists():
         kinds.add("php")
+    if (comp / "Gemfile.lock").exists() or (comp / "Gemfile").exists():
+        kinds.add("ruby")
     return kinds
 
 
@@ -427,8 +435,10 @@ ECOSYSTEM_COVERAGE: dict[str, dict[str, frozenset[str]]] = {
     "rust": {"security": frozenset({"rust"}), "deadcode": frozenset(), "refactor": frozenset({"rust"})},
     # php: osv-scanner + semgrep + lizard; no dead-code tool, so deadcode stays an explicit gap.
     "php": {"security": frozenset({"php"}), "deadcode": frozenset(), "refactor": frozenset({"php"})},
+    # ruby: osv-scanner + semgrep + lizard; no dead-code tool, so deadcode stays an explicit gap.
+    "ruby": {"security": frozenset({"ruby"}), "deadcode": frozenset(), "refactor": frozenset({"ruby"})},
     **{eco: {"security": frozenset(), "deadcode": frozenset(), "refactor": frozenset()}
-       for eco in ("go", "ruby", "dotnet")},
+       for eco in ("go", "dotnet")},
 }
 
 GAP_PREFIX = "ecosystem-gap-"
@@ -549,6 +559,13 @@ def osv_lockfiles(comp: Path) -> list[Path]:
                     None)
         if lock is not None:
             files.append(lock)
+    if (comp / "Gemfile.lock").exists() or (comp / "Gemfile").exists():
+        for p in (comp, *comp.parents):
+            if (p / "Gemfile.lock").is_file():
+                files.append(p / "Gemfile.lock")
+                break
+            if (p / ".git").exists():
+                break
     return files
 
 

@@ -658,7 +658,6 @@ def test_go_component_with_one_py_file_is_not_clean_anywhere(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("marker,eco", [
-    ("Gemfile.lock", "ruby"),
     ("build.gradle", "java"), ("app.csproj", "dotnet"), ("go.mod", "go")])
 def test_each_uncovered_ecosystem_is_detected(tmp_path, marker, eco):
     root = _manifestless(tmp_path, [marker])
@@ -1292,3 +1291,73 @@ def test_php_osv_scanner_reads_composer_lock_and_never_runs_composer(monkeypatch
     argv = scan.resolve_argv(sc, PHP_FIXTURE)
     assert argv[argv.index("--lockfile") + 1] == str(PHP_FIXTURE / "composer.lock")
     assert "composer" not in argv
+
+
+def test_ruby_only_lacks_a_dead_code_scanner(tmp_path):
+    assert scan.uncovered(_manifestless(tmp_path, ["Gemfile.lock"]), "c") == {"deadcode": ["ruby"]}
+
+
+# --- GRPH-2189: Ruby scanners ----------------------------------------------------------------
+
+RUBY_FIXTURE = Path(__file__).parent / "fixtures" / "ruby"
+_RUBY_TOOLS = {"osv-scanner", "semgrep", "lizard"}
+
+
+def _ruby_scan(tmp_path, monkeypatch, installed, outputs, **kw):
+    import shutil
+    repo = tmp_path / "repo"
+    shutil.copytree(RUBY_FIXTURE, repo)
+    (repo / "osv-scanner.json").unlink()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init")
+    _installed(monkeypatch, installed)
+    srv = Server(paths=("./",))
+    scan.run_scan(repo, codemap.head(repo), srv, **kw) if kw else \
+        scan.run_scan(repo, codemap.head(repo), srv, run=_runner(outputs))
+    return srv
+
+
+def test_ruby_dry_run_plans_three_tools_and_names_dead_code_uncovered(tmp_path, monkeypatch, capsys):
+    _ruby_scan(tmp_path, monkeypatch, set(), {}, dry_run=True, out=print)
+    out = capsys.readouterr().out
+    for sid in ("osv-scanner", "semgrep", "complexity"):
+        assert f"\t{sid}\t" in out
+    assert "ecosystem-gap-deadcode" in out
+    assert "ecosystem-gap-security" not in out and "ecosystem-gap-refactor" not in out
+
+
+def test_ruby_osv_records_shared_finding_shape(tmp_path, monkeypatch):
+    out = (RUBY_FIXTURE / "osv-scanner.json").read_text()
+    srv = _ruby_scan(tmp_path, monkeypatch, _RUBY_TOOLS, {
+        "osv-scanner": (1, out, ""), "semgrep": (0, json.dumps({"results": [], "errors": []}), ""),
+        "lizard": (0, _LIZARD_LOW, "")})
+    (f,) = _by(srv)["osv-scanner"]["findings"]
+    assert f["advisory_id"] == "GHSA-fake-0000-rb01" and f["aliases"] == ["CVE-2099-0002"]
+    assert (f["package"], f["installed_version"], f["fixed_version"]) == ("json", "2.0.0", "2.0.1")
+    assert f["severity"] == "med" and f["tool"] == "osv-scanner"
+
+
+def test_ruby_unreachable_database_is_incomplete_for_dependencies_only(tmp_path, monkeypatch):
+    srv = _ruby_scan(tmp_path, monkeypatch, _RUBY_TOOLS, {
+        "osv-scanner": (127, "", "dial tcp: no such host"),
+        "semgrep": (0, json.dumps({"results": [], "errors": []}), ""), "lizard": (0, _LIZARD_LOW, "")})
+    by = _by(srv)
+    assert by["osv-scanner"]["result"] == "incomplete"
+    assert by["osv-scanner"]["note"] == "advisory database unreachable"
+    assert by["semgrep"]["result"] == "complete" and by["complexity"]["result"] == "complete"
+
+
+def test_ruby_semgrep_absent_is_tool_missing(tmp_path, monkeypatch):
+    srv = _ruby_scan(tmp_path, monkeypatch, _RUBY_TOOLS - {"semgrep"}, {
+        "osv-scanner": (0, '{"results": []}', ""), "lizard": (0, _LIZARD_LOW, "")})
+    by = _by(srv)
+    assert by["semgrep"]["result"] == "tool_missing" and not by["semgrep"].get("findings")
+
+
+def test_ruby_osv_scanner_reads_gemfile_lock_and_never_runs_bundler(monkeypatch):
+    _installed(monkeypatch, {"osv-scanner"})
+    sc = next(s for s in scan.SCANNERS if s.kind == "ruby" and s.id == "osv-scanner")
+    argv = scan.resolve_argv(sc, RUBY_FIXTURE)
+    assert argv[argv.index("--lockfile") + 1] == str(RUBY_FIXTURE / "Gemfile.lock")
+    assert "bundle" not in argv and "bundler" not in argv
