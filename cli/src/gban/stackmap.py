@@ -734,6 +734,8 @@ def packages_in(path: Path, text: str) -> list[tuple[str, int]]:
         return _packages_gemfile(text)
     if name == "composer.json":
         return _packages_composer(text)
+    if name.endswith(_DOTNET_PROJECTS):
+        return _dotnet_refs(text, "PackageReference")
     if name.startswith("requirements") and name.endswith(".txt"):
         return _packages_requirements(text)
     return []
@@ -924,12 +926,55 @@ def _is_named_manifest(path: Path) -> bool:
     and go.mod is when it declares a `module`. Neither needs a compose file or a Dockerfile.
     """
     name = path.name.lower()
-    if name in ("package.json", "cargo.toml"):
+    if name in ("package.json", "cargo.toml") or name.endswith(_DOTNET_PROJECTS):
         return True
     if name in ("pyproject.toml", "go.mod", "composer.json"):
         text = _read_text(path)
         return text is not None and _manifest_name(path, text) is not None
     return False
+
+
+#: .NET project files. Each is a component named by its file name (`Acme.Lib.csproj` is
+#: `Acme.Lib`), the name MSBuild gives the assembly and the package when nothing overrides it.
+_DOTNET_PROJECTS = (".csproj", ".fsproj", ".vbproj")
+_SLN_PROJECT = re.compile(r'^Project\("\{[^}]*\}"\)\s*=\s*"[^"]*"\s*,\s*"([^"]+)"', re.MULTILINE)
+_MSBUILD_REF = re.compile(
+    r"<(PackageReference|ProjectReference)\b[^>]*?\bInclude\s*=\s*\"([^\"]+)\"", re.IGNORECASE)
+
+
+def _dotnet_project_dir(include: str) -> str:
+    """The directory of a project path MSBuild wrote with `\\` separators."""
+    return include.strip().replace("\\", "/").rsplit("/", 1)[0] if "/" in include.replace(
+        "\\", "/") else "."
+
+
+def _dotnet_refs(text: str, tag: str) -> list[tuple[str, int]]:
+    out = []
+    for match in _MSBUILD_REF.finditer(text):
+        if match.group(1).lower() == tag.lower():
+            out.append((match.group(2), text.count("\n", 0, match.start()) + 1))
+    return out
+
+
+def _declare_sln(builder: _Builder, path: Path) -> None:
+    """Each project a .sln lists is a component, named by its project file."""
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    for match in _SLN_PROJECT.finditer(text):
+        target = match.group(1).replace("\\", "/")
+        if not target.lower().endswith(_DOTNET_PROJECTS):
+            continue
+        directory = _inside(builder.repo, path, _dotnet_project_dir(target))
+        if directory is None:
+            continue
+        if directory not in builder.by_dir:
+            name = target.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+            line = text.count("\n", 0, match.start()) + 1
+            builder.add_component(name, directory, name, _provenance(
+                _rel(path, builder.repo), "manifest", line))
+        builder.produced.add(_rel(path, builder.repo))
 
 
 def _gowork_uses(text: str) -> list[tuple[str, int]]:
@@ -1007,9 +1052,6 @@ _UNSUPPORTED_NAMES = {
     "build.sbt": "sbt build file: not parsed",
 }
 _UNSUPPORTED_SUFFIXES = {
-    ".csproj": ".NET project file: not parsed",
-    ".fsproj": ".NET project file: not parsed",
-    ".vbproj": ".NET project file: not parsed",
     ".tf": "Terraform: not parsed",
     ".tf.json": "Terraform: not parsed",
 }
@@ -1041,6 +1083,8 @@ def _unsupported_reason(path: Path) -> str | None:
 
 def _manifest_name(path: Path, text: str) -> str | None:
     name = path.name.lower()
+    if name.endswith(_DOTNET_PROJECTS):
+        return path.name.rsplit(".", 1)[0] or None
     try:
         if name == "go.mod":
             return _gomod_module(text)
@@ -1102,6 +1146,10 @@ def _internal_deps(path: Path, text: str) -> list[tuple[str, str, str, int]]:
         return _json_internal(text)
     if name == "cargo.toml":
         return _cargo_internal(text)
+    if name.endswith(_DOTNET_PROJECTS):
+        return [(inc.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0], "file",
+                 _dotnet_project_dir(inc), line)
+                for inc, line in _dotnet_refs(text, "ProjectReference")]
     return []
 
 
@@ -2186,6 +2234,7 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
         named: list[Path] = []
         manifests: list[Path] = []
         goworks: list[Path] = []
+        slns: list[Path] = []
         templates: list[Path] = []
         deploys: list[Path] = []
         sources: list[Path] = []
@@ -2210,6 +2259,9 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             elif _is_manifest(path):
                 builder.files_read.append(rel)
                 manifests.append(path)
+            elif path.name.lower().endswith(".sln"):
+                builder.files_read.append(rel)
+                slns.append(path)
             elif path.name.lower() == "go.work":
                 builder.files_read.append(rel)
                 goworks.append(path)
@@ -2233,6 +2285,8 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             _declare_manifest_component(builder, path)
         for path in goworks:
             _declare_gowork(builder, path)
+        for path in slns:
+            _declare_sln(builder, path)
         for path in dockerfiles:
             _walk_dockerfile(builder, path)
         for path in manifests:
