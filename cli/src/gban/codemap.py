@@ -13,6 +13,8 @@ what HEAD tracks and posts every non-binary file as a node, stamped `revision=HE
 - Edges: Python absolute imports mapped through the package roots and relative imports through
   the importing file's package; TS/JS relative imports, tsconfig/jsconfig `baseUrl` + `paths`
   aliases (`extends` followed one level) and package.json `imports` `#` aliases (GRPH-2172).
+- Rust: `mod x;` declarations and `use crate/self/super::` paths resolve to files of the crate
+  (nearest Cargo.toml's src/); any other `use` is external (GRPH-2203).
 - An import that is neither a bare external package nor resolved is counted per file in
   `unresolved` ({path: count}), so a consumer can see where the map is partial.
 - A file over MAX_BYTES (1 MB, the stack map's cap) is never read: it is recorded as a node
@@ -52,7 +54,7 @@ BINARY_SUFFIXES = {
 _LANG = {".py": "python", ".ts": "ts", ".tsx": "ts", ".js": "js", ".jsx": "js",
          ".md": "markdown", ".json": "json", ".toml": "toml", ".yml": "yaml",
          ".yaml": "yaml", ".sh": "shell", ".css": "css", ".html": "html", ".sql": "sql"}
-_LANG.update({".mjs": "js", ".cjs": "js", ".mts": "ts", ".cts": "ts"})
+_LANG.update({".mjs": "js", ".cjs": "js", ".mts": "ts", ".cts": "ts", ".rs": "rust"})
 # Every quoted specifier of an import/export-from, side-effect import, dynamic import() or
 # require(). Bare package names are matched too: they are classified, not dropped (GRPH-2172).
 _TS_IMPORT = re.compile(
@@ -491,12 +493,123 @@ def ts_edges(path: str, text: str, known: set[str], resolver: TsResolver | None 
     return ts_imports(path, text, resolver or TsResolver(known, {}))[0]
 
 
+# --- Rust (GRPH-2203): `mod x;` declarations and `use crate/self/super::...` paths -----------
+
+_RS_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
+_RS_MOD = re.compile(r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+([A-Za-z_]\w*)[ \t]*;", re.M)
+_RS_USE = re.compile(r"(?:^|[;{}\n])[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?use[ \t]+([^;]+);")
+_RS_ROOTS = ("lib.rs", "main.rs", "mod.rs")
+
+
+def _rs_expand(tree: str) -> list[list[str]]:
+    """A `use` tree (`crate::a::{b, c::d}`) -> its flat paths, as segment lists."""
+    tree = "".join(tree.split())
+    depth, brace = 0, -1
+    for i, ch in enumerate(tree):
+        if ch == "{" and depth == 0:
+            brace = i
+        depth += (ch == "{") - (ch == "}")
+    if brace < 0:
+        return [[s for s in tree.split("::") if s]]
+    prefix = [s for s in tree[:brace].split("::") if s]
+    inner, parts, depth, cur = tree[brace + 1:tree.rindex("}")], [], 0, ""
+    for ch in inner:
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+            continue
+        depth += (ch == "{") - (ch == "}")
+        cur += ch
+    parts.append(cur)
+    out: list[list[str]] = []
+    for part in parts:
+        if part:
+            out += [prefix + p for p in _rs_expand(part)]
+    return out
+
+
+def _rs_module_dir(path: str) -> str:
+    d, name = posixpath.dirname(path), posixpath.basename(path)
+    return d if name in _RS_ROOTS else posixpath.join(d, name[:-3])
+
+
+def _rs_module_file(d: str, seg: str, known: set[str]) -> str | None:
+    base = posixpath.join(d, seg)
+    for cand in (base + ".rs", base + "/mod.rs"):
+        if cand in known:
+            return cand
+    return None
+
+
+def _rs_crate_src(path: str, known: set[str]) -> str | None:
+    d = posixpath.dirname(path)
+    while True:
+        if (posixpath.join(d, "Cargo.toml") if d else "Cargo.toml") in known:
+            return posixpath.join(d, "src")
+        if not d:
+            return None
+        d = posixpath.dirname(d)
+
+
+def _rs_dir_file(d: str, known: set[str]) -> str | None:
+    """The file that is the module whose directory is `d` (its mod.rs, crate root or `d`.rs)."""
+    for cand in (posixpath.join(d, n) for n in _RS_ROOTS):
+        if cand in known:
+            return cand
+    return d + ".rs" if d + ".rs" in known else None
+
+
+def rust_imports(path: str, text: str, known: set[str]) -> tuple[set[str], int]:
+    """(import targets, count of unresolved `mod x;` declarations). A `use` of anything but
+    crate/self/super (std, an external crate) is external: no edge, never counted."""
+    text = _RS_COMMENT.sub("", text)
+    found: set[str] = set()
+    unresolved = 0
+    here = _rs_module_dir(path)
+    for m in _RS_MOD.finditer(text):
+        # `mod x;` in a/mod.rs, lib.rs or main.rs lives beside it; in a/b.rs under a/b/.
+        hit = _rs_module_file(here, m.group(1), known)
+        if hit:
+            found.add(hit)
+        else:
+            unresolved += 1
+    src = _rs_crate_src(path, known)
+    for m in _RS_USE.finditer(text):
+        for segs in _rs_expand(m.group(1)):
+            if not segs or segs[0] not in ("crate", "self", "super"):
+                continue
+            head, rest = segs[0], segs[1:]
+            if head == "crate":
+                if src is None:
+                    continue
+                d, last = src, _rs_dir_file(src, known)
+            elif head == "self":
+                d, last = here, path
+            else:
+                d = here
+                while rest and rest[0] == "super":  # chained `super::super::`
+                    d, rest = posixpath.dirname(d), rest[1:]
+                d = posixpath.dirname(d) if head == "super" else d
+                last = _rs_dir_file(d, known)
+            for seg in rest:
+                hit = _rs_module_file(d, seg, known)
+                if not hit:
+                    break
+                last, d = hit, posixpath.join(d, seg)
+            if last:
+                found.add(last)
+    found.discard(path)
+    return found, unresolved
+
+
 def file_imports(path: str, text: str, roots: dict[str, str], known: set[str],
                  resolver: TsResolver) -> tuple[set[str], int]:
     """(import targets, unresolved count) for one file; ((), 0) for a file not parsed."""
     suffix = posixpath.splitext(path)[1].lower()
     if suffix == ".py":
         return python_imports(path, text, roots, known)
+    if suffix == ".rs":
+        return rust_imports(path, text, known)
     if suffix in _TS_SUFFIXES:
         return ts_imports(path, text, resolver)
     return set(), 0

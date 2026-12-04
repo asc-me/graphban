@@ -329,3 +329,38 @@ def test_since_plan_resolves_aliases_and_counts_unresolved(tmp_path):
     planned = codemap.plan_since(repo, pinned, codemap.head(repo), {})
     assert {"src": "web/src/app.ts", "dst": "web/src/lib/x.ts", "type": "imports"} in planned["edges"]
     assert planned["unresolved"] == {"web/src/app.ts": 1}
+
+
+# --- GRPH-2203: Rust `mod` declarations and `use crate/self/super` paths --------------------
+
+_RUST_FIXTURE = Path(__file__).parent / "fixtures" / "rust"
+
+
+def _rust_repo(tmp_path: Path) -> Path:
+    files = {str(p.relative_to(_RUST_FIXTURE)): p.read_text()
+             for p in _RUST_FIXTURE.rglob("*") if p.is_file()}
+    return _commit(tmp_path, files)
+
+
+def test_rust_fixture_produces_exactly_the_in_repo_edges(tmp_path):
+    built = codemap.build(_rust_repo(tmp_path))
+    assert _edges(built) == {
+        ("src/main.rs", "src/config.rs"), ("src/main.rs", "src/net/mod.rs"),
+        ("src/main.rs", "src/util/mod.rs"),
+        ("src/config.rs", "src/util/strings.rs"), ("src/config.rs", "src/util/math.rs"),
+        ("src/net/mod.rs", "src/net/client.rs"), ("src/net/mod.rs", "src/config.rs"),
+        ("src/net/client.rs", "src/net/client/helpers.rs"), ("src/net/client.rs", "src/net/mod.rs"),
+        ("src/util/mod.rs", "src/util/strings.rs"), ("src/util/mod.rs", "src/util/math.rs"),
+    }
+    assert built["unresolved"] == {}  # serde, std, tokio: external, no edge and no error
+
+
+def test_rust_files_are_tagged_with_their_language(tmp_path):
+    built = codemap.build(_rust_repo(tmp_path))
+    assert codemap.node_for("src/main.rs", built["texts"]["src/main.rs"], False)["lang"] == "rust"
+
+
+def test_rust_missing_mod_file_is_counted_unresolved(tmp_path):
+    repo = _commit(tmp_path, {"Cargo.toml": "[package]\n", "src/lib.rs": "mod ghost;\nuse rand::Rng;\n"})
+    built = codemap.build(repo)
+    assert built["edges"] == [] and built["unresolved"] == {"src/lib.rs": 1}
