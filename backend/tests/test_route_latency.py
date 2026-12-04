@@ -1,0 +1,355 @@
+"""GRPH-2212 — the six reads the 2026-12-04 re-walk timed at 7–16 s each.
+
+Time-to-first-byte on the box (about 2,090 items): `/api/links` 15.8 s, `/api/memory/queues`
+14.1 s, `/api/memory/stale` 12.5 s, `/api/memory/candidates/scored` 9.9 s,
+`/api/memory/lessons` 8.6 s, `/api/projects/{id}/triage` 6.8 s.
+
+Two assertions per route, on a fixture the size the box was measured at (2,000 items, 2,000
+shards, 1,000 links):
+
+- **Under 2 s of the server's own time.** The acceptance bar, and a ceiling the pre-change
+  code is many times above. Measured as the CPU time the test process spends answering
+  (`time.process_time`: the app runs in this process, on a TestClient thread), not as wall
+  clock. On the shared CI hosts (up to six jobs at once, each with four xdist workers and its
+  own Postgres) the wall clock of the same call read 3–25 s while it was 0.1–0.6 s here: what
+  it measured was the host, not the route (AGENTS.md: a load-sensitive red is a test defect;
+  the fix asserts a cost, never a bigger budget or a retry). The database's side of the cost
+  is the next bullet's statement count, which no load can move.
+- **Statement count flat in the data.** The same call on a fixture a quarter the size runs the
+  same number of statements (within a small constant for rows whose presence changes which
+  branch runs). A per-row lookup is what made these slow, and a count is the load-insensitive
+  way to say it cannot come back (AGENTS.md: a wall-clock budget alone is a test defect).
+"""
+from __future__ import annotations
+
+import ast
+import random
+import time
+from collections import Counter
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+from sqlalchemy import event
+
+N_ITEMS, N_SHARDS, N_LINKS, N_REQUESTS, N_NODES = 2000, 2000, 1000, 100, 1500
+#: The acceptance bar. Measured on the change itself: each route answers in a fraction of it.
+BUDGET_S = 2.0
+
+_WORDS = ("cache migration router fixture lease review token schema index vector shard "
+          "triage collision blocker sweep pool session payload embed judge stale wave seat "
+          "credential branch commit render badge queue lesson outcome cluster").split()
+
+
+class _Count:
+    """Statements the engine runs — the counter `tests/test_query_counts.py` uses."""
+
+    def __init__(self, engine):
+        self.engine, self.n, self.sql = engine, 0, []
+
+    def _hit(self, conn, cursor, statement, *a, **k):
+        self.n += 1
+        self.sql.append(" ".join(statement.split())[:110])
+
+    def __enter__(self):
+        event.listen(self.engine, "before_cursor_execute", self._hit)
+        return self
+
+    def __exit__(self, *exc):
+        event.remove(self.engine, "before_cursor_execute", self._hit)
+
+
+def _text(rng: random.Random, n: int = 14) -> str:
+    return " ".join(rng.choice(_WORDS) for _ in range(n))
+
+
+def seed(project: str, *, items: int, shards: int, links: int, requests: int, nodes: int,
+         seed_: int = 7) -> None:
+    """Rows in the shapes the slow routes read, inserted in bulk (the services would take
+    minutes at this size, and the cost under test is the READ)."""
+    from app.db import SessionLocal
+    from app.models import CodeNode, Item, Link, MemoryShard, Request
+    from app.providers import get_embedder
+    from app.services.items import STATUSES
+    from app.models import utcnow
+
+    rng = random.Random(seed_)
+    now = utcnow()
+    texts = [_text(rng) for _ in range(shards)]
+    vecs = get_embedder().embed_many(texts)  # before the session: the span write commits
+    paths = [f"backend/app/{rng.choice(_WORDS)}/{rng.choice(_WORDS)}.py" for _ in range(nodes)]
+    db = SessionLocal()
+    try:
+        for i, path in enumerate(dict.fromkeys(paths)):
+            db.add(CodeNode(id=f"cn_{project}_{i}", project_id=project, path=path,
+                            content_hash=f"sha256:{i}"))
+        item_ids = []
+        statuses = [s for s in STATUSES]
+        for i in range(items):
+            iid = f"{project}-I{i}"
+            item_ids.append(iid)
+            st = statuses[i % len(statuses)]
+            db.add(Item(
+                id=iid, project_id=project, number=10_000 + i, title=_text(rng, 6),
+                description=_text(rng, 30), status=st, tags=[rng.choice(_WORDS)],
+                # Most at a node the graph has, some at one it does not (`gone`).
+                touchpoints=[rng.choice(paths) if i % 5 else
+                             f"backend/app/{rng.choice(_WORDS)}/{rng.choice(_WORDS)}.py"],
+                blocker="waiting on a person" if st == "blocked" and i % 2 else "",
+            ))
+        db.flush()
+        for i in range(links):
+            a, b = rng.sample(item_ids, 2)
+            db.add(Link(project_id=project, a=a, b=b,
+                        type=("dependency", "code", "semantic")[i % 3], reason=_text(rng, 5)))
+        for i, (t, v) in enumerate(zip(texts, vecs)):
+            status = "candidate" if i % 3 == 0 else "published"
+            db.add(MemoryShard(
+                id=f"{project}-S{i}", project_id=project, text=t, embedding=v,
+                status=status, origin=f"agent:{project}-A{i % 40}",
+                item_id=item_ids[i % len(item_ids)] if items and i % 2 else None,
+                scope="item" if i % 2 else "global", source="add_memory",
+                created_at=now - timedelta(days=(i % 200)),
+                # Half carry a publish-time baseline, so `changed` is computed, not skipped.
+                cited_code_hashes={paths[i % len(paths)]: "sha256:old"} if i % 4 == 1 else None,
+            ))
+        for i in range(requests):
+            db.add(Request(id=f"{project}-R{i}", project_id=project, number=10_000 + i,
+                           type="bug", title=_text(rng, 6), detail=_text(rng, 20),
+                           status="new"))
+        db.commit()
+    finally:
+        db.close()
+
+
+ROUTES = {
+    "links": "/api/links?project_id={p}",
+    "memory_queues": "/api/memory/queues?project_id={p}",
+    "memory_stale": "/api/memory/stale?project_id={p}",
+    "memory_scored": "/api/memory/candidates/scored?project_id={p}",
+    "memory_lessons": "/api/memory/lessons?project_id={p}",
+    "triage": "/api/projects/{p}/triage",
+}
+
+
+def _project(client, auth, name: str) -> str:
+    return client.post("/api/projects", json={"name": name}, headers=auth).json()["id"]
+
+
+def _call(client, auth, url: str):
+    from app.db import engine
+
+    with _Count(engine) as count:
+        t0 = time.process_time()
+        r = client.get(url, headers=auth)
+        cpu = time.process_time() - t0
+    assert r.status_code == 200, r.text
+    return r.json(), count, cpu
+
+
+def _population(route: str, body) -> int:
+    """How many rows the read returned — so a flat count is flat over a full page, not an
+    empty one (an empty page is flat for free)."""
+    if route == "memory_queues":
+        return sum(q["count"] or 0 for q in body.values())
+    if route == "memory_lessons":
+        return body["total"]
+    if route == "triage":
+        return len(body["rows"])
+    return len(body)
+
+
+@pytest.mark.parametrize("route", sorted(ROUTES))
+def test_the_read_is_bounded_and_answers_inside_the_budget(client, auth, route):
+    small = _project(client, auth, "Latency small")
+    big = _project(client, auth, "Latency big")
+    q = 4
+    seed(small, items=N_ITEMS // q, shards=N_SHARDS // q, links=N_LINKS // q,
+         requests=N_REQUESTS // q, nodes=N_NODES // q)
+    seed(big, items=N_ITEMS, shards=N_SHARDS, links=N_LINKS, requests=N_REQUESTS,
+         nodes=N_NODES, seed_=11)
+
+    little, few, _ = _call(client, auth, ROUTES[route].format(p=small))
+    body, many, cpu = _call(client, auth, ROUTES[route].format(p=big))
+
+    assert _population(route, body) > _population(route, little) > 0, route
+    # Flat in the data: four times the rows cost no more statements. Before GRPH-2212 these
+    # were 5,004 (links), 2,365 (queues), 3,285 (stale), 173 (scored) and 1,347 (lessons) on
+    # the big project — a statement or more per row.
+    assert many.n <= few.n + 2, (route, few.n, many.n, Counter(many.sql) - Counter(few.sql))
+    assert cpu < BUDGET_S, (route, round(cpu, 2))
+
+
+def test_triage_asks_the_pair_test_only_of_pairs_that_can_relate(client, auth, monkeypatch):
+    """Triage was CPU, not statements: 28 of them, and the collision partition asking the pair
+    test of every pair of open items. Counted rather than timed, so a loaded runner cannot
+    pass or fail it — measured on this fixture, 378,324 pair tests before GRPH-2212 and 443
+    after, so the bound below (one per item) sits far from both."""
+    from app.services import collision
+
+    asked = {"n": 0}
+    real = collision._reasons
+
+    def counted(a, b):
+        asked["n"] += 1
+        return real(a, b)
+
+    monkeypatch.setattr(collision, "_reasons", counted)
+    big = _project(client, auth, "Latency triage")
+    seed(big, items=N_ITEMS, shards=0, links=N_LINKS, requests=N_REQUESTS, nodes=N_NODES)
+    body, _, _ = _call(client, auth, ROUTES["triage"].format(p=big))
+    collisions = [r for r in body["rows"] if r.get("kind") == "collision"]
+    assert collisions, "no collision rows: the partition found nothing to cluster"
+    assert 0 < asked["n"] < N_ITEMS, asked["n"]
+
+
+_AREAS = [
+    "backend/app/services/fleet.py", "backend/app/services/items.py", "backend/app/services",
+    "backend/app/services/", "backend/app/services/*", "backend/app/services/*.py",
+    "backend/app/services/fl*.py", "backend/app/routers/memory.py", "backend/app/routers",
+    "backend/tests/*", "backend/tests/test_items.py", "backend/tests/conftest.py",
+    "backend/tests/test_prd*.py", "backend/tests/test_prd_links.py", "backend/tests/**",
+    "backend/alembic/versions/0249_x.py", "backend/alembic/versions/0250_y.py",
+    "backend/alembic/versions", "web/src/views/Home.tsx", "web/src/views/Links.tsx",
+    "web/src/views", "web/src/views/?ome.tsx", "Makefile", "docs", " backend/app/services ",
+    "backend/app/services/fleet.py::claim", "", "web/src/lib/api.ts", "infra/deploy/",
+]
+
+
+def _brute_partition(ids, areas, predicted, hards):
+    """`_partition` asking the pair test of EVERY pair — the loop GRPH-2212 replaced."""
+    from app.services import collision
+
+    real = collision._candidate_partners
+    collision._candidate_partners = lambda ids_, keys, h: (lambda i: range(i + 1, len(ids_)))
+    try:
+        return collision._partition(ids, areas, predicted, hards)
+    finally:
+        collision._candidate_partners = real
+
+
+@pytest.mark.parametrize("hards", [None, ("backend/alembic/versions",), ("web/src", "docs/**")])
+@pytest.mark.parametrize("trial", range(25))
+def test_the_indexed_partition_is_the_pairwise_one(trial, hards):
+    """Skipping pairs is only a speed-up if every skipped pair was a "no": same clusters, same
+    merges in the same order, same `because` per cluster, over touchpoints that exercise each
+    branch of `why_match` and the exclusive-prefix rule."""
+    from app.services import collision
+
+    rng = random.Random(trial)
+    ids = [f"I{n}" for n in range(rng.randint(2, 60))]
+    areas = {i: rng.sample(_AREAS, rng.randint(0, 3)) for i in ids}
+    predicted = {i: rng.random() < 0.2 for i in ids}
+
+    got = collision._partition(ids, areas, predicted, hards)
+    want = _brute_partition(ids, areas, predicted, hards)
+    assert got == want
+    # `because` is each merge whose items sit in the cluster, as the per-cluster scan had it.
+    merges = [m for c in want for m in c["because"]]
+    for c in got:
+        assert c["because"] == [m for m in merges if set(m["items"]) <= set(c["items"])]
+
+
+def test_similarity_products_stay_out_of_blas():
+    """The per-row cosine products in memory scoring and in duplicate detection are not
+    `@`. On Linux numpy's OpenBLAS runs each matrix-vector product across every core: CI
+    read 18–102 s of CPU for lessons/queues/scored with the route's own work at 0.1–0.3 s,
+    because ~2,000 small products per call each woke and spun a thread per core beside the
+    other jobs on the host. A test that calls BLAS cannot see that on macOS (Accelerate), so
+    this asserts the products go through `unit_sims` and that it is the same answer."""
+    import numpy as np
+
+    from app.services import duplicates, memory
+
+    rng = np.random.default_rng(3)
+    mat, q = rng.standard_normal((50, 384)), rng.standard_normal(384)
+    assert np.allclose(memory.unit_sims(mat, q), mat @ q, rtol=0, atol=1e-12)
+    for mod in (memory, duplicates):
+        tree = ast.parse(Path(mod.__file__).read_text())
+        matmuls = [n.lineno for n in ast.walk(tree)
+                   if isinstance(n, (ast.BinOp, ast.AugAssign)) and isinstance(n.op, ast.MatMult)]
+        assert not matmuls, (mod.__name__, matmuls)
+
+
+def _plain_duplicates(db, requests, *, project_id, threshold):
+    """`find_duplicates_many` with the sieve passing every candidate through."""
+    from app.services import duplicates
+
+    real = duplicates._Sieve.near
+    duplicates._Sieve.near = lambda self, qv, na, t: self.normed
+    try:
+        return duplicates.find_duplicates_many(db, requests, project_id=project_id,
+                                               threshold=threshold)
+    finally:
+        duplicates._Sieve.near = real
+
+
+@pytest.mark.parametrize("threshold", [0.0, 0.3, 0.55, 0.7])
+def test_the_sieved_duplicates_are_the_plain_ones(client, auth, threshold):
+    """Same hits, same floats, same order with the numpy sieve as without it — and the
+    sieve hands the exact score only a fraction of the corpus at the default threshold."""
+    from app.db import SessionLocal
+    from app.models import Request
+    from app.services import duplicates
+    from sqlalchemy import select
+
+    p = _project(client, auth, f"Dup sieve {threshold}")
+    seed(p, items=400, shards=0, links=0, requests=40, nodes=50)
+    db = SessionLocal()
+    try:
+        reqs = db.scalars(select(Request).where(Request.project_id == p)).all()
+        passed = {"n": 0}
+        real = duplicates._Sieve.near
+
+        def counted(self, qv, na, t):
+            got = real(self, qv, na, t)
+            passed["n"] += len(got)
+            return got
+
+        duplicates._Sieve.near = counted
+        try:
+            got = duplicates.find_duplicates_many(db, reqs, project_id=p, threshold=threshold)
+        finally:
+            duplicates._Sieve.near = real
+        want = _plain_duplicates(db, reqs, project_id=p, threshold=threshold)
+    finally:
+        db.close()
+    assert got == want
+    assert any(want.values()), "no hits: the equivalence is vacuous"
+    if threshold == duplicates.DEFAULT_THRESHOLD:
+        assert passed["n"] < len(reqs) * 440 // 4, passed["n"]
+
+
+def test_lessons_scans_clusters_only_for_the_rows_it_returns(client, auth, monkeypatch):
+    """The lessons read's remaining cost was a cosine scan of the sibling pool per lesson
+    (1,333 per call on this fixture, 2.3 s of CPU on a CI runner) to fill eligibility and
+    transferability on rows the page then dropped. Counted, not timed: a page scans its own
+    rows, and only the eligibility filter, which reads every row's cluster, scans them all."""
+    from app.services import memory
+
+    scans = {"n": 0}
+    real = memory.published_cluster
+
+    def counted(*a, **k):
+        scans["n"] += 1
+        return real(*a, **k)
+
+    monkeypatch.setattr(memory, "published_cluster", counted)
+    big = _project(client, auth, "Latency lessons")
+    seed(big, items=400, shards=400, links=0, requests=0, nodes=100)
+    url = ROUTES["memory_lessons"].format(p=big)
+
+    body, _, _ = _call(client, auth, url + "&limit=20&offset=5")
+    assert body["total"] > 25 and len(body["results"]) == 20
+    assert scans["n"] == 20, scans["n"]
+
+    whole, _, _ = _call(client, auth, url + "&limit=0")
+    assert [r["id"] for r in whole["results"][5:25]] == [r["id"] for r in body["results"]]
+    assert whole["results"][5:25] == body["results"]
+
+    scans["n"] = 0
+    state = whole["results"][0]["eligibility"]["state"]
+    filtered, _, _ = _call(client, auth, url + f"&eligibility={state}&limit=0")
+    assert scans["n"] == whole["total"], scans["n"]
+    assert filtered["results"] == [r for r in whole["results"]
+                                   if r["eligibility"]["state"] == state]
