@@ -331,6 +331,78 @@ def test_since_plan_resolves_aliases_and_counts_unresolved(tmp_path):
     assert planned["unresolved"] == {"web/src/app.ts": 1}
 
 
+def _go_repo(tmp_path: Path) -> Path:
+    import shutil
+    src = Path(__file__).parent / "fixtures" / "go"
+    dst = tmp_path / "go"
+    shutil.copytree(src, dst)
+    _git(dst, "init", "-b", "main")
+    _git(dst, "config", "core.autocrlf", "false")
+    _git(dst, "add", "-A")
+    _git(dst, "commit", "-m", "init")
+    return dst
+
+
+def test_go_edges_through_go_mod_and_language_tag(tmp_path):
+    graph = FakeGraph()
+    repo = _go_repo(tmp_path)
+    _run(repo, graph)
+    expected = {
+        ("cmd/app/main.go", "internal/util/util.go", "imports"),
+        ("cmd/app/main.go", "internal/util/name.go", "imports"),
+        ("cmd/app/main.go", "pkg/greet/greet.go", "imports"),
+        ("pkg/greet/greet.go", "internal/util/util.go", "imports"),
+        ("pkg/greet/greet.go", "internal/util/name.go", "imports"),
+    }
+    assert graph.edges == expected
+    for p in ("cmd/app/main.go", "internal/util/util.go", "pkg/greet/greet.go"):
+        assert graph.nodes[p]["lang"] == "go"
+    # the in-module import of a package that does not exist is counted; stdlib/uuid are not
+    assert codemap.build(repo)["unresolved"] == {"cmd/app/main.go": 1}
+
+
+def test_go_since_plan_resolves_changed_files_through_go_mod(tmp_path):
+    # `gban code map --since` reads only the changed files plus go.mod; edges must still reach
+    # the unchanged package files it never read.
+    repo = _go_repo(tmp_path)
+    pinned = codemap.head(repo)
+    (repo / "pkg/greet/extra.go").write_bytes(
+        b'package greet\n\nimport (\n\t"example.com/demo/internal/util"\n'
+        b'\t"example.com/demo/pkg/gone"\n\t"golang.org/x/text"\n)\n')
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "extra")
+    planned = codemap.plan_since(repo, pinned, codemap.head(repo), {})
+    assert {(e["src"], e["dst"]) for e in planned["edges"]} == {
+        ("pkg/greet/extra.go", "internal/util/util.go"),
+        ("pkg/greet/extra.go", "internal/util/name.go"),
+    }
+    assert planned["unresolved"] == {"pkg/greet/extra.go": 1}  # pkg/gone; x/text is external
+    assert planned["nodes"][0]["path"] == "pkg/greet/extra.go"
+    assert planned["nodes"][0]["lang"] == "go"
+
+
+def test_go_package_index_is_built_once_per_map(tmp_path, monkeypatch):
+    # Resolving each import by scanning every known path is quadratic in repo size (bounced
+    # GRPH-2202): the {dir: files} index is built once per build/plan_since, never per import.
+    files = {"go.mod": "module example.com/big\n"}
+    for i in range(40):
+        imports = "".join(f'\t"example.com/big/p{j}"\n' for j in range(40) if j != i)
+        files[f"p{i}/a.go"] = f"package p{i}\n\nimport (\n{imports})\n"
+        files[f"p{i}/b.go"] = f"package p{i}\n"
+    repo = _commit(tmp_path, files)
+    calls = []
+    real = codemap.go_packages
+    monkeypatch.setattr(codemap, "go_packages", lambda known: calls.append(1) or real(known))
+    built = codemap.build(repo)
+    assert len(calls) == 1
+    assert len(built["edges"]) == 40 * 39 * 2 and built["unresolved"] == {}
+    calls.clear()
+    planned = codemap.plan_since(repo, codemap.head(repo), codemap.head(repo), {},
+                                 changes=[("M", f"p{i}/a.go", None) for i in range(40)])
+    assert len(calls) == 1
+    assert len(planned["edges"]) == 40 * 39 * 2
+
+
 # --- GRPH-2203: Rust `mod` declarations and `use crate/self/super` paths --------------------
 
 _RUST_FIXTURE = Path(__file__).parent / "fixtures" / "rust"
