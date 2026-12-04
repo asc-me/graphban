@@ -7,6 +7,7 @@ import { AssistantPanel } from "@/features/assistant/AssistantPanel";
 import { useHideDocsTrigger } from "@/features/docs/DocsReader";
 import { LinkedCode } from "@/features/code/LinkedCode";
 import { useProjectCtx } from "@/features/ProjectContext";
+import { Markdown } from "@/lib/markdown";
 import { CHECK_COLOR, PR_STATE_COLOR } from "@/lib/meta";
 import { useItem, useItems, useLinks, useShards, useUpdateItem } from "@/lib/queries";
 import type { Fidelity, Item, Reach, Status } from "@/lib/types";
@@ -226,9 +227,13 @@ export function ItemDetailPanel({
           <TargetActivity projectId={activeId} targetType="item" targetId={item.id} />
 
           <Section label="Description">
-            <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-fg-2">
-              {detail ? detail.description || "No description." : "Loading…"}
-            </p>
+            {detail?.description ? (
+              <div data-testid="item-description">
+                <Markdown source={detail.description} />
+              </div>
+            ) : (
+              <p className="text-[13px] leading-relaxed text-fg-2">{detail ? "No description." : "Loading…"}</p>
+            )}
           </Section>
 
           {(item.touchpoints?.length > 0 || item.claimed_by) && (

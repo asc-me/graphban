@@ -17,6 +17,7 @@ import { PresenceStrip } from "./PresenceStrip";
 import { RoleCounts } from "./RoleCounts";
 import { TicketLanes } from "./TicketLanes";
 import { buildTicketLanes, computeKpis, flattenAgents } from "./liveUtils";
+import { formatCount } from "@/lib/format";
 
 /**
  * Observe Live (PRD-47 S11): presence strip, planner desk, ticket lanes, and a stream
@@ -113,7 +114,7 @@ export function LiveView() {
           role="status"
           className="flex-none border-b border-st-review/30 bg-st-review/[0.06] px-5 py-2 font-mono text-small text-st-review"
         >
-          Showing {payloadAgents} of {board.total_agents} agents
+          Showing {formatCount(payloadAgents)} of {formatCount(board.total_agents)} agents
         </div>
       )}
 

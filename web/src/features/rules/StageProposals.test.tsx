@@ -9,7 +9,7 @@ import type { CustomRule, RuleProposal } from "@/lib/types";
 
 import { StageProposals } from "./StageProposals";
 
-vi.mock("@/lib/api", () => ({ api: { ruleProposals: vi.fn(), customRules: vi.fn(), events: vi.fn() } }));
+vi.mock("@/lib/api", () => ({ api: { ruleProposals: vi.fn(), customRules: vi.fn(), events: vi.fn(), ruleGuidance: vi.fn() } }));
 vi.mock("@/features/ProjectContext", () => ({
   useProjectCtx: () => ({ activeId: "core", active: { id: "core" }, projects: [], setActiveId: () => {} }),
 }));
@@ -39,6 +39,7 @@ function view(onReview = vi.fn()) {
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(api.customRules).mockResolvedValue([]);
+  vi.mocked(api.ruleGuidance).mockResolvedValue([]);
   vi.mocked(api.ruleProposals).mockResolvedValue([prop({ id: 1 }), prop({ id: 2 })]);
   vi.mocked(api.events).mockResolvedValue({ results: [], total: 0 } as never);
 });
@@ -51,6 +52,21 @@ describe("StageProposals", () => {
     expect(screen.queryByRole("checkbox")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Review in proposals" }));
     expect(onReview).toHaveBeenCalledWith("plan");
+  });
+
+  it("lists the stage's open guidance with its rule proposals and counts it (GRPH-2137)", async () => {
+    vi.mocked(api.ruleGuidance).mockResolvedValue([
+      { id: 3, project_id: "core", kind: "guidance", stage: "Plan", label: "Small slices", text: "Cut plans into small slices",
+        citations: [], proposer: "agent-7", proposer_kind: "agent", status: "open", created_at: "2026-01-01T00:00:00Z" },
+      { id: 4, project_id: "core", kind: "guidance", stage: "Merge", label: "Elsewhere", text: "Another stage",
+        citations: [], proposer: "agent-7", proposer_kind: "agent", status: "open", created_at: "2026-01-01T00:00:00Z" },
+    ]);
+    view();
+    expect(await screen.findByTestId("stage-guidance-3")).toHaveTextContent("Guidance");
+    expect(screen.getByTestId("stage-guidance-3")).toHaveTextContent("Cut plans into small slices");
+    expect(screen.queryByTestId("stage-guidance-4")).toBeNull();
+    expect(screen.getByText(/3 proposed/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Adopt|Dismiss/ })).toBeNull();
   });
 
   it("says No proposals at zero", async () => {

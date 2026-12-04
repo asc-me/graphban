@@ -55,6 +55,10 @@ class Unreadable(Exception):
     """Output that cannot be told apart from a crash."""
 
 
+class ReadNothing(Unreadable):
+    """The scanner finished but did not read (all of) its input: no findings is not clean (GRPH-2165)."""
+
+
 def _json(out: str):
     try:
         return json.loads(out)
@@ -83,6 +87,13 @@ def parse_pip_audit(out: str, rc: int) -> list[dict]:
 
 def parse_bandit(out: str, rc: int) -> list[dict]:
     data = _json(out)
+    # bandit exits 0 with `errors` (e.g. a syntax error) and no results for the files it could
+    # not parse: those files were not scanned, so the row cannot be clean.
+    errors = data.get("errors") or []
+    if errors:
+        paths = [str(e.get("filename", "?")) if isinstance(e, dict) else str(e) for e in errors]
+        more = f" (+{len(paths) - 3} more)" if len(paths) > 3 else ""
+        raise ReadNothing(f"bandit could not scan {len(paths)} file(s): {', '.join(paths[:3])}{more}")
     found = []
     for r in data.get("results", []):
         found.append({"summary": f"{r.get('test_id')}: {r.get('issue_text')}",
@@ -206,7 +217,10 @@ def parse_lizard(out: str, rc: int) -> list[dict]:
         if ccn > LIZARD_CCN:
             found.append({"summary": f"{row[7]}: complexity {ccn}", "path": f"{row[6]}:{start}",
                           "severity": "med"})
-    if out.strip() and not seen:
+    if not out.strip():
+        # lizard recognised no file (or no function in one): nothing was read, so not clean.
+        raise ReadNothing("no file was read: lizard listed no functions")
+    if not seen:
         raise Unreadable("no lizard rows")
     return _cap(found)
 
@@ -353,6 +367,8 @@ def _finish(sc: Scanner, argv: list[str], comp: Path, run: Runner, timeout: int)
         return "incomplete", Outcome("incomplete", note=f"{sc.id} exited {rc}: {(err or out).strip()[:200]}")
     try:
         findings = sc.parse(out, rc)
+    except ReadNothing as exc:
+        return "incomplete", Outcome("incomplete", note=f"{sc.id} did not read its input: {exc}")
     except (Unreadable, AttributeError, TypeError, KeyError) as exc:
         return "incomplete", Outcome("incomplete", note=f"{sc.id} output unreadable: {exc}")
     return "complete", Outcome("complete", findings)

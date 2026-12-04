@@ -16,6 +16,7 @@ import {
 } from "@/lib/queries";
 import type { ShellCounts } from "@/lib/types";
 import { adminPath, consoleHref, orgPath, projectPath, settingsPath, tagFromPath, usableHttpUrl, viewSegment } from "@/lib/routes";
+import { formatCount } from "@/lib/format";
 
 /** The `ShellCounts` field each page's badge restates (GRPH-P59 §D4, GRPH-1132). */
 type CountKey = Extract<keyof ShellCounts,
@@ -111,7 +112,7 @@ const EASE = "cubic-bezier(.2,.8,.2,1)";
 export function badgeText(page: Page, counts: ShellCounts | undefined): string | undefined {
   const n = page.count && counts ? counts[page.count] : undefined;
   if (typeof n !== "number") return undefined;
-  const text = n.toLocaleString("en-US");
+  const text = formatCount(n);
   return page.live ? `${text} live` : text;
 }
 

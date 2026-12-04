@@ -14,6 +14,16 @@ function initials(name: string | undefined): string {
   return (name ?? "?").split(" ").map((p) => p[0]).slice(0, 2).join("");
 }
 
+/** The reporter's avatar, labelled so it never reads as the owner beside it (GRPH-2141). */
+export function ReporterAvatar({ name, color, size }: { name?: string; color: string; size: number }) {
+  const label = `Reported by ${name || "unknown"}`;
+  return (
+    <span role="img" aria-label={label} title={label} data-testid="reporter-avatar" className="inline-flex flex-none">
+      <Avatar initials={initials(name)} color={color} size={size} />
+    </span>
+  );
+}
+
 /** Board layout: one column per status; dropping a card on a column sets that status. */
 export function TrackerBoard({
   items,
@@ -221,7 +231,13 @@ function BoardCard({
           </span>
         )}
       </div>
-      <div className="text-[13px] leading-[1.4] text-fg-2 [text-wrap:pretty]">{item.title}</div>
+      {/* An unbroken token (a test name, a path) wraps inside the card, not across the next column. */}
+      <div
+        data-testid="card-title"
+        className="min-w-0 text-[13px] leading-[1.4] text-fg-2 [text-wrap:pretty] [overflow-wrap:anywhere]"
+      >
+        {item.title}
+      </div>
       <NeedsLine needs={lineInfo?.needs} />
       <div className="flex flex-wrap items-center gap-[5px]">
         {item.tags.slice(0, 3).map((t) => (
@@ -230,8 +246,8 @@ function BoardCard({
           </span>
         ))}
         {item.effort > 0 && (
-          <span className="rounded-md bg-surface-4 px-1.5 py-px font-mono text-[10px] text-muted-2" title="effort">
-            {item.effort}
+          <span className="rounded-md bg-surface-4 px-1.5 py-px font-mono text-[10px] text-muted-2" title="Effort">
+            {item.effort} pts
           </span>
         )}
         <span className="flex-1" />
@@ -246,7 +262,7 @@ function BoardCard({
           <span className="max-w-[80px] truncate">{owner || "unassigned"}</span>
         </span>
         {item.reporter?.avatar && (
-          <Avatar initials={initials(item.reporter.name)} color={item.reporter.avatar} size={20} />
+          <ReporterAvatar name={item.reporter.name} color={item.reporter.avatar} size={20} />
         )}
       </div>
     </div>
