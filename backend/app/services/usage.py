@@ -15,7 +15,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.config import settings
+from app.config import DEFAULT_APP_BASE_URL, settings
 from app.models import (
     Agent,
     AgentCall,
@@ -409,7 +409,9 @@ def aggregate(db: Session, user_id: str, range_days: int = 30) -> dict[str, Any]
     return {
         "identity": {
             "mode": "hosted" if settings.hosted_mode else "self-host",
-            "host": settings.app_base_url or "",
+            # GRPH-2148: the dev default is not this box's address. Empty tells the page no
+            # public URL is set, and it shows the address the browser is using instead.
+            "host": public_base_url(),
             "version": running["version"],
             "git_sha": running["git_sha"],
             "plan": org.plan if org else "self-host",
@@ -434,6 +436,12 @@ def aggregate(db: Session, user_id: str, range_days: int = 30) -> dict[str, Any]
         "model_usage": _model_usage(db, project_ids, cur_since),
         "busiest_keys": busiest,
     }
+
+
+def public_base_url() -> str:
+    """The configured public URL of this deployment, or "" when only the dev default is set."""
+    url = (settings.app_base_url or "").strip()
+    return "" if url.rstrip("/") == DEFAULT_APP_BASE_URL else url
 
 
 def to_csv(payload: dict[str, Any]) -> str:
