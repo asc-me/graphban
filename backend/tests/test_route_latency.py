@@ -8,13 +8,18 @@ Two assertions per route, on a fixture the size the box was measured at (2,000 i
 shards, 1,000 links):
 
 - **Under 2 s of the server's own time.** The acceptance bar, and a ceiling the pre-change
-  code is many times above. Measured as the CPU time the test process spends answering
-  (`time.process_time`: the app runs in this process, on a TestClient thread), not as wall
-  clock. On the shared CI hosts (up to six jobs at once, each with four xdist workers and its
-  own Postgres) the wall clock of the same call read 3–25 s while it was 0.1–0.6 s here: what
-  it measured was the host, not the route (AGENTS.md: a load-sensitive red is a test defect;
-  the fix asserts a cost, never a bigger budget or a retry). The database's side of the cost
-  is the next bullet's statement count, which no load can move.
+  code is many times above. Measured as the CPU of the threads that serve the request
+  (`_serving_cpu`: `time.thread_time` on the TestClient's event-loop thread for the length of
+  the ASGI call, plus on each worker thread for each sync endpoint/dependency call it runs
+  for this request), not as wall clock. On the shared CI hosts (up to six jobs at once, each
+  with four xdist workers and its own Postgres) the wall clock of the same call read 3–25 s
+  while it was 0.1–0.6 s here: what it measured was the host, not the route (AGENTS.md: a
+  load-sensitive red is a test defect; the fix asserts a cost, never a bigger budget or a
+  retry). Nor is it `time.process_time` (GRPH-2222): that counts every thread in the pytest
+  process — leftover threads, BLAS pools, background loops from earlier tests in the same
+  xdist worker — so the same route read 0.3 s or 65 s depending on which files shared its
+  shard. The database's side of the cost is the next bullet's statement count, which no load
+  can move.
 - **Statement count flat in the data.** The same call on a fixture a quarter the size runs the
   same number of statements (within a small constant for rows whose presence changes which
   branch runs). A per-row lookup is what made these slow, and a count is the load-insensitive
@@ -23,9 +28,12 @@ shards, 1,000 links):
 from __future__ import annotations
 
 import ast
+import contextvars
 import random
+import threading
 import time
 from collections import Counter
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 
@@ -136,15 +144,107 @@ def _project(client, auth, name: str) -> str:
     return client.post("/api/projects", json={"name": name}, headers=auth).json()["id"]
 
 
+#: Set for the length of one request's ASGI call; worker threads inherit it through the
+#: context anyio copies into `to_thread.run_sync`, so only this request's calls are timed.
+_serving: contextvars.ContextVar[list[float] | None] = contextvars.ContextVar(
+    "route_latency_serving", default=None)
+
+
+@contextmanager
+def _serving_cpu(client):
+    """CPU seconds spent by the threads serving requests made inside the block — the
+    event-loop thread the TestClient runs the app on, and the anyio worker threads FastAPI
+    runs sync endpoints and dependencies on — and by no other thread in the process
+    (GRPH-2222). Yields a one-element list holding the total."""
+    import anyio.to_thread
+
+    spent = [0.0]
+    transport = client._transport
+    asgi, real_run_sync = transport.app, anyio.to_thread.run_sync
+
+    async def app(scope, receive, send):
+        token = _serving.set(spent)
+        t0 = time.thread_time()
+        try:
+            await asgi(scope, receive, send)
+        finally:
+            spent[0] += time.thread_time() - t0
+            _serving.reset(token)
+
+    async def run_sync(func, *args, **kwargs):
+        def timed(*a):
+            acc = _serving.get()  # read in the worker, under the copied context
+            if acc is None:
+                return func(*a)
+            t0 = time.thread_time()
+            try:
+                return func(*a)
+            finally:
+                acc[0] += time.thread_time() - t0
+
+        return await real_run_sync(timed, *args, **kwargs)
+
+    transport.app, anyio.to_thread.run_sync = app, run_sync
+    try:
+        yield spent
+    finally:
+        transport.app, anyio.to_thread.run_sync = asgi, real_run_sync
+
+
 def _call(client, auth, url: str):
     from app.db import engine
 
-    with _Count(engine) as count:
-        t0 = time.process_time()
+    with _Count(engine) as count, _serving_cpu(client) as spent:
         r = client.get(url, headers=auth)
-        cpu = time.process_time() - t0
     assert r.status_code == 200, r.text
-    return r.json(), count, cpu
+    return r.json(), count, spent[0]
+
+
+def _spin(seconds: float) -> None:
+    end = time.thread_time() + seconds
+    while time.thread_time() < end:
+        pass
+
+
+def test_the_budget_counts_the_request_not_its_neighbours(client, auth, monkeypatch):
+    """A thread burning CPU beside the request — what an earlier test in the same xdist worker
+    leaves behind — is not the route's cost. The neighbour spins for more than the budget
+    while the request is in flight (the route waits on it, idle), so the process spends it
+    inside the measured window and the meter must not."""
+    from app.services import memory
+
+    real = memory.list_lessons
+
+    def beside_a_busy_thread(*a, **k):
+        t = threading.Thread(target=_spin, args=(BUDGET_S + 0.5,), daemon=True)
+        t.start()
+        t.join()  # the serving thread sleeps; only the neighbour burns
+        return real(*a, **k)
+
+    monkeypatch.setattr(memory, "list_lessons", beside_a_busy_thread)
+    p = _project(client, auth, "Latency neighbour")
+    p0 = time.process_time()
+    _, _, cpu = _call(client, auth, ROUTES["memory_lessons"].format(p=p))
+    process = time.process_time() - p0
+    assert process >= BUDGET_S + 0.5, round(process, 2)  # the neighbour ran in the window
+    assert cpu < BUDGET_S / 4, round(cpu, 2)
+
+
+def test_the_budget_still_counts_a_route_that_burns_cpu(client, auth, monkeypatch):
+    """The meter is not blind: a busy loop inside the route (the GRPH-2212 sabotage, in
+    `list_lessons`) runs on the worker thread serving the request and is counted in full."""
+    from app.services import memory
+
+    real = memory.list_lessons
+
+    def burning(*a, **k):
+        _spin(BUDGET_S + 0.2)
+        return real(*a, **k)
+
+    monkeypatch.setattr(memory, "list_lessons", burning)
+    p = _project(client, auth, "Latency burner")
+    _, _, cpu = _call(client, auth, ROUTES["memory_lessons"].format(p=p))
+    assert cpu >= BUDGET_S, round(cpu, 2)
 
 
 def _population(route: str, body) -> int:
