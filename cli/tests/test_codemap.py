@@ -364,3 +364,46 @@ def test_rust_missing_mod_file_is_counted_unresolved(tmp_path):
     repo = _commit(tmp_path, {"Cargo.toml": "[package]\n", "src/lib.rs": "mod ghost;\nuse rand::Rng;\n"})
     built = codemap.build(repo)
     assert built["edges"] == [] and built["unresolved"] == {"src/lib.rs": 1}
+
+
+def _jvm_repo(tmp_path: Path) -> Path:
+    src = Path(__file__).parent / "fixtures" / "jvm"
+    for f in src.rglob("*"):
+        if f.is_file():
+            dst = tmp_path / f.relative_to(src)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(f.read_bytes())
+    _git(tmp_path, "init", "-b", "main")
+    _git(tmp_path, "config", "core.autocrlf", "false")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-m", "init")
+    return tmp_path
+
+
+def test_jvm_fixture_has_every_in_repo_edge_and_no_other(tmp_path):
+    graph = FakeGraph()
+    _run(_jvm_repo(tmp_path), graph)
+    j, k = "app/src/main/java/com/acme/", "app/src/main/kotlin/com/acme/"
+    assert {(s, d) for s, d, t in graph.edges if t == "imports"} == {
+        (j + "app/Main.java", j + "util/Strings.java"),   # static import and nested type
+        (j + "app/Main.java", k + "core/Service.kt"),     # `com.acme.core.*`, used by name
+        (k + "core/Service.kt", j + "util/Clock.java"),   # `as` alias
+        (k + "core/Service.kt", j + "util/Strings.java"), # `com.acme.util.*`, used by name
+        (k + "core/Extra.kt", k + "core/Util.kt"),        # top-level function and class
+        (k + "core/Extra.kt", j + "app/Main.java"),       # package comes from the declaration
+    }
+
+
+def test_jvm_files_carry_their_language(tmp_path):
+    graph = FakeGraph()
+    _run(_jvm_repo(tmp_path), graph)
+    langs = {p: n["lang"] for p, n in graph.nodes.items()}
+    assert langs["app/src/main/java/com/acme/app/Main.java"] == "java"
+    assert langs["app/src/main/kotlin/com/acme/core/Service.kt"] == "kotlin"
+
+
+def test_jvm_external_import_makes_no_edge_and_no_error(tmp_path):
+    built = codemap.build(_jvm_repo(tmp_path))
+    main = "app/src/main/java/com/acme/app/Main.java"
+    assert not any("org/other" in e["dst"] or "java/util" in e["dst"] for e in built["edges"])
+    assert main not in built["unresolved"]

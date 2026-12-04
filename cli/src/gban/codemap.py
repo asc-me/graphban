@@ -55,6 +55,19 @@ _LANG = {".py": "python", ".ts": "ts", ".tsx": "ts", ".js": "js", ".jsx": "js",
          ".md": "markdown", ".json": "json", ".toml": "toml", ".yml": "yaml",
          ".yaml": "yaml", ".sh": "shell", ".css": "css", ".html": "html", ".sql": "sql"}
 _LANG.update({".mjs": "js", ".cjs": "js", ".mts": "ts", ".cts": "ts", ".rs": "rust"})
+_LANG.update({".java": "java", ".kt": "kotlin", ".kts": "kotlin"})
+# JVM sources: a package declaration, an import (Java `import static`, Kotlin `as` alias,
+# either's `.*`), and the top-level names a Kotlin file declares (GRPH-2204).
+_JVM_SUFFIXES = (".java", ".kt", ".kts")
+_JVM_PACKAGE = re.compile(r"^[ \t]*package[ \t]+([\w.`]+)", re.M)
+_JVM_IMPORT = re.compile(
+    r"^[ \t]*import[ \t]+(?:static[ \t]+)?(`?\w+`?(?:\.`?\w+`?)*(?:\.\*)?)", re.M)
+_KT_DECL = re.compile(
+    r"^(?:(?:public|internal|private|data|sealed|open|abstract|enum|annotation|inline|value|"
+    r"const|lateinit|tailrec|suspend|operator|infix|external|actual|expect)[ \t]+)*"
+    r"(?:class|interface|object|typealias|fun(?:[ \t]+<[^>]*>)?(?:[ \t]+[\w.<>?]+\.)?|val|var)"
+    r"[ \t]+`?(\w+)", re.M)
+_JVM_COMMENTS = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
 # Every quoted specifier of an import/export-from, side-effect import, dynamic import() or
 # require(). Bare package names are matched too: they are classified, not dropped (GRPH-2172).
 _TS_IMPORT = re.compile(
@@ -197,6 +210,49 @@ def package_roots(paths: list[str]) -> dict[str, str]:
         if posixpath.dirname(d) not in inits:
             roots.setdefault(posixpath.basename(d), d)
     return roots
+
+
+def jvm_index(texts: dict[str, str]) -> dict[str, str]:
+    """Fully qualified name -> file, from each tracked Java/Kotlin file's package declaration.
+    Java names a file's one public type after the file; Kotlin also declares top-level names."""
+    index: dict[str, str] = {}
+    for path in sorted(texts):
+        if not path.endswith(_JVM_SUFFIXES):
+            continue
+        text = _JVM_COMMENTS.sub("", texts[path])
+        m = _JVM_PACKAGE.search(text)
+        pkg = m.group(1).replace("`", "") if m else ""
+        names = {posixpath.splitext(posixpath.basename(path))[0]}
+        if not path.endswith(".java"):
+            names |= set(_KT_DECL.findall(text))
+        for name in names:
+            index.setdefault(f"{pkg}.{name}" if pkg else name, path)
+    return index
+
+
+def jvm_imports(path: str, text: str, index: dict[str, str]) -> tuple[set[str], int]:
+    """(import targets, unresolved count). An import outside the repo is neither."""
+    text = _JVM_COMMENTS.sub("", text)
+    found: set[str] = set()
+    for m in _JVM_IMPORT.finditer(text):
+        spec = m.group(1).replace("`", "")
+        if spec.endswith(".*"):
+            # A wildcard names a package: link the files whose names this file mentions
+            # after the import, not every file in the package.
+            pkg, body = spec[:-2], text[m.end():]
+            for fq, target in index.items():
+                name = fq.rpartition(".")[2]
+                if fq.rpartition(".")[0] == pkg and re.search(rf"\b{re.escape(name)}\b", body):
+                    found.add(target)
+            continue
+        parts = spec.split(".")
+        for end in range(len(parts), 0, -1):  # longest prefix: `a.b.Outer.Inner`, `a.b.C.member`
+            hit = index.get(".".join(parts[:end]))
+            if hit:
+                found.add(hit)
+                break
+    found.discard(path)
+    return found, 0
 
 
 def _py_target(module: str, roots: dict[str, str], known: set[str]) -> str | None:
@@ -603,7 +659,7 @@ def rust_imports(path: str, text: str, known: set[str]) -> tuple[set[str], int]:
 
 
 def file_imports(path: str, text: str, roots: dict[str, str], known: set[str],
-                 resolver: TsResolver) -> tuple[set[str], int]:
+                 resolver: TsResolver, jvm: dict[str, str] | None = None) -> tuple[set[str], int]:
     """(import targets, unresolved count) for one file; ((), 0) for a file not parsed."""
     suffix = posixpath.splitext(path)[1].lower()
     if suffix == ".py":
@@ -612,6 +668,8 @@ def file_imports(path: str, text: str, roots: dict[str, str], known: set[str],
         return rust_imports(path, text, known)
     if suffix in _TS_SUFFIXES:
         return ts_imports(path, text, resolver)
+    if suffix in _JVM_SUFFIXES:
+        return jvm_imports(path, text, jvm or {})
     return set(), 0
 
 
@@ -632,10 +690,11 @@ def build(repo: Path, rev: str = "HEAD") -> dict:
     known = set(texts) | set(large)
     roots = package_roots(sorted(known))
     resolver = TsResolver(known, {p: texts[p] for p in TsResolver.config_paths(known)})
+    jvm = jvm_index(texts)
     edges: list[dict] = []
     unresolved: dict[str, int] = {}
     for path, text in sorted(texts.items()):
-        dsts, missed = file_imports(path, text, roots, known, resolver)
+        dsts, missed = file_imports(path, text, roots, known, resolver, jvm)
         if missed:
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
@@ -901,6 +960,14 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict],
                        + [shas[p] for p in cfgs if sizes.get(shas[p], 0) <= MAX_BYTES])
     resolver = TsResolver(known, {p: t for p in cfgs if shas[p] in blobs
                                   and (t := decode(blobs[shas[p]])) is not None})
+    jvm: dict[str, str] = {}
+    if any(p.endswith(_JVM_SUFFIXES) for p in want):  # the index needs every JVM file's package
+        jvm_paths = [p for p in sorted(known) if p.endswith(_JVM_SUFFIXES)]
+        jvm_shas = [shas[p] for p in jvm_paths]
+        jvm_big = blob_sizes(repo, jvm_shas)
+        jvm_blobs = read_blobs(repo, [h for h in jvm_shas if jvm_big.get(h, 0) <= MAX_BYTES])
+        jvm = jvm_index({p: t for p in jvm_paths if shas[p] in jvm_blobs
+                         and (t := decode(jvm_blobs[shas[p]])) is not None})
     unresolved: dict[str, int] = {}
     nodes: dict[str, dict] = {}
     edges: list[dict] = []
@@ -935,7 +1002,7 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict],
         nodes[path] = node
         if text is None:
             continue  # too large: its imports are not read
-        dsts, missed = file_imports(path, text, roots, known, resolver)
+        dsts, missed = file_imports(path, text, roots, known, resolver, jvm)
         if missed:
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
