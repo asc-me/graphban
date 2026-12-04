@@ -50,7 +50,15 @@ def build(db: Session, project_id: str | None = None) -> dict:
         "mcp_calls": mcp_stats.total(db),
         "recent_items": [
             # Rendered, not stored — this feeds the "recent activity" tiles (PRD-13).
-            {"id": it.key, "title": it.title, "status": it.status, "date": it.date}
+            # `updated_at` lets the row say *when* it moved (GRPH-2145); `date` is a display
+            # string from the design and cannot be turned into a relative time.
+            {
+                "id": it.key,
+                "title": it.title,
+                "status": it.status,
+                "date": it.date,
+                "updated_at": it.updated_at.isoformat() if it.updated_at else None,
+            }
             for it in recent
         ],
     }

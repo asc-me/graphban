@@ -2443,7 +2443,8 @@ export interface DashboardData {
   shard_count: number;
   prd_count: number;
   mcp_calls: number;
-  recent_items: { id: string; title: string; status: Status; date: string }[];
+  /** `updated_at` (GRPH-2145) is when the item last moved; older servers omit it. */
+  recent_items: { id: string; title: string; status: Status; date: string; updated_at?: string | null }[];
 }
 
 export interface DuplicateHit {
