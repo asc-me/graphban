@@ -318,3 +318,38 @@ def test_the_sieved_duplicates_are_the_plain_ones(client, auth, threshold):
     assert any(want.values()), "no hits: the equivalence is vacuous"
     if threshold == duplicates.DEFAULT_THRESHOLD:
         assert passed["n"] < len(reqs) * 440 // 4, passed["n"]
+
+
+def test_lessons_scans_clusters_only_for_the_rows_it_returns(client, auth, monkeypatch):
+    """The lessons read's remaining cost was a cosine scan of the sibling pool per lesson
+    (1,333 per call on this fixture, 2.3 s of CPU on a CI runner) to fill eligibility and
+    transferability on rows the page then dropped. Counted, not timed: a page scans its own
+    rows, and only the eligibility filter, which reads every row's cluster, scans them all."""
+    from app.services import memory
+
+    scans = {"n": 0}
+    real = memory.published_cluster
+
+    def counted(*a, **k):
+        scans["n"] += 1
+        return real(*a, **k)
+
+    monkeypatch.setattr(memory, "published_cluster", counted)
+    big = _project(client, auth, "Latency lessons")
+    seed(big, items=400, shards=400, links=0, requests=0, nodes=100)
+    url = ROUTES["memory_lessons"].format(p=big)
+
+    body, _, _ = _call(client, auth, url + "&limit=20&offset=5")
+    assert body["total"] > 25 and len(body["results"]) == 20
+    assert scans["n"] == 20, scans["n"]
+
+    whole, _, _ = _call(client, auth, url + "&limit=0")
+    assert [r["id"] for r in whole["results"][5:25]] == [r["id"] for r in body["results"]]
+    assert whole["results"][5:25] == body["results"]
+
+    scans["n"] = 0
+    state = whole["results"][0]["eligibility"]["state"]
+    filtered, _, _ = _call(client, auth, url + f"&eligibility={state}&limit=0")
+    assert scans["n"] == whole["total"], scans["n"]
+    assert filtered["results"] == [r for r in whole["results"]
+                                   if r["eligibility"]["state"] == state]

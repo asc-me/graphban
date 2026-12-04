@@ -2528,10 +2528,12 @@ def _lesson_row(
     include_history: bool = False,
     overridden: bool = False,
     expiry_days: int | None = None,
+    eff: dict | None = None,
 ) -> dict:
     # Empty outcomes still go through the scorer; unknown is a result, not a skip.
     path = "unknown" if origin_path is None else origin_path
-    eff = lesson_effectiveness(shard, outcomes, origin_path=path, now=now)
+    if eff is None:
+        eff = lesson_effectiveness(shard, outcomes, origin_path=path, now=now)
     elig = org_eligibility(shard, cluster["members"], scan=cluster["scan"])
     xfer = transferability(
         shard, cluster["members"], scan=cluster["scan"], overridden=overridden,
@@ -2635,32 +2637,44 @@ def list_lessons(
     outcomes_by = _outcomes_for(db, [r.id for r in rows])
     overridden_ids = _promote_overrides(db, [r.id for r in rows])
     hold_items(db, rows)  # each row renders `item_key` (GRPH-2212)
-    computed = []
+    # Trend and caught state are effectiveness, which needs no cluster; eligibility and
+    # transferability do. The cluster is a cosine scan of the sibling pool per row, so it
+    # is computed for the rows the reply carries — every row only when the eligibility
+    # filter has to read it (GRPH-2212: 1,333 scans per call was the lessons read's cost).
+    effs = [(shard, lesson_effectiveness(shard, outcomes_by.get(shard.id, []),
+                                         origin_path="unknown", now=now))
+            for shard in rows]
+    if trend := filters.get("trend"):
+        effs = [(s, e) for s, e in effs if e["trend"] == trend]
+    if caught := filters.get("caught_state"):
+        effs = [(s, e) for s, e in effs if e["caught_state"] == caught]
+
     cluster_cache: dict = {}  # one sibling lookup and pool per sibling set, not per row
-    for shard in rows:
+
+    def full_row(shard: MemoryShard, eff: dict) -> dict:
         cluster = published_cluster(
             db, shard,
             readable_project_ids=readable_project_ids,
             viewer_project_id=project_id,
             cache=cluster_cache,
         )
-        computed.append(_lesson_row(
+        return _lesson_row(
             shard, outcomes_by.get(shard.id, []), cluster, now=now,
             overridden=shard.id in overridden_ids,
-            expiry_days=expiry.get(shard.project_id),
-        ))
+            expiry_days=expiry.get(shard.project_id), eff=eff,
+        )
 
-    if trend := filters.get("trend"):
-        computed = [r for r in computed if r["effectiveness"]["trend"] == trend]
-    if caught := filters.get("caught_state"):
-        computed = [r for r in computed if r["caught_state"] == caught]
-    if elig := filters.get("eligibility"):
-        computed = [r for r in computed if r["eligibility"]["state"] == elig]
-
-    total = len(computed)
     offset = max(0, offset)
     limit = max(0, limit)
-    page = computed[offset:offset + limit] if limit else computed[offset:]
+    if elig := filters.get("eligibility"):
+        computed = [r for r in (full_row(s, e) for s, e in effs)
+                    if r["eligibility"]["state"] == elig]
+        total = len(computed)
+        page = computed[offset:offset + limit] if limit else computed[offset:]
+    else:
+        total = len(effs)
+        window = effs[offset:offset + limit] if limit else effs[offset:]
+        page = [full_row(s, e) for s, e in window]
     return {
         "enums": lesson_enums(),
         "results": page,
