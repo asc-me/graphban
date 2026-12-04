@@ -34,7 +34,7 @@ import logging
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models import CodeRef, CodeScan, Item, ScanFinding
@@ -117,6 +117,10 @@ PRODUCER_RESULTS = frozenset({
 # A scanner that no longer applies at a path (GRPH-1846). The row stays in history; the cell
 # ignores it, and a later row from the same scanner un-retires it.
 RETIRED = "retired"
+# `scan_status(path=...)` returns the newest rows only (GRPH-2170): history grows with every
+# scan, and a caller polling one path must not pay for all of it.
+SCAN_STATUS_DEFAULT_LIMIT = 50
+SCAN_STATUS_MAX_LIMIT = 500
 # Only `gban scan` retires, and only its own scanners (GRPH-1851). Keep in step with
 # `SCANNERS` in cli/src/gban/scan.py. Another producer's row is never retired.
 GBAN_SCAN_IDS = frozenset({
@@ -454,12 +458,20 @@ def record_scan(
     }
 
 
-def _findings_for(db: Session, scan_id: str) -> list[dict]:
-    rows = list(db.scalars(
-        select(ScanFinding).where(ScanFinding.scan_id == scan_id)
-        .order_by(ScanFinding.id.asc())
-    ).all())
-    return [_finding_dict(f) for f in rows]
+def _findings_by_scan(db: Session, scan_ids) -> dict[str, list[dict]]:
+    """Findings for many scans in ONE query (GRPH-2170), keyed by scan id. A scan with no
+    findings has no key — read with `.get(id, [])`."""
+    ids = list(dict.fromkeys(i for i in scan_ids if i))
+    out: dict[str, list[dict]] = {}
+    if not ids:
+        return out
+    rows = db.scalars(
+        select(ScanFinding).where(ScanFinding.scan_id.in_(ids))
+        .order_by(ScanFinding.scan_id, ScanFinding.id.asc())
+    ).all()
+    for f in rows:
+        out.setdefault(f.scan_id, []).append(_finding_dict(f))
+    return out
 
 
 def _stored_result(scan: CodeScan) -> str:
@@ -601,31 +613,67 @@ def _state_for_scan(scan: CodeScan | None, findings: list[dict], head_sha: str) 
     return {**base, "state": "clean_at_sha"}
 
 
-def _scans_for_exact_path(db: Session, project_id: str, path: str) -> list[CodeScan]:
+def _current_scans(
+    db: Session, project_id: str, *, path: str | None = None, scanner_id: str | None = None,
+) -> list[CodeScan]:
+    """The newest row per (scanner_id, path), read in ONE query whatever the history length
+    (GRPH-2170) — the same cell `_newest_per_scanner_path` picks from a full history.
+
+    A `retired` row of a scanner `gban scan` does not run is skipped before ranking, so the
+    newest earlier row of that scanner is current again (GRPH-1851). A `retired` row of a gban
+    scanner still ranks newest and is then dropped, leaving the cell unscanned (GRPH-1846).
+    Newest first."""
+    q = select(
+        CodeScan.id.label("id"),
+        func.row_number().over(
+            partition_by=(CodeScan.scanner_id, CodeScan.path),
+            order_by=(CodeScan.scanned_at.desc(), CodeScan.id.desc()),
+        ).label("rn"),
+    ).where(
+        CodeScan.project_id == project_id,
+        or_(
+            CodeScan.result.is_(None),
+            CodeScan.result != RETIRED,
+            CodeScan.scanner_id.in_(sorted(GBAN_SCAN_IDS)),
+        ),
+    )
+    if path is not None:
+        q = q.where(CodeScan.path == path)
+    if scanner_id:
+        q = q.where(CodeScan.scanner_id == scanner_id)
+    ranked = q.subquery()
+    rows = db.scalars(
+        select(CodeScan).join(ranked, ranked.c.id == CodeScan.id)
+        .where(ranked.c.rn == 1)
+        .order_by(CodeScan.scanned_at.desc(), CodeScan.id.desc())
+    ).all()
+    return _newest_per_scanner_path(list(rows))
+
+
+def _scans_for_exact_path(
+    db: Session, project_id: str, path: str, *, current: list[CodeScan] | None = None,
+) -> list[CodeScan]:
     """The newest row per scanner recorded at exactly this path (security lockfile cells).
 
     Older rows are history, not the cell (GRPH-1128) — the same rule as `_scans_for_prefix`.
+    `current` is the project's already-read current rows; without it they are read here.
     """
     path_n = path.strip().removeprefix("./")
-    return _newest_per_scanner_path(list(db.scalars(
-        select(CodeScan).where(
-            CodeScan.project_id == project_id,
-            CodeScan.path == path_n,
-        ).order_by(CodeScan.scanned_at.desc())
-    ).all()))
+    if current is None:
+        return _current_scans(db, project_id, path=path_n)
+    return [s for s in current if s.path == path_n]
 
 
-def _scans_for_prefix(db: Session, project_id: str, prefix: str) -> list[CodeScan]:
+def _scans_for_prefix(
+    db: Session, project_id: str, prefix: str, *, current: list[CodeScan] | None = None,
+) -> list[CodeScan]:
     """The newest row per (scanner_id, path) whose path is under or equal to the prefix.
 
     Older rows of the same scanner+path are history, not the cell (GRPH-1128). Do not
     collapse further to the latest per scanner: a clean nested-path scan must not hide
-    findings recorded on a parent.
+    findings recorded on a parent. `current` is the project's already-read current rows.
     """
-    all_scans = _newest_per_scanner_path(list(db.scalars(
-        select(CodeScan).where(CodeScan.project_id == project_id)
-        .order_by(CodeScan.scanned_at.desc())
-    ).all()))
+    all_scans = current if current is not None else _current_scans(db, project_id)
     pref = prefix.rstrip("/")
     out: list[CodeScan] = []
     for s in all_scans:
@@ -832,13 +880,17 @@ def scan_status(
     path: str | None = None,
     scanner_id: str | None = None,
     head_sha: str = "",
+    limit: int = SCAN_STATUS_DEFAULT_LIMIT,
 ) -> dict:
     """Read scan state for one path or the whole project.
 
     When `path` is a component prefix (or omitted), returns the overlay-shaped payload.
-    With `path`, every row for it is returned newest first — older rows of a scanner are
-    `current: false` history — and each row with an earlier one of the same scanner names
-    what `cleared` and what is `new` against that earlier row (GRPH-1128).
+    With `path`, the newest `limit` rows for it are returned newest first — older rows of a
+    scanner are `current: false` history — and each row with an earlier one of the same
+    scanner names what `cleared` and what is `new` against that earlier row (GRPH-1128).
+    `more` says older rows exist past the page. The query count does not grow with history
+    or with the page: rows, the earlier row each page-end scanner compares to, current rows
+    and every finding are one query each (GRPH-2170).
     """
     head = (head_sha or "").strip()
     if path:
@@ -847,23 +899,71 @@ def scan_status(
 
             head = stack_svc.project_head_sha(db, project_id) or ""
         path_n = _norm_path(path)
+        sid = (scanner_id or "").strip()
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            limit = SCAN_STATUS_DEFAULT_LIMIT
+        limit = max(1, min(limit, SCAN_STATUS_MAX_LIMIT))
         q = select(CodeScan).where(
             CodeScan.project_id == project_id,
             CodeScan.path == path_n,
         )
-        if scanner_id:
-            q = q.where(CodeScan.scanner_id == scanner_id.strip())
-        scans = list(db.scalars(q.order_by(CodeScan.scanned_at.desc())).all())
-        found = {s.id: _findings_for(db, s.id) for s in scans}
-        current = {s.id for s in _newest_per_scanner_path(scans)}
-        out = []
+        if sid:
+            q = q.where(CodeScan.scanner_id == sid)
+        page = list(db.scalars(
+            q.order_by(CodeScan.scanned_at.desc(), CodeScan.id.desc()).limit(limit + 1)
+        ).all())
+        more = len(page) > limit
+        scans = page[:limit]
+        # The earlier row each scanner's oldest row on the page compares to, when it fell
+        # past the page: the newest off-page row of that scanner, in one ranked query.
+        prev_of: dict[str, CodeScan | None] = {}
         for i, s in enumerate(scans):
-            prev = next((o for o in scans[i + 1:] if o.scanner_id == s.scanner_id), None)
+            prev_of[s.id] = next(
+                (o for o in scans[i + 1:] if o.scanner_id == s.scanner_id), None,
+            )
+        off_page: dict[str, CodeScan] = {}
+        if more:
+            need = sorted({s.scanner_id for s in scans if prev_of[s.id] is None})
+            if need:
+                ranked = select(
+                    CodeScan.id.label("id"),
+                    func.row_number().over(
+                        partition_by=CodeScan.scanner_id,
+                        order_by=(CodeScan.scanned_at.desc(), CodeScan.id.desc()),
+                    ).label("rn"),
+                ).where(
+                    CodeScan.project_id == project_id,
+                    CodeScan.path == path_n,
+                    CodeScan.scanner_id.in_(need),
+                    CodeScan.id.notin_([s.id for s in scans]),
+                ).subquery()
+                for o in db.scalars(
+                    select(CodeScan).join(ranked, ranked.c.id == CodeScan.id)
+                    .where(ranked.c.rn == 1)
+                ).all():
+                    off_page[o.scanner_id] = o
+            for s in scans:
+                if prev_of[s.id] is None and s.scanner_id in off_page:
+                    prev_of[s.id] = off_page.pop(s.scanner_id)
+        found = _findings_by_scan(
+            db, [s.id for s in scans] + [p.id for p in prev_of.values() if p is not None],
+        )
+        # Current is decided over the whole history, not the page: a skipped retired row
+        # can make an off-page row current (GRPH-1851).
+        current = (
+            {s.id for s in _current_scans(db, project_id, path=path_n, scanner_id=sid or None)}
+            if scans else set()
+        )
+        out = []
+        for s in scans:
+            prev = prev_of[s.id]
             history = None
             if prev is not None:
                 history = {"compared_to": prev.id, "compared_sha": prev.scanned_sha}
-                history |= finding_diff(found[prev.id], found[s.id])
-            out.append(_state_for_scan(s, found[s.id], head) | {
+                history |= finding_diff(found.get(prev.id, []), found.get(s.id, []))
+            out.append(_state_for_scan(s, found.get(s.id, []), head) | {
                 "path": s.path,
                 "category": s.category,
                 "scanner_id": s.scanner_id,
@@ -885,6 +985,8 @@ def scan_status(
             "path": path_n,
             "head_sha": head or None,
             "scans": out,
+            "limit": limit,
+            "more": more,
         }
 
     return component_health(db, project_id, head_sha=head)
@@ -963,7 +1065,7 @@ def scans_due(db: Session, project_id: str, *, head_sha: str = "") -> dict:
 
 def _merge_category_scans(
     db: Session, scans: list[CodeScan], category: str, head_sha: str,
-    *, prefix: str,
+    *, prefix: str, found: dict[str, list[dict]] | None = None,
 ) -> dict:
     """Roll several scanner rows in one category into one overlay cell.
 
@@ -973,6 +1075,8 @@ def _merge_category_scans(
     mine = [s for s in scans if s.category == category]
     if not mine:
         return _state_for_scan(None, [], head_sha)
+    if found is None:
+        found = _findings_by_scan(db, [s.id for s in mine])
     # Prefer the worst state: findings > stale > clean. Merge every live row under the prefix.
     findings: list[dict] = []
     labels: list[str] = []
@@ -985,7 +1089,7 @@ def _merge_category_scans(
     for s in mine:
         labels.append(s.scanner_id + (f" {s.scanner_version}" if s.scanner_version else ""))
         shas.add(s.scanned_sha)
-        fs = _findings_for(db, s.id)
+        fs = found.get(s.id, [])
         findings.extend(fs)
         st = _state_for_scan(s, fs, head_sha)
         cell_st = st["state"]
@@ -1022,7 +1126,7 @@ def _merge_category_scans(
         }
     if any_blocked:
         blocked = next(
-            s for s in mine if _state_for_scan(s, _findings_for(db, s.id), head_sha)["state"]
+            s for s in mine if _state_for_scan(s, found.get(s.id, []), head_sha)["state"]
             in ("tool_missing", "stale") and _stored_result(s) == "tool_missing"
         )
         return _state_for_scan(blocked, [], head_sha) | {"scanner": label, "findings": findings}
@@ -1177,26 +1281,30 @@ def component_health(db: Session, project_id: str, *, head_sha: str = "") -> dic
         head = stack_svc.project_head_sha(db, project_id) or ""
     filed = _filed_items(db, project_id)
     mapping, cells = topo_svc.scan_cells(db, project_id)
+    # Read once per call, not per cell, and only the current row per scanner+path — the
+    # cost does not grow with history (GRPH-2170).
+    current = _current_scans(db, project_id) if cells else []
+    found = _findings_by_scan(db, [s.id for s in current])
     components = []
     for cell in cells:
         prefix = cell.path
         scans = (
-            _scans_for_exact_path(db, project_id, prefix)
+            _scans_for_exact_path(db, project_id, prefix, current=current)
             if cell.exact_path
-            else _scans_for_prefix(db, project_id, prefix)
+            else _scans_for_prefix(db, project_id, prefix, current=current)
         )
         cats: dict[str, dict] = {}
         security_scans = scans
         if "security" in cell.categories and not cell.exact_path:
             # Directory cell: security rows at this directory's exact path only.
-            security_scans = _scans_for_exact_path(db, project_id, prefix) + (
-                _scans_for_exact_path(db, project_id, prefix.rstrip("/"))
+            security_scans = _scans_for_exact_path(db, project_id, prefix, current=current) + (
+                _scans_for_exact_path(db, project_id, prefix.rstrip("/"), current=current)
                 if prefix.rstrip("/") != prefix else []
             )
         for cat in cell.categories:
             if cat == "security" and not cell.exact_path:
                 cats[cat] = _merge_category_scans(
-                    db, security_scans, cat, head, prefix=prefix)
+                    db, security_scans, cat, head, prefix=prefix, found=found)
             elif cat == "coverage":
                 if cell.id == "_coverage:not_computable":
                     cats[cat] = _coverage_not_computable()
@@ -1205,7 +1313,8 @@ def component_health(db: Session, project_id: str, *, head_sha: str = "") -> dic
             elif cat == "work":
                 cats[cat] = _work_category(db, project_id, prefix)
             else:
-                cats[cat] = _merge_category_scans(db, scans, cat, head, prefix=prefix)
+                cats[cat] = _merge_category_scans(
+                    db, scans, cat, head, prefix=prefix, found=found)
         _attach_offers(cats, cell.id, prefix, filed)
         keys = tuple(cell.categories)
         roll = _roll_component(cats, prefix, head, keys=keys)
