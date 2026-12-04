@@ -9,7 +9,7 @@ import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { StackView } from "@/features/stack/StackView";
+import { StackView, webIdentity } from "@/features/stack/StackView";
 import { api } from "@/lib/api";
 import type { StackHealth, StackTopology } from "@/lib/types";
 
@@ -297,6 +297,50 @@ describe("StackView", () => {
     wrap(<StackView />);
     expect(await screen.findByRole("heading", { level: 1 })).toHaveTextContent(/^Stack$/);
     expect(screen.getByTestId("place-header-tag")).toHaveTextContent("CORE");
+  });
+
+  // GRPH-2154: the bundle knows its own release; "web unknown" beside a known api was false.
+  it("the header names the web build's version, not unknown", async () => {
+    const pkg = JSON.parse(
+      readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../package.json"), "utf-8"),
+    ) as { version: string };
+    wrap(<StackView />);
+    const strip = await screen.findByTestId("stack-identity");
+    expect(strip).toHaveTextContent(`web ${pkg.version}`);
+    expect(strip).not.toHaveTextContent("web unknown");
+  });
+
+  it("webIdentity: version and served sha together, unknown only when neither is known", () => {
+    expect(webIdentity(null, "2026.12.9")).toBe("2026.12.9");
+    expect(webIdentity("unknown", "2026.12.9")).toBe("2026.12.9");
+    expect(webIdentity("b35e3152", "2026.12.9")).toBe("2026.12.9 · b35e3152");
+    expect(webIdentity("b35e3152", null)).toBe("b35e3152");
+    expect(webIdentity(null, null)).toBe("unknown");
+  });
+
+  // GRPH-2154: on a measured wide canvas the map opens fitted to its width — a larger zoom
+  // than the old fit into the letterboxed viewBox.
+  it("opens on a measured wide canvas at a larger zoom than the viewBox fit", async () => {
+    const wide = { x: 0, y: 0, top: 0, left: 0, right: 1512, bottom: 520, width: 1512, height: 520 };
+    const orig = HTMLElement.prototype.getBoundingClientRect;
+    const spy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        return this.dataset.testid === "stack-canvas"
+          ? ({ ...wide, toJSON: () => wide } as DOMRect)
+          : orig.call(this);
+      });
+    try {
+      wrap(<StackView />);
+      await screen.findByTestId("stack-node-api");
+      const pct = () => Number(screen.getByText(/^\d+%$/).textContent!.replace("%", ""));
+      const opened = pct();
+      // Fit holds the whole map; the opening camera fills the width, so it is the larger.
+      await userEvent.setup().click(screen.getByRole("button", { name: /^Fit/ }));
+      expect(opened).toBeGreaterThan(pct());
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("renders host groups, empty states, and opens the inspector with provenance", async () => {

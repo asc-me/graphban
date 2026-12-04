@@ -2021,6 +2021,9 @@ function KindLegend({
 /** How many hits the dropdown names before it stops and says how many it did not. */
 const FIND_ROWS = 8;
 
+/** Area chips shown under find before the rest fold behind "+N more" (GRPH-2154). */
+export const AREA_CHIP_LIMIT = 6;
+
 function CanvasFind({
   find,
   nodeByPath,
@@ -2044,6 +2047,16 @@ function CanvasFind({
   statusRef?: (el: HTMLDivElement | null) => void;
 }) {
   const hits = React.useMemo(() => [...find.matches].sort(), [find.matches]);
+  const [allAreas, setAllAreas] = React.useState(false);
+  // Folded, the first AREA_CHIP_LIMIT chips show — plus the active area, so a framed area
+  // never hides behind "+N more".
+  const shownAreas = React.useMemo(() => {
+    if (allAreas || areas.length <= AREA_CHIP_LIMIT) return areas;
+    const head = areas.slice(0, AREA_CHIP_LIMIT);
+    const active = areas.find((a) => a.id === activeId);
+    return active && !head.includes(active) ? [...head, active] : head;
+  }, [allAreas, areas, activeId]);
+  const foldedAreas = areas.length - shownAreas.length;
   return (
     <div className="pointer-events-auto absolute left-4 top-3.5 z-10 flex w-[min(320px,calc(100%-2rem))] flex-col gap-2">
       {head}
@@ -2116,13 +2129,11 @@ function CanvasFind({
         </div>
       )}
       {areas.length >= 2 && (
-        <div
-          className="flex flex-nowrap gap-1.5 overflow-x-auto pb-0.5"
-          style={{ scrollbarWidth: "none" }}
-          role="group"
-          aria-label="Areas"
-        >
-          {areas.map((a) => {
+        // Wraps, and past AREA_CHIP_LIMIT folds the rest behind "+N more" (GRPH-2154): a
+        // single scrolling row with its scrollbar hidden cut the last chip mid-label at the
+        // panel edge and gave no sign that more areas sat past it.
+        <div className="flex flex-wrap gap-1.5 pb-0.5" role="group" aria-label="Areas" data-testid="area-chips">
+          {shownAreas.map((a) => {
             const on = activeId === a.id;
             return (
               <button
@@ -2141,6 +2152,15 @@ function CanvasFind({
               </button>
             );
           })}
+          {(allAreas || foldedAreas > 0) && areas.length > AREA_CHIP_LIMIT && (
+            <button
+              onClick={() => setAllAreas((v) => !v)}
+              aria-expanded={allAreas}
+              className="inline-flex h-6 flex-none items-center whitespace-nowrap rounded-xl border border-dashed border-control px-2.5 font-mono text-[10px] text-muted transition-colors hover:border-control-hover hover:text-fg-2"
+            >
+              {allAreas ? "Show fewer" : `+${foldedAreas} more`}
+            </button>
+          )}
         </div>
       )}
       {statusRef && <div ref={statusRef} className="flex flex-col items-start gap-1.5 empty:hidden" />}
