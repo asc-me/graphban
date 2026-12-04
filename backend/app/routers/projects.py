@@ -290,14 +290,30 @@ def unarchive_project(project_id: str, db: Session = Depends(get_db),
 
 
 @router.get("/{project_id}/counts")
-def project_counts(project_id: str, db: Session = Depends(get_db),
+def project_counts(project_id: str, include: str | None = None,
+                   db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
     """The badge numbers the app shell renders — a few integers instead of the four full
     collections it used to fetch on every route (GRPH-431). `triage_new` and
     `lessons_published` are the Project Home Jump-to populations (GRPH-1064); the rest of
-    the sidebar's badges ride along as `projects.BADGE_FIELDS` (GRPH-1132)."""
+    the sidebar's badges ride along as `projects.BADGE_FIELDS` (GRPH-1132).
+
+    `projects.MEASURE_FIELDS` (GRPH-2143) are the measures more than one surface shows —
+    `agents_online`, `triage_waiting`, `blocked`, `in_progress`, `memory_to_review`,
+    `shards`, plus `code_nodes` — each defined here once, so Home, the sidebar and the page a
+    number links to read the same integer. `triage_waiting` is null when a triage source
+    failed: unread, not zero.
+
+    `triage_waiting` costs the Triage page's blocker and collision reads, so it is returned
+    only for `?include=triage_waiting` (Home asks; the shell, fetching on every route, does
+    not). An unknown name in `include` is a 422, not silently nothing."""
     authz.require_readable(db, user.id, project_id)
-    return projects_svc.shell_counts(db, project_id)
+    wanted = frozenset(n.strip() for n in (include or "").split(",") if n.strip())
+    unknown = wanted - projects_svc.ON_REQUEST_FIELDS
+    if unknown:
+        raise HTTPException(422, f"unknown include: {', '.join(sorted(unknown))}; "
+                                 f"known: {', '.join(sorted(projects_svc.ON_REQUEST_FIELDS))}")
+    return projects_svc.shell_counts(db, project_id, include=wanted)
 
 
 class SetupConfirmIn(BaseModel):
