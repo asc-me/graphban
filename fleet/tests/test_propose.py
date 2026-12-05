@@ -1569,3 +1569,109 @@ def test_an_unrelated_old_pr_does_not_hide_this_branchs_own_closed_pr(gh, wave_r
     got = propose_mod.propose(repo, "gb/wave-21", "origin/main", title="t", body="b")
 
     assert got.ok and got.url.endswith("/pull/3"), got.reason
+
+
+# ---- GRPH-2239: the old PR is this branch's only when its head is on this line of work -----
+
+class _GhCompare(_GhOverGit):
+    """`_GhOverGit` that also answers the forge's compare endpoint with `status`
+    (None: the call fails, as for a commit the forge no longer has)."""
+
+    def __init__(self, *, status=None, **kw):
+        super().__init__(**kw)
+        self.status = status
+
+    def __call__(self, argv, cwd=None, capture_output=True, text=True, timeout=None):
+        if argv[0] == "gh" and argv[1:2] == ["api"] and "/compare/" in argv[2]:
+            self.calls.append(argv)
+            if self.status is None:
+                return subprocess.CompletedProcess(argv, 1, "", "HTTP 404: Not Found")
+            return subprocess.CompletedProcess(argv, 0, f"{self.status}\n", "")
+        return super().__call__(argv, cwd=cwd, capture_output=capture_output, text=text,
+                                timeout=timeout)
+
+
+OLD_HEAD = "8ffdb5f3" + "1" * 32   # #1863's head: on the forge, not in this clone
+NEW_HEAD = "5bed6f28" + "2" * 32   # the child's push: on the forge, not in this clone
+
+
+@pytest.mark.parametrize("status", ["diverged", None])
+def test_a_reused_name_whose_head_is_not_in_this_clone_still_gets_a_pr(gh, wave_repo, status):
+    """GRPH-2239. `gb/line-2` came back after the prune; #1863 merged from the old one. The
+    new head was not readable here, so the ancestry check had no history and the old
+    merged PR was taken as this branch's: no PR for 5bed6f28, no CI, 90 minutes in review.
+    The forge answers the ancestry question; when it cannot either, a known head that is not
+    the old PR's head is not that PR's. Sabotage: restore the name-only match — this skips
+    as "already merged"."""
+    repo, _, _ = wave_repo
+    fake = gh(_GhCompare(status=status, listed=[{
+        "url": "https://github.com/o/r/pull/1863", "state": "MERGED", "number": 1863,
+        "headRefOid": OLD_HEAD,
+    }]))
+
+    got = propose_mod.propose(repo, "gb/line-2", "origin/main", title="t", body="b",
+                              head=NEW_HEAD)
+
+    assert got.ok and got.url.endswith("/pull/7"), got.reason
+    assert any(c[1:3] == ["pr", "create"] for c in fake.calls), "reused #1863"
+
+
+def test_a_reused_name_with_a_closed_pr_on_an_unrelated_head_is_not_reopened(gh, wave_repo):
+    repo, _, _ = wave_repo
+    fake = gh(_GhCompare(status="diverged", listed=[{
+        "url": "https://github.com/o/r/pull/1863", "state": "CLOSED", "number": 1863,
+        "headRefOid": OLD_HEAD,
+    }]))
+
+    got = propose_mod.propose(repo, "gb/line-2", "origin/main", title="t", body="b",
+                              head=NEW_HEAD)
+
+    assert got.ok and got.url.endswith("/pull/7"), got.reason
+    assert not any(c[1:3] == ["pr", "reopen"] for c in fake.calls), "reopened #1863"
+    assert any(c[1:3] == ["pr", "create"] for c in fake.calls)
+
+
+def test_the_forge_saying_the_old_head_is_an_ancestor_keeps_this_branchs_closed_pr(
+        gh, wave_repo):
+    """GRPH-1031 through the forge: a bounced item's own closed PR whose head the branch has
+    moved past is reopened, even when this clone cannot read the new head."""
+    repo, _, _ = wave_repo
+    fake = gh(_GhCompare(status="ahead", listed=[{
+        "url": "https://github.com/o/r/pull/3", "state": "CLOSED", "number": 3,
+        "headRefOid": OLD_HEAD,
+    }]))
+
+    got = propose_mod.propose(repo, "gb/line-2", "origin/main", title="t", body="b",
+                              head=NEW_HEAD)
+
+    assert got.ok and "reopened existing PR #3" in got.reason
+    assert not any(c[1:3] == ["pr", "create"] for c in fake.calls), "opened a sibling"
+
+
+def test_an_old_head_the_base_already_carries_is_not_this_branchs_pr(gh, tmp_path):
+    """An old `gb/line-2` merged with a merge commit is an ancestor of every branch cut
+    from the base since. That is the trunk, not this branch's line of work: open a PR.
+    Sabotage: drop the base check — this skips as "already merged"."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "base")
+    _git(repo, "checkout", "-q", "-b", "old")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "old line-2 work")
+    old = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", "-m", "Merge #1863", "old")
+    _git(repo, "checkout", "-q", "-b", "gb/line-2")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new line-2 work")
+    head = _git(repo, "rev-parse", "HEAD")
+    fake = gh(_GhOverGit(listed=[{
+        "url": "https://github.com/o/r/pull/1863", "state": "MERGED", "number": 1863,
+        "headRefOid": old,
+    }]))
+
+    got = propose_mod.propose(repo, "gb/line-2", "main", title="t", body="b", head=head)
+
+    assert got.ok and got.url.endswith("/pull/7"), got.reason
+    assert any(c[1:3] == ["pr", "create"] for c in fake.calls), "reused #1863"

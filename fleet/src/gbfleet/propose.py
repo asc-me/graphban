@@ -319,54 +319,115 @@ def existing_any(repo: Path, branch: str) -> dict:
 
 
 def _history_ref(repo: Path, branch: str, head: str) -> str:
-    """The local ref that stands for this branch's history, or "" when none resolves."""
+    """The local ref that stands for this branch's history, or "" when none resolves.
+
+    A known `head` is the only answer: a local branch of the same name may be the pruned
+    name's OLD branch (GRPH-2239), and asking it would call the old PR this branch's.
+    """
     for ref in ([head] if head else [branch, f"origin/{branch}"]):
         if not ref:
             continue
-        try:
-            done = subprocess.run(["git", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
-                                  cwd=str(repo), capture_output=True, text=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            return ""
-        if done.returncode == 0:
+        if _resolves(repo, ref):
             return ref
     return ""
 
 
-def _not_this_branch(repo: Path, row: dict, ref: str) -> bool:
-    """True only when a CLOSED or MERGED row's head is provably outside `ref`'s history.
+def _resolves(repo: Path, ref: str) -> bool:
+    try:
+        done = subprocess.run(["git", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
+                              cwd=str(repo), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def _is_ancestor(repo: Path, oid: str, ref: str) -> bool | None:
+    """True/False when local git can say whether `oid` is in `ref`'s history; None if not."""
+    try:
+        done = subprocess.run(["git", "merge-base", "--is-ancestor", oid, ref],
+                              cwd=str(repo), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # 0: an ancestor. 1: not one. 128: the commit is not here at all — and every commit in
+    # `ref`'s history is, because `ref` resolved — so it is not in this history either.
+    if done.returncode == 0:
+        return True
+    if done.returncode in (1, 128):
+        return False
+    return None
+
+
+def _forge_contains(repo: Path, oid: str, target: str) -> bool | None:
+    """Ask the forge whether `oid` is in `target`'s history, or None when it cannot say.
+
+    GRPH-2239: the local clone is not always where the head lives — the branch was pruned,
+    or the head was pushed from a worktree of another clone — and "cannot read the history
+    here" used to mean "the name's old PR is this branch's". The forge has both commits.
+    """
+    if not oid or not target:
+        return None
+    try:
+        done = _gh(repo, "api", f"repos/{{owner}}/{{repo}}/compare/{oid}...{target}",
+                   "--jq", ".status")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    status = (done.stdout or "").strip().strip('"').lower()
+    if status in ("identical", "ahead"):
+        return True
+    if status in ("behind", "diverged"):
+        return False
+    return None
+
+
+def _not_this_branch(repo: Path, row: dict, ref: str, *, branch: str = "", head: str = "",
+                     base: str = "") -> bool:
+    """True when a CLOSED or MERGED row's head is not on this branch's line of work.
 
     GRPH-2221: wave numbers restart per clone and per drain, so `gb/wave-21` can come back
     and `gh pr list --head gb/wave-21` then answers with a PR merged months ago from another
     branch of that name. That PR is not this branch's, and reusing it means no PR — and no
     CI — for the new head. A closed or merged PR whose head IS in this history is still this
-    branch's (GRPH-1031). An OPEN PR follows the ref and is always this branch's. A row with
-    no head, or a history that cannot be read, keeps the old answer: unknown is not unrelated.
+    branch's (GRPH-1031). An OPEN PR follows the ref and is always this branch's.
+
+    GRPH-2239: the row's head must be this head, or an ancestor of it that the base does not
+    already carry — an old head merged into the base with a merge commit is an ancestor of
+    every branch cut since, which is not the same line of work. When the local clone cannot
+    answer, the forge is asked. When `head` is known and nobody can answer, the row is not
+    this branch's: a sibling PR is visible and closable, a reused name's PR is no CI at all.
+    Without a `head` (the read-only lookups) unknown keeps the old answer.
     """
     state = str(row.get("state") or "").upper()
-    if state not in ("CLOSED", "MERGED") or not ref:
+    if state not in ("CLOSED", "MERGED"):
         return False
     oid = _oid(str(row.get("headRefOid") or ""))
     if not oid:
         return False
-    try:
-        done = subprocess.run(["git", "merge-base", "--is-ancestor", oid, ref],
-                              cwd=str(repo), capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
+    head_oid = _oid(head)
+    if head_oid and same_commit(oid, head_oid):
         return False
-    # 0: an ancestor. 1: not one. 128: the commit is not here at all — and every commit in
-    # `ref`'s history is, because `ref` resolved — so it is not in this history either.
-    return done.returncode != 0
+    if base and _resolves(repo, base) and _is_ancestor(repo, oid, base):
+        # Already in the base, and not this head: a landed piece of the trunk, not this
+        # branch's own PR.
+        return True
+    known = _is_ancestor(repo, oid, ref) if ref else None
+    if known is None:
+        known = _forge_contains(repo, oid, head_oid or branch)
+    if known is None:
+        return bool(head_oid)
+    return not known
 
 
-def _existing_any(repo: Path, branch: str, head: str = "") -> tuple[dict, str]:
+def _existing_any(repo: Path, branch: str, head: str = "",
+                  base: str = "") -> tuple[dict, str]:
     """`(pr, rate-limit line)`. The line is set only for a GraphQL rate limit (GRPH-1752).
 
     Any other failure is `({}, "")`, which is what `existing_any` has always returned
     when `gh` did not exit zero. `propose` must not open a PR on the rate-limit line.
 
     A closed or merged PR from an earlier branch that only shares this name is skipped
-    (GRPH-2221); see `_not_this_branch`.
+    (GRPH-2221, GRPH-2239); see `_not_this_branch`.
     """
     done = _gh(repo, "pr", "list", "--head", branch, "--state", "all",
                "--json", "url,state,number,headRefOid", "--limit", "20")
@@ -386,7 +447,8 @@ def _existing_any(repo: Path, branch: str, head: str = "") -> tuple[dict, str]:
     if any(_oid(str(r.get("headRefOid") or "")) and str(r.get("state") or "").upper()
            in ("CLOSED", "MERGED") for r in found):
         ref = _history_ref(repo, branch, head)
-        found = [r for r in found if not _not_this_branch(repo, r, ref)]
+        found = [r for r in found
+                 if not _not_this_branch(repo, r, ref, branch=branch, head=head, base=base)]
         if not found:
             return {}, ""
     order = {"OPEN": 0, "CLOSED": 1, "MERGED": 2}
@@ -630,7 +692,7 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
         if already:
             return Proposed(branch=branch, url=already, skipped=True,
                             reason="already proposed")
-        prior, limited = _existing_any(repo, branch, head)
+        prior, limited = _existing_any(repo, branch, head, base)
         if limited:
             return _limited(branch, "pr list", limited)
         if prior:
