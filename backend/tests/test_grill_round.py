@@ -227,3 +227,97 @@ def test_replay_grph_p113(client, auth, key, rounds):
     assert out["stalled"] is False
     assert out["complete"] is True, out
     assert _status(client, auth, prd) == "approved"
+
+
+# ---- which question an answer retires (GRPH-2237) ------------------------------------
+# Re-grilling GRPH-P113 on 2026.12.13: round 3 asked three questions, the author answered
+# all three, and each answer retired the oldest carried question instead — the three just
+# answered stayed listed. Answers are matched to the question they answer.
+
+
+def test_an_answer_retires_the_question_it_answers_not_the_oldest(
+    client, auth, key, rounds,
+):
+    prd = _prd(client, auth)
+    rounds.extend([
+        "- How does a worker recover an expired lease?\n"
+        "- What exit code does bench compare return on a regression?\n",
+        "- How granular is the yield report, per task or per run?\n",
+    ])
+    _call(client, key, "grill_prd", {"prd_id": prd["id"]})
+    asked = _call(client, key, "grill_prd", {"prd_id": prd["id"]})
+    assert asked["outstanding_questions"] == [
+        "How does a worker recover an expired lease?",
+        "What exit code does bench compare return on a regression?",
+        "How granular is the yield report, per task or per run?",
+    ]
+
+    out = _answer(client, key, prd, "The yield report is granular per task.")
+    assert out["outstanding_questions"] == [
+        "How does a worker recover an expired lease?",
+        "What exit code does bench compare return on a regression?",
+    ]
+    out = _answer(client, key, prd, "Bench compare exits 1 on any regression.")
+    assert out["outstanding_questions"] == ["How does a worker recover an expired lease?"]
+    out = _answer(client, key, prd, "The lease expires and the worker reclaims it.")
+    assert out["outstanding_questions"] == []
+    assert out["complete"] is True, out
+
+
+def test_an_answer_matching_no_question_retires_the_oldest(client, auth, key, rounds):
+    prd = _prd(client, auth)
+    rounds.append("- How does a worker recover an expired lease?\n"
+                  "- What exit code does bench compare return?\n")
+    _call(client, key, "grill_prd", {"prd_id": prd["id"]})
+    out = _answer(client, key, prd, "Agreed, as proposed.")
+    assert out["outstanding_questions"] == ["What exit code does bench compare return?"]
+
+
+def test_a_listed_answer_retires_each_question_its_items_answer(client, auth, key, rounds):
+    prd = _prd(client, auth)
+    rounds.append("1. How does a worker recover an expired lease?\n"
+                  "2. What exit code does bench compare return?\n"
+                  "3. Who reads the yield report?\n")
+    _call(client, key, "grill_prd", {"prd_id": prd["id"]})
+    out = _answer(client, key, prd, "Two of them:\n1. The owner reads the yield report.\n"
+                                    "2. Bench compare exits 1.\n")
+    assert out["outstanding_questions"] == ["How does a worker recover an expired lease?"]
+
+
+def test_no_answers_still_refuses_completion(client, auth, key, rounds, db):
+    from app.services import prds as prd_svc
+
+    prd = _prd(client, auth)
+    rounds.append("- What exit code does bench compare return?\n")
+    _call(client, key, "grill_prd", {"prd_id": prd["id"]})
+    done = prd_svc.completion(db, prd["id"])
+    assert done["answers"] == 0
+    assert done["complete"] is False
+    assert done["outstanding_questions"] == ["What exit code does bench compare return?"]
+
+
+def test_replay_rounds_answered_out_of_order_complete(client, auth, key, rounds):
+    """GRPH-2233-format rounds, answered in reverse: the list empties and the grill completes."""
+    prd = _prd(client, auth)
+    rounds.extend([
+        "1. Does the scanner run per tree? If so, what about partial runs?\n"
+        "2. What is a missing match? Is an empty file one?\n",
+        "1. What is the finding shape? Does it carry the rule id?\n"
+        "2. What happens on timeout? If it retries, how often?\n",
+    ])
+    _call(client, key, "grill_prd", {"prd_id": prd["id"]})
+    asked = _call(client, key, "grill_prd", {"prd_id": prd["id"]})
+    assert len(asked["outstanding_questions"]) == 4
+
+    out = _answer(client, key, prd, "On timeout it retries once.")
+    assert "What happens on timeout? If it retries, how often?" not in out["outstanding_questions"]
+    out = _answer(client, key, prd, "The finding shape carries path and rule id.")
+    out = _answer(client, key, prd, "An empty file is not a missing match.")
+    assert out["outstanding_questions"] == [
+        "Does the scanner run per tree? If so, what about partial runs?",
+    ]
+    assert out["complete"] is False
+    out = _answer(client, key, prd, "Per tree; partial runs are reported incomplete.")
+    assert out["outstanding_questions"] == []
+    assert out["complete"] is True, out
+    assert _status(client, auth, prd) == "approved"

@@ -939,18 +939,70 @@ def _last_questions(db: Session, prd_id: str, window: int, dim: dict, n: int = 3
 # the grill completed, and the body froze with the third decision never folded. `grill_prd`
 # writes no turn, so nothing on the server knew a third question was still open.
 #
-# So the round is remembered beside the PRD (not as a turn), and answers after it are
-# counted against its questions in order. One answer covers one question, or as many as
-# it has list items when an author answers several at once ("1. … 2. … 3. …"). Deferring a
-# question in words is an answer to it. A matching of content would be a second grader;
-# this is deliberately the mechanical floor under the one we have.
+# So the round is remembered beside the PRD (not as a turn), and answers after it retire
+# its questions. One answer covers one question, or as many as it has list items when an
+# author answers several at once ("1. … 2. … 3. …"). Deferring a question in words is an
+# answer to it. WHICH question an answer retires is matched on the words it shares with
+# each open one (GRPH-2237), falling back to the oldest open question when it shares none:
+# retiring strictly oldest-first let an answer to the newest question clear a carried one
+# and left the question just answered listed. The match picks among questions; it never
+# grades an answer, so it is no second grader.
 
 _ANSWER_PART = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])\s+\S", re.MULTILINE)
 
 
-def _answer_covers(text: str | None) -> int:
-    """How many of a round's questions one answer counts for: its list items, else one."""
-    return max(1, len(_ANSWER_PART.findall(text or "")))
+def _answer_parts(text: str | None) -> list[str]:
+    """One answer split into the parts that each retire a question: its list items (any
+    lead-in before the first is dropped), else the whole answer."""
+    text = text or ""
+    starts = [m.start() for m in _ANSWER_PART.finditer(text)]
+    if not starts:
+        return [text]
+    return [text[a:b] for a, b in zip(starts, starts[1:] + [len(text)])]
+
+
+_WORD = re.compile(r"[a-z0-9]+")
+_STOPWORDS = frozenset("""
+    a an the and or but if then else so of to in on at by for with from into onto as is are
+    was were be been being it its this that these those there here what which who whom whose
+    when where why how do does did done doing has have had having can could should would will
+    shall may might must not no yes any all each every some such than too very just only own
+    same other more most also about over under again further once both few nor our ours you
+    your yours we us they them their theirs he she him her his i me my mine one per via
+""".split())
+
+
+def _content_words(text: str | None) -> set[str]:
+    """The words that carry a sentence's subject: lowercased, stopwords dropped, a plural
+    or tense ending trimmed so "leases" meets "lease" and "reported" meets "report"."""
+    out = set()
+    for w in _WORD.findall((text or "").lower()):
+        if w in _STOPWORDS:
+            continue
+        for suffix in ("ing", "ed", "es", "s"):
+            if len(w) > len(suffix) + 3 and w.endswith(suffix):
+                w = w[: -len(suffix)]
+                break
+        out.add(w)
+    return out
+
+
+def _matching_question(part: str, open_: list[str]) -> int:
+    """Index into `open_` of the question one answer part retires.
+
+    The question sharing the most of the part's words, each word weighted by how few open
+    questions hold it (a word every question uses tells them apart not at all). A part
+    sharing no word with any open question retires the oldest, index 0 — so an answer
+    that names nothing is still counted, as it was before GRPH-2237. Ties go to the older.
+    """
+    words = _content_words(part)
+    qwords = [_content_words(q) for q in open_]
+    best, best_score = 0, 0.0
+    for i, qw in enumerate(qwords):
+        score = sum(1.0 / sum(1 for other in qwords if w in other) for w in words & qw)
+        if score > best_score:
+            best, best_score = i, score
+    return best
 
 
 # A round's questions are counted in the unit answers retire them in (GRPH-2233). A grader
@@ -1049,8 +1101,10 @@ def _round_state(db: Session, prd_id: str) -> tuple[list[str], int | None]:
     """The latest round's unanswered questions, and the seq of the last answer that
     retired one (None when no answer has).
 
-    Answers retire the round's questions in order, oldest first: carried questions lead
-    the round, so an answer after a round is matched to the longest-open question.
+    Each answer — each list item of one, when it answers several — retires the open
+    question it shares the most words with, or the oldest open question when it shares
+    none (GRPH-2237). Answers arriving in a different order from the questions retire the
+    questions they answer, not the longest-open ones.
     """
     prd = db.get(Prd, prd_id)
     round_ = _repaired_round(db, prd_id, getattr(prd, "grill_round", None) if prd else None)
@@ -1061,15 +1115,18 @@ def _round_state(db: Session, prd_id: str) -> tuple[list[str], int | None]:
     since = int(round_.get("from_seq") or 0)
     if since < grill_window(db, prd_id):
         return [], None
-    covered = 0
+    open_ = list(questions)
     last_retiring = None
     for t in grill_turns(db, prd_id, since=since):
         if t.role != "user" or not (t.text or "").strip():
             continue
-        if covered < len(questions):
+        if open_:
             last_retiring = t.seq
-        covered += _answer_covers(t.text)
-    return questions[covered:], last_retiring
+        for part in _answer_parts(t.text):
+            if not open_:
+                break
+            open_.pop(_matching_question(part, open_))
+    return open_, last_retiring
 
 
 def remember_grill_round(db: Session, prd_id: str, text: str) -> list[str]:
