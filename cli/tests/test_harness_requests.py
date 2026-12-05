@@ -297,6 +297,42 @@ def test_served_by_default_behind_the_token(home, monkeypatch):
         t.join(5)
 
 
+def test_a_refused_post_reads_its_body_before_answering(home):
+    """GRPH-2231. The 401 for a wrong token is answered only after the body is read, so
+    the socket closes cleanly (FIN) instead of resetting under the client (RST), which
+    Windows reports as WinError 10053. Sabotage: drop `self._drain()` before the 401 and
+    the large send below fails with a reset or loses the answer."""
+    port, ready = _free_port(), threading.Event()
+    holder = {}
+
+    def on_ready(servers):
+        holder["s"] = servers
+        ready.set()
+
+    t = threading.Thread(target=harness.serve, kwargs={
+        "host": "127.0.0.1", "port": port, "token": "gbh_t", "routes": {},
+        "ready": on_ready}, daemon=True)
+    t.start()
+    assert ready.wait(5)
+    try:
+        payload = b"x" * (harness.DRAIN_LIMIT // 2)
+        head = (f"POST {harness.COMPLETIONS_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                f"Authorization: Bearer wrong\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            s.sendall(head)
+            for i in range(0, len(payload), 4096):
+                s.sendall(payload[i:i + 4096])
+            got = b""
+            while chunk := s.recv(65536):
+                got += chunk
+        assert got.startswith((b"HTTP/1.0 401", b"HTTP/1.1 401"))
+        assert b"unauthorized" in got
+    finally:
+        holder["s"][0].shutdown()
+        t.join(5)
+
+
 def test_a_full_queue_answers_busy_and_frees_as_requests_finish(home, monkeypatch):
     """GRPH-2059. Sabotage: admit unconditionally in HarnessQueue.admit and the extra
     request waits instead of answering 503."""
