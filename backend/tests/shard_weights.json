@@ -199,7 +199,7 @@
 "tests/test_grill_needs_acceptance.py": 0.6,
 "tests/test_grill_prd_reads_the_transcript.py": 0.26,
 "tests/test_grill_provenance.py": 1.15,
-"tests/test_grill_round.py": 0.9,
+"tests/test_grill_round.py": 1.3,
 "tests/test_grill_round_holds_completion.py": 0.6,
 "tests/test_grill_stall.py": 0.47,
 "tests/test_grill_state.py": 0.85,
