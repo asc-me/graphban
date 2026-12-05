@@ -871,6 +871,11 @@ def stall(db: Session, prd_id: str) -> dict:
     # inside the current interrogation only, exactly as `completion` grades it.
     window = grill_window(db, prd_id)
     since = max(prd.grill_progress_seq, window)
+    # An answer that retires a question the latest round asked moved the grill, even when
+    # no dimension changed (GRPH-2233): with every dimension resolved, nothing else can.
+    _open, last_retiring = _round_state(db, prd_id)
+    if last_retiring is not None:
+        since = max(since, last_retiring + 1)
     answers = db.scalar(
         select(func.count()).select_from(GrillTurn).where(
             GrillTurn.prd_id == prd_id, GrillTurn.role == "user",
@@ -948,18 +953,103 @@ def _answer_covers(text: str | None) -> int:
     return max(1, len(_ANSWER_PART.findall(text or "")))
 
 
+# A round's questions are counted in the unit answers retire them in (GRPH-2233). A grader
+# question is usually more than one `?` sentence ("Does X …? If the latter, how …?"); stored
+# one per sentence, three numbered questions became nine entries and three answers left six
+# open. So a question is a list item, or a paragraph outside a list, holding at least one
+# `?` sentence — its sentences kept together as one entry.
+_LIST_ITEM = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])\s+")
+
+
+def _round_questions(text: str | None) -> list[str]:
+    """The questions a grill round asked, one per list item or paragraph."""
+    blocks: list[list[str]] = []
+    cur: list[str] = []
+    in_item = gap = False
+    for line in (text or "").splitlines():
+        if _LIST_ITEM.match(line):
+            if cur:
+                blocks.append(cur)
+            cur, in_item, gap = [line], True, False
+        elif not line.strip():
+            gap = True
+        elif cur and (not gap or (in_item and line[:1].isspace())):
+            cur.append(line)
+            gap = False
+        else:
+            if cur:
+                blocks.append(cur)
+            cur, in_item, gap = [line], False, False
+    if cur:
+        blocks.append(cur)
+    out = []
+    for block in blocks:
+        sentences = _questions_in("\n".join(block))
+        if sentences:
+            out.append(" ".join(sentences))
+    return out
+
+
+def _same_question(a: str, b: str) -> bool:
+    return " ".join(a.lower().split()) == " ".join(b.lower().split())
+
+
+def _is_acceptance_question(q: str) -> bool:
+    """The structural acceptance question (GRPH-2219). No answer reaches it — only a body
+    with an acceptance list does — so it is never a round question an answer retires; while
+    it is outstanding `completion` lists it from the body, and once the body has the list
+    a round's copy must not outlive the fix (GRPH-2233)."""
+    return q.startswith(ACCEPTANCE_QUESTION)
+
+
+def _round_state(db: Session, prd_id: str) -> tuple[list[str], int | None]:
+    """The latest round's unanswered questions, and the seq of the last answer that
+    retired one (None when no answer has).
+
+    Answers retire the round's questions in order, oldest first: carried questions lead
+    the round, so an answer after a round is matched to the longest-open question.
+    """
+    prd = db.get(Prd, prd_id)
+    round_ = (getattr(prd, "grill_round", None) or {}) if prd is not None else {}
+    questions = [q for q in (round_.get("questions") or [])
+                 if q and not _is_acceptance_question(q)]
+    if not questions:
+        return [], None
+    since = int(round_.get("from_seq") or 0)
+    if since < grill_window(db, prd_id):
+        return [], None
+    covered = 0
+    last_retiring = None
+    for t in grill_turns(db, prd_id, since=since):
+        if t.role != "user" or not (t.text or "").strip():
+            continue
+        if covered < len(questions):
+            last_retiring = t.seq
+        covered += _answer_covers(t.text)
+    return questions[covered:], last_retiring
+
+
 def remember_grill_round(db: Session, prd_id: str, text: str) -> list[str]:
     """Record the questions a `grill_prd` round just asked. Returns them.
 
     Not a turn: `turns_recorded` stays the transcript (GRPH-513). Questions the previous
     round asked and nobody answered are carried into this one, ahead of the new ones: a
-    later round that forgets to ask again — or says stop — does not answer them.
+    later round that forgets to ask again — or says stop — does not answer them. A new
+    question the carried list already holds is not added twice.
     """
     prd = db.get(Prd, prd_id)
     if prd is None:
         return []
-    carried = unanswered_round_questions(db, prd_id)
-    questions = carried + [q for q in _questions_in(text) if q not in carried]
+    carried, last_retiring = _round_state(db, prd_id)
+    # The round being replaced took its retiring answers with it; the progress they made
+    # is kept on the PRD so `stall` does not re-count them (GRPH-2233).
+    if last_retiring is not None:
+        prd.grill_progress_seq = max(int(prd.grill_progress_seq or 0), last_retiring + 1)
+    questions = list(carried)
+    for q in _round_questions(text):
+        if _is_acceptance_question(q) or any(_same_question(q, c) for c in questions):
+            continue
+        questions.append(q)
     last = db.scalar(select(func.max(GrillTurn.seq)).where(GrillTurn.prd_id == prd_id))
     prd.grill_round = (
         {"from_seq": 0 if last is None else last + 1, "questions": questions}
@@ -975,20 +1065,7 @@ def unanswered_round_questions(db: Session, prd_id: str) -> list[str]:
     A round asked before the current evidence window (a rebaseline moved it) holds
     nothing: that interrogation is over.
     """
-    prd = db.get(Prd, prd_id)
-    round_ = (getattr(prd, "grill_round", None) or {}) if prd is not None else {}
-    questions = [q for q in (round_.get("questions") or []) if q]
-    if not questions:
-        return []
-    since = int(round_.get("from_seq") or 0)
-    if since < grill_window(db, prd_id):
-        return []
-    covered = sum(
-        _answer_covers(t.text)
-        for t in grill_turns(db, prd_id, since=since)
-        if t.role == "user" and (t.text or "").strip()
-    )
-    return questions[covered:]
+    return _round_state(db, prd_id)[0]
 
 
 def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason: str = "") -> dict:
@@ -1036,8 +1113,9 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
     acceptance = acceptance_outstanding(db, db.get(Prd, prd_id))
     if acceptance:
         # Structural, not a round question (GRPH-2219): no answer reaches it. Only a body
-        # with an acceptance list does. A round that already asked it is not listed twice.
-        open_questions = [q for q in open_questions if q != ACCEPTANCE_QUESTION] + [acceptance]
+        # with an acceptance list does. A round's copy of it is never a round question
+        # (`_round_state` drops it), so it is not listed twice and does not outlive the fix.
+        open_questions = open_questions + [acceptance]
     return {
         "dimensions": dimensions,
         "outstanding": outstanding,
