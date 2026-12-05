@@ -14,6 +14,9 @@ import { RUN_OUTCOMES } from "@/features/runs/outcomes";
 const NOT_OUTCOMES = new Set([
   "NOT_RECORDED", "DEFAULT_WAVE", "UNSCOPED", "CALL_DETAIL_EXPIRED", "VERDICT_TOOLS", "CHECK_NAMES",
   "LIVE_STATUSES",
+  // A review child's row outcome in a run's detail (GRPH-2242/2243), never a run's outcome:
+  // the Runs filter filters runs, not the child rows inside one.
+  "VERDICT_OUTCOMES", "NO_VERDICT",
 ]);
 
 const src = readFileSync(resolve(__dirname, "../../../backend/app/services/runs.py"), "utf8");
