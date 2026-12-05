@@ -1534,3 +1534,21 @@ def test_procfile_and_serverless_fixture_maps_components(tmp_path):
                                  "rule": "serverless.provider", "line": 3}
     assert {"Procfile", "api/serverless.yml"} <= set(record["coverage"]["files_read"])
     assert not record["coverage"]["unread"]
+
+
+def test_env_example_variants_are_read_and_cite_their_file(tmp_path):
+    """GRPH-2201: a staging/local example variant contributes names like .env.example."""
+    repo = tmp_path / "repo"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "env-variants", repo)
+    _commit(repo)
+    record, _warnings, _line = stackmap.build_record(repo)
+    assert {c["dir"] for c in record["components"]} == {"api", "web"}
+    files = set(record["coverage"]["files_read"])
+    assert {"api/.env.example", "api/.env.staging.example",
+            "web/.env.example.local"} <= files
+    assert not record["coverage"]["unread"]
+    cited = {e["provenance"]["file"] for e in record["external"]}
+    cited |= {e["provenance"]["file"] for e in record["edges"]}
+    assert {"api/.env.example", "api/.env.staging.example",
+            "web/.env.example.local"} <= cited
+    assert {"openai", "anthropic", "sendgrid"} <= {n["id"] for n in record["external"]}
