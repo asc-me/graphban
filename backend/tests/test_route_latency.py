@@ -7,19 +7,29 @@ Time-to-first-byte on the box (about 2,090 items): `/api/links` 15.8 s, `/api/me
 Two assertions per route, on a fixture the size the box was measured at (2,000 items, 2,000
 shards, 1,000 links):
 
-- **Under 2 s of the server's own time.** The acceptance bar, and a ceiling the pre-change
-  code is many times above. Measured as the CPU of the threads that serve the request
-  (`_serving_cpu`: `time.thread_time` on the TestClient's event-loop thread for the length of
-  the ASGI call, plus on each worker thread for each sync endpoint/dependency call it runs
-  for this request), not as wall clock. On the shared CI hosts (up to six jobs at once, each
-  with four xdist workers and its own Postgres) the wall clock of the same call read 3–25 s
-  while it was 0.1–0.6 s here: what it measured was the host, not the route (AGENTS.md: a
-  load-sensitive red is a test defect; the fix asserts a cost, never a bigger budget or a
-  retry). Nor is it `time.process_time` (GRPH-2222): that counts every thread in the pytest
-  process — leftover threads, BLAS pools, background loops from earlier tests in the same
-  xdist worker — so the same route read 0.3 s or 65 s depending on which files shared its
-  shard. The database's side of the cost is the next bullet's statement count, which no load
-  can move.
+- **Under 2 s of the server's own time, counted as work.** The acceptance bar, and a ceiling
+  the pre-change code is many times above. Measured as the function calls the threads that
+  serve the request make (`_serving_calls`: a per-thread `sys.setprofile` on the TestClient's
+  event-loop thread for the length of the ASGI call, and on each worker thread for each sync
+  endpoint/dependency call it runs for this request), against `CALL_BUDGET`, 2 s at the
+  slowest call rate these routes run at. Not a clock of any kind:
+  - wall clock read 3–25 s on the shared CI hosts (up to six jobs at once, each with four
+    xdist workers and its own Postgres) while it was 0.1–0.6 s here;
+  - `time.process_time` (GRPH-2222) counts every thread in the pytest process — leftover
+    threads, BLAS pools, background loops from earlier tests — so it read 0.3 s or 65 s
+    depending on which files shared the shard;
+  - `time.thread_time` on the serving threads (GRPH-2230) still read 3.42 s (queues) and
+    7.0 s (triage) on CI for routes that take about 0.3 s of it here. Measured on Linux
+    (python:3.12, this lock) the same reading moves 1.2–1.5x under 16 busy processes on
+    8 cores, 1.5x under memory-bandwidth load, and not at all beside threads contending
+    for the GIL; garbage collection inside the call is at most 0.16 s and the event-loop
+    thread's share at most 0.1 s. What is left is the runner's own accounting: on an
+    oversubscribed VM a thread's CPU clock keeps running while its vCPU is preempted by the
+    hypervisor, so it is the host's load again, one layer down.
+  A call count is the same number on every host (AGENTS.md: a load-sensitive red is a test
+  defect; the fix asserts a cost, never a bigger budget or a retry). It is blind to work done
+  inside one C call; the C work these routes do is SQL, which the next bullet counts, and
+  numpy, which `test_similarity_products_stay_out_of_blas` keeps off multi-threaded BLAS.
 - **Statement count flat in the data.** The same call on a fixture a quarter the size runs the
   same number of statements (within a small constant for rows whose presence changes which
   branch runs). A per-row lookup is what made these slow, and a count is the load-insensitive
@@ -30,6 +40,7 @@ from __future__ import annotations
 import ast
 import contextvars
 import random
+import sys
 import threading
 import time
 from collections import Counter
@@ -41,8 +52,15 @@ import pytest
 from sqlalchemy import event
 
 N_ITEMS, N_SHARDS, N_LINKS, N_REQUESTS, N_NODES = 2000, 2000, 1000, 100, 1500
-#: The acceptance bar. Measured on the change itself: each route answers in a fraction of it.
+#: The acceptance bar: 2 s of the server's own time.
 BUDGET_S = 2.0
+#: The bar as work rather than time (GRPH-2230). The threads serving these routes made 1.8–11
+#: million function calls per CPU second on a quiet machine (lessons and scored the slowest,
+#: triage the fastest); at the slow end, 2 s is 4 million. The routes themselves make 0.25–2.4
+#: million on the big fixture (triage the most), and the busy loop in the sabotage test below
+#: made 12 million when it spun for 2.2 s.
+CALLS_PER_S = 2_000_000
+CALL_BUDGET = int(BUDGET_S * CALLS_PER_S)
 
 _WORDS = ("cache migration router fixture lease review token schema index vector shard "
           "triage collision blocker sweep pool session payload embed judge stale wave seat "
@@ -145,44 +163,59 @@ def _project(client, auth, name: str) -> str:
 
 
 #: Set for the length of one request's ASGI call; worker threads inherit it through the
-#: context anyio copies into `to_thread.run_sync`, so only this request's calls are timed.
-_serving: contextvars.ContextVar[list[float] | None] = contextvars.ContextVar(
+#: context anyio copies into `to_thread.run_sync`, so only this request's calls are counted.
+_serving: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar(
     "route_latency_serving", default=None)
 
 
 @contextmanager
-def _serving_cpu(client):
-    """CPU seconds spent by the threads serving requests made inside the block — the
+def _counting(acc: list[int]):
+    """Count, into `acc`, every Python and C function call the CURRENT thread makes inside
+    the block. `sys.setprofile` is per-thread, so no other thread's work can reach it."""
+    n = [0]
+
+    def profile(frame, event, arg):
+        if event == "call" or event == "c_call":
+            n[0] += 1
+
+    prev = sys.getprofile()
+    sys.setprofile(profile)
+    try:
+        yield
+    finally:
+        sys.setprofile(prev)
+        acc[0] += n[0]
+
+
+@contextmanager
+def _serving_calls(client):
+    """Function calls made by the threads serving requests made inside the block — the
     event-loop thread the TestClient runs the app on, and the anyio worker threads FastAPI
     runs sync endpoints and dependencies on — and by no other thread in the process
-    (GRPH-2222). Yields a one-element list holding the total."""
+    (GRPH-2222, GRPH-2230). Yields a one-element list holding the total."""
     import anyio.to_thread
 
-    spent = [0.0]
+    spent = [0]
     transport = client._transport
     asgi, real_run_sync = transport.app, anyio.to_thread.run_sync
 
     async def app(scope, receive, send):
         token = _serving.set(spent)
-        t0 = time.thread_time()
         try:
-            await asgi(scope, receive, send)
+            with _counting(spent):
+                await asgi(scope, receive, send)
         finally:
-            spent[0] += time.thread_time() - t0
             _serving.reset(token)
 
     async def run_sync(func, *args, **kwargs):
-        def timed(*a):
+        def counted(*a):
             acc = _serving.get()  # read in the worker, under the copied context
             if acc is None:
                 return func(*a)
-            t0 = time.thread_time()
-            try:
+            with _counting(acc):
                 return func(*a)
-            finally:
-                acc[0] += time.thread_time() - t0
 
-        return await real_run_sync(timed, *args, **kwargs)
+        return await real_run_sync(counted, *args, **kwargs)
 
     transport.app, anyio.to_thread.run_sync = app, run_sync
     try:
@@ -194,40 +227,40 @@ def _serving_cpu(client):
 def _call(client, auth, url: str):
     from app.db import engine
 
-    with _Count(engine) as count, _serving_cpu(client) as spent:
+    with _Count(engine) as count, _serving_calls(client) as spent:
         r = client.get(url, headers=auth)
     assert r.status_code == 200, r.text
     return r.json(), count, spent[0]
 
 
-def _spin(seconds: float) -> None:
-    end = time.thread_time() + seconds
-    while time.thread_time() < end:
-        pass
+def _burn(calls: int) -> int:
+    """Make `calls` function calls — a fixed amount of work, whatever the host's speed."""
+    for _ in range(calls):
+        abs(0)
+    return calls
 
 
 def test_the_budget_counts_the_request_not_its_neighbours(client, auth, monkeypatch):
-    """A thread burning CPU beside the request — what an earlier test in the same xdist worker
-    leaves behind — is not the route's cost. The neighbour spins for more than the budget
-    while the request is in flight (the route waits on it, idle), so the process spends it
-    inside the measured window and the meter must not."""
+    """A thread working beside the request — what an earlier test in the same xdist worker
+    leaves behind — is not the route's cost. The neighbour makes twice the budget's calls
+    while the request is in flight (the route waits on it, idle), and the meter must not
+    count them."""
     from app.services import memory
 
     real = memory.list_lessons
+    made = []
 
     def beside_a_busy_thread(*a, **k):
-        t = threading.Thread(target=_spin, args=(BUDGET_S + 0.5,), daemon=True)
+        t = threading.Thread(target=lambda: made.append(_burn(2 * CALL_BUDGET)), daemon=True)
         t.start()
         t.join()  # the serving thread sleeps; only the neighbour burns
         return real(*a, **k)
 
     monkeypatch.setattr(memory, "list_lessons", beside_a_busy_thread)
     p = _project(client, auth, "Latency neighbour")
-    p0 = time.process_time()
-    _, _, cpu = _call(client, auth, ROUTES["memory_lessons"].format(p=p))
-    process = time.process_time() - p0
-    assert process >= BUDGET_S + 0.5, round(process, 2)  # the neighbour ran in the window
-    assert cpu < BUDGET_S / 4, round(cpu, 2)
+    _, _, calls = _call(client, auth, ROUTES["memory_lessons"].format(p=p))
+    assert made == [2 * CALL_BUDGET]  # the neighbour ran, inside the window
+    assert calls < CALL_BUDGET / 4, calls
 
 
 def test_the_budget_still_counts_a_route_that_burns_cpu(client, auth, monkeypatch):
@@ -238,13 +271,13 @@ def test_the_budget_still_counts_a_route_that_burns_cpu(client, auth, monkeypatc
     real = memory.list_lessons
 
     def burning(*a, **k):
-        _spin(BUDGET_S + 0.2)
+        _burn(CALL_BUDGET)
         return real(*a, **k)
 
     monkeypatch.setattr(memory, "list_lessons", burning)
     p = _project(client, auth, "Latency burner")
-    _, _, cpu = _call(client, auth, ROUTES["memory_lessons"].format(p=p))
-    assert cpu >= BUDGET_S, round(cpu, 2)
+    _, _, calls = _call(client, auth, ROUTES["memory_lessons"].format(p=p))
+    assert calls >= CALL_BUDGET, calls
 
 
 def _population(route: str, body) -> int:
@@ -270,14 +303,14 @@ def test_the_read_is_bounded_and_answers_inside_the_budget(client, auth, route):
          nodes=N_NODES, seed_=11)
 
     little, few, _ = _call(client, auth, ROUTES[route].format(p=small))
-    body, many, cpu = _call(client, auth, ROUTES[route].format(p=big))
+    body, many, calls = _call(client, auth, ROUTES[route].format(p=big))
 
     assert _population(route, body) > _population(route, little) > 0, route
     # Flat in the data: four times the rows cost no more statements. Before GRPH-2212 these
     # were 5,004 (links), 2,365 (queues), 3,285 (stale), 173 (scored) and 1,347 (lessons) on
     # the big project — a statement or more per row.
     assert many.n <= few.n + 2, (route, few.n, many.n, Counter(many.sql) - Counter(few.sql))
-    assert cpu < BUDGET_S, (route, round(cpu, 2))
+    assert calls < CALL_BUDGET, (route, calls)
 
 
 def test_triage_asks_the_pair_test_only_of_pairs_that_can_relate(client, auth, monkeypatch):
