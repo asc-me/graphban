@@ -330,6 +330,17 @@ def _admin_engine():
     return _ADMIN
 
 
+def _terminate_backends(conn, *names: str) -> None:
+    """End every other connection to these databases: a session some test opened and did
+    not close holds its locks until it does."""
+    from sqlalchemy import text
+
+    for name in names:
+        conn.execute(text(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE datname = :n AND pid <> pg_backend_pid()"), {"n": name})
+
+
 def _copy_database(source: str, target: str) -> None:
     """Replace `target` with a copy of `source`.
 
@@ -351,14 +362,9 @@ def _copy_database(source: str, target: str) -> None:
         copy_sqlite_file(source, target)
         return
 
-    from sqlalchemy import text
-
     admin = _admin_engine()
     with admin.begin() as conn:
-        for name in (source, target):
-            conn.execute(text(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                "WHERE datname = :n AND pid <> pg_backend_pid()"), {"n": name})
+        _terminate_backends(conn, source, target)
         conn.exec_driver_sql(f'DROP DATABASE IF EXISTS "{target}"')
         conn.exec_driver_sql(f'CREATE DATABASE "{target}" TEMPLATE "{source}"{_COPY_STRATEGY}')
 
@@ -458,6 +464,13 @@ def _drop_schema() -> None:
 
     from app.db import Base, engine
 
+    if not _is_sqlite():
+        # The last test on a worker has no next test whose snapshot restore would terminate
+        # a session it leaked; an idle-in-transaction one blocks DROP TABLE forever
+        # (GRPH-2236: a post-commit refresh left an AccessShareLock on rule_decision_pull).
+        engine.dispose()
+        with _admin_engine().begin() as conn:
+            _terminate_backends(conn, engine.url.database)
     Base.metadata.drop_all(engine)
     if not _is_sqlite():
         # alembic_version isn't in Base.metadata; drop it too or a later `upgrade head`

@@ -68,6 +68,23 @@ describe("RunDetailView", () => {
     expect(screen.getByText("Nothing left behind")).toBeTruthy();
   });
 
+  it("names what each event did: a claim, a sign-off and a bounce read as their action", async () => {
+    vi.mocked(api.runDetail).mockResolvedValue(detail({
+      timeline: { call_detail: "available", note: null, events: [
+        { ts: "2026-12-04T10:01:00Z", kind: "claim", action: "claimed", agent_id: "A1", item: "GRPH-2190" },
+        { ts: "2026-12-04T10:02:00Z", kind: "review", action: "claimed for review", agent_id: "A2", item: "GRPH-2191" },
+        { ts: "2026-12-04T10:03:00Z", kind: "review", action: "signed off", agent_id: "A2", item: "GRPH-2192" },
+        { ts: "2026-12-04T10:04:00Z", kind: "bounce", action: "bounced", agent_id: "A3", item: "GRPH-2193" },
+      ] },
+    }));
+    renderDetail();
+    expect(await screen.findByText(/— claimed GRPH-2190 \(A1\)/)).toBeTruthy();
+    expect(screen.getByText(/— claimed for review GRPH-2191 \(A2\)/)).toBeTruthy();
+    expect(screen.getByText(/— signed off GRPH-2192 \(A2\)/)).toBeTruthy();
+    expect(screen.getByText(/— bounced GRPH-2193 \(A3\)/)).toBeTruthy();
+    expect(screen.queryByText(/— review GRPH-/)).toBeNull();
+  });
+
   it("reads 'call detail expired', not an empty timeline", async () => {
     vi.mocked(api.runDetail).mockResolvedValue(detail({
       timeline: { events: [], call_detail: "call detail expired", note: "call detail expired" },
