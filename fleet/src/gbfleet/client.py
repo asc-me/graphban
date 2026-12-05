@@ -89,7 +89,7 @@ BENCH_REQUESTS_PATH = "/api/bench/requests"
 ALLOWED_PATHS: frozenset[str] = frozenset(
     {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, SUITE_ADOPT_PATH,
      BENCH_RUNS_PATH, BENCH_RESULTS_PATH, BENCH_SEAT_PATH,
-     BENCH_REQUESTS_PATH + "/claim"})
+     BENCH_REQUESTS_PATH + "/claim", BENCH_REQUESTS_PATH + "/claim-task"})
 
 
 def _is_bench_request_act(path: str) -> bool:
@@ -97,7 +97,7 @@ def _is_bench_request_act(path: str) -> bool:
     head, _, rest = path.partition(BENCH_REQUESTS_PATH + "/")
     parts = rest.split("/")
     return (not head and len(parts) == 2 and bool(parts[0])
-            and parts[1] in ("heartbeat", "progress"))
+            and parts[1] in ("heartbeat", "progress", "task-heartbeat", "outcome"))
 
 #: Short on purpose. This is a measurement posted beside real work; a supervisor waiting on it
 #: is a supervisor not starting a child.
@@ -369,6 +369,36 @@ class Graphban:
         if not isinstance(got, dict) or not got.get("claimed"):
             return None
         return got.get("request")
+
+    def claim_bench_task(self, agent_id: str, *, line_id: str = "", lease_seconds: int = 300,
+                         timeout: float = 30.0) -> dict:
+        """Take the next pending task, across all pairs, as a lease (GRPH-2248).
+
+        `{claimed, request, pair, task}`; `claimed` is false when nothing is pending, and
+        `request` is then the open request (None when there is none).
+        """
+        got = self._post(BENCH_REQUESTS_PATH + "/claim-task",
+                         {"agent_id": agent_id, "line_id": line_id or None,
+                          "lease_seconds": lease_seconds}, timeout=timeout, strict=True)
+        return got if isinstance(got, dict) else {"claimed": False, "request": None}
+
+    def bench_task_heartbeat(self, request_id: str, agent_id: str, vendor: str, model: str,
+                             task_id: str, *, lease_seconds: int = 300,
+                             timeout: float = 30.0) -> dict:
+        path = f"{BENCH_REQUESTS_PATH}/{request_id}/task-heartbeat"
+        return self._post(path, {"agent_id": agent_id, "vendor": vendor, "model": model,
+                                 "task_id": task_id, "lease_seconds": lease_seconds},
+                          timeout=timeout, strict=True) or {}
+
+    def bench_task_outcome(self, request_id: str, agent_id: str, vendor: str, model: str,
+                           task_id: str, outcome: str, *, detail: str = "",
+                           binary_version: str = "", timeout: float = 30.0) -> dict:
+        """Post one task's outcome. A late post after another drain claimed it is refused (409)."""
+        path = f"{BENCH_REQUESTS_PATH}/{request_id}/outcome"
+        return self._post(path, {"agent_id": agent_id, "vendor": vendor, "model": model,
+                                 "task_id": task_id, "outcome": outcome, "detail": detail,
+                                 "binary_version": binary_version},
+                          timeout=timeout, strict=True) or {}
 
     def bench_request_heartbeat(self, request_id: str, agent_id: str, *,
                                 lease_seconds: int = 300, timeout: float = 30.0) -> dict:

@@ -4287,8 +4287,22 @@ export type DeciderRoleView = {
   calibration: Record<string, unknown>;
 };
 
+/** GRPH-2248: one task of one pair of a bench request. */
+export interface BenchTask {
+  task_id: string;
+  state: "pending" | "running" | "done" | "skipped";
+  outcome: string;
+  detail: string;
+  claimed_by: string | null;
+  lease_expires_at: string | null;
+  /** The drain and harness binary version that ran it. */
+  drain: string | null;
+  binary_version: string;
+}
+
 /** GRPH-P108: one harness:model pair of a bench request. */
 export interface BenchPair {
+  tasks?: BenchTask[];
   vendor: string;
   model: string;
   state: "pending" | "running" | "done" | "failed" | "skipped";

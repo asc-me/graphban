@@ -196,7 +196,8 @@ NOT_TOOL_CALLS = {"list_tools", "post_attempt", "post_surface", "post_observatio
                  "get_suite", "adopt_suite", "open_bench_run", "post_bench_result",
                  "list_bench_results", "bench_task_seat", "post_drain_notice",
                  "claim_bench_request", "bench_request_heartbeat",
-                 "bench_request_progress"}
+                 "bench_request_progress", "claim_bench_task", "bench_task_heartbeat",
+                 "bench_task_outcome"}
 
 
 def test_every_named_helper_goes_through_the_checked_call():
@@ -232,7 +233,8 @@ def test_the_exemptions_from_the_allowlist_are_pinned():
                               "get_grid", "get_suite", "adopt_suite", "open_bench_run",
                               "post_bench_result", "list_bench_results", "bench_task_seat",
                               "post_drain_notice", "claim_bench_request",
-                              "bench_request_heartbeat", "bench_request_progress"}
+                              "bench_request_heartbeat", "bench_request_progress",
+                              "claim_bench_task", "bench_task_heartbeat", "bench_task_outcome"}
 
 
 def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():
@@ -249,6 +251,7 @@ def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():
         "/api/fleet/attempts", "/api/fleet/observations", "/api/harness/surface",
         "/api/bench/suite/adopt", "/api/bench/runs", "/api/bench/results",
         "/api/bench/seat", "/api/fleet/drain-notices", "/api/bench/requests/claim",
+            "/api/bench/requests/claim-task",
     }
     assert ATTEMPTS_PATH in ALLOWED_PATHS
     assert SURFACE_PATH in ALLOWED_PATHS
