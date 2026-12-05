@@ -400,6 +400,12 @@ SCANNERS = (
     Scanner("complexity", "refactor", "rust", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
     Scanner("complexity", "refactor", "php", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
     Scanner("complexity", "refactor", "ruby", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    # .NET (*.csproj): osv-scanner reads packages.lock.json, nothing runs dotnet restore (GRPH-2192).
+    # No dead-code tool, so deadcode stays an explicit gap.
+    Scanner("osv-scanner", "security", "dotnet", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "dotnet", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
+    Scanner("complexity", "refactor", "dotnet", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
 )
 
 JVM_DEP_FILES = ("gradle.lockfile", "pom.xml")
@@ -438,6 +444,8 @@ def component_kinds(root: Path, path: str) -> set[str]:
         kinds.add("php")
     if (comp / "Gemfile.lock").exists() or (comp / "Gemfile").exists():
         kinds.add("ruby")
+    if next(comp.glob("*.csproj"), None) is not None:
+        kinds.add("dotnet")
     return kinds
 
 
@@ -484,8 +492,8 @@ ECOSYSTEM_COVERAGE: dict[str, dict[str, frozenset[str]]] = {
     "php": {"security": frozenset({"php"}), "deadcode": frozenset(), "refactor": frozenset({"php"})},
     # ruby: osv-scanner + semgrep + lizard; no dead-code tool, so deadcode stays an explicit gap.
     "ruby": {"security": frozenset({"ruby"}), "deadcode": frozenset(), "refactor": frozenset({"ruby"})},
-    **{eco: {"security": frozenset(), "deadcode": frozenset(), "refactor": frozenset()}
-       for eco in ("dotnet",)},
+    # .NET: osv-scanner + semgrep + lizard; no dead-code tool, so deadcode stays an explicit gap.
+    "dotnet": {"security": frozenset({"dotnet"}), "deadcode": frozenset(), "refactor": frozenset({"dotnet"})},
 }
 
 GAP_PREFIX = "ecosystem-gap-"
@@ -608,6 +616,13 @@ def osv_lockfiles(comp: Path) -> list[Path]:
                     None)
         if lock is not None:
             files.append(lock)
+    if next(comp.glob("*.csproj"), None) is not None:
+        for p in (comp, *comp.parents):
+            if (p / "packages.lock.json").is_file():
+                files.append(p / "packages.lock.json")
+                break
+            if (p / ".git").exists():
+                break
     if (comp / "Gemfile.lock").exists() or (comp / "Gemfile").exists():
         for p in (comp, *comp.parents):
             if (p / "Gemfile.lock").is_file():

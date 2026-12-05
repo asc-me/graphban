@@ -1,0 +1,7 @@
+{"results": [{"source": {"path": "App/packages.lock.json", "type": "lockfile"}, "packages": [
+ {"package": {"name": "Newtonsoft.Json", "version": "12.0.1", "ecosystem": "NuGet"},
+  "vulnerabilities": [{"id": "GHSA-fake-0000-nu01", "aliases": ["CVE-2099-0003"],
+    "summary": "Fake DoS in Newtonsoft.Json",
+    "database_specific": {"severity": "HIGH"},
+    "affected": [{"package": {"name": "Newtonsoft.Json", "ecosystem": "NuGet"},
+      "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "13.0.1"}]}]}]}]}]}]}
