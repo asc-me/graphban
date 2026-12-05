@@ -641,31 +641,61 @@ def request_dict(req) -> dict:
             "finished_at": req.finished_at.isoformat() if req.finished_at else None}
 
 
-def _lapse_tasks(req, now) -> bool:
-    """A task whose own lease has passed goes back to the request's pool, `pending` (GRPH-2248).
+def _task_lapsed(t: dict, now) -> bool:
+    exp = _aware(datetime.fromisoformat(t["lease_expires_at"])) if t.get("lease_expires_at") else None
+    return t.get("state") == "running" and (exp is None or exp <= now)
 
-    The holder is remembered as `last_holder`: its late outcome is accepted only while no other
-    drain has claimed the task. Returns True when the request carries tasks.
+
+def _has_tasks(req) -> bool:
+    return any(p.get("tasks") for p in req.pairs or [])
+
+
+def _needs_lapse(req, now) -> bool:
+    """Pure: would `_lapse_one` change this running request? Read without a lock."""
+    if req.status != "running":
+        return False
+    if _has_tasks(req):
+        return any(_task_lapsed(t, now) for p in req.pairs or [] for t in p.get("tasks") or [])
+    exp = _aware(req.lease_expires_at)
+    return exp is None or exp <= now
+
+
+def _lapse_one(req, now) -> None:
+    """Lapse one request in place. The caller holds its row lock (GRPH-2248).
+
+    A task whose own lease has passed goes back to the request's pool, `pending`. The holder
+    is remembered as `last_holder`: its late outcome is accepted only while no other drain has
+    claimed the task. Task leases, not the request's, govern a request that has tasks. A
+    request without tasks lapses as a whole and the pair that was mid-run runs again.
     """
-    tasks_seen = False
-    pairs = []
-    for p in (req.pairs or []):
-        tasks = p.get("tasks")
-        if not tasks:
-            pairs.append(p)
-            continue
-        tasks_seen = True
-        out = []
-        for t in tasks:
-            exp = _aware(datetime.fromisoformat(t["lease_expires_at"])) if t.get("lease_expires_at") else None
-            if t.get("state") == "running" and (exp is None or exp <= now):
-                t = {**t, "state": "pending", "last_holder": t.get("claimed_by"),
+    if req.status != "running":
+        return
+    if _has_tasks(req):
+        if not any(_task_lapsed(t, now) for p in req.pairs or [] for t in p.get("tasks") or []):
+            return
+        pairs = []
+        for p in req.pairs or []:
+            tasks = p.get("tasks")
+            if not tasks:
+                pairs.append(p)
+                continue
+            out = [({**t, "state": "pending", "last_holder": t.get("claimed_by"),
                      "claimed_by": None, "lease_expires_at": None}
-            out.append(t)
-        pairs.append(_settle_pair({**p, "tasks": out}))
-    if tasks_seen:
+                    if _task_lapsed(t, now) else t) for t in tasks]
+            pairs.append(_settle_pair({**p, "tasks": out}))
         req.pairs = pairs
-    return tasks_seen
+        if not any(t.get("state") == "running" for p in pairs for t in p.get("tasks") or []):
+            req.status = "queued"
+            req.claimed_by = None
+            req.lease_expires_at = None
+        return
+    exp = _aware(req.lease_expires_at)
+    if exp is None or exp <= now:
+        req.status = "queued"
+        req.claimed_by = None
+        req.lease_expires_at = None
+        req.pairs = [({**p, "state": "pending"} if p.get("state") == "running" else p)
+                     for p in (req.pairs or [])]
 
 
 def _settle_pair(p: dict) -> dict:
@@ -685,29 +715,31 @@ def _settle_pair(p: dict) -> dict:
     return {**p, "state": state}
 
 
+def _locked(db: Session, q):
+    """Run `q` FOR UPDATE and re-read the row even when the session already holds it.
+
+    Without `populate_existing` the identity map hands back the object as it was first loaded,
+    and a write built on it would overwrite whatever another drain committed meanwhile.
+    """
+    return db.scalar(q.with_for_update().execution_options(populate_existing=True))
+
+
 def _lapse(db: Session, project_id: str) -> None:
-    """A running request whose lease has passed goes back to `queued`; settled pairs stay."""
+    """A running request whose lease has passed goes back to `queued`; settled pairs stay.
+
+    The scan reads without a lock; a request that has something to lapse is re-read under its
+    row lock first, so the write never rests on a stale `pairs` (GRPH-2248).
+    """
     from app.models import BenchRequest
 
     now = _now()
     for req in db.scalars(select(BenchRequest).where(
             BenchRequest.project_id == project_id, BenchRequest.status == "running")).all():
-        if _lapse_tasks(req, now):
-            # Task leases, not the request's, govern a request that has tasks.
-            if not any(t.get("state") == "running"
-                       for p in req.pairs or [] for t in p.get("tasks") or []):
-                req.status = "queued"
-                req.claimed_by = None
-                req.lease_expires_at = None
+        if not _needs_lapse(req, now):
             continue
-        exp = _aware(req.lease_expires_at)
-        if exp is None or exp <= now:
-            req.status = "queued"
-            req.claimed_by = None
-            req.lease_expires_at = None
-            # The pair that was mid-run was not finished: it runs again.
-            req.pairs = [({**p, "state": "pending"} if p.get("state") == "running" else p)
-                         for p in (req.pairs or [])]
+        locked = _locked(db, select(BenchRequest).where(BenchRequest.id == req.id))
+        if locked is not None:
+            _lapse_one(locked, now)
     db.flush()
 
 
@@ -891,9 +923,9 @@ def record_progress(db: Session, *, project_id: str, request_id: str, body: dict
     """Upsert pairs by (vendor, model). Done once every pair is settled; `failed` when the drain
     says it could not start at all (`failure`)."""
     agent_id = _text(body, "agent_id")
-    _lapse(db, project_id)
-    req = _get(db, project_id, request_id)
-    has_tasks = any(p.get("tasks") for p in req.pairs or [])
+    # Locked: a plan or a skip rewrites `pairs`, and must not wipe a concurrent outcome.
+    req = _open_for_tasks(db, project_id, request_id)
+    has_tasks = _has_tasks(req)
     if req.status in REQUEST_OPEN and (has_tasks or req.status == "queued") and not (
             req.status == "running" and req.claimed_by == agent_id):
         # Task work is shared: any line drain may plan a pair or skip it (GRPH-2248).
@@ -948,18 +980,21 @@ def record_progress(db: Session, *, project_id: str, request_id: str, body: dict
 
 
 def _open_for_tasks(db: Session, project_id: str, request_id: str | None = None):
-    """The open request, with the row locked: claims and outcome posts are serialised (GRPH-2248)."""
+    """The open request, with the row locked and re-read: claims, outcome posts and progress
+    writes are serialised (GRPH-2248). The lock is taken before anything is lapsed, so every
+    write that follows rests on the committed `pairs`."""
     from app.models import BenchRequest
 
-    _lapse(db, project_id)
     q = select(BenchRequest).where(BenchRequest.project_id == project_id)
     q = (q.where(BenchRequest.id == request_id) if request_id
          else q.where(BenchRequest.status.in_(REQUEST_OPEN)).order_by(BenchRequest.created_at.desc()))
-    req = db.scalar(q.with_for_update())
+    req = _locked(db, q)
     if req is None:
         if request_id:
             raise AttemptRefused("bench request not found", status=404)
         return None
+    _lapse_one(req, _now())
+    db.flush()
     return req
 
 

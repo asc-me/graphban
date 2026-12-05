@@ -303,3 +303,95 @@ def test_a_task_outcome_locks_the_request_it_settles(org):
             body={"agent_id": "LK-D1", "vendor": "anthropic", "model": "opus",
                   "task_id": "t1", "outcome": "check_red"}),
     ), "the outcome post never contended for the request row — the lock is absent"
+
+
+def _bench_world(org, tasks):
+    """Two line-drain seats on the org's project and one running request whose only pair has
+    `tasks`, committed. Returns the request id."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import Agent, BenchRequest, Enrolment
+
+    now = datetime.now(timezone.utc)
+    s = SessionLocal()
+    try:
+        for n, name in enumerate(("LK-D1", "LK-D2"), start=1):
+            s.add(Enrolment(id=f"e-{name}", project_id=org["project"], code_hash=name,
+                            role="worker", expires_at=now + timedelta(hours=1), line_id="line-1"))
+            s.flush()
+            s.add(Agent(id=name, project_id=org["project"], number=n, enrolment_id=f"e-{name}"))
+        s.add(BenchRequest(id="lk_bench2", project_id=org["project"], requested_by=org["a"],
+                           status="running", claimed_by=None, lease_expires_at=None,
+                           pairs=[{"vendor": "anthropic", "model": "opus", "state": "pending",
+                                   "baseline_id": None, "failure": "", "skip_reason": "",
+                                   "tasks": tasks}]))
+        s.commit()
+    finally:
+        s.close()
+    return "lk_bench2"
+
+
+def _task(tid, state="pending", holder=None):
+    from datetime import datetime, timedelta, timezone
+
+    exp = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat() if holder else None
+    return {"task_id": tid, "state": state, "outcome": "", "detail": "", "claimed_by": holder,
+            "lease_expires_at": exp, "last_holder": None, "drain": None, "binary_version": ""}
+
+
+def test_two_claims_with_a_stale_load_never_get_the_same_task(org):
+    """Drain B loaded the request before drain A's claim committed. B's claim must re-read the
+    row under its lock, not trust the copy in its identity map, or it hands B the task A holds
+    and overwrites A's claim (GRPH-2248 bounce). Runs on both engines: the stale read is the
+    ORM's, not the database's."""
+    from app.models import BenchRequest
+    from app.services import bench
+
+    rid = _bench_world(org, [_task("t1"), _task("t2")])
+    a, b = SessionLocal(), SessionLocal()
+    try:
+        # B's stale copy: t1 and t2 pending. Held, or the weak identity map drops it.
+        stale = b.get(BenchRequest, rid)
+        assert stale is not None
+        got_a = bench.claim_task(a, project_id=org["project"], body={"agent_id": "LK-D1"})
+        a.commit()
+        got_b = bench.claim_task(b, project_id=org["project"], body={"agent_id": "LK-D2"})
+        b.commit()
+        assert got_a["task"]["task_id"] == "t1"
+        assert got_b["claimed"] and got_b["task"]["task_id"] == "t2", got_b
+    finally:
+        a.close()
+        b.close()
+    with SessionLocal() as s:
+        tasks = s.get(BenchRequest, rid).pairs[0]["tasks"]
+    assert [(t["task_id"], t["claimed_by"]) for t in tasks] == [("t1", "LK-D1"), ("t2", "LK-D2")]
+
+
+def test_a_skip_with_a_stale_load_keeps_a_concurrent_outcome(org):
+    """A skip rewrites `pairs`. Written over a copy loaded before another drain's outcome
+    committed, it would wipe that outcome; under the lock it keeps it (GRPH-2248 bounce)."""
+    from app.models import BenchRequest
+    from app.services import bench
+
+    rid = _bench_world(org, [_task("t1", "running", "LK-D1"), _task("t2")])
+    a, b = SessionLocal(), SessionLocal()
+    try:
+        stale = b.get(BenchRequest, rid)                   # B's stale copy: t1 running, held
+        assert stale is not None
+        bench.post_task_outcome(a, project_id=org["project"], request_id=rid,
+                                body={"agent_id": "LK-D1", "vendor": "anthropic",
+                                      "model": "opus", "task_id": "t1",
+                                      "outcome": "check_red"})
+        a.commit()
+        bench.record_progress(b, project_id=org["project"], request_id=rid,
+                              body={"agent_id": "LK-D2", "pairs": [
+                                  {"vendor": "anthropic", "model": "opus", "state": "skipped",
+                                   "skip_reason": "not signed in"}]})
+        b.commit()
+    finally:
+        a.close()
+        b.close()
+    with SessionLocal() as s:
+        tasks = s.get(BenchRequest, rid).pairs[0]["tasks"]
+    assert [(t["task_id"], t["state"], t["outcome"]) for t in tasks] == [
+        ("t1", "done", "check_red"), ("t2", "skipped", "")]
