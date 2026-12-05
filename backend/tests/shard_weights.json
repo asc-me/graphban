@@ -192,7 +192,7 @@
 "tests/test_grill_absorption.py": 0.41,
 "tests/test_grill_citation_floor.py": 0.5,
 "tests/test_grill_concludes.py": 2.1,
-"tests/test_grill_decisions.py": 0.42,
+"tests/test_grill_decisions.py": 0.75,
 "tests/test_grill_evidence_window.py": 0.64,
 "tests/test_grill_goes_nowhere.py": 0.56,
 "tests/test_grill_mode.py": 0.43,

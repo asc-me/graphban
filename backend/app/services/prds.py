@@ -1454,7 +1454,10 @@ def _validated(entry: dict, answers: list[str]) -> dict | None:
     try:
         idx = int(entry.get("answered_by"))
     except (TypeError, ValueError):
-        return {"outcome": "unanswered", "note": "no answer cited for this dimension"}
+        # `uncited` keeps what the grader actually said: `classify_grill` lets a stored,
+        # cited verdict stand against a settled-but-uncited one (GRPH-2246).
+        return {"outcome": "unanswered", "note": "no answer cited for this dimension",
+                "uncited": outcome}
     if not 1 <= idx <= len(answers):
         return {"outcome": "unanswered", "note": f"cited answer {idx} does not exist"}
 
@@ -1746,10 +1749,8 @@ def classify_grill(db: Session, prd: Prd) -> dict:
     # A round that graded clears the flag: the outcomes below are this answer's.
     _set_ungraded(db, prd, "")
 
-    existing = {
-        d.dimension: d.outcome
-        for d in db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd.id)).all()
-    }
+    stored_rows = db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd.id)).all()
+    existing = {d.dimension: d.outcome for d in stored_rows}
     # The answers a citation indexes into, as TURNS — so `answered_by` can be resolved to
     # a real `GrillTurn.seq` rather than left as prose in a note (GRPH-323). Filtered the
     # same way `_numbered_answers` filters the prompt's list; if the two ever disagree the
@@ -1758,11 +1759,22 @@ def classify_grill(db: Session, prd: Prd) -> dict:
         t for t in grill_turns(db, prd.id, since=grill_window(db, prd.id))
         if t.role == "user" and (t.text or "").strip()
     ]
+    # A grader that called a dimension settled but left out the answer number made a
+    # formatting slip, not a judgement that it reopened (GRPH-2246). Where the stored
+    # verdict is settled and cites a turn of this window, it stands as it is.
+    window_seqs = {t.seq for t in answer_turns}
+    keep_prior = {
+        d.dimension for d in stored_rows
+        if d.outcome in ("resolved", "deferred") and d.turn_seq in window_seqs
+        and (graded.get(d.dimension) or {}).get("uncited") in ("resolved", "deferred")
+    }
     graded = _require_explicit_deferral(graded, answer_turns)
     graded = _scope_rebaseline_decisions(db, prd, graded, answer_turns)
     graded = _close_folded_decisions(db, prd, graded, answer_turns, existing)
     for name, verdict in graded.items():
         if existing.get(name) == "deferred" and verdict["outcome"] != "deferred":
+            continue
+        if name in keep_prior and not verdict.get("answered_by"):
             continue
         note = verdict.get("note", "")
         cited = verdict.get("answered_by")
