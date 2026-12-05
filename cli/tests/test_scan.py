@@ -874,7 +874,7 @@ def test_a_gap_in_a_current_category_is_neither_recorded_nor_reset(tmp_path, mon
 
 # --- Go (GRPH-2186) ---------------------------------------------------------------------------
 
-GO_FIXTURE = Path(__file__).parent / "fixtures" / "go_scan"
+GO_FIXTURE = Path(__file__).parent / "fixtures" / "go"
 
 
 def _go_repo(tmp_path: Path) -> Path:
@@ -888,12 +888,12 @@ def _go_repo(tmp_path: Path) -> Path:
 
 _GO_TOOLS = {"osv-scanner", "semgrep", "lizard", "staticcheck"}
 _GO_OSV_OUT = json.dumps({"results": [{"source": {"path": "go.sum", "type": "lockfile"}, "packages": [{
-    "package": {"name": "github.com/gogo/protobuf", "version": "1.3.1", "ecosystem": "Go"},
+    "package": {"name": "github.com/google/uuid", "version": "1.6.0", "ecosystem": "Go"},
     "vulnerabilities": [
         {"id": "GHSA-c3h9-896r-86jm", "aliases": ["CVE-2021-3121"],
          "database_specific": {"severity": "HIGH"},
-         "affected": [{"package": {"name": "github.com/gogo/protobuf"},
-                       "ranges": [{"events": [{"introduced": "0"}, {"fixed": "1.3.2"}]}]}]},
+         "affected": [{"package": {"name": "github.com/google/uuid"},
+                       "ranges": [{"events": [{"introduced": "0"}, {"fixed": "1.6.1"}]}]}]},
         {"id": "GO-2021-0053", "aliases": ["CVE-2021-3121", "GHSA-c3h9-896r-86jm"]}],
     "groups": [{"ids": ["GHSA-c3h9-896r-86jm", "GO-2021-0053"]}]}]}]})
 _GO_SEMGREP_OUT = json.dumps({"results": [{
@@ -930,7 +930,7 @@ def test_osv_findings_use_the_shared_dependency_shape(tmp_path, monkeypatch):
     assert f["advisory_id"] == "GHSA-c3h9-896r-86jm"
     assert f["aliases"] == ["CVE-2021-3121", "GO-2021-0053"]
     assert (f["package"], f["installed_version"], f["fixed_version"]) == (
-        "github.com/gogo/protobuf", "1.3.1", "1.3.2")
+        "github.com/google/uuid", "1.6.0", "1.6.1")
     assert f["severity"] == "high" and f["tool"] == "osv-scanner"
 
 
