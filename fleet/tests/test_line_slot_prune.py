@@ -130,8 +130,9 @@ def _fill(repo: Path, n: int) -> None:
     """`n` stale local slot branches, all at trunk — merged leftovers."""
     main = _git(repo, "rev-parse", "main")
     lines = "".join(f"create refs/heads/gb/line-{i} {main}\n" for i in range(1, n + 1))
-    subprocess.run(["git", "update-ref", "--stdin"], cwd=str(repo), input=lines,
-                   text=True, check=True)
+    # Bytes: text mode on Windows would send `\r\n` and git refuses the `\r`.
+    subprocess.run(["git", "update-ref", "--stdin"], cwd=str(repo),
+                   input=lines.encode("utf-8"), check=True)
 
 
 @pytest.fixture
@@ -255,3 +256,22 @@ def test_the_drain_prunes_at_the_start_of_each_cycle():
     loop = src.index("    prune_state: dict = {}\n    while True:")
     call = src.index("_prune_wave_slots(wave, repo, wave_name, base, prune_state)", loop)
     assert call < src.index("watch_tick(wave, children", loop)
+
+
+def test_the_batch_delete_reaches_git_as_bytes(git_repo, monkeypatch):
+    """Text mode on Windows writes `\\r\\n` into the pipe, and `git update-ref --stdin`
+    refuses the `\\r` on every line. The batch must go to git as bytes, not text."""
+    _fill(git_repo, 3)
+    real = wt_mod.subprocess.run
+    sent: list = []
+
+    def spy(cmd, *args, **kwargs):
+        if cmd[:3] == ["git", "update-ref", "--stdin"]:
+            sent.append(kwargs.get("input"))
+            assert not kwargs.get("text") and not kwargs.get("universal_newlines")
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(wt_mod.subprocess, "run", spy)
+    pruned = wt_mod.prune_wave_branches(git_repo, "line", "main", [])
+    assert sorted(pruned.removed) == ["gb/line-1", "gb/line-2", "gb/line-3"]
+    assert len(sent) == 1 and isinstance(sent[0], bytes) and b"\r" not in sent[0]

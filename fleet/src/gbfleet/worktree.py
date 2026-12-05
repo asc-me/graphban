@@ -1969,10 +1969,12 @@ def prune_wave_branches(
         return result
     # Compare-and-delete on the tip that was checked, all at once. When the batch is
     # refused (one ref moved), each is tried alone so one refusal names one branch.
+    # Bytes, not text: text mode on Windows writes `\r\n`, and git reads the `\r` as
+    # part of the old-value sha and refuses every line.
     batch = "".join(f"delete refs/heads/{n} {t}\n" for n, t in doomed.items())
     proc = subprocess.run(
-        ["git", "update-ref", "--stdin"], cwd=str(repo), input=batch,
-        capture_output=True, text=True,
+        ["git", "update-ref", "--stdin"], cwd=str(repo), input=batch.encode("utf-8"),
+        capture_output=True,
     )
     if proc.returncode == 0:
         result.removed.extend(doomed)
