@@ -127,3 +127,38 @@ def test_drain_alert_does_not_close_another_supervisors_abandoned_run(client, db
     assert by_id[seat_b.run_id] == "drained"
     assert by_id[seat_a.run_id] == "ended, no exit recorded"
     assert sorted(by_id.values()) == ["drained", "ended, no exit recorded"]
+
+
+def _fleet_registration_capabilities():
+    """gbfleet's own `registration_capabilities`, read from source (the backend venv does not
+    install gbfleet — same approach as test_fleet_blocker_contract)."""
+    import ast
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[2] / "fleet" / "src" / "gbfleet"
+           / "until.py").read_text()
+    [fn] = [n for n in ast.parse(src).body
+            if isinstance(n, ast.FunctionDef) and n.name == "registration_capabilities"]
+    ns: dict = {}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "until.py", "exec"),
+         {}, ns)
+    return ns["registration_capabilities"]
+
+
+def test_a_supervisor_registered_the_way_gbfleet_registers_records_its_machine(
+        client, db, proj, prd, key):
+    """GRPH-2223: every real run read `machine` "not recorded" because `gbfleet until` never
+    sent `capabilities.host`. Register through the real tool with the fleet's own payload."""
+    caps = _fleet_registration_capabilities()(None, host="build-box-7")
+    res = client.post("/api/mcp", headers={"X-API-Key": key}, json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "register_agent", "arguments": {
+            "label": "gbfleet until (claude)", "role_hint": "planner",
+            "worktree": "/tmp/repo", "capabilities": caps}}}).json()["result"]
+    assert not res.get("isError"), res
+    supervisor = res["structuredContent"]["agent_id"]
+
+    _mint(db, proj, prd, minter=supervisor)
+    [run] = _runs(db, proj)
+    assert run.machine == "build-box-7"
+    assert runs_svc.run_dict(db, run)["machine"] == "build-box-7"
