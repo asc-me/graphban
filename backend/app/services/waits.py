@@ -55,6 +55,17 @@ def wait_tags_on(item: Item) -> list[str]:
     return [t for t in (item.tags or []) if str(t).lower() in _WAIT_TAGS_LOWER]
 
 
+def is_decision_wait(item: Item) -> bool:
+    """THE test for "is this a decision wait" (GRPH-2240): it carries the `wait:decision` tag.
+
+    `update_item`'s typed-wait refusal and `answer_wait` both read this, so an item one refuses
+    as a decision wait the other accepts. A question/options payload is optional: a worker that
+    tags a fix `wait:decision` to ask a planner something still filed a decision, and answering
+    it is how it clears.
+    """
+    return "wait:decision" in {str(t).lower() for t in item.tags or []}
+
+
 def is_human_wait(item: Item) -> bool:
     """A typed wait. `blocker="please look"` with no `wait:` tag is not one."""
     return item.status == "blocked" and bool(wait_tags_on(item))
@@ -66,7 +77,7 @@ RESPONSE_NEEDED = "response_needed"
 
 def _open_decision_state(wait: Item) -> str | None:
     """The state of ONE wait item: None unless it is an open `wait:decision`."""
-    if "wait:decision" not in {str(t).lower() for t in wait.tags or []}:
+    if not is_decision_wait(wait):
         return None
     if wait.status == "done":
         return None
@@ -352,7 +363,7 @@ def open_decision_waits(db: Session, project_id: str) -> list[Item]:
         Item.project_id == project_id, Item.status != "done")).all()
     open_rows: list[Item] = []
     for item in rows:
-        if "wait:decision" not in {str(tag).lower() for tag in item.tags or []}:
+        if not is_decision_wait(item):
             continue
         decision = item.decision if isinstance(item.decision, dict) else {}
         if decision.get("answer"):
@@ -522,7 +533,7 @@ def sweep_questions(db: Session, *, grace_seconds: int | None = None, now=None) 
     cutoff = _aware(now or utcnow()) - timedelta(seconds=grace)
     rows = db.scalars(select(Item).where(Item.decision.is_not(None), Item.status != "done")).all()
     due = [w.id for w in rows
-           if "wait:decision" in {str(t).lower() for t in w.tags or []}
+           if is_decision_wait(w)
            and not (w.decision or {}).get("answer") and not (w.decision or {}).get("needs_person_at")
            and _aware(w.created_at) <= cutoff]
     handed = []
@@ -574,9 +585,11 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     from app.models import Link, utcnow
 
     wait = _get(db, wait_id)
-    if not wait.decision or "wait:decision" not in {str(t).lower() for t in wait.tags or []}:
+    if not is_decision_wait(wait):
         raise ActionRefused(f"{wait.key} is not a decision wait")
-    if wait.status == "done" or wait.decision.get("answer"):
+    # A tag with no question payload is still a decision (GRPH-2240): answer it against {}.
+    decision = wait.decision if isinstance(wait.decision, dict) else {}
+    if wait.status == "done" or decision.get("answer"):
         raise ActionRefused(f"{wait.key} is already answered")
     if agent:
         dependents = db.scalars(select(Item).join(Link, Link.a == Item.id).where(
@@ -592,7 +605,7 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     choice, text = (choice or "").strip(), (text or "").strip()
     if not choice and not text:
         raise ValueError("an answer needs a chosen `option` or free `text`")
-    options = wait.decision.get("options") or []
+    options = decision.get("options") or []
     if choice and options and choice not in options:
         raise ValueError(f"{choice!r} is not one of the options: {', '.join(options)}")
 
@@ -624,7 +637,7 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     else:
         answer = {"choice": choice, "text": text, "by": {"user": user},
                   "at": int(utcnow().timestamp())}
-    wait.decision = {**wait.decision, "answer": answer, "notify": notify, "notified": []}
+    wait.decision = {**decision, "answer": answer, "notify": notify, "notified": []}
     # Through `update_item`, the one gated writer of `done`: it clears a typed wait without an
     # attestation and releases its dependents (`release_waiters`).
     from app.services import items as items_svc
