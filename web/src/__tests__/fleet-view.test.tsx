@@ -780,10 +780,35 @@ describe("Fleet view", () => {
       const user = userEvent.setup();
       renderView();
       const notice = screen.getByTestId("offline-holding-notice");
-      expect(notice).toHaveTextContent("2 offline agents still hold work");
+      // GRPH-2226: GB-ORPH has a branch but no lease, so it is not a holder.
+      expect(notice).toHaveTextContent("1 offline agent still holds work");
+      expect(screen.getByTestId("offline-orphaned-notice"))
+        .toHaveTextContent("1 offline agent left an orphaned branch");
       await user.click(notice);
       expect(rowIds()).toEqual(["GB-A1", "GB-HOLD", "GB-ORPH", "GB-IDLE"]);
       expect(screen.queryByTestId("offline-holding-notice")).toBeNull();
+    });
+
+    it("counts only offline agents holding a claim or review claim (GRPH-2226)", () => {
+      const held = { holdings: [{ id: "GB-7", title: "x", status: "in_progress" }] };
+      const reviewing = { holdings: [{ id: "GB-8", title: "y", status: "review" }] };
+      fleet.data = { ...BASE, agents: [agent("GB-H1", "offline", 2, held),
+                                       agent("GB-H2", "offline", 3, reviewing),
+                                       agent("GB-ORPH", "offline", 61, { branch_orphaned: true })] };
+      renderView();
+      expect(screen.getByTestId("offline-holding-notice"))
+        .toHaveTextContent("2 offline agents still hold work");
+    });
+
+    it("says nothing is held when offline agents only have orphaned branches (GRPH-2226)", () => {
+      fleet.data = { ...BASE, agents: [agent("GB-A1", "working", 0)],
+                     collapsed: { count: 7352, by_state: { offline: 7352 }, by_role: {},
+                                  by_kind: { quiet: 0, orphaned: 7352 }, recent_seconds: 3600 } };
+      renderView();
+      expect(screen.queryByTestId("offline-holding-notice")).toBeNull();
+      expect(screen.queryByText(/still hold/)).toBeNull();
+      expect(screen.getByTestId("offline-orphaned-notice"))
+        .toHaveTextContent("7352 offline agents left an orphaned branch");
     });
 
     it("shows no notice when no offline agent holds anything", () => {
@@ -1475,7 +1500,9 @@ describe("FleetView orphaned-branch group (GRPH-1237)", () => {
     renderView();
     expect(screen.queryByText("orphan 1")).toBeNull();
     expect(api.fleetCollapsed).not.toHaveBeenCalled();
-    expect(screen.getByTestId("offline-holding-notice")).toHaveTextContent("3 offline agents still hold work");
+    // GRPH-2226: orphaned agents hold no lease — named as having a branch, not as holding work.
+    expect(screen.queryByTestId("offline-holding-notice")).toBeNull();
+    expect(screen.getByTestId("offline-orphaned-notice")).toHaveTextContent("3 offline agents left an orphaned branch");
     await user.click(screen.getByRole("button", { name: "Show offline (3)" }));
     await screen.findByText("orphan 1");
     expect(api.fleetCollapsed).toHaveBeenCalledWith("core", 0, 100, "orphaned");
