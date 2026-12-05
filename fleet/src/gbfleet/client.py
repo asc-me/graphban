@@ -353,15 +353,18 @@ class Graphban:
             raise ObservationRefused(f"{BENCH_SEAT_PATH}: no seat in the reply")
         return got
 
-    def claim_bench_request(self, agent_id: str, *, lease_seconds: int = 300,
-                            timeout: float = 30.0) -> dict | None:
+    def claim_bench_request(self, agent_id: str, *, line_id: str = "",
+                            lease_seconds: int = 300, timeout: float = 30.0) -> dict | None:
         """Take the queued bench request as a lease (GRPH-2090). None when there is none.
 
-        A 409 (another drain holds it) is `ObservationRefused` with status 409; the caller
-        carries on with its own cycle.
+        `line_id` is the maintenance line this drain drives (GRPH-2227): `until --line`
+        registers as a seatless planner, so naming its line is how the server tells it from
+        a `--prd` drain. A 409 (another drain holds it) is `ObservationRefused` with status
+        409; the caller carries on with its own cycle.
         """
         got = self._post(BENCH_REQUESTS_PATH + "/claim",
-                         {"agent_id": agent_id, "lease_seconds": lease_seconds},
+                         {"agent_id": agent_id, "line_id": line_id or None,
+                          "lease_seconds": lease_seconds},
                          timeout=timeout, strict=True)
         if not isinstance(got, dict) or not got.get("claimed"):
             return None

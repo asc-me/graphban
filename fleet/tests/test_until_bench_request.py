@@ -1,11 +1,14 @@
 """GRPH-2090 — an idle `--line` drain runs the box's bench request (GRPH-P108 D2 to D4)."""
 from __future__ import annotations
 
+import json
+
+import httpx
 import pytest
 
 from gbfleet import until
 from gbfleet.bench import request as request_mod
-from gbfleet.client import ObservationRefused, _is_bench_request_act
+from gbfleet.client import Graphban, ObservationRefused, _is_bench_request_act
 from gbfleet.matrix import Matrix, Row  # noqa: F401
 from gbfleet.until import run
 
@@ -44,7 +47,7 @@ class FakeBox:
         self.failure = ""
         self.project_id = "P"
 
-    def claim_bench_request(self, agent_id, *, lease_seconds=300):
+    def claim_bench_request(self, agent_id, *, line_id="", lease_seconds=300):
         self.claims += 1
         if self.claim_error:
             raise self.claim_error
@@ -231,6 +234,8 @@ def test_an_idle_line_drain_offers_the_request_and_a_prd_drain_never_does(
     _r, ticks = _drain(git_repo, tmp_path, scripts, state, monkeypatch, line="", prd=None,
                        maintenance_line=LINE)
     assert ticks, "an idle line drain takes the bench request"
+    # GRPH-2227: the line the drain resolved at start-up is what it names on the claim.
+    assert {t["line_id"] for t in ticks} == {"GRPH-L1"}
     _r, ticks = _drain(git_repo, tmp_path / "p", scripts, state, monkeypatch, line=None,
                        prd="GRPH-P1", prds={"GRPH-P1": "GRPH-P1"})
     assert ticks == []
@@ -311,3 +316,73 @@ def test_any_maintenance_work_or_a_prd_drain_is_not_idle(busy):
     """Sabotage: drop any clause from `_line_idle_for_bench` and its case here fails."""
     assert until._line_idle_for_bench(**IDLE) is True
     assert until._line_idle_for_bench(**{**IDLE, **busy}) is False
+
+
+# GRPH-2227. The claim through the real client and its real request body. The box below holds
+# the server's rule (`services/bench._line_drain`) for a seatless `until --line` planner: it
+# must name its project's line as `line_id`, else 403 with the server's detail.
+
+def _box_with_the_servers_rule(line="GRPH-L1"):
+    sent: list[dict] = []
+    state = {"status": "queued"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content or b"{}")
+        sent.append({"path": request.url.path, **body})
+        if request.url.path == "/api/bench/requests/claim":
+            if not body.get("agent_id"):
+                return httpx.Response(422, json={"detail": "agent_id is required"})
+            if body.get("line_id") != line:
+                return httpx.Response(403, json={
+                    "detail": "only a line drain may claim a bench request"})
+            if state["status"] != "queued":
+                return httpx.Response(200, json={"claimed": False, "request": None})
+            state["status"] = "running"
+            return httpx.Response(200, json={"claimed": True, "request": _queued(
+                status="running")})
+        if request.url.path.endswith("/progress"):
+            if body.get("failure") or body.get("pairs"):
+                state["status"] = "done"
+            return httpx.Response(200, json={})
+        return httpx.Response(200, json={})
+
+    client = Graphban("http://graphban.invalid", "gbk_test",
+                      transport=httpx.MockTransport(handler), project_id="P")
+    return client, sent, state
+
+
+def test_the_claim_body_names_the_line_and_the_server_rule_accepts_it():
+    """Sabotage: drop `line_id` from `claim_bench_request`'s body and this is the 403."""
+    client, sent, state = _box_with_the_servers_rule()
+    claimed = until._bench_request_tick(
+        client, agent_id="GRPH-A9", line_id="GRPH-L1", matrix=MATRIX, server="s",
+        api_key="k", repo=None, available=lambda h: None, run_pair=lambda h, m: ("b", ""))
+    assert claimed is True
+    claim = [s for s in sent if s["path"] == "/api/bench/requests/claim"]
+    assert claim and claim[0]["agent_id"] == "GRPH-A9" and claim[0]["line_id"] == "GRPH-L1"
+    assert state["status"] == "done"
+
+
+def test_a_drain_with_no_line_sends_none_and_is_refused():
+    client, sent, _state = _box_with_the_servers_rule()
+    assert until._bench_request_tick(client, agent_id="GRPH-A9", matrix=MATRIX, server="s",
+                                     api_key="k", repo=None) is False
+    assert "line_id" not in sent[0]
+
+
+def test_a_refusal_is_logged_once_per_distinct_detail(monkeypatch):
+    """Not one line per idle cycle: the drain that wrote 2141 of these (GRPH-2227)."""
+    events: list[dict] = []
+    monkeypatch.setattr(until.observe, "emit", lambda ev, **kw: events.append({"ev": ev, **kw}))
+    monkeypatch.setattr(until, "_BENCH_REFUSALS_LOGGED", set())
+    client, _sent, _state = _box_with_the_servers_rule(line="GRPH-L2")
+    for _ in range(5):
+        until._bench_request_tick(client, agent_id="GRPH-A9", line_id="GRPH-L1",
+                                  matrix=MATRIX, server="s", api_key="k", repo=None)
+    other = FakeBox(_queued(), claim_error=ObservationRefused("HTTP 500: boom", status=500))
+    for _ in range(3):
+        until._bench_request_tick(other, agent_id="GRPH-A9", line_id="GRPH-L1",
+                                  matrix=MATRIX, server="s", api_key="k", repo=None)
+    refusals = [e["detail"] for e in events if e["ev"] == "bench-request"]
+    assert len(refusals) == 2, refusals
+    assert "only a line drain" in refusals[0] and "boom" in refusals[1]

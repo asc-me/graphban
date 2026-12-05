@@ -121,3 +121,67 @@ def test_cancel_and_heartbeat(client, env):
     assert client.post(_url(env, f"/{rid}/cancel"), headers=env["auth"]).json()["status"] == "cancelled"
     assert client.post(_url(env, f"/{rid}/cancel"), headers=env["auth"]).status_code == 409
     assert _create(client, env).json()["id"] != rid
+
+
+# GRPH-2227. `gbfleet until --line` registers as a planner from its stored key, with no seat,
+# and names the line it drives as `line_id` on the claim. That is the shape tested here,
+# registered through the same MCP call the drain makes, not a seat it never holds.
+
+def _register(client, env, role_hint="planner", **extra):
+    r = client.post("/api/mcp", headers=env["h"], json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "register_agent", "arguments": {
+            "label": "gbfleet until", "role_hint": role_hint, "worktree": "/tmp/repo",
+            "project_id": env["proj"], **extra}}})
+    sc = r.json()["result"]["structuredContent"]
+    assert "agent_id" in sc, sc
+    return sc
+
+
+@pytest.fixture()
+def line_key(client, env):
+    return client.post(f"/api/projects/{env['proj']}/line", headers=env["auth"]).json()["id"]
+
+
+def _claim_as(client, env, agent_id, **kw):
+    return client.post(_url(env, "/claim"), headers=env["h"],
+                       json={"agent_id": agent_id, **kw})
+
+
+def test_a_line_drain_as_until_registers_it_claims_by_naming_its_line(client, env, line_key):
+    """Sabotage: restore the enrolment-only check and this is a 403 again."""
+    drain = _register(client, env)
+    assert drain["active_role"] in ("planner", "all-in-one") and not drain.get("enrolled")
+    _create(client, env)
+    r = _claim_as(client, env, drain["agent_id"], line_id=line_key)
+    assert r.status_code == 200, r.text
+    assert r.json()["request"]["status"] == "running"
+    assert r.json()["request"]["claimed_by"] == drain["agent_id"]
+
+
+def test_the_line_signal_is_line_id_so_a_prd_drain_is_refused(client, env, line_key):
+    """A `--prd` drain registers the same way and sends no line_id."""
+    drain = _register(client, env)
+    _create(client, env)
+    r = _claim_as(client, env, drain["agent_id"])
+    assert r.status_code == 403 and "line_id" in r.json()["detail"]
+
+
+def test_a_line_that_is_not_this_projects_is_refused(client, env, line_key):
+    drain = _register(client, env)
+    _create(client, env)
+    assert _claim_as(client, env, drain["agent_id"], line_id="GRPH-L999").status_code == 403
+
+
+def test_a_worker_seat_naming_the_line_is_still_refused(client, env, line_key):
+    """The seat is the grant: an item or PRD seat cannot borrow a line by naming it."""
+    _create(client, env)
+    assert _claim(client, env, "plain", line_id=line_key).status_code == 403
+
+
+def test_a_seatless_worker_naming_the_line_is_refused(client, env, line_key):
+    with SessionLocal() as db:
+        db.add(Agent(id="a-loose", project_id=env["proj"], number=99, active_role="worker"))
+        db.commit()
+    _create(client, env)
+    assert _claim_as(client, env, "a-loose", line_id=line_key).status_code == 403
