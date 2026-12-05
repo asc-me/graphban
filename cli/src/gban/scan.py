@@ -244,6 +244,8 @@ def parse_osv_scanner(out: str, rc: int) -> list[dict]:
 
     The advisory id (GHSA preferred, else the OSV id) is the primary key; CVE and other ids are
     carried as aliases. The producing tool, package and installed version ride on every finding.
+    Records osv-scanner groups as one advisory (Go reports GO-… and GHSA-… for the same flaw), so
+    a group is one finding, not one per record.
     """
     data = _json(out)
     results = data.get("results") if isinstance(data, dict) else None
@@ -254,16 +256,27 @@ def parse_osv_scanner(out: str, rc: int) -> list[dict]:
         for pkg in res.get("packages") or []:
             info = pkg.get("package") or {}
             name, version = str(info.get("name")), str(info.get("version"))
-            for vuln in pkg.get("vulnerabilities") or []:
-                ids = [str(vuln.get("id"))] + [str(a) for a in vuln.get("aliases") or []]
+            vulns = {str(v.get("id")): v for v in pkg.get("vulnerabilities") or []}
+            grouped = [[str(i) for i in g.get("ids") or [] if str(i) in vulns] for g in pkg.get("groups") or []]
+            seen = {i for g in grouped for i in g}
+            groups = [g for g in grouped if g] + [[i] for i in vulns if i not in seen]
+            for group in groups:
+                members = [vulns[i] for i in group]
+                ids: list[str] = []
+                for vuln in members:
+                    for i in [str(vuln.get("id"))] + [str(a) for a in vuln.get("aliases") or []]:
+                        if i not in ids:
+                            ids.append(i)
                 primary = next((i for i in ids if i.startswith("GHSA-")), ids[0])
                 aliases = [i for i in ids if i != primary]
-                sev = str((vuln.get("database_specific") or {}).get("severity", "")).lower()
-                row = {"summary": f"{name} {version}: {primary} {vuln.get('summary') or ''}".strip(),
+                sev = next((str((v.get("database_specific") or {}).get("severity")).lower()
+                            for v in members if (v.get("database_specific") or {}).get("severity")), "")
+                text = next((v.get("summary") for v in members if v.get("summary")), "")
+                row = {"summary": f"{name} {version}: {primary} {text}".strip(),
                        "advisory_id": primary, "aliases": aliases, "package": name,
                        "installed_version": version, "tool": "osv-scanner",
                        "severity": _OSV_SEVERITY.get(sev, "med")}
-                fixed = _osv_fixed(vuln, name)
+                fixed = next((f for f in (_osv_fixed(v, name) for v in members) if f), None)
                 if fixed:
                     row["fixed_version"] = fixed
                 found.append(row)
@@ -294,11 +307,31 @@ def parse_semgrep(out: str, rc: int) -> list[dict]:
     return _cap(found)
 
 
+def parse_staticcheck(out: str, rc: int) -> list[dict]:
+    """staticcheck -f json: one JSON object per line. Empty output is a finished, clean run.
+
+    `-fail` defaults to all, so every real finding carries `"severity": "error"`: severity says
+    nothing about a load failure. A package that would not load is reported under code `compile`."""
+    found = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        row = _json(line)
+        if not isinstance(row, dict):
+            raise Unreadable("unexpected staticcheck line")
+        if row.get("code") == "compile":
+            raise ReadNothing(f"staticcheck could not load the packages: {str(row.get('message'))[:120]}")
+        loc = row.get("location") or {}
+        found.append({"summary": f"{row.get('code')}: {row.get('message')}",
+                      "path": f"{loc.get('file')}:{loc.get('line')}", "severity": "low"})
+    return _cap(found)
+
+
 @dataclass(frozen=True)
 class Scanner:
     id: str
     category: str
-    kind: str  # python | pydeps | pnpm | npm | yarn | php | ruby | js
+    kind: str  # python | pydeps | pnpm | npm | yarn | php | ruby | js | go | gosum
     argv: tuple[str, ...]
     binary: str
     ok_codes: tuple[int, ...]
@@ -307,6 +340,10 @@ class Scanner:
 
 _LIZARD_ARGV = ("lizard", "--csv", "-x", "*/node_modules/*", "-x", "*/dist/*",
                 "-x", "*/build/*", "-x", "*/target/*", "-x", "*/vendor/*", ".")
+#: Every semgrep row shares one argv and one set of exit codes: a component that is several kinds
+#: (Go + Rust, yarn + JVM) runs semgrep once, so the command must not depend on which kind's row
+#: comes first in SCANNERS. Without --error semgrep exits 0 whether or not it found anything.
+_SEMGREP_ARGV = ("semgrep", "scan", "--config", "auto", "--json", "--quiet")
 
 #: Several kinds can share one scanner id (osv-scanner and semgrep for yarn and jvm, complexity for
 #: js and jvm). A component runs each id once: two runs under one (scanner_id, path) at one sha would
@@ -324,29 +361,24 @@ SCANNERS = (
     # yarn.lock components: osv-scanner is the one dependency audit (GRPH-2185); semgrep is static security.
     Scanner("osv-scanner", "security", "yarn", ("osv-scanner", "scan", "source", "--format", "json"),
             "osv-scanner", (0, 1), parse_osv_scanner),
-    Scanner("semgrep", "security", "yarn", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
-            "semgrep", (0, ), parse_semgrep),
+    Scanner("semgrep", "security", "yarn", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
     # Java/Kotlin (gradle.lockfile / pom.xml): osv-scanner reads the files, nothing runs Maven or Gradle.
     Scanner("osv-scanner", "security", "jvm", ("osv-scanner", "scan", "source", "--format", "json"),
             "osv-scanner", (0, 1), parse_osv_scanner),
-    Scanner("semgrep", "security", "jvm", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
-            "semgrep", (0, ), parse_semgrep),
+    Scanner("semgrep", "security", "jvm", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
     # Rust (Cargo.lock): osv-scanner reads the lockfile, nothing runs cargo. semgrep covers Rust only
     # where its community rules do. Dead code (cargo-udeps) needs a build, so it stays a named gap.
     Scanner("osv-scanner", "security", "rust", ("osv-scanner", "scan", "source", "--format", "json"),
             "osv-scanner", (0, 1), parse_osv_scanner),
-    Scanner("semgrep", "security", "rust", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
-            "semgrep", (0, ), parse_semgrep),
+    Scanner("semgrep", "security", "rust", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
     # composer components: osv-scanner reads composer.lock; semgrep is static security (GRPH-2190).
     Scanner("osv-scanner", "security", "php", ("osv-scanner", "scan", "source", "--format", "json"),
             "osv-scanner", (0, 1), parse_osv_scanner),
-    Scanner("semgrep", "security", "php", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
-            "semgrep", (0, ), parse_semgrep),
+    Scanner("semgrep", "security", "php", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
     # Ruby (Gemfile.lock): osv-scanner reads the lockfile, nothing runs bundler (GRPH-2189).
     Scanner("osv-scanner", "security", "ruby", ("osv-scanner", "scan", "source", "--format", "json"),
             "osv-scanner", (0, 1), parse_osv_scanner),
-    Scanner("semgrep", "security", "ruby", ("semgrep", "scan", "--config", "auto", "--json", "--quiet"),
-            "semgrep", (0, ), parse_semgrep),
+    Scanner("semgrep", "security", "ruby", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
     Scanner("vulture", "deadcode", "python", ("vulture", ".", "--min-confidence", "80"),
             "vulture", (0, 3), parse_vulture),
     Scanner("knip", "deadcode", "js", ("knip", "--reporter", "json"), "knip", (0, 1), parse_knip),
@@ -356,6 +388,15 @@ SCANNERS = (
     # One lizard run per component (GRPH-2188): a JS + JVM component excludes both build trees.
     Scanner("complexity", "refactor", "js", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
     Scanner("complexity", "refactor", "jvm", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    # Go (GRPH-2186). osv-scanner is the one dependency audit; osv_lockfiles adds go.sum to the
+    # component's one run. semgrep is the user's own install (never bundled) and its absence is
+    # tool_missing for static security.
+    Scanner("osv-scanner", "security", "gosum", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "go", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
+    Scanner("staticcheck", "deadcode", "go", ("staticcheck", "-f", "json", "-checks", "U1000", "./..."),
+            "staticcheck", (0, 1), parse_staticcheck),
+    Scanner("complexity", "refactor", "go", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
     Scanner("complexity", "refactor", "rust", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
     Scanner("complexity", "refactor", "php", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
     Scanner("complexity", "refactor", "ruby", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
@@ -385,6 +426,10 @@ def component_kinds(root: Path, path: str) -> set[str]:
             kinds.add("npm")
         if _yarn_lock(comp, root) is not None:
             kinds.add("yarn")
+    if (comp / "go.mod").exists():
+        kinds.add("go")
+        if (comp / "go.sum").exists():
+            kinds.add("gosum")
     if any((comp / f).is_file() for f in JVM_DEP_FILES):
         kinds.add("jvm")
     if any((comp / f).is_file() for f in RUST_MARKERS):
@@ -429,6 +474,8 @@ ECOSYSTEM_COVERAGE: dict[str, dict[str, frozenset[str]]] = {
     "js": {"deadcode": frozenset({"js"}), "refactor": frozenset({"js"})},
     "npm": {"security": frozenset({"pnpm", "npm"})},
     "yarn": {"security": frozenset({"yarn"})},
+    "go": {"security": frozenset({"go"}), "deadcode": frozenset({"go"}),
+           "refactor": frozenset({"go"})},
     # Java/Kotlin: dead code has no tool, so it stays a named gap.
     "java": {"security": frozenset({"jvm"}), "deadcode": frozenset(), "refactor": frozenset({"jvm"})},
     # Rust: cargo-udeps needs a build, so dead code stays a named gap.
@@ -438,7 +485,7 @@ ECOSYSTEM_COVERAGE: dict[str, dict[str, frozenset[str]]] = {
     # ruby: osv-scanner + semgrep + lizard; no dead-code tool, so deadcode stays an explicit gap.
     "ruby": {"security": frozenset({"ruby"}), "deadcode": frozenset(), "refactor": frozenset({"ruby"})},
     **{eco: {"security": frozenset(), "deadcode": frozenset(), "refactor": frozenset()}
-       for eco in ("go", "dotnet")},
+       for eco in ("dotnet",)},
 }
 
 GAP_PREFIX = "ecosystem-gap-"
@@ -541,9 +588,9 @@ def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
 
 def osv_lockfiles(comp: Path) -> list[Path]:
     """Every lockfile the component's one osv-scanner run reads: its yarn.lock (a JS component's own,
-    else the nearest workspace root's), its gradle.lockfile / pom.xml, and its Cargo.lock (a crate's
-    own, else its Cargo workspace root's), and its composer.lock (a PHP component's own, else the
-    nearest ancestor's)."""
+    else the nearest workspace root's), its gradle.lockfile / pom.xml, its Cargo.lock (a crate's
+    own, else its Cargo workspace root's), its go.sum, its composer.lock (a PHP component's own,
+    else the nearest ancestor's) and its Gemfile.lock."""
     files: list[Path] = []
     if (comp / "package.json").exists():
         lock = next((p / "yarn.lock" for p in (comp, *comp.parents) if (p / "yarn.lock").is_file()), None)
@@ -554,6 +601,8 @@ def osv_lockfiles(comp: Path) -> list[Path]:
         lock = cargo_lock(comp)
         if lock is not None:
             files.append(lock)
+    if (comp / "go.mod").is_file() and (comp / "go.sum").is_file():
+        files.append(comp / "go.sum")
     if (comp / "composer.json").exists() or (comp / "composer.lock").exists():
         lock = next((p / "composer.lock" for p in (comp, *comp.parents) if (p / "composer.lock").is_file()),
                     None)

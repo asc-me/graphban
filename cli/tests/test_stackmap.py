@@ -896,6 +896,21 @@ def test_python_and_go_packages_are_components_with_no_compose_or_dockerfile(tmp
     assert _node(record, "components", "github.com/acme/svc")["provenance"]["line"] == 2
 
 
+def test_a_test_fixture_manifest_is_not_a_component(tmp_path):
+    """A scanner fixture shaped like another repo draws nothing on this repo's map."""
+    repo = tmp_path / "fixtured"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text('[project]\nname = "solo"\n', encoding="utf-8")
+    for sub in ("tests/fixtures/go", "pkg/testdata/mod"):
+        (repo / sub).mkdir(parents=True)
+        (repo / sub / "go.mod").write_text("module example.com/fixture\n", encoding="utf-8")
+    (repo / "tests" / "fixtures" / "pom.xml").write_text("<project/>\n", encoding="utf-8")
+    _commit(repo)
+    record, _, _coverage = stackmap.build_record(repo)
+    assert [n["dir"] for n in record["components"]] == [""]
+    assert not record["coverage"]["unread"]
+
+
 def test_a_root_package_is_a_component_keyed_to_the_root(tmp_path):
     repo = tmp_path / "single"
     repo.mkdir()

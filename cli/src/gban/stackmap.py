@@ -46,6 +46,9 @@ _SKIP_DIRS = frozenset({
     ".git", "node_modules", ".venv", "venv", "dist", "build", "target",
     "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", "site-packages",
     ".next", "coverage", "vendor", ".gbfleet", ".hg", ".svn",
+    # Test fixtures are other repos' shapes (a Go fixture's go.mod, a Maven fixture's
+    # pom.xml), never this repo's deployables or its unread configuration.
+    "fixtures", "__fixtures__", "testdata",
 })
 _MAX_BYTES = 1_000_000
 # bandit B104: hostnames to recognise in a URL, nothing binds to them.

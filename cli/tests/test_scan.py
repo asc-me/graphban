@@ -643,8 +643,8 @@ def test_python_plus_yarn_component_security_is_not_clean(tmp_path, monkeypatch)
     assert counts["tool_missing"] == 1
 
 
-def test_go_component_with_one_py_file_is_not_clean_anywhere(tmp_path, monkeypatch):
-    repo = _mixed_repo(tmp_path, {"go.mod": "module x\n", "main.go": "package main\n",
+def test_dotnet_component_with_one_py_file_is_not_clean_anywhere(tmp_path, monkeypatch):
+    repo = _mixed_repo(tmp_path, {"app.csproj": "<Project/>\n", "Program.cs": "class P {}\n",
                                   "tool.py": "x = 1\n"})
     _installed(monkeypatch, {"bandit", "vulture", "radon"})
     srv = Server()
@@ -652,13 +652,13 @@ def test_go_component_with_one_py_file_is_not_clean_anywhere(tmp_path, monkeypat
     by = _by(srv)
     for cat in ("security", "deadcode", "refactor"):
         assert by[f"ecosystem-gap-{cat}"]["result"] == "tool_missing"
-        assert "go" in by[f"ecosystem-gap-{cat}"]["note"]
+        assert "dotnet" in by[f"ecosystem-gap-{cat}"]["note"]
     assert _merged(srv.records) == {"security": "not_clean", "deadcode": "not_clean",
                                     "refactor": "not_clean"}
 
 
 @pytest.mark.parametrize("marker,eco", [
-    ("build.gradle", "java"), ("app.csproj", "dotnet"), ("go.mod", "go")])
+    ("build.gradle", "java"), ("app.csproj", "dotnet")])
 def test_each_uncovered_ecosystem_is_detected(tmp_path, marker, eco):
     root = _manifestless(tmp_path, [marker])
     gaps = scan.uncovered(root, "c")
@@ -872,6 +872,126 @@ def test_a_gap_in_a_current_category_is_neither_recorded_nor_reset(tmp_path, mon
     assert [r["scanner_id"] for r in srv.records] == ["vulture"]
 
 
+# --- Go (GRPH-2186) ---------------------------------------------------------------------------
+
+GO_FIXTURE = Path(__file__).parent / "fixtures" / "go"
+
+
+def _go_repo(tmp_path: Path) -> Path:
+    import shutil
+    shutil.copytree(GO_FIXTURE, tmp_path / "pkg")
+    _git(tmp_path, "init", "-b", "main")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-m", "init")
+    return tmp_path
+
+
+_GO_TOOLS = {"osv-scanner", "semgrep", "lizard", "staticcheck"}
+_GO_OSV_OUT = json.dumps({"results": [{"source": {"path": "go.sum", "type": "lockfile"}, "packages": [{
+    "package": {"name": "github.com/google/uuid", "version": "1.6.0", "ecosystem": "Go"},
+    "vulnerabilities": [
+        {"id": "GHSA-c3h9-896r-86jm", "aliases": ["CVE-2021-3121"],
+         "database_specific": {"severity": "HIGH"},
+         "affected": [{"package": {"name": "github.com/google/uuid"},
+                       "ranges": [{"events": [{"introduced": "0"}, {"fixed": "1.6.1"}]}]}]},
+        {"id": "GO-2021-0053", "aliases": ["CVE-2021-3121", "GHSA-c3h9-896r-86jm"]}],
+    "groups": [{"ids": ["GHSA-c3h9-896r-86jm", "GO-2021-0053"]}]}]}]})
+_GO_SEMGREP_OUT = json.dumps({"results": [{
+    "check_id": "go.lang.security.audit.x", "path": "main.go", "start": {"line": 3},
+    "extra": {"message": "bad call", "severity": "ERROR"}}], "errors": []})
+_GO_LIZARD_OUT = "1,1,5,0,1,\"main@3-3@main.go\",\"main.go\",\"main\",\"main()\",3,3\n"
+
+
+def _go_outputs(**over):
+    out = {"osv-scanner": (1, _GO_OSV_OUT, ""), "semgrep": (0, json.dumps({"results": [], "errors": []}), ""),
+           "staticcheck": (0, "", ""), "lizard": (0, _GO_LIZARD_OUT, "")}
+    out.update(over)
+    return out
+
+
+def test_go_dry_run_plans_osv_semgrep_lizard_and_no_gap(tmp_path, monkeypatch, capsys):
+    repo = _go_repo(tmp_path)
+    _installed(monkeypatch, _GO_TOOLS)
+    scan.run_scan(repo, codemap.head(repo), Server(), dry_run=True)
+    lines = capsys.readouterr().out
+    for sid in ("osv-scanner", "semgrep", "complexity", "staticcheck"):
+        assert f"pkg/\t{sid}\tinstalled" in lines or f"pkg\t{sid}\tinstalled" in lines
+    assert "no scanner for" not in lines
+
+
+def test_osv_findings_use_the_shared_dependency_shape(tmp_path, monkeypatch):
+    repo = _go_repo(tmp_path)
+    _installed(monkeypatch, _GO_TOOLS)
+    srv = Server()
+    scan.run_scan(repo, codemap.head(repo), srv, run=_runner(_go_outputs()))
+    rec = _by(srv)["osv-scanner"]
+    assert rec["result"] == "complete" and rec["category"] == "security"
+    (f,) = rec["findings"]
+    assert f["advisory_id"] == "GHSA-c3h9-896r-86jm"
+    assert f["aliases"] == ["CVE-2021-3121", "GO-2021-0053"]
+    assert (f["package"], f["installed_version"], f["fixed_version"]) == (
+        "github.com/google/uuid", "1.6.0", "1.6.1")
+    assert f["severity"] == "high" and f["tool"] == "osv-scanner"
+
+
+def test_unreachable_advisory_database_is_incomplete_only_for_dependencies(tmp_path, monkeypatch):
+    repo = _go_repo(tmp_path)
+    _installed(monkeypatch, _GO_TOOLS)
+    srv = Server()
+    outs = _go_outputs(**{"osv-scanner": (127, "", "dial tcp: lookup api.osv.dev: no such host")})
+    scan.run_scan(repo, codemap.head(repo), srv, run=_runner(outs))
+    by = _by(srv)
+    assert by["osv-scanner"]["result"] == "incomplete"
+    assert by["osv-scanner"]["note"] == "advisory database unreachable"
+    for sid in ("semgrep", "staticcheck", "complexity"):
+        assert by[sid]["result"] == "complete"
+
+
+def test_semgrep_finding_keeps_the_bandit_record_and_no_advisory_id(tmp_path, monkeypatch):
+    repo = _go_repo(tmp_path)
+    _installed(monkeypatch, _GO_TOOLS)
+    srv = Server()
+    scan.run_scan(repo, codemap.head(repo), srv,
+                  run=_runner(_go_outputs(semgrep=(0, _GO_SEMGREP_OUT, ""))))
+    (f,) = _by(srv)["semgrep"]["findings"]
+    assert f["summary"] == "go.lang.security.audit.x: bad call"
+    assert f["path"] == "main.go:3" and f["severity"] == "high"
+    assert "advisory_id" not in f
+
+
+def test_go_semgrep_absent_is_tool_missing_not_clean(tmp_path, monkeypatch):
+    repo = _go_repo(tmp_path)
+    _installed(monkeypatch, _GO_TOOLS - {"semgrep"})
+    srv = Server()
+    scan.run_scan(repo, codemap.head(repo), srv, run=_runner(_go_outputs()))
+    by = _by(srv)
+    assert by["semgrep"]["result"] == "tool_missing" and by["semgrep"]["category"] == "security"
+    assert by["osv-scanner"]["result"] == "complete"
+
+
+def test_staticcheck_unused_finding_and_missing_tool(tmp_path, monkeypatch):
+    repo = _go_repo(tmp_path)
+    # Real staticcheck shape: `-fail` defaults to all, so a finding's severity is "error".
+    line = json.dumps({"code": "U1000", "severity": "error", "message": "func unused is unused",
+                       "location": {"file": "main.go", "line": 5, "column": 6}})
+    _installed(monkeypatch, _GO_TOOLS)
+    srv = Server()
+    scan.run_scan(repo, codemap.head(repo), srv,
+                  run=_runner(_go_outputs(staticcheck=(1, line + "\n", ""))))
+    (f,) = _by(srv)["staticcheck"]["findings"]
+    assert f["summary"].startswith("U1000:") and f["path"] == "main.go:5"
+    _installed(monkeypatch, _GO_TOOLS - {"staticcheck"})
+    srv = Server()
+    scan.run_scan(repo, codemap.head(repo), srv, run=_runner(_go_outputs()))
+    assert _by(srv)["staticcheck"]["result"] == "tool_missing"
+
+
+def test_go_lizard_empty_read_is_incomplete(tmp_path, monkeypatch):
+    repo = _go_repo(tmp_path)
+    _installed(monkeypatch, _GO_TOOLS)
+    srv = Server()
+    scan.run_scan(repo, codemap.head(repo), srv, run=_runner(_go_outputs(lizard=(0, "", ""))))
+    assert _by(srv)["complexity"]["result"] == "incomplete"
 # --- GRPH-2185: yarn scanners ----------------------------------------------------------------
 
 FIXTURE = Path(__file__).parent / "fixtures" / "yarn"
@@ -1083,6 +1203,32 @@ def test_mixed_yarn_and_jvm_component_runs_each_scanner_once(tmp_path, monkeypat
         assert sum(r["scanner_id"] == sid for r in srv.records) == 1, sid
 
 
+def test_go_sum_joins_the_components_one_osv_run(tmp_path, monkeypatch):
+    comp = tmp_path / "svc"
+    comp.mkdir()
+    for f in ("go.mod", "go.sum", "pom.xml"):
+        (comp / f).write_text("x\n")
+    assert scan.osv_lockfiles(comp) == [comp / "pom.xml", comp / "go.sum"]
+    _installed(monkeypatch, {"osv-scanner"})
+    osv = next(s for s in scan.SCANNERS if s.id == "osv-scanner" and s.kind == "gosum")
+    argv = scan.resolve_argv(osv, comp)
+    assert argv[-4:] == ["--lockfile", str(comp / "pom.xml"), "--lockfile", str(comp / "go.sum")]
+
+
+def test_staticcheck_load_failure_is_incomplete_not_clean(tmp_path, monkeypatch):
+    repo = _go_repo(tmp_path)
+    line = json.dumps({"code": "compile", "severity": "error", "message": "could not import fmt",
+                       "location": {"file": "main.go", "line": 1, "column": 1}})
+    _installed(monkeypatch, _GO_TOOLS)
+    srv = Server()
+    scan.run_scan(repo, codemap.head(repo), srv,
+                  run=_runner(_go_outputs(staticcheck=(1, line + "\n", ""))))
+    rec = _by(srv)["staticcheck"]
+    assert rec["result"] == "incomplete"
+    assert all("U1000" not in f["summary"] for f in rec["findings"])
+    assert "could not load the packages" in rec["findings"][0]["summary"]
+
+
 # --- GRPH-2187: Rust scanners ----------------------------------------------------------------
 
 RUST_FIXTURE = Path(__file__).parent / "fixtures" / "rust"
@@ -1188,6 +1334,24 @@ def test_rust_semgrep_absent_is_tool_missing_not_clean(tmp_path, monkeypatch):
     by = _by(srv)
     assert by["semgrep"]["result"] == "tool_missing" and by["semgrep"]["category"] == "security"
     assert not by["semgrep"].get("findings")
+
+
+def test_go_and_rust_component_runs_one_semgrep_with_one_argv(tmp_path, monkeypatch):
+    """semgrep is one scanner id: a Go + Rust component runs it once, and every kind's row asks for
+    the same command, so the run never depends on which row SCANNERS lists first."""
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "Cargo.toml").write_text('[package]\nname = "x"\nversion = "0.1.0"\n')
+    (repo / "go.mod").write_text("module example.com/x\n")
+    _git(repo, "init", "-b", "main")
+    assert {"go", "rust"} <= scan.component_kinds(repo, ".")
+    rows = [s for s in scan.SCANNERS if s.id == "semgrep"]
+    assert {s.kind for s in rows} >= {"go", "rust", "yarn", "jvm"}
+    assert len({(s.argv, s.ok_codes) for s in rows}) == 1
+    _installed(monkeypatch, {"semgrep"})
+    planned = [r for r in scan.applicable(repo, [{"path": "."}]) if r["scanner"].id == "semgrep"]
+    assert len(planned) == 1
+    assert scan.resolve_argv(planned[0]["scanner"], repo) == [*scan._SEMGREP_ARGV, "."]
 
 
 def test_php_only_lacks_a_dead_code_scanner(tmp_path):
