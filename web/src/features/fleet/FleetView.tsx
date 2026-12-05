@@ -698,7 +698,13 @@ export function FleetView() {
   const orphanedCount = data?.collapsed?.by_kind?.orphaned ?? 0;
   const collapsedCount = (data?.collapsed?.by_kind?.quiet ?? (data?.collapsed?.count ?? 0) - orphanedCount);
   const offlineCount = holdingOffline.length + goneAgents.length + orphanedCount + collapsedCount;
-  const offlineHoldingCount = holdingOffline.length + orphanedCount;
+  // GRPH-2226: "still hold work" counts only offline agents with a lease (a claim or a review
+  // claim). An orphaned agent — offline, a branch on record, NO lease (the server's `orphaned`
+  // excludes held agents) — holds nothing, so counting it told a person thousands of leases
+  // were stuck when none were. Orphaned branches get their own, separately worded line.
+  const offlineHoldingCount = holdingOffline.filter((a) => a.holdings.length > 0).length;
+  const offlineOrphanedCount =
+    holdingOffline.filter((a) => a.holdings.length === 0).length + orphanedCount;
   function openOffline() {
     if (orphanedCount > 0 && orphanRows.length === 0) void loadOrphaned();
     if (collapsedCount > 0 && collapsedRows.length === 0) void loadCollapsed();
@@ -930,6 +936,14 @@ export function FleetView() {
                 <button type="button" onClick={openOffline} data-testid="offline-holding-notice"
                         className="w-full text-left text-small text-[color:var(--color-st-blocked)] hover:underline">
                   {offlineHoldingCount} offline agent{offlineHoldingCount === 1 ? "" : "s"} still hold{offlineHoldingCount === 1 ? "s" : ""} work
+                </button>
+              )}
+              {offlineOrphanedCount > 0 && !showOffline && (
+                // A branch with no lease is not stuck work — only a branch a human may want to
+                // resolve — so it is named as such, and not in the warning colour.
+                <button type="button" onClick={openOffline} data-testid="offline-orphaned-notice"
+                        className="w-full text-left text-small text-faint hover:text-fg-2 hover:underline">
+                  {offlineOrphanedCount} offline agent{offlineOrphanedCount === 1 ? "" : "s"} left an orphaned branch
                 </button>
               )}
               {shownAgents.length === 0 && (
