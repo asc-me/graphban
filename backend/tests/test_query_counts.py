@@ -248,7 +248,9 @@ def _user_id(db):
     return db.scalar(select(User.id).where(User.email == "alex@ascme-labs.com"))
 
 
-def _real_path_counts(client, auth, db, seeded, call):
+def _real_path_counts(client, auth, db, seeded, call, between=None):
+    """`between(proj, first)` runs after the small count and before the big fleet is seeded —
+    what a slow CI shard does to the wall clock in that gap (GRPH-2253)."""
     proj, delegations = seeded
     delegations(50)
     minter = _register(client, auth, proj, 1, 900)[0]
@@ -259,6 +261,8 @@ def _real_path_counts(client, auth, db, seeded, call):
     db.expire_all()
     with _Count(db) as small:
         a = call(proj, minter)
+    if between is not None:
+        between(proj, first)
     more = _register(client, auth, proj, 160, 20)
     _diversify(db, proj, more, 20)
     _seed_real_fleet(db, proj, more, minter, 20)
@@ -277,6 +281,55 @@ def test_fleet_status_caller_user_statement_count_is_flat_in_agents(client, auth
         lambda proj, minter: fleet_svc.fleet_status(db, proj, caller_user_id=uid))
     assert b["total"] > a["total"] >= 20
     assert small.n == big.n <= FLEET_STATUS_REAL_MAX, (small.n, big.n, big.sql)
+
+
+def _age_past_presence_ttl(db):
+    """Stand-in for the clock running past `presence_ttl_seconds` while a slow shard registers
+    the big fleet: every agent seen so far was last seen TTL+60s ago."""
+    def age(proj, ids):
+        cut = dsvc._now() - timedelta(seconds=fleet_svc.presence_ttl_seconds() + 60)
+        for aid in ids:
+            agent = db.get(Agent, aid)
+            if fleet_svc._aware(agent.last_seen_at) > cut:
+                agent.last_seen_at = cut
+        db.commit()
+    return age
+
+
+def test_fleet_status_caller_user_count_is_flat_when_the_clock_passes_presence_ttl(
+        client, auth, db, seeded):
+    """GRPH-2253: the small fleet going offline between the two counted calls is a write
+    for the uncounted warm-up tick, never a different statement count on the counted one."""
+    uid = _user_id(db)
+    small, big, a, b = _real_path_counts(
+        client, auth, db, seeded,
+        lambda proj, minter: fleet_svc.fleet_status(db, proj, caller_user_id=uid),
+        between=_age_past_presence_ttl(db))
+    assert sum(1 for x in b["agents"] if x["state"] == "offline") >= 20
+    assert small.n == big.n <= FLEET_STATUS_REAL_MAX, (small.n, big.n, big.sql)
+
+
+def _project_reads(c):
+    return sum(1 for q in c.sql if q.startswith("SELECT projects."))
+
+
+def test_fleet_status_reads_the_project_once_whoever_else_holds_it(client, auth, db, seeded):
+    """GRPH-2253, the 23-vs-22 flake. The Session's identity map holds rows weakly, so the
+    roster's `item.key`, `measured` and `policy_of` each re-SELECTed the project unless some
+    other object happened to keep it alive. Whether a caller holds the row must not move
+    the count; one read per call, held for the call."""
+    uid = _user_id(db)
+    proj, _ = seeded
+    small, big, _, _ = _real_path_counts(
+        client, auth, db, seeded,
+        lambda p, minter: fleet_svc.fleet_status(db, p, caller_user_id=uid))
+    held = db.get(Project, proj)
+    db.expire_all()
+    with _Count(db) as holding:
+        fleet_svc.fleet_status(db, proj, caller_user_id=uid)
+    assert held is not None
+    assert _project_reads(big) == _project_reads(holding) == 1, (big.sql, holding.sql)
+    assert big.n == holding.n, (big.n, holding.n)
 
 
 def test_fleet_status_minted_by_statement_count_is_flat_in_agents(client, auth, db, seeded):
