@@ -7,7 +7,7 @@ import { useProjectCtx } from "@/features/ProjectContext";
 import { useRuns } from "@/lib/queries";
 import type { RunRow } from "@/lib/types";
 
-const OUTCOMES = ["running", "drained", "stalled", "stopped", "expired", "ended, no exit recorded"];
+import { outcomeOptions } from "./outcomes";
 
 function when(iso: string | null): string {
   if (!iso) return "—";
@@ -78,6 +78,7 @@ export function RunsView() {
   // The filter options come from the unfiltered ledger the server reports, so picking one
   // does not strip the others from the list.
   const retention = data?.retention_days ?? 90;
+  const outcomes = React.useMemo(() => outcomeOptions((data?.runs ?? []).map((r) => r.outcome)), [data]);
 
   return (
     <div className="flex flex-col gap-3 p-4">
@@ -86,7 +87,7 @@ export function RunsView() {
         purpose={`Every supervisor drain on this box, kept ${retention} days after it ends`}
       />
       <div className="flex flex-wrap gap-3">
-        <Select label="Outcome" value={outcome} onChange={setOutcome} options={OUTCOMES} />
+        <Select label="Outcome" value={outcome} onChange={setOutcome} options={outcomes} />
         <Select label="Scope" value={scope} onChange={setScope} options={data?.scopes ?? []} />
         <Select label="Machine" value={machine} onChange={setMachine} options={data?.machines ?? []} />
       </div>
