@@ -203,3 +203,133 @@ def test_an_unknown_dimension_is_refused(client, auth, prd):
     r = client.post(f"/api/prds/{prd}/grill/defer",
                     json={"dimension": "vibes", "reason": "x"}, headers=auth)
     assert r.status_code == 422, r.text
+
+
+# ---- a fresh grill closes open_decisions once every answer is folded (GRPH-2245) ------
+# Seen on GRPH-P113: a fresh grill, every other dimension closed, and each round asked
+# three finer questions about answers already folded into the body. The grader below is
+# that grader — `open_decisions` is never settled by it.
+FRESH_BODY = (
+    "# Spec\n\n"
+    "## Problem\n\nRuns are slow.\n\n"
+    "## Decisions\n\nNone yet.\n\n"
+    "## Acceptance\n\n- Decisions: the compare is one call.\n"
+)
+FRESH_ANSWERS = [
+    "Compare takes one pair per call, never several.",
+    "A retried lease is owned by the agent that took it first.",
+    "Quick coverage is counted per leaf test module.",
+]
+
+
+@pytest.fixture()
+def db(client):
+    from app.db import SessionLocal
+
+    s = SessionLocal()
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+@pytest.fixture()
+def finer_grader(monkeypatch):
+    rounds = {"n": 0}
+
+    class _Chat:
+        def chat(self, **kw):
+            rounds["n"] += 1
+            n = rounds["n"]
+            return json.dumps({
+                "scope_edges": {"outcome": "resolved", "note": "one pair", "answered_by": 1},
+                "failure_modes": {"outcome": "resolved", "note": "lease", "answered_by": 1},
+                "contracts": {"outcome": "resolved", "note": "per leaf", "answered_by": 1},
+                "open_decisions": {"outcome": "unanswered",
+                                   "note": f"Still open: side effects {n}? "
+                                           f"A late outcome {n}? A suite change {n}?"},
+            })
+
+    monkeypatch.setattr(prd_svc.platform_svc, "resolve_chat",
+                        lambda db, pid: Resolved("anthropic", _Chat()))
+    return rounds
+
+
+def _fresh_answer(db, prd, text, *, fold: str | None = None):
+    """Fold `fold` (default: the answer itself) into Decisions, then record the answer."""
+    decisions = prd_svc.section_content(prd.body, "Decisions")
+    prd_svc.update_prd(db, prd.id, section="Decisions",
+                       body=f"{decisions}\n\n{text if fold is None else fold}\n")
+    db.refresh(prd)
+    history = prd_svc.grill_history(db, prd.id, since=prd_svc.grill_window(db, prd.id))
+    prd_svc.record_grill_turns(db, prd.id, history + [{"role": "user", "text": text}],
+                               via="agent", actor="agent:t")
+    return prd_svc.classify_grill(db, prd)
+
+
+def test_a_fresh_grill_completes_once_every_answer_is_folded(db, finer_grader):
+    prd = prd_svc.create_prd(db, title="Fresh", project_id="core", body=FRESH_BODY)
+    rounds = 0
+    for text in FRESH_ANSWERS:
+        done = _fresh_answer(db, prd, text)
+        rounds += 1
+        if done["complete"]:
+            break
+
+    assert done["complete"] is True, done["outstanding"]
+    assert rounds == 1, "the grader's finer follow-ups were counted as outstanding"
+    assert prd.status == "approved"
+    assert done["outstanding"] == []
+    note = done["dimensions"]["open_decisions"]["note"]
+    assert "optional follow-ups" in note and "A late outcome 1?" in note, note
+    assert done["completed_because"] == (
+        "every answer folded; open_decisions closed with 3 optional follow-ups")
+    assert done["optional_followups"] == ["side effects 1?",
+                                          "A late outcome 1?", "A suite change 1?"]
+
+
+def test_one_paraphrased_answer_keeps_open_decisions_open(db, finer_grader):
+    prd = prd_svc.create_prd(db, title="Fresh", project_id="core", body=FRESH_BODY)
+    _fresh_answer(db, prd, FRESH_ANSWERS[0],
+                  fold="Compare handles a single pair on each call.")
+    for text in FRESH_ANSWERS[1:]:
+        done = _fresh_answer(db, prd, text)
+
+    assert done["complete"] is False
+    assert done["outstanding"] == ["open_decisions"]
+    assert done["completed_because"] == "" and done["optional_followups"] == []
+    assert prd.status != "approved"
+
+
+def test_another_dimension_open_keeps_open_decisions_open(db, monkeypatch):
+    class _Chat:
+        def chat(self, **kw):
+            return json.dumps({
+                "scope_edges": {"outcome": "resolved", "note": "x", "answered_by": 1},
+                "failure_modes": {"outcome": "unanswered", "note": "What on timeout?"},
+                "contracts": {"outcome": "resolved", "note": "x", "answered_by": 1},
+                "open_decisions": {"outcome": "unanswered", "note": "Finer?"},
+            })
+
+    monkeypatch.setattr(prd_svc.platform_svc, "resolve_chat",
+                        lambda db, pid: Resolved("anthropic", _Chat()))
+    prd = prd_svc.create_prd(db, title="Fresh", project_id="core", body=FRESH_BODY)
+    done = _fresh_answer(db, prd, FRESH_ANSWERS[0])
+    assert done["outstanding"] == ["failure_modes", "open_decisions"]
+
+
+def test_an_unanswered_round_question_keeps_open_decisions_open(db, finer_grader):
+    prd = prd_svc.create_prd(db, title="Fresh", project_id="core", body=FRESH_BODY)
+    prd_svc.remember_grill_round(db, prd.id, "- How does compare pair runs?\n"
+                                             "- Who owns the drain when it starves?")
+    done = _fresh_answer(db, prd, FRESH_ANSWERS[0])
+
+    assert done["outstanding"] == ["open_decisions"]
+    assert done["complete"] is False
+
+
+def test_a_fresh_grill_with_no_answers_is_unchanged(db, finer_grader):
+    prd = prd_svc.create_prd(db, title="Fresh", project_id="core", body=FRESH_BODY)
+    done = prd_svc.classify_grill(db, prd)
+    assert done["complete"] is False
+    assert "open_decisions" in done["outstanding"]

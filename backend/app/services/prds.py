@@ -1266,6 +1266,10 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
         # with an acceptance list does. A round's copy of it is never a round question
         # (`_round_state` drops it), so it is not listed twice and does not outlive the fix.
         open_questions = open_questions + [acceptance]
+    complete = bool(answered) and not outstanding and not open_questions
+    # Said, not inferred (GRPH-2245): a grill the folded-answers exit completed says so,
+    # with the follow-ups the grader still had, so the exit is visible to whoever reads it.
+    because, followups = folded_completion(dimensions["open_decisions"]["note"])
     return {
         "dimensions": dimensions,
         "outstanding": outstanding,
@@ -1275,7 +1279,9 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
         # reached yet (GRPH-2184). They hold completion even when every dimension grades
         # resolved: a grader reading earlier answers is not the author answering this one.
         "outstanding_questions": open_questions,
-        "complete": bool(answered) and not outstanding and not open_questions,
+        "complete": complete,
+        "completed_because": because if complete else "",
+        "optional_followups": followups if complete else [],
         # FALSE means the outcomes above are stale — the grader could not be asked this
         # round, so nothing was re-judged. A caller that cannot tell this from a thin
         # answer will keep answering into a void (GRPH-485).
@@ -1754,6 +1760,7 @@ def classify_grill(db: Session, prd: Prd) -> dict:
     ]
     graded = _require_explicit_deferral(graded, answer_turns)
     graded = _scope_rebaseline_decisions(db, prd, graded, answer_turns)
+    graded = _close_folded_decisions(db, prd, graded, answer_turns, existing)
     for name, verdict in graded.items():
         if existing.get(name) == "deferred" and verdict["outcome"] != "deferred":
             continue
@@ -1828,7 +1835,7 @@ def _require_explicit_deferral(graded: dict, answer_turns: list[GrillTurn]) -> d
 # is always a next decision, so a rebaseline could never be earned and the text it was
 # correcting stayed governing.
 #
-# A fresh grill is untouched: it still needs the grader to call `open_decisions` settled.
+# A fresh grill has its own exit (GRPH-2245): `_close_folded_decisions` below.
 SCOPED_ON_REBASELINE = ("open_decisions",)
 
 
@@ -1887,6 +1894,75 @@ def _scope_rebaseline_decisions(db: Session, prd: Prd, graded: dict,
         out[name] = {"outcome": "resolved", "note": note, "answered_by": in_scope[-1],
                      "optional_followups": follow}
     return out
+
+
+# ---- a fresh grill's decisions close once every answer is folded (GRPH-2245) ---------
+# Found grilling GRPH-P113, a fresh grill: 18 turns, every other dimension closed, and
+# each round acknowledged the answers just given and asked three finer ones. Every answer
+# was a real owner decision folded into the body, so the grill never stalled and never
+# ended. The rebaseline exit above (GRPH-2131) needed a correction to scope to; a fresh
+# grill gets the same "answered and folded" rule over the whole body, with the rest of
+# the grill already settled as the scope.
+FOLDED_PREFIX = "every answer folded; open_decisions closed with"
+_FOLDED_REASON = re.compile(re.escape(FOLDED_PREFIX) + r" \d+ optional follow-ups?")
+_FOLLOWUPS_MARK = "; optional follow-ups: "
+
+
+def _close_folded_decisions(db: Session, prd: Prd, graded: dict,
+                            answer_turns: list[GrillTurn], existing: dict) -> dict:
+    """On a fresh grill, close `open_decisions` the grader left open when:
+
+    - at least one answer is recorded in this interrogation;
+    - every one of them is in the body word for word (`answer_in_body`);
+    - every other dimension is resolved or deferred (a standing deferral counts);
+    - no `grill_prd` round question is still unanswered.
+
+    The grader's further questions are kept as optional follow-ups, not outstanding. A
+    pending rebaseline is left to `_scope_rebaseline_decisions`; with no answers the floor
+    of GRPH-322 stands."""
+    if prd.pending_rebaseline or not answer_turns:
+        return graded
+    name = "open_decisions"
+    verdict = graded.get(name)
+    current = existing.get(name)
+    if current == "deferred" or (verdict or {}).get("outcome", current) in ("resolved", "deferred"):
+        return graded
+    for other in DIMENSIONS:
+        if other == name:
+            continue
+        outcome = ("deferred" if existing.get(other) == "deferred"
+                   else (graded.get(other) or {}).get("outcome", existing.get(other)))
+        if outcome not in ("resolved", "deferred"):
+            return graded
+    body_words = f" {_words(prd.body)} "
+    if not all(answer_in_body(t.text, body_words) for t in answer_turns):
+        return graded
+    if unanswered_round_questions(db, prd.id):
+        return graded
+    follow = _questions_in((verdict or {}).get("note"))
+    n = len(follow)
+    note = f"{FOLDED_PREFIX} {n} optional follow-up{'' if n == 1 else 's'}"
+    if follow:
+        note += _FOLLOWUPS_MARK + " ".join(follow)
+    out = dict(graded)
+    out[name] = {"outcome": "resolved", "note": note, "answered_by": len(answer_turns),
+                 "optional_followups": follow}
+    return out
+
+
+def folded_completion(note: str | None) -> tuple[str, list[str]]:
+    """Why a grill closed `open_decisions` on folded answers, and the follow-ups it kept
+    optional — read back off the dimension's note. ("", []) when it did not."""
+    m = _FOLDED_REASON.search(note or "")
+    if m is None:
+        return "", []
+    rest = (note or "")[m.end():]
+    if not rest.startswith(_FOLLOWUPS_MARK):
+        return m.group(0), []
+    rest = rest[len(_FOLLOWUPS_MARK):]
+    # classify_grill appends " — from answer N"; that is provenance, not a follow-up.
+    rest = re.sub(r"\s+—\s+from answer \d+\s*$", "", rest)
+    return m.group(0), _questions_in(rest)
 
 
 def section_digest(body: str) -> dict[str, str]:

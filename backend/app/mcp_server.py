@@ -4603,6 +4603,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             # can put them in front of the owner instead of a bare count.
             "stalled_dimension": stalled["dimension"],
             "stalled_questions": stalled["questions"],
+            # Why it completed when the folded-answers exit closed `open_decisions`
+            # (GRPH-2245), and the grader's further questions it kept optional.
+            "completed_because": done["completed_because"],
+            "optional_followups": done["optional_followups"],
         }
     if name == "grill_prd":
         prd = prd_svc.get_prd(db, args["prd_id"])
@@ -4640,6 +4644,9 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 "turns_recorded": len(prd_svc.grill_turns(db, prd.id)),
                 "dimensions_outstanding": done["outstanding"],
                 "outstanding_questions": done["outstanding_questions"],
+                "complete": done["complete"],
+                "completed_because": done["completed_because"],
+                "optional_followups": done["optional_followups"],
                 "records_answers": False}
     if name == "prd_acceptance":
         prd = _readable_prd(db, args["prd_id"], readable)
