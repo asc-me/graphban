@@ -22,8 +22,29 @@ ENDED_NO_EXIT = "ended, no exit recorded"
 CLOSING_OUTCOMES = ("drained", "stalled")
 
 
-def _name(wave: str | None, prd_id: str | None, line_id: str | None) -> str:
-    return wave or (f"prd:{prd_id}" if prd_id else f"line:{line_id}" if line_id else "unscoped")
+#: gbfleet's `--wave` default. A run tagged with it is named by its scope, never `wave`: every
+#: drain started without `--wave` carries it, so it tells no two runs apart (GRPH-2224).
+DEFAULT_WAVE = "wave"
+UNSCOPED = "unscoped"
+
+
+def _default_tag(wave: str | None) -> bool:
+    return not wave or wave == DEFAULT_WAVE
+
+
+def _scope(prd_id: str | None, line_id: str | None) -> tuple[str | None, str | None]:
+    return ("prd", prd_id) if prd_id else ("line", line_id) if line_id else (None, None)
+
+
+def _name(wave: str | None, kind: str | None, scope_id: str | None) -> str:
+    if not _default_tag(wave):
+        return wave  # type: ignore[return-value]
+    return f"{kind}:{scope_id}" if kind else UNSCOPED
+
+
+def _scope_named(run: Run) -> bool:
+    """A run opened under the default tag: its name is its scope (or `unscoped`)."""
+    return run.name == UNSCOPED or run.name.startswith(("prd:", "line:"))
 
 
 def _machine(db: Session, minted_by: str | None) -> str | None:
@@ -37,22 +58,40 @@ def open_for_seat(db: Session, *, project_id: str, wave: str | None, minted_by: 
                   issued_by: str | None, prd_id: str | None, line_id: str | None) -> Run:
     """The open run this seat belongs to, opening it on the supervisor's FIRST seat.
 
-    A supervisor is its minter (agent or human) plus its name (wave tag, else scope). A second
-    seat from the same supervisor joins the open run; it never opens a second. Flushes, does
-    not commit — the caller's mint commits.
+    A supervisor is its minter (agent or human) plus its wave tag; under the default tag
+    (`wave` or none) its scope tells its drains apart. A second seat from the same supervisor
+    joins the open run; it never opens a second.
+
+    Scope is not only the first seat's (GRPH-2224): a line drain's first seats can carry no
+    line id. A later seat that carries a prd or line id gives it to an open run that has none
+    (renaming a scope-named run to match). A run that already has a scope keeps it. Flushes,
+    does not commit — the caller's mint commits.
     """
-    name = _name(wave, prd_id, line_id)
+    kind, scope_id = _scope(prd_id, line_id)
+    name = _name(wave, kind, scope_id)
     minter = minted_by or (f"user:{issued_by}" if issued_by else None)
-    stmt = select(Run).where(Run.project_id == project_id, Run.name == name,
-                             Run.closed_at.is_(None))
+    stmt = select(Run).where(Run.project_id == project_id, Run.closed_at.is_(None))
     stmt = stmt.where(Run.minted_by == minter) if minter else stmt.where(Run.minted_by.is_(None))
-    run = db.scalars(stmt.order_by(Run.started_at.desc())).first()
+    open_runs = list(db.scalars(stmt.order_by(Run.started_at.desc())))
+    if _default_tag(wave):
+        mine = [r for r in open_runs if _scope_named(r)]
+        if kind:
+            run = next((r for r in mine if (r.scope_kind, r.scope_id) == (kind, scope_id)),
+                       None) or next((r for r in mine if r.scope_kind is None), None)
+        else:
+            run = mine[0] if mine else None
+    else:
+        run = next((r for r in open_runs if r.name == name), None)
     if run is None:
         run = Run(id="run_" + uuid.uuid4().hex[:12], project_id=project_id, name=name,
-                  scope_kind="prd" if prd_id else "line" if line_id else None,
-                  scope_id=prd_id or line_id or None, machine=_machine(db, minted_by),
+                  scope_kind=kind, scope_id=scope_id, machine=_machine(db, minted_by),
                   minted_by=minter, started_at=utcnow())
         db.add(run)
+        db.flush()
+    elif kind and run.scope_kind is None:
+        run.scope_kind, run.scope_id = kind, scope_id
+        if _default_tag(wave):
+            run.name = name
         db.flush()
     return run
 
