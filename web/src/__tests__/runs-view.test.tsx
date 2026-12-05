@@ -89,4 +89,31 @@ describe("RunsView", () => {
     await waitFor(() =>
       expect(vi.mocked(api.runs).mock.calls.some((c) => c[1]?.machine === "mac-1")).toBe(true));
   });
+
+  // GRPH-2241: since the idle-window close every closed run reads `idle` or `exited`.
+  it.each(["idle", "exited"])("offers %s and shows exactly the runs with that outcome", async (pick) => {
+    const all = [
+      row({ id: "run_i", name: "drain-idle", outcome: "idle" }),
+      row({ id: "run_e", name: "drain-exited", outcome: "exited" }),
+      row({ id: "run_d", name: "drain-drained", outcome: "drained" }),
+    ];
+    vi.mocked(api.runs).mockImplementation(async (_p, f = {}) =>
+      report(f.outcome ? all.filter((r) => r.outcome === f.outcome) : all));
+    const { container } = renderRuns();
+    await screen.findByText("drain-drained");
+    const select = screen.getByLabelText("Outcome") as HTMLSelectElement;
+    const options = Array.from(select.options).map((o) => o.value);
+    expect(options).toEqual(expect.arrayContaining(["idle", "exited", "drained"]));
+    fireEvent.change(select, { target: { value: pick } });
+    await waitFor(() => expect(container.querySelectorAll("tbody tr")).toHaveLength(1));
+    expect(screen.getByText(`drain-${pick}`)).toBeTruthy();
+  });
+
+  it("offers an outcome a listed run carries even when the filter does not know it yet", async () => {
+    vi.mocked(api.runs).mockResolvedValue(report([row({ outcome: "brand-new" })]));
+    renderRuns();
+    await screen.findByText("wave-15");
+    const select = screen.getByLabelText("Outcome") as HTMLSelectElement;
+    expect(Array.from(select.options).map((o) => o.value)).toContain("brand-new");
+  });
 });
