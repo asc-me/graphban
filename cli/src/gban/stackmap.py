@@ -1030,6 +1030,79 @@ def _declare_gowork(builder: _Builder, path: Path) -> None:
             builder.produced.add(_rel(path, builder.repo))
 
 
+def _uv_workspace(text: str) -> tuple[list[str], list[str]] | None:
+    """`(members, excludes)` globs of a pyproject's `[tool.uv.workspace]`, None when absent."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return None
+    tool = data.get("tool") if isinstance(data, dict) else None
+    uv = tool.get("uv") if isinstance(tool, dict) else None
+    ws = uv.get("workspace") if isinstance(uv, dict) else None
+    if not isinstance(ws, dict):
+        return None
+
+    def strings(key: str) -> list[str]:
+        value = ws.get(key)
+        return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+    return strings("members"), strings("exclude")
+
+
+def _declare_uv_workspace(builder: _Builder, path: Path) -> set[str]:
+    """Each member of a uv workspace is a component, named by its pyproject `name`.
+
+    Runs before the generic manifest pass, so membership decides the map: a member
+    cites the `uv.workspace` rule, and the directories `exclude` names are returned
+    so that pass does not declare them. A pyproject under the root that the globs
+    neither include nor exclude is a standalone project and stays a plain manifest.
+    """
+    text = _read_text(path)
+    if text is None:
+        return set()
+    spec = _uv_workspace(text)
+    if spec is None:
+        return set()
+    members, excludes = spec
+    root = path.parent
+    file = _rel(path, builder.repo)
+
+    def expand(patterns: list[str]) -> set[Path]:
+        found: set[Path] = set()
+        for pattern in patterns:
+            if not pattern or pattern.startswith("/") or ".." in Path(pattern).parts:
+                continue
+            found.update(p for p in root.glob(pattern) if p.is_dir())
+        return found
+
+    skipped = expand(excludes)
+    excluded: set[str] = set()
+    for folder in skipped:
+        directory = _inside(builder.repo, path, _rel(folder, root))
+        if directory is not None and directory != _rel(root, builder.repo):
+            excluded.add(directory)
+    # The workspace file is read for its membership either way: a workspace whose
+    # every member is excluded still told the map what to leave out.
+    if excluded:
+        builder.produced.add(file)
+    for member in sorted(expand(members) - skipped):
+        directory = _inside(builder.repo, path, _rel(member, root))
+        if directory is None:
+            continue
+        manifest = member / "pyproject.toml"
+        mod_text = _read_text(manifest)
+        name = _manifest_name(manifest, mod_text) if mod_text is not None else None
+        if name is None:
+            # uv refuses a member with no named pyproject; nothing here to name it by.
+            continue
+        comp = builder.add_component(name, directory, name, _provenance(
+            _rel(manifest, builder.repo), "uv.workspace", _line_of(mod_text, name)))
+        builder.by_package.setdefault(name, comp)
+        builder.produced.add(_rel(manifest, builder.repo))
+        builder.produced.add(file)
+    return excluded
+
+
 # Blocks whose <artifactId> / <packaging> are not the project's own: the parent, every
 # dependency, plugin and repository. Dropped before the project's own fields are read.
 _POM_FOREIGN = re.compile(
@@ -2682,7 +2755,15 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
         # package still becomes its own component.
         for path in compose:
             _walk_compose(builder, path)
+        # uv workspaces before the generic manifest pass: a member is declared by
+        # its workspace, and a directory the workspace excludes is not declared.
+        uv_excluded: set[str] = set()
+        for path in manifests:
+            if path.name.lower() == "pyproject.toml":
+                uv_excluded |= _declare_uv_workspace(builder, path)
         for path in named:
+            if _rel(path.parent, repo) in uv_excluded:
+                continue
             _declare_manifest_component(builder, path)
         for path in goworks:
             _declare_gowork(builder, path)

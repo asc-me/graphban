@@ -1515,6 +1515,37 @@ def test_terraform_fixture_maps_databases_queues_and_buckets(tmp_path):
     assert not record["coverage"]["unread"]
 
 
+def test_uv_workspace_members_are_components_and_cite_their_files(tmp_path):
+    """GRPH-2200: workspace membership decides the components and each cites its rule."""
+    repo = tmp_path / "uvws"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "uv-workspace", repo)
+    _commit(repo)
+    record, _, coverage = stackmap.build_record(repo)
+    by_dir = {node["dir"]: node for node in record["components"]}
+    for directory, name in (("packages/core", "acme-core"), ("packages/api", "acme-api"),
+                            ("tools/cli", "acme-cli")):
+        assert by_dir[directory]["id"] == name
+        assert by_dir[directory]["provenance"] == {
+            "file": f"{directory}/pyproject.toml", "rule": "uv.workspace", "line": 2}
+    # `exclude = ["packages/legacy"]` keeps that package off the map.
+    assert "packages/legacy" not in by_dir
+    assert "acme-legacy" not in {node["id"] for node in record["components"]}
+    assert "packages/legacy/pyproject.toml" in record["coverage"]["produced_nothing"]
+    # A pyproject the globs neither include nor exclude is a standalone project.
+    assert by_dir["scripts"]["provenance"]["rule"] == "manifest"
+    assert set(by_dir) == {"packages/core", "packages/api", "tools/cli", "scripts"}
+    assert _node(record, "infrastructure", "cache")["provenance"]["file"] == "compose.yml"
+    assert "pyproject.toml" in record["coverage"]["files_read"]
+    assert "pyproject.toml" not in record["coverage"]["produced_nothing"]
+    assert "pyproject.toml" not in coverage
+
+
+def test_uv_workspace_without_members_declares_nothing():
+    assert stackmap._uv_workspace("[project]\nname = 'x'\n") is None
+    assert stackmap._uv_workspace(
+        '[tool.uv.workspace]\nmembers = ["a/*"]\nexclude = ["a/b"]\n') == (["a/*"], ["a/b"])
+
+
 def test_procfile_and_serverless_fixture_maps_components(tmp_path):
     """GRPH-2199: each Procfile process type and serverless function is a component."""
     repo = tmp_path / "procfile"
