@@ -321,3 +321,70 @@ def test_replay_rounds_answered_out_of_order_complete(client, auth, key, rounds)
     assert out["outstanding_questions"] == []
     assert out["complete"] is True, out
     assert _status(client, auth, prd) == "approved"
+
+
+# ---- a round question keeps its topic label (GRPH-2244) ------------------------------
+# Grilling GRPH-P113 on 2026.12.17: the round's third item opened with a label sentence
+# ("Failure Mode (CLI vs UI consistency): …") holding no `?`, so storing only `?`
+# sentences dropped it. The answer naming that label quoted the PRD, the quote shared its
+# words with the first question, and the first question was retired instead.
+
+P113_ROUND = (
+    "Three things are still open.\n\n"
+    "1. **Scope Edge (Multi-pair semantics):** Does `bench compare` require *all* requested "
+    "pairs to have full baselines, or does it compare the pairs that have one and name the "
+    "partial runs it skipped?\n"
+    "2. **Contract (Output Format):** The PRD says the message names the runs. Is the "
+    "message structured, with run ids an agent can parse, or free text?\n"
+    "3. **Failure Mode (CLI vs UI consistency):** The UI shows an empty state when nothing "
+    "is comparable. Given that, does the CLI behavior (exit 1) adequately signal the same "
+    "state? Is there a risk of confusion where a user thinks the benchmark failed?\n"
+)
+P113_ANSWER = (
+    "CLI vs UI consistency: exit 1 from `bench compare` means there is nothing complete to "
+    "compare, not that a benchmark failed. The PRD says it exits 1 \"naming the quick and "
+    "partial runs that exist and saying none is a full baseline\"."
+)
+
+
+def _p113_asked(client, auth, key, rounds):
+    prd = _prd(client, auth)
+    rounds.append(P113_ROUND)
+    asked = _call(client, key, "grill_prd", {"prd_id": prd["id"]})
+    return prd, asked["outstanding_questions"]
+
+
+def test_a_round_question_keeps_its_label_and_statements(client, auth, key, rounds):
+    _prd_, asked = _p113_asked(client, auth, key, rounds)
+    assert len(asked) == 3
+    assert asked[2].startswith("**Failure Mode (CLI vs UI consistency):** The UI shows")
+    assert asked[1].startswith("**Contract (Output Format):** The PRD says")
+
+
+def test_replay_p113_the_answer_retires_the_question_it_names(client, auth, key, rounds):
+    prd, asked = _p113_asked(client, auth, key, rounds)
+    out = _answer(client, key, prd, P113_ANSWER)
+    assert out["outstanding_questions"] == asked[:2]
+
+
+def test_an_answer_label_beats_the_words_its_quote_shares(client, auth, key, rounds):
+    prd, asked = _p113_asked(client, auth, key, rounds)
+    quote = (" It also says `bench compare` requires all requested pairs to have full "
+             "baselines; it names the partial runs it skipped for each pair.")
+    out = _answer(client, key, prd, P113_ANSWER + quote)
+    assert out["outstanding_questions"] == asked[:2]
+
+
+def test_an_answer_label_naming_no_question_falls_back_to_words():
+    from app.services import prds as prd_svc
+
+    open_ = ["**Scope Edge (Multi-pair semantics):** Does it need all pairs?",
+             "Who reads the yield report?"]
+    assert prd_svc._matching_question("Readers: the owner reads the yield report.", open_) == 1
+
+
+def test_the_answer_matcher_uses_its_own_word_function():
+    """Two `_content_words` in one module: the later replaced the matcher's at import."""
+    from app.services import prds as prd_svc
+
+    assert prd_svc._answer_words("The scanners were reported") == {"scanner", "report"}
