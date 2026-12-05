@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import select
 
 from app.hashing import content_hash
-from app.models import Document, Project
+from app.models import DesignSet, Document, Project
 from app.services import design_sets as ds_svc
 from app.services import prds as prd_svc
 from tests.prd_approve import approve
@@ -111,6 +111,10 @@ def test_constraints_accept_names_the_session_person_and_unblocks_compile(client
     sid = ds_svc.open_design(db, pid, prd.id)["id"]
     ds_svc.put_set_constraints(db, pid, sid, "Teal only.", screens=[{"screen": "home"}])
     ds_svc.confirm_tier(db, pid, sid, "home", "BACKED", "route exists")
+    # Hold the set this session loaded, as a reference cycle sometimes does (GRPH-2228). The
+    # put below must still land its "not accepted" over the client's accept.
+    held = db.get(DesignSet, sid)
+    assert held.constraints_accepted is False
 
     view = client.get(f"/api/specs/design-sets/{sid}", headers=auth).json()
     assert view["constraints_accepted"] is False and view["body"] == "Teal only."
