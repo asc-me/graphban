@@ -712,16 +712,42 @@ def cancel_request(db: Session, *, project_id: str, request_id: str) -> dict:
     return request_dict(req)
 
 
-def _line_drain(db: Session, project_id: str, agent_id: str) -> None:
-    """Only an agent on a line-scoped seat in this project may take a request (D2)."""
+def _line_drain(db: Session, project_id: str, agent_id: str, line_id: str | None) -> None:
+    """Only a drain driving this project's maintenance line may take a request (D2).
+
+    Two shapes count, and only these (GRPH-2227):
+
+    * an agent on a line-scoped seat (`Enrolment.line_id` set);
+    * `gbfleet until --line`, as it really registers: a seatless agent from the stored key,
+      holding `planner` or `all-in-one`, that names this project's line as `line_id` on the
+      claim. The drain resolved that line from `get_context` at start-up; the server checks
+      it is this project's line, so a `--prd` drain (which sends none) is refused.
+
+    Any other seat — a worker or reviewer minted for an item or a PRD — is refused even if it
+    names the line: the seat is the grant, and it was not a line's.
+    """
     from app.models import Agent, Enrolment
+    from app.services import lines as lines_svc
+    from app.services.fleet import ALL_IN_ONE
 
     agent = db.get(Agent, agent_id) if agent_id else None
     if agent is None or agent.project_id != project_id:
         raise AttemptRefused("agent_id must name an agent on this project", status=422)
     seat = db.get(Enrolment, agent.enrolment_id) if agent.enrolment_id else None
-    if seat is None or not seat.line_id:
+    if seat is not None:
+        if seat.line_id:
+            return
         raise AttemptRefused("only a line drain may claim a bench request", status=403)
+    if agent.active_role not in ("planner", ALL_IN_ONE):
+        raise AttemptRefused("only a line drain may claim a bench request", status=403)
+    if not line_id:
+        raise AttemptRefused("only a line drain may claim a bench request: name the line "
+                             "this drain drives as line_id", status=403)
+    try:
+        lines_svc.resolve_for_item(db, line_id, project_id)
+    except ValueError as exc:
+        raise AttemptRefused(f"only a line drain may claim a bench request: {exc}",
+                             status=403) from exc
 
 
 def _lease(body: dict) -> int:
@@ -740,7 +766,10 @@ def claim_request(db: Session, *, project_id: str, body: dict) -> dict:
     from app.models import BenchRequest
 
     agent_id = _text(body, "agent_id")
-    _line_drain(db, project_id, agent_id)
+    line_id = body.get("line_id")
+    if line_id is not None and not isinstance(line_id, str):
+        raise AttemptRefused("line_id must be a string", status=422)
+    _line_drain(db, project_id, agent_id, (line_id or "").strip() or None)
     lease = _lease(body)
     _lapse(db, project_id)
     req = _open_request(db, project_id)

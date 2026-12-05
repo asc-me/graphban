@@ -1998,8 +1998,9 @@ def _loop(
         # GRPH-2090 (GRPH-P108 D2). An idle `--line` drain takes the box's bench request.
         if (_line_idle_for_bench(line=line, prd=prd, need=need, live=live, rows=rows,
                                  delegate_refused=wave.delegate_refused)
-                and _bench_request_tick(planner, agent_id=agent_id, matrix=matrix, server=server,
-                                        api_key=api_key, repo=repo)):
+                and _bench_request_tick(planner, agent_id=agent_id, line_id=line or "",
+                                        matrix=matrix, server=server, api_key=api_key,
+                                        repo=repo)):
             empty = 0
             # Sleep even after a bench tick: a request the box hands back to this same agent
             # must not turn the drain into a hot loop of claim calls (GRPH-2090 bounce).
@@ -2059,8 +2060,15 @@ def _line_idle_for_bench(*, line: str | None, prd: str | None, need: int, live, 
             and not delegate_refused)
 
 
+#: Claim refusals already logged by this process (GRPH-2227). A refusal that cannot clear
+#: (a 403 on the drain's identity) repeats on every idle cycle; it is logged once per
+#: distinct detail, not 2141 times.
+_BENCH_REFUSALS_LOGGED: set[str] = set()
+
+
 def _bench_request_tick(planner: Graphban, *, agent_id: str, matrix, server: str,
-                        api_key: str, repo: Path, available=None, run_pair=None) -> bool:
+                        api_key: str, repo: Path, line_id: str = "", available=None,
+                        run_pair=None) -> bool:
     """Claim and run the project's open bench request, if there is one (GRPH-2090).
 
     True when a request was claimed and worked, so the caller does not count the tick as empty.
@@ -2070,9 +2078,13 @@ def _bench_request_tick(planner: Graphban, *, agent_id: str, matrix, server: str
     from .bench import request as request_mod
 
     try:
-        req = planner.claim_bench_request(agent_id, lease_seconds=request_mod.LEASE_SECONDS)
+        req = planner.claim_bench_request(agent_id, line_id=line_id,
+                                          lease_seconds=request_mod.LEASE_SECONDS)
     except (ObservationRefused, NotPermitted) as exc:
-        observe.emit("bench-request", detail=f"not claimed: {exc}"[:200])
+        detail = f"not claimed: {exc}"[:200]
+        if detail not in _BENCH_REFUSALS_LOGGED:
+            _BENCH_REFUSALS_LOGGED.add(detail)
+            observe.emit("bench-request", detail=detail)
         return False
     if not req:
         return False
