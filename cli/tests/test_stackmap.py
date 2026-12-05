@@ -1187,8 +1187,6 @@ _UNSUPPORTED_FIXTURE = {
     "legacy/setup.py": "from setuptools import setup\nsetup(name='legacy')\n",
     "pipenv/Pipfile": "[packages]\nrequests = '*'\n",
     "infra/main.tf": 'resource "aws_s3_bucket" "b" {}\n',
-    "Procfile": "web: gunicorn app:app\n",
-    "fn/serverless.yml": "service: fn\nprovider:\n  name: aws\n",
     ".env.sample": "STRIPE_SECRET_KEY=\n",
     ".env.template": "DATABASE_URL=\n",
 }
@@ -1495,4 +1493,25 @@ def test_kubernetes_and_helm_fixture_maps_infra_and_chart(tmp_path):
     assert not [n for n in record["infrastructure"] if "Release" in n["label"]]
     files_read = record["coverage"]["files_read"]
     assert {"manifests/app.yaml", "chart/Chart.yaml", "chart/values.yaml"} <= set(files_read)
+    assert not record["coverage"]["unread"]
+
+
+def test_procfile_and_serverless_fixture_maps_components(tmp_path):
+    """GRPH-2199: each Procfile process type and serverless function is a component."""
+    repo = tmp_path / "procfile"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "procfile", repo)
+    _commit(repo)
+    record, _, _ = stackmap.build_record(repo)
+    web = _node(record, "components", "web")
+    assert web["provenance"] == {"file": "Procfile", "rule": "procfile.process", "line": 1}
+    assert _node(record, "components", "worker")["provenance"]["line"] == 2
+    assert _node(record, "components", "release")["provenance"]["line"] == 3
+    hello = _node(record, "components", "hello")
+    assert hello["provenance"] == {"file": "api/serverless.yml",
+                                   "rule": "serverless.function", "line": 7}
+    assert _node(record, "components", "cleanup")["provenance"]["line"] == 9
+    aws = _node(record, "infrastructure", "provider-aws")
+    assert aws["provenance"] == {"file": "api/serverless.yml",
+                                 "rule": "serverless.provider", "line": 3}
+    assert {"Procfile", "api/serverless.yml"} <= set(record["coverage"]["files_read"])
     assert not record["coverage"]["unread"]

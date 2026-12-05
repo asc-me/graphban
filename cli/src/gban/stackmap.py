@@ -1145,9 +1145,6 @@ _UNSUPPORTED_NAMES = {
     "setup.py": "setup.py: not parsed",
     "setup.cfg": "setup.cfg: not parsed",
     "pipfile": "Pipfile: not parsed",
-    "procfile": "Procfile: not parsed",
-    "serverless.yml": "Serverless Framework config: not parsed",
-    "serverless.yaml": "Serverless Framework config: not parsed",
     "app.yaml": "App Engine config: not parsed",
     "mix.exs": "Mix manifest: not parsed",
     "build.sbt": "sbt build file: not parsed",
@@ -2354,6 +2351,56 @@ def _walk_helm(builder: _Builder, path: Path) -> None:
                          str(row.get("label") or ""), prov)
 
 
+def _add_unit(builder: _Builder, id_: str, directory: str, label: str, prov: dict) -> str:
+    """A component that shares its directory with siblings (one Procfile, many processes)."""
+    if id_ in builder._ids():
+        id_ = builder._fresh(id_)
+    builder.components[id_] = {"id": id_, "dir": directory, "label": label, "provenance": prov}
+    builder._produced(prov)
+    return id_
+
+
+_PROCFILE_LINE = re.compile(r"^([A-Za-z0-9_-]+):\s+\S")
+
+
+def _walk_procfile(builder: _Builder, path: Path) -> None:
+    """Each process type in a Procfile is a component citing its line."""
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    file = _rel(path, builder.repo)
+    directory = _rel(path.parent, builder.repo)
+    for number, raw in enumerate(text.splitlines(), 1):
+        match = _PROCFILE_LINE.match(raw)
+        if match:
+            _add_unit(builder, match.group(1), directory, match.group(1),
+                      _provenance(file, "procfile.process", number))
+    builder.produced.add(file)
+
+
+def _walk_serverless(builder: _Builder, path: Path) -> None:
+    """Each function in serverless.yml is a component; the provider is an infra node."""
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    file = _rel(path, builder.repo)
+    directory = _rel(path.parent, builder.repo)
+    root = parse_yaml_subset(text)
+    provider = _text_of(_field(root, "provider", "name"))
+    if provider is not None:
+        builder.add_infra(f"provider-{provider[0]}", provider[0], "platform",
+                          _provenance(file, "serverless.provider", provider[1]))
+    functions = _field(root, "functions")
+    if functions is not None and isinstance(functions.value, dict):
+        for name, node in functions.value.items():
+            if isinstance(node, Marked):
+                _add_unit(builder, name, directory, name,
+                          _provenance(file, "serverless.function", node.line))
+    builder.produced.add(file)
+
+
 def _sha(repo: Path) -> str:
     try:
         proc = subprocess.run(
@@ -2506,6 +2553,8 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
         deploys: list[Path] = []
         charts: list[Path] = []
         k8s: list[Path] = []
+        procfiles: list[Path] = []
+        serverless: list[Path] = []
         sources: list[Path] = []
         for path in files:
             rel = _rel(path, repo)
@@ -2549,6 +2598,12 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             elif path.name.lower() == "chart.yaml":
                 builder.files_read.append(rel)
                 charts.append(path)
+            elif path.name.lower() == "procfile":
+                builder.files_read.append(rel)
+                procfiles.append(path)
+            elif path.name.lower() in ("serverless.yml", "serverless.yaml"):
+                builder.files_read.append(rel)
+                serverless.append(path)
             elif _is_k8s_manifest(path):
                 builder.files_read.append(rel)
                 k8s.append(path)
@@ -2579,6 +2634,10 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             _walk_helm(builder, path)
         for path in k8s:
             _walk_k8s(builder, path)
+        for path in procfiles:
+            _walk_procfile(builder, path)
+        for path in serverless:
+            _walk_serverless(builder, path)
         for path in dockerfiles:
             _walk_dockerfile(builder, path)
         for path in manifests:
