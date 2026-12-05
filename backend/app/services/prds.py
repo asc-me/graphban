@@ -972,9 +972,13 @@ _STOPWORDS = frozenset("""
 """.split())
 
 
-def _content_words(text: str | None) -> set[str]:
+def _answer_words(text: str | None) -> set[str]:
     """The words that carry a sentence's subject: lowercased, stopwords dropped, a plural
-    or tense ending trimmed so "leases" meets "lease" and "reported" meets "report"."""
+    or tense ending trimmed so "leases" meets "lease" and "reported" meets "report".
+
+    Named apart from the clause-cover `_content_words` further down this module: sharing
+    that name, the later definition replaced this one at import and the answer matcher
+    ran on the cover's stopwords and stemming instead (GRPH-2244)."""
     out = set()
     for w in _WORD.findall((text or "").lower()):
         if w in _STOPWORDS:
@@ -987,19 +991,42 @@ def _content_words(text: str | None) -> set[str]:
     return out
 
 
+# A topic label: the text before an item's first colon ("**Failure Mode (CLI vs UI
+# consistency):** …", "CLI vs UI consistency: exit 1 means …"). Short, and no sentence
+# ends inside it, so "Yes, because the spec says: …" is not one.
+_LABEL = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])?\s*[*_#\s]*([^:.?!\n]{1,80}?)[*_\s]*:")
+
+
+def _label_words(text: str | None) -> set[str]:
+    """The content words of `text`'s opening topic label, or none when it has none."""
+    m = _LABEL.match(text or "")
+    return _answer_words(m.group(1)) if m else set()
+
+
 def _matching_question(part: str, open_: list[str]) -> int:
     """Index into `open_` of the question one answer part retires.
 
-    The question sharing the most of the part's words, each word weighted by how few open
-    questions hold it (a word every question uses tells them apart not at all). A part
-    sharing no word with any open question retires the oldest, index 0 — so an answer
-    that names nothing is still counted, as it was before GRPH-2237. Ties go to the older.
+    An answer opening with a topic label that names an open question's label ("CLI vs UI
+    consistency:" for "Failure Mode (CLI vs UI consistency): …") answers that question,
+    whatever else it shares: an answer that quotes its source carries the source's words,
+    and those vote for whichever question shares them (GRPH-2244). Otherwise — or between
+    several questions the label names — the question sharing the most of the part's
+    words, each word weighted by how few open questions hold it (a word every question
+    uses tells them apart not at all). A part sharing no word with any open question
+    retires the oldest, index 0 — so an answer that names nothing is still counted, as it
+    was before GRPH-2237. Ties go to the older.
     """
-    words = _content_words(part)
-    qwords = [_content_words(q) for q in open_]
-    best, best_score = 0, 0.0
-    for i, qw in enumerate(qwords):
-        score = sum(1.0 / sum(1 for other in qwords if w in other) for w in words & qw)
+    words = _answer_words(part)
+    qwords = [_answer_words(q) for q in open_]
+    candidates = list(range(len(open_)))
+    label = _label_words(part)
+    if label:
+        named = [i for i in candidates if (ql := _label_words(open_[i])) and label <= ql]
+        if named:
+            candidates = named
+    best, best_score = candidates[0], 0.0
+    for i in candidates:
+        score = sum(1.0 / sum(1 for other in qwords if w in other) for w in words & qwords[i])
         if score > best_score:
             best, best_score = i, score
     return best
@@ -1010,6 +1037,13 @@ def _matching_question(part: str, open_: list[str]) -> int:
 # one per sentence, three numbered questions became nine entries and three answers left six
 # open. So a question is a list item, or a paragraph outside a list, holding at least one
 # `?` sentence — its sentences kept together as one entry.
+#
+# A list item is kept whole, its topic label and its statements as well as its `?`
+# sentences (GRPH-2244). Keeping only the `?` sentences dropped "Failure Mode (CLI vs UI
+# consistency)" from the item it headed, and the answer naming that label then matched
+# the question that shared the words of a PRD sentence it quoted. A paragraph outside a
+# list is still cut to its `?` sentences: it is usually prose around a question ("Anything
+# else on timeouts? Say so."), not a question with a heading.
 _LIST_ITEM = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])\s+")
 
 
@@ -1037,7 +1071,11 @@ def _round_questions(text: str | None) -> list[str]:
     out = []
     for block in blocks:
         sentences = _questions_in("\n".join(block))
-        if sentences:
+        if not sentences:
+            continue
+        if _LIST_ITEM.match(block[0]):
+            out.append(" ".join(_LIST_ITEM.sub("", "\n".join(block), count=1).split()))
+        else:
             out.append(" ".join(sentences))
     return out
 
