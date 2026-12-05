@@ -35,6 +35,7 @@ RACED = {
     "services/keys.py": "test_minting_a_key_locks_the_project_it_numbers",
     "services/headroom.py": "test_admission_locks_the_entitlement_it_counts",
     "services/waits.py": "test_hand_to_person_locks_the_wait_it_hands_off",
+    "services/bench.py": "test_a_task_outcome_locks_the_request_it_settles",
 }
 
 postgres_only = pytest.mark.skipif(
@@ -264,3 +265,41 @@ def test_hand_to_person_locks_the_wait_it_hands_off(org):
         f"SELECT id FROM items WHERE id = '{wait_id}' FOR KEY SHARE",
         lambda v: waits.hand_to_person(v, v.get(Item, wait_id)),
     ), "the hand-off never contended for the wait row — the lock is absent"
+
+
+@postgres_only
+def test_a_task_outcome_locks_the_request_it_settles(org):
+    """`bench._open_for_tasks` re-reads the request FOR UPDATE, so a task claim and a late
+    outcome post serialise: a task never has two outcomes (GRPH-2248).
+
+    `FOR KEY SHARE` is the discriminator: it conflicts with the explicit `FOR UPDATE`, but not
+    with the plain non-key UPDATE of `pairs` the post would do without the lock.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import BenchRequest
+    from app.services import bench
+
+    exp = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    task = {"task_id": "t1", "state": "running", "outcome": "", "detail": "",
+            "claimed_by": "LK-D1", "lease_expires_at": exp, "last_holder": None,
+            "drain": None, "binary_version": ""}
+    s = SessionLocal()
+    try:
+        s.add(BenchRequest(id="lk_bench", project_id=org["project"], requested_by=org["a"],
+                           status="running", claimed_by="LK-D1",
+                           lease_expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+                           pairs=[{"vendor": "anthropic", "model": "opus", "state": "running",
+                                   "baseline_id": None, "failure": "", "skip_reason": "",
+                                   "tasks": [task]}]))
+        s.commit()
+    finally:
+        s.close()
+
+    assert _blocks_while_row_is_locked(
+        "SELECT id FROM bench_requests WHERE id = 'lk_bench' FOR KEY SHARE",
+        lambda v: bench.post_task_outcome(
+            v, project_id=org["project"], request_id="lk_bench",
+            body={"agent_id": "LK-D1", "vendor": "anthropic", "model": "opus",
+                  "task_id": "t1", "outcome": "check_red"}),
+    ), "the outcome post never contended for the request row — the lock is absent"
