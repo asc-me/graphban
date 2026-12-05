@@ -1186,7 +1186,6 @@ _UNSUPPORTED_FIXTURE = {
     "java/pom.xml": "<project><groupId>g</groupId></project>\n",
     "legacy/setup.py": "from setuptools import setup\nsetup(name='legacy')\n",
     "pipenv/Pipfile": "[packages]\nrequests = '*'\n",
-    "infra/main.tf": 'resource "aws_s3_bucket" "b" {}\n',
     "Procfile": "web: gunicorn app:app\n",
     "fn/serverless.yml": "service: fn\nprovider:\n  name: aws\n",
     ".env.sample": "STRIPE_SECRET_KEY=\n",
@@ -1223,7 +1222,6 @@ def test_recognised_but_unsupported_files_are_unread_with_a_reason(tmp_path):
     assert set(unread) == set(_UNSUPPORTED_FIXTURE)
     assert "php/composer.json" not in unread  # Composer is parsed (GRPH-2195)
     assert all(reason for reason in unread.values())
-    assert "Terraform" in unread["infra/main.tf"]
     assert ".env.example" in unread[".env.sample"]
     # The files a parser did read are not unread, and the stderr line names each unread.
     assert record["coverage"]["files_read"] == [
@@ -1495,4 +1493,25 @@ def test_kubernetes_and_helm_fixture_maps_infra_and_chart(tmp_path):
     assert not [n for n in record["infrastructure"] if "Release" in n["label"]]
     files_read = record["coverage"]["files_read"]
     assert {"manifests/app.yaml", "chart/Chart.yaml", "chart/values.yaml"} <= set(files_read)
+    assert not record["coverage"]["unread"]
+
+
+def test_terraform_fixture_maps_databases_queues_and_buckets(tmp_path):
+    """GRPH-2198: Terraform resources become infra nodes by type, each citing file and line."""
+    repo = tmp_path / "tf"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "terraform", repo)
+    _commit(repo)
+    record, _, _ = stackmap.build_record(repo)
+    db = _node(record, "infrastructure", "aws_db_instance-orders")
+    assert db["kind"] == "database"
+    assert db["provenance"] == {"file": "main.tf", "rule": "terraform.aws_db_instance", "line": 1}
+    bucket = _node(record, "infrastructure", "aws_s3_bucket-uploads")
+    assert bucket["kind"] == "bucket" and bucket["provenance"]["line"] == 5
+    queue = _node(record, "infrastructure", "aws_sqs_queue-jobs")
+    assert queue["kind"] == "queue"
+    assert queue["provenance"]["file"] == "modules/queue/queue.tf"
+    assert not [n for n in record["infrastructure"] if n["label"] == "ignored"]
+    comp = _node(record, "components", "queue")
+    assert comp["dir"] == "modules/queue"
+    assert comp["provenance"]["rule"] == "terraform.module"
     assert not record["coverage"]["unread"]

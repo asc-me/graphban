@@ -1153,7 +1153,6 @@ _UNSUPPORTED_NAMES = {
     "build.sbt": "sbt build file: not parsed",
 }
 _UNSUPPORTED_SUFFIXES = {
-    ".tf": "Terraform: not parsed",
     ".tf.json": "Terraform: not parsed",
 }
 _K8S_KIND = re.compile(r"^kind:\s*[A-Za-z]", re.MULTILINE)
@@ -2354,6 +2353,59 @@ def _walk_helm(builder: _Builder, path: Path) -> None:
                          str(row.get("label") or ""), prov)
 
 
+_TF_RESOURCE = re.compile(r'^[ \t]*resource\s+"([A-Za-z0-9_]+)"\s+"([^"]+)"', re.MULTILINE)
+_TF_KINDS = {
+    "database": (
+        "aws_db_instance", "aws_rds_cluster", "aws_dynamodb_table", "aws_elasticache_cluster",
+        "aws_elasticache_replication_group", "google_sql_database_instance",
+        "google_spanner_instance", "google_bigtable_instance", "google_redis_instance",
+        "azurerm_postgresql_server", "azurerm_postgresql_flexible_server",
+        "azurerm_mysql_flexible_server", "azurerm_mssql_database", "azurerm_cosmosdb_account",
+        "azurerm_redis_cache",
+    ),
+    "queue": (
+        "aws_sqs_queue", "aws_sns_topic", "aws_kinesis_stream", "aws_mq_broker",
+        "google_pubsub_topic", "azurerm_servicebus_queue", "azurerm_servicebus_topic",
+        "azurerm_eventhub",
+    ),
+    "bucket": (
+        "aws_s3_bucket", "google_storage_bucket", "azurerm_storage_container",
+        "azurerm_storage_account",
+    ),
+}
+_TF_TYPE_KIND = {rtype: kind for kind, types in _TF_KINDS.items() for rtype in types}
+
+
+def _walk_terraform(builder: _Builder, path: Path) -> None:
+    """Databases, queues and buckets a `.tf` file declares are infra nodes citing the line.
+
+    The directory holding them is a component. The file is read, never planned or applied;
+    resource types outside the table are not nodes.
+    """
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    file = _rel(path, builder.repo)
+    directory = _rel(path.parent, builder.repo)
+    found = []
+    for match in _TF_RESOURCE.finditer(text):
+        kind = _TF_TYPE_KIND.get(match.group(1))
+        if kind is not None:
+            found.append((match.group(1), match.group(2), kind,
+                          text.count("\n", 0, match.start()) + 1))
+    if not found:
+        return
+    if directory not in builder.by_dir:
+        label = directory.rsplit("/", 1)[-1] if directory not in ("", ".") else builder.repo.name
+        builder.add_component(
+            label, directory, label, _provenance(file, "terraform.module", found[0][3]))
+    builder.produced.add(file)
+    for rtype, name, kind, line in found:
+        builder.add_infra(f"{rtype}-{name}", name, kind,
+                          _provenance(file, f"terraform.{rtype}", line))
+
+
 def _sha(repo: Path) -> str:
     try:
         proc = subprocess.run(
@@ -2506,6 +2558,7 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
         deploys: list[Path] = []
         charts: list[Path] = []
         k8s: list[Path] = []
+        tfs: list[Path] = []
         sources: list[Path] = []
         for path in files:
             rel = _rel(path, repo)
@@ -2552,6 +2605,9 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             elif _is_k8s_manifest(path):
                 builder.files_read.append(rel)
                 k8s.append(path)
+            elif path.name.lower().endswith(".tf"):
+                builder.files_read.append(rel)
+                tfs.append(path)
             else:
                 reason = _unsupported_reason(path)
                 if reason is not None:
@@ -2579,6 +2635,8 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             _walk_helm(builder, path)
         for path in k8s:
             _walk_k8s(builder, path)
+        for path in tfs:
+            _walk_terraform(builder, path)
         for path in dockerfiles:
             _walk_dockerfile(builder, path)
         for path in manifests:
