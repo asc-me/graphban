@@ -453,3 +453,13 @@ def test_a_refusal_is_logged_once_per_distinct_detail(monkeypatch):
     refusals = [e["detail"] for e in events if e["ev"] == "bench-request"]
     assert len(refusals) == 2, refusals
     assert "only a line drain" in refusals[0] and "boom" in refusals[1]
+
+
+def test_each_bench_task_is_followed_by_a_line_recheck(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """GRPH-2249: one task per idle tick. Between two bench tasks the drain polls the line
+    again; running tasks back to back inside one tick would leave two posts per offer."""
+    result, box, offers, delegations = _busy_line(git_repo, tmp_path, scripts, state,
+                                                  monkeypatch)
+    assert offers, "the request was never offered"
+    assert len(box.posts) <= len(offers), (len(box.posts), len(offers))
