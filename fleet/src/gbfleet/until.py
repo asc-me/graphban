@@ -629,6 +629,28 @@ def service_drain(prd: str | None = None, environ=None) -> dict | None:
     return {"service": name, "every": int(raw), "prd": prd or None}
 
 
+def registration_capabilities(drain: dict | None, host: str | None = None) -> dict:
+    """The `capabilities` `until` registers with: this machine's host, and a service's drain.
+
+    GRPH-2223: a run's `machine` is the supervisor's `capabilities.host`, and `until` never
+    sent one, so every real run read "not recorded". A one-off run and a service both declare
+    it. Self-contained (stdlib only, imported inside) on purpose: the backend's Runs test reads
+    this function from source and registers with exactly what it builds.
+    """
+    import socket
+
+    if host is None:
+        try:
+            host = socket.gethostname()
+        except OSError:
+            host = ""
+    host = (host or "").strip().replace("\n", "").replace("\r", "")[:128]
+    caps: dict = {"host": host} if host else {}
+    if drain:
+        caps["drain"] = drain
+    return caps
+
+
 def _identify(planner: Graphban, repo: Path, adapter: str = "",
               wave: Wave | None = None, prd: str | None = None) -> dict:
     """Register this process. A key that cannot mint is refused here, not after a wave.
@@ -642,7 +664,8 @@ def _identify(planner: Graphban, repo: Path, adapter: str = "",
     ids = sorted({i for v in (wave.entitlements if wave else {}).values() for i in v})
     # GRPH-1649: a service says so, with its interval, on the registration the server keeps.
     drain = service_drain(prd)
-    extra = {"capabilities": {"drain": drain}} if drain else {}
+    caps = registration_capabilities(drain)
+    extra = {"capabilities": caps} if caps else {}
     try:
         try:
             payload = planner.call(

@@ -9,6 +9,7 @@ record — so the unit names the service and its interval, `until` declares both
 from __future__ import annotations
 
 import plistlib
+import socket
 import sys
 from pathlib import Path
 
@@ -84,16 +85,28 @@ def test_a_service_declares_its_drain_record_at_register(git_repo: Path, monkeyp
     until._identify(planner, git_repo, "claude", None, "P75W-P1")
     tool, kw = planner.calls[0]
     assert tool == "register_agent"
-    assert kw["capabilities"] == {"drain": {"service": "P75W-P1", "every": 900,
+    assert kw["capabilities"] == {"host": socket.gethostname().strip(),
+                                  "drain": {"service": "P75W-P1", "every": 900,
                                             "prd": "P75W-P1"}}
 
 
-def test_a_one_off_until_declares_no_drain_record(git_repo: Path, monkeypatch):
+def test_a_one_off_until_declares_its_host_and_no_drain_record(git_repo: Path, monkeypatch):
+    """GRPH-2223: a run's machine is the supervisor's `capabilities.host` — a one-off sends it."""
     monkeypatch.delenv(until._SERVICE_NAME_ENV, raising=False)
     monkeypatch.delenv(until._SERVICE_EVERY_ENV, raising=False)
     planner = _Planner()
     until._identify(planner, git_repo, "claude", None, "P75W-P1")
-    assert "capabilities" not in planner.calls[0][1]
+    tool, kw = planner.calls[0]
+    assert tool == "register_agent"
+    assert kw["capabilities"] == {"host": socket.gethostname().strip()}
+    assert kw["capabilities"]["host"]
+
+
+def test_registration_capabilities_shape():
+    assert until.registration_capabilities(None, host="box-1") == {"host": "box-1"}
+    assert until.registration_capabilities({"service": "s"}, host="box-1") == {
+        "host": "box-1", "drain": {"service": "s"}}
+    assert until.registration_capabilities(None, host="") == {}, "no host is not a blank host"
 
 
 class _Wave:
