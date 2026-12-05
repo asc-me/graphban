@@ -2263,7 +2263,12 @@ def resolve_item(db: Session, item_id: str, *, kind: str, of: str = "", reason: 
         raise ResolutionRefused(
             "bad_kind", f"resolution kind must be one of {', '.join(RESOLUTION_KINDS)}, "
                         f"not {kind!r}")
-    from app.services.waits import wait_tags_on
+    from app.services.waits import is_decision_wait, wait_tags_on
+    if is_decision_wait(item):
+        # GRPH-2240: the same predicate `answer_wait` accepts, so the exit this names is open.
+        raise ResolutionRefused(
+            "typed_wait", f"{item.key} is a decision wait; answer it first (`answer_wait`, or "
+                          "the Answer control), then resolve it")
     if wait_tags_on(item):
         raise ResolutionRefused(
             "typed_wait", f"{item.key} is a typed human wait; clear it the way a wait clears "
@@ -2563,8 +2568,8 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
             )
         # P75 D7. A decision wait clears only by an answer: `answer_wait` stores it, then
         # calls here. Every other caller, a person moving the card included, is refused.
-        if (fields["status"] == "done" and item.decision
-                and "wait:decision" in {str(t).lower() for t in item.tags or []}
+        from app.services.waits import is_decision_wait
+        if (fields["status"] == "done" and item.decision and is_decision_wait(item)
                 and not item.decision.get("answer")):
             raise ValueError(
                 f"{item.key} is a decision wait with no stored answer. Answer it with the "
@@ -3516,7 +3521,8 @@ def _is_claimable(it: Item, cutoff) -> bool:
         return False
     # GRPH-1650. A decision wait is a question for a person, never build work, whatever
     # status it was filed in: a `backlog` wait was claimable and a drain delegated the QUESTION.
-    if any(str(t).lower() == "wait:decision" for t in (it.tags or [])):
+    from app.services.waits import is_decision_wait
+    if is_decision_wait(it):
         return False
     stale = it.claimed_by is not None and it.claimed_at is not None and _aware(it.claimed_at) < cutoff
     if stale:
