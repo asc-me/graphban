@@ -1186,10 +1186,6 @@ _UNSUPPORTED_FIXTURE = {
     "java/pom.xml": "<project><groupId>g</groupId></project>\n",
     "legacy/setup.py": "from setuptools import setup\nsetup(name='legacy')\n",
     "pipenv/Pipfile": "[packages]\nrequests = '*'\n",
-    "k8s/deploy.yaml": ("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n"
-                        "spec:\n  template:\n    spec:\n      containers:\n"
-                        "        - image: postgres:16\n"),
-    "chart/Chart.yaml": "apiVersion: v2\nname: app\nversion: 0.1.0\n",
     "infra/main.tf": 'resource "aws_s3_bucket" "b" {}\n',
     "Procfile": "web: gunicorn app:app\n",
     "fn/serverless.yml": "service: fn\nprovider:\n  name: aws\n",
@@ -1227,7 +1223,6 @@ def test_recognised_but_unsupported_files_are_unread_with_a_reason(tmp_path):
     assert set(unread) == set(_UNSUPPORTED_FIXTURE)
     assert "php/composer.json" not in unread  # Composer is parsed (GRPH-2195)
     assert all(reason for reason in unread.values())
-    assert "Kubernetes" in unread["k8s/deploy.yaml"]
     assert "Terraform" in unread["infra/main.tf"]
     assert ".env.example" in unread[".env.sample"]
     # The files a parser did read are not unread, and the stderr line names each unread.
@@ -1479,3 +1474,25 @@ def test_sln_declares_projects_without_a_project_file_read(tmp_path):
     node = _node(record, "components", "Svc")
     assert node["dir"] == "src/Svc"
     assert node["provenance"]["file"] == "X.sln"
+
+
+def test_kubernetes_and_helm_fixture_maps_infra_and_chart(tmp_path):
+    """GRPH-2197: Deployment, Service, Ingress are infra nodes; a chart is a component."""
+    repo = tmp_path / "k8s"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "k8s", repo)
+    _commit(repo)
+    record, _, _ = stackmap.build_record(repo)
+    dep = _node(record, "infrastructure", "deployment-api")
+    assert dep["provenance"] == {"file": "manifests/app.yaml", "rule": "k8s.deployment", "line": 2}
+    svc = _node(record, "infrastructure", "service-api")
+    assert svc["provenance"]["file"] == "manifests/app.yaml" and svc["provenance"]["line"] == 13
+    ing = _node(record, "infrastructure", "ingress-web")
+    assert ing["provenance"]["line"] == 21
+    assert any(e["from"] == "ingress-web" and e["to"] == "service-api" for e in record["edges"])
+    chart = _node(record, "components", "shop")
+    assert chart["provenance"] == {"file": "chart/Chart.yaml", "rule": "helm.chart", "line": 2}
+    # The unrendered template is not read as a manifest.
+    assert not [n for n in record["infrastructure"] if "Release" in n["label"]]
+    files_read = record["coverage"]["files_read"]
+    assert {"manifests/app.yaml", "chart/Chart.yaml", "chart/values.yaml"} <= set(files_read)
+    assert not record["coverage"]["unread"]
