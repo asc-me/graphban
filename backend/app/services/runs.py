@@ -14,7 +14,7 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import Agent, AttemptTelemetry, Enrolment, Item, Run, utcnow
+from app.models import Agent, AttemptTelemetry, Delegation, Enrolment, Item, Run, utcnow
 
 NOT_RECORDED = "not recorded"
 #: What a run reads as when every seat agent has left presence and no exit alert closed it.
@@ -185,16 +185,19 @@ def purge_expired(db: Session, *, now: datetime | None = None) -> int:
 
 def _counts(db: Session, run: Run) -> dict:
     """Items built / reviewed / bounced / merged, PR count and tokens, read from the records
-    the run's seats already wrote. A count with no record behind it is `NOT_RECORDED`."""
-    rows = db.execute(select(Enrolment.id, Agent.id).outerjoin(
-        Agent, Agent.enrolment_id == Enrolment.id).where(Enrolment.run_id == run.id)).all()
-    seat_ids = [r[0] for r in rows]
-    agent_ids = [r[1] for r in rows if r[1]]
+    the run's seats already wrote. A count with no record behind it is `NOT_RECORDED`.
+
+    Merged and PRs are read the way the run's own timeline and children read them
+    (GRPH-2225): an item is merged when it is `done` and the run built it, signed it off, or
+    has a `sign_off` on its timeline; it is a PR when it carries a PR receipt — `github_url`,
+    a legacy `pr` dict, or the `url` evidence gbfleet stamps when it opens one — and the run
+    built, reviewed, signed off or delegated it. Counting only `built_by` items with a
+    `github_url` read 0 for a drain whose merges and PRs were all on its timeline."""
+    seat_ids, agent_ids = _seats(db, run)
     if not seat_ids:
         return {k: NOT_RECORDED for k in ("items_built", "items_reviewed", "items_bounced",
                                           "items_merged", "pr_count", "tokens")}
-    built = list(db.scalars(select(Item).where(Item.project_id == run.project_id,
-                                               Item.built_by.in_(agent_ids)))) if agent_ids else []
+    built = _built(db, run, agent_ids)
     reviewed = db.scalar(select(func.count()).select_from(Item).where(
         Item.project_id == run.project_id, Item.reviewed_by.in_(agent_ids))) if agent_ids else 0
     atts = list(db.scalars(select(AttemptTelemetry).where(
@@ -203,15 +206,71 @@ def _counts(db: Session, run: Run) -> dict:
     reported = [a for a in atts if a.tokens_in is not None or a.tokens_out is not None]
     tokens = sum((a.tokens_in or 0) + (a.tokens_out or 0) for a in reported) if reported \
         else NOT_RECORDED
+    touched = _touched(db, run, seat_ids, agent_ids, built, atts)
+    signed = set(_signed_off_ids(db, agent_ids))
+    merged = [i for i in touched.values() if i.status == "done"
+              and (i.built_by in agent_ids or i.reviewed_by in agent_ids or i.id in signed)]
     return {
         "items_built": len(built),
         "items_reviewed": int(reviewed or 0),
         "items_bounced": bounced,
         # `done` is the server's own merge-complete state: sign-off follows a green PR.
-        "items_merged": sum(1 for i in built if i.status == "done"),
-        "pr_count": sum(1 for i in built if i.pr or _is_pr(i.github_url)),
+        "items_merged": len(merged),
+        "pr_count": sum(1 for i in touched.values() if pr_url(i)),
         "tokens": tokens,
     }
+
+
+def _signed_off_ids(db: Session, agent_ids: list[str]) -> list[str]:
+    """Item ids the run's agents signed off, from their calls (swept by age, so the durable
+    `reviewed_by` is read beside it)."""
+    from app.models import AgentCall
+
+    if not agent_ids:
+        return []
+    return [t for t in db.scalars(select(AgentCall.target).where(
+        AgentCall.agent_id.in_(agent_ids), AgentCall.tool == "sign_off",
+        AgentCall.ok.is_(True))) if t]
+
+
+def _touched(db: Session, run: Run, seat_ids: list[str], agent_ids: list[str],
+             built: list[Item], atts: list[AttemptTelemetry]) -> dict[str, Item]:
+    """Every item the run had a hand in: built, reviewed, signed off on its timeline, or
+    named by one of its children's seats, delegations or attempts."""
+    out = {i.id: i for i in built}
+    ids: set[str] = set(_signed_off_ids(db, agent_ids))
+    ids |= {a.item_id for a in atts if a.item_id}
+    ids |= {i for i in db.scalars(select(Enrolment.item_id).where(
+        Enrolment.id.in_(seat_ids))) if i}
+    deleg_ids = [d for d in db.scalars(select(Enrolment.delegation_id).where(
+        Enrolment.id.in_(seat_ids))) if d] + [a.delegation_id for a in atts if a.delegation_id]
+    if deleg_ids:
+        ids |= set(db.scalars(select(Delegation.item_id).where(Delegation.id.in_(deleg_ids))))
+    stmt = select(Item).where(Item.project_id == run.project_id)
+    conds = []
+    if agent_ids:
+        conds.append(Item.reviewed_by.in_(agent_ids))
+    ids -= set(out)
+    if ids:
+        conds.append(Item.id.in_(ids))
+    if conds:
+        for i in db.scalars(stmt.where(or_(*conds))):
+            out.setdefault(i.id, i)
+    return out
+
+
+def pr_url(item: Item) -> str:
+    """The item's PR receipt: `github_url` / legacy `pr` dict, else the latest PR url in its
+    evidence (gbfleet's `pr_opened` receipt). "" when it has none."""
+    from app.services import items as items_svc
+
+    url = items_svc.recorded_pr_url(item)
+    if url:
+        return url
+    for e in reversed(list(item.evidence or [])):
+        if isinstance(e, dict) and _is_pr(str(e.get("url") or "")):
+            return str(e["url"])
+    return ""
 
 
 def _is_pr(url: str | None) -> bool:
@@ -266,6 +325,14 @@ TIMELINE_TOOLS = {
     "claim_next": "claim", "claim_cluster": "claim", "next_cluster": "claim",
     "claim_item": "claim", "claim_review": "review", "bounce": "bounce", "sign_off": "merge",
 }
+#: What happened, per tool: a review entry says whether it was a claim, a sign-off or a
+#: bounce (GRPH-2225), not only that "a review" occurred.
+TIMELINE_ACTIONS = {
+    "claim_next": "claimed", "claim_cluster": "claimed", "next_cluster": "claimed",
+    "claim_item": "claimed", "claim_review": "claimed for review", "bounce": "bounced",
+    "sign_off": "signed off",
+}
+VERDICT_TOOLS = ("sign_off", "bounce")
 CHECK_NAMES = ("orphaned_branches", "unsigned_reviews", "red_ci", "offline_agents")
 
 
@@ -285,7 +352,11 @@ def _built(db: Session, run: Run, agent_ids: list[str]) -> list[Item]:
 def _timeline(db: Session, run: Run, agent_ids: list[str], now: datetime | None) -> dict:
     """Claims, reviews, bounces and merges from the run's agents' calls. Call rows are swept
     at `agent_call_retention_days`; a run that started before that cutoff says so rather than
-    showing an empty (or short) timeline as if nothing happened."""
+    showing an empty (or short) timeline as if nothing happened.
+
+    `claim_review` takes no item argument, so its call row carries no target. Its item is
+    read from the ledger (GRPH-2225): the item that agent next signed off or bounced, else
+    the review it holds now. `not recorded` is left only where the ledger has no item."""
     from app.models import AgentCall
 
     days = int(settings.agent_call_retention_days)
@@ -296,32 +367,86 @@ def _timeline(db: Session, run: Run, agent_ids: list[str], now: datetime | None)
     if agent_ids:
         stmt = select(AgentCall).where(AgentCall.agent_id.in_(agent_ids),
                                        AgentCall.tool.in_(list(TIMELINE_TOOLS)),
-                                       AgentCall.ok.is_(True)).order_by(AgentCall.ts)
-        for c in db.scalars(stmt):
+                                       AgentCall.ok.is_(True)).order_by(AgentCall.ts,
+                                                                       AgentCall.id)
+        calls = list(db.scalars(stmt))
+        held = {i.review_claimed_by: i.id for i in db.scalars(select(Item).where(
+            Item.project_id == run.project_id, Item.status == "review",
+            Item.review_claimed_by.in_(agent_ids)))}
+        for n, c in enumerate(calls):
+            item = c.target
+            if not item and c.tool == "claim_review":
+                item = next((later.target for later in calls[n + 1:]
+                             if later.agent_id == c.agent_id and later.target
+                             and later.tool in VERDICT_TOOLS + ("claim_review",)),
+                            None) or held.get(c.agent_id) or ""
             ts = _aware(c.ts)
             events.append({"ts": ts.isoformat() if ts else NOT_RECORDED,
-                           "kind": TIMELINE_TOOLS[c.tool], "agent_id": c.agent_id,
-                           "item": c.target or NOT_RECORDED})
+                           "kind": TIMELINE_TOOLS[c.tool], "action": TIMELINE_ACTIONS[c.tool],
+                           "agent_id": c.agent_id, "item": item or NOT_RECORDED})
     return {"events": events, "call_detail": CALL_DETAIL_EXPIRED if expired else "available",
             "note": CALL_DETAIL_EXPIRED if expired else None}
 
 
+def _declared(caps: dict | None, key: str) -> str | None:
+    v = (caps or {}).get(key) if isinstance(caps, dict) else None
+    return v.strip() if isinstance(v, str) and v.strip() and v != "undeclared" else None
+
+
 def _children(db: Session, seat_ids: list[str]) -> list[dict]:
+    """One row per child attempt. Vendor, model and item come from the attempt; where the
+    attempt has none, from the seat's agent's declaration, then the seat's delegation and
+    the supervisor's launch record (`adapter_launched`, `chosen_winner` = `adapter:model`)
+    (GRPH-2225). `not recorded` only when none of those holds it."""
+    from app.services.fleet import canonical_vendor
+
     if not seat_ids:
         return []
-    rows = db.scalars(select(AttemptTelemetry).where(
-        AttemptTelemetry.enrolment_id.in_(seat_ids)).order_by(AttemptTelemetry.id))
-    return [{
-        "id": a.id, "item_id": a.item_id or NOT_RECORDED,
-        "vendor": a.vendor or NOT_RECORDED, "model": a.model or NOT_RECORDED,
-        "wall_seconds": a.wall_seconds if a.wall_seconds is not None else NOT_RECORDED,
-        "outcome": a.outcome or NOT_RECORDED,
-    } for a in rows]
+    seats = {e.id: e for e in db.scalars(select(Enrolment).where(Enrolment.id.in_(seat_ids)))}
+    agents = {a.enrolment_id: a for a in db.scalars(select(Agent).where(
+        Agent.enrolment_id.in_(seat_ids)))}
+    rows = list(db.scalars(select(AttemptTelemetry).where(
+        AttemptTelemetry.enrolment_id.in_(seat_ids)).order_by(AttemptTelemetry.id)))
+    out = []
+    for a in rows:
+        seat = seats.get(a.enrolment_id)
+        agent = agents.get(a.enrolment_id)
+        deleg_id = a.delegation_id or (seat.delegation_id if seat else None)
+        deleg = db.get(Delegation, deleg_id) if deleg_id else None
+        if deleg is None and agent is not None:
+            deleg = db.scalars(select(Delegation).where(Delegation.agent_id == agent.id)
+                               .order_by(Delegation.created_at.desc())).first()
+        child = db.get(Agent, deleg.agent_id) if deleg is not None and deleg.agent_id else None
+        winner = (a.chosen_winner or "").split(":", 1)
+        adapter = a.adapter_launched or (winner[0] if winner[0] else None)
+        vendor = (a.vendor or _declared(agent.capabilities if agent else None, "vendor")
+                  or _declared(child.capabilities if child else None, "vendor")
+                  or (canonical_vendor(adapter) if adapter else None))
+        model = (a.model or _declared(agent.capabilities if agent else None, "model")
+                 or (deleg.declared_model if deleg is not None else None)
+                 or (winner[1] if len(winner) == 2 and winner[1] else None))
+        item = (a.item_id or (deleg.item_id if deleg is not None else None)
+                or (seat.item_id if seat else None))
+        out.append({
+            "id": a.id, "item_id": item or NOT_RECORDED,
+            "vendor": vendor or NOT_RECORDED, "model": model or NOT_RECORDED,
+            "wall_seconds": a.wall_seconds if a.wall_seconds is not None else NOT_RECORDED,
+            "outcome": a.outcome or NOT_RECORDED,
+        })
+    return out
+
+
+#: An item whose branch is still live work: in flight, or awaiting a verdict.
+LIVE_STATUSES = ("in_progress", "review")
 
 
 def _check_orphaned_branches(db: Session, run: Run, agent_ids: list[str]) -> list[str]:
+    """A branch left behind: its item is not done, not in flight or review, and has no PR
+    (GRPH-2225). A branch with an open PR — gbfleet's `url` receipt counts — or whose item
+    is in review or in progress is live work, not an orphan."""
     return [f"{i.id}: {i.branch}" for i in _built(db, run, agent_ids)
-            if i.branch and i.status != "done" and not (i.pr or _is_pr(i.github_url))]
+            if i.branch and i.status != "done" and i.status not in LIVE_STATUSES
+            and not pr_url(i)]
 
 
 def _check_unsigned_reviews(db: Session, run: Run, agent_ids: list[str]) -> list[str]:
@@ -336,7 +461,7 @@ def _check_unsigned_reviews(db: Session, run: Run, agent_ids: list[str]) -> list
 def _check_red_ci(db: Session, run: Run, agent_ids: list[str]) -> list[str]:
     from app.services import ci_pull
 
-    prs = [i for i in _built(db, run, agent_ids) if i.pr or _is_pr(i.github_url)]
+    prs = [i for i in _built(db, run, agent_ids) if pr_url(i)]
     red: list[str] = []
     unanswered = 0
     for i in prs:
