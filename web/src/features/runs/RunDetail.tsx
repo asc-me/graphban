@@ -41,7 +41,7 @@ export function RunDetailView() {
         ) : (
           <ul>
             {timeline.events.map((e, i) => (
-              <li key={i}>{when(e.ts)} — {e.kind} {e.item} ({e.agent_id})</li>
+              <li key={i}>{when(e.ts)} — {e.action || e.kind} {e.item} ({e.agent_id})</li>
             ))}
           </ul>
         )}

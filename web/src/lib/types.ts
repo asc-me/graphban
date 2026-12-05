@@ -4346,8 +4346,9 @@ export interface RunsReport {
 
 export interface RunsFilter { outcome?: string; scope?: string; machine?: string }
 
-/** The run detail (GRPH-2216). */
-export interface RunTimelineEvent { ts: string; kind: "claim" | "review" | "bounce" | "merge"; agent_id: string; item: string }
+/** The run detail (GRPH-2216). `action` names what happened ("claimed", "claimed for review",
+ *  "signed off", "bounced"); `kind` is the coarse bucket, shown only when there is no action (GRPH-2232). */
+export interface RunTimelineEvent { ts: string; kind: "claim" | "review" | "bounce" | "merge"; action?: string; agent_id: string; item: string }
 export interface RunChild { id: string; item_id: string; vendor: string; model: string; wall_seconds: number | string; outcome: string }
 export interface LeftBehindCheck {
   name: string;
