@@ -546,3 +546,41 @@ def test_dotnet_undeclared_namespace_takes_csproj_name(tmp_path):
         "Lib/Acme.Lib.csproj": "<Project/>", "Lib/Root.cs": "class Root {}\n",
         "App/Main.cs": "using Acme.Lib;\nclass M {}\n"})
     assert _edges(codemap.build(repo)) == {("App/Main.cs", "Lib/Root.cs")}
+
+
+# --- GRPH-2206: PHP `use` resolved through the PSR-4 map in composer.json -------------------
+
+_PHP_FIXTURE = Path(__file__).parent / "fixtures" / "php"
+
+
+def _php_repo(tmp_path: Path) -> Path:
+    files = {str(p.relative_to(_PHP_FIXTURE)): p.read_text()
+             for p in _PHP_FIXTURE.rglob("*") if p.is_file()}
+    return _commit(tmp_path, files)
+
+
+def test_php_fixture_produces_exactly_the_in_repo_edges(tmp_path):
+    built = codemap.build(_php_repo(tmp_path))
+    assert _edges(built) == {
+        ("src/Models/User.php", "src/Support/Str.php"),
+        ("src/Models/User.php", "src/Contracts/Jsonable.php"),
+        ("src/Models/User.php", "src/Contracts/Arrayable.php"),
+        ("src/Models/Base.php", "src/Support/Str.php"),
+        ("src/index.php", "src/Support/Str.php"),
+        ("src/index.php", "src/Models/User.php"),
+    }
+    assert built["unresolved"] == {}  # Monolog, Illuminate: external, no edge and no error
+
+
+def test_php_files_are_tagged_with_their_language(tmp_path):
+    built = codemap.build(_php_repo(tmp_path))
+    path = "src/Models/User.php"
+    assert codemap.node_for(path, built["texts"][path], False)["lang"] == "php"
+
+
+def test_php_missing_in_repo_class_is_counted_unresolved(tmp_path):
+    repo = _commit(tmp_path, {
+        "composer.json": '{"autoload": {"psr-4": {"A\\\\": "lib/"}}}',
+        "x.php": "<?php\nuse A\\Ghost;\nuse Vendor\\Thing;\n"})
+    built = codemap.build(repo)
+    assert built["edges"] == [] and built["unresolved"] == {"x.php": 1}
