@@ -1002,6 +1002,49 @@ def _is_acceptance_question(q: str) -> bool:
     return q.startswith(ACCEPTANCE_QUESTION)
 
 
+# The unit a stored round's questions are counted in. A round recorded before GRPH-2233
+# carries no `shape` and holds one entry per `?` sentence, fragments included ("Full
+# Mix):** If a user requests …?"); carried forward unchanged, every PRD grilled before
+# 2026.12.13 needed one answer per stale fragment to complete (GRPH-2235).
+_ROUND_SHAPE = "question"
+
+
+def _dimensions_resolved(db: Session, prd_id: str) -> bool:
+    """Every grill dimension graded something other than unanswered."""
+    outcomes = {
+        d.dimension: d.outcome
+        for d in db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd_id)).all()
+    }
+    return all(outcomes.get(name, _BLOCKING) != _BLOCKING for name in DIMENSIONS)
+
+
+def _repaired_round(db: Session, prd_id: str, round_: dict | None) -> dict:
+    """The stored round in the current shape, repairing a pre-GRPH-2233 one (GRPH-2235).
+
+    A round in the current shape is returned as stored. A legacy round's sentences cannot
+    be regrouped into the questions they came from — the list markers and paragraph breaks
+    that bounded them were stripped when it was stored — so:
+
+    - with every dimension already resolved, the round is dropped: its fragments are the
+      only thing left holding a grill the grader has finished, and answers they would
+      demand would retire them by position, not by content;
+    - otherwise its sentences are kept together as ONE question, so one answer after the
+      round retires it, the unit answers retire questions in. The open dimensions still
+      hold the grill; nothing is waved through.
+
+    Applied on read, so it needs no migration; `remember_grill_round` stores the repaired
+    form, so a legacy round is never carried forward unchanged.
+    """
+    round_ = dict(round_ or {})
+    if not round_ or round_.get("shape") == _ROUND_SHAPE:
+        return round_
+    sentences = [q for q in (round_.get("questions") or [])
+                 if q and not _is_acceptance_question(q)]
+    if not sentences or _dimensions_resolved(db, prd_id):
+        return {}
+    return {**round_, "shape": _ROUND_SHAPE, "questions": [" ".join(sentences)]}
+
+
 def _round_state(db: Session, prd_id: str) -> tuple[list[str], int | None]:
     """The latest round's unanswered questions, and the seq of the last answer that
     retired one (None when no answer has).
@@ -1010,7 +1053,7 @@ def _round_state(db: Session, prd_id: str) -> tuple[list[str], int | None]:
     the round, so an answer after a round is matched to the longest-open question.
     """
     prd = db.get(Prd, prd_id)
-    round_ = (getattr(prd, "grill_round", None) or {}) if prd is not None else {}
+    round_ = _repaired_round(db, prd_id, getattr(prd, "grill_round", None) if prd else None)
     questions = [q for q in (round_.get("questions") or [])
                  if q and not _is_acceptance_question(q)]
     if not questions:
@@ -1052,7 +1095,8 @@ def remember_grill_round(db: Session, prd_id: str, text: str) -> list[str]:
         questions.append(q)
     last = db.scalar(select(func.max(GrillTurn.seq)).where(GrillTurn.prd_id == prd_id))
     prd.grill_round = (
-        {"from_seq": 0 if last is None else last + 1, "questions": questions}
+        {"from_seq": 0 if last is None else last + 1, "questions": questions,
+         "shape": _ROUND_SHAPE}
         if questions else None
     )
     db.commit()
