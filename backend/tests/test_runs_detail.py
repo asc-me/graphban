@@ -2,6 +2,11 @@
 
 Sabotage: make `left_behind` swallow a raising check as "found nothing" and the raise test
 fails; drop the `expired` branch in `_timeline` and the expiry test fails.
+
+GRPH-2225 sabotage: drop the ledger read of a `claim_review` call's item and the review test
+fails; count a review/in-progress branch, or one with an evidence PR receipt, as orphaned and
+the orphan test fails; drop the delegation / launch-record fallback in `_children` and the
+declared-nothing child test fails.
 """
 from __future__ import annotations
 
@@ -10,7 +15,16 @@ from datetime import timedelta
 import pytest
 
 from app.db import SessionLocal
-from app.models import Agent, AgentCall, ApiKey, AttemptTelemetry, Item, Run, utcnow
+from app.models import (
+    Agent,
+    AgentCall,
+    ApiKey,
+    AttemptTelemetry,
+    Delegation,
+    Item,
+    Run,
+    utcnow,
+)
 from app.services import fleet as fleet_svc
 from app.services import runs as runs_svc
 
@@ -68,11 +82,13 @@ def test_timeline_and_found_checks(client, db, auth, proj):
                          tool="claim_next", target="GRPH-1"))
     db.add(Item(id="GRPH-1", number=1, project_id=proj, title="x", status="review", built_by="GRPH-A9",
                 branch="gb/x"))
+    db.add(Item(id="GRPH-2", number=2, project_id=proj, title="y", status="blocked",
+                built_by="GRPH-A9", branch="gb/y"))
     db.commit()
     body = _get(client, auth, proj, run.id)
     assert [e["kind"] for e in body["timeline"]["events"]] == ["claim"]
     by = {c["name"]: c for c in body["left_behind"]["checks"]}
-    assert by["orphaned_branches"]["result"] == "ran, found 1"
+    assert by["orphaned_branches"]["found"] == ["GRPH-2: gb/y"]
     assert by["unsigned_reviews"]["result"] == "ran, found 1"
     assert body["left_behind"]["nothing_left_behind"] is False
 
@@ -100,3 +116,79 @@ def test_a_raising_check_is_could_not_run_not_nothing(client, db, auth, proj, mo
 def test_unknown_run_is_404(client, auth, proj):
     r = client.get("/api/runs/nope", params={"project_id": proj}, headers=auth)
     assert r.status_code == 404
+
+
+def _key(db, proj):
+    from app.models import User
+    key = ApiKey(id="k1", user_id=db.query(User).first().id, project_id=proj, prefix="gb_sk_x",
+                 hashed_key="h")
+    db.add(key)
+    db.flush()
+    return key
+
+
+PR = "https://github.com/o/r/pull/{}"
+
+
+def _pr_receipt(n):
+    return [{"kind": "url", "url": PR.format(n), "detail": "draft PR opened by gbfleet"}]
+
+
+def test_orphaned_branches_are_only_dead_work(client, db, auth, proj):
+    run, _ = _seeded(db, proj)
+    rows = [("GRPH-11", "review", []), ("GRPH-12", "in_progress", []),
+            ("GRPH-13", "blocked", _pr_receipt(13)),  # open PR: live
+            ("GRPH-14", "blocked", []),               # blocked, no PR: orphan
+            ("GRPH-15", "next", [])]                  # abandoned, no PR: orphan
+    for n, (id_, st, ev) in enumerate(rows):
+        db.add(Item(id=id_, number=11 + n, project_id=proj, title=id_, status=st,
+                    built_by="GRPH-A9", branch=f"gb/{id_}", evidence=ev))
+    db.commit()
+    by = {c["name"]: c for c in _get(client, auth, proj, run.id)["left_behind"]["checks"]}
+    assert by["orphaned_branches"]["found"] == ["GRPH-14: gb/GRPH-14", "GRPH-15: gb/GRPH-15"]
+
+
+def test_review_entries_name_their_item_and_what_happened(client, db, auth, proj):
+    run, _ = _seeded(db, proj)
+    key = _key(db, proj)
+    t0 = utcnow() - timedelta(minutes=10)
+    db.add(Item(id="GRPH-21", number=21, project_id=proj, title="a", status="done"))
+    db.add(Item(id="GRPH-22", number=22, project_id=proj, title="b", status="review",
+                review_claimed_by="GRPH-A9"))
+    calls = [("claim_review", ""), ("sign_off", "GRPH-21"), ("claim_review", ""),
+             ("bounce", "GRPH-21"), ("claim_review", "")]
+    for n, (tool, target) in enumerate(calls):
+        db.add(AgentCall(project_id=proj, agent_id="GRPH-A9", api_key_id=key.id, tool=tool,
+                         target=target, ts=t0 + timedelta(minutes=n)))
+    db.commit()
+    events = _get(client, auth, proj, run.id)["timeline"]["events"]
+    assert [(e["action"], e["item"]) for e in events] == [
+        ("claimed for review", "GRPH-21"), ("signed off", "GRPH-21"),
+        ("claimed for review", "GRPH-21"), ("bounced", "GRPH-21"),
+        ("claimed for review", "GRPH-22")]
+    assert events[1]["kind"] == "merge"
+
+
+def test_review_claim_with_nothing_in_the_ledger_reads_not_recorded(client, db, auth, proj):
+    run, _ = _seeded(db, proj)
+    key = _key(db, proj)
+    db.add(AgentCall(project_id=proj, agent_id="GRPH-A9", api_key_id=key.id,
+                     tool="claim_review", target=""))
+    db.commit()
+    events = _get(client, auth, proj, run.id)["timeline"]["events"]
+    assert [(e["kind"], e["item"]) for e in events] == [("review", "not recorded")]
+
+
+def test_declared_nothing_child_reads_its_delegation_and_launch(client, db, auth, proj):
+    run, seat = _seeded(db, proj)
+    db.add(Agent(id="GRPH-A1", number=1, project_id=proj, last_seen_at=utcnow()))
+    db.add(Item(id="GRPH-31", number=31, project_id=proj, title="c", status="review"))
+    db.flush()
+    db.add(Delegation(id="d1", project_id=proj, item_id="GRPH-31", delegated_by="GRPH-A1",
+                      agent_id="GRPH-A9", linked_by="seat", lane="backend",
+                      requested_tier="frontier", declared_model="opus"))
+    db.add(AttemptTelemetry(id="at2", enrolment_id=seat.id, delegation_id="d1", project_id=proj,
+                            adapter_launched="claude", outcome="signed_off"))
+    db.commit()
+    child = _get(client, auth, proj, run.id)["children"][0]
+    assert (child["vendor"], child["model"], child["item_id"]) == ("anthropic", "opus", "GRPH-31")

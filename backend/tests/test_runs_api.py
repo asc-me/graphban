@@ -2,6 +2,9 @@
 
 Sabotage: drop the `closed_at >= cutoff` clause in `list_runs` and the retention test fails;
 drop `authz.require_readable` in the router and the stranger test fails.
+
+GRPH-2225 sabotage: count only `built_by` items with a `github_url` and the counts test reads
+Merged 1, PRs 0 instead of Merged 2, PRs 3.
 """
 from __future__ import annotations
 
@@ -10,7 +13,7 @@ from datetime import timedelta
 import pytest
 
 from app.db import SessionLocal
-from app.models import Agent, Run, utcnow
+from app.models import Agent, AgentCall, ApiKey, Item, Run, User, utcnow
 from app.services import fleet as fleet_svc
 from app.services import runs as runs_svc
 
@@ -96,3 +99,32 @@ def test_run_ended_past_retention_is_not_listed_and_is_purged(client, db, auth, 
 def test_stranger_cannot_read(client, auth, proj):
     r = client.get("/api/runs", params={"project_id": "nope"}, headers=auth)
     assert r.status_code in (403, 404)
+
+
+def test_merged_and_pr_counts_match_the_timeline_and_pr_receipts(client, db, auth, proj):
+    """Two merged items and one open PR: Merged 2, PRs 3. One merge was built by the run, one
+    only signed off on its timeline; the PRs are gbfleet's evidence receipts, not github_url."""
+    seat = fleet_svc.issue_enrolment(db, project_id=proj, role="worker", wave="w",
+                                     minted_by="GRPH-A1")[0]
+    db.add(Agent(id="GRPH-A8", number=8, project_id=proj, enrolment_id=seat.id,
+                 last_seen_at=utcnow()))
+    key = ApiKey(id="k8", user_id=db.query(User).first().id, project_id=proj,
+                 prefix="gb_sk_y", hashed_key="h")
+    db.add(key)
+    db.flush()
+
+    def receipt(n):
+        return [{"kind": "url", "url": f"https://github.com/o/r/pull/{n}",
+                 "detail": "draft PR opened by gbfleet"}]
+    db.add(Item(id="GRPH-41", number=41, project_id=proj, title="a", status="done",
+                built_by="GRPH-A8", evidence=receipt(1)))
+    db.add(Item(id="GRPH-42", number=42, project_id=proj, title="b", status="done",
+                built_by="GRPH-OTHER", evidence=receipt(2)))
+    db.add(Item(id="GRPH-43", number=43, project_id=proj, title="c", status="review",
+                built_by="GRPH-A8", evidence=receipt(3)))
+    db.add(AgentCall(project_id=proj, agent_id="GRPH-A8", api_key_id=key.id, tool="sign_off",
+                     target="GRPH-42"))
+    db.commit()
+    row = next(r for r in _get(client, auth, proj)["runs"] if r["id"] == seat.run_id)
+    assert row["items_merged"] == 2
+    assert row["pr_count"] == 3
