@@ -643,22 +643,23 @@ def test_python_plus_yarn_component_security_is_not_clean(tmp_path, monkeypatch)
     assert counts["tool_missing"] == 1
 
 
-def test_dotnet_component_with_one_py_file_is_not_clean_anywhere(tmp_path, monkeypatch):
+def test_dotnet_component_with_one_py_file_is_not_clean_for_scanners_that_did_not_run(tmp_path, monkeypatch):
     repo = _mixed_repo(tmp_path, {"app.csproj": "<Project/>\n", "Program.cs": "class P {}\n",
                                   "tool.py": "x = 1\n"})
     _installed(monkeypatch, {"bandit", "vulture", "radon"})
     srv = Server()
     scan.run_scan(repo, codemap.head(repo), srv, run=_runner(_CLEAN_PY))
     by = _by(srv)
-    for cat in ("security", "deadcode", "refactor"):
-        assert by[f"ecosystem-gap-{cat}"]["result"] == "tool_missing"
-        assert "dotnet" in by[f"ecosystem-gap-{cat}"]["note"]
-    assert _merged(srv.records) == {"security": "not_clean", "deadcode": "not_clean",
-                                    "refactor": "not_clean"}
+    assert by["ecosystem-gap-deadcode"]["result"] == "tool_missing"
+    assert "dotnet" in by["ecosystem-gap-deadcode"]["note"]
+    assert by["semgrep"]["result"] == "tool_missing"
+    assert by["complexity"]["result"] == "tool_missing"
+    assert _merged(srv.records)["security"] == "not_clean"
+    assert _merged(srv.records)["deadcode"] == "not_clean"
 
 
 @pytest.mark.parametrize("marker,eco", [
-    ("build.gradle", "java"), ("app.csproj", "dotnet")])
+    ("build.gradle", "java")])
 def test_each_uncovered_ecosystem_is_detected(tmp_path, marker, eco):
     root = _manifestless(tmp_path, [marker])
     gaps = scan.uncovered(root, "c")
@@ -1525,3 +1526,74 @@ def test_ruby_osv_scanner_reads_gemfile_lock_and_never_runs_bundler(monkeypatch)
     argv = scan.resolve_argv(sc, RUBY_FIXTURE)
     assert argv[argv.index("--lockfile") + 1] == str(RUBY_FIXTURE / "Gemfile.lock")
     assert "bundle" not in argv and "bundler" not in argv
+
+
+def test_dotnet_only_lacks_a_dead_code_scanner(tmp_path):
+    assert scan.uncovered(_manifestless(tmp_path, ["app.csproj"]), "c") == {"deadcode": ["dotnet"]}
+
+
+# --- GRPH-2192: .NET scanners ----------------------------------------------------------------
+
+DOTNET_FIXTURE = Path(__file__).parent / "fixtures" / "dotnet"
+_DOTNET_TOOLS = {"osv-scanner", "semgrep", "lizard"}
+
+
+def _dotnet_scan(tmp_path, monkeypatch, installed, outputs, **kw):
+    import shutil
+    repo = tmp_path / "repo"
+    shutil.copytree(DOTNET_FIXTURE / "App", repo)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init")
+    _installed(monkeypatch, installed)
+    srv = Server(paths=("./",))
+    if kw:
+        scan.run_scan(repo, codemap.head(repo), srv, **kw)
+    else:
+        scan.run_scan(repo, codemap.head(repo), srv, run=_runner(outputs))
+    return srv
+
+
+def test_dotnet_dry_run_plans_three_tools_and_names_dead_code_uncovered(tmp_path, monkeypatch, capsys):
+    _dotnet_scan(tmp_path, monkeypatch, set(), {}, dry_run=True, out=print)
+    out = capsys.readouterr().out
+    for sid in ("osv-scanner", "semgrep", "complexity"):
+        assert f"\t{sid}\t" in out
+    assert "ecosystem-gap-deadcode" in out
+    assert "ecosystem-gap-security" not in out and "ecosystem-gap-refactor" not in out
+
+
+def test_dotnet_osv_records_shared_finding_shape(tmp_path, monkeypatch):
+    out = (DOTNET_FIXTURE / "osv-scanner.json").read_text()
+    srv = _dotnet_scan(tmp_path, monkeypatch, _DOTNET_TOOLS, {
+        "osv-scanner": (1, out, ""), "semgrep": (0, json.dumps({"results": [], "errors": []}), ""),
+        "lizard": (0, _LIZARD_LOW, "")})
+    (f,) = _by(srv)["osv-scanner"]["findings"]
+    assert f["advisory_id"] == "GHSA-fake-0000-nu01" and f["aliases"] == ["CVE-2099-0003"]
+    assert (f["package"], f["installed_version"], f["fixed_version"]) == ("Newtonsoft.Json", "12.0.1", "13.0.1")
+    assert f["severity"] == "high" and f["tool"] == "osv-scanner"
+
+
+def test_dotnet_unreachable_database_is_incomplete_for_dependencies_only(tmp_path, monkeypatch):
+    srv = _dotnet_scan(tmp_path, monkeypatch, _DOTNET_TOOLS, {
+        "osv-scanner": (127, "", "dial tcp: no such host"),
+        "semgrep": (0, json.dumps({"results": [], "errors": []}), ""), "lizard": (0, _LIZARD_LOW, "")})
+    by = _by(srv)
+    assert by["osv-scanner"]["result"] == "incomplete"
+    assert by["osv-scanner"]["note"] == "advisory database unreachable"
+    assert by["semgrep"]["result"] == "complete" and by["complexity"]["result"] == "complete"
+
+
+def test_dotnet_semgrep_absent_is_tool_missing(tmp_path, monkeypatch):
+    srv = _dotnet_scan(tmp_path, monkeypatch, _DOTNET_TOOLS - {"semgrep"}, {
+        "osv-scanner": (0, '{"results": []}', ""), "lizard": (0, _LIZARD_LOW, "")})
+    by = _by(srv)
+    assert by["semgrep"]["result"] == "tool_missing" and not by["semgrep"].get("findings")
+
+
+def test_dotnet_osv_scanner_reads_packages_lock_and_never_runs_dotnet(monkeypatch):
+    _installed(monkeypatch, {"osv-scanner"})
+    sc = next(s for s in scan.SCANNERS if s.kind == "dotnet" and s.id == "osv-scanner")
+    argv = scan.resolve_argv(sc, DOTNET_FIXTURE / "App")
+    assert argv[argv.index("--lockfile") + 1] == str(DOTNET_FIXTURE / "App" / "packages.lock.json")
+    assert "dotnet" not in argv
