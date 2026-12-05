@@ -58,7 +58,7 @@ _LANG = {".py": "python", ".ts": "ts", ".tsx": "ts", ".js": "js", ".jsx": "js",
          ".yaml": "yaml", ".sh": "shell", ".css": "css", ".html": "html", ".sql": "sql"}
 _LANG.update({".go": "go"})
 _LANG.update({".mjs": "js", ".cjs": "js", ".mts": "ts", ".cts": "ts", ".rs": "rust"})
-_LANG.update({".rb": "ruby", ".cs": "csharp"})
+_LANG.update({".rb": "ruby", ".cs": "csharp", ".php": "php"})
 _LANG.update({".java": "java", ".kt": "kotlin", ".kts": "kotlin"})
 # JVM sources: a package declaration, an import (Java `import static`, Kotlin `as` alias,
 # either's `.*`), and the top-level names a Kotlin file declares (GRPH-2204).
@@ -761,6 +761,73 @@ def ruby_imports(path: str, text: str, known: set[str]) -> tuple[set[str], int]:
     return found, unresolved
 
 
+# PHP: `use` of a class (plain, aliased, grouped) resolved through the PSR-4 map in every
+# composer.json; `require`/`include` of a `__DIR__ . '/x.php'` path resolves from the file.
+_PHP_COMMENTS = re.compile(r"/\*.*?\*/|(?<![:\w'\"])//[^\n]*|^[ \t]*#(?!\[)[^\n]*", re.S | re.M)
+_PHP_USE = re.compile(r"^[ \t]*use[ \t]+(?!function\b|const\b)([\w\\]+?)[ \t]*(\\\{[^}]*\}|(?:[ \t]+as[ \t]+\w+)?)[ \t]*;",
+                      re.M)
+_PHP_INC = re.compile(r"""\b(?:require|include)(?:_once)?[ \t(]*__DIR__[ \t]*\.[ \t]*(['"])([^'"\n]+)\1""")
+
+
+def php_psr4(texts: dict[str, str]) -> list[tuple[str, str]]:
+    """(namespace prefix, repo directory) for every PSR-4 entry in every composer.json,
+    longest prefix first."""
+    out: list[tuple[str, str]] = []
+    for path, text in texts.items():
+        if posixpath.basename(path) != "composer.json":
+            continue
+        base = posixpath.dirname(path)
+        data = _load_json(text)
+        for key in ("autoload", "autoload-dev"):
+            section = data.get(key)
+            psr = section.get("psr-4") if isinstance(section, dict) else None
+            if not isinstance(psr, dict):
+                continue
+            for prefix, dirs in psr.items():
+                for d in dirs if isinstance(dirs, list) else [dirs]:
+                    if isinstance(d, str):
+                        out.append((prefix.strip("\\"), posixpath.normpath(posixpath.join(base, d))))
+    return sorted(out, key=lambda e: (-len(e[0]), e[0], e[1]))
+
+
+def php_imports(path: str, text: str, psr4: list[tuple[str, str]],
+                known: set[str]) -> tuple[set[str], int]:
+    """(import targets, unresolved count). A class under an in-repo PSR-4 prefix whose file is
+    missing counts as unresolved; a vendor namespace matches no prefix: external, no edge."""
+    text = _PHP_COMMENTS.sub("", text)
+    names: list[str] = []
+    for m in _PHP_USE.finditer(text):
+        base, tail = m.group(1).strip("\\"), m.group(2)
+        if tail.startswith("\\{"):
+            names.extend(base + "\\" + part.strip().split()[0]
+                         for part in tail[2:-1].split(",") if part.strip())
+        else:
+            names.append(base)
+    found: set[str] = set()
+    unresolved = 0
+    for name in names:
+        matched = False
+        for prefix, d in psr4:
+            if name == prefix or name.startswith(prefix + "\\"):
+                matched = True
+                rel = name[len(prefix):].strip("\\").replace("\\", "/")
+                cand = posixpath.normpath(posixpath.join(d, rel + ".php"))
+                if cand in known:
+                    found.add(cand)
+                    break
+        else:
+            if matched:
+                unresolved += 1
+    for m in _PHP_INC.finditer(text):
+        cand = posixpath.normpath(posixpath.join(posixpath.dirname(path), m.group(2).lstrip("/")))
+        if cand in known:
+            found.add(cand)
+        else:
+            unresolved += 1
+    found.discard(path)
+    return found, unresolved
+
+
 _CS_COMMENTS = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
 _CS_NAMESPACE = re.compile(r"^[ \t]*namespace[ \t]+([\w.]+)", re.M)
 _CS_USING = re.compile(
@@ -813,7 +880,8 @@ def file_imports(path: str, text: str, roots: dict[str, str], known: set[str],
                  resolver: TsResolver, go_mods: dict[str, str] | None = None,
                  jvm: dict[str, str] | None = None,
                  dotnet: dict[str, set[str]] | None = None,
-                 go_pkgs: dict[str, frozenset[str]] | None = None) -> tuple[set[str], int]:
+                 go_pkgs: dict[str, frozenset[str]] | None = None,
+                 psr4: list[tuple[str, str]] | None = None) -> tuple[set[str], int]:
     """(import targets, unresolved count) for one file; ((), 0) for a file not parsed."""
     suffix = posixpath.splitext(path)[1].lower()
     if suffix == ".go":
@@ -829,6 +897,8 @@ def file_imports(path: str, text: str, roots: dict[str, str], known: set[str],
         return ts_imports(path, text, resolver)
     if suffix in _JVM_SUFFIXES:
         return jvm_imports(path, text, jvm or {})
+    if suffix == ".php":
+        return php_imports(path, text, psr4 or [], known)
     if suffix == ".cs":
         return dotnet_imports(path, text, dotnet or {})
     return set(), 0
@@ -855,11 +925,12 @@ def build(repo: Path, rev: str = "HEAD") -> dict:
     go_pkgs = go_packages(known)
     jvm = jvm_index(texts)
     dotnet = dotnet_index(texts)
+    psr4 = php_psr4(texts)
     edges: list[dict] = []
     unresolved: dict[str, int] = {}
     for path, text in sorted(texts.items()):
         dsts, missed = file_imports(path, text, roots, known, resolver, go_mods, jvm, dotnet,
-                                     go_pkgs)
+                                     go_pkgs, psr4)
         if missed:
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
@@ -1145,6 +1216,13 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict],
         cs_blobs = read_blobs(repo, [h for h in cs_shas if cs_big.get(h, 0) <= MAX_BYTES])
         dotnet = dotnet_index({p: t for p in cs_paths if shas[p] in cs_blobs
                                and (t := decode(cs_blobs[shas[p]])) is not None})
+    psr4: list[tuple[str, str]] = []
+    if any(p.endswith(".php") for p in want):  # the PSR-4 map lives in every composer.json
+        cj = [p for p in sorted(known) if posixpath.basename(p) == "composer.json"]
+        cj_big = blob_sizes(repo, [shas[p] for p in cj])
+        cj_blobs = read_blobs(repo, [shas[p] for p in cj if cj_big.get(shas[p], 0) <= MAX_BYTES])
+        psr4 = php_psr4({p: t for p in cj if shas[p] in cj_blobs
+                         and (t := decode(cj_blobs[shas[p]])) is not None})
     unresolved: dict[str, int] = {}
     nodes: dict[str, dict] = {}
     edges: list[dict] = []
@@ -1180,7 +1258,7 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict],
         if text is None:
             continue  # too large: its imports are not read
         dsts, missed = file_imports(path, text, roots, known, resolver, go_mods, jvm, dotnet,
-                                     go_pkgs)
+                                     go_pkgs, psr4)
         if missed:
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
