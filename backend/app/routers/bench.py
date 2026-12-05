@@ -159,6 +159,37 @@ def claim_request(body: dict, project_id: str | None = None, db: Session = Depen
     return out
 
 
+@router.post("/requests/claim-task")
+def claim_task(body: dict, project_id: str | None = None, db: Session = Depends(get_db),
+               key=Depends(get_agent_key)):
+    """A line drain takes the next pending task, across all pairs, as its own lease."""
+    pid = _project(key, project_id, db)
+    out = _refusable(lambda: bench_svc.claim_task(db, project_id=pid, body=body))
+    db.commit()
+    return out
+
+
+@router.post("/requests/{request_id}/task-heartbeat")
+def task_heartbeat(request_id: str, body: dict, project_id: str | None = None,
+                   db: Session = Depends(get_db), key=Depends(get_agent_key)):
+    pid = _project(key, project_id, db)
+    out = _refusable(lambda: bench_svc.heartbeat_task(
+        db, project_id=pid, request_id=request_id, body=body))
+    db.commit()
+    return out
+
+
+@router.post("/requests/{request_id}/outcome")
+def task_outcome(request_id: str, body: dict, project_id: str | None = None,
+                 db: Session = Depends(get_db), key=Depends(get_agent_key)):
+    """One task's outcome; a late post is accepted only while no other drain claimed the task."""
+    pid = _project(key, project_id, db)
+    out = _refusable(lambda: bench_svc.post_task_outcome(
+        db, project_id=pid, request_id=request_id, body=body))
+    db.commit()
+    return out
+
+
 @router.post("/requests/{request_id}/cancel")
 def cancel_request(request_id: str, project_id: str | None = None, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
