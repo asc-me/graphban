@@ -10,6 +10,8 @@ declared-nothing child test fails.
 
 GRPH-2242 sabotage: keep a `claim_review` nothing names in the timeline and the empty-queue
 test fails; drop the verdict read in `_children` and the review-child tests fail.
+
+GRPH-2243 sabotage: drop the review-claim read in `_children` and the no-verdict test fails.
 """
 from __future__ import annotations
 
@@ -246,3 +248,34 @@ def test_declared_nothing_child_reads_its_delegation_and_launch(client, db, auth
     db.commit()
     child = _get(client, auth, proj, run.id)["children"][0]
     assert (child["vendor"], child["model"], child["item_id"]) == ("anthropic", "opus", "GRPH-31")
+
+
+def _claimed_and_left(db, proj, *, held=None):
+    """GRPH-2243: a review seat calls claim_review and exits with no sign_off or bounce.
+    `held` is the item it still holds in review; None is an empty queue."""
+    run, seat = _seeded(db, proj)
+    key = _key(db, proj)
+    if held:
+        db.add(Item(id=held, number=70, project_id=proj, title=held, status="review",
+                    review_claimed_by="GRPH-A9"))
+    db.add(AgentCall(project_id=proj, agent_id="GRPH-A9", api_key_id=key.id,
+                     tool="claim_review", target="", ts=utcnow() - timedelta(minutes=5)))
+    db.add(AttemptTelemetry(id="at-n", enrolment_id=seat.id, project_id=proj))
+    db.commit()
+    return run
+
+
+def test_review_child_with_no_verdict_names_what_it_claimed(client, db, auth, proj):
+    run = _claimed_and_left(db, proj, held="GRPH-70")
+    body = _get(client, auth, proj, run.id)
+    child = body["children"][0]
+    assert (child["item_id"], child["outcome"]) == ("GRPH-70", "no verdict")
+    # The same item the timeline names for that claim.
+    assert [(e["action"], e["item"]) for e in body["timeline"]["events"]] == [
+        ("claimed for review", "GRPH-70")]
+
+
+def test_review_child_that_claimed_nothing_keeps_not_recorded(client, db, auth, proj):
+    run = _claimed_and_left(db, proj)
+    child = _get(client, auth, proj, run.id)["children"][0]
+    assert (child["item_id"], child["outcome"]) == ("not recorded", "not recorded")
