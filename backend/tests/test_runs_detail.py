@@ -7,6 +7,9 @@ GRPH-2225 sabotage: drop the ledger read of a `claim_review` call's item and the
 fails; count a review/in-progress branch, or one with an evidence PR receipt, as orphaned and
 the orphan test fails; drop the delegation / launch-record fallback in `_children` and the
 declared-nothing child test fails.
+
+GRPH-2242 sabotage: keep a `claim_review` nothing names in the timeline and the empty-queue
+test fails; drop the verdict read in `_children` and the review-child tests fail.
 """
 from __future__ import annotations
 
@@ -169,14 +172,65 @@ def test_review_entries_name_their_item_and_what_happened(client, db, auth, proj
     assert events[1]["kind"] == "merge"
 
 
-def test_review_claim_with_nothing_in_the_ledger_reads_not_recorded(client, db, auth, proj):
+def test_review_claim_with_nothing_in_the_ledger_is_not_an_event(client, db, auth, proj):
     run, _ = _seeded(db, proj)
     key = _key(db, proj)
     db.add(AgentCall(project_id=proj, agent_id="GRPH-A9", api_key_id=key.id,
                      tool="claim_review", target=""))
     db.commit()
+    assert _get(client, auth, proj, run.id)["timeline"]["events"] == []
+
+
+def test_empty_claim_review_after_a_sign_off_is_not_a_claim(client, db, auth, proj):
+    """GRPH-2242: a reviewer signs off, calls claim_review on an empty queue (claimed: false,
+    ok=True). The timeline holds the claim and the sign-off, and no trailing claim."""
+    run, _ = _seeded(db, proj)
+    key = _key(db, proj)
+    t0 = utcnow() - timedelta(minutes=10)
+    db.add(Item(id="GRPH-41", number=41, project_id=proj, title="a", status="done"))
+    calls = [("claim_review", ""), ("sign_off", "GRPH-41"), ("claim_review", "")]
+    for n, (tool, target) in enumerate(calls):
+        db.add(AgentCall(project_id=proj, agent_id="GRPH-A9", api_key_id=key.id, tool=tool,
+                         target=target, ts=t0 + timedelta(minutes=n)))
+    db.commit()
     events = _get(client, auth, proj, run.id)["timeline"]["events"]
-    assert [(e["kind"], e["item"]) for e in events] == [("review", "not recorded")]
+    assert [(e["action"], e["item"]) for e in events] == [
+        ("claimed for review", "GRPH-41"), ("signed off", "GRPH-41")]
+
+
+def _review_child(db, proj, *, caps=None, verdicts=()):
+    run, seat = _seeded(db, proj)
+    key = _key(db, proj)
+    agent = db.get(Agent, "GRPH-A9")
+    agent.capabilities = caps or {}
+    t0 = utcnow() - timedelta(minutes=10)
+    for n, (tool, target) in enumerate(verdicts):
+        db.add(Item(id=target, number=50 + n, project_id=proj, title=target, status="done"))
+        db.add(AgentCall(project_id=proj, agent_id="GRPH-A9", api_key_id=key.id, tool=tool,
+                         target=target, ts=t0 + timedelta(minutes=n)))
+    db.add(AttemptTelemetry(id="at-r", enrolment_id=seat.id, project_id=proj))
+    db.commit()
+    return run
+
+
+def test_review_child_reads_item_and_outcome_from_its_verdict(client, db, auth, proj):
+    run = _review_child(db, proj, caps={"vendor": "anthropic", "model": "opus"},
+                        verdicts=[("sign_off", "GRPH-51")])
+    child = _get(client, auth, proj, run.id)["children"][0]
+    assert (child["item_id"], child["outcome"], child["model"]) == ("GRPH-51", "signed_off", "opus")
+
+
+def test_review_child_that_bounced_reads_bounced(client, db, auth, proj):
+    run = _review_child(db, proj, verdicts=[("bounce", "GRPH-52")])
+    child = _get(client, auth, proj, run.id)["children"][0]
+    assert (child["item_id"], child["outcome"]) == ("GRPH-52", "bounced")
+
+
+def test_review_child_with_no_source_reads_not_recorded(client, db, auth, proj):
+    run = _review_child(db, proj)
+    child = _get(client, auth, proj, run.id)["children"][0]
+    assert (child["item_id"], child["outcome"], child["model"]) == (
+        "not recorded", "not recorded", "not recorded")
 
 
 def test_declared_nothing_child_reads_its_delegation_and_launch(client, db, auth, proj):
