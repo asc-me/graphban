@@ -127,3 +127,24 @@ def test_a_service_stamps_presence_on_exit_and_a_one_off_does_not(monkeypatch):
     quiet = _Planner()
     until._stamp_service_exit(quiet, _Wave())
     assert quiet.calls == []
+
+
+def test_every_start_of_a_service_declares_the_same_drain_identity(git_repo: Path, monkeypatch):
+    """GRPH-2238: the server folds a service's restarts into one run on `drain.service` and
+    `host`. Two starts of one installed service must declare both identically; a one-off
+    declares no drain, so each invocation is its own run."""
+    monkeypatch.setenv(until._SERVICE_NAME_ENV, "drain")
+    monkeypatch.setenv(until._SERVICE_EVERY_ENV, "300")
+    starts = []
+    for _ in range(2):
+        planner = _Planner()
+        until._identify(planner, git_repo, "claude", None, None)
+        starts.append(planner.calls[0][1]["capabilities"])
+    first, second = starts
+    assert first == second
+    assert first["drain"]["service"] == "drain" and first["host"]
+
+    monkeypatch.delenv(until._SERVICE_NAME_ENV)
+    planner = _Planner()
+    until._identify(planner, git_repo, "claude", None, None)
+    assert "drain" not in planner.calls[0][1]["capabilities"]

@@ -636,6 +636,10 @@ def registration_capabilities(drain: dict | None, host: str | None = None) -> di
     sent one, so every real run read "not recorded". A one-off run and a service both declare
     it. Self-contained (stdlib only, imported inside) on purpose: the backend's Runs test reads
     this function from source and registers with exactly what it builds.
+
+    GRPH-2238: every start of a service registers a new supervisor, so the server keys a
+    service's run on `drain.service` plus `host` — both must stay the same from one start to
+    the next, or each restart would open a new run again.
     """
     import socket
 

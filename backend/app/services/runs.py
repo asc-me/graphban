@@ -4,6 +4,15 @@ The server writes the row from records it already receives, with no new agent-si
 the first seat a supervisor mints opens the run, and that drain's `drained` / `stalled` alert
 closes it. Everything else in a run is read from existing records joined on the run's seats.
 A fact with no record serializes as `NOT_RECORDED`, never a blank or a zero.
+
+GRPH-2238: an installed drain service (`gbfleet service`) restarts `until` every interval and
+each start registers a NEW supervisor, so a run keyed on its minter became a new run every
+few minutes. A service's run is keyed on the drain it declared at `register_agent`
+(`capabilities.drain.service`) and the machine it runs on, and consecutive starts with no gap
+longer than `idle_window` extend one run. A run no seat or supervisor has touched for its idle
+window closes on its own (`idle` for a service, `exited` for a one-off `until`) — it no longer
+waits for a PRD notice, so line runs close too. `settle` applies both rules on read and at
+every mint, which is also what folds runs opened before this change.
 """
 from __future__ import annotations
 
@@ -54,13 +63,141 @@ def _machine(db: Session, minted_by: str | None) -> str | None:
     return str(host) if host else None
 
 
+#: GRPH-2238. How long a run may go with no seat mint and no seat or supervisor seen before it
+#: is over. A service drain's window is the larger of this and its own restart interval plus
+#: `fleet.DRAIN_RESTART_MARGIN_SECONDS`: a start inside it extends the run, and a run past it
+#: with no live seat closes.
+RUN_IDLE_WINDOW_SECONDS = 600
+#: The outcome a run closed by its idle window carries: a service whose restarts stopped
+#: coming went `idle`; a one-off `until` that left presence `exited`.
+IDLE = "idle"
+EXITED = "exited"
+
+
+def _service_key(db: Session, minted_by: str | None) -> tuple[str, str | None, int] | None:
+    """(service name, machine, interval) a supervisor declared as an installed drain service,
+    or None for a one-off `until`, a human mint, or an agent that declared no drain."""
+    from app.services import fleet as fleet_svc
+
+    agent = db.get(Agent, minted_by) if minted_by else None
+    record = fleet_svc.drain_record(agent) if agent is not None else None
+    if record is None:
+        return None
+    return record["service"], _machine(db, minted_by), record["every"]
+
+
+def idle_window(db: Session, run: Run) -> timedelta:
+    """The gap after which `run` is over (GRPH-2238): `RUN_IDLE_WINDOW_SECONDS`, or a service
+    drain's restart interval plus margin when that is longer."""
+    from app.services import fleet as fleet_svc
+
+    secs = RUN_IDLE_WINDOW_SECONDS
+    key = _service_key(db, run.minted_by)
+    if key is not None:
+        secs = max(secs, key[2] + fleet_svc.DRAIN_RESTART_MARGIN_SECONDS)
+    return timedelta(seconds=secs)
+
+
+def _supervisors_and_seats(db: Session, run: Run) -> tuple[list[Enrolment], list[Agent],
+                                                            list[Agent]]:
+    seats = list(db.scalars(select(Enrolment).where(Enrolment.run_id == run.id)))
+    seat_agents = list(db.scalars(select(Agent).where(
+        Agent.enrolment_id.in_([e.id for e in seats])))) if seats else []
+    minters = {m for m in [run.minted_by] + [e.minted_by for e in seats] if m}
+    supervisors = list(db.scalars(select(Agent).where(Agent.id.in_(minters)))) \
+        if minters else []
+    return seats, seat_agents, supervisors
+
+
+def last_activity(db: Session, run: Run) -> datetime | None:
+    """The newest record of the run doing anything: its start, a seat mint, or any of its
+    seat agents or supervisors seen. None when the run has no seat at all — nothing to judge
+    it by, so it is never closed on a guess."""
+    seats, seat_agents, supervisors = _supervisors_and_seats(db, run)
+    if not seats:
+        return None
+    stamps = [_aware(run.started_at)] + [_aware(e.created_at) for e in seats] + \
+        [_aware(a.last_seen_at) for a in seat_agents + supervisors]
+    return max((t for t in stamps if t is not None), default=None)
+
+
+def _same_drain(a: Run, b: Run) -> bool:
+    """Two runs of one drain share a scope, or one of them has none yet (GRPH-2224)."""
+    if a.scope_kind is None or b.scope_kind is None:
+        return True
+    return (a.scope_kind, a.scope_id) == (b.scope_kind, b.scope_id)
+
+
+def _merge(db: Session, into: Run, other: Run) -> None:
+    for seat in db.scalars(select(Enrolment).where(Enrolment.run_id == other.id)):
+        seat.run_id = into.id
+    if into.scope_kind is None and other.scope_kind is not None:
+        into.scope_kind, into.scope_id = other.scope_kind, other.scope_id
+        if _scope_named(into):
+            into.name = other.name
+    db.delete(other)
+
+
+def settle(db: Session, project_id: str, *, now: datetime | None = None) -> None:
+    """Fold and close the project's open runs by the idle-window rule (GRPH-2238).
+
+    Merge: open runs of the same installed drain service on the same machine and scope,
+    where one started within the idle window of the previous one's last activity, are one
+    run — the earlier keeps the seats of the later. Close: an open run whose last activity
+    is older than its idle window and none of whose seat agents is inside presence closes
+    with `closed_at` = that last activity and outcome `idle` (a service) or `exited`.
+    Flushes, does not commit."""
+    from app.services import fleet as fleet_svc
+
+    now = now or datetime.now(timezone.utc)
+    open_runs = list(db.scalars(select(Run).where(
+        Run.project_id == project_id, Run.closed_at.is_(None)).order_by(Run.started_at)))
+    by_service: dict[tuple, list[Run]] = {}
+    for run in open_runs:
+        key = _service_key(db, run.minted_by)
+        if key is not None:
+            by_service.setdefault((key[0], key[1], run.name if not _scope_named(run) else ""),
+                                  []).append(run)
+    gone: set[str] = set()
+    for runs in by_service.values():
+        kept: list[Run] = []
+        for run in runs:
+            prev = next((k for k in reversed(kept) if _same_drain(k, run)), None)
+            last = last_activity(db, prev) if prev is not None else None
+            if prev is not None and (last is None or
+                                     _aware(run.started_at) - last <= idle_window(db, prev)):
+                _merge(db, prev, run)
+                gone.add(run.id)
+                db.flush()
+            else:
+                kept.append(run)
+    for run in open_runs:
+        if run.id in gone:
+            continue
+        last = last_activity(db, run)
+        if last is None or now - last <= idle_window(db, run):
+            continue
+        _seats_, seat_agents, _sup = _supervisors_and_seats(db, run)
+        if any(fleet_svc.presence_state(a, now=now) != "offline" for a in seat_agents):
+            continue
+        service = _service_key(db, run.minted_by) is not None
+        run.closed_at = last
+        run.outcome = IDLE if service else EXITED
+        window = int(idle_window(db, run).total_seconds())
+        run.exit_reason = (f"no seat minted and no seat or supervisor seen for {window}s "
+                           f"after {last.isoformat()}")
+    db.flush()
+
+
 def open_for_seat(db: Session, *, project_id: str, wave: str | None, minted_by: str | None,
                   issued_by: str | None, prd_id: str | None, line_id: str | None) -> Run:
     """The open run this seat belongs to, opening it on the supervisor's FIRST seat.
 
     A supervisor is its minter (agent or human) plus its wave tag; under the default tag
     (`wave` or none) its scope tells its drains apart. A second seat from the same supervisor
-    joins the open run; it never opens a second.
+    joins the open run; it never opens a second. An installed drain service is the exception
+    (GRPH-2238): its supervisor is the service name and machine it declared, so a restart's
+    new supervisor joins the run the last start left open inside the idle window.
 
     Scope is not only the first seat's (GRPH-2224): a line drain's first seats can carry no
     line id. A later seat that carries a prd or line id gives it to an open run that has none
@@ -70,9 +207,18 @@ def open_for_seat(db: Session, *, project_id: str, wave: str | None, minted_by: 
     kind, scope_id = _scope(prd_id, line_id)
     name = _name(wave, kind, scope_id)
     minter = minted_by or (f"user:{issued_by}" if issued_by else None)
+    settle(db, project_id)
     stmt = select(Run).where(Run.project_id == project_id, Run.closed_at.is_(None))
-    stmt = stmt.where(Run.minted_by == minter) if minter else stmt.where(Run.minted_by.is_(None))
-    open_runs = list(db.scalars(stmt.order_by(Run.started_at.desc())))
+    service = _service_key(db, minted_by)
+    if service is not None:
+        # GRPH-2238: every start of an installed drain service registers a new supervisor;
+        # the drain is the service on this machine, not whoever minted.
+        open_runs = [r for r in db.scalars(stmt.order_by(Run.started_at.desc()))
+                     if (_service_key(db, r.minted_by) or (None,))[:2] == service[:2]]
+    else:
+        stmt = stmt.where(Run.minted_by == minter) if minter else \
+            stmt.where(Run.minted_by.is_(None))
+        open_runs = list(db.scalars(stmt.order_by(Run.started_at.desc())))
     if _default_tag(wave):
         mine = [r for r in open_runs if _scope_named(r)]
         if kind:
@@ -294,6 +440,8 @@ def list_runs(db: Session, project_id: str, *, outcome: str | None = None,
               now: datetime | None = None) -> dict:
     """Every run in the project's ledger, newest first. Runs that ended past retention are
     not listed even before the purge deletes them."""
+    settle(db, project_id, now=now)  # GRPH-2238: runs past their idle window close on read
+    db.commit()
     stmt = select(Run).where(Run.project_id == project_id)
     cutoff = _retention_cutoff(now)
     if cutoff is not None:
@@ -526,6 +674,11 @@ def left_behind(db: Session, run: Run, agent_ids: list[str]) -> dict:
 def get_run(db: Session, project_id: str, run_id: str, *, now: datetime | None = None) -> dict | None:
     run = db.get(Run, run_id)
     if run is None or run.project_id != project_id:
+        return None
+    settle(db, project_id, now=now)
+    db.commit()
+    run = db.get(Run, run_id)
+    if run is None:  # folded into an earlier run of the same drain
         return None
     seat_ids, agent_ids = _seats(db, run)
     return {"run": report_row(db, run), "timeline": _timeline(db, run, agent_ids, now),
