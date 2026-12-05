@@ -153,3 +153,110 @@ def test_a_rebaseline_window_drops_the_old_round(client):
         assert prd_svc.unanswered_round_questions(db, prd.id) == []
     finally:
         db.close()
+
+
+# ---- rounds stored before GRPH-2233 (GRPH-2235) ---------------------------------------
+# Before GRPH-2233 a round held one entry per `?` sentence. Three numbered grader questions
+# of three sentences each became nine entries, and every later round carried the unanswered
+# ones forward ahead of its own questions, so the author owed one answer per fragment.
+
+NINE = (
+    "1. Which tier does Kotlin get? Is that the same for Java? If not, why not?\n"
+    "2. What counts as a regex match being missing? Per file? Or per repo?\n"
+    "3. How do semgrep findings fit the finding shape? Is severity kept? Who maps it?\n"
+)
+
+
+def _store_legacy_round(prd_id: str) -> list[str]:
+    """Store NINE the way a pre-GRPH-2233 `remember_grill_round` did: no shape, one entry
+    per sentence, counted from the first turn."""
+    from app.db import SessionLocal
+    from app.models import Prd
+    from app.services import prds as prd_svc
+
+    sentences = prd_svc._questions_in(NINE)
+    assert len(sentences) == 9
+    db = SessionLocal()
+    try:
+        db.get(Prd, prd_id).grill_round = {"from_seq": 0, "questions": sentences}
+        db.commit()
+    finally:
+        db.close()
+    return sentences
+
+
+def test_a_legacy_round_does_not_demand_one_answer_per_stale_sentence(
+    client, auth, key, prd, lenient_grader, three_questions,
+):
+    from app.db import SessionLocal
+    from app.services import prds as prd_svc
+
+    _store_legacy_round(prd["id"])
+    db = SessionLocal()
+    try:
+        # Two earlier answers settled two of the three numbered questions.
+        prd_svc.record_grill_turns(db, prd["id"], [
+            {"role": "user", "text": "Kotlin is tier two, Java too."},
+            {"role": "user", "text": "Missing means no match in any file."},
+        ])
+    finally:
+        db.close()
+
+    asked = _call(client, key, "grill_prd", {"prd_id": prd["id"]})
+    assert asked["outstanding_questions"] == [
+        "Which tier does Kotlin get?",
+        "What counts as a regex match being missing?",
+        "How do semgrep findings fit the finding shape?",
+    ], "no stale sentence is carried into the new round"
+
+    out = None
+    for answer in ("Kotlin is tier two.", "Missing means no match.", "Semgrep maps to path."):
+        out = _call(client, key, "answer_grill", {"prd_id": prd["id"], "answer": answer})
+    assert out["outstanding_questions"] == []
+    assert out["complete"] is True
+    assert _status(client, auth, prd) == "approved"
+
+
+def test_a_legacy_round_is_dropped_once_every_dimension_is_resolved(client):
+    from app.db import SessionLocal
+    from app.models import Prd
+    from app.services import prds as prd_svc
+
+    db = SessionLocal()
+    try:
+        p = prd_svc.create_prd(db, title="Spec", project_id="core", body="# Spec\n")
+        prd_svc.record_grill_turns(db, p.id, [{"role": "user", "text": "an earlier answer"}])
+        p.grill_round = {"from_seq": 1, "questions": prd_svc._questions_in(NINE)}
+        db.commit()
+        # Dimensions still open: the sentences are held together as ONE question.
+        assert prd_svc.unanswered_round_questions(db, p.id) == [
+            " ".join(prd_svc._questions_in(NINE))
+        ]
+        for name in prd_svc.DIMENSIONS:
+            db.add(prd_svc.GrillDimension(prd_id=p.id, dimension=name, outcome="resolved"))
+        db.commit()
+        assert prd_svc.unanswered_round_questions(db, p.id) == []
+        assert db.get(Prd, p.id).grill_round["questions"], "repaired on read, not rewritten"
+    finally:
+        db.close()
+
+
+def test_a_round_in_the_current_shape_is_unchanged_by_the_repair(client):
+    from app.db import SessionLocal
+    from app.services import prds as prd_svc
+
+    db = SessionLocal()
+    try:
+        p = prd_svc.create_prd(db, title="Spec", project_id="core", body="# Spec\n")
+        asked = prd_svc.remember_grill_round(db, p.id, NINE)
+        stored = dict(p.grill_round)
+        assert stored["shape"] == prd_svc._ROUND_SHAPE
+        assert len(asked) == 3
+        assert prd_svc._repaired_round(db, p.id, stored) == stored
+        for name in prd_svc.DIMENSIONS:
+            db.add(prd_svc.GrillDimension(prd_id=p.id, dimension=name, outcome="resolved"))
+        db.commit()
+        assert prd_svc._repaired_round(db, p.id, stored) == stored
+        assert prd_svc.unanswered_round_questions(db, p.id) == asked
+    finally:
+        db.close()
