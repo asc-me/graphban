@@ -1156,6 +1156,15 @@ _K8S_KIND = re.compile(r"^kind:\s*[A-Za-z]", re.MULTILINE)
 _K8S_API = re.compile(r"^apiVersion:\s*\S", re.MULTILINE)
 
 
+def _is_env_example(path: Path) -> bool:
+    """`.env.example` and its variants: `.env.staging.example`, `.env.example.local`."""
+    name = path.name
+    if name == ".env.example":
+        return True
+    return name.startswith(".env.") and (
+        name.endswith(".example") or ".example." in name)
+
+
 def _unsupported_reason(path: Path) -> str | None:
     """Why a recognised file is not read, or None when it is not one this names.
 
@@ -1169,8 +1178,8 @@ def _unsupported_reason(path: Path) -> str | None:
     for suffix, reason in _UNSUPPORTED_SUFFIXES.items():
         if name.endswith(suffix):
             return reason
-    if path.name.startswith(".env.") and path.name != ".env.example":
-        return "env template: only .env.example is read"
+    if path.name.startswith(".env.") and not _is_env_example(path):
+        return "env template: only .env.example and its variants are read"
     return None
 
 
@@ -2642,7 +2651,7 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             elif path.name.lower() in _GRADLE_BUILD:
                 builder.files_read.append(rel)
                 gradle_builds.append(path)
-            elif path.name == ".env.example":
+            elif _is_env_example(path):
                 builder.files_read.append(rel)
                 templates.append(path)
             elif _is_deploy(path):
