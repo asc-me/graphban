@@ -29,8 +29,11 @@ MOVED = "c" * 40
 
 class _Gh:
     def __init__(self, open_rows, *, keeper_head="", ahead=None, reopen_ok=True,
-                 any_state=None):
+                 any_state=None, status=None):
         self.rows = open_rows
+        # The forge's compare `status` for propose's ancestry question (GRPH-2239); None
+        # when it cannot be read.
+        self.status = status
         self.keeper_head = keeper_head
         # None: the compare cannot be read. An int is `ahead_by` of the other head.
         self.ahead = ahead
@@ -41,7 +44,7 @@ class _Gh:
     def __call__(self, argv, **kw):
         self.calls.append(argv)
         if argv[0] == "git":
-            # REPO is not a repository: no history to ask, so propose keeps its old answer.
+            # REPO is not a repository: no history to ask, so propose asks the forge.
             return subprocess.CompletedProcess(argv, 128, "", "fatal: not a git repository")
         verb = " ".join(argv[1:3])
         ok = lambda out="": subprocess.CompletedProcess(argv, 0, out, "")  # noqa: E731
@@ -65,6 +68,10 @@ class _Gh:
             return ok("reopened\n")
         if argv[1:2] == ["api"]:
             # `gh api <path>` is one verb plus a path, not "api <path>" as two words.
+            if "--jq" in argv and argv[argv.index("--jq") + 1] == ".status":
+                if self.status is None:
+                    return subprocess.CompletedProcess(argv, 1, "", "compare unread")
+                return ok(f"{self.status}\n")
             if self.ahead is None:
                 return subprocess.CompletedProcess(argv, 1, "", "compare unread")
             return ok(json.dumps({"ahead_by": self.ahead}))
@@ -150,10 +157,13 @@ def test_an_unreadable_compare_does_not_spare_a_declared_draft(gh):
 
 def test_a_superseded_pr_whose_branch_moved_is_reopened(gh):
     """Knock-on: #1461 was closed as superseded, then the branch moved. propose reopens
-    it. It does not stop at "already has closed PR; not opening a sibling"."""
+    it. It does not stop at "already has closed PR; not opening a sibling".
+
+    REPO has no history, so the forge says whether #1461's head is behind the moved branch
+    (GRPH-2239): it is — "ahead" — so #1461 is still this branch's PR."""
     closed = {"url": "https://github.com/o/r/pull/1461", "state": "CLOSED", "number": 1461,
               "headRefOid": OTHER}
-    fake = gh(_Gh([], any_state=[closed]))
+    fake = gh(_Gh([], any_state=[closed], status="ahead"))
     got = P.propose(REPO, "gb/p68-37", "origin/main", title="t", body="Items: B\n",
                     head=MOVED, items=["B"])
     assert got.ok and got.url.endswith("/pull/1461")
