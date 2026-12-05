@@ -3553,6 +3553,10 @@ class BenchBaseline(Base):
     #: Null when no task reported tokens: never a zero.
     tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     wall_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    #: Tasks the run planned (GRPH-2250). NULL on a record posted whole: it is complete.
+    planned: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: Set by the request, never inferred from which tasks ran. A quick record is never full.
+    quick: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

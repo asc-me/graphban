@@ -2,7 +2,7 @@ import { Fragment, useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronsLeft, ChevronsRight, X } from "lucide-react";
 
 import { cn } from "@/lib/cn";
-import type { HarnessBaseline, HarnessCell, HarnessCost, HarnessReport, HarnessRoutingRow, HarnessSampling, HarnessUnavailable } from "@/lib/types";
+import type { HarnessBaseline, HarnessBaselineIncomplete, HarnessCell, HarnessCost, HarnessReport, HarnessRoutingRow, HarnessSampling, HarnessUnavailable } from "@/lib/types";
 import { TIER, accentMap, modelFamily, modelVendor, pairKey, pct, tierOf } from "@/features/harness/look";
 
 const EFFORTS = ["All", "S", "M", "L"] as const;
@@ -93,7 +93,9 @@ function aggregate(cells: HarnessCell[], floor: number, leafTicks: Agg["leafTick
  * one: take the newest version present in the set (by the server's `versions_seen` order) and
  * that version's own baseline. An older version's baseline is never shown in its place.
  */
-export function baselineOf(cells: HarnessCell[]): { version: string; baseline: HarnessBaseline | null } | null {
+export function baselineOf(
+  cells: HarnessCell[],
+): { version: string; baseline: HarnessBaseline | null; incomplete: HarnessBaselineIncomplete | null } | null {
   if (cells.length === 0) return null;
   const present = new Set(cells.map((c) => c.key.binary_version));
   const order = cells.find((c) => c.versions_seen?.length)?.versions_seen ?? [];
@@ -101,14 +103,23 @@ export function baselineOf(cells: HarnessCell[]): { version: string; baseline: H
   const current = cells.find((c) => c.is_current_version)?.key.binary_version;
   const version = current ?? ranked[ranked.length - 1] ?? cells[0].key.binary_version;
   const baseline = cells.find((c) => c.key.binary_version === version && c.baseline)?.baseline ?? null;
-  return { version, baseline };
+  const incomplete = baseline
+    ? null
+    : (cells.find((c) => c.key.binary_version === version && c.baseline_incomplete)?.baseline_incomplete ?? null);
+  return { version, baseline, incomplete };
 }
 
-export const baselineText = (b: HarnessBaseline | null, version?: string): string => {
+export const baselineText = (
+  b: HarnessBaseline | null,
+  version?: string,
+  incomplete?: HarnessBaselineIncomplete | null,
+): string => {
   const at = version ? ` @ ${version}` : "";
-  return b
-    ? `${b.rate === null ? "—" : pct(b.rate)} n ${b.n}${b.excluded ? ` · ${b.excluded} excluded` : ""} · ${b.suite_id} v${b.suite_version}${at}`
-    : `no baseline${at}`;
+  if (b) {
+    return `${b.rate === null ? "—" : pct(b.rate)} n ${b.n}${b.excluded ? ` · ${b.excluded} excluded` : ""} · ${b.suite_id} v${b.suite_version}${at}`;
+  }
+  // A partial or quick result is labelled beside the empty cell, never in place of a baseline.
+  return incomplete ? `no full baseline yet · ${incomplete.label}${at}` : `no baseline${at}`;
 };
 
 function BaselineLine({ cells, family }: { cells: HarnessCell[]; family: boolean }) {
@@ -140,7 +151,7 @@ function BaselineLine({ cells, family }: { cells: HarnessCell[]; family: boolean
           : ""
       }`}
     >
-      {baselineText(baseline, picked?.version)}
+      {baselineText(baseline, picked?.version, picked?.incomplete)}
     </span>
   );
 }

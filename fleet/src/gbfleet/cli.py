@@ -2046,6 +2046,7 @@ def _bench_compare(args: argparse.Namespace) -> int:
         results = client.list_bench_results(args.project)
         a = compare_mod.find_run(results, args.runs[0])
         b = compare_mod.find_run(results, args.runs[1])
+        compare_mod.refuse_incomplete(results, a, b)
         lines = compare_mod.compare(a, b)
     except (ObservationRefused, compare_mod.CompareRefused) as exc:
         print(f"gbfleet bench compare: {exc}", file=sys.stderr)

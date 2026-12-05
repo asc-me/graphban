@@ -198,6 +198,18 @@ describe("Harness page", () => {
     expect(await screen.findByTestId("harness-baseline")).toHaveTextContent("no baseline");
   });
 
+  it("labels a partial or quick result beside no full baseline yet", async () => {
+    harness.mockResolvedValueOnce(
+      report({ cells: [cell({ baseline: null, baseline_incomplete: {
+        status: "partial", label: "12 of 31 tasks", tasks_done: 12, tasks_planned: 31,
+        run_id: null, id: "bnb_1" } })] }),
+    );
+    show();
+    const b = await screen.findByTestId("harness-baseline");
+    expect(b).toHaveTextContent("no full baseline yet");
+    expect(b).toHaveTextContent("12 of 31 tasks");
+  });
+
   it("greys a baseline under the floor and shows its n, suite and version", async () => {
     harness.mockResolvedValueOnce(
       report({ cells: [cell({ baseline: { suite_id: "template", suite_version: "0.1.0", n: 2,
