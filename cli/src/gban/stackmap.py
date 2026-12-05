@@ -1145,7 +1145,6 @@ _UNSUPPORTED_NAMES = {
     "setup.py": "setup.py: not parsed",
     "setup.cfg": "setup.cfg: not parsed",
     "pipfile": "Pipfile: not parsed",
-    "chart.yaml": "Helm chart: not parsed",
     "procfile": "Procfile: not parsed",
     "serverless.yml": "Serverless Framework config: not parsed",
     "serverless.yaml": "Serverless Framework config: not parsed",
@@ -1176,10 +1175,6 @@ def _unsupported_reason(path: Path) -> str | None:
             return reason
     if path.name.startswith(".env.") and path.name != ".env.example":
         return "env template: only .env.example is read"
-    if name.endswith((".yml", ".yaml")):
-        text = _read_text(path)
-        if text is not None and _K8S_KIND.search(text) and _K8S_API.search(text):
-            return "Kubernetes manifest: not parsed"
     return None
 
 
@@ -2193,6 +2188,172 @@ def _walk_deploy(builder: _Builder, path: Path) -> None:
     builder.add_edge(comp, target, "https", label, prov)
 
 
+def _is_k8s_manifest(path: Path) -> bool:
+    """A YAML file with `apiVersion` and `kind` that is not an unrendered Helm template."""
+    if not path.name.lower().endswith((".yml", ".yaml")) or path.name.lower() == "chart.yaml":
+        return False
+    text = _read_text(path)
+    return (text is not None and "{{" not in text
+            and bool(_K8S_KIND.search(text)) and bool(_K8S_API.search(text)))
+
+
+def _yaml_documents(text: str) -> list[Marked]:
+    """One parsed value per `---` document. Other documents are blanked, not removed, so
+    every line number is the line in the file."""
+    lines = text.splitlines()
+    bounds = [i for i, raw in enumerate(lines) if raw.rstrip() == "---"]
+    edges = [-1, *bounds, len(lines)]
+    out = []
+    for start, end in zip(edges, edges[1:]):
+        kept = [raw if start < i < end else "" for i, raw in enumerate(lines)]
+        out.append(parse_yaml_subset("\n".join(kept)))
+    return out
+
+
+def _field(node: Marked | None, *path: str) -> Marked | None:
+    for key in path:
+        if node is None or not isinstance(node.value, dict):
+            return None
+        node = node.value.get(key)
+        if not isinstance(node, Marked):
+            return None
+    return node
+
+
+def _text_of(node: Marked | None) -> tuple[str, int] | None:
+    if node is not None and isinstance(node.value, str) and node.value.strip():
+        return node.value.strip(), node.line
+    return None
+
+
+def _backend_services(node: Marked | None) -> list[tuple[str, int]]:
+    """Every `service: {name: x}` (or `serviceName: x`) an Ingress spec names."""
+    found: list[tuple[str, int]] = []
+    if node is None:
+        return found
+    if isinstance(node.value, dict):
+        for key, child in node.value.items():
+            if not isinstance(child, Marked):
+                continue
+            if key == "service":
+                name = _text_of(_field(child, "name"))
+                if name:
+                    found.append(name)
+            elif key == "serviceName":
+                name = _text_of(child)
+                if name:
+                    found.append(name)
+            found.extend(_backend_services(child))
+    elif isinstance(node.value, list):
+        for item in node.value:
+            found.extend(_backend_services(item))
+    return found
+
+
+def _container_images(node: Marked | None) -> list[tuple[str, int]]:
+    found: list[tuple[str, int]] = []
+    if node is None:
+        return found
+    if isinstance(node.value, dict):
+        for key, child in node.value.items():
+            if not isinstance(child, Marked):
+                continue
+            if key == "image":
+                image = _text_of(child)
+                if image:
+                    found.append(image)
+            else:
+                found.extend(_container_images(child))
+    elif isinstance(node.value, list):
+        for item in node.value:
+            found.extend(_container_images(item))
+    return found
+
+
+_K8S_KINDS = ("Deployment", "Service", "Ingress")
+
+
+def _walk_k8s(builder: _Builder, path: Path) -> None:
+    """Deployment, Service and Ingress objects are infra nodes citing their file and line.
+
+    An Ingress points at the Services it routes to; a Deployment points at what its
+    container images are. Nothing is rendered or applied.
+    """
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    file = _rel(path, builder.repo)
+    pending: list[tuple[str, str, int, Marked]] = []
+    for doc in _yaml_documents(text):
+        kind = _text_of(_field(doc, "kind"))
+        name = _text_of(_field(doc, "metadata", "name"))
+        if kind is None or name is None or kind[0] not in _K8S_KINDS:
+            continue
+        pending.append((kind[0], name[0], kind[1], doc))
+    for kind, name, line, _doc in pending:
+        builder.add_infra(f"{kind.lower()}-{name}", name, kind.lower(),
+                          _provenance(file, f"k8s.{kind.lower()}", line))
+    for kind, name, line, doc in pending:
+        src = f"{kind.lower()}-{name}"
+        if kind == "Ingress":
+            for service, sline in _backend_services(_field(doc, "spec")):
+                dst = f"service-{service}"
+                if dst in builder.infra:
+                    builder.add_edge(src, dst, "http", service,
+                                     _provenance(file, "k8s.ingress", sline))
+        elif kind == "Deployment":
+            for image, iline in _container_images(_field(doc, "spec")):
+                row = match_image(image, builder.table["image"])
+                if row is not None:
+                    prov = _provenance(file, "k8s.image", iline)
+                    target = builder.ensure_row_node(row, prov)
+                    builder.add_edge(src, target, str(row.get("protocol") or "tcp"),
+                                     str(row.get("label") or ""), prov)
+
+
+def _walk_helm(builder: _Builder, path: Path) -> None:
+    """A chart is a component named by Chart.yaml; its default values.yaml image is read.
+
+    Templates are never rendered: only `name` and the values file's `image.repository`
+    (or a plain `image:` string) are read.
+    """
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    file = _rel(path, builder.repo)
+    directory = _rel(path.parent, builder.repo)
+    name = _text_of(_field(parse_yaml_subset(text), "name"))
+    if name is None:
+        builder.warnings.append(f"skipped {file}: no chart name")
+        return
+    comp = builder.by_dir.get(directory)
+    if comp is None:
+        comp = builder.add_component(
+            name[0], directory, name[0], _provenance(file, "helm.chart", name[1]))
+    builder.produced.add(file)
+    values_path = path.parent / "values.yaml"
+    values = _read_text(values_path)
+    if values is None:
+        return
+    vfile = _rel(values_path, builder.repo)
+    if vfile not in builder.files_read:
+        builder.files_read.append(vfile)
+    builder.produced.add(vfile)
+    root = parse_yaml_subset(values)
+    image = _field(root, "image")
+    ref = _text_of(image) or _text_of(_field(image, "repository"))
+    if ref is None:
+        return
+    row = match_image(ref[0], builder.table["image"])
+    if row is not None:
+        prov = _provenance(vfile, "helm.values.image", ref[1])
+        target = builder.ensure_row_node(row, prov)
+        builder.add_edge(comp, target, str(row.get("protocol") or "tcp"),
+                         str(row.get("label") or ""), prov)
+
+
 def _sha(repo: Path) -> str:
     try:
         proc = subprocess.run(
@@ -2343,6 +2504,8 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
         slns: list[Path] = []
         templates: list[Path] = []
         deploys: list[Path] = []
+        charts: list[Path] = []
+        k8s: list[Path] = []
         sources: list[Path] = []
         for path in files:
             rel = _rel(path, repo)
@@ -2383,6 +2546,12 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             elif _is_deploy(path):
                 builder.files_read.append(rel)
                 deploys.append(path)
+            elif path.name.lower() == "chart.yaml":
+                builder.files_read.append(rel)
+                charts.append(path)
+            elif _is_k8s_manifest(path):
+                builder.files_read.append(rel)
+                k8s.append(path)
             else:
                 reason = _unsupported_reason(path)
                 if reason is not None:
@@ -2406,6 +2575,10 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             _declare_gradle_build(builder, path)
         for path in slns:
             _declare_sln(builder, path)
+        for path in charts:
+            _walk_helm(builder, path)
+        for path in k8s:
+            _walk_k8s(builder, path)
         for path in dockerfiles:
             _walk_dockerfile(builder, path)
         for path in manifests:
