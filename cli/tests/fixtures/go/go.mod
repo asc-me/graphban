@@ -1,5 +1,5 @@
-module example.com/svc
+module example.com/demo
 
-go 1.21
+go 1.22
 
-require github.com/gogo/protobuf v1.3.1
+require github.com/google/uuid v1.6.0

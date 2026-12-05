@@ -1183,9 +1183,7 @@ def test_raw_http_calls_skips_what_is_not_a_call_to_a_named_host(line):
 # ---- coverage: unread files and the posted field (GRPH-2171) ---------------------------------
 
 _UNSUPPORTED_FIXTURE = {
-    "java/pom.xml": "<project><artifactId>svc</artifactId></project>\n",
-    "gradle/build.gradle": "plugins { id 'java' }\n",
-    "gradlekts/build.gradle.kts": "plugins { java }\n",
+    "java/pom.xml": "<project><groupId>g</groupId></project>\n",
     "dotnet/Api.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
     "legacy/setup.py": "from setuptools import setup\nsetup(name='legacy')\n",
     "pipenv/Pipfile": "[packages]\nrequests = '*'\n",
@@ -1205,6 +1203,10 @@ def _unsupported_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "web").mkdir(parents=True)
     (repo / "web" / "package.json").write_text('{"name": "web"}\n')
+    (repo / "gradle").mkdir()
+    (repo / "gradle" / "build.gradle").write_text("plugins { id 'java' }\n")
+    (repo / "gradlekts").mkdir()
+    (repo / "gradlekts" / "build.gradle.kts").write_text("plugins { java }\n")
     (repo / "php").mkdir()
     (repo / "php" / "composer.json").write_text(
         '{"name": "acme/php", "require": {"stripe/stripe-php": "^10"}}\n')
@@ -1230,7 +1232,9 @@ def test_recognised_but_unsupported_files_are_unread_with_a_reason(tmp_path):
     assert "Terraform" in unread["infra/main.tf"]
     assert ".env.example" in unread[".env.sample"]
     # The files a parser did read are not unread, and the stderr line names each unread.
-    assert record["coverage"]["files_read"] == ["php/composer.json", "web/package.json"]
+    assert record["coverage"]["files_read"] == [
+        "gradle/build.gradle", "gradlekts/build.gradle.kts", "php/composer.json",
+        "web/package.json"]
     assert f"{len(_UNSUPPORTED_FIXTURE)} unread" in line
     for rel in _UNSUPPORTED_FIXTURE:
         assert f"unread {rel}: " in line
@@ -1285,7 +1289,7 @@ def test_a_post_sends_the_coverage(isolated, monkeypatch, capsys, fake_server):
                  "stack", "map", "--repo", str(repo)]) == 0
     sent = fake_server["requests"][0][2]
     assert sent["coverage"]["unread"] == [{"path": "pom.xml",
-                                           "reason": "Maven manifest: not parsed"}]
+                                           "reason": "Maven manifest: no artifactId of its own"}]
     assert "does not store coverage" not in capsys.readouterr().err
 
 
@@ -1409,3 +1413,40 @@ def test_composer_packages_skip_php_and_extensions():
     text = '{"require": {"php": "^8", "ext-json": "*", "a/b": "1"}, "require-dev": {"c/d": "2"}}'
     names = [n for n, _ in stackmap.packages_in(Path("composer.json"), text)]
     assert names == ["a/b", "c/d"]
+
+
+def test_maven_and_gradle_fixture_maps_components_and_infra(tmp_path):
+    """GRPH-2194: pom.xml, modules, Gradle builds and settings includes are components."""
+    repo = tmp_path / "jvm"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "jvm", repo)
+    (repo / "osv-scanner.json").unlink()
+    _commit(repo)
+    record, _, _ = stackmap.build_record(repo)
+    got = {n["id"]: (n["dir"], n["provenance"]["file"]) for n in record["components"]}
+    assert got == {
+        "acme-parent": ("", "pom.xml"),
+        "app": ("app", "app/pom.xml"),
+        "acme-lib": ("lib", "lib/pom.xml"),
+        "kotlin-service": ("kotlin-service", "kotlin-service/settings.gradle.kts"),
+        "api": ("kotlin-service/api", "kotlin-service/settings.gradle.kts"),
+        "worker": ("kotlin-service/worker", "kotlin-service/settings.gradle.kts"),
+    }
+    assert _node(record, "infrastructure", "db")["provenance"]["file"] == "compose.yml"
+    unread = {e["path"] for e in record["coverage"]["unread"]}
+    assert not {p for p in unread if p.endswith(("pom.xml", ".gradle", ".kts"))}
+    assert "kotlin-service/api/build.gradle.kts" in record["coverage"]["files_read"]
+
+
+def test_pom_fields_ignore_parent_and_dependency_artifact_ids():
+    text = ("<project><parent><artifactId>p</artifactId></parent><!-- <artifactId>c</artifactId> -->"
+            "<artifactId>own</artifactId><packaging>war</packaging>"
+            "<modules><module>a</module></modules>"
+            "<dependencies><dependency><artifactId>d</artifactId></dependency></dependencies>"
+            "</project>")
+    assert stackmap._pom_fields(text) == ("own", "war", [("a", 1)])
+    assert stackmap._pom_fields("<project><parent><artifactId>p</artifactId></parent></project>")[0] is None
+
+
+def test_gradle_settings_reads_root_name_and_includes():
+    text = "rootProject.name = 'r'\ninclude 'a', ':b:c'\n// include 'x'\nincludeBuild('y')\n"
+    assert stackmap._gradle_settings(text) == ("r", [("a", 2), (":b:c", 2)])

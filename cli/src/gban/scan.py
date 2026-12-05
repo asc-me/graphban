@@ -331,7 +331,7 @@ def parse_staticcheck(out: str, rc: int) -> list[dict]:
 class Scanner:
     id: str
     category: str
-    kind: str  # python | pydeps | pnpm | npm | yarn | js | go | gosum
+    kind: str  # python | pydeps | pnpm | npm | yarn | php | ruby | js | go | gosum
     argv: tuple[str, ...]
     binary: str
     ok_codes: tuple[int, ...]
@@ -371,6 +371,14 @@ SCANNERS = (
     Scanner("osv-scanner", "security", "rust", ("osv-scanner", "scan", "source", "--format", "json"),
             "osv-scanner", (0, 1), parse_osv_scanner),
     Scanner("semgrep", "security", "rust", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
+    # composer components: osv-scanner reads composer.lock; semgrep is static security (GRPH-2190).
+    Scanner("osv-scanner", "security", "php", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "php", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
+    # Ruby (Gemfile.lock): osv-scanner reads the lockfile, nothing runs bundler (GRPH-2189).
+    Scanner("osv-scanner", "security", "ruby", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "ruby", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
     Scanner("vulture", "deadcode", "python", ("vulture", ".", "--min-confidence", "80"),
             "vulture", (0, 3), parse_vulture),
     Scanner("knip", "deadcode", "js", ("knip", "--reporter", "json"), "knip", (0, 1), parse_knip),
@@ -390,6 +398,8 @@ SCANNERS = (
             "staticcheck", (0, 1), parse_staticcheck),
     Scanner("complexity", "refactor", "go", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
     Scanner("complexity", "refactor", "rust", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "php", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "ruby", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
 )
 
 JVM_DEP_FILES = ("gradle.lockfile", "pom.xml")
@@ -424,6 +434,10 @@ def component_kinds(root: Path, path: str) -> set[str]:
         kinds.add("jvm")
     if any((comp / f).is_file() for f in RUST_MARKERS):
         kinds.add("rust")
+    if (comp / "composer.json").exists() or (comp / "composer.lock").exists():
+        kinds.add("php")
+    if (comp / "Gemfile.lock").exists() or (comp / "Gemfile").exists():
+        kinds.add("ruby")
     return kinds
 
 
@@ -466,8 +480,12 @@ ECOSYSTEM_COVERAGE: dict[str, dict[str, frozenset[str]]] = {
     "java": {"security": frozenset({"jvm"}), "deadcode": frozenset(), "refactor": frozenset({"jvm"})},
     # Rust: cargo-udeps needs a build, so dead code stays a named gap.
     "rust": {"security": frozenset({"rust"}), "deadcode": frozenset(), "refactor": frozenset({"rust"})},
+    # php: osv-scanner + semgrep + lizard; no dead-code tool, so deadcode stays an explicit gap.
+    "php": {"security": frozenset({"php"}), "deadcode": frozenset(), "refactor": frozenset({"php"})},
+    # ruby: osv-scanner + semgrep + lizard; no dead-code tool, so deadcode stays an explicit gap.
+    "ruby": {"security": frozenset({"ruby"}), "deadcode": frozenset(), "refactor": frozenset({"ruby"})},
     **{eco: {"security": frozenset(), "deadcode": frozenset(), "refactor": frozenset()}
-       for eco in ("ruby", "php", "dotnet")},
+       for eco in ("dotnet",)},
 }
 
 GAP_PREFIX = "ecosystem-gap-"
@@ -571,7 +589,8 @@ def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
 def osv_lockfiles(comp: Path) -> list[Path]:
     """Every lockfile the component's one osv-scanner run reads: its yarn.lock (a JS component's own,
     else the nearest workspace root's), its gradle.lockfile / pom.xml, its Cargo.lock (a crate's
-    own, else its Cargo workspace root's) and its go.sum."""
+    own, else its Cargo workspace root's), its go.sum, its composer.lock (a PHP component's own,
+    else the nearest ancestor's) and its Gemfile.lock."""
     files: list[Path] = []
     if (comp / "package.json").exists():
         lock = next((p / "yarn.lock" for p in (comp, *comp.parents) if (p / "yarn.lock").is_file()), None)
@@ -584,6 +603,18 @@ def osv_lockfiles(comp: Path) -> list[Path]:
             files.append(lock)
     if (comp / "go.mod").is_file() and (comp / "go.sum").is_file():
         files.append(comp / "go.sum")
+    if (comp / "composer.json").exists() or (comp / "composer.lock").exists():
+        lock = next((p / "composer.lock" for p in (comp, *comp.parents) if (p / "composer.lock").is_file()),
+                    None)
+        if lock is not None:
+            files.append(lock)
+    if (comp / "Gemfile.lock").exists() or (comp / "Gemfile").exists():
+        for p in (comp, *comp.parents):
+            if (p / "Gemfile.lock").is_file():
+                files.append(p / "Gemfile.lock")
+                break
+            if (p / ".git").exists():
+                break
     return files
 
 

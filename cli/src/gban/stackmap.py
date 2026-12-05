@@ -929,7 +929,7 @@ def _is_named_manifest(path: Path) -> bool:
     name = path.name.lower()
     if name in ("package.json", "cargo.toml"):
         return True
-    if name in ("pyproject.toml", "go.mod", "composer.json"):
+    if name in ("pyproject.toml", "go.mod", "composer.json", "pom.xml"):
         text = _read_text(path)
         return text is not None and _manifest_name(path, text) is not None
     return False
@@ -985,6 +985,109 @@ def _declare_gowork(builder: _Builder, path: Path) -> None:
             builder.produced.add(_rel(path, builder.repo))
 
 
+# Blocks whose <artifactId> / <packaging> are not the project's own: the parent, every
+# dependency, plugin and repository. Dropped before the project's own fields are read.
+_POM_FOREIGN = re.compile(
+    r"<(parent|dependencies|dependencyManagement|build|profiles|reporting|repositories"
+    r"|pluginRepositories|distributionManagement)\b[^>]*>.*?</\1>", re.S)
+_POM_COMMENT = re.compile(r"<!--.*?-->", re.S)
+_POM_ARTIFACT = re.compile(r"<artifactId>\s*([^<\s][^<]*?)\s*</artifactId>")
+_POM_PACKAGING = re.compile(r"<packaging>\s*([^<\s][^<]*?)\s*</packaging>")
+_POM_MODULES = re.compile(r"<modules>(.*?)</modules>", re.S)
+_POM_MODULE = re.compile(r"<module>\s*([^<\s][^<]*?)\s*</module>")
+
+
+def _pom_fields(text: str) -> tuple[str | None, str, list[tuple[str, int]]]:
+    """`(artifactId, packaging, modules)` of a pom.xml, read as text, never built.
+
+    The artifactId is the project's own (not its parent's or a dependency's); packaging
+    defaults to `jar`; each module is `(directory, line)`.
+    """
+    own = _POM_FOREIGN.sub("", _POM_COMMENT.sub("", text))
+    artifact = _POM_ARTIFACT.search(own)
+    packaging = _POM_PACKAGING.search(own)
+    modules: list[tuple[str, int]] = []
+    block = _POM_MODULES.search(own)
+    if block:
+        for found in _POM_MODULE.findall(block.group(1)):
+            modules.append((found, _line_of(text, found)))
+    return (artifact.group(1) if artifact else None,
+            packaging.group(1) if packaging else "jar", modules)
+
+
+_GRADLE_BUILD = ("build.gradle", "build.gradle.kts")
+_GRADLE_SETTINGS = ("settings.gradle", "settings.gradle.kts")
+_GRADLE_ROOT_NAME = re.compile(r"rootProject\.name\s*=\s*[\"']([^\"']+)[\"']")
+_GRADLE_INCLUDE = re.compile(r"\binclude(?![A-Za-z])\s*\(?([^\n]*(?:,\s*\n[^\n]*)*)")
+_GRADLE_QUOTED = re.compile(r"[\"']([^\"']+)[\"']")
+
+
+def _gradle_settings(text: str) -> tuple[str | None, list[tuple[str, int]]]:
+    """`(rootProject.name, [(project path, line)])` of a settings.gradle[.kts]."""
+    code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+    root = _GRADLE_ROOT_NAME.search(code)
+    projects: list[tuple[str, int]] = []
+    for match in _GRADLE_INCLUDE.finditer(code):
+        line = code.count("\n", 0, match.start()) + 1
+        for quoted in _GRADLE_QUOTED.findall(match.group(1)):
+            projects.append((quoted, line))
+    return (root.group(1) if root else None), projects
+
+
+def _declare_pom_modules(builder: _Builder, path: Path) -> None:
+    """Each `<module>` of a pom.xml that has no pom of its own is still a component."""
+    text = _read_text(path)
+    if text is None:
+        return
+    for module, line in _pom_fields(text)[2]:
+        directory = _inside(builder.repo, path, module)
+        if directory is None or directory in builder.by_dir:
+            continue
+        child = builder.repo / directory / "pom.xml"
+        if _read_text(child) is not None and _pom_fields(_read_text(child) or "")[0]:
+            continue  # its own pom names it
+        name = module.rstrip("/").rsplit("/", 1)[-1]
+        builder.add_component(name, directory, name, _provenance(
+            _rel(path, builder.repo), "manifest.module", line))
+
+
+def _declare_gradle_settings(builder: _Builder, path: Path) -> None:
+    """The root project and every `include`d project of a settings file are components."""
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    file = _rel(path, builder.repo)
+    base = _rel(path.parent, builder.repo)
+    root, projects = _gradle_settings(text)
+    fallback = base.rsplit("/", 1)[-1] if base else (builder.repo.name or ".")
+    builder.add_component(root or fallback, base, root or fallback, _provenance(
+        file, "manifest", _line_of(text, root) if root else 1))
+    for project, line in projects:
+        segments = [seg for seg in project.split(":") if seg]
+        if not segments:
+            continue
+        directory = _inside(builder.repo, path, "/".join(segments))
+        if directory is None:
+            continue
+        builder.add_component(segments[-1], directory, segments[-1], _provenance(
+            file, "manifest.include", line))
+    builder.produced.add(file)
+
+
+def _declare_gradle_build(builder: _Builder, path: Path) -> None:
+    """A build.gradle[.kts] makes its directory a component, named by the directory."""
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    file = _rel(path, builder.repo)
+    directory = _rel(path.parent, builder.repo)
+    fallback = directory.rsplit("/", 1)[-1] if directory else (builder.repo.name or ".")
+    builder.add_component(fallback, directory, fallback, _provenance(file, "manifest", 1))
+    builder.produced.add(file)
+
+
 def _is_deploy(path: Path) -> bool:
     return path.name.lower() in _DEPLOY
 
@@ -993,11 +1096,7 @@ def _is_deploy(path: Path) -> bool:
 #: parser for. Each is reported as `unread` in the coverage, never silently skipped: a map
 #: built beside an unread pom.xml is a partial map, and the record has to say so (GRPH-2171).
 _UNSUPPORTED_NAMES = {
-    "pom.xml": "Maven manifest: not parsed",
-    "build.gradle": "Gradle build file: not parsed",
-    "build.gradle.kts": "Gradle build file: not parsed",
-    "settings.gradle": "Gradle build file: not parsed",
-    "settings.gradle.kts": "Gradle build file: not parsed",
+    "pom.xml": "Maven manifest: no artifactId of its own",
     "setup.py": "setup.py: not parsed",
     "setup.cfg": "setup.cfg: not parsed",
     "pipfile": "Pipfile: not parsed",
@@ -1064,6 +1163,8 @@ def _manifest_name(path: Path, text: str) -> str | None:
             if isinstance(data, dict) and isinstance(data.get("name"), str):
                 got = data["name"].strip()
                 return got or None
+        if name == "pom.xml":
+            return _pom_fields(text)[0]
         if name == "cargo.toml":
             data = tomllib.loads(text)
             if isinstance(data, dict):
@@ -2189,6 +2290,8 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
         named: list[Path] = []
         manifests: list[Path] = []
         goworks: list[Path] = []
+        gradle_settings: list[Path] = []
+        gradle_builds: list[Path] = []
         templates: list[Path] = []
         deploys: list[Path] = []
         sources: list[Path] = []
@@ -2216,6 +2319,12 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             elif path.name.lower() == "go.work":
                 builder.files_read.append(rel)
                 goworks.append(path)
+            elif path.name.lower() in _GRADLE_SETTINGS:
+                builder.files_read.append(rel)
+                gradle_settings.append(path)
+            elif path.name.lower() in _GRADLE_BUILD:
+                builder.files_read.append(rel)
+                gradle_builds.append(path)
             elif path.name == ".env.example":
                 builder.files_read.append(rel)
                 templates.append(path)
@@ -2236,6 +2345,13 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             _declare_manifest_component(builder, path)
         for path in goworks:
             _declare_gowork(builder, path)
+        for path in named:
+            if path.name.lower() == "pom.xml":
+                _declare_pom_modules(builder, path)
+        for path in gradle_settings:
+            _declare_gradle_settings(builder, path)
+        for path in gradle_builds:
+            _declare_gradle_build(builder, path)
         for path in dockerfiles:
             _walk_dockerfile(builder, path)
         for path in manifests:
