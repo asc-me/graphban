@@ -1081,15 +1081,26 @@ def _round_questions(text: str | None) -> list[str]:
 
 
 def _same_question(a: str, b: str) -> bool:
-    return " ".join(a.lower().split()) == " ".join(b.lower().split())
+    """One question asked twice: the same text, or the same `?` sentences. The second
+    meets a round stored before GRPH-2244 — its list items cut to their `?` sentences —
+    re-asked whole after it, so the carried copy and the new one are not both kept."""
+    def norm(t: str) -> str:
+        return " ".join(t.lower().split())
+    if norm(a) == norm(b):
+        return True
+    qa, qb = _questions_in(a), _questions_in(b)
+    return bool(qa) and norm(" ".join(qa)) == norm(" ".join(qb))
 
 
 def _is_acceptance_question(q: str) -> bool:
     """The structural acceptance question (GRPH-2219). No answer reaches it — only a body
     with an acceptance list does — so it is never a round question an answer retires; while
     it is outstanding `completion` lists it from the body, and once the body has the list
-    a round's copy must not outlive the fix (GRPH-2233)."""
-    return q.startswith(ACCEPTANCE_QUESTION)
+    a round's copy must not outlive the fix (GRPH-2233).
+
+    Contained, not leading: a list item is stored whole (GRPH-2244), so a model's
+    "**Acceptance:** What is …?" or a lead-in sentence before it still holds it."""
+    return ACCEPTANCE_QUESTION in q
 
 
 # The unit a stored round's questions are counted in. A round recorded before GRPH-2233

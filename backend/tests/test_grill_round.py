@@ -388,3 +388,52 @@ def test_the_answer_matcher_uses_its_own_word_function():
     from app.services import prds as prd_svc
 
     assert prd_svc._answer_words("The scanners were reported") == {"scanner", "report"}
+
+
+@pytest.mark.parametrize("item", [
+    "2. The body has no acceptance list. {q}",
+    "3. **Acceptance:** {q}",
+])
+def test_a_labelled_or_led_in_acceptance_item_is_still_the_acceptance_question(item):
+    """A list item is stored whole, so the acceptance question need not lead its entry."""
+    from app.services import prds as prd_svc
+
+    text = "Two left.\n\n1. **Scope:** Does it need all pairs?\n" + item.format(
+        q=prd_svc.ACCEPTANCE_QUESTION)
+    entries = prd_svc._round_questions(text)
+    assert len(entries) == 2
+    assert not prd_svc._is_acceptance_question(entries[0])
+    assert prd_svc._is_acceptance_question(entries[1])
+
+
+def test_a_labelled_acceptance_item_is_not_kept_as_a_round_question(
+    client, auth, key, rounds, db,
+):
+    from app.services import prds as prd_svc
+
+    prd = _prd(client, auth, INLINE)
+    rounds.append("1. **Scope:** Does it need all pairs?\n"
+                  f"2. **Acceptance:** {prd_svc.ACCEPTANCE_QUESTION}\n")
+    asked = _call(client, key, "grill_prd", {"prd_id": prd["id"]})
+    held = [q for q in asked["outstanding_questions"] if prd_svc.ACCEPTANCE_QUESTION in q]
+    assert len(held) == 1, asked["outstanding_questions"]
+
+    r = client.patch(f"/api/prds/{prd['id']}", json={"body": LISTED}, headers=auth)
+    assert r.status_code == 200, r.text
+    done = prd_svc.completion(db, prd["id"])
+    assert not any(prd_svc.ACCEPTANCE_QUESTION in q for q in done["outstanding_questions"])
+    assert done["outstanding_questions"] == ["**Scope:** Does it need all pairs?"]
+
+
+def test_a_question_carried_in_the_old_form_is_not_added_twice_when_re_asked_whole():
+    """A round stored before GRPH-2244 holds only an item's `?` sentences; the same item
+    re-asked whole after deploy is the same question."""
+    from app.services import prds as prd_svc
+
+    old = "Does the CLI exit 1 signal the same state? Is there a risk of confusion?"
+    new = prd_svc._round_questions(
+        "1. **Failure Mode:** The UI shows an empty state. Does the CLI exit 1 signal the "
+        "same state? Is there a risk of confusion?\n")[0]
+    assert new != old
+    assert prd_svc._same_question(new, old)
+    assert not prd_svc._same_question(new, "Does the CLI exit 1 signal the same state?")
