@@ -1515,3 +1515,28 @@ def test_terraform_fixture_maps_databases_queues_and_buckets(tmp_path):
     assert comp["dir"] == "modules/queue"
     assert comp["provenance"]["rule"] == "terraform.module"
     assert not record["coverage"]["unread"]
+
+
+def test_uv_workspace_members_are_components_and_cite_their_files(tmp_path):
+    """GRPH-2200: each uv workspace member is a component named by its pyproject."""
+    repo = tmp_path / "uvws"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "uv-workspace", repo)
+    _commit(repo)
+    record, _, coverage = stackmap.build_record(repo)
+    by_dir = {node["dir"]: node["id"] for node in record["components"]}
+    assert by_dir["packages/core"] == "acme-core"
+    assert by_dir["packages/api"] == "acme-api"
+    assert by_dir["tools/cli"] == "acme-cli"
+    core = _node(record, "components", "acme-core")
+    assert core["provenance"] == {"file": "packages/core/pyproject.toml",
+                                  "rule": "manifest", "line": 2}
+    assert _node(record, "infrastructure", "cache")["provenance"]["file"] == "compose.yml"
+    assert "pyproject.toml" in record["coverage"]["files_read"]
+    assert "pyproject.toml" not in record["coverage"]["produced_nothing"]
+    assert "pyproject.toml" not in coverage
+
+
+def test_uv_workspace_without_members_declares_nothing():
+    assert stackmap._uv_workspace("[project]\nname = 'x'\n") is None
+    assert stackmap._uv_workspace(
+        '[tool.uv.workspace]\nmembers = ["a/*"]\nexclude = ["a/b"]\n') == (["a/*"], ["a/b"])

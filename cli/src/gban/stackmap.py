@@ -1030,6 +1030,60 @@ def _declare_gowork(builder: _Builder, path: Path) -> None:
             builder.produced.add(_rel(path, builder.repo))
 
 
+def _uv_workspace(text: str) -> tuple[list[str], list[str]] | None:
+    """`(members, excludes)` globs of a pyproject's `[tool.uv.workspace]`, None when absent."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return None
+    tool = data.get("tool") if isinstance(data, dict) else None
+    uv = tool.get("uv") if isinstance(tool, dict) else None
+    ws = uv.get("workspace") if isinstance(uv, dict) else None
+    if not isinstance(ws, dict):
+        return None
+
+    def strings(key: str) -> list[str]:
+        value = ws.get(key)
+        return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+    return strings("members"), strings("exclude")
+
+
+def _declare_uv_workspace(builder: _Builder, path: Path) -> None:
+    """Each member of a uv workspace is a component, named by its pyproject `name`."""
+    text = _read_text(path)
+    if text is None:
+        return
+    spec = _uv_workspace(text)
+    if spec is None:
+        return
+    members, excludes = spec
+    root = path.parent
+
+    def expand(patterns: list[str]) -> set[Path]:
+        found: set[Path] = set()
+        for pattern in patterns:
+            if pattern.startswith("/") or ".." in Path(pattern).parts:
+                continue
+            found.update(p for p in root.glob(pattern) if p.is_dir())
+        return found
+
+    skipped = expand(excludes)
+    for member in sorted(expand(members) - skipped):
+        directory = _inside(builder.repo, path, _rel(member, root))
+        if directory is None:
+            continue
+        manifest = member / "pyproject.toml"
+        mod_text = _read_text(manifest)
+        name = _manifest_name(manifest, mod_text) if mod_text is not None else None
+        if name is None:
+            continue
+        if directory not in builder.by_dir:
+            builder.add_component(name, directory, name, _provenance(
+                _rel(manifest, builder.repo), "manifest", _line_of(mod_text, name)))
+        builder.produced.add(_rel(path, builder.repo))
+
+
 # Blocks whose <artifactId> / <packaging> are not the project's own: the parent, every
 # dependency, plugin and repository. Dropped before the project's own fields are read.
 _POM_FOREIGN = re.compile(
@@ -2622,6 +2676,9 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
             _declare_manifest_component(builder, path)
         for path in goworks:
             _declare_gowork(builder, path)
+        for path in manifests:
+            if path.name.lower() == "pyproject.toml":
+                _declare_uv_workspace(builder, path)
         for path in named:
             if path.name.lower() == "pom.xml":
                 _declare_pom_modules(builder, path)
