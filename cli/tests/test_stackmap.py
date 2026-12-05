@@ -1169,7 +1169,6 @@ def test_raw_http_calls_skips_what_is_not_a_call_to_a_named_host(line):
 
 _UNSUPPORTED_FIXTURE = {
     "java/pom.xml": "<project><groupId>g</groupId></project>\n",
-    "dotnet/Api.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
     "legacy/setup.py": "from setuptools import setup\nsetup(name='legacy')\n",
     "pipenv/Pipfile": "[packages]\nrequests = '*'\n",
     "k8s/deploy.yaml": ("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n"
@@ -1435,3 +1434,33 @@ def test_pom_fields_ignore_parent_and_dependency_artifact_ids():
 def test_gradle_settings_reads_root_name_and_includes():
     text = "rootProject.name = 'r'\ninclude 'a', ':b:c'\n// include 'x'\nincludeBuild('y')\n"
     assert stackmap._gradle_settings(text) == ("r", [("a", 2), (":b:c", 2)])
+
+
+def test_dotnet_projects_are_components_and_sln_lists_them(tmp_path):
+    """GRPH-2196: each *.csproj is a component citing itself; ProjectReference is an edge."""
+    repo = tmp_path / "dotnet"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "dotnet", repo)
+    _commit(repo)
+    record, _, _line = stackmap.build_record(repo)
+    app = _node(record, "components", "App")
+    assert app["provenance"] == {"file": "App/App.csproj", "rule": "manifest", "line": 1}
+    lib = _node(record, "components", "Acme.Lib")
+    assert lib["provenance"]["file"] == "Lib/Acme.Lib.csproj"
+    internal = [e for e in record["edges"] if e["protocol"] == "internal"]
+    assert [(e["from"], e["to"]) for e in internal] == [("App", "Acme.Lib")]
+    assert internal[0]["provenance"]["file"] == "App/App.csproj"
+    files_read = record["coverage"]["files_read"]
+    assert {"Acme.sln", "App/App.csproj", "Lib/Acme.Lib.csproj"} <= set(files_read)
+    assert not record["coverage"]["unread"]
+
+
+def test_sln_declares_projects_without_a_project_file_read(tmp_path):
+    repo = tmp_path / "sln"
+    repo.mkdir()
+    (repo / "X.sln").write_text(
+        'Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Svc", "src\\Svc\\Svc.csproj", "{1}"\n')
+    _commit(repo)
+    record, _, _ = stackmap.build_record(repo)
+    node = _node(record, "components", "Svc")
+    assert node["dir"] == "src/Svc"
+    assert node["provenance"]["file"] == "X.sln"
