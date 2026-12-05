@@ -441,7 +441,7 @@
 "tests/test_rules_registry.py": 0.7,
 "tests/test_runs.py": 2.5,
 "tests/test_runs_api.py": 2.5,
-"tests/test_runs_detail.py": 2.5,
+"tests/test_runs_detail.py": 3.2,
 "tests/test_runs_lifecycle.py": 2.5,
 "tests/test_runs_scope.py": 2.5,
 "tests/test_sabotage_evidence.py": 0.41,

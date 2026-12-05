@@ -504,7 +504,8 @@ def _timeline(db: Session, run: Run, agent_ids: list[str], now: datetime | None)
 
     `claim_review` takes no item argument, so its call row carries no target. Its item is
     read from the ledger (GRPH-2225): the item that agent next signed off or bounced, else
-    the review it holds now. `not recorded` is left only where the ledger has no item."""
+    the review it holds now. A `claim_review` none of those names claimed nothing — the
+    queue was empty — and is not an event (GRPH-2242)."""
     from app.models import AgentCall
 
     days = int(settings.agent_call_retention_days)
@@ -524,16 +525,50 @@ def _timeline(db: Session, run: Run, agent_ids: list[str], now: datetime | None)
         for n, c in enumerate(calls):
             item = c.target
             if not item and c.tool == "claim_review":
-                item = next((later.target for later in calls[n + 1:]
-                             if later.agent_id == c.agent_id and later.target
-                             and later.tool in VERDICT_TOOLS + ("claim_review",)),
-                            None) or held.get(c.agent_id) or ""
+                item = _review_claim_item(c, calls[n + 1:], held)
+                if not item:
+                    # Nothing names what it claimed: an empty queue returns `claimed: false`
+                    # with ok=True (GRPH-2242). That is not a claim; leave it out.
+                    continue
             ts = _aware(c.ts)
             events.append({"ts": ts.isoformat() if ts else NOT_RECORDED,
                            "kind": TIMELINE_TOOLS[c.tool], "action": TIMELINE_ACTIONS[c.tool],
                            "agent_id": c.agent_id, "item": item or NOT_RECORDED})
     return {"events": events, "call_detail": CALL_DETAIL_EXPIRED if expired else "available",
             "note": CALL_DETAIL_EXPIRED if expired else None}
+
+
+def _review_claim_item(call, later: list, held: dict[str, str]) -> str:
+    """The item a target-less `claim_review` call took: that agent's next verdict, or a later
+    claim naming an item, before its next `claim_review`; the review it holds now when this
+    is its last `claim_review`. "" when nothing names one — the call claimed nothing."""
+    for c in later:
+        if c.agent_id != call.agent_id:
+            continue
+        if c.tool == "claim_review":
+            return c.target or ""
+        if c.tool in VERDICT_TOOLS and c.target:
+            return c.target
+    return held.get(call.agent_id, "")
+
+
+#: verdict tool -> the outcome a review child's row reads (GRPH-2242).
+VERDICT_OUTCOMES = {"sign_off": "signed_off", "bounce": "bounced"}
+
+
+def _verdicts(db: Session, agent_ids: list[str]) -> dict[str, list[tuple[str, str]]]:
+    """Each agent's accepted verdict calls, oldest first, as (item, outcome)."""
+    from app.models import AgentCall
+
+    if not agent_ids:
+        return {}
+    out: dict[str, list[tuple[str, str]]] = {}
+    for c in db.scalars(select(AgentCall).where(
+            AgentCall.agent_id.in_(agent_ids), AgentCall.tool.in_(list(VERDICT_OUTCOMES)),
+            AgentCall.ok.is_(True), AgentCall.target != "").order_by(AgentCall.ts,
+                                                                      AgentCall.id)):
+        out.setdefault(c.agent_id, []).append((c.target, VERDICT_OUTCOMES[c.tool]))
+    return out
 
 
 def _declared(caps: dict | None, key: str) -> str | None:
@@ -545,7 +580,9 @@ def _children(db: Session, seat_ids: list[str]) -> list[dict]:
     """One row per child attempt. Vendor, model and item come from the attempt; where the
     attempt has none, from the seat's agent's declaration, then the seat's delegation and
     the supervisor's launch record (`adapter_launched`, `chosen_winner` = `adapter:model`)
-    (GRPH-2225). `not recorded` only when none of those holds it."""
+    (GRPH-2225). A review seat is bound to no item: its row's item and outcome come from
+    that seat agent's own sign_off / bounce calls (GRPH-2242). `not recorded` only when none
+    of those holds it."""
     from app.services.fleet import canonical_vendor
 
     if not seat_ids:
@@ -555,6 +592,7 @@ def _children(db: Session, seat_ids: list[str]) -> list[dict]:
         Agent.enrolment_id.in_(seat_ids)))}
     rows = list(db.scalars(select(AttemptTelemetry).where(
         AttemptTelemetry.enrolment_id.in_(seat_ids)).order_by(AttemptTelemetry.id)))
+    verdicts = _verdicts(db, [a.id for a in agents.values()])
     out = []
     for a in rows:
         seat = seats.get(a.enrolment_id)
@@ -575,11 +613,17 @@ def _children(db: Session, seat_ids: list[str]) -> list[dict]:
                  or (winner[1] if len(winner) == 2 and winner[1] else None))
         item = (a.item_id or (deleg.item_id if deleg is not None else None)
                 or (seat.item_id if seat else None))
+        mine = verdicts.get(agent.id, []) if agent is not None else []
+        # The verdict on this row's item; with no item, the agent's latest verdict.
+        verdict = next((v for v in reversed(mine) if v[0] == item), None) if item else (
+            mine[-1] if mine else None)
+        item = item or (verdict[0] if verdict else None)
+        outcome = a.outcome or (verdict[1] if verdict else None)
         out.append({
             "id": a.id, "item_id": item or NOT_RECORDED,
             "vendor": vendor or NOT_RECORDED, "model": model or NOT_RECORDED,
             "wall_seconds": a.wall_seconds if a.wall_seconds is not None else NOT_RECORDED,
-            "outcome": a.outcome or NOT_RECORDED,
+            "outcome": outcome or NOT_RECORDED,
         })
     return out
 
