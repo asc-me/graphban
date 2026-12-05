@@ -1249,6 +1249,13 @@ def fleet_status(db: Session, project_id: str | None = None, *,
     # supervisor sees the freed rows on the same tick it detects the absence. Idempotent —
     # a second call on the same tick finds nothing to release.
     requeue_offline_items(db, project_id=project_id, lease_seconds=lease_seconds)
+    # GRPH-2253: the project is read ONCE and held for the whole call. `item.key` in the
+    # roster, `measured` and `policy_of` each reach for it, and the Session's identity map
+    # holds rows weakly — so whether each of those was a fresh SELECT or a map hit depended on
+    # whether some other object happened to keep the row alive at that moment. The roster's
+    # statement count moved by one between otherwise identical calls (23 vs 22 on CI).
+    # Loaded after the requeue, whose release commits and would expire it.
+    routing_project = db.get(Project, project_id) if project_id else None
     if collapsed:
         now = datetime.now(timezone.utc)
         counts = roster_counts(db, project_id, now=now, lease_seconds=lease_seconds)
@@ -1272,7 +1279,6 @@ def fleet_status(db: Session, project_id: str | None = None, *,
         online, total = len(live), len(agents)
     seats = list_enrolments(db, project_id, minted_by=minted_by) if minted_by else None
     measured = delegation_svc.measured(db, project_id)
-    routing_project = db.get(Project, project_id) if project_id else None
     routing_tag = (getattr(routing_project, "tag", None) or getattr(routing_project, "name", None)
                    or project_id or "all projects")
     return {
