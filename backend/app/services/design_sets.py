@@ -53,8 +53,15 @@ def _prd_hash(db: Session, prd) -> tuple[str, bool]:
     return content_hash(prd.body), False
 
 
-def _get(db: Session, project_id: str, set_id: str) -> DesignSet:
-    ds = db.get(DesignSet, set_id)
+def _get(db: Session, project_id: str, set_id: str, fresh: bool = False) -> DesignSet:
+    """The set, scoped to the project.
+
+    `fresh` re-reads the row over whatever the session's identity map holds (GRPH-2228). A
+    session that outlives a commit keeps the set it loaded afterwards, and another session's
+    commit does not reach it. A writer that sets a flag to the value that stale copy already
+    holds records no change, so the UPDATE leaves the column as the other session wrote it.
+    """
+    ds = db.get(DesignSet, set_id, populate_existing=fresh)
     if ds is None or ds.project_id != project_id:
         raise errors.NotFound(f"design set not found: {set_id}")
     return ds
@@ -126,7 +133,7 @@ def put_set_constraints(db: Session, project_id: str, set_id: str, body: str,
                         screens: list[dict] | None = None) -> dict:
     """Store the candidate set constraints. Does not accept them. Compiling re-pins the set to the
     current preamble and PRD hash, so revising a stale set is what clears the staleness."""
-    ds = _get(db, project_id, set_id)
+    ds = _get(db, project_id, set_id, fresh=True)
     _writable(ds)
     if ds.status == "accepted":
         if content_hash(body or "") != ds.constraints_hash:
@@ -167,7 +174,7 @@ def accept_set_constraints(db: Session, project_id: str, set_id: str, actor: str
     of the constraints may be that person: unlike a compiled prompt, the constraints are
     the person's own text.
     """
-    ds = _get(db, project_id, set_id)
+    ds = _get(db, project_id, set_id, fresh=True)
     _writable(ds)
     if not (ds.constraints_body or "").strip() or not ds.constraints_hash:
         raise errors.Validation("no constraints to accept", hint="put_set_constraints first")
