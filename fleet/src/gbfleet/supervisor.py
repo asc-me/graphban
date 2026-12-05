@@ -264,6 +264,14 @@ class Wave:
     #: ("<item>: <Class>: <message>"). Empty means no spawn raised — a missing
     #: list would read the same way, which is how a killed process used to look.
     spawn_failed: list[str] = field(default_factory=list)
+    #: GRPH-2234. Set by `_start` when the slot search found every `gb/<wave>-N` under the
+    #: cap taken: `{wave, local, remote, detail}`. Empty means it never ran out.
+    slots_exhausted: dict = field(default_factory=dict)
+    #: GRPH-2234. The last `worktree.Pruned` a drain's branch prune returned, or None
+    #: when none has run. `kept_unique` on a stall is read from it.
+    last_prune: object = None
+    #: GRPH-2234. The slot stall is said once per process.
+    slot_stall_said: bool = False
     #: Observation writes (base, lease, PR, salvage) the server refused or never answered
     #: (GRPH-1346). Also in `failures`, one line each, but a count is what the summary can
     #: key `ok` on: a wave whose every record was dropped must not read as clean.
@@ -1574,6 +1582,9 @@ def _start(
     planned = len(seats)
     taken = set(occupied or ())
     slot_n = 1
+    # GRPH-2234. Which names the slot search found taken, and where, for the stall line.
+    local_taken: set[str] = set()
+    remote_taken: set[str] = set()
     resumes = list(wt_mod.choose_resume(wt_mod.orphans(repo), items or {}))
 
     for index, seat in enumerate(seats):
@@ -1714,10 +1725,9 @@ def _start(
                 branch = wt_mod.branch_name(wave_name, slot)
                 if branch in taken or wt_mod.branch_exists(repo, branch):
                     taken.add(branch)
+                    local_taken.add(branch)
                     if slot_n > 1000:
-                        raise wt_mod.BranchExists(
-                            f"no free gb/{wave_name}-* slot under 1000"
-                        )
+                        raise _slots_exhausted(wave_name, local_taken, remote_taken)
                     continue
                 try:
                     tree = _tree_for(repo, workspace, wave_name, slot, base=base)
@@ -1725,13 +1735,14 @@ def _start(
                     taken.add(branch)
                     if isinstance(exc, wt_mod.RemoteBranchTaken):
                         wave.remote_taken.append(str(exc))
+                        remote_taken.add(branch)
+                    else:
+                        local_taken.add(branch)
                     # The pre-check above caps a local collision at 1000. A remote
                     # that already has the name raises here instead, and an uncapped
                     # continue would spin for as long as every name is taken.
                     if slot_n > 1000:
-                        raise wt_mod.BranchExists(
-                            f"no free gb/{wave_name}-* slot under 1000"
-                        )
+                        raise _slots_exhausted(wave_name, local_taken, remote_taken)
                     continue
                 break
             def remember(child: Child) -> None:
@@ -1803,6 +1814,11 @@ def _start(
             continue
         except (LaunchFailed, wt_mod.GitError, wt_mod.BranchExists, SetupFailed) as exc:
             wave.failures.append(f"{agent_slot}: {exc}")
+            if isinstance(exc, wt_mod.SlotsExhausted):
+                wave.slots_exhausted = {
+                    "wave": wave_name, "local": exc.local, "remote": exc.remote,
+                    "detail": str(exc),
+                }
             if isinstance(exc, NeverRegistered):
                 _count_unregistered(wave, exc)
             vendor_limit = isinstance(exc, VendorLimit)
@@ -1835,6 +1851,15 @@ def _start(
             break
 
     return started
+
+
+def _slots_exhausted(wave_name: str, local: set[str], remote: set[str]) -> wt_mod.SlotsExhausted:
+    """The slot search reached the cap (GRPH-2234), with where the names went."""
+    return wt_mod.SlotsExhausted(
+        f"no free gb/{wave_name}-* slot under 1000 "
+        f"(local {len(local)}, remote {len(remote)})",
+        local=len(local), remote=len(remote),
+    )
 
 
 def _count_unregistered(wave: Wave, exc: NeverRegistered) -> None:

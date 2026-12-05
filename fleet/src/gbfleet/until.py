@@ -146,6 +146,19 @@ class ConfigError(RuntimeError):
     """Operator/credential/adapter. Exit 2. Not a cap and not idle."""
 
 
+class SlotStall(RuntimeError):
+    """No `gb/<wave>-N` slot is free even after the prune (GRPH-2234).
+
+    Not a `ConfigError`: nothing about the operator's flags or credential is wrong, and
+    recording it as one on every cycle buried the counts under 40 identical lines. The
+    drain says it once per process, as a stall, and leaves the items claimable.
+    """
+
+    def __init__(self, detail: str, counts: dict) -> None:
+        super().__init__(detail)
+        self.counts = counts
+
+
 class CapError(RuntimeError):
     """A stated limit with ready work left. Exit 1. `reason` names which."""
 
@@ -1352,6 +1365,16 @@ def _loop(
                         cooled.add(seed)
                         delegated.discard(seed)
                     return "failed"
+                except SlotStall as stall:
+                    # GRPH-2234. Said once per process, with the counts, not as a
+                    # ConfigError on every cycle. The delegation is withdrawn and the
+                    # item cooled exactly as for any failed spawn.
+                    _note_slot_stall(wave, stall)
+                    if seed:
+                        _withdraw_spawn(seed, want or "cheap")
+                        cooled.add(seed)
+                        delegated.discard(seed)
+                    return "failed"
                 except Exception as exc:
                     # GRPH-1753. One item's spawn failure is not the wave's death.
                     # Withdraw the delegation this pass opened and cool the item so
@@ -1384,10 +1407,14 @@ def _loop(
             observe.emit("failover", item=seed,
                          detail=f"{prev} exhausted; continuing on {chosen[0]}")
 
+    prune_state: dict = {}
     while True:
         # GRPH-1786. A pass that is still running is not a silence, even when it has
         # nothing new to log. A pass blocked inside the next call never reaches here.
         observe.touch_loop()
+        # GRPH-2234. Before anything this cycle can spawn, so the slot search counts
+        # only branches that are still live.
+        _prune_wave_slots(wave, repo, wave_name, base, prune_state)
         # GRPH-1056. This loop IS the supervisor working. An `mcp` that merely stays
         # up does not touch, and past the idle threshold the next `hold` stops it.
         # Touching here is what keeps a long drain from being read as that.
@@ -2358,6 +2385,7 @@ def _spawn_one(
 ) -> None:
     before = len(wave.spawned)
     blocked_before = len(wave.resume_blocked)
+    wave.slots_exhausted = {}
     # No `room=` on purpose (GRPH-842). `_start`'s own gate is for `up`, which decides how
     # many seats to run in one go; this loop asks `_no_room` BEFORE minting, because a seat
     # minted into a full machine is a consumed enrolment nothing registers on. Passing one
@@ -2380,8 +2408,96 @@ def _spawn_one(
             str(last.get("branch") or ""),
             str(last.get("worktree") or ""),
         )
+    if len(wave.spawned) == before and wave.slots_exhausted:
+        stalled = dict(wave.slots_exhausted)
+        pruned = wave.last_prune
+        stalled["kept_unique"] = pruned.kept_unique() if pruned is not None else None
+        raise SlotStall(str(stalled.get("detail") or "no free slot"), stalled)
     if len(wave.spawned) == before and wave.failures:
         raise ConfigError(wave.failures[-1])
+
+
+#: How long an unchanged set of local wave branches is trusted before the prune asks again.
+#: The answer only moves when a branch moves or a PR changes state; this bounds the second.
+PRUNE_RECHECK_SECONDS = 600.0
+#: How many PRs the prune reads. Older merged heads are kept as unique, never deleted.
+PRUNE_PR_LIMIT = 1000
+
+
+def _wave_prs(repo: Path) -> list[dict] | None:
+    """Every PR's state and head, or None when `gh` cannot answer (GRPH-2234).
+
+    None is "unknown", and the prune then deletes nothing: an unread listing is not
+    "no open PR".
+    """
+    try:
+        done = subprocess.run(
+            ["gh", "pr", "list", "--state", "all", "--limit", str(PRUNE_PR_LIMIT),
+             "--json", "state,headRefName,headRefOid"],
+            cwd=str(repo), capture_output=True, text=True, timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0:
+        return None
+    try:
+        rows = json.loads(done.stdout or "[]")
+    except ValueError:
+        return None
+    if not isinstance(rows, list):
+        return None
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
+                      *, prs: Callable[[Path], list[dict] | None] = _wave_prs,
+                      clock: Callable[[], float] = time.monotonic):
+    """Delete this wave's spent local branches at the start of a cycle (GRPH-2234).
+
+    The rules are `wt_mod.prune_wave_branches`. Here is only when to ask: not when the
+    wave has no local slot branch, and not again while the set of branches and tips is
+    unchanged and was asked about less than PRUNE_RECHECK_SECONDS ago. One `branch_prune` event per run,
+    with the count removed and each kept branch's reason. A failure is logged, never
+    raised: a prune that cannot run must not stop the drain.
+    """
+    try:
+        branches = wt_mod.wave_branches(repo, wave_name)
+        if not branches:
+            return None
+        fingerprint = tuple(sorted(branches.items()))
+        now = clock()
+        if (state.get("fingerprint") == fingerprint
+                and now - state.get("at", float("-inf")) < PRUNE_RECHECK_SECONDS):
+            return None
+        pruned = wt_mod.prune_wave_branches(repo, wave_name, base, prs(repo))
+    except Exception as exc:  # noqa: BLE001 — best effort, said once per cycle it fails
+        observe.emit("branch_prune_failed", wave=wave_name,
+                     detail=f"{type(exc).__name__}: {exc}")
+        return None
+    state["fingerprint"] = tuple(sorted(wt_mod.wave_branches(repo, wave_name).items()))
+    state["at"] = now
+    wave.last_prune = pruned
+    observe.emit(
+        "branch_prune", wave=wave_name, removed=len(pruned.removed),
+        kept=dict(pruned.kept), skipped=pruned.skipped,
+    )
+    return pruned
+
+
+def _note_slot_stall(wave, stall: SlotStall) -> None:
+    """One `slot_stall` event and one summary line per process (GRPH-2234)."""
+    if wave.slot_stall_said:
+        return
+    wave.slot_stall_said = True
+    counts = stall.counts
+    line = (f"slot_stall: {counts.get('detail') or stall}; "
+            f"kept_unique {counts.get('kept_unique')}")
+    wave.spawn_failed.append(line)
+    observe.emit(
+        "slot_stall", wave=str(counts.get("wave") or ""),
+        local=counts.get("local"), remote=counts.get("remote"),
+        kept_unique=counts.get("kept_unique"), detail=str(stall),
+    )
 
 
 #: A PRD id no deployment will ever hold, used to ask the server whether it filters at all.

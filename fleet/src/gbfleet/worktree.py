@@ -1850,3 +1850,151 @@ def paths_unchanged(repo: Path | str, old: str, new: str,
         cwd=str(repo), capture_output=True, text=True,
     )
     return proc.returncode == 0
+
+
+class SlotsExhausted(BranchExists):
+    """Every `gb/<wave>-N` under the cap is taken, AFTER the prune (GRPH-2234).
+
+    A subclass, so every caller that already handles `BranchExists` still does. The
+    counts are what an operator needs to tell a slot space full of live work from one
+    full of leftovers the prune could not prove safe.
+    """
+
+    def __init__(self, message: str, *, local: int = 0, remote: int = 0) -> None:
+        super().__init__(message)
+        self.local = local
+        self.remote = remote
+
+
+#: Why a local wave branch was kept by `prune_wave_branches`. Each is a reason the
+#: branch may still be the only copy of something, or still in use.
+KEPT_WORKTREE = "worktree"
+KEPT_OPEN_PR = "open_pr"
+KEPT_UNIQUE = "unique_commits"
+
+
+@dataclass
+class Pruned:
+    """What one prune of a wave's local branches did (GRPH-2234).
+
+    `skipped` is set when nothing was considered at all, with why: no trunk to measure
+    against, or a PR listing that could not be read. That is not "nothing to prune".
+    """
+
+    removed: list[str] = field(default_factory=list)
+    kept: dict[str, str] = field(default_factory=dict)
+    skipped: str = ""
+
+    def kept_unique(self) -> int:
+        return sum(1 for why in self.kept.values() if why == KEPT_UNIQUE)
+
+
+def wave_branches(repo: Path | str, wave: str) -> dict[str, str]:
+    """Every LOCAL `gb/<wave>-<n>` slot branch, by name, with its tip sha.
+
+    Numeric slots only: `gb/line-*` would also match another wave named `line-foo`.
+    """
+    prefix = branch_name(wave, "x")[: -len("x")]
+    out = _git(
+        repo, "for-each-ref", "--format=%(refname:short) %(objectname)",
+        f"refs/heads/{prefix}*", check=False,
+    )
+    found: dict[str, str] = {}
+    for line in out.splitlines():
+        name, _, sha = line.strip().partition(" ")
+        if name.startswith(prefix) and name[len(prefix):].isdigit() and sha:
+            found[name] = sha
+    return found
+
+
+def prune_wave_branches(
+    repo: Path | str, wave: str, trunk: str, prs: list[dict] | None,
+) -> Pruned:
+    """Delete local `gb/<wave>-*` branches that hold nothing found nowhere else.
+
+    GRPH-2234. A long-lived wave (a line drain) leaves one local branch per child and
+    never retires, so the slot search ran out of names under 1000. A branch is deleted
+    only when ALL of these hold:
+
+    - no worktree has it checked out;
+    - no OPEN PR has it as its head branch;
+    - its tip is an ancestor of `trunk`, or a MERGED or CLOSED PR has exactly that
+      commit as its head.
+
+    Anything else is kept with its reason. The head match is commit equality, never the
+    branch name: a branch that gained commits after its PR closed is the only copy of
+    those commits. Only the local ref goes; a remote branch is never touched. The delete
+    is a compare-and-delete on the tip that was checked, so a branch that moved in
+    between is left alone.
+
+    `prs` is the PR listing (`state`, `headRefName`, `headRefOid`), or None when it
+    could not be read. Unread is not "no open PR", so then nothing is deleted.
+    """
+    result = Pruned()
+    if not trunk:
+        result.skipped = "no trunk ref to measure against"
+        return result
+    if prs is None:
+        result.skipped = "the PR listing could not be read"
+        return result
+    branches = wave_branches(repo, wave)
+    if not branches:
+        return result
+    held = _checked_out_branches(Path(repo))
+    open_names: set[str] = set()
+    closed_heads: set[str] = set()
+    for pr in prs:
+        state = str(pr.get("state") or "").upper()
+        name = str(pr.get("headRefName") or "").strip()
+        head = str(pr.get("headRefOid") or "").strip().lower()
+        if state == "OPEN":
+            if name:
+                open_names.add(name)
+        elif state in ("MERGED", "CLOSED") and head:
+            closed_heads.add(head)
+    # One call for every ancestor of trunk, not one `merge-base` per branch: a drain
+    # that needs this has hundreds of them.
+    in_trunk = _merged_into(repo, wave, trunk)
+    doomed: dict[str, str] = {}
+    for name, tip in sorted(branches.items()):
+        if name in held:
+            result.kept[name] = KEPT_WORKTREE
+        elif name in open_names:
+            result.kept[name] = KEPT_OPEN_PR
+        elif tip.lower() in closed_heads or name in in_trunk:
+            doomed[name] = tip
+        else:
+            result.kept[name] = KEPT_UNIQUE
+    if not doomed:
+        return result
+    # Compare-and-delete on the tip that was checked, all at once. When the batch is
+    # refused (one ref moved), each is tried alone so one refusal names one branch.
+    batch = "".join(f"delete refs/heads/{n} {t}\n" for n, t in doomed.items())
+    proc = subprocess.run(
+        ["git", "update-ref", "--stdin"], cwd=str(repo), input=batch,
+        capture_output=True, text=True,
+    )
+    if proc.returncode == 0:
+        result.removed.extend(doomed)
+        return result
+    for name, tip in doomed.items():
+        one = _bounded_git(["git", "update-ref", "-d", f"refs/heads/{name}", tip], repo)
+        if one.returncode == 0:
+            result.removed.append(name)
+        else:
+            result.kept[name] = f"delete refused: {one.stderr.strip()[:120]}"
+    return result
+
+
+def _merged_into(repo: Path | str, wave: str, trunk: str) -> set[str]:
+    """This wave's local slot branches whose tip is `trunk` or an ancestor of it."""
+    prefix = branch_name(wave, "x")[: -len("x")]
+    proc = _bounded_git(
+        ["git", "for-each-ref", f"--merged={trunk}", "--format=%(refname:short)",
+         f"refs/heads/{prefix}*"],
+        repo,
+    )
+    if proc.returncode != 0:
+        # Unknown is not "in trunk": every branch then needs a PR head to go.
+        return set()
+    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
