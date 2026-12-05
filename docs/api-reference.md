@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 435 of the 435. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 438 of the 438. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
@@ -428,6 +428,9 @@ failure the propose-only boundary exists to prevent.
 | POST | `/api/bench/requests/{id}/cancel` | session (project writer) | Cancels an open request; 409 when it is already settled |
 | POST | `/api/bench/requests/claim` | API key (project writer, line-drain agent) | Body `{agent_id, lease_seconds?}`. Takes the queued request as a lease and moves it to `running`; `{claimed: false}` when none is open; 403 when `agent_id` is not on a line-scoped seat; 409 when another drain holds it. A lapsed lease returns the request to `queued`, keeping settled pairs |
 | POST | `/api/bench/requests/{id}/heartbeat` | API key (the holder) | Body `{agent_id, lease_seconds?}`; extends the lease. 409 when the caller does not hold it |
+| POST | `/api/bench/requests/claim-task` | API key (project writer, line-drain agent) | GRPH-2248 (P113) — Body `{agent_id, line_id?, lease_seconds?}`. Takes the next `pending` task across every pair of the open request as its own lease (the task becomes `running`). Returns `{claimed, request, pair{vendor, model}, task{task_id}}`; `{claimed: false}` when nothing is pending. A task whose lease lapsed goes back to the pool for whichever drain asks next |
+| POST | `/api/bench/requests/{id}/task-heartbeat` | API key (the task's holder) | Body `{agent_id, vendor, model, task_id, lease_seconds?}`; extends that task's lease. 409 when the caller does not hold the task |
+| POST | `/api/bench/requests/{id}/outcome` | API key (the task's holder) | Body `{agent_id, vendor, model, task_id, outcome, detail?, binary_version?}`. Records one task's outcome (the task becomes `done`, with the drain and harness binary version). A late post from a drain whose lease lapsed is accepted only while no other drain has claimed the task; otherwise 409, as is a second outcome. The request becomes `done` once every task is settled |
 | POST | `/api/bench/requests/{id}/progress` | API key (the holder) | Body `{agent_id, pairs[{vendor, model, state, baseline_id?, failure?, skip_reason?}], failure?}`. Upserts pairs by vendor and model; `state` is `pending`, `running`, `done`, `failed` or `skipped`. The request becomes `done` once every pair is settled; a non-empty `failure` makes it `failed` |
 | POST | `/api/harness/probe/runs` | JWT | **410 Gone** — retired by GRPH-P98; the body points to `gbfleet bench run`. Probe history is kept |
 | POST | `/api/harness/review-checks/run` | API key | Recompute `harness_review_checks` over the 14-day window — the nightly job's entry point (PRD-41 D6). Optional `project_id` |
