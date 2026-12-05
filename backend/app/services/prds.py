@@ -6151,6 +6151,37 @@ def _sibling_extension(nodes, directory: str) -> str:
     return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
 
 
+def _existing_module(nodes, directory: str, name: str,
+                     member: str = "") -> tuple[str, str] | None:
+    """`(path, what)` for the module `directory/name` the graph already holds, file or package.
+
+    GRPH-2247. `fleet/src/gbfleet/bench/` is a package (`__init__.py`, `run.py`, …), so a
+    create of `fleet/src/gbfleet/bench.py` beside it would clash with it, and the reverse
+    holds for a directory beside `bench.py`. A package resolves to its `member` module when
+    it holds one (`bench/run.py` for `gbfleet bench run`), else to its `__init__` file, else
+    to the directory. None when neither a file nor a package of that name exists.
+    """
+    low = name.lower()
+    package = f"{directory}/{name}" if directory else name
+    files = sorted({_node_file(n) for n in nodes})
+    for path in files:
+        if _dir_of(path) == directory and _node_stem(path).lower() == low \
+                and "." in path.rsplit("/", 1)[-1]:
+            return path, "module"
+    inside = [p for p in files if p.lower().startswith(package.lower() + "/")]
+    if not inside:
+        return None
+    direct = [p for p in inside if _dir_of(p).lower() == package.lower()]
+    if member:
+        hits = [p for p in direct if _node_stem(p).lower() == member.lower()]
+        if hits:
+            return min(hits, key=lambda p: (len(p), p)), "member"
+    inits = [p for p in direct if _node_stem(p) in {"__init__", "index", "mod"}]
+    if inits:
+        return min(inits, key=lambda p: (len(p), p)), "package"
+    return f"{package}/", "package"
+
+
 #: Edge types that say a file depends on another: a mention's own reads.
 _DEPENDS_EDGES = frozenset({"imports", "calls", "references"})
 #: Path words too common to say two files are about the same thing.
@@ -6448,6 +6479,22 @@ def _resolve_named_things(nodes, text: str, edges=None,
                                      f"this file {how}", False))
                 continue
             directory = dirs[0]
+            # GRPH-2247. `gbfleet bench run` beside an existing `bench/` package is that
+            # package's work: a `bench.py` would clash with it, and its create would hand
+            # every other `gbfleet bench …` section a dependency on nothing.
+            words = token.split()
+            member = words[2] if len(words) > 2 and re.fullmatch(r"[a-z][\w-]*", words[2]) \
+                else ""
+            held = next((found for d in dirs
+                         if (found := _existing_module(nodes, d, sub, member))), None)
+            if held:
+                path, what = held
+                said = {"member": "which this module of its package implements",
+                        "package": "whose package this is",
+                        "module": "which this file defines"}[what]
+                out.append((3, path, f"the section names the command `{token}`, {said}",
+                            False))
+                continue
             created = f"{directory}/{sub}{_sibling_extension(nodes, directory)}"
             if creates is not None:
                 creates.setdefault(created, f"{program} {sub}")
@@ -6604,6 +6651,10 @@ def _view_homes(nodes, text: str) -> list[tuple[str, str, bool]]:
     if not words:
         return [(f"{home}/", f"create: {why}; the web screens live in `{home}/`", True)]
     feature = "-".join(words)
+    held = _existing_module(nodes, home, feature)
+    if held and held[1] == "module":
+        # GRPH-2247: a `<feature>/` directory beside an existing `<feature>` file clashes.
+        return [(held[0], f"{why}; `{held[0]}` is that view's module", False)]
     component = "".join(w.capitalize() for w in words) + "View"
     path = f"{home}/{feature}/{component}{_web_extension(nodes, home)}"
     return [(path, f"create: {why}; a new screen under `{home}/`, which holds the web "

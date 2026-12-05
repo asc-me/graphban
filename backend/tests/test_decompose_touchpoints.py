@@ -154,3 +154,95 @@ def test_passing_mention_reads_the_phrase_not_the_sentence():
     assert not prd_svc._passing_mention(
         "S\nThe `graphban init` command gains a `--json` flag.", "graphban init")
     assert not prd_svc._passing_mention("S\nNothing here.", "graphban init")
+
+
+# ── GRPH-2247: a command beside an existing package is that package's, never a create ──
+
+_BENCH = "fleet/src/gbfleet/bench"
+
+
+def _bench_graph_nodes():
+    return [
+        SimpleNamespace(path="fleet/src/gbfleet/cli.py", kind="file", name="cli.py",
+                        summary="the gbfleet command line"),
+        SimpleNamespace(path="fleet/src/gbfleet/spawn.py", kind="file", name="spawn.py",
+                        summary="spawns fleet children"),
+        SimpleNamespace(path=f"{_BENCH}/__init__.py", kind="file", name="__init__.py",
+                        summary="the bench package"),
+        SimpleNamespace(path=f"{_BENCH}/run.py", kind="file", name="run.py",
+                        summary="runs one bench task"),
+        SimpleNamespace(path=f"{_BENCH}/compare.py", kind="file", name="compare.py",
+                        summary="compares two bench runs"),
+    ]
+
+
+def test_a_command_beside_an_existing_package_resolves_into_it():
+    nodes = _bench_graph_nodes()
+    placed = prd_svc._resolve_named_things(
+        nodes, "Drain\nRun `gbfleet bench run --task <id>` once per idle tick.")
+    assert [(path, create) for _o, path, _e, create in placed] == [(f"{_BENCH}/run.py", False)]
+    # A subcommand the package holds no module for is the package's own.
+    placed = prd_svc._resolve_named_things(
+        nodes, "Quick\nRun `gbfleet bench quick` on a sample.")
+    assert [(path, create) for _o, path, _e, create in placed] == [
+        (f"{_BENCH}/__init__.py", False)]
+    # The control: with no package, the command is still a create beside its siblings.
+    bare = [n for n in nodes if not n.path.startswith(f"{_BENCH}/")]
+    placed = prd_svc._resolve_named_things(
+        bare, "Drain\nRun `gbfleet bench run --task <id>` once per idle tick.")
+    assert [(path, create) for _o, path, _e, create in placed] == [
+        ("fleet/src/gbfleet/bench.py", True)]
+
+
+def test_a_package_is_never_proposed_beside_an_existing_module():
+    nodes = [SimpleNamespace(path="fleet/src/gbfleet/bench.py", kind="file"),
+             SimpleNamespace(path="fleet/src/gbfleet/cli.py", kind="file")]
+    assert prd_svc._existing_module(nodes, "fleet/src/gbfleet", "bench", "run") == (
+        "fleet/src/gbfleet/bench.py", "module")
+    assert prd_svc._existing_module(nodes, "fleet/src/gbfleet", "quick") is None
+
+
+def test_no_dependency_comes_from_a_create_beside_an_existing_package(client, auth,
+                                                                      monkeypatch):
+    from app.db import SessionLocal
+    from app.services import code_graph
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    body = ("# P113\n\n"
+            "## Drain: one task per idle tick\n"
+            "Run `gbfleet bench run --task <id>` once per idle tick.\n\n"
+            "## Partial baselines\n"
+            "Change `gbfleet bench run --task <id>` to keep a partial baseline.\n\n"
+            "## Quick sample\n"
+            "Run `gbfleet bench quick` on a sample of tasks.\n\n"
+            "## Acceptance\n- the drain runs one task per idle tick\n"
+            "- partial baselines are kept\n- the quick sample runs\n")
+    prd = client.post("/api/prds", json={"title": "P113", "body": body}, headers=auth).json()
+    db = SessionLocal()
+    pid = db.get(prd_svc.Prd, prd["id"]).project_id
+    code_graph.describe_code(db, project_id=pid, nodes=[
+        {"path": n.path, "kind": n.kind, "name": n.name, "summary": n.summary}
+        for n in _bench_graph_nodes()])
+    db.close()
+
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    proposals = dry["proposals"]
+    for p in proposals:
+        assert "fleet/src/gbfleet/bench.py" not in p["touchpoints"], p["touchpoints"]
+        assert not any(e.get("create") for e in p["touchpoint_evidence"]), p
+
+    # No section waits on another through a create nobody proposed: before GRPH-2247,
+    # "Partial baselines" and "Quick sample" each depended on "Drain" for `bench.py`.
+    assert {p["section"]: p["depends_on"] for p in proposals} == {
+        "Drain: one task per idle tick": [], "Partial baselines": [], "Quick sample": []}
+    assert dry["unowned_creates"] == []
+
+
+def test_no_dependency_is_inferred_between_sections_naming_one_package():
+    """The dependency half alone, so a sabotage of the package check fails it on its own."""
+    nodes = _bench_graph_nodes()
+    for text in ("Drain\nRun `gbfleet bench run --task <id>` once per idle tick.",
+                 "Quick\nRun `gbfleet bench quick` on a sample."):
+        creates: dict[str, str] = {}
+        prd_svc._resolve_named_things(nodes, text, creates=creates)
+        assert creates == {}
