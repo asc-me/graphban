@@ -192,12 +192,14 @@ def test_the_model_door_cannot_reach_graphban():
 #: `bench_task_seat` (GRPH-1888) POSTs the fixed BENCH_SEAT_PATH through the checked `_post`;
 #: the run and task go in the body, never the path.
 #: `post_drain_notice` (GRPH-1912) POSTs the fixed DRAIN_NOTICES_PATH through the checked `_post`.
+#: `read_bench_request` (GRPH-2263) is a GET of the fixed BENCH_REQUESTS_PATH, no path
+#: parameter: it reads the open request so a closed bench can say why. It claims nothing.
 NOT_TOOL_CALLS = {"list_tools", "post_attempt", "post_surface", "post_observation", "get_grid",
                  "get_suite", "adopt_suite", "open_bench_run", "post_bench_result",
                  "list_bench_results", "bench_task_seat", "post_drain_notice",
                  "claim_bench_request", "bench_request_heartbeat",
                  "bench_request_progress", "claim_bench_task", "bench_task_heartbeat",
-                 "bench_task_outcome"}
+                 "bench_task_outcome", "read_bench_request"}
 
 
 def test_every_named_helper_goes_through_the_checked_call():
@@ -234,7 +236,8 @@ def test_the_exemptions_from_the_allowlist_are_pinned():
                               "post_bench_result", "list_bench_results", "bench_task_seat",
                               "post_drain_notice", "claim_bench_request",
                               "bench_request_heartbeat", "bench_request_progress",
-                              "claim_bench_task", "bench_task_heartbeat", "bench_task_outcome"}
+                              "claim_bench_task", "bench_task_heartbeat", "bench_task_outcome",
+                              "read_bench_request"}
 
 
 def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():

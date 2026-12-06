@@ -1419,6 +1419,8 @@ def _loop(
             observe.emit("failover", item=seed,
                          detail=f"{prev} exhausted; continuing on {chosen[0]}")
 
+    # GRPH-2263: why the bench is still closed, logged once per distinct reason this run.
+    bench_wait = _BenchWait()
     prune_state: dict = {}
     while True:
         # GRPH-1786. A pass that is still running is not a silence, even when it has
@@ -1643,6 +1645,14 @@ def _loop(
                 raise
             sleep(poll)
             continue
+
+        if line is not None and not prd:
+            # GRPH-2263. Here, before the spawn and busy branches `continue`: a pass that skips
+            # the bench for a child or a build never reaches the tick below.
+            bench_wait.check(
+                planner, rows=rows, live=live, need=need,
+                need_past=lambda n=need: _need_past_refusals(planner, n, prd=prd, line=line,
+                                                             refused=wave.delegate_refused))
 
         if need > 0:
             # Re-read before minting into a cluster that just filled (allocation race).
@@ -2043,8 +2053,11 @@ def _loop(
         wave.merge_pending = []
 
         # GRPH-2090 (GRPH-P108 D2). An idle `--line` drain takes the box's bench request.
-        if (_line_idle_for_bench(line=line, prd=prd, need=need, live=live, rows=rows,
-                                 delegate_refused=wave.delegate_refused)
+        # GRPH-2263: an item the server refuses to delegate is waiting on a person, not work
+        # that can go first. It stays ready, so `need` still counts it; the bench does not.
+        bench_need = _need_past_refusals(planner, need, prd=prd, line=line,
+                                         refused=wave.delegate_refused)
+        if (_line_idle_for_bench(line=line, prd=prd, need=bench_need, live=live, rows=rows)
                 and _bench_request_tick(planner, agent_id=agent_id, line_id=line or "",
                                         matrix=matrix, server=server, api_key=api_key,
                                         repo=repo)):
@@ -2097,15 +2110,104 @@ def _loop(
         sleep(poll)
 
 
-def _line_idle_for_bench(*, line: str | None, prd: str | None, need: int, live, rows,
-                         delegate_refused) -> bool:
+def _line_idle_for_bench(*, line: str | None, prd: str | None, need: int, live,
+                         rows) -> bool:
     """GRPH-P108 D2: maintenance work always goes first (G3).
 
     Only a `--line` drain (never `--prd`), and only when nothing is ready to build (`need`),
-    nothing waits for review (`rows`), no child is live and no delegation was refused.
+    nothing waits for review (`rows`) and no child is live.
+
+    GRPH-2263: a refused delegation is not a clause here. The caller takes items the server
+    refuses out of `need` (`_need_past_refusals`): a refusal repeats identically on every
+    cycle until a person edits the item or acknowledges reach, and holding the bench on it
+    starved a queued request for hours.
     """
-    return (line is not None and not prd and need <= 0 and not live and not rows
-            and not delegate_refused)
+    return line is not None and not prd and need <= 0 and not live and not rows
+
+
+def _need_past_refusals(planner: Graphban, need: int, *, prd: str | None, line: str | None,
+                        refused) -> int:
+    """`need` without the free clusters whose every item the server refused to delegate.
+
+    GRPH-2263. `_wanted_workers` counts a refused item's cluster on every pass, because the
+    item stays ready. A cluster holding anything else is still counted: in doubt, the line
+    goes first. An unreadable divvy leaves `need` as it was.
+    """
+    ids = {str(row.get("item")) for row in refused or () if isinstance(row, dict)}
+    if need <= 0 or not ids:
+        return need
+    try:
+        free, _blocked = _free_and_blocked(_clusters(planner, prd, line))
+    except (ToolFailed, NotPermitted, ServerUnreachable):
+        return need
+    buildable = 0
+    for cluster in free:
+        items = {i for i in (cluster.get("items") or []) if isinstance(i, str) and i}
+        if not items or not items <= ids:
+            buildable += 1
+    return min(need, buildable)
+
+
+def _bench_wait_reason(*, need: int, live, rows) -> str | None:
+    """Why a `--line` drain keeps the bench closed this pass, or None when it does not.
+
+    GRPH-2263. `need` is the count past refusals (`_need_past_refusals`)."""
+    if rows:
+        return "review row"
+    if need > 0:
+        return "ready work"
+    if live:
+        return "live child"
+    return None
+
+
+#: How long one read of the box's bench request stands for the `bench_waiting` log (GRPH-2263).
+BENCH_READ_SECONDS = 60.0
+
+
+class _BenchWait:
+    """One `bench_waiting` event per distinct reason, and only while a request is open.
+
+    GRPH-2263. The request panel said "waiting for an idle drain" and the drain log never
+    said what it was waiting on. A read of the request is throttled to one per
+    `BENCH_READ_SECONDS`: the drain polls every second.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self.logged: set[str] = set()
+        self.clock = clock
+        self.read_at: float | None = None
+        self.request: dict | None = None
+
+    def _open_request(self, planner: Graphban) -> dict | None:
+        now = self.clock()
+        if self.read_at is None or now - self.read_at >= BENCH_READ_SECONDS:
+            self.read_at = now
+            try:
+                self.request = planner.read_bench_request(planner.project_id)
+            except (ObservationRefused, NotPermitted, AttributeError):
+                self.request = None
+        req = self.request
+        return req if req and req.get("status") in ("queued", "running") else None
+
+    def check(self, planner: Graphban, *, rows, live, need: int,
+              need_past: Callable[[], int]) -> None:
+        """Log why this pass keeps the bench closed. `need_past` is read only when it decides."""
+        if not rows and need > 0 and "ready work" not in self.logged:
+            need = need_past()
+        reason = _bench_wait_reason(need=need, live=live, rows=rows)
+        if reason is not None:
+            self.note(planner, reason)
+
+    def note(self, planner: Graphban, reason: str) -> None:
+        if reason in self.logged:
+            return
+        req = self._open_request(planner)
+        if req is None:
+            return
+        self.logged.add(reason)
+        observe.emit("bench_waiting",
+                     detail=f"bench request {req.get('id') or '?'} waits on this line: {reason}")
 
 
 #: Claim refusals already logged by this process (GRPH-2227). A refusal that cannot clear
