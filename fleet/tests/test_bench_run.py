@@ -1025,3 +1025,21 @@ def test_a_full_plan_never_posts_quick(repo):
     R.run_plan(plan, repo=repo, client=full, open_scratch=lambda run: None, start=None,
                cut=None, limits=SimpleNamespace(child_wall_clock=60.0))
     assert "quick" not in full.posted
+
+
+def test_turns_and_window_reach_the_adapter_as_its_tuning(repo, monkeypatch, capsys):
+    """GRPH-2265: gbagent refuses to guess --turns/--window, so `bench run` must pass them on."""
+    from gbfleet.adapters import AdapterError, Tuning
+
+    asked: list = []
+
+    def factory(*a, **k):
+        asked.append(a)
+        raise AdapterError("stop here")
+
+    patch_cli(monkeypatch, [row(repo)], [])
+    monkeypatch.setattr(cli, "make_adapter_factory", factory)
+    assert run_cli("--suite", "repo", "--adapter", "gbagent:qwen3-coder:30b",
+                   "--turns", "40", "--window", "65536") == 2
+    assert asked and asked[0][3] == Tuning(turns="40", window="65536")
+    assert "stop here" in capsys.readouterr().err

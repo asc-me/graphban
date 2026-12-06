@@ -660,6 +660,10 @@ def build_parser() -> argparse.ArgumentParser:
     bench_run.add_argument("--server", required=True, help="Graphban base URL")
     bench_run.add_argument("--project", required=True, help="project id")
     bench_run.add_argument("--binary", default=None, help="path to the vendor binary")
+    bench_run.add_argument("--turns", default="",
+                           help="gbagent: the turn budget, passed as the adapter's tuning")
+    bench_run.add_argument("--window", default="",
+                           help="gbagent: the model's context window in tokens (adapter tuning)")
     bench_run.add_argument("--workspace", default=None, help="where worktrees go")
     bench_run.add_argument("--child-wall-clock", type=float, default=3600.0)
     bench_run.add_argument("--registration-window", type=float, default=None)
@@ -1970,7 +1974,10 @@ def _bench_run(args: argparse.Namespace) -> int:
         print("nothing to run")
         return 0
     try:
-        factory = make_adapter_factory(vendor, args.binary, model)
+        # GRPH-2265: gbagent refuses to guess --turns/--window; a bench run passes them on.
+        tuning = Tuning(turns=str(getattr(args, "turns", "") or ""),
+                        window=str(getattr(args, "window", "") or ""))
+        factory = make_adapter_factory(vendor, args.binary, model, tuning)
     except AdapterError as exc:
         print(f"gbfleet bench run: {exc}", file=sys.stderr)
         return 2
