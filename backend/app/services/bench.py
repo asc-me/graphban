@@ -535,7 +535,7 @@ def _task_view(r) -> dict:
             "description": r.description, "acceptance": r.acceptance or [],
             "touchpoints": r.touchpoints or [], "capabilities": r.capabilities or [],
             "size_band": r.size_band, "check": r.check, "reference": r.reference,
-            "expect": r.expect, "ref": r.ref}
+            "expect": r.expect, "ref": r.ref, "quick": bool(r.quick)}
 
 
 def get_suite(db: Session, project_id: str) -> dict:
@@ -601,7 +601,35 @@ def _validate_task(t) -> dict:
     if kind == "build" and check is None:
         raise AttemptRefused(f"{where}check is required for a build task", status=422)
     out["check"] = check
+    quick = t.get("quick", False)
+    if not isinstance(quick, bool):
+        raise AttemptRefused(f"{where}quick must be true or false", status=422)
+    out["quick"] = quick
     return out
+
+
+def _check_quick_sample(db: Session, project_id: str, *, drop: set[str],
+                        add: list[dict]) -> None:
+    """Refuse a change whose resulting suite has quick rows missing a leaf its full rows cover.
+
+    By leaf id, not by count (GRPH-P113 Quick sample): a leaf whose only rows are not quick is
+    a missing leaf, however many quick rows the suite has. Checked on the suite as it would
+    stand (current rows minus `drop`, plus `add`) before anything is written or bumped.
+    """
+    from app.models import BenchSuiteTask
+
+    rows = [(r.capabilities or [], bool(r.quick)) for r in db.scalars(
+        select(BenchSuiteTask).where(BenchSuiteTask.project_id == project_id)).all()
+        if r.task_id not in drop]
+    rows += [(t["capabilities"], t["quick"]) for t in add]
+    covered = {c for caps, _ in rows for c in caps}
+    quick = {c for caps, q in rows if q for c in caps}
+    missing = sorted(covered - quick)
+    if missing:
+        raise AttemptRefused(
+            f"quick sample misses leaf {missing[0]}: no task marked quick = true covers it"
+            + (f" (also {', '.join(missing[1:])})" if len(missing) > 1 else ""),
+            status=422)
 
 
 def _bump(db: Session, project_id: str, expected: int) -> int:
@@ -636,6 +664,7 @@ def adopt_tasks(db: Session, *, project_id: str, body: dict) -> dict:
     ids = [t["task_id"] for t in tasks]
     if len(set(ids)) != len(ids):
         raise AttemptRefused("a task id appears twice", status=422)
+    _check_quick_sample(db, project_id, drop=set(ids), add=tasks)
     _bump(db, project_id, expected)
     for t in tasks:
         existing = db.scalar(select(BenchSuiteTask).where(
@@ -662,6 +691,7 @@ def remove_tasks(db: Session, *, project_id: str, body: dict) -> dict:
     missing = sorted(set(ids) - {r.task_id for r in rows})
     if missing:
         raise AttemptRefused(f"task {missing[0]!r} is not in the suite", status=404)
+    _check_quick_sample(db, project_id, drop=set(ids), add=[])
     _bump(db, project_id, expected)
     for r in rows:
         db.delete(r)

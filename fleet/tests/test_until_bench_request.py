@@ -487,6 +487,25 @@ def test_a_quick_request_plans_exactly_the_templates_quick_tasks_and_every_leaf(
     assert covered == {c for t in tpl.tasks for c in t.capabilities}
 
 
+class QuickRepoBox(FakeBox):
+    """A repo suite with one quick row: a quick request plans it, a full one plans both."""
+
+    def get_suite(self, project_id):
+        return {"tasks": [{"id": "r1", "quick": True}, {"id": "r2", "quick": False}]}
+
+
+def test_a_quick_request_plans_the_templates_quick_tasks_then_the_repo_suites_quick_rows(
+        monkeypatch):
+    """GRPH-2256. Sabotage: drop the `quick` filter on repo rows and r2 is planned too; drop
+    the repo rows from a quick request and r1 is missing."""
+    tpl = _real_template(monkeypatch)
+    quick = [t.id for t in tpl.tasks if t.quick]
+    for ids in _planned(QuickRepoBox(_queued()), "quick").values():
+        assert ids == quick + ["r1"]
+    for ids in _planned(QuickRepoBox(_queued()), "all").values():
+        assert ids == [t.id for t in tpl.tasks] + ["r1", "r2"]
+
+
 def test_a_full_request_plans_every_template_task_then_the_repo_suite(monkeypatch):
     tpl = _real_template(monkeypatch)
     full = [t.id for t in tpl.tasks] + ["t1", "t2"]

@@ -99,3 +99,14 @@ def test_a_quick_task_runs_bench_run_with_quick_and_a_full_one_without():
     run("claude", "sonnet", "t1", lambda: None, quick=True)
     run("claude", "sonnet", "t2", lambda: None)
     assert "--quick" in argvs[0] and "--quick" not in argvs[1]
+
+
+def test_a_repo_row_adopted_quick_is_a_quick_task_and_any_other_row_is_not():
+    """`bench run --quick` keeps only quick tasks, so a repo row must carry its marker through
+    (GRPH-2256). Sabotage: drop `quick=` from `task_from_row` and the first assert fails."""
+    from gbfleet.bench import run as run_mod
+
+    row = {"id": "r1", "kind": "build", "base_sha": "abc", "check": {"command": "pytest"}}
+    assert run_mod.task_from_row({**row, "quick": True}).quick is True
+    assert run_mod.task_from_row({**row, "quick": False}).quick is False
+    assert run_mod.task_from_row(row).quick is False

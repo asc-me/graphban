@@ -652,7 +652,8 @@ def build_parser() -> argparse.ArgumentParser:
                            help="run only this task id of the suite (a bench request's unit of work)")
     bench_run.add_argument("--quick", action="store_true",
                            help="plan only the suite's fixed quick sample and post it as a quick "
-                                "baseline (GRPH-P113); repo-suite tasks carry no quick marker yet")
+                                "baseline (GRPH-P113): template tasks marked quick = true and "
+                                "repo-suite rows adopted with quick: true")
     bench_run.add_argument("--dry-run", action="store_true",
                            help="list tasks, adapter, model and estimated spend; spawn nothing")
     bench_run.add_argument("--repo", default=".", help="the git repository (default: here)")

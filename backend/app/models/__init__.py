@@ -3622,6 +3622,8 @@ class BenchSuiteTask(Base):
     reference: Mapped[str] = mapped_column(Text, default="")
     expect: Mapped[str] = mapped_column(String(16), default="")
     ref: Mapped[str] = mapped_column(String(128), default="")
+    #: In the suite's fixed quick sample (GRPH-P113): a quick request plans only these rows.
+    quick: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     adopted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

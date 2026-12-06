@@ -54,16 +54,16 @@ QUICK = "quick"
 def suite_task_ids(client, project_id: str, *, quick: bool = False) -> list[str]:
     """The task ids `bench run --suite all` would plan: template tasks, then repo-suite tasks.
 
-    Quick plans only the template's fixed quick list (`quick = true` in suite.toml); the repo
-    suite has no quick marker yet, so it adds nothing to a quick request.
+    Quick plans only each suite's fixed quick list: the template's `quick = true` tasks in
+    suite.toml, then the repo suite's rows adopted with `quick: true`.
     """
     from . import run as run_mod
 
     tpl = run_mod.template_suite()
     ids = [t.id for t in (tpl.tasks if tpl else ()) if t.quick or not quick]
-    if not quick:
-        ids += [str(r.get("id") or r.get("task_id"))
-                for r in client.get_suite(project_id).get("tasks") or []]
+    ids += [str(r.get("id") or r.get("task_id"))
+            for r in client.get_suite(project_id).get("tasks") or []
+            if r.get("quick") is True or not quick]
     return ids
 
 
