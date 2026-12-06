@@ -2101,7 +2101,7 @@ _BENCH_REFUSALS_LOGGED: set[str] = set()
 def _bench_request_tick(planner: Graphban, *, agent_id: str, matrix, server: str,
                         api_key: str, repo: Path, line_id: str = "", available=None,
                         run_pair=None) -> bool:
-    """Claim and run the project's open bench request, if there is one (GRPH-2090).
+    """Claim and run one task of the project's open bench request, if there is one (GRPH-2090, 2248).
 
     True when a request was claimed and worked, so the caller does not count the tick as empty.
     A 409 (another drain holds it), a refusal or an unreachable box is False: the drain carries
@@ -2109,26 +2109,7 @@ def _bench_request_tick(planner: Graphban, *, agent_id: str, matrix, server: str
     """
     from .bench import request as request_mod
 
-    try:
-        req = planner.claim_bench_request(agent_id, line_id=line_id,
-                                          lease_seconds=request_mod.LEASE_SECONDS)
-    except (ObservationRefused, NotPermitted) as exc:
-        detail = f"not claimed: {exc}"[:200]
-        if detail not in _BENCH_REFUSALS_LOGGED:
-            _BENCH_REFUSALS_LOGGED.add(detail)
-            observe.emit("bench-request", detail=detail)
-        return False
-    if not req:
-        return False
-    rid = str(req["id"])
     mat = matrix if matrix is not None else matrix_mod.load()
-
-    def beat() -> None:
-        try:
-            planner.bench_request_heartbeat(rid, agent_id, lease_seconds=request_mod.LEASE_SECONDS)
-        except ObservationRefused as exc:
-            observe.emit("bench-request", detail=f"heartbeat refused: {exc}"[:200])
-
     if available is None:
         from .adapters import resolve as resolve_adapter
 
@@ -2139,17 +2120,29 @@ def _bench_request_tick(planner: Graphban, *, agent_id: str, matrix, server: str
                 return str(exc)
             return None
     if run_pair is None:
-        run_pair = request_mod.make_pair_runner(
+        run_pair = request_mod.make_task_runner(
             server=server, project=planner.project_id, api_key=api_key, repo=str(repo),
-            list_results=lambda: planner.list_bench_results(planner.project_id),
-            heartbeat=beat)
+            list_results=lambda: planner.list_bench_results(planner.project_id))
+
+    def beat(rid: str, vendor: str, model: str, task_id: str) -> None:
+        try:
+            planner.bench_task_heartbeat(rid, agent_id, vendor, model, task_id,
+                                         lease_seconds=request_mod.LEASE_SECONDS)
+        except ObservationRefused as exc:
+            observe.emit("bench-request", detail=f"heartbeat refused: {exc}"[:200])
+
     try:
-        request_mod.run_request(req, agent_id=agent_id, client=planner, matrix=mat,
-                                available=available, run_pair=run_pair, heartbeat=beat)
-    except ObservationRefused as exc:
-        # The lease lapses and the request returns to `queued`; settled pairs are kept (D2).
-        observe.emit("bench-request", detail=f"stopped: {exc}"[:200])
-    return True
+        # One task per tick: the line gets its turn back before the next bench child (G1).
+        return request_mod.run_next_task(
+            agent_id=agent_id, client=planner, matrix=mat, line_id=line_id,
+            available=available, run_task=run_pair, heartbeat=beat,
+            task_ids=lambda: request_mod.suite_task_ids(planner, planner.project_id))
+    except (ObservationRefused, NotPermitted) as exc:
+        detail = f"not run: {exc}"[:200]
+        if detail not in _BENCH_REFUSALS_LOGGED:
+            _BENCH_REFUSALS_LOGGED.add(detail)
+            observe.emit("bench-request", detail=detail)
+        return False
 
 
 def _merge_pending(merger, wave: Wave) -> list[str]:

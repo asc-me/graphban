@@ -10,6 +10,7 @@ Two writes an agent key makes:
 """
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timezone
 
@@ -611,6 +612,8 @@ PAIR_STATES = ("pending", "running") + PAIR_SETTLED
 DEFAULT_LEASE_SECONDS = 300
 MAX_LEASE_SECONDS = 3600
 MAX_PAIRS = 200
+MAX_TASKS = 500
+TASK_SETTLED = ("done", "skipped")
 
 
 def _now() -> datetime:
@@ -638,21 +641,105 @@ def request_dict(req) -> dict:
             "finished_at": req.finished_at.isoformat() if req.finished_at else None}
 
 
+def _task_lapsed(t: dict, now) -> bool:
+    exp = _aware(datetime.fromisoformat(t["lease_expires_at"])) if t.get("lease_expires_at") else None
+    return t.get("state") == "running" and (exp is None or exp <= now)
+
+
+def _has_tasks(req) -> bool:
+    return any(p.get("tasks") for p in req.pairs or [])
+
+
+def _needs_lapse(req, now) -> bool:
+    """Pure: would `_lapse_one` change this running request? Read without a lock."""
+    if req.status != "running":
+        return False
+    if _has_tasks(req):
+        return any(_task_lapsed(t, now) for p in req.pairs or [] for t in p.get("tasks") or [])
+    exp = _aware(req.lease_expires_at)
+    return exp is None or exp <= now
+
+
+def _lapse_one(req, now) -> None:
+    """Lapse one request in place. The caller holds its row lock (GRPH-2248).
+
+    A task whose own lease has passed goes back to the request's pool, `pending`. The holder
+    is remembered as `last_holder`: its late outcome is accepted only while no other drain has
+    claimed the task. Task leases, not the request's, govern a request that has tasks. A
+    request without tasks lapses as a whole and the pair that was mid-run runs again.
+    """
+    if req.status != "running":
+        return
+    if _has_tasks(req):
+        if not any(_task_lapsed(t, now) for p in req.pairs or [] for t in p.get("tasks") or []):
+            return
+        pairs = []
+        for p in req.pairs or []:
+            tasks = p.get("tasks")
+            if not tasks:
+                pairs.append(p)
+                continue
+            out = [({**t, "state": "pending", "last_holder": t.get("claimed_by"),
+                     "claimed_by": None, "lease_expires_at": None}
+                    if _task_lapsed(t, now) else t) for t in tasks]
+            pairs.append(_settle_pair({**p, "tasks": out}))
+        req.pairs = pairs
+        if not any(t.get("state") == "running" for p in pairs for t in p.get("tasks") or []):
+            req.status = "queued"
+            req.claimed_by = None
+            req.lease_expires_at = None
+        return
+    exp = _aware(req.lease_expires_at)
+    if exp is None or exp <= now:
+        req.status = "queued"
+        req.claimed_by = None
+        req.lease_expires_at = None
+        req.pairs = [({**p, "state": "pending"} if p.get("state") == "running" else p)
+                     for p in (req.pairs or [])]
+
+
+def _settle_pair(p: dict) -> dict:
+    """A pair with tasks takes its state from them: skipped, done, running or pending."""
+    tasks = p.get("tasks") or []
+    if not tasks:
+        return p
+    states = {t["state"] for t in tasks}
+    if states == {"skipped"}:
+        state = "skipped"
+    elif states <= {"done", "skipped"}:
+        state = "done"
+    elif "running" in states:
+        state = "running"
+    else:
+        state = "pending"
+    return {**p, "state": state}
+
+
+def _locked(db: Session, q):
+    """Run `q` FOR UPDATE and re-read the row even when the session already holds it.
+
+    Without `populate_existing` the identity map hands back the object as it was first loaded,
+    and a write built on it would overwrite whatever another drain committed meanwhile.
+    """
+    return db.scalar(q.with_for_update().execution_options(populate_existing=True))
+
+
 def _lapse(db: Session, project_id: str) -> None:
-    """A running request whose lease has passed goes back to `queued`; settled pairs stay."""
+    """A running request whose lease has passed goes back to `queued`; settled pairs stay.
+
+    The scan reads without a lock; a request that has something to lapse is re-read under its
+    row lock first, so the write never rests on a stale `pairs` (GRPH-2248).
+    """
     from app.models import BenchRequest
 
     now = _now()
     for req in db.scalars(select(BenchRequest).where(
             BenchRequest.project_id == project_id, BenchRequest.status == "running")).all():
-        exp = _aware(req.lease_expires_at)
-        if exp is None or exp <= now:
-            req.status = "queued"
-            req.claimed_by = None
-            req.lease_expires_at = None
-            # The pair that was mid-run was not finished: it runs again.
-            req.pairs = [({**p, "state": "pending"} if p.get("state") == "running" else p)
-                         for p in (req.pairs or [])]
+        if not _needs_lapse(req, now):
+            continue
+        locked = _locked(db, select(BenchRequest).where(BenchRequest.id == req.id))
+        if locked is not None:
+            _lapse_one(locked, now)
     db.flush()
 
 
@@ -824,13 +911,27 @@ def _pair(raw) -> dict:
     from app.services.fleet import canonical_vendor
 
     out["vendor"] = canonical_vendor(out["vendor"])
+    ids = raw.get("tasks")
+    if ids is not None:
+        if not isinstance(ids, list) or len(ids) > MAX_TASKS:
+            raise AttemptRefused(f"tasks must be a list of at most {MAX_TASKS} task ids", status=422)
+        out["task_ids"] = [str(i["task_id"] if isinstance(i, dict) else i) for i in ids]
     return out
 
 
 def record_progress(db: Session, *, project_id: str, request_id: str, body: dict) -> dict:
     """Upsert pairs by (vendor, model). Done once every pair is settled; `failed` when the drain
     says it could not start at all (`failure`)."""
-    req = _held(db, project_id, request_id, _text(body, "agent_id"))
+    agent_id = _text(body, "agent_id")
+    # Locked: a plan or a skip rewrites `pairs`, and must not wipe a concurrent outcome.
+    req = _open_for_tasks(db, project_id, request_id)
+    has_tasks = _has_tasks(req)
+    if req.status in REQUEST_OPEN and (has_tasks or req.status == "queued") and not (
+            req.status == "running" and req.claimed_by == agent_id):
+        # Task work is shared: any line drain may plan a pair or skip it (GRPH-2248).
+        _line_drain(db, project_id, agent_id, (body.get("line_id") or "").strip() or None)
+    else:
+        req = _held(db, project_id, request_id, agent_id)
     raw = body.get("pairs", [])
     if not isinstance(raw, list) or len(raw) > MAX_PAIRS:
         raise AttemptRefused(f"pairs must be a list of at most {MAX_PAIRS}", status=422)
@@ -838,7 +939,25 @@ def record_progress(db: Session, *, project_id: str, request_id: str, body: dict
     index = {(p["vendor"], p["model"]): i for i, p in enumerate(pairs)}
     for item in raw:
         p = _pair(item)
+        ids = p.pop("task_ids", None)
         key = (p["vendor"], p["model"])
+        prior = pairs[index[key]] if key in index else {}
+        tasks = [dict(t) for t in prior.get("tasks") or []]
+        have = {t["task_id"] for t in tasks}
+        for tid in ids or []:
+            if tid not in have:
+                have.add(tid)
+                tasks.append({"task_id": tid, "state": "pending", "outcome": "", "detail": "",
+                              "claimed_by": None, "lease_expires_at": None, "last_holder": None,
+                              "drain": None, "binary_version": ""})
+        if tasks:
+            if p["state"] == "skipped":
+                # The harness cannot run: every task not already posted is skipped, with the reason.
+                tasks = [t if t["state"] == "done" else
+                         {**t, "state": "skipped", "claimed_by": None, "lease_expires_at": None,
+                          "detail": p["skip_reason"]} for t in tasks]
+            p["tasks"] = tasks
+            p = _settle_pair(p)
         if key in index:
             pairs[index[key]] = p
         else:
@@ -852,8 +971,140 @@ def record_progress(db: Session, *, project_id: str, request_id: str, body: dict
     if isinstance(failure, str) and failure.strip():
         req.status, req.failure, req.finished_at = "failed", failure.strip(), now
         req.claimed_by, req.lease_expires_at = None, None
-    elif pairs and all(p["state"] in PAIR_SETTLED for p in pairs):
+    elif pairs and all(p["state"] in PAIR_SETTLED for p in pairs) and not any(
+            t["state"] not in TASK_SETTLED for p in pairs for t in p.get("tasks") or []):
         req.status, req.finished_at = "done", now
+        req.claimed_by, req.lease_expires_at = None, None
+    db.flush()
+    return request_dict(req)
+
+
+def _open_for_tasks(db: Session, project_id: str, request_id: str | None = None):
+    """The open request, with the row locked and re-read: claims, outcome posts and progress
+    writes are serialised (GRPH-2248). The lock is taken before anything is lapsed, so every
+    write that follows rests on the committed `pairs`."""
+    from app.models import BenchRequest
+
+    q = select(BenchRequest).where(BenchRequest.project_id == project_id)
+    q = (q.where(BenchRequest.id == request_id) if request_id
+         else q.where(BenchRequest.status.in_(REQUEST_OPEN)).order_by(BenchRequest.created_at.desc()))
+    req = _locked(db, q)
+    if req is None:
+        if request_id:
+            raise AttemptRefused("bench request not found", status=404)
+        return None
+    _lapse_one(req, _now())
+    db.flush()
+    return req
+
+
+def _find_task(req, vendor: str, model: str, task_id: str):
+    for pi, p in enumerate(req.pairs or []):
+        if (p["vendor"], p["model"]) == (vendor, model):
+            for ti, t in enumerate(p.get("tasks") or []):
+                if t["task_id"] == task_id:
+                    return pi, ti
+    raise AttemptRefused("no such task on this request", status=404)
+
+
+def _put_task(req, pi: int, ti: int, task: dict) -> None:
+    pairs = [dict(p) for p in req.pairs]
+    tasks = list(pairs[pi]["tasks"])
+    tasks[ti] = task
+    pairs[pi] = _settle_pair({**pairs[pi], "tasks": tasks})
+    req.pairs = pairs
+
+
+def claim_task(db: Session, *, project_id: str, body: dict) -> dict:
+    """Hand the next pending task, across all pairs, to the asking line drain as its own lease.
+
+    A task whose lease lapsed is back in the pool, so whichever drain asks next gets it. The
+    reply names the request, the pair and the task; `claimed: false` when nothing is pending.
+    """
+    from datetime import timedelta
+
+    agent_id = _text(body, "agent_id")
+    line_id = body.get("line_id")
+    if line_id is not None and not isinstance(line_id, str):
+        raise AttemptRefused("line_id must be a string", status=422)
+    _line_drain(db, project_id, agent_id, (line_id or "").strip() or None)
+    lease = _lease(body)
+    req = _open_for_tasks(db, project_id)
+    if req is None:
+        return {"claimed": False, "request": None}
+    now = _now()
+    for pi, p in enumerate(req.pairs or []):
+        for ti, t in enumerate(p.get("tasks") or []):
+            if t["state"] != "pending":
+                continue
+            exp = now + timedelta(seconds=lease)
+            _put_task(req, pi, ti, {**t, "state": "running", "claimed_by": agent_id,
+                                    "lease_expires_at": exp.isoformat(), "last_holder": None})
+            req.status = "running"
+            req.claimed_by = agent_id
+            req.started_at = req.started_at or now
+            req.lease_expires_at = exp
+            db.flush()
+            return {"claimed": True, "request": request_dict(req),
+                    "pair": {"vendor": p["vendor"], "model": p["model"]},
+                    "task": {"task_id": t["task_id"]}}
+    return {"claimed": False, "request": request_dict(req)}
+
+
+def heartbeat_task(db: Session, *, project_id: str, request_id: str, body: dict) -> dict:
+    from datetime import timedelta
+
+    agent_id = _text(body, "agent_id")
+    req = _open_for_tasks(db, project_id, request_id)
+    pi, ti = _find_task(req, canonical_vendor_of(_text(body, "vendor")), _text(body, "model"),
+                        _text(body, "task_id"))
+    t = req.pairs[pi]["tasks"][ti]
+    if t["state"] != "running" or t.get("claimed_by") != agent_id:
+        raise AttemptRefused("this drain does not hold the task", status=409)
+    exp = _now() + timedelta(seconds=_lease(body))
+    _put_task(req, pi, ti, {**t, "lease_expires_at": exp.isoformat()})
+    req.lease_expires_at = exp
+    db.flush()
+    return request_dict(req)
+
+
+def canonical_vendor_of(vendor: str) -> str:
+    from app.services.fleet import canonical_vendor
+
+    return canonical_vendor(vendor)
+
+
+def post_task_outcome(db: Session, *, project_id: str, request_id: str, body: dict) -> dict:
+    """Record one task's outcome. A task never has two.
+
+    Accepted from the holder of the lease, and from the drain whose lease lapsed while no other
+    drain has claimed the task (the task is then done and is not rerun). Once another drain has
+    claimed it, or it already has an outcome, the post is refused with 409.
+    """
+    agent_id = _text(body, "agent_id")
+    outcome = _text(body, "outcome")
+    req = _open_for_tasks(db, project_id, request_id)
+    pi, ti = _find_task(req, canonical_vendor_of(_text(body, "vendor")), _text(body, "model"),
+                        _text(body, "task_id"))
+    t = req.pairs[pi]["tasks"][ti]
+    if t["state"] == "done":
+        raise AttemptRefused("this task already has an outcome", status=409)
+    mine = (t["state"] == "running" and t.get("claimed_by") == agent_id) or (
+        t["state"] == "pending" and t.get("last_holder") == agent_id)
+    if not mine:
+        logging.getLogger(__name__).warning(
+            "bench request %s: late outcome for task %s from %s refused", request_id,
+            t["task_id"], agent_id)
+        raise AttemptRefused("this drain no longer holds the task: another drain has claimed it",
+                             status=409)
+    _put_task(req, pi, ti, {**t, "state": "done", "outcome": outcome,
+                            "detail": str(body.get("detail") or "")[:300],
+                            "claimed_by": None, "lease_expires_at": None, "last_holder": None,
+                            "drain": agent_id,
+                            "binary_version": str(body.get("binary_version") or "")[:32]})
+    if all(p["state"] in PAIR_SETTLED for p in req.pairs) and not any(
+            x["state"] not in TASK_SETTLED for p in req.pairs for x in p.get("tasks") or []):
+        req.status, req.finished_at = "done", _now()
         req.claimed_by, req.lease_expires_at = None, None
     db.flush()
     return request_dict(req)

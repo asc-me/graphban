@@ -648,6 +648,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bench_run.add_argument("--suite", choices=("template", "repo", "all"), required=True)
     bench_run.add_argument("--adapter", required=True, help="vendor[:model]")
+    bench_run.add_argument("--task", default=None,
+                           help="run only this task id of the suite (a bench request's unit of work)")
     bench_run.add_argument("--dry-run", action="store_true",
                            help="list tasks, adapter, model and estimated spend; spawn nothing")
     bench_run.add_argument("--repo", default=".", help="the git repository (default: here)")
@@ -1931,6 +1933,11 @@ def _bench_run(args: argparse.Namespace) -> int:
     _p, policy, _n, _m, _c, _t = read_preferences(client)
     plan = run_mod.build_plan(tasks, adapter=args.adapter, model=model, suite_id=suite_id,
                               suite_version=suite_version, caps=policy.caps, counts=counts)
+    if getattr(args, "task", None):
+        plan.tasks = [p for p in plan.tasks if p.task.id == args.task]
+        if not plan.tasks:
+            print(f"gbfleet bench run: no task {args.task} in the {args.suite} suite", file=sys.stderr)
+            return 2
     for line in plan.describe():
         print(line)
     if args.dry_run:

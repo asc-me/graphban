@@ -185,3 +185,119 @@ def test_a_seatless_worker_naming_the_line_is_refused(client, env, line_key):
         db.commit()
     _create(client, env)
     assert _claim_as(client, env, "a-loose", line_id=line_key).status_code == 403
+
+
+# GRPH-2248. Task-level progress: one claim is one task, not one pair.
+
+def _plan(client, env, rid, pairs):
+    return client.post(_url(env, f"/{rid}/progress"), headers=env["h"],
+                       json={"agent_id": env["seats"]["drain1"], "pairs": pairs})
+
+
+def _claim_task(client, env, who="drain1", **kw):
+    return client.post(_url(env, "/claim-task"), headers=env["h"],
+                       json={"agent_id": env["seats"][who], **kw})
+
+
+def _outcome(client, env, rid, vendor, model, task, who="drain1", outcome="check_green"):
+    return client.post(_url(env, f"/{rid}/outcome"), headers=env["h"], json={
+        "agent_id": env["seats"][who], "vendor": vendor, "model": model, "task_id": task,
+        "outcome": outcome, "binary_version": "1.2.3"})
+
+
+def _lapse_task(rid, vendor, model, task):
+    with SessionLocal() as db:
+        req = db.get(BenchRequest, rid)
+        pairs = [dict(p) for p in req.pairs]
+        for p in pairs:
+            if (p["vendor"], p["model"]) == (vendor, model):
+                p["tasks"] = [({**t, "lease_expires_at": (_now() - timedelta(seconds=5)).isoformat()}
+                               if t["task_id"] == task else t) for t in p["tasks"]]
+        req.pairs = pairs
+        db.commit()
+
+
+def _two_by_three(client, env):
+    rid = _create(client, env).json()["id"]
+    _plan(client, env, rid, [
+        {"vendor": "anthropic", "model": "sonnet", "state": "pending", "tasks": ["a", "b", "c"]},
+        {"vendor": "openai", "model": "gpt", "state": "pending", "tasks": ["d", "e", "f"]}])
+    return rid
+
+
+def test_two_pairs_of_three_tasks_are_six_claims(client, env):
+    _create(client, env)
+    rid = _create(client, env).json()["id"]
+    _plan(client, env, rid, [
+        {"vendor": "anthropic", "model": "sonnet", "state": "pending", "tasks": ["a", "b", "c"]},
+        {"vendor": "openai", "model": "gpt", "state": "pending", "tasks": ["d", "e", "f"]}])
+    seen = []
+    for _ in range(6):
+        got = _claim_task(client, env).json()
+        assert got["claimed"] is True
+        seen.append((got["pair"]["model"], got["task"]["task_id"]))
+        r = _outcome(client, env, rid, got["pair"]["vendor"], got["pair"]["model"],
+                     got["task"]["task_id"])
+        assert r.status_code == 200, r.text
+    assert [t for _m, t in seen] == ["a", "b", "c", "d", "e", "f"]
+    assert _claim_task(client, env).json()["claimed"] is False
+    req = client.get(_url(env), headers=env["auth"]).json()["request"]
+    assert req["status"] == "done"
+    assert all(t["drain"] and t["binary_version"] == "1.2.3" for p in req["pairs"] for t in p["tasks"])
+
+
+def test_a_lost_lease_keeps_the_other_outcomes_and_resumes_at_the_unfinished_task(client, env):
+    rid = _two_by_three(client, env)
+    for _ in range(2):
+        got = _claim_task(client, env).json()
+        _outcome(client, env, rid, got["pair"]["vendor"], got["pair"]["model"], got["task"]["task_id"])
+    lost = _claim_task(client, env).json()
+    assert lost["task"]["task_id"] == "c"
+    _lapse_task(rid, "anthropic", "sonnet", "c")
+    # Another drain asks the box next and gets the lapsed task from the pool.
+    again = _claim_task(client, env, "drain2").json()
+    assert again["task"]["task_id"] == "c"
+    req = client.get(_url(env), headers=env["auth"]).json()["request"]
+    states = {t["task_id"]: t["state"] for p in req["pairs"] for t in p["tasks"]}
+    assert states == {"a": "done", "b": "done", "c": "running", "d": "pending", "e": "pending",
+                      "f": "pending"}
+
+
+def test_a_late_outcome_is_accepted_until_another_drain_claims_the_task(client, env):
+    rid = _two_by_three(client, env)
+    _claim_task(client, env)
+    _lapse_task(rid, "anthropic", "sonnet", "a")
+    r = _outcome(client, env, rid, "anthropic", "sonnet", "a", outcome="check_red")
+    assert r.status_code == 200
+    got = _claim_task(client, env, "drain2").json()
+    assert got["task"]["task_id"] == "b"  # a is done and is not rerun
+    assert _outcome(client, env, rid, "anthropic", "sonnet", "a", outcome="x").status_code == 409
+
+
+def test_a_late_outcome_is_refused_once_another_drain_claimed_the_task(client, env):
+    """Sabotage: accept any late post and the new run's outcome is overwritten."""
+    rid = _two_by_three(client, env)
+    _claim_task(client, env)
+    _lapse_task(rid, "anthropic", "sonnet", "a")
+    assert _claim_task(client, env, "drain2").json()["task"]["task_id"] == "a"
+    assert _outcome(client, env, rid, "anthropic", "sonnet", "a", who="drain1").status_code == 409
+    ok = _outcome(client, env, rid, "anthropic", "sonnet", "a", who="drain2", outcome="check_green")
+    assert ok.status_code == 200
+    req = client.get(_url(env), headers=env["auth"]).json()["request"]
+    task = req["pairs"][0]["tasks"][0]
+    assert task["outcome"] == "check_green" and task["drain"] == env["seats"]["drain2"]
+
+
+def test_a_pair_that_cannot_run_skips_every_task_and_a_red_task_skips_none(client, env):
+    rid = _two_by_three(client, env)
+    _plan(client, env, rid, [{"vendor": "openai", "model": "gpt", "state": "skipped",
+                              "skip_reason": "not signed in"}])
+    got = _claim_task(client, env).json()
+    _outcome(client, env, rid, "anthropic", "sonnet", got["task"]["task_id"], outcome="check_red")
+    nxt = _claim_task(client, env).json()
+    assert nxt["task"]["task_id"] == "b" and nxt["pair"]["model"] == "sonnet"
+    req = client.get(_url(env), headers=env["auth"]).json()["request"]
+    gpt = next(p for p in req["pairs"] if p["model"] == "gpt")
+    assert gpt["state"] == "skipped"
+    assert {(t["state"], t["detail"]) for t in gpt["tasks"]} == {("skipped", "not signed in")}
+    assert [t["state"] for t in req["pairs"][0]["tasks"]] == ["done", "running", "pending"]
