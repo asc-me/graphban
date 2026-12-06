@@ -14,6 +14,8 @@ from gbfleet.bench.suite import Check, Task
 from gbfleet.client import ObservationRefused
 from gbfleet.spawn import LaunchFailed
 
+from conftest import make_stub_binary  # noqa: E402
+
 PYTEST = f"{shlex.quote(sys.executable)} -m pytest -q -p no:cacheprovider"
 OLD_TEST = "def test_old():\n    assert True\n"
 NEW_OLD = "import mod\n\n\ndef test_old():\n    assert mod.ok()\n"
@@ -1043,3 +1045,57 @@ def test_turns_and_window_reach_the_adapter_as_its_tuning(repo, monkeypatch, cap
                    "--turns", "40", "--window", "65536") == 2
     assert asked and asked[0][3] == Tuning(turns="40", window="65536")
     assert "stop here" in capsys.readouterr().err
+
+
+# --- GRPH-2276: a version label longer than the server's 32 characters ----------------------
+
+GROK_VERSION = "grok 1.0.100 (a43f92cc35ed) [stable]"
+
+
+class CappedServer(FakeServer):
+    """Refuses a binary_version over 32 characters, as `/api/bench/*` does (FIELD_MAX)."""
+
+    def _check(self, route, body):
+        if len(body.get("binary_version") or "") > 32:
+            raise ObservationRefused(
+                f"{route}: HTTP 422: {{\"detail\":\"binary_version must be at most 32 characters\"}}")
+
+    def open_bench_run(self, body):
+        self._check("/api/bench/runs", body)
+        return super().open_bench_run(body)
+
+    def post_bench_result(self, body):
+        self._check("/api/bench/results", body)
+        return super().post_bench_result(body)
+
+
+def test_fit_version_keeps_short_labels_and_shortens_long_ones_to_the_release():
+    from gbfleet.adapters import fit_version
+
+    assert fit_version("2.1.3 (Claude Code)") == "2.1.3 (Claude Code)"
+    assert fit_version(GROK_VERSION) == "grok 1.0.100 (a43f92cc35ed)"
+    assert fit_version("x" * 40 + " 9.8.7") == "9.8.7"
+    assert fit_version("y" * 40) == "y" * 32
+    assert fit_version(GROK_VERSION) == fit_version(fit_version(GROK_VERSION))
+
+
+def test_a_version_over_32_characters_posts_and_every_post_carries_the_same_label(
+        repo, tmp_path):
+    # A `.cmd` on Windows: a `#!/bin/sh` stub is WinError 193 there (GRPH-588).
+    binary = make_stub_binary(tmp_path / "grok", GROK_VERSION)
+    factory = cli.make_adapter_factory("grok", str(binary))
+    version = factory.binary_version
+    assert len(version) <= 32 and "1.0.100" in version
+
+    server = CappedServer(["t1"])
+    posted, _ = drive(repo, tmp_path, [task(repo)], server, solve, binary_version=version)
+    assert [o["outcome"] for o in server.posted["outcomes"]] == ["check_green"]
+    # The run's open, its results and the attempts the supervisor stamps (the factory's
+    # version) name one label, so the grid keys line up.
+    assert server.opened["binary_version"] == server.posted["binary_version"] == version
+
+
+def test_the_raw_version_is_fitted_by_the_run_itself(repo, tmp_path):
+    server = CappedServer(["t1"])
+    drive(repo, tmp_path, [task(repo)], server, solve, binary_version=GROK_VERSION)
+    assert server.posted["binary_version"] == "grok 1.0.100 (a43f92cc35ed)"
