@@ -5,15 +5,21 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
-import { PrdListView } from "@/features/prds/PrdListView";
-import type { PublicationFact, PublishDestination, SyncStorageStatus } from "@/lib/api";
-import type { PrdSummary } from "@/lib/types";
+import { SpecsLibraryView } from "@/features/prds/SpecsLibraryView";
+import type { PublicationFact, PublishDestination, SpecLibrary, SyncStorageStatus } from "@/lib/api";
 
 // GRPH-1765: the publication panel on Specs — destination, publishing, credential, last result.
+// The Specs route (App.tsx `prds`) mounts SpecsLibraryView, so that is the screen rendered here.
 
 const now = new Date().toISOString();
-const prd = (id: string, status: PrdSummary["status"]): PrdSummary => ({
-  id, title: `Spec ${id}`, status, version: "v1", linked: [], updated_at: now, closed_at: null,
+const library = (): SpecLibrary => ({
+  prds: [{
+    id: "P-1", title: "Spec P-1", version: "v1", status: "approved", content_hash: "sha256:aaaa",
+    baseline_hash: "sha256:aaaa", baseline_version: "v1", sync_state: "in_sync", conflict: null,
+  }],
+  preamble: null,
+  documents: [],
+  conflict_ids: [],
 });
 
 function destination(over: Partial<PublishDestination> = {}): PublishDestination {
@@ -81,7 +87,7 @@ vi.mock("@/lib/api", () => ({
       { id: "core", name: "Core", accent: "#a78bfa", visibility: "private", description: "", share_global_memory: false, auto_extract: true, mcp_enabled: true, embed_model: "" },
     ]),
     me: vi.fn(async () => ({ name: "Alex Cain" })),
-    prds: vi.fn(async () => [prd("P-1", "approved")]),
+    specLibrary: vi.fn(async () => library()),
     syncStorage: (...a: unknown[]) => syncStorage(...(a as [])),
     setPublishing: (...a: unknown[]) => setPublishing(...(a as [boolean])),
     saveSyncStorage: (...a: unknown[]) => saveSyncStorage(...a),
@@ -97,7 +103,7 @@ function renderList() {
       <MemoryRouter initialEntries={["/prds"]}>
         <ProjectProvider>
           <Routes>
-            <Route path="/prds" element={<PrdListView />} />
+            <Route path="/prds" element={<SpecsLibraryView />} />
           </Routes>
         </ProjectProvider>
       </MemoryRouter>
