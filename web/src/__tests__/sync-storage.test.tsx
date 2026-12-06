@@ -228,7 +228,7 @@ describe("Sync storage panel on Specs (GRPH-1320)", () => {
     });
     renderList();
     expect(await screen.findByTestId("fact-destination")).toHaveTextContent("not reported");
-    expect(screen.getByTestId("fact-destination")).not.toHaveTextContent("Unconfigured");
+    expect(screen.getByTestId("fact-destination")).not.toHaveTextContent("unconfigured");
   });
 
   it("shows the org url and branch and does not offer a save when the caller cannot edit", async () => {
@@ -250,7 +250,7 @@ describe("Sync storage panel on Specs (GRPH-1320)", () => {
     expect(fact).toHaveTextContent("github.com/acme/app");
     expect(fact).toHaveTextContent("policy");
     expect(fact).toHaveTextContent("Previous path, not used: /old/repo");
-    expect(fact).toHaveTextContent("Publishing is off.");
+    expect(screen.getByTestId("fact-publishing")).toHaveTextContent("Publishing is off.");
     expect(fact).toHaveTextContent("Pull unknown: timed out");
     expect(fact).toHaveTextContent("Matches the code remote of core.");
     expect(within(fact).queryByRole("button", { name: "Save destination" })).toBeNull();
@@ -262,7 +262,7 @@ describe("Sync storage panel on Specs (GRPH-1320)", () => {
     }));
     renderList();
     const fact = await screen.findByTestId("fact-destination");
-    expect(fact).toHaveTextContent("Unconfigured");
+    expect(fact).toHaveTextContent("unconfigured");
     await userEvent.type(within(fact).getByRole("textbox", { name: "Destination path" }), "/srv/repo");
     await userEvent.type(within(fact).getByRole("textbox", { name: "Destination branch" }), "policy");
     await userEvent.click(within(fact).getByRole("button", { name: "Save destination" }));
