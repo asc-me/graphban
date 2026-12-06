@@ -1931,6 +1931,8 @@ def _bench_run(args: argparse.Namespace) -> int:
     plan = run_mod.build_plan(tasks, adapter=args.adapter, model=model, suite_id=suite_id,
                               suite_version=suite_version, caps=policy.caps, counts=counts)
     if getattr(args, "task", None):
+        # The suite's task count, not 1: this task's post joins the pair's partial baseline.
+        plan.planned = len(plan.tasks)
         plan.tasks = [p for p in plan.tasks if p.task.id == args.task]
         if not plan.tasks:
             print(f"gbfleet bench run: no task {args.task} in the {args.suite} suite", file=sys.stderr)
