@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
+import subprocess  # nosec B404 — argv lists only, never shell=True
 import tempfile
 from pathlib import Path
 
@@ -410,7 +410,7 @@ def _run(cwd: Path | None, env: dict, *args: str) -> subprocess.CompletedProcess
     cmd = ["git", *flags, *args]
     if cwd is not None:
         cmd = ["git", "-C", str(cwd), *flags, *args]
-    return subprocess.run(
+    return subprocess.run(  # nosec B603 — fixed git argv list, shell stays off
         cmd, env=env, capture_output=True, text=True, errors="replace",
         check=False, timeout=30,
     )
