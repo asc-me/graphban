@@ -68,7 +68,7 @@ def suite_task_ids(client, project_id: str, *, quick: bool = False) -> list[str]
 
 
 def plan_request(request: dict, *, agent_id: str, client, matrix, task_ids: list[str],
-                 available: Callable[[str], str | None]) -> None:
+                 available: Callable[[str], str | None], line_id: str = "") -> None:
     """Put every pair the tier map names on the request with its tasks (D4).
 
     A pair whose harness cannot run here is posted `skipped` with doctor's reason, which skips
@@ -79,17 +79,19 @@ def plan_request(request: dict, *, agent_id: str, client, matrix, task_ids: list
     cells = [(h, _vendor_of(h, matrix), m) for h, m in pairs_of(matrix)]
     if not cells:
         client.bench_request_progress(
-            rid, agent_id, [], failure="the tier map names no harness and model pair to run")
+            rid, agent_id, [], failure="the tier map names no harness and model pair to run",
+            line_id=line_id)
         return
     fresh = [_pair(v, m, "pending", tasks=list(task_ids)) for _h, v, m in cells
              if (v, m) not in known]
     if fresh:
-        client.bench_request_progress(rid, agent_id, fresh)
+        client.bench_request_progress(rid, agent_id, fresh, line_id=line_id)
     for h, v, m in cells:
         reason = available(h)
         if reason and (v, m) not in known:
             client.bench_request_progress(
-                rid, agent_id, [_pair(v, m, "skipped", skip_reason=reason, tasks=list(task_ids))])
+                rid, agent_id, [_pair(v, m, "skipped", skip_reason=reason, tasks=list(task_ids))],
+                line_id=line_id)
 
 
 def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
@@ -111,7 +113,7 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
     if not got.get("claimed") and not (req.get("pairs") or []):
         plan_request(req, agent_id=agent_id, client=client, matrix=matrix,
                      task_ids=task_ids(req.get("suite") == QUICK),
-                     available=available)
+                     available=available, line_id=line_id)
         got = client.claim_bench_task(agent_id, line_id=line_id, lease_seconds=LEASE_SECONDS)
     if not got.get("claimed"):
         return False
@@ -121,11 +123,11 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
     harness = next((h for h, m in pairs_of(matrix) if (_vendor_of(h, matrix), m) == (vendor, model)),
                    None)
     if harness is None:
-        _skip(client, rid, agent_id, vendor, model, STALE_REASON)
+        _skip(client, rid, agent_id, vendor, model, STALE_REASON, line_id=line_id)
         return True
     reason = available(harness)
     if reason:
-        _skip(client, rid, agent_id, vendor, model, reason)
+        _skip(client, rid, agent_id, vendor, model, reason, line_id=line_id)
         return True
 
     def beat() -> None:
@@ -144,8 +146,10 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
     return True
 
 
-def _skip(client, rid: str, agent_id: str, vendor: str, model: str, reason: str) -> None:
-    client.bench_request_progress(rid, agent_id, [_pair(vendor, model, "skipped", skip_reason=reason)])
+def _skip(client, rid: str, agent_id: str, vendor: str, model: str, reason: str, *,
+          line_id: str = "") -> None:
+    client.bench_request_progress(rid, agent_id, [_pair(vendor, model, "skipped", skip_reason=reason)],
+                                  line_id=line_id)
 
 
 def make_task_runner(*, server: str, project: str, api_key: str, repo: str,

@@ -96,7 +96,7 @@ class FakeBox:
         if self.pairs and all(p["state"] in ("done", "skipped") for p in self.pairs):
             self.status = "done"
 
-    def bench_request_progress(self, request_id, agent_id, pairs, *, failure=""):
+    def bench_request_progress(self, request_id, agent_id, pairs, *, failure="", line_id=""):
         index = {(p["vendor"], p["model"]): i for i, p in enumerate(self.pairs)}
         for raw in pairs:
             p = dict(raw)
@@ -404,6 +404,11 @@ def _box_with_the_servers_rule(line="GRPH-L1"):
                     "task": {"task_id": "t1"}})
             return httpx.Response(200, json={"claimed": False, "request": None})
         if request.url.path.endswith("/progress"):
+            # GRPH-2264: `record_progress` runs the same gate on a queued request.
+            if state["status"] == "queued" and body.get("line_id") != line:
+                return httpx.Response(403, json={
+                    "detail": "only a line drain may claim a bench request: name the line "
+                              "this drain drives as line_id"})
             state["status"] = "planned" if body.get("pairs") else state["status"]
         if request.url.path.endswith("/outcome"):
             state["status"] = "done"
@@ -425,6 +430,8 @@ def test_the_claim_body_names_the_line_and_the_server_rule_accepts_it():
     assert claimed is True
     claim = [s for s in sent if s["path"] == "/api/bench/requests/claim-task"]
     assert claim and claim[0]["agent_id"] == "GRPH-A9" and claim[0]["line_id"] == "GRPH-L1"
+    progress = [s for s in sent if s["path"].endswith("/progress")]
+    assert progress and all(s["line_id"] == "GRPH-L1" for s in progress)
     assert any(s["path"].endswith("/outcome") and s["task_id"] == "t1" for s in sent)
     assert state["status"] == "done"
 

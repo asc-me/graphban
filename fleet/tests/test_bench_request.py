@@ -110,3 +110,95 @@ def test_a_repo_row_adopted_quick_is_a_quick_task_and_any_other_row_is_not():
     assert run_mod.task_from_row({**row, "quick": True}).quick is True
     assert run_mod.task_from_row({**row, "quick": False}).quick is False
     assert run_mod.task_from_row(row).quick is False
+
+
+# GRPH-2264. A seatless `until --line` drain passes the server's line gate (`_line_drain`) on
+# a progress post only by naming its line. The box below is the real client over a transport
+# that holds that rule for claim-task AND progress, so the plan post is what is tested.
+
+import json  # noqa: E402
+
+import httpx  # noqa: E402
+
+from gbfleet.client import Graphban, ObservationRefused  # noqa: E402
+
+
+class _Matrix:
+    def __init__(self):
+        class _Row:
+            harness, tier, model, vendor = "claude", "cheap", "sonnet", "anthropic"
+        self.rows = (_Row(),)
+        self.path = None
+
+
+GATE = "only a line drain may claim a bench request: name the line this drain drives as line_id"
+
+
+def _line_gated_box(line="GRPH-L1"):
+    sent: list[dict] = []
+    state = {"status": "queued", "pairs": []}
+
+    def view():
+        return {"id": "R1", "status": state["status"], "suite": "full", "pairs": state["pairs"]}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content or b"{}")
+        path = request.url.path
+        sent.append({"path": path, **body})
+        gated = path.endswith("/claim-task") or (
+            path.endswith("/progress") and state["status"] == "queued")
+        if gated and body.get("line_id") != line:
+            return httpx.Response(403, json={"detail": GATE})
+        if path.endswith("/claim-task"):
+            for p in state["pairs"]:
+                for t in p["tasks"]:
+                    if t["state"] == "pending":
+                        t["state"], state["status"] = "running", "running"
+                        return httpx.Response(200, json={
+                            "claimed": True, "request": view(),
+                            "pair": {"vendor": p["vendor"], "model": p["model"]},
+                            "task": {"task_id": t["task_id"]}})
+            return httpx.Response(200, json={"claimed": False, "request": view()})
+        if path.endswith("/progress"):
+            for p in body.get("pairs") or []:
+                state["pairs"].append({**p, "tasks": [{"task_id": i, "state": "pending"}
+                                                      for i in p.get("tasks") or []]})
+            if state["pairs"]:
+                state["status"] = "planned"
+        return httpx.Response(200, json={})
+
+    client = Graphban("http://graphban.invalid", "gbk_test",
+                      transport=httpx.MockTransport(handler), project_id="P")
+    return client, sent, state
+
+
+def _run(client, line_id, ran):
+    return Q.run_next_task(
+        agent_id="GRPH-A9", client=client, matrix=_Matrix(), line_id=line_id,
+        available=lambda h: None, task_ids=lambda quick: ["t1", "t2"],
+        run_task=lambda h, m, t, beat, quick=False: ran.append(t) or ("check_green", "", "1"))
+
+
+def test_a_line_drain_plans_the_queued_request_then_claims_and_runs_its_first_task():
+    """Sabotage: drop `line_id` from `bench_request_progress`'s body and the plan is the 403."""
+    client, sent, state = _line_gated_box()
+    ran: list[str] = []
+    assert _run(client, "GRPH-L1", ran) is True
+    progress = [s for s in sent if s["path"].endswith("/progress")]
+    assert progress and all(s["line_id"] == "GRPH-L1" for s in progress)
+    assert [p["model"] for p in state["pairs"]] == ["sonnet"]
+    assert ran == ["t1"]
+    assert any(s["path"].endswith("/outcome") and s["task_id"] == "t1" for s in sent)
+
+
+def test_a_drain_with_no_line_is_refused_and_posts_no_outcome_nor_a_plan():
+    client, sent, state = _line_gated_box()
+    ran: list[str] = []
+    try:
+        claimed = _run(client, "", ran)
+    except ObservationRefused as exc:
+        assert "403" in str(exc) or "line drain" in str(exc)
+    else:
+        assert claimed is False
+    assert ran == [] and state["status"] == "queued" and state["pairs"] == []
+    assert not any(s["path"].endswith("/outcome") for s in sent)
