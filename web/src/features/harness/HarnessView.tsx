@@ -343,7 +343,11 @@ function benchHeadline(r: BenchRequest): string {
   if (r.status === "queued") return "Waiting for the line to be idle.";
   if (r.status === "running" && !r.current) {
     // GRPH-2249: bench runs one task per idle tick; between tasks the line has the drain.
-    const since = relTime(r.last_task_at);
+    // GRPH-2257 (P113 client-side drift): a future timestamp or an age under one
+    // minute reads "just now". relTime clamps the future to 0s and renders the
+    // whole sub-minute bucket as "Ns ago", so that bucket is the one to replace.
+    const rel = relTime(r.last_task_at);
+    const since = rel && /^\d+s ago$/.test(rel) ? "just now" : rel;
     return `Waiting for an idle drain${since ? ` — last task posted ${since}` : ""}.`;
   }
   if (r.status === "running") {
