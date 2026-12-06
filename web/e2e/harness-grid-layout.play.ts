@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import { COMPILE } from "./compile-wait";
+import { LAYOUT_ORIGIN } from "./ports";
 
 /**
  * GRPH-1232: at 1280px the harness × function grid scrolls inside its own container and the
@@ -12,7 +13,7 @@ test.describe.configure({ timeout: 180_000 });
 
 test("harness grid scrolls inside its container, not the page, at 1280px", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 1000 });
-  await page.goto("http://127.0.0.1:5198/e2e/layout/?view=harness-grid");
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/layout/?view=harness-grid`);
 
   // Families start collapsed at every width. The leaf strip is what a collapsed column shows.
   // Five columns is the landmark. A harness that never paints them fails here.

@@ -1,13 +1,14 @@
 import { expect, test, type Page } from "@playwright/test";
 
 import { COMPILE } from "./compile-wait";
+import { LAYOUT_ORIGIN } from "./ports";
 
 /**
  * GRPH-1700: the bug pane on the real Triage page, in a real browser (harness:
  * `e2e/triage-bug-line/`). Each state is asserted, then the page is captured to the test's
  * output dir; the copies committed for the PR are in `docs/design/grph-1700/`.
  */
-const HARNESS = "http://127.0.0.1:5198/e2e/triage-bug-line/";
+const HARNESS = `${LAYOUT_ORIGIN}/e2e/triage-bug-line/`;
 
 // The first navigation pays for the Vite compile (GRPH-1812). The cap has to outlast COMPILE.
 test.describe.configure({ timeout: 180_000 });
