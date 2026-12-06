@@ -202,3 +202,85 @@ def test_a_drain_with_no_line_is_refused_and_posts_no_outcome_nor_a_plan():
         assert claimed is False
     assert ran == [] and state["status"] == "queued" and state["pairs"] == []
     assert not any(s["path"].endswith("/outcome") for s in sent)
+
+
+# GRPH-2265. gbagent refuses to run without --turns/--window; a bench task for a gbagent pair
+# must carry them, a pair with none known is skipped at plan time, and a refused run records
+# its stderr rather than the plan's last stdout line.
+
+from gbfleet.adapters import Tuning  # noqa: E402
+
+
+def test_a_gbagent_pair_with_tuning_runs_bench_run_with_turns_and_window():
+    """Sabotage: drop `--turns`/`--window` from the runner's argv and this fails."""
+    store, argvs = Store(), []
+    run = Q.make_task_runner(server="http://x", project="p", api_key="k", repo=".",
+                             list_results=store.list,
+                             popen=fake_popen(store, {"t1": "check_green"}, argvs=argvs),
+                             sleep=lambda s: None,
+                             tuning_for=lambda h: Tuning(turns="40", window="65536"))
+    run("gbagent", "sonnet", "t1", lambda: None)
+    argv = argvs[0]
+    assert argv[argv.index("--turns") + 1] == "40"
+    assert argv[argv.index("--window") + 1] == "65536"
+
+
+def test_a_pair_without_tuning_passes_no_tuning_flags():
+    store, argvs = Store(), []
+    run = runner(store, {"t1": "check_green"}, argvs=argvs)
+    run("claude", "sonnet", "t1", lambda: None)
+    assert "--turns" not in argvs[0] and "--window" not in argvs[0]
+
+
+class _GbagentMatrix:
+    def __init__(self):
+        class _Row:
+            harness, tier, model, vendor = "gbagent", "cheap", "qwen3-coder:30b", "gbagent"
+        self.rows = (_Row(),)
+        self.path = None
+
+
+class _PlanClient:
+    def __init__(self):
+        self.posts: list[list[dict]] = []
+
+    def bench_request_progress(self, rid, agent_id, pairs, failure=None, line_id=""):
+        self.posts.append(pairs)
+
+
+def test_a_gbagent_pair_with_no_tuning_is_planned_skipped_with_the_refusal():
+    client = _PlanClient()
+    Q.plan_request({"id": "R1", "pairs": []}, agent_id="A", client=client,
+                   matrix=_GbagentMatrix(), task_ids=["t1"], available=lambda h: None)
+    skipped = [p for post in client.posts for p in post if p["state"] == "skipped"]
+    assert len(skipped) == 1
+    assert "--turns" in skipped[0]["skip_reason"] and "--window" in skipped[0]["skip_reason"]
+
+
+def test_a_gbagent_pair_with_tuning_is_planned_pending_not_skipped():
+    client = _PlanClient()
+    Q.plan_request({"id": "R1", "pairs": []}, agent_id="A", client=client,
+                   matrix=_GbagentMatrix(), task_ids=["t1"], available=lambda h: None,
+                   tuning_for=lambda h: Tuning(turns="40", window="65536"))
+    states = [p["state"] for post in client.posts for p in post]
+    assert states == ["pending"]
+
+
+def test_a_refused_run_records_its_stderr_not_the_plan_line():
+    """Sabotage: merge stderr into stdout and keep the last line, and this fails."""
+    store = Store()
+
+    class Refused:
+        def __init__(self, argv, stdout=None, stderr=None, **kw):
+            stderr.write("gbfleet bench run: gbagent needs --turns and --window\n")
+            stdout.write("estimated spend ~60000 tokens over 1 task(s)\n")
+            self.returncode = 2
+
+        def poll(self):
+            return self.returncode
+
+    run = Q.make_task_runner(server="http://x", project="p", api_key="k", repo=".",
+                             list_results=store.list, popen=Refused, sleep=lambda s: None)
+    outcome, detail, _v = run("gbagent", "sonnet", "t1", lambda: None)
+    assert outcome == "harness_error"
+    assert detail == "bench run exited 2: gbfleet bench run: gbagent needs --turns and --window"
