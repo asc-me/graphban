@@ -7513,6 +7513,144 @@ def _piece_given(piece_text: str, given: list[str]) -> list[str]:
     return [t for t in given if _text_names_path(piece_text, t)]
 
 
+#: A piece's own file list: `Files: a.py, b/`, bold or bulleted too (GRPH-2268).
+_FILES_LINE = re.compile(
+    r"^(?:[-*+]\s+)?(?:\*\*|__)?Files(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.+)$", re.IGNORECASE)
+#: A path token: a directory (`a/b/`), a nested file, or a bare filename with an extension.
+_FILES_PATH = re.compile(r"^(?:[\w.\-]+/)+[\w.\-]*$|^[\w\-][\w.\-]*\.\w+$")
+
+
+def piece_files(text: str) -> list[str]:
+    """The paths a piece's `Files:` line names, in the order it names them (GRPH-2268).
+
+    Each comma- or semicolon-separated entry contributes its first word when that word is
+    a path: "cli/src/gban/cli.py (cmd_fleet)" is `cli/src/gban/cli.py`, and
+    "fleet/src/gbfleet/service.py only if the reload rewrite needs it" is that file. A
+    directory keeps its trailing `/`, which the PR gate reads as everything under it.
+    Text inside a code fence is not a `Files:` line.
+    """
+    out: list[str] = []
+    in_fence = False
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        m = None if in_fence else _FILES_LINE.match(stripped)
+        if not m:
+            continue
+        for entry in re.split(r"[,;]", m.group(1)):
+            words = entry.strip().split()
+            if not words:
+                continue
+            word = words[0].strip("`*_\"'()").rstrip(".:")
+            if word and _FILES_PATH.match(word) and word not in out:
+                out.append(word)
+    return out
+
+
+#: A sentence boundary inside one acceptance clause: end punctuation, then a capital, a
+#: code span or a flag. "e.g. foo" and "0.6" do not split.
+_CLAUSE_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z`$\"'(<\[*_-])")
+#: Pronouns and pointers: they say a sentence continues the last, not what it is about.
+_DUP_STOP = frozenset({"it", "its", "they", "them", "that", "this", "these", "those",
+                       "there"})
+#: How much of a sentence an inline clause has to restate to be the same requirement. Three
+#: quarters, read off the real P114: every sentence of its `## Acceptance` that restates a
+#: piece's inline clause covers 0.75 or more of it; the best wrong-piece match is 0.70,
+#: and only for a sentence whose right piece covers all of it.
+_DUP_COVER = 0.75
+
+
+def clause_sentences(clause: str) -> list[str]:
+    return [s.strip() for s in _CLAUSE_SENTENCE.split(clause or "") if s.strip()]
+
+
+def _dup_words(text: str) -> set[str]:
+    """Content words with tense folded too, so "uses"/"used" and "names"/"named" agree."""
+    out: set[str] = set()
+    for word in _content_tokens(text):
+        if word in _DUP_STOP:
+            continue
+        for suffix in ("ing", "ed", "es", "s", "e"):
+            if word.endswith(suffix) and len(word) - len(suffix) >= 2:
+                word = word[:-len(suffix)]
+                break
+        out.add(word)
+    return out
+
+
+def _inline_owner(sentence: str, inline: list[tuple[str, str]]) -> str | None:
+    """The piece whose own inline clause restates `sentence`, or None (GRPH-2268)."""
+    want = _dup_words(sentence)
+    if not want:
+        return None
+    best, owner = 0.0, None
+    for heading, clause in inline:
+        cover = len(want & _dup_words(clause)) / len(want)
+        if cover > best:
+            best, owner = cover, heading
+    return owner if best >= _DUP_COVER else None
+
+
+def route_level_by_inline(
+    clauses: list[str], pieces: list[tuple[str, str]], inline: list[tuple[str, str]],
+) -> tuple[list[str], dict[str, list[str]], list[str], list[str]]:
+    """Section-level clauses read against the pieces' own `Acceptance:` lists (GRPH-2268).
+
+    Returns `(whole, split, duplicates, unassigned)`:
+
+    - `whole`: clauses no inline clause restates any sentence of. They are placed as
+      before, by `place_level_clauses`.
+    - `duplicates`: clauses every sentence of which an inline clause already says. The
+      piece lists it; adding the `## Acceptance` copy too doubled P114's acceptance.
+    - `split`: per piece heading, the sentences of a partly restated clause that no
+      inline clause says, each on the piece its text places it on. A sentence that
+      places nowhere follows the sentence before it ("A test greps for it.").
+    - `unassigned`: a partly restated clause one of whose new sentences places on no
+      piece. Routing it whole to one piece is what put P114's three-sabotage clause on
+      the setup-grant piece, whose files reach none of the other two.
+    """
+    titles = [heading for heading, _body in pieces]
+    bodies = dict(pieces)
+    whole: list[str] = []
+    split: dict[str, list[tuple[str, str]]] = {}
+    duplicates: list[str] = []
+    unassigned: list[str] = []
+    for clause in clauses:
+        sentences = clause_sentences(clause)
+        restated = [_inline_owner(s, inline) for s in sentences]
+        if not any(restated):
+            whole.append(clause)
+            continue
+        if all(restated):
+            duplicates.append(clause)
+            continue
+        placed: list[tuple[str, str]] = []
+        previous: str | None = None
+        lost = False
+        for sentence, owner in zip(sentences, restated):
+            if owner is not None:
+                previous = owner
+                continue
+            here = _body_cover(sentence, titles, bodies) or previous
+            if here is None:
+                lost = True
+                break
+            placed.append((here, sentence))
+            previous = here
+        if lost:
+            unassigned.append(clause)
+            continue
+        for here, sentence in placed:
+            texts = split.setdefault(here, [])
+            if texts and texts[-1][1] is clause:
+                texts[-1] = (f"{texts[-1][0]} {sentence}", clause)
+            else:
+                texts.append((sentence, clause))
+    return whole, {h: [t for t, _c in rows] for h, rows in split.items()}, duplicates, unassigned
+
+
 def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[dict]) -> list[str]:
     """File accepted pieces blocked, link them, then move the ones with nothing else
     holding them to backlog. One commit, so a drain never sees a backlog row that
@@ -8404,24 +8542,46 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         remainder_pieces: list[dict] = []
         split_framing = preamble
         no_partition = ""
+        # GRPH-2268. Clauses whose sentences belong to different pieces and place on
+        # no single one: unassigned once the section does split.
+        split_lost: list[str] = []
         if size["oversized"] and len(real) >= 2:
             # GRPH-1938. A section-level clause goes to the ONE piece whose own text
             # restates it, not onto every piece. Copied onto all of them, five children
             # raced the same acceptance, which partitions nothing.
+            # GRPH-2268. Pieces that list their own `Acceptance:` already say what the
+            # `## Acceptance` list restates: a near-copy is not added again, and a clause
+            # whose sentences belong to different pieces is not routed whole to one.
+            inline_of = {heading: list(parse_acceptance(gbody)[0]) for heading, gbody in real}
+            inline_rows = [(h, c) for h, cs in inline_of.items() for c in cs]
+            level_split: dict[str, list[str]] = {}
+            if inline_rows:
+                level, level_split, _dupes, split_lost = route_level_by_inline(
+                    level, real, inline_rows)
             placed = place_level_clauses(level, real, preamble)
             unplaced = placed.pop("", [])
             drafts: list[dict] = []
             for heading, gbody in real:
                 piece = "\n\n".join(part for part in (preamble, gbody) if part)
-                own = list(per_heading.get((p["section"], heading), [])) + placed.get(heading, [])
+                grouped = list(per_heading.get((p["section"], heading), []))
+                if inline_of[heading]:
+                    mine = [(heading, c) for c in inline_of[heading]]
+                    grouped = [c for c in grouped
+                               if not all(_inline_owner(s, mine) for s in clause_sentences(c))]
+                own = grouped + placed.get(heading, []) + level_split.get(heading, [])
                 # GRPH-1910. The caller's section-level list is DISTRIBUTED, not copied:
                 # a piece gets the given paths its own text names, or the list the caller
                 # keyed to that piece. Copying all of it onto every piece is why the Bell
                 # child could edit the migration and the Server child the bell.
                 override = _piece_override(overrides, p["section"], heading)
                 inherited = False
+                # GRPH-2268. A piece that names its files is taken at its word: those
+                # paths, test files and directories included, and nothing inference adds.
+                listed = piece_files(gbody)
                 if override is not None:
                     sub_tps = override
+                elif listed:
+                    sub_tps = listed
                 elif given:
                     sub_tps = _piece_given(f"{heading}\n{gbody}", given)
                     # GRPH-2123. A piece whose text names none of the caller's paths
@@ -8657,6 +8817,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         for clause in unplaced or []:
             if not any(clause in s["clauses"] for s in sub_items) and clause not in unassigned:
                 unassigned.append(clause)
+        if sub_items:
+            unassigned.extend(c for c in split_lost if c not in unassigned)
         if split_ui and design is not None:
             ui_items.append({
                 "section": p["section"],

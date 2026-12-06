@@ -4,6 +4,7 @@ P92's shape: one `## Acceptance` list, D-labelled sections, paths named as reads
 an oversized section with no `###` heading, and a later section that mentions an
 earlier label. The dry run used to return nothing fileable.
 """
+import pathlib
 from types import SimpleNamespace
 
 from app.services import prds as prd_svc
@@ -3284,3 +3285,124 @@ def test_a_docs_only_section_counts_one_area():
     # A root markdown file is documentation too, and alone it is still one area.
     assert prd_svc.size_areas(["README.md", "docs/mcp.md"]) == {"docs"}
     assert prd_svc.size_areas(["README.md", "backend/app/x.py"]) == {"backend"}
+
+
+# GRPH-2268. The real GRPH-P114 v1.1 body: `## Decisions` holds four `###` pieces, each
+# with a `Files:` line and an inline `Acceptance:` list, and the PRD keeps a nine-clause
+# `## Acceptance` that restates them. The split doubled every piece's acceptance, routed
+# the three-sabotage clause whole to the setup-grant piece, and ignored every `Files:` line.
+_P114 = (pathlib.Path(__file__).parent / "fixtures" / "prd_p114.md").read_text()
+_P114_FLEET = "gban fleet names its key source and rewrites a drain key on reload"
+_P114_GRANT = "gban setup grants Claude Code `gban fleet`"
+_P114_ROTATION = "gban setup lists drains left on an old key and flags a differing env key"
+_P114_SKILLS = "Skills and docs run drains through gban fleet"
+_P114_SABOTAGE = (
+    "Sabotage: drop the tracked-file check and the refusal test fails. Print the key in the "
+    "source line and the no-secret test fails. Put back a bare `gbfleet until` in "
+    "graphban-wave and the skills grep fails.")
+
+
+def _p114_decisions(client, auth, monkeypatch):
+    # What the box's code graph inferred for these pieces and no piece names.
+    monkeypatch.setattr(prd_svc, "propose_touchpoints", lambda *_a, **_k: [
+        {"path": "scripts", "evidence": "inferred"},
+        {"path": "fleet/src/gbfleet/until.py", "evidence": "inferred"}])
+    prd = client.post("/api/prds", json={"title": "P114", "body": _P114}, headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return dry, {p["section"]: p for p in dry["proposals"]}["Decisions"]
+
+
+def _inline(heading: str) -> list[str]:
+    piece = dict(prd_svc.split_pieces(prd_svc.section_groups(
+        prd_svc.section_bodies(_P114)["Decisions"]))[1])[heading]
+    from app.services.fleet import parse_acceptance
+    return parse_acceptance(piece)[0]
+
+
+def test_p114_each_piece_carries_exactly_its_inline_clauses(client, auth, monkeypatch):
+    dry, decisions = _p114_decisions(client, auth, monkeypatch)
+    assert decisions["split_refused"] == ""
+    by = {s["heading"]: s for s in decisions["sub_items"]}
+    assert set(by) == {_P114_FLEET, _P114_GRANT, _P114_ROTATION, _P114_SKILLS}
+    for heading, sub in by.items():
+        assert sub["acceptance"] == _inline(heading), heading
+        assert len(sub["acceptance"]) == 2
+    assert _P114_SABOTAGE in decisions["acceptance"]
+    assert dry["unassigned_clauses"] == []
+
+
+def test_p114_the_three_sabotage_clause_is_not_routed_whole(client, auth, monkeypatch):
+    _dry, decisions = _p114_decisions(client, auth, monkeypatch)
+    by = {s["heading"]: s for s in decisions["sub_items"]}
+    for sub in by.values():
+        assert _P114_SABOTAGE not in sub["acceptance"]
+        assert _P114_SABOTAGE not in sub["description"]
+    # Each of its sabotages is on the piece that can reach it.
+    assert any("drop the tracked-file check" in c for c in by[_P114_GRANT]["acceptance"])
+    assert any("print the key in the source line" in c for c in by[_P114_FLEET]["acceptance"])
+    assert any("bare `gbfleet until`" in c for c in by[_P114_SKILLS]["acceptance"])
+
+
+def test_p114_a_pieces_files_line_is_its_touchpoints(client, auth, monkeypatch):
+    _dry, decisions = _p114_decisions(client, auth, monkeypatch)
+    by = {s["heading"]: s for s in decisions["sub_items"]}
+    assert by[_P114_SKILLS]["touchpoints"] == [
+        "cli/src/gban/skills/", ".claude/skills/", ".agents/skills/",
+        "docs/fleet-adapters.md", "cli/tests/test_skills_no_sourcing.py"]
+    assert by[_P114_GRANT]["touchpoints"] == [
+        "cli/src/gban/setup.py", "cli/tests/test_setup_permissions.py"]
+    assert by[_P114_FLEET]["touchpoints"] == [
+        "cli/src/gban/cli.py", "cli/src/gban/doctor.py", "fleet/src/gbfleet/service.py",
+        "cli/tests/test_fleet_command.py"]
+    for sub in by.values():
+        assert "scripts" not in sub["touchpoints"]
+        assert "fleet/src/gbfleet/until.py" not in sub["touchpoints"]
+        assert sub["touchpoints_inherited"] is False
+
+
+def test_a_callers_piece_key_still_wins_over_the_files_line(client, auth, monkeypatch):
+    monkeypatch.setattr(prd_svc, "propose_touchpoints", lambda *_a, **_k: [])
+    from app.db import SessionLocal
+
+    prd = client.post("/api/prds", json={"title": "P114", "body": _P114}, headers=auth).json()
+    db = SessionLocal()
+    try:
+        dry = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), touchpoints={
+            f"Decisions — {_P114_SKILLS}": ["docs/"]})
+    finally:
+        db.close()
+    decisions = {p["section"]: p for p in dry["proposals"]}["Decisions"]
+    by = {s["heading"]: s for s in decisions["sub_items"]}
+    assert by[_P114_SKILLS]["touchpoints"] == ["docs/"]
+
+
+def test_piece_files_reads_paths_and_drops_the_prose_after_them():
+    text = ("Prose.\n\nFiles: cli/src/gban/cli.py (cmd_fleet), fleet/src/gbfleet/service.py "
+            "only if the reload rewrite needs it, `.claude/skills/`, README.md.\n"
+            "```\nFiles: not/this.py\n```\n**Files:** docs/x.md; the rest of it")
+    assert prd_svc.piece_files(text) == [
+        "cli/src/gban/cli.py", "fleet/src/gbfleet/service.py", ".claude/skills/",
+        "README.md", "docs/x.md"]
+    assert prd_svc.piece_files("No files line here.") == []
+
+
+def test_a_partly_restated_clause_sends_its_new_sentence_to_its_piece_or_unassigns_it():
+    pieces = [("Bell", "The bell rings when a job fails and shows a red badge."),
+              ("Server", "The server stores each alert row with its job id.")]
+    inline = [("Bell", "The bell rings when a job fails."),
+              ("Server", "The server stores each alert row.")]
+    whole, split, dupes, lost = prd_svc.route_level_by_inline([
+        "The bell rings when a job fails. The server stores each alert row.",
+        "The bell rings when a job fails. It shows a red badge on the bell.",
+        "The server stores each alert row. Zebras quack loudly.",
+        "Nothing here is restated anywhere at all.",
+    ], pieces, inline)
+    assert dupes == ["The bell rings when a job fails. The server stores each alert row."]
+    assert split == {"Bell": ["It shows a red badge on the bell."],
+                     "Server": ["Zebras quack loudly."]}
+    assert whole == ["Nothing here is restated anywhere at all."]
+    assert lost == []
+    # A new first sentence that places on no piece has nothing to follow: unassigned.
+    _w, _s, _d, lost = prd_svc.route_level_by_inline(
+        ["Zebras quack loudly. The bell rings when a job fails."], pieces, inline)
+    assert lost == ["Zebras quack loudly. The bell rings when a job fails."]
