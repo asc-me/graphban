@@ -2866,6 +2866,11 @@ def test_the_siblings_url_does_not_stop_the_item_being_delegated(tmp_path, monke
     from gbfleet.until import _delegate_next
 
     repo = _git_repo(tmp_path)
+    # GRPH-2254: the item's touchpoint lives under docs/, so the repo it is built in has one.
+    (repo / "docs").mkdir()
+    (repo / "docs" / "README.md").write_text("docs\n")
+    _sp.run(["git", "add", "-A"], cwd=repo, capture_output=True)
+    _sp.run(["git", "commit", "-qm", "docs"], cwd=repo, capture_output=True)
     monkeypatch.setattr(propose_mod, "view", _grph890_view())
     events: list[tuple] = []
     monkeypatch.setattr(
