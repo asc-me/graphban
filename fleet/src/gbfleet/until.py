@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 
+import fnmatch
 import json
 import time
 from dataclasses import dataclass, field, replace
@@ -2890,6 +2891,9 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
         # #397 to merge" — and what an earlier wave already holds. Empty without a repository
         # and a base to measure against, which is the one case the check cannot run.
         "dependency_holds": _dependency_holds(planner, free, repo, base, prd=prd),
+        # GRPH-2254: ready members the loop would skip because none of their touchpoints is
+        # in the base tree — another repo's work filed on this scope. Empty without a base.
+        "outside_repo": _outside_repo_rows(planner, free, repo, base),
         "capped_by_max_workers": len(free) > max_workers,
         # GRPH-1311. Absent when the flag was not passed, so a dry run without it
         # prints the same plan it printed before. Present, it is the operator's list
@@ -2899,6 +2903,31 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
                 {str(i).strip() for i in acknowledge_reach if str(i).strip()}),
         }),
     }
+
+
+def _outside_repo_rows(planner: Graphban, free: list[dict], repo: Path | None,
+                       base: str) -> list[dict]:
+    """The GRPH-2254 skips a wave would make now. READS ONLY; emits nothing."""
+    tree = _base_tree(repo, base)
+    if tree is None:
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for cluster in free:
+        for item_id in cluster.get("items") or []:
+            if not isinstance(item_id, str) or item_id in seen:
+                continue
+            seen.add(item_id)
+            try:
+                details = planner.call("get_item_details", id=item_id) or {}
+            except (ToolFailed, NotPermitted, ServerUnreachable):
+                continue
+            if not isinstance(details, dict) or not _seed_ready(details):
+                continue
+            missing = _outside_repo(details, tree)
+            if missing:
+                out.append({"item": item_id, "missing": missing})
+    return out
 
 
 def _dependency_holds(planner: Graphban, free: list[dict], repo: Path | None,
@@ -3818,6 +3847,102 @@ def _touchpoints_of(details: dict) -> list[str]:
     return [str(t) for t in (details.get("touchpoints") or []) if str(t).strip()]
 
 
+#: GRPH-2254. One `_Repeats` per item: the same item outside this repo, with the same missing
+#: paths, is said once and then on the heartbeat, not on every tick of a drain that runs all day.
+_outside: dict[str, "_Repeats"] = {}
+#: Sentinel: the base tree has not been read on this pass yet.
+_UNREAD = object()
+
+
+def _base_tree(repo: Path | None, base: str) -> tuple[set[str], set[str]] | None:
+    """Every file in `base`, and every directory holding one. None when git cannot say.
+
+    The tree is the one a child's branch is cut from, so it is the repo the child would
+    build in — not the working tree, which can carry untracked files the branch never sees.
+    """
+    if repo is None or not base:
+        return None
+    try:
+        proc = subprocess.run(["git", "ls-tree", "-r", "--name-only", "-z", base],
+                              cwd=str(repo), capture_output=True, text=True)
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    files = {f for f in proc.stdout.split("\0") if f}
+    dirs: set[str] = {""}
+    for f in files:
+        parts = f.split("/")[:-1]
+        for i in range(1, len(parts) + 1):
+            dirs.add("/".join(parts[:i]))
+    return files, dirs
+
+
+def _touchpoint_present(tp: str, files: set[str], dirs: set[str]) -> bool:
+    """Does this touchpoint belong to the tree: the path, a glob match, or its parent dir."""
+    path = tp.strip()
+    while path.startswith("./"):
+        path = path[2:]
+    path = path.lstrip("/").rstrip("/")
+    if path in ("", "."):
+        return True
+    if path in files or path in dirs:
+        return True
+    if any(ch in path for ch in "*?["):
+        if any(fnmatch.fnmatchcase(f, path) for f in files):
+            return True
+        if any(fnmatch.fnmatchcase(d, path) for d in dirs if d):
+            return True
+        # A glob whose literal directory exists (`routers/*.py` with nothing matching yet)
+        # still names a place in this repo.
+        literal = path.split("/")
+        head = []
+        for part in literal[:-1]:
+            if any(ch in part for ch in "*?["):
+                break
+            head.append(part)
+        else:
+            return "/".join(head) in dirs
+        return False
+    # A new file in a directory that exists.
+    parent = path.rsplit("/", 1)[0] if "/" in path else ""
+    return parent in dirs
+
+
+def _outside_repo(details: dict, tree: tuple[set[str], set[str]] | None) -> list[str]:
+    """The item's touchpoints when not one of them belongs to `tree`, else [] (GRPH-2254).
+
+    An item with no touchpoints, or a tree git could not read, is never outside: "cannot
+    tell" must not stop a drain, and the item would be delegated exactly as before.
+    """
+    if tree is None:
+        return []
+    tps = _touchpoints_of(details)
+    if not tps:
+        return []
+    files, dirs = tree
+    if any(_touchpoint_present(tp, files, dirs) for tp in tps):
+        return []
+    return tps
+
+
+def _note_outside(item_id: str, missing: list[str], base: str) -> None:
+    """One `outside_repo` event per change for this item (the `_Repeats` rule)."""
+    key = "\n".join(sorted(missing))
+    if _outside.setdefault(item_id, _Repeats()).changed(key):
+        observe.emit("outside_repo", item=item_id,
+                     detail=(f"{item_id}: none of its touchpoints is in {base} "
+                             f"({', '.join(missing)}); not delegated — it belongs to another "
+                             "repo, and is left as it is for a drain there"))
+
+
+def _settle_outside(item_id: str) -> None:
+    """The item is in this repo now: its next skip reports at once."""
+    rep = _outside.pop(item_id, None)
+    if rep is not None:
+        rep.clear()
+
+
 def _offer_merged_for_review(planner: Graphban, item_id: str, details: dict, base: str) -> bool:
     """Move a git-merged, unsigned item to `review` so the drain staffs a reviewer (GRPH-1408).
 
@@ -4028,6 +4153,8 @@ def _delegate_next(
     # seed in a later cluster has to be visible before the first `delegate` call,
     # or the one free slot is already spent on an earlier backlog member (GRPH-1849).
     prepared: list[dict] = []
+    # GRPH-2254: the base tree, read once per pass and only when a seed reaches the check.
+    tree: object = _UNREAD
     for cluster in clusters.get("clusters") or []:
         if not isinstance(cluster, dict) or cluster.get("held_by"):
             continue
@@ -4114,6 +4241,16 @@ def _delegate_next(
             details = details_for[candidate]
             if not _seed_ready(details):
                 continue
+            # GRPH-2254. A line or PRD can span repos, so the scope does not say an item
+            # belongs HERE. Not one touchpoint in the tree a child is cut from: skipped,
+            # unwritten and unmarked, so a drain on the right repo can still take it.
+            if tree is _UNREAD:
+                tree = _base_tree(repo, base)
+            missing = _outside_repo(details, tree)
+            if missing:
+                _note_outside(candidate, missing, base)
+                continue
+            _settle_outside(candidate)
             # GRPH-1414. Not marked delegated: when that child exits the item is offered again.
             if (builder := _live_builder(candidate, details, live, owners)) is not None:
                 observe.emit("redelegate_skipped_live_child", item=candidate,

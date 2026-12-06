@@ -1074,6 +1074,9 @@ def _until(args) -> int:
                   file=sys.stderr)
         for row in got.get("dependency_holds") or []:
             print(f"{row['item']} held: {row['waiting_on']}", file=sys.stderr)
+        for row in got.get("outside_repo") or []:
+            print(f"{row['item']} skipped: none of its touchpoints is in {dry_base} "
+                  f"({', '.join(row['missing'])})", file=sys.stderr)
         if got["capped_by_max_workers"]:
             print(f"capped at --max-workers {args.max_workers}; "
                   f"{got['clusters_free']} clusters are free", file=sys.stderr)
