@@ -971,3 +971,57 @@ def test_bench_run_task_posts_the_suites_task_count_as_planned(tmp_path, monkeyp
                    "--repo", str(plain), "--workspace", str(tmp_path / "ws")) == 1
     assert source.posted["planned"] == 2
     assert [o["task_id"] for o in source.posted["outcomes"]] == ["build-clamp"]
+
+
+# --- a quick request's per-task run plans and posts the quick sample (GRPH-2251) -----------
+
+def _cli_against(source, tmp_path, monkeypatch):
+    from gbfleet import supervisor as sup
+
+    def tree_for(*a, **k):
+        raise RuntimeError("stop here")
+
+    monkeypatch.setenv(cli.API_KEY_ENV, "k")
+    monkeypatch.setattr(cli, "Graphban", lambda server, key, project_id=None, **kw:
+                        source if project_id == "p" else SimpleNamespace(api_key=key))
+    monkeypatch.setattr(cli, "read_preferences",
+                        lambda c: (None, SimpleNamespace(caps={}), "", {}, {}, None))
+    monkeypatch.setattr(cli, "resolve", lambda name, **k: SimpleNamespace(
+        adapter=object(), binary="/bin/claude", version="2.1.37"))
+    monkeypatch.setattr(cli, "checked_tuning", lambda adapter, tuning: None)
+    monkeypatch.setattr(sup, "_tree_for", tree_for)
+    plain = tmp_path / "not-a-repo"
+    plain.mkdir()
+    return plain
+
+
+def test_bench_run_quick_task_posts_the_quick_samples_size_and_quick(tmp_path, monkeypatch):
+    """Without --quick the per-task post counts the full suite as planned and never says
+    quick: the grid showed "3 of 31 tasks" partial for ever (GRPH-2251 bounce)."""
+    quick_ids = [t.id for t in R.template_suite().tasks if t.quick]
+    assert 1 <= len(quick_ids) <= 7
+    source = KeyedServer([quick_ids[0]])
+    plain = _cli_against(source, tmp_path, monkeypatch)
+    assert run_cli("--suite", "template", "--quick", "--task", quick_ids[0],
+                   "--adapter", "claude:sonnet", "--repo", str(plain),
+                   "--workspace", str(tmp_path / "ws")) == 1
+    assert source.posted["planned"] == len(quick_ids)
+    assert source.posted["quick"] is True
+    assert [o["task_id"] for o in source.posted["outcomes"]] == [quick_ids[0]]
+
+
+def test_bench_run_quick_refuses_a_task_outside_the_quick_sample(tmp_path, monkeypatch, capsys):
+    other = next(t.id for t in R.template_suite().tasks if not t.quick)
+    plain = _cli_against(KeyedServer([other]), tmp_path, monkeypatch)
+    assert run_cli("--suite", "template", "--quick", "--task", other, "--adapter", "claude:sonnet",
+                   "--repo", str(plain), "--workspace", str(tmp_path / "ws")) == 2
+    assert f"no task {other}" in capsys.readouterr().err
+
+
+def test_a_full_plan_never_posts_quick(repo):
+    plan = R.build_plan([task(repo, "t1")], adapter="fake:m", model="m",
+                        suite_id="s", suite_version="1")
+    full = FakeServer(["t1"], fail_open=True)
+    R.run_plan(plan, repo=repo, client=full, open_scratch=lambda run: None, start=None,
+               cut=None, limits=SimpleNamespace(child_wall_clock=60.0))
+    assert "quick" not in full.posted

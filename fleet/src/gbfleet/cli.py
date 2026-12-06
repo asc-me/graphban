@@ -650,6 +650,9 @@ def build_parser() -> argparse.ArgumentParser:
     bench_run.add_argument("--adapter", required=True, help="vendor[:model]")
     bench_run.add_argument("--task", default=None,
                            help="run only this task id of the suite (a bench request's unit of work)")
+    bench_run.add_argument("--quick", action="store_true",
+                           help="plan only the suite's fixed quick sample and post it as a quick "
+                                "baseline (GRPH-P113); repo-suite tasks carry no quick marker yet")
     bench_run.add_argument("--dry-run", action="store_true",
                            help="list tasks, adapter, model and estimated spend; spawn nothing")
     bench_run.add_argument("--repo", default=".", help="the git repository (default: here)")
@@ -1928,11 +1931,24 @@ def _bench_run(args: argparse.Namespace) -> int:
         if args.suite == "repo" and not got:
             print(run_mod.EMPTY_REPO, file=sys.stderr)
             return 2
+    if getattr(args, "quick", False):
+        # The fixed quick list, before anything counts `planned`: a quick request's per-task
+        # posts accumulate into one quick baseline whose planned is the quick sample's size.
+        before = len(tasks)
+        tasks = [t for t in tasks if getattr(t, "quick", False)]
+        if tpl is not None and "template" in counts:
+            counts["template"] = sum(1 for t in tpl.tasks if t.quick)
+        if "repo" in counts:
+            counts["repo"] = len(tasks) - counts.get("template", 0)
+        if before and not tasks:
+            print("gbfleet bench run: the suite marks no task quick = true", file=sys.stderr)
+            return 2
     suite_id = args.suite if args.suite != "all" else "all"
     suite_version = "+".join(ids.values()) or "0"
     _p, policy, _n, _m, _c, _t = read_preferences(client)
     plan = run_mod.build_plan(tasks, adapter=args.adapter, model=model, suite_id=suite_id,
                               suite_version=suite_version, caps=policy.caps, counts=counts)
+    plan.quick = bool(getattr(args, "quick", False))
     if getattr(args, "task", None):
         # The suite's task count, not 1: this task's post joins the pair's partial baseline.
         plan.planned = len(plan.tasks)

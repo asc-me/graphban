@@ -150,7 +150,7 @@ def test_one_tick_runs_one_task_and_posts_its_outcome():
     box = FakeBox(_queued())
     ran: list[tuple] = []
 
-    def run_task(harness, model, task_id, beat):
+    def run_task(harness, model, task_id, beat, quick=False):
         ran.append((harness, model, task_id))
         return "check_green", "", "9.9"
 
@@ -166,7 +166,7 @@ def test_a_request_is_worked_task_by_task_and_the_unavailable_pair_is_skipped():
     box = FakeBox(_queued())
     ran: list[tuple] = []
 
-    def run_task(harness, model, task_id, beat):
+    def run_task(harness, model, task_id, beat, quick=False):
         ran.append((model, task_id))
         return "check_green", "", ""
 
@@ -185,7 +185,7 @@ def test_a_red_task_is_an_outcome_and_does_not_skip_the_others():
     box = FakeBox(_queued())
     outcomes = {"t1": "check_red", "t2": "check_green"}
     _drain_all(box, available=lambda h: None,
-               run_pair=lambda h, m, t, beat: (outcomes[t], "", ""))
+               run_pair=lambda h, m, t, beat, quick=False: (outcomes[t], "", ""))
     sonnet = next(p for p in box.pairs if p["model"] == "sonnet")
     assert [t["outcome"] for t in sonnet["tasks"]] == ["check_red", "check_green"]
 
@@ -194,7 +194,7 @@ def test_a_crashing_task_posts_harness_error_and_is_not_retried():
     box = FakeBox(_queued())
     calls = []
 
-    def run_task(h, m, t, beat):
+    def run_task(h, m, t, beat, quick=False):
         calls.append((m, t))
         raise RuntimeError("boom")
 
@@ -209,7 +209,7 @@ def test_a_task_of_a_pair_the_tier_map_no_longer_names_is_skipped_with_the_reaso
     box = FakeBox(_queued(pairs=[stale]))
     ran = []
     _drain_all(box, available=lambda h: None,
-               run_pair=lambda h, m, t, beat: (ran.append(m) or "check_green", "", ""))
+               run_pair=lambda h, m, t, beat, quick=False: (ran.append(m) or "check_green", "", ""))
     old = next(p for p in box.pairs if p["model"] == "gpt-old")
     assert old["state"] == "skipped" and old["skip_reason"] == request_mod.STALE_REASON
     assert "gpt-old" not in ran
@@ -256,7 +256,7 @@ def test_an_empty_tier_map_fails_the_request():
     box = FakeBox(_queued())
     until._bench_request_tick(box, agent_id="A", matrix=_Matrix(), server="s", api_key="k",
                               repo=None, available=lambda h: None,
-                              run_pair=lambda h, m, t, b: ("x", "", ""))
+                              run_pair=lambda h, m, t, b, quick=False: ("x", "", ""))
     assert box.status == "failed" and "tier map" in box.failure
 
 
@@ -318,7 +318,7 @@ def _busy_line(git_repo, tmp_path, scripts, state, monkeypatch, **kw):
     def tick(planner, **k):
         offers.append({"delegated": list(delegations)})
         return real_tick(box, **{**k, "matrix": MATRIX, "available": lambda h: None,
-                                 "run_pair": lambda h, m, t, b: ("check_green", "", "")})
+                                 "run_pair": lambda h, m, t, b, quick=False: ("check_green", "", "")})
 
     monkeypatch.setattr(until, "_bench_request_tick", tick)
     delegations: list[dict] = []
@@ -422,7 +422,7 @@ def test_the_claim_body_names_the_line_and_the_server_rule_accepts_it():
     claimed = until._bench_request_tick(
         client, agent_id="GRPH-A9", line_id="GRPH-L1", matrix=MATRIX, server="s",
         api_key="k", repo=None, available=lambda h: None,
-        run_pair=lambda h, m, t, b: ("check_green", "", "1"))
+        run_pair=lambda h, m, t, b, quick=False: ("check_green", "", "1"))
     assert claimed is True
     claim = [s for s in sent if s["path"] == "/api/bench/requests/claim-task"]
     assert claim and claim[0]["agent_id"] == "GRPH-A9" and claim[0]["line_id"] == "GRPH-L1"
@@ -469,7 +469,7 @@ def _planned(box, suite):
     box.request["suite"] = suite
     until._bench_request_tick(box, agent_id="A", matrix=MATRIX, server="s", api_key="k",
                               repo=None, available=lambda h: None,
-                              run_pair=lambda h, m, t, b: ("check_green", "", ""))
+                              run_pair=lambda h, m, t, b, quick=False: ("check_green", "", ""))
     return {(p["vendor"], p["model"]): [t["task_id"] for t in p["tasks"]] for p in box.pairs}
 
 
@@ -494,3 +494,17 @@ def test_a_full_request_plans_every_template_task_then_the_repo_suite(monkeypatc
     assert len(full) > len([t for t in tpl.tasks if t.quick]) + 2
     for ids in planned.values():
         assert ids == full
+
+
+def test_a_quick_requests_tasks_run_as_quick_and_a_full_requests_do_not(monkeypatch):
+    """The request's mode reaches `bench run`, so its per-task posts make a quick baseline the
+    grid labels quick, not a full-suite partial that never completes (GRPH-2251 bounce)."""
+    _real_template(monkeypatch)
+    for suite, want in (("quick", True), ("all", False)):
+        box, modes = FakeBox(_queued()), []
+        box.request["suite"] = suite
+        until._bench_request_tick(
+            box, agent_id="A", matrix=MATRIX, server="s", api_key="k", repo=None,
+            available=lambda h: None,
+            run_pair=lambda h, m, t, b, quick=False: (modes.append(quick) or "check_green", "", ""))
+        assert modes == [want]

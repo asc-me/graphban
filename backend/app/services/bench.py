@@ -280,6 +280,12 @@ def _leaves(task_id: str, raw) -> dict | None:
     return out
 
 
+def _unfinished(row) -> bool:
+    """A per-task row some planned task has not reported to yet, quick or not."""
+    done = len({o["task_id"] for o in row.outcomes or []})
+    return row.planned is not None and done < row.planned
+
+
 def baseline_status(row) -> str:
     """`quick` when the request said so, `partial` until every planned task has reported,
     else `full`. Quick and partial never convert into each other (GRPH-2250)."""
@@ -292,8 +298,8 @@ def baseline_status(row) -> str:
 def view(row) -> dict:
     status = baseline_status(row)
     done = len({o["task_id"] for o in row.outcomes or []})
-    label = {"full": "", "quick": "quick",
-             "partial": f"{done} of {row.planned} tasks"}[status]
+    label = {"full": "", "quick": f"quick, {done} of {row.planned} tasks" if _unfinished(row)
+             else "quick", "partial": f"{done} of {row.planned} tasks"}[status]
     return {"status": status, "tasks_done": done, "tasks_planned": row.planned,
             "label": label, "id": row.id, "run_id": row.run_id, "vendor": row.vendor, "model": row.model,
             "binary_version": row.binary_version, "suite_id": row.suite_id,
@@ -366,7 +372,9 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
             BB.model == ident["model"], BB.binary_version == ident["binary_version"],
             BB.suite_id == ident["suite_id"], BB.suite_version == ident["suite_version"],
             BB.quick.is_(quick), BB.planned.is_not(None)).order_by(BB.posted_at.desc())).all()
-        open_row = next((r for r in prior if baseline_status(r) == "partial"), None)
+        # Unfinished, not `partial`: a quick row is never `partial`, and its per-task posts
+        # must join it rather than each open a new one-task row (GRPH-2251).
+        open_row = next((r for r in prior if _unfinished(r)), None)
         if open_row is not None:
             fresh = {o["task_id"] for o in outcomes}
             outcomes = [o for o in open_row.outcomes or [] if o["task_id"] not in fresh] + outcomes

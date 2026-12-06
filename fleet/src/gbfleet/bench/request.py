@@ -99,7 +99,8 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
                   heartbeat: Callable[[str, str, str, str], None] | None = None) -> bool:
     """Claim one task, run it, post its outcome. True when a task was claimed.
 
-    `run_task(harness, model, task_id, heartbeat)` returns `(outcome, detail, binary_version)`.
+    `run_task(harness, model, task_id, heartbeat, quick=...)` returns `(outcome, detail,
+    binary_version)`; `quick` is the request's mode, so the task posts into a quick baseline.
     A task whose pair this drain cannot run is not run: the pair is skipped with the reason, and
     every task of it with it. A failing task is an outcome, never a skip.
     """
@@ -132,7 +133,8 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
             heartbeat(rid, vendor, model, task_id)
 
     try:
-        outcome, detail, version = run_task(harness, model, task_id, beat)
+        outcome, detail, version = run_task(harness, model, task_id, beat,
+                                            quick=req.get("suite") == QUICK)
     except ObservationRefused:
         raise
     except Exception as exc:  # noqa: BLE001 - one task's crash is its outcome, not the drain's end
@@ -160,7 +162,8 @@ def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
     """
     from ..cli import API_KEY_ENV
 
-    def run(harness: str, model: str, task_id: str, heartbeat: Callable[[], None]):
+    def run(harness: str, model: str, task_id: str, heartbeat: Callable[[], None], *,
+            quick: bool = False):
         def entries() -> list[tuple[dict, dict]]:
             return [(rec, o) for rec in list_results() if rec.get("model") == model
                     for o in rec.get("outcomes") or [] if o.get("task_id") == task_id]
@@ -170,6 +173,9 @@ def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
         argv = [sys.executable, "-c", "import sys; from gbfleet.cli import main; sys.exit(main())",
                 "bench", "run", "--suite", "all", "--task", task_id, "--adapter", adapter,
                 "--server", server, "--project", project, "--repo", repo]
+        if quick:
+            # Plans the quick list (planned = its size) and posts quick=true (GRPH-P113).
+            argv.append("--quick")
         env = {**os.environ, API_KEY_ENV: api_key}
         # A file, not a pipe: nobody reads the pipe while this loop polls and heartbeats.
         sink = tempfile.TemporaryFile(mode="w+")

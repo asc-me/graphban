@@ -143,6 +143,22 @@ def test_a_quick_baseline_stays_quick_even_when_it_covers_every_planned_task(cli
     assert row["baseline"] is None and row["baseline_incomplete"]["status"] == "quick"
 
 
+def test_a_quick_requests_per_task_posts_make_one_row_the_grid_labels_quick(client, auth):
+    """A quick request's drain runs `bench run --quick --task X` per task: each post carries
+    the quick sample's size as planned and quick=true, and they join one quick row (GRPH-2251)."""
+    proj, h = _env(client, auth)
+    first = _post(client, proj, h, outcomes=[_o("t1")], planned=3, quick=True)
+    assert (first["status"], first["label"]) == ("quick", "quick, 1 of 3 tasks")
+    ids = {first["id"]} | {_post(client, proj, h, outcomes=[_o(t)], planned=3, quick=True)["id"]
+                           for t in ("t2", "t3")}
+    assert len(ids) == 1
+    row = _rows(client, proj, h)[0]
+    assert row["baseline"] is None
+    inc = row["baseline_incomplete"]
+    assert (inc["status"], inc["label"], inc["tasks_done"], inc["tasks_planned"]) == (
+        "quick", "quick", 3, 3)
+
+
 def test_a_whole_post_without_planned_is_full(client, auth):
     proj, h = _env(client, auth)
     assert _post(client, proj, h)["status"] == "full"
