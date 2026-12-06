@@ -869,6 +869,10 @@ def report(wave: Wave, out=None) -> None:
         print(f"  reaped {reaped.branch}: {reaped.disposition.value}{extra}", file=out)
         if reaped.reason:
             print(f"    {reaped.reason}", file=out)
+    # GRPH-2261. A spawned child with no reap line is named, never left to the count.
+    from .supervisor import unreaped as _unreaped
+    for branch, why in _unreaped(wave).items():
+        print(f"UNREAPED {branch}: {why}", file=out)
 
     # Both silences, and they are different claims about different evidence. `silent` is
     # what this machine saw: the child's own log files stopped growing, which needs no
