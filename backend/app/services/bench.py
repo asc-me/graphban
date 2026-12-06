@@ -751,16 +751,24 @@ def _open_request(db: Session, project_id: str):
         .order_by(BenchRequest.created_at.desc()))
 
 
-def create_request(db: Session, *, project_id: str, user_id: str) -> dict:
+#: A request is a quick sample unless a person picks Full (GRPH-P113 G3). Stored in
+#: `BenchRequest.suite`: "quick" is the fixed sample, "all" the full suite.
+REQUEST_MODES = {"quick": "quick", "full": "all"}
+
+
+def create_request(db: Session, *, project_id: str, user_id: str, mode: str = "quick") -> dict:
     """Create the project's request, or return the one already open (D1)."""
     from app.models import BenchRequest
+
+    if mode not in REQUEST_MODES:
+        raise AttemptRefused(f"mode must be one of {sorted(REQUEST_MODES)}", status=422)
 
     _lapse(db, project_id)
     existing = _open_request(db, project_id)
     if existing is not None:
         return request_dict(existing)
     req = BenchRequest(id=str(uuid.uuid4()), project_id=project_id, requested_by=user_id,
-                       suite="all", status="queued", pairs=[], created_at=_now())
+                       suite=REQUEST_MODES[mode], status="queued", pairs=[], created_at=_now())
     db.add(req)
     db.flush()
     return request_dict(req)

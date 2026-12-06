@@ -56,6 +56,8 @@ class Task:
     #: review: "bounce" or "sign_off", and the planted-defect (bounce) or clean (sign_off) ref.
     expect: str = ""
     ref: str = ""
+    #: In the fixed quick sample (GRPH-P113). Never computed at request time.
+    quick: bool = False
 
 
 @dataclass(frozen=True)
@@ -128,8 +130,11 @@ def _task(row: dict, index: int) -> Task:
         if expect not in EXPECTS:
             raise _fail(tid, "expect", f"must be one of {', '.join(EXPECTS)}, not {expect!r}")
         ref = _str(row, tid, "ref")
+    quick = row.get("quick", False)
+    if not isinstance(quick, bool):
+        raise _fail(tid, "quick", "must be true or false")
     return Task(
-        id=tid, kind=kind, base_sha=base_sha, title=title, description=description,
+        quick=quick, id=tid, kind=kind, base_sha=base_sha, title=title, description=description,
         acceptance=acceptance, touchpoints=_strs(row, tid, "touchpoints"),
         capabilities=caps, size_band=_str(row, tid, "size_band"), check=check,
         reference=reference, expect=expect, ref=ref,
@@ -208,3 +213,16 @@ def leaf_floor_problems(suite: Suite) -> list[str]:
             counts[cap] = counts.get(cap, 0) + 1
     return [f"leaf {leaf} is claimed by {n} task(s); at least {LEAF_FLOOR} are needed"
             for leaf, n in sorted(counts.items()) if n < LEAF_FLOOR]
+
+
+def quick_tasks(suite: Suite) -> tuple[Task, ...]:
+    return tuple(t for t in suite.tasks if t.quick)
+
+
+def quick_problems(suite: Suite) -> list[str]:
+    """One line per leaf the full suite covers that no quick task covers. The check is by
+    leaf id, not by count: a leaf whose only task is not quick is missing."""
+    covered = {c for t in quick_tasks(suite) for c in t.capabilities}
+    full = sorted({c for t in suite.tasks for c in t.capabilities})
+    return [f"quick sample misses leaf {leaf}: no task marked quick = true covers it"
+            for leaf in full if leaf not in covered]

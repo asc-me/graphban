@@ -128,11 +128,13 @@ def _refusable(fn):
 
 
 @router.post("/requests")
-def create_request(project_id: str | None = None, db: Session = Depends(get_db),
+def create_request(project_id: str | None = None, mode: str = "quick", db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
-    """A person asks for a benchmark. Session only; returns the open request if one exists."""
+    """A person asks for a benchmark. Session only; returns the open request if one exists.
+
+    `mode` is `quick` (the default: the suite's fixed quick sample) or `full`."""
     pid = _req_project(project_id, db, user.id, write=True)
-    out = _refusable(lambda: bench_svc.create_request(db, project_id=pid, user_id=user.id))
+    out = _refusable(lambda: bench_svc.create_request(db, project_id=pid, user_id=user.id, mode=mode))
     db.commit()
     return out
 

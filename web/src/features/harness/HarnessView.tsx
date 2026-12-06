@@ -360,10 +360,20 @@ function BenchPanel({ projectId }: { projectId: string }) {
         type="button"
         data-testid="bench-button"
         disabled={open || create.isPending}
-        onClick={() => create.mutate()}
+        onClick={() => create.mutate("quick")}
         className="h-[30px] rounded-[8px] border border-control bg-surface-2 px-3 text-[12px] disabled:opacity-50"
       >
         Benchmark harnesses
+      </button>
+      <button
+        type="button"
+        data-testid="bench-full-button"
+        disabled={open || create.isPending}
+        onClick={() => create.mutate("full")}
+        title="Run the whole suite instead of the quick sample"
+        className="h-[30px] rounded-[8px] border border-control bg-surface-2 px-3 text-[12px] disabled:opacity-50"
+      >
+        Full
       </button>
       {create.isError && (
         <span className="text-[12px] text-faint" data-testid="bench-error">The request was not created.</span>
@@ -371,7 +381,8 @@ function BenchPanel({ projectId }: { projectId: string }) {
       {req && (
         <div className="flex min-w-0 flex-1 flex-col gap-1 text-[12px]" data-testid="bench-request" data-status={req.status}>
           <div className="text-fg" data-testid="bench-status">
-            <span className="font-mono">{req.status}</span> — {benchHeadline(req)}
+            <span className="font-mono">{req.status}</span>
+            <span className="ml-1 rounded border border-line-2 px-1 text-faint" data-testid="bench-mode">{req.suite === "quick" ? "quick" : "full"}</span> — {benchHeadline(req)}
             {req.finished_at && <span className="ml-2 text-faint">finished {req.finished_at}</span>}
           </div>
           {req.pairs.length > 0 && (

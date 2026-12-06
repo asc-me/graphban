@@ -47,13 +47,23 @@ def _pair(vendor: str, model: str, state: str, **kw) -> dict:
     return {"vendor": vendor, "model": model, "state": state, **kw}
 
 
-def suite_task_ids(client, project_id: str) -> list[str]:
-    """The task ids `bench run --suite all` would plan: template tasks, then repo-suite tasks."""
+#: A request's `suite` value for the quick sample; any other value is the full suite.
+QUICK = "quick"
+
+
+def suite_task_ids(client, project_id: str, *, quick: bool = False) -> list[str]:
+    """The task ids `bench run --suite all` would plan: template tasks, then repo-suite tasks.
+
+    Quick plans only the template's fixed quick list (`quick = true` in suite.toml); the repo
+    suite has no quick marker yet, so it adds nothing to a quick request.
+    """
     from . import run as run_mod
 
     tpl = run_mod.template_suite()
-    ids = [t.id for t in (tpl.tasks if tpl else ())]
-    ids += [str(r.get("id") or r.get("task_id")) for r in client.get_suite(project_id).get("tasks") or []]
+    ids = [t.id for t in (tpl.tasks if tpl else ()) if t.quick or not quick]
+    if not quick:
+        ids += [str(r.get("id") or r.get("task_id"))
+                for r in client.get_suite(project_id).get("tasks") or []]
     return ids
 
 
@@ -85,7 +95,7 @@ def plan_request(request: dict, *, agent_id: str, client, matrix, task_ids: list
 def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
                   available: Callable[[str], str | None],
                   run_task: Callable[..., tuple[str, str, str]],
-                  task_ids: Callable[[], list[str]],
+                  task_ids: Callable[[bool], list[str]],
                   heartbeat: Callable[[str, str, str, str], None] | None = None) -> bool:
     """Claim one task, run it, post its outcome. True when a task was claimed.
 
@@ -99,7 +109,8 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
         return False
     if not got.get("claimed") and not (req.get("pairs") or []):
         plan_request(req, agent_id=agent_id, client=client, matrix=matrix,
-                     task_ids=task_ids(), available=available)
+                     task_ids=task_ids(req.get("suite") == QUICK),
+                     available=available)
         got = client.claim_bench_task(agent_id, line_id=line_id, lease_seconds=LEASE_SECONDS)
     if not got.get("claimed"):
         return False
