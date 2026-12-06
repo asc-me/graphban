@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import { HarnessView } from "@/features/harness/HarnessView";
+import { baselineText, suiteLabel } from "@/features/harness/PerformanceGrid";
 import { ProjectProvider } from "@/features/ProjectContext";
 import type { HarnessCell, HarnessReport } from "@/lib/types";
 
@@ -1134,5 +1135,17 @@ describe("Harness grid", () => {
       expect(screen.getByTestId("harness-hide-below-floor-note")).toHaveTextContent(/too few attempts, not none/);
       expect(screen.getAllByTestId("harness-grid-row")).toHaveLength(1);
     });
+  });
+
+  // GRPH-2258: the box stores suite_version as `<suite id>@<version>`; one `v`, never `vv`.
+  it("labels a suite version once, dropping the stored suite-id prefix", () => {
+    const b = { suite_id: "template", suite_version: "gbfleet-template@1.0.1", n: 4, green: 3,
+                rate: 0.75, below_floor: false } as unknown as Parameters<typeof baselineText>[0];
+    const text = baselineText(b, "0.18.58");
+    expect(text).toContain("template v1.0.1 @ 0.18.58");
+    expect(text).not.toContain("vgbfleet");
+    expect(suiteLabel("repo", "repo@2")).toBe("repo v2");
+    expect(suiteLabel("template", "1.0.1")).toBe("template v1.0.1");
+    expect(suiteLabel("template", "v1.0.1")).toBe("template v1.0.1");
   });
 });
