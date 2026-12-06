@@ -155,3 +155,78 @@ def sup_client():
     client.allowed = frozenset({"fleet_status", "propose_allocation"})
     client.call = MagicMock(return_value={})
     return client
+
+
+# --- the drain itself --------------------------------------------------------------
+
+
+def test_a_drain_pass_whose_child_exits_between_its_reap_and_live_read_proposes_it(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, published: list[str], monkeypatch,
+):
+    """The bounce's ask: drive `until.run` itself, not the helper.
+
+    The child does its work and exits. The drain is made to see that exit at the one
+    point the incident did: after the pass's `finished` read (so the pass does not reap
+    it) and before its `live` read (so the pass reads the board as quiet). The exit's
+    window is pinned with a lie on `Child.running`: hidden through `watch_tick`, which
+    would otherwise reap it, shown as running once more for `finished`, then real.
+    `spend.over` is the one call between `watch_tick` and `finished`, so it arms the lie.
+
+    The pass then exits `idle` through `_leave`. The child is reaped there and its branch
+    proposed, and Report JSON `unreaped` is empty.
+
+    Sabotage: remove the `reap_stragglers(...)` call from `_leave` in until.py. The run
+    still exits `idle`, nothing is published, and `unreaped` names the child's branch.
+    """
+    from gbfleet import spend as spend_mod
+    from gbfleet.supervisor import Limits
+    from gbfleet.until import run
+    from tests.test_until import KEY, _clients, _factory
+
+    real_running = Child.running.fget
+    phase: dict[int, str] = {}  # id(child) -> "hidden" | "armed" | "real"
+    seen: list[Child] = []
+
+    def running(self) -> bool:
+        if id(self) not in phase:
+            phase[id(self)] = "hidden"
+            seen.append(self)
+        state_ = phase[id(self)]
+        if state_ == "real":
+            return real_running(self)
+        if state_ == "armed":
+            # The pass's `finished` read: still running. Every read after it is the truth.
+            phase[id(self)] = "real"
+            return True
+        return True  # hidden: the exit is not seen yet
+
+    real_over = spend_mod.over
+
+    def over(*args, **kwargs):
+        for child in seen:
+            if phase[id(child)] == "hidden" and real_running(child) is False:
+                phase[id(child)] = "armed"
+        return real_over(*args, **kwargs)
+
+    monkeypatch.setattr(Child, "running", property(running))
+    monkeypatch.setattr(spend_mod, "over", over)
+
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(workspace, clusters=1, workers=0)
+    result = run(
+        git_repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=1,
+        limits=Limits(max_workers=1),
+    )
+    payload = result.as_json()
+
+    assert result.spawned == 1, payload
+    # The lie ran its course: the pass did read the child running at `finished`.
+    assert [phase[id(c)] for c in seen] == ["real"], phase
+    assert result.reason == "idle", payload
+    child = result.wave.spawned[0]
+    assert child.reaped, payload
+    assert [r.branch for r in result.wave.reaped] == [child.branch]
+    assert published == [child.branch]
+    assert payload["unreaped"] == {}
