@@ -211,6 +211,25 @@ describe("Harness page", () => {
     expect(b).toHaveTextContent("12 of 31 tasks");
   });
 
+  it("shows a quick baseline at a version with no natural attempts on its own row (GRPH-2266)", async () => {
+    harness.mockResolvedValueOnce(
+      report({ cells: [cell({
+        key: { vendor: "anthropic", model: "opus", binary_version: "2.1.337 (Claude Code)",
+               capability: "other", size_band: "" },
+        layer: "baseline", finished: 0, signed_off: 0, bounced: 0, rate: null, below_floor: true,
+        sampling: { first_choice: 0, fallback: 0, explicit: 0, unknown: 0, probe: 0 },
+        series: [], versions_seen: ["2.1.337 (Claude Code)"], baseline: null,
+        baseline_incomplete: { status: "quick", label: "quick", tasks_done: 2, tasks_planned: 3,
+                               run_id: null, id: "bnb_37ebe338085b" },
+      })] }),
+    );
+    show();
+    const b = await screen.findByTestId("harness-baseline");
+    expect(b).toHaveTextContent("no full baseline yet");
+    expect(b).toHaveTextContent("quick");
+    expect(b).toHaveTextContent("2.1.337");
+  });
+
   it("greys a baseline under the floor and shows its n, suite and version", async () => {
     harness.mockResolvedValueOnce(
       report({ cells: [cell({ baseline: { suite_id: "template", suite_version: "0.1.0", n: 2,
