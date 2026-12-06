@@ -49,3 +49,19 @@ def test_refusal_says_no_full_baseline_exists_and_full_pairs_pass():
     with pytest.raises(c.CompareRefused, match="no full baseline exists"):
         c.refuse_incomplete([a], a, _r("r2"))
     c.refuse_incomplete([_r("r2"), _r("r3")], _r("r2"), _r("r3"))
+
+
+def test_header_drops_the_stored_suite_id_prefix_from_the_version():
+    # GRPH-2258: the box stores suite_version as `<suite id>@<version>`.
+    out = c.compare(_run("a", "gbfleet-template@1.0.1"), _run("b", "gbfleet-template@1.0.1"))
+    assert out[0] == "suite template v1.0.1"
+    with pytest.raises(c.CompareRefused) as e:
+        c.compare(_run("a", "gbfleet-template@1.0.1"), _run("b", "gbfleet-template@1.0.2"))
+    assert "template v1.0.1 vs template v1.0.2" in str(e.value)
+
+
+@pytest.mark.parametrize("version,want", [("repo@2", "repo v2"), ("1.0.1", "repo v1.0.1"),
+                                          ("v1.0.1", "repo v1.0.1"),
+                                          ("gbfleet-template@1.0.1+repo@2", "repo v1.0.1+2")])
+def test_suite_label_never_doubles_the_v(version, want):
+    assert c.suite_label("repo", version) == want

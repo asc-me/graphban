@@ -2131,7 +2131,9 @@ def _grid_baseline(b: dict | None) -> str:
     rate = "-" if b.get("rate") is None else f"{round(b['rate'] * 100)}%"
     grey = " (below floor)" if b.get("below_floor") else ""
     excl = f" excluded={b['excluded']}" if b.get("excluded") else ""
-    return f"{rate} n={b['n']}{excl} {b['suite_id']} v{b['suite_version']}{grey}"
+    from .bench.compare import suite_label
+
+    return f"{rate} n={b['n']}{excl} {suite_label(b['suite_id'], b['suite_version'])}{grey}"
 
 
 def _harness(args: argparse.Namespace) -> int:
