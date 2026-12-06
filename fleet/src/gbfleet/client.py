@@ -411,13 +411,19 @@ class Graphban:
 
     def bench_task_outcome(self, request_id: str, agent_id: str, vendor: str, model: str,
                            task_id: str, outcome: str, *, detail: str = "",
-                           binary_version: str = "", timeout: float = 30.0) -> dict:
-        """Post one task's outcome. A late post after another drain claimed it is refused (409)."""
+                           binary_version: str = "", baseline_id: str = "",
+                           timeout: float = 30.0) -> dict:
+        """Post one task's outcome. A late post after another drain claimed it is refused (409).
+
+        `baseline_id` names the record the task posted into; omitted when empty, so a run that
+        posted nothing leaves the pair's baseline as it was (GRPH-2269).
+        """
         path = f"{BENCH_REQUESTS_PATH}/{request_id}/outcome"
-        return self._post(path, {"agent_id": agent_id, "vendor": vendor, "model": model,
-                                 "task_id": task_id, "outcome": outcome, "detail": detail,
-                                 "binary_version": binary_version},
-                          timeout=timeout, strict=True) or {}
+        body = {"agent_id": agent_id, "vendor": vendor, "model": model, "task_id": task_id,
+                "outcome": outcome, "detail": detail, "binary_version": binary_version}
+        if baseline_id:
+            body["baseline_id"] = baseline_id
+        return self._post(path, body, timeout=timeout, strict=True) or {}
 
     def bench_request_heartbeat(self, request_id: str, agent_id: str, *,
                                 lease_seconds: int = 300, timeout: float = 30.0) -> dict:

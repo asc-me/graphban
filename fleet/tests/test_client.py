@@ -475,3 +475,21 @@ def test_a_reply_with_no_structured_content_is_refused_rather_than_guessed():
     would work today and silently diverge the moment the two stop agreeing."""
     with pytest.raises(ProtocolError):
         _server(lambda r: _reply({"content": [{"type": "text", "text": '{"a": 1}'}]})).fleet_status()
+
+
+def test_bench_task_outcome_sends_baseline_id_only_when_given():
+    """GRPH-2269: the record a task posted into goes on the outcome; an empty one is omitted,
+    so the server leaves the pair's baseline as it was."""
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    client = Graphban("http://graphban.invalid", "gbk_test",
+                      transport=httpx.MockTransport(handler), project_id="P")
+    client.bench_task_outcome("r1", "GRPH-A9", "anthropic", "sonnet", "t1", "check_green",
+                              baseline_id="bnb_abc")
+    client.bench_task_outcome("r1", "GRPH-A9", "anthropic", "sonnet", "t2", "harness_error")
+    assert bodies[0]["baseline_id"] == "bnb_abc"
+    assert "baseline_id" not in bodies[1]
