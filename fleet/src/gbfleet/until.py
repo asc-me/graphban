@@ -52,10 +52,10 @@ from . import entitlements as ent_mod
 from .adapters import AdapterError
 from .headroom import Headroom
 from .supervisor import (
-    _declared_into,
+    _declared_into, unreaped as unreaped_of,
     DEFAULT_MAX_WORKERS, LaunchFactory, Limits, Merger, ResumeBlocked, Wave, WaveBase,
     _reap_all, _rooted, _report_exits, _start, item_status, publish_salvaged,
-    record_server_error, resolve_wave_base, seats_refusal, seats_unrecordable,
+    reap_stragglers, record_server_error, resolve_wave_base, seats_refusal, seats_unrecordable,
     server_failed, watch_tick,
 )
 
@@ -287,6 +287,10 @@ class Report:
         # reads the same way, which is how a process that died on the exception
         # used to leave the summary.
         payload["spawn_failed"] = list(self.wave.spawn_failed) if self.wave else []
+        # GRPH-2261. Always present. Branch -> why, for each child this run spawned and
+        # never reaped. `spawned` above counts processes; this names the ones with no
+        # reap line, so a pass cannot end with fewer reaps than spawns and say nothing.
+        payload["unreaped"] = unreaped_of(self.wave) if self.wave else {}
         # GRPH-2118. Always present. adapter -> why this run stopped spawning it (the
         # adapter and the last line its child printed). Empty means none was called dead.
         payload["adapters_dead"] = dict(self.wave.adapters.dead) if self.wave else {}
@@ -1178,6 +1182,9 @@ def _loop(
         # nothing must not be left for the next cycle to adopt. A child that holds
         # an item stays; its lease is the work.
         _stop_children_holding_nothing(wave, children, supervisor, planner, base)
+        # GRPH-2261. A child that exited after this pass's reap and before its `live` read
+        # is neither finished nor live. Reap it here so its branch is proposed.
+        reap_stragglers(wave, supervisor, planner, base_branch=base)
         # GRPH-2118. A failing exit while every configured adapter is dead is the adapter's
         # doing: `review-unsigned` or `spawn_failed` would send the operator to the items.
         if code != 0 and wave.adapters.dead and _live_lane(
@@ -1484,6 +1491,7 @@ def _loop(
             persist()
             if any("handoff-failed" in f for f in wave.failures):
                 wave.reason = "handoff-failed"
+                reap_stragglers(wave, supervisor, planner, base_branch=base)
                 return _finish(wave, "handoff-failed", 1, minted, planner, prd=prd, line=line)
 
         live = [c for c in children if c.running]
@@ -2063,6 +2071,7 @@ def _loop(
         if empty >= empty_ticks:
             if ci_stuck and not rows:
                 wave.reason = "review-ci-unattestable"
+                reap_stragglers(wave, supervisor, planner, base_branch=base)
                 report = _finish(wave, "review-ci-unattestable", 1, minted, planner,
                                  review=reviews, waits=waits, outside=outside)
                 report.detail = "; ".join(ci_stuck_detail(r) for r in ci_stuck)

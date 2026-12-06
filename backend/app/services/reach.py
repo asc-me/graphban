@@ -262,7 +262,23 @@ _RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
 )
 
 #: A markdown heading, and a line that opens a sabotage description (optionally bulleted).
-_HEADING = re.compile(r"^#{1,6}\s+(.*)$")
+_HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
+#: The heading `decompose_prd` writes over the PRD framing it carries on every item
+#: (`prds._compose_task`): `## Context from GRPH-P111 — <title>`. Everything under it, up to
+#: the next level-1 or level-2 heading, is the PARENT's prose, copied verbatim onto every
+#: piece — framing sections arrive as `###` sub-headings, and a gate's or design's block
+#: that follows opens with `## Design`.
+#:
+#: That block is not read (GRPH-2220). A Problem bullet listing the manifest formats the
+#: stack map does not parse (`Helm charts`) and an ordering note naming them beside the
+#: env-file variants refused all 23 items of one PRD, every one of which edited cli/ files
+#: only. The PRD's words are the same on every piece, so a hit there says nothing about the
+#: piece, and the only way through was acknowledging every item — a rubber stamp. The
+#: item's own text (its body and the sections it adds) is still read in full.
+#:
+#: The key is required so a hand-written `## Context from the incident` heading over a real
+#: command is still read. Delete the skip in `signals` and the carried Helm bullet fires.
+_CARRIED_CONTEXT = re.compile(r"^(?i:context\s+from)\s+[A-Z][A-Z0-9]*-[A-Z]?\d+\b")
 _SABOTAGE_LINE = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?sabotage(?:\*\*)?\s*:", re.I)
 
 #: How many signals a caller is shown. Enough to judge, few enough to read. A description that
@@ -292,6 +308,7 @@ def signals(text: str | None) -> list[dict]:
     found: list[dict] = []
     seen: set[str] = set()
     in_acceptance = False
+    in_carried = False
     for line in (text or "").splitlines():
         stripped = line.strip()
         if not stripped:
@@ -300,10 +317,16 @@ def signals(text: str | None) -> list[dict]:
         if heading:
             # A heading only moves the section boundary. A heading that opens Acceptance is
             # skipped with its section; any other heading is framing and is scanned like prose.
-            in_acceptance = heading.group(1).strip().lower().startswith("acceptance")
+            title = heading.group(2).strip()
+            in_acceptance = title.lower().startswith("acceptance")
+            # The carried PRD context runs to the next level-1/2 heading; its own `###`
+            # framing sections stay inside it (GRPH-2220).
+            if len(heading.group(1)) <= 2:
+                in_carried = bool(_CARRIED_CONTEXT.match(title))
         # Acceptance and sabotage lines describe tests by convention (GRPH-1394). Framing
-        # prose outside them still counts.
-        if in_acceptance or _SABOTAGE_LINE.match(stripped):
+        # prose outside them still counts. The parent PRD's carried framing is not this
+        # item's text (GRPH-2220).
+        if in_carried or in_acceptance or _SABOTAGE_LINE.match(stripped):
             continue
         for name, pattern, means in _RULES:
             if name in seen:
