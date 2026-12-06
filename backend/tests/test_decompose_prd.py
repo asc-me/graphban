@@ -1557,6 +1557,78 @@ def test_a_registered_command_is_never_a_create():
         ("cli/src/gban/stack.py", True)], out
 
 
+#: `cli/src/gban/cli.py` as the live graph holds it on 2026.12.9 (GRPH-2259): one file
+#: node, named by module, whose summary names the handler — and no `cmd_fleet` symbol node,
+#: no "gban fleet" phrase anywhere, and no `fleet.py`.
+_LIVE_GBAN_CLI = [
+    _ns("cli/src/gban/cli.py", name="gban.cli",
+        summary="gban verbs. cmd_fleet and cmd_doctor both resolve the supervisor key "
+                "through doctor.resolve_supervisor_key and launch gbfleet via "
+                "child_environment so a doctor PASS predicts the next fleet command."),
+    _ns("cli/src/gban/doctor.py", name="gban.doctor", summary="Checks the machine."),
+    _ns("cli/src/gban/stackmap.py", name="gban.stackmap", summary="Builds the topology."),
+    _ns("cli/src/gban/scan.py", name="gban.scan", summary="Runs the scanners."),
+    _ns("cli/tests/test_fleet_until.py", name="test_fleet_until",
+        summary="cmd_fleet passes until's args through."),
+]
+
+
+def test_a_handler_named_in_the_files_entry_registers_its_command():
+    """GRPH-2259: P114's Decisions named `gban fleet` and decompose proposed creating
+    `cli/src/gban/fleet.py`, though `cli.py` defines `cmd_fleet`. The live graph has no
+    symbol node for it, only the file's entry naming the handler — which GRPH-2182's
+    check did not read.
+
+    The test that names it too is not where the work goes. The control: `gban rules`,
+    whose handler nothing names, is still a create.
+    """
+    out = prd_svc._resolve_named_things(_LIVE_GBAN_CLI, "Add `gban fleet status`.")
+    assert [(path, create) for _o, path, _e, create in out] == [
+        ("cli/src/gban/cli.py", False)], out
+    assert "already registers" in out[0][2] and "cmd_fleet" in out[0][2]
+
+    creates: dict[str, str] = {}
+    out = prd_svc._resolve_named_things(_LIVE_GBAN_CLI, "Run `gban rules import`.",
+                                        creates=creates)
+    assert [(path, create) for _o, path, _e, create in out] == [
+        ("cli/src/gban/rules.py", True)], out
+
+
+_P114_SHAPE = """\
+# Fleet status
+
+## Problem
+Nobody can see the fleet.
+
+## Goal
+One command shows it.
+
+## Decisions
+`gban fleet status` prints every agent.
+
+## Scope
+In: the CLI command. Out: the web view.
+
+## Acceptance
+- `gban fleet status` prints every agent
+"""
+
+
+def test_p114_proposes_no_scope_task_and_no_fleet_module(client, auth, monkeypatch):
+    """GRPH-2259 end to end: the dry run on P114's shape proposes Decisions only, as an
+    edit of `cli.py`, and lists nothing in `no_acceptance`."""
+    _quiet_semantic(monkeypatch)
+    prd = client.post("/api/prds", json={"title": "P114 shape", "body": _P114_SHAPE},
+                      headers=auth).json()
+    _describe(_project_of(prd["id"]), [dict(vars(n)) for n in _LIVE_GBAN_CLI])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    assert [p["section"] for p in dry["proposals"]] == ["Decisions"], dry["proposals"]
+    assert dry["no_acceptance"] == []
+    touch = dry["proposals"][0]["touchpoints"]
+    assert "cli/src/gban/fleet.py" not in touch, dry["proposals"][0]
+    assert "cli/src/gban/cli.py" in touch, dry["proposals"][0]
+
+
 def test_a_named_page_resolves_to_where_the_graph_puts_it():
     """"The report on the Rules page" places D3, which names no path and no symbol.
 

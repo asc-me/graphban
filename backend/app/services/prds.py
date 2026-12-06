@@ -4358,6 +4358,9 @@ def replace_section(body: str, title: str, content: str) -> str:
 _PROSE_SECTIONS = {
     "problem", "background", "context", "overview", "motivation", "summary",
     "goal", "goals", "nongoal", "nongoals", "outofscope",
+    # "In: … / Out: …" framing (GRPH-2259). P114's plain `## Scope` was proposed as
+    # "Implement: Scope" and listed in `no_acceptance`, a gap no item could close.
+    "scope", "inscope",
     "successcriteria", "successmetrics", "openquestions",
     "appendix", "glossary", "references", "priorart",
     # planning / risk framing — describe the work or its rollout, not buildable work (AL-198)
@@ -6340,6 +6343,16 @@ def _registered_command(program: str, sub: str, dirs: list[str],
     handlers = sorted({p for p in symbols.get(handler, []) if _dir_of(p) in in_dirs})
     if handlers:
         return handlers[0], f"already registers: the code graph holds its handler `{handler}`"
+    # GRPH-2259. The live graph holds few symbol nodes: `cli.py` is one file node whose
+    # entry says "cmd_fleet and cmd_doctor both resolve ...", with no `cmd_fleet` symbol
+    # and no "gban fleet" phrase. A file whose entry names the handler registers it.
+    naming = sorted({p for p, entry in described
+                     if _dir_of(p) in in_dirs and not _definition_rank(p)
+                     and _whole_token(entry, handler)})
+    if naming:
+        return (min(naming, key=lambda p: (len(p), p)),
+                f"already registers: the code graph's entry for it names its handler "
+                f"`{handler}`")
     return None
 
 
