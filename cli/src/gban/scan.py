@@ -362,7 +362,8 @@ SCANNERS = (
     Scanner("osv-scanner", "security", "yarn", ("osv-scanner", "scan", "source", "--format", "json"),
             "osv-scanner", (0, 1), parse_osv_scanner),
     Scanner("semgrep", "security", "yarn", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
-    # Java/Kotlin (gradle.lockfile / pom.xml): osv-scanner reads the files, nothing runs Maven or Gradle.
+    # Java/Kotlin (gradle.lockfile / pom.xml / a Gradle build): osv-scanner reads the lockfiles, nothing
+    # runs Maven or Gradle. A Gradle build with no gradle.lockfile still runs semgrep and lizard.
     Scanner("osv-scanner", "security", "jvm", ("osv-scanner", "scan", "source", "--format", "json"),
             "osv-scanner", (0, 1), parse_osv_scanner),
     Scanner("semgrep", "security", "jvm", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
@@ -410,6 +411,10 @@ SCANNERS = (
 )
 
 JVM_DEP_FILES = ("gradle.lockfile", "pom.xml")
+#: A Gradle build with no committed lockfile is still a JVM component: semgrep and lizard read the
+#: sources and need no lockfile. Only osv-scanner needs gradle.lockfile, and with none it records
+#: the no-lockfile row, never clean (GRPH-2274).
+JVM_MARKERS = (*JVM_DEP_FILES, "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
 RUST_MARKERS = ("Cargo.lock", "Cargo.toml")
 
 
@@ -437,7 +442,7 @@ def component_kinds(root: Path, path: str) -> set[str]:
         kinds.add("go")
         if (comp / "go.sum").exists():
             kinds.add("gosum")
-    if any((comp / f).is_file() for f in JVM_DEP_FILES):
+    if any((comp / f).is_file() for f in JVM_MARKERS):
         kinds.add("jvm")
     if any((comp / f).is_file() for f in RUST_MARKERS):
         kinds.add("rust")
@@ -470,7 +475,7 @@ ECOSYSTEM_MARKERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("rust", ("Cargo.lock", "Cargo.toml"), ()),
     ("ruby", ("Gemfile.lock", "Gemfile"), ()),
     ("php", ("composer.lock", "composer.json"), ()),
-    ("java", ("pom.xml", "build.gradle", "build.gradle.kts", "gradle.lockfile"), ()),
+    ("java", JVM_MARKERS, ()),
     ("dotnet", (), ("*.csproj", )),
 )
 
@@ -642,6 +647,8 @@ OSV_WANTED_LOCKFILES: tuple[tuple[str, str], ...] = (
     ("package.json", "yarn.lock"),
     ("build.gradle", "gradle.lockfile"),
     ("build.gradle.kts", "gradle.lockfile"),
+    ("settings.gradle", "gradle.lockfile"),
+    ("settings.gradle.kts", "gradle.lockfile"),
     ("Cargo.toml", "Cargo.lock"),
     ("go.mod", "go.mod with its go.sum"),
     ("composer.json", "composer.lock"),

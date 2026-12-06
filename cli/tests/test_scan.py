@@ -658,12 +658,12 @@ def test_dotnet_component_with_one_py_file_is_not_clean_for_scanners_that_did_no
     assert _merged(srv.records)["deadcode"] == "not_clean"
 
 
-@pytest.mark.parametrize("marker,eco", [
-    ("build.gradle", "java")])
-def test_each_uncovered_ecosystem_is_detected(tmp_path, marker, eco):
+@pytest.mark.parametrize("marker", [
+    "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"])
+def test_a_gradle_build_is_java_with_only_dead_code_uncovered(tmp_path, marker):
+    # GRPH-2274: a Gradle build with no lockfile is a JVM component; semgrep and lizard cover it.
     root = _manifestless(tmp_path, [marker])
-    gaps = scan.uncovered(root, "c")
-    assert gaps == {"security": [eco], "deadcode": [eco], "refactor": [eco]}
+    assert scan.uncovered(root, "c") == {"deadcode": ["java"]}
 
 
 def test_covered_js_ecosystems_have_no_gap(tmp_path):
@@ -1681,3 +1681,52 @@ def test_no_lockfile_note_names_each_manifests_lockfile(tmp_path, monkeypatch):
     assert "Gemfile.lock" in note and "packages.lock.json" in note and "composer.lock" not in note
     (tmp_path / "Gemfile.lock").write_text("GEM\n")
     assert scan.osv_no_lockfile_note(sc, tmp_path) is None  # a lockfile to read: it runs
+
+
+# --- GRPH-2274: a Gradle build with no gradle.lockfile ---------------------------------------
+
+def _gradle_no_lock_repo(tmp_path):
+    repo = tmp_path / "repo"
+    comp = repo / "moshi"
+    (comp / "src").mkdir(parents=True)
+    (repo / "settings.gradle.kts").write_text('include(":moshi")\n')
+    (comp / "build.gradle.kts").write_text('plugins { kotlin("jvm") }\n')
+    (comp / "src" / "Json.kt").write_text("class Json\n")
+    _git(repo, "init", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init")
+    return repo
+
+
+def test_gradle_without_lockfile_plans_semgrep_and_complexity(tmp_path, monkeypatch, capsys):
+    repo = _gradle_no_lock_repo(tmp_path)
+    assert "jvm" in scan.component_kinds(repo, "moshi/")
+    assert "jvm" in scan.component_kinds(repo, "./")  # settings.gradle.kts alone is a Gradle build
+    ids = {r["scanner"].id for r in scan.plan(repo, [{"path": "moshi/"}])}
+    assert {"semgrep", "complexity", "osv-scanner"} <= ids
+    _installed(monkeypatch, _JVM_TOOLS)
+    scan.run_scan(repo, codemap.head(repo), Server(paths=("moshi/",)), dry_run=True, out=print)
+    out = capsys.readouterr().out
+    assert "ecosystem-gap-security" not in out and "ecosystem-gap-refactor" not in out
+    assert "moshi/\tosv-scanner\tinstalled, no lockfile" in out
+
+
+def test_gradle_without_lockfile_runs_semgrep_and_lizard_and_its_dependency_row_is_never_clean(
+        tmp_path, monkeypatch):
+    repo = _gradle_no_lock_repo(tmp_path)
+    _installed(monkeypatch, _JVM_TOOLS)
+    calls: list[list[str]] = []
+
+    def run(argv, cwd, timeout):
+        calls.append(argv)
+        return {"semgrep": (0, _SEMGREP_CLEAN, ""), "lizard": (0, _LIZARD_OK, "")}[argv[0]]
+
+    srv = Server(paths=("moshi/",))
+    scan.run_scan(repo, codemap.head(repo), srv, run=run)
+    by = _by(srv)
+    assert by["semgrep"]["result"] == "complete" and by["complexity"]["result"] == "complete"
+    assert {a[0] for a in calls} == {"semgrep", "lizard"}  # osv-scanner has nothing to read
+    dep = by["osv-scanner"]
+    assert dep["result"] not in ("complete", "tool_missing")
+    assert dep["findings"] and "gradle.lockfile" in dep["note"]
+    assert _merged(srv.records)["security"] == "not_clean"
