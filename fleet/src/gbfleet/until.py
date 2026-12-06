@@ -1419,9 +1419,9 @@ def _loop(
             observe.emit("failover", item=seed,
                          detail=f"{prev} exhausted; continuing on {chosen[0]}")
 
-    prune_state: dict = {}
     # GRPH-2263: why the bench is still closed, logged once per distinct reason this run.
     bench_wait = _BenchWait()
+    prune_state: dict = {}
     while True:
         # GRPH-1786. A pass that is still running is not a silence, even when it has
         # nothing new to log. A pass blocked inside the next call never reaches here.
