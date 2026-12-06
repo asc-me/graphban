@@ -1862,7 +1862,7 @@ export function useBenchRequest(projectId?: string) {
 export function useCreateBenchRequest(projectId?: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: () => api.createBenchRequest(projectId!),
+    mutationFn: (mode: "quick" | "full" = "quick") => api.createBenchRequest(projectId!, mode),
     onSuccess: (request) => {
       qc.setQueryData(keys.benchRequest(projectId ?? ""), { request });
     },

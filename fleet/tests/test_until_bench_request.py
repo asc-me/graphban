@@ -453,3 +453,44 @@ def test_a_refusal_is_logged_once_per_distinct_detail(monkeypatch):
     refusals = [e["detail"] for e in events if e["ev"] == "bench-request"]
     assert len(refusals) == 2, refusals
     assert "only a line drain" in refusals[0] and "boom" in refusals[1]
+
+
+def _real_template(monkeypatch):
+    """Undo the autouse `_no_template`: plan from the suite.toml this install ships."""
+    from gbfleet.bench import run as run_mod
+    from gbfleet.bench import suite as suite_mod
+
+    tpl = suite_mod.load(suite_mod.template_manifest())
+    monkeypatch.setattr(run_mod, "template_suite", lambda: tpl)
+    return tpl
+
+
+def _planned(box, suite):
+    box.request["suite"] = suite
+    until._bench_request_tick(box, agent_id="A", matrix=MATRIX, server="s", api_key="k",
+                              repo=None, available=lambda h: None,
+                              run_pair=lambda h, m, t, b: ("check_green", "", ""))
+    return {(p["vendor"], p["model"]): [t["task_id"] for t in p["tasks"]] for p in box.pairs}
+
+
+def test_a_quick_request_plans_exactly_the_templates_quick_tasks_and_every_leaf(monkeypatch):
+    # GRPH-P113 Quick sample: the drain plans from the fixed quick list, never the full suite.
+    tpl = _real_template(monkeypatch)
+    quick = [t.id for t in tpl.tasks if t.quick]
+    planned = _planned(FakeBox(_queued()), "quick")
+    assert set(planned) == {("anthropic", "sonnet"), ("anthropic", "opus"), ("xai", "grok-4")}
+    for ids in planned.values():
+        assert ids == quick
+        assert len(ids) <= 7
+    by_id = {t.id: t for t in tpl.tasks}
+    covered = {c for i in quick for c in by_id[i].capabilities}
+    assert covered == {c for t in tpl.tasks for c in t.capabilities}
+
+
+def test_a_full_request_plans_every_template_task_then_the_repo_suite(monkeypatch):
+    tpl = _real_template(monkeypatch)
+    full = [t.id for t in tpl.tasks] + ["t1", "t2"]
+    planned = _planned(FakeBox(_queued()), "all")
+    assert len(full) > len([t for t in tpl.tasks if t.quick]) + 2
+    for ids in planned.values():
+        assert ids == full

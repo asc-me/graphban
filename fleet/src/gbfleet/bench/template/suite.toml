@@ -1,9 +1,10 @@
 [suite]
 id = "gbfleet-template"
-version = "1.0.1"
+version = "1.0.2"
 
 [[task]]
 id = "build-slugify"
+quick = true
 kind = "build"
 base_sha = "root"
 reference = "m1-ref"
@@ -100,6 +101,7 @@ tests = ["tests/test_m6.py"]
 
 [[task]]
 id = "review-take_last-defect"
+quick = true
 kind = "review"
 base_sha = "root"
 ref = "r1-defect"
@@ -117,6 +119,7 @@ tests = ["tests/test_r1.py"]
 
 [[task]]
 id = "review-take_last-clean"
+quick = true
 kind = "review"
 base_sha = "root"
 ref = "r1-clean"

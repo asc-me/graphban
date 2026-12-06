@@ -301,3 +301,19 @@ def test_a_pair_that_cannot_run_skips_every_task_and_a_red_task_skips_none(clien
     assert gpt["state"] == "skipped"
     assert {(t["state"], t["detail"]) for t in gpt["tasks"]} == {("skipped", "not signed in")}
     assert [t["state"] for t in req["pairs"][0]["tasks"]] == ["done", "running", "pending"]
+
+
+def test_request_is_quick_unless_full_is_chosen(client, env):
+    assert _create(client, env).json()["suite"] == "quick"
+    other = client.post(f"/api/bench/requests?project_id={env['proj']}&mode=full", headers=env["auth"])
+    assert other.json()["suite"] == "quick"  # the open request is returned as it is
+    with SessionLocal() as db:
+        db.query(BenchRequest).delete()
+        db.commit()
+    full = client.post(f"/api/bench/requests?project_id={env['proj']}&mode=full", headers=env["auth"])
+    assert full.json()["suite"] == "all"
+
+
+def test_unknown_request_mode_is_refused(client, env):
+    r = client.post(f"/api/bench/requests?project_id={env['proj']}&mode=half", headers=env["auth"])
+    assert r.status_code == 422

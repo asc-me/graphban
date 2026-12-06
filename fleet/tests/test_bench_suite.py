@@ -96,7 +96,7 @@ def manifest(tmp_path: Path, repo_info, *, base_is_green=False, command=PYTEST) 
     p = tmp_path / "suite.toml"
     # sys.executable, not a bare `python`: the host PATH may carry no python at all.
     p.write_text(HEAD + build_task(base_sha=sha, reference=fixed).replace(
-        "python -m pytest -q", command))
+        "python -m pytest -q", command).replace('id = "t1"\n', 'id = "t1"\nquick = true\n'))
     return p
 
 
@@ -161,3 +161,15 @@ def test_timed_out_check_is_not_a_red_check(tmp_path, repo, capsys, monkeypatch)
     p = manifest(tmp_path, repo, command=sleeper)
     assert main(["bench", "validate", str(p), "--repo", str(repo[0])]) == 1
     assert "t1: check_timed_out" in capsys.readouterr().out
+
+
+def test_quick_flag_must_be_a_bool():
+    import pytest
+
+    from gbfleet.bench import suite as S
+
+    text = ('[suite]\nid="x"\nversion="1.0.0"\n[[task]]\nid="t"\nkind="review"\nquick="yes"\n'
+            'base_sha="a"\nexpect="bounce"\nref="r"\nsize_band="S"\ncapabilities=["F1"]\n'
+            '[task.brief]\ntitle="t"\ndescription="d"\n')
+    with pytest.raises(S.SuiteError, match="quick"):
+        S.parse(text)

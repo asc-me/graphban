@@ -2136,7 +2136,8 @@ def _bench_request_tick(planner: Graphban, *, agent_id: str, matrix, server: str
         return request_mod.run_next_task(
             agent_id=agent_id, client=planner, matrix=mat, line_id=line_id,
             available=available, run_task=run_pair, heartbeat=beat,
-            task_ids=lambda: request_mod.suite_task_ids(planner, planner.project_id))
+            task_ids=lambda quick: request_mod.suite_task_ids(
+                planner, planner.project_id, quick=quick))
     except (ObservationRefused, NotPermitted) as exc:
         detail = f"not run: {exc}"[:200]
         if detail not in _BENCH_REFUSALS_LOGGED:

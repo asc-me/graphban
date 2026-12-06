@@ -981,9 +981,9 @@ export const api = {
     request<{ request: import("@/lib/types").BenchRequest | null }>(
       `/bench/requests?project_id=${encodeURIComponent(projectId)}`),
   /** GRPH-P108: ask for a benchmark; returns the open request if one exists. */
-  createBenchRequest: (projectId: string) =>
+  createBenchRequest: (projectId: string, mode: "quick" | "full" = "quick") =>
     request<import("@/lib/types").BenchRequest>(
-      `/bench/requests?project_id=${encodeURIComponent(projectId)}`, { method: "POST" }),
+      `/bench/requests?project_id=${encodeURIComponent(projectId)}&mode=${mode}`, { method: "POST" }),
   harnessGuidance: (projectId: string, opts: { windowDays?: number } = {}) => {
     const q = new URLSearchParams({ project_id: projectId });
     if (opts.windowDays) q.set("window_days", String(opts.windowDays));
