@@ -13,6 +13,7 @@ unreadable credential file (``no_credential``), a rule pull that is unknown
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess  # nosec B404 — argv lists only, never shell=True
@@ -21,7 +22,6 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from app.hashing import content_hash
 
 _RULES_PATH = "rules/decisions.json"
 # A branch the admin typed. Refused here rather than handed to git, because a
@@ -305,7 +305,7 @@ def _version_block(remote_text: dict, files: dict, last: dict) -> dict | None:
         return None
     if remote_ver == render_ver:
         return None
-    remote_hash = content_hash(remote_raw)
+    remote_hash = _exact_hash(remote_raw)
     if last.get(_RULES_PATH) == remote_hash:
         return None
     return {
@@ -324,8 +324,8 @@ def _path_conflict(remote_text: dict, files: dict, last: dict) -> str | None:
     for path in sorted(set(remote_text) | set(files)):
         remote_raw = remote_text.get(path)
         render_raw = files.get(path)
-        remote_hash = content_hash(remote_raw) if remote_raw is not None else "absent"
-        render_hash = content_hash(render_raw) if render_raw is not None else "absent"
+        remote_hash = _exact_hash(remote_raw) if remote_raw is not None else "absent"
+        render_hash = _exact_hash(render_raw) if render_raw is not None else "absent"
         last_hash = last.get(path) or "absent"
         if remote_raw is None:
             continue
@@ -364,15 +364,25 @@ def _last_pushed(work: Path, env: dict, ref: str, deployment_id: str) -> dict[st
     for path, blob in blobs.items():
         text = _blob_text(work, env, blob)
         if text is not None:
-            out[path] = content_hash(text)
+            out[path] = _exact_hash(text)
     return out
+
+
+def _exact_hash(text: str) -> str:
+    """``sha256:<hex>`` of the exact bytes, for comparing a remote file.
+
+    Not ``content_hash``: that strips trailing whitespace, so a remote file whose
+    only change was its line endings or its last newline would read as ours and
+    be replaced.
+    """
+    return "sha256:" + hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
 
 
 def _write_tree(work: Path, env: dict, files: dict) -> str | None:
     for path, text in files.items():
         dest = work / path
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(text, encoding="utf-8")
+        dest.write_text(text, encoding="utf-8", newline="")
     added = _run(work, env, "add", "--all")
     if added.returncode != 0:
         return None
@@ -396,10 +406,19 @@ def _ls_tree(work: Path, env: dict, ref: str) -> dict[str, str]:
 
 
 def _blob_text(work: Path, env: dict, sha: str) -> str | None:
-    proc = _run(work, env, "cat-file", "blob", sha)
+    """A blob's bytes as text, with no newline translation.
+
+    ``_run`` reads text mode, which turns CR LF into LF; a remote file whose
+    only change is CR LF would then hash as ours. Undecodable bytes are kept
+    as surrogates so they never hash equal to anything we render.
+    """
+    proc = subprocess.run(  # nosec B603 — fixed git argv list, shell stays off
+        _argv(work, "cat-file", "blob", sha), env=env, capture_output=True,
+        check=False, timeout=30,
+    )
     if proc.returncode != 0:
         return None
-    return proc.stdout
+    return proc.stdout.decode("utf-8", "surrogateescape")
 
 
 def _base_env(name: str, email_name: str, *, blank_credentials: bool = True) -> dict:
@@ -437,13 +456,16 @@ def _add_config(env: dict, key: str, value: str) -> None:
     env["GIT_CONFIG_COUNT"] = str(n + 1)
 
 
-def _run(cwd: Path | None, env: dict, *args: str) -> subprocess.CompletedProcess:
+def _argv(cwd: Path | None, *args: str) -> list[str]:
     flags = ["-c", "core.autocrlf=false"]
-    cmd = ["git", *flags, *args]
     if cwd is not None:
-        cmd = ["git", "-C", str(cwd), *flags, *args]
+        return ["git", "-C", str(cwd), *flags, *args]
+    return ["git", *flags, *args]
+
+
+def _run(cwd: Path | None, env: dict, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(  # nosec B603 — fixed git argv list, shell stays off
-        cmd, env=env, capture_output=True, text=True, errors="replace",
+        _argv(cwd, *args), env=env, capture_output=True, text=True, errors="replace",
         check=False, timeout=30,
     )
 

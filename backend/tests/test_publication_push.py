@@ -4,6 +4,7 @@ These tests drive the callers — turning publishing on, approving a PRD, saving
 preamble, accepting constraints, pulling rules, promoting a lesson, and the sync
 this box already runs — and a local bare repo. Nothing here reaches a network.
 """
+import hashlib
 import json
 import os
 import shutil
@@ -197,7 +198,7 @@ def _foreign(repo: Path, updates: dict):
     for rel, text in updates.items():
         dest = work / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(text)
+        dest.write_bytes(text.encode("utf-8"))
     _git(work, "add", "--all")
     ident = {
         "GIT_AUTHOR_NAME": "other person", "GIT_AUTHOR_EMAIL": "other@example",
@@ -318,6 +319,38 @@ def test_a_remote_file_this_deployment_cannot_reproduce_stays(tmp_path):
         assert "render=absent" in extra["reason"]
         assert _show(repo, "policy", "notes/extra.md") == "not ours\n"
         assert _rev(repo, "policy") == tip
+    finally:
+        db.close()
+
+
+def test_a_remote_file_changed_only_in_line_endings_stays(tmp_path):
+    """CR LF is a change. A text-mode read would fold it into LF and replace the file."""
+    db = _session()
+    try:
+        repo, _cred, _pushed, _main = _arm(db, tmp_path)
+        _spec_row(db, body=BODY)
+        first = publication_push.push(db)
+        assert first["result"] == "published", first
+        spec = "projects/pub/specs/prd_ok.md"
+        raw = _show(repo, "policy", spec)
+        assert raw.count("\n") > 2 and "\r" not in raw
+        ours = "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        internal = raw.replace("\n", "\r\n")
+        trailing = raw.rstrip("\n") + "\r\n"
+        for label, text in (("internal", internal), ("trailing", trailing)):
+            _git(repo, "update-ref", "refs/heads/policy", first["commit"])
+            _foreign(repo, {spec: text})
+            tip = _rev(repo, "policy")
+            out = publication_push.push(db)
+            assert out["result"] == "remote_changed", (label, out)
+            assert "commit" not in out
+            remote = "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+            assert out["reason"] == f"{spec} remote={remote} last={ours} render={ours}", (label, out)
+            assert _rev(repo, "policy") == tip
+            blob = subprocess.run(
+                ["git", "-C", str(repo), "cat-file", "blob", f"{tip}:{spec}"],
+                capture_output=True, check=True).stdout
+            assert blob == text.encode("utf-8")
     finally:
         db.close()
 
