@@ -90,6 +90,10 @@ class Plan:
     skipped: list[Skipped] = field(default_factory=list)
     #: Per source suite: how many tasks it contributed. `all` reports an empty one as 0.
     counts: dict[str, int] = field(default_factory=dict)
+    #: Tasks the whole run plans when this invocation runs only some of them (`--task`): posted
+    #: as `planned`, so per-task posts accumulate into one baseline that stays partial until
+    #: the last planned task reports (GRPH-2250). None for a run that posts every task at once.
+    planned: int | None = None
 
     @property
     def estimated_tokens(self) -> int:
@@ -607,6 +611,8 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
                          for r in results]}
     if run_id:
         post["run_id"] = run_id
+    if plan.planned is not None:
+        post["planned"] = plan.planned
     if not results:
         return {"outcomes": [], "results": []}
     posted = client.post_bench_result(post)

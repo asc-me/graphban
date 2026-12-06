@@ -3181,6 +3181,17 @@ export interface HarnessBaseline {
   excluded_reasons?: { task_id: string; reason: string }[];
 }
 
+/** A quick or partial baseline for a cell: labelled, never a candidate (GRPH-2250). */
+export interface HarnessBaselineIncomplete {
+  status: "partial" | "quick";
+  /** `12 of 31 tasks` for a partial one, `quick` for a quick one. */
+  label: string;
+  tasks_done: number;
+  tasks_planned: number | null;
+  run_id: string | null;
+  id: string;
+}
+
 export interface HarnessCell {
   key: HarnessCellKey;
   /**
@@ -3190,6 +3201,8 @@ export interface HarnessCell {
    */
   group?: { vendor: string; model: string };
   baseline?: HarnessBaseline | null;
+  /** Set when `baseline` is null and only a quick or partial result exists. */
+  baseline_incomplete?: HarnessBaselineIncomplete | null;
   /** `baseline` on a row only a bench baseline covers: its natural n is 0. */
   layer?: "baseline";
   kind?: "family" | "leaf" | "other";
