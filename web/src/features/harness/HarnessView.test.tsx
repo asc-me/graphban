@@ -142,7 +142,19 @@ describe("Benchmark harnesses", () => {
     expect(pairs[0]).toHaveTextContent("baseline bl-9");
     expect(pairs[1]).toHaveTextContent("skipped: not signed in");
     expect(pairs[2]).toHaveTextContent("failed: timed out");
-    expect(screen.getByTestId("bench-status")).toHaveTextContent(/finished 2026-12-01T11/);
+    expect(screen.getByTestId("bench-status")).toHaveTextContent(/finished \d+[smhd] ago/);
     expect(screen.getByTestId("bench-button")).toBeEnabled();
+  });
+
+  it("renders the finished time relative, keeping the raw stamp only in the title (GRPH-2270)", async () => {
+    const finished = new Date(Date.now() - 5 * 60_000).toISOString().replace("Z", "+00:00");
+    benchRequest.mockResolvedValue({ request: req({ status: "done", finished_at: finished }) });
+    show();
+    const line = await screen.findByTestId("bench-finished");
+    expect(line).toHaveTextContent("finished 5m ago");
+    expect(line).toHaveAttribute("title", finished);
+    const text = screen.getByTestId("bench-status").textContent ?? "";
+    expect(text).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}/);
+    expect(text).not.toContain("+00:00");
   });
 });
