@@ -13,6 +13,7 @@ import { useSpecLibrary, useSyncStorage } from "@/lib/queries";
 import type { ConflictRecordState } from "./ConflictRecordView";
 import { prdStatusMeta } from "./meta";
 import { HashChip, PROMPT_WORD } from "./SpecReaderView";
+import { PublicationPanel } from "./PublicationPanel";
 import { rowSyncMeta, SyncStoragePanel } from "./SyncStoragePanel";
 
 /**
@@ -199,6 +200,14 @@ export function SpecsLibraryView() {
             isLoading={sync.isLoading}
             isError={sync.isError}
             onRetry={() => sync.refetch()}
+          />
+        )}
+        {activeId && !lib.isLoading && (
+          <PublicationPanel
+            projectId={activeId}
+            data={sync.data}
+            isLoading={sync.isLoading}
+            isError={sync.isError}
           />
         )}
       </div>

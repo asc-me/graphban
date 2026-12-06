@@ -1620,6 +1620,12 @@ export const api = {
   // owns it while the box is linked; this save is the unlinked local path and branch.
   saveDestination: (body: { path: string; branch: string }) =>
     request<PublishDestination>("/sync/destination", { method: "PUT", body: JSON.stringify(body) }),
+  // Turn git publishing on or off for this deployment (GRPH-1762). Box admin only; on runs one push.
+  setPublishing: (enabled: boolean) =>
+    request<PublishingAnswer>("/platform/sync-storage/publishing", {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
+    }),
 
   // Local↔cloud sync link (AL-141). Status/link/unlink are instance-wide; push/purge/
   // export/import are per-project (the credential is resolved server-side).
@@ -2019,8 +2025,12 @@ export interface PublishDestination {
   url: string;
   path: string;
   branch: string;
-  /** Null: there is no previous path. A path here is shown and is not the next publish target. */
-  previous: { path: string } | null;
+  /** Null: nothing was replaced. A value here is shown muted and is not the next publish target.
+   * `url` is set when the replaced destination was the org's (an unlink or a changed URL). */
+  previous: { path: string; url?: string; branch?: string } | null;
+  /** The first empty field by its name (`url`, `path`, `branch`), null when both are set.
+   * Absent on an older box: not reported. */
+  missing?: "url" | "path" | "branch" | null;
   editable: boolean;
   publishing: boolean;
   /** `state` null: this box has not pulled. That is not `unknown`. */
@@ -2040,7 +2050,36 @@ export interface SyncStorageStatus {
   run?: SyncReport | null;
   /** Omitted when this response did not carry a destination. That is "not reported", not unconfigured. */
   destination?: PublishDestination;
+  /** The publication panel's facts (GRPH-1765). Omitted: not reported, which is not off. */
+  publication?: PublicationFact;
 }
+
+/** The last publish result word (GRPH-P90). `not_run` until a push has finished. */
+export type PublishResult =
+  | "not_run"
+  | "nothing_earned"
+  | "already_published"
+  | "published"
+  | "remote_changed"
+  | "version_differs"
+  | "no_credential"
+  | "rejected"
+  | "rules_unknown"
+  | "render_failed"
+  | "unknown";
+
+/** The four publish facts. The credential path is present only for a box admin on the box. */
+export interface PublicationFact {
+  destination: PublishDestination;
+  publishing: { on: boolean; changed_by: "box_admin"; can_change: boolean; linked: boolean };
+  credential: { set: boolean; mode: "file" | "git" | null; path?: string };
+  last: { result: PublishResult; reason: string; at: string | null };
+  /** Null: this box has never published. A failure does not clear it. */
+  last_published: { commit: string; remote: string; branch: string; at: string | null } | null;
+}
+
+/** The answer to turning publishing on or off: the destination plus the push it ran, if any. */
+export type PublishingAnswer = PublishDestination & { push: { result: string; reason?: string } | null };
 
 /** One hash conflict from a sync report: facts only, neither body. */
 export interface ConflictDetail {

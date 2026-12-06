@@ -712,8 +712,10 @@ def _with_destination(db: Session, user: User, payload: dict) -> dict:
     editable false while the box is linked, even when this passes true."""
     from app.services import code_sync
 
-    payload["destination"] = sync_storage_svc.destination_fact(
-        db, editable=code_sync.is_box_admin(db, user))
+    box_admin = code_sync.is_box_admin(db, user)
+    payload["destination"] = sync_storage_svc.destination_fact(db, editable=box_admin)
+    # The publication panel's four facts (GRPH-1765), beside the folder facts above.
+    payload["publication"] = sync_storage_svc.publication_fact(db, box_admin=box_admin)
     return payload
 
 

@@ -639,9 +639,12 @@ def test_box_admin_turns_it_on_and_one_push_of_the_earned_set_runs(client, auth,
     again = client.put(PUB, json={"enabled": True}, headers=auth)
     assert again.status_code == 200 and again.json()["push"] is None
     assert calls == [1]
-    # The console and the specs screen see only whether a credential is set.
-    shown = client.get(f"{URL}?project_id=core", headers=auth).text
-    assert str(cred) not in shown and SECRET not in shown
+    # The destination fact says only whether a credential is set. The path is shown to the
+    # box admin in the publication fact alone (GRPH-1765); the bytes never are.
+    shown = client.get(f"{URL}?project_id=core", headers=auth).json()
+    assert SECRET not in str(shown)
+    assert shown["publication"]["credential"].pop("path") == str(cred)
+    assert str(cred) not in str(shown)
 
 
 def test_the_git_credential_counts_as_set(client, auth, tmp_path, monkeypatch):
@@ -742,3 +745,172 @@ def test_an_org_branch_change_turns_it_off_and_keeps_the_credential(client, auth
     row = _row()
     assert row["publish_enabled"] is False
     assert row["credential_mode"] == "file" and row["credential_path"] == str(cred)
+
+
+# ---- publish facts (GRPH-1765) ----------------------------------------------------------------
+
+
+def _pub(client, auth, project_id="core"):
+    r = client.get(f"{URL}?project_id={project_id}", headers=auth)
+    assert r.status_code == 200, r.text
+    return r.json()["publication"]
+
+
+def _push_once(client, auth, monkeypatch, outcome):
+    """Turn publishing off then on, so exactly one push runs and answers `outcome`."""
+    client.put(PUB, json={"enabled": False}, headers=auth)
+    calls = _pushes(monkeypatch, outcome)
+    r = client.put(PUB, json={"enabled": True}, headers=auth)
+    assert r.status_code == 200, r.text
+    assert calls == [1]
+    return _pub(client, auth)
+
+
+def test_publication_unconfigured_names_the_empty_field_and_is_not_run(client, auth):
+    pub = _pub(client, auth)
+    assert pub["destination"]["state"] == "unconfigured"
+    assert pub["destination"]["missing"] == "path"
+    assert pub["last"]["result"] == "not_run"
+    assert pub["last_published"] is None
+    assert pub["publishing"]["on"] is False
+
+
+def test_publication_names_a_blank_branch(client, auth, tmp_path):
+    client.put(DEST, json={"path": str(tmp_path), "branch": ""}, headers=auth)
+    assert _pub(client, auth)["destination"]["missing"] == "branch"
+
+
+def test_not_run_from_an_absent_push_leaves_the_last_result_not_run(client, auth, tmp_path):
+    _ready(client, auth, tmp_path)
+    client.put(PUB, json={"enabled": True}, headers=auth)
+    pub = _pub(client, auth)
+    assert pub["last"]["result"] == "not_run" and pub["last_published"] is None
+
+
+def test_nothing_earned_is_not_a_published_commit(client, auth, tmp_path, monkeypatch):
+    _ready(client, auth, tmp_path)
+    pub = _push_once(client, auth, monkeypatch, {"result": "nothing_earned", "reason": ""})
+    assert pub["last"]["result"] == "nothing_earned"
+    assert pub["last_published"] is None
+
+
+def test_a_successful_push_shows_remote_branch_and_commit(client, auth, tmp_path, monkeypatch):
+    _ready(client, auth, tmp_path)
+    pub = _push_once(client, auth, monkeypatch,
+                     {"result": "published", "reason": "", "commit": "abc123"})
+    assert pub["last"]["result"] == "published"
+    assert pub["last_published"]["commit"] == "abc123"
+    assert pub["last_published"]["remote"] == str(tmp_path / "repo")
+    assert pub["last_published"]["branch"] == "policy"
+    assert pub["last_published"]["at"]
+
+
+def test_credential_failures_are_three_facts_and_keep_the_last_commit(client, auth, tmp_path,
+                                                                      monkeypatch):
+    cred = _ready(client, auth, tmp_path)
+    _push_once(client, auth, monkeypatch, {"result": "published", "commit": "c0ffee"})
+    seen = {}
+    for word in ("no_credential", "rejected", "unknown"):
+        pub = _push_once(client, auth, monkeypatch,
+                         {"result": word, "reason": f"{word} via {cred}: {SECRET}"})
+        seen[word] = pub["last"]["result"]
+        assert str(cred) not in pub["last"]["reason"] and SECRET not in pub["last"]["reason"]
+        assert pub["last"]["reason"].startswith(word)
+        assert pub["last_published"]["commit"] == "c0ffee"
+    assert seen == {"no_credential": "no_credential", "rejected": "rejected", "unknown": "unknown"}
+    whole = client.get(f"{URL}?project_id=core", headers=auth).text
+    assert SECRET not in whole
+
+
+def test_rules_unknown_names_the_reason_and_keeps_the_previous_commit(client, auth, tmp_path,
+                                                                     monkeypatch):
+    _ready(client, auth, tmp_path)
+    _push_once(client, auth, monkeypatch, {"result": "published", "commit": "1111"})
+    pub = _push_once(client, auth, monkeypatch,
+                     {"result": "rules_unknown", "reason": "the console answered 503"})
+    assert pub["last"] == {**pub["last"], "result": "rules_unknown",
+                           "reason": "the console answered 503"}
+    assert pub["last_published"]["commit"] == "1111"
+
+
+def test_a_rejected_push_keeps_the_previous_commit_and_the_baseline(client, auth, tmp_path,
+                                                                    monkeypatch):
+    db = SessionLocal()
+    prd = prd_svc.create_prd(db, title="Policy", project_id="core", body="## Goals\n\nApproved.\n")
+    db.get(Prd, prd.id).status = "approved"
+    db.commit()
+    prd_svc.freeze_baseline(db, db.get(Prd, prd.id))
+    before = prd_svc.baseline_of(db, prd.id).body
+    pid = prd.id
+    db.close()
+    _ready(client, auth, tmp_path)
+    _push_once(client, auth, monkeypatch, {"result": "published", "commit": "2222"})
+    pub = _push_once(client, auth, monkeypatch,
+                     {"result": "remote_changed", "reason": "non-fast-forward on policy"})
+    assert pub["last"]["result"] == "remote_changed"
+    assert pub["last"]["reason"] == "non-fast-forward on policy"
+    assert pub["last_published"]["commit"] == "2222"
+    db = SessionLocal()
+    assert prd_svc.baseline_of(db, pid).body == before
+    db.close()
+
+
+def test_a_push_that_raises_or_answers_an_unknown_word_is_unknown(client, auth, tmp_path,
+                                                                  monkeypatch):
+    _ready(client, auth, tmp_path)
+    pub = _push_once(client, auth, monkeypatch, {"result": "exploded", "reason": "bad"})
+    assert pub["last"]["result"] == "unknown" and "exploded" in pub["last"]["reason"]
+
+    def boom(db):
+        raise RuntimeError("render blew up")
+
+    client.put(PUB, json={"enabled": False}, headers=auth)
+    monkeypatch.setattr("app.services.sync_storage._push_now", boom)
+    client.put(PUB, json={"enabled": True}, headers=auth)
+    pub = _pub(client, auth)
+    assert pub["last"]["result"] == "unknown" and "render blew up" in pub["last"]["reason"]
+
+
+def test_the_credential_path_is_shown_to_the_box_admin_only(client, auth, tmp_path, monkeypatch):
+    cred = _ready(client, auth, tmp_path)
+    mine = _pub(client, auth)
+    assert mine["credential"]["set"] is True and mine["credential"]["path"] == str(cred)
+    assert mine["publishing"]["can_change"] is True
+    kate = _login(client, "kate@ascme-labs.com")
+    theirs = client.get(f"{URL}?project_id=core", headers=kate)
+    assert theirs.status_code == 200
+    assert str(cred) not in theirs.text
+    fact = theirs.json()["publication"]
+    assert fact["credential"]["set"] is True and "path" not in fact["credential"]
+    assert fact["publishing"]["can_change"] is False
+    assert fact["publishing"]["changed_by"] == "box_admin"
+
+
+def test_the_previous_destination_after_a_url_change_and_an_unlink(client, auth, monkeypatch):
+    client.post("/api/sync/link",
+                json={"cloud_url": "https://cloud.example", "api_key": "gb_sk_x"}, headers=auth)
+    pair = {"url": "github.com/acme/policy", "branch": "policy"}
+    monkeypatch.setattr("app.services.sync_storage.fetch_org_destination",
+                        lambda url, key: _Resp(200, dict(pair)))
+    client.post(f"{DEST}/pull", headers=auth)
+    assert _pub(client, auth)["destination"]["previous"] is None
+    pair["url"] = "github.com/acme/policy-2"
+    client.post(f"{DEST}/pull", headers=auth)
+    prev = _pub(client, auth)["destination"]["previous"]
+    assert prev["url"] == "github.com/acme/policy" and prev["branch"] == "policy"
+    assert client.delete("/api/sync/link", headers=auth).status_code == 200
+    prev = _pub(client, auth)["destination"]["previous"]
+    assert prev["url"] == "github.com/acme/policy-2"
+
+
+def test_the_credential_path_is_never_shown_on_the_console(client, auth, tmp_path, monkeypatch):
+    from app.services import sync_storage
+
+    cred = _ready(client, auth, tmp_path)
+    db = SessionLocal()
+    assert sync_storage.publication_fact(db, box_admin=True)["credential"]["path"] == str(cred)
+    monkeypatch.setattr(settings, "hosted_mode", True)
+    fact = sync_storage.publication_fact(db, box_admin=True)
+    db.close()
+    assert fact["credential"]["set"] is True
+    assert str(cred) not in str(fact)

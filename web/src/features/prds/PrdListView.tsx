@@ -30,6 +30,7 @@ import { relTime } from "@/lib/relTime";
 
 import { PRD_STATUS_ORDER, prdStatusMeta } from "./meta";
 import { RequestDots } from "./PrdRequests";
+import { PublicationPanel } from "./PublicationPanel";
 import { rowSyncMeta, SyncStoragePanel } from "./SyncStoragePanel";
 
 /** "2h ago" -> "2h"; absence stays a dash. */
@@ -191,6 +192,14 @@ export function PrdListView() {
             isLoading={sync.isLoading}
             isError={sync.isError}
             onRetry={() => sync.refetch()}
+          />
+        )}
+        {!isLoading && activeId && (
+          <PublicationPanel
+            projectId={activeId}
+            data={sync.data}
+            isLoading={sync.isLoading}
+            isError={sync.isError}
           />
         )}
       </div>

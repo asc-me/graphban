@@ -722,6 +722,18 @@ export function useSaveDestination(_projectId: string) {
   });
 }
 
+/** Turn publishing on or off (GRPH-1762). A deployment fact, so every project's read refreshes.
+ * It never writes a document body. */
+export function useSetPublishing() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (enabled: boolean) => api.setPublishing(enabled),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: ["sync-storage"] });
+    },
+  });
+}
+
 export function useRunSyncStorage(projectId: string) {
   const qc = useQueryClient();
   return useMutation({

@@ -24,6 +24,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import errors
+from app.config import settings
 from app.models import DocumentChunk, Organization, Project, SyncState, SyncStorageConfig, utcnow
 from app.services import drive_sync
 from app.services import prds as prd_svc
@@ -368,7 +369,9 @@ def destination_fact(db: Session, *, editable: bool = False) -> dict:
         "url": url,
         "path": path,
         "branch": branch if source else "",
-        "previous": {"path": row.previous_path} if row.previous_path else None,
+        "previous": _previous(row),
+        # The first empty field by its name on the panel, or null when both are set.
+        "missing": _missing_destination(db),
         "editable": bool(editable) and not linked,
         "publishing": bool(row.publish_enabled),
         # Whether a credential is set, and nothing else: never the path, never the bytes.
@@ -379,6 +382,18 @@ def destination_fact(db: Session, *, editable: bool = False) -> dict:
         },
         "code_remote_match": _match(db, url if source == "org" else ""),
     }
+
+
+def _previous(row: SyncStorageConfig) -> dict | None:
+    """The destination a link, an unlink, or a changed org URL replaced. Shown muted, never
+    a publish target. `url` is set when the replaced value was the org's; `path` is the local
+    path a link replaced. Null means nothing was replaced — not that a value was cleared."""
+    if not (row.previous_path or row.previous_url):
+        return None
+    out: dict = {"path": row.previous_path}
+    if row.previous_url:
+        out.update(url=row.previous_url, branch=row.previous_branch or "")
+    return out
 
 
 def org_destination(db: Session, org: Organization) -> dict:
@@ -418,6 +433,7 @@ def save_local(db: Session, *, path: str, branch: str) -> dict:
                or row.destination_source == "org")
     if path != row.repo_path and row.repo_path:
         row.previous_path = row.repo_path
+        row.previous_url = row.previous_branch = ""
     row.repo_path = path
     row.repo_branch = branch
     row.received_url = ""
@@ -442,6 +458,9 @@ def note_unlink(db: Session) -> None:
     not put back. A pair that was only ever local stays, and publishing is off either way.
     Calling this twice leaves the same row."""
     row = get_config(db)
+    if row.destination_source == "org" and row.received_url:
+        row.previous_url = row.received_url
+        row.previous_branch = row.received_branch
     if row.destination_source == "org":
         row.received_url = ""
         row.received_branch = ""
@@ -468,6 +487,11 @@ def _adopt(row: SyncStorageConfig, url: str, branch: str) -> None:
     changed_value = row.received_url != url or row.received_branch != branch
     if changed_source and row.repo_path:
         row.previous_path = row.repo_path
+        row.previous_url = row.previous_branch = ""
+    elif not changed_source and row.received_url and row.received_url != url:
+        # A changed org URL: the old pair is the previous destination.
+        row.previous_url = row.received_url
+        row.previous_branch = row.received_branch
     if changed_source:
         row.repo_path = ""
         row.repo_branch = ""
@@ -686,4 +710,92 @@ def set_publishing(db: Session, *, enabled: bool, push=None) -> dict:
     for key in ("reason", "error"):
         if key in outcome:
             outcome[key] = redact(db, outcome[key])
+    record_push(db, outcome)
     return {**destination_fact(db, editable=True), "push": outcome}
+
+
+# ---- publish facts (GRPH-1765) ----------------------------------------------------------------
+# What the Specs publication panel reads: the destination, whether publishing is on and who can
+# change it, whether a credential is set, and the last result. The last result is `not_run`
+# until a push has finished. A failure never clears the last published commit; both are shown.
+
+#: Every word the last result can be. `not_run` is the stored empty value, never a push answer.
+PUBLISH_RESULTS = (
+    "not_run", "nothing_earned", "already_published", "published", "remote_changed",
+    "version_differs", "no_credential", "rejected", "rules_unknown", "render_failed", "unknown",
+)
+#: The results that leave the remote holding this box's tree.
+_PUBLISHED = ("published", "already_published")
+
+
+def record_push(db: Session, outcome: dict | None) -> None:
+    """Store a finished push's answer as the last result. `not_run` (no push ran) records
+    nothing, so the last finished result stays. A word outside `PUBLISH_RESULTS`, including a
+    push that raised, is `unknown` with its reason. Only `published`/`already_published` move
+    the last published commit; every failure leaves it as it was. The reason is redacted of the
+    credential path and bytes before it is stored."""
+    outcome = outcome or {}
+    word = str(outcome.get("result") or "")
+    if not word or word == "not_run":
+        return
+    reason = str(outcome.get("reason") or outcome.get("error") or "")
+    if word not in PUBLISH_RESULTS:
+        reason = f"{word}: {reason}" if reason else word
+        word = "unknown"
+    row = get_config(db)
+    now = utcnow()
+    row.publish_result = word
+    row.publish_reason = redact(db, reason)[:_REASON_MAX]
+    row.publish_at = now
+    commit = str(outcome.get("commit") or "")
+    if word in _PUBLISHED and commit:
+        target = publish_target(db) or {}
+        row.published_commit = commit[:64]
+        row.published_remote = str(outcome.get("remote") or target.get("url")
+                                   or target.get("path") or "")[:_URL_MAX]
+        row.published_branch = str(outcome.get("branch") or target.get("branch") or "")[:_BRANCH_MAX]
+        row.published_at = now
+    db.commit()
+
+
+def publication_fact(db: Session, *, box_admin: bool = False) -> dict:
+    """The four publish facts. `box_admin` is a fact about the caller: it decides whether the
+    publishing switch is offered and whether the credential path is shown. The path is shown
+    only to a box admin on this box; the bytes are never read here.
+
+    `last.result` is `not_run` until a push has finished. `last_published` is null when this
+    box has never published — not that a published commit was cleared."""
+    row = get_config(db)
+    linked = is_linked(db)
+    mode = row.credential_mode or ""
+    credential: dict = {"set": credential_set(row),
+                        "mode": mode if credential_set(row) else None}
+    # Never on the console (a hosted deployment): the path stays on the box.
+    if box_admin and not settings.hosted_mode and mode == CREDENTIAL_FILE and row.credential_path:
+        credential["path"] = row.credential_path
+    published = None
+    if row.published_commit:
+        published = {
+            "commit": row.published_commit,
+            "remote": row.published_remote,
+            "branch": row.published_branch,
+            "at": _iso(row.published_at),
+        }
+    word = row.publish_result or "not_run"
+    return {
+        "destination": destination_fact(db, editable=box_admin),
+        "publishing": {
+            "on": bool(row.publish_enabled),
+            # On a linked deployment too, the switch is the box admin's, never the org's.
+            "changed_by": "box_admin",
+            "can_change": bool(box_admin),
+            "linked": linked,
+        },
+        "credential": credential,
+        "last": {
+            "result": word,
+            "reason": row.publish_reason or "",
+            "at": _iso(row.publish_at),
+        },
+        "last_published": published,
+    }
