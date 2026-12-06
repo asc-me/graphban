@@ -11,6 +11,11 @@ active agents — integers only) and `publishing` (the project's `publish_to_org
 Both are new fields, and a console that predates them refuses unknown fields, so they are
 sent only when the console advertises `box_push_counts` on its `/api/config`. A console
 that says nothing, or cannot be read, gets the push without them.
+
+GRPH-2262: the same push may carry one `publication` record for this deployment (the
+destination it served, whether publishing is on, the last commit, the last result). It is
+sent only when the console advertises `box_push_publication`. It never carries the
+credential path or the credential bytes. An older console gets the push without it.
 """
 from __future__ import annotations
 
@@ -39,6 +44,9 @@ _REASON_CODE = re.compile(r"^[a-z][a-z_]{0,47}$")
 _STATES = ("on", "off", "advisory")
 #: The feature a console advertises when it accepts `counts` and `publishing` (GBC-170).
 COUNTS_FEATURE = "box_push_counts"
+#: The feature a console advertises when it accepts the deployment `publication` record
+#: (GRPH-2262). Same probe as the counts: an older console refuses unknown fields.
+PUBLICATION_FEATURE = "box_push_publication"
 _ITEM_STATUSES = ("backlog", "next", "in_progress", "review", "done", "blocked")
 _PROBE_TIMEOUT = 10.0
 
@@ -208,20 +216,31 @@ def _advertises(data: object, feature: str) -> bool:
     return False
 
 
-def console_accepts_counts(cloud_url: str) -> bool:
-    """Has the console advertised `box_push_counts`? Read from its public `/api/config`.
+def _read_console_config(cloud_url: str) -> dict | None:
+    """The console's public `/api/config`, or None when it cannot be read as a 200 JSON object.
 
-    Anything short of a 200 that names the feature is False: an older console, an error,
-    a body that is not JSON. Sending the new fields to a console that refuses unknown fields
-    would lose the whole push, so the default is the old shape.
+    None is the old shape: an older console, an error, a body that is not a JSON object.
+    One read per push, so a second gated field does not probe twice.
     """
     try:
         resp = httpx.get(f"{cloud_url.rstrip('/')}/api/config", timeout=_PROBE_TIMEOUT)
         if getattr(resp, "status_code", None) != 200:
-            return False
-        return _advertises(resp.json(), COUNTS_FEATURE)
+            return None
+        data = resp.json()
     except Exception:  # noqa: BLE001 — a probe failure means the old shape, never no push
-        return False
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def console_accepts_counts(cloud_url: str) -> bool:
+    """Has the console advertised `box_push_counts`?
+
+    Anything short of a 200 that names the feature is False. Sending the new fields to a
+    console that refuses unknown fields would lose the whole push, so the default is the
+    old shape.
+    """
+    data = _read_console_config(cloud_url)
+    return data is not None and _advertises(data, COUNTS_FEATURE)
 
 
 def _aware(dt: datetime | None) -> datetime | None:
@@ -267,7 +286,8 @@ def _publishing(project: Project) -> dict:
             "item_digests": bool(project.publish_item_digests)}
 
 
-def build_box_push(db: Session, *, with_counts: bool = False, with_build: bool = False) -> dict | None:
+def build_box_push(db: Session, *, with_counts: bool = False, with_build: bool = False,
+                   with_publication: bool = False) -> dict | None:
     """The console's `box_push` record, or None when this box has no projects.
 
     A project name that is shared by two projects on the box is left out and
@@ -275,6 +295,9 @@ def build_box_push(db: Session, *, with_counts: bool = False, with_build: bool =
 
     `with_counts` adds `counts` and `publishing` to each project (GRPH-1675). Only a console
     that advertised `box_push_counts` is sent them.
+
+    `with_publication` adds one deployment `publication` record (GRPH-2262). Only a console
+    that advertised `box_push_publication` is sent it.
     """
     rows = list(db.scalars(select(Project).order_by(Project.name, Project.id)))
     seen: dict[str, str] = {}
@@ -315,6 +338,11 @@ def build_box_push(db: Session, *, with_counts: bool = False, with_build: bool =
     if with_build:
         out["build"] = _build()
         out["failing"] = _failing(db)
+    if with_publication:
+        # Per deployment, not per project: the console shows one row for this box.
+        from app.services import sync_storage
+
+        out["publication"] = sync_storage.publication_report(db)
     return out
 
 
@@ -330,8 +358,13 @@ def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
         return {"pushed": False, "reason": "no projects"}
     if not _box_build_seen:
         _failing(db)  # keep the run's start before the gate opens; nothing is sent
-    body = build_box_push(db, with_counts=console_accepts_counts(cloud_url),
-                          with_build=_box_build_seen)
+    config = _read_console_config(cloud_url)
+    body = build_box_push(
+        db,
+        with_counts=config is not None and _advertises(config, COUNTS_FEATURE),
+        with_build=_box_build_seen,
+        with_publication=config is not None and _advertises(config, PUBLICATION_FEATURE),
+    )
     if body is None:
         return {"pushed": False, "reason": "no projects"}
     key = payload_key(body)
