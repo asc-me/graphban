@@ -13,6 +13,7 @@ import { accentMap, pairKey } from "@/features/harness/look";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { cn } from "@/lib/cn";
 import { useBenchRequest, useCreateBenchRequest, useFleet, useHarness, useHarnessCards, useHarnessGuidance } from "@/lib/queries";
+import { relTime } from "@/lib/relTime";
 import type { BenchPair, BenchRequest, HarnessReport, HarnessReviewCell } from "@/lib/types";
 
 type TabId = "performance" | "guidance" | "changes" | "capacity";
@@ -340,6 +341,11 @@ function pairLine(p: BenchPair): string {
 
 function benchHeadline(r: BenchRequest): string {
   if (r.status === "queued") return "Waiting for the line to be idle.";
+  if (r.status === "running" && !r.current) {
+    // GRPH-2249: bench runs one task per idle tick; between tasks the line has the drain.
+    const since = relTime(r.last_task_at);
+    return `Waiting for an idle drain${since ? ` — last task posted ${since}` : ""}.`;
+  }
   if (r.status === "running") {
     return r.current ? `Running ${r.current.vendor}:${r.current.model}.` : "Running.";
   }

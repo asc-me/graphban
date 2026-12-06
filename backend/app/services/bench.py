@@ -693,6 +693,9 @@ def request_dict(req) -> dict:
             "current": ({"vendor": current["vendor"], "model": current["model"]}
                         if current else None),
             "failure": req.failure or "",
+            # GRPH-2249: when the last task posted, so the panel can say how long it has waited.
+            "last_task_at": max((t["posted_at"] for p in pairs for t in p.get("tasks") or []
+                                 if t.get("posted_at")), default=None),
             "created_at": req.created_at.isoformat() if req.created_at else None,
             "started_at": req.started_at.isoformat() if req.started_at else None,
             "finished_at": req.finished_at.isoformat() if req.finished_at else None}
@@ -1157,7 +1160,7 @@ def post_task_outcome(db: Session, *, project_id: str, request_id: str, body: di
     _put_task(req, pi, ti, {**t, "state": "done", "outcome": outcome,
                             "detail": str(body.get("detail") or "")[:300],
                             "claimed_by": None, "lease_expires_at": None, "last_holder": None,
-                            "drain": agent_id,
+                            "drain": agent_id, "posted_at": _now().isoformat(),
                             "binary_version": str(body.get("binary_version") or "")[:32]})
     if all(p["state"] in PAIR_SETTLED for p in req.pairs) and not any(
             x["state"] not in TASK_SETTLED for p in req.pairs for x in p.get("tasks") or []):

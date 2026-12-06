@@ -68,6 +68,18 @@ describe("Benchmark harnesses", () => {
     expect(await screen.findByTestId("bench-status")).toHaveTextContent(/waiting for the line/i);
   });
 
+  it("reads waiting for an idle drain between tasks, with the time since the last post", async () => {
+    benchRequest.mockResolvedValue({
+      request: req({
+        status: "running", current: null, last_task_at: new Date(Date.now() - 125_000).toISOString(),
+        pairs: [{ vendor: "claude", model: "sonnet", state: "pending", baseline_id: null, failure: "", skip_reason: "" }],
+      }),
+    });
+    show();
+    expect(await screen.findByTestId("bench-status")).toHaveTextContent(
+      /waiting for an idle drain — last task posted 2m ago/i);
+  });
+
   it("names the status and current pair of an open request and does not create another", async () => {
     benchRequest.mockResolvedValue({
       request: req({

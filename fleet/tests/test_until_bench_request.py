@@ -453,3 +453,55 @@ def test_a_refusal_is_logged_once_per_distinct_detail(monkeypatch):
     refusals = [e["detail"] for e in events if e["ev"] == "bench-request"]
     assert len(refusals) == 2, refusals
     assert "only a line drain" in refusals[0] and "boom" in refusals[1]
+
+
+def test_a_line_item_that_appears_mid_request_is_built_before_the_next_task(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """GRPH-2249 acceptance. A request with several pending tasks is open and the line is idle.
+    While the first task runs, GRPH-2 becomes ready on the line. The drain posts that task's
+    outcome, rechecks the line, delegates GRPH-2, and only then runs the next bench task.
+
+    Sabotage: run two tasks per tick (no recheck between them) and the second task runs
+    before GRPH-2 is delegated."""
+    pending = [{"task_id": t, "state": "pending", "outcome": ""} for t in ("t1", "t2", "t3")]
+    box = FakeBox(_queued(status="planned", pairs=[
+        {"vendor": "anthropic", "model": "sonnet", "state": "pending", "tasks": pending}]))
+    delegations: list[dict] = []
+    cluster_items: list[list[str]] = [[]]
+    backlog: list[dict] = []
+    events: list[tuple] = []
+
+    def run_task(harness, model, task_id, beat):
+        events.append(("task", task_id, [d["id"] for d in delegations]))
+        if task_id == "t1":
+            # Line work appears while a task is running; the running task is not interrupted.
+            cluster_items[0] = ["GRPH-2"]
+            backlog.append({"id": "GRPH-2", "status": "next", "line_id": "GRPH-L1",
+                            "description": "## Acceptance\n- ok\n", "touchpoints": ["b.py"]})
+        return "check_green", "", ""
+
+    real_tick = until._bench_request_tick
+
+    def tick(planner, **k):
+        return real_tick(box, **{**k, "matrix": MATRIX, "available": lambda h: None,
+                                 "run_pair": run_task})
+
+    monkeypatch.setattr(until, "_bench_request_tick", tick)
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(workspace, maintenance_line=LINE, clusters=1,
+                                   cluster_items=cluster_items, backlog=backlog,
+                                   delegations=delegations, sticky_clusters=True,
+                                   drop_delegated=True)
+    run(git_repo, _factory(scripts, "works_then_exits"), planner, supervisor,
+        api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
+        workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=3,
+        line="", limits=until.Limits(max_workers=1, max_children=2))
+
+    tasks = [e for e in events if e[0] == "task"]
+    assert [e[1] for e in tasks] == ["t1", "t2", "t3"], events
+    # t1 ran on an idle line; the item that appeared during it was built before t2.
+    assert tasks[0][2] == [], events
+    assert tasks[1][2] == ["GRPH-2"], events
+    # The running task finished and posted; nothing was put back to pending.
+    assert [p[2] for p in box.posts] == ["t1", "t2", "t3"]
+    assert all(t["state"] == "done" for t in box.pairs[0]["tasks"])
