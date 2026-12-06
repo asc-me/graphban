@@ -4,7 +4,7 @@ from datetime import timedelta
 import pytest
 
 from app.db import SessionLocal
-from app.models import Agent, BenchRequest, Enrolment
+from app.models import Agent, BenchBaseline, BenchRequest, Enrolment
 from app.services.bench import _now
 
 
@@ -199,10 +199,10 @@ def _claim_task(client, env, who="drain1", **kw):
                        json={"agent_id": env["seats"][who], **kw})
 
 
-def _outcome(client, env, rid, vendor, model, task, who="drain1", outcome="check_green"):
+def _outcome(client, env, rid, vendor, model, task, who="drain1", outcome="check_green", **kw):
     return client.post(_url(env, f"/{rid}/outcome"), headers=env["h"], json={
         "agent_id": env["seats"][who], "vendor": vendor, "model": model, "task_id": task,
-        "outcome": outcome, "binary_version": "1.2.3"})
+        "outcome": outcome, "binary_version": "1.2.3", **kw})
 
 
 def _lapse_task(rid, vendor, model, task):
@@ -317,3 +317,57 @@ def test_request_is_quick_unless_full_is_chosen(client, env):
 def test_unknown_request_mode_is_refused(client, env):
     r = client.post(f"/api/bench/requests?project_id={env['proj']}&mode=half", headers=env["auth"])
     assert r.status_code == 422
+
+
+# GRPH-2269. A task outcome carries the record it posted into, and the pair keeps it.
+
+def _baseline(project_id, bid):
+    with SessionLocal() as db:
+        db.add(BenchBaseline(id=bid, source_project_id=project_id, vendor="anthropic",
+                             model="sonnet", suite_id="s", suite_version="1", outcomes=[]))
+        db.commit()
+    return bid
+
+
+def _sonnet(client, env, rid):
+    return next(p for p in client.get(_url(env), headers=env["auth"]).json()["request"]["pairs"]
+                if p["model"] == "sonnet")
+
+
+def test_a_task_outcome_puts_its_baseline_on_the_pair_and_the_newest_wins(client, env):
+    """Sabotage: drop `baseline_id` in post_task_outcome and the pair reads no baseline."""
+    rid = _two_by_three(client, env)
+    first, second = _baseline(env["proj"], "bnb_first"), _baseline(env["proj"], "bnb_second")
+    _claim_task(client, env)
+    assert _outcome(client, env, rid, "anthropic", "sonnet", "a",
+                    baseline_id=first).status_code == 200
+    assert _sonnet(client, env, rid)["baseline_id"] == first
+    _claim_task(client, env)
+    assert _outcome(client, env, rid, "anthropic", "sonnet", "b",
+                    baseline_id=second).status_code == 200
+    assert _sonnet(client, env, rid)["baseline_id"] == second
+    # A later task that names none leaves the pair's baseline where it was.
+    _claim_task(client, env)
+    assert _outcome(client, env, rid, "anthropic", "sonnet", "c").status_code == 200
+    assert _sonnet(client, env, rid)["baseline_id"] == second
+
+
+def test_a_task_outcome_naming_a_baseline_outside_the_project_is_refused(client, env):
+    rid = _two_by_three(client, env)
+    other = client.post("/api/projects", json={"name": "Elsewhere"},
+                        headers=env["auth"]).json()["id"]
+    foreign = _baseline(other, "bnb_foreign")
+    _claim_task(client, env)
+    for bad in (foreign, "bnb_nope"):
+        r = _outcome(client, env, rid, "anthropic", "sonnet", "a", baseline_id=bad)
+        assert r.status_code == 422, r.text
+    pair = _sonnet(client, env, rid)
+    assert pair["baseline_id"] is None and pair["tasks"][0]["state"] == "running"
+
+
+def test_an_older_drain_posting_no_baseline_is_accepted_and_the_pair_has_none(client, env):
+    rid = _two_by_three(client, env)
+    _claim_task(client, env)
+    assert _outcome(client, env, rid, "anthropic", "sonnet", "a").status_code == 200
+    pair = _sonnet(client, env, rid)
+    assert pair["baseline_id"] is None and pair["tasks"][0]["state"] == "done"

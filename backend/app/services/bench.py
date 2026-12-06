@@ -1194,9 +1194,20 @@ def post_task_outcome(db: Session, *, project_id: str, request_id: str, body: di
     Accepted from the holder of the lease, and from the drain whose lease lapsed while no other
     drain has claimed the task (the task is then done and is not rerun). Once another drain has
     claimed it, or it already has an outcome, the post is refused with 409.
+
+    `baseline_id` names the record the task posted into; it goes on the pair, newest wins
+    (GRPH-2269). One that is not a baseline of this project is refused 422. Without it (an older
+    drain, or a run that posted nothing) the pair keeps the one it had.
     """
     agent_id = _text(body, "agent_id")
     outcome = _text(body, "outcome")
+    baseline_id = body.get("baseline_id") or None
+    if baseline_id is not None:
+        from app.models import BenchBaseline
+
+        row = db.get(BenchBaseline, str(baseline_id)) if isinstance(baseline_id, str) else None
+        if row is None or row.source_project_id != project_id:
+            raise AttemptRefused("baseline_id is not a baseline in this project", status=422)
     req = _open_for_tasks(db, project_id, request_id)
     pi, ti = _find_task(req, canonical_vendor_of(_text(body, "vendor")), _text(body, "model"),
                         _text(body, "task_id"))
@@ -1216,6 +1227,10 @@ def post_task_outcome(db: Session, *, project_id: str, request_id: str, body: di
                             "claimed_by": None, "lease_expires_at": None, "last_holder": None,
                             "drain": agent_id, "posted_at": _now().isoformat(),
                             "binary_version": str(body.get("binary_version") or "")[:32]})
+    if baseline_id is not None:
+        pairs = [dict(p) for p in req.pairs]
+        pairs[pi] = {**pairs[pi], "baseline_id": baseline_id}
+        req.pairs = pairs
     if all(p["state"] in PAIR_SETTLED for p in req.pairs) and not any(
             x["state"] not in TASK_SETTLED for p in req.pairs for x in p.get("tasks") or []):
         req.status, req.finished_at = "done", _now()
