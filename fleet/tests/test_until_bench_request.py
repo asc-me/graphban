@@ -361,14 +361,13 @@ def test_the_request_waits_until_the_built_item_has_left_the_line(
     assert {p["model"] for p in box.pairs} == {"sonnet", "opus", "grok-4"}
 
 
-IDLE = dict(line="", prd=None, need=0, live=[], rows=[], delegate_refused=[])
+IDLE = dict(line="", prd=None, need=0, live=[], rows=[])
 
 
 @pytest.mark.parametrize("busy", [
     {"need": 1},                       # a ready item on the line
     {"rows": [{"id": "GRPH-1"}]},      # an item waiting for review
     {"live": [object()]},              # a live child
-    {"delegate_refused": ["GRPH-1"]},  # a refused delegation still being retried
     {"line": None},                    # not a line drain
     {"prd": "GRPH-P1"},                # a --prd drain
 ])
@@ -578,3 +577,147 @@ def test_a_line_item_that_appears_mid_request_is_built_before_the_next_task(
     # The running task finished and posted; nothing was put back to pending.
     assert [p[2] for p in box.posts] == ["t1", "t2", "t3"]
     assert all(t["state"] == "done" for t in box.pairs[0]["tasks"])
+
+
+# GRPH-2263. A refusal the server repeats on every cycle (reach) held the bench closed for
+# hours: `_line_idle_for_bench` read any refused delegation as line work still to do.
+
+REACH = ("GRPH-7 is declared `reach=repo`, and reads like work on a deployed system "
+         "(platform-command)")
+
+
+def _refusing_line(git_repo, tmp_path, scripts, state, monkeypatch, *, items, refuse,
+                   request=None):
+    """A line drain over `items`, one cluster each, where `delegate` refuses `refuse` on reach.
+
+    Returns the run's result, the bench ticks offered, the delegations made, and the
+    `bench_waiting` events logged."""
+    ticks: list[dict] = []
+    monkeypatch.setattr(until, "_bench_request_tick",
+                        lambda planner, **k: ticks.append(k) or False)
+    waiting: list[str] = []
+    real_emit = until.observe.emit
+
+    def emit(event, *a, **k):
+        if event == "bench_waiting":
+            waiting.append(str(k.get("detail")))
+        return real_emit(event, *a, **k)
+
+    monkeypatch.setattr(until.observe, "emit", emit)
+    delegations: list[dict] = []
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(workspace, maintenance_line=LINE, clusters=len(items),
+                                   cluster_items=[[i] for i in items], delegations=delegations,
+                                   sticky_clusters=True,
+                                   backlog=[{"id": i, "status": "next", "line_id": "GRPH-L1",
+                                             "description": "## Acceptance\n- ok\n",
+                                             "touchpoints": [f"{i}.py"]} for i in items])
+    real_call = planner.call
+
+    def call(tool, **args):
+        if tool == "delegate" and args.get("id") in refuse:
+            raise until.ToolFailed("delegate", "conflict", REACH)
+        return real_call(tool, **args)
+
+    planner.call = call
+    planner.read_bench_request = lambda project_id: request
+    result = run(git_repo, _factory(scripts, "works_then_exits"), planner, supervisor,
+                 api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
+                 workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=3,
+                 line="", limits=until.Limits(max_workers=1, max_children=2))
+    return result, ticks, delegations, waiting
+
+
+def test_a_line_whose_only_ready_item_is_refused_takes_the_bench_request(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """Nothing to build but an item the server refuses, nothing in review, no child: idle.
+
+    Sabotage: restore `not delegate_refused` in `_line_idle_for_bench` and no tick runs."""
+    result, ticks, delegations, _w = _refusing_line(
+        git_repo, tmp_path, scripts, state, monkeypatch, items=["GRPH-7"], refuse={"GRPH-7"})
+    assert delegations == [] and result.spawned == 0, result.as_json()
+    assert any(g.startswith("GRPH-7:") for g in result.as_json()["gated"]), result.as_json()
+    assert ticks, "a line drain held only by a refused delegation takes the bench request"
+    assert {t["line_id"] for t in ticks} == {"GRPH-L1"}
+
+
+def test_a_refusal_does_not_open_the_bench_while_another_item_is_ready(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """One refused item and one buildable one: the line's work still goes first."""
+    queued = {"id": "req-1", "status": "queued"}
+    result, ticks, delegations, waiting = _refusing_line(
+        git_repo, tmp_path, scripts, state, monkeypatch, items=["GRPH-7", "GRPH-8"],
+        refuse={"GRPH-7"}, request=queued)
+    # GRPH-8 stays ready on every poll (sticky), so it is rebuilt up to the child cap.
+    assert delegations and {d["id"] for d in delegations} == {"GRPH-8"}, delegations
+    assert result.spawned >= 1, result.as_json()
+    assert ticks == []
+    # Logged once per distinct reason, never once per cycle.
+    assert waiting, "a skipped tick with a queued request says why"
+    assert len(waiting) == len(set(waiting)), waiting
+    assert all("req-1" in w for w in waiting), waiting
+    assert any(w.endswith("ready work") for w in waiting), waiting
+
+
+def test_need_past_refusals_drops_only_clusters_wholly_refused():
+    class P:
+        def __init__(self, clusters):
+            self.clusters = clusters
+
+        def call(self, tool, **_):
+            assert tool == "collision_clusters"
+            return {"clusters": self.clusters}
+
+    refused = [{"item": "GRPH-7", "reason": "bound_seat_refused (reach)"}]
+    only = P([{"items": ["GRPH-7"]}])
+    assert until._need_past_refusals(only, 1, prd=None, line="", refused=refused) == 0
+    mixed = P([{"items": ["GRPH-7"]}, {"items": ["GRPH-8"]}])
+    assert until._need_past_refusals(mixed, 2, prd=None, line="", refused=refused) == 1
+    shared = P([{"items": ["GRPH-7", "GRPH-8"]}])
+    assert until._need_past_refusals(shared, 1, prd=None, line="", refused=refused) == 1
+    # No refusal: `need` stands, and the divvy is not read again.
+    assert until._need_past_refusals(None, 1, prd=None, line="", refused=[]) == 1
+
+
+@pytest.mark.parametrize("busy,reason", [
+    ({"rows": [{"id": "GRPH-1"}], "need": 1}, "review row"),
+    ({"need": 1, "live": [object()]}, "ready work"),
+    ({"live": [object()]}, "live child"),
+])
+def test_bench_wait_names_why(busy, reason):
+    assert until._bench_wait_reason(**{"need": 0, "live": [], "rows": [], **busy}) == reason
+
+
+def test_bench_waiting_is_logged_once_per_reason_and_only_while_a_request_is_open(monkeypatch):
+    events: list[str] = []
+    monkeypatch.setattr(until.observe, "emit",
+                        lambda event, **k: events.append(k["detail"]) if event == "bench_waiting"
+                        else None)
+    now = [0.0]
+    reads: list[str] = []
+
+    class P:
+        project_id = "P"
+        request: dict | None = None
+
+        def read_bench_request(self, pid):
+            reads.append(pid)
+            return self.request
+
+    planner = P()
+    wait = until._BenchWait(clock=lambda: now[0])
+    wait.note(planner, "ready work")
+    assert events == [], "no open request, nothing to say"
+    planner.request = {"id": "req-1", "status": "queued"}
+    wait.note(planner, "ready work")
+    assert events == [] and len(reads) == 1, "the read is throttled"
+    now[0] += until.BENCH_READ_SECONDS
+    for _ in range(5):
+        wait.note(planner, "ready work")
+    wait.note(planner, "live child")
+    wait.note(planner, "live child")
+    assert len(events) == 2 and "ready work" in events[0] and "live child" in events[1], events
+    planner.request = {"id": "req-1", "status": "done"}
+    now[0] += until.BENCH_READ_SECONDS
+    wait.note(planner, "review row")
+    assert len(events) == 2, "a finished request is not waiting"

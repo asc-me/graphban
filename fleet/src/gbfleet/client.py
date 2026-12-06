@@ -328,6 +328,25 @@ class Graphban:
         except (ValueError, AttributeError) as exc:
             raise ObservationRefused(f"{BENCH_RESULTS_PATH}: not JSON") from exc
 
+    def read_bench_request(self, project_id: str, *, timeout: float = 10.0) -> dict | None:
+        """The project's open bench request, else its latest, else None (GRPH-2263).
+
+        A read only: it claims nothing. Raises ObservationRefused."""
+        url = self.base_url.rstrip("/") + BENCH_REQUESTS_PATH
+        try:
+            reply = self._client().get(url, params={"project_id": project_id}, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{BENCH_REQUESTS_PATH}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(
+                f"{BENCH_REQUESTS_PATH}: HTTP {reply.status_code}: {reply.text[:300]}",
+                status=reply.status_code, body=reply.text)
+        try:
+            got = reply.json().get("request")
+        except (ValueError, AttributeError) as exc:
+            raise ObservationRefused(f"{BENCH_REQUESTS_PATH}: not JSON") from exc
+        return got if isinstance(got, dict) else None
+
     def adopt_suite(self, *, expected_version: int, tasks: list[dict],
                     timeout: float = 30.0) -> dict:
         """Adopt tasks into the repo suite. Raises ObservationRefused; a 409 has status 409
