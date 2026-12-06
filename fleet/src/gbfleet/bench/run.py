@@ -94,6 +94,9 @@ class Plan:
     #: as `planned`, so per-task posts accumulate into one baseline that stays partial until
     #: the last planned task reports (GRPH-2250). None for a run that posts every task at once.
     planned: int | None = None
+    #: The run plans the suite's fixed quick sample (`--quick`): posted as `quick`, so the box
+    #: labels the baseline quick and never lets it stand in for a full one (GRPH-P113).
+    quick: bool = False
 
     @property
     def estimated_tokens(self) -> int:
@@ -613,6 +616,8 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
         post["run_id"] = run_id
     if plan.planned is not None:
         post["planned"] = plan.planned
+    if plan.quick:
+        post["quick"] = True
     if not results:
         return {"outcomes": [], "results": []}
     posted = client.post_bench_result(post)

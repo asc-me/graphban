@@ -47,13 +47,23 @@ def _pair(vendor: str, model: str, state: str, **kw) -> dict:
     return {"vendor": vendor, "model": model, "state": state, **kw}
 
 
-def suite_task_ids(client, project_id: str) -> list[str]:
-    """The task ids `bench run --suite all` would plan: template tasks, then repo-suite tasks."""
+#: A request's `suite` value for the quick sample; any other value is the full suite.
+QUICK = "quick"
+
+
+def suite_task_ids(client, project_id: str, *, quick: bool = False) -> list[str]:
+    """The task ids `bench run --suite all` would plan: template tasks, then repo-suite tasks.
+
+    Quick plans only the template's fixed quick list (`quick = true` in suite.toml); the repo
+    suite has no quick marker yet, so it adds nothing to a quick request.
+    """
     from . import run as run_mod
 
     tpl = run_mod.template_suite()
-    ids = [t.id for t in (tpl.tasks if tpl else ())]
-    ids += [str(r.get("id") or r.get("task_id")) for r in client.get_suite(project_id).get("tasks") or []]
+    ids = [t.id for t in (tpl.tasks if tpl else ()) if t.quick or not quick]
+    if not quick:
+        ids += [str(r.get("id") or r.get("task_id"))
+                for r in client.get_suite(project_id).get("tasks") or []]
     return ids
 
 
@@ -85,11 +95,12 @@ def plan_request(request: dict, *, agent_id: str, client, matrix, task_ids: list
 def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
                   available: Callable[[str], str | None],
                   run_task: Callable[..., tuple[str, str, str]],
-                  task_ids: Callable[[], list[str]],
+                  task_ids: Callable[[bool], list[str]],
                   heartbeat: Callable[[str, str, str, str], None] | None = None) -> bool:
     """Claim one task, run it, post its outcome. True when a task was claimed.
 
-    `run_task(harness, model, task_id, heartbeat)` returns `(outcome, detail, binary_version)`.
+    `run_task(harness, model, task_id, heartbeat, quick=...)` returns `(outcome, detail,
+    binary_version)`; `quick` is the request's mode, so the task posts into a quick baseline.
     A task whose pair this drain cannot run is not run: the pair is skipped with the reason, and
     every task of it with it. A failing task is an outcome, never a skip.
     """
@@ -99,7 +110,8 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
         return False
     if not got.get("claimed") and not (req.get("pairs") or []):
         plan_request(req, agent_id=agent_id, client=client, matrix=matrix,
-                     task_ids=task_ids(), available=available)
+                     task_ids=task_ids(req.get("suite") == QUICK),
+                     available=available)
         got = client.claim_bench_task(agent_id, line_id=line_id, lease_seconds=LEASE_SECONDS)
     if not got.get("claimed"):
         return False
@@ -121,7 +133,8 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
             heartbeat(rid, vendor, model, task_id)
 
     try:
-        outcome, detail, version = run_task(harness, model, task_id, beat)
+        outcome, detail, version = run_task(harness, model, task_id, beat,
+                                            quick=req.get("suite") == QUICK)
     except ObservationRefused:
         raise
     except Exception as exc:  # noqa: BLE001 - one task's crash is its outcome, not the drain's end
@@ -149,7 +162,8 @@ def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
     """
     from ..cli import API_KEY_ENV
 
-    def run(harness: str, model: str, task_id: str, heartbeat: Callable[[], None]):
+    def run(harness: str, model: str, task_id: str, heartbeat: Callable[[], None], *,
+            quick: bool = False):
         def entries() -> list[tuple[dict, dict]]:
             return [(rec, o) for rec in list_results() if rec.get("model") == model
                     for o in rec.get("outcomes") or [] if o.get("task_id") == task_id]
@@ -159,6 +173,9 @@ def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
         argv = [sys.executable, "-c", "import sys; from gbfleet.cli import main; sys.exit(main())",
                 "bench", "run", "--suite", "all", "--task", task_id, "--adapter", adapter,
                 "--server", server, "--project", project, "--repo", repo]
+        if quick:
+            # Plans the quick list (planned = its size) and posts quick=true (GRPH-P113).
+            argv.append("--quick")
         env = {**os.environ, API_KEY_ENV: api_key}
         # A file, not a pipe: nobody reads the pipe while this loop polls and heartbeats.
         sink = tempfile.TemporaryFile(mode="w+")

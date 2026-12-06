@@ -25,11 +25,13 @@ class Store:
         return [{**r, "outcomes": [dict(o) for o in r["outcomes"]]} for r in self.rows]
 
 
-def fake_popen(store, script, *, planned=31):
+def fake_popen(store, script, *, planned=31, argvs=None):
     """A `bench run --task` child: posts the scripted outcome for the task its argv names."""
 
     class Proc:
         def __init__(self, argv, **kw):
+            if argvs is not None:
+                argvs.append(list(argv))
             task_id = argv[argv.index("--task") + 1]
             store.post({"model": "sonnet", "planned": planned,
                         "outcomes": [{"task_id": task_id, "outcome": script[task_id],
@@ -89,3 +91,11 @@ def test_a_run_that_posts_nothing_is_harness_error():
                              list_results=store.list, popen=Silent, sleep=lambda s: None)
     outcome, detail, _v = run("claude", "sonnet", "t1", lambda: None)
     assert outcome == "harness_error" and "exited 1: boom" in detail
+
+
+def test_a_quick_task_runs_bench_run_with_quick_and_a_full_one_without():
+    store, argvs = Store(), []
+    run = runner(store, {"t1": "check_green", "t2": "check_green"}, argvs=argvs)
+    run("claude", "sonnet", "t1", lambda: None, quick=True)
+    run("claude", "sonnet", "t2", lambda: None)
+    assert "--quick" in argvs[0] and "--quick" not in argvs[1]

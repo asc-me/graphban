@@ -4329,6 +4329,7 @@ export interface BenchRequest {
   id: string;
   project_id: string;
   requested_by: string;
+  /** "quick" is the fixed quick sample; "all" is the full suite. */
   suite: string;
   status: "queued" | "running" | "done" | "failed" | "cancelled";
   claimed_by: string | null;

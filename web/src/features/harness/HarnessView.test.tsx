@@ -65,7 +65,22 @@ describe("Benchmark harnesses", () => {
     const user = userEvent.setup();
     await user.click(await screen.findByTestId("bench-button"));
     expect(createBenchRequest).toHaveBeenCalledTimes(1);
+    expect(createBenchRequest).toHaveBeenCalledWith("core", "quick");
     expect(await screen.findByTestId("bench-status")).toHaveTextContent(/waiting for the line/i);
+  });
+
+  it("asks for the full suite only from the explicit Full button", async () => {
+    benchRequest.mockResolvedValue({ request: null });
+    show();
+    const user = userEvent.setup();
+    await user.click(await screen.findByTestId("bench-full-button"));
+    expect(createBenchRequest).toHaveBeenCalledWith("core", "full");
+  });
+
+  it("labels a quick request quick", async () => {
+    benchRequest.mockResolvedValue({ request: req({ suite: "quick" }) });
+    show();
+    expect(await screen.findByTestId("bench-mode")).toHaveTextContent("quick");
   });
 
   it("reads waiting for an idle drain between tasks, with the time since the last post", async () => {

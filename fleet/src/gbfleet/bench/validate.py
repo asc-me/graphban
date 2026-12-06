@@ -19,7 +19,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .suite import Check, Suite, Task
+from .suite import Check, Suite, Task, quick_problems
 
 CHECK_TIMEOUT_S = 600
 
@@ -294,7 +294,11 @@ def _review(repo: Path, task: Task) -> Verdict:
 
 def validate(suite: Suite, repo: Path, *, skip_base: bool = False) -> list[Verdict]:
     """`skip_base` exists only so a test can sabotage the at-base run and watch it fail."""
-    return [
+    out = [
         _build(repo, t, skip_base=skip_base) if t.kind == "build" else _review(repo, t)
         for t in suite.tasks
     ]
+    # The quick list is part of the suite: a version whose quick sample drops a covered leaf
+    # never ships (GRPH-P113).
+    out += [Verdict("quick", "quick_misses_leaf", p) for p in quick_problems(suite)]
+    return out
