@@ -686,3 +686,73 @@ def _mock_promote(monkeypatch):
         "trend": "steady", "caught_state": "unknown", "score": None, "drop_reasons": []})
     monkeypatch.setattr(memory, "_effectiveness_blocks_promote", lambda *_a, **_k: False)
     monkeypatch.setattr(memory, "get_lesson", lambda *_a, **_k: {"id": "m1"})
+
+
+def _seen_on_fetch(monkeypatch):
+    """Record the helper git resolves and the askpass it sees, at the fetch."""
+    seen = {}
+    real = publication_push._run
+
+    def wrapped(cwd, env, *args):
+        if args and args[0] == "fetch":
+            got = real(cwd, env, "config", "--get-all", "credential.helper")
+            helpers = got.stdout.splitlines() if got.returncode == 0 else []
+            seen["helper"] = helpers[-1] if helpers else None
+            seen["askpass"] = env.get("GIT_ASKPASS")
+            seen["ssh_askpass"] = env.get("SSH_ASKPASS")
+        return real(cwd, env, *args)
+
+    monkeypatch.setattr(publication_push, "_run", wrapped)
+    return seen
+
+
+def _inherit_box_git(monkeypatch, tmp_path):
+    inherited = f"store --file {tmp_path / 'box-git-credentials'}"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "credential.helper")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", inherited)
+    monkeypatch.setenv("GIT_ASKPASS", "/box/askpass")
+    monkeypatch.setenv("SSH_ASKPASS", "/box/ssh-askpass")
+    return inherited
+
+
+def test_git_mode_fetches_with_the_credential_the_box_git_already_has(tmp_path, monkeypatch):
+    inherited = _inherit_box_git(monkeypatch, tmp_path)
+    db = _session()
+    try:
+        _rules(db)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        sync_storage.save_local(db, path=str(repo), branch="policy")
+        sync_storage.save_credential(db, path="")
+        assert sync_storage.get_config(db).credential_mode == sync_storage.CREDENTIAL_GIT
+        seen = _seen_on_fetch(monkeypatch)
+        fact = sync_storage.set_publishing(db, enabled=True)
+        assert fact["push"]["result"] == "published", fact["push"]
+        assert seen["helper"] == inherited
+        assert seen["askpass"] == "/box/askpass"
+        assert seen["ssh_askpass"] == "/box/ssh-askpass"
+        assert _rev(repo, "policy") == fact["push"]["commit"]
+    finally:
+        db.close()
+
+
+def test_file_mode_blanks_the_inherited_helper_and_askpass(tmp_path, monkeypatch):
+    _inherit_box_git(monkeypatch, tmp_path)
+    db = _session()
+    try:
+        _rules(db)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        cred = tmp_path / "deploy-key"
+        cred.write_text(SECRET + "\n")
+        sync_storage.save_local(db, path=str(repo), branch="policy")
+        sync_storage.save_credential(db, path=str(cred))
+        seen = _seen_on_fetch(monkeypatch)
+        fact = sync_storage.set_publishing(db, enabled=True)
+        assert fact["push"]["result"] == "published", fact["push"]
+        assert seen["helper"] == ""
+        assert seen["askpass"] not in (None, "/box/askpass")
+        assert seen["ssh_askpass"] is None
+    finally:
+        db.close()

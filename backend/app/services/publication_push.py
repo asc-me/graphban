@@ -63,6 +63,7 @@ def push(db: Session) -> dict:
         })
 
     cred_problem, user, secret = _read_credential(row)
+    file_mode = _file_mode(row)
     if cred_problem:
         # The path and the bytes stay out of the fact. The file was not readable,
         # so there are no bytes to leak; the path is still not named.
@@ -87,7 +88,7 @@ def push(db: Session) -> dict:
         outcome = _publish_tree(
             remote=remote, branch=branch, files=rendered.files,
             manifest_hash=rendered.manifest_hash or "", deployment_id=dep,
-            user=user, secret=secret,
+            user=user, secret=secret, file_mode=file_mode,
         )
     except OSError:
         outcome = {"result": "unknown", "reason": "git is not available"}
@@ -104,6 +105,18 @@ def _rules_override(row):
     if state == "not_published":
         return RulesPull(state="not_published")
     return None
+
+
+def _file_mode(row) -> bool:
+    """Only a credential file blanks git's own helper and askpass.
+
+    Mode ``git`` (and no credential set) means the credential this box's git
+    already has for the remote, so an inherited helper or askpass is left in
+    place for the fetch and the push.
+    """
+    from app.services.sync_storage import CREDENTIAL_FILE
+
+    return (row.credential_mode or "") == CREDENTIAL_FILE
 
 
 def _read_credential(row) -> tuple[str, str, str]:
@@ -164,12 +177,13 @@ def _ensure_repo(path: str) -> str | None:
 
 
 def _publish_tree(*, remote: str, branch: str, files: dict, manifest_hash: str,
-                  deployment_id: str, user: str, secret: str) -> dict:
+                  deployment_id: str, user: str, secret: str,
+                  file_mode: bool = True) -> dict:
     base = {"branch": branch, "remote": remote}
     with tempfile.TemporaryDirectory(prefix="gb-publish-") as tmp:
         work = Path(tmp) / "work"
         work.mkdir()
-        env = _base_env(deployment_id, "")
+        env = _base_env(deployment_id, "", blank_credentials=file_mode)
         ask: Path | None = None
         if user or secret:
             ask = Path(tmp) / "askpass"
@@ -388,7 +402,7 @@ def _blob_text(work: Path, env: dict, sha: str) -> str | None:
     return proc.stdout
 
 
-def _base_env(name: str, email_name: str) -> dict:
+def _base_env(name: str, email_name: str, *, blank_credentials: bool = True) -> dict:
     env = os.environ.copy()
     ident = name or "deployment"
     email = f"{ident}@deployment"
@@ -397,16 +411,34 @@ def _base_env(name: str, email_name: str) -> dict:
     env["GIT_COMMITTER_NAME"] = ident
     env["GIT_COMMITTER_EMAIL"] = email
     env["GIT_TERMINAL_PROMPT"] = "0"
-    # An inherited helper would pop a keychain dialog, or send a credential
-    # this push did not read. The file credential goes through askpass.
-    env.pop("GIT_ASKPASS", None)
-    env.pop("SSH_ASKPASS", None)
+    if blank_credentials:
+        # In file mode an inherited helper would pop a keychain dialog, or send
+        # a credential this push did not read. The file goes through askpass.
+        # Git mode keeps both: that credential is the one the admin chose.
+        env.pop("GIT_ASKPASS", None)
+        env.pop("SSH_ASKPASS", None)
+        _add_config(env, "credential.helper", "")
     del email_name
     return env
 
 
+def _add_config(env: dict, key: str, value: str) -> None:
+    """Append one ``-c`` style setting through the environment.
+
+    Carried on the env rather than the argv, so the setting follows the mode
+    the env was built for and an inherited GIT_CONFIG_* list is kept.
+    """
+    try:
+        n = int(env.get("GIT_CONFIG_COUNT") or 0)
+    except ValueError:
+        n = 0
+    env[f"GIT_CONFIG_KEY_{n}"] = key
+    env[f"GIT_CONFIG_VALUE_{n}"] = value
+    env["GIT_CONFIG_COUNT"] = str(n + 1)
+
+
 def _run(cwd: Path | None, env: dict, *args: str) -> subprocess.CompletedProcess:
-    flags = ["-c", "credential.helper=", "-c", "core.autocrlf=false"]
+    flags = ["-c", "core.autocrlf=false"]
     cmd = ["git", *flags, *args]
     if cwd is not None:
         cmd = ["git", "-C", str(cwd), *flags, *args]
