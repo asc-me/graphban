@@ -718,11 +718,17 @@ def test_a_publish_error_omits_the_credential_path_and_bytes(client, auth, tmp_p
     assert raised.json()["push"]["result"] == "failed"
 
 
-def test_the_push_is_not_run_until_this_deployment_has_one(client, auth, tmp_path):
-    _ready(client, auth, tmp_path)
+def test_turning_publishing_on_with_nothing_earned_writes_no_commit(client, auth, tmp_path):
+    cred = _ready(client, auth, tmp_path)
     body = client.put(PUB, json={"enabled": True}, headers=auth).json()
-    # GRPH-1764 is The push. Until it is on this deployment the answer is an absence.
-    assert body["push"]["result"] == "not_run" and body["push"]["reason"]
+    assert body["push"]["result"] == "nothing_earned"
+    assert SECRET not in str(body["push"]) and str(cred) not in str(body["push"])
+    repo = tmp_path / "repo"
+    assert not (repo / "HEAD").exists() and not (repo / ".git").exists()
+    shown = client.get(f"{URL}?project_id=core", headers=auth).json()
+    assert shown["publication"]["last"]["result"] == "nothing_earned"
+    assert shown["publication"]["last_published"] is None
+    assert SECRET not in shown["publication"]["last"]["reason"]
 
 
 def test_an_org_branch_change_turns_it_off_and_keeps_the_credential(client, auth, tmp_path,
@@ -780,10 +786,14 @@ def test_publication_names_a_blank_branch(client, auth, tmp_path):
     assert _pub(client, auth)["destination"]["missing"] == "branch"
 
 
-def test_not_run_from_an_absent_push_leaves_the_last_result_not_run(client, auth, tmp_path):
+def test_not_run_from_an_absent_push_leaves_the_last_result_not_run(client, auth, tmp_path, monkeypatch):
+    # `not_run` is "no push finished", including a deployment whose push module did not
+    # load. It is not stored, so the panel keeps showing not_run rather than a result.
     _ready(client, auth, tmp_path)
+    _pushes(monkeypatch, {"result": "not_run", "reason": "this deployment has no push yet"})
     client.put(PUB, json={"enabled": True}, headers=auth)
     pub = _pub(client, auth)
+    assert pub["publishing"]["on"] is True
     assert pub["last"]["result"] == "not_run" and pub["last_published"] is None
 
 

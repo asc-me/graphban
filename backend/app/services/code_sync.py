@@ -856,6 +856,10 @@ def _sync_tail(db: Session, url: str, key: str) -> dict:
     if decisions is not None:
         out["triage_decisions"] = decisions
     out["destination"] = _pull_destination_on_sync(db, url, key)
+    # One push for this sync, including a rule version pulled above. The pull itself
+    # does not push when it runs from here (`from_sync`), so a sync commits at most once.
+    from app.services import sync_storage
+    out["publication"] = sync_storage.publish_if_on(db, rules_outcome=out.get("rules"))
     return out
 
 
@@ -875,24 +879,35 @@ def _pull_rules_on_sync(db: Session, url: str, key: str) -> dict:
     that is the box's sync cadence. Never fatal to the push: a failure is reported in the
     result and the next sync tries again."""
     try:
-        return pull_rule_decisions(db, cloud_url=url, api_key=key)
+        return pull_rule_decisions(db, cloud_url=url, api_key=key, from_sync=True)
     except Exception as e:  # noqa: BLE001 — the graph push already landed; never undo it
         db.rollback()
         return {"pulled": False, "error": f"{type(e).__name__}: {e}"}
 
 
-def pull_rule_decisions(db: Session, *, cloud_url: str = "", api_key: str = "") -> dict:
+def pull_rule_decisions(db: Session, *, cloud_url: str = "", api_key: str = "",
+                        from_sync: bool = False) -> dict:
     """BOX: pull the org's published rule decisions, apply them, then report the version
     applied. The box initiates both calls; the cloud never reaches in. The report is retried
     on the next pull if it failed, so the cloud never shows a version the box did not apply."""
     from app.models import RuleDecisionPull
     from app.services import rules_org
 
+    def _done(out: dict, *, changed: bool = False) -> dict:
+        # The sync tail pushes once for the whole sync. A direct pull pushes only when
+        # the applied version moved. Either way the outcome is remembered first.
+        if not from_sync:
+            from app.services import sync_storage
+            sync_storage.note_rule_pull(db, out)
+            if changed:
+                sync_storage.publish_if_on(db)
+        return out
+
     url, key = _target(db, cloud_url, api_key)
     base, headers = url.rstrip("/"), {"X-API-Key": key}
     resp = httpx.get(f"{base}/api/sync/rule-decisions", headers=headers, timeout=_TIMEOUT)
     if resp.status_code == 404:
-        return {"pulled": False, "reason": "no organization for this credential"}
+        return _done({"pulled": False, "reason": "no organization for this credential"})
     resp.raise_for_status()
     record = resp.json()
     # Contract v2 (per-project profile applies): ask for it only when the console advertises it,
@@ -904,7 +919,7 @@ def pull_rule_decisions(db: Session, *, cloud_url: str = "", api_key: str = "") 
         record = resp.json()
     # Nothing published yet: version is null, not "0". Do not apply and do not report.
     if not isinstance(record, dict) or record.get("version") is None:
-        return {"pulled": False, "reason": "nothing published"}
+        return _done({"pulled": False, "reason": "nothing published"})
     pull = db.get(RuleDecisionPull, "instance")
     changed = pull is None or pull.applied_version != record.get("version")
     if changed:
@@ -932,7 +947,7 @@ def pull_rule_decisions(db: Session, *, cloud_url: str = "", api_key: str = "") 
         out.update(project_profiles_applied=per_project["applied"],
                    not_on_box=per_project["not_on_box"],
                    project_profiles_refused=per_project["refused"])
-    return out
+    return _done(out, changed=changed)
 
 
 def _advertises_v2(record: object) -> bool:
