@@ -3841,6 +3841,9 @@ def sync_status(db: Session, prd: Prd) -> Prd:
         # rather than waiting for anyone to remember (AL-239, and what AL-302 described).
         if target == "approved":
             freeze_baseline(db, prd)
+            # Publishing is already on or it isn't. A failed push leaves this approval.
+            from app.services import sync_storage
+            sync_storage.publish_if_on(db)
     return prd
 
 

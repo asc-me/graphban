@@ -3008,6 +3008,9 @@ def promote_org(
     shard.reach = "org"
     db.commit()
     db.refresh(shard)
+    # Already-org returns above, so a second promote does not push again.
+    from app.services import sync_storage
+    sync_storage.publish_if_on(db)
     detail = get_lesson(
         db, shard_id,
         readable_project_ids=readable_project_ids,

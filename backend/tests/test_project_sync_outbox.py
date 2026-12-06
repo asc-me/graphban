@@ -63,7 +63,8 @@ def test_alembic_head_is_the_proposal_migration():
     cfg.set_main_option("script_location", str(backend / "alembic"))
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0253"]
+    assert script.get_heads() == ["0254"]
+    assert script.get_revision("0254").down_revision == "0253"  # GRPH-1764, publish rule pull
     assert script.get_revision("0253").down_revision == "0252"  # GRPH-1765, publish last result
     assert script.get_revision("0252").down_revision == "0251"  # GRPH-2256, suite task quick
     assert script.get_revision("0250").down_revision == "0249"  # GRPH-2214, runs

@@ -124,6 +124,9 @@ def put_preamble(db: Session, project_id: str, body: str, cites_prd_id: str | No
     out = documents_svc.put_document(
         db, project_id=project_id, kind="preamble", body=body, prd_id=cites_prd_id,
         created_by=created_by)
+    # Same text still pushes: already_published is the honest second answer.
+    from app.services import sync_storage
+    sync_storage.publish_if_on(db)
     return {"preamble_version": out["version"], "cites_prd_id": out["prd_id"],
             "prd_hash": out["prd_hash"], "content_hash": out["content_hash"], "id": out["id"]}
 
@@ -184,6 +187,8 @@ def accept_set_constraints(db: Session, project_id: str, set_id: str, actor: str
         design_set_id=ds.id, kind="constraints", screen="",
         prompt_hash=ds.constraints_hash, person=person, relayed_by=relayed))
     db.commit()
+    from app.services import sync_storage
+    sync_storage.publish_if_on(db)
     return to_dict(db, ds) | {
         "accepted_by": person, "relayed_by": relayed,
         "constraints_hash": ds.constraints_hash,

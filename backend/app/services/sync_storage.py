@@ -672,9 +672,10 @@ def redact(db: Session, text: str) -> str:
 
 
 def _push_now(db: Session) -> dict:
-    """One push of the current earned set. The push itself is The push (GRPH-1764,
-    `services/publication_push.py`); until that module is on this deployment the answer is
-    `not_run` with that reason — an absence, never a published result."""
+    """One push of the current earned set (GRPH-1764, `services/publication_push.py`).
+
+    A deployment that does not have that module yet answers `not_run` — an absence, never
+    a published result. Known outcomes come back as dicts; this does not record them."""
     try:
         from app.services import publication_push  # type: ignore[attr-defined]
     except ImportError:
@@ -756,6 +757,59 @@ def record_push(db: Session, outcome: dict | None) -> None:
         row.published_branch = str(outcome.get("branch") or target.get("branch") or "")[:_BRANCH_MAX]
         row.published_at = now
     db.commit()
+
+
+def note_rule_pull(db: Session, outcome: dict | None) -> None:
+    """Remember the last rule-pull answer. The ledger has no column for a failure or for a
+    pull that returned no version, and a later push must not publish specs while that pull
+    is still unknown.
+
+    An `error` is `unknown`. `pulled` true is `ok` and clears a remembered failure. "nothing
+    published" is `not_published`. Any other answer, including "no organization", clears the
+    memory: that is an answer, not a failed pull. Commits the config row only."""
+    outcome = outcome or {}
+    row = get_config(db)
+    if outcome.get("error"):
+        row.rule_pull_state = "unknown"
+        row.rule_pull_reason = str(outcome.get("error") or "")[:_REASON_MAX]
+    elif outcome.get("pulled") is True:
+        row.rule_pull_state = "ok"
+        row.rule_pull_reason = ""
+    elif str(outcome.get("reason") or "") == "nothing published":
+        row.rule_pull_state = "not_published"
+        row.rule_pull_reason = "nothing published"
+    else:
+        row.rule_pull_state = ""
+        row.rule_pull_reason = ""
+    db.commit()
+
+
+def publish_if_on(db: Session, *, rules_outcome: dict | None = None) -> dict | None:
+    """One push when publishing is already on.
+
+    A rule-pull outcome is remembered even when publishing is off, so a failure is not
+    forgotten before the switch is turned on. Off, or no config row, does not push and
+    does not create a row unless that outcome is being stored. A push failure is recorded
+    and returned; the caller has already committed the earned row, and this does not roll
+    it back."""
+    try:
+        if rules_outcome is not None:
+            note_rule_pull(db, rules_outcome)
+        row = _row(db)
+        if row is None or not row.publish_enabled:
+            return None
+        outcome = dict(_push_now(db) or {})
+    except Exception as e:  # noqa: BLE001 — a push failure never undoes the earned row
+        db.rollback()
+        row = _row(db)
+        if row is None or not row.publish_enabled:
+            return None
+        outcome = {"result": "unknown", "reason": f"{type(e).__name__}: {e}"}
+    for key in ("reason", "error"):
+        if outcome.get(key):
+            outcome[key] = redact(db, outcome[key])
+    record_push(db, outcome)
+    return outcome
 
 
 def publication_fact(db: Session, *, box_admin: bool = False) -> dict:

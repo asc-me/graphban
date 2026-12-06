@@ -2507,6 +2507,14 @@ class SyncStorageConfig(Base):
                                               nullable=False)
     previous_branch: Mapped[str] = mapped_column(String(255), default="", server_default="",
                                                  nullable=False)
+    # Last rule-pull outcome the push consults (GRPH-1764). Empty is "no failure
+    # remembered": the ledger's not_pulled or pulled stands, which is not the same as
+    # `unknown` (a pull that failed — specs wait until a later pull succeeds) or
+    # `not_published` (a pull that returned no version). Not the destination pull.
+    rule_pull_state: Mapped[str] = mapped_column(String(16), default="", server_default="",
+                                                 nullable=False)
+    rule_pull_reason: Mapped[str] = mapped_column(String(400), default="", server_default="",
+                                                  nullable=False)
 
 
 class CiPullNote(Base):
