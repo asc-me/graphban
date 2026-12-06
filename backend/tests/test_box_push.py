@@ -291,6 +291,8 @@ def test_a_console_advertising_counts_gets_the_trackers_numbers(client, monkeypa
     dumped = str(body)
     for leak in (_SECRET, "SECRET AGENT LABEL", "north-", "a-live", "a-gone"):
         assert leak not in dumped
+    # Counts and publication are separate advertisements. This console asked for counts only.
+    assert "publication" not in body
     db.close()
 
 
@@ -353,6 +355,7 @@ def test_an_older_console_gets_the_push_without_the_new_fields(client, monkeypat
     out = box_push.push_box_view(db, cloud_url="https://c", api_key="k")
     assert out["pushed"] is True, out
     assert all(set(p) == {"project", "rules"} for p in sent[0]["projects"])
+    assert "publication" not in sent[0]
     db.close()
 
 
@@ -568,6 +571,92 @@ def test_since_is_the_start_of_a_run_that_began_before_the_gate(client, monkeypa
     _go(db)
     failing = fake.bodies[-1]["failing"]
     assert failing["since"] == "2026-01-01T00:00:00Z" and failing["reason"] == "again"
+    db.close()
+
+
+# ---- GRPH-2262: one publication record, only when the console advertises it ---------------
+
+_PUB_KEYS = {"destination", "publishing", "commit", "result"}
+_DEST_KEYS = {"state", "source", "url", "path", "branch", "empty"}
+_CRED_PATH = "/var/graphban/CREDFILE-9f3a-SHOULD-NOT-SHIP"
+_CRED_BYTES = "BYTES-9f3a-SECRET"
+
+
+def _serve_org(db, *, publishing: bool):
+    """A linked-shaped destination this deployment has received, plus a credential that
+    must not leave. Publishing on or off is the switch, written directly: the report reads
+    the row, it does not turn the switch on."""
+    from app.services.sync_storage import get_config
+
+    row = get_config(db)
+    row.destination_source = "org"
+    row.received_url = "https://git.example/org/policy.git"
+    row.received_branch = "policy"
+    row.publish_enabled = publishing
+    row.credential_mode = "file"
+    row.credential_path = _CRED_PATH
+    db.commit()
+
+
+def test_a_console_advertising_publication_gets_the_deployment_facts(client, monkeypatch, tmp_path):
+    db = _db()
+    _projects(db)
+    _install(monkeypatch)
+    secret = tmp_path / "cred"
+    secret.write_text(_CRED_BYTES)
+    _serve_org(db, publishing=True)
+    from app.services.sync_storage import get_config
+    row = get_config(db)
+    row.credential_path = str(secret)
+    db.commit()
+    body, probes = _push(monkeypatch, db, {"features": ["box_push_publication"]})
+    assert probes == ["https://console.example/api/config"]
+    pub = body["publication"]
+    assert set(pub) == _PUB_KEYS
+    assert set(pub["destination"]) == _DEST_KEYS
+    assert pub["destination"]["state"] == "configured"
+    assert pub["destination"]["source"] == "org"
+    assert pub["destination"]["url"] == "https://git.example/org/policy.git"
+    assert pub["destination"]["path"] == ""
+    assert pub["destination"]["branch"] == "policy"
+    assert pub["destination"]["empty"] is None
+    assert pub["publishing"] == "on"
+    assert pub["commit"] is None
+    assert pub["result"] == "not_run"
+    assert "not_reported" not in str(pub)
+    dumped = str(body)
+    assert str(secret) not in dumped and _CRED_BYTES not in dumped and _CRED_PATH not in dumped
+    assert "credential" not in pub and "credential" not in pub["destination"]
+    for entry in body["projects"]:
+        assert "counts" not in entry and "publishing" not in entry
+    db.close()
+
+
+def test_publishing_off_is_reported_as_off(client, monkeypatch):
+    db = _db()
+    _projects(db)
+    _install(monkeypatch)
+    _serve_org(db, publishing=False)
+    body, _ = _push(monkeypatch, db, {"capabilities": ["box_push_publication"]})
+    assert body["publication"]["publishing"] == "off"
+    assert body["publication"]["result"] == "not_run"
+    assert "not_reported" not in str(body["publication"])
+    assert _CRED_PATH not in str(body)
+    db.close()
+
+
+def test_an_unconfigured_destination_names_the_empty_field(client, monkeypatch):
+    db = _db()
+    _projects(db)
+    _install(monkeypatch)
+    body, _ = _push(monkeypatch, db, {"box_push_publication": True})
+    dest = body["publication"]["destination"]
+    assert dest["state"] == "unconfigured"
+    assert dest["empty"] == "path"
+    assert dest["url"] == "" and dest["path"] == "" and dest["branch"] == ""
+    assert body["publication"]["publishing"] == "off"
+    assert body["publication"]["result"] == "not_run"
+    assert body["publication"]["commit"] is None
     db.close()
 
 

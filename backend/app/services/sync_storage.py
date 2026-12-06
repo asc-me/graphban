@@ -658,6 +658,34 @@ def _push_now(db: Session) -> dict:
     return publication_push.push(db)
 
 
+# ---- publish facts the box reports (GRPH-2262) ------------------------------------------
+# One record for this deployment, sent on the org-view push only when the console asks for
+# it. This deployment is reporting, so publishing is the word `on` or `off` — never
+# `not_reported`, which is what the console says about a deployment that has not reported.
+# `not_run` is the result until a push has finished. It is not off and it is not a failure.
+# There is no stored commit until one has finished, so `commit` is null rather than a blank
+# that could be read as a published revision. The credential path and its bytes are not
+# fields of this record; `destination.path` is the repo path the box serves, nothing else.
+
+def publication_report(db: Session) -> dict:
+    """The deployment's publish facts for the console. No credential path, no credential bytes."""
+    fact = destination_fact(db)
+    return {
+        "destination": {
+            "state": fact["state"],
+            "source": fact["source"],
+            "url": fact["url"],
+            "path": fact["path"],
+            "branch": fact["branch"],
+            # None when both halves are set: this looked, and nothing is empty.
+            "empty": None if fact["state"] == "configured" else _missing_destination(db),
+        },
+        "publishing": "on" if fact["publishing"] else "off",
+        "commit": None,
+        "result": "not_run",
+    }
+
+
 def set_publishing(db: Session, *, enabled: bool, push=None) -> dict:
     """Turn publishing on or off. On is refused — the switch stays off — when a destination
     field or the credential is empty; the refusal names that field. On, once accepted, runs
