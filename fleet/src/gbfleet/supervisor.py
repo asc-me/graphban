@@ -5127,6 +5127,49 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
         _record_reaped(wave, child, reaped)
 
 
+def reap_stragglers(wave: Wave, supervisor: Graphban, client: Graphban | None, *,
+                    base_branch: str = "") -> list[Child]:
+    """Reap every child this wave spawned that has exited and was never reaped (GRPH-2261).
+
+    The drain reaps the children it sees `finished` at the top of a pass and then reads
+    `live` a few lines later. A child that exits between those two reads is neither: it is
+    not running, so the pass treats the board as quiet, and it was not finished when the
+    reap ran. A `review-unsigned` exit taken on that read left the child's pushed commit
+    with no PR (GBC-414 on `gb/gbc-l1-5`). Walking `wave.spawned` rather than the drain's
+    own `children` list covers a child however it left that list.
+    """
+    gone = [c for c in wave.spawned if not c.reaped and not c.running]
+    if gone:
+        _report_exits(gone, supervisor, wave, ledger=client)
+        _reap_all(wave, gone, client=client, base_branch=base_branch)
+    return gone
+
+
+def unreaped(wave: Wave) -> dict[str, str]:
+    """Branch -> why, for each child this wave spawned that was never reaped (GRPH-2261).
+
+    A pass whose `spawned` exceeds what it reaped must say so. A child still running at
+    exit (one that holds an item is left to its lease) and a child that exited with no
+    reap are both named; a reap that raised is already a failure line and is not repeated.
+    """
+    out: dict[str, str] = {}
+    for child in wave.spawned:
+        if child.reaped:
+            continue
+        key = child.branch or str(child.worktree)
+        if child.running:
+            why = f"still running (pid {child.pid}) when this run exited"
+        else:
+            code = getattr(child.process, "returncode", None)
+            if code is None:
+                code = child.process.poll()
+            why = f"exited (code {code}) and was never reaped; its branch was not proposed"
+        if key in out:
+            why = f"{out[key]}; {why}"
+        out[key] = why
+    return out
+
+
 def build_outcome(tree: Worktree, reaped: Reaped) -> tuple[str, str]:
     """What the child left at reap, as `(outcome, reason)` (GRPH-1021).
 
