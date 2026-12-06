@@ -74,6 +74,7 @@ function guidanceData(over: Partial<import("@/lib/types").HarnessGuidance> = {})
 }
 
 const harnessGuidance = vi.fn(async () => guidanceData());
+const benchRequest = vi.fn(async () => ({ request: null as import("@/lib/types").BenchRequest | null }));
 
 vi.mock("@/lib/api", () => ({
   setActiveProjectId: vi.fn(),
@@ -82,6 +83,7 @@ vi.mock("@/lib/api", () => ({
     harness: (...args: unknown[]) => harness(...(args as [])),
     harnessGuidance: (...args: unknown[]) => harnessGuidance(...(args as [])),
     harnessRecommendations: (...args: unknown[]) => harnessRecommendations(...(args as [])),
+    benchRequest: (...args: unknown[]) => benchRequest(...(args as [])),
   },
 }));
 
@@ -1166,5 +1168,72 @@ describe("Harness grid", () => {
     expect(suiteLabel("repo", "repo@2")).toBe("repo v2");
     expect(suiteLabel("template", "1.0.1")).toBe("template v1.0.1");
     expect(suiteLabel("template", "v1.0.1")).toBe("template v1.0.1");
+  });
+});
+
+type BenchTask = import("@/lib/types").BenchTask;
+type BenchPair = import("@/lib/types").BenchPair;
+
+function benchTask(over: Partial<BenchTask> = {}): BenchTask {
+  return {
+    task_id: "t", state: "pending", outcome: "", detail: "", claimed_by: null,
+    lease_expires_at: null, drain: null, binary_version: "", ...over,
+  };
+}
+
+function benchPair(over: Partial<BenchPair> = {}): BenchPair {
+  return {
+    vendor: "anthropic", model: "opus", state: "pending", baseline_id: null,
+    failure: "", skip_reason: "", tasks: [], ...over,
+  };
+}
+
+function benchWith(pairs: BenchPair[]) {
+  benchRequest.mockResolvedValueOnce({
+    request: {
+      id: "446c301d", project_id: "core", requested_by: "person", suite: "quick",
+      status: "running", claimed_by: null, lease_expires_at: null, pairs,
+      current: { vendor: "anthropic", model: "opus" }, failure: "", last_task_at: null,
+      created_at: null, started_at: null, finished_at: null,
+    },
+  });
+}
+
+describe("Bench request panel pair lines (GRPH-2267)", () => {
+  it("counts tasks done of tasks planned on a running and a pending pair", async () => {
+    benchWith([
+      benchPair({
+        state: "running",
+        tasks: [
+          benchTask({ task_id: "a", state: "done", outcome: "sign_off" }),
+          benchTask({ task_id: "b", state: "running" }),
+          benchTask({ task_id: "c" }),
+        ],
+      }),
+      benchPair({ model: "sonnet", tasks: [benchTask(), benchTask(), benchTask()] }),
+    ]);
+    show();
+    const lines = await screen.findAllByTestId("bench-pair");
+    expect(lines[0]).toHaveTextContent("anthropic:opus — running · 1 of 3 tasks");
+    expect(lines[1]).toHaveTextContent("anthropic:sonnet — pending · 0 of 3 tasks");
+  });
+
+  it("says no baseline was posted for a done pair whose every task errored", async () => {
+    const errored = [0, 1, 2].map((i) =>
+      benchTask({ task_id: `t${i}`, state: "done", outcome: "harness_error" }));
+    benchWith([
+      benchPair({ vendor: "gbagent", model: "qwen3-coder:30b", state: "done", baseline_id: null, tasks: errored }),
+      benchPair({
+        state: "done", baseline_id: "bl-7",
+        tasks: errored.map((t) => ({ ...t, outcome: "sign_off" })),
+      }),
+    ]);
+    show();
+    const lines = await screen.findAllByTestId("bench-pair");
+    expect(lines[0]).toHaveTextContent(
+      "gbagent:qwen3-coder:30b — 3 of 3 tasks · 3 harness_error · no baseline posted",
+    );
+    expect(lines[0]).not.toHaveTextContent(/recorded/);
+    expect(lines[1]).toHaveTextContent("anthropic:opus — baseline bl-7 · 3 of 3 tasks");
   });
 });

@@ -330,13 +330,49 @@ function ReviewQuality({ cells, floor }: { cells: HarnessReviewCell[]; floor: nu
 
 const BENCH_OPEN = new Set(["queued", "running"]);
 
+/** GRPH-2267 (P113 G2): tasks done of tasks planned; null for a pair with no task list. */
+function pairCount(p: BenchPair): string | null {
+  const tasks = p.tasks ?? [];
+  if (tasks.length === 0) return null;
+  const done = tasks.filter((t) => t.state === "done").length;
+  return `${done} of ${tasks.length} tasks`;
+}
+
+/** The outcomes that ended a pair's done tasks, most frequent first: "3 harness_error". */
+function pairOutcomes(p: BenchPair): string[] {
+  const counts = new Map<string, number>();
+  for (const t of p.tasks ?? []) {
+    if (t.state !== "done") continue;
+    const o = t.outcome || "no outcome recorded";
+    counts.set(o, (counts.get(o) ?? 0) + 1);
+  }
+  return [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([o, n]) => `${n} ${o}`);
+}
+
 function pairLine(p: BenchPair): string {
   const name = `${p.vendor}:${p.model}`;
-  if (p.state === "done") return `${name} — baseline ${p.baseline_id ?? "recorded"}`;
-  if (p.state === "failed") return `${name} — failed: ${p.failure || "no reason given"}`;
-  if (p.state === "skipped") return `${name} — skipped: ${p.skip_reason || "no reason given"}`;
-  if (p.state === "running") return `${name} — running`;
-  return `${name} — pending`;
+  const count = pairCount(p);
+  const parts: string[] = [];
+  if (p.state === "done") {
+    // GRPH-2267: a null baseline_id is no baseline — never "recorded".
+    if (p.baseline_id) {
+      parts.push(`baseline ${p.baseline_id}`);
+      if (count) parts.push(count);
+    } else {
+      if (count) parts.push(count, ...pairOutcomes(p));
+      parts.push("no baseline posted");
+    }
+  } else if (p.state === "failed") {
+    parts.push(`failed: ${p.failure || "no reason given"}`);
+    if (count) parts.push(count);
+  } else if (p.state === "skipped") {
+    parts.push(`skipped: ${p.skip_reason || "no reason given"}`);
+    if (count) parts.push(count);
+  } else {
+    parts.push(p.state === "running" ? "running" : "pending");
+    if (count) parts.push(count);
+  }
+  return `${name} — ${parts.join(" · ")}`;
 }
 
 function benchHeadline(r: BenchRequest): string {
