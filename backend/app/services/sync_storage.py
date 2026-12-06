@@ -687,14 +687,17 @@ def _push_now(db: Session) -> dict:
 # One record for this deployment, sent on the org-view push only when the console asks for
 # it. This deployment is reporting, so publishing is the word `on` or `off` — never
 # `not_reported`, which is what the console says about a deployment that has not reported.
-# `not_run` is the result until a push has finished. It is not off and it is not a failure.
-# There is no stored commit until one has finished, so `commit` is null rather than a blank
-# that could be read as a published revision. The credential path and its bytes are not
-# fields of this record; `destination.path` is the repo path the box serves, nothing else.
+# `result` is the stored last-result word (`record_push`), and `not_run` until a push has
+# finished. It is not off and it is not a failure. `commit` is the stored last published
+# commit, null until a push has published — never a blank that could be read as a published
+# revision. A later failure does not clear it: the commit and the failure word are both sent.
+# The credential path and its bytes are not fields of this record; `destination.path` is the
+# repo path the box serves, nothing else.
 
 def publication_report(db: Session) -> dict:
     """The deployment's publish facts for the console. No credential path, no credential bytes."""
     fact = destination_fact(db)
+    row = get_config(db)
     return {
         "destination": {
             "state": fact["state"],
@@ -706,8 +709,8 @@ def publication_report(db: Session) -> dict:
             "empty": None if fact["state"] == "configured" else _missing_destination(db),
         },
         "publishing": "on" if fact["publishing"] else "off",
-        "commit": None,
-        "result": "not_run",
+        "commit": row.published_commit or None,
+        "result": row.publish_result or "not_run",
     }
 
 

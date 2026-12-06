@@ -645,6 +645,28 @@ def test_publishing_off_is_reported_as_off(client, monkeypatch):
     db.close()
 
 
+def test_a_finished_push_is_what_the_record_sends(client, monkeypatch):
+    """After a push has finished, `commit` and `result` are the stored ones (`record_push`),
+    not the not_run/null constants. A later failure keeps the commit and sends its word."""
+    from app.services.sync_storage import record_push
+
+    db = _db()
+    _projects(db)
+    _install(monkeypatch)
+    _serve_org(db, publishing=True)
+    record_push(db, {"result": "published", "commit": "abc123def456"})
+    body, _ = _push(monkeypatch, db, {"features": ["box_push_publication"]})
+    assert body["publication"]["commit"] == "abc123def456"
+    assert body["publication"]["result"] == "published"
+
+    record_push(db, {"result": "rejected", "reason": f"push to {_CRED_PATH} refused"})
+    body, _ = _push(monkeypatch, db, {"features": ["box_push_publication"]})
+    assert body["publication"]["commit"] == "abc123def456"
+    assert body["publication"]["result"] == "rejected"
+    assert _CRED_PATH not in str(body)
+    db.close()
+
+
 def test_an_unconfigured_destination_names_the_empty_field(client, monkeypatch):
     db = _db()
     _projects(db)
