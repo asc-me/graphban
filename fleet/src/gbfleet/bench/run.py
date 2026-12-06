@@ -51,7 +51,7 @@ def task_from_row(row: dict) -> Task:
         capabilities=tuple(row.get("capabilities") or ()), size_band=str(row.get("size_band") or ""),
         check=Check(str(check["command"]), tuple(check.get("tests") or ())) if check else None,
         reference=str(row.get("reference") or ""), expect=str(row.get("expect") or ""),
-        ref=str(row.get("ref") or ""),
+        ref=str(row.get("ref") or ""), quick=row.get("quick") is True,
     )
 
 
