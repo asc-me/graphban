@@ -1618,3 +1618,66 @@ def test_dotnet_osv_scanner_reads_packages_lock_and_never_runs_dotnet(monkeypatc
     argv = scan.resolve_argv(sc, DOTNET_FIXTURE / "App")
     assert argv[argv.index("--lockfile") + 1] == str(DOTNET_FIXTURE / "App" / "packages.lock.json")
     assert "dotnet" not in argv
+
+
+# --- GRPH-2273: osv-scanner installed, no lockfile -------------------------------------------
+
+def _php_no_lock_repo(tmp_path):
+    import shutil
+    repo = tmp_path / "repo"
+    shutil.copytree(PHP_FIXTURE, repo)
+    (repo / "osv-scanner.json").unlink()
+    (repo / "composer.lock").unlink()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init")
+    return repo
+
+
+def test_installed_osv_with_no_lockfile_names_composer_lock_and_is_never_clean(tmp_path, monkeypatch):
+    repo = _php_no_lock_repo(tmp_path)
+    _installed(monkeypatch, _PHP_TOOLS)
+    calls: list[list[str]] = []
+
+    def run(argv, cwd, timeout):
+        calls.append(argv)
+        return {"semgrep": (0, json.dumps({"results": [], "errors": []}), ""),
+                "lizard": (0, _LIZARD_LOW, "")}[argv[0]]
+
+    srv = Server(paths=("./",))
+    counts = scan.run_scan(repo, codemap.head(repo), srv, run=run)
+    row = _by(srv)["osv-scanner"]
+    assert row["result"] == "incomplete"  # not tool_missing, not complete
+    assert "composer.lock" in row["note"] and "installed" in row["note"]
+    assert row["findings"] and all("composer.lock" in f["summary"] for f in row["findings"])
+    assert not any(a[0] == "osv-scanner" for a in calls)  # nothing to read, nothing run
+    assert counts["incomplete"] >= 1
+
+
+def test_missing_osv_with_no_lockfile_stays_tool_missing(tmp_path, monkeypatch):
+    repo = _php_no_lock_repo(tmp_path)
+    _installed(monkeypatch, _PHP_TOOLS - {"osv-scanner"})
+    srv = Server(paths=("./",))
+    scan.run_scan(repo, codemap.head(repo), srv, run=_runner({
+        "semgrep": (0, json.dumps({"results": [], "errors": []}), ""), "lizard": (0, _LIZARD_LOW, "")}))
+    row = _by(srv)["osv-scanner"]
+    assert row["result"] == "tool_missing" and not row.get("findings")
+
+
+def test_dry_run_says_installed_but_no_lockfile(tmp_path, monkeypatch, capsys):
+    repo = _php_no_lock_repo(tmp_path)
+    _installed(monkeypatch, _PHP_TOOLS)
+    scan.run_scan(repo, codemap.head(repo), Server(paths=("./",)), dry_run=True, out=print)
+    assert "\tosv-scanner\tinstalled, no lockfile" in capsys.readouterr().out
+
+
+def test_no_lockfile_note_names_each_manifests_lockfile(tmp_path, monkeypatch):
+    _installed(monkeypatch, {"osv-scanner"})
+    sc = next(s for s in scan.SCANNERS if s.id == "osv-scanner")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "Gemfile").write_text("source 'https://rubygems.org'\n")
+    (tmp_path / "App.csproj").write_text("<Project/>\n")
+    note = scan.osv_no_lockfile_note(sc, tmp_path)
+    assert "Gemfile.lock" in note and "packages.lock.json" in note and "composer.lock" not in note
+    (tmp_path / "Gemfile.lock").write_text("GEM\n")
+    assert scan.osv_no_lockfile_note(sc, tmp_path) is None  # a lockfile to read: it runs

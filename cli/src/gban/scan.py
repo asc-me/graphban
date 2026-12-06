@@ -562,7 +562,8 @@ def record_gap(call, sha: str, row: dict) -> None:
 
 
 def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
-    """The command to run, or None when the scanner is not installed."""
+    """The command to run, or None when the scanner is not installed (or, for osv-scanner, has no
+    lockfile to read: `execute` names that via osv_no_lockfile_note, never as tool_missing)."""
     if scanner.id == "knip":
         bin_dir = comp / "node_modules" / ".bin"
         # On Windows the runnable shim is knip.cmd; the bare `knip` is a sh script.
@@ -635,6 +636,39 @@ def osv_lockfiles(comp: Path) -> list[Path]:
     return files
 
 
+#: manifest (file name or glob) -> the lockfile osv-scanner would read for it. A component whose
+#: manifests have none of these committed has nothing for osv-scanner to read (GRPH-2273).
+OSV_WANTED_LOCKFILES: tuple[tuple[str, str], ...] = (
+    ("package.json", "yarn.lock"),
+    ("build.gradle", "gradle.lockfile"),
+    ("build.gradle.kts", "gradle.lockfile"),
+    ("Cargo.toml", "Cargo.lock"),
+    ("go.mod", "go.mod with its go.sum"),
+    ("composer.json", "composer.lock"),
+    ("Gemfile", "Gemfile.lock"),
+    ("*.csproj", "packages.lock.json"),
+)
+
+
+def osv_no_lockfile_note(sc: Scanner, comp: Path) -> str | None:
+    """The note for an installed osv-scanner with no lockfile to read at `comp`, else None.
+
+    The tool is there, so the row is not `tool_missing`; nothing was read, so it is never clean:
+    the note names the lockfile(s) the component would need (GRPH-2273)."""
+    if sc.id != "osv-scanner" or shutil.which(sc.binary) is None or osv_lockfiles(comp):
+        return None
+    wanted: list[str] = []
+    for manifest, lock in OSV_WANTED_LOCKFILES:
+        present = next(comp.glob(manifest), None) is not None if "*" in manifest \
+            else (comp / manifest).exists()
+        if present and lock not in wanted:
+            wanted.append(lock)
+    if not wanted:
+        wanted = list(dict.fromkeys(lock for _, lock in OSV_WANTED_LOCKFILES))
+    return (f"osv-scanner is installed but found no lockfile to read: commit "
+            f"{' or '.join(wanted)} to scan this component's dependencies")
+
+
 def cargo_lock(comp: Path) -> Path | None:
     """The crate's Cargo.lock: its own, else the nearest Cargo workspace root's (a member crate has
     none of its own). The walk stops at the repo root, so a lockfile outside the repo is never read."""
@@ -680,8 +714,10 @@ def applicable(root: Path, components: list[dict]) -> list[dict]:
         for sc in SCANNERS:
             if sc.kind in kinds and sc.id not in seen:
                 seen.add(sc.id)
-                rows.append({"component": comp.get("component") or path, "path": path,
-                             "scanner": sc, "installed": resolve_argv(sc, root / path) is not None})
+                no_lock = osv_no_lockfile_note(sc, root / path)
+                rows.append({"component": comp.get("component") or path, "path": path, "scanner": sc,
+                             "installed": no_lock is not None or resolve_argv(sc, root / path) is not None,
+                             "no_lockfile": no_lock is not None})
     return rows
 
 
@@ -696,6 +732,10 @@ def plan(root: Path, components: list[dict]) -> list[dict]:
 
 def execute(sc: Scanner, comp: Path, run: Runner, timeout: int) -> tuple[str, Outcome | None]:
     """('tool_missing'|'complete'|'incomplete', outcome). Never clean unless it finished."""
+    no_lock = osv_no_lockfile_note(sc, comp)
+    if no_lock is not None:
+        # Installed, nothing to read: not tool_missing, and never clean (GRPH-2273).
+        return "incomplete", Outcome("incomplete", note=no_lock)
     argv = resolve_argv(sc, comp)
     if argv is None:
         return "tool_missing", None
@@ -1013,7 +1053,9 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
         keep_gaps = plan_gaps(root, components, only_due=False)
         if dry_run:
             for r in rows:
-                out(f"{r['path']}\t{r['scanner'].id}\t{'installed' if r['installed'] else 'not installed'}")
+                state = "installed, no lockfile" if r.get("no_lockfile") else \
+                    "installed" if r["installed"] else "not installed"
+                out(f"{r['path']}\t{r['scanner'].id}\t{state}")
             for g in gaps:
                 out(f"{g['path']}\t{gap_scanner_id(g['category'])}\tno scanner for {', '.join(g['ecosystems'])}")
             return {**counts, "dry_run": True}
