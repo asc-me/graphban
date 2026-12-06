@@ -146,6 +146,42 @@ describe("Benchmark harnesses", () => {
     expect(screen.getByTestId("bench-button")).toBeEnabled();
   });
 
+  it("shows a pair whose every task never registered as not measured with the first reason (GRPH-2277)", async () => {
+    const task = (task_id: string, outcome: string, detail: string) => ({
+      task_id, state: "done" as const, outcome, detail, claimed_by: null,
+      lease_expires_at: null, drain: null, binary_version: "",
+    });
+    benchRequest.mockResolvedValue({
+      request: req({
+        status: "done", suite: "quick", finished_at: "2026-12-01T11:00:00+00:00",
+        pairs: [
+          {
+            vendor: "cursor", model: "composer-2.5", state: "done", baseline_id: "bnb_ab471cd57ae3",
+            failure: "", skip_reason: "",
+            tasks: [
+              task("t1", "never_registered", ""),
+              task("t2", "never_registered", "cursor-agent: not logged in"),
+              task("t3", "harness_error", "bench run exited 1: other"),
+            ],
+          },
+          {
+            vendor: "claude", model: "sonnet", state: "done", baseline_id: "bl-9",
+            failure: "", skip_reason: "",
+            tasks: [task("t1", "never_registered", "flake"), task("t2", "check_green", "")],
+          },
+        ],
+      }),
+    });
+    show();
+    const pairs = await screen.findAllByTestId("bench-pair");
+    expect(pairs[0]).toHaveTextContent(
+      "cursor:composer-2.5 — 3 of 3 tasks · 2 never_registered · 1 harness_error · not measured: cursor-agent: not logged in",
+    );
+    expect(pairs[0]).not.toHaveTextContent(/baseline bnb_/);
+    expect(pairs[1]).toHaveTextContent("claude:sonnet — baseline bl-9 · 2 of 2 tasks");
+    expect(pairs[1]).not.toHaveTextContent(/not measured/);
+  });
+
   it("renders the finished time relative, keeping the raw stamp only in the title (GRPH-2270)", async () => {
     const finished = new Date(Date.now() - 5 * 60_000).toISOString().replace("Z", "+00:00");
     benchRequest.mockResolvedValue({ request: req({ status: "done", finished_at: finished }) });
