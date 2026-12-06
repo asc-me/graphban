@@ -443,10 +443,39 @@ jobs:
       # on. Four keeps them inside their budgets on a host shared with other jobs.
       - run: pnpm test --maxWorkers=4
       - name: Canvas perf bench
+        # BENCH_BUDGETS=report (GRPH-2179): the frame/paint/hit budgets are logged, not gating,
+        # here. These self-hosted runners have no GPU (WebGL is software-rasterised) and share
+        # the host with other jobs, so a wall-clock frame time measures the host's load as much
+        # as the renderer. The bench intermittently failed on diffs that cannot reach it
+        # (ubuntu-srv-ci-2/-3, rog-om-01-ci-3). A draw call also returns on submit: 125 WebGL
+        # pan frames left ~13s of rasterisation queued, which landed in whichever synchronous
+        # call came next. The bench now drains that queue itself and logs it as `drain`. Node
+        # and edge counts, the 2x DPR probe and the 2D/WebGL pixel diff still gate this step.
+        # The budgets still gate a local `pnpm bench`.
+        #
+        # Ports (GRPH-2179): the runners share a host (ubuntu-srv-ci-1/2/3 on one machine), so
+        # the fixed 5199/5198 collided with a concurrent frontend job or a server a killed job
+        # left behind ("http://127.0.0.1:5199 is already used", job 144905455695). Each job
+        # takes two free ports from the kernel and passes them as BENCH_PORT / LAYOUT_PORT;
+        # e2e/ports.ts reads them. The servers run vite through `node`, not `pnpm exec`: the
+        # /bin/sh playwright spawns had no pnpm on PATH (exit 127, job 144866588935).
+        env:
+          BENCH_BUDGETS: report
         run: |
           # Chromium's system libraries are installed on the runner hosts once (apt on
           # ubuntu-srv, pacman on rog-om-01), so this only fetches the browser.
           pnpm exec playwright install chromium
+          read -r BENCH_PORT LAYOUT_PORT < <(node -e '
+            const net = require("node:net");
+            const take = () => new Promise((ok) => {
+              const s = net.createServer().listen(0, "127.0.0.1", () => ok(s));
+            });
+            Promise.all([take(), take()]).then((ss) => {
+              console.log(ss.map((s) => s.address().port).join(" "));
+              ss.forEach((s) => s.close());
+            });')
+          export BENCH_PORT LAYOUT_PORT
+          echo "bench port $BENCH_PORT, layout port $LAYOUT_PORT"
           pnpm bench
       - run: pnpm typecheck
       - run: pnpm build
