@@ -924,12 +924,13 @@ def _vendor_from_env(name: str) -> tuple[str, str]:
 def _is_named_manifest(path: Path) -> bool:
     """A package manifest is a component even when no dependency is known (GRPH-2178).
 
-    package.json and Cargo.toml always are. pyproject.toml is when it names a package
+    package.json, Cargo.toml and a Gemfile always are (a Gemfile is named by the
+    `*.gemspec` beside it, else by its directory — GRPH-2272). pyproject.toml is when it names a package
     (`[project]` or `[tool.poetry]` name) — a tool-config-only pyproject is not a package —
     and go.mod is when it declares a `module`. Neither needs a compose file or a Dockerfile.
     """
     name = path.name.lower()
-    if name in ("package.json", "cargo.toml") or name.endswith(_DOTNET_PROJECTS):
+    if name in ("package.json", "cargo.toml", "gemfile") or name.endswith(_DOTNET_PROJECTS):
         return True
     if name in ("pyproject.toml", "go.mod", "composer.json", "pom.xml"):
         text = _read_text(path)
@@ -1260,6 +1261,8 @@ def _manifest_name(path: Path, text: str) -> str | None:
     name = path.name.lower()
     if name.endswith(_DOTNET_PROJECTS):
         return path.name.rsplit(".", 1)[0] or None
+    if name == "gemfile":
+        return _gemspec_name(path)
     try:
         if name == "go.mod":
             return _gomod_module(text)
@@ -1298,6 +1301,41 @@ def _manifest_name(path: Path, text: str) -> str | None:
                         return got or None
     except (ValueError, tomllib.TOMLDecodeError):
         return None
+    return None
+
+
+_GEMSPEC_NAME = re.compile(r"""\.name\s*=\s*['"]([^'"]+)['"]""")
+_GEMSPEC_NEW = re.compile(r"""Gem::Specification\.new\s*\(?\s*['"]([^'"]+)['"]""")
+
+
+def _gemspec_name(gemfile: Path) -> str | None:
+    """The gem name a `*.gemspec` beside this Gemfile declares, or None.
+
+    `spec.name = "x"` or `Gem::Specification.new "x", ...`, read as text, never
+    evaluated. Several gemspecs in one directory: the first, by file name, that names one.
+    """
+    directory = gemfile.parent
+    snapshot = _SNAPSHOT.get()
+    if snapshot is not None:
+        prefix = _rel(directory, snapshot.repo)
+        prefix = f"{prefix}/" if prefix else ""
+        specs = [snapshot.repo / rel for rel in snapshot.names()
+                 if rel.startswith(prefix) and "/" not in rel[len(prefix):]
+                 and rel.lower().endswith(".gemspec")]
+    else:
+        try:
+            specs = sorted(p for p in directory.iterdir()
+                           if p.is_file() and p.name.lower().endswith(".gemspec"))
+        except OSError:
+            specs = []
+    for spec in specs:
+        text = _read_text(spec)
+        if text is None:
+            continue
+        for pattern in (_GEMSPEC_NAME, _GEMSPEC_NEW):
+            match = pattern.search(text)
+            if match and match.group(1).strip():
+                return match.group(1).strip()
     return None
 
 
@@ -2215,8 +2253,12 @@ def _declare_manifest_component(builder: _Builder, path: Path) -> None:
     directory = _rel(path.parent, builder.repo)
     name = _manifest_name(path, text)
     fallback = directory.rsplit("/", 1)[-1] if directory else "."
+    if not directory and path.name.lower() == "gemfile":
+        # A root Gemfile with no gemspec is the repository's own app (GRPH-2272).
+        fallback = builder.repo.name or "."
     label = name or fallback
-    line = _line_of(text, name) if name else 1
+    # A Gemfile's name comes from the gemspec beside it, so no Gemfile line declares it.
+    line = _line_of(text, name) if name and path.name.lower() != "gemfile" else 1
     existing = builder.by_dir.get(directory)
     if existing:
         # Compose already named this directory. The manifest still counts as read.
