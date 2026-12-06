@@ -286,7 +286,7 @@ def parse_osv_scanner(out: str, rc: int) -> list[dict]:
 _SEMGREP_SEVERITY = {"ERROR": "high", "WARNING": "med", "INFO": "low"}
 
 
-def parse_semgrep(out: str, rc: int) -> list[dict]:
+def parse_semgrep(out: str, rc: int) -> list[dict] | Outcome:
     """`semgrep --json`: the bandit record shape, `<rule id>: <message>` at `file:line`.
 
     A rule id is a rule id, never an advisory id (owner decision 2026-12-04)."""
@@ -295,7 +295,10 @@ def parse_semgrep(out: str, rc: int) -> list[dict]:
     if not isinstance(results, list):
         raise Unreadable("no results list")
     errors = data.get("errors") or []
-    if errors:
+    # A warning-level PartialParsing error still scanned the file, only not all of it: the row is
+    # complete with its findings, and the note names every such file so the row never reads as a
+    # clean scan of them (GRPH-2275, owner decision 2026-12-06). Any other error is not read.
+    if any(not _semgrep_partial_parse(e) for e in errors):
         raise ReadNothing(f"semgrep could not scan part of the component ({len(errors)} error(s))")
     found = []
     for r in results:
@@ -304,7 +307,30 @@ def parse_semgrep(out: str, rc: int) -> list[dict]:
                       "path": f"{r.get('path')}:{(r.get('start') or {}).get('line')}",
                       "severity": _SEMGREP_SEVERITY.get(str(extra.get("severity", "")).upper(), "low"),
                       "tool": "semgrep"})
-    return _cap(found)
+    if not errors:
+        return _cap(found)
+    paths = sorted({_semgrep_error_path(e) for e in errors})
+    return Outcome("complete", _cap(found),
+                   note=f"semgrep only partially parsed {len(paths)} file(s); code it could not parse "
+                        f"was not scanned: {', '.join(paths)}")
+
+
+def _semgrep_partial_parse(error) -> bool:
+    """A `level: warn` PartialParsing entry (`type` is `"PartialParsing"` or `["PartialParsing", ...]`)."""
+    if not isinstance(error, dict) or error.get("level") != "warn":
+        return False
+    kind = error.get("type")
+    if isinstance(kind, list) and kind:
+        kind = kind[0]
+    return kind == "PartialParsing"
+
+
+def _semgrep_error_path(error: dict) -> str:
+    path = error.get("path")
+    if not path:
+        spans = error.get("spans") or []
+        path = spans[0].get("file") if spans and isinstance(spans[0], dict) else None
+    return str(path or "?")
 
 
 def parse_staticcheck(out: str, rc: int) -> list[dict]:
@@ -335,7 +361,7 @@ class Scanner:
     argv: tuple[str, ...]
     binary: str
     ok_codes: tuple[int, ...]
-    parse: Callable[[str, int], list[dict]]
+    parse: Callable[[str, int], list[dict] | Outcome]
 
 
 _LIZARD_ARGV = ("lizard", "--csv", "-x", "*/node_modules/*", "-x", "*/dist/*",
@@ -777,6 +803,8 @@ def _finish(sc: Scanner, argv: list[str], comp: Path, run: Runner, timeout: int)
         return "incomplete", Outcome("incomplete", note=f"{sc.id} exited {rc}: {(err or out).strip()[:200]}")
     try:
         findings = sc.parse(out, rc)
+        if isinstance(findings, Outcome):  # a parser that must say what its findings do not cover
+            return findings.result, findings
     except ReadNothing as exc:
         return "incomplete", Outcome("incomplete", note=f"{sc.id} did not read its input: {exc}")
     except (Unreadable, AttributeError, TypeError, KeyError) as exc:
@@ -913,6 +941,8 @@ def record(call, sha: str, row: dict, status: str, outcome: Outcome | None) -> N
             "result": status}
     if status == "complete":
         args["findings"] = outcome.findings
+        if outcome.note:  # e.g. files semgrep only partially parsed (GRPH-2275)
+            args["note"] = outcome.note
     elif outcome is not None:
         findings = list(outcome.findings)
         if status == "incomplete" and not findings:

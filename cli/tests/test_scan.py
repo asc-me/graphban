@@ -1097,6 +1097,57 @@ def test_semgrep_scan_errors_are_incomplete(tmp_path, monkeypatch):
     assert _by(srv)["semgrep"]["result"] == "incomplete"
 
 
+_SEMGREP_HIT = {"check_id": "java.lang.security.audit.sqli", "path": "src/Owner.java", "start": {"line": 9},
+                "extra": {"message": "possible SQL injection", "severity": "ERROR"}}
+
+
+def _partial(path, *, level="warn"):
+    return {"code": 3, "level": level, "type": ["PartialParsing", [{"path": path}]],
+            "message": f"Syntax error at line {path}:1", "path": path}
+
+
+def test_semgrep_warn_partial_parse_is_complete_and_names_every_file(tmp_path, monkeypatch):
+    out = json.dumps({"results": [_SEMGREP_HIT],
+                      "errors": [_partial("gradlew"), _partial("src/Pet.cs"), _partial("gradlew")]})
+    srv = _yarn_scan(tmp_path, monkeypatch, _YARN_TOOLS, {
+        "osv-scanner": (0, '{"results": []}', ""), "semgrep": (0, out, ""), "lizard": (0, _LIZARD_OK, "")})
+    row = _by(srv)["semgrep"]
+    assert row["result"] == "complete"
+    (f,) = row["findings"]
+    assert f["summary"] == "java.lang.security.audit.sqli: possible SQL injection"
+    # The note is on the recorded row, so no reader takes it as a clean scan of the unparsed files.
+    assert "gradlew" in row["note"] and "src/Pet.cs" in row["note"] and "2 file(s)" in row["note"]
+
+
+def test_semgrep_warn_partial_parse_with_no_findings_still_names_the_files(tmp_path, monkeypatch):
+    out = json.dumps({"results": [], "errors": [{"level": "warn", "type": "PartialParsing",
+                                                  "spans": [{"file": "gradlew"}]}]})
+    srv = _yarn_scan(tmp_path, monkeypatch, _YARN_TOOLS, {
+        "osv-scanner": (0, '{"results": []}', ""), "semgrep": (0, out, ""), "lizard": (0, _LIZARD_OK, "")})
+    row = _by(srv)["semgrep"]
+    assert row["result"] == "complete" and row["findings"] == [] and "gradlew" in row["note"]
+
+
+def test_semgrep_error_not_at_warn_level_stays_incomplete(tmp_path, monkeypatch):
+    out = json.dumps({"results": [_SEMGREP_HIT], "errors": [_partial("gradlew"), _partial("x.cs", level="error")]})
+    srv = _yarn_scan(tmp_path, monkeypatch, _YARN_TOOLS, {
+        "osv-scanner": (0, '{"results": []}', ""), "semgrep": (0, out, ""), "lizard": (0, _LIZARD_OK, "")})
+    assert _by(srv)["semgrep"]["result"] == "incomplete"
+
+
+def test_semgrep_warn_error_that_is_not_partial_parsing_stays_incomplete(tmp_path, monkeypatch):
+    out = json.dumps({"results": [], "errors": [{"level": "warn", "type": "Timeout", "path": "big.js"}]})
+    srv = _yarn_scan(tmp_path, monkeypatch, _YARN_TOOLS, {
+        "osv-scanner": (0, '{"results": []}', ""), "semgrep": (0, out, ""), "lizard": (0, _LIZARD_OK, "")})
+    assert _by(srv)["semgrep"]["result"] == "incomplete"
+
+
+def test_clean_complete_row_records_no_note(tmp_path, monkeypatch):
+    srv = _yarn_scan(tmp_path, monkeypatch, _YARN_TOOLS, {
+        "osv-scanner": (0, '{"results": []}', ""), "semgrep": (0, _SEMGREP_CLEAN, ""), "lizard": (0, _LIZARD_OK, "")})
+    assert "note" not in _by(srv)["semgrep"]
+
+
 # --- GRPH-2188: Java and Kotlin scanners -----------------------------------------------------
 
 JVM_FIXTURE = Path(__file__).parent / "fixtures" / "jvm"
