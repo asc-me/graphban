@@ -53,8 +53,8 @@ def runner(store, script, **kw):
 def test_two_task_posts_make_one_partial_row_and_both_outcomes_read_back():
     store = Store()
     run = runner(store, {"t1": "check_green", "t2": "check_red"})
-    assert run("claude", "sonnet", "t1", lambda: None) == ("check_green", "", "2.1")
-    assert run("claude", "sonnet", "t2", lambda: None) == ("check_red", "", "2.1")
+    assert run("claude", "sonnet", "t1", lambda: None) == ("check_green", "", "2.1", "bnb_0")
+    assert run("claude", "sonnet", "t2", lambda: None) == ("check_red", "", "2.1", "bnb_0")
     assert len(store.rows) == 1
     assert [o["task_id"] for o in store.rows[0]["outcomes"]] == ["t1", "t2"]
     assert store.rows[0]["planned"] == 31
@@ -89,8 +89,9 @@ def test_a_run_that_posts_nothing_is_harness_error():
 
     run = Q.make_task_runner(server="http://x", project="p", api_key="k", repo=".",
                              list_results=store.list, popen=Silent, sleep=lambda s: None)
-    outcome, detail, _v = run("claude", "sonnet", "t1", lambda: None)
+    outcome, detail, _v, baseline_id = run("claude", "sonnet", "t1", lambda: None)
     assert outcome == "harness_error" and "exited 1: boom" in detail
+    assert baseline_id == ""
 
 
 def test_a_quick_task_runs_bench_run_with_quick_and_a_full_one_without():
@@ -281,6 +282,31 @@ def test_a_refused_run_records_its_stderr_not_the_plan_line():
 
     run = Q.make_task_runner(server="http://x", project="p", api_key="k", repo=".",
                              list_results=store.list, popen=Refused, sleep=lambda s: None)
-    outcome, detail, _v = run("gbagent", "sonnet", "t1", lambda: None)
+    outcome, detail, _v, _b = run("gbagent", "sonnet", "t1", lambda: None)
     assert outcome == "harness_error"
     assert detail == "bench run exited 2: gbfleet bench run: gbagent needs --turns and --window"
+
+
+# GRPH-2269. The record a task posted into reaches the outcome post, so the pair names it.
+
+def test_the_record_a_task_posted_into_reaches_the_outcome_post():
+    """Sabotage: drop `baseline_id=` from run_next_task's `bench_task_outcome` call and the
+    outcome post names no record."""
+    client, sent, _state = _line_gated_box()
+    store = Store()
+    run = runner(store, {"t1": "check_green", "t2": "check_green"})
+    assert Q.run_next_task(agent_id="GRPH-A9", client=client, matrix=_Matrix(),
+                           line_id="GRPH-L1", available=lambda h: None,
+                           task_ids=lambda quick: ["t1", "t2"], run_task=run) is True
+    posted = [s for s in sent if s["path"].endswith("/outcome")]
+    assert [(s["task_id"], s["baseline_id"]) for s in posted] == [("t1", store.rows[0]["id"])]
+
+
+def test_a_task_whose_run_posted_nothing_sends_no_record():
+    client, sent, _state = _line_gated_box()
+    assert Q.run_next_task(
+        agent_id="GRPH-A9", client=client, matrix=_Matrix(), line_id="GRPH-L1",
+        available=lambda h: None, task_ids=lambda quick: ["t1"],
+        run_task=lambda h, m, t, beat, quick=False: ("harness_error", "boom", "", "")) is True
+    posted = [s for s in sent if s["path"].endswith("/outcome")]
+    assert posted and "baseline_id" not in posted[0]

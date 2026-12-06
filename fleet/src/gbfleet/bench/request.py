@@ -126,14 +126,16 @@ def plan_request(request: dict, *, agent_id: str, client, matrix, task_ids: list
 
 def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
                   available: Callable[[str], str | None],
-                  run_task: Callable[..., tuple[str, str, str]],
+                  run_task: Callable[..., tuple],
                   task_ids: Callable[[bool], list[str]],
                   heartbeat: Callable[[str, str, str, str], None] | None = None,
                   tuning_for=no_tuning) -> bool:
     """Claim one task, run it, post its outcome. True when a task was claimed.
 
     `run_task(harness, model, task_id, heartbeat, quick=...)` returns `(outcome, detail,
-    binary_version)`; `quick` is the request's mode, so the task posts into a quick baseline.
+    binary_version, baseline_id)`; `quick` is the request's mode, so the task posts into a quick
+    baseline. `baseline_id` is the record the task's entry was read from, "" when the run posted
+    nothing; it goes on the outcome so the pair names its baseline (GRPH-2269).
     A task whose pair this drain cannot run is not run: the pair is skipped with the reason, and
     every task of it with it. A failing task is an outcome, never a skip.
     """
@@ -166,14 +168,18 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
             heartbeat(rid, vendor, model, task_id)
 
     try:
-        outcome, detail, version = run_task(harness, model, task_id, beat,
-                                            quick=req.get("suite") == QUICK)
+        outcome, detail, version, *rest = run_task(harness, model, task_id, beat,
+                                                   quick=req.get("suite") == QUICK)
+        baseline_id = str(rest[0] or "") if rest else ""
     except ObservationRefused:
         raise
     except Exception as exc:  # noqa: BLE001 - one task's crash is its outcome, not the drain's end
         outcome, detail, version = "harness_error", f"{type(exc).__name__}: {exc}"[:300], ""
+        baseline_id = ""
+    # Named only when the run posted a record, so a pair keeps the one it has otherwise.
+    extra = {"baseline_id": baseline_id} if baseline_id else {}
     client.bench_task_outcome(rid, agent_id, vendor, model, task_id, outcome,
-                              detail=detail, binary_version=version)
+                              detail=detail, binary_version=version, **extra)
     return True
 
 
@@ -187,14 +193,15 @@ def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
                      list_results: Callable[[], list[dict]],
                      popen=subprocess.Popen, sleep=time.sleep,
                      clock=time.monotonic,
-                     tuning_for=no_tuning) -> Callable[..., tuple[str, str, str]]:
+                     tuning_for=no_tuning) -> Callable[..., tuple[str, str, str, str]]:
     """`bench run --task ID` for one pair, as the CLI runs it, heartbeating the task lease.
 
     The outcome is read off the record the run posted for this model: `bench run` prints
     outcomes, not the record id. Per-task posts accumulate into one record (GRPH-2250), so the
     record id is no signal; the task's own entry is: one that is new or changed since the run
     started. A re-run that posted an identical entry is read from the newest record carrying
-    it, when the run exited cleanly.
+    it, when the run exited cleanly. The run returns that record's id with the outcome, so the
+    pair names the baseline it posted into (GRPH-2269).
 
     The harness's tuning (`tuning_for`, the same source the plan checked) goes on as `--turns`
     and `--window`. A run that posts nothing is recorded with the error it wrote on stderr:
@@ -232,7 +239,7 @@ def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
                 proc.kill()
                 sink.close()
                 errs.close()
-                return "harness_error", f"bench run exceeded {TASK_TIMEOUT / 60:g} min", ""
+                return "harness_error", f"bench run exceeded {TASK_TIMEOUT / 60:g} min", "", ""
             if clock() - beat >= HEARTBEAT_SECONDS:
                 heartbeat()
                 beat = clock()
@@ -248,9 +255,10 @@ def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
         hit = fresh[0] if fresh else (after[0] if after and proc.returncode == 0 else None)
         if hit is not None:
             rec, o = hit
-            return str(o.get("outcome") or "harness_error"), "", str(rec.get("binary_version") or "")
+            return (str(o.get("outcome") or "harness_error"), "",
+                    str(rec.get("binary_version") or ""), str(rec.get("id") or ""))
         # The error the run wrote, else (a run that said nothing on stderr) stdout's last line.
         tail = err.strip().splitlines()[-1:] or out.strip().splitlines()[-1:] or [""]
-        return "harness_error", f"bench run exited {proc.returncode}: {tail[0]}"[:300], ""
+        return "harness_error", f"bench run exited {proc.returncode}: {tail[0]}"[:300], "", ""
 
     return run
