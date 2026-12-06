@@ -14,6 +14,8 @@ from gbfleet.bench.suite import Check, Task
 from gbfleet.client import ObservationRefused
 from gbfleet.spawn import LaunchFailed
 
+from conftest import make_stub_binary  # noqa: E402
+
 PYTEST = f"{shlex.quote(sys.executable)} -m pytest -q -p no:cacheprovider"
 OLD_TEST = "def test_old():\n    assert True\n"
 NEW_OLD = "import mod\n\n\ndef test_old():\n    assert mod.ok()\n"
@@ -1079,9 +1081,8 @@ def test_fit_version_keeps_short_labels_and_shortens_long_ones_to_the_release():
 
 def test_a_version_over_32_characters_posts_and_every_post_carries_the_same_label(
         repo, tmp_path):
-    binary = tmp_path / "grok"
-    binary.write_text(f"#!/bin/sh\necho '{GROK_VERSION}'\n")
-    binary.chmod(0o755)
+    # A `.cmd` on Windows: a `#!/bin/sh` stub is WinError 193 there (GRPH-588).
+    binary = make_stub_binary(tmp_path / "grok", GROK_VERSION)
     factory = cli.make_adapter_factory("grok", str(binary))
     version = factory.binary_version
     assert len(version) <= 32 and "1.0.100" in version
