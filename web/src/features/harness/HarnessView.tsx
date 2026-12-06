@@ -349,11 +349,30 @@ function pairOutcomes(p: BenchPair): string[] {
   return [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([o, n]) => `${n} ${o}`);
 }
 
+/** Outcomes that say the harness never ran the task; scoring excludes them (GRPH-1888). */
+const PLUMBING = new Set(["never_registered", "harness_error"]);
+
+/**
+ * GRPH-2277: a pair whose every done task is plumbing measured nothing, whatever baseline its
+ * posts landed in. Returns the first reason a task gave ("" when none did), else null.
+ */
+function unmeasuredReason(p: BenchPair): string | null {
+  const done = (p.tasks ?? []).filter((t) => t.state === "done");
+  if (done.length === 0 || !done.every((t) => PLUMBING.has(t.outcome))) return null;
+  return done.find((t) => t.detail)?.detail ?? "";
+}
+
 function pairLine(p: BenchPair): string {
   const name = `${p.vendor}:${p.model}`;
   const count = pairCount(p);
   const parts: string[] = [];
-  if (p.state === "done") {
+  const unmeasured = p.state === "done" ? unmeasuredReason(p) : null;
+  if (unmeasured !== null) {
+    // A baseline of plumbing outcomes scores nothing; its id would read as a measurement.
+    if (count) parts.push(count, ...pairOutcomes(p));
+    if (!p.baseline_id) parts.push("no baseline posted");
+    parts.push(`not measured: ${unmeasured || "no reason given"}`);
+  } else if (p.state === "done") {
     // GRPH-2267: a null baseline_id is no baseline — never "recorded".
     if (p.baseline_id) {
       parts.push(`baseline ${p.baseline_id}`);

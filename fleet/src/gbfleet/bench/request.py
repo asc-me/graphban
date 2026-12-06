@@ -189,6 +189,22 @@ def _skip(client, rid: str, agent_id: str, vendor: str, model: str, reason: str,
                                   line_id=line_id)
 
 
+def result_detail(stdout: str, task_id: str, outcome: str) -> str:
+    """The detail `bench run` printed for this task's result, "" when it printed none.
+
+    The posted record carries outcomes without their detail, so the reason a task ended
+    `never_registered` (the start error `bench/run.py` keeps) is read off the run's own
+    `task: outcome (detail)` line, the one place it is said (GRPH-2277).
+    """
+    head = f"{task_id}: {outcome} ("
+    for line in stdout.splitlines():
+        line = line.strip()
+        if line.startswith(head):
+            # A multi-line reason prints past this line; its first line is kept.
+            return line[len(head):].removesuffix(")")[:300]
+    return ""
+
+
 def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
                      list_results: Callable[[], list[dict]],
                      popen=subprocess.Popen, sleep=time.sleep,
@@ -255,7 +271,8 @@ def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
         hit = fresh[0] if fresh else (after[0] if after and proc.returncode == 0 else None)
         if hit is not None:
             rec, o = hit
-            return (str(o.get("outcome") or "harness_error"), "",
+            outcome = str(o.get("outcome") or "harness_error")
+            return (outcome, result_detail(out, task_id, outcome),
                     str(rec.get("binary_version") or ""), str(rec.get("id") or ""))
         # The error the run wrote, else (a run that said nothing on stderr) stdout's last line.
         tail = err.strip().splitlines()[-1:] or out.strip().splitlines()[-1:] or [""]

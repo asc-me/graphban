@@ -310,3 +310,52 @@ def test_a_task_whose_run_posted_nothing_sends_no_record():
         run_task=lambda h, m, t, beat, quick=False: ("harness_error", "boom", "", "")) is True
     posted = [s for s in sent if s["path"].endswith("/outcome")]
     assert posted and "baseline_id" not in posted[0]
+
+
+# GRPH-2277. A plumbing outcome's reason reaches the request's task row as its detail.
+
+WHY = "codex exec: not signed in (run `codex login`)"
+
+
+def test_a_never_registered_task_posts_its_reason_as_the_task_detail():
+    """Sabotage: post `detail=""` from run_next_task and the reason is gone."""
+    client, sent, _state = _line_gated_box()
+    assert Q.run_next_task(
+        agent_id="GRPH-A9", client=client, matrix=_Matrix(), line_id="GRPH-L1",
+        available=lambda h: None, task_ids=lambda quick: ["t1"],
+        run_task=lambda h, m, t, beat, quick=False: ("never_registered", WHY, "", "bnb_1")) is True
+    posted = [s for s in sent if s["path"].endswith("/outcome")]
+    assert [(s["outcome"], s["detail"]) for s in posted] == [("never_registered", WHY)]
+
+
+def test_the_runner_reads_a_never_registered_reason_off_the_run_it_posted():
+    """`bench run` posts the outcome without its detail and prints `task: outcome (detail)`.
+
+    Sabotage: return "" as the detail of a posted entry (the pre-GRPH-2277 runner) and this fails.
+    """
+    store = Store()
+
+    class Unregistered:
+        def __init__(self, argv, stdout=None, stderr=None, **kw):
+            task_id = argv[argv.index("--task") + 1]
+            store.post({"model": "sonnet", "planned": 3,
+                        "outcomes": [{"task_id": task_id, "outcome": "never_registered"}]})
+            stdout.write("estimated spend ~60000 tokens over 1 task(s)\n")
+            stdout.write(f"{task_id}: never_registered ({WHY})\n")
+            stdout.write("posted 1 outcome(s) for codex:sonnet\n")
+            stderr.write("gbfleet bench run: every task came back as plumbing\n")
+            self.returncode = 1
+
+        def poll(self):
+            return self.returncode
+
+    run = Q.make_task_runner(server="http://x", project="p", api_key="k", repo=".",
+                             list_results=store.list, popen=Unregistered, sleep=lambda s: None)
+    assert run("codex", "sonnet", "t1", lambda: None) == ("never_registered", WHY, "2.1", "bnb_0")
+
+
+def test_a_result_line_without_a_detail_is_no_detail():
+    assert Q.result_detail("t1: check_green\nposted 1 outcome(s)\n", "t1", "check_green") == ""
+    assert Q.result_detail("t10: never_registered (x)\n", "t1", "never_registered") == ""
+    assert Q.result_detail("t1: never_registered (line one\nline two)\n", "t1",
+                           "never_registered") == "line one"
