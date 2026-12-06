@@ -429,7 +429,12 @@ function BenchPanel({ projectId }: { projectId: string }) {
           <div className="text-fg" data-testid="bench-status">
             <span className="font-mono">{req.status}</span>
             <span className="ml-1 rounded border border-line-2 px-1 text-faint" data-testid="bench-mode">{req.suite === "quick" ? "quick" : "full"}</span> — {benchHeadline(req)}
-            {req.finished_at && <span className="ml-2 text-faint">finished {req.finished_at}</span>}
+            {req.finished_at && (
+              // GRPH-2270: relative like the waiting headline; the exact stamp stays on hover.
+              <span className="ml-2 text-faint" data-testid="bench-finished" title={req.finished_at}>
+                finished {relTime(req.finished_at)}
+              </span>
+            )}
           </div>
           {req.pairs.length > 0 && (
             <ul className="flex flex-col font-mono text-small text-muted">
