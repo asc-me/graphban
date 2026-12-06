@@ -280,8 +280,22 @@ def _leaves(task_id: str, raw) -> dict | None:
     return out
 
 
+def baseline_status(row) -> str:
+    """`quick` when the request said so, `partial` until every planned task has reported,
+    else `full`. Quick and partial never convert into each other (GRPH-2250)."""
+    if row.quick:
+        return "quick"
+    done = len({o["task_id"] for o in row.outcomes or []})
+    return "partial" if row.planned is not None and done < row.planned else "full"
+
+
 def view(row) -> dict:
-    return {"id": row.id, "run_id": row.run_id, "vendor": row.vendor, "model": row.model,
+    status = baseline_status(row)
+    done = len({o["task_id"] for o in row.outcomes or []})
+    label = {"full": "", "quick": "quick",
+             "partial": f"{done} of {row.planned} tasks"}[status]
+    return {"status": status, "tasks_done": done, "tasks_planned": row.planned,
+            "label": label, "id": row.id, "run_id": row.run_id, "vendor": row.vendor, "model": row.model,
             "binary_version": row.binary_version, "suite_id": row.suite_id,
             "suite_version": row.suite_version, "outcomes": row.outcomes or [],
             "rollups": row.rollups or {}, "tokens": row.tokens,
@@ -326,6 +340,13 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
             entry["kind"] = "review"
             entry["expect"] = o["expect"]
         outcomes.append(entry)
+    planned = body.get("planned")
+    if planned is not None and (isinstance(planned, bool) or not isinstance(planned, int)
+                                or planned < 1):
+        raise AttemptRefused("planned must be a positive integer", status=422)
+    quick = body.get("quick", False)
+    if not isinstance(quick, bool):
+        raise AttemptRefused("quick must be true or false", status=422)
     run_id = body.get("run_id")
     if run_id is not None:
         run = db.get(BenchRun, run_id)
@@ -336,9 +357,32 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
         for k in db.scalars(select(ApiKey).where(
                 ApiKey.project_id == run.project_id, ApiKey.revoked.is_(False))).all():
             k.revoked = True
+    if planned is not None:
+        # A row accumulates: outcomes posted for the same pair, suite and quick flag join the
+        # unfinished one, a repeated task replacing its earlier outcome. Rollups are recomputed.
+        from app.models import BenchBaseline as BB
+        prior = db.scalars(select(BB).where(
+            BB.source_project_id == project_id, BB.vendor == ident["vendor"],
+            BB.model == ident["model"], BB.binary_version == ident["binary_version"],
+            BB.suite_id == ident["suite_id"], BB.suite_version == ident["suite_version"],
+            BB.quick.is_(quick), BB.planned.is_not(None)).order_by(BB.posted_at.desc())).all()
+        open_row = next((r for r in prior if baseline_status(r) == "partial"), None)
+        if open_row is not None:
+            fresh = {o["task_id"] for o in outcomes}
+            outcomes = [o for o in open_row.outcomes or [] if o["task_id"] not in fresh] + outcomes
+            reported = [o["tokens"] for o in outcomes if o["tokens"] is not None]
+            walls = [o["wall_seconds"] for o in outcomes if o["wall_seconds"] is not None]
+            open_row.outcomes = outcomes
+            open_row.rollups = _rollups(outcomes)
+            open_row.planned = planned
+            open_row.tokens = int(sum(reported)) if reported else None
+            open_row.wall_seconds = float(sum(walls)) if walls else None
+            db.flush()
+            return view(open_row)
     reported = [o["tokens"] for o in outcomes if o["tokens"] is not None]
     walls = [o["wall_seconds"] for o in outcomes if o["wall_seconds"] is not None]
     row = BenchBaseline(
+        planned=planned, quick=quick,
         id=f"bnb_{uuid.uuid4().hex[:12]}", source_project_id=project_id, run_id=run_id,
         outcomes=outcomes, rollups=_rollups(outcomes),
         tokens=int(sum(reported)) if reported else None,
@@ -385,7 +429,17 @@ def attach_baselines(db: Session, project_id: str, cells: list[dict], *,
         BenchBaseline.source_project_id == project_id)
         .order_by(BenchBaseline.posted_at.desc())).all()
     latest: dict[tuple, dict] = {}
+    incomplete: dict[tuple, dict] = {}
     for r in rows:
+        status = baseline_status(r)
+        if status != "full":
+            # Not a candidate (GRPH-2250): shown labelled beside "no full baseline yet".
+            v = view(r)
+            for cap in (r.rollups or {}):
+                incomplete.setdefault((canonical_vendor(r.vendor), r.model, r.binary_version, cap), {
+                    "status": status, "label": v["label"], "tasks_done": v["tasks_done"],
+                    "tasks_planned": v["tasks_planned"], "run_id": r.run_id, "id": r.id})
+            continue
         for cap, roll in (r.rollups or {}).items():
             latest.setdefault((canonical_vendor(r.vendor), r.model, r.binary_version, cap), {
                 "suite_id": r.suite_id, "suite_version": r.suite_version,
@@ -398,6 +452,9 @@ def attach_baselines(db: Session, project_id: str, cells: list[dict], *,
     def block(cell: dict) -> dict | None:
         k = cell["key"]
         found = latest.get((k["vendor"], k["model"], k["binary_version"], k["capability"]))
+        # A labelled quick/partial result beside a missing full baseline, never instead of it.
+        cell["baseline_incomplete"] = None if found else (incomplete.get(
+            (k["vendor"], k["model"], k["binary_version"], k["capability"])))
         return dict(found) if found else None
 
     natural: set[tuple] = set()

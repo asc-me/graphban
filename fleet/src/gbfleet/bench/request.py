@@ -141,13 +141,20 @@ def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
                      clock=time.monotonic) -> Callable[..., tuple[str, str, str]]:
     """`bench run --task ID` for one pair, as the CLI runs it, heartbeating the task lease.
 
-    The outcome is read off the record that appeared on the box during the run for this
-    vendor and model: `bench run` prints outcomes, not the record id.
+    The outcome is read off the record the run posted for this model: `bench run` prints
+    outcomes, not the record id. Per-task posts accumulate into one record (GRPH-2250), so the
+    record id is no signal; the task's own entry is: one that is new or changed since the run
+    started. A re-run that posted an identical entry is read from the newest record carrying
+    it, when the run exited cleanly.
     """
     from ..cli import API_KEY_ENV
 
     def run(harness: str, model: str, task_id: str, heartbeat: Callable[[], None]):
-        known = {r.get("id") for r in list_results()}
+        def entries() -> list[tuple[dict, dict]]:
+            return [(rec, o) for rec in list_results() if rec.get("model") == model
+                    for o in rec.get("outcomes") or [] if o.get("task_id") == task_id]
+
+        before = {(rec.get("id"), repr(sorted(o.items()))) for rec, o in entries()}
         adapter = f"{harness}:{model}" if model else harness
         argv = [sys.executable, "-c", "import sys; from gbfleet.cli import main; sys.exit(main())",
                 "bench", "run", "--suite", "all", "--task", task_id, "--adapter", adapter,
@@ -169,13 +176,12 @@ def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
         sink.seek(0)
         out = sink.read()
         sink.close()
-        for rec in list_results():
-            if rec.get("id") in known or rec.get("model") != model:
-                continue
-            for o in rec.get("outcomes") or []:
-                if o.get("task_id") == task_id:
-                    return str(o.get("outcome") or "harness_error"), "", str(
-                        rec.get("binary_version") or "")
+        after = entries()
+        fresh = [(rec, o) for rec, o in after if (rec.get("id"), repr(sorted(o.items()))) not in before]
+        hit = fresh[0] if fresh else (after[0] if after and proc.returncode == 0 else None)
+        if hit is not None:
+            rec, o = hit
+            return str(o.get("outcome") or "harness_error"), "", str(rec.get("binary_version") or "")
         tail = out.strip().splitlines()[-1:] or [""]
         return "harness_error", f"bench run exited {proc.returncode}: {tail[0]}"[:300], ""
 

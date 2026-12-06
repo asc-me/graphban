@@ -19,6 +19,32 @@ def _label(r: dict) -> str:
     return f"{r.get('vendor')}:{r.get('model')}@{r.get('binary_version') or '-'}"
 
 
+def _status(r: dict) -> str:
+    return r.get("status") or "full"
+
+
+def _describe(r: dict) -> str:
+    ref = r.get("run_id") or r.get("id")
+    if _status(r) == "quick":
+        return f"{ref} is a quick baseline"
+    return f"{ref} is partial ({r.get('label') or 'incomplete'})"
+
+
+def refuse_incomplete(results: list[dict], a: dict, b: dict) -> None:
+    """Compare only complete full baselines (GRPH-2250). Read-only: names, never writes."""
+    bad = [r for r in (a, b) if _status(r) != "full"]
+    if not bad:
+        return
+    msg = "; ".join(_describe(r) for r in bad) + ": the results are incomplete, not a full baseline"
+    pair = {(r.get("vendor"), r.get("model")) for r in bad}
+    full = [r for r in results if _status(r) == "full" and (r.get("vendor"), r.get("model")) in pair]
+    if full:
+        msg += "; complete full baseline: " + ", ".join(str(r.get("run_id") or r.get("id")) for r in full)
+    else:
+        msg += "; no full baseline exists for this pair"
+    raise CompareRefused(msg)
+
+
 def compare(a: dict, b: dict) -> list[str]:
     """Lines comparing `a` with `b`, per task and per capability.
 
