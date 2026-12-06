@@ -388,9 +388,10 @@ SCANNERS = (
     # One lizard run per component (GRPH-2188): a JS + JVM component excludes both build trees.
     Scanner("complexity", "refactor", "js", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
     Scanner("complexity", "refactor", "jvm", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
-    # Go (GRPH-2186). osv-scanner is the one dependency audit; osv_lockfiles adds go.sum to the
-    # component's one run. semgrep is the user's own install (never bundled) and its absence is
-    # tool_missing for static security.
+    # Go (GRPH-2186). osv-scanner is the one dependency audit; osv_lockfiles adds go.mod to the
+    # component's one run (osv-scanner 2.x has no go.sum extractor: it exits 127, GRPH-2271).
+    # semgrep is the user's own install (never bundled) and its absence is tool_missing for static
+    # security.
     Scanner("osv-scanner", "security", "gosum", ("osv-scanner", "scan", "source", "--format", "json"),
             "osv-scanner", (0, 1), parse_osv_scanner),
     Scanner("semgrep", "security", "go", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
@@ -597,7 +598,8 @@ def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
 def osv_lockfiles(comp: Path) -> list[Path]:
     """Every lockfile the component's one osv-scanner run reads: its yarn.lock (a JS component's own,
     else the nearest workspace root's), its gradle.lockfile / pom.xml, its Cargo.lock (a crate's
-    own, else its Cargo workspace root's), its go.sum, its composer.lock (a PHP component's own,
+    own, else its Cargo workspace root's), its go.mod (never go.sum: osv-scanner 2.x has no
+    extractor for it and exits 127), its composer.lock (a PHP component's own,
     else the nearest ancestor's) and its Gemfile.lock."""
     files: list[Path] = []
     if (comp / "package.json").exists():
@@ -610,7 +612,7 @@ def osv_lockfiles(comp: Path) -> list[Path]:
         if lock is not None:
             files.append(lock)
     if (comp / "go.mod").is_file() and (comp / "go.sum").is_file():
-        files.append(comp / "go.sum")
+        files.append(comp / "go.mod")
     if (comp / "composer.json").exists() or (comp / "composer.lock").exists():
         lock = next((p / "composer.lock" for p in (comp, *comp.parents) if (p / "composer.lock").is_file()),
                     None)

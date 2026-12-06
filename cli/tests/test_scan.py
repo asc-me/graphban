@@ -888,7 +888,7 @@ def _go_repo(tmp_path: Path) -> Path:
 
 
 _GO_TOOLS = {"osv-scanner", "semgrep", "lizard", "staticcheck"}
-_GO_OSV_OUT = json.dumps({"results": [{"source": {"path": "go.sum", "type": "lockfile"}, "packages": [{
+_GO_OSV_OUT = json.dumps({"results": [{"source": {"path": "go.mod", "type": "lockfile"}, "packages": [{
     "package": {"name": "github.com/google/uuid", "version": "1.6.0", "ecosystem": "Go"},
     "vulnerabilities": [
         {"id": "GHSA-c3h9-896r-86jm", "aliases": ["CVE-2021-3121"],
@@ -1204,16 +1204,37 @@ def test_mixed_yarn_and_jvm_component_runs_each_scanner_once(tmp_path, monkeypat
         assert sum(r["scanner_id"] == sid for r in srv.records) == 1, sid
 
 
-def test_go_sum_joins_the_components_one_osv_run(tmp_path, monkeypatch):
+def test_go_mod_joins_the_components_one_osv_run(tmp_path, monkeypatch):
+    # osv-scanner 2.x has no go.sum extractor (exit 127, GRPH-2271): the run reads go.mod.
     comp = tmp_path / "svc"
     comp.mkdir()
     for f in ("go.mod", "go.sum", "pom.xml"):
         (comp / f).write_text("x\n")
-    assert scan.osv_lockfiles(comp) == [comp / "pom.xml", comp / "go.sum"]
+    assert scan.osv_lockfiles(comp) == [comp / "pom.xml", comp / "go.mod"]
     _installed(monkeypatch, {"osv-scanner"})
     osv = next(s for s in scan.SCANNERS if s.id == "osv-scanner" and s.kind == "gosum")
     argv = scan.resolve_argv(osv, comp)
-    assert argv[-4:] == ["--lockfile", str(comp / "pom.xml"), "--lockfile", str(comp / "go.sum")]
+    assert argv[-4:] == ["--lockfile", str(comp / "pom.xml"), "--lockfile", str(comp / "go.mod")]
+    assert not any(a.endswith("go.sum") for a in argv)
+
+
+def test_go_without_go_mod_gets_no_go_lockfile(tmp_path):
+    comp = tmp_path / "svc"
+    comp.mkdir()
+    (comp / "go.sum").write_text("x\n")
+    assert scan.osv_lockfiles(comp) == []
+    assert "go" not in scan.component_kinds(tmp_path, "svc")
+
+
+@pytest.mark.skipif(shutil.which("osv-scanner") is None, reason="osv-scanner not installed")
+def test_real_osv_scanner_reads_the_go_fixture():
+    osv = next(s for s in scan.SCANNERS if s.id == "osv-scanner" and s.kind == "gosum")
+    argv = scan.resolve_argv(osv, GO_FIXTURE)
+    assert argv is not None
+    proc = subprocess.run(argv, cwd=GO_FIXTURE, capture_output=True, text=True, timeout=300)
+    if proc.returncode not in osv.ok_codes and scan._UNREACHABLE.search(f"{proc.stderr}\n{proc.stdout}"):
+        pytest.skip("osv advisory database unreachable")
+    assert proc.returncode in osv.ok_codes, proc.stderr[-500:]
 
 
 def test_staticcheck_load_failure_is_incomplete_not_clean(tmp_path, monkeypatch):
