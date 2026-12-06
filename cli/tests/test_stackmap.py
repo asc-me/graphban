@@ -1399,6 +1399,41 @@ def test_composer_manifests_are_components_named_by_name_field(tmp_path):
     assert "composer.json" not in coverage
 
 
+def test_a_gemfile_alone_is_a_component_named_by_its_directory(isolated, capsys):
+    """GRPH-2272: a Ruby repo with no Dockerfile or compose file still maps its Gemfile."""
+    repo = isolated / "rubyapp"
+    repo.mkdir()
+    (repo / "Gemfile").write_text('source "https://rubygems.org"\ngem "rack"\n',
+                                  encoding="utf-8")
+    (repo / "Gemfile.lock").write_text("GEM\n  specs:\n    rack (3.0.0)\n", encoding="utf-8")
+    (repo / "lib").mkdir()
+    (repo / "lib" / "app.rb").write_text("module App; end\n", encoding="utf-8")
+    _commit(repo)
+    assert main(["stack", "map", "--dry-run", "--repo", str(repo)]) == 0
+    record = json.loads(capsys.readouterr().out)
+    assert [(n["id"], n["dir"], n["provenance"]) for n in record["components"]] == [
+        ("rubyapp", "", {"file": "Gemfile", "rule": "manifest", "line": 1})]
+    assert "Gemfile" in record["coverage"]["files_read"]
+
+
+def test_a_gemfile_is_named_by_the_gemspec_beside_it(tmp_path):
+    """GRPH-2272: `spec.name` or `Gem::Specification.new "name"` names the component."""
+    repo = tmp_path / "gems"
+    (repo / "core").mkdir(parents=True)
+    (repo / "Gemfile").write_text('source "https://rubygems.org"\ngemspec\n', encoding="utf-8")
+    (repo / "sinatra.gemspec").write_text(
+        "Gem::Specification.new 'sinatra', Sinatra::VERSION do |s|\n  s.summary = 'x'\nend\n",
+        encoding="utf-8")
+    (repo / "core" / "Gemfile").write_text('gem "rack"\n', encoding="utf-8")
+    (repo / "core" / "core.gemspec").write_text(
+        'Gem::Specification.new do |spec|\n  spec.name = "rack-protection"\nend\n',
+        encoding="utf-8")
+    _commit(repo)
+    record, _, _ = stackmap.build_record(repo)
+    got = {n["id"]: (n["dir"], n["provenance"]["file"]) for n in record["components"]}
+    assert got == {"sinatra": ("", "Gemfile"), "rack-protection": ("core", "core/Gemfile")}
+
+
 def test_composer_packages_skip_php_and_extensions():
     text = '{"require": {"php": "^8", "ext-json": "*", "a/b": "1"}, "require-dev": {"c/d": "2"}}'
     names = [n for n, _ in stackmap.packages_in(Path("composer.json"), text)]
