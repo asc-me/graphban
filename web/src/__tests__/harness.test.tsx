@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import { HarnessView } from "@/features/harness/HarnessView";
+import { baselineText, suiteLabel } from "@/features/harness/PerformanceGrid";
 import { ProjectProvider } from "@/features/ProjectContext";
 import type { HarnessCell, HarnessReport } from "@/lib/types";
 
@@ -208,6 +209,25 @@ describe("Harness page", () => {
     const b = await screen.findByTestId("harness-baseline");
     expect(b).toHaveTextContent("no full baseline yet");
     expect(b).toHaveTextContent("12 of 31 tasks");
+  });
+
+  it("shows a quick baseline at a version with no natural attempts on its own row (GRPH-2266)", async () => {
+    harness.mockResolvedValueOnce(
+      report({ cells: [cell({
+        key: { vendor: "anthropic", model: "opus", binary_version: "2.1.337 (Claude Code)",
+               capability: "other", size_band: "" },
+        layer: "baseline", finished: 0, signed_off: 0, bounced: 0, rate: null, below_floor: true,
+        sampling: { first_choice: 0, fallback: 0, explicit: 0, unknown: 0, probe: 0 },
+        series: [], versions_seen: ["2.1.337 (Claude Code)"], baseline: null,
+        baseline_incomplete: { status: "quick", label: "quick", tasks_done: 2, tasks_planned: 3,
+                               run_id: null, id: "bnb_37ebe338085b" },
+      })] }),
+    );
+    show();
+    const b = await screen.findByTestId("harness-baseline");
+    expect(b).toHaveTextContent("no full baseline yet");
+    expect(b).toHaveTextContent("quick");
+    expect(b).toHaveTextContent("2.1.337");
   });
 
   it("greys a baseline under the floor and shows its n, suite and version", async () => {
@@ -1134,5 +1154,17 @@ describe("Harness grid", () => {
       expect(screen.getByTestId("harness-hide-below-floor-note")).toHaveTextContent(/too few attempts, not none/);
       expect(screen.getAllByTestId("harness-grid-row")).toHaveLength(1);
     });
+  });
+
+  // GRPH-2258: the box stores suite_version as `<suite id>@<version>`; one `v`, never `vv`.
+  it("labels a suite version once, dropping the stored suite-id prefix", () => {
+    const b = { suite_id: "template", suite_version: "gbfleet-template@1.0.1", n: 4, green: 3,
+                rate: 0.75, below_floor: false } as unknown as Parameters<typeof baselineText>[0];
+    const text = baselineText(b, "0.18.58");
+    expect(text).toContain("template v1.0.1 @ 0.18.58");
+    expect(text).not.toContain("vgbfleet");
+    expect(suiteLabel("repo", "repo@2")).toBe("repo v2");
+    expect(suiteLabel("template", "1.0.1")).toBe("template v1.0.1");
+    expect(suiteLabel("template", "v1.0.1")).toBe("template v1.0.1");
   });
 });

@@ -328,6 +328,25 @@ class Graphban:
         except (ValueError, AttributeError) as exc:
             raise ObservationRefused(f"{BENCH_RESULTS_PATH}: not JSON") from exc
 
+    def read_bench_request(self, project_id: str, *, timeout: float = 10.0) -> dict | None:
+        """The project's open bench request, else its latest, else None (GRPH-2263).
+
+        A read only: it claims nothing. Raises ObservationRefused."""
+        url = self.base_url.rstrip("/") + BENCH_REQUESTS_PATH
+        try:
+            reply = self._client().get(url, params={"project_id": project_id}, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{BENCH_REQUESTS_PATH}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(
+                f"{BENCH_REQUESTS_PATH}: HTTP {reply.status_code}: {reply.text[:300]}",
+                status=reply.status_code, body=reply.text)
+        try:
+            got = reply.json().get("request")
+        except (ValueError, AttributeError) as exc:
+            raise ObservationRefused(f"{BENCH_REQUESTS_PATH}: not JSON") from exc
+        return got if isinstance(got, dict) else None
+
     def adopt_suite(self, *, expected_version: int, tasks: list[dict],
                     timeout: float = 30.0) -> dict:
         """Adopt tasks into the repo suite. Raises ObservationRefused; a 409 has status 409
@@ -407,11 +426,16 @@ class Graphban:
                           timeout=timeout, strict=True) or {}
 
     def bench_request_progress(self, request_id: str, agent_id: str, pairs: list[dict],
-                               *, failure: str = "", timeout: float = 30.0) -> dict:
-        """Record pairs by (vendor, model); `failure` ends the request as failed."""
+                               *, failure: str = "", line_id: str = "",
+                               timeout: float = 30.0) -> dict:
+        """Record pairs by (vendor, model); `failure` ends the request as failed.
+
+        `line_id` names the line a seatless `until --line` drain drives: the server's line
+        gate refuses a progress post on a queued or shared request without it (GRPH-2264).
+        """
         path = f"{BENCH_REQUESTS_PATH}/{request_id}/progress"
         return self._post(path, {"agent_id": agent_id, "pairs": pairs,
-                                 "failure": failure or None},
+                                 "failure": failure or None, "line_id": line_id or None},
                           timeout=timeout, strict=True) or {}
 
     def post_bench_result(self, body: dict, *, timeout: float = 30.0) -> dict:

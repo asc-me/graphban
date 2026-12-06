@@ -165,3 +165,24 @@ def test_a_whole_post_without_planned_is_full(client, auth):
     r = client.post(f"/api/bench/results?project_id={proj}", headers=h,
                     json={"vendor": "claude", **IDENT, "outcomes": OUT, "planned": 0})
     assert r.status_code == 422
+
+
+def test_a_quick_baseline_at_a_version_with_no_attempts_gets_its_own_row(client, auth):
+    """GRPH-2266: a quick run right after a CLI upgrade is at a version natural traffic has not
+    reached. It still reaches the grid: a row of its own, labelled, with no full baseline."""
+    proj, h = _env(client, auth)
+    _post(client, proj, h, binary_version="2.1.337", outcomes=[_o("t1"), _o("t2")],
+          planned=3, quick=True)
+    rows = _rows(client, proj, h)
+    row = next(r for r in rows if r["key"]["binary_version"] == "2.1.337")
+    assert row["layer"] == "baseline" and row["finished"] == 0
+    assert row["baseline"] is None
+    assert row["baseline_incomplete"]["status"] == "quick"
+    assert row["baseline_incomplete"]["label"].startswith("quick")
+    assert row["is_current_version"] is True
+
+
+def test_an_older_partial_baseline_only_row_honours_the_versions_filter(client, auth):
+    proj, h = _env(client, auth)
+    _post(client, proj, h, binary_version="0.1.0", outcomes=[_o("t1")], planned=3)
+    assert [r for r in _rows(client, proj, h) if r.get("layer") == "baseline"] == []

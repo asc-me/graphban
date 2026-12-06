@@ -424,7 +424,8 @@ def attach_baselines(db: Session, project_id: str, cells: list[dict], *,
     family has no number of its own, and None there would read as "no run" — a false "no
     baseline". Its leaves carry theirs; read those.
 
-    A baseline with no natural cell gets a row of its own. It honours `versions` the way the
+    A baseline with no natural cell gets a row of its own, and so does a quick or partial one
+    (labelled, `baseline` None) with no full baseline at its key. It honours `versions` the way the
     natural cells do: under `current`, a baseline at a version older than the newest natural
     one is dropped unless natural cells at that version are also being shown, and a kept row is
     current only when no natural version of its vendor+model is newer.
@@ -484,8 +485,14 @@ def attach_baselines(db: Session, project_id: str, cells: list[dict], *,
             leaf["baseline"] = block(leaf)
 
     # A baseline covers a cell natural traffic may never have made: the cold start it exists
-    # for. Those get a row of their own, layer `baseline`, natural n 0.
-    for key, found in sorted(latest.items()):
+    # for. Those get a row of their own, layer `baseline`, natural n 0. A quick or partial
+    # result does too (GRPH-2266): a quick run right after a CLI upgrade is at a version natural
+    # traffic has not reached, and attached to nothing it would read as "no run". Its row
+    # carries no `baseline`, only the labelled `baseline_incomplete`.
+    only: dict[tuple, tuple[dict | None, dict | None]] = {
+        **{k: (None, inc) for k, inc in incomplete.items() if k not in latest},
+        **{k: (found, None) for k, found in latest.items()}}
+    for key, (found, inc) in sorted(only.items()):
         if key in natural:
             continue
         vendor, model, version, cap = key
@@ -503,7 +510,8 @@ def attach_baselines(db: Session, project_id: str, cells: list[dict], *,
             "below_floor": True, "sampling": {r: 0 for r in SAMPLED}, "skew": None,
             "median_seconds": None, "cost": _cost(0, 0, 0, 0, 0), "series": [], "versions_seen": seen,
             "is_current_version": is_current,
-            "by_project": [], "baseline": dict(found)})
+            "by_project": [], "baseline": dict(found) if found else None,
+            "baseline_incomplete": dict(inc) if inc else None})
 
 
 # --- the repo suite (GRPH-P98 §3, GRPH-1857) -------------------------------------------------

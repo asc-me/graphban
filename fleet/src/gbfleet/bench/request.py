@@ -43,6 +43,33 @@ def _vendor_of(harness: str, matrix) -> str:
     return matrix_mod.vendor_of(harness, matrix)
 
 
+def no_tuning(harness: str):
+    """The drain's tuning for a harness when it has none: every knob empty (GRPH-2265).
+
+    `until` passes gbagent no `--turns`/`--window` when it delegates, so a line drain knows no
+    tuning for it; a pair that needs some is skipped at plan time, not run into an exit 2.
+    """
+    from ..adapters import Tuning
+
+    return Tuning()
+
+
+def tuning_refusal(harness: str, tuning) -> str | None:
+    """Why `harness` cannot run with `tuning` (the adapter's own MissingTuning text), else None."""
+    from ..adapters import AdapterError, checked_tuning
+
+    try:
+        checked_tuning(harness, tuning)
+    except AdapterError as exc:
+        return str(exc)
+    return None
+
+
+def _why_not(harness: str, available: Callable[[str], str | None], tuning_for) -> str | None:
+    """Doctor's reason this harness cannot run here, or the tuning it is missing."""
+    return available(harness) or tuning_refusal(harness, tuning_for(harness))
+
+
 def _pair(vendor: str, model: str, state: str, **kw) -> dict:
     return {"vendor": vendor, "model": model, "state": state, **kw}
 
@@ -68,35 +95,41 @@ def suite_task_ids(client, project_id: str, *, quick: bool = False) -> list[str]
 
 
 def plan_request(request: dict, *, agent_id: str, client, matrix, task_ids: list[str],
-                 available: Callable[[str], str | None]) -> None:
+                 available: Callable[[str], str | None], line_id: str = "",
+                 tuning_for=no_tuning) -> None:
     """Put every pair the tier map names on the request with its tasks (D4).
 
     A pair whose harness cannot run here is posted `skipped` with doctor's reason, which skips
-    every one of its tasks. A pair that already has tasks on the request is left as it is.
+    every one of its tasks; so is one whose adapter refuses the tuning `tuning_for` gives it
+    (GRPH-2265: gbagent without --turns/--window). A pair that already has tasks on the
+    request is left as it is.
     """
     rid = request["id"]
     known = {(p["vendor"], p["model"]) for p in request.get("pairs") or [] if p.get("tasks")}
     cells = [(h, _vendor_of(h, matrix), m) for h, m in pairs_of(matrix)]
     if not cells:
         client.bench_request_progress(
-            rid, agent_id, [], failure="the tier map names no harness and model pair to run")
+            rid, agent_id, [], failure="the tier map names no harness and model pair to run",
+            line_id=line_id)
         return
     fresh = [_pair(v, m, "pending", tasks=list(task_ids)) for _h, v, m in cells
              if (v, m) not in known]
     if fresh:
-        client.bench_request_progress(rid, agent_id, fresh)
+        client.bench_request_progress(rid, agent_id, fresh, line_id=line_id)
     for h, v, m in cells:
-        reason = available(h)
+        reason = _why_not(h, available, tuning_for)
         if reason and (v, m) not in known:
             client.bench_request_progress(
-                rid, agent_id, [_pair(v, m, "skipped", skip_reason=reason, tasks=list(task_ids))])
+                rid, agent_id, [_pair(v, m, "skipped", skip_reason=reason, tasks=list(task_ids))],
+                line_id=line_id)
 
 
 def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
                   available: Callable[[str], str | None],
                   run_task: Callable[..., tuple[str, str, str]],
                   task_ids: Callable[[bool], list[str]],
-                  heartbeat: Callable[[str, str, str, str], None] | None = None) -> bool:
+                  heartbeat: Callable[[str, str, str, str], None] | None = None,
+                  tuning_for=no_tuning) -> bool:
     """Claim one task, run it, post its outcome. True when a task was claimed.
 
     `run_task(harness, model, task_id, heartbeat, quick=...)` returns `(outcome, detail,
@@ -111,7 +144,7 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
     if not got.get("claimed") and not (req.get("pairs") or []):
         plan_request(req, agent_id=agent_id, client=client, matrix=matrix,
                      task_ids=task_ids(req.get("suite") == QUICK),
-                     available=available)
+                     available=available, line_id=line_id, tuning_for=tuning_for)
         got = client.claim_bench_task(agent_id, line_id=line_id, lease_seconds=LEASE_SECONDS)
     if not got.get("claimed"):
         return False
@@ -121,11 +154,11 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
     harness = next((h for h, m in pairs_of(matrix) if (_vendor_of(h, matrix), m) == (vendor, model)),
                    None)
     if harness is None:
-        _skip(client, rid, agent_id, vendor, model, STALE_REASON)
+        _skip(client, rid, agent_id, vendor, model, STALE_REASON, line_id=line_id)
         return True
-    reason = available(harness)
+    reason = _why_not(harness, available, tuning_for)
     if reason:
-        _skip(client, rid, agent_id, vendor, model, reason)
+        _skip(client, rid, agent_id, vendor, model, reason, line_id=line_id)
         return True
 
     def beat() -> None:
@@ -144,14 +177,17 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
     return True
 
 
-def _skip(client, rid: str, agent_id: str, vendor: str, model: str, reason: str) -> None:
-    client.bench_request_progress(rid, agent_id, [_pair(vendor, model, "skipped", skip_reason=reason)])
+def _skip(client, rid: str, agent_id: str, vendor: str, model: str, reason: str, *,
+          line_id: str = "") -> None:
+    client.bench_request_progress(rid, agent_id, [_pair(vendor, model, "skipped", skip_reason=reason)],
+                                  line_id=line_id)
 
 
 def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
                      list_results: Callable[[], list[dict]],
                      popen=subprocess.Popen, sleep=time.sleep,
-                     clock=time.monotonic) -> Callable[..., tuple[str, str, str]]:
+                     clock=time.monotonic,
+                     tuning_for=no_tuning) -> Callable[..., tuple[str, str, str]]:
     """`bench run --task ID` for one pair, as the CLI runs it, heartbeating the task lease.
 
     The outcome is read off the record the run posted for this model: `bench run` prints
@@ -159,6 +195,11 @@ def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
     record id is no signal; the task's own entry is: one that is new or changed since the run
     started. A re-run that posted an identical entry is read from the newest record carrying
     it, when the run exited cleanly.
+
+    The harness's tuning (`tuning_for`, the same source the plan checked) goes on as `--turns`
+    and `--window`. A run that posts nothing is recorded with the error it wrote on stderr:
+    stdout is block-buffered to a file and stderr is not, so a merged tail is the plan's last
+    line, not the refusal (GRPH-2265).
     """
     from ..cli import API_KEY_ENV
 
@@ -173,18 +214,24 @@ def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
         argv = [sys.executable, "-c", "import sys; from gbfleet.cli import main; sys.exit(main())",
                 "bench", "run", "--suite", "all", "--task", task_id, "--adapter", adapter,
                 "--server", server, "--project", project, "--repo", repo]
+        tuning = tuning_for(harness)
+        for flag, value in (("--turns", tuning.turns), ("--window", tuning.window)):
+            if value:
+                argv += [flag, str(value)]
         if quick:
             # Plans the quick list (planned = its size) and posts quick=true (GRPH-P113).
             argv.append("--quick")
         env = {**os.environ, API_KEY_ENV: api_key}
         # A file, not a pipe: nobody reads the pipe while this loop polls and heartbeats.
         sink = tempfile.TemporaryFile(mode="w+")
-        proc = popen(argv, env=env, stdout=sink, stderr=subprocess.STDOUT, text=True)
+        errs = tempfile.TemporaryFile(mode="w+")
+        proc = popen(argv, env=env, stdout=sink, stderr=errs, text=True)
         started, beat = clock(), clock()
         while proc.poll() is None:
             if clock() - started > TASK_TIMEOUT:
                 proc.kill()
                 sink.close()
+                errs.close()
                 return "harness_error", f"bench run exceeded {TASK_TIMEOUT / 60:g} min", ""
             if clock() - beat >= HEARTBEAT_SECONDS:
                 heartbeat()
@@ -193,13 +240,17 @@ def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
         sink.seek(0)
         out = sink.read()
         sink.close()
+        errs.seek(0)
+        err = errs.read()
+        errs.close()
         after = entries()
         fresh = [(rec, o) for rec, o in after if (rec.get("id"), repr(sorted(o.items()))) not in before]
         hit = fresh[0] if fresh else (after[0] if after and proc.returncode == 0 else None)
         if hit is not None:
             rec, o = hit
             return str(o.get("outcome") or "harness_error"), "", str(rec.get("binary_version") or "")
-        tail = out.strip().splitlines()[-1:] or [""]
+        # The error the run wrote, else (a run that said nothing on stderr) stdout's last line.
+        tail = err.strip().splitlines()[-1:] or out.strip().splitlines()[-1:] or [""]
         return "harness_error", f"bench run exited {proc.returncode}: {tail[0]}"[:300], ""
 
     return run

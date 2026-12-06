@@ -2487,6 +2487,34 @@ class SyncStorageConfig(Base):
                                                  nullable=False)
     credential_path: Mapped[str] = mapped_column(String(1024), default="", server_default="",
                                                  nullable=False)
+    # Last publish result (GRPH-1765). `publish_result` empty: no push has finished, shown as
+    # `not_run`. The `published_*` columns are the last commit this box published; a failed
+    # push leaves them as they were. `previous_url`/`previous_branch` are the org pair an
+    # unlink or a changed URL replaced — shown, never a publish target.
+    publish_result: Mapped[str] = mapped_column(String(32), default="", server_default="",
+                                                nullable=False)
+    publish_reason: Mapped[str] = mapped_column(String(400), default="", server_default="",
+                                                nullable=False)
+    publish_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    published_commit: Mapped[str] = mapped_column(String(64), default="", server_default="",
+                                                  nullable=False)
+    published_remote: Mapped[str] = mapped_column(String(1024), default="", server_default="",
+                                                  nullable=False)
+    published_branch: Mapped[str] = mapped_column(String(255), default="", server_default="",
+                                                  nullable=False)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    previous_url: Mapped[str] = mapped_column(String(1024), default="", server_default="",
+                                              nullable=False)
+    previous_branch: Mapped[str] = mapped_column(String(255), default="", server_default="",
+                                                 nullable=False)
+    # Last rule-pull outcome the push consults (GRPH-1764). Empty is "no failure
+    # remembered": the ledger's not_pulled or pulled stands, which is not the same as
+    # `unknown` (a pull that failed — specs wait until a later pull succeeds) or
+    # `not_published` (a pull that returned no version). Not the destination pull.
+    rule_pull_state: Mapped[str] = mapped_column(String(16), default="", server_default="",
+                                                 nullable=False)
+    rule_pull_reason: Mapped[str] = mapped_column(String(400), default="", server_default="",
+                                                  nullable=False)
 
 
 class CiPullNote(Base):

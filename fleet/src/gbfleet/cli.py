@@ -660,6 +660,10 @@ def build_parser() -> argparse.ArgumentParser:
     bench_run.add_argument("--server", required=True, help="Graphban base URL")
     bench_run.add_argument("--project", required=True, help="project id")
     bench_run.add_argument("--binary", default=None, help="path to the vendor binary")
+    bench_run.add_argument("--turns", default="",
+                           help="gbagent: the turn budget, passed as the adapter's tuning")
+    bench_run.add_argument("--window", default="",
+                           help="gbagent: the model's context window in tokens (adapter tuning)")
     bench_run.add_argument("--workspace", default=None, help="where worktrees go")
     bench_run.add_argument("--child-wall-clock", type=float, default=3600.0)
     bench_run.add_argument("--registration-window", type=float, default=None)
@@ -869,6 +873,10 @@ def report(wave: Wave, out=None) -> None:
         print(f"  reaped {reaped.branch}: {reaped.disposition.value}{extra}", file=out)
         if reaped.reason:
             print(f"    {reaped.reason}", file=out)
+    # GRPH-2261. A spawned child with no reap line is named, never left to the count.
+    from .supervisor import unreaped as _unreaped
+    for branch, why in _unreaped(wave).items():
+        print(f"UNREAPED {branch}: {why}", file=out)
 
     # Both silences, and they are different claims about different evidence. `silent` is
     # what this machine saw: the child's own log files stopped growing, which needs no
@@ -1966,7 +1974,10 @@ def _bench_run(args: argparse.Namespace) -> int:
         print("nothing to run")
         return 0
     try:
-        factory = make_adapter_factory(vendor, args.binary, model)
+        # GRPH-2265: gbagent refuses to guess --turns/--window; a bench run passes them on.
+        tuning = Tuning(turns=str(getattr(args, "turns", "") or ""),
+                        window=str(getattr(args, "window", "") or ""))
+        factory = make_adapter_factory(vendor, args.binary, model, tuning)
     except AdapterError as exc:
         print(f"gbfleet bench run: {exc}", file=sys.stderr)
         return 2
@@ -2131,7 +2142,9 @@ def _grid_baseline(b: dict | None) -> str:
     rate = "-" if b.get("rate") is None else f"{round(b['rate'] * 100)}%"
     grey = " (below floor)" if b.get("below_floor") else ""
     excl = f" excluded={b['excluded']}" if b.get("excluded") else ""
-    return f"{rate} n={b['n']}{excl} {b['suite_id']} v{b['suite_version']}{grey}"
+    from .bench.compare import suite_label
+
+    return f"{rate} n={b['n']}{excl} {suite_label(b['suite_id'], b['suite_version'])}{grey}"
 
 
 def _harness(args: argparse.Namespace) -> int:

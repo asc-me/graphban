@@ -15,6 +15,16 @@ def find_run(results: list[dict], ref: str) -> dict:
     raise CompareRefused(f"no baseline run {ref!r}")
 
 
+def suite_label(suite_id: object, suite_version: object) -> str:
+    """`<suite_id> v<version>` (GRPH-2258). The box stores `suite_version` as
+    `<suite id>@<version>`; that prefix is dropped and one `v` added, never `vv`."""
+    parts = []
+    for part in str(suite_version if suite_version is not None else "-").split("+"):
+        ver = part.split("@", 1)[1] if "@" in part else part
+        parts.append(ver[1:] if ver[:1] in ("v", "V") and ver[1:2].isdigit() else ver)
+    return f"{suite_id} v{'+'.join(parts)}"
+
+
 def _label(r: dict) -> str:
     return f"{r.get('vendor')}:{r.get('model')}@{r.get('binary_version') or '-'}"
 
@@ -52,10 +62,10 @@ def compare(a: dict, b: dict) -> list[str]:
     """
     if (a.get("suite_id"), a.get("suite_version")) != (b.get("suite_id"), b.get("suite_version")):
         raise CompareRefused(
-            f"suites differ: {a.get('suite_id')} v{a.get('suite_version')} vs "
-            f"{b.get('suite_id')} v{b.get('suite_version')}; runs are comparable only on the "
+            f"suites differ: {suite_label(a.get('suite_id'), a.get('suite_version'))} vs "
+            f"{suite_label(b.get('suite_id'), b.get('suite_version'))}; runs are comparable only on the "
             "same suite id and version")
-    out = [f"suite {a['suite_id']} v{a['suite_version']}", f"A {_label(a)}", f"B {_label(b)}",
+    out = [f"suite {suite_label(a['suite_id'], a['suite_version'])}", f"A {_label(a)}", f"B {_label(b)}",
            "", "per task"]
     ta = {o["task_id"]: o["outcome"] for o in a.get("outcomes") or []}
     tb = {o["task_id"]: o["outcome"] for o in b.get("outcomes") or []}

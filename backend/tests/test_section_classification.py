@@ -104,6 +104,18 @@ def test_an_empty_body_is_not_a_marker():
     assert "problem" in _PROSE_SECTIONS and "Problem" not in _PROSE_SECTIONS
 
 
+@pytest.mark.parametrize("title", ["Scope", "4. Scope", "In scope", "Out of scope",
+                                   "Scope (v1)", "Scope and non-goals"])
+def test_a_scope_heading_is_framing(title):
+    """GRPH-2259: P114's `## Scope` holds only "In: … / Out: …" and was proposed as
+    "Implement: Scope", blocked in `no_acceptance` with a gap no item could close."""
+    ok, basis = classify_section(title, "In: the fleet command. Out: the web view.")
+    assert ok is False, f"{title} still reads as buildable work"
+    assert "framing" in basis
+    # The control: a heading that merely contains the word is still work.
+    assert classify_section("Scope resolver", "")[0] is True
+
+
 # ── the live PRDs the ticket was opened about ─────────────────────────────────
 
 @pytest.mark.parametrize("title", ["3. Key decisions", "4. Roles",

@@ -110,3 +110,177 @@ def test_a_repo_row_adopted_quick_is_a_quick_task_and_any_other_row_is_not():
     assert run_mod.task_from_row({**row, "quick": True}).quick is True
     assert run_mod.task_from_row({**row, "quick": False}).quick is False
     assert run_mod.task_from_row(row).quick is False
+
+
+# GRPH-2264. A seatless `until --line` drain passes the server's line gate (`_line_drain`) on
+# a progress post only by naming its line. The box below is the real client over a transport
+# that holds that rule for claim-task AND progress, so the plan post is what is tested.
+
+import json  # noqa: E402
+
+import httpx  # noqa: E402
+
+from gbfleet.client import Graphban, ObservationRefused  # noqa: E402
+
+
+class _Matrix:
+    def __init__(self):
+        class _Row:
+            harness, tier, model, vendor = "claude", "cheap", "sonnet", "anthropic"
+        self.rows = (_Row(),)
+        self.path = None
+
+
+GATE = "only a line drain may claim a bench request: name the line this drain drives as line_id"
+
+
+def _line_gated_box(line="GRPH-L1"):
+    sent: list[dict] = []
+    state = {"status": "queued", "pairs": []}
+
+    def view():
+        return {"id": "R1", "status": state["status"], "suite": "full", "pairs": state["pairs"]}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content or b"{}")
+        path = request.url.path
+        sent.append({"path": path, **body})
+        gated = path.endswith("/claim-task") or (
+            path.endswith("/progress") and state["status"] == "queued")
+        if gated and body.get("line_id") != line:
+            return httpx.Response(403, json={"detail": GATE})
+        if path.endswith("/claim-task"):
+            for p in state["pairs"]:
+                for t in p["tasks"]:
+                    if t["state"] == "pending":
+                        t["state"], state["status"] = "running", "running"
+                        return httpx.Response(200, json={
+                            "claimed": True, "request": view(),
+                            "pair": {"vendor": p["vendor"], "model": p["model"]},
+                            "task": {"task_id": t["task_id"]}})
+            return httpx.Response(200, json={"claimed": False, "request": view()})
+        if path.endswith("/progress"):
+            for p in body.get("pairs") or []:
+                state["pairs"].append({**p, "tasks": [{"task_id": i, "state": "pending"}
+                                                      for i in p.get("tasks") or []]})
+            if state["pairs"]:
+                state["status"] = "planned"
+        return httpx.Response(200, json={})
+
+    client = Graphban("http://graphban.invalid", "gbk_test",
+                      transport=httpx.MockTransport(handler), project_id="P")
+    return client, sent, state
+
+
+def _run(client, line_id, ran):
+    return Q.run_next_task(
+        agent_id="GRPH-A9", client=client, matrix=_Matrix(), line_id=line_id,
+        available=lambda h: None, task_ids=lambda quick: ["t1", "t2"],
+        run_task=lambda h, m, t, beat, quick=False: ran.append(t) or ("check_green", "", "1"))
+
+
+def test_a_line_drain_plans_the_queued_request_then_claims_and_runs_its_first_task():
+    """Sabotage: drop `line_id` from `bench_request_progress`'s body and the plan is the 403."""
+    client, sent, state = _line_gated_box()
+    ran: list[str] = []
+    assert _run(client, "GRPH-L1", ran) is True
+    progress = [s for s in sent if s["path"].endswith("/progress")]
+    assert progress and all(s["line_id"] == "GRPH-L1" for s in progress)
+    assert [p["model"] for p in state["pairs"]] == ["sonnet"]
+    assert ran == ["t1"]
+    assert any(s["path"].endswith("/outcome") and s["task_id"] == "t1" for s in sent)
+
+
+def test_a_drain_with_no_line_is_refused_and_posts_no_outcome_nor_a_plan():
+    client, sent, state = _line_gated_box()
+    ran: list[str] = []
+    try:
+        claimed = _run(client, "", ran)
+    except ObservationRefused as exc:
+        assert "403" in str(exc) or "line drain" in str(exc)
+    else:
+        assert claimed is False
+    assert ran == [] and state["status"] == "queued" and state["pairs"] == []
+    assert not any(s["path"].endswith("/outcome") for s in sent)
+
+
+# GRPH-2265. gbagent refuses to run without --turns/--window; a bench task for a gbagent pair
+# must carry them, a pair with none known is skipped at plan time, and a refused run records
+# its stderr rather than the plan's last stdout line.
+
+from gbfleet.adapters import Tuning  # noqa: E402
+
+
+def test_a_gbagent_pair_with_tuning_runs_bench_run_with_turns_and_window():
+    """Sabotage: drop `--turns`/`--window` from the runner's argv and this fails."""
+    store, argvs = Store(), []
+    run = Q.make_task_runner(server="http://x", project="p", api_key="k", repo=".",
+                             list_results=store.list,
+                             popen=fake_popen(store, {"t1": "check_green"}, argvs=argvs),
+                             sleep=lambda s: None,
+                             tuning_for=lambda h: Tuning(turns="40", window="65536"))
+    run("gbagent", "sonnet", "t1", lambda: None)
+    argv = argvs[0]
+    assert argv[argv.index("--turns") + 1] == "40"
+    assert argv[argv.index("--window") + 1] == "65536"
+
+
+def test_a_pair_without_tuning_passes_no_tuning_flags():
+    store, argvs = Store(), []
+    run = runner(store, {"t1": "check_green"}, argvs=argvs)
+    run("claude", "sonnet", "t1", lambda: None)
+    assert "--turns" not in argvs[0] and "--window" not in argvs[0]
+
+
+class _GbagentMatrix:
+    def __init__(self):
+        class _Row:
+            harness, tier, model, vendor = "gbagent", "cheap", "qwen3-coder:30b", "gbagent"
+        self.rows = (_Row(),)
+        self.path = None
+
+
+class _PlanClient:
+    def __init__(self):
+        self.posts: list[list[dict]] = []
+
+    def bench_request_progress(self, rid, agent_id, pairs, failure=None, line_id=""):
+        self.posts.append(pairs)
+
+
+def test_a_gbagent_pair_with_no_tuning_is_planned_skipped_with_the_refusal():
+    client = _PlanClient()
+    Q.plan_request({"id": "R1", "pairs": []}, agent_id="A", client=client,
+                   matrix=_GbagentMatrix(), task_ids=["t1"], available=lambda h: None)
+    skipped = [p for post in client.posts for p in post if p["state"] == "skipped"]
+    assert len(skipped) == 1
+    assert "--turns" in skipped[0]["skip_reason"] and "--window" in skipped[0]["skip_reason"]
+
+
+def test_a_gbagent_pair_with_tuning_is_planned_pending_not_skipped():
+    client = _PlanClient()
+    Q.plan_request({"id": "R1", "pairs": []}, agent_id="A", client=client,
+                   matrix=_GbagentMatrix(), task_ids=["t1"], available=lambda h: None,
+                   tuning_for=lambda h: Tuning(turns="40", window="65536"))
+    states = [p["state"] for post in client.posts for p in post]
+    assert states == ["pending"]
+
+
+def test_a_refused_run_records_its_stderr_not_the_plan_line():
+    """Sabotage: merge stderr into stdout and keep the last line, and this fails."""
+    store = Store()
+
+    class Refused:
+        def __init__(self, argv, stdout=None, stderr=None, **kw):
+            stderr.write("gbfleet bench run: gbagent needs --turns and --window\n")
+            stdout.write("estimated spend ~60000 tokens over 1 task(s)\n")
+            self.returncode = 2
+
+        def poll(self):
+            return self.returncode
+
+    run = Q.make_task_runner(server="http://x", project="p", api_key="k", repo=".",
+                             list_results=store.list, popen=Refused, sleep=lambda s: None)
+    outcome, detail, _v = run("gbagent", "sonnet", "t1", lambda: None)
+    assert outcome == "harness_error"
+    assert detail == "bench run exited 2: gbfleet bench run: gbagent needs --turns and --window"

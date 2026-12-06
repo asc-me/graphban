@@ -109,6 +109,17 @@ export function baselineOf(
   return { version, baseline, incomplete };
 }
 
+/** `<suite_id> v<version>` (GRPH-2258): the box stores `suite_version` as `<suite id>@<version>`;
+ * that prefix is dropped and one `v` added, never `vv`. Mirrors fleet's `compare.suite_label`. */
+export const suiteLabel = (suiteId: string, suiteVersion: string): string =>
+  `${suiteId} v${String(suiteVersion)
+    .split("+")
+    .map((part) => {
+      const ver = part.includes("@") ? part.slice(part.indexOf("@") + 1) : part;
+      return /^[vV]\d/.test(ver) ? ver.slice(1) : ver;
+    })
+    .join("+")}`;
+
 export const baselineText = (
   b: HarnessBaseline | null,
   version?: string,
@@ -116,7 +127,7 @@ export const baselineText = (
 ): string => {
   const at = version ? ` @ ${version}` : "";
   if (b) {
-    return `${b.rate === null ? "—" : pct(b.rate)} n ${b.n}${b.excluded ? ` · ${b.excluded} excluded` : ""} · ${b.suite_id} v${b.suite_version}${at}`;
+    return `${b.rate === null ? "—" : pct(b.rate)} n ${b.n}${b.excluded ? ` · ${b.excluded} excluded` : ""} · ${suiteLabel(b.suite_id, b.suite_version)}${at}`;
   }
   // A partial or quick result is labelled beside the empty cell, never in place of a baseline.
   return incomplete ? `no full baseline yet · ${incomplete.label}${at}` : `no baseline${at}`;
