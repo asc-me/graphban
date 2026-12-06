@@ -4337,6 +4337,8 @@ export interface BenchRequest {
   pairs: BenchPair[];
   current: { vendor: string; model: string } | null;
   failure: string;
+  /** When the last task posted; null before the first. */
+  last_task_at?: string | null;
   created_at: string | null;
   started_at: string | null;
   finished_at: string | null;
