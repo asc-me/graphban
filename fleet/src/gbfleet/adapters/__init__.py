@@ -98,6 +98,31 @@ def parse_version(text: str) -> tuple[int, ...]:
     return tuple(int(part) for part in match.group(1).split("."))
 
 
+#: The longest `binary_version` the server stores (`FIELD_MAX` in backend/app/services/bench.py).
+VERSION_MAX = 32
+
+
+def fit_version(text: str, limit: int = VERSION_MAX) -> str:
+    """`text` as a label the server will store: at most `limit` characters, still naming the release.
+
+    A label that already fits is returned untouched, so existing grid keys do not move. A longer
+    one (`grok 1.0.100 (a43f92cc35ed) [stable]`, GRPH-2276) loses whole trailing words until it
+    fits; when even the leading words do not, the dotted release number stands alone. The same
+    input always gives the same output, so every post from one run carries one label.
+    """
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    words = text.split()
+    while len(words) > 1 and len(" ".join(words)) > limit:
+        words.pop()
+    kept = " ".join(words)
+    if len(kept) <= limit and parse_version(kept) == parse_version(text):
+        return kept
+    match = _NUMERIC.search(text)
+    return (match.group(1) if match else text)[:limit]
+
+
 def _fmt(version: tuple[int, ...]) -> str:
     return ".".join(str(p) for p in version) or "unknown"
 
@@ -490,7 +515,8 @@ def resolve(
                 "broken adapter rather than as a typo."
             )
 
-    return Resolved(adapter=adapter, binary=found, version=reported)
+    # Fitted once here, so the attempts the supervisor stamps and the bench posts agree (GRPH-2276).
+    return Resolved(adapter=adapter, binary=found, version=fit_version(reported))
 
 
 from .agy import Agy  # noqa: E402
@@ -587,5 +613,5 @@ def checked_tuning(adapter: "str | Adapter | None", tuning: "Tuning") -> "Tuning
 __all__ = [
     "ADAPTERS", "Adapter", "AdapterError", "AdapterUnavailable", "Resolved", "Support",
     "UnknownAdapter", "VersionUnsupported", "canonical_vendor", "checked_tuning",
-    "default_exit_meaning", "explain_exit", "parse_version", "reports_tokens", "resolve",
+    "default_exit_meaning", "explain_exit", "fit_version", "parse_version", "reports_tokens", "resolve",
 ]
