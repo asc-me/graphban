@@ -582,7 +582,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "grill_prd",
         "description": (
             "Next questions to sharpen a PRD — unstated assumptions, scope edges, failure "
-            "modes, answerable in words. Records NOTHING: answer_grill advances a grill."
+            "modes, answerable in words. answer_grill records each; all need answers."
         ),
         "inputSchema": {
             "type": "object",
@@ -4578,6 +4578,9 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             "outstanding": done["outstanding"],
             "deferred": done["deferred"],
             "answers": done["answers"],
+            # The latest grill_prd round's questions no answer has reached (GRPH-2184).
+            # Non-empty holds `complete` false whatever the dimensions say.
+            "outstanding_questions": done["outstanding_questions"],
             "body_absorbed": absorption["absorbed"],
             "answers_body_has_not_absorbed": absorption["answers_behind"],
             # Declared in this tool's outputSchema and promised by its description since
@@ -4600,6 +4603,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             # can put them in front of the owner instead of a bare count.
             "stalled_dimension": stalled["dimension"],
             "stalled_questions": stalled["questions"],
+            # Why it completed when the folded-answers exit closed `open_decisions`
+            # (GRPH-2245), and the grader's further questions it kept optional.
+            "completed_because": done["completed_because"],
+            "optional_followups": done["optional_followups"],
         }
     if name == "grill_prd":
         prd = prd_svc.get_prd(db, args["prd_id"])
@@ -4611,6 +4618,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         # and never reads the transcript, so a settled grill was asked a fresh list
         # (GRPH-1123). This is the stream's prompt, and it still writes nothing.
         questions, retried = prd_svc.grill_questions(db, prd.id)
+        # Remembered, not recorded as a turn (GRPH-2184): the round's questions hold the
+        # grill open until answers reach them. Only a key that may write this PRD does —
+        # a read-only caller asking questions must not hold somebody else's grill.
+        if prd.project_id in authz.key_writable_ids(db, key):
+            prd_svc.remember_grill_round(db, prd.id, questions)
         # `retried` is reported rather than logged only: a caller whose grill was slow can
         # tell contention from a hung server without reading the server's logs (GRPH-505).
         #
@@ -4631,6 +4643,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         return {"prd_id": prd.key, "questions": questions, "retried": retried,
                 "turns_recorded": len(prd_svc.grill_turns(db, prd.id)),
                 "dimensions_outstanding": done["outstanding"],
+                "outstanding_questions": done["outstanding_questions"],
+                "complete": done["complete"],
+                "completed_because": done["completed_because"],
+                "optional_followups": done["optional_followups"],
                 "records_answers": False}
     if name == "prd_acceptance":
         prd = _readable_prd(db, args["prd_id"], readable)

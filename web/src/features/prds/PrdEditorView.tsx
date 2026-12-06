@@ -200,8 +200,11 @@ export function PrdEditorView() {
         ))}
         <button
           onClick={() => setRightTab("grill")}
-          title="Interactively grill this PRD — the agent asks clarifying questions to sharpen it before building"
-          className="inline-flex items-center gap-1.5 rounded-lg border border-accent/15 bg-accent/10 px-2.5 py-1 text-[11.5px] text-accent transition-colors hover:border-accent/30"
+          data-testid="prd-grill"
+          // The server refuses a grill on a closed PRD, so the button says so (GRPH-2210).
+          disabled={closed}
+          title={closed ? "A closed PRD takes no edits" : "Interactively grill this PRD — the agent asks clarifying questions to sharpen it before building"}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-accent/15 bg-accent/10 px-2.5 py-1 text-[11.5px] text-accent transition-colors hover:border-accent/30 disabled:opacity-50"
         >
           Grill
         </button>

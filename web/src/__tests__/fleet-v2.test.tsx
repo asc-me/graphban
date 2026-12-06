@@ -167,7 +167,8 @@ describe("Fleet.v2 catalog and allocation", () => {
     expect(within(panel).getByTestId("tier-map-grading-link")).toHaveAttribute("href", "/harness");
     expect(within(panel).queryByTestId("tier-map-performance-link")).not.toBeInTheDocument();
     const content = screen.getByTestId("fleet-v2-content");
-    expect(content.className).toContain("max-w-[930px]");
+    // Full pane, like Tracker and Harness (GRPH-2155): no capped column.
+    expect(content.className).not.toMatch(/max-w-/);
     expect(content.className).not.toContain("mx-auto");
   });
 

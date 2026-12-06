@@ -771,6 +771,11 @@ def cmd_scan(args) -> int:
     except codemap.MapError as exc:
         print(f"{PROG}: scan failed: {exc}", file=sys.stderr)
         return EXIT_REFUSED
+    if "empty_reason" in counts:
+        print(f"{PROG}: scan planned nothing at {counts['sha']}: "
+              f"{scan_mod.empty_reason_words(counts['empty_reason'])}",
+              file=sys.stderr)
+        return EXIT_REFUSED
     if counts.get("dry_run"):
         print(f"{PROG}: dry run, nothing recorded at {counts['sha']}")
         return 0
@@ -1237,6 +1242,13 @@ def _poll(args) -> None:
     """The hourly poll every command rides. Never fails the command itself."""
     if args.command in ("logout", "harness", "server"):
         # `harness serve` runs under a service: it must not rewrite agent files on a start.
+        return
+    if getattr(args, "dry_run", False):
+        # A dry run writes nothing (GRPH-2164): not the record, and not the agent files either.
+        return
+    if (args.command == "code" and getattr(args, "map_sub", None) == "service"
+            and getattr(args, "svc_act", None) == "run"):
+        # What the scheduled unit executes: an hourly service must not churn the checkout.
         return
     url = config.resolve(args.server, config.URL_ENV, "url")
     if not url:

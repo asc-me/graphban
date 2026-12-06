@@ -17,7 +17,7 @@ import time
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import and_, case, exists, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.orm import Session, object_session
 
 from app.models import Agent, AreaReservation, Enrolment, Item, Project
@@ -1026,8 +1026,13 @@ def roster_clauses(db: Session, *, now: datetime,
                  or_(Agent.last_seen_at.is_(None), Agent.last_seen_at < ttl_cut))
     offline = (or_(and_(Agent.api_key_id.isnot(None), Agent.api_key_id.in_(dead)), stale)
                if dead else stale)
-    held = or_(exists().where(Item.claimed_by == Agent.id),
-               exists().where(Item.review_claimed_by == Agent.id))
+    # Uncorrelated IN, not a correlated EXISTS (GRPH-2152). `items.claimed_by` has no index,
+    # so the EXISTS scanned the item table once per agent: 52,113 agents x 2,017 items made
+    # this predicate ~2.7 s of each roster query. The subquery runs once. `IS NOT NULL` keeps
+    # it NULL-safe: `x IN (…, NULL)` is NULL rather than false when x is absent.
+    held = or_(Agent.id.in_(select(Item.claimed_by).where(Item.claimed_by.isnot(None))),
+               Agent.id.in_(select(Item.review_claimed_by)
+                            .where(Item.review_claimed_by.isnot(None))))
     orphaned = and_(Agent.branch.isnot(None), Agent.branch != "")
     quiet_cut = now - timedelta(seconds=recent)
     collapsed = and_(offline, ~held, Agent.dismissed_at.is_(None),
@@ -1244,6 +1249,13 @@ def fleet_status(db: Session, project_id: str | None = None, *,
     # supervisor sees the freed rows on the same tick it detects the absence. Idempotent —
     # a second call on the same tick finds nothing to release.
     requeue_offline_items(db, project_id=project_id, lease_seconds=lease_seconds)
+    # GRPH-2253: the project is read ONCE and held for the whole call. `item.key` in the
+    # roster, `measured` and `policy_of` each reach for it, and the Session's identity map
+    # holds rows weakly — so whether each of those was a fresh SELECT or a map hit depended on
+    # whether some other object happened to keep the row alive at that moment. The roster's
+    # statement count moved by one between otherwise identical calls (23 vs 22 on CI).
+    # Loaded after the requeue, whose release commits and would expire it.
+    routing_project = db.get(Project, project_id) if project_id else None
     if collapsed:
         now = datetime.now(timezone.utc)
         counts = roster_counts(db, project_id, now=now, lease_seconds=lease_seconds)
@@ -1267,7 +1279,6 @@ def fleet_status(db: Session, project_id: str | None = None, *,
         online, total = len(live), len(agents)
     seats = list_enrolments(db, project_id, minted_by=minted_by) if minted_by else None
     measured = delegation_svc.measured(db, project_id)
-    routing_project = db.get(Project, project_id) if project_id else None
     routing_tag = (getattr(routing_project, "tag", None) or getattr(routing_project, "name", None)
                    or project_id or "all projects")
     return {
@@ -6328,6 +6339,11 @@ def issue_enrolment(db: Session, *, project_id: str, role: str, wave: str | None
         bound_only=bool(bound_only),
         expires_at=datetime.now(timezone.utc) + timedelta(minutes=ENROLMENT_TTL_MINUTES),
     )
+    from app.services import runs as runs_svc
+
+    row.run_id = runs_svc.open_for_seat(
+        db, project_id=project_id, wave=wave, minted_by=minted_by, issued_by=issued_by,
+        prd_id=prd_id, line_id=line_id).id
     db.add(row)
     db.commit()
     db.refresh(row)
@@ -6518,10 +6534,14 @@ def list_credentials(db: Session, project_id: str | None = None) -> list[dict]:
     if project_id:
         stmt = stmt.where(ApiKey.project_id == project_id)
     rows = list(db.scalars(stmt.order_by(ApiKey.created_at.desc())).all())
+    # Counted in SQL, per listed key (GRPH-2152): this built every Agent row in the instance
+    # (52,113 on the box) to count how many name each of a handful of keys.
     agents_by_key: dict[str, int] = {}
-    for a in db.scalars(select(Agent)).all():
-        if a.api_key_id:
-            agents_by_key[a.api_key_id] = agents_by_key.get(a.api_key_id, 0) + 1
+    for batch in _batches([r.id for r in rows]):
+        for kid, n in db.execute(select(Agent.api_key_id, func.count())
+                                 .where(Agent.api_key_id.in_(batch))
+                                 .group_by(Agent.api_key_id)).all():
+            agents_by_key[kid] = n
     return [{
         "id": r.id,
         "name": r.name,
@@ -6837,6 +6857,21 @@ def _live_reviewer_tools(db: Session, agents: list[Agent],
     return out
 
 
+def _present_agents(db: Session, project_id: str | None) -> list[Agent]:
+    """The agents `presence_state` could call present, read with a SQL bound (GRPH-2152).
+
+    A superset of what `_live_reviewer_tools` keeps: it is cut at the presence TTL measured
+    from a clock read BEFORE the one `presence_state` reads, so nothing it would keep is left
+    out, and it still applies its own test to every row. Offline agents — almost all of a
+    long-lived project's rows — are never built.
+    """
+    cut = datetime.now(timezone.utc) - timedelta(seconds=presence_ttl_seconds())
+    stmt = select(Agent).where(Agent.last_seen_at >= cut)
+    if project_id:
+        stmt = stmt.where(Agent.project_id == project_id)
+    return list(db.scalars(stmt.order_by(Agent.project_id, Agent.number)).all())
+
+
 def review_queue(db: Session, project_id: str | None = None) -> list[dict]:
     """Items awaiting review, each carrying WHO BUILT IT.
 
@@ -6848,9 +6883,15 @@ def review_queue(db: Session, project_id: str | None = None) -> list[dict]:
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
     rows = list(db.scalars(stmt.order_by(Item.sort_order, Item.number)).all())
-    agents = list(db.scalars(select(Agent)).all())
-    labels = {a.id: (a.label or a.id) for a in agents}
-    holders = {a.id: a for a in agents}
+    # Only the agents a row names, plus the live candidates `_live_reviewer_tools` reads
+    # (GRPH-2152). This used to build every Agent in the instance — 52,113 on the box — for a
+    # queue of a few rows, which is most of why the Fleet page took ~15 s to paint.
+    named = {i for it in rows for i in (it.built_by, it.review_claimed_by) if i}
+    holders: dict[str, Agent] = {}
+    for batch in _batches(sorted(named)):
+        for a in db.scalars(select(Agent).where(Agent.id.in_(batch))).all():
+            holders[a.id] = a
+    labels = {a.id: (a.label or a.id) for a in holders.values()}
     live_tools: dict[str | None, list[frozenset[str]]] = {}
     out = []
     for it in rows:
@@ -6867,7 +6908,8 @@ def review_queue(db: Session, project_id: str | None = None) -> list[dict]:
         # an ordinary item.
         needs = acceptance_needs(it.description or "")
         if it.project_id not in live_tools:
-            live_tools[it.project_id] = _live_reviewer_tools(db, agents, it.project_id)
+            live_tools[it.project_id] = _live_reviewer_tools(
+                db, _present_agents(db, it.project_id), it.project_id)
         out.append({
             "id": it.id, "key": it.key, "title": it.title, "branch": it.branch,
             "built_by": it.built_by,

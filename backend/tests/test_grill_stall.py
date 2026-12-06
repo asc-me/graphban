@@ -167,3 +167,51 @@ def test_answer_grill_tells_a_relaying_agent(client, auth, db, monkeypatch):
 
     assert out["answers_since_progress"] == prd_svc.STALL_AFTER_ANSWERS
     assert out["stalled"] is True
+
+
+# ---- answers that retire a round question (GRPH-2233) ---------------------------------------
+def _resolve_all(db, prd_id: str) -> None:
+    for name in prd_svc.DIMENSIONS:
+        prd_svc.set_dimension(db, prd_id, name, "resolved", graded_by="test")
+
+
+def test_answers_that_retire_round_questions_are_progress(client, auth, db):
+    """With every dimension resolved nothing else can move; an answer closing a question
+    the round asked did, and three of them are not a stall."""
+    prd_id = _prd(client, auth)
+    _resolve_all(db, prd_id)
+    prd_svc.remember_grill_round(db, prd_id, "- What is A?\n- What is B?\n- What is C?\n")
+    for i in range(prd_svc.STALL_AFTER_ANSWERS):
+        _answer(db, prd_id, f"answer {i}")
+        out = prd_svc.stall(db, prd_id)
+        assert out["stalled"] is False
+        assert out["answers_since_progress"] == 0
+
+
+def test_answers_past_the_round_still_stall(client, auth, db):
+    """The GRPH-2131 behaviour is kept: once the round is answered, answers that move
+    nothing count again."""
+    prd_id = _prd(client, auth)
+    _resolve_all(db, prd_id)
+    prd_svc.remember_grill_round(db, prd_id, "- What is A?\n")
+    _answer(db, prd_id, "A is the scanner.")
+    for i in range(prd_svc.STALL_AFTER_ANSWERS):
+        _answer(db, prd_id, f"nothing {i}")
+
+    out = prd_svc.stall(db, prd_id)
+    assert out["answers_since_progress"] == prd_svc.STALL_AFTER_ANSWERS
+    assert out["stalled"] is True
+
+
+def test_progress_from_a_replaced_round_is_kept(client, auth, db):
+    """A new round replaces the old; the answers that retired the old one's questions
+    stay counted as progress."""
+    prd_id = _prd(client, auth)
+    _resolve_all(db, prd_id)
+    prd_svc.remember_grill_round(db, prd_id, "- What is A?\n- What is B?\n")
+    _answer(db, prd_id, "A.")
+    _answer(db, prd_id, "B.")
+    prd_svc.remember_grill_round(db, prd_id, prd_svc._GRILL_STOP)
+    _answer(db, prd_id, "nothing")
+
+    assert prd_svc.stall(db, prd_id)["answers_since_progress"] == 1

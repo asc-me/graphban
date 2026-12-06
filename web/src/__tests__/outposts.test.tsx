@@ -112,6 +112,14 @@ describe("OutpostsView", () => {
   // green". These four assertions are the difference between shipping the slice and shipping a
   // file that happens to contain some sentences today.
 
+  it("GRPH-2145: an agent id in a host row never wraps mid-id", () => {
+    fleet.data = { agents: [agent({ id: "1", key: "GRPH-A47666", capabilities: { host: "box-a" } })] };
+    show();
+    const key = screen.getByText("GRPH-A47666");
+    expect(key).toHaveAttribute("data-testid", "outpost-agent-key");
+    expect(key).toHaveClass("whitespace-nowrap");
+  });
+
   it("defines what a host IS, rather than leaving the grouping to be guessed", () => {
     fleet.data = { agents: [agent({ id: "1", key: "A1", capabilities: { host: "box-a" } })] };
     show();

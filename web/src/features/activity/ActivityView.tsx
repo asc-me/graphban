@@ -205,7 +205,7 @@ export function ActivityView() {
       <div className="flex h-full min-h-0 flex-col">
         {header}
         <div className="min-h-0 flex-1 overflow-y-auto p-5">
-          <div className="mx-auto max-w-3xl">
+          <div>
             <EventListSkeleton />
           </div>
         </div>
@@ -324,7 +324,7 @@ export function ActivityView() {
               />
             )
           ) : (
-            <div className="mx-auto flex max-w-3xl flex-col gap-3">
+            <div className="flex flex-col gap-3" data-testid="activity-list">
               {groups.map((g) => (
                 <section key={g.key} className="flex flex-col gap-1.5">
                   <h2 className="px-1 text-[11.5px] text-faint">

@@ -365,6 +365,45 @@ def best_prd_for_request(db: Session, req: Request, *, threshold: float = SUGGES
     return {"prd_id": best[0].key, "title": best[0].title, "score": round(best[1], 4)}
 
 
+def best_prd_for_requests(db: Session, requests: list[Request], *,
+                          threshold: float = SUGGESTION_THRESHOLD) -> dict[str, dict | None]:
+    """`best_prd_for_request` for every request in `requests`, keyed by request id
+    (GRPH-2152), with each open PRD's sections embedded once for the whole batch.
+
+    The per-request form re-read the project's PRDs and re-embedded every section of every
+    one of them for each request it scored: the triage feed paid PRDs x sections x requests
+    embedder calls, each one a span write, to suggest one PRD per row. Same scores, same
+    ties (`max` keeps the first best PRD in the same SELECT order), same None on a provider
+    failure — here for the whole batch, which is what the per-request form did on every row
+    when the embedder was down.
+    """
+    from app.providers import get_embedder
+
+    if not requests:
+        return {}
+    by_project: dict[str, list[Prd]] = {}
+    for pid in {r.project_id for r in requests}:
+        by_project[pid] = [p for p in db.scalars(select(Prd).where(Prd.project_id == pid)).all()
+                           if p.close_record is None]
+    try:
+        embedder = get_embedder()
+        sections = {p.id: _section_vectors(embedder, p)
+                    for prds in by_project.values() for p in prds}
+        out: dict[str, dict | None] = {}
+        for req in requests:
+            prds = by_project[req.project_id]
+            rv = _request_vector(embedder, req) if prds else None
+            best = max(((p, _score(sections[p.id], rv)) for p in prds),
+                       key=lambda x: x[1], default=None)
+            out[req.id] = (None if best is None or best[1] < threshold else
+                           {"prd_id": best[0].key, "title": best[0].title,
+                            "score": round(best[1], 4)})
+    except Exception:  # noqa: BLE001
+        logging.getLogger("graphban.prds").warning("best prd unavailable", exc_info=True)
+        return {r.id: None for r in requests}
+    return out
+
+
 # ---- AI commands ----
 _COMMANDS = {
     "expand": "Expand the section under the cursor into 1-2 well-written paragraphs. Return only the new markdown.",
@@ -554,10 +593,14 @@ def _stub_grill(db: Session, prd: Prd) -> str:
     dimensions, and a stop line when nothing is left. A fresh PRD still gets one
     bullet per dimension, which is what the questions eval counts.
     """
-    outstanding = set(completion(db, prd.id)["outstanding"])
-    if not outstanding:
+    done = completion(db, prd.id)
+    outstanding = set(done["outstanding"])
+    if not outstanding and not done["outstanding_questions"]:
         return _GRILL_STOP
-    lines = [f"- {question}" for name, question in DIMENSIONS.items() if name in outstanding]
+    # A question the last round asked is still the author's to answer (GRPH-2184).
+    lines = [f"- {question}" for question in done["outstanding_questions"]]
+    lines += [f"- {question}" for name, question in DIMENSIONS.items()
+              if name in outstanding and question not in done["outstanding_questions"]]
     thin = [
         section for section in parse_sections(prd.body)
         if len(section_bodies(prd.body).get(section, "").strip()) < 40
@@ -584,7 +627,7 @@ def grill_questions(db: Session, prd_id: str) -> tuple[str, bool]:
     resolved = platform_svc.resolve_role(db, prd.project_id, "grill.converse")
     if resolved.provider_id == "stub":
         return _stub_grill(db, prd), False
-    return chat_with_retry(
+    text, retried = chat_with_retry(
         resolved.chat,
         provider=resolved.provider_id,
         model=getattr(resolved.chat, "model", ""),
@@ -592,6 +635,11 @@ def grill_questions(db: Session, prd_id: str) -> tuple[str, bool]:
         context=grill_context(prd, history),
         question=_grill_question(history),
     )
+    # The model reads the body and may not notice what decompose cannot read (GRPH-2219).
+    acceptance = acceptance_outstanding(db, prd)
+    if acceptance and ACCEPTANCE_QUESTION not in (text or ""):
+        text = f"{(text or '').rstrip()}\n\n- {acceptance}\n"
+    return text, retried
 
 
 # ---- server-owned grill state (AL-296 / PRD-15 D4) ---------------------------------
@@ -823,6 +871,11 @@ def stall(db: Session, prd_id: str) -> dict:
     # inside the current interrogation only, exactly as `completion` grades it.
     window = grill_window(db, prd_id)
     since = max(prd.grill_progress_seq, window)
+    # An answer that retires a question the latest round asked moved the grill, even when
+    # no dimension changed (GRPH-2233): with every dimension resolved, nothing else can.
+    _open, last_retiring = _round_state(db, prd_id)
+    if last_retiring is not None:
+        since = max(since, last_retiring + 1)
     answers = db.scalar(
         select(func.count()).select_from(GrillTurn).where(
             GrillTurn.prd_id == prd_id, GrillTurn.role == "user",
@@ -879,6 +932,292 @@ def _last_questions(db: Session, prd_id: str, window: int, dim: dict, n: int = 3
     return [q for q in asked if q][-n:]
 
 
+# ---- the latest grill_prd round (GRPH-2184) ------------------------------------------
+# Found re-grilling GRPH-P111: `grill_prd` asked three questions, the owner agreed to all
+# three, and the answers were relayed one at a time. After the SECOND `answer_grill` every
+# dimension graded resolved — the grader took `contracts` as settled by earlier answers —
+# the grill completed, and the body froze with the third decision never folded. `grill_prd`
+# writes no turn, so nothing on the server knew a third question was still open.
+#
+# So the round is remembered beside the PRD (not as a turn), and answers after it retire
+# its questions. One answer covers one question, or as many as it has list items when an
+# author answers several at once ("1. … 2. … 3. …"). Deferring a question in words is an
+# answer to it. WHICH question an answer retires is matched on the words it shares with
+# each open one (GRPH-2237), falling back to the oldest open question when it shares none:
+# retiring strictly oldest-first let an answer to the newest question clear a carried one
+# and left the question just answered listed. The match picks among questions; it never
+# grades an answer, so it is no second grader.
+
+_ANSWER_PART = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])\s+\S", re.MULTILINE)
+
+
+def _answer_parts(text: str | None) -> list[str]:
+    """One answer split into the parts that each retire a question: its list items (any
+    lead-in before the first is dropped), else the whole answer."""
+    text = text or ""
+    starts = [m.start() for m in _ANSWER_PART.finditer(text)]
+    if not starts:
+        return [text]
+    return [text[a:b] for a, b in zip(starts, starts[1:] + [len(text)])]
+
+
+_WORD = re.compile(r"[a-z0-9]+")
+_STOPWORDS = frozenset("""
+    a an the and or but if then else so of to in on at by for with from into onto as is are
+    was were be been being it its this that these those there here what which who whom whose
+    when where why how do does did done doing has have had having can could should would will
+    shall may might must not no yes any all each every some such than too very just only own
+    same other more most also about over under again further once both few nor our ours you
+    your yours we us they them their theirs he she him her his i me my mine one per via
+""".split())
+
+
+def _answer_words(text: str | None) -> set[str]:
+    """The words that carry a sentence's subject: lowercased, stopwords dropped, a plural
+    or tense ending trimmed so "leases" meets "lease" and "reported" meets "report".
+
+    Named apart from the clause-cover `_content_words` further down this module: sharing
+    that name, the later definition replaced this one at import and the answer matcher
+    ran on the cover's stopwords and stemming instead (GRPH-2244)."""
+    out = set()
+    for w in _WORD.findall((text or "").lower()):
+        if w in _STOPWORDS:
+            continue
+        for suffix in ("ing", "ed", "es", "s"):
+            if len(w) > len(suffix) + 3 and w.endswith(suffix):
+                w = w[: -len(suffix)]
+                break
+        out.add(w)
+    return out
+
+
+# A topic label: the text before an item's first colon ("**Failure Mode (CLI vs UI
+# consistency):** …", "CLI vs UI consistency: exit 1 means …"). Short, and no sentence
+# ends inside it, so "Yes, because the spec says: …" is not one.
+_LABEL = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])?\s*[*_#\s]*([^:.?!\n]{1,80}?)[*_\s]*:")
+
+
+def _label_words(text: str | None) -> set[str]:
+    """The content words of `text`'s opening topic label, or none when it has none."""
+    m = _LABEL.match(text or "")
+    return _answer_words(m.group(1)) if m else set()
+
+
+def _matching_question(part: str, open_: list[str]) -> int:
+    """Index into `open_` of the question one answer part retires.
+
+    An answer opening with a topic label that names an open question's label ("CLI vs UI
+    consistency:" for "Failure Mode (CLI vs UI consistency): …") answers that question,
+    whatever else it shares: an answer that quotes its source carries the source's words,
+    and those vote for whichever question shares them (GRPH-2244). Otherwise — or between
+    several questions the label names — the question sharing the most of the part's
+    words, each word weighted by how few open questions hold it (a word every question
+    uses tells them apart not at all). A part sharing no word with any open question
+    retires the oldest, index 0 — so an answer that names nothing is still counted, as it
+    was before GRPH-2237. Ties go to the older.
+    """
+    words = _answer_words(part)
+    qwords = [_answer_words(q) for q in open_]
+    candidates = list(range(len(open_)))
+    label = _label_words(part)
+    if label:
+        named = [i for i in candidates if (ql := _label_words(open_[i])) and label <= ql]
+        if named:
+            candidates = named
+    best, best_score = candidates[0], 0.0
+    for i in candidates:
+        score = sum(1.0 / sum(1 for other in qwords if w in other) for w in words & qwords[i])
+        if score > best_score:
+            best, best_score = i, score
+    return best
+
+
+# A round's questions are counted in the unit answers retire them in (GRPH-2233). A grader
+# question is usually more than one `?` sentence ("Does X …? If the latter, how …?"); stored
+# one per sentence, three numbered questions became nine entries and three answers left six
+# open. So a question is a list item, or a paragraph outside a list, holding at least one
+# `?` sentence — its sentences kept together as one entry.
+#
+# A list item is kept whole, its topic label and its statements as well as its `?`
+# sentences (GRPH-2244). Keeping only the `?` sentences dropped "Failure Mode (CLI vs UI
+# consistency)" from the item it headed, and the answer naming that label then matched
+# the question that shared the words of a PRD sentence it quoted. A paragraph outside a
+# list is still cut to its `?` sentences: it is usually prose around a question ("Anything
+# else on timeouts? Say so."), not a question with a heading.
+_LIST_ITEM = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])\s+")
+
+
+def _round_questions(text: str | None) -> list[str]:
+    """The questions a grill round asked, one per list item or paragraph."""
+    blocks: list[list[str]] = []
+    cur: list[str] = []
+    in_item = gap = False
+    for line in (text or "").splitlines():
+        if _LIST_ITEM.match(line):
+            if cur:
+                blocks.append(cur)
+            cur, in_item, gap = [line], True, False
+        elif not line.strip():
+            gap = True
+        elif cur and (not gap or (in_item and line[:1].isspace())):
+            cur.append(line)
+            gap = False
+        else:
+            if cur:
+                blocks.append(cur)
+            cur, in_item, gap = [line], False, False
+    if cur:
+        blocks.append(cur)
+    out = []
+    for block in blocks:
+        sentences = _questions_in("\n".join(block))
+        if not sentences:
+            continue
+        if _LIST_ITEM.match(block[0]):
+            out.append(" ".join(_LIST_ITEM.sub("", "\n".join(block), count=1).split()))
+        else:
+            out.append(" ".join(sentences))
+    return out
+
+
+def _same_question(a: str, b: str) -> bool:
+    """One question asked twice: the same text, or the same `?` sentences. The second
+    meets a round stored before GRPH-2244 — its list items cut to their `?` sentences —
+    re-asked whole after it, so the carried copy and the new one are not both kept."""
+    def norm(t: str) -> str:
+        return " ".join(t.lower().split())
+    if norm(a) == norm(b):
+        return True
+    qa, qb = _questions_in(a), _questions_in(b)
+    return bool(qa) and norm(" ".join(qa)) == norm(" ".join(qb))
+
+
+def _is_acceptance_question(q: str) -> bool:
+    """The structural acceptance question (GRPH-2219). No answer reaches it — only a body
+    with an acceptance list does — so it is never a round question an answer retires; while
+    it is outstanding `completion` lists it from the body, and once the body has the list
+    a round's copy must not outlive the fix (GRPH-2233).
+
+    Contained, not leading: a list item is stored whole (GRPH-2244), so a model's
+    "**Acceptance:** What is …?" or a lead-in sentence before it still holds it."""
+    return ACCEPTANCE_QUESTION in q
+
+
+# The unit a stored round's questions are counted in. A round recorded before GRPH-2233
+# carries no `shape` and holds one entry per `?` sentence, fragments included ("Full
+# Mix):** If a user requests …?"); carried forward unchanged, every PRD grilled before
+# 2026.12.13 needed one answer per stale fragment to complete (GRPH-2235).
+_ROUND_SHAPE = "question"
+
+
+def _dimensions_resolved(db: Session, prd_id: str) -> bool:
+    """Every grill dimension graded something other than unanswered."""
+    outcomes = {
+        d.dimension: d.outcome
+        for d in db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd_id)).all()
+    }
+    return all(outcomes.get(name, _BLOCKING) != _BLOCKING for name in DIMENSIONS)
+
+
+def _repaired_round(db: Session, prd_id: str, round_: dict | None) -> dict:
+    """The stored round in the current shape, repairing a pre-GRPH-2233 one (GRPH-2235).
+
+    A round in the current shape is returned as stored. A legacy round's sentences cannot
+    be regrouped into the questions they came from — the list markers and paragraph breaks
+    that bounded them were stripped when it was stored — so:
+
+    - with every dimension already resolved, the round is dropped: its fragments are the
+      only thing left holding a grill the grader has finished, and answers they would
+      demand would retire them by position, not by content;
+    - otherwise its sentences are kept together as ONE question, so one answer after the
+      round retires it, the unit answers retire questions in. The open dimensions still
+      hold the grill; nothing is waved through.
+
+    Applied on read, so it needs no migration; `remember_grill_round` stores the repaired
+    form, so a legacy round is never carried forward unchanged.
+    """
+    round_ = dict(round_ or {})
+    if not round_ or round_.get("shape") == _ROUND_SHAPE:
+        return round_
+    sentences = [q for q in (round_.get("questions") or [])
+                 if q and not _is_acceptance_question(q)]
+    if not sentences or _dimensions_resolved(db, prd_id):
+        return {}
+    return {**round_, "shape": _ROUND_SHAPE, "questions": [" ".join(sentences)]}
+
+
+def _round_state(db: Session, prd_id: str) -> tuple[list[str], int | None]:
+    """The latest round's unanswered questions, and the seq of the last answer that
+    retired one (None when no answer has).
+
+    Each answer — each list item of one, when it answers several — retires the open
+    question it shares the most words with, or the oldest open question when it shares
+    none (GRPH-2237). Answers arriving in a different order from the questions retire the
+    questions they answer, not the longest-open ones.
+    """
+    prd = db.get(Prd, prd_id)
+    round_ = _repaired_round(db, prd_id, getattr(prd, "grill_round", None) if prd else None)
+    questions = [q for q in (round_.get("questions") or [])
+                 if q and not _is_acceptance_question(q)]
+    if not questions:
+        return [], None
+    since = int(round_.get("from_seq") or 0)
+    if since < grill_window(db, prd_id):
+        return [], None
+    open_ = list(questions)
+    last_retiring = None
+    for t in grill_turns(db, prd_id, since=since):
+        if t.role != "user" or not (t.text or "").strip():
+            continue
+        if open_:
+            last_retiring = t.seq
+        for part in _answer_parts(t.text):
+            if not open_:
+                break
+            open_.pop(_matching_question(part, open_))
+    return open_, last_retiring
+
+
+def remember_grill_round(db: Session, prd_id: str, text: str) -> list[str]:
+    """Record the questions a `grill_prd` round just asked. Returns them.
+
+    Not a turn: `turns_recorded` stays the transcript (GRPH-513). Questions the previous
+    round asked and nobody answered are carried into this one, ahead of the new ones: a
+    later round that forgets to ask again — or says stop — does not answer them. A new
+    question the carried list already holds is not added twice.
+    """
+    prd = db.get(Prd, prd_id)
+    if prd is None:
+        return []
+    carried, last_retiring = _round_state(db, prd_id)
+    # The round being replaced took its retiring answers with it; the progress they made
+    # is kept on the PRD so `stall` does not re-count them (GRPH-2233).
+    if last_retiring is not None:
+        prd.grill_progress_seq = max(int(prd.grill_progress_seq or 0), last_retiring + 1)
+    questions = list(carried)
+    for q in _round_questions(text):
+        if _is_acceptance_question(q) or any(_same_question(q, c) for c in questions):
+            continue
+        questions.append(q)
+    last = db.scalar(select(func.max(GrillTurn.seq)).where(GrillTurn.prd_id == prd_id))
+    prd.grill_round = (
+        {"from_seq": 0 if last is None else last + 1, "questions": questions,
+         "shape": _ROUND_SHAPE}
+        if questions else None
+    )
+    db.commit()
+    return questions
+
+
+def unanswered_round_questions(db: Session, prd_id: str) -> list[str]:
+    """The latest `grill_prd` round's questions no answer has reached yet, in order.
+
+    A round asked before the current evidence window (a rebaseline moved it) holds
+    nothing: that interrogation is over.
+    """
+    return _round_state(db, prd_id)[0]
+
+
 def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason: str = "") -> dict:
     """Is this PRD's grill finished, and if not, what is outstanding?
 
@@ -920,18 +1259,106 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
             GrillTurn.seq >= grill_window(db, prd_id),
         )
     ) or 0
+    open_questions = unanswered_round_questions(db, prd_id)
+    acceptance = acceptance_outstanding(db, db.get(Prd, prd_id))
+    if acceptance:
+        # Structural, not a round question (GRPH-2219): no answer reaches it. Only a body
+        # with an acceptance list does. A round's copy of it is never a round question
+        # (`_round_state` drops it), so it is not listed twice and does not outlive the fix.
+        open_questions = open_questions + [acceptance]
+    complete = bool(answered) and not outstanding and not open_questions
+    # Said, not inferred (GRPH-2245): a grill the folded-answers exit completed says so,
+    # with the follow-ups the grader still had, so the exit is visible to whoever reads it.
+    because, followups = folded_completion(dimensions["open_decisions"]["note"])
     return {
         "dimensions": dimensions,
         "outstanding": outstanding,
         "deferred": sorted(n for n, d in dimensions.items() if d["outcome"] == "deferred"),
         "answers": answered,
-        "complete": bool(answered) and not outstanding,
+        # Questions the latest `grill_prd` round put to the author that no answer has
+        # reached yet (GRPH-2184). They hold completion even when every dimension grades
+        # resolved: a grader reading earlier answers is not the author answering this one.
+        "outstanding_questions": open_questions,
+        "complete": complete,
+        "completed_because": because if complete else "",
+        "optional_followups": followups if complete else [],
         # FALSE means the outcomes above are stale — the grader could not be asked this
         # round, so nothing was re-judged. A caller that cannot tell this from a thin
         # answer will keep answering into a void (GRPH-485).
         "graded": graded,
         "ungraded_reason": ungraded_reason,
     }
+
+
+# ---- the acceptance list (GRPH-2219) --------------------------------------------------
+# Found on GRPH-P112: acceptance was written inline in each section as "Acceptance: ..."
+# prose, with no `## Acceptance` section. The grill completed and froze v1.0, and then
+# nothing could add one: `update_prd(section=...)` edits only an existing section, a
+# whole-body replace is refused on an approved PRD, and a rebaseline cannot add sections.
+# `decompose_prd` filed every section as `no_acceptance`. So the grill holds HERE, while
+# the body can still be edited, until it carries acceptance decompose can read.
+
+#: The one question. Fixed text, so a round that asked it is recognised as having asked it.
+ACCEPTANCE_QUESTION = (
+    "What is this PRD's acceptance list (an `## Acceptance` section with one list item "
+    "per clause, each naming the section it accepts)?"
+)
+_INLINE_ACCEPTANCE = re.compile(
+    r"^[\s>*_\-+]*(?:\d+[.)]\s*)?[*_]*(?:acceptance(?:\s+criteria)?|done\s+criteria)[*_]*\s*:",
+    re.IGNORECASE,
+)
+
+
+def inline_acceptance_sections(body: str) -> list[str]:
+    """Sections (other than an acceptance section) carrying an inline "Acceptance:" line."""
+    return [
+        title for title, text in section_bodies(body or "").items()
+        if _section_key(title) not in _ACCEPTANCE_SECTION_KEYS
+        and any(_INLINE_ACCEPTANCE.match(line) for line in (text or "").splitlines())
+    ]
+
+
+def missing_acceptance(body: str) -> str:
+    """The outstanding acceptance question for this body, or "" when nothing is missing.
+
+    Missing means the body has implementable sections and decompose can read no
+    acceptance clause for any of them: none in an acceptance section (`acceptance_clauses`;
+    walk clauses are not build acceptance) and no inline list in a section of its own
+    (`parse_acceptance`, which decompose also files). A body with nothing to build —
+    framing only, or a template's empty placeholders — has nothing to accept.
+    """
+    from app.services.fleet import parse_acceptance
+
+    body = body or ""
+    implementable = [
+        text for title, text in section_bodies(body).items()
+        if _section_key(title) not in _ACCEPTANCE_SECTION_KEYS
+        and is_implementable_section(title, text) and not section_is_empty(text)
+    ]
+    if not implementable:
+        return ""
+    if any(not is_walk_clause(clause) for clause, _group in acceptance_clauses(body)):
+        return ""
+    if any(parse_acceptance(text)[0] for text in implementable):
+        return ""
+    inline = inline_acceptance_sections(body)
+    if not inline:
+        return ACCEPTANCE_QUESTION
+    named = ", ".join(f"**{t.replace('?', '')}**" for t in inline)
+    return (f"{ACCEPTANCE_QUESTION} Inline \"Acceptance:\" lines found in {named} "
+            "are not read by decompose; move them into that list.")
+
+
+def acceptance_outstanding(db: Session, prd: Prd | None) -> str:
+    """`missing_acceptance` for the grill that would first approve this PRD, else "".
+
+    Only the first grill holds on it. A rebaseline cannot add a section (GRPH-318), so a
+    PRD approved without an acceptance list would otherwise be one no rebaseline could
+    ever complete — the dead end this rule exists to prevent, moved one step later.
+    """
+    if prd is None or baseline_of(db, prd.id) is not None:
+        return ""
+    return missing_acceptance(prd.body)
 
 
 # ---- concluding the grill (AL-298 / PRD-15 D2) ---------------------------------------
@@ -962,7 +1389,8 @@ GRILL_CLASSIFY_SYSTEM = (
     "`deferred` (the author deliberately chose not to decide yet — legitimate), or "
     "`unanswered` (never put to them, answered evasively, or addressed only by the "
     "document itself). Hand-waving or 'we'll figure it out later' without explicitly "
-    "choosing to defer is `unanswered`.\n\n"
+    "choosing to defer is `unanswered`. `deferred` needs an answer that says it defers; "
+    "an answer that simply does not mention a dimension leaves it `unanswered`.\n\n"
     "For `resolved` and `deferred` you MUST name WHICH author answer settled it, by its "
     "number. If you cannot point at a specific answer, the honest verdict is "
     "`unanswered`.\n\n"
@@ -1026,7 +1454,10 @@ def _validated(entry: dict, answers: list[str]) -> dict | None:
     try:
         idx = int(entry.get("answered_by"))
     except (TypeError, ValueError):
-        return {"outcome": "unanswered", "note": "no answer cited for this dimension"}
+        # `uncited` keeps what the grader actually said: `classify_grill` lets a stored,
+        # cited verdict stand against a settled-but-uncited one (GRPH-2246).
+        return {"outcome": "unanswered", "note": "no answer cited for this dimension",
+                "uncited": outcome}
     if not 1 <= idx <= len(answers):
         return {"outcome": "unanswered", "note": f"cited answer {idx} does not exist"}
 
@@ -1318,10 +1749,8 @@ def classify_grill(db: Session, prd: Prd) -> dict:
     # A round that graded clears the flag: the outcomes below are this answer's.
     _set_ungraded(db, prd, "")
 
-    existing = {
-        d.dimension: d.outcome
-        for d in db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd.id)).all()
-    }
+    stored_rows = db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd.id)).all()
+    existing = {d.dimension: d.outcome for d in stored_rows}
     # The answers a citation indexes into, as TURNS — so `answered_by` can be resolved to
     # a real `GrillTurn.seq` rather than left as prose in a note (GRPH-323). Filtered the
     # same way `_numbered_answers` filters the prompt's list; if the two ever disagree the
@@ -1330,9 +1759,22 @@ def classify_grill(db: Session, prd: Prd) -> dict:
         t for t in grill_turns(db, prd.id, since=grill_window(db, prd.id))
         if t.role == "user" and (t.text or "").strip()
     ]
+    # A grader that called a dimension settled but left out the answer number made a
+    # formatting slip, not a judgement that it reopened (GRPH-2246). Where the stored
+    # verdict is settled and cites a turn of this window, it stands as it is.
+    window_seqs = {t.seq for t in answer_turns}
+    keep_prior = {
+        d.dimension for d in stored_rows
+        if d.outcome in ("resolved", "deferred") and d.turn_seq in window_seqs
+        and (graded.get(d.dimension) or {}).get("uncited") in ("resolved", "deferred")
+    }
+    graded = _require_explicit_deferral(graded, answer_turns)
     graded = _scope_rebaseline_decisions(db, prd, graded, answer_turns)
+    graded = _close_folded_decisions(db, prd, graded, answer_turns, existing)
     for name, verdict in graded.items():
         if existing.get(name) == "deferred" and verdict["outcome"] != "deferred":
+            continue
+        if name in keep_prior and not verdict.get("answered_by"):
             continue
         note = verdict.get("note", "")
         cited = verdict.get("answered_by")
@@ -1347,6 +1789,56 @@ def classify_grill(db: Session, prd: Prd) -> dict:
     return completion(db, prd.id)
 
 
+# ---- a deferral is something the author said (GRPH-2181) ------------------------------
+# Found grilling GRPH-P111: two answers that never mentioned the PRD's open questions came
+# back `deferred: ["open_decisions"]`, the grill completed, and the PRD approved with five
+# decisions that never reached the transcript. `deferred` completes a dimension and is
+# sticky, so a grader that reaches for it on silence approves a spec nobody was asked
+# about. A deferral has to be in the cited answer's words; otherwise it is `unanswered`.
+#
+# The phrases are the ones that say "I choose not to decide this now" outright. "We'll
+# figure it out later" is deliberately absent: the grader prompt already calls that
+# hand-waving, `unanswered`.
+_DEFERRAL_RE = re.compile(
+    r"\bdefer(?:s|red|ring|ral|rals)?\b"
+    r"|\bpostpon(?:e|es|ed|ing)\b"
+    r"|\b(?:leave|leaves|leaving|left|keep|keeps|keeping|kept)\s+(?:\w+\s+){0,3}?open\b"
+    r"|\bhold(?:ing)?\s+off\b"
+    r"|\bpark(?:s|ed|ing)?\s+(?:it|this|that|them)\b"
+    r"|\bnot\s+decid(?:e|ing)\s+(?:it\s+|this\s+|that\s+)?(?:yet|now|for\s+now)\b",
+    re.IGNORECASE)
+
+
+def answer_defers(text: str | None) -> bool:
+    """True when an author answer explicitly defers: "defer", "postpone", "leave X open",
+    "hold off", "park it", "not deciding yet"."""
+    return bool(_DEFERRAL_RE.search(text or ""))
+
+
+def _require_explicit_deferral(graded: dict, answer_turns: list[GrillTurn]) -> dict:
+    """Downgrade a `deferred` verdict to `unanswered` unless the answer it cites defers.
+
+    Applies to every grader — the decider, the chat model, anything standing in for them —
+    because the check is on the evidence, not on who produced the verdict."""
+    out = dict(graded)
+    for name, verdict in graded.items():
+        if verdict.get("outcome") != "deferred":
+            continue
+        cited = verdict.get("answered_by")
+        try:
+            idx = int(cited)
+        except (TypeError, ValueError):
+            idx = 0
+        text = answer_turns[idx - 1].text if 1 <= idx <= len(answer_turns) else None
+        if answer_defers(text):
+            continue
+        where = f"answer {idx}" if text is not None else "no cited answer"
+        out[name] = {"outcome": "unanswered",
+                     "note": f"graded deferred, but {where} does not defer it — "
+                             "a deferral must be said, not inferred"}
+    return out
+
+
 # ---- a rebaseline's decisions are judged in its own scope (GRPH-2131) ----------------
 # Found re-grilling GRPH-P110 after a correction: three dimensions closed, and
 # `open_decisions` never did. Every recorded answer was an owner decision already folded
@@ -1355,7 +1847,7 @@ def classify_grill(db: Session, prd: Prd) -> dict:
 # is always a next decision, so a rebaseline could never be earned and the text it was
 # correcting stayed governing.
 #
-# A fresh grill is untouched: it still needs the grader to call `open_decisions` settled.
+# A fresh grill has its own exit (GRPH-2245): `_close_folded_decisions` below.
 SCOPED_ON_REBASELINE = ("open_decisions",)
 
 
@@ -1414,6 +1906,75 @@ def _scope_rebaseline_decisions(db: Session, prd: Prd, graded: dict,
         out[name] = {"outcome": "resolved", "note": note, "answered_by": in_scope[-1],
                      "optional_followups": follow}
     return out
+
+
+# ---- a fresh grill's decisions close once every answer is folded (GRPH-2245) ---------
+# Found grilling GRPH-P113, a fresh grill: 18 turns, every other dimension closed, and
+# each round acknowledged the answers just given and asked three finer ones. Every answer
+# was a real owner decision folded into the body, so the grill never stalled and never
+# ended. The rebaseline exit above (GRPH-2131) needed a correction to scope to; a fresh
+# grill gets the same "answered and folded" rule over the whole body, with the rest of
+# the grill already settled as the scope.
+FOLDED_PREFIX = "every answer folded; open_decisions closed with"
+_FOLDED_REASON = re.compile(re.escape(FOLDED_PREFIX) + r" \d+ optional follow-ups?")
+_FOLLOWUPS_MARK = "; optional follow-ups: "
+
+
+def _close_folded_decisions(db: Session, prd: Prd, graded: dict,
+                            answer_turns: list[GrillTurn], existing: dict) -> dict:
+    """On a fresh grill, close `open_decisions` the grader left open when:
+
+    - at least one answer is recorded in this interrogation;
+    - every one of them is in the body word for word (`answer_in_body`);
+    - every other dimension is resolved or deferred (a standing deferral counts);
+    - no `grill_prd` round question is still unanswered.
+
+    The grader's further questions are kept as optional follow-ups, not outstanding. A
+    pending rebaseline is left to `_scope_rebaseline_decisions`; with no answers the floor
+    of GRPH-322 stands."""
+    if prd.pending_rebaseline or not answer_turns:
+        return graded
+    name = "open_decisions"
+    verdict = graded.get(name)
+    current = existing.get(name)
+    if current == "deferred" or (verdict or {}).get("outcome", current) in ("resolved", "deferred"):
+        return graded
+    for other in DIMENSIONS:
+        if other == name:
+            continue
+        outcome = ("deferred" if existing.get(other) == "deferred"
+                   else (graded.get(other) or {}).get("outcome", existing.get(other)))
+        if outcome not in ("resolved", "deferred"):
+            return graded
+    body_words = f" {_words(prd.body)} "
+    if not all(answer_in_body(t.text, body_words) for t in answer_turns):
+        return graded
+    if unanswered_round_questions(db, prd.id):
+        return graded
+    follow = _questions_in((verdict or {}).get("note"))
+    n = len(follow)
+    note = f"{FOLDED_PREFIX} {n} optional follow-up{'' if n == 1 else 's'}"
+    if follow:
+        note += _FOLLOWUPS_MARK + " ".join(follow)
+    out = dict(graded)
+    out[name] = {"outcome": "resolved", "note": note, "answered_by": len(answer_turns),
+                 "optional_followups": follow}
+    return out
+
+
+def folded_completion(note: str | None) -> tuple[str, list[str]]:
+    """Why a grill closed `open_decisions` on folded answers, and the follow-ups it kept
+    optional — read back off the dimension's note. ("", []) when it did not."""
+    m = _FOLDED_REASON.search(note or "")
+    if m is None:
+        return "", []
+    rest = (note or "")[m.end():]
+    if not rest.startswith(_FOLLOWUPS_MARK):
+        return m.group(0), []
+    rest = rest[len(_FOLLOWUPS_MARK):]
+    # classify_grill appends " — from answer N"; that is provenance, not a follow-up.
+    rest = re.sub(r"\s+—\s+from answer \d+\s*$", "", rest)
+    return m.group(0), _questions_in(rest)
 
 
 def section_digest(body: str) -> dict[str, str]:
@@ -3311,6 +3872,7 @@ def grill_state(db: Session, prd_id: str) -> dict:
         "dimensions": done["dimensions"],
         "outstanding": done["outstanding"],
         "deferred": done["deferred"],
+        "outstanding_questions": done["outstanding_questions"],
         "complete": done["complete"],
         # Carried so a plain GET can tell "the grader was down" from "your answer was
         # thin" (GRPH-485). `answer_grill` has returned these since; every other reader
@@ -3811,6 +4373,10 @@ _PROSE_SECTIONS = {
     # value is being trusted about absence. Matched narrowly: a section called plain
     # "Decisions" may well be design decisions that do need building.
     "decisionsfromgrilling",
+    # The acceptance list itself (GRPH-2219). It says how the other sections are judged,
+    # and decompose routes its clauses onto them (GRPH-1688); read as work it was a gap
+    # no item could close, and a section `close_prd` demanded a disposition for.
+    "acceptance", "acceptancecriteria", "donecriteria",
 }
 # A heading that joins two or more of these keys with "and" or "&" is framing even
 # when the concatenated key is not listed. "Goals and non-goals" keys to
@@ -5268,7 +5834,11 @@ def _mention_cues(text: str) -> list[tuple[int, str]]:
     return out
 
 
-def _mention_role(text: str, needle: str) -> str:
+#: A blank line: the end of a paragraph, list block or heading block.
+_PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
+
+
+def _mention_role(text: str, needle: str, paragraph: bool = False) -> str:
     """'read' when every mention of `needle` is a read, 'write' otherwise, '' if absent.
 
     The cue is the nearest verb before the mention, however far back it sits, so
@@ -5281,6 +5851,13 @@ def _mention_role(text: str, needle: str) -> str:
     replaced"; inside 80 characters the row carried no evidence at all, so `AGENTS.md`,
     `CLAUDE.md`, `.cursorrules` and `CONTRIBUTING.md` all defaulted to write and came
     back as the section's only touchpoints — the symptom this item was filed for.
+
+    `paragraph=True` stops the reach at a blank line: only a verb in the mention's own
+    paragraph sets its role (GRPH-2183). That is the scope for a repository path the
+    section writes out in full. P111's D1 says "the non-empty-read check" in a bullet
+    of its preamble and D2 says "Files are read, never built" — both about the files
+    the tool reads in a user's repo — and every piece's "Fixture: `cli/tests/fixtures/go/`"
+    after them read as a read, so neither section kept one fixture directory.
     """
     if not needle:
         return ""
@@ -5288,6 +5865,7 @@ def _mention_role(text: str, needle: str) -> str:
     low = raw.lower()
     needle_l = needle.lower()
     cues = _mention_cues(raw)
+    breaks = [m.end() for m in _PARAGRAPH_BREAK.finditer(raw)] if paragraph else []
     # GRPH-2024. A verb inside a parenthetical is the aside's, not the sentence's: P105's
     # S1 says "(…, calibration it was read under) is shared by every job, with its model
     # in `backend/app/models/__init__.py`", and that "read" made every path after it a read.
@@ -5303,10 +5881,11 @@ def _mention_role(text: str, needle: str) -> str:
         after_ok = after >= len(low) or not low[after].isalnum()
         if before_ok and after_ok:
             role = "write"
+            floor = max((b for b in breaks if b <= i), default=0)
             for pos, kind in cues:
                 if pos >= i:
                     break
-                if any(a <= pos < b <= i for a, b in asides):
+                if pos < floor or any(a <= pos < b <= i for a, b in asides):
                     continue
                 role = kind
             roles.append(role)
@@ -5316,9 +5895,15 @@ def _mention_role(text: str, needle: str) -> str:
     return "read" if all(role == "read" for role in roles) else "write"
 
 
-def _is_read_only_path(text: str, path: str) -> bool:
-    """True when the section names `path` (or its file name) only as something it reads."""
-    role = _mention_role(text, path)
+def _is_read_only_path(text: str, path: str, outright: bool = False) -> bool:
+    """True when the section names `path` (or its file name) only as something it reads.
+
+    `outright`: the section writes `path` out in full, so only a read verb in the same
+    paragraph as each mention makes it a read (GRPH-2183).
+    """
+    role = _mention_role(text, path, paragraph=outright)
+    if outright:
+        return role == "read"
     if not role:
         base = path.rsplit("/", 1)[-1]
         if base and base != path:
@@ -5566,6 +6151,37 @@ def _sibling_extension(nodes, directory: str) -> str:
     return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
 
 
+def _existing_module(nodes, directory: str, name: str,
+                     member: str = "") -> tuple[str, str] | None:
+    """`(path, what)` for the module `directory/name` the graph already holds, file or package.
+
+    GRPH-2247. `fleet/src/gbfleet/bench/` is a package (`__init__.py`, `run.py`, …), so a
+    create of `fleet/src/gbfleet/bench.py` beside it would clash with it, and the reverse
+    holds for a directory beside `bench.py`. A package resolves to its `member` module when
+    it holds one (`bench/run.py` for `gbfleet bench run`), else to its `__init__` file, else
+    to the directory. None when neither a file nor a package of that name exists.
+    """
+    low = name.lower()
+    package = f"{directory}/{name}" if directory else name
+    files = sorted({_node_file(n) for n in nodes})
+    for path in files:
+        if _dir_of(path) == directory and _node_stem(path).lower() == low \
+                and "." in path.rsplit("/", 1)[-1]:
+            return path, "module"
+    inside = [p for p in files if p.lower().startswith(package.lower() + "/")]
+    if not inside:
+        return None
+    direct = [p for p in inside if _dir_of(p).lower() == package.lower()]
+    if member:
+        hits = [p for p in direct if _node_stem(p).lower() == member.lower()]
+        if hits:
+            return min(hits, key=lambda p: (len(p), p)), "member"
+    inits = [p for p in direct if _node_stem(p) in {"__init__", "index", "mod"}]
+    if inits:
+        return min(inits, key=lambda p: (len(p), p)), "package"
+    return f"{package}/", "package"
+
+
 #: Edge types that say a file depends on another: a mention's own reads.
 _DEPENDS_EDGES = frozenset({"imports", "calls", "references"})
 #: Path words too common to say two files are about the same thing.
@@ -5698,6 +6314,35 @@ def _module_file(stems: dict[str, list[str]], module: str) -> str:
     return hits[0] if len(hits) == 1 else ""
 
 
+def _registered_command(program: str, sub: str, dirs: list[str],
+                        symbols: dict[str, list[str]],
+                        described: list[tuple[str, str]]) -> tuple[str, str] | None:
+    """`(path, how)` for a file in `dirs` the code graph says already holds `program sub`.
+
+    A command is registered when the graph holds its handler (`cmd_stack` in `cli.py`) or a
+    file there whose entry names the command (`stackmap.py`: "`gban stack map` ..."). The
+    file whose entry names it is the implementation and wins over the dispatcher; among
+    several, the one whose stem carries the subcommand (`stackmap`) wins. None when the
+    graph says nothing about the command, which is then still a create (GRPH-2182).
+    """
+    phrase = re.compile(rf"(?<![\w-]){re.escape(program.lower())}\s+{re.escape(sub.lower())}"
+                        r"(?![\w-])")
+    in_dirs = set(dirs)
+    naming = sorted({p for p, entry in described
+                     if _dir_of(p) in in_dirs and not _definition_rank(p)
+                     and phrase.search(entry)})
+    if naming:
+        path = min(naming, key=lambda p: (sub.lower().replace("-", "_")
+                                          not in _node_stem(p).lower().replace("-", "_"),
+                                          len(p), p))
+        return path, "already implements: the code graph's entry for it names the command"
+    handler = f"cmd_{sub.lower().replace('-', '_')}"
+    handlers = sorted({p for p in symbols.get(handler, []) if _dir_of(p) in in_dirs})
+    if handlers:
+        return handlers[0], f"already registers: the code graph holds its handler `{handler}`"
+    return None
+
+
 def _resolve_named_things(nodes, text: str, edges=None,
                           creates: dict[str, str] | None = None,
                           qualifiers: dict[str, str] | None = None,
@@ -5824,7 +6469,32 @@ def _resolve_named_things(nodes, text: str, edges=None,
                             f"the section names the command `{token}`, which this file "
                             "defines", False))
                 continue
+            registered = _registered_command(program, sub, dirs, symbols, described)
+            if registered:
+                # GRPH-2182. `gban stack map` lives in `stackmap.py`, registered in
+                # `cli.py`: no module is named for the subcommand, and none is missing.
+                # A command the graph says is registered is an edit, never a create.
+                path, how = registered
+                out.append((3, path, f"the section names the command `{token}`, which "
+                                     f"this file {how}", False))
+                continue
             directory = dirs[0]
+            # GRPH-2247. `gbfleet bench run` beside an existing `bench/` package is that
+            # package's work: a `bench.py` would clash with it, and its create would hand
+            # every other `gbfleet bench …` section a dependency on nothing.
+            words = token.split()
+            member = words[2] if len(words) > 2 and re.fullmatch(r"[a-z][\w-]*", words[2]) \
+                else ""
+            held = next((found for d in dirs
+                         if (found := _existing_module(nodes, d, sub, member))), None)
+            if held:
+                path, what = held
+                said = {"member": "which this module of its package implements",
+                        "package": "whose package this is",
+                        "module": "which this file defines"}[what]
+                out.append((3, path, f"the section names the command `{token}`, {said}",
+                            False))
+                continue
             created = f"{directory}/{sub}{_sibling_extension(nodes, directory)}"
             if creates is not None:
                 creates.setdefault(created, f"{program} {sub}")
@@ -5981,6 +6651,10 @@ def _view_homes(nodes, text: str) -> list[tuple[str, str, bool]]:
     if not words:
         return [(f"{home}/", f"create: {why}; the web screens live in `{home}/`", True)]
     feature = "-".join(words)
+    held = _existing_module(nodes, home, feature)
+    if held and held[1] == "module":
+        # GRPH-2247: a `<feature>/` directory beside an existing `<feature>` file clashes.
+        return [(held[0], f"{why}; `{held[0]}` is that view's module", False)]
     component = "".join(w.capitalize() for w in words) + "View"
     path = f"{home}/{feature}/{component}{_web_extension(nodes, home)}"
     return [(path, f"create: {why}; a new screen under `{home}/`, which holds the web "
@@ -6291,7 +6965,7 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
     creates: dict[str, str] = {}
 
     def add(path: str, evidence: str, create: bool = False, outright: bool = False) -> None:
-        if not path or path in found or _is_read_only_path(raw, path):
+        if not path or path in found or _is_read_only_path(raw, path, outright=outright):
             return
         if not create and not outright and path in gone:
             # The repository no longer has it (GRPH-2012): a stale node, an edge to one

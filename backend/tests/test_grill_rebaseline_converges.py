@@ -16,6 +16,7 @@ from collections import namedtuple
 import pytest
 
 from app.services import prds as prd_svc
+from tests.prd_approve import ensure_acceptance
 
 Resolved = namedtuple("Resolved", "provider_id chat")
 
@@ -89,6 +90,7 @@ def approved(db):
         prd_svc.record_grill_turns(
             db, prd.id, prd_svc.grill_history(db, prd.id) + [{"role": "user", "text": f"a{i}"}],
             via="agent", actor="agent:t")
+    ensure_acceptance(db, prd)
     for name in prd_svc.DIMENSIONS:
         prd_svc.set_dimension(db, prd.id, name, "resolved")
     prd_svc.sync_status(db, prd)
@@ -144,9 +146,12 @@ def test_a_rebaseline_with_no_new_answers_still_does_not_complete(db, approved, 
     assert approved.status == "review"
 
 
-def test_a_fresh_grill_still_requires_open_decisions(db, finer_grader):
+def test_a_fresh_grill_with_an_unfolded_answer_still_requires_open_decisions(db, finer_grader):
+    """A fresh grill closes `open_decisions` on folded answers too (GRPH-2245) — but only
+    when every answer is folded. The first answer here never reaches the body."""
     prd = prd_svc.create_prd(db, title="Fresh", project_id="core", body=BODY)
-    for text in ANSWERS:
+    _answer(db, prd, ANSWERS[0])
+    for text in ANSWERS[1:]:
         prd_svc.update_prd(db, prd.id, section="Ports",
                            body=prd_svc.section_content(prd.body, "Ports") + f"\n\n{text}\n")
         db.refresh(prd)

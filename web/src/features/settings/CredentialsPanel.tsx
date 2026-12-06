@@ -93,7 +93,22 @@ function HealthDot({ c }: { c: Credential }) {
   );
 }
 
-function ProjectTag({ id, accent, fallingBack }: { id: string; accent: string; fallingBack: boolean }) {
+/** What a person reads for a project: its tag (or name), never the internal id. The id is a
+ *  storage key — "agentledger" shown as AGENTLEDGER next to a project everyone else calls
+ *  GraphBan / GRPH reads as a different project. Falls back to the id only when the project
+ *  row is not loaded. */
+export function projectLabel(p: Pick<Project, "id" | "name" | "tag"> | undefined, id: string): string {
+  return p?.tag || p?.name || id;
+}
+
+/** Model names for the model-loading reading. A provider prefix with no model ("ollama:")
+ *  names nothing, and printing it reads as a broken list ("ollama:, ollama:qwen…"). */
+export function namedModels(models: string[]): string[] {
+  return models.map((m) => m.trim()).filter((m) => m !== "" && !m.endsWith(":"));
+}
+
+function ProjectTag({ id, label, name, accent, fallingBack }:
+  { id: string; label: string; name: string; accent: string; fallingBack: boolean }) {
   return (
     <span
       className={cn(chip, "border-transparent", fallingBack && "line-through opacity-70")}
@@ -104,11 +119,12 @@ function ProjectTag({ id, accent, fallingBack }: { id: string; accent: string; f
       }}
       title={
         fallingBack
-          ? `${id} points here but is NOT being served by it — resolution falls back to the deployment default`
-          : `${id} uses this credential`
+          ? `${name} points here but is NOT being served by it — resolution falls back to the deployment default`
+          : `${name} uses this credential`
       }
+      data-project={id}
     >
-      {id}
+      {label}
     </span>
   );
 }
@@ -351,7 +367,7 @@ function AddRuleDialog({
             <select data-testid="rule-project" value={pid} onChange={(e) => setPid(e.target.value)}
               className="w-full rounded border border-control bg-transparent px-2 py-1.5 text-[12px]">
               <option value="">Choose a project…</option>
-              {available.map((p) => <option key={p.id} value={p.id}>{p.id}</option>)}
+              {available.map((p) => <option key={p.id} value={p.id}>{p.name || p.id}</option>)}
             </select>
           </Field>
 
@@ -604,8 +620,9 @@ function OverrideRules({
                 <div className="flex items-center gap-3">
                   <span className={cn(chip, "border-transparent")}
                     style={{ color: p.accent, boxShadow: `0 0 0 1px ${p.accent}55, 0 0 6px ${p.accent}66`,
-                             background: `${p.accent}14` }}>
-                    {p.id}
+                             background: `${p.accent}14` }}
+                    title={p.name || p.id}>
+                    {projectLabel(p, p.id)}
                   </span>
                   {chatCred && (
                     <>
@@ -670,9 +687,9 @@ export function CredentialsPanel() {
   const [openRows, setOpenRows] = React.useState<Record<string, boolean>>({});
   const [failure, setFailure] = React.useState("");
 
-  const accents = React.useMemo(() => {
-    const m: Record<string, string> = {};
-    for (const p of (projects ?? []) as Project[]) m[p.id] = p.accent;
+  const byProject = React.useMemo(() => {
+    const m: Record<string, Project> = {};
+    for (const p of (projects ?? []) as Project[]) m[p.id] = p;
     return m;
   }, [projects]);
 
@@ -792,7 +809,8 @@ export function CredentialsPanel() {
                     {c.is_embed && <span className={cn(chip, "border-teal-400/40 text-teal-300")}>embedding</span>}
                     {c.is_decider && <span className={cn(chip, "border-amber-400/40 text-amber-300")}>decider</span>}
                     {c.used_by.map((p) => (
-                      <ProjectTag key={p} id={p} accent={accents[p] ?? "#8b8b8b"}
+                      <ProjectTag key={p} id={p} label={projectLabel(byProject[p], p)}
+                        name={byProject[p]?.name || p} accent={byProject[p]?.accent ?? "#8b8b8b"}
                         fallingBack={c.falling_back.includes(p)} />
                     ))}
                   </span>
@@ -870,6 +888,7 @@ function ModelLoadReading({ projectId }: { projectId: string }) {
 
   const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
   const paying = data.reloads > 0;
+  const models = namedModels(data.models);
   return (
     <section
       className={cn("rounded-[11px] border px-3 py-2.5",
@@ -883,7 +902,7 @@ function ModelLoadReading({ projectId }: { projectId: string }) {
             load
           </span>{" "}
           — {seconds(data.reload_ms_total)} in total, worst {seconds(data.worst_ms)}
-          {data.models.length > 0 && <> ({data.models.join(", ")})</>}. Set{" "}
+          {models.length > 0 && <> ({models.join(", ")})</>}. Set{" "}
           <code className="font-mono text-[10.5px] text-fg">OLLAMA_KEEP_ALIVE</code> (say{" "}
           <code className="font-mono text-[10.5px] text-fg">30m</code>) to keep it resident
           between calls; it costs that model&rsquo;s full weight in RAM for as long as you ask

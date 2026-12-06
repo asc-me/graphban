@@ -225,17 +225,129 @@ def parse_lizard(out: str, rc: int) -> list[dict]:
     return _cap(found)
 
 
+_OSV_SEVERITY = {"critical": "critical", "high": "high", "moderate": "med", "medium": "med", "low": "low"}
+
+
+def _osv_fixed(vuln: dict, name: str) -> str | None:
+    for aff in vuln.get("affected") or []:
+        if (aff.get("package") or {}).get("name") not in (None, name):
+            continue
+        for rng in aff.get("ranges") or []:
+            for ev in rng.get("events") or []:
+                if ev.get("fixed"):
+                    return str(ev["fixed"])
+    return None
+
+
+def parse_osv_scanner(out: str, rc: int) -> list[dict]:
+    """`osv-scanner --format json`: one shared dependency finding per vulnerable package x advisory.
+
+    The advisory id (GHSA preferred, else the OSV id) is the primary key; CVE and other ids are
+    carried as aliases. The producing tool, package and installed version ride on every finding.
+    Records osv-scanner groups as one advisory (Go reports GO-… and GHSA-… for the same flaw), so
+    a group is one finding, not one per record.
+    """
+    data = _json(out)
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, list):
+        raise Unreadable("no results list")
+    found = []
+    for res in results:
+        for pkg in res.get("packages") or []:
+            info = pkg.get("package") or {}
+            name, version = str(info.get("name")), str(info.get("version"))
+            vulns = {str(v.get("id")): v for v in pkg.get("vulnerabilities") or []}
+            grouped = [[str(i) for i in g.get("ids") or [] if str(i) in vulns] for g in pkg.get("groups") or []]
+            seen = {i for g in grouped for i in g}
+            groups = [g for g in grouped if g] + [[i] for i in vulns if i not in seen]
+            for group in groups:
+                members = [vulns[i] for i in group]
+                ids: list[str] = []
+                for vuln in members:
+                    for i in [str(vuln.get("id"))] + [str(a) for a in vuln.get("aliases") or []]:
+                        if i not in ids:
+                            ids.append(i)
+                primary = next((i for i in ids if i.startswith("GHSA-")), ids[0])
+                aliases = [i for i in ids if i != primary]
+                sev = next((str((v.get("database_specific") or {}).get("severity")).lower()
+                            for v in members if (v.get("database_specific") or {}).get("severity")), "")
+                text = next((v.get("summary") for v in members if v.get("summary")), "")
+                row = {"summary": f"{name} {version}: {primary} {text}".strip(),
+                       "advisory_id": primary, "aliases": aliases, "package": name,
+                       "installed_version": version, "tool": "osv-scanner",
+                       "severity": _OSV_SEVERITY.get(sev, "med")}
+                fixed = next((f for f in (_osv_fixed(v, name) for v in members) if f), None)
+                if fixed:
+                    row["fixed_version"] = fixed
+                found.append(row)
+    return _cap(found)
+
+
+_SEMGREP_SEVERITY = {"ERROR": "high", "WARNING": "med", "INFO": "low"}
+
+
+def parse_semgrep(out: str, rc: int) -> list[dict]:
+    """`semgrep --json`: the bandit record shape, `<rule id>: <message>` at `file:line`.
+
+    A rule id is a rule id, never an advisory id (owner decision 2026-12-04)."""
+    data = _json(out)
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, list):
+        raise Unreadable("no results list")
+    errors = data.get("errors") or []
+    if errors:
+        raise ReadNothing(f"semgrep could not scan part of the component ({len(errors)} error(s))")
+    found = []
+    for r in results:
+        extra = r.get("extra") or {}
+        found.append({"summary": f"{r.get('check_id')}: {extra.get('message')}",
+                      "path": f"{r.get('path')}:{(r.get('start') or {}).get('line')}",
+                      "severity": _SEMGREP_SEVERITY.get(str(extra.get("severity", "")).upper(), "low"),
+                      "tool": "semgrep"})
+    return _cap(found)
+
+
+def parse_staticcheck(out: str, rc: int) -> list[dict]:
+    """staticcheck -f json: one JSON object per line. Empty output is a finished, clean run.
+
+    `-fail` defaults to all, so every real finding carries `"severity": "error"`: severity says
+    nothing about a load failure. A package that would not load is reported under code `compile`."""
+    found = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        row = _json(line)
+        if not isinstance(row, dict):
+            raise Unreadable("unexpected staticcheck line")
+        if row.get("code") == "compile":
+            raise ReadNothing(f"staticcheck could not load the packages: {str(row.get('message'))[:120]}")
+        loc = row.get("location") or {}
+        found.append({"summary": f"{row.get('code')}: {row.get('message')}",
+                      "path": f"{loc.get('file')}:{loc.get('line')}", "severity": "low"})
+    return _cap(found)
+
+
 @dataclass(frozen=True)
 class Scanner:
     id: str
     category: str
-    kind: str  # python | pydeps | pnpm | npm | js
+    kind: str  # python | pydeps | pnpm | npm | yarn | php | ruby | js | go | gosum
     argv: tuple[str, ...]
     binary: str
     ok_codes: tuple[int, ...]
     parse: Callable[[str, int], list[dict]]
 
 
+_LIZARD_ARGV = ("lizard", "--csv", "-x", "*/node_modules/*", "-x", "*/dist/*",
+                "-x", "*/build/*", "-x", "*/target/*", "-x", "*/vendor/*", ".")
+#: Every semgrep row shares one argv and one set of exit codes: a component that is several kinds
+#: (Go + Rust, yarn + JVM) runs semgrep once, so the command must not depend on which kind's row
+#: comes first in SCANNERS. Without --error semgrep exits 0 whether or not it found anything.
+_SEMGREP_ARGV = ("semgrep", "scan", "--config", "auto", "--json", "--quiet")
+
+#: Several kinds can share one scanner id (osv-scanner and semgrep for yarn and jvm, complexity for
+#: js and jvm). A component runs each id once: two runs under one (scanner_id, path) at one sha would
+#: let the later row overwrite the earlier one's findings (GRPH-2188). The run covers every kind.
 SCANNERS = (
     # pydeps: only a component with a Python dependency manifest; pip-audit has nothing to read otherwise.
     Scanner("pip-audit", "security", "pydeps", ("pip-audit", "-f", "json", "--progress-spinner", "off"),
@@ -246,16 +358,58 @@ SCANNERS = (
     Scanner("npm-audit", "security", "pnpm", ("pnpm", "audit", "--json"), "pnpm", (0, 1), parse_pnpm_audit),
     # package-lock.json components (no pnpm lockfile). Same id as the pnpm row: one history per component.
     Scanner("npm-audit", "security", "npm", ("npm", "audit", "--json"), "npm", (0, 1), parse_npm_audit),
+    # yarn.lock components: osv-scanner is the one dependency audit (GRPH-2185); semgrep is static security.
+    Scanner("osv-scanner", "security", "yarn", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "yarn", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
+    # Java/Kotlin (gradle.lockfile / pom.xml): osv-scanner reads the files, nothing runs Maven or Gradle.
+    Scanner("osv-scanner", "security", "jvm", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "jvm", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
+    # Rust (Cargo.lock): osv-scanner reads the lockfile, nothing runs cargo. semgrep covers Rust only
+    # where its community rules do. Dead code (cargo-udeps) needs a build, so it stays a named gap.
+    Scanner("osv-scanner", "security", "rust", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "rust", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
+    # composer components: osv-scanner reads composer.lock; semgrep is static security (GRPH-2190).
+    Scanner("osv-scanner", "security", "php", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "php", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
+    # Ruby (Gemfile.lock): osv-scanner reads the lockfile, nothing runs bundler (GRPH-2189).
+    Scanner("osv-scanner", "security", "ruby", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "ruby", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
     Scanner("vulture", "deadcode", "python", ("vulture", ".", "--min-confidence", "80"),
             "vulture", (0, 3), parse_vulture),
     Scanner("knip", "deadcode", "js", ("knip", "--reporter", "json"), "knip", (0, 1), parse_knip),
     Scanner("radon", "refactor", "python", ("radon", "cc", "-j", "-n", "C", "."),
             "radon", (0, ), parse_radon),
     # radon is Python-only: lizard covers JS/TS components. Same id the server maps to refactor.
-    Scanner("complexity", "refactor", "js",
-            ("lizard", "--csv", "-x", "*/node_modules/*", "-x", "*/dist/*", "."),
-            "lizard", (0, ), parse_lizard),
+    # One lizard run per component (GRPH-2188): a JS + JVM component excludes both build trees.
+    Scanner("complexity", "refactor", "js", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "jvm", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    # Go (GRPH-2186). osv-scanner is the one dependency audit; osv_lockfiles adds go.sum to the
+    # component's one run. semgrep is the user's own install (never bundled) and its absence is
+    # tool_missing for static security.
+    Scanner("osv-scanner", "security", "gosum", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "go", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
+    Scanner("staticcheck", "deadcode", "go", ("staticcheck", "-f", "json", "-checks", "U1000", "./..."),
+            "staticcheck", (0, 1), parse_staticcheck),
+    Scanner("complexity", "refactor", "go", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "rust", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "php", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    Scanner("complexity", "refactor", "ruby", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
+    # .NET (*.csproj): osv-scanner reads packages.lock.json, nothing runs dotnet restore (GRPH-2192).
+    # No dead-code tool, so deadcode stays an explicit gap.
+    Scanner("osv-scanner", "security", "dotnet", ("osv-scanner", "scan", "source", "--format", "json"),
+            "osv-scanner", (0, 1), parse_osv_scanner),
+    Scanner("semgrep", "security", "dotnet", _SEMGREP_ARGV, "semgrep", (0, ), parse_semgrep),
+    Scanner("complexity", "refactor", "dotnet", _LIZARD_ARGV, "lizard", (0, ), parse_lizard),
 )
+
+JVM_DEP_FILES = ("gradle.lockfile", "pom.xml")
+RUST_MARKERS = ("Cargo.lock", "Cargo.toml")
 
 
 def component_kinds(root: Path, path: str) -> set[str]:
@@ -276,7 +430,31 @@ def component_kinds(root: Path, path: str) -> set[str]:
             kinds.add("pnpm")
         elif (comp / "package-lock.json").exists():
             kinds.add("npm")
+        if _yarn_lock(comp, root) is not None:
+            kinds.add("yarn")
+    if (comp / "go.mod").exists():
+        kinds.add("go")
+        if (comp / "go.sum").exists():
+            kinds.add("gosum")
+    if any((comp / f).is_file() for f in JVM_DEP_FILES):
+        kinds.add("jvm")
+    if any((comp / f).is_file() for f in RUST_MARKERS):
+        kinds.add("rust")
+    if (comp / "composer.json").exists() or (comp / "composer.lock").exists():
+        kinds.add("php")
+    if (comp / "Gemfile.lock").exists() or (comp / "Gemfile").exists():
+        kinds.add("ruby")
+    if next(comp.glob("*.csproj"), None) is not None:
+        kinds.add("dotnet")
     return kinds
+
+
+def _yarn_lock(comp: Path, root: Path) -> Path | None:
+    """The component's yarn.lock, else the workspace root's (workspaces share one lockfile)."""
+    for base in (comp, root):
+        if (base / "yarn.lock").is_file():
+            return base / "yarn.lock"
+    return None
 
 
 #: Ecosystems a component can hold, told apart by lockfile/manifest at the component root (GRPH-2166).
@@ -291,7 +469,7 @@ ECOSYSTEM_MARKERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("rust", ("Cargo.lock", "Cargo.toml"), ()),
     ("ruby", ("Gemfile.lock", "Gemfile"), ()),
     ("php", ("composer.lock", "composer.json"), ()),
-    ("java", ("pom.xml", "build.gradle", "build.gradle.kts"), ()),
+    ("java", ("pom.xml", "build.gradle", "build.gradle.kts", "gradle.lockfile"), ()),
     ("dotnet", (), ("*.csproj", )),
 )
 
@@ -303,9 +481,19 @@ ECOSYSTEM_COVERAGE: dict[str, dict[str, frozenset[str]]] = {
                "refactor": frozenset({"python"})},
     "js": {"deadcode": frozenset({"js"}), "refactor": frozenset({"js"})},
     "npm": {"security": frozenset({"pnpm", "npm"})},
-    "yarn": {"security": frozenset()},
-    **{eco: {"security": frozenset(), "deadcode": frozenset(), "refactor": frozenset()}
-       for eco in ("go", "rust", "ruby", "php", "java", "dotnet")},
+    "yarn": {"security": frozenset({"yarn"})},
+    "go": {"security": frozenset({"go"}), "deadcode": frozenset({"go"}),
+           "refactor": frozenset({"go"})},
+    # Java/Kotlin: dead code has no tool, so it stays a named gap.
+    "java": {"security": frozenset({"jvm"}), "deadcode": frozenset(), "refactor": frozenset({"jvm"})},
+    # Rust: cargo-udeps needs a build, so dead code stays a named gap.
+    "rust": {"security": frozenset({"rust"}), "deadcode": frozenset(), "refactor": frozenset({"rust"})},
+    # php: osv-scanner + semgrep + lizard; no dead-code tool, so deadcode stays an explicit gap.
+    "php": {"security": frozenset({"php"}), "deadcode": frozenset(), "refactor": frozenset({"php"})},
+    # ruby: osv-scanner + semgrep + lizard; no dead-code tool, so deadcode stays an explicit gap.
+    "ruby": {"security": frozenset({"ruby"}), "deadcode": frozenset(), "refactor": frozenset({"ruby"})},
+    # .NET: osv-scanner + semgrep + lizard; no dead-code tool, so deadcode stays an explicit gap.
+    "dotnet": {"security": frozenset({"dotnet"}), "deadcode": frozenset(), "refactor": frozenset({"dotnet"})},
 }
 
 GAP_PREFIX = "ecosystem-gap-"
@@ -329,6 +517,8 @@ def component_ecosystems(root: Path, path: str) -> set[str]:
         found.add("python")  # same rule as component_kinds: nested Python is still Python
     if "js" in found and (root / "pnpm-lock.yaml").exists():
         found.add("npm")  # a workspace lockfile at the repo root covers the component
+    if "js" in found and (root / "yarn.lock").exists():
+        found.add("yarn")  # a yarn workspace member shares the root lockfile
     return found
 
 
@@ -343,12 +533,18 @@ def uncovered(root: Path, path: str) -> dict[str, list[str]]:
     return gaps
 
 
-def plan_gaps(root: Path, components: list[dict]) -> list[dict]:
-    """One row per component x category with an uncovered ecosystem: {path, component, category, ecosystems}."""
+def plan_gaps(root: Path, components: list[dict], *, only_due: bool = True) -> list[dict]:
+    """One row per component x category with an uncovered ecosystem: {path, component, category, ecosystems}.
+
+    `only_due` keeps the categories due at the component; False lists every open gap.
+    """
     rows = []
     for comp in components:
         path = comp["path"]
+        due = due_categories(comp)
         for category, ecos in sorted(uncovered(root, path).items()):
+            if only_due and category not in due:
+                continue
             rows.append({"component": comp.get("component") or path, "path": path,
                          "category": category, "ecosystems": ecos})
     return rows
@@ -378,6 +574,14 @@ def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
     if shutil.which(scanner.binary) is None:
         return None
     argv = list(scanner.argv)
+    if scanner.id == "osv-scanner":
+        files = osv_lockfiles(comp)
+        if not files:
+            return None
+        for f in files:
+            argv += ["--lockfile", str(f)]
+    elif scanner.id == "semgrep":
+        argv.append(".")
     if scanner.id == "pip-audit":
         # A bare `pip-audit` audits the environment it is installed in (gban's own venv), not the
         # component: a clean row from it would describe the wrong thing. Mirror scripts/scan_ci.py.
@@ -388,6 +592,56 @@ def resolve_argv(scanner: Scanner, comp: Path) -> list[str] | None:
         else:
             argv.append(".")  # local-project mode reads the component's manifest
     return argv
+
+
+def osv_lockfiles(comp: Path) -> list[Path]:
+    """Every lockfile the component's one osv-scanner run reads: its yarn.lock (a JS component's own,
+    else the nearest workspace root's), its gradle.lockfile / pom.xml, its Cargo.lock (a crate's
+    own, else its Cargo workspace root's), its go.sum, its composer.lock (a PHP component's own,
+    else the nearest ancestor's) and its Gemfile.lock."""
+    files: list[Path] = []
+    if (comp / "package.json").exists():
+        lock = next((p / "yarn.lock" for p in (comp, *comp.parents) if (p / "yarn.lock").is_file()), None)
+        if lock is not None:
+            files.append(lock)
+    files += [comp / f for f in JVM_DEP_FILES if (comp / f).is_file()]
+    if any((comp / f).is_file() for f in RUST_MARKERS):
+        lock = cargo_lock(comp)
+        if lock is not None:
+            files.append(lock)
+    if (comp / "go.mod").is_file() and (comp / "go.sum").is_file():
+        files.append(comp / "go.sum")
+    if (comp / "composer.json").exists() or (comp / "composer.lock").exists():
+        lock = next((p / "composer.lock" for p in (comp, *comp.parents) if (p / "composer.lock").is_file()),
+                    None)
+        if lock is not None:
+            files.append(lock)
+    if next(comp.glob("*.csproj"), None) is not None:
+        for p in (comp, *comp.parents):
+            if (p / "packages.lock.json").is_file():
+                files.append(p / "packages.lock.json")
+                break
+            if (p / ".git").exists():
+                break
+    if (comp / "Gemfile.lock").exists() or (comp / "Gemfile").exists():
+        for p in (comp, *comp.parents):
+            if (p / "Gemfile.lock").is_file():
+                files.append(p / "Gemfile.lock")
+                break
+            if (p / ".git").exists():
+                break
+    return files
+
+
+def cargo_lock(comp: Path) -> Path | None:
+    """The crate's Cargo.lock: its own, else the nearest Cargo workspace root's (a member crate has
+    none of its own). The walk stops at the repo root, so a lockfile outside the repo is never read."""
+    for p in (comp, *comp.parents):
+        if (p / "Cargo.lock").is_file():
+            return p / "Cargo.lock"
+        if (p / ".git").exists():
+            return None
+    return None
 
 
 UV_EXPORT_PLACEHOLDER = "<uv.lock export>"
@@ -402,17 +656,40 @@ def uv_export_argv(out: Path) -> list[str]:
             "--format", "requirements-txt", "-o", str(out)]
 
 
-def plan(root: Path, components: list[dict]) -> list[dict]:
-    """One row per component x applicable scanner: {path, component, scanner, installed}."""
+#: The categories `gban scan` can record. Any other due category (tests, stub, coverage, work)
+#: has another producer, so it never makes a component due for `gban scan` (GRPH-2169).
+PRODUCED_CATEGORIES = frozenset(sc.category for sc in SCANNERS)
+
+
+def due_categories(comp: dict) -> frozenset[str]:
+    """The categories this run should rescan at a component. A component the server named
+    without categories (an older server) is due for all of them."""
+    due = comp.get("due")
+    return PRODUCED_CATEGORIES if due is None else frozenset(due) & PRODUCED_CATEGORIES
+
+
+def applicable(root: Path, components: list[dict]) -> list[dict]:
+    """One row per component x applicable scanner, due or not: {path, component, scanner, installed}."""
     rows = []
     for comp in components:
         path = comp["path"]
         kinds = component_kinds(root, path)
+        seen: set[str] = set()
         for sc in SCANNERS:
-            if sc.kind in kinds:
+            if sc.kind in kinds and sc.id not in seen:
+                seen.add(sc.id)
                 rows.append({"component": comp.get("component") or path, "path": path,
                              "scanner": sc, "installed": resolve_argv(sc, root / path) is not None})
     return rows
+
+
+def plan(root: Path, components: list[dict]) -> list[dict]:
+    """The applicable scanners whose category is due at their component (GRPH-2169).
+
+    A scanner whose category is current is not rerun: one due category never reruns them all.
+    """
+    due = {c["path"]: due_categories(c) for c in components}
+    return [r for r in applicable(root, components) if r["scanner"].category in due[r["path"]]]
 
 
 def execute(sc: Scanner, comp: Path, run: Runner, timeout: int) -> tuple[str, Outcome | None]:
@@ -439,6 +716,10 @@ def execute(sc: Scanner, comp: Path, run: Runner, timeout: int) -> tuple[str, Ou
     return _finish(sc, argv, comp, run, timeout)
 
 
+_UNREACHABLE = re.compile(r"dial tcp|no such host|connection refused|timeout|rate limit|\b429\b|"
+                          r"network is unreachable|failed to (fetch|download)|could not resolve", re.I)
+
+
 def _finish(sc: Scanner, argv: list[str], comp: Path, run: Runner, timeout: int) -> tuple[str, Outcome | None]:
     try:
         rc, out, err = run(argv, comp, timeout)
@@ -449,6 +730,8 @@ def _finish(sc: Scanner, argv: list[str], comp: Path, run: Runner, timeout: int)
     except OSError as exc:
         return "incomplete", Outcome("incomplete", note=f"{sc.id} could not run: {exc}")
     if rc not in sc.ok_codes:
+        if sc.id == "osv-scanner" and _UNREACHABLE.search(f"{err}\n{out}"):
+            return "incomplete", Outcome("incomplete", note="advisory database unreachable")
         return "incomplete", Outcome("incomplete", note=f"{sc.id} exited {rc}: {(err or out).strip()[:200]}")
     try:
         findings = sc.parse(out, rc)
@@ -525,8 +808,35 @@ class Worktree:
             pass
 
 
+#: The local empty reason: the server named due cells, but none in a category `gban scan` records.
+NOTHING_PRODUCED_DUE = "nothing_gban_scan_produces_is_due"
+
+EMPTY_REASON_WORDS = {
+    "unmapped": "the project has no stack record, so there are no components to scan "
+                "(run `gban stack map`)",
+    "has_findings": "every due cell already holds findings at this sha; none is due a rescan",
+    "coverage_not_computable": "the only cells left are coverage the server cannot compute",
+    "all_clean_or_not_applicable": "every component is clean or not applicable at this sha",
+    NOTHING_PRODUCED_DUE: "the only due categories are ones `gban scan` does not record "
+                          "(tests, stub, coverage, work); every security, deadcode and refactor "
+                          "cell is current",
+}
+
+
+def empty_reason_words(reason: str | None) -> str:
+    """The server's `empty_reason` for an empty `scans_due`, in words. Never blank (GRPH-2168)."""
+    if not reason:
+        return "the server named no components and gave no reason"
+    return f"{EMPTY_REASON_WORDS.get(reason, reason)} ({reason})"
+
+
 def components_from_server(call, sha: str) -> list[dict]:
     """Distinct Stack component paths, from the cells the server says it keys on."""
+    return _components_and_reason(call, sha)[0]
+
+
+def _components_and_reason(call, sha: str) -> tuple[list[dict], str | None]:
+    """The components, and the server's `empty_reason` when it named none."""
     try:
         due = call("scans_due", {"head_sha": sha}, timeout=SCANS_DUE_TIMEOUT)
     except TimedOut:
@@ -537,9 +847,22 @@ def components_from_server(call, sha: str) -> list[dict]:
             raise ScanError(f"scans_due timed out after {exc.timeout:g}s (retried once)") from exc
     seen: dict[str, dict] = {}
     for row in due.get("due", []):
-        if row.get("path"):
-            seen.setdefault(row["path"], {"component": row.get("component"), "path": row["path"]})
-    return list(seen.values())
+        if not row.get("path"):
+            continue
+        comp = seen.setdefault(row["path"], {"component": row.get("component"), "path": row["path"],
+                                             "due": set()})
+        cat = row.get("category")
+        if cat is None:
+            comp["due"] = None  # an older server names no category: every category is due
+        elif comp["due"] is not None:
+            comp["due"] |= {cat}
+    # A component due only in categories another producer records is not due for us (GRPH-2169).
+    picked = [c for c in seen.values() if due_categories(c)]
+    if picked:
+        return picked, None
+    if seen:
+        return [], NOTHING_PRODUCED_DUE
+    return [], (due.get("empty_reason") or "")
 
 
 def record(call, sha: str, row: dict, status: str, outcome: Outcome | None) -> None:
@@ -561,7 +884,10 @@ def record(call, sha: str, row: dict, status: str, outcome: Outcome | None) -> N
 
 def retire_unplanned(call, sha: str, components: list[dict], rows: list[dict],
                      out: Callable[[str], None], gaps: list[dict] = ()) -> int:
-    """Retire each scanner with a current row at a component path that this run did not plan.
+    """Retire each scanner with a current row at a component path that no longer applies there.
+
+    `rows`/`gaps` are every scanner and gap that applies, not only the due ones: a scanner
+    skipped because its category is current keeps its row (GRPH-2169).
 
     A scanner that no longer applies (a component dropped Python, a scanner left SCANNERS)
     would otherwise hold the cell at its last row forever (GRPH-1846). A planned scanner that
@@ -663,16 +989,26 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
     else:
         _, target = codemap.default_target(repo)
     try:
-        components = components_from_server(call, target)
+        components, empty_reason = _components_and_reason(call, target)
     except codemap.MapError as exc:
         raise ScanError(f"server: {exc}") from exc
     counts = {"recorded": 0, "tool_missing": 0, "incomplete": 0, "failed": 0, "sha": target}
+    if not components:
+        # Nothing planned is not success: say why, and let the caller refuse (GRPH-2168).
+        counts["empty_reason"] = empty_reason or ""
+        if dry_run:
+            counts["dry_run"] = True
+        return counts
     wt = Worktree(repo, target)
     with wt as root:
         for comp in components:
             wt.link_node_modules(comp["path"])
         rows = plan(root, components)
         gaps = plan_gaps(root, components)
+        # The retire pass keeps every scanner and gap that still applies, due or current:
+        # a scanner skipped because its category is current is not retired (GRPH-2169).
+        keep_rows = applicable(root, components)
+        keep_gaps = plan_gaps(root, components, only_due=False)
         if dry_run:
             for r in rows:
                 out(f"{r['path']}\t{r['scanner'].id}\t{'installed' if r['installed'] else 'not installed'}")
@@ -700,5 +1036,5 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
                 continue
             counts["recorded"] += 1
             counts["tool_missing"] += 1
-        counts["retired"] = retire_unplanned(call, target, components, rows, out, gaps)
+        counts["retired"] = retire_unplanned(call, target, components, keep_rows, out, keep_gaps)
     return counts

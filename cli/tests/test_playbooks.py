@@ -162,6 +162,53 @@ def test_command_from_a_subdirectory_polls_the_checkout_root(tmp_path, monkeypat
     assert seen["repo"].resolve() == root and seen["force"] is True
 
 
+
+# --- GRPH-2164: a dry run and the scheduled code-map run never write the pack ---------------
+
+def _tree(root):
+    return {str(f.relative_to(root)): f.read_bytes()
+            for f in sorted(root.rglob("*")) if f.is_file() and ".git" not in f.parts}
+
+
+def _poll_that_writes(monkeypatch, calls):
+    def fake_poll(url, repo, **kw):
+        calls.append(kw)
+        (repo / ".claude" / "skills").mkdir(parents=True, exist_ok=True)
+        (repo / ".claude" / "skills" / "SKILL.md").write_text("pack")
+        return {"polled": True, "note": "applied: 1 file(s) written"}
+    monkeypatch.setattr(playbooks, "poll", fake_poll)
+
+
+@pytest.mark.parametrize("argv,verb", [
+    (["scan", "--dry-run"], "scan"),
+    (["stack", "map", "--dry-run"], "stack"),
+    (["code", "map", "--dry-run"], "code"),
+    (["code", "map", "service", "run"], "code"),
+])
+def test_a_dry_run_or_the_service_run_leaves_the_checkout_untouched(tmp_path, monkeypatch,
+                                                                    argv, verb):
+    root = _git_repo(tmp_path)
+    (root / "README").write_text("x")
+    monkeypatch.chdir(root)
+    calls = []
+    _poll_that_writes(monkeypatch, calls)
+    monkeypatch.setitem(cli.COMMANDS, verb, lambda args: 0)
+    before = _tree(root)
+    assert cli.main(["--server", URL, *argv]) == 0
+    assert calls == [] and _tree(root) == before
+
+
+@pytest.mark.parametrize("argv,verb", [(["scan"], "scan"), (["code", "map"], "code"),
+                                       (["code", "map", "service", "status"], "code")])
+def test_a_verb_without_dry_run_still_polls(tmp_path, monkeypatch, argv, verb):
+    root = _git_repo(tmp_path)
+    monkeypatch.chdir(root)
+    calls = []
+    _poll_that_writes(monkeypatch, calls)
+    monkeypatch.setitem(cli.COMMANDS, verb, lambda args: 0)
+    assert cli.main(["--server", URL, *argv]) == 0
+    assert len(calls) == 1 and (root / ".claude" / "skills" / "SKILL.md").exists()
+
 # --- GRPH-1493: applying the pack to the checkout -------------------------------------------
 
 SKILL = ".claude/skills/graphban-work/SKILL.md"

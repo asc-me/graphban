@@ -1,9 +1,9 @@
 """A bench request, run by an idle `--line` drain (GRPH-P108 D2 to D4, GRPH-2090).
 
-The box records the request; this module is the drain's half. It claims the queued request,
-works out the (harness, model) pairs the tier map names, skips a pair whose harness this
-machine cannot run with the reason `gbfleet doctor` gives, runs `bench run --suite all` once per
-remaining pair through the existing runner, and records each pair on the request. Every
+The box records the request; this module is the drain's half. The unit of work is one task for
+one pair (GRPH-2248): the drain plans the pairs the tier map names, asks the box for the next
+pending task, skips a pair whose harness this machine cannot run with the reason `gbfleet
+doctor` gives, runs that one task through `bench run --task`, and posts its outcome. Every
 collaborator is a callable so the policy is testable without a server or a harness.
 """
 
@@ -22,8 +22,8 @@ from ..client import ObservationRefused
 TIERS = ("cheap", "frontier")
 HEARTBEAT_SECONDS = 60.0
 LEASE_SECONDS = 300
-#: A pair's `bench run` is bounded; a hung child must not hold the line forever.
-PAIR_TIMEOUT = 4 * 3600.0
+#: One task's `bench run` is bounded; a hung child must not hold the line forever.
+TASK_TIMEOUT = 20 * 60.0
 #: Skip reason for a pair on the request that this drain's tier map does not name.
 STALE_REASON = "no longer in this drain's tier map"
 
@@ -47,93 +47,128 @@ def _pair(vendor: str, model: str, state: str, **kw) -> dict:
     return {"vendor": vendor, "model": model, "state": state, **kw}
 
 
-def run_request(request: dict, *, agent_id: str, client, matrix,
-                available: Callable[[str], str | None],
-                run_pair: Callable[[str, str], tuple[str | None, str]],
-                heartbeat: Callable[[], None] | None = None) -> str:
-    """Work one claimed request to its end. Returns `done`, `failed` or `lost`.
+def suite_task_ids(client, project_id: str) -> list[str]:
+    """The task ids `bench run --suite all` would plan: template tasks, then repo-suite tasks."""
+    from . import run as run_mod
 
-    `available(harness)` is None when the harness can run here, else doctor's reason.
-    `run_pair(harness, model)` returns `(baseline_id, failure)`; one of them is empty.
-    A pair already settled on a re-claimed request is kept, and only the rest run (D2).
+    tpl = run_mod.template_suite()
+    ids = [t.id for t in (tpl.tasks if tpl else ())]
+    ids += [str(r.get("id") or r.get("task_id")) for r in client.get_suite(project_id).get("tasks") or []]
+    return ids
+
+
+def plan_request(request: dict, *, agent_id: str, client, matrix, task_ids: list[str],
+                 available: Callable[[str], str | None]) -> None:
+    """Put every pair the tier map names on the request with its tasks (D4).
+
+    A pair whose harness cannot run here is posted `skipped` with doctor's reason, which skips
+    every one of its tasks. A pair that already has tasks on the request is left as it is.
     """
     rid = request["id"]
-    settled = {(p["vendor"], p["model"]) for p in request.get("pairs") or []
-               if p.get("state") in ("done", "failed", "skipped")}
+    known = {(p["vendor"], p["model"]) for p in request.get("pairs") or [] if p.get("tasks")}
     cells = [(h, _vendor_of(h, matrix), m) for h, m in pairs_of(matrix)]
-    todo = [(h, v, m) for h, v, m in cells if (v, m) not in settled]
-    # A pair already on a re-claimed request that this drain's tier map no longer names (a
-    # tier-map edit, or another machine's map) is settled as skipped: the box marks the request
-    # `done` only once every pair on it is settled, so leaving it would hold the request open.
-    mine = {(v, m) for _h, v, m in cells}
-    stale = []
-    for p in request.get("pairs") or []:
-        key = (p.get("vendor"), p.get("model"))
-        if key not in settled and key not in mine and key not in {(s["vendor"], s["model"]) for s in stale}:
-            stale.append(_pair(key[0], key[1], "skipped", skip_reason=STALE_REASON))
-    if stale:
-        client.bench_request_progress(rid, agent_id, stale)
     if not cells:
         client.bench_request_progress(
             rid, agent_id, [], failure="the tier map names no harness and model pair to run")
-        return "failed"
-    # Every pair is on the request up front, so the page shows what is coming (D4).
-    fresh = [_pair(v, m, "pending") for _h, v, m in todo]
+        return
+    fresh = [_pair(v, m, "pending", tasks=list(task_ids)) for _h, v, m in cells
+             if (v, m) not in known]
     if fresh:
         client.bench_request_progress(rid, agent_id, fresh)
-    ran = 0
-    for harness, vendor, model in todo:
-        reason = available(harness)
-        if reason:
+    for h, v, m in cells:
+        reason = available(h)
+        if reason and (v, m) not in known:
             client.bench_request_progress(
-                rid, agent_id, [_pair(vendor, model, "skipped", skip_reason=reason)])
-            continue
-        ran += 1
-        client.bench_request_progress(rid, agent_id, [_pair(vendor, model, "running")])
-        try:
-            baseline, failure = run_pair(harness, model)
-        except ObservationRefused:
-            raise
-        except Exception as exc:  # noqa: BLE001 - one pair's crash must not stop the others
-            baseline, failure = None, f"{type(exc).__name__}: {exc}"[:300]
-        if baseline:
-            pair = _pair(vendor, model, "done", baseline_id=baseline)
-        else:
-            pair = _pair(vendor, model, "failed", failure=failure or "bench run posted no baseline")
-        client.bench_request_progress(rid, agent_id, [pair])
+                rid, agent_id, [_pair(v, m, "skipped", skip_reason=reason, tasks=list(task_ids))])
+
+
+def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
+                  available: Callable[[str], str | None],
+                  run_task: Callable[..., tuple[str, str, str]],
+                  task_ids: Callable[[], list[str]],
+                  heartbeat: Callable[[str, str, str, str], None] | None = None) -> bool:
+    """Claim one task, run it, post its outcome. True when a task was claimed.
+
+    `run_task(harness, model, task_id, heartbeat)` returns `(outcome, detail, binary_version)`.
+    A task whose pair this drain cannot run is not run: the pair is skipped with the reason, and
+    every task of it with it. A failing task is an outcome, never a skip.
+    """
+    got = client.claim_bench_task(agent_id, line_id=line_id, lease_seconds=LEASE_SECONDS)
+    req = got.get("request")
+    if req is None:
+        return False
+    if not got.get("claimed") and not (req.get("pairs") or []):
+        plan_request(req, agent_id=agent_id, client=client, matrix=matrix,
+                     task_ids=task_ids(), available=available)
+        got = client.claim_bench_task(agent_id, line_id=line_id, lease_seconds=LEASE_SECONDS)
+    if not got.get("claimed"):
+        return False
+    rid = req["id"]
+    vendor, model = got["pair"]["vendor"], got["pair"]["model"]
+    task_id = got["task"]["task_id"]
+    harness = next((h for h, m in pairs_of(matrix) if (_vendor_of(h, matrix), m) == (vendor, model)),
+                   None)
+    if harness is None:
+        _skip(client, rid, agent_id, vendor, model, STALE_REASON)
+        return True
+    reason = available(harness)
+    if reason:
+        _skip(client, rid, agent_id, vendor, model, reason)
+        return True
+
+    def beat() -> None:
         if heartbeat:
-            heartbeat()
-    return "done"
+            heartbeat(rid, vendor, model, task_id)
+
+    try:
+        outcome, detail, version = run_task(harness, model, task_id, beat)
+    except ObservationRefused:
+        raise
+    except Exception as exc:  # noqa: BLE001 - one task's crash is its outcome, not the drain's end
+        outcome, detail, version = "harness_error", f"{type(exc).__name__}: {exc}"[:300], ""
+    client.bench_task_outcome(rid, agent_id, vendor, model, task_id, outcome,
+                              detail=detail, binary_version=version)
+    return True
 
 
-def make_pair_runner(*, server: str, project: str, api_key: str, repo: str,
+def _skip(client, rid: str, agent_id: str, vendor: str, model: str, reason: str) -> None:
+    client.bench_request_progress(rid, agent_id, [_pair(vendor, model, "skipped", skip_reason=reason)])
+
+
+def make_task_runner(*, server: str, project: str, api_key: str, repo: str,
                      list_results: Callable[[], list[dict]],
-                     heartbeat: Callable[[], None],
                      popen=subprocess.Popen, sleep=time.sleep,
-                     clock=time.monotonic) -> Callable[[str, str], tuple[str | None, str]]:
-    """`bench run --suite all` for one pair, as the CLI runs it, heartbeating the lease.
+                     clock=time.monotonic) -> Callable[..., tuple[str, str, str]]:
+    """`bench run --task ID` for one pair, as the CLI runs it, heartbeating the task lease.
 
-    The baseline id is the record that appeared on the box during the run for this
-    vendor and model: `bench run` prints outcomes, not the record id.
+    The outcome is read off the record the run posted for this model: `bench run` prints
+    outcomes, not the record id. Per-task posts accumulate into one record (GRPH-2250), so the
+    record id is no signal; the task's own entry is: one that is new or changed since the run
+    started. A re-run that posted an identical entry is read from the newest record carrying
+    it, when the run exited cleanly.
     """
     from ..cli import API_KEY_ENV
 
-    def run(harness: str, model: str) -> tuple[str | None, str]:
-        known = {r.get("id") for r in list_results()}
+    def run(harness: str, model: str, task_id: str, heartbeat: Callable[[], None]):
+        def entries() -> list[tuple[dict, dict]]:
+            return [(rec, o) for rec in list_results() if rec.get("model") == model
+                    for o in rec.get("outcomes") or [] if o.get("task_id") == task_id]
+
+        before = {(rec.get("id"), repr(sorted(o.items()))) for rec, o in entries()}
         adapter = f"{harness}:{model}" if model else harness
         argv = [sys.executable, "-c", "import sys; from gbfleet.cli import main; sys.exit(main())",
-                "bench", "run", "--suite", "all", "--adapter", adapter, "--server", server,
-                "--project", project, "--repo", repo]
+                "bench", "run", "--suite", "all", "--task", task_id, "--adapter", adapter,
+                "--server", server, "--project", project, "--repo", repo]
         env = {**os.environ, API_KEY_ENV: api_key}
         # A file, not a pipe: nobody reads the pipe while this loop polls and heartbeats.
         sink = tempfile.TemporaryFile(mode="w+")
         proc = popen(argv, env=env, stdout=sink, stderr=subprocess.STDOUT, text=True)
         started, beat = clock(), clock()
         while proc.poll() is None:
-            if clock() - started > PAIR_TIMEOUT:
+            if clock() - started > TASK_TIMEOUT:
                 proc.kill()
                 sink.close()
-                return None, f"bench run exceeded {PAIR_TIMEOUT / 3600:g}h"
+                return "harness_error", f"bench run exceeded {TASK_TIMEOUT / 60:g} min", ""
             if clock() - beat >= HEARTBEAT_SECONDS:
                 heartbeat()
                 beat = clock()
@@ -141,11 +176,13 @@ def make_pair_runner(*, server: str, project: str, api_key: str, repo: str,
         sink.seek(0)
         out = sink.read()
         sink.close()
-        new = [r for r in list_results() if r.get("id") not in known
-               and r.get("model") == model]
-        if new:
-            return new[0].get("id"), ""
+        after = entries()
+        fresh = [(rec, o) for rec, o in after if (rec.get("id"), repr(sorted(o.items()))) not in before]
+        hit = fresh[0] if fresh else (after[0] if after and proc.returncode == 0 else None)
+        if hit is not None:
+            rec, o = hit
+            return str(o.get("outcome") or "harness_error"), "", str(rec.get("binary_version") or "")
         tail = out.strip().splitlines()[-1:] or [""]
-        return None, f"bench run exited {proc.returncode}: {tail[0]}"[:300]
+        return "harness_error", f"bench run exited {proc.returncode}: {tail[0]}"[:300], ""
 
     return run

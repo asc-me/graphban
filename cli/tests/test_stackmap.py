@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tomllib
 from pathlib import Path
@@ -460,9 +461,10 @@ def test_this_repo_compose_maps_without_leaking_defaults():
     assert _node(record, "infrastructure", stackmap.LOCAL_NODE)["kind"] == "local"
     assert _edge(record, "api", stackmap.LOCAL_NODE, "https")["env"] == "OLLAMA_BASE_URL"
     # Only tracked files: ignored build output (dist-release/, …) never draws a deployable.
-    # package.json is a component even with no known SDK, so the capture tool is here too.
+    # package.json is a component even with no known SDK, so the capture tool is here too,
+    # and so are the published Python packages no compose file builds (GRPH-2178).
     assert sorted(n["dir"] for n in record["components"]) == [
-        "backend", "scripts/design-capture", "web",
+        "backend", "cli", "fleet", "scripts/design-capture", "web",
     ]
     for secret in (
         "dev-secret-change-me",
@@ -540,6 +542,73 @@ def test_ignored_and_untracked_files_are_not_mapped(tmp_path):
         (repo / stray / "Dockerfile").write_text("FROM python:3.12\n", encoding="utf-8")
     record, _, _coverage = stackmap.build_record(repo)
     assert [n["dir"] for n in record["components"]] == ["app"]
+
+
+def test_map_reads_the_stamped_commit_not_the_working_tree(tmp_path):
+    """GRPH-2176: an uncommitted edit is not the topology of the commit stamped."""
+    repo = tmp_path / "dirty"
+    repo.mkdir()
+    (repo / "compose.yml").write_text(
+        "services:\n  api:\n    image: node:22\n", encoding="utf-8")
+    sha = _commit(repo)
+    committed, _, _ = stackmap.build_record(repo)
+    (repo / "compose.yml").write_text(
+        "services:\n  api:\n    image: node:22\n  cache:\n    image: redis:7\n",
+        encoding="utf-8")
+    _git(repo, "add", "compose.yml")  # staged is not committed either
+    record, _, _ = stackmap.build_record(repo)
+    assert record["mapped_sha"] == sha
+    assert canonical(record) == canonical(committed)
+    assert "redis" not in canonical(record)
+    (repo / "compose.yml").unlink()  # deleted on disk, still in the commit
+    assert canonical(stackmap.build_record(repo)[0]) == canonical(committed)
+
+
+def test_untracked_files_are_never_read(tmp_path, monkeypatch):
+    repo = tmp_path / "untracked"
+    repo.mkdir()
+    (repo / "app").mkdir()
+    (repo / "app" / "Dockerfile").write_text("FROM node:22\n", encoding="utf-8")
+    _commit(repo)
+    (repo / "compose.yml").write_text(
+        "services:\n  db:\n    image: postgres:16\n", encoding="utf-8")
+    (repo / "app" / "package.json").write_text(
+        '{"name": "app", "dependencies": {"stripe": "1"}}', encoding="utf-8")
+    opened: list[str] = []
+    real = Path.read_text
+
+    def spy(self, *args, **kwargs):
+        opened.append(str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", spy)
+    record, _, _ = stackmap.build_record(repo)
+    assert not [p for p in opened if str(repo.resolve()) in str(Path(p).resolve())]
+    text = canonical(record)
+    assert "postgres" not in text and "stripe" not in text
+    assert "compose.yml" not in record["coverage"]["files_read"]
+    assert record["coverage"]["files_read"] == ["app/Dockerfile"]
+
+
+def test_the_sdk_overlay_is_read_at_the_stamped_commit(tmp_path):
+    repo = tmp_path / "overlay-dirty"
+    repo.mkdir()
+    (repo / "requirements.txt").write_text("posthog==1\n", encoding="utf-8")
+    (repo / "Dockerfile").write_text("FROM python:3.12\n", encoding="utf-8")
+    _commit(repo)
+    overlay = repo / ".graphban"
+    overlay.mkdir()
+    (overlay / "stack-sdks.toml").write_text(
+        '[[sdk]]\nid = "posthog"\npackages = ["posthog"]\nnode = "posthog"\n'
+        'group = "external"\nlabel = "PostHog"\nprotocol = "https"\n',
+        encoding="utf-8",
+    )
+    record, _, _ = stackmap.build_record(repo)
+    assert not any(n["id"] == "posthog" for n in record["external"])
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "overlay")
+    record, _, _ = stackmap.build_record(repo)
+    assert _node(record, "external", "posthog")["label"] == "PostHog"
 
 
 def _root_template_repo(tmp_path, compose: str | None) -> Path:
@@ -790,6 +859,65 @@ def test_a_dockerfile_uses_the_package_name_and_keeps_its_image(tmp_path):
     assert _edge(record, "@acme/web", "postgres", "postgres")["provenance"]["file"] == "web/Dockerfile"
     assert not [e for e in record["edges"] if e["from"] == "app" and e["to"] == "postgres"]
     assert _edge(record, "ops", "redis", "redis")
+
+
+def test_python_and_go_packages_are_components_with_no_compose_or_dockerfile(tmp_path):
+    """GRPH-2178: shaped like this repo — cli/ and fleet/ are published Python packages
+    that no compose file or Dockerfile builds. They are on the map, not absent."""
+    repo = tmp_path / "mono"
+    repo.mkdir()
+    (repo / "backend").mkdir()
+    (repo / "backend" / "pyproject.toml").write_text(
+        '[project]\nname = "agentledger-backend"\n', encoding="utf-8")
+    (repo / "compose.yml").write_text(
+        "services:\n  api:\n    build: ./backend\n", encoding="utf-8")
+    (repo / "cli").mkdir()
+    (repo / "cli" / "pyproject.toml").write_text(
+        '[project]\nname = "graphban-cli"\ndependencies = ["httpx>=0.27"]\n', encoding="utf-8")
+    (repo / "fleet").mkdir()
+    (repo / "fleet" / "pyproject.toml").write_text(
+        '[tool.poetry]\nname = "graphban-fleet"\n', encoding="utf-8")
+    (repo / "svc").mkdir()
+    (repo / "svc" / "go.mod").write_text(
+        "// the service\nmodule github.com/acme/svc\n\ngo 1.22\n", encoding="utf-8")
+    # A tool-config-only pyproject (ruff, pytest) names no package and is not a component.
+    (repo / "pyproject.toml").write_text("[tool.ruff]\nline-length = 100\n", encoding="utf-8")
+    _commit(repo)
+    record, _, _coverage = stackmap.build_record(repo)
+    by_dir = {node["dir"]: node["id"] for node in record["components"]}
+    assert by_dir == {
+        "backend": "api",
+        "cli": "graphban-cli",
+        "fleet": "graphban-fleet",
+        "svc": "github.com/acme/svc",
+    }
+    cli = _node(record, "components", "graphban-cli")
+    assert cli["provenance"] == {"file": "cli/pyproject.toml", "rule": "manifest", "line": 2}
+    assert _node(record, "components", "github.com/acme/svc")["provenance"]["line"] == 2
+
+
+def test_a_test_fixture_manifest_is_not_a_component(tmp_path):
+    """A scanner fixture shaped like another repo draws nothing on this repo's map."""
+    repo = tmp_path / "fixtured"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text('[project]\nname = "solo"\n', encoding="utf-8")
+    for sub in ("tests/fixtures/go", "pkg/testdata/mod"):
+        (repo / sub).mkdir(parents=True)
+        (repo / sub / "go.mod").write_text("module example.com/fixture\n", encoding="utf-8")
+    (repo / "tests" / "fixtures" / "pom.xml").write_text("<project/>\n", encoding="utf-8")
+    _commit(repo)
+    record, _, _coverage = stackmap.build_record(repo)
+    assert [n["dir"] for n in record["components"]] == [""]
+    assert not record["coverage"]["unread"]
+
+
+def test_a_root_package_is_a_component_keyed_to_the_root(tmp_path):
+    repo = tmp_path / "single"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text('[project]\nname = "solo"\n', encoding="utf-8")
+    _commit(repo)
+    record, _, _coverage = stackmap.build_record(repo)
+    assert [(n["id"], n["dir"]) for n in record["components"]] == [("solo", "")]
 
 
 def test_a_comment_url_survives_a_later_equals_and_reaches_the_reader(tmp_path):
@@ -1055,20 +1183,9 @@ def test_raw_http_calls_skips_what_is_not_a_call_to_a_named_host(line):
 # ---- coverage: unread files and the posted field (GRPH-2171) ---------------------------------
 
 _UNSUPPORTED_FIXTURE = {
-    "java/pom.xml": "<project><artifactId>svc</artifactId></project>\n",
-    "gradle/build.gradle": "plugins { id 'java' }\n",
-    "gradlekts/build.gradle.kts": "plugins { java }\n",
-    "php/composer.json": '{"name": "acme/php", "require": {"stripe/stripe-php": "^10"}}\n',
-    "dotnet/Api.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+    "java/pom.xml": "<project><groupId>g</groupId></project>\n",
     "legacy/setup.py": "from setuptools import setup\nsetup(name='legacy')\n",
     "pipenv/Pipfile": "[packages]\nrequests = '*'\n",
-    "k8s/deploy.yaml": ("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n"
-                        "spec:\n  template:\n    spec:\n      containers:\n"
-                        "        - image: postgres:16\n"),
-    "chart/Chart.yaml": "apiVersion: v2\nname: app\nversion: 0.1.0\n",
-    "infra/main.tf": 'resource "aws_s3_bucket" "b" {}\n',
-    "Procfile": "web: gunicorn app:app\n",
-    "fn/serverless.yml": "service: fn\nprovider:\n  name: aws\n",
     ".env.sample": "STRIPE_SECRET_KEY=\n",
     ".env.template": "DATABASE_URL=\n",
 }
@@ -1078,6 +1195,13 @@ def _unsupported_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "web").mkdir(parents=True)
     (repo / "web" / "package.json").write_text('{"name": "web"}\n')
+    (repo / "gradle").mkdir()
+    (repo / "gradle" / "build.gradle").write_text("plugins { id 'java' }\n")
+    (repo / "gradlekts").mkdir()
+    (repo / "gradlekts" / "build.gradle.kts").write_text("plugins { java }\n")
+    (repo / "php").mkdir()
+    (repo / "php" / "composer.json").write_text(
+        '{"name": "acme/php", "require": {"stripe/stripe-php": "^10"}}\n')
     for rel, text in _UNSUPPORTED_FIXTURE.items():
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text)
@@ -1094,12 +1218,13 @@ def test_recognised_but_unsupported_files_are_unread_with_a_reason(tmp_path):
     record, _warnings, line = stackmap.build_record(repo)
     unread = {entry["path"]: entry["reason"] for entry in record["coverage"]["unread"]}
     assert set(unread) == set(_UNSUPPORTED_FIXTURE)
+    assert "php/composer.json" not in unread  # Composer is parsed (GRPH-2195)
     assert all(reason for reason in unread.values())
-    assert "Kubernetes" in unread["k8s/deploy.yaml"]
-    assert "Terraform" in unread["infra/main.tf"]
     assert ".env.example" in unread[".env.sample"]
     # The files a parser did read are not unread, and the stderr line names each unread.
-    assert record["coverage"]["files_read"] == ["web/package.json"]
+    assert record["coverage"]["files_read"] == [
+        "gradle/build.gradle", "gradlekts/build.gradle.kts", "php/composer.json",
+        "web/package.json"]
     assert f"{len(_UNSUPPORTED_FIXTURE)} unread" in line
     for rel in _UNSUPPORTED_FIXTURE:
         assert f"unread {rel}: " in line
@@ -1154,7 +1279,7 @@ def test_a_post_sends_the_coverage(isolated, monkeypatch, capsys, fake_server):
                  "stack", "map", "--repo", str(repo)]) == 0
     sent = fake_server["requests"][0][2]
     assert sent["coverage"]["unread"] == [{"path": "pom.xml",
-                                           "reason": "Maven manifest: not parsed"}]
+                                           "reason": "Maven manifest: no artifactId of its own"}]
     assert "does not store coverage" not in capsys.readouterr().err
 
 
@@ -1189,3 +1314,272 @@ def test_a_refusal_naming_more_than_coverage_is_not_retried(isolated, monkeypatc
     assert main(["--server", fake_server["url"], "--project", "demo",
                  "stack", "map", "--repo", str(repo)]) == EXIT_REFUSED
     assert len(fake_server["requests"]) == 1
+
+
+def test_go_workspace_modules_are_components_and_cite_their_files(tmp_path):
+    """GRPH-2193: every module go.work lists is a component named by its go.mod path."""
+    repo = tmp_path / "gows"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "go-workspace", repo)
+    _commit(repo)
+    record, _, coverage = stackmap.build_record(repo)
+    by_dir = {node["dir"]: node["id"] for node in record["components"]}
+    assert by_dir["worker"] == "github.com/acme/platform/worker"
+    assert by_dir["libs/shared"] == "github.com/acme/platform/shared"
+    assert by_dir["api"] == "api"  # compose named it first
+    shared = _node(record, "components", "github.com/acme/platform/shared")
+    assert shared["provenance"] == {"file": "libs/shared/go.mod", "rule": "manifest", "line": 1}
+    assert _node(record, "infrastructure", "db")["provenance"]["file"] == "compose.yml"
+    assert "go.work" in record["coverage"]["files_read"]
+    assert "go.work" not in record["coverage"]["produced_nothing"]
+    assert "go.work" not in coverage
+
+
+def test_go_work_use_directives_parse_single_and_block_forms():
+    """GRPH-2193: `use ./x`, a `use (...)` block, comments and quotes all name directories."""
+    text = ('go 1.22\n'
+            'use ./tools // codegen\n'
+            'use (\n'
+            '\t./api\n'
+            '\t"./worker"\n'
+            '\t// ./disabled\n'
+            ')\n'
+            'replace example.com/x => ./x\n')
+    assert stackmap._gowork_uses(text) == [("./tools", 2), ("./api", 4), ('./worker', 5)]
+
+
+def test_a_go_work_listing_no_mapped_module_produced_nothing(tmp_path):
+    """A go.work whose `use` targets have no go.mod declares nothing and says so."""
+    repo = tmp_path / "gows"
+    (repo / "ghost").mkdir(parents=True)
+    (repo / "go.work").write_text("go 1.22\nuse ./ghost\nuse ../outside\n", encoding="utf-8")
+    (repo / "ghost" / "main.go").write_text("package main\n", encoding="utf-8")
+    (repo / "web").mkdir()
+    (repo / "web" / "package.json").write_text('{"name": "web"}\n', encoding="utf-8")
+    _commit(repo)
+    record, _, _ = stackmap.build_record(repo)
+    assert [n["dir"] for n in record["components"]] == ["web"]
+    assert record["coverage"]["produced_nothing"] == ["go.work"]
+
+
+def test_test_fixture_manifests_are_not_components(tmp_path):
+    """A fixture repo under tests/ (a yarn workspace, a pom.xml) is test data, not a
+    deployable of the repo that carries it: no component, no unread row (GRPH-2185)."""
+    repo = tmp_path / "carrier"
+    repo.mkdir()
+    (repo / "app").mkdir()
+    (repo / "app" / "package.json").write_text('{"name": "app"}\n', encoding="utf-8")
+    fixture = repo / "cli" / "tests" / "fixtures" / "yarn"
+    (fixture / "packages" / "web").mkdir(parents=True)
+    (fixture / "package.json").write_text('{"name": "fx", "workspaces": ["packages/*"]}\n',
+                                          encoding="utf-8")
+    (fixture / "packages" / "web" / "package.json").write_text('{"name": "web"}\n',
+                                                               encoding="utf-8")
+    (fixture / "pom.xml").write_text("<project/>\n", encoding="utf-8")
+    _commit(repo)
+    record, _, coverage = stackmap.build_record(repo)
+    assert [n["dir"] for n in record["components"]] == ["app"]
+    assert "fixtures" not in canonical(record)
+    assert "fixtures" not in json.dumps(coverage)
+
+
+def test_composer_manifests_are_components_named_by_name_field(tmp_path):
+    """GRPH-2195: each composer.json is a component named by its `name`, citing the file."""
+    repo = tmp_path / "php"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "php", repo)
+    _commit(repo)
+    record, _, coverage = stackmap.build_record(repo)
+    web = _node(record, "components", "acme/web")
+    assert web["dir"] == "app"
+    assert web["provenance"] == {"file": "app/composer.json", "rule": "manifest", "line": 2}
+    worker = _node(record, "components", "acme/worker")
+    assert worker["provenance"]["file"] == "worker/composer.json"
+    assert _node(record, "infrastructure", "db")["provenance"]["file"] == "compose.yml"
+    assert "app/composer.json" in record["coverage"]["files_read"]
+    assert "app/composer.json" not in record["coverage"]["unread"]
+    assert "composer.json" not in coverage
+
+
+def test_composer_packages_skip_php_and_extensions():
+    text = '{"require": {"php": "^8", "ext-json": "*", "a/b": "1"}, "require-dev": {"c/d": "2"}}'
+    names = [n for n, _ in stackmap.packages_in(Path("composer.json"), text)]
+    assert names == ["a/b", "c/d"]
+
+
+def test_maven_and_gradle_fixture_maps_components_and_infra(tmp_path):
+    """GRPH-2194: pom.xml, modules, Gradle builds and settings includes are components."""
+    repo = tmp_path / "jvm"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "jvm", repo)
+    (repo / "osv-scanner.json").unlink()
+    _commit(repo)
+    record, _, _ = stackmap.build_record(repo)
+    got = {n["id"]: (n["dir"], n["provenance"]["file"]) for n in record["components"]}
+    assert got == {
+        "acme-parent": ("", "pom.xml"),
+        "app": ("app", "app/pom.xml"),
+        "acme-lib": ("lib", "lib/pom.xml"),
+        "kotlin-service": ("kotlin-service", "kotlin-service/settings.gradle.kts"),
+        "api": ("kotlin-service/api", "kotlin-service/settings.gradle.kts"),
+        "worker": ("kotlin-service/worker", "kotlin-service/settings.gradle.kts"),
+    }
+    assert _node(record, "infrastructure", "db")["provenance"]["file"] == "compose.yml"
+    unread = {e["path"] for e in record["coverage"]["unread"]}
+    assert not {p for p in unread if p.endswith(("pom.xml", ".gradle", ".kts"))}
+    assert "kotlin-service/api/build.gradle.kts" in record["coverage"]["files_read"]
+
+
+def test_pom_fields_ignore_parent_and_dependency_artifact_ids():
+    text = ("<project><parent><artifactId>p</artifactId></parent><!-- <artifactId>c</artifactId> -->"
+            "<artifactId>own</artifactId><packaging>war</packaging>"
+            "<modules><module>a</module></modules>"
+            "<dependencies><dependency><artifactId>d</artifactId></dependency></dependencies>"
+            "</project>")
+    assert stackmap._pom_fields(text) == ("own", "war", [("a", 1)])
+    assert stackmap._pom_fields("<project><parent><artifactId>p</artifactId></parent></project>")[0] is None
+
+
+def test_gradle_settings_reads_root_name_and_includes():
+    text = "rootProject.name = 'r'\ninclude 'a', ':b:c'\n// include 'x'\nincludeBuild('y')\n"
+    assert stackmap._gradle_settings(text) == ("r", [("a", 2), (":b:c", 2)])
+
+
+def test_dotnet_projects_are_components_and_sln_lists_them(tmp_path):
+    """GRPH-2196: each *.csproj is a component citing itself; ProjectReference is an edge."""
+    repo = tmp_path / "dotnet"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "dotnet", repo)
+    _commit(repo)
+    record, _, _line = stackmap.build_record(repo)
+    app = _node(record, "components", "App")
+    assert app["provenance"] == {"file": "App/App.csproj", "rule": "manifest", "line": 1}
+    lib = _node(record, "components", "Acme.Lib")
+    assert lib["provenance"]["file"] == "Lib/Acme.Lib.csproj"
+    internal = [e for e in record["edges"] if e["protocol"] == "internal"]
+    assert [(e["from"], e["to"]) for e in internal] == [("App", "Acme.Lib")]
+    assert internal[0]["provenance"]["file"] == "App/App.csproj"
+    files_read = record["coverage"]["files_read"]
+    assert {"Acme.sln", "App/App.csproj", "Lib/Acme.Lib.csproj"} <= set(files_read)
+    assert not record["coverage"]["unread"]
+
+
+def test_sln_declares_projects_without_a_project_file_read(tmp_path):
+    repo = tmp_path / "sln"
+    repo.mkdir()
+    (repo / "X.sln").write_text(
+        'Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Svc", "src\\Svc\\Svc.csproj", "{1}"\n')
+    _commit(repo)
+    record, _, _ = stackmap.build_record(repo)
+    node = _node(record, "components", "Svc")
+    assert node["dir"] == "src/Svc"
+    assert node["provenance"]["file"] == "X.sln"
+
+
+def test_kubernetes_and_helm_fixture_maps_infra_and_chart(tmp_path):
+    """GRPH-2197: Deployment, Service, Ingress are infra nodes; a chart is a component."""
+    repo = tmp_path / "k8s"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "k8s", repo)
+    _commit(repo)
+    record, _, _ = stackmap.build_record(repo)
+    dep = _node(record, "infrastructure", "deployment-api")
+    assert dep["provenance"] == {"file": "manifests/app.yaml", "rule": "k8s.deployment", "line": 2}
+    svc = _node(record, "infrastructure", "service-api")
+    assert svc["provenance"]["file"] == "manifests/app.yaml" and svc["provenance"]["line"] == 13
+    ing = _node(record, "infrastructure", "ingress-web")
+    assert ing["provenance"]["line"] == 21
+    assert any(e["from"] == "ingress-web" and e["to"] == "service-api" for e in record["edges"])
+    chart = _node(record, "components", "shop")
+    assert chart["provenance"] == {"file": "chart/Chart.yaml", "rule": "helm.chart", "line": 2}
+    # The unrendered template is not read as a manifest.
+    assert not [n for n in record["infrastructure"] if "Release" in n["label"]]
+    files_read = record["coverage"]["files_read"]
+    assert {"manifests/app.yaml", "chart/Chart.yaml", "chart/values.yaml"} <= set(files_read)
+    assert not record["coverage"]["unread"]
+
+
+def test_terraform_fixture_maps_databases_queues_and_buckets(tmp_path):
+    """GRPH-2198: Terraform resources become infra nodes by type, each citing file and line."""
+    repo = tmp_path / "tf"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "terraform", repo)
+    _commit(repo)
+    record, _, _ = stackmap.build_record(repo)
+    db = _node(record, "infrastructure", "aws_db_instance-orders")
+    assert db["kind"] == "database"
+    assert db["provenance"] == {"file": "main.tf", "rule": "terraform.aws_db_instance", "line": 1}
+    bucket = _node(record, "infrastructure", "aws_s3_bucket-uploads")
+    assert bucket["kind"] == "bucket" and bucket["provenance"]["line"] == 5
+    queue = _node(record, "infrastructure", "aws_sqs_queue-jobs")
+    assert queue["kind"] == "queue"
+    assert queue["provenance"]["file"] == "modules/queue/queue.tf"
+    assert not [n for n in record["infrastructure"] if n["label"] == "ignored"]
+    comp = _node(record, "components", "queue")
+    assert comp["dir"] == "modules/queue"
+    assert comp["provenance"]["rule"] == "terraform.module"
+    assert not record["coverage"]["unread"]
+
+
+def test_uv_workspace_members_are_components_and_cite_their_files(tmp_path):
+    """GRPH-2200: workspace membership decides the components and each cites its rule."""
+    repo = tmp_path / "uvws"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "uv-workspace", repo)
+    _commit(repo)
+    record, _, coverage = stackmap.build_record(repo)
+    by_dir = {node["dir"]: node for node in record["components"]}
+    for directory, name in (("packages/core", "acme-core"), ("packages/api", "acme-api"),
+                            ("tools/cli", "acme-cli")):
+        assert by_dir[directory]["id"] == name
+        assert by_dir[directory]["provenance"] == {
+            "file": f"{directory}/pyproject.toml", "rule": "uv.workspace", "line": 2}
+    # `exclude = ["packages/legacy"]` keeps that package off the map.
+    assert "packages/legacy" not in by_dir
+    assert "acme-legacy" not in {node["id"] for node in record["components"]}
+    assert "packages/legacy/pyproject.toml" in record["coverage"]["produced_nothing"]
+    # A pyproject the globs neither include nor exclude is a standalone project.
+    assert by_dir["scripts"]["provenance"]["rule"] == "manifest"
+    assert set(by_dir) == {"packages/core", "packages/api", "tools/cli", "scripts"}
+    assert _node(record, "infrastructure", "cache")["provenance"]["file"] == "compose.yml"
+    assert "pyproject.toml" in record["coverage"]["files_read"]
+    assert "pyproject.toml" not in record["coverage"]["produced_nothing"]
+    assert "pyproject.toml" not in coverage
+
+
+def test_uv_workspace_without_members_declares_nothing():
+    assert stackmap._uv_workspace("[project]\nname = 'x'\n") is None
+    assert stackmap._uv_workspace(
+        '[tool.uv.workspace]\nmembers = ["a/*"]\nexclude = ["a/b"]\n') == (["a/*"], ["a/b"])
+
+
+def test_procfile_and_serverless_fixture_maps_components(tmp_path):
+    """GRPH-2199: each Procfile process type and serverless function is a component."""
+    repo = tmp_path / "procfile"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "procfile", repo)
+    _commit(repo)
+    record, _, _ = stackmap.build_record(repo)
+    web = _node(record, "components", "web")
+    assert web["provenance"] == {"file": "Procfile", "rule": "procfile.process", "line": 1}
+    assert _node(record, "components", "worker")["provenance"]["line"] == 2
+    assert _node(record, "components", "release")["provenance"]["line"] == 3
+    hello = _node(record, "components", "hello")
+    assert hello["provenance"] == {"file": "api/serverless.yml",
+                                   "rule": "serverless.function", "line": 7}
+    assert _node(record, "components", "cleanup")["provenance"]["line"] == 9
+    aws = _node(record, "infrastructure", "provider-aws")
+    assert aws["provenance"] == {"file": "api/serverless.yml",
+                                 "rule": "serverless.provider", "line": 3}
+    assert {"Procfile", "api/serverless.yml"} <= set(record["coverage"]["files_read"])
+    assert not record["coverage"]["unread"]
+
+
+def test_env_example_variants_are_read_and_cite_their_file(tmp_path):
+    """GRPH-2201: a staging/local example variant contributes names like .env.example."""
+    repo = tmp_path / "repo"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "env-variants", repo)
+    _commit(repo)
+    record, _warnings, _line = stackmap.build_record(repo)
+    assert {c["dir"] for c in record["components"]} == {"api", "web"}
+    files = set(record["coverage"]["files_read"])
+    assert {"api/.env.example", "api/.env.staging.example",
+            "web/.env.example.local"} <= files
+    assert not record["coverage"]["unread"]
+    cited = {e["provenance"]["file"] for e in record["external"]}
+    cited |= {e["provenance"]["file"] for e in record["edges"]}
+    assert {"api/.env.example", "api/.env.staging.example",
+            "web/.env.example.local"} <= cited
+    assert {"openai", "anthropic", "sendgrid"} <= {n["id"] for n in record["external"]}

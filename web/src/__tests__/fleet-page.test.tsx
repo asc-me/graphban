@@ -41,17 +41,19 @@ describe("Fleet page tabs", () => {
     renderAt("/fleet");
     expect(screen.getByTestId("fleet-v1")).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Fleet management/ })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("tab", { name: /Fleet management/ })).toHaveTextContent("2 of 3 online");
+    expect(screen.getByRole("tab", { name: /Fleet management/ })).toHaveTextContent("2 online now");
+    // GRPH-2218: no lifetime total on the tab.
+    expect(screen.getByRole("tab", { name: /Fleet management/ })).not.toHaveTextContent("of 3");
     expect(screen.getByRole("tab", { name: /Harness config/ })).toHaveTextContent("1 in catalog");
   });
 
   it("groups a large fleet's count with a comma (GRPH-2139)", () => {
-    fleet.total = 52113;
+    fleet.online = 52113;
     try {
       renderAt("/fleet");
-      expect(screen.getByRole("tab", { name: /Fleet management/ })).toHaveTextContent("2 of 52,113 online");
+      expect(screen.getByRole("tab", { name: /Fleet management/ })).toHaveTextContent("52,113 online now");
     } finally {
-      fleet.total = 3;
+      fleet.online = 2;
     }
   });
 

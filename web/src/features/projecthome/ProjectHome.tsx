@@ -9,7 +9,6 @@ import {
   Network,
   Radar,
   Users,
-  X,
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { useState } from "react";
@@ -22,6 +21,7 @@ import {
   PlannerError,
 } from "@/components/planner/PlannerStates";
 import { ProjectTile } from "@/components/ProjectTile";
+import { DismissButton } from "@/components/ui/dismiss-button";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { STATUS_META, STATUS_ORDER, TYPE_META } from "@/lib/meta";
 import {
@@ -34,6 +34,9 @@ import {
 import { consoleHref, orgPath, projectPath, tagFromPath } from "@/lib/routes";
 import type { CountsInclude, DashboardData, GalaxyEdge, RequestType, ShellCounts } from "@/lib/types";
 import { formatCount } from "@/lib/format";
+import { HOME_COLUMN } from "@/lib/layout";
+import { cn } from "@/lib/cn";
+import { relTime } from "@/lib/relTime";
 
 /**
  * Project home for both deployments (GRPH-1067).
@@ -154,7 +157,7 @@ export function ProjectHome() {
   };
 
   return (
-    <div className="max-w-[1180px] px-6 pb-16 pt-6">
+    <div className={cn(HOME_COLUMN, "pb-16 pt-6")} data-home-column="">
       <div className="flex flex-wrap items-center gap-2.5">
         <ProjectTile project={active} size={32} />
         <h1 className="text-[19px] font-semibold tracking-[-0.3px]">{active.name}</h1>
@@ -366,12 +369,20 @@ function ActivityList({
           className="flex items-center gap-2.5 px-1 py-2 transition-colors first:pt-0 last:pb-0 hover:bg-surface-2"
         >
           <span
+            aria-hidden
             className="h-1.5 w-1.5 flex-none rounded-full"
             style={{ background: STATUS_META[it.status].color }}
           />
-          <span className="w-[46px] flex-none font-mono text-[10px] text-faint">{it.id}</span>
+          {/* GRPH-2145: a key never breaks mid-key ("GRPH-" / "2135"); the column fits GRPH-A00000. */}
+          <span data-testid="activity-key" className="min-w-[78px] flex-none whitespace-nowrap font-mono text-[10px] text-faint">
+            {it.id}
+          </span>
           <span className="min-w-0 flex-1 truncate text-body text-fg-2">{it.title}</span>
-          <span className="flex-none font-mono text-[10px] text-faint-2">{it.date}</span>
+          {/* The event: the status the item moved to, named — the dot alone said nothing. */}
+          <span className="flex-none whitespace-nowrap text-small text-muted">{STATUS_META[it.status].label}</span>
+          <span data-testid="activity-when" className="flex-none whitespace-nowrap font-mono text-[10px] text-faint-2">
+            {relTime(it.updated_at) ?? it.date}
+          </span>
         </Link>
       ))}
     </div>
@@ -497,7 +508,7 @@ function JumpTo({
   const bySub = new Map<string, JumpTile>([
     ["tracker", { sub: "tracker", icon: <ListChecks size={14} />, label: "Tracker", meta: metaText(inFlight ?? null, (n) => `${n} in progress`), live: isLive(inFlight) }],
     ["triage", { sub: "triage", icon: <Radar size={14} />, label: "Triage", meta: metaText(triageWaiting ?? null, (n) => `${n} waiting`), live: isLive(triageWaiting) }],
-    ["prds", { sub: "prds", icon: <BarChart3 size={14} />, label: "PRDs", meta: metaText(prds ?? null, (n) => `${n} docs`), live: isLive(prds) }],
+    ["prds", { sub: "prds", icon: <BarChart3 size={14} />, label: "Specs", meta: metaText(prds ?? null, (n) => `${n} docs`), live: isLive(prds) }],
     ["code", {
       sub: "code",
       icon: <Network size={14} />,
@@ -587,23 +598,12 @@ function AgentLoopInfo({ to }: { to: (sub: string) => string }) {
   if (dismissed) return null;
   const tools = to("mcp-tools");
   return (
-    <div className="relative mb-6 mt-4 rounded-[14px] border border-purple/30 bg-purple/10 p-4">
-      <button
-        type="button"
-        aria-label="Dismiss"
-        className="absolute right-3 top-3 text-faint transition-colors hover:text-fg-2"
-        onClick={() => {
-          localStorage.setItem(AGENT_INFO_DISMISSED_KEY, "1");
-          setDismissed(true);
-        }}
-      >
-        <X size={14} />
-      </button>
+    <div className="mb-6 mt-4 rounded-[14px] border border-purple/30 bg-purple/10 p-4">
       <div className="flex items-start gap-3">
         <span className="mt-0.5 flex-none text-purple">
           <Bot size={16} />
         </span>
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <div className="text-[13px] font-semibold text-fg">Put agents on the backlog</div>
           <p className="mt-1 text-body leading-relaxed text-muted">
             Any MCP-connected agent can work the tracker as a queue:{" "}
@@ -621,6 +621,12 @@ function AgentLoopInfo({ to }: { to: (sub: string) => string }) {
             </Link>
           </div>
         </div>
+        <DismissButton
+          onClick={() => {
+            localStorage.setItem(AGENT_INFO_DISMISSED_KEY, "1");
+            setDismissed(true);
+          }}
+        />
       </div>
     </div>
   );

@@ -63,7 +63,10 @@ def test_alembic_head_is_the_proposal_migration():
     cfg.set_main_option("script_location", str(backend / "alembic"))
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0248"]
+    assert script.get_heads() == ["0251"]
+    assert script.get_revision("0251").down_revision == "0250"  # GRPH-2250, partial baselines
+    assert script.get_revision("0250").down_revision == "0249"  # GRPH-2214, runs
+    assert script.get_revision("0249").down_revision == "0248"  # GRPH-2184, grill round
     assert script.get_revision("0248").down_revision == "0247"  # GRPH-2171, app topology coverage
     assert script.get_revision("0246").down_revision == "0245"  # GRPH-2107, license acceptance
     assert script.get_revision("0245").down_revision == "0244"  # GRPH-2089, bench requests

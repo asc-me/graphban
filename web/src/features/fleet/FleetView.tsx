@@ -12,7 +12,7 @@ import { api } from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import { errorDetail } from "@/lib/errors";
-import { useConfig, useFleet } from "@/lib/queries";
+import { useConfig, useFleet, useRuns } from "@/lib/queries";
 import { projectPath, settingsPath } from "@/lib/routes";
 import { FleetPageTabs } from "./FleetPageTabs";
 import { FLEET_ADAPTERS, INSTALL_CLI, INSTALL_SUPERVISOR } from "./install";
@@ -269,8 +269,8 @@ function heartbeatLabel(at: string | null): string {
 
 /**
  * Roster order (GRPH-2157): present agents first, then offline ones by most recently seen.
- * Offline agents fade rather than vanish — they do not lead the list that answers "who is
- * here now". A missing `last_seen_at` sorts last among the offline; ties keep server order.
+ * Offline agents never lead the list that answers "who is here now". A missing
+ * `last_seen_at` sorts last among the offline; ties keep server order.
  */
 export function rosterOrder(agents: FleetAgent[]): FleetAgent[] {
   const seen = (a: FleetAgent) => (a.last_seen_at ? Date.parse(a.last_seen_at) || 0 : 0);
@@ -303,9 +303,8 @@ function AgentRow({ a, onDismiss, onRetask, roles = [], dismissed }: {
       data-testid="agent-row"
       className={cn(
         "flex items-center gap-3 rounded-[11px] border border-line-2 bg-surface-2 px-3 py-2.5",
-        // Offline agents FADE rather than vanish. One that died holding a branch is exactly
-        // what a human needs to see, and dropping it from the roster would answer "who is out
-        // there" with a tidier lie.
+        // An offline row only appears behind "Show offline" (GRPH-2213), and is faded there
+        // so it cannot be mistaken for a live one.
         offline && "opacity-55",
         quarantined && "border-[color:var(--color-st-blocked)]/50",
       )}
@@ -468,7 +467,9 @@ export function FleetView() {
   // confusing precisely because the tabs exist to keep those questions apart.
   const [showSpentSeats, setShowSpentSeats] = React.useState(false);
   const [showDeadCreds, setShowDeadCreds] = React.useState(false);
-  const [showGone, setShowGone] = React.useState(false);
+  // GRPH-2213: fleets are ephemeral, so the roster opens on who is here NOW. Every offline
+  // agent sits behind one toggle, off on every page load.
+  const [showOffline, setShowOffline] = React.useState(false);
   // GRPH-1229: pages of the offline agents the server folded into a count, fetched on demand.
   const [collapsedRows, setCollapsedRows] = React.useState<FleetAgent[]>([]);
   const [collapsedTotal, setCollapsedTotal] = React.useState<number | null>(null);
@@ -476,9 +477,8 @@ export function FleetView() {
   // The pages belong to one project. Switching project drops them, and a page that lands
   // after the switch is discarded rather than appended to the next project's list.
   const collapsedFor = React.useRef(activeId);
-  // GRPH-1237: offline agents whose only claim to attention is an orphaned branch are their own
-  // group — thousands after a busy wave history — with the same on-demand paging.
-  const [showOrphaned, setShowOrphaned] = React.useState(false);
+  // GRPH-1237: offline agents whose only claim to attention is an orphaned branch are paged
+  // separately — thousands after a busy wave history — with the same on-demand paging.
   const [orphanRows, setOrphanRows] = React.useState<FleetAgent[]>([]);
   const [orphanTotal, setOrphanTotal] = React.useState<number | null>(null);
   const [orphanBusy, setOrphanBusy] = React.useState(false);
@@ -670,21 +670,21 @@ export function FleetView() {
   const liveCreds = (data?.credentials ?? []).filter((c) => !c.revoked);
   const deadCreds = (data?.credentials ?? []).filter((c) => c.revoked);
 
-  // An offline agent that still HOLDS something is unfinished business — a lease nobody can
-  // finish, or a branch only a human can resolve. That is what "offline agents fade rather
-  // than vanish" was written for, and it is kept in full view.
-  //
-  // An offline agent holding nothing is history, exactly like a revoked seat. Two thirds of
-  // this roster was that: 16 of 24 rows, so the tab answering "who is here now" was mostly
-  // answering "who was ever here".
+  // GRPH-2213: the default roster is the agents that are not offline. Fleets are ephemeral,
+  // so offline history does not belong in the view that answers "who is here now". Every
+  // offline agent is behind "Show offline", the ones still holding work or an orphaned branch
+  // first. Those are unfinished business — a lease nobody can finish, or a branch only a
+  // human can resolve — so a notice above the roster names them rather than letting the
+  // toggle hide them silently.
   // Dismissed rows are out of every group — a human said they were done with them, and the
   // row survives only because durable work references the id.
   const kept = agents.filter((a) => !a.dismissed);
   const dismissed = agents.filter((a) => a.dismissed);
-  const shownAgents = kept.filter(
-    (a) => a.state !== "offline" || a.holdings.length > 0 || a.branch_orphaned);
-  const goneAgents = kept.filter(
-    (a) => a.state === "offline" && a.holdings.length === 0 && !a.branch_orphaned);
+  const shownAgents = kept.filter((a) => a.state !== "offline");
+  const holdingOffline = rosterOrder(kept.filter(
+    (a) => a.state === "offline" && (a.holdings.length > 0 || a.branch_orphaned)));
+  const goneAgents = rosterOrder(kept.filter(
+    (a) => a.state === "offline" && a.holdings.length === 0 && !a.branch_orphaned));
   // Un-enrolled agents hold no seat: the single-agent posture, which is legitimate and simply
   // is not a fleet. Grouped BELOW rather than hidden — these are live processes doing work,
   // not history, so the disclosure is about order rather than concealment.
@@ -697,6 +697,19 @@ export function FleetView() {
 
   const orphanedCount = data?.collapsed?.by_kind?.orphaned ?? 0;
   const collapsedCount = (data?.collapsed?.by_kind?.quiet ?? (data?.collapsed?.count ?? 0) - orphanedCount);
+  const offlineCount = holdingOffline.length + goneAgents.length + orphanedCount + collapsedCount;
+  // GRPH-2226: "still hold work" counts only offline agents with a lease (a claim or a review
+  // claim). An orphaned agent — offline, a branch on record, NO lease (the server's `orphaned`
+  // excludes held agents) — holds nothing, so counting it told a person thousands of leases
+  // were stuck when none were. Orphaned branches get their own, separately worded line.
+  const offlineHoldingCount = holdingOffline.filter((a) => a.holdings.length > 0).length;
+  const offlineOrphanedCount =
+    holdingOffline.filter((a) => a.holdings.length === 0).length + orphanedCount;
+  function openOffline() {
+    if (orphanedCount > 0 && orphanRows.length === 0) void loadOrphaned();
+    if (collapsedCount > 0 && collapsedRows.length === 0) void loadCollapsed();
+    setShowOffline(true);
+  }
   async function loadOrphaned() {
     const project = activeId;
     setOrphanBusy(true);
@@ -730,12 +743,22 @@ export function FleetView() {
 
   const liveWave = wave ?? waves[0] ?? "wave-1";
 
+  // GRPH-2218: "seen this week" replaces the lifetime total. Counted from the roster the
+  // server sent (live agents plus the recently seen), never from `data.total`.
+  const weekAgo = Date.now() - 7 * 24 * 3600 * 1000;
+  const seenThisWeek = agents.filter(
+    (a) => !a.dismissed && (a.state !== "offline" || (a.last_seen_at ? Date.parse(a.last_seen_at) >= weekAgo : false)),
+  ).length;
+  // Running drains only, each linked to its report on the Runs page.
+  const runsQ = useRuns(activeId, { outcome: "running" });
+  const runningRuns = (runsQ.data?.runs ?? []).filter((r) => r.outcome === "running");
+
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="fleet-v1">
       <PlaceHeader
         viewName="Fleet"
         purpose={data
-          ? `${formatCount(data.online)} of ${formatCount(data.total)} online · heartbeat every ${data.heartbeat_interval_seconds}s`
+          ? `${formatCount(data.online)} online now · ${formatCount(seenThisWeek)} seen this week · heartbeat every ${data.heartbeat_interval_seconds}s`
           : "Agents working this project, and what they hold."}
         action={
           <div className="flex items-center gap-3">
@@ -751,9 +774,6 @@ export function FleetView() {
             >
               Outposts
             </Link>
-            {waves.length > 0 && (
-              <Button onClick={askEndWave}>End wave</Button>
-            )}
           </div>
         }
       />
@@ -775,7 +795,7 @@ export function FleetView() {
       )}
 
       <div className="min-h-0 flex-1 overflow-y-auto p-6">
-       <div className="max-w-[930px]" data-testid="fleet-content">
+       <div data-testid="fleet-content">
         {error && <p className="mb-3 text-[12px] text-red-400">{error}</p>}
 
         {confirming && (
@@ -883,7 +903,7 @@ export function FleetView() {
 
         {tab === "connections" && (
           <>
-        <Section title="Roster" desc="Offline agents fade rather than vanish — one that died holding a branch is what you need to see.">
+        <Section title="Roster" desc="Agents here now. Fleets are ephemeral — offline agents are behind Show offline.">
           {fleetFailed ? (
             <PlannerError message={FETCH_FAILED} onRetry={() => void refetch()} />
           ) : fleetLoading ? (
@@ -910,6 +930,25 @@ export function FleetView() {
             </Empty>
           ) : (
             <div className="space-y-2">
+              {offlineHoldingCount > 0 && !showOffline && (
+                // A lease nobody can finish must not hide behind the toggle: say so, and one
+                // click opens it.
+                <button type="button" onClick={openOffline} data-testid="offline-holding-notice"
+                        className="w-full text-left text-small text-[color:var(--color-st-blocked)] hover:underline">
+                  {offlineHoldingCount} offline agent{offlineHoldingCount === 1 ? "" : "s"} still hold{offlineHoldingCount === 1 ? "s" : ""} work
+                </button>
+              )}
+              {offlineOrphanedCount > 0 && !showOffline && (
+                // A branch with no lease is not stuck work — only a branch a human may want to
+                // resolve — so it is named as such, and not in the warning colour.
+                <button type="button" onClick={openOffline} data-testid="offline-orphaned-notice"
+                        className="w-full text-left text-small text-faint hover:text-fg-2 hover:underline">
+                  {offlineOrphanedCount} offline agent{offlineOrphanedCount === 1 ? "" : "s"} left an orphaned branch
+                </button>
+              )}
+              {shownAgents.length === 0 && (
+                <div className="text-small text-muted">No agents online.</div>
+              )}
               {fleetAgents.map((a) => <AgentRow key={a.id} a={a} onDismiss={dismiss} onRetask={retask}
                                         roles={data?.roles ?? []} />)}
               {soloAgents.length > 0 && (
@@ -921,41 +960,31 @@ export function FleetView() {
                                         roles={data?.roles ?? []} />)}
                 </>
               )}
-              {goneAgents.length + collapsedCount > 0 && (
-                <button onClick={() => {
-                          if (!showGone && collapsedCount > 0 && collapsedRows.length === 0) void loadCollapsed();
-                          setShowGone((v) => !v);
-                        }}
+              {offlineCount > 0 && (
+                <button onClick={() => (showOffline ? setShowOffline(false) : openOffline())}
+                        aria-expanded={showOffline}
                         className="w-full pt-1 text-left text-small text-faint hover:text-fg-2">
-                  {showGone ? "Hide" : "Show"} {goneAgents.length + collapsedCount} gone
-                  {collapsedCount > 0 ? ` (${collapsedCount} offline holding nothing, older than ${Math.round((data?.collapsed?.recent_seconds ?? 3600) / 3600)}h)` : ""}
+                  {showOffline ? "Hide" : "Show"} offline ({offlineCount})
                 </button>
               )}
-              {showGone && goneAgents.map((a) => <AgentRow key={a.id} a={a} onDismiss={dismiss} onRetask={retask}
+              {showOffline && holdingOffline.map((a) => <AgentRow key={a.id} a={a} onDismiss={dismiss} onRetask={retask}
                                         roles={data?.roles ?? []} />)}
-              {showGone && collapsedRows.map((a) => <AgentRow key={a.id} a={a} onDismiss={dismiss} onRetask={retask}
+              {showOffline && orphanRows.map((a) => <AgentRow key={a.id} a={a} onDismiss={dismiss} onRetask={retask}
                                         roles={data?.roles ?? []} />)}
-              {showGone && collapsedRows.length < (collapsedTotal ?? collapsedCount) && (
+              {showOffline && orphanRows.length < (orphanTotal ?? orphanedCount) && (
+                <button onClick={() => void loadOrphaned()} disabled={orphanBusy}
+                        className="w-full text-left text-small text-faint hover:text-fg-2">
+                  {orphanBusy ? "Loading…" : `Load more orphaned (${orphanRows.length} of ${orphanTotal ?? orphanedCount})`}
+                </button>
+              )}
+              {showOffline && goneAgents.map((a) => <AgentRow key={a.id} a={a} onDismiss={dismiss} onRetask={retask}
+                                        roles={data?.roles ?? []} />)}
+              {showOffline && collapsedRows.map((a) => <AgentRow key={a.id} a={a} onDismiss={dismiss} onRetask={retask}
+                                        roles={data?.roles ?? []} />)}
+              {showOffline && collapsedRows.length < (collapsedTotal ?? collapsedCount) && (
                 <button onClick={() => void loadCollapsed()} disabled={collapsedBusy}
                         className="w-full text-left text-small text-faint hover:text-fg-2">
                   {collapsedBusy ? "Loading…" : `Load more (${collapsedRows.length} of ${collapsedTotal ?? collapsedCount})`}
-                </button>
-              )}
-              {orphanedCount > 0 && (
-                <button onClick={() => {
-                          if (!showOrphaned && orphanRows.length === 0) void loadOrphaned();
-                          setShowOrphaned((v) => !v);
-                        }}
-                        className="w-full pt-1 text-left text-small text-faint hover:text-fg-2">
-                  {showOrphaned ? "Hide" : "Show"} {orphanedCount} offline agent{orphanedCount === 1 ? "" : "s"} with only an orphaned branch
-                </button>
-              )}
-              {showOrphaned && orphanRows.map((a) => <AgentRow key={a.id} a={a} onDismiss={dismiss} onRetask={retask}
-                                        roles={data?.roles ?? []} />)}
-              {showOrphaned && orphanRows.length < (orphanTotal ?? orphanedCount) && (
-                <button onClick={() => void loadOrphaned()} disabled={orphanBusy}
-                        className="w-full text-left text-small text-faint hover:text-fg-2">
-                  {orphanBusy ? "Loading…" : `Load more (${orphanRows.length} of ${orphanTotal ?? orphanedCount})`}
                 </button>
               )}
               {dismissed.length > 0 && (
@@ -976,6 +1005,35 @@ export function FleetView() {
 
         {tab === "wave" && (
           <>
+        <Section
+          title="Running drains"
+          desc="Supervisor runs that are running now. Finished runs are on the Runs page."
+        >
+          {runningRuns.length === 0 ? (
+            <div className="text-small text-muted">No drains running.</div>
+          ) : (
+            <ul className="space-y-1" data-testid="running-drains">
+              {runningRuns.map((r) => (
+                <li key={r.id} className="flex items-center gap-2 text-small">
+                  <span className="font-medium text-fg">{r.name}</span>
+                  <span className="font-mono text-faint">{r.scope}</span>
+                  <Link
+                    to={`${viewHref("runs")}?run=${encodeURIComponent(r.id)}`}
+                    aria-label={`Run report for ${r.name}`}
+                    className="ml-auto text-muted hover:text-fg-2"
+                  >
+                    Run report
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Section>
+        {waves.length > 0 && (
+          <div className="mb-4">
+            <Button onClick={askEndWave}>End wave</Button>
+          </div>
+        )}
         <Section
           title="Provision a whole wave"
           desc="One seat per agent. A seat grants a role for one session and expires — paste it into the prompt, not the config. A WAVE is one round of work: its name becomes the branch prefix, and ending it revokes every seat and releases every lease it issued."

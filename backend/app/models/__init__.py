@@ -1154,6 +1154,8 @@ class Enrolment(Base):
     #: and meaningless without `item_id`; both combinations are refused at mint.
     bound_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
                                              nullable=False)
+    #: The run this seat belongs to (GRPH-2214). NULL on seats minted before runs.
+    run_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     consumed_by: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -1162,6 +1164,32 @@ class Enrolment(Base):
     revoked: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
                                           nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Run(Base):
+    """One supervisor's drain, opened at its first seat mint (GRPH-2214, GRPH-P112).
+
+    Written by the server from records it already receives: the seat mint opens it, the
+    `drained`/`stalled` drain alert closes it. Every other fact is read by joining on the
+    run's seats. A NULL field is "not recorded" and is serialized as such, never as a blank
+    or a zero.
+    """
+
+    __tablename__ = "runs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    name: Mapped[str] = mapped_column(String)
+    #: `prd` | `line` | NULL (unscoped); `scope_id` is the stored id.
+    scope_kind: Mapped[str | None] = mapped_column(String, nullable=True)
+    scope_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    machine: Mapped[str | None] = mapped_column(String, nullable=True)
+    minted_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: `drained` | `stalled` | `stopped` | `expired` | NULL while open.
+    outcome: Mapped[str | None] = mapped_column(String, nullable=True)
+    exit_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class Agent(Base):
@@ -1579,6 +1607,12 @@ class Prd(Base):
     grill_progress_seq: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
+    # The questions the latest `grill_prd` round asked, and where in the transcript it
+    # asked them (GRPH-2184): `{"from_seq": <seq of the next turn then>, "questions": [...]}`.
+    # NOT a turn — `grill_prd` writes no turn (GRPH-513/1123). It is what lets `completion`
+    # hold the grill while a question that was put to the author has no answer yet, instead
+    # of completing on dimensions a grader judged resolved from earlier answers.
+    grill_round: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     updated: Mapped[str] = mapped_column(String, default="")  # display date from design
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -3519,6 +3553,10 @@ class BenchBaseline(Base):
     #: Null when no task reported tokens: never a zero.
     tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     wall_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    #: Tasks the run planned (GRPH-2250). NULL on a record posted whole: it is complete.
+    planned: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: Set by the request, never inferred from which tasks ran. A quick record is never full.
+    quick: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

@@ -648,6 +648,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bench_run.add_argument("--suite", choices=("template", "repo", "all"), required=True)
     bench_run.add_argument("--adapter", required=True, help="vendor[:model]")
+    bench_run.add_argument("--task", default=None,
+                           help="run only this task id of the suite (a bench request's unit of work)")
     bench_run.add_argument("--dry-run", action="store_true",
                            help="list tasks, adapter, model and estimated spend; spawn nothing")
     bench_run.add_argument("--repo", default=".", help="the git repository (default: here)")
@@ -1072,6 +1074,9 @@ def _until(args) -> int:
                   file=sys.stderr)
         for row in got.get("dependency_holds") or []:
             print(f"{row['item']} held: {row['waiting_on']}", file=sys.stderr)
+        for row in got.get("outside_repo") or []:
+            print(f"{row['item']} skipped: none of its touchpoints is in {dry_base} "
+                  f"({', '.join(row['missing'])})", file=sys.stderr)
         if got["capped_by_max_workers"]:
             print(f"capped at --max-workers {args.max_workers}; "
                   f"{got['clusters_free']} clusters are free", file=sys.stderr)
@@ -1928,6 +1933,13 @@ def _bench_run(args: argparse.Namespace) -> int:
     _p, policy, _n, _m, _c, _t = read_preferences(client)
     plan = run_mod.build_plan(tasks, adapter=args.adapter, model=model, suite_id=suite_id,
                               suite_version=suite_version, caps=policy.caps, counts=counts)
+    if getattr(args, "task", None):
+        # The suite's task count, not 1: this task's post joins the pair's partial baseline.
+        plan.planned = len(plan.tasks)
+        plan.tasks = [p for p in plan.tasks if p.task.id == args.task]
+        if not plan.tasks:
+            print(f"gbfleet bench run: no task {args.task} in the {args.suite} suite", file=sys.stderr)
+            return 2
     for line in plan.describe():
         print(line)
     if args.dry_run:
@@ -2039,6 +2051,7 @@ def _bench_compare(args: argparse.Namespace) -> int:
         results = client.list_bench_results(args.project)
         a = compare_mod.find_run(results, args.runs[0])
         b = compare_mod.find_run(results, args.runs[1])
+        compare_mod.refuse_incomplete(results, a, b)
         lines = compare_mod.compare(a, b)
     except (ObservationRefused, compare_mod.CompareRefused) as exc:
         print(f"gbfleet bench compare: {exc}", file=sys.stderr)

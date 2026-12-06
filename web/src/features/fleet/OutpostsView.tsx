@@ -167,7 +167,7 @@ function HostsTab({
   }
 
   return (
-    <div className="mx-auto flex max-w-[1080px] flex-col gap-3.5 p-5">
+    <div className="flex flex-col gap-3.5 p-5">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-[10px] border border-line bg-surface px-3 py-2">
         {stats.map((x) => (
           <span key={x.k} className="text-small text-muted">
@@ -227,11 +227,12 @@ function OutpostCard({ post, fleetHref }: { post: Outpost; fleetHref: string }) 
           <div
             key={agent.id}
             className={cn(
-              "grid grid-cols-[48px_minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1.2fr)_64px] items-center gap-2.5 border-b border-line px-3.5 py-2 last:border-b-0",
+              "grid grid-cols-[minmax(84px,auto)_minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1.2fr)_64px] items-center gap-2.5 border-b border-line px-3.5 py-2 last:border-b-0",
               agent.state === "offline" && "opacity-60",
             )}
           >
-            <span className="font-mono text-small text-fg-2">{agent.key}</span>
+            {/* GRPH-2145: an agent id never breaks mid-id ("GRPH-" / "A47666"). */}
+            <span data-testid="outpost-agent-key" className="whitespace-nowrap font-mono text-small text-fg-2">{agent.key}</span>
             <span className="min-w-0">
               <span className="block truncate text-[12px] text-fg-2">{agent.model || agent.label || "no label"}</span>
               <span className="block font-mono text-meta text-faint">{agent.via}</span>
@@ -267,7 +268,7 @@ function HostDefinitionFootnote() {
 
 function SetupTab() {
   return (
-    <div className="mx-auto flex max-w-[1080px] flex-col gap-6 p-5">
+    <div className="flex flex-col gap-6 p-5">
       <ThreeToolsSection />
       <SetUpThisMachineSection />
     </div>

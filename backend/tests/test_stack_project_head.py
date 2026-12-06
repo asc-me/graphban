@@ -250,3 +250,110 @@ def test_reproduced_case_head_stays_at_producer_revision(db):
         nodes=[_file("src/m0.py", "sha256:" + "f" * 64), _file("web/LineBadges.tsx")])
     assert _rev(db, "src/m0.py").revision == R
     assert stack_svc.project_head_sha(db, PID) == R
+
+
+# GRPH-2174: the head is the code map's own revision, so a map whose producer stopped froze
+# with its stack record at the same sha and read "current" forever. Commits the box has
+# seen land on the default branch, and the age of the last refresh, now say otherwise.
+from datetime import timedelta  # noqa: E402
+
+from app.models import Item  # noqa: E402
+from app.services import items as items_svc  # noqa: E402
+from app.services.fleet import MERGE_RECEIPT_PREFIX  # noqa: E402
+
+NEWER = "d" * 40
+
+
+def _landed(db, commit, *, at, receipt="merge", branch="main"):
+    it = items_svc.create_item(db, project_id=PID, title=f"landed {commit[:6]}")
+    if receipt == "merge":
+        ev = {"kind": "url", "url": "https://github.com/o/r/pull/1", "commit": commit,
+              "detail": f"{MERGE_RECEIPT_PREFIX} as {commit[:12]}"}
+    else:
+        ev = {"kind": "attestation", "adapter": "github-actions", "commit": commit,
+              "branch": branch, "predicates": [{"name": "suite_green", "passed": True}],
+              "detail": "ci"}
+    row = db.get(Item, it.id)
+    row.status = "done"
+    row.evidence = [ev]
+    row.updated_at = at
+    db.commit()
+    return row
+
+
+def _stack_mapping(db, now=None):
+    record, unreadable = stack_svc._load_app_record(db, PID)
+    return stack_svc.mapping_for(db, PID, record, unreadable, now=now)
+
+
+def test_newer_merged_commit_reads_behind_naming_it_never_current(db):
+    _graph(db, R, R)
+    _topology(db, R)
+    _landed(db, NEWER, at=datetime.now(timezone.utc) + timedelta(hours=1))
+    for m in (_mapping(db), _stack_mapping(db)):
+        assert m["head"]["state"] == "behind"
+        assert m["head"]["commit"] == NEWER
+        assert m["head"]["commit_source"] == "merge_receipt"
+        assert m["head"]["refresh_age_seconds"] is not None
+        assert m["state"] == "stale" != "mapped"
+        assert m["head_sha"] == NEWER and m["mapped_sha"] == R
+
+
+def test_newer_ci_attestation_on_base_branch_reads_behind(db):
+    _graph(db, R)
+    _topology(db, R)
+    _landed(db, NEWER, at=datetime.now(timezone.utc) + timedelta(hours=1),
+            receipt="attestation", branch="main")
+    m = _mapping(db)
+    assert m["head"]["state"] == "behind"
+    assert m["head"]["commit_source"] == "ci_attestation"
+    assert m["state"] == "stale"
+
+
+def test_attestation_on_a_feature_branch_is_not_a_default_branch_commit(db):
+    _graph(db, R)
+    _topology(db, R)
+    _landed(db, NEWER, at=datetime.now(timezone.utc) + timedelta(hours=1),
+            receipt="attestation", branch="gb/feature")
+    m = _mapping(db)
+    assert m["head"]["state"] == "current"
+    assert m["state"] == "mapped"
+
+
+def test_stale_refresh_with_no_newer_commit_is_unconfirmed_with_its_age(db, monkeypatch):
+    _graph(db, R, R)
+    _topology(db, R)
+    later = datetime.now(timezone.utc) + timedelta(hours=49)
+    stack = _stack_mapping(db, now=later)
+    monkeypatch.setattr(stack_svc, "_utcnow", lambda: later)  # the scan path's clock
+    for m in (stack, _mapping(db)):
+        assert m["head"]["state"] == "unconfirmed"
+        assert m["head"]["refresh_age_seconds"] >= 48 * 3600
+        assert m["head"]["refreshed_at"]
+        assert m["state"] == "freshness_unknown" != "mapped"
+
+
+def test_refresh_inside_window_at_newest_known_commit_is_current(db):
+    _graph(db, R, R)
+    _topology(db, R)
+    # The newest known commit is the map's own revision: nothing newer.
+    _landed(db, R, at=datetime.now(timezone.utc) + timedelta(hours=1))
+    m = _stack_mapping(db, now=datetime.now(timezone.utc) + timedelta(hours=47))
+    assert m["head"]["state"] == "current"
+    assert m["head"]["commit"] is None
+    assert m["state"] == "mapped"
+
+
+def test_commit_seen_before_the_last_refresh_does_not_read_behind(db):
+    _landed(db, NEWER, at=datetime.now(timezone.utc) - timedelta(hours=1))
+    _graph(db, R)
+    _topology(db, R)
+    assert _mapping(db)["head"]["state"] == "current"
+
+
+def test_unknown_head_has_unknown_head_state(db):
+    _graph(db, R, R2)
+    _topology(db, R)
+    m = _mapping(db)
+    assert m["head"]["state"] == "unknown"
+    assert m["state"] == "freshness_unknown"

@@ -152,7 +152,7 @@ describe("GRPH-2143 Home and the sidebar read one counts fixture", { timeout: 20
     renderShell();
 
     const expected: Record<string, [RegExp, string][]> = {
-      Plan: [[/^Tracker/, "148 open items"], [/^Requests/, "1 untriaged requests"]],
+      Plan: [[/^Tracker/, "148 open items"], [/^Requests/, "1 untriaged request"]],
       Build: [[/^Fleet/, "2 agents online"]],
       Observe: [[/^Memory/, "227 memories to review"], [/^Live/, "2 agents online"]],
     };

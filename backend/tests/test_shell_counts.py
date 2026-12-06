@@ -463,3 +463,42 @@ def test_the_counts_endpoint_includes_triage_waiting_only_when_asked(client, aut
     assert isinstance(asked.json()["triage_waiting"], int)
     bad = client.get("/api/projects/core/counts?include=everything", headers=auth)
     assert bad.status_code == 422
+
+
+def test_memory_and_shard_measures_match_the_pages_that_show_them(db):
+    """GRPH-2209: the Memory badge (and Home's "to review") said 230 above a Memory page whose
+    "Needs a decision" said 227, and Home's "Memory shards" said 1,866 beside Usage's per-project
+    1,708. `memory_to_review` is now the Needs-a-decision queue's own count, and `shards` the
+    set Usage counts — rejected shards excluded."""
+    from app.models import Project
+
+    pid = "gr2209"
+    db.add(Project(id=pid, name="Counts 2209", tag="C29"))
+    db.commit()
+    for i in range(3):
+        mem_svc.add_memory(db, text_body=f"candidate lesson number {i} about retries", project_id=pid,
+                           status="candidate")
+    mem_svc.add_memory(db, text_body="a published lesson about migrations", project_id=pid,
+                       status="published", auto_triage=False)
+    mem_svc.add_memory(db, text_body="a rejected lesson about nothing", project_id=pid,
+                       status="rejected", auto_triage=False)
+    # An auto-action the scorer published itself: `review` folds it in, no Memory queue's
+    # "Needs a decision" does.
+    auto = mem_svc.add_memory(db, text_body="an auto-published lesson about caching", project_id=pid,
+                              status="published", auto_triage=False)
+    auto.scoring_source = "trusted"
+    db.commit()
+
+    c = proj_svc.shell_counts(db, pid)
+    queues = mem_svc.queue_counts(db, pid)
+    assert queues["needs_decision"]["state"] == "ok"
+    assert c["memory_to_review"] == queues["needs_decision"]["count"] == 3
+    assert c["review"] == 4  # the legacy field still folds in the auto-action (AL-287)
+
+    from sqlalchemy import func, select
+
+    from app.models import MemoryShard
+    # `usage.aggregate`'s per-project shard predicate, verbatim.
+    usage_shards = db.scalar(select(func.count()).select_from(MemoryShard).where(
+        MemoryShard.project_id == pid, MemoryShard.status != "rejected"))
+    assert c["shards"] == usage_shards == 5

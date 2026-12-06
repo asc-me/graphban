@@ -106,21 +106,22 @@ def triage_queue(
     The duplicate is advisory and never applied. Two people reporting the same bug is
     the normal case, and deciding they are the same report is a human call.
 
-    **Cost, stated rather than discovered:** `find_duplicates` embeds every request and
-    item in the project on each call, so this is O(queue x corpus) embeddings per load.
-    With the offline stub that is free and at beta scale it is fine; with a real provider
-    and a long queue it is not. The fix is persisted embeddings rather than a cap here —
+    **Cost, stated rather than discovered:** the corpus (every request and item in the
+    project) is embedded once per load and compared in memory, so this is O(queue + corpus)
+    embeddings and O(queue x corpus) cosine comparisons (GRPH-2152).
+    With a real provider and a large corpus that is still one embedding per corpus row per
+    load. The next fix is persisted embeddings rather than a cap here —
     capping would make some rows report `duplicate: null` without having compared, which
     is precisely the reading this field is shaped to prevent.
     """
     authz.require_readable(db, user.id, project_id)
     out: list[TriageRequestOut] = []
-    for req in req_svc.list_requests(db, project_id=project_id):
-        if not req_svc.is_untriaged(req):
-            continue
-        hits = dup_svc.find_duplicates(
-            db, req.title, project_id=project_id, exclude_request_id=req.id, top_k=1
-        )
+    waiting = [r for r in req_svc.list_requests(db, project_id=project_id)
+               if req_svc.is_untriaged(r)]
+    # The corpus is read and embedded once for the whole queue (GRPH-2152), not per row.
+    dups = dup_svc.find_duplicates_many(db, waiting, project_id=project_id, top_k=1)
+    for req in waiting:
+        hits = dups.get(req.id) or []
         best = hits[0] if hits else None
         out.append(TriageRequestOut(
             request=RequestOut.model_validate(req),

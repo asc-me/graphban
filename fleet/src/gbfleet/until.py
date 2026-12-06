@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 
+import fnmatch
 import json
 import time
 from dataclasses import dataclass, field, replace
@@ -144,6 +145,19 @@ _CONFIG_CODES = frozenset({
 
 class ConfigError(RuntimeError):
     """Operator/credential/adapter. Exit 2. Not a cap and not idle."""
+
+
+class SlotStall(RuntimeError):
+    """No `gb/<wave>-N` slot is free even after the prune (GRPH-2234).
+
+    Not a `ConfigError`: nothing about the operator's flags or credential is wrong, and
+    recording it as one on every cycle buried the counts under 40 identical lines. The
+    drain says it once per process, as a stall, and leaves the items claimable.
+    """
+
+    def __init__(self, detail: str, counts: dict) -> None:
+        super().__init__(detail)
+        self.counts = counts
 
 
 class CapError(RuntimeError):
@@ -629,6 +643,32 @@ def service_drain(prd: str | None = None, environ=None) -> dict | None:
     return {"service": name, "every": int(raw), "prd": prd or None}
 
 
+def registration_capabilities(drain: dict | None, host: str | None = None) -> dict:
+    """The `capabilities` `until` registers with: this machine's host, and a service's drain.
+
+    GRPH-2223: a run's `machine` is the supervisor's `capabilities.host`, and `until` never
+    sent one, so every real run read "not recorded". A one-off run and a service both declare
+    it. Self-contained (stdlib only, imported inside) on purpose: the backend's Runs test reads
+    this function from source and registers with exactly what it builds.
+
+    GRPH-2238: every start of a service registers a new supervisor, so the server keys a
+    service's run on `drain.service` plus `host` — both must stay the same from one start to
+    the next, or each restart would open a new run again.
+    """
+    import socket
+
+    if host is None:
+        try:
+            host = socket.gethostname()
+        except OSError:
+            host = ""
+    host = (host or "").strip().replace("\n", "").replace("\r", "")[:128]
+    caps: dict = {"host": host} if host else {}
+    if drain:
+        caps["drain"] = drain
+    return caps
+
+
 def _identify(planner: Graphban, repo: Path, adapter: str = "",
               wave: Wave | None = None, prd: str | None = None) -> dict:
     """Register this process. A key that cannot mint is refused here, not after a wave.
@@ -642,7 +682,8 @@ def _identify(planner: Graphban, repo: Path, adapter: str = "",
     ids = sorted({i for v in (wave.entitlements if wave else {}).values() for i in v})
     # GRPH-1649: a service says so, with its interval, on the registration the server keeps.
     drain = service_drain(prd)
-    extra = {"capabilities": {"drain": drain}} if drain else {}
+    caps = registration_capabilities(drain)
+    extra = {"capabilities": caps} if caps else {}
     try:
         try:
             payload = planner.call(
@@ -1329,6 +1370,16 @@ def _loop(
                         cooled.add(seed)
                         delegated.discard(seed)
                     return "failed"
+                except SlotStall as stall:
+                    # GRPH-2234. Said once per process, with the counts, not as a
+                    # ConfigError on every cycle. The delegation is withdrawn and the
+                    # item cooled exactly as for any failed spawn.
+                    _note_slot_stall(wave, stall)
+                    if seed:
+                        _withdraw_spawn(seed, want or "cheap")
+                        cooled.add(seed)
+                        delegated.discard(seed)
+                    return "failed"
                 except Exception as exc:
                     # GRPH-1753. One item's spawn failure is not the wave's death.
                     # Withdraw the delegation this pass opened and cool the item so
@@ -1361,10 +1412,14 @@ def _loop(
             observe.emit("failover", item=seed,
                          detail=f"{prev} exhausted; continuing on {chosen[0]}")
 
+    prune_state: dict = {}
     while True:
         # GRPH-1786. A pass that is still running is not a silence, even when it has
         # nothing new to log. A pass blocked inside the next call never reaches here.
         observe.touch_loop()
+        # GRPH-2234. Before anything this cycle can spawn, so the slot search counts
+        # only branches that are still live.
+        _prune_wave_slots(wave, repo, wave_name, base, prune_state)
         # GRPH-1056. This loop IS the supervisor working. An `mcp` that merely stays
         # up does not touch, and past the idle threshold the next `hold` stops it.
         # Touching here is what keeps a long drain from being read as that.
@@ -1975,8 +2030,9 @@ def _loop(
         # GRPH-2090 (GRPH-P108 D2). An idle `--line` drain takes the box's bench request.
         if (_line_idle_for_bench(line=line, prd=prd, need=need, live=live, rows=rows,
                                  delegate_refused=wave.delegate_refused)
-                and _bench_request_tick(planner, agent_id=agent_id, matrix=matrix, server=server,
-                                        api_key=api_key, repo=repo)):
+                and _bench_request_tick(planner, agent_id=agent_id, line_id=line or "",
+                                        matrix=matrix, server=server, api_key=api_key,
+                                        repo=repo)):
             empty = 0
             # Sleep even after a bench tick: a request the box hands back to this same agent
             # must not turn the drain into a hot loop of claim calls (GRPH-2090 bounce).
@@ -2036,9 +2092,16 @@ def _line_idle_for_bench(*, line: str | None, prd: str | None, need: int, live, 
             and not delegate_refused)
 
 
+#: Claim refusals already logged by this process (GRPH-2227). A refusal that cannot clear
+#: (a 403 on the drain's identity) repeats on every idle cycle; it is logged once per
+#: distinct detail, not 2141 times.
+_BENCH_REFUSALS_LOGGED: set[str] = set()
+
+
 def _bench_request_tick(planner: Graphban, *, agent_id: str, matrix, server: str,
-                        api_key: str, repo: Path, available=None, run_pair=None) -> bool:
-    """Claim and run the project's open bench request, if there is one (GRPH-2090).
+                        api_key: str, repo: Path, line_id: str = "", available=None,
+                        run_pair=None) -> bool:
+    """Claim and run one task of the project's open bench request, if there is one (GRPH-2090, 2248).
 
     True when a request was claimed and worked, so the caller does not count the tick as empty.
     A 409 (another drain holds it), a refusal or an unreachable box is False: the drain carries
@@ -2046,22 +2109,7 @@ def _bench_request_tick(planner: Graphban, *, agent_id: str, matrix, server: str
     """
     from .bench import request as request_mod
 
-    try:
-        req = planner.claim_bench_request(agent_id, lease_seconds=request_mod.LEASE_SECONDS)
-    except (ObservationRefused, NotPermitted) as exc:
-        observe.emit("bench-request", detail=f"not claimed: {exc}"[:200])
-        return False
-    if not req:
-        return False
-    rid = str(req["id"])
     mat = matrix if matrix is not None else matrix_mod.load()
-
-    def beat() -> None:
-        try:
-            planner.bench_request_heartbeat(rid, agent_id, lease_seconds=request_mod.LEASE_SECONDS)
-        except ObservationRefused as exc:
-            observe.emit("bench-request", detail=f"heartbeat refused: {exc}"[:200])
-
     if available is None:
         from .adapters import resolve as resolve_adapter
 
@@ -2072,17 +2120,29 @@ def _bench_request_tick(planner: Graphban, *, agent_id: str, matrix, server: str
                 return str(exc)
             return None
     if run_pair is None:
-        run_pair = request_mod.make_pair_runner(
+        run_pair = request_mod.make_task_runner(
             server=server, project=planner.project_id, api_key=api_key, repo=str(repo),
-            list_results=lambda: planner.list_bench_results(planner.project_id),
-            heartbeat=beat)
+            list_results=lambda: planner.list_bench_results(planner.project_id))
+
+    def beat(rid: str, vendor: str, model: str, task_id: str) -> None:
+        try:
+            planner.bench_task_heartbeat(rid, agent_id, vendor, model, task_id,
+                                         lease_seconds=request_mod.LEASE_SECONDS)
+        except ObservationRefused as exc:
+            observe.emit("bench-request", detail=f"heartbeat refused: {exc}"[:200])
+
     try:
-        request_mod.run_request(req, agent_id=agent_id, client=planner, matrix=mat,
-                                available=available, run_pair=run_pair, heartbeat=beat)
-    except ObservationRefused as exc:
-        # The lease lapses and the request returns to `queued`; settled pairs are kept (D2).
-        observe.emit("bench-request", detail=f"stopped: {exc}"[:200])
-    return True
+        # One task per tick: the line gets its turn back before the next bench child (G1).
+        return request_mod.run_next_task(
+            agent_id=agent_id, client=planner, matrix=mat, line_id=line_id,
+            available=available, run_task=run_pair, heartbeat=beat,
+            task_ids=lambda: request_mod.suite_task_ids(planner, planner.project_id))
+    except (ObservationRefused, NotPermitted) as exc:
+        detail = f"not run: {exc}"[:200]
+        if detail not in _BENCH_REFUSALS_LOGGED:
+            _BENCH_REFUSALS_LOGGED.add(detail)
+            observe.emit("bench-request", detail=detail)
+        return False
 
 
 def _merge_pending(merger, wave: Wave) -> list[str]:
@@ -2323,6 +2383,7 @@ def _spawn_one(
 ) -> None:
     before = len(wave.spawned)
     blocked_before = len(wave.resume_blocked)
+    wave.slots_exhausted = {}
     # No `room=` on purpose (GRPH-842). `_start`'s own gate is for `up`, which decides how
     # many seats to run in one go; this loop asks `_no_room` BEFORE minting, because a seat
     # minted into a full machine is a consumed enrolment nothing registers on. Passing one
@@ -2345,8 +2406,96 @@ def _spawn_one(
             str(last.get("branch") or ""),
             str(last.get("worktree") or ""),
         )
+    if len(wave.spawned) == before and wave.slots_exhausted:
+        stalled = dict(wave.slots_exhausted)
+        pruned = wave.last_prune
+        stalled["kept_unique"] = pruned.kept_unique() if pruned is not None else None
+        raise SlotStall(str(stalled.get("detail") or "no free slot"), stalled)
     if len(wave.spawned) == before and wave.failures:
         raise ConfigError(wave.failures[-1])
+
+
+#: How long an unchanged set of local wave branches is trusted before the prune asks again.
+#: The answer only moves when a branch moves or a PR changes state; this bounds the second.
+PRUNE_RECHECK_SECONDS = 600.0
+#: How many PRs the prune reads. Older merged heads are kept as unique, never deleted.
+PRUNE_PR_LIMIT = 1000
+
+
+def _wave_prs(repo: Path) -> list[dict] | None:
+    """Every PR's state and head, or None when `gh` cannot answer (GRPH-2234).
+
+    None is "unknown", and the prune then deletes nothing: an unread listing is not
+    "no open PR".
+    """
+    try:
+        done = subprocess.run(
+            ["gh", "pr", "list", "--state", "all", "--limit", str(PRUNE_PR_LIMIT),
+             "--json", "state,headRefName,headRefOid"],
+            cwd=str(repo), capture_output=True, text=True, timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0:
+        return None
+    try:
+        rows = json.loads(done.stdout or "[]")
+    except ValueError:
+        return None
+    if not isinstance(rows, list):
+        return None
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def _prune_wave_slots(wave, repo: Path, wave_name: str, base: str, state: dict,
+                      *, prs: Callable[[Path], list[dict] | None] = _wave_prs,
+                      clock: Callable[[], float] = time.monotonic):
+    """Delete this wave's spent local branches at the start of a cycle (GRPH-2234).
+
+    The rules are `wt_mod.prune_wave_branches`. Here is only when to ask: not when the
+    wave has no local slot branch, and not again while the set of branches and tips is
+    unchanged and was asked about less than PRUNE_RECHECK_SECONDS ago. One `branch_prune` event per run,
+    with the count removed and each kept branch's reason. A failure is logged, never
+    raised: a prune that cannot run must not stop the drain.
+    """
+    try:
+        branches = wt_mod.wave_branches(repo, wave_name)
+        if not branches:
+            return None
+        fingerprint = tuple(sorted(branches.items()))
+        now = clock()
+        if (state.get("fingerprint") == fingerprint
+                and now - state.get("at", float("-inf")) < PRUNE_RECHECK_SECONDS):
+            return None
+        pruned = wt_mod.prune_wave_branches(repo, wave_name, base, prs(repo))
+    except Exception as exc:  # noqa: BLE001 — best effort, said once per cycle it fails
+        observe.emit("branch_prune_failed", wave=wave_name,
+                     detail=f"{type(exc).__name__}: {exc}")
+        return None
+    state["fingerprint"] = tuple(sorted(wt_mod.wave_branches(repo, wave_name).items()))
+    state["at"] = now
+    wave.last_prune = pruned
+    observe.emit(
+        "branch_prune", wave=wave_name, removed=len(pruned.removed),
+        kept=dict(pruned.kept), skipped=pruned.skipped,
+    )
+    return pruned
+
+
+def _note_slot_stall(wave, stall: SlotStall) -> None:
+    """One `slot_stall` event and one summary line per process (GRPH-2234)."""
+    if wave.slot_stall_said:
+        return
+    wave.slot_stall_said = True
+    counts = stall.counts
+    line = (f"slot_stall: {counts.get('detail') or stall}; "
+            f"kept_unique {counts.get('kept_unique')}")
+    wave.spawn_failed.append(line)
+    observe.emit(
+        "slot_stall", wave=str(counts.get("wave") or ""),
+        local=counts.get("local"), remote=counts.get("remote"),
+        kept_unique=counts.get("kept_unique"), detail=str(stall),
+    )
 
 
 #: A PRD id no deployment will ever hold, used to ask the server whether it filters at all.
@@ -2742,6 +2891,9 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
         # #397 to merge" — and what an earlier wave already holds. Empty without a repository
         # and a base to measure against, which is the one case the check cannot run.
         "dependency_holds": _dependency_holds(planner, free, repo, base, prd=prd),
+        # GRPH-2254: ready members the loop would skip because none of their touchpoints is
+        # in the base tree — another repo's work filed on this scope. Empty without a base.
+        "outside_repo": _outside_repo_rows(planner, free, repo, base),
         "capped_by_max_workers": len(free) > max_workers,
         # GRPH-1311. Absent when the flag was not passed, so a dry run without it
         # prints the same plan it printed before. Present, it is the operator's list
@@ -2751,6 +2903,31 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
                 {str(i).strip() for i in acknowledge_reach if str(i).strip()}),
         }),
     }
+
+
+def _outside_repo_rows(planner: Graphban, free: list[dict], repo: Path | None,
+                       base: str) -> list[dict]:
+    """The GRPH-2254 skips a wave would make now. READS ONLY; emits nothing."""
+    tree = _base_tree(repo, base)
+    if tree is None:
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for cluster in free:
+        for item_id in cluster.get("items") or []:
+            if not isinstance(item_id, str) or item_id in seen:
+                continue
+            seen.add(item_id)
+            try:
+                details = planner.call("get_item_details", id=item_id) or {}
+            except (ToolFailed, NotPermitted, ServerUnreachable):
+                continue
+            if not isinstance(details, dict) or not _seed_ready(details):
+                continue
+            missing = _outside_repo(details, tree)
+            if missing:
+                out.append({"item": item_id, "missing": missing})
+    return out
 
 
 def _dependency_holds(planner: Graphban, free: list[dict], repo: Path | None,
@@ -3670,6 +3847,102 @@ def _touchpoints_of(details: dict) -> list[str]:
     return [str(t) for t in (details.get("touchpoints") or []) if str(t).strip()]
 
 
+#: GRPH-2254. One `_Repeats` per item: the same item outside this repo, with the same missing
+#: paths, is said once and then on the heartbeat, not on every tick of a drain that runs all day.
+_outside: dict[str, "_Repeats"] = {}
+#: Sentinel: the base tree has not been read on this pass yet.
+_UNREAD = object()
+
+
+def _base_tree(repo: Path | None, base: str) -> tuple[set[str], set[str]] | None:
+    """Every file in `base`, and every directory holding one. None when git cannot say.
+
+    The tree is the one a child's branch is cut from, so it is the repo the child would
+    build in — not the working tree, which can carry untracked files the branch never sees.
+    """
+    if repo is None or not base:
+        return None
+    try:
+        proc = subprocess.run(["git", "ls-tree", "-r", "--name-only", "-z", base],
+                              cwd=str(repo), capture_output=True, text=True)
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    files = {f for f in proc.stdout.split("\0") if f}
+    dirs: set[str] = {""}
+    for f in files:
+        parts = f.split("/")[:-1]
+        for i in range(1, len(parts) + 1):
+            dirs.add("/".join(parts[:i]))
+    return files, dirs
+
+
+def _touchpoint_present(tp: str, files: set[str], dirs: set[str]) -> bool:
+    """Does this touchpoint belong to the tree: the path, a glob match, or its parent dir."""
+    path = tp.strip()
+    while path.startswith("./"):
+        path = path[2:]
+    path = path.lstrip("/").rstrip("/")
+    if path in ("", "."):
+        return True
+    if path in files or path in dirs:
+        return True
+    if any(ch in path for ch in "*?["):
+        if any(fnmatch.fnmatchcase(f, path) for f in files):
+            return True
+        if any(fnmatch.fnmatchcase(d, path) for d in dirs if d):
+            return True
+        # A glob whose literal directory exists (`routers/*.py` with nothing matching yet)
+        # still names a place in this repo.
+        literal = path.split("/")
+        head = []
+        for part in literal[:-1]:
+            if any(ch in part for ch in "*?["):
+                break
+            head.append(part)
+        else:
+            return "/".join(head) in dirs
+        return False
+    # A new file in a directory that exists.
+    parent = path.rsplit("/", 1)[0] if "/" in path else ""
+    return parent in dirs
+
+
+def _outside_repo(details: dict, tree: tuple[set[str], set[str]] | None) -> list[str]:
+    """The item's touchpoints when not one of them belongs to `tree`, else [] (GRPH-2254).
+
+    An item with no touchpoints, or a tree git could not read, is never outside: "cannot
+    tell" must not stop a drain, and the item would be delegated exactly as before.
+    """
+    if tree is None:
+        return []
+    tps = _touchpoints_of(details)
+    if not tps:
+        return []
+    files, dirs = tree
+    if any(_touchpoint_present(tp, files, dirs) for tp in tps):
+        return []
+    return tps
+
+
+def _note_outside(item_id: str, missing: list[str], base: str) -> None:
+    """One `outside_repo` event per change for this item (the `_Repeats` rule)."""
+    key = "\n".join(sorted(missing))
+    if _outside.setdefault(item_id, _Repeats()).changed(key):
+        observe.emit("outside_repo", item=item_id,
+                     detail=(f"{item_id}: none of its touchpoints is in {base} "
+                             f"({', '.join(missing)}); not delegated — it belongs to another "
+                             "repo, and is left as it is for a drain there"))
+
+
+def _settle_outside(item_id: str) -> None:
+    """The item is in this repo now: its next skip reports at once."""
+    rep = _outside.pop(item_id, None)
+    if rep is not None:
+        rep.clear()
+
+
 def _offer_merged_for_review(planner: Graphban, item_id: str, details: dict, base: str) -> bool:
     """Move a git-merged, unsigned item to `review` so the drain staffs a reviewer (GRPH-1408).
 
@@ -3880,6 +4153,8 @@ def _delegate_next(
     # seed in a later cluster has to be visible before the first `delegate` call,
     # or the one free slot is already spent on an earlier backlog member (GRPH-1849).
     prepared: list[dict] = []
+    # GRPH-2254: the base tree, read once per pass and only when a seed reaches the check.
+    tree: object = _UNREAD
     for cluster in clusters.get("clusters") or []:
         if not isinstance(cluster, dict) or cluster.get("held_by"):
             continue
@@ -3966,6 +4241,16 @@ def _delegate_next(
             details = details_for[candidate]
             if not _seed_ready(details):
                 continue
+            # GRPH-2254. A line or PRD can span repos, so the scope does not say an item
+            # belongs HERE. Not one touchpoint in the tree a child is cut from: skipped,
+            # unwritten and unmarked, so a drain on the right repo can still take it.
+            if tree is _UNREAD:
+                tree = _base_tree(repo, base)
+            missing = _outside_repo(details, tree)
+            if missing:
+                _note_outside(candidate, missing, base)
+                continue
+            _settle_outside(candidate)
             # GRPH-1414. Not marked delegated: when that child exits the item is offered again.
             if (builder := _live_builder(candidate, details, live, owners)) is not None:
                 observe.emit("redelegate_skipped_live_child", item=candidate,

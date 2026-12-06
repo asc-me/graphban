@@ -11,6 +11,7 @@ import { PlaceHeader } from "@/components/shell/PlaceHeader";
 import { LinkedCode } from "@/features/code/LinkedCode";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { cn } from "@/lib/cn";
+import { relTime } from "@/lib/relTime";
 import { TYPE_META } from "@/lib/meta";
 import { useRequests, useVoteRequest, usePublishRequest, useUnpublishRequest } from "@/lib/queries";
 import type { RequestItem, RequestType } from "@/lib/types";
@@ -32,6 +33,16 @@ export function sentenceCase(s: string): string {
 /** "6h ago" → "6h": the row shows the short form. */
 export function shortAge(ago: string): string {
   return ago.replace(/\s+ago$/, "");
+}
+
+/**
+ * The row's age, computed from `created_at` when it is read.
+ *
+ * `Request.ago` is a string stored once at creation ("just now") and never updated, so
+ * it is only a fallback for a row that carries no timestamp.
+ */
+export function requestAge(request: Pick<RequestItem, "created_at" | "ago">): string {
+  return shortAge(relTime(request.created_at) ?? request.ago);
 }
 
 type Filter = "all" | RequestType;
@@ -164,7 +175,7 @@ function RequestRow({
         {request.source_url && <SourceLink url={request.source_url} />}
 
         <span className="flex-none font-mono text-[10.5px] text-faint">{request.by}</span>
-        <span className="hidden flex-none font-mono text-[10px] text-faint-2 sm:inline">{shortAge(request.ago)}</span>
+        <span className="hidden flex-none font-mono text-[10px] text-faint-2 sm:inline">{requestAge(request)}</span>
 
         <span
           className="flex w-[82px] flex-none items-center gap-1.5 font-mono text-[10px] uppercase"

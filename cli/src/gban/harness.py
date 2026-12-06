@@ -307,6 +307,10 @@ def _route(table: dict, method: str, path: str):
     return None, {}
 
 
+# A body the bridge will not use is still read before it answers, up to this many bytes.
+DRAIN_LIMIT = 1 << 20
+
+
 def make_handler(token: str, routes: dict | None = None):
     """A handler that refuses anything without the token before any route runs.
 
@@ -335,15 +339,18 @@ def make_handler(token: str, routes: dict | None = None):
         def _dispatch(self, method: str) -> None:
             # FIRST: the token. Nothing below this line runs for an unauthenticated caller.
             if not authorized(self.headers.get("Authorization"), token):
+                self._drain()
                 self._send(401, {"error": {"type": "unauthorized",
                                            "message": "missing or wrong bridge token"}})
                 return
             path = self.path.split("?", 1)[0]
             if method == "GET" and path == HEALTH_PATH:
+                self._drain()
                 self._send(200, {"service": SERVICE, "ok": True})
                 return
             fn, params = _route(table, method, path)
             if fn is None:
+                self._drain()
                 self._send(404, {"error": {"type": "not_found", "message": path}})
                 return
             body: dict = {}
@@ -358,6 +365,27 @@ def make_handler(token: str, routes: dict | None = None):
                 body = {**(body if isinstance(body, dict) else {}), **params}
             status, payload = fn(body)
             self._send(status, payload)
+
+        def _drain(self) -> None:
+            """Read and discard a body we will not use, before answering (GRPH-2231).
+
+            Closing a socket that still holds unread request bytes makes the kernel send
+            RST instead of FIN; on Windows the client then sees WinError 10053/10054 in
+            place of our answer. At most DRAIN_LIMIT bytes are read — an unauthenticated
+            caller does not get to make us read without end — and past that the
+            connection is closed anyway."""
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length > DRAIN_LIMIT:
+                self.close_connection = True
+                return
+            while length > 0:
+                chunk = self.rfile.read(min(length, 65536))
+                if not chunk:
+                    break
+                length -= len(chunk)
 
         def _busy_headers(self, payload: dict) -> list[tuple[str, str]]:
             err = payload.get("error") if isinstance(payload, dict) else None

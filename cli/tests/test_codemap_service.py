@@ -271,7 +271,7 @@ def test_full_run_scans_at_target_since_run_does_not(tmp_path, home):
     rec = svc.record_run(sid, work, graph, (3, 0), datetime(2026, 1, 1, 10, 0), scan=scan)
     assert rec["mode"] == "full" and rec["outcome"] == "ok" and rec["scans"] == "ok"
     assert shas == [target]  # sabotage: scanning local HEAD fails this
-    assert f"scans: ok, 3 recorded, 1 tool_missing at {target[:12]}" in svc.status_lines(
+    assert f"scans: ok, 3 recorded, 1 tool_missing, 0 incomplete, 0 failed at {target[:12]}" in svc.status_lines(
         work, "systemd")
     _git(work, "push", "origin", "main")  # origin moves, so the since run maps a real diff
     rec = svc.record_run(sid, work, graph, (3, 0), datetime(2026, 1, 1, 11, 0), scan=scan)
@@ -292,6 +292,36 @@ def test_scan_failure_is_recorded_and_outcome_stays_ok(tmp_path, home):
     assert rec["outcome"] == "ok" and rec["scans"] == "failed"
     assert rec["scans_stage"] == "scan" and "scanner exploded" in rec["scans_reason"]
     assert any(ln.startswith("scans: failed: ") for ln in svc.status_lines(work, "systemd"))
+
+
+@pytest.mark.parametrize("counts,word", [
+    ({"recorded": 4, "tool_missing": 1, "incomplete": 2, "failed": 0}, "partial"),
+    ({"recorded": 4, "tool_missing": 1, "incomplete": 0, "failed": 3}, "partial"),
+    ({"recorded": 4, "tool_missing": 1, "incomplete": 0, "failed": 0}, "ok"),
+])
+def test_scans_line_counts_incomplete_and_failed(tmp_path, home, counts, word):
+    """GRPH-2168: the status line names incomplete and failed rows, and is never "ok" with either."""
+    work = _origin(tmp_path)
+    target = codemap.head(work)
+    sid = svc.service_id(work.resolve())
+    svc.record_run(sid, work, PinnedGraph(), (3, 0), datetime(2026, 1, 1, 10, 0),
+                   scan=lambda sha: dict(counts))
+    expected = (f"scans: {word}, 4 recorded, 1 tool_missing, {counts['incomplete']} incomplete, "
+                f"{counts['failed']} failed at {target[:12]}")
+    assert expected in svc.status_lines(work, "systemd")
+
+
+def test_scan_that_planned_nothing_is_not_ok(tmp_path, home):
+    """GRPH-2168: an empty plan names the server's empty_reason, never "scans: ok"."""
+    work = _origin(tmp_path)
+    sid = svc.service_id(work.resolve())
+    rec = svc.record_run(sid, work, PinnedGraph(), (3, 0), datetime(2026, 1, 1, 10, 0),
+                         scan=lambda sha: {"recorded": 0, "tool_missing": 0, "incomplete": 0,
+                                           "failed": 0, "sha": sha, "empty_reason": "unmapped"})
+    assert rec["scans"] == "empty" and rec["scans_empty_reason"] == "unmapped"
+    lines = svc.status_lines(work, "systemd")
+    assert not any(ln.startswith("scans: ok") for ln in lines)
+    assert any(ln.startswith("scans: planned nothing") and "no stack record" in ln for ln in lines)
 
 
 def test_map_failure_still_scans_nightly(tmp_path, home, monkeypatch):

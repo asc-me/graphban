@@ -2443,7 +2443,8 @@ export interface DashboardData {
   shard_count: number;
   prd_count: number;
   mcp_calls: number;
-  recent_items: { id: string; title: string; status: Status; date: string }[];
+  /** `updated_at` (GRPH-2145) is when the item last moved; older servers omit it. */
+  recent_items: { id: string; title: string; status: Status; date: string; updated_at?: string | null }[];
 }
 
 export interface DuplicateHit {
@@ -3180,6 +3181,17 @@ export interface HarnessBaseline {
   excluded_reasons?: { task_id: string; reason: string }[];
 }
 
+/** A quick or partial baseline for a cell: labelled, never a candidate (GRPH-2250). */
+export interface HarnessBaselineIncomplete {
+  status: "partial" | "quick";
+  /** `12 of 31 tasks` for a partial one, `quick` for a quick one. */
+  label: string;
+  tasks_done: number;
+  tasks_planned: number | null;
+  run_id: string | null;
+  id: string;
+}
+
 export interface HarnessCell {
   key: HarnessCellKey;
   /**
@@ -3189,6 +3201,8 @@ export interface HarnessCell {
    */
   group?: { vendor: string; model: string };
   baseline?: HarnessBaseline | null;
+  /** Set when `baseline` is null and only a quick or partial result exists. */
+  baseline_incomplete?: HarnessBaselineIncomplete | null;
   /** `baseline` on a row only a bench baseline covers: its natural n is 0. */
   layer?: "baseline";
   kind?: "family" | "leaf" | "other";
@@ -4081,6 +4095,9 @@ export interface AlertRow {
   /** Empty on a drain notice (P99): it has no wait. */
   wait: string | null;
   ticket: string | null;
+  /** A drain notice's run and PRD id (GRPH-2217); `run_id` is null when no run can be resolved. */
+  run_id?: string | null;
+  prd_id?: string | null;
   prd: string | null;
   asked_by: string | null;
   created_at: string | null;
@@ -4283,8 +4300,22 @@ export type DeciderRoleView = {
   calibration: Record<string, unknown>;
 };
 
+/** GRPH-2248: one task of one pair of a bench request. */
+export interface BenchTask {
+  task_id: string;
+  state: "pending" | "running" | "done" | "skipped";
+  outcome: string;
+  detail: string;
+  claimed_by: string | null;
+  lease_expires_at: string | null;
+  /** The drain and harness binary version that ran it. */
+  drain: string | null;
+  binary_version: string;
+}
+
 /** GRPH-P108: one harness:model pair of a bench request. */
 export interface BenchPair {
+  tasks?: BenchTask[];
   vendor: string;
   model: string;
   state: "pending" | "running" | "done" | "failed" | "skipped";
@@ -4308,4 +4339,55 @@ export interface BenchRequest {
   created_at: string | null;
   started_at: string | null;
   finished_at: string | null;
+}
+
+/** One row of the Runs report (GRPH-2215). A fact with no record reads "not recorded". */
+export interface RunRow {
+  id: string;
+  name: string;
+  scope: string;
+  scope_kind: string;
+  scope_id: string;
+  machine: string;
+  started_at: string;
+  closed_at: string | null;
+  /** running | drained | stalled | stopped | expired | "ended, no exit recorded" */
+  outcome: string;
+  exit_reason: string;
+  items_built: number | string;
+  items_reviewed: number | string;
+  items_bounced: number | string;
+  items_merged: number | string;
+  pr_count: number | string;
+  tokens: number | string;
+}
+
+export interface RunsReport {
+  runs: RunRow[];
+  total: number;
+  machines: string[];
+  scopes: string[];
+  retention_days: number;
+  call_detail_retention_days: number;
+}
+
+export interface RunsFilter { outcome?: string; scope?: string; machine?: string }
+
+/** The run detail (GRPH-2216). `action` names what happened ("claimed", "claimed for review",
+ *  "signed off", "bounced"); `kind` is the coarse bucket, shown only when there is no action (GRPH-2232). */
+export interface RunTimelineEvent { ts: string; kind: "claim" | "review" | "bounce" | "merge"; action?: string; agent_id: string; item: string }
+export interface RunChild { id: string; item_id: string; vendor: string; model: string; wall_seconds: number | string; outcome: string }
+export interface LeftBehindCheck {
+  name: string;
+  state: "found" | "nothing" | "could_not_run";
+  found: string[];
+  /** "ran, found N" | "ran, found nothing" | "could not run: <why>" */
+  result: string;
+}
+export interface RunDetail {
+  run: RunRow;
+  timeline: { events: RunTimelineEvent[]; call_detail: string; note: string | null };
+  children: RunChild[];
+  left_behind: { checks: LeftBehindCheck[]; nothing_left_behind: boolean };
+  call_detail_retention_days: number;
 }

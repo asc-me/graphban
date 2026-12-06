@@ -922,3 +922,52 @@ def test_sabotage_a_branch_left_behind_refuses_the_same_name(repo, tmp_path, mon
     _real_cut_run(repo, tmp_path, "same")
     p2, _ = _real_cut_run(repo, tmp_path, "same")
     assert [r.outcome for r in p2["results"]] == ["harness_error"]
+
+
+# --- per-task posts carry the suite's planned count (GRPH-2250) ----------------------------
+
+def test_a_plan_with_planned_posts_it_and_a_whole_run_does_not(repo):
+    plan = R.build_plan([task(repo, "t1"), task(repo, "t2")], adapter="fake:m", model="m",
+                        suite_id="s", suite_version="1")
+    whole = FakeServer(["t1", "t2"], fail_open=True)
+    R.run_plan(plan, repo=repo, client=whole, open_scratch=lambda run: None, start=None,
+               cut=None, limits=SimpleNamespace(child_wall_clock=60.0))
+    assert "planned" not in whole.posted
+    plan.planned = 31
+    plan.tasks = plan.tasks[:1]
+    one = FakeServer(["t1"], fail_open=True)
+    R.run_plan(plan, repo=repo, client=one, open_scratch=lambda run: None, start=None,
+               cut=None, limits=SimpleNamespace(child_wall_clock=60.0))
+    assert one.posted["planned"] == 31
+    assert [o["task_id"] for o in one.posted["outcomes"]] == ["t1"]
+
+
+def test_bench_run_task_posts_the_suites_task_count_as_planned(tmp_path, monkeypatch):
+    """The drain runs `bench run --task X` once per task. Posting no `planned` made each a
+    one-task "full" baseline; the suite's count makes them one partial row (GRPH-2250 bounce)."""
+    from gbfleet import supervisor as sup
+    from gbfleet.bench import suite as suite_mod
+
+    full = R.template_suite()
+    two = tuple(t for t in full.tasks if t.id in ("build-slugify", "build-clamp"))
+    monkeypatch.setattr(R, "template_suite", lambda: suite_mod.Suite(full.id, full.version, two))
+    source = KeyedServer(["build-clamp"])
+
+    def tree_for(*a, **k):
+        raise RuntimeError("stop here")
+
+    monkeypatch.setenv(cli.API_KEY_ENV, "k")
+    monkeypatch.setattr(cli, "Graphban", lambda server, key, project_id=None, **kw:
+                        source if project_id == "p" else SimpleNamespace(api_key=key))
+    monkeypatch.setattr(cli, "read_preferences",
+                        lambda c: (None, SimpleNamespace(caps={}), "", {}, {}, None))
+    monkeypatch.setattr(cli, "resolve", lambda name, **k: SimpleNamespace(
+        adapter=object(), binary="/bin/claude", version="2.1.37"))
+    monkeypatch.setattr(cli, "checked_tuning", lambda adapter, tuning: None)
+    monkeypatch.setattr(sup, "_tree_for", tree_for)
+    plain = tmp_path / "not-a-repo"
+    plain.mkdir()
+    assert run_cli("--suite", "template", "--task", "build-clamp", "--adapter", "claude:sonnet",
+                   "--repo", str(plain), "--workspace", str(tmp_path / "ws")) == 1
+    assert source.posted["planned"] == 2
+    assert [o["task_id"] for o in source.posted["outcomes"]] == ["build-clamp"]

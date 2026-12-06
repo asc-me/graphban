@@ -55,7 +55,8 @@ def prd(db):
         body=("# Thorough\n\n## Scope\nOut of scope: hosted mode, migrations.\n\n"
               "## Failure modes\nOn timeout we retry once then surface the error.\n\n"
               "## Contracts\nJSON-RPC over POST /api/mcp with an X-API-Key header.\n\n"
-              "## Open decisions\nPricing is settled; nothing remains open.\n"),
+              "## Open decisions\nPricing is settled; nothing remains open.\n\n"
+              "## Acceptance\n- Contracts: the endpoint answers JSON-RPC.\n"),
     )
 
 

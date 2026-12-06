@@ -30,6 +30,7 @@ What this refuses to do, on purpose:
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import re
@@ -45,6 +46,9 @@ _SKIP_DIRS = frozenset({
     ".git", "node_modules", ".venv", "venv", "dist", "build", "target",
     "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", "site-packages",
     ".next", "coverage", "vendor", ".gbfleet", ".hg", ".svn",
+    # Test fixtures are other repos' shapes (a Go fixture's go.mod, a Maven fixture's
+    # pom.xml), never this repo's deployables or its unread configuration.
+    "fixtures", "__fixtures__", "testdata",
 })
 _MAX_BYTES = 1_000_000
 # bandit B104: hostnames to recognise in a URL, nothing binds to them.
@@ -396,9 +400,10 @@ def producer_version() -> str:
         return "0"
 
 
-def _read_table(path: Path) -> dict[str, list[dict]]:
+def _read_table(path: Path, text: str | None = None) -> dict[str, list[dict]]:
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        source = path.read_text(encoding="utf-8") if text is None else text
+        data = tomllib.loads(source)
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise MapError(f"{path.name} is not readable TOML ({exc.__class__.__name__})") from exc
     out: dict[str, list[dict]] = {"image": [], "sdk": [], "env": []}
@@ -414,11 +419,16 @@ def _read_table(path: Path) -> dict[str, list[dict]]:
     return out
 
 
+_OVERLAY = ".graphban/stack-sdks.toml"
+
+
 def load_table(repo: Path | None = None) -> dict[str, list[dict]]:
     """Shipped rows, with `.graphban/stack-sdks.toml` in front of them when present.
 
     Project rows are first so a package listed there wins over the shipped row.
     An empty shipped table is a broken package, not a repo that calls nothing.
+    Inside `build_record` the overlay is read at the mapped commit, like every
+    other file (GRPH-2176).
     """
     path = _shipped_path()
     if not path.is_file():
@@ -428,10 +438,19 @@ def load_table(repo: Path | None = None) -> dict[str, list[dict]]:
         raise MapError("known-SDK table shipped with no rows")
     if repo is None:
         return shipped
-    overlay = repo / ".graphban" / "stack-sdks.toml"
-    if not overlay.is_file():
-        return shipped
-    extra = _read_table(overlay)
+    overlay = repo / _OVERLAY
+    snapshot = _SNAPSHOT.get()
+    if snapshot is not None:
+        if not snapshot.has(_OVERLAY):
+            return shipped
+        text = snapshot.read(_OVERLAY)
+        if text is None:
+            raise MapError(f"{overlay.name} is not readable TOML (too large or not UTF-8)")
+        extra = _read_table(overlay, text)
+    else:
+        if not overlay.is_file():
+            return shipped
+        extra = _read_table(overlay)
     return {group: extra[group] + shipped[group] for group in shipped}
 
 
@@ -516,47 +535,133 @@ def _rel(path: Path, repo: Path) -> str:
     return "" if text == "." else text
 
 
-def _skipped(path: Path, repo: Path) -> bool:
-    try:
-        parts = path.resolve().relative_to(repo.resolve()).parts
-    except ValueError:
-        return True
-    return any(part in _SKIP_DIRS or part.endswith(".egg-info") for part in parts)
+class _Snapshot:
+    """The files of one commit, read from git's object store (GRPH-2176).
 
+    The record is stamped with a commit, so it reads that commit's tree: never the
+    working directory. An uncommitted edit to a compose file, Dockerfile or
+    manifest is not HEAD's topology, and an untracked file is in no commit. A walk
+    of the working directory also read ignored build output: six packed releases
+    under `dist-release/` each drew their `backend/` as a deployable of this repo.
 
-def _tracked(repo: Path) -> list[Path] | None:
-    """The files git tracks under `repo`, sorted, or None when git cannot say.
-
-    The record is stamped with HEAD, so it reads what HEAD's tree names. A walk of
-    the working directory also read ignored build output: six packed releases under
-    `dist-release/` each drew their `backend/` as a deployable of this repo.
+    Only regular blobs are listed. A symlink or a submodule is not a file of this
+    tree. Contents come through one `git cat-file --batch`, opened on first read.
     """
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(repo), "ls-files", "-z", "--cached"],
-            capture_output=True, timeout=60, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if proc.returncode != 0:
-        return None
-    names = sorted(n for n in proc.stdout.decode("utf-8", "replace").split("\0") if n)
-    return [repo / name for name in names]
+
+    def __init__(self, repo: Path, sha: str, entries: dict[str, tuple[str, int]]) -> None:
+        self.repo = repo
+        self.sha = sha
+        #: repo-relative POSIX path -> (blob id, size in bytes)
+        self.entries = entries
+        self._proc: subprocess.Popen[bytes] | None = None
+
+    @classmethod
+    def at(cls, repo: Path, sha: str) -> _Snapshot | None:
+        """The tree of `sha`, or None when git cannot list it."""
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo), "ls-tree", "-r", "-l", "-z", "--full-tree", sha],
+                capture_output=True, timeout=60, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode != 0:
+            return None
+        entries: dict[str, tuple[str, int]] = {}
+        for raw in proc.stdout.split(b"\0"):
+            if not raw or b"\t" not in raw:
+                continue
+            meta, name = raw.split(b"\t", 1)
+            parts = meta.split()
+            if len(parts) != 4 or parts[1] != b"blob" or parts[0] not in (b"100644", b"100755"):
+                continue
+            try:
+                size = int(parts[3])
+            except ValueError:
+                continue
+            entries[name.decode("utf-8", "replace")] = (parts[2].decode("ascii"), size)
+        return cls(repo, sha, entries)
+
+    def names(self) -> list[str]:
+        return sorted(self.entries)
+
+    def has(self, rel: str) -> bool:
+        return rel in self.entries
+
+    def read(self, rel: str) -> str | None:
+        """The UTF-8 text of `rel` at this commit, or None: absent, too large, or not text."""
+        entry = self.entries.get(rel)
+        if entry is None:
+            return None
+        oid, size = entry
+        if size > _MAX_BYTES:
+            return None
+        data = self._blob(oid)
+        if data is None:
+            return None
+        try:
+            return data.decode("utf-8")
+        except UnicodeError:
+            return None
+
+    def _blob(self, oid: str) -> bytes | None:
+        try:
+            if self._proc is None:
+                self._proc = subprocess.Popen(
+                    ["git", "-C", str(self.repo), "cat-file", "--batch"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            proc = self._proc
+            if proc.stdin is None or proc.stdout is None:
+                return None
+            proc.stdin.write(oid.encode("ascii") + b"\n")
+            proc.stdin.flush()
+            header = proc.stdout.readline().split()
+            if len(header) != 3 or header[1] != b"blob":
+                return None
+            size = int(header[2])
+            data = proc.stdout.read(size)
+            proc.stdout.read(1)  # the newline after each object
+            return data if len(data) == size else None
+        except (OSError, ValueError):
+            self.close()
+            return None
+
+    def close(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+            proc.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+
+
+#: The commit `build_record` is mapping; `_read_text` reads through it when set.
+_SNAPSHOT: contextvars.ContextVar[_Snapshot | None] = contextvars.ContextVar(
+    "stackmap_snapshot", default=None)
 
 
 def _iter_files(repo: Path):
     """Files under `repo`, pruning dependency and VCS directories.
 
-    Git's tracked files when it can list them (see `_tracked`), else a walk.
-    Both are sorted so two runs read in the same order when the filesystem does
-    not.
+    The mapped commit's files when a snapshot is active (see `_Snapshot`), else a
+    walk. Both are sorted so two runs read in the same order when the filesystem
+    does not.
     """
-    tracked = _tracked(repo)
-    if tracked is not None:
-        for path in tracked:
-            if _skipped(path, repo) or path.is_symlink() or not path.is_file():
+    snapshot = _SNAPSHOT.get()
+    if snapshot is not None:
+        for name in snapshot.names():
+            parts = name.split("/")
+            if any(part in _SKIP_DIRS or part.endswith(".egg-info") for part in parts):
                 continue
-            yield path
+            yield repo / name
         return
     for dirpath, dirnames, filenames in os.walk(repo):
         dirnames[:] = sorted(
@@ -585,12 +690,21 @@ def _is_dockerfile(path: Path) -> bool:
 
 def _is_manifest(path: Path) -> bool:
     name = path.name.lower()
-    if name in ("package.json", "pyproject.toml", "go.mod", "cargo.toml", "gemfile"):
+    if name in ("package.json", "pyproject.toml", "go.mod", "cargo.toml", "gemfile",
+                "composer.json"):
         return True
     return name.startswith("requirements") and name.endswith(".txt")
 
 
 def _read_text(path: Path) -> str | None:
+    """The file's text: at the mapped commit inside `build_record`, else from disk."""
+    snapshot = _SNAPSHOT.get()
+    if snapshot is not None:
+        try:
+            rel = path.relative_to(snapshot.repo).as_posix()
+        except ValueError:
+            rel = _rel(path, snapshot.repo)
+        return snapshot.read(rel)
     try:
         if path.stat().st_size > _MAX_BYTES:
             return None
@@ -621,6 +735,10 @@ def packages_in(path: Path, text: str) -> list[tuple[str, int]]:
         return _packages_gomod(text)
     if name == "gemfile":
         return _packages_gemfile(text)
+    if name == "composer.json":
+        return _packages_composer(text)
+    if name.endswith(_DOTNET_PROJECTS):
+        return _dotnet_refs(text, "PackageReference")
     if name.startswith("requirements") and name.endswith(".txt"):
         return _packages_requirements(text)
     return []
@@ -636,6 +754,24 @@ def _packages_requirements(text: str) -> list[tuple[str, int]]:
         if pkg:
             out.append((pkg, lineno))
     return out
+
+
+def _packages_composer(text: str) -> list[tuple[str, int]]:
+    """Composer `require` / `require-dev` package names; `php` and `ext-*` are not packages."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    names: list[str] = []
+    for key in ("require", "require-dev"):
+        block = data.get(key)
+        if isinstance(block, dict):
+            names.extend(str(n) for n in block
+                         if str(n).lower() != "php"
+                         and not str(n).lower().startswith(("ext-", "lib-")))
+    return [(name, _line_of(text, name)) for name in names]
 
 
 def _packages_json(text: str) -> list[tuple[str, int]]:
@@ -786,8 +922,288 @@ def _vendor_from_env(name: str) -> tuple[str, str]:
 
 
 def _is_named_manifest(path: Path) -> bool:
-    """package.json and Cargo.toml are components even when no dependency is known."""
-    return path.name.lower() in ("package.json", "cargo.toml")
+    """A package manifest is a component even when no dependency is known (GRPH-2178).
+
+    package.json and Cargo.toml always are. pyproject.toml is when it names a package
+    (`[project]` or `[tool.poetry]` name) — a tool-config-only pyproject is not a package —
+    and go.mod is when it declares a `module`. Neither needs a compose file or a Dockerfile.
+    """
+    name = path.name.lower()
+    if name in ("package.json", "cargo.toml") or name.endswith(_DOTNET_PROJECTS):
+        return True
+    if name in ("pyproject.toml", "go.mod", "composer.json", "pom.xml"):
+        text = _read_text(path)
+        return text is not None and _manifest_name(path, text) is not None
+    return False
+
+
+#: .NET project files. Each is a component named by its file name (`Acme.Lib.csproj` is
+#: `Acme.Lib`), the name MSBuild gives the assembly and the package when nothing overrides it.
+_DOTNET_PROJECTS = (".csproj", ".fsproj", ".vbproj")
+_SLN_PROJECT = re.compile(r'^Project\("\{[^}]*\}"\)\s*=\s*"[^"]*"\s*,\s*"([^"]+)"', re.MULTILINE)
+_MSBUILD_REF = re.compile(
+    r"<(PackageReference|ProjectReference)\b[^>]*?\bInclude\s*=\s*\"([^\"]+)\"", re.IGNORECASE)
+
+
+def _dotnet_project_dir(include: str) -> str:
+    """The directory of a project path MSBuild wrote with `\\` separators."""
+    return include.strip().replace("\\", "/").rsplit("/", 1)[0] if "/" in include.replace(
+        "\\", "/") else "."
+
+
+def _dotnet_refs(text: str, tag: str) -> list[tuple[str, int]]:
+    out = []
+    for match in _MSBUILD_REF.finditer(text):
+        if match.group(1).lower() == tag.lower():
+            out.append((match.group(2), text.count("\n", 0, match.start()) + 1))
+    return out
+
+
+def _declare_sln(builder: _Builder, path: Path) -> None:
+    """Each project a .sln lists is a component, named by its project file."""
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    for match in _SLN_PROJECT.finditer(text):
+        target = match.group(1).replace("\\", "/")
+        if not target.lower().endswith(_DOTNET_PROJECTS):
+            continue
+        directory = _inside(builder.repo, path, _dotnet_project_dir(target))
+        if directory is None:
+            continue
+        if directory not in builder.by_dir:
+            name = target.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+            line = text.count("\n", 0, match.start()) + 1
+            builder.add_component(name, directory, name, _provenance(
+                _rel(path, builder.repo), "manifest", line))
+        builder.produced.add(_rel(path, builder.repo))
+
+
+def _gowork_uses(text: str) -> list[tuple[str, int]]:
+    """`(directory, line)` for each `use` directive of a go.work, single or block form."""
+    out: list[tuple[str, int]] = []
+    in_block = False
+    for number, raw in enumerate(text.splitlines(), start=1):
+        line = raw.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if in_block:
+            if line == ")":
+                in_block = False
+                continue
+            target = line
+        elif line.startswith("use") and line[3:].strip() == "(":
+            in_block = True
+            continue
+        elif line.startswith("use") and line[3:4] in (" ", "\t"):
+            target = line[3:].strip()
+        else:
+            continue
+        target = target.strip().strip('"').strip("`").strip()
+        if target:
+            out.append((target, number))
+    return out
+
+
+def _declare_gowork(builder: _Builder, path: Path) -> None:
+    """Each module a go.work lists is a component, named by its go.mod module path."""
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    # A listed module whose go.mod already declared it (a named manifest) is still this
+    # file's doing on the map: go.work produced something whenever a `use` lands on a
+    # component, so coverage does not report a read workspace as producing nothing.
+    for target, _line in _gowork_uses(text):
+        directory = _inside(builder.repo, path, target)
+        if directory is None:
+            continue
+        if directory not in builder.by_dir:
+            gomod = builder.repo / directory / "go.mod" if directory else builder.repo / "go.mod"
+            mod_text = _read_text(gomod)
+            name = _gomod_module(mod_text) if mod_text is not None else None
+            if name:
+                builder.add_component(name, directory, name, _provenance(
+                    _rel(gomod, builder.repo), "manifest", _line_of(mod_text, name)))
+        if directory in builder.by_dir:
+            builder.produced.add(_rel(path, builder.repo))
+
+
+def _uv_workspace(text: str) -> tuple[list[str], list[str]] | None:
+    """`(members, excludes)` globs of a pyproject's `[tool.uv.workspace]`, None when absent."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return None
+    tool = data.get("tool") if isinstance(data, dict) else None
+    uv = tool.get("uv") if isinstance(tool, dict) else None
+    ws = uv.get("workspace") if isinstance(uv, dict) else None
+    if not isinstance(ws, dict):
+        return None
+
+    def strings(key: str) -> list[str]:
+        value = ws.get(key)
+        return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+    return strings("members"), strings("exclude")
+
+
+def _declare_uv_workspace(builder: _Builder, path: Path) -> set[str]:
+    """Each member of a uv workspace is a component, named by its pyproject `name`.
+
+    Runs before the generic manifest pass, so membership decides the map: a member
+    cites the `uv.workspace` rule, and the directories `exclude` names are returned
+    so that pass does not declare them. A pyproject under the root that the globs
+    neither include nor exclude is a standalone project and stays a plain manifest.
+    """
+    text = _read_text(path)
+    if text is None:
+        return set()
+    spec = _uv_workspace(text)
+    if spec is None:
+        return set()
+    members, excludes = spec
+    root = path.parent
+    file = _rel(path, builder.repo)
+
+    def expand(patterns: list[str]) -> set[Path]:
+        found: set[Path] = set()
+        for pattern in patterns:
+            if not pattern or pattern.startswith("/") or ".." in Path(pattern).parts:
+                continue
+            found.update(p for p in root.glob(pattern) if p.is_dir())
+        return found
+
+    skipped = expand(excludes)
+    excluded: set[str] = set()
+    for folder in skipped:
+        directory = _inside(builder.repo, path, _rel(folder, root))
+        if directory is not None and directory != _rel(root, builder.repo):
+            excluded.add(directory)
+    # The workspace file is read for its membership either way: a workspace whose
+    # every member is excluded still told the map what to leave out.
+    if excluded:
+        builder.produced.add(file)
+    for member in sorted(expand(members) - skipped):
+        directory = _inside(builder.repo, path, _rel(member, root))
+        if directory is None:
+            continue
+        manifest = member / "pyproject.toml"
+        mod_text = _read_text(manifest)
+        name = _manifest_name(manifest, mod_text) if mod_text is not None else None
+        if name is None:
+            # uv refuses a member with no named pyproject; nothing here to name it by.
+            continue
+        comp = builder.add_component(name, directory, name, _provenance(
+            _rel(manifest, builder.repo), "uv.workspace", _line_of(mod_text, name)))
+        builder.by_package.setdefault(name, comp)
+        builder.produced.add(_rel(manifest, builder.repo))
+        builder.produced.add(file)
+    return excluded
+
+
+# Blocks whose <artifactId> / <packaging> are not the project's own: the parent, every
+# dependency, plugin and repository. Dropped before the project's own fields are read.
+_POM_FOREIGN = re.compile(
+    r"<(parent|dependencies|dependencyManagement|build|profiles|reporting|repositories"
+    r"|pluginRepositories|distributionManagement)\b[^>]*>.*?</\1>", re.S)
+_POM_COMMENT = re.compile(r"<!--.*?-->", re.S)
+_POM_ARTIFACT = re.compile(r"<artifactId>\s*([^<\s][^<]*?)\s*</artifactId>")
+_POM_PACKAGING = re.compile(r"<packaging>\s*([^<\s][^<]*?)\s*</packaging>")
+_POM_MODULES = re.compile(r"<modules>(.*?)</modules>", re.S)
+_POM_MODULE = re.compile(r"<module>\s*([^<\s][^<]*?)\s*</module>")
+
+
+def _pom_fields(text: str) -> tuple[str | None, str, list[tuple[str, int]]]:
+    """`(artifactId, packaging, modules)` of a pom.xml, read as text, never built.
+
+    The artifactId is the project's own (not its parent's or a dependency's); packaging
+    defaults to `jar`; each module is `(directory, line)`.
+    """
+    own = _POM_FOREIGN.sub("", _POM_COMMENT.sub("", text))
+    artifact = _POM_ARTIFACT.search(own)
+    packaging = _POM_PACKAGING.search(own)
+    modules: list[tuple[str, int]] = []
+    block = _POM_MODULES.search(own)
+    if block:
+        for found in _POM_MODULE.findall(block.group(1)):
+            modules.append((found, _line_of(text, found)))
+    return (artifact.group(1) if artifact else None,
+            packaging.group(1) if packaging else "jar", modules)
+
+
+_GRADLE_BUILD = ("build.gradle", "build.gradle.kts")
+_GRADLE_SETTINGS = ("settings.gradle", "settings.gradle.kts")
+_GRADLE_ROOT_NAME = re.compile(r"rootProject\.name\s*=\s*[\"']([^\"']+)[\"']")
+_GRADLE_INCLUDE = re.compile(r"\binclude(?![A-Za-z])\s*\(?([^\n]*(?:,\s*\n[^\n]*)*)")
+_GRADLE_QUOTED = re.compile(r"[\"']([^\"']+)[\"']")
+
+
+def _gradle_settings(text: str) -> tuple[str | None, list[tuple[str, int]]]:
+    """`(rootProject.name, [(project path, line)])` of a settings.gradle[.kts]."""
+    code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+    root = _GRADLE_ROOT_NAME.search(code)
+    projects: list[tuple[str, int]] = []
+    for match in _GRADLE_INCLUDE.finditer(code):
+        line = code.count("\n", 0, match.start()) + 1
+        for quoted in _GRADLE_QUOTED.findall(match.group(1)):
+            projects.append((quoted, line))
+    return (root.group(1) if root else None), projects
+
+
+def _declare_pom_modules(builder: _Builder, path: Path) -> None:
+    """Each `<module>` of a pom.xml that has no pom of its own is still a component."""
+    text = _read_text(path)
+    if text is None:
+        return
+    for module, line in _pom_fields(text)[2]:
+        directory = _inside(builder.repo, path, module)
+        if directory is None or directory in builder.by_dir:
+            continue
+        child = builder.repo / directory / "pom.xml"
+        if _read_text(child) is not None and _pom_fields(_read_text(child) or "")[0]:
+            continue  # its own pom names it
+        name = module.rstrip("/").rsplit("/", 1)[-1]
+        builder.add_component(name, directory, name, _provenance(
+            _rel(path, builder.repo), "manifest.module", line))
+
+
+def _declare_gradle_settings(builder: _Builder, path: Path) -> None:
+    """The root project and every `include`d project of a settings file are components."""
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    file = _rel(path, builder.repo)
+    base = _rel(path.parent, builder.repo)
+    root, projects = _gradle_settings(text)
+    fallback = base.rsplit("/", 1)[-1] if base else (builder.repo.name or ".")
+    builder.add_component(root or fallback, base, root or fallback, _provenance(
+        file, "manifest", _line_of(text, root) if root else 1))
+    for project, line in projects:
+        segments = [seg for seg in project.split(":") if seg]
+        if not segments:
+            continue
+        directory = _inside(builder.repo, path, "/".join(segments))
+        if directory is None:
+            continue
+        builder.add_component(segments[-1], directory, segments[-1], _provenance(
+            file, "manifest.include", line))
+    builder.produced.add(file)
+
+
+def _declare_gradle_build(builder: _Builder, path: Path) -> None:
+    """A build.gradle[.kts] makes its directory a component, named by the directory."""
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    file = _rel(path, builder.repo)
+    directory = _rel(path.parent, builder.repo)
+    fallback = directory.rsplit("/", 1)[-1] if directory else (builder.repo.name or ".")
+    builder.add_component(fallback, directory, fallback, _provenance(file, "manifest", 1))
+    builder.produced.add(file)
 
 
 def _is_deploy(path: Path) -> bool:
@@ -798,32 +1214,28 @@ def _is_deploy(path: Path) -> bool:
 #: parser for. Each is reported as `unread` in the coverage, never silently skipped: a map
 #: built beside an unread pom.xml is a partial map, and the record has to say so (GRPH-2171).
 _UNSUPPORTED_NAMES = {
-    "pom.xml": "Maven manifest: not parsed",
-    "build.gradle": "Gradle build file: not parsed",
-    "build.gradle.kts": "Gradle build file: not parsed",
-    "settings.gradle": "Gradle build file: not parsed",
-    "settings.gradle.kts": "Gradle build file: not parsed",
-    "composer.json": "Composer manifest: not parsed",
+    "pom.xml": "Maven manifest: no artifactId of its own",
     "setup.py": "setup.py: not parsed",
     "setup.cfg": "setup.cfg: not parsed",
     "pipfile": "Pipfile: not parsed",
-    "chart.yaml": "Helm chart: not parsed",
-    "procfile": "Procfile: not parsed",
-    "serverless.yml": "Serverless Framework config: not parsed",
-    "serverless.yaml": "Serverless Framework config: not parsed",
     "app.yaml": "App Engine config: not parsed",
     "mix.exs": "Mix manifest: not parsed",
     "build.sbt": "sbt build file: not parsed",
 }
 _UNSUPPORTED_SUFFIXES = {
-    ".csproj": ".NET project file: not parsed",
-    ".fsproj": ".NET project file: not parsed",
-    ".vbproj": ".NET project file: not parsed",
-    ".tf": "Terraform: not parsed",
     ".tf.json": "Terraform: not parsed",
 }
 _K8S_KIND = re.compile(r"^kind:\s*[A-Za-z]", re.MULTILINE)
 _K8S_API = re.compile(r"^apiVersion:\s*\S", re.MULTILINE)
+
+
+def _is_env_example(path: Path) -> bool:
+    """`.env.example` and its variants: `.env.staging.example`, `.env.example.local`."""
+    name = path.name
+    if name == ".env.example":
+        return True
+    return name.startswith(".env.") and (
+        name.endswith(".example") or ".example." in name)
 
 
 def _unsupported_reason(path: Path) -> str | None:
@@ -839,23 +1251,37 @@ def _unsupported_reason(path: Path) -> str | None:
     for suffix, reason in _UNSUPPORTED_SUFFIXES.items():
         if name.endswith(suffix):
             return reason
-    if path.name.startswith(".env.") and path.name != ".env.example":
-        return "env template: only .env.example is read"
-    if name.endswith((".yml", ".yaml")):
-        text = _read_text(path)
-        if text is not None and _K8S_KIND.search(text) and _K8S_API.search(text):
-            return "Kubernetes manifest: not parsed"
+    if path.name.startswith(".env.") and not _is_env_example(path):
+        return "env template: only .env.example and its variants are read"
     return None
 
 
 def _manifest_name(path: Path, text: str) -> str | None:
     name = path.name.lower()
+    if name.endswith(_DOTNET_PROJECTS):
+        return path.name.rsplit(".", 1)[0] or None
     try:
-        if name == "package.json":
+        if name == "go.mod":
+            return _gomod_module(text)
+        if name == "pyproject.toml":
+            data = tomllib.loads(text)
+            if not isinstance(data, dict):
+                return None
+            tool = data.get("tool")
+            poetry = tool.get("poetry") if isinstance(tool, dict) else None
+            for block in (data.get("project"), poetry):
+                if isinstance(block, dict) and isinstance(block.get("name"), str):
+                    got = block["name"].strip()
+                    if got:
+                        return got
+            return None
+        if name in ("package.json", "composer.json"):
             data = json.loads(text)
             if isinstance(data, dict) and isinstance(data.get("name"), str):
                 got = data["name"].strip()
                 return got or None
+        if name == "pom.xml":
+            return _pom_fields(text)[0]
         if name == "cargo.toml":
             data = tomllib.loads(text)
             if isinstance(data, dict):
@@ -875,6 +1301,16 @@ def _manifest_name(path: Path, text: str) -> str | None:
     return None
 
 
+def _gomod_module(text: str) -> str | None:
+    """The module path a go.mod declares, or None."""
+    for raw in text.splitlines():
+        line = raw.split("//", 1)[0].strip()
+        if line.startswith("module") and line[6:7] in (" ", "\t"):
+            got = line[6:].strip().strip('"').strip("`").strip()
+            return got or None
+    return None
+
+
 def _internal_deps(path: Path, text: str) -> list[tuple[str, str, str, int]]:
     """`(dependency, kind, target, line)` for `file:` / path and workspace links.
 
@@ -887,6 +1323,10 @@ def _internal_deps(path: Path, text: str) -> list[tuple[str, str, str, int]]:
         return _json_internal(text)
     if name == "cargo.toml":
         return _cargo_internal(text)
+    if name.endswith(_DOTNET_PROJECTS):
+        return [(inc.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0], "file",
+                 _dotnet_project_dir(inc), line)
+                for inc, line in _dotnet_refs(text, "ProjectReference")]
     return []
 
 
@@ -1766,7 +2206,7 @@ def _walk_env_template(builder: _Builder, path: Path) -> None:
 
 
 def _declare_manifest_component(builder: _Builder, path: Path) -> None:
-    """Every package.json and Cargo.toml is a component, named from its manifest."""
+    """Every named package manifest is a component, named from its manifest."""
     text = _read_text(path)
     if text is None:
         builder.skip_unreadable(path)
@@ -1826,6 +2266,275 @@ def _walk_deploy(builder: _Builder, path: Path) -> None:
     builder.add_edge(comp, target, "https", label, prov)
 
 
+def _is_k8s_manifest(path: Path) -> bool:
+    """A YAML file with `apiVersion` and `kind` that is not an unrendered Helm template."""
+    if not path.name.lower().endswith((".yml", ".yaml")) or path.name.lower() == "chart.yaml":
+        return False
+    text = _read_text(path)
+    return (text is not None and "{{" not in text
+            and bool(_K8S_KIND.search(text)) and bool(_K8S_API.search(text)))
+
+
+def _yaml_documents(text: str) -> list[Marked]:
+    """One parsed value per `---` document. Other documents are blanked, not removed, so
+    every line number is the line in the file."""
+    lines = text.splitlines()
+    bounds = [i for i, raw in enumerate(lines) if raw.rstrip() == "---"]
+    edges = [-1, *bounds, len(lines)]
+    out = []
+    for start, end in zip(edges, edges[1:]):
+        kept = [raw if start < i < end else "" for i, raw in enumerate(lines)]
+        out.append(parse_yaml_subset("\n".join(kept)))
+    return out
+
+
+def _field(node: Marked | None, *path: str) -> Marked | None:
+    for key in path:
+        if node is None or not isinstance(node.value, dict):
+            return None
+        node = node.value.get(key)
+        if not isinstance(node, Marked):
+            return None
+    return node
+
+
+def _text_of(node: Marked | None) -> tuple[str, int] | None:
+    if node is not None and isinstance(node.value, str) and node.value.strip():
+        return node.value.strip(), node.line
+    return None
+
+
+def _backend_services(node: Marked | None) -> list[tuple[str, int]]:
+    """Every `service: {name: x}` (or `serviceName: x`) an Ingress spec names."""
+    found: list[tuple[str, int]] = []
+    if node is None:
+        return found
+    if isinstance(node.value, dict):
+        for key, child in node.value.items():
+            if not isinstance(child, Marked):
+                continue
+            if key == "service":
+                name = _text_of(_field(child, "name"))
+                if name:
+                    found.append(name)
+            elif key == "serviceName":
+                name = _text_of(child)
+                if name:
+                    found.append(name)
+            found.extend(_backend_services(child))
+    elif isinstance(node.value, list):
+        for item in node.value:
+            found.extend(_backend_services(item))
+    return found
+
+
+def _container_images(node: Marked | None) -> list[tuple[str, int]]:
+    found: list[tuple[str, int]] = []
+    if node is None:
+        return found
+    if isinstance(node.value, dict):
+        for key, child in node.value.items():
+            if not isinstance(child, Marked):
+                continue
+            if key == "image":
+                image = _text_of(child)
+                if image:
+                    found.append(image)
+            else:
+                found.extend(_container_images(child))
+    elif isinstance(node.value, list):
+        for item in node.value:
+            found.extend(_container_images(item))
+    return found
+
+
+_K8S_KINDS = ("Deployment", "Service", "Ingress")
+
+
+def _walk_k8s(builder: _Builder, path: Path) -> None:
+    """Deployment, Service and Ingress objects are infra nodes citing their file and line.
+
+    An Ingress points at the Services it routes to; a Deployment points at what its
+    container images are. Nothing is rendered or applied.
+    """
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    file = _rel(path, builder.repo)
+    pending: list[tuple[str, str, int, Marked]] = []
+    for doc in _yaml_documents(text):
+        kind = _text_of(_field(doc, "kind"))
+        name = _text_of(_field(doc, "metadata", "name"))
+        if kind is None or name is None or kind[0] not in _K8S_KINDS:
+            continue
+        pending.append((kind[0], name[0], kind[1], doc))
+    for kind, name, line, _doc in pending:
+        builder.add_infra(f"{kind.lower()}-{name}", name, kind.lower(),
+                          _provenance(file, f"k8s.{kind.lower()}", line))
+    for kind, name, line, doc in pending:
+        src = f"{kind.lower()}-{name}"
+        if kind == "Ingress":
+            for service, sline in _backend_services(_field(doc, "spec")):
+                dst = f"service-{service}"
+                if dst in builder.infra:
+                    builder.add_edge(src, dst, "http", service,
+                                     _provenance(file, "k8s.ingress", sline))
+        elif kind == "Deployment":
+            for image, iline in _container_images(_field(doc, "spec")):
+                row = match_image(image, builder.table["image"])
+                if row is not None:
+                    prov = _provenance(file, "k8s.image", iline)
+                    target = builder.ensure_row_node(row, prov)
+                    builder.add_edge(src, target, str(row.get("protocol") or "tcp"),
+                                     str(row.get("label") or ""), prov)
+
+
+def _walk_helm(builder: _Builder, path: Path) -> None:
+    """A chart is a component named by Chart.yaml; its default values.yaml image is read.
+
+    Templates are never rendered: only `name` and the values file's `image.repository`
+    (or a plain `image:` string) are read.
+    """
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    file = _rel(path, builder.repo)
+    directory = _rel(path.parent, builder.repo)
+    name = _text_of(_field(parse_yaml_subset(text), "name"))
+    if name is None:
+        builder.warnings.append(f"skipped {file}: no chart name")
+        return
+    comp = builder.by_dir.get(directory)
+    if comp is None:
+        comp = builder.add_component(
+            name[0], directory, name[0], _provenance(file, "helm.chart", name[1]))
+    builder.produced.add(file)
+    values_path = path.parent / "values.yaml"
+    values = _read_text(values_path)
+    if values is None:
+        return
+    vfile = _rel(values_path, builder.repo)
+    if vfile not in builder.files_read:
+        builder.files_read.append(vfile)
+    builder.produced.add(vfile)
+    root = parse_yaml_subset(values)
+    image = _field(root, "image")
+    ref = _text_of(image) or _text_of(_field(image, "repository"))
+    if ref is None:
+        return
+    row = match_image(ref[0], builder.table["image"])
+    if row is not None:
+        prov = _provenance(vfile, "helm.values.image", ref[1])
+        target = builder.ensure_row_node(row, prov)
+        builder.add_edge(comp, target, str(row.get("protocol") or "tcp"),
+                         str(row.get("label") or ""), prov)
+
+
+_TF_RESOURCE = re.compile(r'^[ \t]*resource\s+"([A-Za-z0-9_]+)"\s+"([^"]+)"', re.MULTILINE)
+_TF_KINDS = {
+    "database": (
+        "aws_db_instance", "aws_rds_cluster", "aws_dynamodb_table", "aws_elasticache_cluster",
+        "aws_elasticache_replication_group", "google_sql_database_instance",
+        "google_spanner_instance", "google_bigtable_instance", "google_redis_instance",
+        "azurerm_postgresql_server", "azurerm_postgresql_flexible_server",
+        "azurerm_mysql_flexible_server", "azurerm_mssql_database", "azurerm_cosmosdb_account",
+        "azurerm_redis_cache",
+    ),
+    "queue": (
+        "aws_sqs_queue", "aws_sns_topic", "aws_kinesis_stream", "aws_mq_broker",
+        "google_pubsub_topic", "azurerm_servicebus_queue", "azurerm_servicebus_topic",
+        "azurerm_eventhub",
+    ),
+    "bucket": (
+        "aws_s3_bucket", "google_storage_bucket", "azurerm_storage_container",
+        "azurerm_storage_account",
+    ),
+}
+_TF_TYPE_KIND = {rtype: kind for kind, types in _TF_KINDS.items() for rtype in types}
+
+
+def _walk_terraform(builder: _Builder, path: Path) -> None:
+    """Databases, queues and buckets a `.tf` file declares are infra nodes citing the line.
+
+    The directory holding them is a component. The file is read, never planned or applied;
+    resource types outside the table are not nodes.
+    """
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    file = _rel(path, builder.repo)
+    directory = _rel(path.parent, builder.repo)
+    found = []
+    for match in _TF_RESOURCE.finditer(text):
+        kind = _TF_TYPE_KIND.get(match.group(1))
+        if kind is not None:
+            found.append((match.group(1), match.group(2), kind,
+                          text.count("\n", 0, match.start()) + 1))
+    if not found:
+        return
+    if directory not in builder.by_dir:
+        label = directory.rsplit("/", 1)[-1] if directory not in ("", ".") else builder.repo.name
+        builder.add_component(
+            label, directory, label, _provenance(file, "terraform.module", found[0][3]))
+    builder.produced.add(file)
+    for rtype, name, kind, line in found:
+        builder.add_infra(f"{rtype}-{name}", name, kind,
+                          _provenance(file, f"terraform.{rtype}", line))
+
+
+def _add_unit(builder: _Builder, id_: str, directory: str, label: str, prov: dict) -> str:
+    """A component that shares its directory with siblings (one Procfile, many processes)."""
+    if id_ in builder._ids():
+        id_ = builder._fresh(id_)
+    builder.components[id_] = {"id": id_, "dir": directory, "label": label, "provenance": prov}
+    builder._produced(prov)
+    return id_
+
+
+_PROCFILE_LINE = re.compile(r"^([A-Za-z0-9_-]+):\s+\S")
+
+
+def _walk_procfile(builder: _Builder, path: Path) -> None:
+    """Each process type in a Procfile is a component citing its line."""
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    file = _rel(path, builder.repo)
+    directory = _rel(path.parent, builder.repo)
+    for number, raw in enumerate(text.splitlines(), 1):
+        match = _PROCFILE_LINE.match(raw)
+        if match:
+            _add_unit(builder, match.group(1), directory, match.group(1),
+                      _provenance(file, "procfile.process", number))
+    builder.produced.add(file)
+
+
+def _walk_serverless(builder: _Builder, path: Path) -> None:
+    """Each function in serverless.yml is a component; the provider is an infra node."""
+    text = _read_text(path)
+    if text is None:
+        builder.skip_unreadable(path)
+        return
+    file = _rel(path, builder.repo)
+    directory = _rel(path.parent, builder.repo)
+    root = parse_yaml_subset(text)
+    provider = _text_of(_field(root, "provider", "name"))
+    if provider is not None:
+        builder.add_infra(f"provider-{provider[0]}", provider[0], "platform",
+                          _provenance(file, "serverless.provider", provider[1]))
+    functions = _field(root, "functions")
+    if functions is not None and isinstance(functions.value, dict):
+        for name, node in functions.value.items():
+            if isinstance(node, Marked):
+                _add_unit(builder, name, directory, name,
+                          _provenance(file, "serverless.function", node.line))
+    builder.produced.add(file)
+
+
 def _sha(repo: Path) -> str:
     try:
         proc = subprocess.run(
@@ -1880,6 +2589,8 @@ _EXAMPLE_HOSTS = re.compile(
 _TEST_PATH = re.compile(
     r"(?:^|/)(?:tests?|__tests__|spec|e2e|fixtures?|testdata)/"
     r"|(?:^|/)test_[^/]*$|_test\.(?:py|go|rb)$|\.(?:test|spec)\.[cm]?[jt]sx?$")
+#: Directories that hold tests and their fixtures: nothing under them is mapped.
+_TEST_DIR = re.compile(r"(?:^|/)(?:tests?|__tests__|e2e|fixtures?|testdata)/")
 _SOURCE_COMMENT = re.compile(r"^\s*(?:#|//|/\*|\*)")
 RAW_HTTP_RULE = "source.http-call"
 RAW_HTTP_LABEL = "HTTP call"
@@ -1953,77 +2664,154 @@ def build_record(start: Path, *, project_id: str = "") -> tuple[dict, list[str],
     stderr. Source files are not in the read count.
     """
     repo = find_root(start)
-    # HEAD first: the files read are HEAD's tracked files, so a repo with no commit
-    # has nothing to map for a reason worth naming.
+    # HEAD first: the files read are HEAD's blobs, so a repo with no commit has
+    # nothing to map for a reason worth naming.
     sha = _sha(repo)
-    table = load_table(repo)
-    builder = _Builder(repo, project_id.strip(), table)
-    files = sorted(_iter_files(repo), key=lambda path: _rel(path, repo))
-    compose: list[Path] = []
-    dockerfiles: list[Path] = []
-    named: list[Path] = []
-    manifests: list[Path] = []
-    templates: list[Path] = []
-    deploys: list[Path] = []
-    sources: list[Path] = []
-    for path in files:
-        rel = _rel(path, repo)
-        if _is_source(path, rel):
-            sources.append(path)
-        if _is_compose(path):
-            builder.files_read.append(rel)
-            compose.append(path)
-        elif _is_dockerfile(path):
-            builder.files_read.append(rel)
-            dockerfiles.append(path)
-        elif _is_named_manifest(path):
-            builder.files_read.append(rel)
-            named.append(path)
-            manifests.append(path)
-        elif _is_manifest(path):
-            builder.files_read.append(rel)
-            manifests.append(path)
-        elif path.name == ".env.example":
-            builder.files_read.append(rel)
-            templates.append(path)
-        elif _is_deploy(path):
-            builder.files_read.append(rel)
-            deploys.append(path)
-        else:
-            reason = _unsupported_reason(path)
-            if reason is not None:
-                builder.unread[rel] = reason
-    # Compose first, so a service keeps the id it was given. Named manifests
-    # next, so a Dockerfile in that directory attaches to the package instead
-    # of naming the directory and blocking the manifest. A Dockerfile with no
-    # package still becomes its own component.
-    for path in compose:
-        _walk_compose(builder, path)
-    for path in named:
-        _declare_manifest_component(builder, path)
-    for path in dockerfiles:
-        _walk_dockerfile(builder, path)
-    for path in manifests:
-        _walk_manifest(builder, path)
-    for path in named:
-        _walk_internal(builder, path)
-    for path in templates:
-        _note_template(builder, path)
-    for path in templates:
-        _walk_env_template(builder, path)
-    for path in deploys:
-        _walk_deploy(builder, path)
-    # LAST, and against a snapshot: a host any parser rule already drew stays as it drew
-    # it (GRPH-1464). Hosts this pass opens are not in the snapshot, so two files calling
-    # one new host are one node with two provenances, the same as the parser's edges.
-    mapped = builder._ids()
-    builder.sources_scanned = len(sources)
-    for path in sources:
-        builder.raw_http_edges += _walk_source(builder, path, mapped)
-    if not (builder.components or builder.infra or builder.external or builder.unresolved):
-        raise MapError(
-            "nothing to map: no compose service, Dockerfile, package, or known dependency")
-    return builder.finish(sha), builder.warnings, builder.coverage_line()
+    snapshot = _Snapshot.at(repo, sha)
+    if snapshot is None:
+        raise MapError(f"could not list the files of {sha[:12]}")
+    token = _SNAPSHOT.set(snapshot)
+    try:
+        table = load_table(repo)
+        builder = _Builder(repo, project_id.strip(), table)
+        files = sorted(_iter_files(repo), key=lambda path: _rel(path, repo))
+        compose: list[Path] = []
+        dockerfiles: list[Path] = []
+        named: list[Path] = []
+        manifests: list[Path] = []
+        goworks: list[Path] = []
+        gradle_settings: list[Path] = []
+        gradle_builds: list[Path] = []
+        slns: list[Path] = []
+        templates: list[Path] = []
+        deploys: list[Path] = []
+        charts: list[Path] = []
+        k8s: list[Path] = []
+        tfs: list[Path] = []
+        procfiles: list[Path] = []
+        serverless: list[Path] = []
+        sources: list[Path] = []
+        for path in files:
+            rel = _rel(path, repo)
+            if _is_source(path, rel):
+                sources.append(path)
+            if _TEST_DIR.search(rel):
+                # A test fixture's package.json, Dockerfile or pom.xml is a repo shaped
+                # like a project for a test to read, not a deployable of this one.
+                continue
+            if _is_compose(path):
+                builder.files_read.append(rel)
+                compose.append(path)
+            elif _is_dockerfile(path):
+                builder.files_read.append(rel)
+                dockerfiles.append(path)
+            elif _is_named_manifest(path):
+                builder.files_read.append(rel)
+                named.append(path)
+                manifests.append(path)
+            elif _is_manifest(path):
+                builder.files_read.append(rel)
+                manifests.append(path)
+            elif path.name.lower().endswith(".sln"):
+                builder.files_read.append(rel)
+                slns.append(path)
+            elif path.name.lower() == "go.work":
+                builder.files_read.append(rel)
+                goworks.append(path)
+            elif path.name.lower() in _GRADLE_SETTINGS:
+                builder.files_read.append(rel)
+                gradle_settings.append(path)
+            elif path.name.lower() in _GRADLE_BUILD:
+                builder.files_read.append(rel)
+                gradle_builds.append(path)
+            elif _is_env_example(path):
+                builder.files_read.append(rel)
+                templates.append(path)
+            elif _is_deploy(path):
+                builder.files_read.append(rel)
+                deploys.append(path)
+            elif path.name.lower() == "chart.yaml":
+                builder.files_read.append(rel)
+                charts.append(path)
+            elif path.name.lower() == "procfile":
+                builder.files_read.append(rel)
+                procfiles.append(path)
+            elif path.name.lower() in ("serverless.yml", "serverless.yaml"):
+                builder.files_read.append(rel)
+                serverless.append(path)
+            elif _is_k8s_manifest(path):
+                builder.files_read.append(rel)
+                k8s.append(path)
+            elif path.name.lower().endswith(".tf"):
+                builder.files_read.append(rel)
+                tfs.append(path)
+            else:
+                reason = _unsupported_reason(path)
+                if reason is not None:
+                    builder.unread[rel] = reason
+        # Compose first, so a service keeps the id it was given. Named manifests
+        # next, so a Dockerfile in that directory attaches to the package instead
+        # of naming the directory and blocking the manifest. A Dockerfile with no
+        # package still becomes its own component.
+        for path in compose:
+            _walk_compose(builder, path)
+        # uv workspaces before the generic manifest pass: a member is declared by
+        # its workspace, and a directory the workspace excludes is not declared.
+        uv_excluded: set[str] = set()
+        for path in manifests:
+            if path.name.lower() == "pyproject.toml":
+                uv_excluded |= _declare_uv_workspace(builder, path)
+        for path in named:
+            if _rel(path.parent, repo) in uv_excluded:
+                continue
+            _declare_manifest_component(builder, path)
+        for path in goworks:
+            _declare_gowork(builder, path)
+        for path in named:
+            if path.name.lower() == "pom.xml":
+                _declare_pom_modules(builder, path)
+        for path in gradle_settings:
+            _declare_gradle_settings(builder, path)
+        for path in gradle_builds:
+            _declare_gradle_build(builder, path)
+        for path in slns:
+            _declare_sln(builder, path)
+        for path in charts:
+            _walk_helm(builder, path)
+        for path in k8s:
+            _walk_k8s(builder, path)
+        for path in tfs:
+            _walk_terraform(builder, path)
+        for path in procfiles:
+            _walk_procfile(builder, path)
+        for path in serverless:
+            _walk_serverless(builder, path)
+        for path in dockerfiles:
+            _walk_dockerfile(builder, path)
+        for path in manifests:
+            _walk_manifest(builder, path)
+        for path in named:
+            _walk_internal(builder, path)
+        for path in templates:
+            _note_template(builder, path)
+        for path in templates:
+            _walk_env_template(builder, path)
+        for path in deploys:
+            _walk_deploy(builder, path)
+        # LAST, and against a snapshot: a host any parser rule already drew stays as it drew
+        # it (GRPH-1464). Hosts this pass opens are not in the snapshot, so two files calling
+        # one new host are one node with two provenances, the same as the parser's edges.
+        mapped = builder._ids()
+        builder.sources_scanned = len(sources)
+        for path in sources:
+            builder.raw_http_edges += _walk_source(builder, path, mapped)
+        if not (builder.components or builder.infra or builder.external or builder.unresolved):
+            raise MapError(
+                "nothing to map: no compose service, Dockerfile, package, or known dependency")
+        return builder.finish(sha), builder.warnings, builder.coverage_line()
+    finally:
+        _SNAPSHOT.reset(token)
+        snapshot.close()
 
 
 def canonical(record: dict) -> str:

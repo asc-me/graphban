@@ -12,7 +12,12 @@ from app.services import documents as docs
 from app.services import prds as prd_svc
 from tests.prd_approve import approve
 
-BODY = "## Tokens\nUse the teal accent everywhere.\n\n## Spacing\nEight point grid.\n"
+# Each section carries its own acceptance list: a grill completes only on a body
+# decompose can read acceptance from (GRPH-2219).
+BODY = (
+    "## Tokens\nUse the teal accent everywhere.\n\n### Acceptance\n- the accent is teal\n\n"
+    "## Spacing\nEight point grid.\n\n### Acceptance\n- spacing snaps to the grid\n"
+)
 KEY = "key:alex"
 
 

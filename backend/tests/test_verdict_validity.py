@@ -20,6 +20,7 @@ from app.services import items as items_svc
 from app.services import prds as prd_svc
 from app.services.platform import Resolved
 from tests import attest
+from tests.prd_approve import ensure_acceptance
 
 BODY = (
     "# Spec\n\n"
@@ -42,6 +43,7 @@ def db(client):
 
 def _approve(db, prd):
     prd_svc.record_grill_turns(db, prd.id, [{"role": "user", "text": "An answer."}])
+    ensure_acceptance(db, prd)
     for name in prd_svc.DIMENSIONS:
         prd_svc.set_dimension(db, prd.id, name, "resolved")
     prd_svc.sync_status(db, prd)
