@@ -1680,7 +1680,8 @@ def _loop(
                 # The server accepted this item. Its pin, if any, is over.
                 prefix = f"{seed}: "
                 wave.pin_waits = [w for w in wave.pin_waits if not w.startswith(prefix)]
-            if (seed is None and cooled and not flags.get("pinned_until")
+            if (seed is None and (cooled or flags.get("refused"))
+                    and not flags.get("pinned_until")
                     and any(not review_held(r) for r in rows)
                     and not _review_busy(live, review_spawned)):
                 # GRPH-2031. Every build candidate failed this pass (a resume held by
@@ -1689,6 +1690,12 @@ def _loop(
                 # `need` stays above zero while the blocked item is still ready, and
                 # the review branch below only spawns at `need <= 0`. Skipping to it
                 # here is how one unresumable item stopped every other review.
+                #
+                # GRPH-2260. A row the server refused (reach, `bound_seat_refused`) is
+                # the same case: it stays ready, so `_wanted_workers` keeps counting it,
+                # but no seat can ever be minted for it. Counting it toward `need` here
+                # left a line drain exiting `review-unsigned` every cycle over a green
+                # review row it never once spawned a reviewer for.
                 need = 0
             elif seed is None and cooled and not flags.get("pinned_until"):
                 # Every remaining candidate already failed this pass. A live child
