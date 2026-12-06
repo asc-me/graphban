@@ -122,6 +122,9 @@ def _by_rule(payload, rule):
 
 
 def _d11(**over):
+    # A literal week is safe here and in the other contribution / platform / snapshot rows
+    # below: none goes through the windowed harness read (GRPH-2255). The org-scope read
+    # does, so test_org_scope_cards_name_the_projects computes its week from now.
     row = {
         "capability": "A4", "size_band": "M", "vendor": "gbagent", "model": "rare-model",
         "binary_version": "1.0.0", "week": "2026-W36", "finished": 8, "signed_off": 6,
@@ -338,7 +341,8 @@ def test_org_scope_cards_name_the_projects(client, auth, db):
     db.commit()
     for pid, finished, signed in ((p1, 6, 6), (p2, 4, 0)):
         db.add(HarnessRollup(
-            project_id=pid, week="2026-W36", vendor="gbagent", model="qwen3.6",
+            # The org read keeps only the last WINDOW_DAYS; a literal week rots (GRPH-2255).
+            project_id=pid, week=hsvc.week_of(hsvc._now()), vendor="gbagent", model="qwen3.6",
             binary_version="1.0.0", capability="A4", size_band="M", finished=finished,
             signed_off=signed, bounced=finished - signed, first_choice=finished))
     db.commit()
