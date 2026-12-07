@@ -1027,19 +1027,29 @@ def _watch(args, api_key: str) -> int:
     every = int(raw) if raw.isdigit() and int(raw) > 0 else service_mod.RESTART_SEC
     template = [a for a in (args.argv or []) if a != "--"]
     if args.on == watcher_mod.STUCK:
+        if not args.project:
+            client.close()
+            print(f"gbfleet until --on {args.on}: --project is required: the server keeps "
+                  "each drain's unstick seat and Response Needed per project", file=sys.stderr)
+            return 2
         ucommand: list[str] | None = None
         if not template:
+            # Frontier by default (GRPH-P115 D1); `--request cheap` names another tier, and a
+            # `--tier NAME=ADAPTER[:MODEL]` lane for it wins over the vendor's default model.
+            lane = watcher_mod.unstick_adapter(args.adapter, args.tier,
+                                               args.request or watcher_mod.UNSTICK_TIER)
             try:
-                ucommand = watcher_mod.answer_command(args.adapter, args.binary)
+                ucommand = watcher_mod.answer_command(lane, args.binary, event=args.on)
             except AdapterError as exc:
                 client.close()
                 print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
                 return 2
-        start = lambda drain, reason: watcher_mod.spawn_unstick(  # noqa: E731
-            template, directory, drain, reason, ucommand)
+        start = lambda drain, reason, code, prd: watcher_mod.spawn_unstick(  # noqa: E731
+            template, directory, drain, reason, code, prd, ucommand)
         view = watcher_mod.ServiceStuckView(
-            client, lambda drain, reason, text: print(
-                f"watcher: Response Needed for {drain} ({reason}): {text}", file=sys.stderr))
+            client, minter=watcher_mod.Minter(
+                client, label=f"gbfleet until --on {args.on} ({args.adapter})",
+                worktree=str(args.repo)))
     elif args.on == watcher_mod.WAIT_DECISION:
         command: list[str] | None = None
         if not template:
@@ -1059,7 +1069,8 @@ def _watch(args, api_key: str) -> int:
             view, directory=directory, every=every,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), event=args.on,
             start=start)
-    except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
+    except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository,
+            ObservationRefused) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1
     finally:

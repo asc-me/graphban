@@ -6383,6 +6383,7 @@ def mint_enrolment_as(db: Session, *, minter_id: str, project_id: str, role: str
         raise authz.Forbidden(
             f"this credential is eligible for {', '.join(allowed)}; cannot mint a {role!r} seat",
             hint="mint a credential for that role in the Fleet view first")
+    refuse_second_unstick(db, project_id, wave)
     return issue_enrolment(db, project_id=project_id, role=role, wave=wave, minted_by=minter_id,
                            item_id=item_id, delegation_id=delegation_id, prd_id=prd_id,
                            line_id=line_id,
@@ -6392,11 +6393,16 @@ def mint_enrolment_as(db: Session, *, minter_id: str, project_id: str, role: str
 UNSTICK_WAVE_PREFIX = "unstick:"
 
 
+class UnstickAttemptRecorded(ValueError):
+    """A second unstick seat for a drain and reason: the one attempt is spent."""
+
+
 def unstick_wave(drain: str, reason: str) -> str:
     """The `wave` label an unstick seat carries: the stuck drain and the stuck reason.
 
     The server is the standing watcher's memory (GRPH-P115 D1). A seat already records its
-    wave, so the pair is stored there and no column is needed."""
+    wave, so the pair is stored there and no column is needed. The stuck alert for the same
+    pair carries the same string (`alerts.STUCK_KIND`)."""
     return f"{UNSTICK_WAVE_PREFIX}{drain}:{reason}"
 
 
@@ -6406,10 +6412,38 @@ def unstick_attempt(db: Session, project_id: str, drain: str, reason: str) -> di
     A seat that expired unredeemed was never an attempt (the child never registered), so a
     watcher that crashed before the child came up spawns again. Revoked seats do not count
     either. Newest first, so the answer is the latest attempt."""
-    for seat in list_enrolments(db, project_id, wave=unstick_wave(drain, reason)):
+    return _unstick_attempt_for_wave(db, project_id, unstick_wave(drain, reason))
+
+
+def _unstick_attempt_for_wave(db: Session, project_id: str, wave: str) -> dict | None:
+    for seat in list_enrolments(db, project_id, wave=wave):
         if seat["state"] in ("unused", "consumed"):
             return seat
     return None
+
+
+def refuse_second_unstick(db: Session, project_id: str, wave: str | None) -> None:
+    """Every mint of an `unstick:` wave goes through here, whichever door it came in by:
+    one attempt per stuck drain and reason is a server rule, not the watcher's promise."""
+    if not wave or not wave.startswith(UNSTICK_WAVE_PREFIX):
+        return
+    seat = _unstick_attempt_for_wave(db, project_id, wave)
+    if seat is not None:
+        raise UnstickAttemptRecorded(
+            f"an unstick attempt is already recorded for {wave[len(UNSTICK_WAVE_PREFIX):]} "
+            f"(seat {seat['id']}, {seat['state']}); one attempt per stuck reason")
+
+
+def unstick_state(db: Session, project_id: str, drain: str, reason: str) -> dict:
+    """What the server remembers for one stuck drain and reason: the attempt seat's state
+    (`unused`, `consumed`, or None) and whether its Response Needed is open."""
+    from app.services import alerts as alerts_svc
+
+    seat = unstick_attempt(db, project_id, drain, reason)
+    return {"drain": drain, "reason": reason, "seat": seat["state"] if seat else None,
+            "seat_id": seat["id"] if seat else None,
+            "alert_open": alerts_svc.stuck_alert_open(db, project_id,
+                                                      unstick_wave(drain, reason))}
 
 
 def mint_unstick_seat(db: Session, *, minter_id: str, project_id: str, api_key,
@@ -6417,10 +6451,11 @@ def mint_unstick_seat(db: Session, *, minter_id: str, project_id: str, api_key,
     """Mint the one unstick seat for a drain and reason, or None when an attempt is recorded.
 
     One attempt per stuck reason: the second call returns None rather than a second seat."""
-    if unstick_attempt(db, project_id, drain, reason) is not None:
+    try:
+        return mint_enrolment_as(db, minter_id=minter_id, project_id=project_id, role="worker",
+                                 api_key=api_key, wave=unstick_wave(drain, reason))
+    except UnstickAttemptRecorded:
         return None
-    return mint_enrolment_as(db, minter_id=minter_id, project_id=project_id, role="worker",
-                             api_key=api_key, wave=unstick_wave(drain, reason))
 
 
 def reissue_enrolment(db: Session, *, enrolment_id: str) -> tuple[Enrolment, str]:

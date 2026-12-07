@@ -40,17 +40,37 @@ REVIEW_READY = "review-ready"
 EVENTS = (PRD_APPROVED, WAIT_DECISION, STUCK, REVIEW_READY)
 
 #: Stuck reasons. `stuck` is `gbfleet service status` reporting `stuck:` and counts at once;
-#: the others must hold for two cycles in a row (`IDLE_CYCLES`).
+#: the others must hold for two cycles in a row (`IDLE_CYCLES`). Two cycles of the service's
+#: restart interval are also the review clock: the server records no time an item entered
+#: review, so "past the review clock" is "unclaimed on two polls in a row".
 REASON_STUCK = "stuck"
 REASON_IDLE = "idle"
 REASON_REVIEW = "review-unclaimed"
+#: The PRD holds an item only a person can move (a reviewer asked for one, or reach is not
+#: `repo`): no child is spawned, Response Needed names the item and the act.
+REASON_PERSON = "needs-person"
 IDLE_CYCLES = 2
 
-UNSTICK_PROMPT = ("Run the graphban-unstick skill on the stuck drain {drain} (reason: {reason}). "
-                  "Fix only what an agent can: start a reviewer, rerun CI under the red-CI rules, "
-                  "release a stale lease or claim, open bug or follow-up tickets naming the "
-                  "drain's PRD, and list each in your finish notice. Never owner-close, adopt, "
-                  "set reach or acknowledge reach: those are Response Needed for the person.")
+#: The tier an unstick child runs on unless the watcher names another (`until --request`):
+#: unsticking is diagnosis, not routine build work.
+UNSTICK_TIER = "frontier"
+#: What a tier means for a vendor when no `--tier NAME=ADAPTER[:MODEL]` maps it on this box.
+TIER_MODELS: dict[str, dict[str, str]] = {"claude": {"frontier": "opus", "cheap": "sonnet"}}
+
+#: Waits that hold a drain for a person, not for an agent: the drain is waiting, not stuck.
+PERSON_WAITS = ("wait:decision", "wait:merge", "wait:deploy", "wait:secret", "wait:access")
+#: Tags that make an item never a build item (`drain_outcome`, `alerts.NOT_BUILD_TAGS`).
+NOT_BUILD_TAGS = frozenset({"walk", "planner-only"})
+
+UNSTICK_PROMPT = ("Run the graphban-unstick skill on the stuck drain {drain} (reason: {reason}; "
+                  "PRD: {prd}). Register with register_agent using the enrolment code in the "
+                  "file {seat_file}: it is a seat minted for this drain and reason, so read it "
+                  "and never print it. Fix only what an agent can: start a reviewer, rerun CI "
+                  "under the red-CI rules, release a stale lease or claim, open bug or "
+                  "follow-up tickets. Every ticket you open names the PRD {prd} in its "
+                  "description, and your finish notice lists each one. Never owner-close, "
+                  "adopt, set reach or acknowledge reach: those are Response Needed for the "
+                  "person.")
 
 ANSWER_PROMPT = ("Run the graphban-answer skill on the open wait:decision item {wait}. Answer it only "
                  "from the sources the skill names. If they do not decide, leave the wait open.")
@@ -75,12 +95,20 @@ class WaitView(Protocol):
 class StuckView(Protocol):
     def stuck(self) -> list[dict]:
         """One row per drain/reason that looks stuck: `drain`, `reason`, `prd`, `ci_running`,
-        `live` (a live child or lease), `open_decision`, `person_act` (the action a person must
-        take, with its item, or empty), `seat` (the server's recorded unstick attempt state for
-        this drain and reason: `unused`, `consumed`, or None) and `alert_open`."""
+        `live` (a live child or lease), `open_decision` (a person wait is open), `person_act`
+        (the item and the act a person must take, or empty), `seat` (the server's recorded
+        unstick attempt for this drain and reason: `unused`, `consumed`, or None) and
+        `alert_open` (the server holds a live Response Needed for it)."""
 
-    def post_alert(self, drain: str, reason: str, text: str) -> None:
-        """Post Response Needed for this drain and reason."""
+    def post_alert(self, drain: str, reason: str, text: str, prd: str = "") -> None:
+        """Post Response Needed for this drain and reason; the server keeps one per pair."""
+
+    def clear_alert(self, drain: str, reason: str) -> None:
+        """The reason is gone: take its Response Needed down."""
+
+    def mint(self, drain: str, reason: str) -> str | None:
+        """Mint the one unstick seat for this drain and reason; None when the server already
+        records an attempt."""
 
 
 class ServerView:
@@ -135,31 +163,168 @@ class ServerView:
 
 
 class ServiceStuckView:
-    """`--on stuck` read from the box: each installed drain whose `gbfleet service status`
-    reports `stuck:` is a stuck drain, which counts at once. The seat record comes from the
-    server's seat list (`unstick_attempt`); it posts nothing itself, so Response Needed goes
-    through `alert`, which the caller supplies."""
+    """`--on stuck` read from the box and the server.
 
-    def __init__(self, client: Graphban, alert: Callable[[str, str, str], None],
-                 seat_of: Callable[[str, str], str | None] = lambda drain, reason: None) -> None:
+    The box says which drains are installed, what each runs (`until --prd X`), whether it is
+    running and whether its last run ended `stuck:`. The server says the rest: the PRD's open
+    items, who holds them, CI on their heads, open person waits, and (through
+    `/api/fleet/unstick`) the seat and the Response Needed recorded for each drain and reason.
+    The watcher keeps none of that itself, so a restart loses nothing.
+    """
+
+    def __init__(self, client: Graphban, *, minter: "Minter",
+                 names: Callable[[], list[str]] | None = None,
+                 status: Callable[[str], object] | None = None,
+                 args_of: Callable[[str, str], list[str] | None] | None = None) -> None:
+        from . import service as service_mod
+
         self.client = client
-        self.alert = alert
-        self.seat_of = seat_of
+        self.minter = minter
+        self.names = names or service_mod.installed_names
+        self.status = status or service_mod.status
+        self.args_of = args_of or service_mod.until_args_of
+
+    # -- reads ---------------------------------------------------------------------------
+    def _items(self, prd: str) -> list[dict]:
+        out: dict[str, dict] = {}
+        for st in _OPEN:
+            got = self.client.call("search_items", prd_id=prd, status=st, fields="full",
+                                   limit=10_000)
+            for r in got.get("results") or []:
+                if isinstance(r, dict) and r.get("id"):
+                    out.setdefault(str(r["id"]), r)
+        return list(out.values())
+
+    def _held_live(self) -> set[str]:
+        """Item ids a live agent holds right now, build lease or review claim."""
+        got = self.client.call("fleet_status", view="full")
+        held: set[str] = set()
+        for agent in got.get("agents") or []:
+            if not isinstance(agent, dict) or agent.get("retired") \
+                    or agent.get("state") in _ABSENT:
+                continue
+            for h in agent.get("holdings") or []:
+                if isinstance(h, dict) and h.get("id"):
+                    held.add(str(h["id"]))
+        return held
+
+    def _state(self, drain: str, reason: str) -> dict:
+        got = self.client.post_unstick(action="state", drain=drain, reason=reason,
+                                       project_id=self.client.project_id or None)
+        return {"seat": got.get("seat"), "alert_open": bool(got.get("alert_open"))}
 
     def stuck(self) -> list[dict]:
         from . import service as service_mod
 
-        rows = []
-        for name in service_mod.installed_names():
-            st = service_mod.status(name)
-            if st.run_reason != "stuck":
+        rows: list[dict] = []
+        held: set[str] | None = None
+        for name in self.names():
+            st = self.status(name)
+            if not getattr(st, "installed", False):
                 continue
-            rows.append({"drain": name, "reason": REASON_STUCK, "prd": "",
-                         "seat": self.seat_of(name, REASON_STUCK), "alert_open": False})
+            args = self.args_of(name, getattr(st, "kind", "")) or []
+            if service_mod.value_of(args, "--on") is not None:
+                continue  # a watcher, not a drain
+            prd = service_mod.value_of(args, "--prd") or ""
+            if getattr(st, "run_reason", None) == "stuck":
+                rows.append({"drain": name, "reason": REASON_STUCK, "prd": prd,
+                             "detail": getattr(st, "stall", "")})
+                continue
+            if not prd:
+                continue  # only a PRD drain has "its PRD still has unfinished items"
+            items = self._items(prd)
+            build = [r for r in items if not _not_build(r)]
+            if not build:
+                continue
+            if held is None:
+                held = self._held_live()
+            row: dict = {"drain": name, "prd": prd,
+                         "live": bool(getattr(st, "running", False))
+                         or any(str(r["id"]) in held for r in items),
+                         "ci_running": any(ci_in_progress(r) for r in build),
+                         "open_decision": any(person_wait(r) for r in items)}
+            acts = [a for a in (person_act(r) for r in build) if a]
+            reviews = [r for r in build if r.get("status") == "review" and not _held(r)
+                       and not str(r.get("review_needs_person") or "").strip()]
+            if acts:
+                row.update(reason=REASON_PERSON, person_act="; ".join(acts[:5]))
+            elif reviews:
+                row.update(reason=REASON_REVIEW,
+                           detail=", ".join(str(r["id"]) for r in reviews[:10]))
+            else:
+                row.update(reason=REASON_IDLE,
+                           detail=", ".join(str(r["id"]) for r in build[:10]))
+            rows.append(row)
+        for row in rows:
+            row.update(self._state(row["drain"], row["reason"]))
         return rows
 
-    def post_alert(self, drain: str, reason: str, text: str) -> None:
-        self.alert(drain, reason, text)
+    # -- writes --------------------------------------------------------------------------
+    def post_alert(self, drain: str, reason: str, text: str, prd: str = "") -> None:
+        self.client.post_unstick(action="alert", drain=drain, reason=reason, text=text,
+                                 prd=prd or None, project_id=self.client.project_id or None)
+
+    def clear_alert(self, drain: str, reason: str) -> None:
+        self.client.post_unstick(action="clear", drain=drain, reason=reason,
+                                 project_id=self.client.project_id or None)
+
+    def mint(self, drain: str, reason: str) -> str | None:
+        from .client import ObservationRefused
+
+        try:
+            got = self.client.post_unstick(action="mint", drain=drain, reason=reason,
+                                           agent_id=self.minter.register(),
+                                           project_id=self.client.project_id or None)
+        except ObservationRefused as exc:
+            if getattr(exc, "status", None) == 409:
+                return None  # the server records an attempt for this pair already
+            raise
+        code = got.get("enrolment_code")
+        if not code:
+            raise ToolFailed("unstick", "error", "no enrolment_code returned")
+        return str(code)
+
+
+def _not_build(row: dict) -> bool:
+    tags = {str(t).lower() for t in row.get("tags") or []}
+    return bool(tags & NOT_BUILD_TAGS) or any(t.startswith("wait:") for t in tags)
+
+
+def person_wait(row: dict) -> str:
+    """The person wait this row is, when it is an open one: the drain is waiting, not stuck."""
+    tags = {str(t).lower() for t in row.get("tags") or []}
+    for tag in PERSON_WAITS:
+        if tag in tags:
+            if tag == "wait:decision" and (row.get("decision") or {}).get("answer"):
+                return ""
+            return tag
+    return ""
+
+
+def person_act(row: dict) -> str:
+    """`"<item>: <the act>"` when only a person can move this row, else ""."""
+    why = str(row.get("review_needs_person") or "").strip()
+    if row.get("status") == "review" and why:
+        return f"{row['id']}: {why[:200]}"
+    reach = str(row.get("reach") or "repo")
+    if reach != "repo" and row.get("status") in ("next", "blocked"):
+        return f"{row['id']}: acknowledge reach ({reach}) or set it to repo"
+    return ""
+
+
+def ci_in_progress(row: dict) -> bool:
+    """CI has started on the row's current head and not yet finished: an attestation at that
+    head carries `ci_in_progress` and none carries `suite_green`. Read from the row alone."""
+    atts = [e for e in row.get("evidence") or [] if isinstance(e, dict)
+            and e.get("kind") == "attestation" and str(e.get("commit") or "").strip()]
+    head = str(row.get("head_commit") or "").strip().lower()
+    if not head and atts:
+        head = str(atts[-1]["commit"]).strip().lower()
+    if not head:
+        return False
+    names = {str(p.get("name")) for e in atts if str(e["commit"]).strip().lower() == head
+             for p in e.get("predicates") or [] if isinstance(p, dict)}
+    return "ci_in_progress" in names and "suite_green" not in names
 
 
 #: The one way a drain is started; a seam for tests, which must not patch `subprocess` itself
@@ -235,7 +400,8 @@ def spawn_drain(argv: list[str], directory: Path, prd: str) -> subprocess.Popen:
 PROMPT_ADAPTERS: frozenset[str] = frozenset({"claude"})
 
 
-def answer_command(adapter: str, binary: str | None = None) -> list[str]:
+def answer_command(adapter: str, binary: str | None = None,
+                   event: str = WAIT_DECISION) -> list[str]:
     """The answer child's executable and model flags, resolved through the adapter layer.
 
     `adapter` is written `vendor[:model]` exactly as for every other `until`. The vendor's
@@ -246,9 +412,10 @@ def answer_command(adapter: str, binary: str | None = None) -> list[str]:
     vendor, _, model = adapter.partition(":")
     if vendor not in PROMPT_ADAPTERS:
         raise AdapterError(
-            f"--on {WAIT_DECISION} has no default answer command for adapter {vendor!r} "
+            f"--on {event} has no default command for adapter {vendor!r} "
             f"(it knows {', '.join(sorted(PROMPT_ADAPTERS))}). Pass the command after `--`, "
-            "with {prompt} where the prompt goes and {wait} for the wait's id.")
+            "with {prompt} where the prompt goes and {wait} (wait-decision) or {drain}, "
+            "{reason}, {prd} and {seat_file} (stuck) for the rest.")
     found = resolve(vendor, binary=binary, model=model)
     return [str(found.binary), *found.adapter.model_argv(model)]
 
@@ -351,7 +518,8 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
     while True:
         if event == STUCK:
             cycle_stuck(view, directory=directory, log=log,
-                        start=lambda drain, reason: children.append(start(drain, reason)))
+                        start=lambda drain, reason, code, prd: children.append(
+                            start(drain, reason, code, prd)))
         elif event == WAIT_DECISION:
             cycle_waits(view, directory=directory, log=log,
                         start=lambda wait: children.append(start(wait)))
@@ -364,27 +532,52 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
         sleep(every)
 
 
-def unstick_argv(template: list[str], drain: str, reason: str,
-                 command: list[str] | None = None) -> list[str]:
-    """The unstick child's command: the template with `{drain}`, `{reason}`, `{prompt}` filled
-    in, or `COMMAND -p PROMPT`. The tier defaults to frontier: unsticking is diagnosis."""
-    prompt = UNSTICK_PROMPT.format(drain=drain, reason=reason)
+def unstick_adapter(adapter: str, tiers: list[str] | None = None,
+                    tier: str = UNSTICK_TIER) -> str:
+    """`vendor[:model]` the unstick child runs: the `--tier` lane mapped for `tier` on this
+    box, else this vendor's model for that tier (`TIER_MODELS`), else `--adapter` as given."""
+    from .tiers import TierTable
+
+    lane = TierTable.parse(tiers).lanes.get(tier)
+    if lane is not None:
+        return f"{lane.adapter}:{lane.model}" if lane.model else lane.adapter
+    vendor = adapter.partition(":")[0]
+    model = TIER_MODELS.get(vendor, {}).get(tier)
+    return f"{vendor}:{model}" if model else adapter
+
+
+def unstick_argv(template: list[str], drain: str, reason: str, seat_file: str = "",
+                 prd: str = "", command: list[str] | None = None) -> list[str]:
+    """The unstick child's command: the template with `{drain}`, `{reason}`, `{prd}`,
+    `{seat_file}` and `{prompt}` filled in, or `COMMAND -p PROMPT` (`answer_command` of
+    `unstick_adapter`, so frontier by default)."""
+    prompt = UNSTICK_PROMPT.format(drain=drain, reason=reason, prd=prd or "none",
+                                   seat_file=seat_file)
     if not template:
         return [*(command or ["claude"]), "-p", prompt]
-    return [a.replace("{drain}", drain).replace("{reason}", reason).replace("{prompt}", prompt)
-            for a in template]
+    return [a.replace("{drain}", drain).replace("{reason}", reason).replace("{prd}", prd)
+            .replace("{seat_file}", seat_file).replace("{prompt}", prompt) for a in template]
 
 
 def stuck_key(drain: str, reason: str) -> str:
     return f"{drain}--{reason}"
 
 
-def spawn_unstick(template: list[str], directory: Path, drain: str, reason: str,
-                  command: list[str] | None = None) -> subprocess.Popen:
+def spawn_unstick(template: list[str], directory: Path, drain: str, reason: str, code: str,
+                  prd: str = "", command: list[str] | None = None) -> subprocess.Popen:
+    """Start one unstick child on its minted seat. The code goes in a 0600 file named in the
+    prompt: a seat code is a credential, never argv."""
+    import os
+
     directory.mkdir(parents=True, exist_ok=True)
-    proc = Popen(unstick_argv(template, drain, reason, command), start_new_session=True,
-                 stdin=subprocess.DEVNULL)
-    (directory / f"{stuck_key(drain, reason)}.pid").write_text(str(proc.pid))
+    key = stuck_key(drain, reason)
+    seat = directory / f"{key}.seat"
+    fd = os.open(seat, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(code + "\n")
+    proc = Popen(unstick_argv(template, drain, reason, str(seat), prd, command),
+                 start_new_session=True, stdin=subprocess.DEVNULL)
+    (directory / f"{key}.pid").write_text(str(proc.pid))
     return proc
 
 
@@ -399,26 +592,65 @@ def _bump_idle(directory: Path, key: str) -> int:
     return n
 
 
-def cycle_stuck(view: StuckView, *, directory: Path, start: Callable[[str, str], object],
+_STUCK_MARKERS = (".pid", ".idle", ".alert", ".seat")
+
+
+def _sweep_stuck(view: StuckView, directory: Path, keys: set[str],
+                 log: Callable[[str], None]) -> None:
+    """Forget each drain and reason no longer stuck. Its Response Needed comes down; a child
+    still running keeps its pidfile (and seat file) so the next cycle still sees it live."""
+    try:
+        paths = [p for p in directory.iterdir() if p.suffix in _STUCK_MARKERS]
+    except OSError:
+        return
+    for path in sorted(paths):
+        key = path.stem
+        if key in keys:
+            continue
+        if path.suffix in (".pid", ".seat") and drain_running(directory, key):
+            continue
+        if path.suffix == ".alert":
+            drain, _, reason = key.rpartition("--")
+            try:
+                view.clear_alert(drain, reason)
+            except Exception as exc:  # noqa: BLE001 — kept, so the next cycle clears it
+                log(f"watcher: {drain} ({reason}) cleared, but its Response Needed could "
+                    f"not be taken down yet: {exc}")
+                continue
+            log(f"watcher: {drain} ({reason}) is no longer stuck; Response Needed cleared")
+        path.unlink(missing_ok=True)
+
+
+def _respond(view: StuckView, directory: Path, row: dict, text: str,
+             log: Callable[[str], None], tag: str) -> None:
+    key = stuck_key(row["drain"], row["reason"])
+    if row.get("alert_open"):
+        log(f"{tag} {text}; Response Needed already open")
+    else:
+        view.post_alert(row["drain"], row["reason"], text, row.get("prd") or "")
+        log(f"{tag} {text}; posted Response Needed")
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{key}.alert").write_text(text[:500])  # so the sweep can take it down
+
+
+def cycle_stuck(view: StuckView, *, directory: Path,
+                start: Callable[[str, str, str, str], object],
                 log: Callable[[str], None] = print) -> list[str]:
     """One poll for `--on stuck`: at most one unstick child per drain and reason, ever.
 
     Stuck is not waiting: a drain with a CI run in progress, a live child or lease, or an open
-    `wait:decision` is skipped, and the log says which. Any reason but `stuck` must hold for
-    two cycles in a row (a marker file counts them, so a restart costs one cycle). A child that
-    has exited with the reason still present is one spent attempt: the watcher posts Response
-    Needed once and never spawns again for that reason. A reason that needs a person act spawns
-    no child at all."""
+    person wait is skipped, and the log says which. Any reason but `stuck` must hold for two
+    cycles in a row (a marker file counts them, so a restart costs one cycle).
+
+    The server decides the attempt (`seat`): `consumed` means the child registered, so the one
+    attempt is spent and a reason still present posts Response Needed, once; `unused` means a
+    child was started and has not registered yet; None means no attempt, including a seat
+    that expired never registered, so the watcher mints one and starts a child on it. A
+    reason that needs a person act spawns nothing and posts Response Needed naming it.
+    `start(drain, reason, seat_code, prd)` starts the child."""
     started: list[str] = []
     rows = view.stuck()
-    keys = {stuck_key(r["drain"], r["reason"]) for r in rows}
-    try:
-        stale = [p for p in directory.iterdir() if p.suffix in (".pid", ".idle")
-                 and p.stem not in keys]
-    except OSError:
-        stale = []
-    for path in stale:
-        path.unlink(missing_ok=True)  # the reason cleared: the next one starts fresh
+    _sweep_stuck(view, directory, {stuck_key(r["drain"], r["reason"]) for r in rows}, log)
     for row in rows:
         drain, reason = row["drain"], row["reason"]
         key = stuck_key(drain, reason)
@@ -426,8 +658,8 @@ def cycle_stuck(view: StuckView, *, directory: Path, start: Callable[[str, str],
         if reason != REASON_STUCK:
             waiting = ("a CI run is in progress" if row.get("ci_running")
                        else "it has a live child or lease" if row.get("live")
-                       else "it is waiting on an open wait:decision" if row.get("open_decision")
-                       else "")
+                       else "it is waiting on an open wait:decision or another person wait"
+                       if row.get("open_decision") else "")
             if waiting:
                 (directory / f"{key}.idle").unlink(missing_ok=True)
                 log(f"{tag} not stuck: {waiting}")
@@ -438,31 +670,29 @@ def cycle_stuck(view: StuckView, *, directory: Path, start: Callable[[str, str],
                 continue
         act = row.get("person_act")
         if act:
-            if not row.get("alert_open"):
-                view.post_alert(drain, reason, act)
-                log(f"{tag} needs a person: {act}; posted Response Needed")
-            else:
-                log(f"{tag} needs a person: {act}; Response Needed already open")
+            _respond(view, directory, row, f"needs a person: {act}", log, tag)
             continue
-        pid_file = directory / f"{key}.pid"
         if drain_running(directory, key):
             log(f"{tag} skipped: its unstick child is still running")
             continue
         seat = row.get("seat")
-        if pid_file.exists() or seat == "consumed":
-            # The child ran and exited, and the reason is still there on a later cycle.
-            if not row.get("alert_open"):
-                view.post_alert(drain, reason,
-                                f"{drain} is still stuck ({reason}) after one unstick attempt")
-                log(f"{tag} still stuck after its attempt; posted Response Needed")
-            else:
-                log(f"{tag} still stuck after its attempt; Response Needed already open")
+        if seat == "consumed":
+            # The child registered (the attempt counts) and the reason is still here on a
+            # later cycle.
+            _respond(view, directory, row,
+                     f"{drain} is still stuck ({reason}) after one unstick attempt", log, tag)
             continue
         if seat == "unused":
-            log(f"{tag} skipped: an unstick seat is recorded and has not registered yet")
+            log(f"{tag} skipped: an unstick seat is minted and its child has not registered; "
+                "it counts once it registers, and not at all if it expires unused")
+            continue
+        (directory / f"{key}.pid").unlink(missing_ok=True)  # a child that never registered
+        code = view.mint(drain, reason)
+        if code is None:
+            log(f"{tag} skipped: the server already records an unstick attempt")
             continue
         try:
-            start(drain, reason)
+            start(drain, reason, code, row.get("prd") or "")
         except OSError as exc:
             log(f"{tag} could not start an unstick child: {exc}")
             continue
@@ -696,8 +926,8 @@ class Minter:
                                    **({"worktree": self.worktree} if self.worktree else {}))
             if "mint_enrolment" in set(got.get("tools_off_limits") or []):
                 raise ToolFailed("register_agent", "forbidden",
-                                 "this key cannot mint_enrolment: the review-ready watcher "
-                                 "needs a planner credential")
+                                 "this key cannot mint_enrolment: a watcher that mints seats "
+                                 "(review-ready, stuck) needs a planner credential")
             if not got.get("agent_id"):
                 raise ToolFailed("register_agent", "error", "no agent_id returned")
             self.agent_id = str(got["agent_id"])

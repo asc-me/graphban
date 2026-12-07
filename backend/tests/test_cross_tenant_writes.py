@@ -38,6 +38,9 @@ PROBE_EXTRA: dict[str, dict] = {
     # The outcome is validated in the handler, not declared as an enum in the schema.
     "POST /api/fleet/drain-notices": {"outcome": "stalled"},
     "POST /api/fleet/model-inventory": {"asked_at": "2026-12-07T10:00:00Z"},
+    # GRPH-2286: the action is validated in the handler; `alert` is the write a stranger
+    # must not reach (a Response Needed in another org's bell).
+    "POST /api/fleet/unstick": {"action": "alert"},
     "PUT /api/rules/toggles": {"reason": "cross-tenant probe",
                                "toggles": [{"rule_id": "probe.rule", "on": True}]},
 }
