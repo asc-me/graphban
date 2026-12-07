@@ -18,7 +18,7 @@ class FakeView:
 
 
 def _row(iid="GRPH-1", **kw):
-    return {"id": iid, "prd_id": "GRPH-P1", "built_by": "A", "builder_adapter": "grok",
+    return {"id": iid, "prd_id": "GRPH-P1", "built_by": "A", "builder_vendor": "xai",
             "builder_model": "", **kw}
 
 
@@ -51,7 +51,7 @@ def test_live_drain_for_the_prd_is_skipped_and_logged(tmp_path):
 
 def test_item_built_by_own_adapter_and_model_is_skipped_and_logged(tmp_path):
     minted, started, logs = [], [], []
-    row = _row(builder_adapter="claude", builder_model="sonnet")
+    row = _row(builder_vendor="anthropic", builder_model="sonnet")
     assert _run(FakeView([row]), tmp_path, minted, started, logs) == []
     assert minted == [] and any("own adapter and model" in line for line in logs)
 
@@ -62,3 +62,138 @@ def test_held_item_is_skipped_and_longest_in_review_goes_first(tmp_path):
             _row("H", review_claimed_by="X")]
     assert _run(FakeView(rows), tmp_path, minted, started, logs) == ["A"]
     assert any("H skipped: a reviewer holds it" in line for line in logs)
+
+
+# ---- against the real reply shapes (the GRPH-2284 bounce) ---------------------------------------
+#
+# `ServerItem` is what `items.item_dict` renders for a review row; `RosterAgent` is a
+# `list_agents` row as `fleet_status(view="full")` returns it. No hand-built builder_* keys.
+
+def _item(iid, *, prd="GRPH-P1", line=None, built_by="ag-builder", **extra):
+    return {"id": iid, "project_id": "p", "title": iid, "status": "review", "tags": [],
+            "touchpoints": [], "effort": 0, "assignee": built_by, "claimed_by": built_by,
+            "claimed_at": 1, "review_claimed_by": None, "prd_id": prd, "line_id": line,
+            "prd_section": None, "fidelity": "low", "kind": "feature", "evidence": [],
+            "built_by": built_by, "reviewed_by": None, **extra}
+
+
+def _agent(aid, *, state="active", retired=False, **caps):
+    return {"id": aid, "key": f"K-{aid}", "label": aid, "active_role": "worker",
+            "state": state, "capabilities": caps, "credential": "gb_sk_x",
+            "enrolled": True, "enrolment_id": "e", **({"retired": True} if retired else {})}
+
+
+class FakeClient:
+    def __init__(self, items, agents):
+        self.items, self.agents, self.calls = items, agents, []
+
+    def call(self, tool, **kw):
+        self.calls.append((tool, kw))
+        if tool == "search_items":
+            assert kw.get("status") == "review"
+            return {"results": self.items, "total": len(self.items), "fields": "full"}
+        if tool == "fleet_status":
+            view = kw.get("view", "lean")
+            # The server drops `capabilities` from lean and live; only full carries them.
+            agents = [a if view == "full" else {k: v for k, v in a.items() if k != "capabilities"}
+                      for a in self.agents]
+            if view == "live":
+                agents = [a for a in agents if a["state"] not in ("offline", "quarantined")]
+            return {"agents": agents, "view": view}
+        raise AssertionError(tool)
+
+
+def _real(items, agents, tmp_path, adapter="claude", model="sonnet"):
+    minted, started, logs = [], [], []
+    view = watcher.ReviewServerView(FakeClient(items, agents))
+    got = _run(view, tmp_path, minted, started, logs, adapter=adapter, model=model)
+    return got, logs
+
+
+def test_real_shape_builder_on_own_vendor_and_model_is_skipped(tmp_path):
+    # The builder is offline by the time its item is in review; it registered `anthropic`.
+    agents = [_agent("ag-builder", state="offline", vendor="anthropic", model="sonnet")]
+    got, logs = _real([_item("GRPH-1")], agents, tmp_path, adapter="claude", model="sonnet")
+    assert got == [] and any("own adapter and model" in line for line in logs)
+
+
+def test_real_shape_builder_on_another_vendor_or_model_is_reviewed(tmp_path):
+    agents = [_agent("ag-builder", state="offline", vendor="xai", model="grok-4.7")]
+    assert _real([_item("GRPH-1")], agents, tmp_path)[0] == ["GRPH-1"]
+    agents = [_agent("ag-builder", vendor="anthropic", model="opus")]
+    (tmp_path / "b").mkdir()
+    assert _real([_item("GRPH-1")], agents, tmp_path / "b")[0] == ["GRPH-1"]
+
+
+def test_real_shape_model_aliases_and_unknown_models_count_as_same(tmp_path):
+    agents = [_agent("ag-builder", vendor="anthropic", model="claude-sonnet-5-5")]
+    assert _real([_item("GRPH-1")], agents, tmp_path)[0] == []
+    agents = [_agent("ag-builder", vendor="anthropic")]  # builder declared no model
+    assert _real([_item("GRPH-1")], agents, tmp_path / "b")[0] == []
+    agents = [_agent("ag-builder", vendor="anthropic", model="opus")]  # watcher names none
+    assert _real([_item("GRPH-1")], agents, tmp_path / "c", model="")[0] == []
+
+
+def test_real_shape_service_prd_drain_is_skipped(tmp_path):
+    agents = [_agent("ag-builder", vendor="xai"),
+              _agent("ag-svc", drain={"service": "s", "every": 60, "prd": "GRPH-P1"})]
+    got, logs = _real([_item("GRPH-1")], agents, tmp_path)
+    assert got == [] and any("PRD GRPH-P1 has a live drain" in line for line in logs)
+
+
+def test_real_shape_one_off_prd_drain_declares_scope_and_is_skipped(tmp_path):
+    from gbfleet.until import registration_capabilities, run_scope
+
+    caps = registration_capabilities(None, host="box", scope=run_scope("GRPH-P1", None))
+    assert "drain" not in caps  # a one-off still promises no restart
+    agents = [_agent("ag-builder", vendor="xai"), _agent("ag-oneoff", **caps)]
+    got, logs = _real([_item("GRPH-1")], agents, tmp_path)
+    assert got == [] and any("has a live drain" in line for line in logs)
+
+
+def test_real_shape_line_drain_skips_line_items_only(tmp_path):
+    from gbfleet.until import registration_capabilities, run_scope
+
+    caps = registration_capabilities(None, host="box", scope=run_scope(None, ""))
+    agents = [_agent("ag-builder", vendor="xai"), _agent("ag-line", **caps)]
+    items = [_item("GRPH-1", prd=None, line="GRPH-L1"), _item("GRPH-2")]
+    got, logs = _real(items, agents, tmp_path)
+    assert got == ["GRPH-2"]
+    assert any("GRPH-1 skipped: line GRPH-L1 has a live drain" in line for line in logs)
+
+
+def test_real_shape_dead_drain_leaves_its_items_to_the_watcher(tmp_path):
+    agents = [_agent("ag-builder", vendor="xai"),
+              _agent("ag-dead", state="offline", scope={"prd": "GRPH-P1"}),
+              _agent("ag-gone", retired=True, scope={"prd": "GRPH-P1"})]
+    assert _real([_item("GRPH-1")], agents, tmp_path)[0] == ["GRPH-1"]
+
+
+def test_real_shape_needs_person_is_skipped(tmp_path):
+    agents = [_agent("ag-builder", vendor="xai")]
+    items = [_item("GRPH-1", review_needs_person="two reviewers said NOT YET")]
+    got, logs = _real(items, agents, tmp_path)
+    assert got == [] and any("waiting on a person" in line for line in logs)
+
+
+def test_real_shape_lapsed_review_hold_is_taken(tmp_path):
+    agents = [_agent("ag-builder", vendor="xai")]
+    items = [_item("GRPH-1", review_claimed_by=None, review_claim_lapse="holder offline")]
+    assert _real(items, agents, tmp_path)[0] == ["GRPH-1"]
+
+
+def test_view_reads_the_full_roster_once_per_cycle(tmp_path):
+    client = FakeClient([_item("GRPH-1")], [_agent("ag-builder", vendor="xai")])
+    view = watcher.ReviewServerView(client)
+    _run(view, tmp_path, [], [], [])
+    rosters = [kw for tool, kw in client.calls if tool == "fleet_status"]
+    assert rosters == [{"view": "full"}]
+
+
+def test_run_scope():
+    from gbfleet.until import run_scope
+
+    assert run_scope("GRPH-P1", None) == {"prd": "GRPH-P1"}
+    assert run_scope(None, "GRPH-L1") == {"line": "GRPH-L1"}
+    assert run_scope(None, "") == {"line": "*"}
+    assert run_scope(None, None) is None

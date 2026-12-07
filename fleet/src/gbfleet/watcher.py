@@ -208,47 +208,101 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
 
 class ReviewView(Protocol):
     def reviews(self) -> list[dict]:
-        """Items in review: id, prd_id, line_id, review_claimed_by, review_claim_lapse,
-        built_by, builder_adapter, builder_model, in_review_since."""
+        """Items in review, as `search_items` returns them, each with `builder_vendor` and
+        `builder_model` added from the builder's registration ("" when not recorded)."""
 
     def drain_scopes(self) -> set[str]:
-        """The PRD and line ids a live drain is working right now."""
+        """The PRD keys a live `until` is working right now, plus `"line"` when a live
+        `until --line` is draining the maintenance line."""
+
+
+#: Roster states that are not a live process (the backend's `_ABSENT`).
+_ABSENT = ("offline", "quarantined")
+
+#: The scope entry for "a line drain is running". A project has one maintenance line.
+LINE_SCOPE = "line"
 
 
 class ReviewServerView:
-    """Review rows and live drains, read through the watcher's own credential."""
+    """Review rows and live drains, read through the watcher's own credential.
+
+    Both halves come from the roster at `view="full"`. `lean` and `live` drop `capabilities`,
+    which is where a builder's vendor and model and a drain's scope are recorded, and `live`
+    drops the offline agents a builder usually is by the time its item is in review.
+    """
 
     def __init__(self, client: Graphban) -> None:
         self.client = client
+        self._roster: list[dict] | None = None
+
+    def _agents(self) -> list[dict]:
+        if self._roster is None:
+            got = self.client.call("fleet_status", view="full")
+            self._roster = [a for a in (got.get("agents") or []) if isinstance(a, dict)]
+        return self._roster
 
     def reviews(self) -> list[dict]:
+        self._roster = None  # one roster read per cycle, shared with drain_scopes
+        by_id: dict[str, dict] = {}
+        for agent in self._agents():
+            caps = agent.get("capabilities") if isinstance(agent.get("capabilities"), dict) else {}
+            for k in ("id", "key"):
+                if agent.get(k):
+                    by_id[str(agent[k])] = caps
         got = self.client.call("search_items", status="review", fields="full", limit=10_000)
         out = []
         for row in got.get("results") or []:
             if not isinstance(row, dict) or not row.get("id"):
                 continue
-            attempts = row.get("attempts") or []
-            last = attempts[0] if attempts and isinstance(attempts[0], dict) else {}
-            out.append({
-                **row,
-                "builder_adapter": row.get("builder_adapter") or last.get("declared_vendor", ""),
-                "builder_model": row.get("builder_model") or last.get("declared_model", ""),
-            })
+            caps = by_id.get(str(row.get("built_by") or ""), {})
+            out.append({**row, "builder_vendor": _text(caps.get("vendor")),
+                        "builder_model": _text(caps.get("model"))})
         return out
 
     def drain_scopes(self) -> set[str]:
-        got = self.client.call("fleet_status", view="live")
         scopes: set[str] = set()
-        for agent in got.get("agents") or []:
-            caps = agent.get("capabilities") if isinstance(agent, dict) else None
-            drain = (caps or {}).get("drain") if isinstance(caps, dict) else None
-            if isinstance(drain, dict):
-                scopes.update(str(drain[k]) for k in ("prd", "line") if drain.get(k))
+        for agent in self._agents():
+            if agent.get("retired") or agent.get("state") in _ABSENT:
+                continue
+            caps = agent.get("capabilities")
+            if not isinstance(caps, dict):
+                continue
+            for record in (caps.get("scope"), caps.get("drain")):
+                if not isinstance(record, dict):
+                    continue
+                if record.get("prd"):
+                    scopes.add(str(record["prd"]))
+                if record.get("line"):
+                    scopes.add(LINE_SCOPE)
         return scopes
+
+
+def _text(v) -> str:
+    return v.strip() if isinstance(v, str) and v.strip().lower() != "undeclared" else ""
 
 
 def _held(row: dict) -> bool:
     return bool(row.get("review_claimed_by")) and not row.get("review_claim_lapse")
+
+
+def same_harness(adapter: str, model: str, builder_vendor: str, builder_model: str) -> bool:
+    """Whether this watcher's `adapter:model` is the harness that built the item.
+
+    Vendors compare through `canonical_vendor`: the watcher says `claude`, a registration
+    records `anthropic`. A model this watcher or the builder did not name cannot be told
+    apart, so it counts as the same; otherwise one name containing the other is the same
+    model (`sonnet` and `claude-sonnet-5-5`).
+    """
+    from .adapters import canonical_vendor
+
+    if not builder_vendor or not adapter:
+        return False
+    if canonical_vendor(adapter).lower() != canonical_vendor(builder_vendor).lower():
+        return False
+    mine, theirs = (model or "").strip().lower(), (builder_model or "").strip().lower()
+    if not mine or not theirs:
+        return True
+    return mine in theirs or theirs in mine
 
 
 def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: Path,
@@ -257,29 +311,36 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
                  busy: Callable[[], str | None] = lambda: None) -> list[str]:
     """One poll. Mints one review-only seat and starts one child for the longest-waiting
     review item nothing else owns; returns the item ids started."""
+    rows = view.reviews()
     scopes = view.drain_scopes()
     candidates = []
-    for row in view.reviews():
+    for row in rows:
         iid = row["id"]
         if _held(row):
             log(f"watcher: {iid} skipped: a reviewer holds it")
+        elif str(row.get("review_needs_person") or "").strip():
+            log(f"watcher: {iid} skipped: waiting on a person: "
+                f"{str(row['review_needs_person']).strip()[:200]}")
         elif drain_running(directory, f"review-{iid}"):
             log(f"watcher: {iid} skipped: this watcher's reviewer is already running")
-        elif row.get("prd_id") in scopes:
+        elif row.get("prd_id") and row["prd_id"] in scopes:
             log(f"watcher: {iid} skipped: PRD {row['prd_id']} has a live drain, which starts "
                 "its own reviewers")
-        elif row.get("line_id") and row["line_id"] in scopes:
-            log(f"watcher: {iid} skipped: line {row['line_id']} has a live drain")
-        elif (row.get("builder_adapter") == adapter
-              and (row.get("builder_model") or "") == (model or "")):
-            log(f"watcher: {iid} skipped: built by {adapter}:{model or '-'}, "
-                "this watcher's own adapter and model")
+        elif row.get("line_id") and LINE_SCOPE in scopes:
+            log(f"watcher: {iid} skipped: line {row['line_id']} has a live drain, which "
+                "starts its own reviewers")
+        elif same_harness(adapter, model, row.get("builder_vendor") or "",
+                          row.get("builder_model") or ""):
+            log(f"watcher: {iid} skipped: built by {row.get('builder_vendor')}:"
+                f"{row.get('builder_model') or '-'}, this watcher's own adapter and model "
+                f"({adapter}:{model or '-'})")
         else:
             candidates.append(row)
     if not candidates:
         return []
-    candidates.sort(key=lambda r: (r.get("in_review_since") or r.get("updated_at") or 0,
-                                   r["id"]))
+    # Longest in review first where a row says when it got there; the server's item row does
+    # not today, and then the sort is stable and the server's own order stands.
+    candidates.sort(key=lambda r: r.get("in_review_since") or r.get("updated_at") or 0)
     held = busy()
     if held:
         log(f"watcher: {candidates[0]['id']} waiting: one until per clone, and {held}")
