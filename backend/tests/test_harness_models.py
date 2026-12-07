@@ -5,6 +5,17 @@ import pytest
 
 
 @pytest.fixture()
+def db(_clean_database):
+    from app.db import SessionLocal
+
+    s = SessionLocal()
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+@pytest.fixture()
 def proj(client, auth):
     return client.post("/api/projects", json={"name": "Inv"}, headers=auth).json()["id"]
 
@@ -55,3 +66,25 @@ def test_an_older_report_never_rolls_the_listing_back(client, auth, key, proj):
 def test_a_key_that_cannot_write_the_project_is_refused(client, auth, key, proj):
     other = client.post("/api/projects", json={"name": "Other"}, headers=auth).json()["id"]
     assert _post(client, key, other, "2026-12-07T10:00:00Z", ["x"]).status_code == 404
+
+
+def test_removed_models_follow_the_latest_listing_and_unknown_hides_nothing(db):
+    from datetime import datetime, timezone
+    from app.services import harness_models as hm
+    from app.models import Project
+    p = Project(id="rm-proj", name="Rm", tag="RM")
+    db.add(p)
+    db.flush()
+    cells = [{"key": {"vendor": "agy", "model": m}, "group": {"vendor": "agy", "model": m}}
+             for m in ("gone", "kept", "")]
+    t = lambda h: datetime(2026, 12, 7, h, tzinfo=timezone.utc)
+    assert hm.removed_models(db, p.id, cells) == []
+    hm.report(db, p.id, machine="m1", harness="agy", models=None, asked_at=t(9))
+    assert hm.removed_models(db, p.id, cells) == []
+    hm.report(db, p.id, machine="m1", harness="agy", models=[], asked_at=t(10))
+    assert hm.removed_models(db, p.id, cells) == []
+    hm.report(db, p.id, machine="m1", harness="agy", models=["kept"], asked_at=t(11))
+    (row,) = hm.removed_models(db, p.id, cells)
+    assert (row["vendor"], row["model"]) == ("agy", "gone")
+    other = [{"key": {"vendor": "claude", "model": "gone"}}]
+    assert hm.removed_models(db, p.id, other) == []

@@ -3348,6 +3348,11 @@ export interface HarnessReport {
   below_floor_count: number;
   /** One group per display vendor, with a row per model and one for no model (GRPH-2088). */
   vendor_groups?: HarnessVendorGroup[];
+  /**
+   * Models with history that the latest known listing for their harness does not offer
+   * (GRPH-2282). `listed_at` is when that listing was asked. Absent on an older response.
+   */
+  removed_models?: { vendor: string; model: string; listed_at: string }[];
   coverage?: { attempts: number; with_leaf: number; rate: number | null };
   capability_set?: {
     leaves: string[];

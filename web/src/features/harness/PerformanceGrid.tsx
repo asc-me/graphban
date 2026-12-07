@@ -191,6 +191,7 @@ export function PerformanceGrid({
   const [openFilter, setOpenFilter] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [hideUnder, setHideUnder] = useState(false);
+  const [showRemoved, setShowRemoved] = useState(false);
   const [selected, setSelected] = useState<{ row: string; col: string } | null>(null);
 
   const catalog = data.capability_set;
@@ -296,8 +297,15 @@ export function PerformanceGrid({
   const accents = useMemo(() => accentMap(rows.map((r) => pairKey(r.vendor, r.model))), [rows]);
   const visibleCols = columns.filter((c) => c.kind === "family" || !c.family || expanded.has(c.family));
 
+  const removedAt = useMemo(
+    () => new Map((data.removed_models ?? []).map((m) => [`${m.vendor}${SEP}${m.model}`, m.listed_at])),
+    [data.removed_models],
+  );
+  const removedOf = (r: Row) => removedAt.get(`${r.vendor}${SEP}${r.model}`);
+  const removedCount = rows.filter((r) => removedOf(r)).length;
   const shownRows = rows.filter(
     (r) =>
+      (showRemoved || !removedOf(r)) &&
       (!makers.length || makers.includes(r.maker)) &&
       (!harnesses.length || harnesses.includes(r.vendor || "Unattributed")) &&
       (!families.length || families.includes(r.family)),
@@ -444,6 +452,17 @@ export function PerformanceGrid({
             </button>
           )}
         </div>
+        {removedCount > 0 && (
+          <button
+            type="button"
+            data-testid="harness-show-removed"
+            aria-pressed={showRemoved}
+            onClick={() => setShowRemoved((v) => !v)}
+            className="px-1.5 py-1 text-small text-faint hover:text-fg"
+          >
+            {showRemoved ? "Hide" : "Show"} {removedCount} removed {removedCount === 1 ? "model" : "models"}
+          </button>
+        )}
         <span className="h-[18px] w-px bg-line-2" aria-hidden />
         <span className="font-mono text-meta tracking-[0.6px] text-faint" id="harness-effort-label">EFFORT</span>
         <div role="group" aria-labelledby="harness-effort-label" className="flex rounded-[8px] border border-line-2 bg-surface-2 p-0.5">
@@ -577,6 +596,11 @@ export function PerformanceGrid({
                     </div>
                   )}
                   <div className="pl-3.5 font-mono text-meta text-faint">{row.runs} runs</div>
+                  {removedOf(row) && (
+                    <div className="pl-3.5 font-mono text-meta text-faint" data-testid="harness-row-removed">
+                      removed by its harness · listing of {removedOf(row)!.slice(0, 10)}
+                    </div>
+                  )}
                 </div>
                 {visibleCols.map((col) => {
                   const a = cellAt(row, col);

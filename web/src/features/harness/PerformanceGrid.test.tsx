@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { EffortCurve } from "@/features/harness/EffortCurve";
@@ -103,5 +103,30 @@ describe("PerformanceGrid not-installed notices (GRPH-2153)", () => {
     const firstRow = screen.getAllByTestId("harness-grid-row")[0];
     const notice = screen.getByTestId("harness-unavailable");
     expect(firstRow.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+});
+
+describe("PerformanceGrid removed models (GRPH-2282)", () => {
+  const withRemoved = {
+    ...data,
+    removed_models: [{ vendor: "anthropic", model: "opus", listed_at: "2026-12-07T10:00:00+00:00" }],
+  } as HarnessReport;
+
+  it("hides a removed model by default and a control shows it, labelled, with its history", () => {
+    render(<PerformanceGrid data={withRemoved} routing={[]} />);
+    expect(screen.queryByText("opus")).toBeNull();
+    const control = screen.getByTestId("harness-show-removed");
+    expect(control).toHaveTextContent("Show 1 removed model");
+    fireEvent.click(control);
+    expect(screen.getByText("opus")).toBeTruthy();
+    expect(screen.getByTestId("harness-row-removed")).toHaveTextContent("removed by its harness");
+    expect(screen.getByTestId("harness-row-removed")).toHaveTextContent("2026-12-07");
+    expect(screen.getAllByText("9 runs").length).toBeGreaterThan(0);
+  });
+
+  it("hides nothing and offers no control when no listing marks a model removed", () => {
+    render(<PerformanceGrid data={data} routing={[]} />);
+    expect(screen.getByText("opus")).toBeTruthy();
+    expect(screen.queryByTestId("harness-show-removed")).toBeNull();
   });
 });

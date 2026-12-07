@@ -1157,6 +1157,8 @@ def report(db: Session, project_id: str, *, window_days: int | None = None,
     bench_svc.attach_baselines(db, project_id, out["cells"], versions=versions)
     # A baseline-only row is appended after `_shape`; group it with the rest.
     out["vendor_groups"] = _vendor_groups(out["cells"])
+    from app.services import harness_models
+    out["removed_models"] = harness_models.removed_models(db, project_id, out["cells"])
     out["capability_set"] = capability_catalog()
     out["coverage"] = _coverage(db, [project_id], cutoff)
     out["review_cells"] = review_cells(db, [project_id])
