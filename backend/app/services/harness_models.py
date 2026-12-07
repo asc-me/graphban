@@ -75,3 +75,48 @@ def inventory(db: Session, project_id: str) -> list[dict]:
         HarnessModelInventory.project_id == project_id).order_by(
         HarnessModelInventory.machine, HarnessModelInventory.harness)).all()
     return [row_dict(r) for r in rows]
+
+
+def removed_models(db: Session, project_id: str, cells: list[dict]) -> list[dict]:
+    """Grid rows whose model the latest known listing for their harness no longer offers (GRPH-2282).
+
+    A row is removed only when it has history (a cell is in the grid) and the newest listing the
+    box holds for its harness is a non-empty list that omits the model. Unknown and empty
+    listings, and harnesses never asked, hide nothing. The listing stores no per-model log, so
+    `listed_at` is when that newest listing was asked, not when the model last appeared.
+
+    The listing is keyed by the tier-map harness name (`agy`, `grok`) and a grid cell by the
+    vendor its child declared (`google`, `xai`). Both sides fold through
+    `fleet.canonical_vendor` before they are compared, or an agy row never matches its listing.
+    """
+    from app.services.fleet import canonical_vendor
+
+    def _fold(name: str | None) -> str:
+        return str(canonical_vendor((name or "").strip()) or "").strip().lower()
+
+    newest: dict[str, tuple[datetime, list[str]]] = {}
+    for r in db.scalars(select(HarnessModelInventory).where(
+            HarnessModelInventory.project_id == project_id)).all():
+        if not r.models:
+            continue
+        asked = _aware(r.asked_at)
+        name = _fold(r.harness)
+        cur = newest.get(name)
+        if cur is None or asked > cur[0]:
+            newest[name] = (asked, list(r.models))
+    out: dict[tuple[str, str], dict] = {}
+    for c in cells:
+        key = c.get("key") or {}
+        group = c.get("group") or {}
+        model = group.get("model", key.get("model", "")) or ""
+        if not model:
+            continue
+        shown = group.get("vendor", key.get("vendor", ""))
+        for spelling in (key.get("vendor"), group.get("vendor")):
+            folded = _fold(spelling)
+            hit = newest.get(folded) if folded else None
+            if hit is not None and model not in hit[1]:
+                out[(shown, model)] = {"vendor": shown, "model": model,
+                                       "listed_at": hit[0].isoformat()}
+                break
+    return sorted(out.values(), key=lambda d: (d["vendor"], d["model"]))

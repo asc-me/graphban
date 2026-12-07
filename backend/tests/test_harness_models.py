@@ -5,6 +5,17 @@ import pytest
 
 
 @pytest.fixture()
+def db(_clean_database):
+    from app.db import SessionLocal
+
+    s = SessionLocal()
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+@pytest.fixture()
 def proj(client, auth):
     return client.post("/api/projects", json={"name": "Inv"}, headers=auth).json()["id"]
 
@@ -55,6 +66,28 @@ def test_an_older_report_never_rolls_the_listing_back(client, auth, key, proj):
 def test_a_key_that_cannot_write_the_project_is_refused(client, auth, key, proj):
     other = client.post("/api/projects", json={"name": "Other"}, headers=auth).json()["id"]
     assert _post(client, key, other, "2026-12-07T10:00:00Z", ["x"]).status_code == 404
+
+
+def test_removed_models_follow_the_latest_listing_and_unknown_hides_nothing(db):
+    from datetime import datetime, timezone
+    from app.services import harness_models as hm
+    from app.models import Project
+    p = Project(id="rm-proj", name="Rm", tag="RM")
+    db.add(p)
+    db.flush()
+    cells = [{"key": {"vendor": "agy", "model": m}, "group": {"vendor": "agy", "model": m}}
+             for m in ("gone", "kept", "")]
+    t = lambda h: datetime(2026, 12, 7, h, tzinfo=timezone.utc)
+    assert hm.removed_models(db, p.id, cells) == []
+    hm.report(db, p.id, machine="m1", harness="agy", models=None, asked_at=t(9))
+    assert hm.removed_models(db, p.id, cells) == []
+    hm.report(db, p.id, machine="m1", harness="agy", models=[], asked_at=t(10))
+    assert hm.removed_models(db, p.id, cells) == []
+    hm.report(db, p.id, machine="m1", harness="agy", models=["kept"], asked_at=t(11))
+    (row,) = hm.removed_models(db, p.id, cells)
+    assert (row["vendor"], row["model"]) == ("agy", "gone")
+    other = [{"key": {"vendor": "claude", "model": "gone"}}]
+    assert hm.removed_models(db, p.id, other) == []
 
 
 def _cells(client, auth, proj):
@@ -108,3 +141,30 @@ def test_writing_the_tier_map_stays_user_only(client, auth, key, proj):
     r = client.put("/api/fleet/tier-map", json={"project_id": proj, "cells": []},
                    headers={"X-API-Key": key})
     assert r.status_code == 401
+
+
+def test_an_agy_row_declared_as_google_is_removed_against_the_agy_listing(db):
+    """GRPH-2282 bounce. The listing is keyed by the tier-map harness (`agy`, `grok`); a grid
+    cell by the vendor its child declared (`google`, `xai`). Both fold before comparing.
+
+    Sabotage: compare raw spellings again and the google row is never removed.
+    """
+    from datetime import datetime, timezone
+    from app.services import harness_models as hm
+    from app.models import Project
+    p = Project(id="fold-proj", name="Fold", tag="FD")
+    db.add(p)
+    db.flush()
+    t = lambda h: datetime(2026, 12, 7, h, tzinfo=timezone.utc)
+    hm.report(db, p.id, machine="m1", harness="agy", models=["gemini-4-hydrogen-high"], asked_at=t(9))
+    hm.report(db, p.id, machine="m1", harness="grok", models=["grok-5"], asked_at=t(9))
+    cells = [
+        {"key": {"vendor": "google", "model": "gemini-3.8-flash-high"},
+         "group": {"vendor": "google", "model": "gemini-3.8-flash-high"}},
+        {"key": {"vendor": "google", "model": "gemini-4-hydrogen-high"},
+         "group": {"vendor": "google", "model": "gemini-4-hydrogen-high"}},
+        {"key": {"vendor": "xai", "model": "grok-4.7"}, "group": {"vendor": "xai", "model": "grok-4.7"}},
+        {"key": {"vendor": "anthropic", "model": "opus"}, "group": {"vendor": "anthropic", "model": "opus"}},
+    ]
+    got = [(r["vendor"], r["model"]) for r in hm.removed_models(db, p.id, cells)]
+    assert got == [("google", "gemini-3.8-flash-high"), ("xai", "grok-4.7")]
