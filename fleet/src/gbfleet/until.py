@@ -4858,7 +4858,11 @@ def _wanted_workers(
     # only its children online, that term reads 0, and the free cluster hides again. Ghosts on
     # the roster can only inflate it, which `total` already bounds (the PRD-39 runaway).
     # The roster is still read: `fleet_status` is what requeues an offline child's items.
-    supervisor.call("fleet_status")
+    # `view="roster"` (GRPH-2301): this read wants the requeue and nothing else, and every
+    # other view builds the whole measured matrix — 371KB of a 382KB reply on the box, which
+    # timed the poll out at 45s and exited drains `roster_unreadable`. An older server reads
+    # an unknown view as `lean`, so this is no worse there.
+    supervisor.call("fleet_status", view="roster")
     return max(0, min(max_workers - live_n, total))
 
 

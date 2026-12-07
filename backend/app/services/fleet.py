@@ -1225,7 +1225,8 @@ def fleet_status(db: Session, project_id: str | None = None, *,
                  lease_seconds: int = DEFAULT_LEASE_SECONDS,
                  minted_by: str | None = None,
                  caller_user_id: str | None = None,
-                 collapsed: bool = False) -> dict:
+                 collapsed: bool = False,
+                 roster_only: bool = False) -> dict:
     """The roster plus the clock every member must obey.
 
     The intervals travel WITH the roster on purpose: an agent that does not know the
@@ -1249,8 +1250,14 @@ def fleet_status(db: Session, project_id: str | None = None, *,
     `collapsed` (GRPH-1253) is the REST view: it returns what `collapse_roster` would make of
     the full roster, but loads only the agents that stay in it and counts the rest in SQL.
     MCP never sets it, so its output is unchanged.
+
+    `roster_only` (GRPH-2301) is the `view=roster` read: the same roster without `measured`,
+    `routing_guidance` or `probe_suggestions`. Those are the whole measured matrix — about
+    371KB of a 382KB reply on a project with 53,792 agent rows — and building it on every
+    worker-sizing poll timed drains out (`roster_unreadable`). The keys are ABSENT, not
+    empty: an empty `measured` would read as "nothing measured", which is a different claim
+    from "not asked for". Every other view still computes them.
     """
-    from app.services import delegation as delegation_svc
     from app.services import fleet_matrix
     from app.services import fleet_profiles
     from app.services import projects as projects_svc
@@ -1288,9 +1295,7 @@ def fleet_status(db: Session, project_id: str | None = None, *,
         by_role[ALL_IN_ONE] = sum(1 for a in live if a["active_role"] == ALL_IN_ONE)
         online, total = len(live), len(agents)
     seats = list_enrolments(db, project_id, minted_by=minted_by) if minted_by else None
-    measured = delegation_svc.measured(db, project_id)
-    routing_tag = (getattr(routing_project, "tag", None) or getattr(routing_project, "name", None)
-                   or project_id or "all projects")
+    matrix = {} if roster_only else _measured_block(db, project_id, routing_project)
     return {
         "agents": agents,
         **({"collapsed": counts["collapsed"]} if collapsed else {}),
@@ -1303,20 +1308,7 @@ def fleet_status(db: Session, project_id: str | None = None, *,
         "presence_ttl_seconds": presence_ttl_seconds(lease_seconds),
         "heartbeat_interval_seconds": heartbeat_interval_seconds(lease_seconds),
         **fleet_profiles.attach(db, {}, user_id=caller_user_id, project_id=project_id),
-        # PRD-41 D5: per vendor × model × capability, with `n`, `bands` and a `layer`.
-        # The supervisor's matrix scores measured axes only past its own sample floor;
-        # this side states counts. `probe_suggestions` is a list, empty when nothing is
-        # new — an absence is not a clean "no probes needed" if we never looked, so the
-        # key is always present.
-        "measured": measured,
-        # The routing table gbfleet is served, graded on the server (PREFER / OK / AVOID /
-        # PROBE) from the same `measured` cells above. The Harness page's Guidance tab shows
-        # this exact string; it does not grade anything itself.
-        "routing_guidance": harness_svc.routing_guidance_text(
-            harness_svc._routing_from_measured(measured, floor=harness_svc.FLOOR),
-            project_tag=routing_tag, window_days=harness_svc.WINDOW_DAYS,
-            floor=harness_svc.FLOOR, generated_at=_routing_stamp()),
-        "probe_suggestions": delegation_svc.probe_suggestions(db, project_id),
+        **matrix,
         # GRPH-950: unstarted work that a blocker keeps out of every claim path — above all
         # the dependents `gbfleet until` holds while their dependency's PR is unmerged
         # ("waiting on #397 to merge"). The roster showed who is working; it could not show
@@ -1341,6 +1333,34 @@ def fleet_status(db: Session, project_id: str | None = None, *,
         # installed, and nothing here infers `main`.
         "release_ref": projects_svc.release_ref_view(db, project_id),
         **_line_unready(db, project_id),
+    }
+
+
+def _measured_block(db: Session, project_id: str | None, routing_project) -> dict:
+    """`measured`, `routing_guidance` and `probe_suggestions` for `fleet_status` (GRPH-2301).
+
+    The expensive half of the roster, split out so `view=roster` can skip it whole.
+    """
+    from app.services import delegation as delegation_svc
+
+    measured = delegation_svc.measured(db, project_id)
+    routing_tag = (getattr(routing_project, "tag", None) or getattr(routing_project, "name", None)
+                   or project_id or "all projects")
+    return {
+        # PRD-41 D5: per vendor × model × capability, with `n`, `bands` and a `layer`.
+        # The supervisor's matrix scores measured axes only past its own sample floor;
+        # this side states counts. `probe_suggestions` is a list, empty when nothing is
+        # new — an absence is not a clean "no probes needed" if we never looked, so the
+        # key is always present on every view that computes it (all but `roster`).
+        "measured": measured,
+        # The routing table gbfleet is served, graded on the server (PREFER / OK / AVOID /
+        # PROBE) from the same `measured` cells above. The Harness page's Guidance tab shows
+        # this exact string; it does not grade anything itself.
+        "routing_guidance": harness_svc.routing_guidance_text(
+            harness_svc._routing_from_measured(measured, floor=harness_svc.FLOOR),
+            project_tag=routing_tag, window_days=harness_svc.WINDOW_DAYS,
+            floor=harness_svc.FLOOR, generated_at=_routing_stamp()),
+        "probe_suggestions": delegation_svc.probe_suggestions(db, project_id),
     }
 
 
