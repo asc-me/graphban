@@ -37,6 +37,8 @@ __all__ = [
     "build_embedder",
     "build_extractor",
     "build_decider",
+    "failure_kind",
+    "describe_failure",
 ]
 
 
@@ -74,6 +76,13 @@ def build_chat(provider: str = "stub", *, base_url: str = "", api_key: str = "",
 
         return llm_meter.metered(anthropic_provider.chat(api_key=api_key, model=model),
                                  provider="anthropic", project_id=project_id)
+    if registry.is_local_harness(provider):
+        # GRPH-P106: the host's harness bridge. Its own adapter (non-streaming, a timeout
+        # above the bridge's, typed bridge errors); metered as a local subscription.
+        from app.providers import llm_meter, local_harness
+
+        return llm_meter.metered(local_harness.chat(base_url, api_key, model),
+                                 provider=provider, model=model, project_id=project_id)
     if registry.is_openai_compat(provider):
         from app.providers import llm_meter, openai_compat
 
@@ -102,6 +111,13 @@ def build_extractor(provider: str = "stub", *, base_url: str = "", api_key: str 
 
         return llm_meter.metered(anthropic_provider.extractor(api_key=api_key, model=model),
                                  provider="anthropic", project_id=project_id)
+    if registry.is_local_harness(provider):
+        # GRPH-P106: the host's harness bridge. Its own adapter (non-streaming, a timeout
+        # above the bridge's, typed bridge errors); metered as a local subscription.
+        from app.providers import llm_meter, local_harness
+
+        return llm_meter.metered(local_harness.extractor(base_url, api_key, model),
+                                 provider=provider, model=model, project_id=project_id)
     if registry.is_openai_compat(provider):
         from app.providers import llm_meter, openai_compat
 
@@ -117,7 +133,7 @@ def build_extractor(provider: str = "stub", *, base_url: str = "", api_key: str 
 
 
 def build_decider(provider: str = "stub", *, base_url: str = "", api_key: str = "",
-                  model: str = "", project_id: str = "") -> Decider:
+                  model: str = "", project_id: str = "", loader=None) -> Decider:
     """Construct a decider adapter from an explicit provider config (GRPH-895).
 
     Same per-project resolution pattern as `build_chat` and `build_embedder`. The stub
@@ -134,6 +150,10 @@ def build_decider(provider: str = "stub", *, base_url: str = "", api_key: str = 
             systemone.decider(base_url=resolved_url, api_key=api_key, model=resolved_model),
             provider=provider, model=resolved_model, project_id=project_id,
         )
+    if provider == "tier_scorer":
+        from app.providers import tier_scorer
+
+        return tier_scorer.TierScorerDecider(model, loader or (lambda name: None))
     # The stub refuses. A decider that answers in prose is the defect this type exists to
     # prevent; returning a fake Decision would be worse than raising.
     from app import errors
@@ -206,6 +226,58 @@ def safe_embed(text: str) -> list[float] | None:
             exc_info=True,
         )
         return None
+
+
+#: What a provider failure IS, as a person reads it (GRPH-P106 Failure modes). Each is a
+#: different thing to do: start the bridge, wait for the vendor's reset, sign in, or look.
+UNREACHABLE = "unreachable"
+USAGE_LIMIT = "usage_limit"
+NOT_SIGNED_IN = "not_signed_in"
+TIMEOUT = "timeout"
+PROVIDER_ERROR = "provider_error"
+
+
+def failure_kind(exc: BaseException) -> str:
+    """Classify a chat/extract failure for a caller that must SAY what went wrong.
+
+    Read from what the raise site attached, never parsed out of prose: a harness bridge's
+    typed `error.type` (`harness_error`), then the transport exception the provider error
+    was raised from. A stopped bridge — or a laptop asleep — is a refused or timed-out
+    CONNECT, which is `unreachable`; a read that timed out was connected and is `timeout`.
+    A usage limit is only ever the bridge's own `usage_limit`, never guessed from a 429.
+    Anything else is a generic provider error.
+    """
+    import httpx
+
+    # Failover wraps both failures; the primary's is the one the operator configured.
+    exc = getattr(exc, "primary", None) or exc
+    typed = getattr(exc, "harness_error", "") or ""
+    if typed in (USAGE_LIMIT, NOT_SIGNED_IN, TIMEOUT):
+        return typed
+    if typed:
+        return PROVIDER_ERROR
+    cause = exc if isinstance(exc, httpx.HTTPError) else exc.__cause__
+    if isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return UNREACHABLE
+    if isinstance(cause, httpx.TimeoutException):
+        return TIMEOUT
+    return PROVIDER_ERROR
+
+
+_FAILURE_TEXT = {
+    UNREACHABLE: "is unreachable",
+    USAGE_LIMIT: "hit its usage limit",
+    NOT_SIGNED_IN: "is not signed in",
+    TIMEOUT: "timed out",
+    PROVIDER_ERROR: "failed",
+}
+
+
+def describe_failure(provider: str, exc: BaseException) -> str:
+    """`"the <provider> grader is unreachable: <detail>"`-shaped text, without the subject."""
+    kind = failure_kind(exc)
+    detail = str(getattr(exc, "primary", None) or exc)[:300]
+    return f"{provider} {_FAILURE_TEXT[kind]}" + (f" ({detail})" if detail else "")
 
 
 def iter_reply(model: ChatModel, *, system: str, context: str, question: str):

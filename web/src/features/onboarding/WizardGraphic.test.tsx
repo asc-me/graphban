@@ -34,3 +34,13 @@ describe("maintenance line graphic (GRPH-1749)", () => {
     expect(stillAnimated).toEqual([]);
   });
 });
+
+describe("fan under a still frame (GRPH-2099)", () => {
+  it("keeps the chosen branch lit with no animation, and only that one", () => {
+    render(<HeroDrawing spec={{ kind: "fan", from: "GRAPHBAN", to: ["OFFLINE", "OLLAMA", "CLAUDE"], sel: 1 }} still />);
+    expect(animated()).toEqual([]);
+    expect(screen.getByTestId("pw-hero").querySelectorAll("[data-lit]")).toHaveLength(1);
+    expect(screen.getByText("OLLAMA").getAttribute("fill")).toBe("var(--color-accent)");
+    expect(screen.getByText("CLAUDE").getAttribute("fill")).not.toBe("var(--color-accent)");
+  });
+});

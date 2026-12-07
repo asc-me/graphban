@@ -25,7 +25,7 @@ import { CredentialsPanel } from "@/features/settings/CredentialsPanel";
 import { SettingsView } from "@/features/settings/SettingsView";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { api } from "@/lib/api";
-import type { Credential, Project } from "@/lib/types";
+import type { Credential, DeciderRoleView, Project, TierScorerView } from "@/lib/types";
 
 const cred = (over: Partial<Credential> = {}): Credential => ({
   id: "cred_a", kind: "anthropic", label: "Primary", base_url: "", model: "claude-x",
@@ -37,7 +37,7 @@ const cred = (over: Partial<Credential> = {}): Credential => ({
 const state: { credentials: Credential[] } = { credentials: [] };
 
 const proj = (id: string, over: Partial<Project> = {}): Project => ({
-  id, tag: id.toUpperCase().slice(0, 4), name: id, accent: id === "core" ? "#c6f24e" : "#4ea3f2",
+  id, tag: `${id.slice(0, 2).toUpperCase()}X`, name: `${id[0].toUpperCase()}${id.slice(1)} app`, accent: id === "core" ? "#c6f24e" : "#4ea3f2",
   visibility: "private", description: "", share_global_memory: false, auto_extract: true,
   mcp_enabled: true, embed_model: "", memory_auto_reject: true, memory_write_mode: "review",
   memory_llm_judge: false, agent_adjudication: false, allow_self_review: false,
@@ -45,6 +45,12 @@ const proj = (id: string, over: Partial<Project> = {}): Project => ({
 });
 
 let projectList: Project[] = [];
+let deciderRoles: DeciderRoleView[] = [];
+let deciderScorers: Record<string, TierScorerView[]> = {};
+const role = (over: Partial<DeciderRoleView>): DeciderRoleView => ({
+  role: "memory.decide", project: null, org: null, platform: null, source: "none",
+  credential_id: null, head: "", gate_passed: false, calibration: {}, ...over,
+});
 const setDefaults = vi.fn(async () => ({ scope: "" }));
 const createCredential = vi.fn(
   async (_projectId: string, _body: Record<string, unknown>) =>
@@ -110,6 +116,8 @@ vi.mock("@/lib/api", () => ({
           base_url: "http://ms-s1-ubt:8090", chat_model: "", embed_model: "", auth: false },
       ],
     })),
+    deciderRoles: vi.fn(async () => ({ project_id: "core", roles: deciderRoles, scorers: deciderScorers })),
+    machineHarnesses: vi.fn(async () => []),
     reindexStatus: vi.fn(async () => ({ running: false, tables: [] })),
     config: vi.fn(async () => ({ hosted_mode: false, signup_mode: "closed" })),
     createCredential: (p: string, body: Record<string, unknown>) => createCredential(p, body),
@@ -131,7 +139,7 @@ let loads = { window: 50, reporting: 0, reloads: 0, reload_ms_total: 0, worst_ms
 function show() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
-    <MemoryRouter initialEntries={["/p/core/settings"]}>
+    <MemoryRouter initialEntries={["/p/cox/settings"]}>
       <QueryClientProvider client={qc}>
         <ProjectProvider>
           <CredentialsPanel />
@@ -159,6 +167,8 @@ async function openRow(id = "cred_a") {
 beforeEach(() => {
   state.credentials = [];
   projectList = [proj("core"), proj("web")];
+  deciderRoles = [];
+  deciderScorers = {};
   vi.clearAllMocks();
 });
 
@@ -189,8 +199,8 @@ describe("CredentialsPanel", () => {
     show();
 
     const row = await screen.findByTestId("credential-cred_a");
-    expect(within(row).getByText("core")).toBeInTheDocument();
-    expect(within(row).getByText("web")).toBeInTheDocument();
+    expect(within(row).getByText("COX")).toBeInTheDocument();
+    expect(within(row).getByText("WEX")).toBeInTheDocument();
   });
 
   // ---- the state gate -----------------------------------------------------------------
@@ -243,8 +253,8 @@ describe("CredentialsPanel", () => {
     show();
 
     const row = await screen.findByTestId("credential-cred_a");
-    const core = within(row).getByText("core");
-    const web = within(row).getByText("web");
+    const core = within(row).getByText("COX");
+    const web = within(row).getByText("WEX");
 
     expect(core.style.boxShadow).toContain("#c6f24e");
     expect(web.style.boxShadow).toContain("#4ea3f2");
@@ -260,8 +270,8 @@ describe("CredentialsPanel", () => {
     show();
 
     const row = await screen.findByTestId("credential-cred_a");
-    const served = within(row).getByText("core");
-    const notServed = within(row).getByText("web");
+    const served = within(row).getByText("COX");
+    const notServed = within(row).getByText("WEX");
     expect(notServed.className).not.toEqual(served.className);
     expect(notServed.getAttribute("title")).toMatch(/not being served/i);
   });
@@ -656,6 +666,24 @@ describe("collapsing, health, editing and overrides", () => {
     expect(within(rules).queryByTestId("rule-web")).not.toBeInTheDocument();
   });
 
+  it("labels a rule and a credential badge with the project's tag, never its internal id", async () => {
+    // GRPH-2147: the chip read "AGENTLEDGER" (the id, uppercased by the chip's CSS) for a
+    // project the rest of the app calls GraphBan / GRPH.
+    state.credentials = [cred({ id: "cred_a", used_by: ["core"] })];
+    projectList = [proj("core", { credential_id: "cred_a" })];
+    show();
+
+    const rule = await screen.findByTestId("rule-core");
+    const chip = within(rule).getByText("COX");
+    expect(chip.textContent).toBe("COX");
+    expect(chip.getAttribute("title")).toBe("Core app");
+    expect(within(rule).queryByText("core")).not.toBeInTheDocument();
+
+    const card = await screen.findByTestId("credential-cred_a");
+    expect(within(card).getByText("COX")).toBeInTheDocument();
+    expect(within(card).queryByText("core")).not.toBeInTheDocument();
+  });
+
   it("shows the provider AND the model on a rule", async () => {
     // A rule naming only the provider hides the thing most often overridden: two projects
     // sharing a key and wanting different models is exactly what `model_override` is for.
@@ -735,8 +763,8 @@ describe("collapsing, health, editing and overrides", () => {
     await userEvent.click(await screen.findByRole("button", { name: /add rule/i }));
     const picker = within(await screen.findByTestId("rule-form")).getByTestId("rule-project");
 
-    expect(within(picker).queryByRole("option", { name: "core" })).not.toBeInTheDocument();
-    expect(within(picker).getByRole("option", { name: "web" })).toBeInTheDocument();
+    expect(within(picker).queryByRole("option", { name: "Core app" })).not.toBeInTheDocument();
+    expect(within(picker).getByRole("option", { name: "Web app" })).toBeInTheDocument();
   });
 
   it("removes the tag from the credential card too", async () => {
@@ -748,7 +776,7 @@ describe("collapsing, health, editing and overrides", () => {
     show();
 
     const card = await screen.findByTestId("credential-cred_a");
-    expect(within(card).getByText("core")).toBeInTheDocument();
+    expect(within(card).getByText("COX")).toBeInTheDocument();
 
     await userEvent.click(within(await screen.findByTestId("rule-core"))
       .getByRole("button", { name: /remove/i }));
@@ -816,6 +844,18 @@ describe("the model-load reading (why OLLAMA_KEEP_ALIVE is not a field here)", (
     expect(screen.getByText("OLLAMA_KEEP_ALIVE")).toBeInTheDocument();
   });
 
+  it("never prints an empty model name (\"ollama:,\") in the list", async () => {
+    // GRPH-2147: a call whose model was unset came back as "ollama:", and the reading
+    // printed "(ollama:, ollama:qwen3.6…)" — a list with a hole in it.
+    loads = { window: 50, reporting: 40, reloads: 3, reload_ms_total: 9000,
+              worst_ms: 4000, models: ["ollama:", "", "ollama:qwen3.6:27b"] };
+    show();
+    const p = await screen.findByText(/3 of the last 40 measured calls/);
+    const text = p.closest("p")!.textContent!;
+    expect(text).not.toContain("ollama:,");
+    expect(text).toContain("(ollama:qwen3.6:27b)");
+  });
+
   it("says so plainly when the model is already resident", async () => {
     loads = { window: 50, reporting: 40, reloads: 0, reload_ms_total: 0, worst_ms: 0, models: [] };
     show();
@@ -836,5 +876,45 @@ describe("the model-load reading (why OLLAMA_KEEP_ALIVE is not a field here)", (
     await waitFor(() => expect(vi.mocked(api.modelLoads)).toHaveBeenCalled());
     await waitFor(() => expect(screen.getByText("Credentials")).toBeInTheDocument());
     expect(screen.queryByText("Model loading")).not.toBeInTheDocument();
+  });
+
+  it("lists a decider pointer per role with its head and gate, and none where unset", async () => {
+    deciderRoles = [
+      role({ role: "memory.decide", source: "project", credential_id: "cred_s1",
+             head: "graphban-memory-v3", gate_passed: true }),
+      role({ role: "grill.classify", source: "org", credential_id: "cred_s1",
+             head: "graphban-grill-v1", gate_passed: false }),
+      role({ role: "delegation.tier" }),
+    ];
+    show();
+    const mem = await screen.findByTestId("decider-pointer-memory.decide");
+    expect(mem).toHaveTextContent("graphban-memory-v3");
+    expect(mem).toHaveTextContent("gate passed");
+    const grill = screen.getByTestId("decider-pointer-grill.classify");
+    expect(grill).toHaveTextContent("graphban-grill-v1");
+    expect(grill).toHaveTextContent("gate not passed");
+    const tier = screen.getByTestId("decider-pointer-delegation.tier");
+    expect(tier).toHaveTextContent("none");
+    expect(tier).not.toHaveTextContent("gate");
+  });
+
+  it("offers stored scorers on the delegation.tier pointer only, with AUC and gate state", async () => {
+    deciderRoles = [role({ role: "memory.decide" }), role({ role: "delegation.tier" })];
+    deciderScorers = { "delegation.tier": [
+      { name: "tier-scorer-20261130-ab12cd34", job: "delegation.tier", auc: 0.746,
+        gate_passed: true, cheap_model: "x:y", created_at: null },
+      { name: "tier-scorer-20261101-00ff00ff", job: "delegation.tier", auc: 0.61,
+        gate_passed: false, cheap_model: "x:y", created_at: null },
+    ] };
+    show();
+    const tier = await screen.findByTestId("decider-pointer-delegation.tier");
+    const good = within(tier).getByTestId("decider-scorer-tier-scorer-20261130-ab12cd34");
+    expect(good).toHaveTextContent("AUC 0.746");
+    expect(good).toHaveTextContent("gate passed");
+    const bad = within(tier).getByTestId("decider-scorer-tier-scorer-20261101-00ff00ff");
+    expect(bad).toHaveTextContent("AUC 0.610");
+    expect(bad).toHaveTextContent("gate not passed");
+    const mem = screen.getByTestId("decider-pointer-memory.decide");
+    expect(within(mem).queryByTestId(/decider-scorer-/)).toBeNull();
   });
 });

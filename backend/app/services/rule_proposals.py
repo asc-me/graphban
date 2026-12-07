@@ -152,6 +152,15 @@ def _citations(db: Session, project: Project, raw: object) -> list[dict]:
     return out
 
 
+def verify_citations(db: Session, project_id: str, raw: object) -> list[dict]:
+    """Resolve citations as a proposal would, for a finding that files nothing (an EXTERNAL
+    finding on an import run, GRPH-1952). Refused exactly as an uncited proposal is."""
+    project = db.get(Project, project_id)
+    if project is None:
+        raise NotFound(f"project {project_id!r} not found")
+    return _citations(db, project, raw)
+
+
 # ---- rule lookup -------------------------------------------------------------------------
 
 def _primitive_of(rule_id: str, project_id: str, db: Session) -> str | None:
@@ -229,7 +238,14 @@ def propose(db: Session, *, project_id: str, proposer_kind: str, proposer: str, 
             raise NotFound(f"{rule_id!r} is not a library or custom rule of this project")
         cur = T.resolve(db, rule_id, project_id)
         cur_params = copy.deepcopy(cur["params"]["value"] or {})
-        if kind == "turn_on":
+        # GRPH-1971: an import run reading a project that never set a rule whose platform
+        # default is this repo's own paths proposes the project's first value: measured as
+        # off -> on with those params, never against (or merged with) the default.
+        if (proposer_kind == "import" and kind in ("turn_on", "tighten") and params
+                and T.repo_path_default(rule_id, cur)):
+            new_params = params
+            direction = rule_pack.direction(primitive, None, new_params)
+        elif kind == "turn_on":
             if cur["on"]["value"]:
                 _refuse(f"{rule_id!r} is already on")
             new_params = {**cur_params, **params}
@@ -287,8 +303,82 @@ def propose(db: Session, *, project_id: str, proposer_kind: str, proposer: str, 
     return row, False
 
 
-def view(row: RuleProposal, *, folded: bool = False) -> dict:
-    return {"id": row.id, "project_id": row.project_id, "kind": row.kind, "rule_id": row.rule_id,
+STAGE_ORDER = ("Spec", "Plan", "Build", "Review", "Merge", "Release", "Learn")
+
+
+def _paths_text(v) -> str:
+    items = [str(x) for x in (v or [])]
+    return ", ".join(items) if items else "nothing"
+
+
+def _change(row: RuleProposal) -> str:
+    """The four-way read of what adopting does: `new_rule`, `turn_on`, `loosen` or `tighten`.
+    `direction` keeps the server's tighten/loosen verdict; this adds the on/new axis."""
+    if row.direction == "loosen":
+        return "loosen"
+    if row.kind == "new_rule":
+        return "new_rule"
+    if row.kind == "turn_on":
+        return "turn_on"
+    return "tighten"
+
+
+def _effect(change: str, primitive: str, label: str, cur_on: bool, cur: dict, new: dict) -> str:
+    """One plain sentence, built from the primitive and the before/after values (never from
+    text the proposer wrote)."""
+    verb = {"new_rule": "adds", "turn_on": "turns on", "tighten": "tightens",
+            "loosen": "loosens"}[change]
+    head = f"This {verb} \u201c{label}\u201d"
+    if primitive in ("exclusive_areas", "generated_files"):
+        old_paths = list(cur.get("paths") or []) if cur_on else []
+        added = [x for x in (new.get("paths") or []) if x not in old_paths]
+        if primitive == "exclusive_areas":
+            return (f"{head}: only one item at a time may touch {_paths_text(added or new.get('paths'))}"
+                    f"{' (newly claimed)' if added and old_paths else ''}.")
+        return (f"{head}: files under {_paths_text(added or new.get('paths'))} "
+                "pass the undeclared-file hold without being declared.")
+    if primitive == "evidence_required":
+        return (f"{head}: work touching {new.get('path') or 'the path'} must show test evidence "
+                f"from the {new.get('engine') or 'named'} engine.")
+    if primitive == "done_predicates":
+        added = [x for x in (new.get("predicates") or []) if x not in (cur.get("predicates") or [])]
+        return f"{head}: an item is not done until {_paths_text(added or new.get('predicates'))} holds."
+    changed = sorted(k for k in set(cur) | set(new) if cur.get(k) != new.get(k))
+    if changed:
+        return head + ": " + ", ".join(f"{k} goes from {cur.get(k)!r} to {new.get(k)!r}"
+                                       for k in changed) + "."
+    return head + "."
+
+
+def explain(db: Session, row: RuleProposal) -> dict:
+    """What a card needs to read: stage, label, current (with its source), proposed, change,
+    effect. Computed from the rule contract and the project's resolved value."""
+    prim = rule_pack.PRIMITIVES.get(row.primitive)
+    lib = T.LIBRARY.get(row.rule_id)
+    draft = row.draft or {}
+    label = (lib.title if lib else None) or draft.get("title") or row.rule_id
+    stage = (lib.stage if lib else None) or draft.get("stage") or (prim.stage if prim else "")
+    stage = str(stage).capitalize()
+    if row.kind == "new_rule":
+        cur_on, cur, src = False, {}, "off"
+    else:
+        try:
+            res = T.resolve(db, row.rule_id, row.project_id)
+            cur_on, cur = bool(res["on"]["value"]), copy.deepcopy(res["params"]["value"] or {})
+            src = res["on"]["source"] if cur_on else "off"
+        except Exception:  # an unloaded library still reads: nothing is known of today's value
+            cur_on, cur, src = False, {}, "off"
+    new = copy.deepcopy(row.params or {})
+    change = _change(row)
+    return {"stage": stage, "label": label,
+            "current": {"on": cur_on, "params": cur, "source": src},
+            "proposed": {"on": True, "params": new}, "change": change,
+            "effect": _effect(change, row.primitive, label, cur_on, cur, new)}
+
+
+def view(row: RuleProposal, *, folded: bool = False, db: Session | None = None) -> dict:
+    extra = explain(db, row) if db is not None else {}
+    return {**extra, "id": row.id, "project_id": row.project_id, "kind": row.kind, "rule_id": row.rule_id,
             "primitive": row.primitive, "draft": row.draft, "params": row.params,
             "citations": row.citations, "proposer": row.proposer,
             "proposer_kind": row.proposer_kind, "direction": row.direction,
@@ -306,7 +396,7 @@ def list_for_project(db: Session, project_id: str, status: str | None = None) ->
     q = select(RuleProposal).where(RuleProposal.project_id == project_id)
     if status:
         q = q.where(RuleProposal.status == status)
-    return [view(r) for r in db.scalars(q.order_by(RuleProposal.id))]
+    return [view(r, db=db) for r in db.scalars(q.order_by(RuleProposal.id))]
 
 
 # ---- adoption (GRPH-1776 / P91 D4) -------------------------------------------------------
@@ -407,7 +497,9 @@ def _stage_adoption(db: Session, user, p: RuleProposal, reason: str, batch: bool
             meta={"proposal_id": p.id, "kind": p.kind, "state": state, "reason": reason,
                   "batch": batch, "history": f"{_history(p)}, adopted by {p.decided_by}",
                   "proposer": p.proposer, "proposer_kind": p.proposer_kind,
-                  "citations": p.citations, "adopted_by": p.decided_by})
+                  "citations": p.citations, "adopted_by": p.decided_by,
+                  **({"import_run": p.proposer.split(":", 1)[1]}
+                     if p.proposer_kind == "import" and ":" in p.proposer else {})})
     return record
 
 
@@ -545,7 +637,11 @@ def decide_guidance(db: Session, user, project_id: str, guidance_id: int, *,
 
 
 def adopted_for_stage(db: Session, project_id: str, stage: str, limit: int) -> list[dict]:
-    """Adopted guidance for one stage, oldest first, as `{label, text}` for a brief."""
+    """Adopted guidance for one stage, oldest first, as `{label, text}` for a brief. None for
+    an archived project (GRPH-1955): its adopted rules no longer hold."""
+    from app.services import projects as projects_svc
+    if projects_svc.is_archived(db, project_id):
+        return []
     rows = db.scalars(select(RuleGuidance).where(
         RuleGuidance.project_id == project_id, RuleGuidance.stage == stage,
         RuleGuidance.status == "adopted").order_by(RuleGuidance.id).limit(limit)).all()
@@ -590,7 +686,7 @@ def _overrides(db: Session, org_id: str, p: RuleProposal) -> list[dict]:
 
 
 def _org_view(db: Session, org_id: str, p: RuleProposal) -> dict:
-    d = view(p)
+    d = view(p, db=db)
     d.update(decided_by=p.decided_by, decided_reason=p.decided_reason,
              overrides=_overrides(db, org_id, p))
     proj = db.get(Project, p.project_id)

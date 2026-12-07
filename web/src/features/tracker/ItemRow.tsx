@@ -2,7 +2,6 @@ import { ArrowDown, ArrowUp, Github, GripVertical, MoreHorizontal } from "lucide
 import * as React from "react";
 
 import { Dot } from "@/components/ui/badge";
-import { Avatar } from "@/components/ui/avatar";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -12,9 +11,34 @@ import {
 import { cn } from "@/lib/cn";
 import { LineBadges, NeedsLine, type LineInfo } from "./LineBadges";
 import { QuestionStateBadge } from "./QuestionStateBadge";
+import { ReporterAvatar } from "./TrackerBoard";
 import { CHECK_COLOR, PR_STATE_COLOR, STATUS_META, STATUS_ORDER } from "@/lib/meta";
+import { relTime } from "@/lib/relTime";
 import type { Item, Status } from "@/lib/types";
 
+/** The Tags cell's width in px; the header slot and the row share it. */
+export const TAGS_CELL_PX = 168;
+const TAG_GAP_PX = 6; // gap-1.5
+/** A chip's width: font-mono 10px runs ~6px a glyph, rounded up; px-1.5 each side and a 1px border. */
+function chipPx(label: string): number {
+  return Math.ceil(label.length * 6.2) + 14;
+}
+
+/**
+ * The tags that fit the cell whole, and how many were dropped (GRPH-2208). A tag that does
+ * not fit is dropped, never clipped, and a "+N" chip counts what was dropped — the chip's own
+ * width is reserved before it is decided that a tag fits.
+ */
+export function fitTags(tags: string[], budget = TAGS_CELL_PX): { shown: string[]; hidden: number } {
+  for (let k = tags.length; k >= 0; k--) {
+    const hidden = tags.length - k;
+    const widths = tags.slice(0, k).map(chipPx);
+    if (hidden > 0) widths.push(chipPx(`+${hidden}`));
+    const total = widths.reduce((a, w) => a + w, 0) + Math.max(0, widths.length - 1) * TAG_GAP_PX;
+    if (total <= budget) return { shown: tags.slice(0, k), hidden };
+  }
+  return { shown: [], hidden: tags.length };
+}
 
 /** "#42" for an issue/PR URL, else the hostname. */
 function ghRef(url: string): string {
@@ -32,6 +56,36 @@ export function nextStatus(s: Status): Status {
   if (s === "blocked") return "in_progress";
   if (s === "done") return "done";
   return STATUS_ORDER[STATUS_ORDER.indexOf(s) + 1];
+}
+
+/**
+ * The List view's column header (GRPH-2141). Its slots carry the same widths as
+ * ItemRow's so each label sits over its column.
+ */
+export function ItemListHeader() {
+  const th = "flex-none font-mono text-[10px] uppercase tracking-wide text-faint-2";
+  return (
+    <div
+      role="row"
+      data-testid="item-list-header"
+      className="sticky top-0 z-[1] flex h-[30px] items-center gap-3 border-b border-l-2 border-line/70 border-l-transparent bg-surface px-4"
+    >
+      <span className="w-[14px] flex-none" aria-hidden />
+      <span role="columnheader" className={cn(th, "w-[18px]")} title="Status">
+        <span className="sr-only">Status</span>
+      </span>
+      <span role="columnheader" className={cn(th, "w-16")}>Key</span>
+      <span role="columnheader" className={cn(th, "min-w-0 flex-1")}>Title</span>
+      <span role="columnheader" className={cn(th, "w-[168px] text-right")}>Tags</span>
+      <span role="columnheader" className={cn(th, "w-[48px] text-right")}>Effort</span>
+      <span role="columnheader" className={cn(th, "w-[104px] text-right")}>Owner</span>
+      <span role="columnheader" className={cn(th, "w-[52px] text-right")}>Updated</span>
+      <span role="columnheader" className={cn(th, "w-[22px]")} title="Reporter">
+        <span className="sr-only">Reporter</span>
+      </span>
+      <span className="w-7 flex-none" aria-hidden />
+    </div>
+  );
 }
 
 export function ItemRow({
@@ -109,100 +163,119 @@ export function ItemRow({
       <span className="flex min-w-0 flex-1 items-center gap-2.5">
         <span className="min-w-0 truncate text-[13.5px] text-fg-2">{item.title}</span>
         <NeedsLine needs={lineInfo?.needs} className="flex-none whitespace-nowrap" />
+        <QuestionStateBadge state={item.question_state} />
+        <LineBadges item={item} {...lineInfo} />
+
+        {item.fidelity === "high" && (
+          <span
+            className="flex-none rounded-md border border-[#3a2f1a] bg-[rgba(224,179,74,0.08)] px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wide text-[#e0b34a]"
+            title="High fidelity — needs a prototype before it can be specced"
+          >
+            proto
+          </span>
+        )}
+        {item.pr && (
+          <span
+            className="flex flex-none items-center gap-1 font-mono text-[10px]"
+            style={{ color: PR_STATE_COLOR[item.pr.state] ?? "#8b949e" }}
+            title={`PR #${item.pr.number} · ${item.pr.state} · checks ${item.pr.checks}`}
+          >
+            #{item.pr.number}
+            <span
+              className="h-1.5 w-1.5 rounded-full"
+              style={{ background: CHECK_COLOR[item.pr.checks] ?? "#8b949e" }}
+            />
+          </span>
+        )}
+
+        {item.github_url && !item.pr && (
+          <a
+            href={item.github_url}
+            target="_blank"
+            rel="noreferrer noopener"
+            onClick={(e) => e.stopPropagation()}
+            className="flex flex-none items-center gap-1 font-mono text-[10px] text-muted hover:text-fg"
+            title={`Linked: ${item.github_url}`}
+          >
+            <Github size={11} />
+            {ghRef(item.github_url)}
+          </a>
+        )}
       </span>
 
-      <QuestionStateBadge state={item.question_state} />
-      <LineBadges item={item} {...lineInfo} />
-
-      {item.fidelity === "high" && (
-        <span
-          className="flex-none rounded-md border border-[#3a2f1a] bg-[rgba(224,179,74,0.08)] px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wide text-[#e0b34a]"
-          title="High fidelity — needs a prototype before it can be specced"
-        >
-          proto
-        </span>
-      )}
-
-      <div className="flex flex-none items-center gap-1.5">
-        {item.tags.slice(0, 3).map((t) => (
-          <span
-            key={t}
-            className="rounded-md border border-line-2 bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-muted"
-          >
-            {t}
-          </span>
-        ))}
+      <div className="flex w-[168px] flex-none items-center justify-end gap-1.5 overflow-hidden" data-testid="row-tags">
+        {(() => {
+          const { shown, hidden } = fitTags(item.tags);
+          const chip =
+            "flex-none whitespace-nowrap rounded-md border border-line-2 bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-muted";
+          return (
+            <>
+              {shown.map((t) => (
+                <span key={t} data-testid="row-tag" className={chip}>
+                  {t}
+                </span>
+              ))}
+              {hidden > 0 && (
+                <span
+                  data-testid="row-tag-more"
+                  className={chip}
+                  title={item.tags.slice(shown.length).join(", ")}
+                >
+                  +{hidden}
+                </span>
+              )}
+            </>
+          );
+        })()}
       </div>
 
-      {item.effort > 0 && (
-        <span
-          className="flex-none rounded-md bg-surface-4 px-1.5 py-0.5 font-mono text-[10px] text-muted-2"
-          title="effort"
-        >
-          {item.effort}
-        </span>
-      )}
-
-      {item.pr && (
-        <span
-          className="flex flex-none items-center gap-1 font-mono text-[10px]"
-          style={{ color: PR_STATE_COLOR[item.pr.state] ?? "#8b949e" }}
-          title={`PR #${item.pr.number} · ${item.pr.state} · checks ${item.pr.checks}`}
-        >
-          #{item.pr.number}
+      <span className="flex w-[48px] flex-none justify-end">
+        {item.effort > 0 && (
           <span
-            className="h-1.5 w-1.5 rounded-full"
-            style={{ background: CHECK_COLOR[item.pr.checks] ?? "#8b949e" }}
-          />
-        </span>
-      )}
-
-      {item.github_url && !item.pr && (
-        <a
-          href={item.github_url}
-          target="_blank"
-          rel="noreferrer noopener"
-          onClick={(e) => e.stopPropagation()}
-          className="flex flex-none items-center gap-1 font-mono text-[10px] text-muted hover:text-fg"
-          title={`Linked: ${item.github_url}`}
-        >
-          <Github size={11} />
-          {ghRef(item.github_url)}
-        </a>
-      )}
-
-      {item.claimed_by ? (
-        <span
-          className="flex flex-none items-center gap-1 rounded-md border border-[rgba(198,242,78,0.3)] bg-[rgba(198,242,78,0.06)] px-1.5 py-0.5 font-mono text-meta text-accent"
-          title={`Claimed by ${item.claimed_by}`}
-        >
-          <span className="blink h-1.5 w-1.5 rounded-full bg-accent" />
-          <span className="max-w-[80px] truncate">{item.claimed_by}</span>
-        </span>
-      ) : item.assignee ? (
-        <span
-          className="flex-none rounded-md border border-line-2 px-1.5 py-0.5 font-mono text-meta text-muted"
-          title={`Assigned to ${item.assignee}`}
-        >
-          {item.assignee}
-        </span>
-      ) : (
-        <span className="flex-none rounded-md border border-line px-1.5 py-0.5 font-mono text-meta text-faint-2">
-          unassigned
-        </span>
-      )}
-
-      <span className="w-[52px] flex-none text-right font-mono text-[10px] text-faint-2">
-        {item.date}
+            className="whitespace-nowrap rounded-md bg-surface-4 px-1.5 py-0.5 font-mono text-[10px] text-muted-2"
+            title="effort"
+          >
+            {item.effort} pts
+          </span>
+        )}
       </span>
 
-      {item.reporter?.avatar && (
-        <Avatar
-          initials={(item.reporter.name ?? "?").split(" ").map((p) => p[0]).slice(0, 2).join("")}
-          color={item.reporter.avatar}
-          size={22}
-        />
-      )}
+      <span className="flex w-[104px] flex-none justify-end">
+        {item.claimed_by ? (
+          <span
+            className="flex min-w-0 items-center gap-1 rounded-md border border-[rgba(198,242,78,0.3)] bg-[rgba(198,242,78,0.06)] px-1.5 py-0.5 font-mono text-meta text-accent"
+            title={`Claimed by ${item.claimed_by}`}
+          >
+            <span className="blink h-1.5 w-1.5 rounded-full bg-accent" />
+            <span className="max-w-[80px] truncate">{item.claimed_by}</span>
+          </span>
+        ) : item.assignee ? (
+          <span
+            className="max-w-full truncate rounded-md border border-line-2 px-1.5 py-0.5 font-mono text-meta text-muted"
+            title={`Assigned to ${item.assignee}`}
+          >
+            {item.assignee}
+          </span>
+        ) : (
+          <span className="flex-none rounded-md border border-line px-1.5 py-0.5 font-mono text-meta text-faint-2">
+            unassigned
+          </span>
+        )}
+      </span>
+
+      <span
+        data-testid="row-updated"
+        className="w-[52px] flex-none whitespace-nowrap text-right font-mono text-[10px] text-faint-2"
+        title={item.updated_at || undefined}
+      >
+        {relTime(item.updated_at) ?? ""}
+      </span>
+
+      <span className="flex w-[22px] flex-none">
+        {item.reporter?.avatar && (
+          <ReporterAvatar name={item.reporter.name} color={item.reporter.avatar} size={22} />
+        )}
+      </span>
 
       <div className="w-7 flex-none opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100" onClick={(e) => e.stopPropagation()}>
         <DropdownMenu>

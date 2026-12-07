@@ -163,6 +163,7 @@ INVOCATIONS = {
     "seats revoke-unused": ["seats", "revoke-unused"],
     "agents role": ["agents", "role", "a1", "planner"],
     "keys mint": ["keys", "mint", "--role", "worker"],
+    "rules import": ["rules", "import", "--prose"],
 }
 #: Driven separately: `login` sends a password (its own test), `doctor` and `fleet` are PR 2,
 #: `setup` writes config files and so needs a repository and a target of its own
@@ -171,7 +172,8 @@ INVOCATIONS = {
 #: not a REST route) is `test_codemap.py`; `scan` also talks MCP (`scans_due`/`record_scan`)
 #: and is `test_scan.py`.
 NOT_DRIVEN_HERE = {"login", "doctor", "fleet", "setup", "swamp", "stack", "code", "update",
-                   "scan"}
+                   "scan", "harness",  # harness: no server call — the bridge is host-local
+                   "server"}  # server: installs a stack; test_server_install.py drives it
 
 
 def _documented() -> list[re.Pattern]:

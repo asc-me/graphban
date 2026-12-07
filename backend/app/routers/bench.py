@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.security import authz
 from app.models import User
-from app.security.deps import get_agent_key, get_user_or_agent_key
+from app.security.deps import get_agent_key, get_current_user, get_user_or_agent_key
 from app.services import bench as bench_svc
 from app.services.harness import AttemptRefused
 
@@ -109,3 +109,113 @@ def remove(body: dict, project_id: str | None = None, db: Session = Depends(get_
            key=Depends(get_agent_key)):
     """Remove tasks by id; `expected_version` must match or 409 with the current version."""
     return _suite_write(bench_svc.remove_tasks, body, project_id, db, key)
+
+
+# --- Bench requests (GRPH-P108 S1) -----------------------------------------------------------
+
+def _req_project(project_id: str | None, db: Session, user_id: str, *, write: bool) -> str:
+    if not project_id:
+        raise HTTPException(422, "name a project_id")
+    (authz.require_writable if write else authz.require_readable)(db, user_id, project_id)
+    return project_id
+
+
+def _refusable(fn):
+    try:
+        return fn()
+    except AttemptRefused as e:
+        raise HTTPException(e.status, str(e))
+
+
+@router.post("/requests")
+def create_request(project_id: str | None = None, mode: str = "quick", db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user)):
+    """A person asks for a benchmark. Session only; returns the open request if one exists.
+
+    `mode` is `quick` (the default: the suite's fixed quick sample) or `full`."""
+    pid = _req_project(project_id, db, user.id, write=True)
+    out = _refusable(lambda: bench_svc.create_request(db, project_id=pid, user_id=user.id, mode=mode))
+    db.commit()
+    return out
+
+
+@router.get("/requests")
+def read_request(project_id: str | None = None, db: Session = Depends(get_db),
+                 principal=Depends(get_user_or_agent_key)):
+    """The open request, else the latest, else `{"request": null}`."""
+    user_id = principal.id if isinstance(principal, User) else principal.user_id
+    pid = project_id or getattr(principal, "project_id", None)
+    pid = _req_project(pid, db, user_id, write=False)
+    out = bench_svc.read_request(db, pid)
+    db.commit()
+    return {"request": out}
+
+
+@router.post("/requests/claim")
+def claim_request(body: dict, project_id: str | None = None, db: Session = Depends(get_db),
+                  key=Depends(get_agent_key)):
+    """A line drain takes the queued request as a lease; 409 when another drain holds it."""
+    pid = _project(key, project_id, db)
+    out = _refusable(lambda: bench_svc.claim_request(db, project_id=pid, body=body))
+    db.commit()
+    return out
+
+
+@router.post("/requests/claim-task")
+def claim_task(body: dict, project_id: str | None = None, db: Session = Depends(get_db),
+               key=Depends(get_agent_key)):
+    """A line drain takes the next pending task, across all pairs, as its own lease."""
+    pid = _project(key, project_id, db)
+    out = _refusable(lambda: bench_svc.claim_task(db, project_id=pid, body=body))
+    db.commit()
+    return out
+
+
+@router.post("/requests/{request_id}/task-heartbeat")
+def task_heartbeat(request_id: str, body: dict, project_id: str | None = None,
+                   db: Session = Depends(get_db), key=Depends(get_agent_key)):
+    pid = _project(key, project_id, db)
+    out = _refusable(lambda: bench_svc.heartbeat_task(
+        db, project_id=pid, request_id=request_id, body=body))
+    db.commit()
+    return out
+
+
+@router.post("/requests/{request_id}/outcome")
+def task_outcome(request_id: str, body: dict, project_id: str | None = None,
+                 db: Session = Depends(get_db), key=Depends(get_agent_key)):
+    """One task's outcome; a late post is accepted only while no other drain claimed the task."""
+    pid = _project(key, project_id, db)
+    out = _refusable(lambda: bench_svc.post_task_outcome(
+        db, project_id=pid, request_id=request_id, body=body))
+    db.commit()
+    return out
+
+
+@router.post("/requests/{request_id}/cancel")
+def cancel_request(request_id: str, project_id: str | None = None, db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user)):
+    pid = _req_project(project_id, db, user.id, write=True)
+    out = _refusable(lambda: bench_svc.cancel_request(db, project_id=pid, request_id=request_id))
+    db.commit()
+    return out
+
+
+@router.post("/requests/{request_id}/heartbeat")
+def heartbeat_request(request_id: str, body: dict, project_id: str | None = None,
+                      db: Session = Depends(get_db), key=Depends(get_agent_key)):
+    pid = _project(key, project_id, db)
+    out = _refusable(lambda: bench_svc.heartbeat_request(
+        db, project_id=pid, request_id=request_id, body=body))
+    db.commit()
+    return out
+
+
+@router.post("/requests/{request_id}/progress")
+def request_progress(request_id: str, body: dict, project_id: str | None = None,
+                     db: Session = Depends(get_db), key=Depends(get_agent_key)):
+    pid = _project(key, project_id, db)
+    out = _refusable(lambda: bench_svc.record_progress(
+        db, project_id=pid, request_id=request_id, body=body))
+    db.commit()
+    return out

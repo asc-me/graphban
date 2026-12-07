@@ -311,6 +311,16 @@ describe("an undeclared coverage is not a clean pass", () => {
   });
 });
 
+describe("the header count (GRPH-2139)", () => {
+  it("groups the ledger total with a comma and no stray space", async () => {
+    served = page({ total: 429, ledger_total: 667214 });
+    await show();
+    const line = await screen.findByTitle(/Matching this selection/);
+    expect(line.textContent).toBe("429 of 667,214 recorded");
+    expect(line.textContent).not.toMatch(/ ,/);
+  });
+});
+
 describe("the two empties are different sentences", () => {
   it("says nothing matches this selection when the ledger holds events", async () => {
     served = page({ results: [], total: 0, ledger_total: 1200 });

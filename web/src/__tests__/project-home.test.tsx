@@ -69,6 +69,7 @@ const dash = {
 
 const counts = {
   items: 4, items_in_progress: 1, requests: 1, review: 2, triage_new: 1, lessons_published: 3, live_agents: 0,
+  triage_waiting: 5,
 };
 
 const zeroDash = {
@@ -81,6 +82,7 @@ const zeroDash = {
 
 const zeroCounts = {
   items: 0, items_in_progress: 0, requests: 0, review: 0, triage_new: 0, lessons_published: 0, live_agents: 0,
+  triage_waiting: 0,
 };
 
 vi.mock("@/lib/api", () => ({
@@ -142,12 +144,31 @@ describe("Project home", () => {
     vi.mocked(api.orgGalaxy).mockResolvedValue(galaxy() as never);
   });
 
+  it("GRPH-2145: a Recent activity key never wraps mid-key, and the row says what and when", async () => {
+    const { api } = await import("@/lib/api");
+    const twoHoursAgo = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+    vi.mocked(api.dashboard).mockResolvedValue({
+      ...dash,
+      recent_items: [
+        { id: "GRPH-2135", title: "Ship the home", status: "review", date: "Oct 22", updated_at: twoHoursAgo },
+      ],
+    } as never);
+    renderHome();
+    const key = await screen.findByText("GRPH-2135");
+    expect(key).toHaveAttribute("data-testid", "activity-key");
+    expect(key).toHaveClass("whitespace-nowrap");
+    const row = key.closest("a")!;
+    expect(within(row).getByTestId("activity-when")).toHaveTextContent("2h ago");
+    // The event is named, not only coloured.
+    expect(within(row).getByText("Review")).toBeInTheDocument();
+  });
+
   it("routes into the surfaces that already exist", async () => {
     // D7 adds no capability — it gives the existing app a place in the hierarchy.
     renderHome();
     expect(await screen.findByRole("link", { name: /Tracker/ }))
       .toHaveAttribute("href", "/p/CORE/tracker");
-    expect(screen.getByRole("link", { name: /PRDs/ })).toHaveAttribute("href", "/p/CORE/prds");
+    expect(screen.getByRole("link", { name: /^Specs/ })).toHaveAttribute("href", "/p/CORE/prds");
     expect(screen.getByRole("link", { name: /Triage/ })).toHaveAttribute("href", "/p/CORE/triage");
   });
 
@@ -214,7 +235,7 @@ describe("Project home", () => {
 
   it("groups jump tiles into Work and Agents and memory (PRD-47 S17)", async () => {
     renderHome();
-    await screen.findByText("1 in flight");
+    await screen.findByText("1 in progress");
     const jump = screen.getByRole("region", { name: "Jump to" });
     expect(within(jump).getByRole("heading", { name: "Work" })).toBeInTheDocument();
     expect(within(jump).getByRole("heading", { name: "Agents and memory" })).toBeInTheDocument();
@@ -226,16 +247,16 @@ describe("Project home", () => {
     renderHome();
 
     // The region is on the page during the skeleton too, with no metas yet.
-    await screen.findByText("1 in flight");
+    await screen.findByText("1 in progress");
     const jump = screen.getByRole("region", { name: "Jump to" });
     const link = (name: RegExp) => within(jump).getByRole("link", { name });
 
     expect(link(/Tracker/)).toHaveAttribute("href", "/p/CORE/tracker");
-    expect(link(/Tracker/)).toHaveTextContent("1 in flight");
+    expect(link(/Tracker/)).toHaveTextContent("1 in progress");
     expect(link(/Triage/)).toHaveAttribute("href", "/p/CORE/triage");
-    expect(link(/Triage/)).toHaveTextContent("1 new");
-    expect(link(/PRDs/)).toHaveAttribute("href", "/p/CORE/prds");
-    expect(link(/PRDs/)).toHaveTextContent("1 docs");
+    expect(link(/Triage/)).toHaveTextContent("5 waiting");
+    expect(link(/^Specs/)).toHaveAttribute("href", "/p/CORE/prds");
+    expect(link(/^Specs/)).toHaveTextContent("1 docs");
     expect(link(/Code graph/)).toHaveAttribute("href", "/p/CORE/code");
     expect(link(/Code graph/)).toHaveTextContent("40 nodes");
     expect(link(/^Memory/)).toHaveAttribute("href", "/p/CORE/memory");
@@ -245,25 +266,25 @@ describe("Project home", () => {
     expect(link(/Fleet/)).toHaveAttribute("href", "/p/CORE/fleet");
     expect(link(/Fleet/)).toHaveTextContent("0 online");
     expect(link(/^Live/)).toHaveAttribute("href", "/p/CORE/live");
-    expect(link(/^Live/)).toHaveTextContent("0 on now");
+    expect(link(/^Live/)).toHaveTextContent("0 online");
   });
 
   it("colours Jump-to labels fg, a live count accent and a zero count muted", async () => {
     renderHome();
-    await screen.findByText("1 in flight");
+    await screen.findByText("1 in progress");
     const jump = screen.getByRole("region", { name: "Jump to" });
     const link = (name: RegExp) => within(jump).getByRole("link", { name });
 
     expect(within(link(/Tracker/)).getByText("Tracker")).toHaveClass("text-fg");
     expect(within(link(/Tracker/)).getByText("Tracker")).not.toHaveClass("text-accent");
-    expect(within(link(/Tracker/)).getByText("1 in flight")).toHaveClass("text-accent");
+    expect(within(link(/Tracker/)).getByText("1 in progress")).toHaveClass("text-accent");
     expect(within(link(/Fleet/)).getByText("0 online")).toHaveClass("text-muted");
     expect(within(link(/Fleet/)).getByText("0 online")).not.toHaveClass("text-accent");
   });
 
   it("draws each requests bar inside a track element", async () => {
     renderHome();
-    await screen.findByText("1 in flight");
+    await screen.findByText("1 in progress");
     const tracks = screen.getAllByTestId("request-track");
     expect(tracks).toHaveLength(4);
     for (const track of tracks) {
@@ -289,7 +310,7 @@ describe("Project home", () => {
     // The tiles are static links, so navigation is not held hostage to the numbers.
     expect(screen.getByRole("link", { name: /Tracker/ })).toBeInTheDocument();
     // Metas stay off the tiles until every count has answered.
-    expect(screen.getByRole("link", { name: /Tracker/ })).not.toHaveTextContent("in flight");
+    expect(screen.getByRole("link", { name: /Tracker/ })).not.toHaveTextContent("in progress");
   });
 
   it("offers a retry when a count could not be read, and withholds the no-code-graph claim", async () => {

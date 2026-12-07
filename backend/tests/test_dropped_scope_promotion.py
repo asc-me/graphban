@@ -15,6 +15,7 @@ import pytest
 from app.services import items as items_svc
 from app.services import prds as prd_svc
 from tests import attest
+from tests.prd_approve import ensure_acceptance
 
 BODY = (
     "# Spec\n\n"
@@ -23,6 +24,8 @@ BODY = (
     "## Judging\n\nClassify each completed item against the goal.\n\n"
     "## Close report\n\nDelivered vs original intent.\n"
 )
+# A grill completes only on a body with an acceptance list (GRPH-2219).
+BODY += "\n## Acceptance\n\n- Baseline: built as the section says.\n- Judging: built as the section says.\n- Close report: built as the section says.\n"
 
 
 @pytest.fixture()
@@ -38,6 +41,7 @@ def db(client):
 
 def _approve(db, prd):
     prd_svc.record_grill_turns(db, prd.id, [{"role": "user", "text": "An answer."}])
+    ensure_acceptance(db, prd)
     for name in prd_svc.DIMENSIONS:
         prd_svc.set_dimension(db, prd.id, name, "resolved")
     prd_svc.sync_status(db, prd)
@@ -62,7 +66,7 @@ def test_dropped_intent_lists_baselined_sections_with_nothing_delivered(db, appr
 def test_a_section_deleted_from_the_body_is_still_promotable(db, approved):
     """The case this exists for: intent was agreed, work never happened, and the heading
     quietly disappeared. Reading the living body would lose it entirely."""
-    prd_svc.update_prd(db, approved.id, body=BODY.split("## Judging")[0])
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY.split("## Judging")[0])
 
     assert "Judging" in prd_svc.dropped_intent(db, approved)
 
@@ -92,7 +96,7 @@ def test_a_prd_with_no_baseline_has_nothing_to_promote(db):
 def test_promoting_to_an_item_carries_the_baselines_text(db, approved):
     """Seeded from the baseline, not the living body — the point is to carry forward what
     was AGREED, and the body may not contain the section any more."""
-    prd_svc.update_prd(db, approved.id, body=BODY.split("## Judging")[0])
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY.split("## Judging")[0])
     item = prd_svc.promote_to_item(db, approved, "Judging")
 
     assert item.status == "backlog" and item.prd_section == "Judging"
@@ -130,7 +134,7 @@ def test_a_successor_starts_as_a_draft_and_must_earn_its_own_approval(db, approv
 
 
 def test_the_successor_inherits_the_baselines_words_not_the_drifted_body(db, approved):
-    prd_svc.update_prd(db, approved.id,
+    prd_svc.update_prd(db, approved.id, outside_baseline=True,
                        body=BODY.replace("Classify each completed item against the goal.",
                                          "Rewritten after approval."))
     successor = prd_svc.promote_to_prd(db, approved, ["Judging"])

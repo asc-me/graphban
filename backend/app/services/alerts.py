@@ -9,12 +9,13 @@ import uuid
 from datetime import timedelta
 from types import SimpleNamespace
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app import tagging
-from app.models import Alert, Item, Link, Prd, Project, utcnow
+from app.models import Alert, Item, Link, OrgMembership, Prd, Project, Run, utcnow
 from app.security.authz import readable_project_ids
+from app.services import runs as runs_svc
 
 KIND = "response_needed"
 #: Drain notice outcomes (GRPH-1913, P99) -> the alert kind each writes.
@@ -115,8 +116,245 @@ def post_drain_notice(db: Session, project_id: str, prd: Prd, outcome: str,
         changed = True
         ids.append(new.id)
         push.append(new.id)
+    runs_svc.close_from_alert(db, project_id=prd.project_id, prd_id=prd.id, outcome=outcome,
+                              text=body)  # GRPH-2214: the alert closes its run
     db.commit()
     return {"alerts": ids, "push": push, "changed": changed}
+
+
+#: A stuck drain's Response Needed (GRPH-2286, P115 D1). `item_id` carries the drain and
+#: stuck reason (`fleet.unstick_wave`), the pair the watcher posts once per; `prd_id` is the
+#: drain's PRD when it has one.
+STUCK_KIND = "drain_stuck"
+
+
+def _live_stuck(db: Session, project_id: str, key: str) -> list[Alert]:
+    return list(db.scalars(select(Alert).where(
+        Alert.project_id == project_id, Alert.kind == STUCK_KIND, Alert.item_id == key,
+        Alert.cleared_at.is_(None)).order_by(Alert.created_at, Alert.id)))
+
+
+def stuck_alert_open(db: Session, project_id: str, key: str) -> bool:
+    """Whether a live Response Needed stands for this drain and stuck reason."""
+    return bool(_live_stuck(db, project_id, key))
+
+
+def post_stuck_alert(db: Session, project_id: str, key: str, *, title: str, body: str,
+                     prd_id: str | None = None) -> dict:
+    """Post Response Needed for one stuck drain and reason, once. Commits.
+
+    A live alert for the same pair means nothing is written: the watcher posts on every cycle
+    the reason holds, and the person sees one row, not one per cycle. Returns
+    `{"posted": bool, "alerts": [ids], "push": [ids to push]}`; the caller pushes after.
+    """
+    from app.services.question_recipients import question_recipients
+
+    live = _live_stuck(db, project_id, key)
+    if live:
+        return {"posted": False, "alerts": [r.id for r in live], "push": []}
+    users = question_recipients(db, SimpleNamespace(project_id=project_id, prd_id=prd_id))["users"]
+    now = utcnow()
+    ids = []
+    for uid in dict.fromkeys(users):
+        row = Alert(id="al_" + uuid.uuid4().hex[:12], user_id=uid, project_id=project_id,
+                    kind=STUCK_KIND, item_id=key, prd_id=prd_id or None, title=title,
+                    body=body, pushed_at=now)
+        db.add(row)
+        ids.append(row.id)
+    db.commit()
+    return {"posted": bool(ids), "alerts": ids, "push": list(ids)}
+
+
+def clear_stuck_alert(db: Session, project_id: str, key: str) -> int:
+    """Clear the live alert for this drain and reason: the reason is gone. Commits."""
+    live = _live_stuck(db, project_id, key)
+    now = utcnow()
+    for row in live:
+        row.cleared_at = now
+    if live:
+        db.commit()
+    return len(live)
+
+
+#: A standing watcher's spend-cap notice (GRPH-2289, P115 D2). A notice, not a Response Needed:
+#: reaching the cap is the limit working. `item_id` carries `watcher:<key id>:<wave tag>:<condition>`
+#: so the watcher can read its own latest notice back; `prd_id` is NULL.
+CAP_KIND = "watcher_cap"
+
+
+def _cap_scope(key_id: str, watcher: str) -> str:
+    return f"watcher:{key_id}:{watcher}:"
+
+
+def post_cap_notice(db: Session, project_id: str, key_id: str, watcher: str, condition: str, *,
+                    title: str, body: str) -> dict:
+    """Post one watcher cap notice to everyone on the project. Commits.
+
+    Always writes: the watcher decides when a notice is due (`latest_cap_notice`), so a second
+    post is a second stretch over the cap. The watcher's earlier live cap notice is cleared,
+    leaving one live row per person. Returns `{"alerts": [ids], "push": [ids to push]}`.
+    """
+    from app.services.question_recipients import question_recipients
+
+    scope = _cap_scope(key_id, watcher)
+    now = utcnow()
+    for row in db.scalars(select(Alert).where(
+            Alert.project_id == project_id, Alert.kind == CAP_KIND, Alert.cleared_at.is_(None))):
+        if row.item_id.startswith(scope):
+            row.cleared_at = now
+    users = question_recipients(db, SimpleNamespace(project_id=project_id, prd_id=None))["users"]
+    ids = []
+    for uid in dict.fromkeys(users):
+        row = Alert(id="al_" + uuid.uuid4().hex[:12], user_id=uid, project_id=project_id,
+                    kind=CAP_KIND, item_id=scope + condition, prd_id=None, title=title,
+                    body=body, created_at=now, pushed_at=now)
+        db.add(row)
+        ids.append(row.id)
+    db.commit()
+    return {"alerts": ids, "push": list(ids)}
+
+
+#: A standing watcher's refused start (GRPH-2290, P115 D2). `item_id` carries
+#: `watcher:<key id>:<wave tag>:refused:<prd or *>`; `prd_id` is NULL because the refused PRD
+#: may not resolve in this project at all.
+REFUSED_KIND = "watcher_refused"
+
+#: Watcher-scoped notices: no wait, no PRD row, rendered and pushed alike. `watcher_notice` is
+#: the start/idle/stuck notice (GRPH-2292, `WATCHER_KIND` below).
+WATCHER_KINDS = frozenset({CAP_KIND, REFUSED_KIND, "watcher_notice"})
+
+
+def post_refused_notice(db: Session, project_id: str, key_id: str, watcher: str, prd: str, *,
+                        title: str, body: str) -> dict:
+    """Post one watcher refusal to everyone on the project, once per refusal. Commits.
+
+    The watcher keeps no memory and posts every cycle the server refuses it; this keeps one live
+    row per person for the watcher and PRD. An unchanged live refusal writes nothing
+    (`changed: false`); a different one replaces it. Returns `{"alerts", "push", "changed"}`.
+    """
+    from app.services.question_recipients import question_recipients
+
+    scope = _cap_scope(key_id, watcher) + "refused:" + (prd or "*")
+    live = list(db.scalars(select(Alert).where(
+        Alert.project_id == project_id, Alert.kind == REFUSED_KIND, Alert.item_id == scope,
+        Alert.cleared_at.is_(None))))
+    if live and all(r.body == body for r in live):
+        return {"alerts": [], "push": [], "changed": False}
+    now = utcnow()
+    for row in live:
+        row.cleared_at = now
+    users = question_recipients(db, SimpleNamespace(project_id=project_id, prd_id=None))["users"]
+    ids = []
+    for uid in dict.fromkeys(users):
+        row = Alert(id="al_" + uuid.uuid4().hex[:12], user_id=uid, project_id=project_id,
+                    kind=REFUSED_KIND, item_id=scope, prd_id=None, title=title,
+                    body=body, created_at=now, pushed_at=now)
+        db.add(row)
+        ids.append(row.id)
+    db.commit()
+    return {"alerts": ids, "push": list(ids), "changed": True}
+
+
+def latest_cap_notice(db: Session, project_ids, key_id: str, watcher: str) -> dict | None:
+    """The watcher's most recent cap notice, cleared or read or not: `{"condition", "posted_at"}`,
+    or None when it has never posted one. The server is the watcher's memory of what it said."""
+    scope = _cap_scope(key_id, watcher)
+    for row in db.scalars(select(Alert).where(
+            Alert.project_id.in_(list(project_ids)), Alert.kind == CAP_KIND)
+            .order_by(Alert.created_at.desc(), Alert.id.desc())):
+        if row.item_id.startswith(scope):
+            return {"condition": row.item_id[len(scope):], "posted_at": _aware(row.created_at)}
+    return None
+
+
+#: A standing watcher's visibility notice (GRPH-2292, P115 D3): one when it starts work and one
+#: when that work ends idle or stuck. Unlike the cap notice, nothing reads these back: each
+#: post is one notice. `item_id` carries `watcher:<key id>:<wave tag>:<event>:<subject>`.
+WATCHER_KIND = "watcher_notice"
+WATCHER_EVENTS = ("started", "idle", "stuck")
+#: A person's pause of a watcher (GRPH-2292). A live row is a paused watcher; resuming clears
+#: it. Never listed in the bell: it is state, not a notice.
+PAUSE_KIND = "watcher_pause"
+
+
+def post_watcher_notice(db: Session, project_id: str, key_id: str, watcher: str, event: str,
+                        subject: str, *, title: str, body: str) -> dict:
+    """Post one watcher start/idle/stuck notice to everyone on the project. Commits."""
+    from app.services.question_recipients import question_recipients
+
+    now = utcnow()
+    users = question_recipients(db, SimpleNamespace(project_id=project_id, prd_id=None))["users"]
+    ids = []
+    for uid in dict.fromkeys(users):
+        row = Alert(id="al_" + uuid.uuid4().hex[:12], user_id=uid, project_id=project_id,
+                    kind=WATCHER_KIND, item_id=f"watcher:{key_id}:{watcher}:{event}:{subject}",
+                    prd_id=None, title=title, body=body, created_at=now, pushed_at=now)
+        db.add(row)
+        ids.append(row.id)
+    db.commit()
+    return {"alerts": ids, "push": list(ids)}
+
+
+def _pause_item(watcher: str) -> str:
+    return f"watcher-pause:{watcher}"
+
+
+def set_watcher_pause(db: Session, project_id: str, user_id: str, watcher: str,
+                      paused: bool) -> bool:
+    """Pause or resume a watcher (by wave tag) in a project. Idempotent. Commits."""
+    item = _pause_item(watcher)
+    live = list(db.scalars(select(Alert).where(
+        Alert.project_id == project_id, Alert.kind == PAUSE_KIND, Alert.item_id == item,
+        Alert.cleared_at.is_(None))))
+    if paused and not live:
+        now = utcnow()
+        db.add(Alert(id="al_" + uuid.uuid4().hex[:12], user_id=user_id, project_id=project_id,
+                     kind=PAUSE_KIND, item_id=item, prd_id=None, title=f"watcher {watcher} paused",
+                     body="", created_at=now, read_at=now))
+    elif not paused:
+        now = utcnow()
+        for row in live:
+            row.cleared_at = now
+    db.commit()
+    return paused
+
+
+def paused_watchers(db: Session, project_ids) -> list[str]:
+    """The watcher tags with a live pause in any of these projects."""
+    prefix = _pause_item("")
+    return sorted({r.item_id[len(prefix):] for r in db.scalars(select(Alert).where(
+        Alert.project_id.in_(list(project_ids)), Alert.kind == PAUSE_KIND,
+        Alert.cleared_at.is_(None)))})
+
+
+#: Tags that make an item never a build item — fleet's `drain_outcome._build_open` rule.
+NOT_BUILD_TAGS = frozenset({"walk", "planner-only"})
+
+
+def clear_settled_stall(db: Session, prd_id: str | None) -> int:
+    """Clear a PRD's live `drain_stalled` alert once it has no open build item (GRPH-1972).
+
+    A stall a person resolves after its drain has stopped has nobody left to post `working`
+    or `drained`, so the server clears it when the last open build item leaves the PRD. Not
+    turned into `drained`: that stays the drain's notice to send. While another open build
+    item remains the alert is left alone, so the drain's next notice keeps owning it.
+    Commits when it clears anything. Returns the number of alerts cleared.
+    """
+    if not prd_id:
+        return 0
+    live = list(db.scalars(select(Alert).where(
+        Alert.prd_id == prd_id, Alert.kind == DRAIN_KINDS["stalled"],
+        Alert.cleared_at.is_(None))))
+    if not live:
+        return 0
+    for item in db.scalars(select(Item).where(Item.prd_id == prd_id, Item.status != "done")):
+        if not (set(item.tags or ()) & NOT_BUILD_TAGS):
+            return 0  # still open build work: the drain's next notice owns the alert
+    now = utcnow()
+    for row in live:
+        row.cleared_at = now
+    db.commit()
+    return len(live)
 
 
 def _askers(db: Session, wait_ids: list[str]) -> dict[str, Item]:
@@ -176,10 +414,48 @@ class _Lookup:
         return self._drain[key]
 
 
+def _run_for_drain(db: Session, row: Alert) -> str | None:
+    """The run a drain notice came from (GRPH-2217): the PRD's latest run that the alert's
+    outcome closed, else its latest run. None when the PRD has no run (an alert older than runs)."""
+    runs = list(db.scalars(select(Run).where(
+        Run.project_id == row.project_id, Run.scope_kind == "prd", Run.scope_id == row.prd_id,
+    ).order_by(Run.started_at.desc())))
+    outcome = row.kind.removeprefix("drain_")
+    for run in runs:
+        if run.outcome == outcome:
+            return run.id
+    return runs[0].id if runs else None
+
+
 def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dict:
     """One alert as the bell renders it. `lookup` carries a list's shared reads; without it
     this row's own are made here."""
     seen = lookup if lookup is not None else _Lookup(db, [row])
+    if row.kind in WATCHER_KINDS:  # a watcher's cap, refusal or start/finish notice: no wait, no PRD
+        project = seen.projects.get(row.project_id)
+        return {
+            "id": row.id, "kind": row.kind, "project": row.project_id,
+            "project_tag": project.tag if project is not None else None,
+            "title": row.title, "impact": "watcher",
+            "question": row.title, "body": row.body, "wait": None, "ticket": None,
+            "prd": None, "asked_by": None, "run_id": None, "prd_id": None,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "read": row.read_at is not None,
+        }
+    if row.kind == STUCK_KIND:  # a stuck drain: `item_id` names the drain, not a wait
+        project = seen.projects.get(row.project_id)
+        prd = db.get(Prd, row.prd_id) if row.prd_id else None
+        return {
+            "id": row.id, "kind": row.kind, "project": row.project_id,
+            "project_tag": project.tag if project is not None else None,
+            "title": row.title, "impact": "drain",
+            "question": row.title, "body": row.body, "wait": None, "ticket": None,
+            "prd": tagging.render(project.tag, "prd", prd.number)
+            if project is not None and prd is not None else None,
+            "asked_by": None, "run_id": None, "prd_id": row.prd_id,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "read": row.read_at is not None,
+        }
     if row.prd_id:  # a drain notice: no wait, no asker, no impact to derive
         project = seen.projects.get(row.project_id)
         prd = db.get(Prd, row.prd_id)
@@ -190,7 +466,8 @@ def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dic
             "question": row.title, "body": row.body, "wait": None, "ticket": None,
             "prd": tagging.render(project.tag, "prd", prd.number)
             if project is not None and prd is not None else None,
-            "asked_by": None,
+            "asked_by": None, "run_id": _run_for_drain(db, row),
+            "prd_id": row.prd_id,
             "created_at": row.created_at.isoformat() if row.created_at else None,
             "read": row.read_at is not None,
         }
@@ -224,8 +501,15 @@ def list_for_user(db: Session, user_id: str) -> dict:
     # D6: access is checked at read time, so an alert for a project the user lost is hidden.
     # Checked ONCE for the list, in the query, never again per alert (GRPH-1535, GRPH-1897).
     readable = readable_project_ids(db, user_id)
-    rows = db.scalars(select(Alert).where(Alert.user_id == user_id, Alert.cleared_at.is_(None),
-                                          Alert.project_id.in_(readable))
+    # GRPH-P104 S5: a PRD-link stale alert falls back to the org's owners when nobody on the
+    # receiving project can be found, so an org owner sees it for any project of their org.
+    owned_org_projects = select(Project.id).where(Project.org_id.in_(
+        select(OrgMembership.org_id).where(OrgMembership.user_id == user_id,
+                                           OrgMembership.role == "owner")))
+    rows = db.scalars(select(Alert).where(
+        Alert.user_id == user_id, Alert.cleared_at.is_(None), Alert.kind != PAUSE_KIND,
+        or_(Alert.project_id.in_(readable),
+            and_(Alert.kind == "link_stale", Alert.project_id.in_(owned_org_projects))))
                       .order_by(Alert.created_at.desc(), Alert.id.desc())).all()
     lookup = _Lookup(db, rows)
     return {"unread": sum(r.read_at is None for r in rows),

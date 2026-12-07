@@ -5,7 +5,9 @@ from contextlib import asynccontextmanager, suppress
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from sqlalchemy import text
+from starlette.routing import Match
 
 import logging
 
@@ -34,6 +36,7 @@ from app.routers import (
     live,
     memory,
     orgs,
+    oversight,
     platform,
     prds,
     projects,
@@ -67,6 +70,9 @@ async def lifespan(app: FastAPI):
 
     configure_logging()  # structured logs + request-id stamping (AL-56)
     check_security()  # refuse/warn on a weak JWT secret before serving (AL-44)
+    from app.services import upstream as _upstream
+
+    _upstream.warn_if_unconfigured()  # name a missing UPSTREAM_FEEDBACK_TOKEN (GRPH-1982)
 
     from app import leader
 
@@ -148,6 +154,10 @@ async def lifespan(app: FastAPI):
         from app.providers import llm_meter
 
         llm_meter.purge_expired()
+        from app.services import runs as runs_svc
+
+        with SessionLocal() as _rdb:
+            runs_svc.purge_expired(_rdb)
     except Exception:  # noqa: BLE001
         logger.warning("llm span retention pass failed; spans keep accumulating until "
                        "the next boot", exc_info=True)
@@ -303,11 +313,27 @@ async def lifespan(app: FastAPI):
         logger.info("ci pull loop started")
         ci_pull_task = asyncio.create_task(_ci_pull_loop())
 
+    # Registration sender (GRPH-2108): leader-only, `0` stops it (the suite drives
+    # `registration.send_due`). There is no setting that turns registration itself off —
+    # a stopped loop leaves rows pending, never drops them.
+    registration_task = None
+    if is_leader and settings.registration_send_seconds > 0:
+        registration_task = asyncio.create_task(_registration_send_loop())
+    # Registration forwarder (GRPH-2115): INTAKE deployment only — it starts only where the
+    # sheet and Resend credentials are set (never on a box), leader-only, `0` stops it.
+    forward_task = None
+    if is_leader and settings.registration_forward_seconds > 0:
+        from app.services import registration_intake
+
+        if registration_intake.forwarder_configured():
+            forward_task = asyncio.create_task(_registration_forward_loop())
+
     try:
         yield
     finally:
         for task in (retry_task, export_task, judge_task, update_task, grant_task, sweep_task,
-                     tls_task, flush_task, proposal_task, ci_pull_task):
+                     tls_task, flush_task, proposal_task, ci_pull_task, registration_task,
+                     forward_task):
             if task is not None:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -356,6 +382,17 @@ def _question_sweep_pass() -> None:
     db = SessionLocal()
     try:
         waits_svc.sweep_questions(db)
+    finally:
+        db.close()
+    # GRPH-P104 S5: the PRD-link stale alert rides the same leader-only timer, in its own
+    # session; its failure is logged and never stops the question sweep.
+    from app.services import oversight as oversight_svc
+
+    db = SessionLocal()
+    try:
+        oversight_svc.sweep(db)
+    except Exception:  # noqa: BLE001
+        logger.warning("prd link stale sweep failed", exc_info=True)
     finally:
         db.close()
 
@@ -442,6 +479,52 @@ def _ci_pull_pass() -> None:
         ci_pull.run_once(db)
     finally:
         db.close()
+
+
+def _registration_send_pass() -> None:
+    """One registration outbox drain, session included (GRPH-2108)."""
+    from app.services import registration
+
+    db = SessionLocal()
+    try:
+        registration.send_due(db)
+    finally:
+        db.close()
+
+
+async def _registration_send_loop() -> None:
+    """Post due registration rows to the intake. Same properties as `_ci_pull_loop`."""
+    while True:
+        try:
+            await asyncio.to_thread(_registration_send_pass)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — silence here is the failure
+            logger.warning("registration send pass failed", exc_info=True)
+        await asyncio.sleep(settings.registration_send_seconds)
+
+
+def _registration_forward_pass() -> None:
+    """One intake → sheet/audience forward, session included (GRPH-2115)."""
+    from app.services import registration_intake
+
+    db = SessionLocal()
+    try:
+        registration_intake.forward_due(db)
+    finally:
+        db.close()
+
+
+async def _registration_forward_loop() -> None:
+    """Forward accepted intake rows. Same properties as `_registration_send_loop`."""
+    while True:
+        try:
+            await asyncio.to_thread(_registration_forward_pass)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — silence here is the failure
+            logger.warning("registration forward pass failed", exc_info=True)
+        await asyncio.sleep(settings.registration_forward_seconds)
 
 
 async def _ci_pull_loop() -> None:
@@ -731,6 +814,8 @@ from app.routers import setup as setup_routes  # noqa: E402
 app.include_router(setup_routes.router, prefix=API)
 from app.routers import machines as machines_routes  # noqa: E402
 app.include_router(machines_routes.router, prefix=API)
+from app.routers import runs as runs_routes  # noqa: E402
+app.include_router(runs_routes.router, prefix=API)
 from app.routers import me_alerts as me_alerts_routes  # noqa: E402
 app.include_router(me_alerts_routes.router, prefix=API)
 from app.routers import https as https_routes  # noqa: E402
@@ -774,10 +859,12 @@ app.include_router(mcp_router, prefix=API)
 # org surface. Gating per-request (vs. a build-time `if`) keeps the flag authoritative
 # at runtime and lets the test suite exercise the surface under a monkeypatched flag.
 app.include_router(orgs.router, prefix=API)
+app.include_router(oversight.router, prefix=API)
 app.include_router(tracker_links.router, prefix=API)
 # Operator plane (AL-91): hosted + platform-admin gated at the router level; every
 # route 404s for tenants, so the surface is invisible outside the operator allowlist.
 app.include_router(admin.router, prefix=API)
+app.include_router(admin.box_router, prefix=API)
 # PRD-43 D8: Host-header routing for public surfaces ({org}.graphban.dev/{path}/{surface}).
 # Mounted at root level (no prefix), BEFORE the SPA catch-all. Only activates when
 # hosted_mode is on and the Host header matches a known org subdomain.
@@ -811,6 +898,7 @@ def public_config():
 
 from app.services import agent_calls as agent_calls_svc  # noqa: E402 — PRD-34 D18
 from app.services import ci_pull as ci_pull_svc  # noqa: E402 — GRPH-1822
+from app.services import upstream as upstream_svc  # noqa: E402 — GRPH-1982
 
 
 @app.get("/health")
@@ -853,6 +941,13 @@ def health():
         # Read from `ci_pull_notes`, not this process: the loop runs on the leader
         # and this request may be a different worker.
         "ci_pull": {"last_error": ci_pull_svc.last_error()},
+        # Upstream issue reporting (GRPH-1982). `missing` names the setting a report
+        # needs and lacks — never its value — so the gap shows here instead of as a lost
+        # report_graphban_issue call. null = reports can be sent.
+        "upstream_feedback": {
+            "configured": upstream_svc.report_enabled(),
+            "missing": upstream_svc.unconfigured_reason(),
+        },
     }
 
 
@@ -866,7 +961,10 @@ def health():
 #
 # MOUNTED LAST, deliberately. Every `/api/` route and `/health` is registered above, so the
 # catch-all below cannot shadow one — an ordering bug here would turn a real endpoint into
-# an HTML page and the failure would look like a frontend routing problem.
+# an HTML page and the failure would look like a frontend routing problem. "Last" is not
+# enough on its own, though: a greedy path still MATCHES an `/api/*` request that nothing
+# above handled, and a match on path without a match on method is a 405 the router produces
+# before any handler runs. `_SpaCatchAll` below is what makes the guarantee real.
 #
 # CONDITIONAL ON THE BUNDLE EXISTING, rather than on a setting. The api container has no
 # `web/dist`, so the Docker path is untouched BY CONSTRUCTION instead of by a flag somebody
@@ -905,6 +1003,28 @@ def _safe_dist_file(dist: pathlib.Path, relative: str) -> pathlib.Path | None:
     return target
 
 
+class _SpaCatchAll(APIRoute):
+    """The SPA catch-all, declining every `/api/*` path instead of answering it.
+
+    A greedy `/{full_path:path}` still MATCHES the path of an API request nothing else
+    handled, and Starlette reports a path-match without a method-match as `405 Method Not
+    Allowed`. So on a deployment where the bundle is mounted — which is every deployment
+    that serves its own console, and every worktree where somebody ran `pnpm build` —
+    `PUT /api/orgs/x/rule-toggles/y` on a retired route answered 405 where the product says
+    the resource is gone, and a `/api/*` route appended after import was swallowed whole.
+
+    The exclusion has to be HERE rather than in the handler: a 405 is produced by the router
+    before any handler runs, so no response-body logic can prevent it. With `/api/*`
+    unmatched, those requests fall through to FastAPI's own JSON 404, which is the answer
+    an agent expects where it would otherwise get an HTML shell (GRPH-1931).
+    """
+
+    def matches(self, scope):
+        if scope.get("path", "").startswith("/api/"):
+            return Match.NONE, {}
+        return super().matches(scope)
+
+
 def _mount_spa(application: FastAPI, dist: pathlib.Path) -> None:
     """Serve the built SPA, matching what `web/nginx.conf.template` does today.
 
@@ -935,16 +1055,10 @@ def _mount_spa(application: FastAPI, dist: pathlib.Path) -> None:
     application.mount("/assets", StaticFiles(directory=dist / "assets", html=False),
                       name="assets")
 
-    @application.get("/{full_path:path}", include_in_schema=False)
     async def _spa(full_path: str):
         """Anything not matched above is a client-side route."""
         from urllib.parse import unquote
 
-        # An unmatched `/api/*` is a MISSING ENDPOINT, and must stay JSON. Returning the SPA
-        # would hand an agent an HTML page where it expected an error object, and the 200
-        # would read as success.
-        if full_path.startswith("api/"):
-            return JSONResponse({"detail": "Not Found"}, status_code=404)
         if full_path:
             relative = unquote(full_path)
             if relative.startswith("/") or ".." in pathlib.PurePosixPath(relative).parts:
@@ -959,6 +1073,18 @@ def _mount_spa(application: FastAPI, dist: pathlib.Path) -> None:
             dist / "index.html",
             headers={"Cache-Control": SPA_SHELL_CACHE_CONTROL},
         )
+
+    # `add_api_route` rather than the `@application.get` decorator because the decorator
+    # cannot take `route_class_override`, and `_SpaCatchAll` is what keeps an unmatched
+    # `/api/*` off this route entirely instead of letting the router answer it with a 405
+    # for every method it does not declare.
+    application.router.add_api_route(
+        "/{full_path:path}",
+        _spa,
+        methods=["GET"],
+        include_in_schema=False,
+        route_class_override=_SpaCatchAll,
+    )
 
 
 if _DIST.is_dir():  # pragma: no cover - exercised via `_mount_spa` against a fixture

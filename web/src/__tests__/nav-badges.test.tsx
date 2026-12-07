@@ -27,7 +27,10 @@ const project = {
 // Every badge field distinct from the legacy ones, so a page wired to the wrong field fails.
 const COUNTS: ShellCounts = {
   items: 900, items_in_progress: 901, requests: 902, review: 7, triage_new: 903, lessons_published: 904,
-  items_open: 10, requests_untriaged: 6, code_nodes: 2184, mcp_tools: 24, fleet_agents: 3, outposts: 2, live_agents: 5,
+  items_open: 10, requests_untriaged: 6, code_nodes: 2184, mcp_tools: 24, fleet_agents: 3, outposts: 2, live_agents: 905,
+  // The canonical measures (GRPH-2143): Fleet and Live read `agents_online`, Memory reads
+  // `memory_to_review`. The legacy fields above are decoys for a page wired to them.
+  agents_online: 5, memory_to_review: 7, triage_waiting: 11, blocked: 2, in_progress: 3, shards: 40,
 };
 
 vi.mock("@/lib/api", () => ({
@@ -122,10 +125,12 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
     expect(await shownBadge("Tracker")).toHaveTextContent(/^10$/);
 
     const build = await fold(user, "Build");
-    expect(within(build).getByRole("link", { name: /Code graph/ })).toHaveTextContent("2,184");
-    expect(within(build).getByRole("link", { name: /MCP Tools/ })).toHaveTextContent("24");
-    expect(within(build).getByRole("link", { name: /Fleet/ })).toHaveTextContent("3");
-    expect(within(build).getByRole("link", { name: /Outposts/ })).toHaveTextContent("2");
+    // Only a number that needs attention is a badge (GRPH-2143): who is online, not every
+    // agent ever registered, and no lifetime totals of nodes, tools or hosts.
+    expect(within(build).getByRole("link", { name: /Fleet/ })).toHaveTextContent("5 online");
+    expect(within(build).getByRole("link", { name: /Code graph/ }).querySelector("[data-badge]")).toBeNull();
+    expect(within(build).getByRole("link", { name: /MCP Tools/ }).querySelector("[data-badge]")).toBeNull();
+    expect(within(build).getByRole("link", { name: /Outposts/ }).querySelector("[data-badge]")).toBeNull();
 
     const observe = await fold(user, "Observe");
     const live = within(observe).getByText("5 live");
@@ -141,8 +146,8 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
     await waitFor(() => expect(counts).toHaveBeenCalled(), COUNTS_LANDED);
     await user.click(within(layer("rail")).getByRole("button", { name: "Build" }));
     const build = await screen.findByRole("dialog", { name: "Build" }, COUNTS_LANDED);
-    await waitFor(() => expect(within(build).getByRole("link", { name: /Code graph/ })).toHaveTextContent("2,184"), COUNTS_LANDED);
-    expect(within(build).getByRole("link", { name: /MCP Tools/ })).toHaveTextContent("24");
+    await waitFor(() => expect(within(build).getByRole("link", { name: /Fleet/ })).toHaveTextContent("5 online"), COUNTS_LANDED);
+    expect(within(build).getByRole("link", { name: /Code graph/ })).not.toHaveTextContent(/\d/);
   });
 
   it("puts the count in the rail tooltip", async () => {
@@ -182,7 +187,7 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
 
   it("renders a real zero as 0 when the read succeeded", async () => {
     const user = userEvent.setup();
-    counts.mockResolvedValue({ ...COUNTS, items_open: 0, review: 0, live_agents: 0 });
+    counts.mockResolvedValue({ ...COUNTS, items_open: 0, memory_to_review: 0, agents_online: 0 });
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
     await waitFor(() => expect(openBadges()).toHaveLength(2), COUNTS_LANDED);
     expect(row("Tracker")).toHaveTextContent("0");

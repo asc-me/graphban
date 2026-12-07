@@ -1,0 +1,417 @@
+"""`gbfleet until --on stuck` (GRPH-P115 D1): one unstick child per stuck drain and reason.
+
+Sabotage: drop the `seat == "consumed"` branch in `cycle_stuck` and the after-exit test
+spawns a second child; drop the `drain_running` guard in `_sweep_stuck` and the
+running-child-survives-the-sweep test loses its pidfile; drop `TIER_MODELS` and the main test
+spawns `claude -p` with no `--model opus`; make `ServiceStuckView._state` return a constant and
+the restart test spawns twice.
+"""
+from __future__ import annotations
+
+import json
+import os
+import stat
+from types import SimpleNamespace
+
+from gbfleet import watcher
+
+
+class FakeView:
+    """A server that keeps the seat and the alert, as `/api/fleet/unstick` does."""
+
+    def __init__(self, *rows: dict) -> None:
+        self.rows = list(rows)
+        self.alerts: list[tuple] = []
+        self.cleared: list[tuple] = []
+        self.seats: dict[tuple, str] = {}
+
+    def stuck(self):
+        out = []
+        for r in self.rows:
+            pair = (r["drain"], r["reason"])
+            out.append({"seat": self.seats.get(pair), **r,
+                        "alert_open": any(a[:2] == pair for a in self.alerts
+                                          if a[:2] not in self.cleared)})
+        return out
+
+    def post_alert(self, drain, reason, text, prd=""):
+        self.alerts.append((drain, reason, text, prd))
+
+    def clear_alert(self, drain, reason):
+        self.cleared.append((drain, reason))
+
+    def mint(self, drain, reason):
+        if (drain, reason) in self.seats:
+            return None
+        self.seats[(drain, reason)] = "unused"
+        return "WORKER-SEAT01"
+
+
+def _row(reason="stuck", **kw):
+    return {"drain": "D1", "reason": reason, "prd": "P1", **kw}
+
+
+def _cycle(view, tmp_path, started, logs):
+    def start(drain, reason, code, prd):
+        started.append((drain, reason, code, prd))
+        (tmp_path / f"{watcher.stuck_key(drain, reason)}.pid").write_text(str(os.getpid()))
+    return watcher.cycle_stuck(view, directory=tmp_path, start=start, log=logs.append)
+
+
+def test_one_cycle_spawns_one_child_on_a_minted_seat_and_a_second_none_while_live(tmp_path):
+    started, logs = [], []
+    view = FakeView(_row())
+    assert _cycle(view, tmp_path, started, logs) == ["D1--stuck"]
+    assert _cycle(view, tmp_path, started, logs) == []
+    assert started == [("D1", "stuck", "WORKER-SEAT01", "P1")]
+    assert any("still running" in x for x in logs)
+
+
+def test_same_reason_after_child_exit_posts_one_alert_and_no_second_child(tmp_path):
+    started, logs = [], []
+    view = FakeView(_row())
+    view.seats[("D1", "stuck")] = "consumed"  # the child registered: the attempt counts
+    (tmp_path / "D1--stuck.pid").write_text("999999999")  # ...and exited
+    for _ in range(3):
+        assert _cycle(view, tmp_path, started, logs) == []
+    assert started == [] and len(view.alerts) == 1
+    assert "after one unstick attempt" in view.alerts[0][2] and view.alerts[0][3] == "P1"
+
+
+def test_waiting_drains_are_not_stuck_and_the_log_says_why(tmp_path):
+    started, logs = [], []
+    view = FakeView(_row("idle", ci_running=True), _row("review-unclaimed", live=True),
+                    {**_row("idle"), "drain": "D2", "open_decision": True})
+    for _ in range(3):
+        _cycle(view, tmp_path, started, logs)
+    assert started == []
+    text = "\n".join(logs)
+    assert "CI run is in progress" in text and "live child or lease" in text
+    assert "wait:decision" in text
+
+
+def test_idle_one_cycle_spawns_nothing_and_the_second_spawns_one(tmp_path):
+    started, logs = [], []
+    view = FakeView(_row("idle"))
+    assert _cycle(view, tmp_path, started, logs) == []
+    assert _cycle(view, tmp_path, started, logs) == ["D1--idle"]
+
+
+def test_recorded_seat_blocks_spawn_and_expired_seat_does_not(tmp_path):
+    """A restarted watcher has no pidfile; the server's seat record is what stops it."""
+    started, logs = [], []
+    view = FakeView(_row())
+    view.seats[("D1", "stuck")] = "unused"
+    assert _cycle(view, tmp_path, started, logs) == []
+    view.seats[("D1", "stuck")] = "consumed"
+    assert _cycle(view, tmp_path, started, logs) == []
+    assert started == []
+    # the seat expired never registered: the server reads it as no attempt
+    del view.seats[("D1", "stuck")]
+    view.alerts.clear()
+    assert _cycle(view, tmp_path, started, logs) == ["D1--stuck"]
+
+
+def test_a_mint_the_server_refuses_starts_nothing(tmp_path):
+    started, logs = [], []
+    view = FakeView(_row())
+    view.mint = lambda drain, reason: None
+    assert _cycle(view, tmp_path, started, logs) == []
+    assert started == [] and any("already records" in x for x in logs)
+
+
+def test_person_act_spawns_no_child_and_posts_one_alert(tmp_path):
+    started, logs = [], []
+    view = FakeView(_row(person_act="GRPH-9: owner-close needed"))
+    for _ in range(3):
+        _cycle(view, tmp_path, started, logs)
+    assert started == [] and len(view.alerts) == 1
+    assert "GRPH-9" in view.alerts[0][2] and "owner-close" in view.alerts[0][2]
+
+
+def test_a_cleared_reason_takes_its_alert_down(tmp_path):
+    started, logs = [], []
+    view = FakeView(_row(person_act="GRPH-9: owner-close needed"))
+    _cycle(view, tmp_path, started, logs)
+    assert (tmp_path / "D1--stuck.alert").exists()
+    view.rows = []
+    _cycle(view, tmp_path, started, logs)
+    assert view.cleared == [("D1", "stuck")]
+    assert not (tmp_path / "D1--stuck.alert").exists()
+
+
+def test_a_running_child_survives_the_sweep_when_its_reason_leaves(tmp_path):
+    started, logs = [], []
+    view = FakeView(_row())
+    _cycle(view, tmp_path, started, logs)
+    view.rows = []  # the reason cleared while the child still runs (its pid is ours)
+    _cycle(view, tmp_path, started, logs)
+    assert (tmp_path / "D1--stuck.pid").exists()
+
+
+# ---- the child's command -----------------------------------------------------------------------
+
+def test_unstick_argv_names_drain_prd_seat_file_and_skill():
+    argv = watcher.unstick_argv([], "D1", "stuck", "/s/D1--stuck.seat", "GRPH-P7",
+                                ["claude", "--model", "opus"])
+    assert argv[:4] == ["claude", "--model", "opus", "-p"]
+    prompt = argv[4]
+    assert "graphban-unstick" in prompt and "D1" in prompt and "/s/D1--stuck.seat" in prompt
+    assert prompt.count("GRPH-P7") >= 2 and "finish notice" in prompt  # tickets name the PRD
+    assert "WORKER-" not in prompt
+
+
+def test_unstick_tier_is_frontier_by_default_and_can_be_overridden():
+    assert watcher.unstick_adapter("claude") == "claude:opus"
+    assert watcher.unstick_adapter("claude:sonnet") == "claude:opus"
+    assert watcher.unstick_adapter("claude", tier="cheap") == "claude:sonnet"
+    assert watcher.unstick_adapter("claude", ["frontier=grok:grok-5"]) == "grok:grok-5"
+    assert watcher.unstick_adapter("agy:x") == "agy:x"  # no known tier model: as given
+
+
+def test_spawn_unstick_puts_the_code_in_a_0600_file_never_argv(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_popen(cmd, **kw):
+        seen.append(cmd)
+        return SimpleNamespace(pid=os.getpid())
+
+    monkeypatch.setattr(watcher, "Popen", fake_popen)
+    watcher.spawn_unstick([], tmp_path, "D1", "idle", "WORKER-ABC123", "GRPH-P7", ["claude"])
+    seat = tmp_path / "D1--idle.seat"
+    assert seat.read_text().strip() == "WORKER-ABC123"
+    if os.name != "nt":  # Windows has no POSIX mode bits; chmod 0600 reads back as 0o666
+        assert stat.S_IMODE(seat.stat().st_mode) == 0o600
+    assert not any("WORKER-ABC123" in a for a in seen[0])
+    assert (tmp_path / "D1--idle.pid").read_text() == str(os.getpid())
+
+
+# ---- ServiceStuckView: what the server and the box say -----------------------------------------
+
+class FakeClient:
+    project_id = "agentledger"
+
+    def __init__(self, items, agents=(), state=None):
+        self.items, self.agents = items, list(agents)
+        self.state = state or {}
+        self.posts: list[dict] = []
+
+    def call(self, name, **args):
+        if name == "search_items":
+            rows = [r for r in self.items if r.get("status") == args["status"]
+                    and r.get("prd_id") == args["prd_id"]]
+            return {"results": rows}
+        if name == "fleet_status":
+            return {"agents": self.agents}
+        raise AssertionError(name)
+
+    def post_unstick(self, **payload):
+        self.posts.append(payload)
+        if payload["action"] == "state":
+            return {"seat": None, "alert_open": False,
+                    **self.state.get((payload["drain"], payload["reason"]), {})}
+        return {}
+
+
+def _view(client, statuses, args):
+    return watcher.ServiceStuckView(
+        client, minter=SimpleNamespace(register=lambda: "GRPH-A1"),
+        names=lambda: list(statuses), status=lambda n: statuses[n],
+        args_of=lambda n, kind: args[n])
+
+
+def _st(**kw):
+    return SimpleNamespace(**{"installed": True, "kind": "launchd", "running": False,
+                              "run_reason": "", "stall": "", **kw})
+
+
+def test_view_reports_service_stuck_idle_review_and_person_acts():
+    items = [
+        {"id": "I1", "prd_id": "GRPH-P1", "status": "next", "tags": []},
+        {"id": "R1", "prd_id": "GRPH-P2", "status": "review", "tags": []},
+        {"id": "N1", "prd_id": "GRPH-P3", "status": "review", "tags": [],
+         "review_needs_person": "two reviewers said NOT YET"},
+        {"id": "W1", "prd_id": "GRPH-P4", "status": "backlog", "tags": ["wait:decision"]},
+        {"id": "B4", "prd_id": "GRPH-P4", "status": "blocked", "tags": []},
+        {"id": "L5", "prd_id": "GRPH-P5", "status": "in_progress", "tags": []},
+        {"id": "C6", "prd_id": "GRPH-P6", "status": "review", "tags": [],
+         "evidence": [{"kind": "attestation", "commit": "abc",
+                       "predicates": [{"name": "ci_in_progress", "passed": True}]}]},
+        {"id": "X7", "prd_id": "GRPH-P7", "status": "next", "tags": [], "reach": "deploy"},
+    ]
+    agents = [{"id": "A", "state": "live", "holdings": [{"id": "L5"}]},
+              {"id": "B", "state": "offline", "holdings": [{"id": "I1"}]}]
+    client = FakeClient(items, agents, state={("d1", "idle"): {"seat": "consumed"}})
+    statuses = {f"d{i}": _st() for i in range(1, 8)}
+    statuses["d0"] = _st(run_reason="stuck", stall="GRPH-1: blocked")
+    statuses["w"] = _st()
+    args = {f"d{i}": ["--prd", f"GRPH-P{i}"] for i in range(1, 8)}
+    args["d0"] = ["--prd", "GRPH-P0"]
+    args["w"] = ["--on", "stuck"]
+    rows = {r["drain"]: r for r in _view(client, statuses, args).stuck()}
+    assert "w" not in rows  # a watcher is not a drain
+    assert rows["d0"]["reason"] == "stuck"
+    assert rows["d1"]["reason"] == "idle" and rows["d1"]["seat"] == "consumed"
+    assert not rows["d1"]["live"]  # the offline holder is not a live lease
+    assert rows["d2"]["reason"] == "review-unclaimed"
+    assert rows["d3"]["reason"] == "needs-person" and "N1" in rows["d3"]["person_act"]
+    assert rows["d4"]["open_decision"]
+    assert rows["d5"]["live"]
+    assert rows["d6"]["ci_running"]
+    assert rows["d7"]["reason"] == "needs-person" and "reach (deploy)" in rows["d7"]["person_act"]
+    assert all(p["project_id"] == "agentledger" for p in client.posts)
+
+
+def test_view_skips_a_prd_with_nothing_unfinished_and_a_running_drain_is_live():
+    client = FakeClient([{"id": "W", "prd_id": "GRPH-P1", "status": "backlog",
+                          "tags": ["walk"]},
+                         {"id": "I", "prd_id": "GRPH-P2", "status": "next", "tags": []}])
+    rows = _view(client, {"a": _st(), "b": _st(running=True)},
+                 {"a": ["--prd", "GRPH-P1"], "b": ["--prd", "GRPH-P2"]}).stuck()
+    assert [(r["drain"], r["live"]) for r in rows] == [("b", True)]
+
+
+# ---- against the server's real reply shapes, through `main` ------------------------------------
+
+def test_main_on_stuck_mints_through_the_server_and_starts_one_frontier_child(
+        tmp_path, git_repo, monkeypatch):
+    import httpx
+
+    from gbfleet import cli
+    from gbfleet import service as service_mod
+
+    def reply(payload):
+        return {"content": [{"type": "text", "text": json.dumps(payload)}],
+                "structuredContent": payload}
+
+    calls: list[tuple[str, dict]] = []
+    seats: dict[tuple, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if request.url.path == "/api/fleet/unstick":
+            calls.append(("unstick", body))
+            pair = (body["drain"], body["reason"])
+            if body["action"] == "state":
+                return httpx.Response(200, json={"drain": pair[0], "reason": pair[1],
+                                                 "seat": seats.get(pair), "seat_id": None,
+                                                 "alert_open": False})
+            if body["action"] == "mint":
+                if pair in seats:
+                    return httpx.Response(409, json={"detail": "recorded", "seat": seats[pair]})
+                seats[pair] = "unused"
+                return httpx.Response(200, json={"enrolment_code": "WORKER-Q7Z2K9",
+                                                 "seat_id": "s1", "wave": "unstick:x",
+                                                 "expires_at": None})
+            raise AssertionError(body)
+        if body["method"] != "tools/call":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
+        name, args = body["params"]["name"], body["params"]["arguments"]
+        calls.append((name, args))
+        if name == "register_agent":
+            payload = {"agent_id": "GRPH-A9", "active_role": "planner", "tools_off_limits": []}
+        else:
+            raise AssertionError(name)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"],
+                                         "result": reply(payload)})
+
+    real = cli.Graphban
+    monkeypatch.setattr(cli, "Graphban", lambda **kw: real(
+        **kw, transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    # GRPH-2288 refuses a capped stuck watcher (test_main_on_stuck_is_refused_until_unstick_
+    # children_report_spend); this test is about the wiring behind that refusal.
+    monkeypatch.setattr(service_mod, "watcher_refusal", lambda *a: "")
+    monkeypatch.setattr(service_mod, "installed_names", lambda kind="": ["gb-p7"])
+    monkeypatch.setattr(service_mod, "status",
+                        lambda name, kind="": _st(run_reason="stuck", stall="GRPH-1: red CI"))
+    monkeypatch.setattr(service_mod, "until_args_of",
+                        lambda name, kind: ["--prd", "GRPH-P7"])
+    monkeypatch.setattr(watcher, "answer_command",
+                        lambda adapter, binary=None, event="": ["claude", "--model",
+                                                               adapter.partition(":")[2]])
+    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
+    monkeypatch.setenv("GBFLEET_SERVICE_EVERY", "11")
+    spawned: list[list[str]] = []
+    sleeps: list[float] = []
+
+    def fake_popen(cmd, **kw):
+        spawned.append(cmd)
+        proc = FakeProc(polls_alive=1)
+        proc.pid = os.getpid()
+        return proc
+
+    monkeypatch.setattr(watcher, "Popen", fake_popen)
+    monkeypatch.setattr(watcher.time, "sleep", sleeps.append)
+
+    code = cli.main(["until", "--on", "stuck", "--repo", str(git_repo),
+                     "--server", "http://graphban.invalid", "--project", "agentledger",
+                     "--adapter", "claude"])
+    assert code == 0
+    assert len(spawned) == 1  # second cycle: the child is live, nothing new
+    assert spawned[0][:4] == ["claude", "--model", "opus", "-p"]
+    assert "gb-p7" in spawned[0][4] and "GRPH-P7" in spawned[0][4]
+    assert "WORKER-Q7Z2K9" not in " ".join(spawned[0])
+    seat_file = tmp_path / "stuck" / "gb-p7--stuck.seat"
+    assert seat_file.read_text().strip() == "WORKER-Q7Z2K9" and str(seat_file) in spawned[0][4]
+    assert sleeps == [11]
+    mints = [b for n, b in calls if n == "unstick" and b["action"] == "mint"]
+    assert len(mints) == 1 and mints[0]["agent_id"] == "GRPH-A9"
+    assert all(b["project_id"] == "agentledger" for n, b in calls if n == "unstick")
+    assert [n for n, _ in calls].count("register_agent") == 1
+
+
+def test_main_on_stuck_is_refused_until_unstick_children_report_spend(
+        git_repo, monkeypatch, capsys):
+    """GRPH-2288: an unstick child reports no attempt with tokens, so a cap on this watcher
+    could never be reached. Refused at run, as `--on wait-decision` is."""
+    from gbfleet import cli
+
+    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
+    monkeypatch.setattr(watcher, "Popen", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("nothing may start")))
+    code = cli.main(["until", "--on", "stuck", "--cap", "1000", "--repo", str(git_repo),
+                     "--server", "http://graphban.invalid", "--project", "agentledger",
+                     "--adapter", "claude"])
+    assert code == 2 and "cannot be capped" in capsys.readouterr().err
+
+
+def test_main_on_stuck_needs_a_project(git_repo, monkeypatch, capsys):
+    from gbfleet import cli
+    from gbfleet import service as service_mod
+
+    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
+    monkeypatch.setattr(service_mod, "watcher_refusal", lambda *a: "")
+    code = cli.main(["until", "--on", "stuck", "--repo", str(git_repo),
+                     "--server", "http://graphban.invalid", "--adapter", "claude"])
+    assert code == 2 and "--project is required" in capsys.readouterr().err
+
+
+class FakeProc:
+    def __init__(self, polls_alive: int = 0) -> None:
+        self.left = polls_alive
+        self.pid = 0
+
+    def poll(self):
+        if self.left > 0:
+            self.left -= 1
+            return None
+        return 0
+
+
+# Acceptance: "A watcher starts work only for an opted-in PRD, an unreviewed item, an open
+# decision, or a stuck drain, and never for anything else."
+def test_a_watcher_starts_work_only_for_the_four_events_and_never_for_anything_else(
+        git_repo, monkeypatch, capsys):
+    import pytest
+
+    from gbfleet import cli
+
+    assert watcher.EVENTS == ("prd-approved", "wait-decision", "stuck", "review-ready")
+    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
+    for other in ("merge-anything", "deploy", "item-ready", "", "STUCK"):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["until", "--on", other, "--repo", str(git_repo), "--project", "agentledger",
+                      "--server", "http://graphban.invalid", "--adapter", "claude"])
+        assert exc.value.code == 2
+        assert "invalid choice" in capsys.readouterr().err

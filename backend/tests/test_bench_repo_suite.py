@@ -14,7 +14,8 @@ def env(client, auth):
 
 def task(tid="t1", **over):
     return {"id": tid, "kind": "build", "base_sha": "abc123", "title": "fix",
-            "capabilities": ["A1"], "check": {"command": "pytest", "tests": ["a"]}, **over}
+            "capabilities": ["A1"], "check": {"command": "pytest", "tests": ["a"]}, "quick": True,
+            **over}
 
 
 def _suite(client, env):
@@ -107,3 +108,38 @@ def test_mcp_suite_round_trip_and_stale_version(client, env):
     assert read["structuredContent"]["version"] == 1
     gone = call({"action": "remove_tasks", "body": {"expected_version": 1, "task_ids": ["t1"]}})
     assert gone["structuredContent"] == {"version": 2, "tasks": []}
+
+
+def test_adopt_takes_quick_per_task_and_get_suite_returns_it(client, env):
+    """GRPH-2256: a repo-suite row carries `quick`, so a quick request can plan it."""
+    r = _adopt(client, env, [task("t1"), task("t2", quick=False), task("t3", quick=None)], 0)
+    assert r.status_code == 422 and "quick must be true or false" in r.json()["detail"]
+    r = _adopt(client, env, [task("t1"), task("t2", quick=False)], 0)
+    assert r.status_code == 200, r.text
+    assert [(t["id"], t["quick"]) for t in _suite(client, env)["tasks"]] == [
+        ("t1", True), ("t2", False)]
+    no_flag = task("t3", capabilities=[])
+    del no_flag["quick"]
+    assert _adopt(client, env, [no_flag], 1).status_code == 200
+    assert _suite(client, env)["tasks"][-1]["quick"] is False
+
+
+def test_adopt_refuses_quick_rows_that_miss_a_leaf_the_full_rows_cover(client, env):
+    """By leaf id, not by count (GRPH-P113). Sabotage: skip `_check_quick_sample` in
+    adopt_tasks and the second adopt is 200."""
+    assert _adopt(client, env, [task("t1"), task("t2", quick=False)], 0).status_code == 200
+    # B1's only row is not quick, though the suite has a quick row: refused, nothing written.
+    r = _adopt(client, env, [task("t3", capabilities=["B1"], quick=False)], 1)
+    assert r.status_code == 422 and "misses leaf B1" in r.json()["detail"], r.text
+    assert _suite(client, env)["version"] == 1
+    # Re-adopting A1's only quick row as not quick drops a leaf too.
+    r = _adopt(client, env, [task("t1", quick=False)], 1)
+    assert r.status_code == 422 and "misses leaf A1" in r.json()["detail"]
+    assert _adopt(client, env, [task("t3", capabilities=["B1"])], 1).status_code == 200
+
+
+def test_remove_refuses_taking_out_a_leafs_only_quick_row(client, env):
+    assert _adopt(client, env, [task("t1"), task("t2", quick=False)], 0).status_code == 200
+    r = _remove(client, env, ["t1"], 1)
+    assert r.status_code == 422 and "misses leaf A1" in r.json()["detail"]
+    assert _remove(client, env, ["t1", "t2"], 1).status_code == 200

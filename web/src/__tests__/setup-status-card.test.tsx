@@ -34,9 +34,50 @@ beforeEach(() => localStorage.clear());
 afterEach(() => cleanup());
 
 describe("dashboard Setup status card (GRPH-1442)", () => {
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+  const cleanAt = (at: string) => ({
+    status: "done" as const, proof: "machine_report" as const, machine: "laptop",
+    machines: [{ id: "a", machine: "laptop", state: "clean" as const, fails: 0, unknowns: 0, at, failing: [] }],
+  });
+
   it("proof: header names the machine that reported clean", async () => {
-    renderCard({ status: "done", proof: "machine_report", machine: "laptop" });
+    renderCard(cleanAt(ago(3600_000)));
     expect(await screen.findByText(/✓ Agent connection verified — laptop reported clean/)).toBeTruthy();
+  });
+
+  it("a clean report from 1 hour ago is still verified, and the banner can be dismissed (GRPH-2150)", async () => {
+    renderCard(cleanAt(ago(3600_000)));
+    await screen.findByText(/Agent connection verified/);
+    expect(screen.getByTestId("setup-status-card").dataset.state).toBe("verified");
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByTestId("setup-status-card")).toBeNull();
+  });
+
+  it("a 16-day-old clean report names its age and never says verified (GRPH-2150)", async () => {
+    renderCard(cleanAt(ago(16 * 86400_000)));
+    const card = await screen.findByTestId("setup-status-card");
+    await vi.waitFor(() => expect(card.dataset.state).toBe("stale"));
+    expect(card).toHaveTextContent("Last clean report: laptop, 16d ago");
+    expect(card.textContent).not.toMatch(/verified/i);
+    expect(card.textContent).not.toContain("✓");
+    expect(screen.getByText("$ gban doctor")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Dismiss" })).toBeTruthy();
+  });
+
+  it("a clean proof with no report time is not verified either", async () => {
+    renderCard({ status: "done", proof: "machine_report", machine: "laptop" });
+    const card = await screen.findByTestId("setup-status-card");
+    await vi.waitFor(() => expect(card.dataset.state).toBe("unknown"));
+    expect(card.textContent).not.toMatch(/verified/i);
+  });
+
+  it("a stale clean row in the unproven list reads STALE, not CLEAN", async () => {
+    renderCard({ machines: [
+      { id: "a", machine: "laptop", state: "failed", fails: 1, unknowns: 0, at: ago(3600_000), failing: [] },
+      { id: "b", machine: "old", state: "clean", fails: 0, unknowns: 0, at: ago(16 * 86400_000), failing: [] },
+    ] });
+    expect(await screen.findByText(/^STALE · last seen /)).toBeTruthy();
+    expect(screen.queryByText("✓ CLEAN")).toBeNull();
   });
 
   it("never reported: says so and gives the next command", async () => {

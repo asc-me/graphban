@@ -23,7 +23,11 @@ To run a team server on a Mac or a Linux box **without Docker**, see
 ## First run — create your account
 
 Open the web app and, on the sign-in screen, choose **Create an account**. Register with a
-name, handle, email, and password. A new account lands in the **Quick start** dialog:
+name, handle, email, and password. Use an email address that can receive mail: a reserved
+placeholder domain (`example.com`/`.net`/`.org`, or a `.example`, `.test`, `.invalid` or
+`.localhost` address) is refused, because password resets, invites and alerts could never
+reach it. A local demo can turn the check off with `ALLOW_PLACEHOLDER_EMAILS=true`
+([configuration](configuration.md)). A new account lands in the **Quick start** dialog:
 
 0. **Where is Graphban running?** *(self-host only)* — on the computer you code on, or on a
    dedicated server (with its address). The dialog pre-selects an answer from the address you
@@ -35,6 +39,13 @@ name, handle, email, and password. A new account lands in the **Quick start** di
 2. **Model** — stay **Offline** (the stub: chat is canned and nothing is graded; staying
    offline is recorded as your decision), point at **Ollama**, or paste a **Claude** key.
    Set `SECRET_ENCRYPTION_KEY` before pasting a key, or it is stored unencrypted.
+   If this server can reach **Claude Code** or the **Grok CLI** on its own host, each also
+   shows here as **Local · Claude Code** / **Local · Grok CLI**. It needs no API key and no
+   Ollama, and choosing it stores a local-harness credential in one click. A harness that is
+   installed but not signed in, or whose bridge isn't running, is listed greyed out with its
+   reason and the command that fixes it (for example `gban harness serve`). Harnesses appear
+   only after `gban setup` (step ③) has reported this computer with the harness bridge running.
+   So on a fresh install, step ② says so, and step ③ leads you back to ② once one is reported.
 4. **First job** — a prompt to paste into your agent, and live counts of code nodes, memories
    and items as it works. You don't have to wait for them.
 

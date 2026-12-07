@@ -98,6 +98,31 @@ def parse_version(text: str) -> tuple[int, ...]:
     return tuple(int(part) for part in match.group(1).split("."))
 
 
+#: The longest `binary_version` the server stores (`FIELD_MAX` in backend/app/services/bench.py).
+VERSION_MAX = 32
+
+
+def fit_version(text: str, limit: int = VERSION_MAX) -> str:
+    """`text` as a label the server will store: at most `limit` characters, still naming the release.
+
+    A label that already fits is returned untouched, so existing grid keys do not move. A longer
+    one (`grok 1.0.100 (a43f92cc35ed) [stable]`, GRPH-2276) loses whole trailing words until it
+    fits; when even the leading words do not, the dotted release number stands alone. The same
+    input always gives the same output, so every post from one run carries one label.
+    """
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    words = text.split()
+    while len(words) > 1 and len(" ".join(words)) > limit:
+        words.pop()
+    kept = " ".join(words)
+    if len(kept) <= limit and parse_version(kept) == parse_version(text):
+        return kept
+    match = _NUMERIC.search(text)
+    return (match.group(1) if match else text)[:limit]
+
+
 def _fmt(version: tuple[int, ...]) -> str:
     return ".".join(str(p) for p in version) or "unknown"
 
@@ -479,18 +504,67 @@ def resolve(
         )
 
     if model:
-        known = adapter.known_models(found)
-        # `known` is None when the vendor cannot be asked, and that is NOT the same as an
-        # empty set — see `known_models`. Only a non-empty listing can refuse anything.
-        if known and model not in known:
-            raise ModelUnsupported(
-                f"adapter {name!r}: {found} does not list a model named {model!r}. "
-                f"It offers: {', '.join(sorted(known))}. Refusing to spawn, because a "
-                "model the vendor rejects costs a registration window and reads as a "
-                "broken adapter rather than as a typo."
-            )
+        check_model(name, adapter, found, model)
 
-    return Resolved(adapter=adapter, binary=found, version=reported)
+    # Fitted once here, so the attempts the supervisor stamps and the bench posts agree (GRPH-2276).
+    return Resolved(adapter=adapter, binary=found, version=fit_version(reported))
+
+
+def check_model(name: str, adapter: "Adapter", found: Path, model: str) -> None:
+    """Refuse `model` when `found` lists its models and does not list this one.
+
+    The one place the "does not list a model named" refusal is made: `resolve` calls it before
+    a spawn, and the bench plan calls it through `model_refusal` to skip a pair that could never
+    run (GRPH-2278), so the two cannot disagree.
+    """
+    known = adapter.known_models(found)
+    # `known` is None when the vendor cannot be asked, and that is NOT the same as an
+    # empty set — see `known_models`. Only a non-empty listing can refuse anything.
+    if known and model not in known:
+        raise ModelUnsupported(
+            f"adapter {name!r}: {found} does not list a model named {model!r}. "
+            f"It offers: {', '.join(sorted(known))}. Refusing to spawn, because a "
+            "model the vendor rejects costs a registration window and reads as a "
+            "broken adapter rather than as a typo."
+        )
+
+
+def model_refusal(name: str, model: str) -> str | None:
+    """`check_model`'s refusal for `model` on the named adapter's binary, else None.
+
+    None too when the adapter is unknown, its binary is not on PATH, or its listing could not
+    be run: those are other checks' reasons (doctor's), and a model that could not be looked up
+    is not refused on that ground.
+    """
+    adapter = ADAPTERS.get(name)
+    where = shutil.which(adapter.binary) if adapter is not None and model else None
+    if where is None:
+        return None
+    try:
+        check_model(name, adapter, Path(where), model)
+    except ModelUnsupported as exc:
+        return str(exc)
+    except AdapterError:
+        return None
+    return None
+
+
+def model_listing(harness: str) -> tuple[str, frozenset[str] | None] | None:
+    """(binary version, what the harness lists) for the box's inventory (GRPH-2279).
+
+    The listing is None when the harness cannot be asked and an empty set when it was asked and
+    listed nothing; the two are never merged. None overall when the harness cannot be resolved
+    here, which is the doctor's business and reports nothing.
+    """
+    try:
+        found = resolve(harness)
+    except AdapterError:
+        return None
+    try:
+        listing = found.adapter.known_models(found.binary)
+    except Exception:  # noqa: BLE001 - a harness that fails when asked is one that cannot be asked
+        listing = None
+    return found.version, listing
 
 
 from .agy import Agy  # noqa: E402
@@ -537,6 +611,13 @@ def _company_by_alias() -> dict[str, str]:
 _COMPANY_BY_ALIAS = _company_by_alias()
 
 
+#: agy's packaged model ids (GRPH-2295). agy 1.5.25 lists only
+#: `gemini-4-hydrogen-{low,medium,high,xhigh}` and the matrix names two of them,
+#: so a child that declares the model id as its vendor is Google. Only this
+#: family is folded: `gemini-` alone has not been seen as a vendor string.
+_GOOGLE_MODEL_PREFIXES = ("gemini-4-hydrogen-",)
+
+
 def canonical_vendor(name: str) -> str:
     """One spelling per company (GRPH-1090; the grok half was GRPH-1120).
 
@@ -546,7 +627,8 @@ def canonical_vendor(name: str) -> str:
     spelling is kept because that is what the matrix and measured cells are
     already keyed by. Anything else is returned as given — a vendor this
     function has not seen as an adapter name or its company is not a guess.
-    A model id is not an alias except the grok prefix, which was measured.
+    A model id is not an alias except the grok prefix, which was measured,
+    and agy's `gemini-4-hydrogen-` family the matrix names (GRPH-2295).
 
     The backend holds the same map in `app.services.fleet.canonical_vendor`
     and cannot import this package (PRD-22 D-e). Registration there stores
@@ -560,6 +642,8 @@ def canonical_vendor(name: str) -> str:
         return name
     if key.startswith("grok-"):
         return _COMPANY_BY_ALIAS.get("grok", "xai")
+    if key.startswith(_GOOGLE_MODEL_PREFIXES):
+        return _COMPANY_BY_ALIAS.get("agy", "google")
     company = _COMPANY_BY_ALIAS.get(key)
     return company if company is not None else name
 
@@ -587,5 +671,5 @@ def checked_tuning(adapter: "str | Adapter | None", tuning: "Tuning") -> "Tuning
 __all__ = [
     "ADAPTERS", "Adapter", "AdapterError", "AdapterUnavailable", "Resolved", "Support",
     "UnknownAdapter", "VersionUnsupported", "canonical_vendor", "checked_tuning",
-    "default_exit_meaning", "explain_exit", "parse_version", "reports_tokens", "resolve",
+    "default_exit_meaning", "explain_exit", "fit_version", "parse_version", "reports_tokens", "resolve",
 ]

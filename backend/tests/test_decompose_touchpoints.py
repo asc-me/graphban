@@ -1,0 +1,248 @@
+"""decompose_prd never proposes a touchpoint the repository no longer has (GRPH-2012).
+
+Seen on GRPH-P105 S1: the section named `web/src/features/settings/CredentialsPanel.tsx`
+and the proposal came back with `web/src/features/provider/ProviderView.tsx`, a path
+origin/main does not have. The server holds no checkout; a node `describe_code` marked
+stale (`fresh=False`) is the graph saying the file is gone, and decompose must read it.
+"""
+from types import SimpleNamespace
+
+from app.services import prds as prd_svc
+
+_GONE = "web/src/features/provider/ProviderView.tsx"
+_NAMED = "web/src/features/settings/CredentialsPanel.tsx"
+
+
+def test_a_stale_node_is_never_proposed_and_a_named_live_path_is(client, auth, monkeypatch):
+    from app.db import SessionLocal
+    from app.services import code_graph
+
+    # Search still ranks the gone file's old summary highest, over the floor.
+    def fake_search(_db, _query, _project_id, top_k=5):
+        return [(SimpleNamespace(path=_GONE, fresh=False), 0.95)][:top_k]
+
+    monkeypatch.setattr("app.services.code_graph.search_code", fake_search)
+
+    body = (
+        "# Providers\n\n## 7. S1 — Per-job decider resolution\n"
+        # Names both: the gone file verbatim, as a stale PRD would, and the live one.
+        f"The decider is chosen per job. Update `{_NAMED}` to show it; "
+        f"it used to live in `{_GONE}`.\n\n"
+        "## Acceptance\n- each job resolves its own decider\n"
+    )
+    prd = client.post("/api/prds", json={"title": "Deciders", "body": body},
+                      headers=auth).json()
+    db = SessionLocal()
+    pid = db.get(prd_svc.Prd, prd["id"]).project_id
+    code_graph.describe_code(db, project_id=pid, nodes=[
+        {"path": _GONE, "kind": "file", "summary": "the provider view"},
+        {"path": f"{_GONE}::ProviderView", "kind": "symbol", "summary": "provider view"},
+        {"path": _NAMED, "kind": "file", "summary": "credentials panel"},
+    ])
+    # The describing agent no longer sees the file or its symbol.
+    code_graph.describe_code(db, project_id=pid, nodes=[],
+                             stale=[_GONE, f"{_GONE}::ProviderView"])
+    db.close()
+
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    s1 = {p["section"]: p for p in dry["proposals"]}["7. S1 — Per-job decider resolution"]
+    assert _NAMED in s1["touchpoints"]
+    assert _GONE not in s1["touchpoints"]
+    assert not any(t.startswith("web/src/features/provider") for t in s1["touchpoints"])
+
+
+def test_a_fresh_symbol_keeps_its_file():
+    """`gone` is files with no live node at all, so a stale symbol does not drop its file."""
+    nodes = [
+        SimpleNamespace(path="a/b.py", fresh=True),
+        SimpleNamespace(path="a/b.py::old", fresh=False),
+        SimpleNamespace(path="a/c.py", fresh=False),
+    ]
+    live, gone = prd_svc._live_nodes(nodes)
+    assert [n.path for n in live] == ["a/b.py"]
+    assert gone == {"a/c.py"}
+
+
+# ── GRPH-2105: a command named in passing is not a command to create ──────────────────
+
+_P109_REGISTRATION = (
+    "Registration\n"
+    "- **Accounts that weren't registered at sign-up (owner decision).** Existing accounts "
+    "and the `start.sh` / `graphban init` operator account are registered when they accept "
+    "the license at their next interactive sign-in (D3).\n"
+)
+
+
+def _p109_graph_nodes():
+    return [
+        SimpleNamespace(path=".cursor/plugins/graphban/plugin.json", kind="file",
+                        name="plugin.json", summary="the cursor plugin manifest"),
+        SimpleNamespace(path=".cursor/plugins/graphban/mcp.json", kind="file",
+                        name="mcp.json", summary="the cursor plugin mcp config"),
+        SimpleNamespace(path=".cursor/plugins/graphban/hooks.json", kind="file",
+                        name="hooks.json", summary="the cursor plugin hooks"),
+        SimpleNamespace(path="cli/src/graphban/init.py", kind="file", name="init.py",
+                        summary="the graphban init command"),
+        SimpleNamespace(path="start.sh", kind="file", name="start.sh",
+                        summary="starts the stack and runs graphban init"),
+    ]
+
+
+def test_a_command_named_in_passing_places_nothing():
+    """"The `start.sh` / `graphban init` operator account" says which account (P109)."""
+    nodes = _p109_graph_nodes()
+    assert prd_svc._resolve_named_things(nodes, _P109_REGISTRATION) == []
+
+
+def test_a_command_named_in_passing_is_no_touchpoint_and_no_create(client, auth, monkeypatch):
+    from app.db import SessionLocal
+    from app.services import code_graph
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    body = f"# P109\n\n## {_P109_REGISTRATION}\n## Acceptance\n- accounts are registered\n"
+    prd = client.post("/api/prds", json={"title": "P109", "body": body}, headers=auth).json()
+    db = SessionLocal()
+    pid = db.get(prd_svc.Prd, prd["id"]).project_id
+    code_graph.describe_code(db, project_id=pid, nodes=[
+        {"path": n.path, "kind": n.kind, "name": n.name, "summary": n.summary}
+        for n in _p109_graph_nodes()])
+    db.close()
+
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    reg = {p["section"]: p for p in dry["proposals"]}["Registration"]
+    evidence = reg["touchpoint_evidence"]
+    assert not any(t.startswith(".cursor/") for t in reg["touchpoints"]), reg["touchpoints"]
+    assert "start.sh" not in reg["touchpoints"], evidence
+    assert not any(e.get("create") for e in evidence), evidence
+    assert not any(e.get("creates") == "graphban init" for e in evidence)
+    assert dry["unowned_creates"] == []
+
+
+def test_a_command_the_section_changes_still_places_its_file():
+    """The control: "Add a `graphban init --json` flag" asks for a change to the command."""
+    nodes = _p109_graph_nodes()
+    placed = prd_svc._resolve_named_things(
+        nodes, "Init output\nAdd a `graphban init --json` flag that prints the account.")
+    assert [(path, create) for _o, path, _e, create in placed] == [
+        ("cli/src/graphban/init.py", False)]
+    # The command in the heading is the section's subject.
+    placed = prd_svc._resolve_named_things(
+        nodes, "The `graphban init` command\nIt prints the operator account.")
+    assert [path for _o, path, _e, _c in placed] == ["cli/src/graphban/init.py"]
+
+
+def test_a_new_command_is_created_beside_siblings_outside_dot_directories():
+    """The dot-directory holds more `graphban` files, and is still never the home."""
+    nodes = _p109_graph_nodes()
+    created = prd_svc._resolve_named_things(
+        nodes, "Doctor\nAdd the `graphban doctor` command, which checks the box.")
+    assert [(path, create) for _o, path, _e, create in created] == [
+        ("cli/src/graphban/doctor.py", True)]
+    only_dot = [n for n in nodes if n.path.startswith(".cursor/")]
+    assert prd_svc._resolve_named_things(
+        only_dot, "Doctor\nAdd the `graphban doctor` command.") == []
+
+
+def test_passing_mention_reads_the_phrase_not_the_sentence():
+    """A change verb outside the noun phrase ("the server creates itself (the …)") does
+    not make the command the thing being changed."""
+    d2 = ("Scope\n- Accounts the server creates itself (the `start.sh` / `graphban init` "
+          "operator, the demo seed) are exempt.")
+    assert prd_svc._passing_mention(d2, "graphban init")
+    assert prd_svc._passing_mention(d2, "start.sh")
+    assert not prd_svc._passing_mention("S\nRun `graphban init` on the box.", "graphban init")
+    assert not prd_svc._passing_mention(
+        "S\nThe `graphban init` command gains a `--json` flag.", "graphban init")
+    assert not prd_svc._passing_mention("S\nNothing here.", "graphban init")
+
+
+# ── GRPH-2247: a command beside an existing package is that package's, never a create ──
+
+_BENCH = "fleet/src/gbfleet/bench"
+
+
+def _bench_graph_nodes():
+    return [
+        SimpleNamespace(path="fleet/src/gbfleet/cli.py", kind="file", name="cli.py",
+                        summary="the gbfleet command line"),
+        SimpleNamespace(path="fleet/src/gbfleet/spawn.py", kind="file", name="spawn.py",
+                        summary="spawns fleet children"),
+        SimpleNamespace(path=f"{_BENCH}/__init__.py", kind="file", name="__init__.py",
+                        summary="the bench package"),
+        SimpleNamespace(path=f"{_BENCH}/run.py", kind="file", name="run.py",
+                        summary="runs one bench task"),
+        SimpleNamespace(path=f"{_BENCH}/compare.py", kind="file", name="compare.py",
+                        summary="compares two bench runs"),
+    ]
+
+
+def test_a_command_beside_an_existing_package_resolves_into_it():
+    nodes = _bench_graph_nodes()
+    placed = prd_svc._resolve_named_things(
+        nodes, "Drain\nRun `gbfleet bench run --task <id>` once per idle tick.")
+    assert [(path, create) for _o, path, _e, create in placed] == [(f"{_BENCH}/run.py", False)]
+    # A subcommand the package holds no module for is the package's own.
+    placed = prd_svc._resolve_named_things(
+        nodes, "Quick\nRun `gbfleet bench quick` on a sample.")
+    assert [(path, create) for _o, path, _e, create in placed] == [
+        (f"{_BENCH}/__init__.py", False)]
+    # The control: with no package, the command is still a create beside its siblings.
+    bare = [n for n in nodes if not n.path.startswith(f"{_BENCH}/")]
+    placed = prd_svc._resolve_named_things(
+        bare, "Drain\nRun `gbfleet bench run --task <id>` once per idle tick.")
+    assert [(path, create) for _o, path, _e, create in placed] == [
+        ("fleet/src/gbfleet/bench.py", True)]
+
+
+def test_a_package_is_never_proposed_beside_an_existing_module():
+    nodes = [SimpleNamespace(path="fleet/src/gbfleet/bench.py", kind="file"),
+             SimpleNamespace(path="fleet/src/gbfleet/cli.py", kind="file")]
+    assert prd_svc._existing_module(nodes, "fleet/src/gbfleet", "bench", "run") == (
+        "fleet/src/gbfleet/bench.py", "module")
+    assert prd_svc._existing_module(nodes, "fleet/src/gbfleet", "quick") is None
+
+
+def test_no_dependency_comes_from_a_create_beside_an_existing_package(client, auth,
+                                                                      monkeypatch):
+    from app.db import SessionLocal
+    from app.services import code_graph
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    body = ("# P113\n\n"
+            "## Drain: one task per idle tick\n"
+            "Run `gbfleet bench run --task <id>` once per idle tick.\n\n"
+            "## Partial baselines\n"
+            "Change `gbfleet bench run --task <id>` to keep a partial baseline.\n\n"
+            "## Quick sample\n"
+            "Run `gbfleet bench quick` on a sample of tasks.\n\n"
+            "## Acceptance\n- the drain runs one task per idle tick\n"
+            "- partial baselines are kept\n- the quick sample runs\n")
+    prd = client.post("/api/prds", json={"title": "P113", "body": body}, headers=auth).json()
+    db = SessionLocal()
+    pid = db.get(prd_svc.Prd, prd["id"]).project_id
+    code_graph.describe_code(db, project_id=pid, nodes=[
+        {"path": n.path, "kind": n.kind, "name": n.name, "summary": n.summary}
+        for n in _bench_graph_nodes()])
+    db.close()
+
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    proposals = dry["proposals"]
+    for p in proposals:
+        assert "fleet/src/gbfleet/bench.py" not in p["touchpoints"], p["touchpoints"]
+        assert not any(e.get("create") for e in p["touchpoint_evidence"]), p
+
+    # No section waits on another through a create nobody proposed: before GRPH-2247,
+    # "Partial baselines" and "Quick sample" each depended on "Drain" for `bench.py`.
+    assert {p["section"]: p["depends_on"] for p in proposals} == {
+        "Drain: one task per idle tick": [], "Partial baselines": [], "Quick sample": []}
+    assert dry["unowned_creates"] == []
+
+
+def test_no_dependency_is_inferred_between_sections_naming_one_package():
+    """The dependency half alone, so a sabotage of the package check fails it on its own."""
+    nodes = _bench_graph_nodes()
+    for text in ("Drain\nRun `gbfleet bench run --task <id>` once per idle tick.",
+                 "Quick\nRun `gbfleet bench quick` on a sample."):
+        creates: dict[str, str] = {}
+        prd_svc._resolve_named_things(nodes, text, creates=creates)
+        assert creates == {}

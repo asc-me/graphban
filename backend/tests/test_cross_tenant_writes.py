@@ -36,7 +36,14 @@ PROBE_EXTRA: dict[str, dict] = {
     # The batch toggle write refuses a missing reason and an empty list before it looks at the
     # project, so the schema's bare minimum (no reason, no entries) never reaches the org check.
     # The outcome is validated in the handler, not declared as an enum in the schema.
-    "POST /api/fleet/drain-notices": {"outcome": "stalled"},
+    # GRPH-2289: `prd` is optional now (a watcher's `cap` notice names none), so the probe asks
+    # the cap write, the one that names the project directly: another org's bell.
+    "POST /api/fleet/drain-notices": {"outcome": "cap", "watcher": "watch-probe-",
+                                      "condition": "cap:1", "text": "probe"},
+    "POST /api/fleet/model-inventory": {"asked_at": "2026-12-07T10:00:00Z"},
+    # GRPH-2286: the action is validated in the handler; `alert` is the write a stranger
+    # must not reach (a Response Needed in another org's bell).
+    "POST /api/fleet/unstick": {"action": "alert"},
     "PUT /api/rules/toggles": {"reason": "cross-tenant probe",
                                "toggles": [{"rule_id": "probe.rule", "on": True}]},
 }
@@ -248,3 +255,28 @@ def test_org_handle_write_blocks_another_org(client, tenants):
     r = client.patch(f"/api/orgs/{tenants['org_b']}/me/handle", json={"handle": "probe-handle"},
                      headers=tenants["alex"])
     assert _blocked(r.status_code), r.text
+
+
+def test_custom_rule_remove_is_in_the_sweep(client, tenants):
+    """GRPH-1939: removing a custom rule is a project write; the sweep enumerates it, and a
+    stranger naming another org's project is blocked."""
+    found = _project_scoped_writes(client)
+    name = "POST /api/projects/{project_id}/rules/custom/{rule_id}/remove"
+    assert name in found, sorted(k for k in found if "rules" in k)
+    r = client.post(f"/api/projects/{tenants['p_b']}/rules/custom/custom.probe/remove",
+                    json={"reason": "probe"}, headers=tenants["alex"])
+    assert _blocked(r.status_code), r.text
+
+
+@pytest.mark.parametrize("route", ["archive", "unarchive"])
+def test_project_archive_routes_are_in_the_sweep(client, tenants, route):
+    """GRPH-1955: archive and unarchive are project writes; the sweep enumerates both, and a
+    stranger naming another org's project is blocked even with a leaked write seat on it."""
+    found = _project_scoped_writes(client)
+    name = f"POST /api/projects/{{project_id}}/{route}"
+    assert name in found, sorted(k for k in found if "archive" in k)
+    r = client.post(f"/api/projects/{tenants['p_b']}/{route}", json={"reason": "probe"},
+                    headers=tenants["alex"])
+    assert _blocked(r.status_code), r.text
+    r = client.get(f"/api/projects?include_archived=true", headers=tenants["dana"]).json()
+    assert next(p for p in r if p["id"] == tenants["p_b"])["archived_at"] is None

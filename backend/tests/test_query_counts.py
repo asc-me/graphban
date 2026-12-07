@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -24,12 +24,22 @@ from app.services import delegation as dsvc
 from app.services import fleet as fleet_svc
 from app.services import links as links_svc
 
-T0 = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
+#: GRPH-2069. Rows sit this far behind the clock `measured()` reads, never at a calendar
+#: date: a pinned 2026-09-01 left `WINDOW_DAYS` (90) on 2026-11-30, `measured` came back
+#: empty and the snapshots differed.
+AGE = timedelta(days=10)
+
+
+def _t0() -> datetime:
+    return dsvc._now() - AGE
+
 MEASURED_MAX = 8
 FINISHED_BY_MODEL_MAX = 3
 FLEET_STATUS_MAX = 22
 FLEET_STATUS_REAL_MAX = 28
-FLEET_ROUTE_MAX = 66
+#: 67 since GRPH-2152: `review_queue` reads the agents its rows name and the present ones in
+#: two bounded statements, where it used to build the whole Agent table in one.
+FLEET_ROUTE_MAX = 67
 ITEM_SELECTS_MAX = 8
 LINK_SELECTS_MAX = 2
 SNAPSHOT = Path(__file__).parent / "snapshots" / "grph1243.json"
@@ -87,6 +97,7 @@ def seeded(client, auth, db):
         links_svc.create_link(db, a=items[i], b=items[i - 1], type_="code", project_id=proj)
 
     def delegations(n, start=0):
+        T0 = _t0()
         for i in range(start, start + n):
             db.add(Delegation(id=f"d{i}", project_id=proj, item_id=items[i % 50],
                               delegated_by=agents[0], agent_id=agents[i % 20], linked_by="seat",
@@ -158,6 +169,7 @@ def _register(client, auth, proj, n, start):
 
 
 def _diversify(db, proj, agent_ids, start):
+    T0 = _t0()
     items = list(db.scalars(select(Item).where(Item.project_id == proj)
                             .order_by(Item.number)).all())
     for j, aid in enumerate(agent_ids):
@@ -198,6 +210,7 @@ def _seed_real_fleet(db, proj, agent_ids, minter, start):
     dismissed, and the rest of the seats stay open."""
     from app.models import Enrolment
 
+    T0 = _t0()
     items = list(db.scalars(select(Item).where(Item.project_id == proj)
                             .order_by(Item.number)).all())
     for j, aid in enumerate(agent_ids):
@@ -235,7 +248,9 @@ def _user_id(db):
     return db.scalar(select(User.id).where(User.email == "alex@ascme-labs.com"))
 
 
-def _real_path_counts(client, auth, db, seeded, call):
+def _real_path_counts(client, auth, db, seeded, call, between=None):
+    """`between(proj, first)` runs after the small count and before the big fleet is seeded —
+    what a slow CI shard does to the wall clock in that gap (GRPH-2253)."""
     proj, delegations = seeded
     delegations(50)
     minter = _register(client, auth, proj, 1, 900)[0]
@@ -246,6 +261,8 @@ def _real_path_counts(client, auth, db, seeded, call):
     db.expire_all()
     with _Count(db) as small:
         a = call(proj, minter)
+    if between is not None:
+        between(proj, first)
     more = _register(client, auth, proj, 160, 20)
     _diversify(db, proj, more, 20)
     _seed_real_fleet(db, proj, more, minter, 20)
@@ -264,6 +281,55 @@ def test_fleet_status_caller_user_statement_count_is_flat_in_agents(client, auth
         lambda proj, minter: fleet_svc.fleet_status(db, proj, caller_user_id=uid))
     assert b["total"] > a["total"] >= 20
     assert small.n == big.n <= FLEET_STATUS_REAL_MAX, (small.n, big.n, big.sql)
+
+
+def _age_past_presence_ttl(db):
+    """Stand-in for the clock running past `presence_ttl_seconds` while a slow shard registers
+    the big fleet: every agent seen so far was last seen TTL+60s ago."""
+    def age(proj, ids):
+        cut = dsvc._now() - timedelta(seconds=fleet_svc.presence_ttl_seconds() + 60)
+        for aid in ids:
+            agent = db.get(Agent, aid)
+            if fleet_svc._aware(agent.last_seen_at) > cut:
+                agent.last_seen_at = cut
+        db.commit()
+    return age
+
+
+def test_fleet_status_caller_user_count_is_flat_when_the_clock_passes_presence_ttl(
+        client, auth, db, seeded):
+    """GRPH-2253: the small fleet going offline between the two counted calls is a write
+    for the uncounted warm-up tick, never a different statement count on the counted one."""
+    uid = _user_id(db)
+    small, big, a, b = _real_path_counts(
+        client, auth, db, seeded,
+        lambda proj, minter: fleet_svc.fleet_status(db, proj, caller_user_id=uid),
+        between=_age_past_presence_ttl(db))
+    assert sum(1 for x in b["agents"] if x["state"] == "offline") >= 20
+    assert small.n == big.n <= FLEET_STATUS_REAL_MAX, (small.n, big.n, big.sql)
+
+
+def _project_reads(c):
+    return sum(1 for q in c.sql if q.startswith("SELECT projects."))
+
+
+def test_fleet_status_reads_the_project_once_whoever_else_holds_it(client, auth, db, seeded):
+    """GRPH-2253, the 23-vs-22 flake. The Session's identity map holds rows weakly, so the
+    roster's `item.key`, `measured` and `policy_of` each re-SELECTed the project unless some
+    other object happened to keep it alive. Whether a caller holds the row must not move
+    the count; one read per call, held for the call."""
+    uid = _user_id(db)
+    proj, _ = seeded
+    small, big, _, _ = _real_path_counts(
+        client, auth, db, seeded,
+        lambda p, minter: fleet_svc.fleet_status(db, p, caller_user_id=uid))
+    held = db.get(Project, proj)
+    db.expire_all()
+    with _Count(db) as holding:
+        fleet_svc.fleet_status(db, proj, caller_user_id=uid)
+    assert held is not None
+    assert _project_reads(big) == _project_reads(holding) == 1, (big.sql, holding.sql)
+    assert big.n == holding.n, (big.n, holding.n)
 
 
 def test_fleet_status_minted_by_statement_count_is_flat_in_agents(client, auth, db, seeded):
@@ -412,6 +478,10 @@ def test_real_path_outputs_match_the_pre_batching_snapshot(client, auth, db, see
     for part in ("caller_user", "minted_by", "route"):
         # Added after this snapshot; see _snapshot above.
         assert got[part].pop("routing_guidance").startswith("# gbfleet routing guidance")
+    # GRPH-2280 added `availability` to each tier map cell after this snapshot; it is read from
+    # the harness inventory, not the batched paths, and is covered in test_harness_models.py.
+    for cell in got["route"]["matrix"]["cells"]:
+        assert cell.pop("availability")["status"] in ("ok", "unavailable")
     got["minted_by"]["seats"] = _seat_rows(got["minted_by"]["seats"])
     got["route"]["seats"] = _seat_rows(got["route"]["seats"])
     got["route"]["credentials"] = sorted(
@@ -427,3 +497,154 @@ def test_real_path_outputs_match_the_pre_batching_snapshot(client, auth, db, see
     assert any(a["assigned"] for a in want["caller_user"]["agents"])
     for part in want:
         assert got[part] == want[part], part
+
+
+# ---- GRPH-2152: first paint on a project the size of the box --------------------------------
+#
+# The box's GRPH project had 52,113 registered agents and 2,017 items when Triage took ~8 s,
+# Fleet ~15 s and Stack >5 s to paint. Each read below is pinned on a project that size: a
+# bounded statement count, and a bounded number of Agent rows BUILT (the ORM `load` event), so a
+# read that goes back to scanning every registered agent fails here instead of on the box.
+
+BIG_AGENTS = 50_000
+BIG_ONLINE = 20
+BIG_ITEMS = 2_000
+BIG_REQUESTS = 110
+#: Rows the pages show: the online agents, the holders and the recently-offline. Generous
+#: against the 20-40 they build today, and three orders of magnitude under the roster.
+BIG_AGENT_ROWS_MAX = 200
+TRIAGE_BIG_MAX = 40
+FLEET_BIG_MAX = FLEET_ROUTE_MAX
+STACK_BIG_MAX = 45
+
+
+def _seed_big(client, auth, db):
+    """A project the size of the box, written with bulk inserts (the API would take minutes):
+    `BIG_AGENTS` agents of which `BIG_ONLINE` are online and the rest went quiet a month ago,
+    `BIG_ITEMS` items over fifty directories, every tenth in review, and `BIG_REQUESTS`
+    untriaged requests whose titles repeat, so the duplicate hint has something to find."""
+    from sqlalchemy import insert
+
+    from app.models import Request
+
+    proj = client.post("/api/projects", json={"name": "Big"}, headers=auth).json()["id"]
+    now = dsvc._now()
+    old = now - timedelta(days=30)
+    db.execute(insert(Agent), [
+        dict(id=f"{proj}-A{i}", project_id=proj, number=i, label=f"a{i} @ host{i % 7}",
+             capabilities={"vendor": "v", "model": "m"}, registered_at=old,
+             last_seen_at=now if i <= BIG_ONLINE else old)
+        for i in range(1, BIG_AGENTS + 1)])
+    db.execute(insert(Item), [
+        dict(id=f"{proj}-I{i}", project_id=proj, number=1000 + i, title=f"item {i}",
+             status=("review" if i % 10 == 0 else ["backlog", "next", "done"][i % 3]),
+             built_by=f"{proj}-A{i % 30 + 1}" if i % 10 == 0 else None,
+             touchpoints=[f"app/m{i % 50}/x.py"])
+        for i in range(BIG_ITEMS)])
+    db.execute(insert(Request), [
+        dict(id=f"{proj}-R{i}", project_id=proj, number=1000 + i, type="bug",
+             title=f"crash when saving thing {i % 13}", detail="d", status="new")
+        for i in range(BIG_REQUESTS)])
+    db.commit()
+    return proj
+
+
+class _Built(_Count):
+    """`_Count` plus the Agent rows the ORM built while it was open."""
+
+    def __init__(self, db):
+        super().__init__(db)
+        self.agents = 0
+
+    def _agent(self, *a):
+        self.agents += 1
+
+    def __enter__(self):
+        event.listen(Agent, "load", self._agent)
+        return super().__enter__()
+
+    def __exit__(self, *exc):
+        event.remove(Agent, "load", self._agent)
+        return super().__exit__(*exc)
+
+
+def test_triage_feed_is_bounded_on_a_large_project(client, auth, db):
+    proj = _seed_big(client, auth, db)
+    db.expire_all()
+    with _Built(db) as c:
+        r = client.get(f"/api/projects/{proj}/triage", headers=auth)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    reqs = [row for row in body["rows"] if row["kind"] == "bug"]
+    assert len(reqs) == BIG_REQUESTS and not body["failed_sources"]
+    # Titles repeat every 13 requests, so every row has a duplicate to name.
+    assert all(row["duplicate"] for row in reqs)
+    # Was 696,650 statements here: a corpus read, a PRD read and a span write per embedding,
+    # per waiting request.
+    assert c.n <= TRIAGE_BIG_MAX, (c.n, c.sql[:20])
+    assert c.agents <= BIG_AGENT_ROWS_MAX, c.agents
+
+
+def test_fleet_roster_is_bounded_on_a_large_project(client, auth, db):
+    proj = _seed_big(client, auth, db)
+    db.expire_all()
+    with _Built(db) as c:
+        r = client.get("/api/fleet", params={"project_id": proj}, headers=auth)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert (body["total"], body["online"]) == (BIG_AGENTS, BIG_ONLINE)
+    assert body["review_queue"] and all(q["built_by_label"] for q in body["review_queue"])
+    # Was every agent, twice: `review_queue` and `list_credentials` each built the whole
+    # Agent table, and the roster's `held` test scanned items once per agent.
+    assert _without_embedding(c) <= FLEET_BIG_MAX, (c.n, c.sql[:20])
+    assert c.agents <= BIG_AGENT_ROWS_MAX, c.agents
+
+
+def test_stack_map_is_bounded_on_a_large_project(client, auth, db):
+    proj = _seed_big(client, auth, db)
+    db.expire_all()
+    with _Built(db) as c:
+        r = client.get("/api/platform/stack", params={"project_id": proj}, headers=auth)
+    assert r.status_code == 200, r.text
+    fleet = next(n for n in r.json()["nodes"] if n["id"] == "fleet")
+    facts = {f["key"]: f["value"] for f in fleet["facts"]}
+    # Counted in SQL, so still exact over the whole roster.
+    assert (facts["agents_total"], facts["online"]) == (str(BIG_AGENTS), str(BIG_ONLINE))
+    # Was the full roster: every one of the agents built to group a few hosts.
+    assert _without_embedding(c) <= STACK_BIG_MAX, (c.n, c.sql[:20])
+    assert c.agents <= BIG_AGENT_ROWS_MAX, c.agents
+
+
+def test_batched_duplicates_and_prd_suggestions_match_the_per_request_forms(client, auth, db):
+    """`find_duplicates_many` and `best_prd_for_requests` replace a per-request call on the
+    triage paths; they must answer what the per-request form answers, row for row."""
+    from sqlalchemy import insert
+
+    from app.models import Request
+    from app.services import duplicates as dup_svc
+    from app.services import prds as prds_svc
+
+    proj = client.post("/api/projects", json={"name": "Dups"}, headers=auth).json()["id"]
+    for i in range(12):
+        client.post("/api/items", json={"title": f"saving crashes the editor {i % 4}",
+                                        "description": "the editor crashes on save",
+                                        "project_id": proj}, headers=auth)
+    client.post("/api/prds", json={"title": "Editor", "project_id": proj,
+                                   "body": "## Saving\nsaving crashes the editor\n## Other\nnothing"},
+                headers=auth)
+    db.execute(insert(Request), [
+        dict(id=f"{proj}-R{i}", project_id=proj, number=500 + i, type="bug",
+             title=f"saving crashes the editor {i % 3}", detail="on save", status="new")
+        for i in range(9)])
+    db.commit()
+    reqs = list(db.scalars(select(Request).where(Request.project_id == proj)
+                           .order_by(Request.number)).all())
+    many = dup_svc.find_duplicates_many(db, reqs, project_id=proj, top_k=3)
+    one = {r.id: dup_svc.find_duplicates(db, r.title, project_id=proj,
+                                         exclude_request_id=r.id, top_k=3) for r in reqs}
+    assert any(one.values()), "fixture must produce duplicates"
+    assert many == one
+    prds_many = prds_svc.best_prd_for_requests(db, reqs)
+    prds_one = {r.id: prds_svc.best_prd_for_request(db, r) for r in reqs}
+    assert any(prds_one.values()), "fixture must produce a PRD suggestion"
+    assert prds_many == prds_one

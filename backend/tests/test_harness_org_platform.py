@@ -72,8 +72,15 @@ def _project(db, project_id: str, org_id: str | None, tag: str) -> str:
     return project_id
 
 
-def _roll(db, project_id: str, *, week="2026-W36", vendor="gbagent", model="qwen3.6",
+def _this_week() -> str:
+    """The week the harness read is in now. A literal week string rots: the read keeps only
+    the last `WINDOW_DAYS`, so a fixed week falls out of it on the calendar (GRPH-2255)."""
+    return hsvc.week_of(hsvc._now())
+
+
+def _roll(db, project_id: str, *, week=None, vendor="gbagent", model="qwen3.6",
           finished=10, signed_off=8, lane="backend", version="1.0.0"):
+    week = week or _this_week()
     db.add(HarnessRollup(project_id=project_id, week=week, vendor=vendor, model=model,
                          binary_version=version, capability="other", lane=lane, tier="cheap",
                          task_class="general", size_band="M", finished=finished,
@@ -234,7 +241,8 @@ def test_the_served_payload_carries_no_org_or_project_id(client, auth, db, hoste
     _roll(db, mine)
     out = client.get(f"/api/harness?project_id={mine}", headers=auth).json()
     body = str(out["cells"][0]["platform"])
-    for leak in ("org_", "proj_", "2026-W"):
+    year = _this_week().split("-W")[0]
+    for leak in ("org_", "proj_", f"{year}-W"):
         assert leak not in body, body
 
 

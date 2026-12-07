@@ -70,6 +70,10 @@ export function PrdEditorView() {
   const [params] = useSearchParams();
   const [rightTab, setRightTab] = React.useState<RightTab>(params.get("tab") === "requests" ? "requests" : "preview");
   const { data: linkedReqs = [] } = usePrdRequests(id);
+  // An item whose `prd_id` is this PRD is linked to it, whether or not anyone also ran
+  // link_prd on it (GRPH-2140): decompose files items that way, and the chip used to read
+  // "0 items" beside a Coverage tab listing them done.
+  const { data: projectItems = [] } = useItems(prd?.project_id);
   const [diffVersion, setDiffVersion] = React.useState<PrdVersion | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [saveErr, setSaveErr] = React.useState("");
@@ -92,6 +96,7 @@ export function PrdEditorView() {
 
   const dirty = title !== prd.title || body !== prd.body;
   const closed = prd.status === "closed";
+  const linkedIds = linkedItemIds(prd.id, prd.linked, projectItems);
 
   const refresh = () => {
     qc.invalidateQueries({ queryKey: keys.prd(id) });
@@ -154,6 +159,7 @@ export function PrdEditorView() {
         <span className="font-mono text-small text-faint">{prd.id}</span>
         <input
           value={title}
+          readOnly={closed}
           onChange={(e) => setTitle(e.target.value)}
           className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold outline-none"
         />
@@ -165,10 +171,12 @@ export function PrdEditorView() {
         <Button
           size="sm"
           onClick={save}
-          disabled={!dirty || saving}
-          className={cn(!dirty && !saving && "disabled:bg-accent/55 disabled:text-bg disabled:opacity-100")}
+          disabled={closed || !dirty || saving}
+          data-testid="prd-save"
+          // A closed PRD takes no edits, so it shows no lit "Saved" either (GRPH-2140).
+          className={cn(!closed && !dirty && !saving && "disabled:bg-accent/55 disabled:text-bg disabled:opacity-100")}
         >
-          {saving ? "Saving…" : dirty ? "Save" : "Saved"}
+          {closed ? "Closed" : saving ? "Saving…" : dirty ? "Save" : "Saved"}
         </Button>
       </ReaderHeader>
 
@@ -182,7 +190,8 @@ export function PrdEditorView() {
           <button
             key={c.key}
             onClick={() => runAi(c.key)}
-            disabled={!!aiBusy}
+            disabled={closed || !!aiBusy}
+            title={closed ? "A closed PRD takes no edits" : undefined}
             className="inline-flex items-center gap-1.5 rounded-lg border border-purple/20 bg-purple/10 px-2.5 py-1 text-[11.5px] text-purple-2 transition-colors hover:border-purple/40 disabled:opacity-50"
           >
             <span aria-hidden>✦</span>
@@ -191,16 +200,19 @@ export function PrdEditorView() {
         ))}
         <button
           onClick={() => setRightTab("grill")}
-          title="Interactively grill this PRD — the agent asks clarifying questions to sharpen it before building"
-          className="inline-flex items-center gap-1.5 rounded-lg border border-accent/15 bg-accent/10 px-2.5 py-1 text-[11.5px] text-accent transition-colors hover:border-accent/30"
+          data-testid="prd-grill"
+          // The server refuses a grill on a closed PRD, so the button says so (GRPH-2210).
+          disabled={closed}
+          title={closed ? "A closed PRD takes no edits" : "Interactively grill this PRD — the agent asks clarifying questions to sharpen it before building"}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-accent/15 bg-accent/10 px-2.5 py-1 text-[11.5px] text-accent transition-colors hover:border-accent/30 disabled:opacity-50"
         >
           Grill
         </button>
         <div className="ml-auto flex items-center gap-2">
-          <LinkedButton itemCount={prd.linked.length} requestCount={linkedReqs.length} requestVotes={linkedReqs.reduce((n, r) => n + r.votes, 0)} onClick={() => setRightTab("requests")} />
+          <LinkedButton itemCount={linkedIds.length} requestCount={linkedReqs.length} requestVotes={linkedReqs.reduce((n, r) => n + r.votes, 0)} onClick={() => setRightTab("requests")} />
           <div className="flex items-center gap-1 rounded-lg border border-line-2 bg-surface-2 p-0.5" data-testid="prd-editor-tabs">
             <TabBtn id="preview" active={rightTab === "preview"} onClick={() => setRightTab("preview")} label="Preview" />
-            <TabBtn id="requests" active={rightTab === "requests"} onClick={() => setRightTab("requests")} label={`Requests · ${linkedReqs.length}`} />
+            <TabBtn id="requests" active={rightTab === "requests"} onClick={() => setRightTab("requests")} label="Linked" />
             <TabBtn id="assistant" active={rightTab === "assistant"} onClick={() => setRightTab("assistant")} label="Assistant" />
             <TabBtn id="grill" active={rightTab === "grill"} onClick={() => setRightTab("grill")} label="Grill" />
             <TabBtn id="coverage" active={rightTab === "coverage"} onClick={() => setRightTab("coverage")} label="Coverage" />
@@ -216,9 +228,15 @@ export function PrdEditorView() {
       <div className="grid min-h-0 flex-1 grid-cols-2">
         <textarea
           value={body}
+          readOnly={closed}
+          aria-label="PRD source"
+          data-testid="prd-source"
           onChange={(e) => setBody(e.target.value)}
           spellCheck={false}
-          className="min-h-0 resize-none border-r border-control bg-surface/40 p-5 font-mono text-body leading-relaxed text-fg-2 outline-none"
+          className={cn(
+            "min-h-0 resize-none border-r border-control bg-surface/40 p-5 font-mono text-body leading-relaxed text-fg-2 outline-none",
+            closed && "cursor-default text-muted",
+          )}
         />
         <div className="min-h-0 overflow-y-auto p-5">
           {rightTab === "preview" ? (
@@ -228,7 +246,7 @@ export function PrdEditorView() {
               <div className="flex justify-end">
                 <LinkItemsMenu prdId={id} linked={prd.linked} onChange={refresh} />
               </div>
-              <LinkedItemsList projectId={prd.project_id} linked={prd.linked} />
+              <LinkedItemsList projectId={prd.project_id} linked={linkedIds} />
               <PrdRequestsPanel prdId={id} projectId={prd.project_id} />
             </div>
           ) : rightTab === "assistant" ? (
@@ -406,6 +424,15 @@ function StatusMenu({
   );
 }
 
+/** Items linked to a PRD: the explicit links plus every item carrying its `prd_id` (GRPH-2140). */
+export function linkedItemIds(prdId: string, explicit: string[], items: Pick<Item, "id" | "prd_id">[]): string[] {
+  const ids = [...explicit];
+  for (const it of items) {
+    if (it.prd_id === prdId && !ids.includes(it.id)) ids.push(it.id);
+  }
+  return ids;
+}
+
 function LinkedButton({
   itemCount,
   requestCount,
@@ -559,14 +586,23 @@ export function CoveragePanel({ prdId, projectId, onDecomposed }: { prdId: strin
   }
 
   if (!cov) return <p className="text-[13px] text-muted">Loading coverage…</p>;
+  // Coverage counts the sections that demand work. Framing (Problem, Goals, …) never gets
+  // items, so counting it read "2/8" on a PRD with nothing left to build (GRPH-2140).
+  const demanding = cov.sections.filter((s) => s.implementable);
+  const framing = cov.sections.length - demanding.length;
 
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <div>
           <div className="text-[13px] text-fg-2">
-            {cov.sections_with_tasks}/{cov.section_count} sections covered · {cov.percent_done}% done
+            {demanding.filter((s) => !s.gap).length}/{demanding.length} sections covered · {cov.percent_done}% done
           </div>
+          {framing > 0 && (
+            <div className="mt-0.5 font-mono text-[10.5px] text-faint" data-testid="coverage-framing-note">
+              {framing} framing section{framing === 1 ? "" : "s"} left out — framing never gets items
+            </div>
+          )}
           <div className="mt-1 h-1.5 w-48 overflow-hidden rounded-full bg-surface-4">
             <div className="h-full rounded-full bg-accent" style={{ width: `${cov.percent_done}%` }} />
           </div>

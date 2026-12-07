@@ -32,7 +32,6 @@ import { groupOutposts, hostHint, type Outpost } from "./outposts";
  */
 export function OutpostsView() {
   const { activeId, active } = useProjectCtx();
-  const scope = active?.tag || active?.name || activeId;
   const { data: config } = useConfig();
   const fleetQ = useFleet(activeId);
   const { data, isLoading } = fleetQ;
@@ -56,7 +55,7 @@ export function OutpostsView() {
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="outposts-view">
       <PlaceHeader
-        viewName={`Outposts ${scope}`}
+        viewName="Outposts"
         purpose="The machines your agents run on, what each has installed, and how to set up another."
         action={
           <Link to={catalogHref} className="text-[12px] text-muted transition-colors hover:text-fg-2">
@@ -73,7 +72,10 @@ export function OutpostsView() {
           selected={tab === "hosts"}
           onClick={() => setTab("hosts")}
           label="Hosts"
-          meta={hasHosts ? `${outposts.length} checked in` : "none yet"}
+          meta={
+            // GRPH-2144: an unread host list is not an empty one — "none yet" only once read.
+            fleetQ.isError && !data ? "did not load" : !data ? "loading…" : hasHosts ? `${outposts.length} checked in` : "none yet"
+          }
         />
         <OpTab
           selected={tab === "setup"}
@@ -165,7 +167,7 @@ function HostsTab({
   }
 
   return (
-    <div className="mx-auto flex max-w-[1080px] flex-col gap-3.5 p-5">
+    <div className="flex flex-col gap-3.5 p-5">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-[10px] border border-line bg-surface px-3 py-2">
         {stats.map((x) => (
           <span key={x.k} className="text-small text-muted">
@@ -225,11 +227,12 @@ function OutpostCard({ post, fleetHref }: { post: Outpost; fleetHref: string }) 
           <div
             key={agent.id}
             className={cn(
-              "grid grid-cols-[48px_minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1.2fr)_64px] items-center gap-2.5 border-b border-line px-3.5 py-2 last:border-b-0",
+              "grid grid-cols-[minmax(84px,auto)_minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1.2fr)_64px] items-center gap-2.5 border-b border-line px-3.5 py-2 last:border-b-0",
               agent.state === "offline" && "opacity-60",
             )}
           >
-            <span className="font-mono text-small text-fg-2">{agent.key}</span>
+            {/* GRPH-2145: an agent id never breaks mid-id ("GRPH-" / "A47666"). */}
+            <span data-testid="outpost-agent-key" className="whitespace-nowrap font-mono text-small text-fg-2">{agent.key}</span>
             <span className="min-w-0">
               <span className="block truncate text-[12px] text-fg-2">{agent.model || agent.label || "no label"}</span>
               <span className="block font-mono text-meta text-faint">{agent.via}</span>
@@ -265,7 +268,7 @@ function HostDefinitionFootnote() {
 
 function SetupTab() {
   return (
-    <div className="mx-auto flex max-w-[1080px] flex-col gap-6 p-5">
+    <div className="flex flex-col gap-6 p-5">
       <ThreeToolsSection />
       <SetUpThisMachineSection />
     </div>

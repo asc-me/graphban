@@ -359,8 +359,16 @@ def retag_project(db: Session, project_id: str, new_tag: str) -> Project:
 #                       `groupOutposts` does it, unspecified hosts as one bucket.
 #   live_agents         Live — those rows not offline: seen inside the presence TTL on a
 #                       credential that is not revoked (`fleet.list_agents`' rule, in SQL).
-def shell_counts(db: Session, project_id: str | None) -> dict:
-    """The integers the shell draws, without the collections it used to draw them from."""
+def shell_counts(db: Session, project_id: str | None, *,
+                 include: tuple[str, ...] | frozenset[str] = ()) -> dict:
+    """The integers the shell draws, without the collections it used to draw them from.
+
+    `include` names the measures in `ON_REQUEST_FIELDS`: defined here like every other, but
+    priced like a page render rather than a COUNT, so they are computed only for a caller that
+    asks. The app shell fetches this read on every route and must stay one statement per
+    figure whatever the project holds (GRPH-431); Home asks for `triage_waiting` (GRPH-2143).
+    A field not asked for is absent, never 0 or null — null means a source failed.
+    """
     from app.services import memory as mem_svc
     from app.services import requests as req_svc
 
@@ -371,6 +379,7 @@ def shell_counts(db: Session, project_id: str | None) -> dict:
             "items": 0, "items_in_progress": 0, "requests": 0, "review": 0,
             "triage_new": 0, "lessons_published": 0,
             **{k: 0 for k in BADGE_FIELDS},
+            **{k: 0 for k in MEASURE_FIELDS},
         }
 
     def _count(model, **where) -> int:
@@ -386,16 +395,50 @@ def shell_counts(db: Session, project_id: str | None) -> dict:
     auto = mem_svc.auto_triaged_shards(db, project_id=project_id)
     review = len(candidates) + sum(1 for s in auto if s.scoring_source in ("trusted", "agent"))
 
+    from app.models import MemoryShard
+    from app.services import triage as triage_svc
+
+    in_progress = _count(Item, status="in_progress")
+    badges = badge_counts(db, project_id)
+    on_request: dict = {}
+    if "triage_waiting" in include:
+        # The Triage page's own `all` count: it runs that page's blocker and collision reads,
+        # which grow with the item count — Home's price, not every route's.
+        on_request["triage_waiting"] = triage_svc.waiting_count(db, project_id)
     return {
         "items": _count(Item),
-        "items_in_progress": _count(Item, status="in_progress"),
+        "items_in_progress": in_progress,
         "requests": _count(Request),
         "review": review,
         "triage_new": req_svc.untriaged_count(db, project_id),
         "lessons_published": mem_svc.count_published_lessons(db, project_id),
-        **badge_counts(db, project_id),
+        **badges,
+        # The canonical measures (GRPH-2143). Every surface that shows one of these reads it
+        # here, so two pages cannot disagree about it; a surface showing a scoped variant
+        # names the scope in its label.
+        "agents_online": badges["live_agents"],
+        **on_request,
+        "blocked": _count(Item, status="blocked"),
+        "in_progress": in_progress,
+        # The Memory page's "Needs a decision" queue, row for row (GRPH-2209):
+        # `memory.score_candidates` scores every live candidate that has an embedding, one row
+        # each, and `queue_counts["needs_decision"]` is that length. `review` above also folds
+        # in recent auto-actions (AL-287), a population no Memory queue shows, so a badge
+        # reading it said 230 above a page saying 227.
+        "memory_to_review": sum(1 for s in candidates if s.embedding is not None),
+        # Every shard not rejected — the set Usage's per-project "shards" counts (GRPH-2209).
+        "shards": db.scalar(select(func.count()).select_from(MemoryShard).where(
+            MemoryShard.project_id == project_id, MemoryShard.status != "rejected")) or 0,
     }
 
+
+#: The canonical measures GRPH-2143 defines once for every surface that shows them.
+MEASURE_FIELDS = ("agents_online", "triage_waiting", "blocked", "in_progress",
+                  "memory_to_review", "shards")
+
+#: Measures computed only when a caller names them in `include` (the read's `?include=`):
+#: each costs a page render, not a COUNT, and the shell fetches this read on every route.
+ON_REQUEST_FIELDS = frozenset({"triage_waiting"})
 
 #: The fields GRPH-1132 added for the sidebar badges, in the order the nav draws them.
 BADGE_FIELDS = ("items_open", "requests_untriaged", "code_nodes", "mcp_tools",
@@ -469,7 +512,8 @@ def _aware(dt: datetime | None) -> datetime | None:
     return dt
 
 
-def project_summaries(db: Session, readable_ids: list[str]) -> list[dict]:
+def project_summaries(db: Session, readable_ids: list[str],
+                      include_archived: bool = False) -> list[dict]:
     """One switcher row per readable project, from grouped aggregates (GRPH-1131).
 
     The caller passes the authz-resolved readable ids and every query is filtered by them, so
@@ -486,8 +530,10 @@ def project_summaries(db: Session, readable_ids: list[str]) -> list[dict]:
 
     if not readable_ids:
         return []
-    projects = list(db.scalars(
-        select(Project).where(Project.id.in_(readable_ids)).order_by(Project.name)).all())
+    q = select(Project).where(Project.id.in_(readable_ids))
+    if not include_archived:  # GRPH-1955: the switcher leaves archived projects out
+        q = q.where(Project.archived_at.is_(None))
+    projects = list(db.scalars(q.order_by(Project.name)).all())
     if not projects:
         return []
     ids = [p.id for p in projects]
@@ -524,8 +570,76 @@ def project_summaries(db: Session, readable_ids: list[str]) -> list[dict]:
             "live_agents": int(live),
             "default_branch": branches.get(p.id),
             "last_activity_at": max(stamps) if stamps else None,
+            "archived_at": p.archived_at,
         })
     return out
+
+
+# ---- archive (GRPH-1955) ---------------------------------------------------------------------
+# A soft, reversible put-away for a finished walk or test project. Not a delete: a delete would
+# cascade through items, events and attestations, and free the tag, which retag forbids (a
+# retired tag is never reclaimed). An archived project keeps everything readable by id; it
+# leaves the default lists, refuses work writes, and its custom and adopted rules stop holding
+# and recording.
+
+#: The refusal every work write on an archived project raises.
+ARCHIVED_RULE = "project.archived_refuses_writes"
+#: Archive and unarchive are a person's act: an agent key is refused with this, never a 401.
+ARCHIVE_PERSON_ONLY_RULE = "project.archive_person_only"
+#: ... and an owner's or admin's, not any writer's.
+ARCHIVE_NEEDS_ADMIN_RULE = "project.archive_needs_admin"
+ARCHIVE_REASON_MAX = 500
+
+
+def is_archived(db: Session, project_id: str | None) -> bool:
+    if not project_id:
+        return False
+    return db.scalar(select(Project.archived_at).where(Project.id == project_id)) is not None
+
+
+def archived_ids(db: Session) -> set[str]:
+    return set(db.scalars(select(Project.id).where(Project.archived_at.is_not(None))))
+
+
+def refuse_if_archived(db: Session, project_id: str | None, what: str = "this write") -> None:
+    """Refuse a work write — claim, delegate, create or update an item — on an archived project.
+
+    A 409 that names the archived state and the way back, so an agent reads why rather than an
+    empty board. Raised before anything is written."""
+    if not is_archived(db, project_id):
+        return
+    project = db.get(Project, project_id)
+    from app.errors import Refused
+    raise Refused(
+        409,
+        f"project {project.tag} ({project.id}) is archived: {what} is refused. An archived "
+        "project's items, events and history stay readable, and nothing is written to it.",
+        rule_id=ARCHIVED_RULE,
+        hint="a project owner or admin unarchives it in Settings",
+    )
+
+
+def set_archived(db: Session, project: Project, *, archived: bool, actor_user_id: str,
+                 reason: str = "") -> Project:
+    """Archive (with a reason) or unarchive. Idempotent: archiving an archived project keeps
+    its first stamp. The caller checks who may; this records what was decided."""
+    if archived:
+        reason = (reason or "").strip()
+        if not reason:
+            raise ValueError("archiving a project needs a reason")
+        if len(reason) > ARCHIVE_REASON_MAX:
+            raise ValueError(f"the reason is at most {ARCHIVE_REASON_MAX} characters")
+        if project.archived_at is None:
+            project.archived_at = utcnow()
+            project.archived_reason = reason
+            project.archived_by = actor_user_id
+    else:
+        project.archived_at = None
+        project.archived_reason = ""
+        project.archived_by = None
+    db.commit()
+    db.refresh(project)
+    return project
 
 
 # ---- release ref (GRPH-1109 / PRD-P57 S2) ----------------------------------------------------

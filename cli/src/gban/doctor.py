@@ -352,6 +352,29 @@ def resolve_supervisor_key(project: str, repo: Path | None = None, url: str = ""
     return candidates[0][1]
 
 
+def key_fingerprint(key: str) -> str:
+    """A short hash for a person to compare by eye; never the key, not a script contract."""
+    import hashlib
+
+    return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+
+def supervisor_key_source(project: str, key: str) -> tuple[str, str]:
+    """(source name, fingerprint) of the key `gban fleet` hands the supervisor.
+
+    A caller-set `$GBFLEET_API_KEY` wins (empty counts as unset). ("", "") with no key.
+    """
+    caller = (os.environ.get(SUPERVISOR_KEY_ENV) or "")
+    if caller:
+        return f"${SUPERVISOR_KEY_ENV} (caller env)", key_fingerprint(caller)
+    if not key:
+        return "", ""
+    for name, candidate in supervisor_key_candidates(project):
+        if candidate == key:
+            return name, key_fingerprint(key)
+    return "the resolved key", key_fingerprint(key)
+
+
 def supervisor_key_verdict(project: str, url: str, repo: Path | None = None) -> str:
     """Why no candidate key can supervise, naming sources and never values; "" when one can
     or when the server could not be asked."""
@@ -639,12 +662,57 @@ def stored_key_lines(url: str, project: str, repo: Path) -> list[dict]:
     return out
 
 
+def bridge_lines(port: int | None = None) -> list[dict]:
+    """The harness bridge, checked by a token-authenticated health call (GRPH-P106).
+
+    Process presence is not the check: anything can listen on a port, and a stranger on the
+    bridge's port must read as "taken by something else", never as a running bridge. No
+    token stored and nothing on the port means the bridge was never installed here — no
+    line, the same as a harness file that does not exist."""
+    from gban import harness
+
+    port = harness.stored_port() if port is None else port
+    token = harness.stored_token()
+    if not token:
+        # Never installed here: whatever happens to listen on the port is not our business,
+        # and a stranger there must not fail a doctor run on a machine without a bridge.
+        return []
+    configured = harness.configured_hosts()
+    if configured:
+        try:
+            harness.bind_hosts(configured)
+        except harness.Refused as exc:
+            # A configured wildcard or LAN address: the bridge refuses to start on it.
+            return [_line("local", FAIL, "harness bridge", f"configured hosts refused: {exc}")]
+    state = harness.health(port, token)
+    if state == harness.NOT_RUNNING:
+        how = ("the service is installed but the bridge is not answering — see "
+               f"{harness.log_paths()[1]}" if harness.installed() else
+               "install the service with `gban harness install`, or run `gban harness serve`")
+        return [_line("local", UNKNOWN, "harness bridge", f"not running on port {port} — {how}")]
+    if state == harness.TAKEN:
+        return [_line("local", FAIL, "harness bridge",
+                      f"port {port} is taken by something else: {harness.port_holder(port)} — "
+                      f"not the bridge")]
+    if state == harness.BAD_TOKEN:
+        return [_line("local", FAIL, "harness bridge",
+                      f"a bridge on port {port} refused this machine's stored token — "
+                      f"reinstall the bridge so the server and the bridge share one")]
+    out = [_line("local", PASS, "harness bridge", f"running on port {port}, token accepted")]
+    exposed = harness.reachable_from_outside(port)
+    if exposed:
+        out.append(_line("local", FAIL, "harness bridge",
+                         f"reachable from outside this machine on {', '.join(exposed)}:{port} — "
+                         f"the bridge must bind loopback and the Docker gateway only"))
+    return out
+
+
 def run(url: str, project: str, api_key: str = "",
         repo: Path | None = None) -> tuple[list[dict], int]:
     here = repo or Path.cwd()
     lines = (ledger(url, project) + local(url, project, api_key)
              + gitignore.check(here) + harness_entries(here)
-             + stored_key_lines(url, project, here))
+             + stored_key_lines(url, project, here) + bridge_lines())
     worst = max((SEVERITY[l["status"]] for l in lines), default=0)
     # FAIL exits 1, UNKNOWN exits 0: "could not check" is not "broken", and a doctor that
     # failed a script because a laptop lacked `gbfleet` would stop being run.

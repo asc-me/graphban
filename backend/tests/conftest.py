@@ -54,11 +54,19 @@ os.environ["PROPOSAL_POLL_SECONDS"] = "0"
 # on a fake clock and a fake GitHub. A timer that reached api.github.com mid-test — or
 # wrote an attestation onto a fixture item — would be a flake.
 os.environ["CI_PULL_SECONDS"] = "0"
+# The registration sender is OFF for the suite (GRPH-2108). Its tests drive
+# `registration.send_due` with a fake intake. A live tick would post every fixture account
+# to feedback.asc-me.dev.
+os.environ["REGISTRATION_SEND_SECONDS"] = "0"
 # bcrypt at its minimum cost. Set before the templates are built so the SEEDED user's hash
 # is cheap too: `checkpw` reads the cost from the stored hash, and at the production 12 every
 # `auth` login cost ~180 ms — the single largest fixture cost in the suite (measured
 # 2026-11-01: 157 s of 334 s of fixture setup on a third of the suite). Production keeps 12.
 os.environ["BCRYPT_ROUNDS"] = "4"
+# Placeholder email domains (GRPH-2102): the suite signs up ~112 `@example.com` accounts,
+# so it runs with the check off. test_signup_email_domains turns it back on to prove the
+# default blocks.
+os.environ["ALLOW_PLACEHOLDER_EMAILS"] = "true"
 
 
 def _database_per_worker() -> None:
@@ -161,6 +169,8 @@ def pytest_configure(config):
     # value instead of minting a second one nobody reads.
     os.environ.setdefault(schema_probe.ENV_DIR, schema_probe.make_dir())
     schema_probe.install()
+    config.addinivalue_line(
+        "markers", "sign_off_gate: run `review.sign_off_before_done` as production does (on)")
 
 
 def pytest_collection_modifyitems(config, items):
@@ -183,14 +193,18 @@ def _is_full_run(config) -> bool:
     """
     if config.option.keyword or config.option.markexpr:
         return False
-    # A CI shard ran a slice of the files. The full-coverage demand belongs to the unsharded
-    # job (SQLite), which still runs every file.
-    from tests import sharding
-
-    if sharding.parse(sharding.env_value()) not in (None, (1, 1)):
+    # A CI shard ran a slice of the files. The full-coverage demand belongs to the job that
+    # merges every SQLite shard's observations (`schema_probe.py merge`, GRPH-1968).
+    if _is_shard():
         return False
     ini = config.getini("testpaths") or []
     return all(arg in ("", ".", *ini) for arg in config.args)
+
+
+def _is_shard() -> bool:
+    from tests import sharding
+
+    return sharding.parse(sharding.env_value()) not in (None, (1, 1))
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -199,6 +213,10 @@ def pytest_sessionfinish(session, exitstatus):
         schema_probe.dump()
         return
     schema_probe.dump()                  # serial run: this process is both halves
+    if _is_shard():
+        # The CI shards are judged together by a later job (`schema_probe.py merge`,
+        # GRPH-1968), which needs the manifest this shard ran against beside its calls.
+        schema_probe.dump_declared()
     failures = schema_probe.report(_is_full_run(config))
     if failures:
         config._gb_schema_failures = failures
@@ -232,6 +250,19 @@ def _no_ci_deployment(monkeypatch):
     from app.config import settings
 
     monkeypatch.setattr(settings, "pr_cooldown_seconds", 0, raising=False)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _no_sign_off_gate(monkeypatch, request):
+    # GRPH-1940: production refuses `done` without an independent `fleet.sign_off` unless the
+    # project's `review.sign_off_before_done` rule is off. Most tests close an item with a CI
+    # receipt to exercise something else, so the suite runs as a project that turned the rule
+    # off. Tests ABOUT the gate mark themselves `sign_off_gate` and get the real default (on).
+    if request.node.get_closest_marker("sign_off_gate") is None:
+        from app.services import rule_toggles
+
+        monkeypatch.setattr(rule_toggles, "sign_off_before_done", lambda db, project_id: False)
     yield
 
 
@@ -299,6 +330,17 @@ def _admin_engine():
     return _ADMIN
 
 
+def _terminate_backends(conn, *names: str) -> None:
+    """End every other connection to these databases: a session some test opened and did
+    not close holds its locks until it does."""
+    from sqlalchemy import text
+
+    for name in names:
+        conn.execute(text(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE datname = :n AND pid <> pg_backend_pid()"), {"n": name})
+
+
 def _copy_database(source: str, target: str) -> None:
     """Replace `target` with a copy of `source`.
 
@@ -320,14 +362,9 @@ def _copy_database(source: str, target: str) -> None:
         copy_sqlite_file(source, target)
         return
 
-    from sqlalchemy import text
-
     admin = _admin_engine()
     with admin.begin() as conn:
-        for name in (source, target):
-            conn.execute(text(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                "WHERE datname = :n AND pid <> pg_backend_pid()"), {"n": name})
+        _terminate_backends(conn, source, target)
         conn.exec_driver_sql(f'DROP DATABASE IF EXISTS "{target}"')
         conn.exec_driver_sql(f'CREATE DATABASE "{target}" TEMPLATE "{source}"{_COPY_STRATEGY}')
 
@@ -427,6 +464,13 @@ def _drop_schema() -> None:
 
     from app.db import Base, engine
 
+    if not _is_sqlite():
+        # The last test on a worker has no next test whose snapshot restore would terminate
+        # a session it leaked; an idle-in-transaction one blocks DROP TABLE forever
+        # (GRPH-2236: a post-commit refresh left an AccessShareLock on rule_decision_pull).
+        engine.dispose()
+        with _admin_engine().begin() as conn:
+            _terminate_backends(conn, engine.url.database)
     Base.metadata.drop_all(engine)
     if not _is_sqlite():
         # alembic_version isn't in Base.metadata; drop it too or a later `upgrade head`

@@ -101,6 +101,10 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
     Rule("gate.approval_earned_by_grill", "spec", "Approval is earned by the grill",
          "A PRD becomes approved by finishing its grill, never by setting the field.",
          "enforced", _src("app/services/prds.py", "ApprovalNotEarned"), "code"),
+    Rule("gate.approved_body_is_baseline", "spec", "An approved body is its baseline",
+         "An approved PRD's body is not edited in place; a change goes through "
+         "request_rebaseline and is frozen when its grill completes.",
+         "enforced", _src("app/services/prds.py", "PrdApproved"), "code"),
     Rule("gate.decompose_requires_approval", "plan", "Decompose needs approval",
          "Tasks are filed from a PRD only once it has earned approval.",
          "enforced", _src("app/services/prds.py", "DecomposeRequiresApproval"), "code"),
@@ -135,6 +139,24 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "Turning a project's publish-to-org switches (specs, item digests) off or on is done by "
          "its owner or an admin, not by any member.",
          "enforced", _src("app/routers/projects.py", "set_publish_to_org"), "code"),
+    Rule("prd.watcher_opt_in_owner_or_admin", "build",
+         "A PRD's watcher opt-in is set by its owner or a project admin",
+         "Opting a PRD in to (or out of) standing watchers is done by a signed-in person who "
+         "owns the PRD or administers its project; any other member is refused, and an agent "
+         "API key cannot reach the endpoint.",
+         "enforced", _src("app/routers/prds.py", "set_watcher_opt_in"), "code"),
+    Rule("project.archive_person_only", "build", "Archiving a project is a person's act",
+         "Archiving or unarchiving a project is done by a signed-in person; an agent API key is "
+         "refused with a 403 that names this rule.",
+         "enforced", _src("app/routers/projects.py", "get_person"), "code"),
+    Rule("project.archive_needs_admin", "build", "Archiving a project needs a project admin",
+         "Archiving or unarchiving a project is done by its owner or an admin, not by any member.",
+         "enforced", _src("app/routers/projects.py", "_require_archive_admin"), "code"),
+    Rule("project.archived_refuses_writes", "build", "An archived project refuses work writes",
+         "Claiming, delegating, creating or updating an item in an archived project is refused, "
+         "and its custom and adopted rules stop holding and recording. Its history stays "
+         "readable.",
+         "enforced", _src("app/services/projects.py", "refuse_if_archived"), "code"),
     Rule("setup.posture_needs_instance_admin", "build", "The instance posture needs an instance admin",
          "Whether this box's secrets and signup are safe to expose is read only by its operator "
          "(hosted) or an owner of one of its projects (self-host); anyone else learns nothing.",
@@ -143,6 +165,25 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "Rotate refuses a revoked key, a link key (relink instead), a fleet-wave key (End wave) "
          "and a key a gban command minted and stored (rerun that command).",
          "enforced", _src("app/routers/apikeys.py", "rotate_key"), "code"),
+    Rule("keys.prd_limited", "build", "A key limited to one PRD claims only that PRD's work",
+         "A key minted with prd_id is pinned to the PRD's project, its agents claim and review "
+         "only that PRD's items, it writes (update_item, bounce, sign_off, release_item, "
+         "link_items, heartbeat) only that PRD's items and never moves an item to another "
+         "PRD, and it may not act as an agent registered on another key.",
+         "enforced", _src("app/security/authz.py", "require_prd_key_caller"), "code"),
+    Rule("prd_links.one_org", "plan", "A PRD link joins two PRDs of one organization",
+         "A link request to a PRD in another organization, one the caller cannot read, or one "
+         "that does not exist gets one indistinguishable refusal (GRPH-P104 S1).",
+         "enforced", _src("app/services/links.py", "_refuse_prd"), "code", scope="org"),
+    Rule("prd_links.write_access", "plan", "A PRD link is requested and decided with write access",
+         "A link is requested from a PRD the caller can write, decided by someone who can write "
+         "the receiving project, and unlinked by someone who can write either side.",
+         "enforced", _src("app/services/links.py", "Refused"), "code"),
+    Rule("prd_links.person_decides", "plan", "A person decides a PRD link by default",
+         "Accepting or declining an incoming PRD link is a person's act unless the organization "
+         "lets a receiving agent; unlinking is always a person's (needs_person). The first decision wins; a later one is "
+         "refused already_decided.",
+         "enforced", _src("app/services/links.py", "_needs_person"), "code", scope="org"),
     Rule("reach.deploy_not_delegable", "plan", "Deploy-reach work is not delegated",
          "An item declared reach=deploy acts on a running system and is never delegated.",
          "enforced", _src("app/services/delegation.py", "Refused"), "code"),
@@ -237,6 +278,16 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "A member may leave an organization, but its only owner is refused until somebody "
          "else is made an owner.",
          "enforced", _src("app/services/orgs.py", "leave_org"), "code", scope="org"),
+    Rule("build.blocker_names_what_it_waits_on", "build", "A blocker names what it waits on",
+         "A blocker written through update_item names an item key, a person or a decision, a "
+         "typed wait or a blocking-fix filing; a note naming none of these is refused, so no "
+         "blocker can gate a drain after what it waited on has landed.",
+         "enforced", _src("app/services/items.py", "refuse_unnamed_blocker"), "code"),
+    Rule("plan.dependency_links_are_acyclic", "plan", "Dependency links form no cycle",
+         "A dependency link a → b is refused when b already depends on a, directly or through "
+         "other dependency links; two items waiting on each other never become ready. A "
+         "blocker naming such an item is skipped with a note on the item instead.",
+         "enforced", _src("app/services/links.py", "create_link"), "code"),
     Rule("agents.operating_loop", "build", "Operating loop",
          "Agents follow the operating loop and invariants in AGENTS.md.",
          "advisory", Enforcer("doc", "AGENTS.md"), "repo_file", channel="doc"),

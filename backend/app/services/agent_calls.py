@@ -109,7 +109,6 @@ TARGETS: dict[str, Callable[[dict, Any], str]] = {
     "get_item_details": _item_id,
     "heartbeat": _item_id,
     "release_item": _item_id,
-    "claim_review": _item_id,
     "sign_off": _item_id,
     "bounce": _item_id,
     "review_recommendation": _item_id,
@@ -118,6 +117,8 @@ TARGETS: dict[str, Callable[[dict, Any], str]] = {
     "update_item": _update_item,
     "delegate": _item_id,
     "claim_next": _claimed,
+    # `claim_review` takes no id: the item it leased is in the RESULT, like the build claims.
+    "claim_review": _claimed,
     "next_cluster": _claimed,
     "claim_cluster": _claimed,
     "create_item": _claimed,

@@ -131,6 +131,21 @@ class LaunchFailed(RuntimeError):
     """
 
 
+class NeverRegistered(LaunchFailed):
+    """The child exited, or was killed at its window, without calling `register_agent`.
+
+    GRPH-2118. A subclass so every `except LaunchFailed` keeps working. It carries the
+    adapter and the last line the child printed, so a drain can count consecutive ones per
+    adapter and name a vendor that refuses every call (a 403 on the model) as a dead adapter
+    instead of logging the same `never_registered` forever.
+    """
+
+    def __init__(self, message: str, adapter: str = "", said: str = "") -> None:
+        super().__init__(message)
+        self.adapter = adapter
+        self.said = said
+
+
 class VendorLimit(LaunchFailed):
     """The VENDOR ACCOUNT is out of quota — not a broken adapter (GRPH-829).
 
@@ -462,6 +477,46 @@ def _account_limit(child: Child) -> str:
     return adapter.account_limit(child.stdout_text(), child.tail(_STDERR, 200))
 
 
+#: GRPH-1040. Words a vendor prints when the ACCOUNT, not the adapter, stopped a child before
+#: it registered. Matched as exact tokens (case-sensitive), never the bare word "limit": a
+#: real crash that says "recursion limit" stays a crash. `insufficient_quota` is the
+#: measured DashScope 429; `rate_limit` is the API error-type token; `Not logged in` is the
+#: vendor CLI's own auth refusal.
+_VENDOR_QUOTA_MARKS = ("insufficient_quota", "rate_limit")
+_VENDOR_AUTH_MARKS = ("Not logged in",)
+VENDOR_QUOTA = "vendor_quota"
+VENDOR_AUTH = "vendor_auth"
+
+
+def unregistered_exit_reason(stdout: str, stderr: str) -> tuple[str, str]:
+    """`(reason, line)` for a child that exited before `register_agent` (GRPH-1040).
+
+    `reason` is `vendor_quota`, `vendor_auth` or `never_registered`; `line` is the vendor's
+    own line that decided it, or "". Quota outranks auth: an exhausted plan is the clock an
+    operator waits on, and a login prompt printed beside it is not the cause.
+    """
+    for reason, marks in ((VENDOR_QUOTA, _VENDOR_QUOTA_MARKS), (VENDOR_AUTH, _VENDOR_AUTH_MARKS)):
+        for stream in (stdout or "", stderr or ""):
+            for line in stream.splitlines():
+                if any(mark in line for mark in marks):
+                    return reason, line.strip()
+    return Reason.NEVER_REGISTERED.value, ""
+
+
+def last_output_line(stdout: str, stderr: str) -> str:
+    """The last non-blank line the child printed: stdout first, then stderr (GRPH-2118).
+
+    Stdout first because the measured refusals (`[API Error: 403 ...]`, GRPH-829's 67
+    bytes) were printed there, while a vendor CLI's stderr is often runtime noise. A crash
+    with nothing on stdout still names its traceback's last line from stderr.
+    """
+    for stream in (stdout or "", stderr or ""):
+        for line in reversed(stream.splitlines()):
+            if line.strip():
+                return line.strip()
+    return ""
+
+
 #: A row the server still lists, and that cannot be a child that just started (GRPH-1088).
 #: `offline` is derived from `last_seen_at`; `quarantined` is a stored refusal. Either way
 #: the process we just spawned is not that row.
@@ -623,19 +678,33 @@ def await_registration(
             # read `child exited 1 before registering. stderr tail:` followed by nothing, and
             # sent the operator to debug a CLI that was working perfectly.
             said = _account_limit(child)
+            # GRPH-1040. Said on the log as its own class, so a seat whose child the vendor
+            # refused reads as the vendor's doing — the seat was never redeemed and is still
+            # good for a replacement child inside its expiry.
+            out, err = child.stdout_text(), child.tail(_STDERR, 200)
+            why, line = unregistered_exit_reason(out, err)
+            # GRPH-2118. No marker matched is not "said nothing": the last line it printed is
+            # what an operator needs (a 403 on the model read as an empty `said` for 105 children).
+            last = line or last_output_line(out, err)
+            observe.emit("child_exit_unregistered", adapter=child.adapter, pid=child.pid,
+                         exit_code=code, reason=why, said=last[:240],
+                         seat_redeemable=True)
+            if not said and why == VENDOR_QUOTA:
+                said = line
             if said:
                 raise VendorLimit(
                     f"adapter {child.adapter!r}: the vendor account is out of quota, so no "
                     f"child can start until it resets. It said: {said}",
                     adapter=child.adapter, said=said,
                 )
-            raise LaunchFailed(
+            raise NeverRegistered(
                 f"adapter {child.adapter!r}: child exited {code} before registering.\n"
                 # Both streams named, and both PRINTED. An empty stderr used to be rendered as
                 # an empty tail with no hint that the other stream existed, which is how a
                 # message sitting in stdout.log stayed unread through a whole wave.
                 f"stderr tail:\n{child.tail()}\n"
-                f"stdout tail:\n{child.tail(_STDOUT)}"
+                f"stdout tail:\n{child.tail(_STDOUT)}",
+                adapter=child.adapter, said=last[:240],
             )
 
         if (agent := matched()) is not None:
@@ -643,12 +712,14 @@ def await_registration(
 
         if time.monotonic() >= deadline:
             stop(child, Reason.NEVER_REGISTERED)
-            raise LaunchFailed(
+            raise NeverRegistered(
                 f"adapter {child.adapter!r}: still not registered after {window:.0f}s "
                 f"(pid {child.pid}). Killed. A child that runs without registering is "
                 "the silent drop — it burns money and produces nothing while the roster "
                 f"just shows one agent fewer.\nstderr tail:\n{child.tail()}\n"
-                f"stdout tail:\n{child.tail(_STDOUT)}"
+                f"stdout tail:\n{child.tail(_STDOUT)}",
+                adapter=child.adapter,
+                said=last_output_line(child.stdout_text(), child.tail(_STDERR, 200))[:240],
             )
         sleep(poll)
 

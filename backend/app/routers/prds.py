@@ -28,6 +28,7 @@ from app.schemas import (
     PrdUpdate,
     PrdVersionIn,
     PrdVersionOut,
+    WatcherOptInIn,
 )
 from app.security import authz
 from app.security.deps import get_current_user
@@ -262,6 +263,21 @@ def request_rebaseline(prd_id: str, body: RebaselineIn, db: Session = Depends(ge
         raise HTTPException(422, str(e))
 
 
+@router.put("/{prd_id}/watcher-opt-in", response_model=PrdOut)
+def set_watcher_opt_in(prd_id: str, body: WatcherOptInIn, db: Session = Depends(get_db),
+                       user: User = Depends(get_current_user)):
+    """Opt a PRD in (or out) of standing watchers (GRPH-P115 D2).
+
+    `get_current_user` resolves a person's session only, so an agent credential cannot
+    reach this. The PRD's owner or a project admin may set it; anyone else gets 403."""
+    prd = _require_readable_prd(db, user, prd_id)
+    try:
+        return prd_svc.set_watcher_opt_in(db, prd, user_id=user.id, opt_in=body.opt_in,
+                                         merge=body.merge)
+    except prd_svc.WatcherOptInRefused as e:
+        raise Refused(403, str(e), rule_id="prd.watcher_opt_in_owner_or_admin")
+
+
 @router.get("/{prd_id}/intent-diff")
 def prd_intent_diff(prd_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """What a rebaseline would change, section by section (GRPH-317).
@@ -483,6 +499,10 @@ def update_prd(prd_id: str, body: PrdUpdate, db: Session = Depends(get_db), user
     except prd_svc.RebaselineExpandsScope as e:
         # 409, like ApprovalNotEarned: the request is fine, the state says no.
         raise HTTPException(409, str(e))
+    except prd_svc.PrdApproved as e:
+        # 409 (GRPH-2010): the approved body is the frozen baseline; the message names
+        # the status and points at request_rebaseline.
+        raise Refused(409, str(e), rule_id="gate.approved_body_is_baseline")
     except prd_svc.ApprovalNotEarned as e:
         # 409, not 422: the request is well-formed and permitted, the PRD just is not
         # there yet. A validation error would read as "you sent something malformed".

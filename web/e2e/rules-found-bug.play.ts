@@ -1,13 +1,14 @@
 import { expect, test, type Page } from "@playwright/test";
 
 import { COMPILE } from "./compile-wait";
+import { LAYOUT_ORIGIN } from "./ports";
 
 /**
  * GRPH-1703: `build.found_bug` on the real Rules page, in a real browser (harness:
  * `e2e/rules-found-bug/`). Each state is asserted, then the inspector is captured to the
  * test's output dir; the copies committed for the PR are in `docs/design/grph-1703/`.
  */
-const HARNESS = "http://127.0.0.1:5198/e2e/rules-found-bug/";
+const HARNESS = `${LAYOUT_ORIGIN}/e2e/rules-found-bug/`;
 
 // The first navigation pays for the Vite compile (GRPH-1812). The cap has to outlast COMPILE.
 test.describe.configure({ timeout: 180_000 });

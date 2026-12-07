@@ -27,10 +27,13 @@ from __future__ import annotations
 import itertools
 import json
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import quote
 
 import httpx
 
@@ -75,6 +78,12 @@ OBSERVATIONS_PATH = "/api/fleet/observations"
 #: A `--prd` drain's outcome (GRPH-P99): the server holds the last notice and answers
 #: `changed` false for a post identical to it.
 DRAIN_NOTICES_PATH = "/api/fleet/drain-notices"
+MODEL_INVENTORY_PATH = "/api/fleet/model-inventory"
+#: A `--on stuck` watcher's record per drain and stuck reason (GRPH-2286): the one unstick
+#: seat and the one Response Needed, kept on the server so the watcher keeps no memory.
+UNSTICK_PATH = "/api/fleet/unstick"
+TIER_MAP_PATH = "/api/fleet/tier-map"
+WATCHER_ATTEMPTS_PATH = "/api/fleet/watcher-attempts"
 # GRPH-1346: the start-up probe of that route. It must be a body the route VALIDATES, or
 # FastAPI answers 422 before `record_observation` reaches its credential check and the probe
 # reads every key as fine. A real kind and an item id no key can resolve: a key that cannot
@@ -82,9 +91,20 @@ DRAIN_NOTICES_PATH = "/api/fleet/drain-notices"
 # gate, and nothing is written either way. `gban.doctor.PROBE_BODY` is the same body.
 OBSERVATION_PROBE_ITEM = "__gbfleet_probe_no_such_item__"
 OBSERVATION_PROBE = {"item_id": OBSERVATION_PROBE_ITEM, "kind": "cut_from"}
+BENCH_REQUESTS_PATH = "/api/bench/requests"
 ALLOWED_PATHS: frozenset[str] = frozenset(
-    {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, SUITE_ADOPT_PATH,
-     BENCH_RUNS_PATH, BENCH_RESULTS_PATH, BENCH_SEAT_PATH})
+    {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, MODEL_INVENTORY_PATH,
+     UNSTICK_PATH, SUITE_ADOPT_PATH,
+     BENCH_RUNS_PATH, BENCH_RESULTS_PATH, BENCH_SEAT_PATH,
+     BENCH_REQUESTS_PATH + "/claim", BENCH_REQUESTS_PATH + "/claim-task"})
+
+
+def _is_bench_request_act(path: str) -> bool:
+    """`/api/bench/requests/<id>/heartbeat|progress`: the id is part of the path (GRPH-2090)."""
+    head, _, rest = path.partition(BENCH_REQUESTS_PATH + "/")
+    parts = rest.split("/")
+    return (not head and len(parts) == 2 and bool(parts[0])
+            and parts[1] in ("heartbeat", "progress", "task-heartbeat", "outcome"))
 
 #: Short on purpose. This is a measurement posted beside real work; a supervisor waiting on it
 #: is a supervisor not starting a child.
@@ -281,6 +301,96 @@ class Graphban:
             raise ObservationRefused(f"{GRID_PATH}: reply was not an object")
         return parsed
 
+    def get_tier_map(self, project_id: str, *, timeout: float = 20.0) -> dict:
+        """The Fleet tier map with each cell's `availability` (GRPH-2280). A read of one fixed path.
+
+        Raises ObservationRefused on any failure so a caller can carry on without it.
+        """
+        url = self.base_url.rstrip("/") + TIER_MAP_PATH
+        try:
+            reply = self._client().get(url, params={"project_id": project_id}, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{TIER_MAP_PATH}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(f"{TIER_MAP_PATH}: HTTP {reply.status_code}: {reply.text[:300]}",
+                                     status=reply.status_code)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{TIER_MAP_PATH}: reply was not JSON")
+        if not isinstance(parsed, dict):
+            raise ObservationRefused(f"{TIER_MAP_PATH}: reply was not an object")
+        return parsed
+
+    def get_watcher_attempts(self, since, wave_prefix: str, *,
+                             timeout: float = 20.0) -> list[dict]:
+        """Finished attempts of the children ONE watcher started since `since`: seats whose
+        wave starts with `wave_prefix`, minted on this credential (GRPH-2288). A GET of one
+        fixed path. Raises ObservationRefused on any failure: an unreadable spend is not zero."""
+        url = self.base_url.rstrip("/") + WATCHER_ATTEMPTS_PATH
+        try:
+            reply = self._client().get(
+                url, params={"since": since.isoformat(), "wave_prefix": wave_prefix},
+                timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{WATCHER_ATTEMPTS_PATH}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(
+                f"{WATCHER_ATTEMPTS_PATH}: HTTP {reply.status_code}: {reply.text[:300]}",
+                status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{WATCHER_ATTEMPTS_PATH}: reply was not JSON")
+        rows = parsed.get("attempts") if isinstance(parsed, dict) else None
+        if not isinstance(rows, list):
+            raise ObservationRefused(f"{WATCHER_ATTEMPTS_PATH}: reply had no attempts list")
+        return rows
+
+    def get_cap_notice(self, watcher: str, *, timeout: float = 10.0) -> dict:
+        """ONE watcher's latest cap notice on the server (GRPH-2289): `{condition, posted_at,
+        started_since}`, `condition` None when it never posted one. A GET of one fixed path.
+        Raises ObservationRefused on any failure."""
+        path = DRAIN_NOTICES_PATH + "/latest"
+        params = {"watcher": watcher}
+        try:
+            reply = self._client().get(self.base_url.rstrip("/") + path, params=params,
+                                       timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{path}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(f"{path}: HTTP {reply.status_code}: {reply.text[:300]}",
+                                     status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{path}: reply was not JSON")
+        if not isinstance(parsed, dict):
+            raise ObservationRefused(f"{path}: reply was not an object")
+        return parsed
+
+    def get_paused_watchers(self, *, timeout: float = 10.0) -> list[str]:
+        """The wave tags of watchers a person has paused (GRPH-2292). A GET of one fixed path.
+        Raises ObservationRefused on any failure."""
+        path = "/api/fleet/watchers/paused"
+        params = {"project_id": self.project_id} if self.project_id else None
+        try:
+            reply = self._client().get(self.base_url.rstrip("/") + path, params=params,
+                                       timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{path}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(f"{path}: HTTP {reply.status_code}: {reply.text[:300]}",
+                                     status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{path}: reply was not JSON")
+        got = parsed.get("paused") if isinstance(parsed, dict) else None
+        if not isinstance(got, list):
+            raise ObservationRefused(f"{path}: reply carried no paused list")
+        return [str(x) for x in got]
+
     def get_suite(self, project_id: str, *, timeout: float = 20.0) -> dict:
         """The project's repo suite: `{version, tasks}`. A read of one fixed path."""
         url = self.base_url.rstrip("/") + SUITE_PATH
@@ -315,6 +425,25 @@ class Graphban:
         except (ValueError, AttributeError) as exc:
             raise ObservationRefused(f"{BENCH_RESULTS_PATH}: not JSON") from exc
 
+    def read_bench_request(self, project_id: str, *, timeout: float = 10.0) -> dict | None:
+        """The project's open bench request, else its latest, else None (GRPH-2263).
+
+        A read only: it claims nothing. Raises ObservationRefused."""
+        url = self.base_url.rstrip("/") + BENCH_REQUESTS_PATH
+        try:
+            reply = self._client().get(url, params={"project_id": project_id}, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{BENCH_REQUESTS_PATH}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(
+                f"{BENCH_REQUESTS_PATH}: HTTP {reply.status_code}: {reply.text[:300]}",
+                status=reply.status_code, body=reply.text)
+        try:
+            got = reply.json().get("request")
+        except (ValueError, AttributeError) as exc:
+            raise ObservationRefused(f"{BENCH_REQUESTS_PATH}: not JSON") from exc
+        return got if isinstance(got, dict) else None
+
     def adopt_suite(self, *, expected_version: int, tasks: list[dict],
                     timeout: float = 30.0) -> dict:
         """Adopt tasks into the repo suite. Raises ObservationRefused; a 409 has status 409
@@ -339,6 +468,78 @@ class Graphban:
         if not isinstance(got, dict) or not got.get("enrolment_code"):
             raise ObservationRefused(f"{BENCH_SEAT_PATH}: no seat in the reply")
         return got
+
+    def claim_bench_request(self, agent_id: str, *, line_id: str = "",
+                            lease_seconds: int = 300, timeout: float = 30.0) -> dict | None:
+        """Take the queued bench request as a lease (GRPH-2090). None when there is none.
+
+        `line_id` is the maintenance line this drain drives (GRPH-2227): `until --line`
+        registers as a seatless planner, so naming its line is how the server tells it from
+        a `--prd` drain. A 409 (another drain holds it) is `ObservationRefused` with status
+        409; the caller carries on with its own cycle.
+        """
+        got = self._post(BENCH_REQUESTS_PATH + "/claim",
+                         {"agent_id": agent_id, "line_id": line_id or None,
+                          "lease_seconds": lease_seconds},
+                         timeout=timeout, strict=True)
+        if not isinstance(got, dict) or not got.get("claimed"):
+            return None
+        return got.get("request")
+
+    def claim_bench_task(self, agent_id: str, *, line_id: str = "", lease_seconds: int = 300,
+                         timeout: float = 30.0) -> dict:
+        """Take the next pending task, across all pairs, as a lease (GRPH-2248).
+
+        `{claimed, request, pair, task}`; `claimed` is false when nothing is pending, and
+        `request` is then the open request (None when there is none).
+        """
+        got = self._post(BENCH_REQUESTS_PATH + "/claim-task",
+                         {"agent_id": agent_id, "line_id": line_id or None,
+                          "lease_seconds": lease_seconds}, timeout=timeout, strict=True)
+        return got if isinstance(got, dict) else {"claimed": False, "request": None}
+
+    def bench_task_heartbeat(self, request_id: str, agent_id: str, vendor: str, model: str,
+                             task_id: str, *, lease_seconds: int = 300,
+                             timeout: float = 30.0) -> dict:
+        path = f"{BENCH_REQUESTS_PATH}/{request_id}/task-heartbeat"
+        return self._post(path, {"agent_id": agent_id, "vendor": vendor, "model": model,
+                                 "task_id": task_id, "lease_seconds": lease_seconds},
+                          timeout=timeout, strict=True) or {}
+
+    def bench_task_outcome(self, request_id: str, agent_id: str, vendor: str, model: str,
+                           task_id: str, outcome: str, *, detail: str = "",
+                           binary_version: str = "", baseline_id: str = "",
+                           timeout: float = 30.0) -> dict:
+        """Post one task's outcome. A late post after another drain claimed it is refused (409).
+
+        `baseline_id` names the record the task posted into; omitted when empty, so a run that
+        posted nothing leaves the pair's baseline as it was (GRPH-2269).
+        """
+        path = f"{BENCH_REQUESTS_PATH}/{request_id}/outcome"
+        body = {"agent_id": agent_id, "vendor": vendor, "model": model, "task_id": task_id,
+                "outcome": outcome, "detail": detail, "binary_version": binary_version}
+        if baseline_id:
+            body["baseline_id"] = baseline_id
+        return self._post(path, body, timeout=timeout, strict=True) or {}
+
+    def bench_request_heartbeat(self, request_id: str, agent_id: str, *,
+                                lease_seconds: int = 300, timeout: float = 30.0) -> dict:
+        path = f"{BENCH_REQUESTS_PATH}/{request_id}/heartbeat"
+        return self._post(path, {"agent_id": agent_id, "lease_seconds": lease_seconds},
+                          timeout=timeout, strict=True) or {}
+
+    def bench_request_progress(self, request_id: str, agent_id: str, pairs: list[dict],
+                               *, failure: str = "", line_id: str = "",
+                               timeout: float = 30.0) -> dict:
+        """Record pairs by (vendor, model); `failure` ends the request as failed.
+
+        `line_id` names the line a seatless `until --line` drain drives: the server's line
+        gate refuses a progress post on a queued or shared request without it (GRPH-2264).
+        """
+        path = f"{BENCH_REQUESTS_PATH}/{request_id}/progress"
+        return self._post(path, {"agent_id": agent_id, "pairs": pairs,
+                                 "failure": failure or None, "line_id": line_id or None},
+                          timeout=timeout, strict=True) or {}
 
     def post_bench_result(self, body: dict, *, timeout: float = 30.0) -> dict:
         """Store one baseline record. Raises ObservationRefused."""
@@ -371,9 +572,28 @@ class Graphban:
             raise ObservationRefused(f"{DRAIN_NOTICES_PATH}: empty reply")
         return got
 
+    def post_unstick(self, *, timeout: float = 10.0, **payload: Any) -> dict:
+        """One stuck-watcher act on a drain and reason (GRPH-2286): `state`, `mint`, `alert`
+        or `clear`. Raises ObservationRefused when it did not land (409 on a second mint)."""
+        got = self._post(UNSTICK_PATH, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{UNSTICK_PATH}: empty reply")
+        return got
+
+    def post_model_inventory(self, *, timeout: float = 10.0, **payload: Any) -> dict:
+        """One harness's model listing on this machine (GRPH-2279).
+
+        `models=None` is "cannot be asked" and is sent as absent; `[]` is "listed none" and is
+        sent as an empty list. Raises ObservationRefused when it did not land.
+        """
+        got = self._post(MODEL_INVENTORY_PATH, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{MODEL_INVENTORY_PATH}: empty reply")
+        return got
+
     def _post(self, path: str, payload: dict, *, timeout: float,
               strict: bool = False) -> dict | None:
-        if path not in ALLOWED_PATHS:
+        if path not in ALLOWED_PATHS and not _is_bench_request_act(path):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "
                 "A REST surface on a credential with authority is widened deliberately or "
@@ -487,6 +707,16 @@ class Graphban:
 
     def propose_allocation(self, **arguments: Any) -> dict:
         return self.call("propose_allocation", **arguments)
+
+    # GRPH-1977, the scripting surface. Two reads the CLI wraps, held by the CLI's own
+    # `SCRIPTING_READS` set and not by `ALLOWED_TOOLS`.
+    def prd_coverage(self, prd_id: str) -> dict:
+        return self.call("prd_coverage", prd_id=prd_id)
+
+    def decompose_preview(self, prd_id: str) -> dict:
+        # `create` is spelled here and nowhere a caller can reach: there is no parameter
+        # for it, so no scripting form of `decompose` files anything.
+        return self.call("decompose_prd", prd_id=prd_id, create=False)
 
 
 def _keepalive_options() -> list[tuple[int, int, int]]:
@@ -821,3 +1051,156 @@ def _json_reply(response: httpx.Response) -> dict | None:
         return None
     return payload if isinstance(payload, dict) else None
 
+
+
+# ---- the person's `gban` session (GRPH-1974) ---------------------------------------------------
+#
+# `gbfleet drain create` mints a drain's key AS THE PERSON, the way `gban setup` does, because a
+# PRD-limited key (GRPH-1973) is minted by a human with write on the PRD's project. The
+# supervisor's own credential (`Graphban` above) is an agent key and must not be able to mint
+# one, so this is a second, separate holder with two fixed paths of its own and nothing else.
+#
+# `gban` is a separate distribution (cli/) and fleet cannot import it (PRD-22 D-e), so the two
+# facts it keeps are read here directly: `$GRAPHBAN_HOME/session.json` (`refresh_token`) and
+# `gban.json` (`url`). Read, never written — `gban login` owns both files.
+
+#: Exchanges the stored refresh token for an access token. The presented token stays valid
+#: (the server keys on `token_version`), so nothing is written back.
+SESSION_REFRESH_PATH = "/api/auth/refresh"
+#: Mints a key. Called once per `drain create`.
+SESSION_API_KEYS_PATH = "/api/api-keys"
+SESSION_PATHS: frozenset[str] = frozenset({SESSION_REFRESH_PATH, SESSION_API_KEYS_PATH})
+#: The one READ the session makes: a PRD's coverage (status and `shaped`), which
+#: `drain create` checks before it mints (GRPH-1975). A GET, so it cannot write.
+SESSION_COVERAGE_PATH = "/api/prds/{prd}/coverage"
+#: `drain remove` / `drain rekey` (GRPH-1976): the key list (ids, prefixes, `last_used`, the
+#: first-call signal) is a GET on `SESSION_API_KEYS_PATH`; a revoke is a DELETE on one key.
+#: No other DELETE is possible through the session.
+SESSION_REVOKE_PATH = "/api/api-keys/{id}"
+
+GBAN_HOME_ENV = "GRAPHBAN_HOME"
+#: The tiers `gban setup` mints with. The server adds `fleet` to a PRD-limited key anyway.
+DRAIN_KEY_TIERS = ["fleet", "prd"]
+
+
+class NoSession(RuntimeError):
+    """No stored `gban` session, or one the server will not renew. Nothing was minted."""
+
+
+def gban_home() -> Path:
+    return Path(os.environ.get(GBAN_HOME_ENV) or (Path.home() / ".graphban"))
+
+
+def _gban_file(name: str) -> dict:
+    try:
+        loaded = json.loads((gban_home() / name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def gban_url() -> str:
+    """The server `gban login` recorded, or "". A default, never an override of `--server`."""
+    return str(_gban_file("gban.json").get("url") or "").strip()
+
+
+@dataclass
+class LedgerSession:
+    """The person's session on one server: an access token held in memory, nothing on disk."""
+
+    base_url: str
+    #: Empty until `open` has exchanged the refresh token. `default_factory`, not a literal:
+    #: bandit reads `token=""` as a hard-coded password (B105/B106).
+    token: str = field(default_factory=str, repr=False)
+    transport: httpx.BaseTransport | None = None
+    timeout: float = 30.0
+
+    @classmethod
+    def open(cls, base_url: str, *,
+             transport: httpx.BaseTransport | None = None) -> "LedgerSession":
+        """One refresh exchange. Raises `NoSession` before any network when nothing is stored."""
+        stored = str(_gban_file("session.json").get("refresh_token") or "")
+        if not stored:
+            raise NoSession("no stored gban session")
+        session = cls(base_url=base_url.rstrip("/"), transport=transport)
+        try:
+            pair = session._post(SESSION_REFRESH_PATH, {"refresh_token": stored}, auth=False)
+        except ToolFailed as exc:
+            if exc.code in ("401", "403"):
+                raise NoSession(f"the server would not renew the gban session ({exc})") \
+                    from exc
+            raise
+        token = str(pair.get("access_token") or "")
+        if not token:
+            raise NoSession("the server returned no access token")
+        session.token = token
+        return session
+
+    def mint_prd_key(self, prd: str, label: str, *, project: str = "") -> dict:
+        """A key limited to `prd` (GRPH-1973). Returns the server's reply, `plaintext` included.
+
+        The caller must write `plaintext` to an owner-only file and print only `id`.
+        """
+        body: dict[str, Any] = {"name": label, "prd_id": prd, "expires_in_days": None,
+                                "tool_tiers": list(DRAIN_KEY_TIERS), "origin": "fleet"}
+        if project:
+            body["project_id"] = project
+        return self._post(SESSION_API_KEYS_PATH, body)
+
+    def prd_coverage(self, prd: str) -> dict:
+        """The PRD's `prd_coverage` reply: `status`, `shaped` and the rest. Writes nothing."""
+        payload = self._request("GET", SESSION_COVERAGE_PATH.format(prd=quote(prd, safe="")))
+        return payload if isinstance(payload, dict) else {}
+
+    def list_keys(self) -> list[dict]:
+        """The person's keys as the registry shows them: id, prefix, `last_used`, `revoked`.
+        Never a plaintext — the server stores only a hash."""
+        payload = self._request("GET", SESSION_API_KEYS_PATH)
+        return [row for row in payload if isinstance(row, dict)] \
+            if isinstance(payload, list) else []
+
+    def revoke_key(self, key_id: str) -> None:
+        """`DELETE /api/api-keys/{id}`: soft and idempotent on the server (GRPH-788)."""
+        self._request("DELETE", SESSION_REVOKE_PATH.format(id=quote(key_id, safe="")))
+
+    def _request(self, method: str, path: str) -> Any:
+        """A GET or a DELETE with the access token. The JSON reply, or None for an empty one."""
+        try:
+            with httpx.Client(timeout=self.timeout, transport=self.transport) as http:
+                response = http.request(method, self.base_url + path,
+                                        headers={"Authorization": f"Bearer {self.token}"})
+        except httpx.HTTPError as exc:
+            raise ServerUnreachable(f"could not reach {self.base_url}: {exc}") from exc
+        if not response.content:
+            payload: Any = None
+        else:
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = {"detail": response.text[:400]}
+        if response.status_code >= 400:
+            detail = payload.get("detail") if isinstance(payload, dict) else payload
+            raise ToolFailed(path, code=str(response.status_code),
+                             message=str(detail or f"HTTP {response.status_code}"))
+        return payload
+
+    def _post(self, path: str, body: dict, *, auth: bool = True) -> dict:
+        if path not in SESSION_PATHS:
+            raise NotPermitted(f"the gban session may not POST {path!r}")
+        headers = {"Authorization": f"Bearer {self.token}"} if auth else {}
+        try:
+            with httpx.Client(timeout=self.timeout, transport=self.transport) as http:
+                response = http.post(self.base_url + path, json=body, headers=headers)
+        except httpx.HTTPError as exc:
+            raise ServerUnreachable(f"could not reach {self.base_url}: {exc}") from exc
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {"detail": response.text[:400]}
+        if response.status_code >= 400:
+            detail = payload.get("detail") if isinstance(payload, dict) else payload
+            if isinstance(detail, dict):
+                detail = detail.get("message") or json.dumps(detail)
+            raise ToolFailed(path, code=str(response.status_code),
+                             message=str(detail or f"HTTP {response.status_code}"))
+        return payload if isinstance(payload, dict) else {}

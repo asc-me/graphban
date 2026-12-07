@@ -1,5 +1,7 @@
 """`/api/machines` — reports from `gban setup` / `gban doctor` and Settings → Machines (GRPH-1442)."""
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -18,6 +20,16 @@ class LineIn(BaseModel):
     detail: str = ""
 
 
+class HarnessIn(BaseModel):
+    """One harness as `gban` sees it (GRPH-P106 Detection). A bare name (older CLIs) still
+    reads as installed with nothing probed."""
+    name: str
+    installed: bool = True
+    version: str = ""
+    state: Literal["available", "not_signed_in", "bridge_not_running", "error", "not_probed"] = "not_probed"
+    detail: str = ""
+
+
 class ReportIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     machine_id: str
@@ -25,17 +37,24 @@ class ReportIn(BaseModel):
     os: str = ""
     gban_version: str = ""
     gbfleet_version: str = ""
-    harnesses: list[str] = Field(default_factory=list)
+    harnesses: list[HarnessIn | str] = Field(default_factory=list)
     project: str = ""
     lines: list[LineIn]
+    # The bridge token from `harness.json` (GRPH-2084). Kept, encrypted, only from a same-host
+    # report; never echoed back.
+    bridge_token: str = ""
 
 
 @router.post("/report")
-def post_report(body: ReportIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def post_report(body: ReportIn, request: Request, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user)):
     if body.project:
         authz.require_readable(db, user.id, body.project)
+    harnesses = [h if isinstance(h, str) else h.model_dump() for h in body.harnesses]
     try:
-        m = svc.report(db, user, **{**body.model_dump(), "lines": [l.model_dump() for l in body.lines]})
+        m = svc.report(db, user, **{**body.model_dump(), "harnesses": harnesses,
+                                    "lines": [l.model_dump() for l in body.lines]},
+                       same_host=svc.is_same_host(request))
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
     return svc.view(m)
@@ -44,6 +63,31 @@ def post_report(body: ReportIn, db: Session = Depends(get_db), user: User = Depe
 @router.get("")
 def list_machines(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     return svc.list_for(db, user)
+
+
+@router.get("/harnesses")
+def list_harnesses(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """What AI settings and the wizard may offer: per harness, its state across this user's
+    machines that are the server's own host. Selectable only when `available`."""
+    return svc.harness_offer(db, user)
+
+
+@router.post("/harnesses/{name}/use")
+def use_harness(name: str, project_id: str, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user)):
+    """One click: point `project_id`'s chat at harness `name` through the bridge token this
+    server holds from a same-host `gban` report (GRPH-2084). 422 when the harness is not
+    `available` or no token is held (the client falls back to pasting it)."""
+    authz.require_writable(db, user.id, project_id)
+    try:
+        cred = svc.use_harness(db, user, project_id, name)
+    except svc.NoBridgeToken as e:
+        raise HTTPException(422, str(e)) from None
+    except LookupError:
+        raise HTTPException(404, "no such project") from None
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+    return {"project_id": project_id, "credential_id": cred.id, "state": cred.state}
 
 
 @router.delete("/{machine_row_id}", status_code=204)

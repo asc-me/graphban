@@ -17,6 +17,7 @@ import { PresenceStrip } from "./PresenceStrip";
 import { RoleCounts } from "./RoleCounts";
 import { TicketLanes } from "./TicketLanes";
 import { buildTicketLanes, computeKpis, flattenAgents } from "./liveUtils";
+import { formatCount } from "@/lib/format";
 
 /**
  * Observe Live (PRD-47 S11): presence strip, planner desk, ticket lanes, and a stream
@@ -113,7 +114,7 @@ export function LiveView() {
           role="status"
           className="flex-none border-b border-st-review/30 bg-st-review/[0.06] px-5 py-2 font-mono text-small text-st-review"
         >
-          Showing {payloadAgents} of {board.total_agents} agents
+          Showing {formatCount(payloadAgents)} of {formatCount(board.total_agents)} agents
         </div>
       )}
 
@@ -156,12 +157,12 @@ export function LiveView() {
               onFocus={setFocusId}
             />
             <div className="p-5">
-              <div className="mx-auto grid max-w-5xl gap-4 lg:grid-cols-2">
+              <div className="grid gap-4 lg:grid-cols-2">
                 <PlannerDesk planners={planners} fleet={fleet} trackerTo={trackerTo} />
                 <TicketLanes lanes={lanes} servedAt={board.served_at} />
               </div>
               <AgentBoard users={board.users} board={board} projectId={activeId} />
-              <section className="mx-auto mt-4 max-w-5xl rounded-[11px] border border-line-2 bg-surface-2 p-3.5">
+              <section className="mt-4 rounded-[11px] border border-line-2 bg-surface-2 p-3.5">
                 <h2 className="text-[13px] font-semibold">Stream</h2>
                 <p className="mt-0.5 text-[11.5px] text-muted">
                   {focusId
@@ -179,7 +180,7 @@ export function LiveView() {
                 </div>
               </section>
               {!user && censusTotal > 0 && (
-                <div className="mx-auto mt-3 max-w-5xl font-mono text-[10px] text-faint">
+                <div className="mt-3 font-mono text-[10px] text-faint">
                   {censusTotal} agents across {board.user_counts.length} people
                 </div>
               )}

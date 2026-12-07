@@ -56,6 +56,40 @@ describe("OutpostsView", () => {
     );
   }
 
+  // GRPH-2146: the title does not repeat the tag; the chip carries it.
+  it("the heading is Outposts, with the tag only in the chip", () => {
+    show();
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(/^Outposts$/);
+    expect(screen.getByTestId("place-header-tag")).toHaveTextContent("CORE");
+  });
+
+  // GRPH-2144: an unread host list is not an empty one.
+  it("the Hosts tab does not say 'none yet' while the hosts read is pending", () => {
+    fleet.data = null;
+    fleet.isLoading = true;
+    const view = show();
+    const tab = screen.getByRole("tab", { name: /Hosts/ });
+    try {
+      expect(tab).not.toHaveTextContent(/none yet/);
+      expect(tab).toHaveTextContent(/loading/);
+    } finally {
+      fleet.isLoading = false; // the mock is shared; a failure here must not leak into later tests
+    }
+
+    fleet.data = {
+      agents: ["a", "b", "c", "d", "e"].map((h, i) =>
+        agent({ id: String(i), key: `A${i}`, capabilities: { host: `box-${h}` } })),
+    };
+    view.rerender(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <OutpostsView />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole("tab", { name: /Hosts/ })).toHaveTextContent("5 checked in");
+  });
+
   it("says nobody has registered rather than listing zero outposts", () => {
     fleet.data = { agents: [] };
     render(
@@ -77,6 +111,14 @@ describe("OutpostsView", () => {
   // recovered the same way was bounced precisely because "removing any of these leaves the suite
   // green". These four assertions are the difference between shipping the slice and shipping a
   // file that happens to contain some sentences today.
+
+  it("GRPH-2145: an agent id in a host row never wraps mid-id", () => {
+    fleet.data = { agents: [agent({ id: "1", key: "GRPH-A47666", capabilities: { host: "box-a" } })] };
+    show();
+    const key = screen.getByText("GRPH-A47666");
+    expect(key).toHaveAttribute("data-testid", "outpost-agent-key");
+    expect(key).toHaveClass("whitespace-nowrap");
+  });
 
   it("defines what a host IS, rather than leaving the grouping to be guessed", () => {
     fleet.data = { agents: [agent({ id: "1", key: "A1", capabilities: { host: "box-a" } })] };

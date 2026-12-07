@@ -6,14 +6,16 @@ import { PlannerError, TableSkeleton } from "@/components/planner/PlannerStates"
 import { CapacityPanel } from "@/features/harness/CapacityPanel";
 import { Recommendations, defaultVisibleCount } from "@/features/harness/Recommendations";
 import { GuidanceTab } from "@/features/harness/GuidanceTab";
-import { PerformanceGrid } from "@/features/harness/PerformanceGrid";
+import { PerformanceGrid, groupOf, rowName } from "@/features/harness/PerformanceGrid";
 import { EffortCurve } from "@/features/harness/EffortCurve";
+import { UnavailableNote } from "@/features/fleet/matrixTable";
 import { SurfaceReport } from "@/features/harness/Surface";
 import { accentMap, pairKey } from "@/features/harness/look";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { cn } from "@/lib/cn";
-import { useFleet, useHarness, useHarnessCards, useHarnessGuidance } from "@/lib/queries";
-import type { HarnessReport, HarnessReviewCell } from "@/lib/types";
+import { useBenchRequest, useCreateBenchRequest, useFleet, useHarness, useHarnessCards, useHarnessGuidance } from "@/lib/queries";
+import { relTime } from "@/lib/relTime";
+import type { BenchPair, BenchRequest, HarnessReport, HarnessReviewCell, FleetTierCell } from "@/lib/types";
 
 type TabId = "performance" | "guidance" | "changes" | "capacity";
 
@@ -45,10 +47,11 @@ export function HarnessView() {
   const guidanceServed = !!guidance && (guidance.routing.length > 0 || !!guidance.served_text || !!guidance.fleet_status_text);
   const { data: cards } = useHarnessCards(activeId);
   const { data: fleetData, refetch: refetchFleet } = useFleet(activeId);
-  // One colour per harness : model on every tab — the grid, the curve and the guidance picks.
+  // The guidance picks' colours. The grid and the curve each build theirs from the folded
+  // pair (GRPH-2088), so this map is keyed on the folded pair too and a pair keeps one colour.
   const accents = useMemo(
     () => accentMap([
-      ...(data?.cells ?? []).map((c) => pairKey(c.key.vendor, c.key.model)),
+      ...(data?.cells ?? []).map((c) => pairKey(groupOf(c).vendor, groupOf(c).model)),
       ...(guidance?.routing ?? []).map((r) => r.pick),
     ]),
     [data?.cells, guidance?.routing],
@@ -140,6 +143,7 @@ export function HarnessView() {
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-12 pt-[18px]">
+        {tab === "performance" && <BenchPanel projectId={activeId} />}
         {tab === "performance" && (
           <PerformanceTab
             data={data}
@@ -211,6 +215,7 @@ function PerformanceTab({
       <EffortCurve cells={data.cells} floor={data.floor} />
       {(data.review_cells ?? []).length > 0 && <ReviewQuality cells={data.review_cells ?? []} floor={data.floor} />}
       <SurfaceReport surface={data.surface} />
+      <UnavailableRows cells={fleetData?.matrix?.cells ?? []} />
       <div className="mt-3">
         <Preferences
           projectId={activeId}
@@ -237,11 +242,54 @@ function ChangesTab({ activeId }: { activeId: string }) {
   );
 }
 
+const reviewGroupOf = (c: HarnessReviewCell) => c.group ?? { vendor: c.key.vendor, model: c.key.model };
+const share = (num: number, den: number) => (den ? Math.round((num / den) * 1000) / 1000 : null);
+
+/**
+ * One cell per folded reviewer pair, function and size band (GRPH-2095). The server already
+ * buckets on the folded pair; a payload holding two spellings of one pair (`grok` and `xai`)
+ * is summed here so it still shows as one row, its rates recomputed from the summed counts.
+ */
+function foldReviewCells(cells: HarnessReviewCell[], floor: number): HarnessReviewCell[] {
+  const out = new Map<string, HarnessReviewCell>();
+  for (const cell of cells) {
+    const g = reviewGroupOf(cell);
+    const k = [g.vendor, g.model, cell.key.capability, cell.key.size_band].join("\u0000");
+    const prev = out.get(k);
+    if (!prev) {
+      out.set(k, { ...cell, group: g });
+      continue;
+    }
+    const f1 = { false_bounce: prev.f1.false_bounce + cell.f1.false_bounce, confirmed: prev.f1.confirmed + cell.f1.confirmed };
+    const f1n = f1.false_bounce + f1.confirmed;
+    const f2 = {
+      miss: prev.f2.miss + cell.f2.miss,
+      miss_unconfirmed: prev.f2.miss_unconfirmed + cell.f2.miss_unconfirmed,
+      confirmed: prev.f2.confirmed + cell.f2.confirmed,
+    };
+    const f2n = f2.miss + f2.miss_unconfirmed + f2.confirmed;
+    const f3 = { n: prev.f3.n + cell.f3.n, other: prev.f3.other + cell.f3.other };
+    const checked = prev.checked + cell.checked;
+    out.set(k, {
+      ...prev,
+      checked,
+      below_floor: checked < floor,
+      members: [...(prev.members ?? [prev.key]), ...(cell.members ?? [cell.key])].map((m) => ({ vendor: m.vendor, model: m.model })),
+      f1: { ...f1, n: f1n, rate: share(f1.confirmed, f1n) },
+      f2: { ...prev.f2, ...f2, n: f2n, rate: share(f2.miss + f2.miss_unconfirmed, f2n) },
+      f3: { ...f3, unclassified: share(f3.other, f3.n) },
+    });
+  }
+  return [...out.values()];
+}
+
 /**
  * Review competence (F1–F3) is measured on CHECKED VERDICTS, not finished builds, so it is a
- * different count and stays out of the build grid. One line per reviewer : model.
+ * different count and stays out of the build grid. One line per folded reviewer : model, named
+ * as the grid names it — `xai · model not reported` rather than a bare vendor.
  */
 function ReviewQuality({ cells, floor }: { cells: HarnessReviewCell[]; floor: number }) {
+  const rows = useMemo(() => foldReviewCells(cells, floor), [cells, floor]);
   return (
     <section className="rounded-[12px] border border-line-2 bg-surface px-4 py-3.5" data-testid="harness-review-quality">
       <div className="mb-2.5 flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
@@ -249,13 +297,13 @@ function ReviewQuality({ cells, floor }: { cells: HarnessReviewCell[]; floor: nu
         <span className="text-[12px] text-faint">Review competence, counted on checked verdicts — not on builds.</span>
       </div>
       <div className="flex flex-col divide-y divide-line-2/60">
-        {cells.map((cell) => (
+        {rows.map((cell) => (
           <div
-            key={`f:${cell.key.vendor}:${cell.key.model}:${cell.key.capability}:${cell.key.size_band}`}
+            key={`f:${reviewGroupOf(cell).vendor}:${reviewGroupOf(cell).model}:${cell.key.capability}:${cell.key.size_band}`}
             data-testid="harness-review-cell"
             className="flex flex-wrap items-baseline gap-x-4 gap-y-1 py-2 font-mono text-small"
           >
-            <span className="text-fg">{cell.key.vendor}{cell.key.model ? `:${cell.key.model}` : ""}</span>
+            <span className="text-fg" data-testid="harness-review-pair">{rowName(reviewGroupOf(cell))}</span>
             <span className="text-faint">{cell.key.capability} · {cell.key.size_band}</span>
             <span data-testid="harness-f1" className="text-muted">
               F1 {cell.f1.rate === null ? "—" : `${Math.round(cell.f1.rate * 100)}%`} n={cell.f1.n}
@@ -278,6 +326,163 @@ function ReviewQuality({ cells, floor }: { cells: HarnessReviewCell[]; floor: nu
           </div>
         ))}
       </div>
+    </section>
+  );
+}
+
+const BENCH_OPEN = new Set(["queued", "running"]);
+
+/** GRPH-2267 (P113 G2): tasks done of tasks planned; null for a pair with no task list. */
+function pairCount(p: BenchPair): string | null {
+  const tasks = p.tasks ?? [];
+  if (tasks.length === 0) return null;
+  const done = tasks.filter((t) => t.state === "done").length;
+  return `${done} of ${tasks.length} tasks`;
+}
+
+/** The outcomes that ended a pair's done tasks, most frequent first: "3 harness_error". */
+function pairOutcomes(p: BenchPair): string[] {
+  const counts = new Map<string, number>();
+  for (const t of p.tasks ?? []) {
+    if (t.state !== "done") continue;
+    const o = t.outcome || "no outcome recorded";
+    counts.set(o, (counts.get(o) ?? 0) + 1);
+  }
+  return [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([o, n]) => `${n} ${o}`);
+}
+
+/** Outcomes that say the harness never ran the task; scoring excludes them (GRPH-1888). */
+const PLUMBING = new Set(["never_registered", "harness_error"]);
+
+/**
+ * GRPH-2277: a pair whose every done task is plumbing measured nothing, whatever baseline its
+ * posts landed in. Returns the first reason a task gave ("" when none did), else null.
+ */
+function unmeasuredReason(p: BenchPair): string | null {
+  const done = (p.tasks ?? []).filter((t) => t.state === "done");
+  if (done.length === 0 || !done.every((t) => PLUMBING.has(t.outcome))) return null;
+  return done.find((t) => t.detail)?.detail ?? "";
+}
+
+function pairLine(p: BenchPair): string {
+  const name = `${p.vendor}:${p.model}`;
+  const count = pairCount(p);
+  const parts: string[] = [];
+  const unmeasured = p.state === "done" ? unmeasuredReason(p) : null;
+  if (unmeasured !== null) {
+    // A baseline of plumbing outcomes scores nothing; its id would read as a measurement.
+    if (count) parts.push(count, ...pairOutcomes(p));
+    if (!p.baseline_id) parts.push("no baseline posted");
+    parts.push(`not measured: ${unmeasured || "no reason given"}`);
+  } else if (p.state === "done") {
+    // GRPH-2267: a null baseline_id is no baseline — never "recorded".
+    if (p.baseline_id) {
+      parts.push(`baseline ${p.baseline_id}`);
+      if (count) parts.push(count);
+    } else {
+      if (count) parts.push(count, ...pairOutcomes(p));
+      parts.push("no baseline posted");
+    }
+  } else if (p.state === "failed") {
+    parts.push(`failed: ${p.failure || "no reason given"}`);
+    if (count) parts.push(count);
+  } else if (p.state === "skipped") {
+    parts.push(`skipped: ${p.skip_reason || "no reason given"}`);
+    if (count) parts.push(count);
+  } else {
+    parts.push(p.state === "running" ? "running" : "pending");
+    if (count) parts.push(count);
+  }
+  return `${name} — ${parts.join(" · ")}`;
+}
+
+function benchHeadline(r: BenchRequest): string {
+  if (r.status === "queued") return "Waiting for the line to be idle.";
+  if (r.status === "running" && !r.current) {
+    // GRPH-2249: bench runs one task per idle tick; between tasks the line has the drain.
+    // GRPH-2257 (P113 client-side drift): a future timestamp or an age under one
+    // minute reads "just now". relTime clamps the future to 0s and renders the
+    // whole sub-minute bucket as "Ns ago", so that bucket is the one to replace.
+    const rel = relTime(r.last_task_at);
+    const since = rel && /^\d+s ago$/.test(rel) ? "just now" : rel;
+    return `Waiting for an idle drain${since ? ` — last task posted ${since}` : ""}.`;
+  }
+  if (r.status === "running") {
+    return r.current ? `Running ${r.current.vendor}:${r.current.model}.` : "Running.";
+  }
+  if (r.status === "failed") return `Failed: ${r.failure || "no reason given"}`;
+  if (r.status === "cancelled") return "Cancelled.";
+  return "Done.";
+}
+
+/** GRPH-P108 S3: the Benchmark harnesses button and the open or latest request beside it. */
+function BenchPanel({ projectId }: { projectId: string }) {
+  const { data } = useBenchRequest(projectId);
+  const create = useCreateBenchRequest(projectId);
+  const req = data?.request ?? null;
+  const open = !!req && BENCH_OPEN.has(req.status);
+  return (
+    <section className="mb-3 flex flex-wrap items-start gap-4 rounded-[12px] border border-line-2 bg-surface px-4 py-3" data-testid="bench-panel">
+      <button
+        type="button"
+        data-testid="bench-button"
+        disabled={open || create.isPending}
+        onClick={() => create.mutate("quick")}
+        className="h-[30px] rounded-[8px] border border-control bg-surface-2 px-3 text-[12px] disabled:opacity-50"
+      >
+        Benchmark harnesses
+      </button>
+      <button
+        type="button"
+        data-testid="bench-full-button"
+        disabled={open || create.isPending}
+        onClick={() => create.mutate("full")}
+        title="Run the whole suite instead of the quick sample"
+        className="h-[30px] rounded-[8px] border border-control bg-surface-2 px-3 text-[12px] disabled:opacity-50"
+      >
+        Full
+      </button>
+      {create.isError && (
+        <span className="text-[12px] text-faint" data-testid="bench-error">The request was not created.</span>
+      )}
+      {req && (
+        <div className="flex min-w-0 flex-1 flex-col gap-1 text-[12px]" data-testid="bench-request" data-status={req.status}>
+          <div className="text-fg" data-testid="bench-status">
+            <span className="font-mono">{req.status}</span>
+            <span className="ml-1 rounded border border-line-2 px-1 text-faint" data-testid="bench-mode">{req.suite === "quick" ? "quick" : "full"}</span> — {benchHeadline(req)}
+            {req.finished_at && (
+              // GRPH-2270: relative like the waiting headline; the exact stamp stays on hover.
+              <span className="ml-2 text-faint" data-testid="bench-finished" title={req.finished_at}>
+                finished {relTime(req.finished_at)}
+              </span>
+            )}
+          </div>
+          {req.pairs.length > 0 && (
+            <ul className="flex flex-col font-mono text-small text-muted">
+              {req.pairs.map((p) => (
+                <li key={`${p.vendor}:${p.model}`} data-testid="bench-pair" data-state={p.state}>{pairLine(p)}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/** GRPH-2280: tier map rows whose model the harness no longer offers, with what it offers. */
+function UnavailableRows({ cells }: { cells: FleetTierCell[] }) {
+  const rows = cells.filter((c) => c.availability?.status === "unavailable");
+  if (rows.length === 0) return null;
+  return (
+    <section className="rounded-[12px] border border-line-2 bg-surface px-4 py-3" data-testid="harness-unavailable-rows">
+      <h3 className="mb-1 text-[13px] font-medium">Tier map rows the harness no longer offers</h3>
+      {rows.map((c) => (
+        <div key={`${c.harness}:${c.tier}`} className="text-[12px] text-muted">
+          <code className="font-mono">{c.harness}/{c.tier}</code> names <code className="font-mono">{c.effective_model}</code>
+          <UnavailableNote cell={c} />
+        </div>
+      ))}
     </section>
   );
 }

@@ -7,6 +7,8 @@ a wave: mint a role-narrowed credential, and end the wave.
 Session-authenticated, unlike the MCP surface beside it. The caller here is a human deciding
 how to spend a fleet, not an agent working inside one.
 """
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -15,13 +17,14 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.models import Agent, ApiKey, Enrolment, User
 from app.security import authz
-from app.security.deps import get_agent_key, get_current_user
+from app.security.deps import get_agent_key, get_current_user, get_user_or_agent_key
 from app.models import Project
 from app.services import events as events_svc
 from app.services import fleet as fleet_svc
 from app.services import fleet_matrix
 from app.services import fleet_profiles
 from app.services import harness as harness_svc
+from app.services import harness_models as harness_models_svc
 from app.services import delegation as delegation_svc
 
 router = APIRouter(prefix="/fleet", tags=["fleet"])
@@ -448,13 +451,21 @@ class TierMapIn(BaseModel):
 
 @router.get("/tier-map")
 def read_tier_map(project_id: str, db: Session = Depends(get_db),
-                  user: User = Depends(get_current_user)):
+                  who=Depends(get_user_or_agent_key)):
     """The harness × tier map: packaged model, stored override, what the fleet will run.
 
     Its own route rather than only a key on `/fleet` because the panel saves and re-reads the
     map without wanting the roster, the review queue and the cluster board with it.
+
+    Either credential (GRPH-2281): a bench or drain reads each cell's `availability` before it
+    spawns, with the fleet's agent key, and that key already reads this map on `fleet_status`.
+    A user is gated by `require_readable`; a key by the projects it can write. 404 either way.
+    Writing the map stays user-only.
     """
-    authz.require_readable(db, user.id, project_id)
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "no such project")
     return fleet_matrix.payload(db, project_id)
 
 
@@ -583,6 +594,24 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
     return harness_svc.row_dict(row)
 
 
+@router.get("/watcher-attempts")
+def get_watcher_attempts(since: datetime, wave_prefix: str, db: Session = Depends(get_db),
+                         key: ApiKey = Depends(get_agent_key)):
+    """The attempt records of children ONE standing watcher started, since `since`
+    (GRPH-2288). The watcher's 24-hour spend window is read from here.
+
+    Only finished children appear, and only ones whose seat's wave starts with `wave_prefix`
+    (the tag the watcher stamps on its children) and was minted by an agent on THIS key, so a
+    credential cannot read another watcher's spend and a person's own drain on the same key
+    does not count against a watcher's cap.
+    """
+    if not wave_prefix.strip():
+        raise HTTPException(422, "wave_prefix names the watcher whose children to read")
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    return {"attempts": harness_svc.watcher_attempts(db, key, since, wave_prefix)}
+
+
 class ObservationIn(BaseModel):
     """Facts about a tree the supervisor cut (GRPH-975). Not an evidence array.
 
@@ -640,11 +669,17 @@ class DrainOpenItem(BaseModel):
 class DrainNoticeIn(BaseModel):
     """A PRD drain's outcome, posted by `until` (GRPH-1913, P99 S3)."""
 
-    prd: str
+    #: Required for a drain outcome; absent for a watcher's `cap` notice.
+    prd: str | None = None
     outcome: str
     project_id: str | None = None
     #: For `stalled`: the open items and what holds each.
     open_items: list[DrainOpenItem] = []
+    #: For `cap` (GRPH-2289): the watcher's wave tag, the condition it posts once per, and
+    #: the sentence to show.
+    watcher: str | None = None
+    condition: str = ""
+    text: str = ""
 
 
 @router.post("/drain-notices")
@@ -661,8 +696,17 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
     from app.services import keys as keys_svc
     from app.services import push as push_svc
 
+    if body.outcome == CAP_OUTCOME:
+        return _post_cap_notice(body, db, key)
+    if body.outcome == REFUSED_OUTCOME:
+        return _post_refused_notice(body, db, key)
+    if body.outcome in WATCHER_OUTCOMES:
+        return _post_watcher_notice(body, db, key)
     if body.outcome not in alerts_svc.DRAIN_OUTCOMES:
-        raise HTTPException(422, f"outcome is one of {', '.join(alerts_svc.DRAIN_OUTCOMES)}")
+        raise HTTPException(422, "outcome is one of " + ", ".join(
+            (*alerts_svc.DRAIN_OUTCOMES, CAP_OUTCOME, REFUSED_OUTCOME, *WATCHER_OUTCOMES)))
+    if not (body.prd or "").strip():
+        raise HTTPException(422, "prd names the drained PRD")
     writable = authz.key_writable_ids(db, key)
     if body.project_id is not None and body.project_id not in writable:
         raise HTTPException(404, "no such PRD")
@@ -682,3 +726,284 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
     # `--on-notify` hook runs only when it is true (GRPH-1912).
     return {"prd": prd.id, "outcome": body.outcome, "alerts": len(out["alerts"]),
             "pushed": len(out["push"]), "changed": out["changed"]}
+
+
+#: A standing watcher's spend-cap notice (GRPH-2289, P115 D2): watcher-scoped, no PRD, and no
+#: Response Needed — hitting the cap is the limit working, not a fault.
+CAP_OUTCOME = "cap"
+
+
+#: A watcher's start/idle/stuck notices (GRPH-2292, P115 D3), posted as `outcome`.
+WATCHER_OUTCOMES = tuple(f"watcher_{e}" for e in ("started", "idle", "stuck"))
+_WATCHER_VERBS = {"started": "started work on", "idle": "finished (idle) on",
+                  "stuck": "is stuck on"}
+
+
+def _post_watcher_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
+    from app.services import alerts as alerts_svc
+    from app.services import push as push_svc
+
+    watcher = (body.watcher or "").strip()
+    subject = body.condition.strip()  # the PRD or item the work is on
+    event = body.outcome.removeprefix("watcher_")
+    if not watcher or not subject:
+        raise HTTPException(422, "a watcher notice names its watcher and the PRD or item")
+    pid = _watcher_project(db, key, body.project_id)
+    title = f"watcher {watcher.rstrip('-')} {_WATCHER_VERBS[event]} {subject}"
+    out = alerts_svc.post_watcher_notice(db, pid, key.id, watcher, event, subject, title=title,
+                                         body=(body.text.strip() or title))
+    try:  # after the commit; best-effort, so a push failure never fails the notice
+        push_svc.send_for_alerts(db, out["push"])
+    except Exception:  # noqa: BLE001
+        db.rollback()
+    return {"outcome": body.outcome, "watcher": watcher, "subject": subject,
+            "alerts": len(out["alerts"]), "pushed": len(out["push"]), "changed": True}
+
+
+class WatcherPauseIn(BaseModel):
+    project_id: str
+    #: The watcher's wave tag, as `GET /api/fleet/watchers/paused` and the notices name it.
+    watcher: str
+    paused: bool = True
+
+
+@router.put("/watchers/pause")
+def put_watcher_pause(body: WatcherPauseIn, db: Session = Depends(get_db),
+                      user: User = Depends(get_current_user)):
+    """A person pauses or resumes a watcher from the box UI. A paused watcher starts nothing."""
+    from app.services import alerts as alerts_svc
+
+    watcher = body.watcher.strip()
+    if not watcher:
+        raise HTTPException(422, "watcher names the wave tag to pause")
+    authz.require_writable(db, user.id, body.project_id)
+    alerts_svc.set_watcher_pause(db, body.project_id, user.id, watcher, body.paused)
+    events_svc.record_user(db, user, action="pause_watcher" if body.paused else "resume_watcher",
+                           target_type="project", target_id=body.project_id,
+                           project_id=body.project_id, meta={"watcher": watcher})
+    return {"project_id": body.project_id, "watcher": watcher, "paused": body.paused}
+
+
+@router.get("/watchers/paused")
+def get_paused_watchers(project_id: str | None = None, db: Session = Depends(get_db),
+                        actor=Depends(get_user_or_agent_key)):
+    """The watcher tags paused in a project. A watcher reads this each cycle (its key's
+    projects); the box UI reads it for one project."""
+    from app.services import alerts as alerts_svc
+
+    if isinstance(actor, ApiKey):
+        ids = authz.key_writable_ids(db, actor)
+        if project_id is not None:
+            ids = [project_id] if project_id in ids else []
+    else:
+        if project_id is None:
+            raise HTTPException(422, "project_id is required")
+        authz.require_readable(db, actor.id, project_id)
+        ids = [project_id]
+    return {"paused": alerts_svc.paused_watchers(db, ids)}
+
+
+def _watcher_project(db: Session, key: ApiKey, project_id: str | None) -> str:
+    """The project a watcher notice lands in: the one named, else the key's own. A project this
+    key cannot write answers 404, the same as one that does not exist."""
+    pid = project_id or getattr(key, "project_id", None)
+    if not pid:
+        raise HTTPException(422, "project_id names the watcher's project")
+    if pid not in authz.key_writable_ids(db, key):
+        raise HTTPException(404, "no such project")
+    return pid
+
+
+def _post_cap_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
+    from app.services import alerts as alerts_svc
+    from app.services import push as push_svc
+
+    watcher = (body.watcher or "").strip()
+    condition = body.condition.strip()
+    if not watcher or not condition or not body.text.strip():
+        raise HTTPException(422, "a cap notice names its watcher, condition and text")
+    pid = _watcher_project(db, key, body.project_id)
+    title = f"watcher {watcher.rstrip('-')} paused at its spend cap"
+    out = alerts_svc.post_cap_notice(db, pid, key.id, watcher, condition, title=title,
+                                     body=body.text.strip())
+    try:  # after the commit; best-effort, so a push failure never fails the notice
+        push_svc.send_for_alerts(db, out["push"])
+    except Exception:  # noqa: BLE001
+        db.rollback()
+    return {"outcome": CAP_OUTCOME, "watcher": watcher, "condition": condition,
+            "alerts": len(out["alerts"]), "pushed": len(out["push"]), "changed": True}
+
+
+#: A standing watcher's refused start (GRPH-2290, P115 D2): the server refused a PRD (or the
+#: PRD listing) the watcher tried to read. Watcher-scoped and posted to the watcher's own
+#: project, because a PRD outside the project resolves in no project the key can write.
+REFUSED_OUTCOME = "refused"
+
+
+def _post_refused_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
+    from app.services import alerts as alerts_svc
+    from app.services import push as push_svc
+
+    watcher = (body.watcher or "").strip()
+    text = body.text.strip()
+    if not watcher or not text:
+        raise HTTPException(422, "a refused notice names its watcher and text")
+    pid = _watcher_project(db, key, body.project_id)
+    prd = (body.prd or "").strip()
+    title = (f"watcher {watcher.rstrip('-')} refused on {prd}" if prd
+             else f"watcher {watcher.rstrip('-')} could not list PRDs")
+    out = alerts_svc.post_refused_notice(db, pid, key.id, watcher, prd, title=title[:200],
+                                         body=text)
+    try:  # after the commit; best-effort, so a push failure never fails the notice
+        push_svc.send_for_alerts(db, out["push"])
+    except Exception:  # noqa: BLE001
+        db.rollback()
+    return {"outcome": REFUSED_OUTCOME, "watcher": watcher, "prd": prd or None,
+            "alerts": len(out["alerts"]), "pushed": len(out["push"]),
+            "changed": out["changed"]}
+
+
+@router.get("/drain-notices/latest")
+def get_latest_cap_notice(watcher: str, db: Session = Depends(get_db),
+                          key: ApiKey = Depends(get_agent_key)):
+    """A watcher's own latest cap notice and whether it has made a start since (GRPH-2289).
+
+    The watcher keeps no memory of its own: before posting a cap notice it reads this, and
+    posts only when there is none, the condition changed, or `started_since` is true. Scoped
+    to the calling key, so another credential's watcher never silences this one; read across
+    the projects that key can write, since the notice's scope already names the key.
+    """
+    from app.services import alerts as alerts_svc
+
+    watcher = watcher.strip()
+    if not watcher:
+        raise HTTPException(422, "watcher names the wave tag whose notice to read")
+    got = alerts_svc.latest_cap_notice(db, authz.key_writable_ids(db, key), key.id, watcher)
+    if got is None:
+        return {"watcher": watcher, "condition": None, "posted_at": None, "started_since": False}
+    return {"watcher": watcher, "condition": got["condition"],
+            "posted_at": got["posted_at"].isoformat(),
+            "started_since": harness_svc.watcher_started_since(db, key, got["posted_at"], watcher)}
+
+
+class UnstickIn(BaseModel):
+    """One act of a `--on stuck` watcher on one drain and stuck reason (GRPH-2286, P115 D1).
+
+    `state` reads what the server remembers for the pair; `mint` mints the one unstick seat
+    (refused 409 once an attempt is recorded); `alert` posts its Response Needed once;
+    `clear` takes the alert down when the reason is gone.
+    """
+
+    project_id: str
+    action: str
+    drain: str
+    reason: str
+    #: `mint`: the watcher's registered agent, recorded as the seat's minter.
+    agent_id: str | None = None
+    #: `alert`: the drain's PRD (key or id), when it has one, and what the person must do.
+    prd: str | None = None
+    text: str = ""
+
+
+UNSTICK_ACTIONS = ("state", "mint", "alert", "clear")
+
+
+@router.post("/unstick")
+def post_unstick(body: UnstickIn, db: Session = Depends(get_db),
+                 key: ApiKey = Depends(get_agent_key)):
+    """The server as a stuck watcher's memory: its seat and its alert per drain and reason.
+
+    Authenticated by the key, like `/drain-notices`. A project this key cannot write answers
+    404, the same as one that does not exist. Not an MCP tool, for the reason the drain notice
+    is not one: it is the supervisor's record, not an agent's act (PRD-22 §4).
+    """
+    from app.services import alerts as alerts_svc
+    from app.services import keys as keys_svc
+    from app.services import push as push_svc
+
+    if body.action not in UNSTICK_ACTIONS:
+        raise HTTPException(422, f"action is one of {', '.join(UNSTICK_ACTIONS)}")
+    if not body.drain.strip() or not body.reason.strip():
+        raise HTTPException(422, "drain and reason are required")
+    if body.project_id not in authz.key_writable_ids(db, key):
+        raise HTTPException(404, "no such project")
+    pid, drain, reason = body.project_id, body.drain.strip(), body.reason.strip()
+    wave = fleet_svc.unstick_wave(drain, reason)
+    if body.action == "state":
+        return fleet_svc.unstick_state(db, pid, drain, reason)
+    if body.action == "mint":
+        try:
+            minter = fleet_svc.minter_for(db, body.agent_id or "", key)
+        except fleet_svc.NotYourAgent as exc:
+            raise HTTPException(422, str(exc)) from exc
+        try:
+            row, code = fleet_svc.mint_enrolment_as(
+                db, minter_id=minter, project_id=pid, role="worker", api_key=key, wave=wave)
+        except fleet_svc.UnstickAttemptRecorded as exc:
+            return JSONResponse(status_code=409, content={
+                "detail": str(exc), **fleet_svc.unstick_state(db, pid, drain, reason)})
+        except authz.Forbidden as exc:
+            # The credential's role ceiling, the same rule that gates the MCP tools by role.
+            from app.errors import Refused
+
+            raise Refused(403, str(exc), rule_id="review.role_gated_tools",
+                          hint=getattr(exc, "hint", None)) from exc
+        return {"enrolment_code": code, "seat_id": row.id, "wave": wave,
+                "expires_at": row.expires_at.isoformat() if row.expires_at else None}
+    if body.action == "alert":
+        prd_id = None
+        if body.prd:
+            from app.models import Prd
+
+            prd_id = keys_svc.resolve_prd(db, body.prd) or body.prd
+            prd = db.get(Prd, prd_id)
+            prd_id = prd.id if prd is not None and prd.project_id == pid else None
+        text = body.text.strip() or f"{drain} is stuck ({reason})"
+        out = alerts_svc.post_stuck_alert(db, pid, wave, title=f"{drain} stuck: {reason}",
+                                          body=text, prd_id=prd_id)
+        try:
+            push_svc.send_for_alerts(db, out["push"])
+        except Exception:  # noqa: BLE001 — after the commit; a push never fails the alert
+            db.rollback()
+        return {"drain": drain, "reason": reason, "posted": out["posted"],
+                "alerts": len(out["alerts"]), "alert_open": bool(out["alerts"])}
+    return {"drain": drain, "reason": reason,
+            "cleared": alerts_svc.clear_stuck_alert(db, pid, wave)}
+
+
+class ModelInventoryIn(BaseModel):
+    """One harness's model listing on one machine (GRPH-2279).
+
+    `models` null is unknown (the harness cannot be asked); `[]` is a harness that listed no
+    models. Omitting it is unknown, not empty.
+    """
+
+    project_id: str
+    machine: str
+    harness: str
+    binary_version: str = ""
+    models: list[str] | None = None
+    asked_at: datetime
+
+
+@router.post("/model-inventory")
+def post_model_inventory(body: ModelInventoryIn, db: Session = Depends(get_db),
+                         key: ApiKey = Depends(get_agent_key)):
+    """Fleet reports what a harness offers. Authenticated by the key, like `/attempts`."""
+    if body.project_id not in authz.key_writable_ids(db, key):
+        raise HTTPException(404, "no such project")
+    try:
+        out = harness_models_svc.report(
+            db, body.project_id, machine=body.machine, harness=body.harness,
+            binary_version=body.binary_version, models=body.models, asked_at=body.asked_at)
+    except harness_models_svc.InventoryInvalid as exc:
+        raise HTTPException(422, str(exc)) from exc
+    db.commit()
+    return out
+
+
+@router.get("/model-inventory")
+def read_model_inventory(project_id: str, db: Session = Depends(get_db),
+                         user: User = Depends(get_current_user)):
+    authz.require_readable(db, user.id, project_id)
+    return {"project_id": project_id, "inventory": harness_models_svc.inventory(db, project_id)}

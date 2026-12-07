@@ -127,3 +127,26 @@ def test_one_red_component_makes_the_whole_check_red(tmp_path):
     repo = _tree(tmp_path, files)
     check = V.Check(PYTEST, ("a/tests/test_a.py", "b/tests/test_b.py"))
     assert V.run_check(repo, "HEAD", check)[0] == V.FAIL
+
+
+def test_template_quick_sample_covers_every_leaf_in_at_most_seven_tasks():
+    from gbfleet.bench import suite as S
+
+    tpl = S.load(S.template_manifest())
+    assert 0 < len(S.quick_tasks(tpl)) <= 7
+    assert S.quick_problems(tpl) == []
+
+
+def test_validate_refuses_a_quick_list_that_drops_a_leaf():
+    # Sabotage: unmark the only quick task of the F2 leaf. validate reports it by leaf id.
+    import dataclasses
+
+    from gbfleet.bench import suite as S
+
+    tpl = S.load(S.template_manifest())
+    review = next(t for t in tpl.tasks if t.id == "review-take_last-clean")
+    only = dataclasses.replace(tpl, tasks=(dataclasses.replace(review, quick=False, check=None),))
+    probs = S.quick_problems(only)
+    assert probs and "F2" in probs[0]
+    out = V.validate(only, Path("."))
+    assert any(v.task == "quick" and v.status == "quick_misses_leaf" for v in out)

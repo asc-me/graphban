@@ -40,7 +40,7 @@ Neither travels on argv. The key comes from the environment and the seats from a
 because argv is world-readable.
 
 A service drain whose PRD is closed, or that has had no open items for several cycles,
-says so in `gbfleet service status` (`PRD closed; not restarting`, or `no open items
+says so in `gban fleet service status` (`PRD closed; not restarting`, or `no open items
 for N cycles; not restarting`) and unloads its unit so the machine supervisor does not
 start it again. A PRD that still has blocked items keeps its schedule. A one-off
 `until` reports the same reasons and does not unload anything. An idle cycle asks only
@@ -61,7 +61,7 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.38` | **exactly `0.18.38`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.63` | **exactly `0.18.63`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
 | `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
@@ -115,7 +115,7 @@ Omit it and the argv is byte-identical to before this existed.
 | `grok` | `-m <MODEL>` (also `--model`) | **yes.** `grok models` enumerated `grok-4.6` (default) and `grok-4.5` on the machine this was written on |
 | `gbagent` | `--model <model>` | **when an endpoint is configured.** `gbagent models` asks it what it serves; with no `GBAGENT_BASE_URL` there is nothing to ask and the model passes through |
 | `qwen-code` | `-m <model>` | **no.** No listing flag, and worse than unchecked: `-m bogus-model-name` ran the configured default (`qwen3.7-plus`) with no warning anywhere (measured 2026-09-05 on 0.23.0). A named model for this vendor is a claim the binary will not enforce |
-| `agy` | `--model <model>` | **yes.** `agy --output-format json models` enumerated `gemini-3.8-flash-high`, `gemini-3.8-flash-medium`, `gemini-3.8-flash-low`, `claude-sonnet-4-6`, `claude-opus-4-6-thinking`, `gpt-oss-120b-medium` on the machine this was written on. A name the listing does not contain is refused at `resolve`, because the binary itself refuses it before a turn |
+| `agy` | `--model <model>` | **yes.** `agy --output-format json models` enumerated `gemini-3.8-flash-high`, `gemini-3.8-flash-medium`, `gemini-3.8-flash-low`, `claude-sonnet-4-6`, `claude-opus-4-6-thinking`, `gpt-oss-120b-medium` on the machine this was written on; agy 1.5.25 lists only `gemini-4-hydrogen-{low,medium,high,xhigh}`, so the packaged rows name `gemini-4-hydrogen-high` (cheap) and `gemini-4-hydrogen-xhigh` (frontier) (GRPH-2295). A name the listing does not contain is refused at `resolve`, because the binary itself refuses it before a turn |
 | `dsh` | no `--model` flag; the adapter writes `agent-default-model` into the `--patch` overlay (`provider: deepseek-account`, named model or `deepseek-flash`) | **no.** `--model` is `unknown option`; `dsh models` boots a profile named `models`. A named model is passed through UNCHECKED |
 
 **Checked and unchecked must not read the same.** A validated model and one nobody could
@@ -704,7 +704,7 @@ drain registered from this clone on the same credential, because `retire_wave` r
 the seats its caller minted and a drain registers a new planner every cycle. If a worktree
 cannot be reaped, the clone and workspace are left in place and the exit code is 1.
 
-`gbfleet until --teardown-on-done` is not offered. A drain cannot tear itself down while it
+`gban fleet until --teardown-on-done` is not offered. A drain cannot tear itself down while it
 runs: it holds the repository lock, and the service is mid-run.
 
 ## Debug output: what each vendor can be asked for

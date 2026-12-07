@@ -165,3 +165,51 @@ def test_rest_unknown_rule_is_404_not_500(client, env):
                           "params": {"paths": ["a"]}, "citations": env["cites"][:1]})
     assert r.status_code == 404, r.text
     assert "custom.nope" in r.json()["detail"]
+
+
+def test_proposal_reads_carry_stage_label_current_proposed_change_effect(client, env, monkeypatch):
+    """GRPH-2083: a card has what it needs from the server, not from the rule id and raw JSON."""
+    from app.services import rule_pack as R
+    from app.services import rule_toggles as T
+    monkeypatch.setattr(T, "LIBRARY", {})
+    T.register(T.LibraryRule(
+        id="build.engine_evidence", stage="build", title="Engine evidence", summary="s",
+        enforcement="enforced", enforcer=R.Enforcer("graphban_source", "app/services/items.py"),
+        default_on=False, default_params={"path": "alembic/versions/", "engine": "postgres"}))
+    T.register(T.LibraryRule(
+        id="build.generated_files", stage="build", title="Generated files", summary="s",
+        enforcement="checked", enforcer=R.Enforcer("supervisor", "gbfleet until"),
+        default_on=True, default_params={"paths": []}))
+    monkeypatch.setattr(RP, "_PRIMITIVE_OF", {**RP._PRIMITIVE_OF,
+                                              "build.engine_evidence": "evidence_required"})
+    h, pid = env["h"], env["pid"]
+    url = f"/api/projects/{pid}/rules/proposals"
+    # new_rule on an exclusive_areas custom rule
+    r = _call(client, env["key"], "propose_rule", {**_new_rule(env), "agent_id": "GRPH-A1"})
+    assert not r.get("isError"), r
+    # turn_on build.engine_evidence, a person's proposal
+    eng = client.post(url, headers=h, json={
+        "kind": "turn_on", "rule_id": "build.engine_evidence",        "params": {"engine": "postgres", "path": "db/"}, "citations": env["cites"]})
+    assert eng.status_code == 201, eng.text
+    # path-add on build.generated_files, an import run's proposal (a loosening)
+    gen = client.post(url, headers=h, json={
+        "kind": "tighten", "rule_id": "build.generated_files", "import_run": "run-1",
+        "params": {"paths": ["gen/**"]}, "citations": env["cites"]})
+    assert gen.status_code == 201, gen.text
+    got = {p["rule_id"]: p for p in client.get(url, headers=h).json()}
+
+    area = got["custom.areas"]
+    assert area["change"] == "new_rule" and area["stage"] == "Plan" and area["label"] == "Areas"
+    assert area["current"]["on"] is False and area["current"]["source"] == "off"
+    assert area["proposed"]["params"] == {"paths": ["db/migrations"]}
+    assert "db/migrations" in area["effect"] and "This adds" in area["effect"]
+
+    e = got["build.engine_evidence"]
+    assert e["change"] == "turn_on" and e["stage"] == "Build" and e["label"]
+    assert e["proposed"]["params"] == {"engine": "postgres", "path": "db/"}
+    assert "postgres" in e["effect"] and "db/" in e["effect"]
+
+    g = got["build.generated_files"]
+    assert g["change"] == "loosen" and g["loosens"] is True and g["stage"] == "Build"
+    assert "gen/**" in g["effect"] and g["current"]["source"] in (
+        "project", "org", "platform default", "off")

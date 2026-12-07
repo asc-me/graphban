@@ -10,11 +10,14 @@ credentials); the inbound GitHub webhook (routers/public.py) is fully implemente
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from dataclasses import dataclass
 from secrets import token_urlsafe
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings as app_settings
@@ -24,7 +27,8 @@ from app.services.credential_retry import DECIDE_FAIL_PREFIX as _DECIDE_FAIL_PRE
 from app.providers import probe
 from app.providers import registry as provider_registry
 from app.providers.base import ChatModel, Extractor
-from app.models import Credential, DeploymentConfig, PlatformConfig, Project
+from app.models import (Credential, DeciderAnswer, DeploymentConfig, PlatformConfig, Project,
+                        TierScorer)
 from app.security import secrets
 
 
@@ -135,6 +139,9 @@ class Resolved:
     #: to avoid importing the Decider protocol into this module; callers treat it as
     #: `providers.Decider | None`.
     decider: object | None = None
+    #: The role pointer's calibration (GRPH-P105 D4): `{thresholds, abstain_band}` as stored,
+    #: empty when the pointer carries none (callers then use their own defaults).
+    role_config: dict | None = None
 
     @property
     def substituted(self) -> bool:
@@ -373,16 +380,43 @@ def _from_credential(cred: Credential, source: str, model_override: str = "",
     )
 
 
+def _scorer_loader(db: Session | None):
+    """Read a stored tier scorer by name as a plain dict (GRPH-P107 D2)."""
+    def load(name: str) -> dict | None:
+        row = db.get(TierScorer, name) if db is not None else None
+        if row is None:
+            return None
+        return {"feature_names": row.feature_names, "means": row.means, "scales": row.scales,
+                "coefficients": row.coefficients, "intercept": row.intercept}
+    return load
+
+
+def check_decider_credential(cred: Credential, role: str) -> None:
+    """Refuse a credential that cannot serve this decider role: it must serve `decide`, and a
+    `tier_scorer` serves `delegation.tier` only (GRPH-P107 D1)."""
+    if not provider_registry.serves_decide(cred.kind):
+        raise ValueError(
+            f"{cred.id} is a {cred.kind} credential, which does not serve the decider role")
+    if cred.kind == "tier_scorer" and role != "delegation.tier":
+        raise ValueError(
+            f"{cred.id} is a tier_scorer credential, which serves only the delegation.tier "
+            f"role, not {role}")
+
+
 def _from_decider_credential(cred: Credential, source: str, *,
                              fell_back_from: str = "",
-                             project_id: str = "") -> Resolved:
+                             project_id: str = "",
+                             role_config: dict | None = None,
+                             head: str = "", db: Session | None = None) -> Resolved:
     """Build a Decider adapter from a credential. `chat` is None — a systemone
     credential is not a chat model, and routing it through `build_chat` would
-    silently construct a StubChat (PRD-45 D4)."""
-    model = cred.model
+    silently construct a StubChat (PRD-45 D4). `head` is a role pointer's named head
+    (GRPH-P105 D1); unset, the credential's own model is the head."""
+    model = head or cred.model
     decider = providers.build_decider(
         cred.kind, base_url=cred.base_url,
         api_key=secrets.decrypt(cred.api_key), model=model, project_id=project_id,
+        loader=_scorer_loader(db) if cred.kind == "tier_scorer" else None,
     )
     return Resolved(
         provider_id=cred.kind,
@@ -392,6 +426,7 @@ def _from_decider_credential(cred: Credential, source: str, *,
         source=source,
         fell_back_from=fell_back_from,
         decider=decider,
+        role_config=role_config or None,
     )
 
 
@@ -412,6 +447,16 @@ CHAT_ROLES = (
 DECIDER_ROLES = (
     "memory.decide",
 )
+#: Chat roles never offered a `local_harness` credential (GRPH-P106 D7): a cold harness call
+#: takes seconds, which makes streaming chat feel broken. The non-streaming roles (grading,
+#: classification, digests, extraction, memory adjudication) may point at one.
+HARNESS_EXCLUDED_ROLES = ("assistant",)
+#: The three jobs a decider can be asked (GRPH-P105 D1). Each has its own pointer, stored in
+#: `Project.decider_roles` / `DeploymentConfig.decider_roles` — not in `chat_roles`, because
+#: `grill.classify` is also a chat role name. `memory.decide` additionally reads the legacy
+#: `chat_roles["memory.decide"]` and the project/scope decider pointers, unchanged.
+DECIDER_JOBS = ("memory.decide", "grill.classify", "delegation.tier")
+MEMORY_DECIDE = "memory.decide"
 #: Stored on `chat_roles["memory.decide"].credential_id` to disable the decider for
 #: one project without clearing the deployment default.
 DECIDER_ROLE_NONE = "none"
@@ -510,6 +555,9 @@ def resolve_role(db: Session, project_id: str, role: str) -> Resolved:
     scope = scope_for(db, project_id)
     if cred_id:
         cred = credential_in_scope(db, cred_id, scope)
+        if (cred is not None and role in HARNESS_EXCLUDED_ROLES
+                and provider_registry.is_local_harness(cred.kind)):
+            cred = None  # D7: refused at write; a pointer that predates that is unusable
         if usable(cred):
             model = model_over or (project.model_override if project is not None else "")
             return _from_credential(cred, "role", model,
@@ -564,10 +612,12 @@ def set_project_roles(db: Session, project_id: str, roles: dict) -> Project:
             cred = credential_in_scope(db, cred_id, scope)
             if cred is None:
                 raise LookupError(cred_id)
-            if name in DECIDER_ROLES and not provider_registry.serves_decide(cred.kind):
+            if name in DECIDER_ROLES or cred.kind == "tier_scorer":
+                check_decider_credential(cred, name)
+            if name in HARNESS_EXCLUDED_ROLES and provider_registry.is_local_harness(cred.kind):
                 raise ValueError(
-                    f"{cred_id} is a {cred.kind} credential, which does not serve "
-                    "the decider role"
+                    f"{cred_id} is a local harness credential, which the {name} role is "
+                    "never offered (a cold harness call is too slow for streaming chat)"
                 )
         if not cred_id and not model_over:
             continue
@@ -583,73 +633,327 @@ def set_project_roles(db: Session, project_id: str, roles: dict) -> Project:
     return project
 
 
-def _decider_role_spec(project: Project | None) -> dict:
-    """The `memory.decide` override on a project, or {}."""
+#: Calibration fields a role pointer may carry (GRPH-P105 D4), copied onto
+#: `Resolved.role_config` and onto every stored answer read under them.
+_CALIBRATION_KEYS = ("thresholds", "abstain_band", "gate_passed", "calibrated_head",
+                     "cheap_model")
+
+
+def _role_config(spec: dict) -> dict:
+    """The calibration a role pointer carries: thresholds, abstain band, gate, if any."""
+    return {k: spec[k] for k in _CALIBRATION_KEYS if spec.get(k) is not None}
+
+
+def decider_gate_passed(resolved: Resolved | None) -> bool:
+    """Has this job's head passed its gate (GRPH-P105 D4)?
+
+    True only when a decider resolved, its pointer records `gate_passed`, AND the head it was
+    calibrated on is the head it now names — a head change re-opens the gate. A pointer with
+    no calibration has not passed: the job runs as it does without a decider (G5).
+    """
+    if resolved is None or resolved.decider is None:
+        return False
+    cfg = resolved.role_config or {}
+    return bool(cfg.get("gate_passed")) and (cfg.get("calibrated_head") or "") == (
+        resolved.model or "")
+
+
+def _decider_role_spec(project: Project | None, role: str = MEMORY_DECIDE) -> dict:
+    """The decider override for `role` on a project, or {}.
+
+    `memory.decide` is read from `decider_roles` first, then from the legacy
+    `chat_roles["memory.decide"]` — a project with only the old pointer behaves as before.
+    """
     if project is None:
         return {}
-    spec = (project.chat_roles or {}).get("memory.decide") or {}
-    return spec if isinstance(spec, dict) else {}
+    spec = (getattr(project, "decider_roles", None) or {}).get(role) or {}
+    if isinstance(spec, dict) and spec:
+        return spec
+    if role == MEMORY_DECIDE:
+        legacy = (project.chat_roles or {}).get(MEMORY_DECIDE) or {}
+        return legacy if isinstance(legacy, dict) else {}
+    return {}
 
 
-def resolve_decider(db: Session, project_id: str) -> Resolved:
-    """Which decider provider a project gets (PRD-45 S2 / D4).
+def _no_decider(source: str = "none", fell_back_from: str = "") -> Resolved:
+    return Resolved(provider_id="", chat=None, source=source, fell_back_from=fell_back_from)
+
+
+def _resolve_role_spec(db: Session, spec: dict, scope: str, source: str,
+                       project_id: str) -> Resolved | None:
+    """One role pointer. None when the spec names nothing (keep looking); otherwise the
+    answer: `none` disables, a usable decider credential wins, an unusable one is named."""
+    cred_id = (spec.get("credential_id") or "") or None
+    if not cred_id:
+        return None
+    if cred_id == DECIDER_ROLE_NONE:
+        return _no_decider()
+    cred = credential_in_scope(db, cred_id, scope)
+    if usable(cred) and provider_registry.serves_decide(cred.kind):
+        return _from_decider_credential(cred, source, project_id=project_id,
+                                        role_config=_role_config(spec),
+                                        head=str(spec.get("head") or ""), db=db)
+    return _no_decider("role_unusable", cred_id)
+
+
+def resolve_decider(db: Session, project_id: str, role: str = MEMORY_DECIDE) -> Resolved:
+    """Which decider provider a project gets for one job (PRD-45 S2 / D4, GRPH-P105 S1).
 
     ```
-    0. the `memory.decide` role: `none` disables; a named credential wins
-    1. the project's `decider_credential_id`
-    2. the scope's default decider credential
-    3. None (no decider; caller degrades to similarity or chat judge)
+    0. the project's `role` pointer: `none` disables; a named credential wins
+    1. memory.decide only: the project's `decider_credential_id`
+    2. the org's `role` pointer (the scope's `decider_roles`)
+    3. memory.decide only: the scope's default decider credential
+    4. the platform's `role` pointer
+    5. None (no decider; caller degrades to similarity, the chat judge or today's rule)
     ```
 
-    Unlike chat, there is no stub fallback. A decider that does not answer degrades to
-    similarity, which is the fallback. The caller checks `resolved.decider`.
+    Each role resolves independently; a role with no pointer has no decider. Unlike chat,
+    there is no stub fallback. The caller checks `resolved.decider`.
+    """
+    if role not in DECIDER_JOBS:
+        raise ValueError(f"unknown decider role {role!r}; known: {', '.join(DECIDER_JOBS)}")
+    scope = scope_for(db, project_id)
+    project = db.get(Project, project_id)
+
+    hit = _resolve_role_spec(db, _decider_role_spec(project, role), scope, "role", project_id)
+    if hit is not None:
+        return hit
+
+    wanted = ""
+    if role == MEMORY_DECIDE:
+        pointer = getattr(project, "decider_credential_id", None) if project is not None else None
+        cred = credential_in_scope(db, pointer, scope)
+        if usable(cred) and provider_registry.serves_decide(cred.kind):
+            return _from_decider_credential(cred, "project", project_id=project_id, db=db)
+        # The project asked for something it is not getting.
+        wanted = pointer or ""
+        if wanted:
+            why = ("is unreachable" if cred is not None
+                   else "does not resolve in this scope")
+            logger.warning(
+                "project %s asked for decider credential %s, which %s; no decider available",
+                project_id, wanted, why,
+            )
+
+    # Org, then platform. Self-hosted has one scope (""), so there is one pass.
+    row = db.get(DeploymentConfig, scope)
+    hit = _resolve_role_spec(
+        db, ((getattr(row, "decider_roles", None) or {}).get(role) or {}) if row else {},
+        scope, "org" if scope else "platform", project_id)
+    if hit is not None:
+        return hit
+
+    if role == MEMORY_DECIDE:
+        default = credential_in_scope(db, row.decider_credential_id if row else None, scope)
+        # **An unreachable DEFAULT is still returned** — deliberately asymmetric with the
+        # project credential above. There is nothing below the default but None, so
+        # routing around it would hide a broken default forever; a project credential has
+        # somewhere to fall to, so it falls.
+        if default is not None:
+            return _from_decider_credential(default, "deployment", fell_back_from=wanted,
+                                            project_id=project_id, db=db)
+
+    if scope:
+        plat = db.get(DeploymentConfig, "")
+        hit = _resolve_role_spec(
+            db, ((getattr(plat, "decider_roles", None) or {}).get(role) or {}) if plat else {},
+            "", "platform", project_id)
+        if hit is not None:
+            return hit
+
+    # No decider resolved. Return None-like Resolved so the caller can check.
+    pointer = getattr(project, "decider_credential_id", None) if (
+        project is not None and role == MEMORY_DECIDE) else None
+    return _no_decider("dangling" if pointer else "none", wanted)
+
+
+def _clean_role_spec(role: str, spec: dict) -> dict:
+    """Validate one role pointer: credential, thresholds in [0, 1], an abstain band."""
+    if not isinstance(spec, dict):
+        raise ValueError(f"decider role {role!r} must be an object")
+    out: dict = {}
+    cred_id = spec.get("credential_id") or None
+    if cred_id:
+        out["credential_id"] = str(cred_id)
+    thresholds = spec.get("thresholds")
+    if thresholds:
+        if not isinstance(thresholds, dict):
+            raise ValueError(f"{role} thresholds must be an object of numbers")
+        for k, v in thresholds.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
+                raise ValueError(f"{role} threshold {k!r} must be a number between 0 and 1")
+        out["thresholds"] = {str(k): float(v) for k, v in thresholds.items()}
+    band = spec.get("abstain_band")
+    if band is not None:
+        ok = (isinstance(band, (list, tuple)) and len(band) == 2
+              and all(isinstance(b, (int, float)) and not isinstance(b, bool) for b in band)
+              and 0 <= band[0] <= band[1] <= 1)
+        if not ok:
+            raise ValueError(f"{role} abstain_band must be [low, high] with 0 <= low <= high <= 1")
+        out["abstain_band"] = [float(band[0]), float(band[1])]
+    for key in ("head", "calibrated_head", "cheap_model"):
+        val = spec.get(key)
+        if val is None or val == "":
+            continue
+        if not isinstance(val, str):
+            raise ValueError(f"{role} {key} must be a string")
+        out[key] = val
+    if "cheap_model" in out and role != "delegation.tier":
+        raise ValueError("cheap_model is only recorded on the delegation.tier role")
+    gate = spec.get("gate_passed")
+    if gate is not None:
+        if not isinstance(gate, bool):
+            raise ValueError(f"{role} gate_passed must be true or false")
+        out["gate_passed"] = gate
+    unknown = set(spec) - {"credential_id", "head", *_CALIBRATION_KEYS}
+    if unknown:
+        raise ValueError(f"{role} has unknown fields: {', '.join(sorted(unknown))}")
+    return out
+
+
+def _clean_decider_roles(db: Session, scope: str, roles: dict) -> dict:
+    if not isinstance(roles, dict):
+        raise ValueError("decider roles must be an object")
+    cleaned: dict = {}
+    for role, spec in roles.items():
+        if role not in DECIDER_JOBS:
+            raise ValueError(f"unknown decider role {role!r}; known: {', '.join(DECIDER_JOBS)}")
+        if spec is None or spec == {}:
+            continue
+        entry = _clean_role_spec(role, spec)
+        cred_id = entry.get("credential_id")
+        if cred_id and cred_id != DECIDER_ROLE_NONE:
+            cred = credential_in_scope(db, cred_id, scope)
+            if cred is None:
+                raise LookupError(cred_id)
+            check_decider_credential(cred, role)
+        if entry:
+            cleaned[role] = entry
+    return cleaned
+
+
+def set_project_decider_roles(db: Session, project_id: str, roles: dict) -> Project:
+    """Replace the project's per-job decider pointers. `{}` clears them (inherit)."""
+    project = db.get(Project, project_id)
+    if project is None:
+        raise LookupError(project_id)
+    project.decider_roles = _clean_decider_roles(db, scope_for(db, project_id), roles)
+    db.commit()
+    db.refresh(project)
+    return project
+
+
+def set_scope_decider_roles(db: Session, scope: str, roles: dict) -> DeploymentConfig:
+    """Replace a scope's (org or platform) per-job decider pointers."""
+    cleaned = _clean_decider_roles(db, scope or "", roles)
+    row = db.get(DeploymentConfig, scope or "")
+    if row is None:
+        row = DeploymentConfig(scope=scope or "")
+        db.add(row)
+    row.decider_roles = cleaned
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def decider_roles_view(db: Session, project_id: str) -> list[dict]:
+    """Every decider job's pointer and what it resolves to, for one project (GRPH-P105 S1).
+
+    Per role: the pointer stored at project, org and platform level (`None` where unset),
+    and the resolution — source, credential, head and whether its gate has passed. A role
+    with no pointer reads `source: "none"` and `head: ""`: it has no decider.
     """
     scope = scope_for(db, project_id)
     project = db.get(Project, project_id)
-    role = _decider_role_spec(project)
-    role_cred_id = (role.get("credential_id") or "") or None
+    org_row = db.get(DeploymentConfig, scope) if scope else None
+    plat_row = db.get(DeploymentConfig, "")
+    out = []
+    for role in DECIDER_JOBS:
+        resolved = resolve_decider(db, project_id, role)
+        out.append({
+            "role": role,
+            "project": (getattr(project, "decider_roles", None) or {}).get(role),
+            "org": (getattr(org_row, "decider_roles", None) or {}).get(role) if scope else None,
+            "platform": (getattr(plat_row, "decider_roles", None) or {}).get(role),
+            "source": resolved.source,
+            "credential_id": resolved.credential_id,
+            "head": resolved.model if resolved.decider is not None else "",
+            "gate_passed": decider_gate_passed(resolved),
+            "calibration": dict(resolved.role_config or {}),
+        })
+    return out
 
-    if role_cred_id == DECIDER_ROLE_NONE:
-        return Resolved(provider_id="", chat=None, source="none")
 
-    if role_cred_id:
-        cred = credential_in_scope(db, role_cred_id, scope)
-        if usable(cred) and provider_registry.serves_decide(cred.kind):
-            return _from_decider_credential(cred, "role", project_id=project_id)
-        return Resolved(provider_id="", chat=None, source="role_unusable",
-                        fell_back_from=role_cred_id)
+def tier_scorers_view(db: Session) -> list[dict]:
+    """Stored tier scorers a `delegation.tier` pointer can name (GRPH-P107 S3): name, the
+    held-out-month AUC and whether its gate passed (`s0.pass`), newest first."""
+    rows = db.scalars(select(TierScorer).order_by(TierScorer.created_at.desc())).all()
+    out = []
+    for r in rows:
+        s0 = r.s0 or {}
+        auc = (s0.get("metrics") or {}).get("auc")
+        out.append({"name": r.name, "job": r.job, "auc": auc,
+                    "gate_passed": bool(s0.get("pass")),
+                    "cheap_model": r.cheap_model or "",
+                    "created_at": r.created_at.isoformat() if r.created_at else None})
+    return out
 
-    pointer = getattr(project, "decider_credential_id", None) if project is not None else None
 
-    cred = credential_in_scope(db, pointer, scope)
-    if usable(cred) and provider_registry.serves_decide(cred.kind):
-        return _from_decider_credential(cred, "project", project_id=project_id)
+# ---- The shared answer store (GRPH-P105 D5) ----------------------------------------------
 
-    # The project asked for something it is not getting.
-    wanted = pointer or ""
-    if wanted:
-        why = ("is unreachable" if cred is not None
-               else "does not resolve in this scope")
-        logger.warning(
-            "project %s asked for decider credential %s, which %s; no decider available",
-            project_id, wanted, why,
-        )
 
-    row = db.get(DeploymentConfig, scope)
-    default = credential_in_scope(db, row.decider_credential_id if row else None, scope)
-    # **An unreachable DEFAULT is still returned** — deliberately asymmetric with the
-    # project credential above. There is nothing below the default but None, so
-    # routing around it would hide a broken default forever; a project credential has
-    # somewhere to fall to, so it falls.
-    if default is not None:
-        return _from_decider_credential(default, "deployment", fell_back_from=wanted,
-                                        project_id=project_id)
+def decider_state_hash(state) -> str:
+    """A stable hash of the exact state a decider was asked about (GRPH-P105 D5)."""
+    blob = state if isinstance(state, str) else json.dumps(state, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
-    # No decider resolved. Return None-like Resolved so the caller can check.
-    return Resolved(provider_id="",
-                    chat=None,
-                    source="dangling" if pointer else "none",
-                    fell_back_from=wanted)
+
+def _answers_to_json(decision) -> dict:
+    return {
+        key: {"value": a.value, "probabilities": a.probabilities, "confidence": a.confidence}
+        for key, a in decision.answers.items()
+    }
+
+
+def stored_decider_answer(db: Session, job: str, head: str, state) -> DeciderAnswer | None:
+    return db.scalars(select(DeciderAnswer).where(
+        DeciderAnswer.job == job, DeciderAnswer.head == (head or ""),
+        DeciderAnswer.state_hash == decider_state_hash(state))).first()
+
+
+def decide_stored(db: Session, resolved: Resolved, job: str, state, questions, *,
+                  abstains=None) -> tuple[DeciderAnswer, bool]:
+    """Ask the resolved decider once per (job, head, state). Returns `(row, reused)`.
+
+    An identical state and head returns the stored row with no decider call; a changed state
+    or head asks again. `abstains(answers_json) -> bool` marks an abstention, which is stored
+    like any answer so it is not re-asked. A decider failure raises and stores nothing.
+    Flushed, not committed: the caller owns the transaction. Two callers racing on the same
+    key both asked; the loser's insert hits the unique key and it reads the winner's row.
+    """
+    if resolved is None or resolved.decider is None:
+        raise ValueError("no decider resolved")
+    head = resolved.model or ""
+    row = stored_decider_answer(db, job, head, state)
+    if row is not None:
+        return row, True
+    decision = resolved.decider.decide(state=state, questions=questions)
+    answers = _answers_to_json(decision)
+    row = DeciderAnswer(
+        job=job, head=head, state_hash=decider_state_hash(state), answer=answers,
+        abstained=bool(abstains(answers)) if abstains else False,
+        calibration=dict(resolved.role_config or {}),
+    )
+    try:
+        with db.begin_nested():
+            db.add(row)
+    except IntegrityError:
+        winner = stored_decider_answer(db, job, head, state)
+        if winner is None:
+            raise
+        return winner, True
+    return row, False
 
 
 def set_project_decider(db: Session, project_id: str, *,
@@ -673,6 +977,7 @@ def set_project_decider(db: Session, project_id: str, *,
                 f"{decider_credential_id} is a {cred.kind} credential, which does not serve "
                 "the decider role. A decider credential must have serves containing 'decide'."
             )
+        check_decider_credential(cred, MEMORY_DECIDE)
         if cred.state == UNPROVEN:
             raise ValueError(
                 f"{decider_credential_id} has never been validated, so it cannot be the "
@@ -707,6 +1012,10 @@ def _provider_params_for(cfg: PlatformConfig, provider_id: str) -> tuple[str, st
 def resolve_chat_for(db: Session, project_id: str, provider_id: str) -> tuple[str, ChatModel]:
     """(provider_id, chat model) for a SPECIFIC provider a thread chose — not the project's
     active one. An unconfigured / stub pick resolves to the offline stub."""
+    if provider_registry.is_local_harness(provider_id):
+        # D7: the assistant is never offered the harness. A thread defaulted from a project
+        # whose chat pointer is a harness runs on the offline stub, which its picker shows.
+        return "stub", providers.build_chat("stub", project_id=project_id)
     provider, base_url, api_key, model = _provider_params_for(get_config(db, project_id), provider_id)
     return provider, providers.build_chat(provider, base_url=base_url, api_key=api_key,
                                           model=model, project_id=project_id)
@@ -1044,6 +1353,8 @@ def _probe_state(kind: str, base_url: str, api_key: str, model: str) -> str:
     endpoint" and "unreachable", because refusing a save over a briefly-down host would break a
     correct edit for a reason that has nothing to do with the edit.
     """
+    if kind == "tier_scorer":
+        return "valid"  # in-process: nothing to ask, nothing to be unreachable
     known = probe.known_models(kind, base_url or "", api_key or "")
     if known is None:
         return UNPROVEN
@@ -1061,14 +1372,53 @@ def _probe_state(kind: str, base_url: str, api_key: str, model: str) -> str:
     return "valid"
 
 
+def check_harness_offered(db: Session, user, model: str) -> None:
+    """Refuse a `local_harness` credential the server does not offer (GRPH-P106 D1, D5).
+
+    Offered means a machine on the server's OWN host reported this harness with its bridge
+    answering `available` (`machines.harness_offer`). A server whose reporting machines are
+    all elsewhere offers none, so a harness credential cannot be created there at all: the
+    box would depend on a laptop that sleeps.
+    """
+    from app.services import machines as machines_svc
+
+    if model not in provider_registry.HARNESS_MODELS:
+        raise ValueError(
+            f"a local_harness credential's model names the harness: one of "
+            f"{', '.join(provider_registry.HARNESS_MODELS)} (got {model!r})")
+    if user is None:
+        raise ValueError("a local harness is offered only to the person whose machine reports it")
+    offer = {h["name"]: h for h in machines_svc.harness_offer(db, user)}
+    got = offer.get(model)
+    if got is None:
+        raise ValueError(
+            f"{provider_registry.HARNESS_MODELS[model]} is not offered: no machine on this "
+            "server's own host reports it (run `gban doctor` on the host)")
+    if not got.get("available"):
+        why = got.get("detail") or got.get("state") or "not available"
+        cmd = f" (run `{got['command']}`)" if got.get("command") else ""
+        raise ValueError(f"{got.get('label') or model} is {got.get('state')}: {why}{cmd}")
+
+
 def create_credential(db: Session, scope: str, *, kind: str, label: str = "",
-                      base_url: str = "", api_key: str = "", model: str = "") -> Credential:
+                      base_url: str = "", api_key: str = "", model: str = "",
+                      user=None) -> Credential:
     """Add a credential to a scope, probing once to decide its state.
 
     A row per credential, so adding a second key for a provider that already has one is an
     ordinary insert rather than a collision anybody has to resolve (D-a).
+
+    A `local_harness` credential is created only when this server offers that harness to
+    `user` (`check_harness_offered`); its base_url defaults to the bridge via
+    `host.docker.internal`, and its key is the bridge token.
     """
     from secrets import token_urlsafe as _tok
+
+    if provider_registry.is_local_harness(kind):
+        check_harness_offered(db, user, model)
+        from app.providers import local_harness
+
+        base_url = base_url or local_harness.DEFAULT_BASE_URL
 
     state = _probe_state(kind, base_url, api_key, model)
     cred = Credential(
@@ -1096,6 +1446,14 @@ def update_credential(db: Session, credential_id: str, scope: str, **fields) -> 
     cred = credential_in_scope(db, credential_id, scope)
     if cred is None:
         raise LookupError(credential_id)
+    # A harness credential is created only through the offer gate; an edit cannot route
+    # around it by changing kind or naming another harness.
+    new_kind = fields.get("kind") or cred.kind
+    if provider_registry.is_local_harness(new_kind) or provider_registry.is_local_harness(cred.kind):
+        if new_kind != cred.kind:
+            raise ValueError("a local harness credential cannot change kind; create a new one")
+        if fields.get("model") and fields["model"] != cred.model:
+            raise ValueError("a local harness credential names one harness; create a new one")
     for key in ("kind", "label", "base_url", "model"):
         if key in fields and fields[key] is not None:
             setattr(cred, key, fields[key])
@@ -1149,6 +1507,22 @@ def delete_credential(db: Session, credential_id: str, scope: str) -> None:
         raise CredentialInUse(projects, roles)
     db.delete(cred)
     db.commit()
+
+
+def scope_default_credential(db: Session, scope: str) -> dict | None:
+    """The scope's default chat credential, reduced to what a model picker shows (GRPH-2119).
+
+    The New project wizard and Quick start run before a project exists, so they cannot read
+    `list_credentials` through one. This is the same row `resolve_chat` falls back to for a
+    project with no pointer of its own — including an unreachable one, which resolution still
+    returns, so the picker must not hide it either. The api_key is never part of it.
+    """
+    row = db.get(DeploymentConfig, scope or "")
+    cred = credential_in_scope(db, row.default_credential_id if row else None, scope or "")
+    if cred is None:
+        return None
+    return {"id": cred.id, "kind": cred.kind, "label": cred.label or "",
+            "model": cred.model or "", "state": cred.state}
 
 
 def set_scope_defaults(db: Session, scope: str, *, default_credential_id: str | None = ...,
@@ -1225,6 +1599,7 @@ def set_scope_defaults(db: Session, scope: str, *, default_credential_id: str | 
                     "serve the decider role. A decider credential must have serves containing "
                     "'decide'."
                 )
+            check_decider_credential(cred, MEMORY_DECIDE)
             if cred.state == UNPROVEN:
                 raise ValueError(
                     f"{decider_credential_id} has never been validated, so it cannot be the "

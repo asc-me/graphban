@@ -92,6 +92,39 @@ def test_log_without_failed_lines_is_not_silent(monkeypatch):
     assert "no pytest FAILED lines" in failed_test_summary(Path("."), "gb/x")
 
 
+# GRPH-1968: the SQLite job's tail when its own `timeout-minutes` killed it at pytest 99%.
+TIMEOUT_LOG = (
+    "2026-11-30T13:24:01.0000000Z ........................................ [ 99%]\n"
+    "2026-11-30T13:24:02.0000000Z ##[error]The job running on runner ubuntu-srv-3 has exceeded "
+    "the maximum execution time of 15 minutes.\n"
+    "2026-11-30T13:24:02.0000000Z ##[error]The operation was canceled.\n"
+    "2026-11-30T13:24:03.0000000Z Terminate orphan process: pid (4242) (python)\n"
+)
+
+
+def test_a_job_killed_by_its_timeout_is_named_a_timeout(monkeypatch):
+    """Sabotage: drop the `job_killed` branch in `failed_test_summary` and this reads "no
+    pytest FAILED lines found" again — the bounce reason GRPH-1968 was filed about."""
+    _forge(monkeypatch, TIMEOUT_LOG)
+    out = failed_test_summary(Path("."), "gb/x")
+    assert "fleet: timed out" in out and "15-minute timeout-minutes" in out
+    assert "no pytest FAILED lines" not in out
+
+
+def test_a_cancel_without_the_bound_still_is_not_read_as_a_test_failure(monkeypatch):
+    _forge(monkeypatch, "2026-11-30T13:24:02.0000000Z ##[error]The operation was canceled.\n")
+    out = failed_test_summary(Path("."), "gb/x")
+    assert "fleet: cancelled before pytest finished" in out
+    assert "no pytest FAILED lines" not in out
+
+
+def test_failed_lines_win_over_a_cancel(monkeypatch):
+    """A job that failed tests AND was then cancelled names the tests: they are the cause."""
+    _forge(monkeypatch, LOG + TIMEOUT_LOG)
+    out = failed_test_summary(Path("."), "gb/x")
+    assert "tests/x.py::t1" in out and "timed out" not in out
+
+
 def test_summary_is_capped(monkeypatch):
     log = "".join(f"FAILED tests/a.py::t{i} - {'x' * 400}\n" for i in range(30))
     _forge(monkeypatch, log)

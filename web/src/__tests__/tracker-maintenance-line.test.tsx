@@ -122,11 +122,15 @@ describe("the unscoped list", () => {
     renderTracker();
     const trigger = await screen.findByTestId("unscoped-count");
     await waitFor(() => expect(trigger).toHaveTextContent("2 unscoped"));
+    expect(trigger).toHaveAttribute(
+      "aria-label",
+      "2 unscoped fixes: open fixes with no PRD and no line. Opens a list.",
+    );
     expect(trigger.className).toContain("text-[#e0b34a]");
     await user.click(trigger);
     const pop = screen.getByRole("dialog", { name: "Unscoped fixes" });
     expect(within(pop).getByText("2 unscoped")).toBeInTheDocument();
-    expect(within(pop).getByText("Fixes with no PRD and no line. They are not in the Maintenance filter.")).toBeInTheDocument();
+    expect(within(pop).getByText("Open fixes with no PRD and no line. They are not in the Maintenance filter.")).toBeInTheDocument();
     expect(within(pop).getByTestId("unscoped-row-AL-5")).toHaveTextContent("Webhook retries ignore the cap");
     expect(within(pop).getByTestId("unscoped-row-AL-6")).toHaveTextContent("Search index skips archived");
     expect(within(pop).getAllByRole("button", { name: "Put on the maintenance line" })).toHaveLength(2);

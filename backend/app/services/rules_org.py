@@ -336,7 +336,10 @@ def drift(db: Session, user, org_id: str, profile_id: str) -> dict:
                          "detail": "the loaded library cannot enforce this rule"})
             continue
         want_on = pin.get("state", "on") == "on"
-        want_params = {**rule_toggles.LIBRARY[rid].default_params, **pin.get("params", {})}
+        # GRPH-2087: the same platform default `resolve()` reads, so a repo-path rule whose
+        # template names Graphban's own paths is measured against the blanked default.
+        want_params = {**rule_toggles._default_params(rule_toggles.LIBRARY[rid]),
+                       **pin.get("params", {})}
         for pid in project_ids:
             r = rule_toggles.resolve(db, rid, pid)
             on, params = r["on"]["value"], r["params"]["value"]

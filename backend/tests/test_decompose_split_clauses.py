@@ -1,0 +1,162 @@
+"""A split section's clauses go to the piece they are about, and its bodies stay whole.
+
+GRPH-2121, found decomposing GRPH-P110 (dry run, 2026-12-02). Its "Failure modes"
+section split into "Env file present but the database volume gone" and a remainder, and
+that piece was given "Docker missing: exits non-zero before any download" and "A second
+run changes no secret and keeps data" — neither is about a lost database volume. Its
+"Install command" pieces lost the bold lead they were cut on, leaving bodies such as
+"(owner, 2026-12-02): stop and explain.", and the numbered steps between pieces.
+"""
+import re
+
+from app.services import prds as prd_svc
+
+# GRPH-P110 v1.0 (body_hash c00e78b77fbf7d3d), verbatim.
+_P110_BODY = """\
+## Problem
+
+Installing Graphban on your own computer today takes several separate tools and steps. You get the repo or the release tarball, run `start.sh` (Docker Compose), install `gban`, then run `gban setup`, `gban harness install` and `gban harness serve`. Each step has its own failure, and the order matters.
+
+The 2026-12-02 owner walk of the New project wizard showed the cost. The wizard's Model step offered no local harness, because nothing had installed the bridge or reported it to the server (GRPH-2120). A user who installed Graphban, and has Claude Code on the same laptop, saw a product that looked as if it had no local harness feature.
+
+## Goals
+
+- A person installs `gban` (brew tap or `uv tool install`) and runs **one** command that leaves a running local Graphban server, signed-in tooling, and the local harness bridge installed, served and reported. The wizard's Model step then offers the harness with no further command.
+- The installed server is the same shape the release packer and the box updater already use, so Settings → This box → Updates keeps working on it.
+- The install never runs on default secrets.
+- Running the command again is safe. It repairs or reports; it never duplicates or wipes data.
+- `gban` can show the status of, stop, and uninstall what it installed.
+
+## Non-goals
+
+- Installing Docker. Docker is a prerequisite: `gban` detects it and stops with a clear message and a link when it is missing or not running.
+- Remote installs. The command installs only on the computer it runs on. ubuntu-srv-style remote boxes stay as they are today.
+- Changing P106 decision D1: a harness is offered only on the server's own host. This PRD makes that host the same computer by construction; it does not let a remote server use a laptop's harness.
+- Hosted / cloud deployments.
+
+## Install command
+
+The command is `gban server install` (owner, 2026-12-02), with `gban server status / start / stop / uninstall` alongside it. It:
+1. Checks for Docker and Compose, and that the chosen web and API ports are free. Stops with the reason if not.
+2. Downloads the release asset `graphban-<version>.tar.gz` for the latest published product version, or a `--version` given, and verifies its published checksum before unpacking. It never installs from a git clone.
+3. Unpacks into a `gban`-owned directory, laid out as the box updater expects.
+4. Generates the deployment secrets: JWT secret, `SECRET_ENCRYPTION_KEY`, Postgres password. They are written to that directory's env file with owner-only permissions and are never printed.
+   - **The env file is never rewritten once it exists** (owner, 2026-12-02). On a re-run, `gban` only adds a generated secret that is missing, and leaves every other line, including the person's own edits, exactly as it is.
+   - `gban` passes the env file to Docker Compose itself (`--env-file`). The person never has to source it.
+5. **Binds to this computer only** (owner, 2026-12-02). The web and API ports are published on `127.0.0.1`. `--lan` opts in to listening on all interfaces, and the summary says the server is then reachable from the local network. The harness bridge keeps its own bind rules (loopback plus the Docker gateway, as today).
+6. Starts the stack and waits for `/health`.
+7. **First account: opens the sign-up page** (owner, 2026-12-02). `gban` does not create an account in the terminal. It opens the web URL in the browser, and the person signs up there, which includes the P109 license and product-updates checkboxes. `gban` then waits for the browser pairing approval (the existing `gban` CLI pairing flow), so it holds a credential for that account.
+8. Runs the existing `gban setup` against the new server as that account, so this machine's MCP config and keys point at it.
+9. Runs the harness setup step below.
+10. Prints the web URL and a summary: version, data directory, bind address, and the state of each harness.
+
+A person who runs `gban` over SSH installs on the machine they are SSH'd into. Remote installs are a non-goal; the command never reaches another computer.
+
+## Harness setup step
+
+Part of the install, not a separate command the user must remember (owner, 2026-12-02: "the harness serve command should be rolled into that setup step so that if gban installs it also automatically serves the harness").
+- For each supported harness CLI found signed in on this computer (Claude Code, Grok), it mints the bridge token, installs the user-level bridge service (launchd on macOS, systemd user unit on Linux, as `gban harness install` does today), starts it, and confirms `health`.
+- It sends this machine's report to the new server immediately, with the bridge token (GRPH-2084), so the server's `/machines/harnesses` offers the harness before the user opens the wizard.
+- No harness CLI found: the install still succeeds, and the summary says "No locally installed harness detected" with how to add one later. This is the same wording as the wizard row (GRPH-2120).
+- A harness CLI that is installed but not signed in is listed in the summary with the command that fixes it. It is not an install failure.
+- The plain `gban setup` path, against any server and not only one `gban` installed, also installs and serves the harness bridge when the server is on this computer, so the two paths do not drift.
+
+## Lifecycle
+
+- `gban server status`: stack containers, health, version, data directory, bridge service state.
+- `gban server stop` / `start`.
+- `gban server uninstall`: stops and removes the stack and the bridge service. It keeps the data volume unless `--delete-data` is given, and it asks first for that.
+- Upgrades go through the existing box updater (Settings → This box → Updates). `gban server install` on an existing install reports the version and does not upgrade or reset it.
+
+## start.sh
+
+`start.sh` stays for people who clone the repo. It is not removed by this PRD.
+
+## Failure modes
+
+- Docker missing or stopped: stop before downloading anything, with the reason.
+- Port taken: name the port and what holds it, and accept `--web-port` / `--api-port`.
+- Checksum mismatch or download failure: stop, delete the partial download, install nothing.
+- The stack does not become healthy within the timeout: leave it in place, print `gban server status` and the compose log command, and exit non-zero. Never report success.
+- **Sign-up and pairing wait: 15 minutes** (owner, 2026-12-02). If the person closes the browser, never signs up, or the pairing approval does not arrive within 15 minutes, the server stays installed and running; `gban` exits non-zero with "server is up, this machine is not set up yet; re-run `gban server install` to continue", and a re-run resumes at the sign-up step.
+- The harness step fails (bridge will not bind, report refused): the server install still counts as done, and the summary says exactly which harness step failed and the command to retry. The harness choice must not look available when it is not.
+- **What counts as an existing install:** the `gban`-owned directory with its env file. On a re-run:
+  - Containers stopped or missing: start them (repair).
+  - **Env file present but the database volume gone** (owner, 2026-12-02): stop and explain. Exit non-zero, say the data is gone, and point to `gban server uninstall` then `gban server install` for a fresh start. It never silently creates an empty database over a lost one.
+  - Otherwise: no new secrets, the env file is not rewritten (only a missing generated secret is added), no data change, no upgrade. It resumes any unfinished step (sign-up, setup, harness) and repairs a missing bridge service or report.
+
+## Acceptance
+
+Build items carry only pre-merge clauses; the real run on a laptop is a separate walk item.
+- `gban server install` with Docker, the release download, the browser pairing and the harness probes faked: the stack is started with the generated env file, `/health` is awaited, the sign-up URL is opened, `gban setup` runs with the paired credential, and the bridge service is installed and reported for each signed-in harness (CLI test).
+- The compose invocation publishes the web and API ports on `127.0.0.1` by default and on all interfaces only with `--lan` (test).
+- The generated env file has owner-only permissions, contains no default secret value, and no secret appears in stdout or stderr (test captures output).
+- A re-run with an edited env file leaves the file byte-identical, except for adding a generated secret that was missing (test).
+- A checksum mismatch installs nothing (test).
+- Docker missing: exits non-zero before any download (test).
+- A second run changes no secret and keeps data (test).
+- `gban server uninstall` keeps the data volume by default and removes it only with `--delete-data` after confirmation (test).
+- With no harness CLI present, the install succeeds and prints "No locally installed harness detected" (test).
+- Walk item (not build acceptance): one real `gban server install` on a clean laptop account reaches the New project wizard with the signed-in harness offered.
+"""
+
+_INSTALL = "Install command"
+_FAILURES = "Failure modes"
+_VOLUME_GONE = "Env file present but the database volume gone"
+_EXISTING = "What counts as an existing install"
+
+
+def _dry(client, auth, monkeypatch):
+    # No embedder in the test: the semantic touchpoint tier proposes nothing.
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = client.post("/api/prds", json={"title": "P110", "body": _P110_BODY},
+                      headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return {p["section"]: p for p in dry["proposals"]}
+
+
+def _starting(clauses, prefix):
+    return [c for c in clauses if c.startswith(prefix)]
+
+
+def test_p110_failure_modes_clauses_go_to_the_piece_they_are_about(client, auth, monkeypatch):
+    """Neither the Docker clause nor the second-run clause is about a lost volume.
+
+    Each clause sits in exactly one piece or the remainder, and a clause on a piece is
+    never also listed in `unplaced_clauses`.
+    """
+    fm = _dry(client, auth, monkeypatch)[_FAILURES]
+    subs = {s["heading"]: s for s in fm["sub_items"]}
+    assert fm["sub_items"], fm["split_refused"]
+    for heading, sub in subs.items():
+        if heading == _VOLUME_GONE:
+            assert not _starting(sub["clauses"], "Docker missing"), sub["clauses"]
+            assert not _starting(sub["clauses"], "A second run"), sub["clauses"]
+    # The unheaded bullets state the Docker and checksum behaviour, so those clauses are
+    # the remainder's; the re-run bullet sits under "What counts as an existing install".
+    rem = next(s for s in fm["sub_items"] if s.get("remainder"))
+    assert len(_starting(rem["clauses"], "Docker missing")) == 1
+    assert len(_starting(rem["clauses"], "A checksum mismatch")) == 1
+    assert len(_starting(subs[_EXISTING]["clauses"], "A second run")) == 1
+    offered = [c for s in fm["sub_items"] for c in s["clauses"]]
+    assert len(offered) == len(set(offered)), "a clause sits on two pieces"
+    assert sorted(offered) == sorted(fm["acceptance"])
+    on_pieces = {c for s in fm["sub_items"] if not s.get("remainder") for c in s["clauses"]}
+    assert not on_pieces & set(fm["unplaced_clauses"] or []), \
+        "a clause is both placed and unplaced"
+
+
+def test_p110_install_command_pieces_keep_their_lead_and_every_step(client, auth, monkeypatch):
+    """Each piece's body has its bold lead verbatim; no numbered step is lost from all."""
+    ic = _dry(client, auth, monkeypatch)[_INSTALL]
+    assert ic["sub_items"], ic["split_refused"]
+    pieces = [s for s in ic["sub_items"] if not s.get("remainder")]
+    assert pieces
+    for sub in pieces:
+        assert f"**{sub['heading']}**" in sub["description"], sub["heading"]
+    section_steps = re.findall(r"(?m)^\s*(\d+)\.\s", ic["description"])
+    assert section_steps == [str(n) for n in range(1, 11)]
+    for n in section_steps:
+        step = re.compile(rf"(?m)^\s*{n}\.\s")
+        assert any(step.search(s["description"]) for s in ic["sub_items"]), f"step {n} lost"
+

@@ -20,6 +20,8 @@ from app.security import authz
 from app.security.deps import get_current_user, get_user_or_agent_key
 from app.services import code_graph
 from app.services import custom_rules
+from app.services import import_runs
+from app.services import import_rescan
 from app.services import collision
 from app.services import events as events_svc
 from app.services import gitops as gitops_svc
@@ -274,6 +276,26 @@ def create_custom_rule(project_id: str, body: CustomRuleWrite, db: Session = Dep
 
 
 # ---- rule proposals (GRPH-1775 / P91 D2) -------------------------------------------------
+class CustomRuleRemoveOut(BaseModel):
+    rule_id: str
+    project_id: str
+    removed: bool
+    state: str
+    reason: str
+    org_rule_holds: bool
+
+
+@router.post("/projects/{project_id}/rules/custom/{rule_id}/remove",
+             response_model=CustomRuleRemoveOut)
+def remove_custom_rule(project_id: str, rule_id: str, body: RulePromote,
+                       db: Session = Depends(get_db), principal=Depends(get_user_or_agent_key)):
+    """A project owner/admin removes a custom rule (observing or active) with a reason
+    (GRPH-1939 / P91 D3, D5). It stops being evaluated; its would-have rows and history stay.
+    Either credential reaches here only so an agent key is refused by name
+    (`rules.person_adopts`), not by a bare 401."""
+    return _adoption(custom_rules.remove, db, principal, project_id, rule_id, body.reason)
+
+
 @router.get("/projects/{project_id}/rules/proposals", response_model=list[RuleProposalOut])
 def list_rule_proposals(project_id: str, status: str | None = None,
                         db: Session = Depends(get_db), user: User = Depends(get_current_user)):
@@ -335,6 +357,84 @@ def adopt_rule_proposals(project_id: str, body: RuleProposalAdopt, db: Session =
     `rules.person_adopts`; a `loosens` proposal is refused in a batch."""
     rows = _adoption(rule_proposals.adopt, db, principal, project_id, body.proposal_ids,
                      body.reason)
+    return [dict(rule_proposals.view(r), decided_by=r.decided_by,
+                 decided_reason=r.decided_reason) for r in rows]
+
+
+class ImportRunWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    commit: str
+    sources_read: list = []
+    sources_unread: list = []
+    findings: list[dict] = []
+    #: Structured sources (path -> text at `commit`), read by the server's parsers.
+    files: dict[str, str] = {}
+    branch: str | None = None
+
+
+class ImportScanWrite(BaseModel):
+    """`gban rules import`: the structured sources as the CLI read them at `commit`."""
+    model_config = ConfigDict(extra="forbid")
+    commit: str
+    files: dict[str, str] = Field(default_factory=dict)
+    branch: str | None = None
+    sources_unread: list = []
+
+
+class ImportAdopt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    finding_ids: list[int]
+    reason: str
+
+
+@router.get("/projects/{project_id}/rules/import-runs")
+def list_import_runs(project_id: str, db: Session = Depends(get_db),
+                     user: User = Depends(get_current_user)):
+    authz.require_readable(db, user.id, project_id)
+    return import_runs.list_runs(db, project_id)
+
+
+@router.post("/projects/{project_id}/rules/import-runs", status_code=201)
+def create_import_run(project_id: str, body: ImportRunWrite, db: Session = Depends(get_db),
+                      user: User = Depends(get_current_user)):
+    """Record an import run and file its findings; its proposals carry `import:<id>`."""
+    try:
+        run = import_runs.create_run(db, user, project_id, **body.model_dump())
+    except NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except AppError as e:
+        raise HTTPException(422, str(e) + (f" — {e.hint}" if e.hint else "")) from e
+    return import_runs.report(db, project_id, run.id)
+
+
+@router.post("/projects/{project_id}/rules/import-runs/scan", status_code=201)
+def scan_import_run(project_id: str, body: ImportScanWrite, db: Session = Depends(get_db),
+                    user: User = Depends(get_current_user)):
+    """Run the structured parsers over the files the CLI read and record one run. On a project
+    with adopted rules it files only differences, plus source-gone / source-moved notices
+    (GRPH-1953 / P92 D5)."""
+    try:
+        run_id = import_rescan.scan(db, user, project_id, **body.model_dump())
+    except NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except AppError as e:
+        raise HTTPException(422, str(e) + (f" — {e.hint}" if e.hint else "")) from e
+    return import_runs.report(db, project_id, run_id)
+
+
+@router.get("/projects/{project_id}/rules/import-runs/{run_id}")
+def get_import_run(project_id: str, run_id: int, db: Session = Depends(get_db),
+                   user: User = Depends(get_current_user)):
+    authz.require_readable(db, user.id, project_id)
+    return _adoption(import_runs.report, db, project_id, run_id)
+
+
+@router.post("/projects/{project_id}/rules/import-runs/{run_id}/adopt")
+def adopt_import_run(project_id: str, run_id: int, body: ImportAdopt,
+                     db: Session = Depends(get_db), principal=Depends(get_user_or_agent_key)):
+    """A person adopts the ticked findings as one batch under one reason."""
+    rows = _adoption(import_runs.adopt_batch, db, principal, project_id, run_id,
+                     body.finding_ids, body.reason)
     return [dict(rule_proposals.view(r), decided_by=r.decided_by,
                  decided_reason=r.decided_reason) for r in rows]
 

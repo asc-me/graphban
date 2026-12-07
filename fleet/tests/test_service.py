@@ -1097,3 +1097,270 @@ def test_last_run_reads_a_newest_record_longer_than_the_window(tmp_path, monkeyp
                        "resolutions": ["x" * 1000] * 200})
     (tmp_path / "logs" / "d.log").write_text('{"reason": "idle"}\n' + big + "\n")
     assert service.last_run("d") == ("unready", 2, "")
+
+
+def test_last_notice_status_lines(monkeypatch, tmp_path):
+    """GRPH-1916: drained prints its time; a held stall prints items and reasons."""
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    assert service.last_notice("d") is None
+    assert service.notice_lines(None) == []
+    service.record_notice("d", {"prd": "P", "outcome": "drained", "open": [],
+                                "sent_at": "2026-11-24T10:00:00+00:00"})
+    got = service.last_notice("d")
+    assert service.notice_lines(got) == ["  last notice: drained, sent 2026-11-24T10:00:00+00:00"]
+    service.record_notice("d", {"prd": "P", "outcome": "stalled", "sent_at": "T",
+                                "open": [{"item": "GRPH-1", "reason": "held"}]})
+    lines = service.notice_lines(service.last_notice("d"))
+    assert lines[0] == "  last notice: stalled (held), sent T"
+    assert lines[1] == "    GRPH-1: held"
+    assert not any("silent" in line for line in lines)
+
+
+def _status_reading_notice(monkeypatch, **fields):
+    """`service status --name d` over a fake host, with the real `last_notice` behind it."""
+    monkeypatch.setattr(service, "host", lambda: service.Host("launchd"))
+    monkeypatch.setattr(service, "installed_names", lambda kind="": ["d"])
+
+    def fake(name, kind=""):
+        return service.Status(name=name, kind="launchd", installed=True,
+                              unit_path=service.unit_path_for(name, "launchd"),
+                              path_env="/usr/bin", notice=service.last_notice(name), **fields)
+
+    monkeypatch.setattr(service, "status", fake)
+
+
+def test_service_status_prints_the_recorded_drained_notice(monkeypatch, tmp_path, capsys):
+    """GRPH-1916. Sabotage: drop the `notice_lines` loop in `cli._service_status`."""
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    service.record_notice("d", {"prd": "P", "outcome": "drained", "open": [],
+                                "sent_at": "2026-11-24T10:00:00+00:00"})
+    _status_reading_notice(monkeypatch, running=False, last_exit=0, run_reason="idle")
+    assert main(["service", "status", "--name", "d"]) == 0
+    out = capsys.readouterr().out
+    assert "last notice: drained, sent 2026-11-24T10:00:00+00:00" in out
+
+
+def test_service_status_prints_a_held_stall_with_its_items(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    service.record_notice("d", {"prd": "P", "outcome": "stalled", "sent_at": "T",
+                                "open": [{"item": "GRPH-1", "reason": "blocker: x"}]})
+    _status_reading_notice(monkeypatch, running=False, last_exit=0, run_reason="idle")
+    main(["service", "status", "--name", "d"])
+    out = capsys.readouterr().out
+    assert "last notice: stalled (held), sent T" in out
+    assert "    GRPH-1: blocker: x" in out
+
+
+def test_a_loop_silent_service_keeps_its_wording(monkeypatch, tmp_path, capsys):
+    """The `loop_silent` stall is not a drain stall: no "(held)", no notice line."""
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    _status_reading_notice(monkeypatch, running=True, stalled=True, log_state="stalled")
+    main(["service", "status", "--name", "d"])
+    out = capsys.readouterr().out
+    assert "d: stalled (launchd" in out
+    assert "(held)" not in out and "last notice" not in out
+
+
+def test_real_status_reads_the_recorded_notice(tmp_path: Path, monkeypatch, capsys):
+    """GRPH-1916. The real `service.status`, not a fake, carries the last notice.
+
+    Sabotage: pass `notice=None` at the end of `service.status`. `state.notice` is
+    None and `service status` prints no notice line.
+    """
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    label = service.label_for(name)
+    monkeypatch.setattr(service, "_run", _launchctl_list(f"-\t0\t{label}"))
+    service.record_notice(name, {"prd": "P", "outcome": "drained", "open": [],
+                                 "sent_at": "2026-11-24T10:00:00+00:00"})
+    state = service.status(name, kind="launchd")
+    assert state.notice and state.notice["outcome"] == "drained"
+    main(["service", "status", "--name", name])
+    out = capsys.readouterr().out
+    assert "last notice: drained, sent 2026-11-24T10:00:00+00:00" in out
+
+
+# --- a borrowed credential (GRPH-2293) -----------------------------------------------
+
+
+def _lender(name: str = "drain") -> Path:
+    """An installed service's key file, the one `--credential` borrows."""
+    env = service.env_path_for(name)
+    env.parent.mkdir(parents=True, exist_ok=True)
+    env.write_text(f"{service.API_KEY_ENV}={KEY}\n")
+    return env
+
+
+def _quiet_install(monkeypatch, kind: str, name: str):
+    monkeypatch.setattr(service, "_launchd_gui_domain", lambda: "gui/501")
+    monkeypatch.setattr(service, "SETTLE", 0)
+    monkeypatch.setattr(service, "HEALTH_POLL", 0)
+    monkeypatch.setattr(service, "HEALTH_WINDOW", 0)
+    monkeypatch.setattr(service, "linger", lambda: True)
+    fake, calls, _loaded = _supervisor_that_loads(kind, name)
+    monkeypatch.setattr(service, "_run", fake)
+    return calls
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_a_borrowed_credential_is_loaded_and_never_copied(git_repo: Path, monkeypatch,
+                                                          capsys, kind):
+    """`--credential drain` writes no GRPH-P1.env and the unit loads drain.env.
+
+    Sabotage: in `make_plan`, use `env_path_for(name)` whatever `credential` says. The
+    unit then loads GRPH-P1.env, install writes it, and this test fails on both.
+    """
+    lender = _lender()
+    monkeypatch.delenv(service.API_KEY_ENV, raising=False)
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    _quiet_install(monkeypatch, kind, "GRPH-P1")
+    code = main(["service", "install", "--name", "GRPH-P1", "--credential", "drain",
+                 "--", *_args(git_repo)])
+    out = capsys.readouterr()
+    assert code == 0, out.err + out.out
+    assert not service.env_path_for("GRPH-P1").exists(), "a second copy of the key was written"
+    assert lender.read_text() == f"{service.API_KEY_ENV}={KEY}\n", "the lender's file changed"
+    unit = service.unit_path_for("GRPH-P1", kind)
+    text = service._unit_text(unit.read_bytes())
+    assert str(lender) in text or kind == "schtasks"
+    assert str(service.env_path_for("GRPH-P1")) not in text
+    if kind == "schtasks":
+        runner = service.runner_path_for("GRPH-P1").read_text(encoding="utf-8")
+        assert str(lender) in runner
+        assert str(service.env_path_for("GRPH-P1")) not in runner
+    assert KEY not in text
+    assert service.borrowed_credential("GRPH-P1", kind) == "drain"
+    assert "borrowed from drain" in out.out
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_uninstalling_a_borrower_leaves_the_lenders_key(git_repo: Path, monkeypatch, kind):
+    """Uninstalling a PRD drain must not break the line drain.
+
+    Sabotage: in `uninstall`, list `env_path_for(name)` and the borrowed file regardless.
+    drain.env goes, and this test fails.
+    """
+    lender = _lender()
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    _quiet_install(monkeypatch, kind, "GRPH-P1")
+    plan = _plan(git_repo, name="GRPH-P1", kind=kind, credential="drain")
+    service.install(plan, "")
+    unit = service.unit_path_for("GRPH-P1", kind)
+    assert unit.exists()
+    # Even a stray GRPH-P1.env this unit never wrote is not its to delete.
+    stray = service.env_path_for("GRPH-P1")
+    stray.write_text("GBFLEET_API_KEY=someone-elses\n")
+    removed = service.uninstall("GRPH-P1", kind=kind)
+    assert str(unit) in removed
+    assert not unit.exists()
+    assert lender.exists(), "uninstalling the borrower deleted the lender's key"
+    assert stray.exists()
+    assert str(lender) not in removed
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_uninstalling_a_unit_that_wrote_its_own_key_still_deletes_it(git_repo: Path,
+                                                                     monkeypatch, kind):
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    _quiet_install(monkeypatch, kind, "drain")
+    plan = _plan(git_repo, name="drain", kind=kind)
+    service.install(plan, KEY)
+    own = service.env_path_for("drain")
+    assert own.exists()
+    assert service.borrowed_credential("drain", kind) == ""
+    removed = service.uninstall("drain", kind=kind)
+    assert str(own) in removed and not own.exists()
+
+
+def test_a_credential_with_no_env_file_is_refused_and_writes_nothing(git_repo: Path,
+                                                                     monkeypatch, capsys):
+    monkeypatch.setattr(service, "host", lambda: service.Host("systemd"))
+    missing = service.env_path_for("nosuch")
+    code = main(["service", "install", "--name", "GRPH-P1", "--credential", "nosuch",
+                 "--", *_args(git_repo)])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert str(missing) in err
+    assert not service.unit_path_for("GRPH-P1", "systemd").exists()
+    assert not service.env_path_for("GRPH-P1").exists()
+
+
+def test_a_credential_that_is_a_path_is_refused(git_repo: Path):
+    with pytest.raises(Refused, match="not a path"):
+        _plan(git_repo, name="GRPH-P1", kind="systemd", credential="../drain")
+
+
+def test_no_key_and_no_credential_names_credential_as_the_fix(git_repo: Path):
+    plan = _plan(git_repo, name="GRPH-P1", kind="systemd")
+    with pytest.raises(Refused, match="--credential"):
+        service.install(plan, "")
+    assert not plan.unit_path.exists()
+    assert not plan.env_path.exists()
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_status_names_the_credential_file_and_never_the_key(git_repo: Path, monkeypatch,
+                                                            capsys, kind):
+    lender = _lender()
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    _quiet_install(monkeypatch, kind, "GRPH-P1")
+    service.install(_plan(git_repo, name="GRPH-P1", kind=kind, credential="drain"), "")
+    state = service.status("GRPH-P1", kind=kind)
+    assert state.env_path == lender and state.credential == "drain"
+    capsys.readouterr()
+    main(["service", "status", "--name", "GRPH-P1"])
+    out = capsys.readouterr().out
+    assert f"key:    {lender} (borrowed from drain)" in out
+    assert KEY not in out
+
+
+def test_reload_rewrites_the_key_file_from_the_current_key(tmp_path: Path, monkeypatch, capsys):
+    """GRPH-2297 D2. A reload with a key in the environment rewrites `<name>.env` (0600).
+
+    Sabotage: drop `refresh_env` from `_reload_named_service` and the file is never written.
+    """
+    name = "p91"
+    kind = "systemd"
+    unit = _unit_on_disk(tmp_path, monkeypatch, name, kind)
+    original = unit.read_bytes()
+    monkeypatch.setattr(service, "SETTLE", 0)
+    monkeypatch.setattr(service, "HEALTH_POLL", 0)
+    monkeypatch.setattr(service, "HEALTH_WINDOW", 0)
+    fake, _calls, _loaded = _supervisor_that_loads(kind, name)
+    monkeypatch.setattr(service, "_run", fake)
+    monkeypatch.setenv("GBFLEET_API_KEY", "fresh-key-value")
+    assert main(["service", "install", "--name", name]) == 0
+    capsys.readouterr()
+    env = service.env_path_for(name)
+    assert env.read_text() == "GBFLEET_API_KEY=fresh-key-value\n"
+    if os.name != "nt":
+        assert (env.stat().st_mode & 0o777) == 0o600
+    assert unit.read_bytes() == original
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_install_uninstall_install_writes_the_key_file_with_no_person_step(
+        git_repo: Path, monkeypatch, capsys, kind):
+    """GRPH-2297 D2. What `gban fleet service install --name <new> -- …` runs: the key is in
+    the environment (gban put it there), `<new>.env` is written 0600 holding it, and an
+    uninstall (which deletes the file) followed by the same install writes it again.
+
+    Sabotage: skip `write_env` in `install` and the first assertion on the file fails.
+    """
+    name = "GRPH-PNEW"
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    _quiet_install(monkeypatch, kind, name)
+    monkeypatch.setenv(service.API_KEY_ENV, KEY)
+    env = service.env_path_for(name)
+    argv = ["service", "install", "--name", name, "--", *_args(git_repo)]
+    for attempt in ("install", "reinstall"):
+        code = main(argv)
+        out = capsys.readouterr()
+        assert code == 0, f"{attempt}: {out.err}{out.out}"
+        assert env.read_text() == f"{service.API_KEY_ENV}={KEY}\n", attempt
+        if os.name != "nt" and kind != "schtasks":
+            assert (env.stat().st_mode & 0o777) == 0o600, attempt
+        assert KEY not in out.out + out.err
+        assert main(["service", "uninstall", "--name", name]) == 0
+        capsys.readouterr()
+        assert not env.exists(), "uninstall left the key file behind"

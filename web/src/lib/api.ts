@@ -1,5 +1,5 @@
-import type { HarnessRecommendations, HarnessReport, ShardClass } from "@/lib/types";
-import type { Machine, InstancePosture, Credential, CredentialIn, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ShellCounts } from "@/lib/types";
+import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight } from "@/lib/types";
+import type { Machine, HarnessOffer, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
  * localStorage so a reload can silently re-auth. On a 401 the client attempts one
@@ -139,6 +139,18 @@ import type {
   ProfilePatch,
   HandleCheck,
 } from "./types";
+
+/** `services/registration.py:status` — what Settings → This box → Registration shows. */
+export type RegistrationStatus = {
+  pending: number;
+  sent: number;
+  failed_count: number;
+  /** The newest error on a row still pending; "" when nothing pending has failed an attempt. */
+  last_error: string;
+  last_error_attempts: number;
+  next_attempt_at: string | null;
+  failed: { id: number; event: string; date: string; reason: string }[];
+};
 
 const REFRESH_KEY = "al_refresh";
 
@@ -347,13 +359,25 @@ export const api = {
     email: string,
     handle: string,
     password: string,
+    acceptLicense: boolean,
     inviteToken?: string,
+    productUpdates = false,
   ): Promise<User> {
     const data = await request<{ access_token: string; refresh_token: string }>(
       "/auth/register",
       {
         method: "POST",
-        body: JSON.stringify({ name, email, handle, password, invite_token: inviteToken ?? null }),
+        body: JSON.stringify({
+          name,
+          email,
+          handle,
+          password,
+          invite_token: inviteToken ?? null,
+          // The server refuses a sign-up without it (422, GRPH-2107); the box is not the gate.
+          accept_license: acceptLicense,
+          // Ascme Labs product-update emails (GRPH-2109): an unchecked box unless ticked.
+          product_updates: productUpdates,
+        }),
       },
       false,
     );
@@ -471,6 +495,15 @@ export const api = {
     const q = new URLSearchParams({ project_id: projectId, limit: String(limit) });
     return request<LiveFeed>(`/live/feed?${q.toString()}`);
   },
+  runs: (projectId: string, f: RunsFilter = {}) => {
+    const q = new URLSearchParams({ project_id: projectId });
+    if (f.outcome) q.set("outcome", f.outcome);
+    if (f.scope) q.set("scope", f.scope);
+    if (f.machine) q.set("machine", f.machine);
+    return request<RunsReport>(`/runs?${q.toString()}`);
+  },
+  runDetail: (projectId: string, runId: string) =>
+    request<RunDetail>(`/runs/${encodeURIComponent(runId)}?project_id=${encodeURIComponent(projectId)}`),
   live: (projectId: string, user?: string | null) => {
     const q = new URLSearchParams({ project_id: projectId });
     if (user) q.set("user", user);
@@ -508,6 +541,24 @@ export const api = {
     request<{ keys_revoked: number; leases_released: number; reservations_released: number }>(
       "/fleet/end-wave", { method: "POST", body: JSON.stringify({ project_id: projectId, wave }) }),
   me: () => request<User>("/auth/me"),
+  /** Agree to the license version that ships now (GRPH-2107). Returns the updated user. */
+  acceptLicense: () => request<User>("/auth/me/license", { method: "POST" }),
+  /** Every pending PRD-link request and open pair thread in the org (GRPH-P104 S5). */
+  linkOversight: (orgId: string) =>
+    request<LinkOversight>(`/orgs/${encodeURIComponent(orgId)}/link-oversight`),
+  acceptPrdLink: (id: string) =>
+    request<{ status: string }>(`/prd-links/${encodeURIComponent(id)}/accept`, { method: "POST" }),
+  declinePrdLink: (id: string, reason: string) =>
+    request<{ status: string }>(`/prd-links/${encodeURIComponent(id)}/decline`,
+      { method: "POST", body: JSON.stringify({ reason }) }),
+  answerLinkQuestion: (id: string, message: number, body: string) =>
+    request<unknown>(`/prd-links/${encodeURIComponent(id)}/messages/${message}/answer`,
+      { method: "POST", body: JSON.stringify({ body }) }),
+  fileLinkSuggestion: (id: string, message: number) =>
+    request<unknown>(`/prd-links/${encodeURIComponent(id)}/messages/${message}/file`, { method: "POST" }),
+  declineLinkSuggestion: (id: string, message: number, reason: string) =>
+    request<unknown>(`/prd-links/${encodeURIComponent(id)}/messages/${message}/decline`,
+      { method: "POST", body: JSON.stringify({ reason }) }),
   /** The signed-in user's open alerts and unread count (GRPH-1527). */
   myAlerts: () => request<AlertsFeed>("/me/alerts"),
   pushStatus: () => request<PushStatusWithOrigins>("/me/push"),
@@ -548,6 +599,12 @@ export const api = {
   config: () => request<AppConfig>("/config"),
 
   projects: () => request<Project[]>("/projects"),
+  // Archived projects ride along only when asked (GRPH-1955); the default list leaves them out.
+  projectsIncludingArchived: () => request<Project[]>("/projects?include_archived=true"),
+  // A person's act, owner or admin: an agent key is refused with a 403 naming the rule.
+  archiveProject: (id: string, reason: string) =>
+    request<Project>(`/projects/${id}/archive`, { method: "POST", body: JSON.stringify({ reason }) }),
+  unarchiveProject: (id: string) => request<Project>(`/projects/${id}/unarchive`, { method: "POST" }),
   projectSummaries: () => request<ProjectSummary[]>("/projects/summaries"),
   createProject: (body: {
     name: string;
@@ -582,6 +639,14 @@ export const api = {
       body: JSON.stringify(body),
     }),
   machines: () => request<Machine[]>("/machines"),
+  /** GRPH-P106 Detection: what AI settings may offer — per harness, its best same-host state. */
+  machineHarnesses: () => request<HarnessOffer[]>("/machines/harnesses"),
+  /** GRPH-2084: point a project's chat at a harness through the bridge token the server holds.
+   *  422 when the harness is not available or no token is held. */
+  useHarness: (projectId: string, name: string) =>
+    request<{ project_id: string; credential_id: string; state: string }>(
+      `/machines/harnesses/${encodeURIComponent(name)}/use?project_id=${encodeURIComponent(projectId)}`,
+      { method: "POST" }),
   removeMachine: (id: string) =>
     request<void>(`/machines/${encodeURIComponent(id)}`, { method: "DELETE" }),
   tagCheck: (tag: string) =>
@@ -682,6 +747,9 @@ export const api = {
       clearTimeout(timer);
     }
   },
+  /** Registration delivery for Settings → This box (GRPH-2110). Self-host only; hosted
+   *  operators read the same summary at `/admin/registration`. */
+  registrationStatus: () => request<RegistrationStatus>("/settings/registration"),
   // Log export is the deployment's, so none of these takes a project id (PRD-47 S15). One
   // collector, one exporter, one queue for the box — see `LogExportConfig` in types.ts.
   logExport: () => request<LogExportView>("/settings/log-export"),
@@ -806,7 +874,13 @@ export const api = {
   item: (id: string) => request<ItemDetail>(`/items/${encodeURIComponent(id)}`),
   // The shell's badge numbers. It used to fetch four whole collections to call `.length` on
   // them — 2.1 MB on every route to draw three badges and a stat (GRPH-431).
-  counts: (projectId: string) => request<ShellCounts>(`/projects/${projectId}/counts`),
+  // `include` names measures the server prices like a page render (GRPH-2143:
+  // `triage_waiting`), so only the view that shows one asks; the shell's per-route read stays
+  // one COUNT per figure.
+  counts: (projectId: string, include: readonly CountsInclude[] = []) =>
+    request<ShellCounts>(
+      `/projects/${projectId}/counts${include.length ? `?include=${include.join(",")}` : ""}`,
+    ),
   line: (projectId: string) => request<MaintenanceLine | null>(`/projects/${encodeURIComponent(projectId)}/line`),
   unscopedFixes: (projectId: string) =>
     request<UnscopedFixes>(`/projects/${encodeURIComponent(projectId)}/line/unscoped_fixes`),
@@ -902,6 +976,14 @@ export const api = {
     if (opts.versions) q.set("versions", opts.versions);
     return request<HarnessReport>(`/harness?${q.toString()}`);
   },
+  /** GRPH-P108: the open bench request, else the latest, else null. */
+  benchRequest: (projectId: string) =>
+    request<{ request: import("@/lib/types").BenchRequest | null }>(
+      `/bench/requests?project_id=${encodeURIComponent(projectId)}`),
+  /** GRPH-P108: ask for a benchmark; returns the open request if one exists. */
+  createBenchRequest: (projectId: string, mode: "quick" | "full" = "quick") =>
+    request<import("@/lib/types").BenchRequest>(
+      `/bench/requests?project_id=${encodeURIComponent(projectId)}&mode=${mode}`, { method: "POST" }),
   harnessGuidance: (projectId: string, opts: { windowDays?: number } = {}) => {
     const q = new URLSearchParams({ project_id: projectId });
     if (opts.windowDays) q.set("window_days", String(opts.windowDays));
@@ -1333,6 +1415,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ proposal_ids: proposalIds, reason }),
     }),
+  /** Import runs and their reports (GRPH-1951). */
+  importRuns: (projectId: string) =>
+    request<import("@/lib/types").ImportRunSummary[]>(`/projects/${encodeURIComponent(projectId)}/rules/import-runs`),
+  importRun: (projectId: string, runId: number) =>
+    request<import("@/lib/types").ImportRunReport>(`/projects/${encodeURIComponent(projectId)}/rules/import-runs/${runId}`),
+  adoptImportRun: (projectId: string, runId: number, findingIds: number[], reason: string) =>
+    request<import("@/lib/types").RuleProposal[]>(
+      `/projects/${encodeURIComponent(projectId)}/rules/import-runs/${runId}/adopt`,
+      { method: "POST", body: JSON.stringify({ finding_ids: findingIds, reason }) },
+    ),
   dismissRuleProposal: (projectId: string, proposalId: number, reason: string) =>
     request<import("@/lib/types").RuleProposal>(
       `/projects/${encodeURIComponent(projectId)}/rules/proposals/${proposalId}/dismiss`,
@@ -1344,6 +1436,12 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/rules/${encodeURIComponent(ruleId)}/promote`,
       { method: "POST", body: JSON.stringify({ reason }) },
     ),
+  /** A project owner/admin removes a custom rule with a reason (GRPH-1939). Would-have rows and history stay. */
+  removeCustomRule: (projectId: string, ruleId: string, reason: string) =>
+    request<{ rule_id: string; project_id: string; removed: boolean; state: string; reason: string; org_rule_holds: boolean }>(
+      `/projects/${encodeURIComponent(projectId)}/rules/custom/${encodeURIComponent(ruleId)}/remove`,
+      { method: "POST", body: JSON.stringify({ reason }) },
+    ),
   /** The would-have rows of one rule. */
   ruleObservations: (projectId: string, ruleId: string) =>
     request<import("@/lib/types").RuleObservation[]>(
@@ -1352,6 +1450,12 @@ export const api = {
   ruleGuidance: (projectId: string, status = "adopted") =>
     request<import("@/lib/types").RuleGuidance[]>(
       `/projects/${encodeURIComponent(projectId)}/rules/guidance?status=${encodeURIComponent(status)}`,
+    ),
+  /** A person adopts or dismisses open guidance (GRPH-2137). The server takes no body. */
+  decideRuleGuidance: (projectId: string, guidanceId: number, decision: "adopt" | "dismiss") =>
+    request<import("@/lib/types").RuleGuidance>(
+      `/projects/${encodeURIComponent(projectId)}/rules/guidance/${guidanceId}/${decision}`,
+      { method: "POST" },
     ),
   customRules: (projectId: string) =>
     request<import("@/lib/types").CustomRule[]>(`/projects/${encodeURIComponent(projectId)}/rules/custom`),
@@ -1451,6 +1555,12 @@ export const api = {
   // the view that replaced the per-project provider table.
   credentials: (projectId: string) =>
     request<{ credentials: Credential[] }>(`/platform/credentials${projectQuery(projectId)}`),
+  /** The caller's own scope default (GRPH-2119) — no project needed, and no scope can be named. */
+  scopeDefaultCredential: () =>
+    request<{ default: ScopeDefaultCredential | null }>("/platform/credentials/scope-default"),
+  deciderRoles: (projectId: string) =>
+    request<{ project_id: string; roles: DeciderRoleView[]; scorers?: Record<string, TierScorerView[]> }>(
+      `/platform/credentials/decider-roles${projectQuery(projectId)}`),
   createCredential: (projectId: string, body: CredentialIn) =>
     request<{ id: string; state: string }>(`/platform/credentials${projectQuery(projectId)}`, {
       method: "POST", body: JSON.stringify(body),
@@ -1510,6 +1620,12 @@ export const api = {
   // owns it while the box is linked; this save is the unlinked local path and branch.
   saveDestination: (body: { path: string; branch: string }) =>
     request<PublishDestination>("/sync/destination", { method: "PUT", body: JSON.stringify(body) }),
+  // Turn git publishing on or off for this deployment (GRPH-1762). Box admin only; on runs one push.
+  setPublishing: (enabled: boolean) =>
+    request<PublishingAnswer>("/platform/sync-storage/publishing", {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
+    }),
 
   // Local↔cloud sync link (AL-141). Status/link/unlink are instance-wide; push/purge/
   // export/import are per-project (the credential is resolved server-side).
@@ -1909,8 +2025,12 @@ export interface PublishDestination {
   url: string;
   path: string;
   branch: string;
-  /** Null: there is no previous path. A path here is shown and is not the next publish target. */
-  previous: { path: string } | null;
+  /** Null: nothing was replaced. A value here is shown muted and is not the next publish target.
+   * `url` is set when the replaced destination was the org's (an unlink or a changed URL). */
+  previous: { path: string; url?: string; branch?: string } | null;
+  /** The first empty field by its name (`url`, `path`, `branch`), null when both are set.
+   * Absent on an older box: not reported. */
+  missing?: "url" | "path" | "branch" | null;
   editable: boolean;
   publishing: boolean;
   /** `state` null: this box has not pulled. That is not `unknown`. */
@@ -1930,7 +2050,36 @@ export interface SyncStorageStatus {
   run?: SyncReport | null;
   /** Omitted when this response did not carry a destination. That is "not reported", not unconfigured. */
   destination?: PublishDestination;
+  /** The publication panel's facts (GRPH-1765). Omitted: not reported, which is not off. */
+  publication?: PublicationFact;
 }
+
+/** The last publish result word (GRPH-P90). `not_run` until a push has finished. */
+export type PublishResult =
+  | "not_run"
+  | "nothing_earned"
+  | "already_published"
+  | "published"
+  | "remote_changed"
+  | "version_differs"
+  | "no_credential"
+  | "rejected"
+  | "rules_unknown"
+  | "render_failed"
+  | "unknown";
+
+/** The four publish facts. The credential path is present only for a box admin on the box. */
+export interface PublicationFact {
+  destination: PublishDestination;
+  publishing: { on: boolean; changed_by: "box_admin"; can_change: boolean; linked: boolean };
+  credential: { set: boolean; mode: "file" | "git" | null; path?: string };
+  last: { result: PublishResult; reason: string; at: string | null };
+  /** Null: this box has never published. A failure does not clear it. */
+  last_published: { commit: string; remote: string; branch: string; at: string | null } | null;
+}
+
+/** The answer to turning publishing on or off: the destination plus the push it ran, if any. */
+export type PublishingAnswer = PublishDestination & { push: { result: string; reason?: string } | null };
 
 /** One hash conflict from a sync report: facts only, neither body. */
 export interface ConflictDetail {

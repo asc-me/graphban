@@ -110,6 +110,8 @@ def test_no_project_counts_nothing(db):
         "triage_new": 0, "lessons_published": 0,
         "items_open": 0, "requests_untriaged": 0, "code_nodes": 0, "mcp_tools": 0,
         "fleet_agents": 0, "outposts": 0, "live_agents": 0,
+        "agents_online": 0, "triage_waiting": 0, "blocked": 0, "in_progress": 0,
+        "memory_to_review": 0, "shards": 0,
     }
 
 
@@ -125,10 +127,14 @@ def test_the_counts_endpoint_is_small(client, auth):
         # The sidebar badges (GRPH-1132).
         "items_open", "requests_untriaged", "code_nodes", "mcp_tools",
         "fleet_agents", "outposts", "live_agents",
+        # The canonical measures (GRPH-2143). `triage_waiting` is `?include=` only: it costs
+        # a Triage render and this read is fetched on every route.
+        "agents_online", "blocked", "in_progress",
+        "memory_to_review", "shards",
     }
     assert all(isinstance(v, int) for v in r.json().values())
-    # 13 integers with their names. Still bytes, not the megabytes this replaced.
-    assert len(r.content) < 400, f"counts payload grew to {len(r.content)} bytes"
+    # 18 integers with their names. Still bytes, not the megabytes this replaced.
+    assert len(r.content) < 600, f"counts payload grew to {len(r.content)} bytes"
 
 
 def test_shard_limit_caps_live_shards_not_rows_read(db):
@@ -341,3 +347,158 @@ def test_jump_counts_are_aggregates_whatever_the_queue_length(db):
 
     assert len(aggregates("requests", after)) >= 2, after
     assert aggregates("memory_shards", after), after
+
+
+def test_each_measure_is_defined_once_with_exact_values(db):
+    """GRPH-2143: one measure, one number. Home, the sidebar and the page a figure links to
+    read these fields, so each is pinned to an exact value from known rows — and, where a page
+    has its own read, to that page's number."""
+    from app.models import Agent
+    from app.services import items as items_svc
+    from app.services import requests as req_svc
+    from app.services import triage as triage_svc
+
+    pid = "gr2143"
+    from app.models import Project
+    db.add(Project(id=pid, name="Counts", tag="CNT"))
+    db.commit()
+
+    made = [items_svc.create_item(db, title=f"m{i}", project_id=pid) for i in range(6)]
+    for it in made[:2]:
+        items_svc.update_item(db, it.id, status="in_progress")
+    for it in made[2:5]:
+        items_svc.update_item(db, it.id, status="blocked", blocker="needs a person")
+    for i in range(3):
+        req_svc.create_request(db, type_="feedback", title=f"q {i}", project_id=pid)
+    for i in range(2):
+        mem_svc.add_memory(db, text_body=f"candidate shard {i}", project_id=pid, status="candidate")
+    mem_svc.add_memory(db, text_body="published shard one", project_id=pid,
+                       status="published", auto_triage=False)
+    now = dt.datetime.now(dt.timezone.utc)
+    db.add(Agent(id="a-live", project_id=pid, number=1, label="live one", last_seen_at=now))
+    db.add(Agent(id="a-gone", project_id=pid, number=2, label="gone one", last_seen_at=now - dt.timedelta(days=30)))
+    db.commit()
+
+    c = proj_svc.shell_counts(db, pid, include={"triage_waiting"})
+
+    assert c["agents_online"] == 1  # the stale agent is registered, not online
+    assert c["agents_online"] == c["live_agents"]
+    assert c["blocked"] == 3
+    assert c["in_progress"] == 2
+    assert c["memory_to_review"] == 2 == c["review"]
+    assert c["shards"] == 3
+    assert c["code_nodes"] == 0
+    # Waiting is the Triage page's own `all` count — every non-receipt row it lists —
+    # not the "new requests" subset Home used to show.
+    feed = triage_svc.feed(db, pid)
+    assert c["triage_waiting"] == feed["counts"]["all"]
+    assert c["triage_waiting"] >= 3 + 3  # three untriaged requests and three blockers
+    assert c["triage_new"] == 3
+
+
+def _statements(db, fn):
+    from sqlalchemy import event
+
+    from app.db import engine
+
+    seen: list[str] = []
+
+    def hook(conn, cursor, statement, parameters, context, executemany):
+        seen.append(statement)
+
+    event.listen(engine, "before_cursor_execute", hook)
+    try:
+        fn()
+    finally:
+        event.remove(engine, "before_cursor_execute", hook)
+    return seen
+
+
+def test_the_shell_read_stays_flat_as_items_blockers_and_collisions_grow(db):
+    """GRPH-2143 bounce: `triage_waiting` runs the Triage page's blocker and collision reads,
+    which grow with the item count, and the shell fetches `/counts` on every route. So the
+    default read must not compute it, and its statement count must not move when items,
+    blockers, dependency links and colliding touchpoints are added. Sabotage: compute
+    `triage_waiting` unconditionally in `shell_counts` and this fails."""
+    from app.models import Project
+    from app.services import items as items_svc
+
+    pid = "gr2143b"
+    db.add(Project(id=pid, name="Budget", tag="BUD"))
+    db.commit()
+
+    def seed(n: int, tag: str):
+        made = [items_svc.create_item(db, title=f"{tag}{i}", project_id=pid,
+                                      touchpoints=[f"src/{tag}/shared.py"])
+                for i in range(n)]
+        for it in made[: n // 2]:
+            items_svc.update_item(db, it.id, status="blocked", blocker=made[-1].key)
+        items_svc.update_item(db, made[-1].id, status="next")
+
+    seed(4, "a")
+    proj_svc.shell_counts(db, pid)  # warm the identity map
+    before = _statements(db, lambda: proj_svc.shell_counts(db, pid))
+    seed(30, "b")
+    seed(30, "c")
+    after = _statements(db, lambda: proj_svc.shell_counts(db, pid))
+    assert len(before) == len(after), (
+        f"the shell's counts read grew from {len(before)} to {len(after)} statements "
+        f"after 60 more items, blockers and collisions")
+
+    c = proj_svc.shell_counts(db, pid)
+    assert "triage_waiting" not in c  # not asked for: absent, never a 0 or a null
+    assert c["blocked"] == 2 + 15 + 15
+    asked = proj_svc.shell_counts(db, pid, include={"triage_waiting"})
+    from app.services import triage as triage_svc
+    assert asked["triage_waiting"] == triage_svc.feed(db, pid)["counts"]["all"]
+    assert asked["triage_waiting"] >= 32
+
+
+def test_the_counts_endpoint_includes_triage_waiting_only_when_asked(client, auth):
+    plain = client.get("/api/projects/core/counts", headers=auth)
+    assert plain.status_code == 200, plain.text
+    assert "triage_waiting" not in plain.json()
+    asked = client.get("/api/projects/core/counts?include=triage_waiting", headers=auth)
+    assert asked.status_code == 200, asked.text
+    assert isinstance(asked.json()["triage_waiting"], int)
+    bad = client.get("/api/projects/core/counts?include=everything", headers=auth)
+    assert bad.status_code == 422
+
+
+def test_memory_and_shard_measures_match_the_pages_that_show_them(db):
+    """GRPH-2209: the Memory badge (and Home's "to review") said 230 above a Memory page whose
+    "Needs a decision" said 227, and Home's "Memory shards" said 1,866 beside Usage's per-project
+    1,708. `memory_to_review` is now the Needs-a-decision queue's own count, and `shards` the
+    set Usage counts — rejected shards excluded."""
+    from app.models import Project
+
+    pid = "gr2209"
+    db.add(Project(id=pid, name="Counts 2209", tag="C29"))
+    db.commit()
+    for i in range(3):
+        mem_svc.add_memory(db, text_body=f"candidate lesson number {i} about retries", project_id=pid,
+                           status="candidate")
+    mem_svc.add_memory(db, text_body="a published lesson about migrations", project_id=pid,
+                       status="published", auto_triage=False)
+    mem_svc.add_memory(db, text_body="a rejected lesson about nothing", project_id=pid,
+                       status="rejected", auto_triage=False)
+    # An auto-action the scorer published itself: `review` folds it in, no Memory queue's
+    # "Needs a decision" does.
+    auto = mem_svc.add_memory(db, text_body="an auto-published lesson about caching", project_id=pid,
+                              status="published", auto_triage=False)
+    auto.scoring_source = "trusted"
+    db.commit()
+
+    c = proj_svc.shell_counts(db, pid)
+    queues = mem_svc.queue_counts(db, pid)
+    assert queues["needs_decision"]["state"] == "ok"
+    assert c["memory_to_review"] == queues["needs_decision"]["count"] == 3
+    assert c["review"] == 4  # the legacy field still folds in the auto-action (AL-287)
+
+    from sqlalchemy import func, select
+
+    from app.models import MemoryShard
+    # `usage.aggregate`'s per-project shard predicate, verbatim.
+    usage_shards = db.scalar(select(func.count()).select_from(MemoryShard).where(
+        MemoryShard.project_id == pid, MemoryShard.status != "rejected"))
+    assert c["shards"] == usage_shards == 5

@@ -291,6 +291,8 @@ def test_a_console_advertising_counts_gets_the_trackers_numbers(client, monkeypa
     dumped = str(body)
     for leak in (_SECRET, "SECRET AGENT LABEL", "north-", "a-live", "a-gone"):
         assert leak not in dumped
+    # Counts and publication are separate advertisements. This console asked for counts only.
+    assert "publication" not in body
     db.close()
 
 
@@ -353,6 +355,7 @@ def test_an_older_console_gets_the_push_without_the_new_fields(client, monkeypat
     out = box_push.push_box_view(db, cloud_url="https://c", api_key="k")
     assert out["pushed"] is True, out
     assert all(set(p) == {"project", "rules"} for p in sent[0]["projects"])
+    assert "publication" not in sent[0]
     db.close()
 
 
@@ -369,4 +372,322 @@ def test_a_console_config_that_is_not_200_means_the_old_shape(client, monkeypatc
 
     monkeypatch.setattr(box_push.httpx, "get", lambda *a, **k: NotFound())
     assert box_push.console_accepts_counts("https://c") is False
+    db.close()
+
+
+# ---- GBC-279: build version and push failure ------------------------------------------
+
+import re as _re
+from datetime import datetime, timezone
+
+from app.models import SyncProject
+from app.version import __version__
+
+_TOP = {"record", "projects", "build", "failing"}
+_FAILING_KEYS = {"since", "stage", "reason", "attempts"}
+
+
+class _FakeConsole:
+    """The console's box-push contract: 422 on what it refuses, a receipt otherwise."""
+
+    def __init__(self, capabilities):
+        self.capabilities = capabilities
+        self.bodies = []
+
+    def __call__(self, url, json=None, headers=None, timeout=None):
+        self.bodies.append(json)
+        gated = "box_build" in self.capabilities
+        bad = set(json) - _TOP
+        if ("build" in json or "failing" in json) and not gated:
+            bad.add("ungated")
+        if "build" in json and (not isinstance(json["build"], dict)
+                                or set(json["build"]) - {"version", "git_sha"}):
+            bad.add("build")
+        f = json.get("failing")
+        if isinstance(f, dict):
+            if set(f) - _FAILING_KEYS or not _re.match(r"^[a-z][a-z0-9_-]{0,63}$", f["stage"]) \
+                    or len(f["reason"]) > 280:
+                bad.add("failing")
+        status = 422 if bad else 200
+        caps = list(self.capabilities)
+
+        class R:
+            status_code = status
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"detail": "no", "failures": []} if bad else {
+                    "record": "box_push", "capabilities": caps}
+        return R()
+
+
+def _gated_setup(monkeypatch, capabilities):
+    db = _db()
+    _projects(db)
+    _install(monkeypatch)
+    fake = _FakeConsole(capabilities)
+    monkeypatch.setattr(box_push.httpx, "post", fake)
+    return db, fake
+
+
+def _go(db):
+    return box_push.push_box_view(db, cloud_url="https://c", api_key="k")
+
+
+def _sync_row(db, result, reason=None, project="north"):
+    row = db.get(SyncProject, project) or SyncProject(local_project_id=project, cloud_project_id="c")
+    row.last_push_result, row.last_push_reason = result, reason
+    row.last_push_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    db.add(row)
+    db.commit()
+
+
+def test_build_rides_once_the_receipt_names_box_build(client, monkeypatch):
+    db, fake = _gated_setup(monkeypatch, ["box_build"])
+    _go(db)  # first push: capability not yet seen
+    assert "build" not in fake.bodies[0] and "failing" not in fake.bodies[0]
+    assert _go(db)["pushed"] is True
+    body = fake.bodies[1]
+    assert body["build"]["version"] == __version__
+    assert set(body["build"]) <= {"version", "git_sha"}
+    assert body["failing"] is None  # gated, never failed: null, not omitted
+    db.close()
+
+
+def test_a_legacy_key_never_sends_build_or_failing(client, monkeypatch):
+    db, fake = _gated_setup(monkeypatch, [])
+    _go(db)
+    _go(db)
+    assert all(set(b) == {"record", "projects"} for b in fake.bodies)
+    db.close()
+
+
+@pytest.mark.parametrize("result", ["refused", "unknown"])
+def test_a_failed_project_push_is_reported_then_cleared(client, monkeypatch, result):
+    db, fake = _gated_setup(monkeypatch, ["box_build"])
+    _go(db)
+    _sync_row(db, result, "x" * 400)
+    _go(db)
+    failing = fake.bodies[-1]["failing"]
+    assert set(failing) == {"since", "stage", "reason"}
+    assert failing["stage"] == "project_push"
+    assert failing["since"] == "2026-01-01T00:00:00Z"
+    assert failing["reason"] == "x" * 280
+    _sync_row(db, "ok")
+    _go(db)
+    assert fake.bodies[-1]["failing"] is None
+    db.close()
+
+
+def test_a_refused_triage_or_spec_report_is_not_a_failing_box(client, monkeypatch):
+    """A full sync tail where the console 422s the triage-decision report and the spec
+    revision report: neither makes the box failing."""
+    from app.services import code_sync, triage
+    from app.services import prds as prd_svc
+
+    db, fake = _gated_setup(monkeypatch, ["box_build"])
+    prd = prd_svc.create_prd(db, title="Mine", project_id="north")
+    cur = prd_svc.body_hash(prd_svc.get_prd(db, prd.id).body)
+    _sync_row(db, "ok")
+    refused: list[str] = []
+
+    class Resp:
+        def __init__(self, status, body=None):
+            self.status_code, self._body = status, body
+
+        def json(self):
+            return self._body
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("no", request=None, response=None)
+
+    def get(url, params=None, headers=None, timeout=None):
+        if url.endswith("/api/config"):
+            return Resp(200, {"features": ["specs"]})
+        if url.endswith("/api/sync/specs") and params["project"] == "North":
+            return Resp(200, {"revisions": [{"id": 7, "prd_id": prd.id, "base_hash": cur,
+                                             "body_markdown": "# Mine\n\n## Overview\n\nnew\n",
+                                             "author": "Dana"}]})
+        if url.endswith("/api/sync/specs"):
+            return Resp(200, {})
+        if url.endswith(triage.DECISIONS_FEATURE_PATH) and params["project"] == "North":
+            return Resp(200, {"decisions": [{"id": "d1", "author": {"name": "Mo"}}]})
+        if url.endswith(triage.DECISIONS_FEATURE_PATH):
+            return Resp(200, {"decisions": []})
+        return Resp(404)
+
+    def post(url, json=None, headers=None, timeout=None, params=None):
+        if url.endswith("/api/sync/box-push"):
+            return fake(url, json=json, headers=headers, timeout=timeout)
+        if url.endswith("/applied"):
+            refused.append(url)
+            return Resp(422, {"detail": "no"})
+        return Resp(404)
+
+    monkeypatch.setattr(httpx, "get", get)
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(httpx, "request", lambda *a, **k: Resp(404))
+    monkeypatch.setattr(code_sync, "link_status", lambda _db: {"linked": True})
+    code_sync._sync_tail(db, "https://c", "k")  # receipt names box_build
+    code_sync._sync_tail(db, "https://c", "k")  # gated push after both reports were refused
+    code_sync._sync_tail(db, "https://c", "k")  # and again after the second refusals
+    assert any(u.endswith("/api/sync/specs/applied") for u in refused)
+    assert any(u.endswith(triage.DECISIONS_FEATURE_PATH + "/applied") for u in refused)
+    db.expire_all()
+    assert db.get(SyncProject, "north").last_push_result == "ok"
+    gated = [b for b in fake.bodies if "failing" in b]
+    assert len(gated) == 2 and all(b["failing"] is None for b in gated)  # null, never omitted
+    db.close()
+
+
+@pytest.mark.parametrize("sha,sent", [("0123abcd" * 5, True), ("unknown", False),
+                                      ("abc", False), ("zz" * 10, False)])
+def test_git_sha_rides_only_when_known_and_valid(client, monkeypatch, sha, sent):
+    from app.config import settings
+
+    monkeypatch.setattr(type(settings), "resolved_git_sha", property(lambda self: sha))
+    db, fake = _gated_setup(monkeypatch, ["box_build"])
+    _go(db)
+    _go(db)
+    build = fake.bodies[-1]["build"]
+    assert build["version"] == __version__
+    assert build.get("git_sha") == (sha if sent else None)
+    assert ("git_sha" in build) is sent
+    db.close()
+
+
+def test_since_is_the_start_of_a_run_that_began_before_the_gate(client, monkeypatch):
+    db, fake = _gated_setup(monkeypatch, ["box_build"])
+    _sync_row(db, "refused", "first")  # 2026-01-01, before box_build is seen
+    _go(db)
+    assert "failing" not in fake.bodies[0]
+    row = db.get(SyncProject, "north")
+    row.last_push_at = datetime(2026, 1, 5, tzinfo=timezone.utc)  # a later failed attempt
+    row.last_push_reason = "again"
+    db.commit()
+    _go(db)
+    failing = fake.bodies[-1]["failing"]
+    assert failing["since"] == "2026-01-01T00:00:00Z" and failing["reason"] == "again"
+    db.close()
+
+
+# ---- GRPH-2262: one publication record, only when the console advertises it ---------------
+
+_PUB_KEYS = {"destination", "publishing", "commit", "result"}
+_DEST_KEYS = {"state", "source", "url", "path", "branch", "empty"}
+_CRED_PATH = "/var/graphban/CREDFILE-9f3a-SHOULD-NOT-SHIP"
+_CRED_BYTES = "BYTES-9f3a-SECRET"
+
+
+def _serve_org(db, *, publishing: bool):
+    """A linked-shaped destination this deployment has received, plus a credential that
+    must not leave. Publishing on or off is the switch, written directly: the report reads
+    the row, it does not turn the switch on."""
+    from app.services.sync_storage import get_config
+
+    row = get_config(db)
+    row.destination_source = "org"
+    row.received_url = "https://git.example/org/policy.git"
+    row.received_branch = "policy"
+    row.publish_enabled = publishing
+    row.credential_mode = "file"
+    row.credential_path = _CRED_PATH
+    db.commit()
+
+
+def test_a_console_advertising_publication_gets_the_deployment_facts(client, monkeypatch, tmp_path):
+    db = _db()
+    _projects(db)
+    _install(monkeypatch)
+    secret = tmp_path / "cred"
+    secret.write_text(_CRED_BYTES)
+    _serve_org(db, publishing=True)
+    from app.services.sync_storage import get_config
+    row = get_config(db)
+    row.credential_path = str(secret)
+    db.commit()
+    body, probes = _push(monkeypatch, db, {"features": ["box_push_publication"]})
+    assert probes == ["https://console.example/api/config"]
+    pub = body["publication"]
+    assert set(pub) == _PUB_KEYS
+    assert set(pub["destination"]) == _DEST_KEYS
+    assert pub["destination"]["state"] == "configured"
+    assert pub["destination"]["source"] == "org"
+    assert pub["destination"]["url"] == "https://git.example/org/policy.git"
+    assert pub["destination"]["path"] == ""
+    assert pub["destination"]["branch"] == "policy"
+    assert pub["destination"]["empty"] is None
+    assert pub["publishing"] == "on"
+    assert pub["commit"] is None
+    assert pub["result"] == "not_run"
+    assert "not_reported" not in str(pub)
+    dumped = str(body)
+    assert str(secret) not in dumped and _CRED_BYTES not in dumped and _CRED_PATH not in dumped
+    assert "credential" not in pub and "credential" not in pub["destination"]
+    for entry in body["projects"]:
+        assert "counts" not in entry and "publishing" not in entry
+    db.close()
+
+
+def test_publishing_off_is_reported_as_off(client, monkeypatch):
+    db = _db()
+    _projects(db)
+    _install(monkeypatch)
+    _serve_org(db, publishing=False)
+    body, _ = _push(monkeypatch, db, {"capabilities": ["box_push_publication"]})
+    assert body["publication"]["publishing"] == "off"
+    assert body["publication"]["result"] == "not_run"
+    assert "not_reported" not in str(body["publication"])
+    assert _CRED_PATH not in str(body)
+    db.close()
+
+
+def test_a_finished_push_is_what_the_record_sends(client, monkeypatch):
+    """After a push has finished, `commit` and `result` are the stored ones (`record_push`),
+    not the not_run/null constants. A later failure keeps the commit and sends its word."""
+    from app.services.sync_storage import record_push
+
+    db = _db()
+    _projects(db)
+    _install(monkeypatch)
+    _serve_org(db, publishing=True)
+    record_push(db, {"result": "published", "commit": "abc123def456"})
+    body, _ = _push(monkeypatch, db, {"features": ["box_push_publication"]})
+    assert body["publication"]["commit"] == "abc123def456"
+    assert body["publication"]["result"] == "published"
+
+    record_push(db, {"result": "rejected", "reason": f"push to {_CRED_PATH} refused"})
+    body, _ = _push(monkeypatch, db, {"features": ["box_push_publication"]})
+    assert body["publication"]["commit"] == "abc123def456"
+    assert body["publication"]["result"] == "rejected"
+    assert _CRED_PATH not in str(body)
+    db.close()
+
+
+def test_an_unconfigured_destination_names_the_empty_field(client, monkeypatch):
+    db = _db()
+    _projects(db)
+    _install(monkeypatch)
+    body, _ = _push(monkeypatch, db, {"box_push_publication": True})
+    dest = body["publication"]["destination"]
+    assert dest["state"] == "unconfigured"
+    assert dest["empty"] == "path"
+    assert dest["url"] == "" and dest["path"] == "" and dest["branch"] == ""
+    assert body["publication"]["publishing"] == "off"
+    assert body["publication"]["result"] == "not_run"
+    assert body["publication"]["commit"] is None
+    db.close()
+
+
+def test_the_fake_enforces_the_contract(client, monkeypatch):
+    db, fake = _gated_setup(monkeypatch, ["box_build"])
+    for extra in ({"build": None}, {"failing": {"since": "s", "stage": "Bad Stage", "reason": "r"}},
+                  {"failing": {"since": "s", "stage": "project_push", "reason": "r",
+                               "last_ok_at": "t"}}):
+        assert fake("u", json={"record": "box_push", "projects": [], **extra}).status_code == 422
+    legacy = _FakeConsole([])
+    assert legacy("u", json={"record": "box_push", "projects": [], "failing": None}).status_code == 422
     db.close()

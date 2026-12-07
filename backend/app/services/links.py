@@ -1,14 +1,20 @@
 """Typed-link service (minimal — the Links graph UI lands in Phase 4)."""
 from __future__ import annotations
 
-from sqlalchemy import delete, or_, select
+import uuid
+from dataclasses import dataclass, field
+
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session
 
-from app.models import Item, Link, Project
+from app.errors import NotFound, Refused
+from app.models import Item, Link, Organization, Prd, PrdLink, Project, utcnow
 from app.security.authz import Forbidden
+from app.services import events as events_svc
 from app.services import keys
 
 LINK_TYPES = ["dependency", "code", "semantic", "tag", "found_during"]
+DEPENDENCY_CYCLE_RULE = "plan.dependency_links_are_acyclic"
 
 
 def create_link(
@@ -17,11 +23,58 @@ def create_link(
 ) -> Link:
     if type_ not in LINK_TYPES:
         raise ValueError(f"invalid link type: {type_}")
+    if type_ == "dependency":
+        # GRPH-2114. Two dependency links pointing at each other (GRPH-2107 <-> GRPH-2108)
+        # leave neither item ever ready, and the drain stalls until a person finds the edge.
+        path = dependency_path(db, b, a)
+        if path is not None:
+            raise Refused(
+                409,
+                f"{cycle_message(db, path, a, b)}. Nothing was written.",
+                rule_id=DEPENDENCY_CYCLE_RULE,
+                hint="remove the reversed dependency with unlink_items if it is the wrong one",
+            )
     link = Link(project_id=project_id, a=a, b=b, type=type_, reason=reason, confidence=confidence)
     db.add(link)
     db.commit()
     db.refresh(link)
     return link
+
+
+def dependency_path(db: Session, start: str, target: str) -> list[str] | None:
+    """The chain of dependency links from `start` to `target`, both ends included, or None
+    when `target` is not reachable. Breadth-first, so the path returned is a shortest one."""
+    if start == target:
+        return [start]
+    parent: dict[str, str] = {start: start}
+    frontier = [start]
+    while frontier:
+        rows = db.execute(select(Link.a, Link.b).where(
+            Link.type == "dependency", Link.a.in_(frontier))).all()
+        frontier = []
+        for src, dst in rows:
+            if dst in parent:
+                continue
+            parent[dst] = src
+            if dst == target:
+                path = [dst]
+                while path[-1] != start:
+                    path.append(parent[path[-1]])
+                return list(reversed(path))
+            frontier.append(dst)
+    return None
+
+
+def _label(db: Session, item_id: str) -> str:
+    item = db.get(Item, item_id)
+    return item.key if item is not None else item_id
+
+
+def cycle_message(db: Session, path: list[str], a: str, b: str) -> str:
+    """'B → … → A already exists; a dependency A → B would form a cycle', by display key."""
+    chain = " → ".join(_label(db, i) for i in path)
+    return (f"{chain} already exists; a dependency {_label(db, a)} → {_label(db, b)} "
+            "would form a cycle")
 
 
 def delete_link(
@@ -46,9 +99,72 @@ def list_links(db: Session, project_id: str | None = None) -> list[Link]:
     the row's project, which is where they were always written."""
     stmt = select(Link)
     if project_id:
-        mine = select(Item.id).where(Item.project_id == project_id)
-        stmt = stmt.where(or_(Link.project_id == project_id, Link.a.in_(mine), Link.b.in_(mine)))
+        stmt = stmt.where(_touching(project_id))
     return list(db.scalars(stmt.order_by(Link.id)).all())
+
+
+def _touching(project_id: str):
+    mine = select(Item.id).where(Item.project_id == project_id)
+    return or_(Link.project_id == project_id, Link.a.in_(mine), Link.b.in_(mine))
+
+
+def list_links_rendered(db: Session, project_id: str | None, readable: list[str]) -> list[dict]:
+    """`list_links` as the Links page renders it: each endpoint under its project's current
+    tag, or `items.HIDDEN_REF` outside the viewer's `readable` scope, and `b_status` — the far
+    endpoint's status when it is an item the viewer can read (GRPH-1063).
+
+    Batched (GRPH-2212). It rendered each endpoint with `items.render_ref`, a `db.get` per
+    endpoint plus a lazy load of its project, and a third read for `b_status`: 5,004
+    statements for 1,000 links, 15.8 s on the box. The endpoints are now read in two
+    statements — the items and the requests the listed links name, each with its project —
+    and held in a dict, so the identity map (weak) cannot drop one between uses."""
+    from sqlalchemy.orm import selectinload
+
+    from app.models import Request
+    from app.services import items as items_svc
+
+    rows = list_links(db, project_id)
+    if not rows:
+        return []
+    ends = select(Link.a).union(select(Link.b))
+    if project_id:
+        ends = select(Link.a).where(_touching(project_id)).union(
+            select(Link.b).where(_touching(project_id)))
+    ends = ends.subquery()
+    items = {i.id: i for i in db.scalars(
+        select(Item).options(selectinload(Item.project)).where(Item.id.in_(select(ends.c[0]))))}
+    reqs_by_id = {r.id: r for r in db.scalars(
+        select(Request).options(selectinload(Request.project))
+        .where(Request.id.in_(select(ends.c[0]))))}
+    readable_set = set(readable)
+    rendered: dict[str, str] = {}
+
+    def ref(stored_id: str) -> str:
+        """`items.render_ref`, from the rows read above — same order (item, then request),
+        same hidden and PRD-link rules."""
+        if stored_id in rendered:
+            return rendered[stored_id]
+        row = items.get(stored_id) or reqs_by_id.get(stored_id)
+        if row is None:
+            out = stored_id
+        elif row.project_id in readable_set:
+            out = row.key
+        elif stored_id in items and prd_link_visible(db, row, readable):
+            out = row.key  # GRPH-1993: an accepted PRD link grants id/title/status
+        else:
+            out = items_svc.HIDDEN_REF
+        rendered[stored_id] = out
+        return out
+
+    def status(stored_id: str) -> str | None:
+        item = items.get(stored_id)
+        return item.status if item is not None and item.project_id in readable_set else None
+
+    return [
+        {"id": l.id, "a": ref(l.a), "b": ref(l.b), "type": l.type,
+         "confidence": l.confidence, "reason": l.reason, "b_status": status(l.b)}
+        for l in rows
+    ]
 
 
 def link_endpoints(
@@ -70,6 +186,11 @@ def link_endpoints(
     found = [db.get(Item, keys.resolve_item(db, ref) or ref) for ref in pair]
     for ref, item in zip(pair, found):
         if item is None or item.project_id not in readable:
+            # GRPH-1993: an accepted PRD link makes the far PRD's items linkable by metadata.
+            if (item is not None and ref == b and found[0] is not None
+                    and found[0].project_id in readable
+                    and prd_link_grants(db, found[0], item)):
+                continue
             raise _refused(a, b, ref)
     ia, ib = found
     if _org_of(db, ia.project_id) != _org_of(db, ib.project_id):
@@ -80,6 +201,29 @@ def link_endpoints(
             hint="link from an item you can write, or use a key with write access to it",
         )
     return ia, ib
+
+
+def prd_link_grants(db: Session, near: Item, far: Item) -> bool:
+    """True when `near` and `far` sit on the two PRDs of one ACCEPTED PRD link (GRPH-P104 S4).
+    The grant is metadata-only: it never widens read access to bodies, evidence or comments."""
+    if not near.prd_id or not far.prd_id or near.prd_id == far.prd_id:
+        return False
+    link = _pair_link(db, near.prd_id, far.prd_id)
+    return link is not None and link.status == "accepted"
+
+
+def prd_link_visible(db: Session, far: Item, readable: list[str]) -> bool:
+    """True when `far` (outside `readable`) is on a PRD joined by an accepted PRD link to a PRD
+    in a project the viewer reads — its id, title and status may then be shown."""
+    if not far.prd_id:
+        return False
+    for link in db.scalars(select(PrdLink).where(
+            PrdLink.status == "accepted",
+            or_(PrdLink.prd_a_id == far.prd_id, PrdLink.prd_b_id == far.prd_id))):
+        other = link.project_b_id if link.prd_a_id == far.prd_id else link.project_a_id
+        if other in readable:
+            return True
+    return False
 
 
 def _org_of(db: Session, project_id: str) -> str | None:
@@ -93,3 +237,234 @@ def _refused(a: str, b: str, ref: str) -> Forbidden:
         "in another organization (cross-org links are always refused)",
         hint="use search_items to find an item you can read in this organization",
     )
+
+
+# ---- PRD links (GRPH-P104 S1) -------------------------------------------------------------
+# Two PRDs in different projects of one org, joined by request and accept. The link's messages
+# are the pair's one thread (services/threads.py).
+
+PRD_LINK_STATUSES = ("pending", "accepted", "declined", "unlinked")
+
+
+@dataclass
+class Caller:
+    """Who is acting, as the boundary resolved it. Services stay principal-free, so the router
+    or MCP handler builds this from the key: its readable/writable projects, whether it is an
+    agent, and the `label` / `owner` a message is signed with (never an email or seat id)."""
+    readable: list[str] = field(default_factory=list)
+    writable: list[str] = field(default_factory=list)
+    is_agent: bool = False
+    label: str = ""
+    owner: str = ""
+
+    @property
+    def who(self) -> str:
+        return f"{self.label} ({self.owner})" if self.is_agent and self.owner else (self.label or self.owner)
+
+
+#: Rules a PRD-link refusal names (services/rules.py registers each).
+PRD_LINK_ORG_RULE = "prd_links.one_org"
+PRD_LINK_WRITE_RULE = "prd_links.write_access"
+PRD_LINK_PERSON_RULE = "prd_links.person_decides"
+NEEDS_PERSON = "needs_person"
+
+
+def already_decided(detail: str) -> Refused:
+    """The first decision wins; a later or concurrent one changes nothing."""
+    return Refused(409, f"already_decided: {detail}", rule_id=PRD_LINK_PERSON_RULE,
+                   hint="already_decided")
+
+
+def _needs_person(message: str) -> None:
+    """An agent tried an act the org reserves for a person. The hint is `needs_person`."""
+    raise Refused(403, f"needs_person: {message}", rule_id=PRD_LINK_PERSON_RULE, hint=NEEDS_PERSON)
+
+
+def _refuse_prd(a: str, b: str) -> None:
+    # One message for a PRD in another org, one the caller cannot read, and one that does not
+    # exist — anything else tells a caller which ids are real in a tenant they are not in.
+    raise Refused(
+        403,
+        f"cannot link {a!r} and {b!r}: a PRD link joins two PRDs inside one organization, and "
+        "one of them is not that — it does not exist, you cannot read it, or it is in another "
+        "organization (cross-org links are always refused)",
+        rule_id=PRD_LINK_ORG_RULE, hint="use a PRD id from another project of this organization")
+
+
+def _no_link(link_id: str) -> NotFound:
+    # A link the caller cannot see answers exactly as a missing one.
+    return NotFound(f"no PRD link {link_id!r} that you can see",
+                    hint="list the links on your PRD to find its id")
+
+
+def _get_prd(db: Session, ref: str) -> Prd | None:
+    return db.get(Prd, keys.resolve_prd(db, ref) or ref)
+
+
+def get_prd_link(db: Session, link_id: str) -> PrdLink | None:
+    return db.get(PrdLink, link_id)
+
+
+def _pair_link(db: Session, x: str, y: str) -> PrdLink | None:
+    return db.scalar(select(PrdLink).where(
+        or_((PrdLink.prd_a_id == x) & (PrdLink.prd_b_id == y),
+            (PrdLink.prd_a_id == y) & (PrdLink.prd_b_id == x))))
+
+
+def request_prd_link(db: Session, caller: Caller, a: str, b: str, *, reason: str) -> PrdLink:
+    """Request a link from PRD `a` (the caller's, writable) to PRD `b` (another project, same
+    org, readable or not — a missing, unreadable or cross-org `b` all get the one refusal).
+
+    One link per pair: a pending or accepted pair returns the existing link. A declined or
+    unlinked one is reopened as pending under the same id, so its thread stays the pair's one
+    thread."""
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValueError("a link request needs a one-line reason")
+    pa, pb = _get_prd(db, a), _get_prd(db, b)
+    if pa is None or pb is None or pa.project_id not in caller.readable:
+        _refuse_prd(a, b)
+    if _org_of(db, pa.project_id) != _org_of(db, pb.project_id):
+        _refuse_prd(a, b)
+    # `b` is named by id, not read: the link shows its id/title/status to the pair only, and
+    # the project must exist inside this org — which the org check above already settled.
+    if pa.project_id == pb.project_id:
+        raise ValueError("a PRD link joins PRDs in different projects")
+    if pa.project_id not in caller.writable:
+        raise Refused(
+            403, f"PRD {a!r} is outside this key's write scope; a link is requested from a PRD "
+            "you can write", rule_id=PRD_LINK_WRITE_RULE,
+            hint="request the link from a PRD in a project you can write")
+    existing = _pair_link(db, pa.id, pb.id)
+    if existing is not None and existing.status in ("pending", "accepted"):
+        return existing
+    if existing is not None:
+        existing.prd_a_id, existing.prd_b_id = pa.id, pb.id
+        existing.project_a_id, existing.project_b_id = pa.project_id, pb.project_id
+        existing.status, existing.reason = "pending", reason
+        existing.decision_reason, existing.decided_by, existing.decided_at = "", "", None
+        existing.requested_by = caller.who
+        link = existing
+    else:
+        link = PrdLink(
+            id="plk_" + uuid.uuid4().hex[:12], prd_a_id=pa.id, prd_b_id=pb.id,
+            project_a_id=pa.project_id, project_b_id=pb.project_id, status="pending",
+            reason=reason, requested_by=caller.who)
+        db.add(link)
+    db.commit()
+    db.refresh(link)
+    events_svc.record_prd_link(db, caller, action="prd_link_request", link=link,
+                               meta={"reason": reason})
+    return link
+
+
+def _pending_for_decision(db: Session, caller: Caller, link_id: str) -> PrdLink:
+    link = db.get(PrdLink, link_id)
+    # B's side only: anyone else (including A's side) gets the same answer as a missing link.
+    if link is None or link.project_b_id not in caller.readable:
+        raise _no_link(link_id)
+    if link.status != "pending":
+        raise already_decided(f"link {link_id} is {link.status}, not pending")
+    if link.project_b_id not in caller.writable:
+        raise Refused(403, "deciding a link needs write access to the receiving project",
+                      rule_id=PRD_LINK_WRITE_RULE)
+    return link
+
+
+def _decide_once(db: Session, link: PrdLink, **values) -> None:
+    """First decision wins (GRPH-P104 S2): the write is conditional on the link still being
+    pending, so a concurrent second decision changes nothing and gets `already_decided`."""
+    won = db.execute(update(PrdLink).where(PrdLink.id == link.id, PrdLink.status == "pending")
+                     .values(decided_at=utcnow(), **values)).rowcount
+    if not won:
+        db.rollback()
+        db.refresh(link)
+        raise already_decided(f"link {link.id} is {link.status}, not pending")
+    db.commit()
+    db.refresh(link)
+
+
+def accept_prd_link(db: Session, caller: Caller, link_id: str) -> PrdLink:
+    """Accept on B's side. By default only a person may; the org setting
+    `prd_link_accept_agents` lets a receiving agent too. An agent refused here gets
+    `needs_person` and the link stays pending for a person."""
+    link = _pending_for_decision(db, caller, link_id)
+    if caller.is_agent:
+        allowed = db.scalar(select(Organization.prd_link_accept_agents).where(
+            Organization.id == _org_of(db, link.project_b_id)))
+        if not allowed:
+            _needs_person(f"link {link_id} is waiting for a person with write access to the "
+                          "receiving project; this organization does not let an agent accept")
+    _decide_once(db, link, status="accepted", decided_by=caller.who)
+    events_svc.record_prd_link(db, caller, action="prd_link_accept", link=link)
+    return link
+
+
+def decline_prd_link(db: Session, caller: Caller, link_id: str, *, reason: str) -> PrdLink:
+    """Decline on B's side, with a reason. Same authority as accept."""
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValueError("a decline needs a reason")
+    link = _pending_for_decision(db, caller, link_id)
+    if caller.is_agent and not db.scalar(select(Organization.prd_link_accept_agents).where(
+            Organization.id == _org_of(db, link.project_b_id))):
+        _needs_person(f"link {link_id} is decided by a person in this organization")
+    _decide_once(db, link, status="declined", decided_by=caller.who, decision_reason=reason)
+    events_svc.record_prd_link(db, caller, action="prd_link_decline", link=link,
+                               meta={"reason": reason})
+    return link
+
+
+def unlink_prd_link(db: Session, caller: Caller, link_id: str) -> PrdLink:
+    """A person with write access on either side unlinks. The thread becomes read-only and is
+    kept. Idempotent on an already-unlinked link."""
+    link = db.get(PrdLink, link_id)
+    if link is None or not ({link.project_a_id, link.project_b_id} & set(caller.readable)):
+        raise _no_link(link_id)
+    if caller.is_agent:
+        _needs_person("unlinking is a person's act")
+    if not ({link.project_a_id, link.project_b_id} & set(caller.writable)):
+        raise Refused(403, "unlinking needs write access to either side's project",
+                      rule_id=PRD_LINK_WRITE_RULE)
+    if link.status != "unlinked":
+        link.status, link.decided_by, link.decided_at = "unlinked", caller.who, utcnow()
+        db.commit()
+        db.refresh(link)
+        events_svc.record_prd_link(db, caller, action="prd_link_unlink", link=link)
+        from app.services import oversight
+        oversight.withdraw_undecided(db, link)
+        oversight._clear_for_links(db, [link.id])
+    return link
+
+
+def list_prd_links(db: Session, caller: Caller, prd: str | None = None) -> list[PrdLink]:
+    """Links with at least one side in a project the caller reads, optionally for one PRD."""
+    stmt = select(PrdLink).where(or_(PrdLink.project_a_id.in_(caller.readable),
+                                     PrdLink.project_b_id.in_(caller.readable)))
+    if prd:
+        pid = keys.resolve_prd(db, prd) or prd
+        stmt = stmt.where(or_(PrdLink.prd_a_id == pid, PrdLink.prd_b_id == pid))
+    return list(db.scalars(stmt.order_by(PrdLink.created_at)).all())
+
+
+def render_prd_link(db: Session, caller: Caller, link: PrdLink) -> dict:
+    """The link as the caller sees it — never a body. A side the caller can read shows its id,
+    title and status. The far side of an ACCEPTED link shows the same (the accepted link is the
+    visibility grant, PRD S4); on a pending, declined or unlinked link it shows its id only, so
+    requesting a link never reveals a PRD nobody on that side has agreed to share, and unlinking
+    hides it again."""
+    granted = link.status == "accepted"
+
+    def side(prd_id: str, project_id: str) -> dict:
+        p = db.get(Prd, prd_id)
+        if p is None:
+            return {"id": prd_id}
+        if granted or project_id in caller.readable:
+            return {"id": p.key, "title": p.title, "status": p.status}
+        return {"id": p.key}
+    return {"id": link.id, "status": link.status, "reason": link.reason,
+            "decision_reason": link.decision_reason, "requested_by": link.requested_by,
+            "decided_by": link.decided_by, "from": side(link.prd_a_id, link.project_a_id),
+            "to": side(link.prd_b_id, link.project_b_id),
+            "created_at": link.created_at.isoformat() if link.created_at else None,
+            "decided_at": link.decided_at.isoformat() if link.decided_at else None}

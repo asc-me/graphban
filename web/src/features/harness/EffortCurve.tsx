@@ -2,7 +2,7 @@ import { useMemo } from "react";
 
 import { cn } from "@/lib/cn";
 import type { HarnessCell } from "@/lib/types";
-import { leafCells, rowName } from "@/features/harness/PerformanceGrid";
+import { groupOf, leafCells, rowName } from "@/features/harness/PerformanceGrid";
 import { accentMap, pairKey } from "@/features/harness/look";
 
 const BANDS = ["S", "M", "L"] as const;
@@ -18,10 +18,12 @@ export function EffortCurve({ cells, floor }: { cells: HarnessCell[]; floor: num
     for (const cell of leafCells(cells)) {
       if (cell.kind === "family") continue;
       if (!BANDS.includes(cell.key.size_band as (typeof BANDS)[number])) continue;
-      const k = pairKey(cell.key.vendor, cell.key.model);
+      // One chart per vendor group and model: `grok:grok-4.7` is drawn as `xai:grok-4.7`.
+      const g = groupOf(cell);
+      const k = pairKey(g.vendor, g.model);
       const row = agg.get(k) ?? {
-        vendor: cell.key.vendor,
-        model: cell.key.model,
+        vendor: g.vendor,
+        model: g.model,
         bands: new Map(BANDS.map((b) => [b, { finished: 0, signed_off: 0 }])),
       };
       const e = row.bands.get(cell.key.size_band)!;
@@ -31,7 +33,7 @@ export function EffortCurve({ cells, floor }: { cells: HarnessCell[]; floor: num
     }
     return [...agg.values()].filter((r) => [...r.bands.values()].some((b) => b.finished > 0));
   }, [cells]);
-  const accents = useMemo(() => accentMap(cells.map((c) => pairKey(c.key.vendor, c.key.model))), [cells]);
+  const accents = useMemo(() => accentMap(cells.map((c) => pairKey(groupOf(c).vendor, groupOf(c).model))), [cells]);
   if (rows.length === 0) return null;
 
   return (

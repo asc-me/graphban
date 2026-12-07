@@ -192,9 +192,24 @@ def test_the_model_door_cannot_reach_graphban():
 #: `bench_task_seat` (GRPH-1888) POSTs the fixed BENCH_SEAT_PATH through the checked `_post`;
 #: the run and task go in the body, never the path.
 #: `post_drain_notice` (GRPH-1912) POSTs the fixed DRAIN_NOTICES_PATH through the checked `_post`.
-NOT_TOOL_CALLS = {"list_tools", "post_attempt", "post_surface", "post_observation", "get_grid",
+#: `post_unstick` (GRPH-2286) POSTs the fixed UNSTICK_PATH through the checked `_post`: the
+#: `--on stuck` watcher's seat and Response Needed per drain and reason.
+#: `read_bench_request` (GRPH-2263) is a GET of the fixed BENCH_REQUESTS_PATH, no path
+#: parameter: it reads the open request so a closed bench can say why. It claims nothing.
+#: `get_tier_map` (GRPH-2281) is a GET of the fixed TIER_MAP_PATH, no path parameter: it reads
+#: each cell's availability so a bench or drain skips a row the box knows is unavailable.
+#: `get_watcher_attempts` (GRPH-2288) is a GET of the fixed WATCHER_ATTEMPTS_PATH, no path
+#: parameter: it reads one watcher's finished children for its spend cap. It claims nothing.
+#: `get_cap_notice` (GRPH-2289) is a GET of the fixed DRAIN_NOTICES_PATH + "/latest": it reads
+#: one watcher's own last cap notice so it posts once per stretch over the cap. Claims nothing.
+#: `get_paused_watchers` (GRPH-2292) is a GET of the fixed /api/fleet/watchers/paused: it reads
+#: which watchers a person paused, once per cycle. Claims nothing.
+NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "list_tools", "post_attempt", "post_surface", "post_observation", "get_grid",
                  "get_suite", "adopt_suite", "open_bench_run", "post_bench_result",
-                 "list_bench_results", "bench_task_seat", "post_drain_notice"}
+                 "list_bench_results", "bench_task_seat", "post_drain_notice", "post_model_inventory",
+                 "post_unstick", "claim_bench_request", "bench_request_heartbeat",
+                 "bench_request_progress", "claim_bench_task", "bench_task_heartbeat",
+                 "bench_task_outcome", "read_bench_request"}
 
 
 def test_every_named_helper_goes_through_the_checked_call():
@@ -226,10 +241,14 @@ def test_every_named_helper_goes_through_the_checked_call():
 def test_the_exemptions_from_the_allowlist_are_pinned():
     """`not in NOT_TOOL_CALLS` passes for every widening of NOT_TOOL_CALLS, so the set is
     pinned. The next method that skips the check should be an edit with a reason attached."""
-    assert NOT_TOOL_CALLS == {"list_tools", "post_attempt", "post_surface", "post_observation",
+    assert NOT_TOOL_CALLS == {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "list_tools", "post_attempt", "post_surface", "post_observation",
                               "get_grid", "get_suite", "adopt_suite", "open_bench_run",
                               "post_bench_result", "list_bench_results", "bench_task_seat",
-                              "post_drain_notice"}
+                              "post_drain_notice", "post_model_inventory", "post_unstick",
+                              "claim_bench_request",
+                              "bench_request_heartbeat", "bench_request_progress",
+                              "claim_bench_task", "bench_task_heartbeat", "bench_task_outcome",
+                              "read_bench_request"}
 
 
 def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():
@@ -245,7 +264,10 @@ def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():
     assert ALLOWED_PATHS == {
         "/api/fleet/attempts", "/api/fleet/observations", "/api/harness/surface",
         "/api/bench/suite/adopt", "/api/bench/runs", "/api/bench/results",
-        "/api/bench/seat", "/api/fleet/drain-notices",
+        "/api/bench/seat", "/api/fleet/drain-notices", "/api/fleet/model-inventory",
+        "/api/fleet/unstick",
+            "/api/bench/requests/claim",
+            "/api/bench/requests/claim-task",
     }
     assert ATTEMPTS_PATH in ALLOWED_PATHS
     assert SURFACE_PATH in ALLOWED_PATHS
@@ -466,3 +488,35 @@ def test_a_reply_with_no_structured_content_is_refused_rather_than_guessed():
     would work today and silently diverge the moment the two stop agreeing."""
     with pytest.raises(ProtocolError):
         _server(lambda r: _reply({"content": [{"type": "text", "text": '{"a": 1}'}]})).fleet_status()
+
+
+def test_bench_task_outcome_sends_baseline_id_only_when_given():
+    """GRPH-2269: the record a task posted into goes on the outcome; an empty one is omitted,
+    so the server leaves the pair's baseline as it was."""
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    client = Graphban("http://graphban.invalid", "gbk_test",
+                      transport=httpx.MockTransport(handler), project_id="P")
+    client.bench_task_outcome("r1", "GRPH-A9", "anthropic", "sonnet", "t1", "check_green",
+                              baseline_id="bnb_abc")
+    client.bench_task_outcome("r1", "GRPH-A9", "anthropic", "sonnet", "t2", "harness_error")
+    assert bodies[0]["baseline_id"] == "bnb_abc"
+    assert "baseline_id" not in bodies[1]
+
+
+def test_post_model_inventory_goes_to_its_own_permitted_path():
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"stored": True})
+
+    c = Graphban("http://graphban.invalid", "gbk_test", transport=httpx.MockTransport(handler))
+    c.post_model_inventory(project_id="P", machine="m", harness="agy", models=None,
+                           asked_at="2026-12-07T10:00:00+00:00")
+    assert seen[0][0] == "/api/fleet/model-inventory"
+    assert "models" not in seen[0][1]

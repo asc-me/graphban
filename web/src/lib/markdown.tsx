@@ -1,8 +1,37 @@
 import * as React from "react";
 
-/** Minimal, dependency-free markdown renderer for PRD bodies.
- *  Supports: # ## ### headings, - lists, ``` code fences, `inline code`,
- *  **bold**, *italic*, --- rules, and paragraphs. React escapes all text. */
+/** Minimal, dependency-free markdown renderer for PRD bodies and item descriptions.
+ *  Supports: # ## ### headings, - lists, 1. ordered lists, ``` code fences, `inline code`,
+ *  **bold**, *italic*, --- rules, and paragraphs. HTML comments (`<!-- framing -->`) outside
+ *  code fences are dropped, as a markdown renderer would. React escapes all text. */
+
+const ORDERED = /^\s*\d+[.)]\s+/;
+const BULLET = /^[-*]\s+/;
+
+/** Drop `<!-- … -->` comments (single- or multi-line) everywhere except inside ``` fences.
+ *  A line left empty by the removal becomes blank, so it separates blocks like any blank line. */
+export function stripComments(source: string): string {
+  const out: string[] = [];
+  let seg: string[] = [];
+  const flush = () => {
+    if (seg.length) out.push(seg.join("\n").replace(/<!--[\s\S]*?-->/g, ""));
+    seg = [];
+  };
+  let fenced = false;
+  for (const line of source.split("\n")) {
+    if (line.startsWith("```")) {
+      if (!fenced) flush();
+      fenced = !fenced;
+      out.push(line);
+      continue;
+    }
+    if (fenced) out.push(line);
+    else seg.push(line);
+  }
+  flush();
+  return out.join("\n");
+}
+
 function inline(text: string, keyBase: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   const re = /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g;
@@ -28,7 +57,7 @@ function inline(text: string, keyBase: string): React.ReactNode[] {
 }
 
 export function Markdown({ source }: { source: string }) {
-  const lines = source.split("\n");
+  const lines = stripComments(source).split("\n");
   const blocks: React.ReactNode[] = [];
   let i = 0;
   let key = 0;
@@ -70,10 +99,31 @@ export function Markdown({ source }: { source: string }) {
       continue;
     }
 
-    if (/^[-*]\s+/.test(line)) {
+    if (ORDERED.test(line)) {
       const items: string[] = [];
-      while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^[-*]\s+/, ""));
+      const start = Number(/\d+/.exec(line)![0]);
+      while (i < lines.length && ORDERED.test(lines[i])) {
+        items.push(lines[i].replace(ORDERED, ""));
+        i++;
+      }
+      blocks.push(
+        <ol
+          key={key++}
+          start={start === 1 ? undefined : start}
+          className="my-2 list-decimal space-y-1 pl-5 text-[13px] text-fg-2"
+        >
+          {items.map((it, idx) => (
+            <li key={idx}>{inline(it, `ol${key}-${idx}`)}</li>
+          ))}
+        </ol>,
+      );
+      continue;
+    }
+
+    if (BULLET.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && BULLET.test(lines[i])) {
+        items.push(lines[i].replace(BULLET, ""));
         i++;
       }
       blocks.push(
@@ -93,7 +143,12 @@ export function Markdown({ source }: { source: string }) {
 
     // Paragraph: gather consecutive plain lines.
     const buf: string[] = [];
-    while (i < lines.length && lines[i].trim() !== "" && !/^(#{1,3}\s|[-*]\s|```)/.test(lines[i])) {
+    while (
+      i < lines.length &&
+      lines[i].trim() !== "" &&
+      !/^(#{1,3}\s|[-*]\s|```)/.test(lines[i]) &&
+      !ORDERED.test(lines[i])
+    ) {
       buf.push(lines[i++]);
     }
     blocks.push(

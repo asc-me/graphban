@@ -9,6 +9,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # an exposed deploy.
 DEFAULT_JWT_SECRET = "dev-secret-change-me-in-production-0123456789abcdef"  # nosec B105
 
+# The dev SPA origin `app_base_url` falls back to. It is the Vite dev server's address, not
+# any box's: a surface that names "this deployment's address" must not print it (GRPH-2148).
+DEFAULT_APP_BASE_URL = "http://localhost:5173"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
@@ -59,6 +63,16 @@ class Settings(BaseSettings):
     #   invite_only — signup requires a valid platform or org invite
     #   closed      — no signup at all, invite or not
     signup_mode: str = "open"
+
+    # Placeholder email domains (GRPH-2102). A NEW account email — sign-up, an org or
+    # platform invite — is refused when its domain is reserved for documentation or
+    # testing (example.com/.net/.org and subdomains; the .example, .test, .invalid and
+    # .localhost TLDs — RFC 2606 / RFC 6761), because nothing sent there is delivered and
+    # the account can never get a reset, invite or alert. True turns the check off for
+    # local demos and the test suites. Login and server-provisioned accounts
+    # (bootstrap/seed) are never checked, so an existing account on such a domain still
+    # signs in.
+    allow_placeholder_emails: bool = False
 
     # bcrypt work factor for NEW password hashes. 12 is bcrypt's own default and what every
     # deployment keeps; a stored hash carries its cost, so lowering this never weakens an
@@ -288,6 +302,31 @@ class Settings(BaseSettings):
     # the upstream instance (project settings -> public sharing). Secret: set via
     # UPSTREAM_FEEDBACK_TOKEN in the environment, never committed here.
     upstream_feedback_token: str = ""
+    # Whether the upstream refuses a report with no token (GRPH-1982). None = infer: the
+    # default hosted intake (feedback.asc-me.dev) runs in hosted mode and always needs one,
+    # so a report sent there without it is lost to a 404. Any other URL is assumed
+    # self-hosted (raw project_id accepted). Set UPSTREAM_FEEDBACK_TOKEN_REQUIRED=true/false
+    # when repointing at a hosted intake on another host, or to override the inference.
+    upstream_feedback_token_required: bool | None = None
+
+    # Account registration (GRPH-2108, P109 D4/D6): where this box posts each new account's
+    # registration event — the Ascme Labs intake, `POST /api/public/registrations` on the
+    # same deployment that takes upstream feedback. There is NO setting to turn registration
+    # off (owner decision); an unreachable intake keeps rows pending, never drops them.
+    # The box holds only this URL — never a Google or Resend credential.
+    registration_intake_url: str = "https://feedback.asc-me.dev/api/public/registrations"
+    # How often the leader drains the registration outbox. Per-row backoff decides what is
+    # due; this is only the tick. `0` stops the loop (the test suite drives `send_due`).
+    registration_send_seconds: int = 60
+
+    # Registration FORWARDER (GRPH-2115): runs only on the INTAKE deployment
+    # (feedback.asc-me.dev). Its sheet and audience credentials are deliberately NOT settings
+    # (D6): `registration_intake.forwarder_credentials()` reads them from that deployment's
+    # environment, so a box's config never carries a field for them. Until all four are set,
+    # rows stay `forwarded_at IS NULL` and the intake still answers 202.
+    # How often the intake's leader forwards unforwarded rows. `0` stops the loop (the test
+    # suite drives `registration_intake.forward_due`).
+    registration_forward_seconds: int = 60
 
     # Local↔cloud hybrid (AL-137/139): where a LINKED local instance pushes its code graph,
     # and the org-minted 'sync'-scoped key it authenticates with. Blank = not linked — a pure
@@ -413,7 +452,7 @@ class Settings(BaseSettings):
     # nothing that already went out needs to be reachable from a different address.
     smtp_from: str = "Graphban <no-reply@graphban.dev>"
     smtp_starttls: bool = True
-    app_base_url: str = "http://localhost:5173"
+    app_base_url: str = DEFAULT_APP_BASE_URL
     invite_expiry_days: int = 14
 
     # Rate limiting + observability (Phase 5). REDIS_URL, when set, backs rate limits

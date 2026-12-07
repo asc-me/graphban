@@ -318,14 +318,119 @@ def existing_any(repo: Path, branch: str) -> dict:
     return _existing_any(repo, branch)[0]
 
 
-def _existing_any(repo: Path, branch: str) -> tuple[dict, str]:
+def _history_ref(repo: Path, branch: str, head: str) -> str:
+    """The local ref that stands for this branch's history, or "" when none resolves.
+
+    A known `head` is the only answer: a local branch of the same name may be the pruned
+    name's OLD branch (GRPH-2239), and asking it would call the old PR this branch's.
+    """
+    for ref in ([head] if head else [branch, f"origin/{branch}"]):
+        if not ref:
+            continue
+        if _resolves(repo, ref):
+            return ref
+    return ""
+
+
+def _resolves(repo: Path, ref: str) -> bool:
+    try:
+        done = subprocess.run(["git", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
+                              cwd=str(repo), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def _is_ancestor(repo: Path, oid: str, ref: str) -> bool | None:
+    """True/False when local git can say whether `oid` is in `ref`'s history; None if not."""
+    try:
+        done = subprocess.run(["git", "merge-base", "--is-ancestor", oid, ref],
+                              cwd=str(repo), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # 0: an ancestor. 1: not one. 128: the commit is not here at all — and every commit in
+    # `ref`'s history is, because `ref` resolved — so it is not in this history either.
+    if done.returncode == 0:
+        return True
+    if done.returncode in (1, 128):
+        return False
+    return None
+
+
+def _forge_contains(repo: Path, oid: str, target: str) -> bool | None:
+    """Ask the forge whether `oid` is in `target`'s history, or None when it cannot say.
+
+    GRPH-2239: the local clone is not always where the head lives — the branch was pruned,
+    or the head was pushed from a worktree of another clone — and "cannot read the history
+    here" used to mean "the name's old PR is this branch's". The forge has both commits.
+    """
+    if not oid or not target:
+        return None
+    try:
+        done = _gh(repo, "api", f"repos/{{owner}}/{{repo}}/compare/{oid}...{target}",
+                   "--jq", ".status")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    status = (done.stdout or "").strip().strip('"').lower()
+    if status in ("identical", "ahead"):
+        return True
+    if status in ("behind", "diverged"):
+        return False
+    return None
+
+
+def _not_this_branch(repo: Path, row: dict, ref: str, *, branch: str = "", head: str = "",
+                     base: str = "") -> bool:
+    """True when a CLOSED or MERGED row's head is not on this branch's line of work.
+
+    GRPH-2221: wave numbers restart per clone and per drain, so `gb/wave-21` can come back
+    and `gh pr list --head gb/wave-21` then answers with a PR merged months ago from another
+    branch of that name. That PR is not this branch's, and reusing it means no PR — and no
+    CI — for the new head. A closed or merged PR whose head IS in this history is still this
+    branch's (GRPH-1031). An OPEN PR follows the ref and is always this branch's.
+
+    GRPH-2239: the row's head must be this head, or an ancestor of it that the base does not
+    already carry — an old head merged into the base with a merge commit is an ancestor of
+    every branch cut since, which is not the same line of work. When the local clone cannot
+    answer, the forge is asked. When `head` is known and nobody can answer, the row is not
+    this branch's: a sibling PR is visible and closable, a reused name's PR is no CI at all.
+    Without a `head` (the read-only lookups) unknown keeps the old answer.
+    """
+    state = str(row.get("state") or "").upper()
+    if state not in ("CLOSED", "MERGED"):
+        return False
+    oid = _oid(str(row.get("headRefOid") or ""))
+    if not oid:
+        return False
+    head_oid = _oid(head)
+    if head_oid and same_commit(oid, head_oid):
+        return False
+    if base and _resolves(repo, base) and _is_ancestor(repo, oid, base):
+        # Already in the base, and not this head: a landed piece of the trunk, not this
+        # branch's own PR.
+        return True
+    known = _is_ancestor(repo, oid, ref) if ref else None
+    if known is None:
+        known = _forge_contains(repo, oid, head_oid or branch)
+    if known is None:
+        return bool(head_oid)
+    return not known
+
+
+def _existing_any(repo: Path, branch: str, head: str = "",
+                  base: str = "") -> tuple[dict, str]:
     """`(pr, rate-limit line)`. The line is set only for a GraphQL rate limit (GRPH-1752).
 
     Any other failure is `({}, "")`, which is what `existing_any` has always returned
     when `gh` did not exit zero. `propose` must not open a PR on the rate-limit line.
+
+    A closed or merged PR from an earlier branch that only shares this name is skipped
+    (GRPH-2221, GRPH-2239); see `_not_this_branch`.
     """
     done = _gh(repo, "pr", "list", "--head", branch, "--state", "all",
-               "--json", "url,state,number", "--limit", "20")
+               "--json", "url,state,number,headRefOid", "--limit", "20")
     if _graphql_rate_limited(done):
         return {}, _rate_limit_line(done)
     if done.returncode != 0:
@@ -339,6 +444,13 @@ def _existing_any(repo: Path, branch: str) -> tuple[dict, str]:
     found = [r for r in rows if isinstance(r, dict) and r.get("url")]
     if not found:
         return {}, ""
+    if any(_oid(str(r.get("headRefOid") or "")) and str(r.get("state") or "").upper()
+           in ("CLOSED", "MERGED") for r in found):
+        ref = _history_ref(repo, branch, head)
+        found = [r for r in found
+                 if not _not_this_branch(repo, r, ref, branch=branch, head=head, base=base)]
+        if not found:
+            return {}, ""
     order = {"OPEN": 0, "CLOSED": 1, "MERGED": 2}
     found.sort(key=lambda r: order.get(str(r.get("state") or "").upper(), 9))
     row = found[0]
@@ -580,7 +692,7 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
         if already:
             return Proposed(branch=branch, url=already, skipped=True,
                             reason="already proposed")
-        prior, limited = _existing_any(repo, branch)
+        prior, limited = _existing_any(repo, branch, head, base)
         if limited:
             return _limited(branch, "pr list", limited)
         if prior:
@@ -706,7 +818,9 @@ def title_subject(repo: Path, branch: str, base: str) -> str:
     if done.returncode != 0:
         return ""
     for line in (done.stdout or "").splitlines():
-        if line.strip():
+        # GRPH-1022: a resumed salvage under the build is not the build. Titled after it,
+        # the PR reads `WIP: salvaged by gbfleet`, the title GRPH-926 exists to keep off main.
+        if line.strip() and not line.strip().startswith("WIP: salvaged by gbfleet"):
             return line.strip()
     return ""
 
@@ -903,6 +1017,23 @@ SCANS_PREDICATE = "scans_clean"
 #: another item's merge (GRPH-1023). The head name is the lookup, not proof.
 _PR_FIELDS = ("number,url,title,body,state,isDraft,mergeable,mergeStateStatus,"
               "headRefOid,headRefName,baseRefName,isCrossRepository,mergeCommit")
+
+#: `gh` output that says GitHub failed, not that it refused (GRPH-1920). A `gh pr ready`
+#: that fails with one of these is retried next tick; anything else — `HTTP 403`,
+#: "Resource not accessible by integration", a validation refusal — stays terminal.
+_FORGE_TRANSIENT = re.compile(
+    r"something went wrong while executing your query"
+    r"|\bHTTP 5\d\d\b"
+    r"|\b5\d\d (?:Internal Server Error|Bad Gateway|Service Unavailable|Gateway Time-?out)\b"
+    r"|\btimed out\b|\btimeout\b|i/o timeout"
+    r"|connection reset|ECONNRESET|unexpected EOF",
+    re.IGNORECASE,
+)
+
+
+def forge_transient(text: str) -> bool:
+    """True when `gh`'s output names a GitHub-side failure worth retrying, not a refusal."""
+    return bool(text) and _FORGE_TRANSIENT.search(text) is not None
 
 
 @dataclass(frozen=True)
@@ -1850,10 +1981,19 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
             return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                           reason=f"gh could not run: {exc}")
         if done.returncode != 0:
-            tail = (done.stderr or done.stdout or "").strip().splitlines()
+            text = (done.stderr or done.stdout or "").strip()
+            tail = text.splitlines()
+            last = tail[-1][:200] if tail else str(done.returncode)
+            if forge_transient(text):
+                # GRPH-1920: GitHub's own blip, not a refusal. Neither skipped nor a
+                # leave-done marker, so the item stays `done` and the next tick retries.
+                return Merged(item=item_id, selector=selector, url=url,
+                              checked=tuple(checked),
+                              reason=f"gh pr ready hit a forge transient; retried next "
+                                     f"tick: {last}")
             return Merged(item=item_id, selector=selector, url=url, skipped=True,
                           checked=tuple(checked),
-                          reason=f"gh pr ready failed: {tail[-1][:200] if tail else done.returncode}")
+                          reason=f"gh pr ready failed: {last}")
         checked.append("marked-ready")
         # Re-read: the forge recomputes mergeability once a draft is ready, and the answer
         # a moment ago was about a draft.
@@ -1861,6 +2001,14 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
         if pr is None:
             return Merged(item=item_id, selector=selector, url=url, skipped=True,
                           checked=tuple(checked), reason=err)
+        # GRPH-2008. The head was checked against the sign-off before `pr ready`. A push in
+        # between is a head nobody reviewed; neither skipped nor final, so the next tick
+        # reads the PR afresh and takes the moved-head path above.
+        moved = str(pr.get("headRefOid") or "")
+        if moved and head and not same_commit(moved, head):
+            return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
+                          reason=f"PR head moved to {moved[:12]} while it was marked ready "
+                                 f"(checked {head[:12]}); re-read next tick")
 
     mergeable = str(pr.get("mergeable") or "").upper()
     status = str(pr.get("mergeStateStatus") or "").upper()
@@ -1901,13 +2049,25 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # are met", and `gh` merges immediately when a PR is already CLEAN. The flag is the
     # project's `gitops.merge_method` (GRPH-1428), `--squash` when unset; whichever it is, the
     # PR head being merged is the reviewed commit checked above.
+    # GRPH-2008: pinned to the head checked above. Without it a push between that check and
+    # this call merges a head the sign-off does not cover; with it `gh` refuses instead.
+    pin = ["--match-head-commit", head] if head else []
     try:
         done = _gh(repo, "pr", "merge", selector,
-                    f"--{method if method in MERGE_METHODS else 'squash'}", "--auto", timeout=120.0)
+                    f"--{method if method in MERGE_METHODS else 'squash'}", "--auto", *pin,
+                    timeout=120.0)
     except (OSError, subprocess.SubprocessError) as exc:
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                       reason=f"gh could not run: {exc}")
     if done.returncode != 0:
+        # GRPH-2113: "Merge already in progress" exits non-zero while the merge lands anyway.
+        # Re-read the PR before calling it a failure; a MERGED PR is the success path's answer.
+        again, _ = view(repo, selector)
+        if again is not None and str(again.get("state") or "").upper() == "MERGED":
+            commit = _merge_commit(again)
+            return Merged(item=item_id, selector=selector, url=url, commit=commit,
+                          ok=bool(commit), checked=tuple(checked) + ("merged",),
+                          reason="" if commit else "merged, but gh reported no merge commit")
         tail = (done.stderr or done.stdout or "").strip().splitlines()
         return Merged(item=item_id, selector=selector, url=url, skipped=True,
                       checked=tuple(checked),

@@ -288,9 +288,14 @@ def test_decompose_flags_an_oversized_section_and_splits_three_ways(client, auth
     from app.services.fleet import parse_acceptance
     from tests.prd_approve import approve_id
 
+    # Each piece names the path it is given: a split DISTRIBUTES the caller's list to the
+    # pieces whose own text names it instead of copying all of it onto every one
+    # (GRPH-1910), so a piece naming nothing would come back blocked for no touchpoints.
     body = (
         "# Spec\n\n## Small\none thing\n\n## Work\n"
-        "### One\ndo the first\n### Two\ndo the second\n### Three\ndo the third\n\n"
+        "### One\ndo the first in `backend/app/work.py`\n"
+        "### Two\ndo the second in `backend/app/work.py`\n"
+        "### Three\ndo the third in `backend/app/work.py`\n\n"
         "## Acceptance criteria\n### Small\n- small is done\n"
         "### One\n- first is done\n### Two\n- second is done\n### Three\n- third is done\n"
     )
@@ -382,9 +387,13 @@ def test_partial_split_files_the_omitted_pieces_as_a_remainder(client, auth):
     from app.services.fleet import parse_acceptance
     from tests.prd_approve import approve_id
 
+    # Pieces name the path they are given — see the note in
+    # test_decompose_flags_an_oversized_section_and_splits_three_ways (GRPH-1910).
     body = (
         "# Spec\n\n## Small\none thing\n\n## Work\n"
-        "### One\ndo the first\n### Two\ndo the second\n### Three\ndo the third\n\n"
+        "### One\ndo the first in `backend/app/work.py`\n"
+        "### Two\ndo the second in `backend/app/work.py`\n"
+        "### Three\ndo the third in `backend/app/work.py`\n\n"
         "## Acceptance criteria\n### Small\n- small is done\n"
         "### One\n- first is done\n### Two\n- second is done\n### Three\n- third is done\n"
     )
@@ -550,7 +559,11 @@ def test_a_split_section_carries_the_design_block_and_files_a_ui_item(client, au
         "# Spec\n\n## Work\n"
         "Design: https://claude.ai/artifact/abc\n"
         "Pages: Fix Dialog, Tracker - File a Fix\n\n"
-        "### One\ndo the first\n### Two\ndo the second\n### Three\ndo the third\n\n"
+        # Each piece names both given paths, so the split distributes them to it: the web
+        # one still goes to the UI twin and the backend one stays on the piece (GRPH-1910).
+        "### One\ndo the first in `backend/app/work.py` and `web/src/Work.tsx`\n"
+        "### Two\ndo the second in `backend/app/work.py` and `web/src/Work.tsx`\n"
+        "### Three\ndo the third in `backend/app/work.py` and `web/src/Work.tsx`\n\n"
         "## Acceptance criteria\n"
         "### One\n- first is done\n### Two\n- second is done\n### Three\n- third is done\n"
     )
@@ -718,19 +731,30 @@ def test_decompose_reports_a_cycle_instead_of_creating_it(client, auth):
     assert len(made["link_cycles"]) == 1
 
 
-def test_decompose_names_a_reference_it_cannot_link(client, auth):
-    """A reference to a section that already has work is reported, not silently dropped."""
+def test_decompose_links_a_reference_to_a_section_already_covered(client, auth):
+    """A reference to a section that already has work links to that work (GRPH-1995).
+
+    It used to be skipped with "add the dependency by hand", which is how a rerun after a
+    cut-off create lost every link onto what the first call filed.
+    """
+    from tests.prd_approve import approve_id
+
     body = ("# Part\n\n## Ingest\nread the feed\n\n## Export\nwrite out what Ingest produced\n\n"
             "## Acceptance criteria\n### Ingest\n- feed is read\n### Export\n- rows written\n")
     prd = client.post("/api/prds", json={"title": "Part", "body": body}, headers=auth).json()
-    client.post("/api/items", json={"title": "ingest, already built", "prd_id": prd["id"],
-                                    "prd_section": "Ingest"}, headers=auth)
+    built = client.post("/api/items", json={"title": "ingest, already built", "prd_id": prd["id"],
+                                            "prd_section": "Ingest"}, headers=auth).json()
     dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
     assert [p["section"] for p in dry["proposals"]] == ["Export"]
-    assert dry["proposals"][0]["depends_on"] == []
-    assert [(s["section"], s["depends_on"]) for s in dry["links_skipped"]] == [
-        ("Export", "Ingest")]
-    assert "already has tracked work" in dry["links_skipped"][0]["reason"]
+    assert [(d["section"], d["items"]) for d in dry["proposals"][0]["depends_on"]] == [
+        ("Ingest", [built["key"] if "key" in built else built["id"]])]
+    assert dry["links_skipped"] == []
+
+    approve_id(prd["id"])
+    made = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth).json()
+    db = SessionLocal()
+    assert _dep_links(db, made["created"]) == [(made["created"][0], built["id"])]
+    db.close()
 
 
 def test_mcp_caller_can_drop_and_add_links_per_section(client, auth):

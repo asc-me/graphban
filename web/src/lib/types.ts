@@ -42,6 +42,14 @@ export interface User {
   initials: string;
   /** `GET /auth/me` only. */
   api_keys?: { count: number; projects: string[] };
+  /** License acceptance (GRPH-2107), `GET /auth/me` only. `license_current: false` sends the
+   *  app to the accept screen; absent (an older server) is not treated as a refusal. */
+  license_version_accepted?: string | null;
+  license_accepted_at?: string | null;
+  license_version_current?: string;
+  license_current?: boolean;
+  /** Ascme Labs product-update emails opt-in (GRPH-2109), `GET /auth/me` only. */
+  product_updates?: boolean;
 }
 
 /** `PATCH /auth/me` body: every field optional, all-or-nothing. */
@@ -52,6 +60,8 @@ export interface ProfilePatch {
   avatar?: string;
   avatar2?: string | null;
   avatar_pattern?: ProjectPattern;
+  /** Opt in/out of product-update emails (GRPH-2109). */
+  product_updates?: boolean;
 }
 
 /** `GET /auth/me/handle-check`. */
@@ -94,6 +104,9 @@ export interface Project {
   repo_url?: string | null;
   /** What a linked box publishes to the org for this project (GRPH-1674); both default on. */
   publish_to_org?: { specs: boolean; item_digests: boolean };
+  /** Set when the project is archived (GRPH-1955): out of the default lists, refusing work writes. Null is live. */
+  archived_at?: string | null;
+  archived_reason?: string;
   // Memory auto-triage toggles (AL-227).
   memory_auto_reject: boolean;
   memory_write_mode: string;
@@ -130,6 +143,8 @@ export interface ProjectSummary {
   default_branch: string | null;
   /** Null when nothing has ever happened, not an epoch. */
   last_activity_at: string | null;
+  /** Only present on an `include_archived` read; null is live (GRPH-1955). */
+  archived_at?: string | null;
 }
 
 // ── Deploy config + Organizations (hosted-only, AL-74b) ────────────────────
@@ -225,6 +240,25 @@ export interface Machine {
   projects: Record<string, MachineProjectReport>;
   first_reported_at: string;
   last_reported_at: string;
+}
+
+/** GET /machines/harnesses — one offered harness's best state across the caller's machines on
+ *  the server's own host (GRPH-P106 Detection). Selectable only when `available`. */
+export interface HarnessOffer {
+  name: string;
+  label: string;
+  installed: boolean;
+  version: string;
+  same_host: boolean;
+  state: "available" | "not_signed_in" | "bridge_not_running" | "error";
+  available: boolean;
+  /** The command that fixes it — set for `bridge_not_running` (`gban harness serve`). */
+  command: string;
+  detail: string;
+  machine: string;
+  /** The server holds this machine's bridge token (GRPH-2084), so "Use" needs no paste. A
+   *  boolean only: the token itself is never sent to the browser. Absent from an older server. */
+  token_held?: boolean;
 }
 
 /** GET /setup/instance — booleans only; the server never sends a secret's value. */
@@ -862,9 +896,11 @@ export interface Item {
 }
 
 export interface ItemResolution {
-  kind: "duplicate" | "superseded";
-  /** The item (or, for superseded, the PRD) that carries the work instead. */
+  kind: "duplicate" | "superseded" | "moved";
+  /** The item (or, for superseded, the PRD) that carries the work instead. Empty for `moved`. */
   of: string;
+  /** For `moved` (GRPH-1979): the box the item went to, and its id there. */
+  to?: { box_label: string; item_id: string } | null;
   reason: string;
   by: string;
   at: string;
@@ -2407,7 +2443,8 @@ export interface DashboardData {
   shard_count: number;
   prd_count: number;
   mcp_calls: number;
-  recent_items: { id: string; title: string; status: Status; date: string }[];
+  /** `updated_at` (GRPH-2145) is when the item last moved; older servers omit it. */
+  recent_items: { id: string; title: string; status: Status; date: string; updated_at?: string | null }[];
 }
 
 export interface DuplicateHit {
@@ -2671,6 +2708,14 @@ export interface FleetTierCell {
   /** Best-measured model per performance grading, or null when NOT MEASURED. A null here must
    *  never be filled in by a guess (PRD-47 G3). */
   graded_model: string | null;
+  /** GRPH-2280: `unavailable` only when the harness's latest KNOWN listing omits
+   *  `effective_model`. `offered`/`asked_at` are null while the listing is unknown or empty. */
+  availability?: {
+    status: "ok" | "unavailable";
+    offered: string[] | null;
+    asked_at: string | null;
+    machine?: string;
+  };
   /** Finished attempts for `effective_model` over the last 30 days, or null when none finished
    *  (never zeros). `below_floor` means too few runs to call it graded. */
   measured: {
@@ -2832,6 +2877,9 @@ export interface OrgOverview {
  *  the Lessons catalog total. Both come from this payload (GRPH-1064) — the tiles
  *  must not fetch the lists and call `.length`.
  */
+/** Measures `/counts` computes only when named in `?include=` (GRPH-2143). */
+export type CountsInclude = "triage_waiting";
+
 export type ShellCounts = {
   items: number;
   items_in_progress: number;
@@ -2847,9 +2895,29 @@ export type ShellCounts = {
   fleet_agents: number;
   outposts: number;
   live_agents: number;
+  /** The canonical measures (GRPH-2143), each defined once server-side. Optional so a server
+   *  that predates them reads as "not reported", never as zero. */
+  agents_online?: number;
+  /** The Triage page's "waiting" number; null when a triage source failed (unread, not 0).
+   *  Present only when the read asked for it (`include: ["triage_waiting"]`). */
+  triage_waiting?: number | null;
+  blocked?: number;
+  in_progress?: number;
+  memory_to_review?: number;
+  shards?: number;
 };
 
 /** A deployment credential (PRD-25). `used_by` and `falling_back` are DERIVED server-side. */
+/** GET /platform/credentials/scope-default (GRPH-2119): the caller's own scope default chat
+ *  credential, for a model picker that runs before a project exists. Never carries the key. */
+export type ScopeDefaultCredential = {
+  id: string;
+  kind: string;
+  label: string;
+  model: string;
+  state: Credential["state"];
+};
+
 export type Credential = {
   id: string;
   kind: string;
@@ -3121,9 +3189,28 @@ export interface HarnessBaseline {
   excluded_reasons?: { task_id: string; reason: string }[];
 }
 
+/** A quick or partial baseline for a cell: labelled, never a candidate (GRPH-2250). */
+export interface HarnessBaselineIncomplete {
+  status: "partial" | "quick";
+  /** `12 of 31 tasks` for a partial one, `quick` for a quick one. */
+  label: string;
+  tasks_done: number;
+  tasks_planned: number | null;
+  run_id: string | null;
+  id: string;
+}
+
 export interface HarnessCell {
   key: HarnessCellKey;
+  /**
+   * The vendor group and model the grid shows this cell under (GRPH-2088): the vendor folded
+   * onto its company spelling (`grok` is `xai`). `key` keeps the stored spelling. Absent on a
+   * response that predates the field.
+   */
+  group?: { vendor: string; model: string };
   baseline?: HarnessBaseline | null;
+  /** Set when `baseline` is null and only a quick or partial result exists. */
+  baseline_incomplete?: HarnessBaselineIncomplete | null;
   /** `baseline` on a row only a bench baseline covers: its natural n is 0. */
   layer?: "baseline";
   kind?: "family" | "leaf" | "other";
@@ -3159,6 +3246,15 @@ export interface HarnessReviewCell {
   family: "F";
   label: string;
   key: HarnessCellKey;
+  /**
+   * The reviewer pair the row is labelled with (GRPH-2095): the vendor folded onto its company
+   * spelling (`grok` is `xai`), an empty model a `model not reported` row. Absent on a response
+   * that predates the field.
+   */
+  group?: { vendor: string; model: string };
+  model_reported?: boolean;
+  /** The raw reviewer_vendor : reviewer_model spellings this row folds. */
+  members?: { vendor: string; model: string }[];
   checked: number;
   below_floor: boolean;
   f1: { rate: number | null; n: number; false_bounce: number; confirmed: number };
@@ -3258,6 +3354,13 @@ export interface HarnessReport {
   generated_at: string;
   cells: HarnessCell[];
   below_floor_count: number;
+  /** One group per display vendor, with a row per model and one for no model (GRPH-2088). */
+  vendor_groups?: HarnessVendorGroup[];
+  /**
+   * Models with history that the latest known listing for their harness does not offer
+   * (GRPH-2282). `listed_at` is when that listing was asked. Absent on an older response.
+   */
+  removed_models?: { vendor: string; model: string; listed_at: string }[];
   coverage?: { attempts: number; with_leaf: number; rate: number | null };
   capability_set?: {
     leaves: string[];
@@ -3270,6 +3373,20 @@ export interface HarnessReport {
   unavailable?: HarnessUnavailable[];
   /** Absent on a response that predates the field. The page must not read that as a match. */
   surface?: HarnessSurface;
+}
+
+export interface HarnessVendorGroup {
+  vendor: string;
+  runs: number;
+  rows: {
+    model: string;
+    /** The model, or `model not reported` when the vendor named none. */
+    label: string;
+    model_reported: boolean;
+    runs: number;
+    /** The stored vendor:model pairs this row folds. */
+    members: { vendor: string; model: string }[];
+  }[];
 }
 
 export interface HarnessUnavailable {
@@ -3991,6 +4108,9 @@ export interface AlertRow {
   /** Empty on a drain notice (P99): it has no wait. */
   wait: string | null;
   ticket: string | null;
+  /** A drain notice's run and PRD id (GRPH-2217); `run_id` is null when no run can be resolved. */
+  run_id?: string | null;
+  prd_id?: string | null;
   prd: string | null;
   asked_by: string | null;
   created_at: string | null;
@@ -4035,10 +4155,54 @@ export interface RuleProposal {
   loosens: boolean;
   status: string;
   folded: boolean;
+  /** GRPH-2083: what a card reads, computed by the server on the project and org reads. */
+  stage?: string | null;
+  label?: string | null;
+  current?: ProposalValue | null;
+  proposed?: ProposalValue | null;
+  change?: "turn_on" | "tighten" | "loosen" | "new_rule" | null;
+  effect?: string | null;
   created_at: string;
   decided_by?: string | null;
   decided_reason?: string | null;
 }
+
+/** A rule's value as a proposal card shows it; `source` is project / org / platform default / off. */
+export interface ProposalValue {
+  on: boolean;
+  params: Record<string, unknown>;
+  source?: string;
+}
+
+/** One finding of a rules import run (GRPH-1951 / P92 D3). */
+export interface ImportFinding {
+  id: number;
+  /** `notice`: a rescan's drift notice (`source gone` / `source moved`, in `label`), never filed. */
+  bucket: "proposed" | "external" | "gap" | "notice";
+  stage: string;
+  quote: string;
+  source: { path: string; url?: string };
+  label: string | null;
+  text: string | null;
+  proposal_id: number | null;
+  guidance_id: number | null;
+  /** Why the pipeline refused to file this finding; null when it was filed. */
+  refused?: string | null;
+  proposal: RuleProposal | null;
+}
+
+export interface ImportRunReport {
+  id: number;
+  project_id: string;
+  commit: string;
+  created_by: string;
+  created_at: string | null;
+  sources_unread: { path: string; reason?: string }[];
+  sources_read: { path: string }[];
+  findings: ImportFinding[];
+}
+
+export interface ImportRunSummary { id: number; commit: string; created_by: string; created_at: string | null; unread: number }
 
 /** Who decided a proposal, when and why, read from its audit event (GRPH-1807). */
 export interface ProposalDecision {
@@ -4092,4 +4256,154 @@ export interface CustomRule {
   on: boolean;
   source: string;
   unmeasured_reason?: string | null;
+}
+
+/** One open PRD-link thread or pending link request in the org oversight view (GRPH-P104 S5). */
+export interface OversightSuggestion {
+  message: number;
+  title: string;
+  outcome: "undecided" | "filed" | "declined" | "conflict";
+  code: string;
+  item: string | null;
+  stale: boolean;
+}
+export interface OversightQuestion {
+  message: number;
+  body: string;
+  stale: boolean;
+}
+export interface OversightThread {
+  link: {
+    id: string;
+    status: string;
+    reason: string;
+    from: { id: string; title?: string; status?: string };
+    to: { id: string; title?: string; status?: string };
+  };
+  projects: { from: string; to: string };
+  status: "pending" | "accepted";
+  latest_kind: string | null;
+  age_seconds: number;
+  suggestions: OversightSuggestion[];
+  questions: OversightQuestion[];
+  stale: boolean;
+  can_decide: boolean;
+}
+export interface LinkOversight {
+  stale_after_hours: number;
+  threads: OversightThread[];
+}
+
+/** A stored tier scorer a `delegation.tier` pointer can name (GRPH-P107 S3). */
+export type TierScorerView = {
+  name: string; job: string; auc: number | null; gate_passed: boolean;
+  cheap_model: string; created_at: string | null;
+};
+/** One decider job's pointer and what it resolves to (GRPH-P105 S1). `source: "none"` with an
+ *  empty `head` is a role with no pointer. */
+export type DeciderRoleView = {
+  role: string;
+  project: Record<string, unknown> | null;
+  org: Record<string, unknown> | null;
+  platform: Record<string, unknown> | null;
+  source: string;
+  credential_id: string | null;
+  head: string;
+  gate_passed: boolean;
+  calibration: Record<string, unknown>;
+};
+
+/** GRPH-2248: one task of one pair of a bench request. */
+export interface BenchTask {
+  task_id: string;
+  state: "pending" | "running" | "done" | "skipped";
+  outcome: string;
+  detail: string;
+  claimed_by: string | null;
+  lease_expires_at: string | null;
+  /** The drain and harness binary version that ran it. */
+  drain: string | null;
+  binary_version: string;
+}
+
+/** GRPH-P108: one harness:model pair of a bench request. */
+export interface BenchPair {
+  tasks?: BenchTask[];
+  vendor: string;
+  model: string;
+  state: "pending" | "running" | "done" | "failed" | "skipped";
+  baseline_id: string | null;
+  failure: string;
+  skip_reason: string;
+}
+
+/** GRPH-P108: a person's request that the line's drain benchmark the harnesses. */
+export interface BenchRequest {
+  id: string;
+  project_id: string;
+  requested_by: string;
+  /** "quick" is the fixed quick sample; "all" is the full suite. */
+  suite: string;
+  status: "queued" | "running" | "done" | "failed" | "cancelled";
+  claimed_by: string | null;
+  lease_expires_at: string | null;
+  pairs: BenchPair[];
+  current: { vendor: string; model: string } | null;
+  failure: string;
+  /** When the last task posted; null before the first. */
+  last_task_at?: string | null;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+/** One row of the Runs report (GRPH-2215). A fact with no record reads "not recorded". */
+export interface RunRow {
+  id: string;
+  name: string;
+  scope: string;
+  scope_kind: string;
+  scope_id: string;
+  machine: string;
+  started_at: string;
+  closed_at: string | null;
+  /** running | drained | stalled | stopped | expired | "ended, no exit recorded" */
+  outcome: string;
+  exit_reason: string;
+  items_built: number | string;
+  items_reviewed: number | string;
+  items_bounced: number | string;
+  items_merged: number | string;
+  pr_count: number | string;
+  tokens: number | string;
+}
+
+export interface RunsReport {
+  runs: RunRow[];
+  total: number;
+  machines: string[];
+  scopes: string[];
+  retention_days: number;
+  call_detail_retention_days: number;
+}
+
+export interface RunsFilter { outcome?: string; scope?: string; machine?: string }
+
+/** The run detail (GRPH-2216). `action` names what happened ("claimed", "claimed for review",
+ *  "signed off", "bounced"); `kind` is the coarse bucket, shown only when there is no action (GRPH-2232). */
+export interface RunTimelineEvent { ts: string; kind: "claim" | "review" | "bounce" | "merge"; action?: string; agent_id: string; item: string }
+export interface RunChild { id: string; item_id: string; vendor: string; model: string; wall_seconds: number | string; outcome: string }
+export interface LeftBehindCheck {
+  name: string;
+  state: "found" | "nothing" | "could_not_run";
+  found: string[];
+  /** "ran, found N" | "ran, found nothing" | "could not run: <why>" */
+  result: string;
+}
+export interface RunDetail {
+  run: RunRow;
+  timeline: { events: RunTimelineEvent[]; call_detail: string; note: string | null };
+  children: RunChild[];
+  left_behind: { checks: LeftBehindCheck[]; nothing_left_behind: boolean };
+  call_detail_retention_days: number;
 }

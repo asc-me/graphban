@@ -16,6 +16,7 @@ from app.security import authz
 from app.security.deps import get_current_user
 from app.services import collision as collision_svc
 from app.services import items as items_svc
+from app.services import projects as projects_svc
 from app.services import handles
 from app.services import touchpoint_check
 from app.services import waits as waits_svc
@@ -62,6 +63,7 @@ def create_item(
     writable = authz.writable_project_ids(db, user.id)
     pid = body.project_id or (writable[0] if writable else None)
     authz.require_writable(db, user.id, pid)
+    projects_svc.refuse_if_archived(db, pid, "creating an item")  # GRPH-1955
     reporter = {"name": user.name, "handle": handles.project_handle(db, user, pid), "avatar": user.avatar}
     try:
         created = items_svc.create_item(
@@ -216,6 +218,7 @@ def update_item(
     if existing is None:
         raise HTTPException(404, "item not found")
     authz.require_writable(db, user.id, existing.project_id, "item")
+    projects_svc.refuse_if_archived(db, existing.project_id, "updating an item")  # GRPH-1955
     changes = body.model_dump(exclude_unset=True)
     # GRPH-832: `reach` is set HERE and never by `update_item`, because `update_item` is the
     # verb every agent holds and this route is the one a bearer JWT reaches. Popped before the
@@ -232,6 +235,10 @@ def update_item(
             "an owner.close receipt cannot be written via PATCH; "
             "POST /api/items/{id}/owner-close",
         )
+    if changes.get("blocker") is not None:
+        # GRPH-1960. A blocker names what it waits on, or it is refused before any write.
+        items_svc.refuse_unnamed_blocker(db, existing, changes["blocker"],
+                                         tags=changes.get("tags"))
     try:
         if declared_reach is not None:
             items_svc.set_reach(db, existing, declared_reach)

@@ -7,12 +7,51 @@ import { cn } from "@/lib/cn";
 import { api } from "@/lib/api";
 import { useConfig } from "@/lib/queries";
 
+import { LicenseCheckbox } from "./AcceptLicensePage";
 import { useAuth } from "./AuthContext";
 
 type Mode = "signin" | "signup";
 
 const SIGNIN_ERROR = "Invalid email or password.";
 const FORGOT_HINT_ID = "login-forgot-hint";
+
+/** Said under the sign-up checkboxes, never hidden (GRPH-2108, P109 "Registration"): every
+ *  new account is registered with Ascme Labs, and there is no setting that stops it. */
+export const REGISTRATION_NOTICE =
+  "Your name and email are sent to Ascme Labs to register this installation.";
+
+export function RegistrationNotice() {
+  return (
+    <p className="mb-4 text-[11.5px] text-muted" data-testid="registration-notice">
+      {REGISTRATION_NOTICE}
+    </p>
+  );
+}
+
+/** "Email me Graphban product updates" (GRPH-2109, P109 "Product updates"): unchecked by
+ *  default on sign-up and invite sign-up, changeable later in the profile. */
+export function ProductUpdatesCheckbox({
+  checked,
+  onChange,
+  id = "product-updates",
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  id?: string;
+}) {
+  return (
+    <div className="mb-4 flex items-start gap-2 text-[12px] text-muted">
+      <input
+        id={id}
+        type="checkbox"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+        className="mt-0.5 h-3.5 w-3.5 accent-accent"
+      />
+      <label htmlFor={id}>Email me Graphban product updates from Ascme Labs</label>
+    </div>
+  );
+}
 
 export function LoginPage() {
   const { login, register } = useAuth();
@@ -24,6 +63,8 @@ export function LoginPage() {
   const [handle, setHandle] = React.useState("");
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
+  const [acceptLicense, setAcceptLicense] = React.useState(false);
+  const [productUpdates, setProductUpdates] = React.useState(false);
   const [sent, setSent] = React.useState(false);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -48,7 +89,7 @@ export function LoginPage() {
     setError("");
     try {
       if (isSignup) {
-        await register(name.trim(), email.trim(), handle.trim(), password);
+        await register(name.trim(), email.trim(), handle.trim(), password, acceptLicense, undefined, productUpdates);
       } else {
         await login(email.trim(), password);
       }
@@ -169,6 +210,20 @@ export function LoginPage() {
               aria-invalid={authFailed || undefined}
             />
           </Field>
+
+          {isSignup && (
+            <>
+              <LicenseCheckbox
+                checked={acceptLicense}
+                onChange={(v) => {
+                  setAcceptLicense(v);
+                  clearError();
+                }}
+              />
+              <ProductUpdatesCheckbox checked={productUpdates} onChange={setProductUpdates} />
+              <RegistrationNotice />
+            </>
+          )}
 
           {error && (
             <p className="mb-4 text-[12px] text-st-blocked" role="alert">
@@ -297,6 +352,11 @@ export function messageFor(err: unknown, fallback: string): string {
   try {
     const detail = (JSON.parse(raw) as { detail?: unknown })?.detail;
     if (typeof detail === "string") return detail;
+    // A field-level refusal: `{detail: {field, code, message}}` (e.g. the license box, GRPH-2107).
+    if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+      const m = (detail as { message?: unknown }).message;
+      if (typeof m === "string" && m) return m;
+    }
     if (Array.isArray(detail)) {
       const msgs = detail
         .map((d) => (d && typeof d === "object" && typeof d.msg === "string" ? d.msg : ""))

@@ -286,7 +286,35 @@ def mark_paths_stale(db: Session, project_id: str, paths: list[str]) -> int:
     ).all()
     for node in rows:
         node.fresh = False
+    drop_imports_from(db, project_id, paths)
     return len(rows)
+
+
+def drop_imports_from(db: Session, project_id: str, srcs, keep: set[tuple[str, str]] | None = None) -> int:
+    """Delete the outgoing `imports` edges of `srcs`, except the (src, dst) pairs in `keep`
+    (GRPH-2173). Only `imports`: those are derived from a file's content, so they are the
+    producer's to replace. Every other edge type is a hand-made claim and is never touched.
+
+    Edges used to be add-only, so a removed import or a deleted file left its edge in the graph
+    for good, and neighbour and impact queries reported dependencies that no longer existed.
+    """
+    srcs = sorted({str(p).strip() for p in srcs if str(p).strip()})
+    if not srcs:
+        return 0
+    keep = keep or set()
+    rows = db.scalars(
+        select(CodeEdge).where(
+            CodeEdge.project_id == project_id,
+            CodeEdge.type == "imports",
+            CodeEdge.src.in_(srcs),
+        )
+    ).all()
+    n = 0
+    for edge in rows:
+        if (edge.src, edge.dst) not in keep:
+            db.delete(edge)
+            n += 1
+    return n
 
 
 def upsert_edge(db: Session, *, project_id: str, src: str, dst: str, type_: str = "imports") -> CodeEdge | None:
@@ -320,6 +348,7 @@ def describe_code(
     revision: str = "",
     stale: list[str] | None = None,
     producer: str = "",
+    advance_from: str = "",
 ) -> dict:
     """Upsert a batch of nodes and edges the agent has described. Idempotent by
     (project_id, path) for nodes and (project_id, src, dst, type) for edges.
@@ -340,10 +369,37 @@ def describe_code(
     `producer` marks the batch as the code map producer's (`gban-codemap/<version>`). It stamps
     each node it upserts; a later batch WITHOUT it cannot change the revision or content_hash of
     a stamped node (GRPH-1845), and the paths kept are reported as `kept_revision`.
+
+    Import edges are replaced, not only added (GRPH-2173). A node described at a `revision`
+    whose `content_hash` changed has its outgoing `imports` edges replaced by the ones in this
+    batch (none in the batch = none kept); a node marked stale, by `stale` or `prune`, loses
+    its outgoing `imports`. Other edge types are never removed here.
+
+    `advance_from` moves the map's pin in one statement (GRPH-2177): with `revision` and a
+    `producer` marker, every live file node (fresh, hashed, not a `::` symbol) still at
+    `advance_from` is re-stamped at `revision`. The incremental map posts only the files that
+    changed and then advances the rest, rather than re-posting every node it did not touch. It
+    runs after this batch's nodes, edges and stale paths, and is reported as `advanced`.
     """
+    if advance_from and (not revision or not producer):
+        # Checked before anything is written, so a refused call changes nothing.
+        raise ValueError("advance_from needs `revision` and `producer`")
     nodes = nodes or []
     edges = edges or []
     seen_paths: set[str] = set()
+    # The hash each described path had BEFORE this batch (GRPH-2173). A path whose content
+    # changed at a revision has its import edges replaced by this batch's set; one whose
+    # content did not (the incremental map's restamp of every unchanged file) keeps them, since
+    # imports are a function of content and that batch carries none for it.
+    batch_paths = [str(n.get("path", "")).strip() for n in nodes]
+    batch_paths = [p for p in batch_paths if p]
+    old_hash: dict[str, str] = {}
+    if revision and batch_paths:
+        old_hash = dict(db.execute(
+            select(CodeNode.path, CodeNode.content_hash).where(
+                CodeNode.project_id == project_id, CodeNode.path.in_(batch_paths))
+        ).all())
+    replace_imports: set[str] = set()
 
     n_up = 0
     corrected: list[dict] = []
@@ -376,6 +432,17 @@ def describe_code(
             corrected.append({"path": path, "asked": asked, "stored": implied})
         seen_paths.add(path)
         n_up += 1
+        h = str(n.get("content_hash", "") or "")
+        if (revision and h and h != old_hash.get(path)
+                and path not in kept_rev and path not in retained):
+            replace_imports.add(path)
+
+    if replace_imports:
+        new_imports = {
+            (str(e.get("src", "")).strip(), str(e.get("dst", "")).strip())
+            for e in edges if str(e.get("type", "imports")) == "imports"
+        }
+        drop_imports_from(db, project_id, replace_imports, keep=new_imports)
 
     e_up = 0
     for e in edges:
@@ -391,16 +458,19 @@ def describe_code(
 
     stale_paths: list[str] = []
     if prune and seen_paths:
-        stale = db.scalars(
+        # `pruned`, not `stale`: reusing the name overwrote the `stale` argument, so a batch
+        # with both prune and stale paths fed CodeNode rows to the explicit-stale pass below.
+        pruned = db.scalars(
             select(CodeNode).where(
                 CodeNode.project_id == project_id,
                 CodeNode.path.notin_(seen_paths),
                 CodeNode.fresh.is_(True),
             )
         ).all()
-        for node in stale:
+        for node in pruned:
             node.fresh = False
             stale_paths.append(node.path)
+        drop_imports_from(db, project_id, [n.path for n in pruned])
 
     if stale:
         explicit = [str(p).strip() for p in stale if str(p).strip()]
@@ -412,6 +482,13 @@ def describe_code(
                 node.fresh = False
             if node.path not in stale_paths:
                 stale_paths.append(node.path)
+        # A vanished path imports nothing (GRPH-2173), whether or not it was ever described.
+        drop_imports_from(db, project_id, explicit)
+
+    advanced = None
+    if advance_from:
+        db.flush()  # the session does not autoflush: the select must see this batch's nodes
+        advanced = advance_pin(db, project_id, advance_from, revision, producer)
 
     db.commit()
     # Echo the paths touched so the agent can verify the effect without a full
@@ -436,6 +513,67 @@ def describe_code(
         # Paths whose revision/content_hash were kept because the code map producer stamped
         # them and this batch carried no producer marker (GRPH-1845).
         "kept_revision": sorted(set(kept_rev)),
+        # Present only when `advance_from` was sent: how many unchanged nodes moved to
+        # `revision`. Its absence tells a caller this server cannot advance (GRPH-2177).
+        **({} if advanced is None else {"advanced": advanced}),
+    }
+
+
+def _live_nodes(project_id: str):
+    """The nodes that say what the file map was built at: fresh, hashed, not a `::` symbol.
+    A directory node carries no hash and a symbol is a hand-written annotation (GRPH-1820)."""
+    return (CodeNode.project_id == project_id, CodeNode.fresh.is_(True),
+            func.coalesce(CodeNode.content_hash, "") != "", ~CodeNode.path.contains("::"))
+
+
+def advance_pin(db: Session, project_id: str, from_rev: str, to_rev: str, producer: str) -> int:
+    """Re-stamp every live node at `from_rev` to `to_rev` (GRPH-2177). `describe_code` refuses
+    it without both a target revision and the producer marker: only the code map producer
+    moves a pin, and a move to the unknown revision would un-pin the map."""
+    rows = db.scalars(select(CodeNode).where(*_live_nodes(project_id),
+                                             CodeNode.revision == from_rev)).all()
+    for node in rows:
+        node.revision = to_rev
+        node.producer = producer
+    return len(rows)
+
+
+PIN_PATHS_MAX = 2000
+
+
+def map_pin(db: Session, project_id: str, paths: list[str] | None = None) -> dict:
+    """The map's pinned revision without the map (GRPH-2177), plus the nodes at `paths`.
+
+    `get_code_map limit:0` is the whole graph, about a megabyte for a repo of two thousand
+    files, and the hourly refresh read it only to learn one sha and the few nodes its diff
+    touches. This answers both: `revision` judged over the live nodes only (as
+    `gban code map --since` judges it), `revisions` saying why when it is null, `live_nodes`
+    so an empty map is distinguishable, and the nodes at `paths` (at most PIN_PATHS_MAX).
+    """
+    paths = [str(p).strip() for p in (paths or []) if str(p).strip()]
+    if len(paths) > PIN_PATHS_MAX:
+        raise ValueError(f"at most {PIN_PATHS_MAX} paths; read get_code_map for more")
+    # Grouped on the raw column and folded here: grouping on `coalesce(revision, '')` binds
+    # the '' twice, and Postgres then refuses the select list as ungrouped.
+    counts: dict[str, int] = {}
+    for rev, n in db.execute(
+        select(CodeNode.revision, func.count())
+        .where(*_live_nodes(project_id)).group_by(CodeNode.revision)
+    ).all():
+        counts[rev or ""] = counts.get(rev or "", 0) + int(n)
+    known = sorted(r for r in counts if r)
+    unknown = int(counts.get("", 0))
+    nodes = []
+    if paths:
+        nodes = list(db.scalars(select(CodeNode).where(
+            CodeNode.project_id == project_id, CodeNode.path.in_(sorted(set(paths))))
+            .order_by(CodeNode.path)).all())
+    return {
+        "revision": known[0] if len(known) == 1 and not unknown else None,
+        "revisions": {"distinct": len(known), "unknown_nodes": unknown,
+                      "known": known[:10], "truncated": max(0, len(known) - 10)},
+        "live_nodes": sum(int(c) for c in counts.values()),
+        "nodes": [node_dict(n) for n in nodes],
     }
 
 

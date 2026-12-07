@@ -1,0 +1,87 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { AlertsBell } from "@/components/shell/AlertsBell";
+
+const state: { feed: unknown } = { feed: null };
+vi.mock("@/lib/api", () => ({
+  api: {
+    myAlerts: async () => state.feed,
+    readAlert: async () => state.feed,
+    projects: async () => [{ id: "prj_other", tag: "OTH" }],
+    config: async () => ({ hosted_mode: true }),
+    pushStatus: async () => null,
+    httpsStatus: async () => {
+      throw new Error("no https");
+    },
+    pushSubscribe: async () => null,
+  },
+}));
+
+function mount() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <AlertsBell />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+const drain = (id: string, kind: string, title: string) => ({
+  id, kind, project: "prj_other", project_tag: "OTH", title, question: title, body: "", wait: null,
+  ticket: null, prd_id: "prd_7", prd: "OTH-P7", asked_by: null, created_at: null, read: false, impact: "drain", drain: "unknown",
+});
+
+afterEach(() => cleanup());
+
+describe("AlertsBell (GRPH-2151)", () => {
+  it("a drained alert's pill does not wear the stalled tone", async () => {
+    state.feed = {
+      unread: 2,
+      alerts: [drain("al_a", "drain_drained", "OTH-P7 drained"), drain("al_b", "drain_stalled", "OTH-P7 stalled")],
+    };
+    mount();
+    await userEvent.click(await screen.findByRole("button", { name: /alerts/i }));
+    const pills = await screen.findAllByTestId("alert-impact");
+    const drained = pills.find((p) => p.textContent === "Drained")!;
+    const stalled = pills.find((p) => p.textContent === "Stalled")!;
+    expect(stalled.className).toContain("text-st-blocked");
+    expect(drained.className).not.toContain("st-blocked");
+    expect(drained.className).toContain("text-st-done");
+    expect(drained.className).not.toBe(stalled.className);
+  });
+
+  it("a drain notice links to its run, else the Runs list for its PRD (GRPH-2217)", async () => {
+    state.feed = {
+      unread: 2,
+      alerts: [
+        { ...drain("al_a", "drain_drained", "with run"), run_id: "run_1" },
+        { ...drain("al_b", "drain_stalled", "no run"), run_id: null },
+      ],
+    };
+    mount();
+    await userEvent.click(await screen.findByRole("button", { name: /alerts/i }));
+    const hrefs = (await screen.findAllByRole("link")).map((l) => l.getAttribute("href"));
+    expect(hrefs).toContain("/p/OTH/runs/run_1");
+    expect(hrefs).toContain("/p/OTH/runs?scope=prd%3Aprd_7");
+  });
+
+  it("Escape closes the panel and returns focus to the bell", async () => {
+    state.feed = { unread: 0, alerts: [] };
+    mount();
+    await waitFor(() => expect(screen.getByTestId("alerts-count")).toHaveTextContent("0"));
+    const bell = screen.getByRole("button", { name: /alerts/i });
+    await userEvent.click(bell);
+    expect(screen.getByRole("dialog", { name: "Alerts" })).toBeInTheDocument();
+    (document.activeElement as HTMLElement | null)?.blur();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "Alerts" })).not.toBeInTheDocument();
+    expect(bell).toHaveFocus();
+    expect(bell).toHaveAttribute("aria-expanded", "false");
+  });
+});

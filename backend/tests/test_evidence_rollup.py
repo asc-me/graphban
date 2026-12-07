@@ -19,6 +19,7 @@ from app.models import CodeNode
 from app.services import items as items_svc
 from app.services import prds as prd_svc
 from tests import attest
+from tests.prd_approve import ensure_acceptance
 
 BODY = (
     "# Spec\n\n"
@@ -43,6 +44,7 @@ def db(client):
 def approved(db):
     prd = prd_svc.create_prd(db, title="Spec", project_id="core", body=BODY)
     prd_svc.record_grill_turns(db, prd.id, [{"role": "user", "text": "An answer."}])
+    ensure_acceptance(db, prd)
     for name in prd_svc.DIMENSIONS:
         prd_svc.set_dimension(db, prd.id, name, "resolved")
     prd_svc.sync_status(db, prd)
@@ -176,7 +178,7 @@ def test_a_glob_touchpoint_matches_what_it_globs(db, approved):
 # ---- contract ------------------------------------------------------------------------------
 def test_it_measures_against_the_baseline_not_the_living_body(db, approved):
     _delivered(db, approved, "Judging", evidence=[{"kind": "test", "detail": "ok"}])
-    prd_svc.update_prd(db, approved.id, body=BODY + "\n## Invented later\n\nSurprise.\n")
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY + "\n## Invented later\n\nSurprise.\n")
 
     titles = [s["section"] for s in prd_svc.evidence_rollup(db, approved)["sections"]]
     assert "Invented later" not in titles and "Judging" in titles
@@ -184,7 +186,7 @@ def test_it_measures_against_the_baseline_not_the_living_body(db, approved):
 
 def test_work_filed_under_a_renamed_section_still_counts(db, approved):
     _delivered(db, approved, "Judging", evidence=[{"kind": "test", "detail": "ok"}])
-    prd_svc.update_prd(db, approved.id, body=BODY.replace("## Judging", "## Judging work"))
+    prd_svc.update_prd(db, approved.id, outside_baseline=True, body=BODY.replace("## Judging", "## Judging work"))
 
     assert _section(prd_svc.evidence_rollup(db, approved), "Judging")["falsifiable"] == 1
 

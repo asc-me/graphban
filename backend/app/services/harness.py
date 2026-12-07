@@ -520,6 +520,10 @@ def derive(db: Session, row: Delegation) -> AttemptTelemetry | None:
     telemetry.lane = row.lane
     telemetry.tier_requested = row.requested_tier
     telemetry.tier_declared = row.declared_tier
+    # GRPH-P105 D3: how the tier was chosen, kept apart from `chosen_source` (how the model
+    # within it was resolved). Never a null over a value: the merge rule's spirit.
+    if getattr(row, "tier_basis", None):
+        telemetry.tier_source = row.tier_basis
     telemetry.task_class = task_class(item, db)
     telemetry.size_band = size_band(item)
     telemetry.attempt_no = _attempt_no(db, row)
@@ -662,6 +666,81 @@ def target_for(db: Session, *, enrolment_code: str | None = None,
         row = db.get(Delegation, delegation_id)
         return Target("delegation", row.project_id, delegation=row) if row is not None else None
     return None
+
+
+def watcher_started_since(db: Session, api_key, since: datetime, wave_prefix: str) -> bool:
+    """Whether ONE standing watcher made a start after `since` (GRPH-2289): a seat whose wave
+    starts with `wave_prefix`, created after `since`, minted by an agent on `api_key` — the same
+    ownership test `watcher_attempts` applies. A start is a seat because the watcher mints one
+    for every child it starts, and a child that is still running has no attempt record yet.
+    """
+    from app.services.fleet import _key_supervises_seat, _minter_keys
+
+    prefix = (wave_prefix or "").strip()
+    if not prefix:
+        return False
+    pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    stmt = select(Enrolment).where(Enrolment.created_at > since,
+                                   Enrolment.wave.like(pattern, escape="\\"),
+                                   Enrolment.minted_by.is_not(None))
+    key_project = getattr(api_key, "project_id", None)
+    if key_project:
+        stmt = stmt.where(Enrolment.project_id == key_project)
+    seats = list(db.scalars(stmt).all())
+    minters = _minter_keys(db, seats)
+    return any(_key_supervises_seat(api_key, seat, minters) for seat in seats)
+
+
+def watcher_attempts(db: Session, api_key, since: datetime, wave_prefix: str) -> list[dict]:
+    """Finished attempts of children ONE standing watcher started, reported at or after `since`
+    (GRPH-2288, the spend cap's 24-hour window).
+
+    A child is the watcher's when both hold: its seat's wave starts with `wave_prefix`, the tag
+    the watcher stamps on every seat it causes to be minted, and the agent that minted the seat
+    authenticated with `api_key` (the `_key_supervises_seat` test). The prefix keeps a person's
+    own `until --prd` drain and a second watcher on the same credential out of this window; the
+    key test keeps another credential from reading it. A child still running has no exit
+    report and is not returned: it counts once it exits. NULL tokens are "not reported", never
+    zero, and the caller treats them as a block.
+
+    The time, prefix and project filters run in SQL, so a start check reads only the window.
+    """
+    from app.services.fleet import _key_supervises_seat, _minter_keys
+
+    prefix = (wave_prefix or "").strip()
+    if not prefix:
+        return []
+    pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    by_seat = (Enrolment.id == AttemptTelemetry.enrolment_id) | (
+        (AttemptTelemetry.enrolment_id.is_(None))
+        & (Enrolment.delegation_id == AttemptTelemetry.delegation_id))
+    stmt = (select(AttemptTelemetry, Enrolment).join(Enrolment, by_seat)
+            .where(AttemptTelemetry.reported_at.is_not(None),
+                   AttemptTelemetry.reported_at >= since,
+                   Enrolment.wave.like(pattern, escape="\\"),
+                   Enrolment.minted_by.is_not(None)))
+    key_project = getattr(api_key, "project_id", None)
+    if key_project:
+        stmt = stmt.where(AttemptTelemetry.project_id == key_project)
+    pairs = list(db.execute(stmt).all())
+    minters = _minter_keys(db, [seat for _row, seat in pairs])
+    out: list[dict] = []
+    seen: set[str] = set()
+    for row, seat in pairs:
+        if row.id in seen or not _key_supervises_seat(api_key, seat, minters):
+            continue
+        seen.add(row.id)
+        reported = row.reported_at
+        if reported.tzinfo is None:
+            reported = reported.replace(tzinfo=timezone.utc)
+        out.append({"id": row.id, "item_id": row.item_id, "tokens_in": row.tokens_in,
+                    "tokens_out": row.tokens_out, "reported_at": reported.isoformat()})
+    out.sort(key=lambda r: r["reported_at"])
+    return out
 
 
 def record_launch(db: Session, *, target: Target, winner: str | None,
@@ -833,6 +912,7 @@ def row_dict(row: AttemptTelemetry) -> dict:
         "tool_errors": row.tool_errors,
         "attempt_no": row.attempt_no,
         "sampled": row.sampled,
+        "tier_source": row.tier_source,
         "declaration_mismatch": row.declaration_mismatch,
         "outcome": row.outcome,
         "bounce_category": row.bounce_category,
@@ -1150,6 +1230,10 @@ def report(db: Session, project_id: str, *, window_days: int | None = None,
     out["scope"] = "project"
     from app.services import bench as bench_svc
     bench_svc.attach_baselines(db, project_id, out["cells"], versions=versions)
+    # A baseline-only row is appended after `_shape`; group it with the rest.
+    out["vendor_groups"] = _vendor_groups(out["cells"])
+    from app.services import harness_models
+    out["removed_models"] = harness_models.removed_models(db, project_id, out["cells"])
     out["capability_set"] = capability_catalog()
     out["coverage"] = _coverage(db, [project_id], cutoff)
     out["review_cells"] = review_cells(db, [project_id])
@@ -1263,6 +1347,7 @@ def _shape(rows: list, *, window: int, versions: str, per_project: bool = False,
             _apply_fact(leaf, fact)
         leaves.append(leaf)
     out = _as_grid(leaves)
+    groups = _vendor_groups(out)
     return {
         "window_days": window,
         "versions": versions,
@@ -1275,7 +1360,71 @@ def _shape(rows: list, *, window: int, versions: str, per_project: bool = False,
         # whose every cell is thin is the ordinary state of a small instance, and the page has
         # to be able to say so instead of looking empty.
         "below_floor_count": sum(1 for c in out if c["below_floor"]),
+        # GRPH-2088: the grid's rows, one vendor group per company with its models beneath.
+        "vendor_groups": groups,
     }
+
+
+#: Display-only spellings `fleet.canonical_vendor` does not fold. `qwen` is the brand a child
+#: reports for Alibaba's models; it is folded where the grid groups rows and nowhere else, so a
+#: gate comparison never learns a company from it.
+_DISPLAY_VENDOR = {"qwen": "alibaba"}
+
+#: The row label for attempts whose vendor reported no model.
+MODEL_NOT_REPORTED = "model not reported"
+
+
+def display_vendor(vendor: str) -> str:
+    """The vendor group a cell is shown under (GRPH-2088).
+
+    `fleet.canonical_vendor` folds the adapter and brand spellings (`grok` → `xai`, `qwen-code`
+    → `alibaba`). An empty vendor and `undeclared` stay as they are, apart from every company.
+    The stored rollup key is untouched: guidance cards join on the raw spelling (GRPH-1090).
+    """
+    from app.services import fleet as fleet_svc
+
+    folded = fleet_svc.canonical_vendor(vendor or "")
+    if not isinstance(folded, str):
+        return ""
+    return _DISPLAY_VENDOR.get(folded.strip().lower(), folded)
+
+
+def _group_of(cell: dict) -> dict:
+    return {"vendor": display_vendor(cell["key"]["vendor"]), "model": cell["key"]["model"] or ""}
+
+
+def _vendor_groups(cells: list[dict]) -> list[dict]:
+    """Stamp each served cell with its display `group` and list the grid's vendor groups.
+
+    One group per display vendor; beneath it one row per model, and one row labelled
+    `model not reported` for the attempts that named a vendor and no model. The raw
+    vendor:model pairs a row folds are kept as its `members`, so nothing is hidden.
+    """
+    groups: dict[str, dict[str, dict]] = {}
+    for cell in cells:
+        group = _group_of(cell)
+        cell["group"] = group
+        for leaf in cell.get("leaves") or []:
+            leaf["group"] = dict(group)
+        row = groups.setdefault(group["vendor"], {}).setdefault(group["model"], {
+            "model": group["model"],
+            "label": group["model"] or (MODEL_NOT_REPORTED if group["vendor"] else "unattributed"),
+            "model_reported": bool(group["model"]),
+            "runs": 0,
+            "members": [],
+        })
+        member = {"vendor": cell["key"]["vendor"], "model": cell["key"]["model"]}
+        if member not in row["members"]:
+            row["members"].append(member)
+        counted = cell.get("leaves") or [cell]
+        row["runs"] += sum(c["finished"] for c in counted)
+    out = []
+    for vendor in sorted(groups, key=lambda v: (not v, v.lower())):
+        rows = sorted(groups[vendor].values(), key=lambda r: (not r["model"], r["model"].lower()))
+        for row in rows:
+            row["members"].sort(key=lambda m: (m["vendor"], m["model"]))
+        out.append({"vendor": vendor, "runs": sum(r["runs"] for r in rows), "rows": rows})
+    return out
 
 
 def _sum_sampling(members: list[dict]) -> dict:
@@ -2492,14 +2641,21 @@ def review_cells(db: Session, project_ids: list[str]) -> list[dict]:
     buckets: dict[tuple, dict] = {}
     for check in checks:
         caps = [c for c in (check.capabilities or []) if c in CAPABILITY_LEAVES] or [FAMILY_OTHER]
+        raw = {"vendor": check.reviewer_vendor or "", "model": check.reviewer_model or ""}
         for cap in caps:
-            key = (check.reviewer_vendor or "", check.reviewer_model or "", cap,
-                   check.size_band or "")
+            # GRPH-2095: one row per DISPLAY pair, as the grid and the curve show it — `grok`
+            # and `xai` reviewing with one model are one reviewer. These cells are computed from
+            # the checks on every read and stored nowhere, so folding the bucket rewrites no
+            # rollup key; the raw spellings a row folds are served as its `members`.
+            key = (display_vendor(raw["vendor"]), raw["model"], cap, check.size_band or "")
             cell = buckets.setdefault(key, {
                 "checked": 0, "bounced": 0, "signed_off": 0,
                 "false_bounce": 0, "bounce_confirmed": 0, "unclassified": 0,
                 "miss": 0, "miss_unconfirmed": 0, "signoff_confirmed": 0,
+                "members": [],
             })
+            if raw not in cell["members"]:
+                cell["members"].append(raw)
             cell["checked"] += 1
             if check.verdict == "bounced":
                 cell["bounced"] += 1
@@ -2534,6 +2690,11 @@ def review_cells(db: Session, project_ids: list[str]) -> list[dict]:
             "label": "by touchpoint overlap",
             "key": {"vendor": vendor, "model": model, "binary_version": "",
                     "capability": cap, "size_band": band},
+            # The pair the row is labelled with; an empty model under a vendor is a
+            # `model not reported` row, never a bare vendor (GRPH-2088's grid shape).
+            "group": {"vendor": vendor, "model": model},
+            "model_reported": bool(model),
+            "members": sorted(cell["members"], key=lambda m: (m["vendor"], m["model"])),
             "checked": n,
             "below_floor": below,
             "f1": {"rate": f1, "n": precision_den, "false_bounce": cell["false_bounce"],

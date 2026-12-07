@@ -140,9 +140,11 @@ template added. The primitive API is 1.7.0 (a `list` param type).
 A per-project library rule (stage Build, level `checked`: only the supervisor honours it) with
 one param, `paths`: exact paths, `/`-ending prefixes, or globs (`client/generated/**`). A change
 outside an item's touchpoints that matches one of them is logged as `generated_files_allowed`
-and does not hold the PR; any other undeclared file does. The default is the list the supervisor
-always had (`AGENTS.md`, `.claude/agents/`, `.agents/skills/`, `backend/tests/shard_weights.json`, …),
-so nothing changes on upgrade. The supervisor reads the resolved rule at reap time; when it cannot
+and does not hold the PR; any other undeclared file does. The platform default is empty
+(GRPH-2086): the pack template still ships the list the supervisor always had (`AGENTS.md`,
+`.claude/agents/`, `.agents/skills/`, `backend/tests/shard_weights.json`, …), but those are
+Graphban's own files, so a project that has not set `paths` reads `[]`, and Graphban's own project
+(`agentledger`) carries that list as a project value (migration 0244). The supervisor reads the resolved rule at reap time; when it cannot
 (server down, rule absent from the pack, a client not allowed `get_rule_toggles`) it uses that list and emits `generated_files_rule_unread`
 with the reason. The rule reaches a box through the signed rule-pack feed (primitive
 `generated_files`, level `checked`, enforcer the supervisor; template `build.generated_files`,
@@ -166,6 +168,25 @@ re-checked. A predicate that did not run is not a pass, and it must be attested 
   naming the predicate and its source.
 - **Audit:** `GET /api/rules/toggles` returns `effective_predicates` for this rule — each name
   with its source (`deployment` or `project`). The rule history records who set the list and why.
+
+## `review.sign_off_before_done` — `done` needs an independent sign-off (GRPH-1940)
+
+Stage Review, enforced in `items.update_item`; primitive `sign_off_before_done` (`enforced`,
+no params, primitive API 1.12.0, GRPH-1954), so a pack template binds to it. On means `update_item` (MCP or REST `PATCH`) to
+`done` is refused `409` / `conflict` unless the item carries a passing `fleet.sign_off` receipt
+at its head — however many done predicates are attested, and whichever key calls. Attested is
+not reviewed: before this rule a planner key with no fleet on it could close an item nobody
+reviewed, while the same call on a fleet key was refused.
+
+- **Default: on.** A project that never set it is refused, and a box whose pack carries no
+  template for the rule reads it as on.
+- **Always open:** `sign_off` itself, `owner-close` by a person (`POST /api/items/{id}/owner-close`,
+  verified or hand-merged), a `resolution` close (duplicate / superseded), and a typed wait
+  cleared by the operator.
+- **Loosening it is a person's act.** The refusal names the rule and recommends it: "a person
+  can switch this project to the exploratory level on the Rules page". An agent can relay that
+  recommendation; it cannot flip the switch (agents only tighten, GRPH-P91). A person turns it
+  off per project or org, or applies a strictness profile that pins it off (`exploratory`).
 
 ## `gitops.merge_method` — how the supervisor merges (GRPH-1428)
 
@@ -231,7 +252,7 @@ A project can only *change* a rule once the box's pack carries it.
 
 ## Primitive stage and direction (P91 S1)
 
-Every primitive in the contract (`docs/rule-primitive-contract.json`, primitive API 1.11.0)
+Every primitive in the contract (`docs/rule-primitive-contract.json`, primitive API 1.12.0)
 declares a `stage` (one of the seven) and an `on_direction`: whether switching the rule on
 `tighten`s or `loosen`s what agents may do (`generated_files` loosens; the rest tighten). A param
 may declare a `comparator` (`greater_tightens`, `greater_loosens`, `superset_tightens`,
@@ -301,6 +322,7 @@ An observing rule is on and measured but not enforced. Where a primitive the **s
 
 - Nothing is re-evaluated in bulk on adopt, promote or lock; the value is read at the next check. Any direct toggle write from the Rules page is immediate and ends observing.
 - **Promote** is a person's REST act with a reason (`POST /api/projects/{id}/rules/{rule_id}/promote`): the rule becomes `active` at the primitive's real level. An agent key is refused naming `rules.person_adopts`. Would-have rows are the rule's history, kept for the life of the project; promotion or removal never purges them, and they are attributed to the rule, never to its proposer.
+- **Remove** (GRPH-1939) is the nudge's other answer, and the same kind of act: a project owner/admin removes the project's own custom rule, observing or active, with a reason (`POST /api/projects/{id}/rules/custom/{rule_id}/remove`), from **Remove** beside Promote on an observing rule or in an active custom rule's dock. An agent key is refused naming `rules.person_adopts`. The rule's row goes, so it is no longer evaluated: it holds and records nothing, and it leaves the Custom rules lists. Its would-have rows and its history stay readable — a `remove_custom_rule` event keeps the reason and what was removed. An org-owned rule is an org admin's to remove, and a locked one is refused naming `rules.org_lock_holds`.
 - **Nudge**: `decision_due` is reported once 14 days have passed or 10 would-have outcomes exist, whichever comes first. It never promotes itself; the rule stays observing until a person acts.
 - **D6**: evaluation never reads the proposer or the adopter; the agent that proposed a rule is held and recorded like any other.
 
@@ -313,3 +335,30 @@ adopted guidance is **advisory** text, shown in the delegation brief of an item 
 three entries). Each filing increments a primitive-gap count by stage and short label, never the text.
 Gap counts stay on the box; they are in the box push (`counts.primitive_gaps`) only under the existing
 `box_push_counts` opt-in.
+
+## Rescan and drift — `gban rules import` (GRPH-1953, P92 D5)
+
+`gban rules import` reads the structured sources at HEAD (`CODEOWNERS`, `.github/workflows`,
+`.gitattributes`, lockfiles, DO-NOT-EDIT headers) and the server's parsers file what they say.
+On a project that already holds adopted rules it files only differences: a new requirement, or
+a tighter value of one already held. A finding matches a rule on what the rule says (primitive
+and params), not on where it is cited, so:
+
+- the same rule cited from another file is a **source moved** notice;
+- an adopted rule no finding at the new commit supports is a **source gone** notice.
+
+Notices are shown in the run's report on the Rules page and never acted on: no rule changes and
+nothing is filed. Loosening or removing a rule stays a person's act. A source the run could not
+read is not called gone, and it makes the run unclean, so the command exits non-zero.
+
+`build.engine_evidence` and `build.generated_files` ship pack-template params that name
+Graphban's own paths (`alembic/versions/`, `.agents/skills/`, ...). Their platform default blanks
+those params (`paths: []`; `path: ""`, `engine: ""`; GRPH-2086), so no project inherits them as
+its value. On a project that has not set either itself, an import neither compares against nor merges with that default: it files the
+project's first value, measured as turning the rule on with the source's params (a tighten for
+engine evidence, a flagged loosening for generated files). A project that set its own engine path
+still gets the gap: only a person changes it.
+
+To rescan from CI when a cited source changes on the default branch, print the GitHub Actions
+workflow with `gban rules import --ci-template` (it is versioned with the CLI that printed it).
+It files proposals and adopts nothing.

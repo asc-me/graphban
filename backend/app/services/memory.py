@@ -329,6 +329,20 @@ def _unit_rows(vectors: list[list[float]]) -> np.ndarray:
     return mat / norms
 
 
+def unit_sims(mat: np.ndarray, unit: np.ndarray) -> np.ndarray:
+    """Each row of `mat` dotted with `unit`: the cosine scores against a unit-normalised pool.
+
+    `np.einsum` rather than `mat @ unit` on purpose (GRPH-2212). `@` hands the product to
+    BLAS, and the OpenBLAS numpy ships on Linux runs every matrix-vector product on one
+    thread per core. These products are small (a pool of ~1,300 x 384) and the callers make
+    one per row — 2,000 per lessons call — so the threads spend the call waking, spinning
+    and contending: measured on numpy 2.5.4 in Linux, 1,333 of them took 0.04 s on an idle
+    8-core host and 40 s of CPU each with eight processes doing it at once, against 0.25 s
+    for this loop under the same load. A uvicorn worker beside other requests is the
+    second case. einsum without `optimize` stays in numpy's own single-threaded kernel."""
+    return np.einsum("ij,j->i", mat, unit)
+
+
 def _corroboration_pool(db: Session, project_id: str | None) -> VecPool:
     return VecPool(
         (s, list(s.embedding))
@@ -350,7 +364,7 @@ def _best_match(vec: list[float], pool: list[tuple[MemoryShard, list[float]]]) -
     if nq == 0:
         return None, 0.0
     mat = pool.matrix() if isinstance(pool, VecPool) else _unit_rows([v for _, v in pool])
-    sims = mat @ (q / nq)
+    sims = unit_sims(mat, q / nq)
     i = int(np.argmax(sims))
     score = float(sims[i])
     if score <= 0.0:
@@ -544,6 +558,7 @@ def score_candidates(db: Session, *, project_id: str | None = None, judge: bool 
     candidate with nothing stored is `not_judged`. GET /candidates/scored uses this
     (GRPH-1242); `refresh_judgements` is what calls `judge=True`."""
     cands = [s for s in list_shards(db, project_id=project_id, status="candidate") if s.embedding is not None]
+    hold_items(db, cands)  # the router renders each row's `item_key` (GRPH-2212)
     published = VecPool((s, list(s.embedding)) for s in list_shards(db, project_id=project_id, status="published") if s.embedding is not None)
     rejected = VecPool((s, list(s.embedding)) for s in list_shards(db, project_id=project_id, status="rejected") if s.embedding is not None)
     corroborating = _corroboration_pool(db, project_id)
@@ -903,7 +918,11 @@ def _decider_keep_state(text: str) -> dict:
 
 
 def _decider_judge(db: Session, resolved, shard: MemoryShard) -> tuple[dict | None, str]:
-    """Keep/quality via D6's questions and D7's abstain band (PRD-45 S3)."""
+    """Keep/quality via D6's questions and D7's abstain band (PRD-45 S3).
+
+    An abstention comes back as `(record, "undecided")` where `record` is NOT a verdict —
+    it carries `undecided: True` and the keep probability so `judge_verdict` can store it
+    (GRPH-2009). Every other non-`ok` cause returns `None`."""
     from app.providers import llm_meter
     from app.services import platform as platform_svc
 
@@ -936,7 +955,13 @@ def _decider_judge(db: Session, resolved, shard: MemoryShard) -> tuple[dict | No
     # D7: quality is read only when keep is decided. An abstaining keep ignores
     # quality entirely — a missing score must not turn "undecided" into "unparseable".
     if DECIDER_REJECT_MAX < keep_p < DECIDER_KEEP_MIN:
-        return None, "undecided"
+        return {
+            "undecided": True,
+            "keep_prob": round(keep_p, 4),
+            "reason": f"decider: keep {keep_p:.2f} is inside the abstain band",
+            "source": "decider",
+            "head": decision.model or resolved.model,
+        }, "undecided"
     q_ans = (decision.answers or {}).get("quality")
     if q_ans is None:
         return None, "unparseable"
@@ -1084,7 +1109,13 @@ def judge_verdict(db: Session, shard: MemoryShard) -> tuple[dict | None, str]:
     if decider_res is not None:
         verdict, cause = _decider_judge(db, decider_res, shard)
         if verdict is not None:
+            # An abstention is stored too, keyed like a verdict (GRPH-2009): the decider is
+            # deterministic for identical input, so re-asking about the same text with the
+            # same head cannot change the answer — it only spends the refresh budget on the
+            # same rows every pass and starves the rows behind them.
             _store_keep_verdict(shard, _keep_identity(decider_res=decider_res), verdict)
+        if cause == "undecided":
+            return None, cause
         return verdict, cause
 
     try:
@@ -1191,23 +1222,40 @@ def _store_keep_verdict(shard: MemoryShard, identity: str, verdict: dict) -> Non
 
 def stored_keep_verdict(shard: MemoryShard) -> dict | None:
     """The stored keep/quality verdict, or None. A verdict about text the shard no longer
-    says is not a verdict about this shard, so it reads as not yet judged."""
+    says is not a verdict about this shard, so it reads as not yet judged. A stored
+    abstention is not a verdict either — it is never keep and never reject (GRPH-2009)."""
     stored = shard.keep_judge_verdict
     if not stored or stored.get("text_sha") != _text_sha(shard.text):
+        return None
+    if stored.get("undecided"):
         return None
     return {k: v for k, v in stored.items() if k not in _KEEP_STORE_FIELDS}
 
 
-def _keep_judge(db: Session, shard: MemoryShard, *, allow_call: bool) -> tuple[dict | None, str]:
-    """`judge_verdict`, unless the stored verdict was reached by this judge about this text
-    (`cached`). `allow_call=False` reports `capped` instead of asking."""
+def stored_keep_abstained(shard: MemoryShard) -> bool:
+    """True when the stored answer about this shard's CURRENT text is a decider abstention."""
+    stored = shard.keep_judge_verdict
+    return bool(stored and stored.get("undecided")
+                and stored.get("text_sha") == _text_sha(shard.text))
+
+
+def _keep_judge(
+    db: Session, shard: MemoryShard, *, allow_call: bool,
+) -> tuple[dict | None, str, bool]:
+    """`(verdict, cause, asked)` — `judge_verdict`, unless the stored answer was reached by
+    this judge about this text: a verdict reads `cached`, an abstention `undecided`, and
+    neither asks a model (GRPH-2009). `allow_call=False` reports `capped` instead of asking.
+    `asked` is whether a model call was spent."""
     identity = _keep_judge_identity(db, shard.project_id)
     stored = shard.keep_judge_verdict
     if identity is not None and stored and stored.get("key") == _keep_key(identity, shard.text):
-        return stored_keep_verdict(shard), "cached"
+        if stored.get("undecided"):
+            return None, "undecided", False
+        return stored_keep_verdict(shard), "cached", False
     if not allow_call:
-        return None, "capped"
-    return judge_verdict(db, shard)
+        return None, "capped", False
+    verdict, cause = judge_verdict(db, shard)
+    return verdict, cause, True
 
 
 def _parse_review_judge(raw: str) -> dict | None:
@@ -2091,28 +2139,75 @@ def lesson_effectiveness(
     }
 
 
-def origin_path_state(db: Session, shard: MemoryShard) -> str:
+class CodeIndex:
+    """The code graph, read once per project for one pass over many shards (GRPH-2212).
+
+    `origin_path_state` counted a project's code nodes and then read every one of their paths
+    — once per SHARD. The stale queue and the queue cards walk every published shard, so on a
+    box with a code graph that was two full scans per shard, and most of the 12–14 s those two
+    reads took. One instance answers each project from one read, and each item's cited nodes
+    from that read, by the same rule (`_touchpoint_hits`)."""
+
+    def __init__(self, db: Session):
+        self.db = db
+        self._nodes: dict[str, tuple[dict[str, str], dict[str, list[str]]]] = {}
+        self._cited: dict[str, dict[str, str]] = {}
+
+    def _project(self, project_id: str) -> tuple[dict[str, str], dict[str, list[str]]]:
+        """({path: content_hash}, {path before `::`: [paths]}) for a project's code nodes."""
+        hit = self._nodes.get(project_id)
+        if hit is None:
+            nodes = {p: h or "" for (p, h) in self.db.execute(
+                select(CodeNode.path, CodeNode.content_hash)
+                .where(CodeNode.project_id == project_id)
+            ).all()}
+            by_base: dict[str, list[str]] = {}
+            for p in nodes:
+                by_base.setdefault(p.split("::", 1)[0], []).append(p)
+            hit = self._nodes[project_id] = (nodes, by_base)
+        return hit
+
+    def indexed(self, project_id: str) -> bool:
+        return bool(self._project(project_id)[0])
+
+    def cited(self, item: Item) -> dict[str, str]:
+        """`_cited_code_nodes`: {path: content_hash} of the nodes at the item's touchpoints."""
+        hit = self._cited.get(item.id)
+        if hit is not None:
+            return hit
+        nodes, by_base = self._project(item.project_id)
+        found: set[str] = set()
+        for tp in item.touchpoints or []:
+            t = (tp or "").strip()
+            if not t:
+                continue
+            if "*" in t or "::" in t:  # the general rule; rare, so the scan is affordable
+                found.update(p for p in nodes if _touchpoint_hits({p}, t) > 0)
+            else:  # exact path or a symbol beneath it: exactly the nodes whose base is `t`
+                found.update(by_base.get(t, ()))
+        hit = self._cited[item.id] = {p: nodes[p] for p in found}
+        return hit
+
+
+def origin_path_state(db: Session, shard: MemoryShard, code: CodeIndex | None = None) -> str:
     """ok | changed | gone | unknown | unindexed.
 
     Walks CodeNode for the originating item's project, never the viewer's.
     An empty graph is unindexed, not gone — absence of an index is not a deleted path.
+
+    `code` shares one read of the graph across a pass over many shards (GRPH-2212).
     """
     if not shard.item_id:
         return "unknown"
     item = db.get(Item, shard.item_id)
     if item is None or not item.touchpoints:
         return "unknown"
-    n_nodes = db.scalar(
-        select(func.count()).select_from(CodeNode).where(CodeNode.project_id == item.project_id)
-    ) or 0
-    if n_nodes == 0:
+    code = code or CodeIndex(db)
+    if not code.indexed(item.project_id):
         return "unindexed"
-    paths = {
-        p for (p,) in db.execute(
-            select(CodeNode.path).where(CodeNode.project_id == item.project_id)
-        ).all()
-    }
-    if not any(_touchpoint_hits(paths, tp) > 0 for tp in item.touchpoints):
+    # A touchpoint with no node at it is a path that no longer exists.
+    current = code.cited(item)
+    if not current:
         return "gone"
     # The path exists. Did the code behind it move since the shard was published (or last
     # kept)? Content hashes answer that; `updated_at` cannot, because a re-describe at a new
@@ -2121,7 +2216,6 @@ def origin_path_state(db: Session, shard: MemoryShard) -> str:
     baseline = shard.cited_code_hashes
     if not baseline:
         return "unknown"
-    current = _cited_code_nodes(db, item)
     for path, h in baseline.items():
         if path not in current or (current[path] and current[path] != h):
             return "changed"
@@ -2132,16 +2226,34 @@ def origin_path_state(db: Session, shard: MemoryShard) -> str:
     return "ok"
 
 
+def hold_items(db: Session, shards) -> None:
+    """Read the items `shards` cite, with their projects, in one statement, and keep them for
+    the rest of the session (GRPH-2212).
+
+    `MemoryShard.item_key` and `origin_path_state` each `session.get` the shard's item, and the
+    item's key lazy-loads its project. The identity map holds objects weakly, so an item read
+    for one shard was gone by the next use: a statement or two per shard, on every queue the
+    Memory page opens (1,300+ statements for 2,000 shards). `session.info` holds them strongly
+    until the request's session closes, which is also when the router has finished serializing
+    `item_key`."""
+    from sqlalchemy.orm import selectinload
+
+    ids = sorted({s.item_id for s in shards if s.item_id})
+    held = db.info.setdefault("memory_held_items", {})
+    ids = [i for i in ids if i not in held]
+    for k in range(0, len(ids), _HOLD_CHUNK):
+        for it in db.scalars(select(Item).options(selectinload(Item.project))
+                             .where(Item.id.in_(ids[k:k + _HOLD_CHUNK]))):
+            held[it.id] = it
+
+
+#: Ids per `IN` list. Under every engine's bound-parameter limit with room to spare.
+_HOLD_CHUNK = 5000
+
+
 def _cited_code_nodes(db: Session, item: Item) -> dict[str, str]:
     """{path: content_hash} of the item's project's code-graph nodes at its touchpoints."""
-    tps = item.touchpoints or []
-    return {
-        p: h or "" for (p, h) in db.execute(
-            select(CodeNode.path, CodeNode.content_hash)
-            .where(CodeNode.project_id == item.project_id)
-        ).all()
-        if any(_touchpoint_hits({p}, tp) > 0 for tp in tps)
-    }
+    return CodeIndex(db).cited(item)
 
 
 def snapshot_cited_code(db: Session, shard: MemoryShard) -> None:
@@ -2163,8 +2275,14 @@ def published_cluster(
     *,
     readable_project_ids: set[str],
     viewer_project_id: str | None,
+    cache: dict | None = None,
 ) -> dict:
     """Eligibility/transferability scan. Not retrieval.
+
+    `cache` lets a caller judging many shards (list_lessons) share the sibling-id
+    lookup and the sibling pool — loaded and unit-normalised once per sibling set —
+    instead of re-reading every published embedding per row (GRPH-2136: 585 lessons
+    took over 50 s that way). Same members, same order, with or without it.
 
     A missing scan is cluster_scope_unmeasured, not independence 1. Unreadable
     members are counted, never serialised as text/source/origin/tag.
@@ -2178,7 +2296,11 @@ def published_cluster(
             "counted_project_ids": [shard.project_id] if shard.project_id else [],
         }
 
-    sibling_ids = sibling_project_ids(db, shard.project_id)
+    cache = {} if cache is None else cache
+    siblings_by = cache.setdefault("siblings", {})
+    if shard.project_id not in siblings_by:
+        siblings_by[shard.project_id] = frozenset(sibling_project_ids(db, shard.project_id))
+    sibling_ids = siblings_by[shard.project_id]
     if not sibling_ids:
         return {
             "members": [shard],
@@ -2187,21 +2309,44 @@ def published_cluster(
             "counted_project_ids": [shard.project_id] if shard.project_id else [],
         }
 
-    pool = list(db.scalars(
-        select(MemoryShard).where(
-            MemoryShard.status == "published",
-            MemoryShard.project_id.in_(sibling_ids),
+    pools = cache.setdefault("pools", {})
+    pool = pools.get(sibling_ids)
+    if pool is None:
+        pool = VecPool(
+            (s, list(s.embedding))
+            for s in db.scalars(
+                select(MemoryShard).where(
+                    MemoryShard.status == "published",
+                    MemoryShard.project_id.in_(sibling_ids),
+                )
+            ).all()
+            if s.embedding is not None
         )
-    ).all())
-    seed_vec = list(shard.embedding)
+        pools[sibling_ids] = pool
     members = [shard]
     seen = {shard.id}
-    for other in pool:
-        if other.id in seen or other.embedding is None:
-            continue
-        if cosine_similarity(seed_vec, list(other.embedding)) >= _SIM_STRONG:
-            members.append(other)
-            seen.add(other.id)
+    seed = np.asarray(list(shard.embedding), dtype=np.float64)
+    seed_norm = float(np.linalg.norm(seed))
+    try:
+        mat = pool.matrix() if pool else None
+    except ValueError:  # ragged embedding dimensions: no single matrix
+        mat = None
+    if seed_norm and mat is not None and mat.shape[1] == seed.shape[0]:
+        sims = unit_sims(mat, seed / seed_norm)
+        for i in np.flatnonzero(sims >= _SIM_STRONG):
+            other = pool[int(i)][0]
+            if other.id not in seen:
+                members.append(other)
+                seen.add(other.id)
+    elif pool:
+        # Ragged dimensions cannot form one matrix; compare pairwise as before.
+        seed_vec = list(shard.embedding)
+        for other, vec in pool:
+            if other.id in seen or len(vec) != len(seed_vec):
+                continue
+            if cosine_similarity(seed_vec, vec) >= _SIM_STRONG:
+                members.append(other)
+                seen.add(other.id)
 
     counted = []
     for m in members:
@@ -2383,10 +2528,12 @@ def _lesson_row(
     include_history: bool = False,
     overridden: bool = False,
     expiry_days: int | None = None,
+    eff: dict | None = None,
 ) -> dict:
     # Empty outcomes still go through the scorer; unknown is a result, not a skip.
     path = "unknown" if origin_path is None else origin_path
-    eff = lesson_effectiveness(shard, outcomes, origin_path=path, now=now)
+    if eff is None:
+        eff = lesson_effectiveness(shard, outcomes, origin_path=path, now=now)
     elig = org_eligibility(shard, cluster["members"], scan=cluster["scan"])
     xfer = transferability(
         shard, cluster["members"], scan=cluster["scan"], overridden=overridden,
@@ -2489,30 +2636,45 @@ def list_lessons(
 
     outcomes_by = _outcomes_for(db, [r.id for r in rows])
     overridden_ids = _promote_overrides(db, [r.id for r in rows])
-    computed = []
-    for shard in rows:
+    hold_items(db, rows)  # each row renders `item_key` (GRPH-2212)
+    # Trend and caught state are effectiveness, which needs no cluster; eligibility and
+    # transferability do. The cluster is a cosine scan of the sibling pool per row, so it
+    # is computed for the rows the reply carries — every row only when the eligibility
+    # filter has to read it (GRPH-2212: 1,333 scans per call was the lessons read's cost).
+    effs = [(shard, lesson_effectiveness(shard, outcomes_by.get(shard.id, []),
+                                         origin_path="unknown", now=now))
+            for shard in rows]
+    if trend := filters.get("trend"):
+        effs = [(s, e) for s, e in effs if e["trend"] == trend]
+    if caught := filters.get("caught_state"):
+        effs = [(s, e) for s, e in effs if e["caught_state"] == caught]
+
+    cluster_cache: dict = {}  # one sibling lookup and pool per sibling set, not per row
+
+    def full_row(shard: MemoryShard, eff: dict) -> dict:
         cluster = published_cluster(
             db, shard,
             readable_project_ids=readable_project_ids,
             viewer_project_id=project_id,
+            cache=cluster_cache,
         )
-        computed.append(_lesson_row(
+        return _lesson_row(
             shard, outcomes_by.get(shard.id, []), cluster, now=now,
             overridden=shard.id in overridden_ids,
-            expiry_days=expiry.get(shard.project_id),
-        ))
+            expiry_days=expiry.get(shard.project_id), eff=eff,
+        )
 
-    if trend := filters.get("trend"):
-        computed = [r for r in computed if r["effectiveness"]["trend"] == trend]
-    if caught := filters.get("caught_state"):
-        computed = [r for r in computed if r["caught_state"] == caught]
-    if elig := filters.get("eligibility"):
-        computed = [r for r in computed if r["eligibility"]["state"] == elig]
-
-    total = len(computed)
     offset = max(0, offset)
     limit = max(0, limit)
-    page = computed[offset:offset + limit] if limit else computed[offset:]
+    if elig := filters.get("eligibility"):
+        computed = [r for r in (full_row(s, e) for s, e in effs)
+                    if r["eligibility"]["state"] == elig]
+        total = len(computed)
+        page = computed[offset:offset + limit] if limit else computed[offset:]
+    else:
+        total = len(effs)
+        window = effs[offset:offset + limit] if limit else effs[offset:]
+        page = [full_row(s, e) for s, e in window]
     return {
         "enums": lesson_enums(),
         "results": page,
@@ -2846,6 +3008,9 @@ def promote_org(
     shard.reach = "org"
     db.commit()
     db.refresh(shard)
+    # Already-org returns above, so a second promote does not push again.
+    from app.services import sync_storage
+    sync_storage.publish_if_on(db)
     detail = get_lesson(
         db, shard_id,
         readable_project_ids=readable_project_ids,
@@ -2947,6 +3112,8 @@ def stale_or_wrong(db: Session, project_id: str | None) -> list[tuple[MemoryShar
             ).all()
         }
     out: list[tuple[MemoryShard, list[str]]] = []
+    hold_items(db, shards)
+    code = CodeIndex(db)
     for s in shards:
         why: list[str] = []
         if age_state(s) == "stale":
@@ -2959,7 +3126,7 @@ def stale_or_wrong(db: Session, project_id: str | None) -> list[tuple[MemoryShar
         # a project that turned the rule off skips `changed`.
         check_changed = flag_changed.get(s.project_id, True)
         if s.kept_at is None or check_changed:
-            path = origin_path_state(db, s)
+            path = origin_path_state(db, s, code)
             if s.kept_at is None and path == "gone":
                 why.append("the code it came from no longer exists")
             elif check_changed and path == "changed":
@@ -3006,12 +3173,14 @@ def recommendations(
         if not judge_on:
             continue
         if judge:
-            verdict, cause = _keep_judge(db, shard, allow_call=asked < STALE_JUDGE_MAX)
-            if cause not in ("cached", "capped"):
+            verdict, cause, called = _keep_judge(db, shard, allow_call=asked < STALE_JUDGE_MAX)
+            if called:
                 asked += 1
         else:
             verdict, cause = stored_keep_verdict(shard), "cached"
-            if verdict is None:
+            if verdict is None and stored_keep_abstained(shard):
+                cause = "undecided"
+            elif verdict is None:
                 unjudged = unjudged or _unjudged_cause(db, project_id)
                 cause = unjudged
         if verdict is None:

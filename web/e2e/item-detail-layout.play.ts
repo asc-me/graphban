@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import { COMPILE } from "./compile-wait";
+import { LAYOUT_ORIGIN } from "./ports";
 
 /**
  * GRPH-1172: the Assistant model selector in the item detail panel ran past the panel's
@@ -13,7 +14,7 @@ test.describe.configure({ timeout: 180_000 });
 for (const width of [1280, 1600]) {
   test(`assistant model selector stays inside the item detail panel at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1000 });
-    await page.goto("http://127.0.0.1:5198/e2e/layout/");
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/layout/`);
 
     const panel = page.getByRole("dialog");
     const select = panel.locator("select").filter({ has: page.locator("option", { hasText: "qwen2.5-coder" }) });

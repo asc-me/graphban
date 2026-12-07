@@ -97,6 +97,11 @@ class User(Base):
     # started. It is progress of the DIALOG only — a setup step's tick is read from server
     # state (services/setup.py), never from this.
     onboarding: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # The shipped license this person agreed to, and when (GRPH-2107). NULL = nothing on
+    # record (an account from before acceptance existed). Compared against
+    # `security/license.py:CURRENT_VERSION`; a mismatch sends the web app to the accept screen.
+    license_version_accepted: Mapped[str | None] = mapped_column(String, nullable=True)
+    license_accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     memberships: Mapped[list[Membership]] = relationship(back_populates="user")
     api_keys: Mapped[list[ApiKey]] = relationship(back_populates="user")
@@ -221,6 +226,10 @@ class Project(Base):
     # key inherits the project's credential. Stored as JSON so a new role is not a
     # migration. Empty dict means every task uses the project pointer.
     chat_roles: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Per-job decider pointers (GRPH-P105 S1): `{role: {credential_id, thresholds,
+    # abstain_band}}` over memory.decide / grill.classify / delegation.tier. Separate from
+    # `chat_roles` because `grill.classify` is also a chat role name. Empty = inherit.
+    decider_roles: Mapped[dict] = mapped_column(JSON, default=dict)
     # The decider credential for this project (PRD-45 S2). Overrides the scope default.
     # A System One model that returns calibrated probabilities; used for memory adjudication.
     decider_credential_id: Mapped[str | None] = mapped_column(
@@ -300,6 +309,13 @@ class Project(Base):
     # gitops column: a linked box can still set it locally, and the gitops contract is
     # untouched. Written only through services/projects.set_release_ref.
     release_ref: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Archived (GRPH-1955): a soft, reversible put-away — set and cleared only by a person
+    # through POST /projects/{id}/archive|unarchive. NULL is live. An archived project keeps
+    # its tag (a retired tag is never reclaimed), items, events and history, readable by id;
+    # it leaves the default project lists and refuses work writes (projects.refuse_if_archived).
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    archived_reason: Mapped[str] = mapped_column(Text, default="", server_default="")
+    archived_by: Mapped[str | None] = mapped_column(String, nullable=True)
     # Hosted SaaS only (AL-74): the owning organization. NULL on self-host, where
     # the org layer is inert. In hosted mode authz additionally requires the caller
     # to belong to this org, so a project never leaks outside its tenant.
@@ -373,6 +389,17 @@ class Organization(Base):
         String(1024), default="", server_default="", nullable=False)
     publish_branch: Mapped[str] = mapped_column(
         String(255), default="", server_default="", nullable=False)
+    # GRPH-P104 S1: the ONE org-wide setting for who may accept an incoming PRD link. False
+    # (the default) means a person with write access to the receiving project; True lets a
+    # receiving agent accept too.
+    prd_link_accept_agents: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    # GRPH-P104 S5: hours a pending link request, an unanswered question or an undecided
+    # suggested_item may sit before the oversight view flags it and the alert path raises it.
+    prd_link_stale_hours: Mapped[int] = mapped_column(
+        Integer, default=72, server_default="72", nullable=False
+    )
 
 
 class SlugRedirect(Base):
@@ -579,6 +606,9 @@ class Machine(Base):
     gban_version: Mapped[str] = mapped_column(String, default="")
     gbfleet_version: Mapped[str] = mapped_column(String, default="")
     harnesses: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # The harness bridge token `gban` read from `harness.json` (GRPH-2084), kept only from a
+    # same-host report and only as `secrets.encrypt` output. Never returned by any read.
+    bridge_token: Mapped[str] = mapped_column(String, default="", server_default="")
     projects: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     state: Mapped[str] = mapped_column(String, default="clean")  # clean | failed, of the latest report
     fail_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -1124,6 +1154,8 @@ class Enrolment(Base):
     #: and meaningless without `item_id`; both combinations are refused at mint.
     bound_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
                                              nullable=False)
+    #: The run this seat belongs to (GRPH-2214). NULL on seats minted before runs.
+    run_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     consumed_by: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -1132,6 +1164,32 @@ class Enrolment(Base):
     revoked: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
                                           nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Run(Base):
+    """One supervisor's drain, opened at its first seat mint (GRPH-2214, GRPH-P112).
+
+    Written by the server from records it already receives: the seat mint opens it, the
+    `drained`/`stalled` drain alert closes it. Every other fact is read by joining on the
+    run's seats. A NULL field is "not recorded" and is serialized as such, never as a blank
+    or a zero.
+    """
+
+    __tablename__ = "runs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    name: Mapped[str] = mapped_column(String)
+    #: `prd` | `line` | NULL (unscoped); `scope_id` is the stored id.
+    scope_kind: Mapped[str | None] = mapped_column(String, nullable=True)
+    scope_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    machine: Mapped[str | None] = mapped_column(String, nullable=True)
+    minted_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: `drained` | `stalled` | `stopped` | `expired` | NULL while open.
+    outcome: Mapped[str | None] = mapped_column(String, nullable=True)
+    exit_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class Agent(Base):
@@ -1520,6 +1578,16 @@ class Prd(Base):
     # owner must not move with it. NULL for PRDs created before the column or with no user.
     created_by: Mapped[str | None] = mapped_column(String, nullable=True)
     promoted_sections: Mapped[list] = mapped_column(JSON, default=list)
+    # Opt-in to a standing watcher (GRPH-P115 D2): a PRD-approved watcher starts only PRDs
+    # that carry this. Per PRD, set by a person who owns the PRD or administers the project.
+    watcher_opt_in: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    # The merge choice of the opt-in (GRPH-P115 D2): off by default, so a watcher-started
+    # drain opens pull requests and stops; on, it merges on sign-off as `--merge` does.
+    watcher_merge: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
     # Where the CURRENT interrogation starts in the transcript (GRPH-322). A rebaseline is
     # a new statement of intent and has to earn approval on its own answers; without this
     # the previous grill's answers grade it, and "we edited the spec to match what we
@@ -1549,6 +1617,12 @@ class Prd(Base):
     grill_progress_seq: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
+    # The questions the latest `grill_prd` round asked, and where in the transcript it
+    # asked them (GRPH-2184): `{"from_seq": <seq of the next turn then>, "questions": [...]}`.
+    # NOT a turn — `grill_prd` writes no turn (GRPH-513/1123). It is what lets `completion`
+    # hold the grill while a question that was put to the author has no answer yet, instead
+    # of completing on dimensions a grader judged resolved from earlier answers.
+    grill_round: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     updated: Mapped[str] = mapped_column(String, default="")  # display date from design
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -2116,6 +2190,9 @@ class AppTopology(Base):
     external_services: Mapped[list] = mapped_column(JSON, default=list)
     unresolved: Mapped[list] = mapped_column(JSON, default=list)
     edges: Mapped[list] = mapped_column(JSON, default=list)
+    # What the producer read and did not read (GRPH-2171). None = not reported, which
+    # is not "complete": a consumer cannot tell a partial map from a full one without it.
+    coverage: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=None)
 
 
 class Milestone(Base):
@@ -2323,6 +2400,11 @@ class ApiKey(Base):
     # config file could silently narrow a posture the human picked in the UI, costing that
     # agent `done` and `sign_off` with nothing to indicate the choice had been overridden.
     posture: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: The one PRD this key may claim work in (GRPH-1973, P96 "Key"). NULL is unlimited —
+    #: every key minted before this column. Set, it bounds every agent registered on the key
+    #: the way `Enrolment.prd_id` bounds a seat, and the key is pinned to the PRD's project.
+    #: A frozen id, not a ForeignKey, for the reason `Enrolment.prd_id` gives.
+    prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
     last_used: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Where the deployment using this credential says it can be reached (PRD-21 D6).
     #
@@ -2415,6 +2497,34 @@ class SyncStorageConfig(Base):
                                                  nullable=False)
     credential_path: Mapped[str] = mapped_column(String(1024), default="", server_default="",
                                                  nullable=False)
+    # Last publish result (GRPH-1765). `publish_result` empty: no push has finished, shown as
+    # `not_run`. The `published_*` columns are the last commit this box published; a failed
+    # push leaves them as they were. `previous_url`/`previous_branch` are the org pair an
+    # unlink or a changed URL replaced — shown, never a publish target.
+    publish_result: Mapped[str] = mapped_column(String(32), default="", server_default="",
+                                                nullable=False)
+    publish_reason: Mapped[str] = mapped_column(String(400), default="", server_default="",
+                                                nullable=False)
+    publish_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    published_commit: Mapped[str] = mapped_column(String(64), default="", server_default="",
+                                                  nullable=False)
+    published_remote: Mapped[str] = mapped_column(String(1024), default="", server_default="",
+                                                  nullable=False)
+    published_branch: Mapped[str] = mapped_column(String(255), default="", server_default="",
+                                                  nullable=False)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    previous_url: Mapped[str] = mapped_column(String(1024), default="", server_default="",
+                                              nullable=False)
+    previous_branch: Mapped[str] = mapped_column(String(255), default="", server_default="",
+                                                 nullable=False)
+    # Last rule-pull outcome the push consults (GRPH-1764). Empty is "no failure
+    # remembered": the ledger's not_pulled or pulled stands, which is not the same as
+    # `unknown` (a pull that failed — specs wait until a later pull succeeds) or
+    # `not_published` (a pull that returned no version). Not the destination pull.
+    rule_pull_state: Mapped[str] = mapped_column(String(16), default="", server_default="",
+                                                 nullable=False)
+    rule_pull_reason: Mapped[str] = mapped_column(String(400), default="", server_default="",
+                                                  nullable=False)
 
 
 class CiPullNote(Base):
@@ -2533,6 +2643,16 @@ class SyncProject(Base):
     last_push_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_push_result: Mapped[str | None] = mapped_column(String, nullable=True)
     last_push_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: The console's choice for this project (GRPH-1978, GBC-P23): ``full``, ``summaries``,
+    #: or null — not read yet, or the console sent null. Both null and ``summaries`` count as
+    #: ``summaries``. The console narrows the box's ``sync_level``; it never widens it.
+    console_sync: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: Is this box the project's home on the console? Null is "the console did not say",
+    #: which pushes as before; only an explicit false stops ``prd``/``comment``/``wait``.
+    console_home: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    #: The ``effective_sync`` the console last answered 200 to, for this mapping. Null until
+    #: the first report. Holders go out only while this is ``full``.
+    reported_sync: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=True)
 
@@ -2657,6 +2777,11 @@ class SyncLink(Base):
     last_floors: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     last_redacted_models: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_snapshot_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    #: This box's stable identity for registration (GRPH-2108, P109). Minted once by
+    #: `services/registration.py:deployment_id` — the console `deployment_id` above when the
+    #: box is already linked, else a fresh uuid — and never changed after, so every
+    #: registration from this box names the same deployment. Never derived from hostname/IP.
+    instance_id: Mapped[str] = mapped_column(String, default="", server_default="")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
@@ -3015,6 +3140,30 @@ class TierOverride(Base):
     )
 
 
+class HarnessModelInventory(Base):
+    """The models one harness offers on one machine, as the harness itself listed them (GRPH-2279).
+
+    `models` is a JSON list, or NULL when the harness cannot be asked. NULL (unknown) and `[]`
+    (the harness listed no models) are different facts and must stay different. `asked_at` is
+    when the harness was asked, not when the report arrived: an older report never replaces a
+    newer one.
+    """
+
+    __tablename__ = "harness_model_inventory"
+    __table_args__ = (
+        UniqueConstraint("project_id", "machine", "harness", name="uq_harness_model_inventory"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    machine: Mapped[str] = mapped_column(String(200))
+    harness: Mapped[str] = mapped_column(String(80))
+    binary_version: Mapped[str] = mapped_column(String(64), default="")
+    models: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    asked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    reported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class Delegation(Base):
     """One delegation: what a planner asked for, and what turned up to do it (PRD-35).
 
@@ -3067,6 +3216,10 @@ class Delegation(Base):
     #: onto `AttemptTelemetry.capabilities_at_delegate` at derive so the exit-time set can
     #: grow without losing what the resolver read.
     capabilities_at_delegate: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    #: GRPH-P105 D3: `decider` or `holdout` when this is the item's first delegation and the
+    #: tier asked is the one the `delegation.tier` decider suggested; null otherwise. Copied
+    #: onto `AttemptTelemetry.tier_source` at derive.
+    tier_basis: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
     __table_args__ = (
         Index("ix_delegations_item_created", "item_id", "created_at"),
@@ -3134,6 +3287,11 @@ class AttemptTelemetry(Base):
     chosen_winner: Mapped[str | None] = mapped_column(String(96), nullable=True)
     chosen_runner_up: Mapped[str | None] = mapped_column(String(96), nullable=True)
     chosen_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    #: GRPH-P105 D3: how the TIER was chosen — `decider` or `holdout` — beside
+    #: `chosen_source`, which is how the MODEL within the tier was resolved (`matrix`,
+    #: `probe`, `explicit`). Two columns because both can apply to one attempt and readers of
+    #: either (the matrix mix, probe sampling, `publish_pending`) must not see the other.
+    tier_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
     #: PRD-37 D8's explanation, as it stood when this child was launched: the scored
     #: shortlist, every drop with the score it would have had, and the profile that applied.
     #: A recommendation's replay re-ranks THIS, rather than simulating today's matrix over an
@@ -3457,7 +3615,38 @@ class BenchBaseline(Base):
     #: Null when no task reported tokens: never a zero.
     tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     wall_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    #: Tasks the run planned (GRPH-2250). NULL on a record posted whole: it is complete.
+    planned: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: Set by the request, never inferred from which tasks ran. A quick record is never full.
+    quick: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class BenchRequest(Base):
+    """A person's request that the line's drain benchmark every available harness (GRPH-P108 D1).
+
+    At most one open (`queued` or `running`) request per project. The drain claims it as a lease
+    and records per-pair progress on `pairs`; a lapsed lease returns it to `queued`.
+    """
+
+    __tablename__ = "bench_requests"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    requested_by: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    suite: Mapped[str] = mapped_column(String(32), default="all")
+    #: queued | running | done | failed | cancelled
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)
+    claimed_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: `[{vendor, model, state, baseline_id, failure, skip_reason}]`; state is pending, running,
+    #: done, failed or skipped.
+    pairs: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    #: Set only when `failed`: why the drain could not start.
+    failure: Mapped[str] = mapped_column(Text, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class BenchSuite(Base):
@@ -3495,6 +3684,8 @@ class BenchSuiteTask(Base):
     reference: Mapped[str] = mapped_column(Text, default="")
     expect: Mapped[str] = mapped_column(String(16), default="")
     ref: Mapped[str] = mapped_column(String(128), default="")
+    #: In the suite's fixed quick sample (GRPH-P113): a quick request plans only these rows.
+    quick: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     adopted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -3751,9 +3942,59 @@ class DeploymentConfig(Base):
     decider_credential_id: Mapped[str | None] = mapped_column(
         ForeignKey("credentials.id"), nullable=True
     )
+    #: Per-job decider pointers for this scope (GRPH-P105 S1), same shape as
+    #: `Project.decider_roles`. `""` scope is the platform level.
+    decider_roles: Mapped[dict] = mapped_column(JSON, default=dict)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
+
+
+class DeciderAnswer(Base):
+    """A stored decider answer, shared by every job (GRPH-P105 D5).
+
+    Keyed by (job, head, state hash). An abstention is stored like any answer, so an
+    unchanged input is never asked again; a changed state or head is a different key.
+    `calibration` is the thresholds and abstain band the answer was read under.
+    """
+
+    __tablename__ = "decider_answers"
+    __table_args__ = (UniqueConstraint("job", "head", "state_hash", name="uq_decider_answer"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job: Mapped[str] = mapped_column(String, index=True)
+    head: Mapped[str] = mapped_column(String, default="")
+    state_hash: Mapped[str] = mapped_column(String)
+    answer: Mapped[dict] = mapped_column(JSON, default=dict)
+    abstained: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    calibration: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class TierScorer(Base):
+    """A fitted logistic regression for the `delegation.tier` job (GRPH-P107 D2).
+
+    Evaluation is standardise, dot product, sigmoid over `feature_names` only. `name` pins
+    the coefficients (`tier-scorer-<yyyymmdd>-<8 hex of their hash>`). `s0` is the result of
+    P105 D6's tier measure on the holdout; `corpus` the row count, date range and holdout ids
+    file hash it was fitted on.
+    """
+
+    __tablename__ = "tier_scorers"
+
+    name: Mapped[str] = mapped_column(String, primary_key=True)
+    job: Mapped[str] = mapped_column(String, default="delegation.tier")
+    feature_names: Mapped[list] = mapped_column(JSON, default=list)
+    means: Mapped[dict] = mapped_column(JSON, default=dict)
+    scales: Mapped[dict] = mapped_column(JSON, default=dict)
+    coefficients: Mapped[dict] = mapped_column(JSON, default=dict)
+    intercept: Mapped[float] = mapped_column(Float, default=0.0)
+    cheap_model: Mapped[str] = mapped_column(String, default="")
+    corpus: Mapped[dict] = mapped_column(JSON, default=dict)
+    s0: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class ReindexProgress(Base):
@@ -4368,6 +4609,44 @@ class RuleGuidance(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class ImportRun(Base):
+    """One rules import over a project's repo (GRPH-1951 / P92 D3).
+
+    A record: the project, the commit read, the sources read and the sources that could not be
+    read (each with why). Its proposals carry `import:<id>` as proposer.
+    """
+
+    __tablename__ = "import_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    commit_sha: Mapped[str] = mapped_column(String)
+    sources_read: Mapped[list] = mapped_column(JSON, default=list)
+    sources_unread: Mapped[list] = mapped_column(JSON, default=list)
+    created_by: Mapped[str] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ImportFinding(Base):
+    """One finding of an import run, in one bucket: `proposed` (a rule proposal), `external`
+    (enforced outside Graphban) or `gap` (guidance plus a primitive gap)."""
+
+    __tablename__ = "import_findings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("import_runs.id"), index=True)
+    bucket: Mapped[str] = mapped_column(String)
+    stage: Mapped[str] = mapped_column(String)
+    quote: Mapped[str] = mapped_column(Text)
+    source: Mapped[dict] = mapped_column(JSON, default=dict)
+    label: Mapped[str | None] = mapped_column(String, nullable=True)
+    text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    proposal_id: Mapped[int | None] = mapped_column(ForeignKey("rule_proposals.id"), nullable=True)
+    guidance_id: Mapped[int | None] = mapped_column(ForeignKey("rule_guidance.id"), nullable=True)
+    # Why the pipeline refused this finding's proposal or guidance; null when it was filed.
+    refused: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
 class PrimitiveGapCount(Base):
     """How often a requirement of this stage and short label had no primitive (GRPH-1780).
 
@@ -4751,3 +5030,137 @@ class DesignAcceptance(Base):
     person: Mapped[str] = mapped_column(String)
     relayed_by: Mapped[str] = mapped_column(String, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PrdLink(Base):
+    """Two PRDs in different projects of one org, joined by request and accept (GRPH-P104 S1).
+
+    One row per UNORDERED pair — `services.links.request_prd_link` looks both directions before
+    inserting, and the unique constraint backs the same-direction case. The row's messages are
+    the pair's one thread. `prd_a_id` is the requesting side. Ids are frozen, not ForeignKeys,
+    for the reason `Prd.supersedes_prd_id` gives. Nothing is deleted: `unlinked` and `declined`
+    rows keep their thread.
+    """
+
+    __tablename__ = "prd_links"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)  # plk_...
+    prd_a_id: Mapped[str] = mapped_column(String, index=True)
+    prd_b_id: Mapped[str] = mapped_column(String, index=True)
+    project_a_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    project_b_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    status: Mapped[str] = mapped_column(String, default="pending")  # pending|accepted|declined|unlinked
+    reason: Mapped[str] = mapped_column(String, default="", server_default="")
+    decision_reason: Mapped[str] = mapped_column(String, default="", server_default="")
+    requested_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    decided_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (UniqueConstraint("prd_a_id", "prd_b_id", name="uq_prd_link_pair"),)
+
+
+class PrdLinkRead(Base):
+    """What a PRD has read on one link (GRPH-P104 S3). Delivery is to the PRD, not a session:
+    the first agent working the PRD to be handed a request or message advances the PRD's cursor,
+    so the rest of that PRD's agents are not told twice. Nothing is deleted from the thread."""
+
+    __tablename__ = "prd_link_reads"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    link_id: Mapped[str] = mapped_column(ForeignKey("prd_links.id"), index=True)
+    prd_id: Mapped[str] = mapped_column(String)
+    last_message_id: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    request_read: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+
+    __table_args__ = (UniqueConstraint("link_id", "prd_id", name="uq_prd_link_read"),)
+
+
+class PrdLinkMessage(Base):
+    """One message on a PRD link's thread (GRPH-P104 S1). Append-only; carries an author LABEL
+    and OWNER name, never an email or a seat id."""
+
+    __tablename__ = "prd_link_messages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    link_id: Mapped[str] = mapped_column(ForeignKey("prd_links.id"), index=True)
+    kind: Mapped[str] = mapped_column(String)  # note|question|correction|suggested_item
+    body: Mapped[str] = mapped_column(Text)
+    author_kind: Mapped[str] = mapped_column(String)  # agent|person
+    author_label: Mapped[str] = mapped_column(String, default="", server_default="")
+    author_owner: Mapped[str] = mapped_column(String, default="", server_default="")
+    # Frozen item ids this message cites; either PRD's.
+    cites: Mapped[list] = mapped_column(JSON, default=list)
+    # An answer is a reply to the question it answers.
+    reply_to_id: Mapped[int | None] = mapped_column(ForeignKey("prd_link_messages.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    # GRPH-P104 S2: the project the author posted from (the sending side of a suggestion), and
+    # the one decision a `suggested_item` gets. `outcome` is "" until decided, then filed |
+    # declined | conflict, never changed again (first decision wins).
+    project_id: Mapped[str] = mapped_column(String, default="", server_default="")
+    outcome: Mapped[str] = mapped_column(String, default="", server_default="")
+    outcome_code: Mapped[str] = mapped_column(String, default="", server_default="")
+    outcome_message: Mapped[str] = mapped_column(Text, default="", server_default="")
+    outcome_item_id: Mapped[str] = mapped_column(String, default="", server_default="")
+    decided_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class RegistrationOutbox(Base):
+    """BOX side (GRPH-2108, P109 "Registration"): one event this box owes the Ascme Labs
+    registration intake.
+
+    Written in the same transaction that creates the account (or records a sign-in license
+    acceptance for an account never registered), so sign-up never waits on the network.
+    `services/registration.py:send_due` posts pending rows and marks them sent on a 2xx.
+    `name`/`email`/`date` are a snapshot at enqueue: the intake is idempotent on
+    (deployment_id, email, event, date), so a retry must send the same bytes.
+    `product_updates` is the opt-in as it stood when the row was written; it is NOT sent —
+    the opt-in travels as its own `updates_opt_in` event so the two never share a meaning.
+    """
+
+    __tablename__ = "registration_outbox"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    event: Mapped[str] = mapped_column(String)  # registration|updates_opt_in|updates_opt_out
+    name: Mapped[str] = mapped_column(String, default="")
+    email: Mapped[str] = mapped_column(String)
+    date: Mapped[str] = mapped_column(String(10))  # ISO YYYY-MM-DD, UTC
+    deployment_id: Mapped[str] = mapped_column(String)
+    license_version: Mapped[str] = mapped_column(String, default="")
+    product_updates: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False)
+    status: Mapped[str] = mapped_column(String, default="pending", index=True)  # pending|sent|failed
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_error: Mapped[str] = mapped_column(Text, default="", server_default="")
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class RegistrationIntake(Base):
+    """INTAKE side (GRPH-2108): one event accepted by `POST /api/public/registrations` on
+    the Ascme Labs-run deployment. The unique key IS the contract's idempotency key, so a
+    retried post lands on the row it already wrote instead of a second one. Rows with
+    `event='registration'` and a `date` in year Y are the `Registrations <Y>` list.
+    `forwarded_at` is when the row reached the sheet/audience; NULL = not yet forwarded
+    (no forwarder configured on this deployment, or it has not run) — never "nothing to do".
+    """
+
+    __tablename__ = "registration_intake"
+    __table_args__ = (
+        UniqueConstraint("deployment_id", "email", "event", "date",
+                         name="uq_registration_intake_event"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event: Mapped[str] = mapped_column(String)
+    deployment_id: Mapped[str] = mapped_column(String, index=True)
+    email: Mapped[str] = mapped_column(String)
+    name: Mapped[str] = mapped_column(String, default="")
+    date: Mapped[str] = mapped_column(String(10))
+    license_version: Mapped[str] = mapped_column(String, default="")
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    forwarded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The macOS equivalent of scripts/graphban-compose-host.service (GRPH-P110): the compose apply
+  helper as a launchd LaunchAgent, so Settings → This box → Updates → Install works on a box
+  `gban server install` set up. `gban` fills the @…@ values when it installs it. The helper
+  binds a unix socket and chmods it 0600; it is never on a TCP port.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.graphban.compose-host</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@PYTHON@</string>
+		<string>@REPO@/scripts/graphban_compose_host.py</string>
+		<string>listen</string>
+		<string>--repo</string>
+		<string>@REPO@</string>
+		<string>--dir</string>
+		<string>@DIR@</string>
+		<string>--socket</string>
+		<string>@SOCKET@</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>@PATH@</string>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>@LOG@</string>
+	<key>StandardErrorPath</key>
+	<string>@LOG@</string>
+</dict>
+</plist>

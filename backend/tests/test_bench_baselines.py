@@ -113,3 +113,76 @@ def test_a_baseline_carries_its_excluded_count(client, auth):
         *OUT, {"task_id": "t2", "outcome": "never_registered", "capabilities": ["A1"]}])
     b = _rows(client, proj, h)[0]["baseline"]
     assert b["n"] == 1 and b["excluded"] == 1
+
+
+def _o(tid):
+    return {"task_id": tid, "outcome": "check_green", "capabilities": ["A1"]}
+
+
+def test_a_partial_baseline_accumulates_and_is_labelled(client, auth):
+    proj, h = _env(client, auth)
+    first = _post(client, proj, h, outcomes=[_o("t1")], planned=3)
+    assert (first["status"], first["label"]) == ("partial", "1 of 3 tasks")
+    again = _post(client, proj, h, outcomes=[_o("t2")], planned=3)
+    assert again["id"] == first["id"] and again["label"] == "2 of 3 tasks"
+    assert again["rollups"]["A1"]["n"] == 2
+    row = _rows(client, proj, h)[0]
+    assert row["baseline"] is None  # not a candidate
+    assert row["baseline_incomplete"]["label"] == "2 of 3 tasks"
+    done = _post(client, proj, h, outcomes=[_o("t3")], planned=3)
+    assert done["id"] == first["id"] and done["status"] == "full" and done["label"] == ""
+    row = _rows(client, proj, h)[0]
+    assert row["baseline"]["n"] == 3 and row["baseline_incomplete"] is None
+
+
+def test_a_quick_baseline_stays_quick_even_when_it_covers_every_planned_task(client, auth):
+    proj, h = _env(client, auth)
+    q = _post(client, proj, h, outcomes=[_o("t1")], planned=1, quick=True)
+    assert (q["status"], q["label"]) == ("quick", "quick")
+    row = _rows(client, proj, h)[0]
+    assert row["baseline"] is None and row["baseline_incomplete"]["status"] == "quick"
+
+
+def test_a_quick_requests_per_task_posts_make_one_row_the_grid_labels_quick(client, auth):
+    """A quick request's drain runs `bench run --quick --task X` per task: each post carries
+    the quick sample's size as planned and quick=true, and they join one quick row (GRPH-2251)."""
+    proj, h = _env(client, auth)
+    first = _post(client, proj, h, outcomes=[_o("t1")], planned=3, quick=True)
+    assert (first["status"], first["label"]) == ("quick", "quick, 1 of 3 tasks")
+    ids = {first["id"]} | {_post(client, proj, h, outcomes=[_o(t)], planned=3, quick=True)["id"]
+                           for t in ("t2", "t3")}
+    assert len(ids) == 1
+    row = _rows(client, proj, h)[0]
+    assert row["baseline"] is None
+    inc = row["baseline_incomplete"]
+    assert (inc["status"], inc["label"], inc["tasks_done"], inc["tasks_planned"]) == (
+        "quick", "quick", 3, 3)
+
+
+def test_a_whole_post_without_planned_is_full(client, auth):
+    proj, h = _env(client, auth)
+    assert _post(client, proj, h)["status"] == "full"
+    r = client.post(f"/api/bench/results?project_id={proj}", headers=h,
+                    json={"vendor": "claude", **IDENT, "outcomes": OUT, "planned": 0})
+    assert r.status_code == 422
+
+
+def test_a_quick_baseline_at_a_version_with_no_attempts_gets_its_own_row(client, auth):
+    """GRPH-2266: a quick run right after a CLI upgrade is at a version natural traffic has not
+    reached. It still reaches the grid: a row of its own, labelled, with no full baseline."""
+    proj, h = _env(client, auth)
+    _post(client, proj, h, binary_version="2.1.337", outcomes=[_o("t1"), _o("t2")],
+          planned=3, quick=True)
+    rows = _rows(client, proj, h)
+    row = next(r for r in rows if r["key"]["binary_version"] == "2.1.337")
+    assert row["layer"] == "baseline" and row["finished"] == 0
+    assert row["baseline"] is None
+    assert row["baseline_incomplete"]["status"] == "quick"
+    assert row["baseline_incomplete"]["label"].startswith("quick")
+    assert row["is_current_version"] is True
+
+
+def test_an_older_partial_baseline_only_row_honours_the_versions_filter(client, auth):
+    proj, h = _env(client, auth)
+    _post(client, proj, h, binary_version="0.1.0", outcomes=[_o("t1")], planned=3)
+    assert [r for r in _rows(client, proj, h) if r.get("layer") == "baseline"] == []

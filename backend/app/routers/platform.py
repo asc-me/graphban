@@ -215,6 +215,26 @@ def list_credentials(project_id: str = "core", db: Session = Depends(get_db),
         db, platform_svc.scope_for(db, project_id))}
 
 
+@router.get("/credentials/scope-default")
+def scope_default(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """The caller's own scope default chat credential, for a picker that runs before a
+    project exists (GRPH-2119): `{"default": {id, kind, label, model, state} | null}`.
+
+    The scope is never named by the caller (see `list_credentials`). Self-hosted it is the
+    deployment; hosted it is the one org the caller belongs to — the org a new project of
+    theirs lands in. A caller in no org, or in several (who must name one at create time),
+    gets null: there is no single default to show.
+    """
+    if not settings.hosted_mode:
+        scope = ""
+    else:
+        orgs = authz.org_ids_for_user(db, user.id)
+        if len(orgs) != 1:
+            return {"default": None}
+        scope = orgs[0]
+    return {"default": platform_svc.scope_default_credential(db, scope)}
+
+
 class CredentialIn(BaseModel):
     kind: str
     label: str = ""
@@ -253,6 +273,17 @@ class ProjectRolesIn(BaseModel):
     roles: dict = {}
 
 
+class DeciderRolesIn(BaseModel):
+    """Per-job decider pointers (GRPH-P105 S1): `{role: {credential_id, head, thresholds,
+    abstain_band, gate_passed, calibrated_head, cheap_model}}` over memory.decide /
+    grill.classify / delegation.tier. `level` is
+    `project` (default) or `scope` — the caller's org, or the platform when self-hosted.
+    Full replacement; `{}` clears."""
+
+    roles: dict = {}
+    level: str = "project"
+
+
 def _scope(db: Session, user: User, project_id: str) -> str:
     """Resolve the caller's scope through a project the authz layer has already vetted.
 
@@ -272,7 +303,7 @@ def create_credential(body: CredentialIn, project_id: str = "core",
     try:
         cred = platform_svc.create_credential(
             db, scope, kind=body.kind, label=body.label, base_url=body.base_url,
-            api_key=body.api_key, model=body.model)
+            api_key=body.api_key, model=body.model, user=user)
     except ValueError as e:
         # 422, not 500: the provider answered and said no. GRPH-485's rule, unchanged.
         raise HTTPException(422, str(e)) from None
@@ -428,6 +459,39 @@ def set_project_roles(body: ProjectRolesIn, project_id: str = "core",
         raise HTTPException(422, str(e)) from None
     return {"project_id": project.id, "chat_roles": project.chat_roles or {},
             "known_roles": list(platform_svc.CHAT_ROLES) + list(platform_svc.DECIDER_ROLES)}
+
+
+@router.get("/credentials/decider-roles")
+def get_decider_roles(project_id: str = "core", db: Session = Depends(get_db),
+                      user: User = Depends(get_current_user)):
+    """Each decider job's pointers (project / org / platform) and what it resolves to."""
+    authz.require_readable(db, user.id, project_id)
+    return {"project_id": project_id,
+            "roles": platform_svc.decider_roles_view(db, project_id),
+            "scorers": {"delegation.tier": platform_svc.tier_scorers_view(db)}}
+
+
+@router.put("/credentials/decider-roles")
+def set_decider_roles(body: DeciderRolesIn, project_id: str = "core",
+                      db: Session = Depends(get_db),
+                      user: User = Depends(get_current_user)):
+    """Point each decider job at its own credential, with its thresholds and abstain band."""
+    scope = _scope(db, user, project_id)
+    if body.level not in ("project", "scope"):
+        raise HTTPException(422, "level must be 'project' or 'scope'")
+    try:
+        if body.level == "scope":
+            row = platform_svc.set_scope_decider_roles(db, scope, body.roles)
+            roles = row.decider_roles or {}
+        else:
+            project = platform_svc.set_project_decider_roles(db, project_id, body.roles)
+            roles = project.decider_roles or {}
+    except LookupError:
+        raise HTTPException(404, "no such credential or project") from None
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+    return {"project_id": project_id, "level": body.level, "decider_roles": roles,
+            "known_roles": list(platform_svc.DECIDER_JOBS)}
 
 
 @router.get("/stack")
@@ -648,8 +712,10 @@ def _with_destination(db: Session, user: User, payload: dict) -> dict:
     editable false while the box is linked, even when this passes true."""
     from app.services import code_sync
 
-    payload["destination"] = sync_storage_svc.destination_fact(
-        db, editable=code_sync.is_box_admin(db, user))
+    box_admin = code_sync.is_box_admin(db, user)
+    payload["destination"] = sync_storage_svc.destination_fact(db, editable=box_admin)
+    # The publication panel's four facts (GRPH-1765), beside the folder facts above.
+    payload["publication"] = sync_storage_svc.publication_fact(db, box_admin=box_admin)
     return payload
 
 

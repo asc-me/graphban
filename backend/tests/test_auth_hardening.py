@@ -8,7 +8,8 @@ from app.models import ApiKey, utcnow
 
 
 def _register_body(**over):
-    body = {"name": "New User", "email": "new@example.com", "handle": "newbie", "password": "s3cure-pass"}
+    body = {"name": "New User", "email": "new@example.com", "handle": "newbie", "password": "s3cure-pass",
+            "accept_license": True}
     body.update(over)
     return body
 

@@ -16,10 +16,10 @@ import { cn } from "@/lib/cn";
 import { errorDetail } from "@/lib/errors";
 import { useCanvasListbox, type CanvasListNode } from "@/lib/graph/useGraphKeyboard";
 import { useGraphViewport, zoomAbout } from "@/lib/graph/useGraphViewport";
-import { useGitops, useRulePack, useRulePackAvailable, useRulesFlow, useUnmappedRefusals } from "@/lib/queries";
+import { useCounts, useGitops, useRulePack, useRulePackAvailable, useRulesFlow, useUnmappedRefusals } from "@/lib/queries";
 import { projectPath, settingsPath, tagFromPath } from "@/lib/routes";
 import { ObservingRules } from "./ObservingRules";
-import { ProposalsStrip } from "./ProposalsStrip";
+import { ProposalsSheet, useOpenProposalCount } from "./ProposalsStrip";
 import { StageProposals } from "./StageProposals";
 import type { RuleFlowRule, RuleStage, RuleSuggestion, RulesFlow } from "@/lib/types";
 
@@ -119,7 +119,6 @@ export function RulesView() {
   }, []);
   const { pathname } = useLocation();
   // The docs trigger sits on the dock's pinned Save row; hide it while the dock is open (GRPH-1729).
-  useHideDocsTrigger(!!flow && !!sel);
   // Following a refusal (frames 4a1–4b2): `?rule=` focuses one rule, `?from=` is the event to
   // go back to, `?pulse=unmapped` is "see all rules" for a refusal that names no rule.
   const ruleParam = params.get("rule");
@@ -143,9 +142,12 @@ export function RulesView() {
   const [quick, setQuick] = React.useState<QuickScreen | null>(null);
   const [changed, setChanged] = React.useState<ReadonlySet<string>>(new Set());
   const [prefill, setPrefill] = React.useState<{ rule: string; value: string } | null>(null);
-  const [sheet, setSheet] = React.useState<"unmapped" | "recommended" | null>(null);
+  const [sheet, setSheet] = React.useState<"unmapped" | "recommended" | "proposals" | null>(null);
   const unmappedBtn = React.useRef<HTMLButtonElement | null>(null);
   const recommendedBtn = React.useRef<HTMLButtonElement | null>(null);
+  const proposalsBtn = React.useRef<HTMLButtonElement | null>(null);
+  const proposalCount = useOpenProposalCount(activeId);
+  useHideDocsTrigger((!!flow && !!sel) || sheet === "proposals");
   const [pulse, setPulse] = React.useState(params.get("pulse") === "unmapped");
   const focusedRule = flow && focusRule ? flow.stages.flatMap((s) => s.rules).find((r) => r.id === focusRule) ?? null : null;
   const focusedStage = focusedRule?.stage ?? null;
@@ -171,6 +173,10 @@ export function RulesView() {
   const { data: gitops } = useGitops(activeId);
   const controlState = flow?.control.state ?? null;
   const fresh = !!flow && flow.model === null && controlState === "local";
+  // The banner names the condition, unmeasured; "new project" only when the project has no
+  // items at all — a 2,000-item project with no contract is not new (GRPH-2146).
+  const counts = useCounts(fresh ? activeId : undefined);
+  const freshLabel = counts.data?.items === 0 ? "NEW PROJECT" : "UNMEASURED";
   const orgName = useOrgName(gitops);
   const wizardDirty = React.useRef(false);
   const setWizardDirty = React.useCallback((d: boolean) => { wizardDirty.current = d; }, []);
@@ -182,7 +188,7 @@ export function RulesView() {
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="rules-view">
       <PlaceHeader
-        viewName={`Rules ${scope}`}
+        viewName="Rules"
         purpose={`How work moves through ${scope}, and what holds each step.`}
         action={
           <div className="flex flex-wrap items-center gap-2">
@@ -212,6 +218,17 @@ export function RulesView() {
               className="h-7 rounded-[8px] border border-control px-2.5 text-small text-fg-2 hover:text-fg"
             >
               Recommended
+            </button>
+            <button
+              type="button"
+              ref={proposalsBtn}
+              aria-haspopup="dialog"
+              aria-expanded={sheet === "proposals"}
+              onClick={() => selectStage(null, () => setSheet("proposals"))}
+              data-testid="rules-open-proposals"
+              className="h-7 rounded-[8px] border border-control px-2.5 text-small text-fg-2 hover:text-fg"
+            >
+              Proposals · {proposalCount ?? 0}
             </button>
             <button
               type="button"
@@ -253,7 +270,7 @@ export function RulesView() {
           data-collapsed="true"
           className="mx-5 mt-1 flex flex-none items-center gap-2 overflow-hidden whitespace-nowrap text-small"
         >
-          <span className={cn(MONO, "text-meta font-semibold tracking-[0.07em] text-[#ff6b6b]")}>NEW PROJECT</span>
+          <span className={cn(MONO, "text-meta font-semibold tracking-[0.07em] text-[#ff6b6b]")}>{freshLabel}</span>
           <span className="truncate text-fg-2">Your delivery contract is unmeasured.</span>
           <button type="button" onClick={() => openQuick({ screen: "picker" })} data-testid="rules-fresh-quick" className="flex-none text-accent underline">
             Quick configure
@@ -267,7 +284,7 @@ export function RulesView() {
           className="mx-5 mt-3 flex flex-wrap items-center gap-3 rounded-[12px] bg-surface-2 px-3 py-2.5"
           style={{ border: "1px dotted #ff6b6b" }}
         >
-          <span className={cn(MONO, "text-[10px] font-semibold tracking-[0.07em] text-[#ff6b6b]")}>NEW PROJECT</span>
+          <span className={cn(MONO, "text-[10px] font-semibold tracking-[0.07em] text-[#ff6b6b]")}>{freshLabel}</span>
           <span className="flex-1 text-body text-fg-2">
             Your delivery contract is unmeasured. The server's own gates still apply.
           </span>
@@ -318,7 +335,6 @@ export function RulesView() {
             onSetup={() => { setQuick(null); setWizard(true); }}
           />
         )}
-        <ProposalsStrip stageFilter={proposalStage} onClearFilter={() => setProposalStage(null)} />
         {q.isError && !flow ? (
           <LoadError detail={errorDetail(q.error, "request failed")} onRetry={() => void q.refetch()} />
         ) : !flow ? (
@@ -343,7 +359,7 @@ export function RulesView() {
             containerRef={bodyRef}
             onClose={() => selectStage(null)}
             onDirty={onDirty}
-            onReviewProposals={setProposalStage}
+            onReviewProposals={(id) => { setProposalStage(id); setSheet("proposals"); }}
             leave={
               pendingSel && {
                 closing: pendingSel.to === null,
@@ -360,6 +376,9 @@ export function RulesView() {
           />
         )}
         {sheet === "unmapped" && <UnmappedSheet returnTo={unmappedBtn} onClose={() => setSheet(null)} />}
+        {sheet === "proposals" && (
+          <ProposalsSheet stageFilter={proposalStage} onClearFilter={() => setProposalStage(null)} returnTo={proposalsBtn} onClose={() => setSheet(null)} />
+        )}
         {sheet === "recommended" && <RecommendedSheet returnTo={recommendedBtn} onClose={() => setSheet(null)} onOpenValue={openValueSuggestion} />}
       </div>
       </ChangedRulesContext.Provider>

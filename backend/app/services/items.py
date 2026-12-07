@@ -1595,7 +1595,50 @@ def reviewable_handoff(item: Item, incoming_evidence=None) -> bool:
     if (item.branch or "").strip():
         return True
     rows = list(item.evidence or []) + list(incoming_evidence or [])
-    return any(is_pr_url(e.get("url", "")) for e in rows if isinstance(e, dict))
+    if any(is_pr_url(e.get("url", "")) for e in rows if isinstance(e, dict)):
+        return True
+    # GRPH-2006: a ledger-only item's deliverable is the PRD version it names, not a branch.
+    return is_ledger_only(item, incoming_evidence)
+
+
+#: A PRD key (`PRD-36`, `GBC-P23`) in a receipt's detail (GRPH-2006).
+_LEDGER_PRD = re.compile(r"\b(?:PRD-\d+|[A-Z][A-Z0-9]*-P\d+)\b")
+#: What pins the PRD to one state: its `body_hash` (16 hex) or a version (`v1.2`, `version 3`).
+_LEDGER_PIN = re.compile(
+    r"\b(?:[0-9a-f]{16}|v\d+(?:\.\d+)*|version\s+\d+(?:\.\d+)*)\b", re.IGNORECASE)
+
+
+def ledger_artifact(evidence) -> dict | None:
+    """The receipt naming a PRD version or body_hash as this item's artifact, or None.
+
+    GRPH-2006. A planner task whose deliverable is ledger state — a rebaseline, grill
+    answers, items filed — has no code and will never have a PR. Its artifact is the PRD
+    state it left behind, so the receipt names the PRD and pins which state: the
+    `body_hash` `get_prd` returns, or a version. A receipt naming only a PRD pins nothing.
+    """
+    for e in evidence or []:
+        if not isinstance(e, dict) or e.get("kind") == "attestation":
+            continue
+        detail = str(e.get("detail") or "")
+        if _LEDGER_PRD.search(detail) and _LEDGER_PIN.search(_LEDGER_PRD.sub(" ", detail)):
+            return e
+    return None
+
+
+def is_ledger_only(item, incoming_evidence=None) -> bool:
+    """An item with no touchpoints whose evidence names a PRD version as its artifact.
+
+    GRPH-2006. The PR gates (`pr_unlinked` at claim_review, `pr_missing` at sign_off) do
+    not apply to it: there is no code to propose. BOTH halves are required. An item with
+    touchpoints claims code, and code still needs its PR whatever a note says; an item with
+    no touchpoints and no artifact has named nothing a reviewer can check. A stale `branch`
+    inherited from the filing session does not make it code (a planner clears it with
+    `update_item(clear_branch=true)`).
+    """
+    if [t for t in (getattr(item, "touchpoints", None) or []) if str(t).strip()]:
+        return False
+    rows = list(getattr(item, "evidence", None) or []) + list(incoming_evidence or [])
+    return ledger_artifact(rows) is not None
 
 
 def _submitter_branch(db: Session, item: Item, submitted_by: str) -> str:
@@ -1604,6 +1647,22 @@ def _submitter_branch(db: Session, item: Item, submitted_by: str) -> str:
         return ""
     agent = db.get(Agent, submitted_by)
     return ((agent.branch if agent is not None else "") or "").strip()
+
+
+def _effective_review_branch(db: Session, item: Item, submitted_by: str, fields: dict) -> str:
+    """The branch a move to review would hand a reviewer.
+
+    The incoming `branch` wins, then the item's own, then the submitter's registered
+    branch. That last one is stamped onto the row later in this same call, so the
+    gate has to read it now. An empty string is not a write.
+    """
+    incoming = fields.get("branch")
+    if isinstance(incoming, str) and incoming.strip():
+        return incoming.strip()
+    own = (item.branch or "").strip()
+    if own:
+        return own
+    return _submitter_branch(db, item, submitted_by)
 
 
 def pr_linked_at(evidence, existing=None):
@@ -1848,6 +1907,36 @@ def refuse_if_predicates_missing(db, item, merged, head) -> None:
         )
 
 
+#: The adapter `fleet.sign_off` writes its receipt under.
+SIGN_OFF_ADAPTER = "fleet.sign_off"
+
+
+def signed_off_at(evidence, head: str | None) -> bool:
+    """A passing `fleet.sign_off` receipt bound to `head` (any commit when no head is known)."""
+    return any(a.get("adapter") == SIGN_OFF_ADAPTER
+               for a in valid_attestations(evidence, commit=head or None))
+
+
+def refuse_if_unreviewed(db, item, merged, head) -> None:
+    """Raise MissingAttestation when `done` has no independent sign-off at `head` and the
+    project's `review.sign_off_before_done` rule is on (GRPH-1940; on unless a person turned it
+    off). The message names the rule and the way to loosen it — a recommendation an agent can
+    relay, not a switch it can flip: agents only tighten (GRPH-P91)."""
+    from app.services import rule_toggles
+    if signed_off_at(merged, head):
+        return
+    if not rule_toggles.sign_off_before_done(db, item.project_id):
+        return
+    rule = rule_toggles.SIGN_OFF_BEFORE_DONE_RULE
+    detail = f"no independent sign-off ({rule} is on)."
+    record_refusal(db, item, predicate="sign_off_missing", detail=detail)
+    raise MissingAttestation(
+        f"{item.key} cannot move to done: {detail} A reviewer signs it off, or a person "
+        "closes it with owner-close; to allow done without review, a person can switch this "
+        "project to the exploratory level on the Rules page."
+    )
+
+
 def ci_run_in_progress(evidence, commits) -> dict | None:
     """GRPH-1416. The newest CI run announced as started at one of `commits` and not answered since.
 
@@ -1907,6 +1996,9 @@ def _refuse_if_branch_has_no_pr(db, item, incoming_evidence, commit=None) -> Non
         return
     merged = append_evidence(item.evidence, incoming_evidence)
     if any(a.get("adapter") == OWNER_CLOSE_ADAPTER for a in valid_attestations(merged)):
+        return
+    # GRPH-2006: no touchpoints and a PRD version named as the artifact — nothing to propose.
+    if is_ledger_only(item, incoming_evidence):
         return
     where = f"branch {branch}" if branch else f"commit {head[:12]}"
     record_refusal(db, item, predicate="pr_missing",
@@ -1999,7 +2091,7 @@ def refuse_if_pr_cooling_down(db, item, incoming_evidence=None, *,
     # Empty when the loop has not looked at this head: the old wording stays, and
     # a head nobody asked GitHub about does not grow a reason the box never had.
     from app.services import ci_pull
-    clause = ci_pull.refusal_clause(commits, db)
+    clause = ci_pull.refusal_clause(commits, db, item=item, evidence=incoming_evidence)
     if clause:
         run = f"{run}. {clause}"
     # CI ran the suite at the PR's head and it did not pass: that is an answer, not silence,
@@ -2119,7 +2211,7 @@ def set_reach(db: Session, item: Item, value: str) -> Item:
 
 
 #: How an item can be closed without delivering anything (GRPH-1671).
-RESOLUTION_KINDS = ("duplicate", "superseded")
+RESOLUTION_KINDS = ("duplicate", "superseded", "moved")
 #: The rule a refused resolution cites (services/rules.py).
 RESOLUTION_RULE = "close.resolution_points_at_the_work"
 
@@ -2136,8 +2228,9 @@ class ResolutionRefused(ValueError):
         self.reason = reason
 
 
-def resolve_item(db: Session, item_id: str, *, kind: str, of: str, reason: str = "",
-                 actor: str, actor_agent: str | None = None, defer=None) -> Item | None:
+def resolve_item(db: Session, item_id: str, *, kind: str, of: str = "", reason: str = "",
+                 actor: str, actor_agent: str | None = None, defer=None,
+                 to: dict | None = None) -> Item | None:
     """Close an item as a duplicate of another, or as superseded, WITHOUT an attestation
     (GRPH-1671).
 
@@ -2155,6 +2248,9 @@ def resolve_item(db: Session, item_id: str, *, kind: str, of: str, reason: str =
       planner, or the project owner) is the boundary's check — services stay
       principal-free, as `owner_close` does.
 
+    - `moved` points at an item on ANOTHER box: `to={box_label, item_id}` is recorded, no local
+      target is needed. It is refused `claimed` while an agent holds the build or review claim.
+
     The item is `done` but never `delivered` (`Item.delivered`): completeness and the close
     report count the item `of` points at, not this one.
     """
@@ -2167,7 +2263,12 @@ def resolve_item(db: Session, item_id: str, *, kind: str, of: str, reason: str =
         raise ResolutionRefused(
             "bad_kind", f"resolution kind must be one of {', '.join(RESOLUTION_KINDS)}, "
                         f"not {kind!r}")
-    from app.services.waits import wait_tags_on
+    from app.services.waits import is_decision_wait, wait_tags_on
+    if is_decision_wait(item):
+        # GRPH-2240: the same predicate `answer_wait` accepts, so the exit this names is open.
+        raise ResolutionRefused(
+            "typed_wait", f"{item.key} is a decision wait; answer it first (`answer_wait`, or "
+                          "the Answer control), then resolve it")
     if wait_tags_on(item):
         raise ResolutionRefused(
             "typed_wait", f"{item.key} is a typed human wait; clear it the way a wait clears "
@@ -2178,6 +2279,24 @@ def resolve_item(db: Session, item_id: str, *, kind: str, of: str, reason: str =
             f"{'build' if actor_agent == item.claimed_by else 'review'} claim; the agent "
             "working an item cannot close it as a duplicate or superseded. Release it, and "
             "let a planner or the project owner close it")
+    if kind == "moved":
+        if item.claimed_by or item.review_claimed_by:
+            raise ResolutionRefused(
+                "claimed", f"{item.key} is claimed by an agent; it cannot be moved "
+                           "to another box while one holds its build or review claim")
+        box = str((to or {}).get("box_label") or "").strip()
+        remote = str((to or {}).get("item_id") or "").strip()
+        if not box or not remote:
+            raise ResolutionRefused("target_missing", "a move names to: {box_label, item_id}")
+        resolution = {
+            "kind": "moved",
+            "of": "",
+            "to": {"box_label": box, "item_id": remote},
+            "reason": (reason or "").strip() or f"moved to {box} as {remote}",
+            "by": actor,
+            "at": utcnow().isoformat(),
+        }
+        return _close_resolved(db, item, resolution, defer)
     why = (reason or "").strip()
     if kind == "superseded" and not why:
         raise ResolutionRefused(
@@ -2219,6 +2338,10 @@ def resolve_item(db: Session, item_id: str, *, kind: str, of: str, reason: str =
         "by": actor,
         "at": utcnow().isoformat(),
     }
+    return _close_resolved(db, item, resolution, defer)
+
+
+def _close_resolved(db: Session, item: Item, resolution: dict, defer) -> Item | None:
     out = update_item(db, item.id, defer=defer, status="done", resolution=resolution)
     if out is None:
         return None
@@ -2344,7 +2467,7 @@ def owner_close(db: Session, item_id: str, *, closer: dict, commit: str,
     if url and not verified and not (item.github_url or "").strip():
         item.github_url = url
     db.flush()
-    out = update_item(db, item.id, defer=defer, status="done")
+    out = update_item(db, item.id, defer=defer, status="done", closed_by_owner=True)
     if out is None:
         return None
     from app.services import delegation as delegation_svc
@@ -2396,7 +2519,7 @@ def _check_fix_transition(db: Session, item: Item, fields: dict) -> None:
 
 
 def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None = None,
-                **fields) -> Item | None:
+                *, closed_by_owner: bool = False, **fields) -> Item | None:
     """Patch fields or advance status.
 
     `submitted_by` is who is making THIS call — an agent id, or `key:<name>` for a bare
@@ -2418,6 +2541,9 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         if effort_update < 0:
             raise ValueError(f"negative effort: {effort_update}")
     prev_status = item.status
+    prev_prd_id = item.prd_id
+    # GRPH-1961. Before anything is written: a refusal here leaves the row as it was.
+    fields, cleared_blocker = reconcile_blocker_status(db, item, fields)
     if fields.get("status") == "blocked" and prev_status != "blocked":
         # PRD-35 D9: a linked delegation's attempt ended here.
         from app.services import delegation as delegation_svc
@@ -2442,8 +2568,8 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
             )
         # P75 D7. A decision wait clears only by an answer: `answer_wait` stores it, then
         # calls here. Every other caller, a person moving the card included, is refused.
-        if (fields["status"] == "done" and item.decision
-                and "wait:decision" in {str(t).lower() for t in item.tags or []}
+        from app.services.waits import is_decision_wait
+        if (fields["status"] == "done" and item.decision and is_decision_wait(item)
                 and not item.decision.get("answer")):
             raise ValueError(
                 f"{item.key} is a decision wait with no stored answer. Answer it with the "
@@ -2459,6 +2585,18 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # agent or credential (`submitted_by` set — the MCP path), not of a person moving a
         # card on the board, whose item may have no branch at all. A typed wait is exempt:
         # it carries no built work, so there is no branch to point at.
+        #
+        # GRPH-1843: a branch that IS the measured gitops base has no commits for a
+        # reviewer to read. Same caller rule as the handoff — an agent, not a person.
+        if fields["status"] == "review" and submitted_by and not wait_tags_on(item):
+            effective = _effective_review_branch(db, item, submitted_by, fields)
+            from app.services import fleet as fleet_svc
+            matched = fleet_svc.branch_equals_base(db, item.project_id, effective)
+            if matched:
+                raise ValueError(
+                    f"{item.key} cannot move to review: branch `{effective}` equals its "
+                    f"base `{matched}`, so it has no commits for a reviewer to read"
+                )
         if (fields["status"] == "review" and submitted_by and not wait_tags_on(item)
                 and not _submitter_branch(db, item, submitted_by)
                 and not reviewable_handoff(item, fields.get("evidence"))):
@@ -2545,7 +2683,9 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
             # GitHub about does not grow a reason the box never had.
             if predicate == "attestation_missing":
                 from app.services import ci_pull
-                clause = ci_pull.refusal_clause([head] if head else [], db)
+                clause = ci_pull.refusal_clause(
+                    [head] if head else [], db, item=item,
+                    evidence=fields.get("evidence") or [])
                 if clause:
                     detail = f"{detail} {clause}"
             record_refusal(db, item, predicate=predicate, detail=detail)
@@ -2573,6 +2713,13 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # run, because "attestation_missing" would send them looking for an adapter that is
         # already working.
         refuse_if_predicates_missing(db, item, merged_for_gate, head)
+        # THE REVIEW (GRPH-1940). Attested is not reviewed: a planner key with no fleet on it
+        # took an item from `review` to `done` with nobody signing it off, while the same call
+        # on a fleet key was refused — so whether review was skipped depended on the key, not
+        # on a rule the project adopted. `owner_close` passes `closed_by_owner`; a resolution
+        # close and `fleet.sign_off` never reach this line.
+        if not closed_by_owner:
+            refuse_if_unreviewed(db, item, merged_for_gate, head)
         # THE PR COOLDOWN (GRPH-567, PRD-26). Shared with `fleet.sign_off` — that path
         # used to write `done` directly and skip this, which is the reviewer CALL the
         # bounce found. Incoming evidence is read as well as the stored stamp so linking
@@ -2619,6 +2766,11 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
                 "severity"):
         if key in fields and fields[key] is not None:
             setattr(item, key, fields[key])
+    if cleared_blocker:
+        item.evidence = append_evidence(item.evidence, [{
+            "kind": "note",
+            "detail": f"blocker cleared on leaving blocked: {cleared_blocker}",
+        }])
     if "blocker" in fields:
         # GRPH-1867. Links derived from the old text go when the new text no longer names them.
         drop_stale_blocker_dependencies(db, item)
@@ -2661,6 +2813,28 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
                         "pointer alone"
                     )
             item.branch = incoming
+    # GRPH-2006. The explicit clear "empty is not a write" leaves no room for: a stale
+    # pointer inherited from the filing session's checkout (GBC-299 carried one) makes a
+    # ledger-only item read as code on a branch. Planner/supervisor only (the same call
+    # gate as `branch`), refused under a live reviewer for the same reason, and noted.
+    if fields.get("clear_branch"):
+        if str(fields.get("branch") or "").strip():
+            raise ValueError("pass either branch or clear_branch, not both")
+        held = (item.branch or "").strip()
+        if held:
+            from app.services import fleet as fleet_svc
+            reviewer = fleet_svc.review_claim_holder(item) if prev_status == "review" else None
+            if reviewer:
+                raise ValueError(
+                    f"{item.key} is `{prev_status}` on `{held}` and reviewer {reviewer} "
+                    "holds it; clearing the branch would leave the reviewer with nothing "
+                    "to read. Bounce it first, or leave the pointer alone")
+            item.branch = ""
+            item.evidence = append_evidence(item.evidence, [{
+                "kind": "note",
+                "detail": f"branch cleared (was {held})"
+                          + (f" by {submitted_by}" if submitted_by else ""),
+            }])
     # THE AUTHORSHIP STAMP (GRPH-848). `built_by` was written in one place — the claim — so
     # an item built inline and sent to review here carried no author at all, and
     # `independent(reviewer, None)` read that as "human-authored": measured on 2026-09-10,
@@ -2701,7 +2875,12 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         fields["removed_touchpoints"] = remove_touchpoints(
             db, item, fields["touchpoints_remove"], by=submitted_by,
             planner=bool(fields.get("remove_as_planner")))
+    bounced_on_red_hold = False
     if fields.get("evidence") is not None:
+        from app.services import fleet as fleet_svc
+        # GRPH-2025: the head a NOT YET hold parks this row on, read before the new receipts
+        # land (one naming an unseen commit would otherwise read as a new revision).
+        held_head = fleet_svc.held_for_ci(item)
         # Appends. See `append_evidence` — a write here must never remove a receipt somebody
         # else left, because `sign_off` gates on the stored ones (GRPH-494).
         old_len = len(item.evidence or [])
@@ -2716,10 +2895,12 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # item back to its builder on this same write. `reopened` below sees it leave `done`.
         # `return_on_green` is the other direction: a passing suite returns rows the fleet
         # bounced with `gbfleet CI red:`. Same new receipts, still uncommitted.
-        from app.services import fleet as fleet_svc
         arrived = (item.evidence or [])[old_len:]
         fleet_svc.reopen_on_red(db, item, arrived)
         returned_on_green = fleet_svc.return_on_green(db, item, arrived)
+        # GRPH-2025: a red suite on the head that hold waited on is CI's answer — bounce it.
+        bounced_on_red_hold = fleet_svc.bounce_on_red_hold(
+            db, item, arrived, held_head=held_head)
     if fields.get("ack_section_drift"):
         # "I have read what changed in the PRD and this item is right as it stands"
         # (GRPH-360). A FLAG, not a value: the caller cannot supply the hash, so it can only
@@ -2757,6 +2938,8 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
             observations_svc.on_rules_passed(db, sib, (ENGINE_EVIDENCE_RULE,))
     if fields.get("evidence"):
         observations_svc.on_evidence(db, item)
+    if bounced_on_red_hold:
+        observations_svc.on_bounce(db, item)
     if (("touchpoints" in fields and fields["touchpoints"] is not None) or reopened
             or fields.get("removed_touchpoints")) and item.touchpoints:
         from app.services.clustering import sync_code_links
@@ -2767,6 +2950,13 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
     # covering only the subset of work that happens to use the claim path.
     if item.status == "in_progress" and prev_status != "in_progress":
         stamp_baseline_at_start(db, item)
+
+    if prev_prd_id and ((item.status == "done" and prev_status != "done")
+                        or item.prd_id != prev_prd_id):
+        # GRPH-1972. The item left its PRD's open build set: a stall nobody is left to
+        # post about clears once that PRD has no open build item.
+        from app.services.alerts import clear_settled_stall
+        clear_settled_stall(db, prev_prd_id)
 
     if item.status == "done" and prev_status != "done":
         from app.services.waits import (
@@ -3149,6 +3339,13 @@ def item_dict(item: Item) -> dict:
         out["review_claimed_by"] = hold["holder"]
         if hold["lapse"]:
             out["review_claim_lapse"] = hold["lapse"]
+    if item.status == "review":
+        # GRPH-1830. Present only when set: the row waits on a person, and a supervisor must
+        # start no reviewer for it. Reply-only, like `review_claim_lapse`.
+        from app.services.fleet import review_needs_person
+        why = review_needs_person(item)
+        if why:
+            out["review_needs_person"] = why
     if item.decision:
         # The agent's question and options, and the answer once given (GRPH-1137). Present
         # only on a decision wait; `notify` bookkeeping stays server-side. Reply-only.
@@ -3217,6 +3414,9 @@ def render_ref(db: Session, stored_id: str, readable: list[str] | None = None) -
         row = db.get(keys.MODELS[kind], stored_id)
         if row is not None:
             if readable is not None and row.project_id not in readable:
+                from app.services import links as links_svc
+                if kind == "item" and links_svc.prd_link_visible(db, row, readable):
+                    return row.key  # GRPH-1993: an accepted PRD link grants id/title/status
                 return HIDDEN_REF
             return row.key
     return stored_id
@@ -3225,6 +3425,21 @@ def render_ref(db: Session, stored_id: str, readable: list[str] | None = None) -
 # Shard statuses an item read and a brief leave out: memory a person or migration took out of
 # retrieval (GRPH-1234).
 HIDDEN_SHARD_STATUSES = ("retired", "rejected")
+
+
+def _far_meta(db: Session, link, self_id: str, readable: list[str] | None) -> dict:
+    """Title, status and project of a far endpoint that an accepted PRD link made visible
+    (GRPH-1993). Metadata only — nothing from the body, evidence or comments."""
+    if readable is None:
+        return {}
+    far = db.get(Item, link.b if link.a == self_id else link.a)
+    if far is None or far.project_id in readable:
+        return {}
+    from app.services import links as links_svc
+    if not links_svc.prd_link_visible(db, far, readable):
+        return {}
+    return {"far": {"id": far.key, "title": far.title, "status": far.status,
+                    "project": far.project_id}}
 
 
 def get_item_details(db: Session, item_id: str, readable: list[str] | None = None) -> dict | None:
@@ -3267,7 +3482,8 @@ def get_item_details(db: Session, item_id: str, readable: list[str] | None = Non
         # A far endpoint the viewer cannot read stays in the list as `HIDDEN_REF` (GRPH-1063).
         "links": [{"type": link.type, "a": render_ref(db, link.a, readable),
                    "b": render_ref(db, link.b, readable),
-                   "reason": link.reason or ""} for link in links],
+                   "reason": link.reason or "",
+                   **_far_meta(db, link, item.id, readable)} for link in links],
         "linked_shards": [{"id": sh.id, "text": sh.text, "source": sh.source} for sh in shards],
         "linked_requests": [{"id": r.key, "title": r.title, "type": r.type} for r in reqs],
     })
@@ -3305,7 +3521,8 @@ def _is_claimable(it: Item, cutoff) -> bool:
         return False
     # GRPH-1650. A decision wait is a question for a person, never build work, whatever
     # status it was filed in: a `backlog` wait was claimable and a drain delegated the QUESTION.
-    if any(str(t).lower() == "wait:decision" for t in (it.tags or [])):
+    from app.services.waits import is_decision_wait
+    if is_decision_wait(it):
         return False
     stale = it.claimed_by is not None and it.claimed_at is not None and _aware(it.claimed_at) < cutoff
     if stale:
@@ -3340,11 +3557,15 @@ def claimable(item: Item, *, lease_seconds: int = DEFAULT_LEASE_SECONDS, now=Non
 def _ready_candidates(db: Session, project_id: str | None, lease_seconds: int) -> list[Item]:
     from app.services import prioritization as prio
 
+    from app.services import projects as projects_svc
+
     ctx = prio.context(db, project_id)
     cutoff = utcnow() - timedelta(seconds=lease_seconds)
+    # GRPH-1955: an unscoped sweep never offers an archived project's items.
+    archived = projects_svc.archived_ids(db) if project_id is None else set()
     out = []
     for it in ctx.items:
-        if not _is_claimable(it, cutoff):
+        if it.project_id in archived or not _is_claimable(it, cutoff):
             continue
         # An unfinished dependency is not claimable on any status this sweep offers,
         # including a stale in_progress reclaim (GRPH-1530). A status write back to
@@ -3474,9 +3695,16 @@ def seat_scope(db: Session, agent_id: str | None) -> str:
     Unscoped is the honest default and stays the default: a fleet key with no enrolment, a
     human's credential, and every seat minted before this column existed all read "". An
     unscoped seat behaves exactly as it did.
+
+    A key limited to one PRD (GRPH-1973) bounds the same way, and wins over the seat: the key
+    is the ceiling, so a seat on it cannot widen what the key may claim.
     """
     if not agent_id:
         return ""
+    from app.security import authz
+
+    if key_prd := authz.agent_key_prd(db, agent_id):
+        return key_prd
     agent = db.get(Agent, agent_id)
     if agent is None or not agent.enrolment_id:
         return ""
@@ -3490,8 +3718,16 @@ def seat_scope(db: Session, agent_id: str | None) -> str:
 
 
 def seat_line(db: Session, agent_id: str | None) -> str:
-    """The maintenance line this agent's seat is scoped to, or "" (GRPH-1685)."""
+    """The maintenance line this agent's seat is scoped to, or "" (GRPH-1685).
+
+    "" under a PRD-limited key (GRPH-1973): `seat_scope` answers the key's PRD there, and a
+    line here would hand `claim_cluster` the line pool instead.
+    """
     if not agent_id:
+        return ""
+    from app.security import authz
+
+    if authz.agent_key_prd(db, agent_id):
         return ""
     agent = db.get(Agent, agent_id)
     if agent is None or not agent.enrolment_id:
@@ -3767,6 +4003,56 @@ def blocker_names_person_or_decision(text: str) -> bool:
     return bool(_PERSON_OR_DECISION.search(text or ""))
 
 
+#: The refusal a blocker naming nothing it waits on raises (GRPH-1960).
+BLOCKER_MUST_NAME_RULE = "build.blocker_names_what_it_waits_on"
+#: A hold gbfleet writes and lifts itself (`[gbfleet dependency hold]`, `[gbfleet external
+#: check hold]`): released by its writer when the merge or the check lands, so not a stale note.
+_GBFLEET_HOLD = re.compile(r"\[gbfleet [a-z ]+ hold\]")
+
+
+def refuse_unnamed_blocker(db: Session, item: Item, blocker: str | None,
+                           tags: list | None = None) -> None:
+    """Refuse a blocker written through `update_item` that names nothing it waits on.
+
+    A blocker decides readiness on its own, so one tied to nothing goes stale: GRPH-1953's
+    "Needs the `gban rules import` command ..." gated a drain for hours after the work
+    merged. Accepted: empty (a clear), at least one existing item key (each becomes a
+    `blocker` dependency link and releases through `release_when_named_blockers_done`), a
+    person or decision named as `blocker_names_person_or_decision` reads it, a typed wait
+    (`wait:*` tag on the item as it will be), a blocking-fix filing, or a gbfleet hold its
+    writer lifts (`_GBFLEET_HOLD`). The item's own key does not count. Raised before
+    anything is written. Internal writers (decompose, parking, blocking-fix filing) call the
+    service directly and are not this boundary.
+    """
+    text = (blocker or "").strip()
+    if not text:
+        return
+    if blocker_names_person_or_decision(text) or text.endswith(BLOCKING_FIX_BLOCKER_SUFFIX):
+        return
+    from app.services.waits import WAIT_TAGS
+    after_tags = tags if tags is not None else (item.tags or [])
+    if any(str(t).lower() in WAIT_TAGS for t in after_tags):
+        return
+    if _GBFLEET_HOLD.search(text):
+        return
+    named = keys_named_in(text)
+    # The item's own key is not something it waits on: `record_blocker_dependencies` skips it.
+    if any(keys.resolve_item(db, token) not in (None, item.id) for token in named):
+        return
+    unknown = f" ({', '.join(named)} resolve to no item)" if named else ""
+    raise Refused(
+        409,
+        f"{item.key}: a blocker must name what it waits on{unknown} — a note naming nothing "
+        "cannot be released when that thing lands, so it gates the drain until somebody "
+        "clears it by hand. Name an item key (e.g. 'needs GRPH-12'; each becomes a "
+        "dependency and the blocker clears when they are all done), name a person or a "
+        "decision, file a typed wait (status=blocked with a wait:* tag), or file a blocking "
+        "fix (create_item kind=fix, blocks=<this item>). Nothing was written.",
+        rule_id=BLOCKER_MUST_NAME_RULE,
+        hint="if the missing work has no item yet, file it, then name its key",
+    )
+
+
 def unfinished_dependency_ids(db: Session, item: Item) -> list[str]:
     """Dependency targets that exist and are not `done`. A missing row does not block."""
     ids = db.scalars(select(Link.b).where(
@@ -3808,23 +4094,6 @@ def drop_stale_blocker_dependencies(db: Session, item: Item) -> int:
     return dropped
 
 
-def _depends_through_links(db: Session, start: str, target: str) -> bool:
-    """True when `start` reaches `target` through dependency links."""
-    seen = {start}
-    frontier = [start]
-    while frontier:
-        nxt = db.scalars(select(Link.b).where(
-            Link.type == "dependency", Link.a.in_(frontier))).all()
-        frontier = []
-        for b in nxt:
-            if b == target:
-                return True
-            if b not in seen:
-                seen.add(b)
-                frontier.append(b)
-    return False
-
-
 def record_blocker_dependencies(db: Session, item: Item) -> list[str]:
     """Link this item to every item its blocker text names (GRPH-1530).
 
@@ -3837,6 +4106,7 @@ def record_blocker_dependencies(db: Session, item: Item) -> list[str]:
     if (not text or blocker_names_person_or_decision(text)
             or text.endswith(BLOCKING_FIX_BLOCKER_SUFFIX)):
         return []
+    from app.services import links as links_svc
     from app.services.waits import wait_tags_on
     if wait_tags_on(item):
         return []
@@ -3851,8 +4121,15 @@ def record_blocker_dependencies(db: Session, item: Item) -> list[str]:
         existing = db.scalar(select(Link).where(
             Link.type == "dependency", Link.a == item.id, Link.b == other.id))
         if existing is None:
-            # GRPH-1867. A link that closes a cycle would stall the drain: skip it.
-            if _depends_through_links(db, other.id, item.id):
+            # GRPH-1867. A link that closes a cycle would stall the drain: skip it,
+            # and say so on the item (GRPH-2114) so the skip is not silent.
+            path = links_svc.dependency_path(db, other.id, item.id)
+            if path is not None:
+                detail = (f"blocker dependency on {other.key} skipped as a cycle: "
+                          f"{links_svc.cycle_message(db, path, item.id, other.id)}")
+                if not any((e or {}).get("detail") == detail for e in (item.evidence or [])):
+                    item.evidence = append_evidence(item.evidence, [
+                        {"kind": "note", "detail": detail}])
                 continue
             db.add(Link(
                 project_id=item.project_id, a=item.id, b=other.id,
@@ -3864,6 +4141,21 @@ def record_blocker_dependencies(db: Session, item: Item) -> list[str]:
     return linked
 
 
+def _delivered(dep: Item) -> bool:
+    """`done` with no resolution: a closure (superseded, duplicate) is stored `done`
+    but delivered nothing, so it satisfies no blocker (GRPH-2021, as GRPH-2017)."""
+    return dep.status == "done" and not dep.resolution
+
+
+def _wait_label(dep: Item) -> str:
+    """How an unmet dependency is named in a refusal: a closure says what it was."""
+    if dep.status == "done" and dep.resolution:
+        kind = (dep.resolution or {}).get("kind") or "resolved"
+        return (f"{dep.key} (closed {kind} without delivering: re-point the blocker "
+                "at the replacement work)")
+    return dep.key
+
+
 def _satisfied_blocker_keys(db: Session, item: Item) -> list[str] | None:
     """Keys this blocker waits on, when every one of them is `done`.
 
@@ -3872,7 +4164,9 @@ def _satisfied_blocker_keys(db: Session, item: Item) -> list[str] | None:
     names nothing this rule can see.
     """
     text = (item.blocker or "").strip()
-    if not text or item.status not in ("blocked", "next"):
+    # GRPH-1958. `backlog` too: a planner parks a blocked item there once its
+    # dependencies are linked, and a guard on blocked/next left that blocker forever.
+    if not text or item.status not in ("blocked", "next", "backlog"):
         return None
     if blocker_names_person_or_decision(text) or text.endswith(BLOCKING_FIX_BLOCKER_SUFFIX):
         return None
@@ -3896,7 +4190,7 @@ def _satisfied_blocker_keys(db: Session, item: Item) -> list[str] | None:
         if dep is None:
             return None
         targets.setdefault(dep.id, dep)
-    if not targets or any(dep.status != "done" for dep in targets.values()):
+    if not targets or not all(_delivered(dep) for dep in targets.values()):
         return None
     return [dep.key for dep in targets.values()]
 
@@ -3905,7 +4199,7 @@ def clear_satisfied_blocker(db: Session, item: Item, *, commit: bool = True) -> 
     """Clear a blocker whose named dependencies are all done, and say why.
 
     `blocked` returns to `next` (or stays `in_progress` on a live lease). A
-    `next` item keeps its status; dropping the text is what makes it ready.
+    `next` or `backlog` item keeps its status; dropping the text is what makes it ready.
     """
     names = _satisfied_blocker_keys(db, item)
     if not names:
@@ -3922,6 +4216,104 @@ def clear_satisfied_blocker(db: Session, item: Item, *, commit: bool = True) -> 
         db.commit()
         db.refresh(item)
     return True
+
+
+#: Statuses a blocker may not sit on without `blocked` (GRPH-1961).
+UNBLOCKED_OPEN_STATUSES = ("backlog", "next")
+
+
+class BlockerDisagrees(ValueError):
+    """Status and blocker would disagree after this write (GRPH-1961)."""
+
+
+def blocker_open_waits(db: Session, item: Item, text: str) -> list[str]:
+    """What `text`, written as this item's blocker, still waits on.
+
+    A typed wait tag, a named item that is not `done`, and a `blocker`-reason
+    dependency link to an open item each count. Empty means nothing open is named.
+    """
+    waits: list[str] = []
+    from app.services.waits import wait_tags_on
+    waits.extend(f"typed wait {t}" for t in wait_tags_on(item))
+    seen: set[str] = set()
+    for token in keys_named_in((text or "").strip()):
+        stored = keys.resolve_item(db, token)
+        other = db.get(Item, stored) if stored else None
+        if other is None or other.id == item.id or other.id in seen:
+            continue
+        seen.add(other.id)
+        if not _delivered(other):
+            waits.append(_wait_label(other))
+    link_ids = db.scalars(select(Link.b).where(
+        Link.type == "dependency", Link.a == item.id,
+        Link.reason == BLOCKER_DEP_REASON)).all()
+    for dep_id in dict.fromkeys(link_ids):
+        if dep_id in seen:
+            continue
+        dep = db.get(Item, dep_id)
+        if dep is not None and not _delivered(dep):
+            seen.add(dep.id)
+            waits.append(_wait_label(dep))
+    return waits
+
+
+def _blocker_text_satisfied(db: Session, item: Item, text: str) -> bool:
+    """True when `text` names items and every one is `done`: GRPH-1530 clears it."""
+    text = (text or "").strip()
+    if (not text or blocker_names_person_or_decision(text)
+            or text.endswith(BLOCKING_FIX_BLOCKER_SUFFIX)):
+        return False
+    from app.services.waits import wait_tags_on
+    if wait_tags_on(item):
+        return False
+    tokens = keys_named_in(text)
+    if not tokens:
+        return False
+    for token in tokens:
+        stored = keys.resolve_item(db, token)
+        other = db.get(Item, stored) if stored else None
+        if other is None or not _delivered(other):
+            return False
+    return True
+
+
+def reconcile_blocker_status(db: Session, item: Item, fields: dict) -> tuple[dict, str]:
+    """Keep `status` and `blocker` in agreement on this write (GRPH-1961).
+
+    Returns the fields to write and the blocker text this call clears, if any.
+    Raises `BlockerDisagrees` before anything is written.
+
+    1. Leaving `blocked` for `backlog`/`next` with the blocker untouched: refused,
+       naming the blocker, while it waits on an open item or a typed wait.
+       Otherwise the blocker clears in the same call and the caller writes a note.
+    2. A non-empty blocker on a `backlog`/`next` item: the item becomes `blocked`.
+       Refused when the same call asks for `backlog`/`next` explicitly. A blocker
+       naming only done items is left to GRPH-1530, which clears it after commit.
+    """
+    asked_status = fields.get("status")
+    new_status = asked_status if asked_status is not None else item.status
+    blocker_given = fields.get("blocker") is not None
+    current = (item.blocker or "").strip()
+    if (item.status == "blocked" and new_status in UNBLOCKED_OPEN_STATUSES
+            and not blocker_given and current):
+        open_waits = blocker_open_waits(db, item, current)
+        if open_waits:
+            raise BlockerDisagrees(
+                f"{item.key} cannot move from blocked to {new_status}: its blocker "
+                f"{current!r} still waits on {', '.join(open_waits)}. Clear the "
+                "blocker in the same call (blocker=\"\") or leave it blocked")
+        return {**fields, "blocker": ""}, current
+    incoming = (fields.get("blocker") or "").strip() if blocker_given else ""
+    if incoming and new_status in UNBLOCKED_OPEN_STATUSES:
+        if _blocker_text_satisfied(db, item, incoming):
+            return fields, ""
+        if asked_status is not None:
+            raise BlockerDisagrees(
+                f"{item.key} cannot be {asked_status} with blocker {incoming!r}: a "
+                "blocker on a backlog or next item is a blocked item. Send "
+                "status=blocked, or no blocker")
+        return {**fields, "status": "blocked"}, ""
+    return fields, ""
 
 
 def release_when_named_blockers_done(db: Session, finished: Item) -> list[str]:
@@ -3979,6 +4371,10 @@ def claim_next(
     # Caller-supplied rather than remembered server-side: a decline is a fact about this
     # agent's turn, not about the item, and storing it would mean deciding when it expires.
     declined = {s for s in (skip or [])}
+    # GRPH-1955. An archived project takes no claims. Refused, not filtered to None, for the
+    # reason GRPH-988 gives below: "nothing was ready" would be the reassuring wrong answer.
+    from app.services import projects as projects_svc
+    projects_svc.refuse_if_archived(db, project_id, "claim_next")
     # GRPH-988. Refused BEFORE any candidate is considered, and refused rather than filtered
     # to an empty result. The scope and `reach=deploy` checks below SKIP a candidate because
     # the caller asked for "whatever is next" and the next one may be fine; here no candidate
@@ -4172,6 +4568,9 @@ def claim_item(db: Session, item_id: str, agent_id: str, lease_seconds: int = DE
     """
     cutoff = utcnow() - timedelta(seconds=lease_seconds)
     it = db.get(Item, keys.resolve_item(db, item_id) or item_id)
+    if it is not None:  # GRPH-1955: every claim path inherits this, like the scope gate
+        from app.services import projects as projects_svc
+        projects_svc.refuse_if_archived(db, it.project_id, f"claiming {it.key}")
     if it is None or not _is_claimable(it, cutoff) or pinned_elsewhere(it, agent_id):
         return None
     # GRPH-1530. The cluster pool keeps a stale in_progress row even when a dependency
@@ -4297,10 +4696,13 @@ def _record_handback(db: Session, item: Item, agent_id: str, reason: str | None,
         # say) has no reason to give, and requiring one would send it back to the only verb that
         # does not ask — `bounce`, the punitive one. The count survives either way.
         return
-    item.evidence = append_evidence(item.evidence, [{
-        "kind": "note",
-        "detail": f"{'NOT YET' if review else 'RELEASED'} ({agent_id}): {text}",
-    }])
+    detail = f"{'NOT YET' if review else 'RELEASED'} ({agent_id}): {text}"
+    if review:
+        # GRPH-1830: the head and acceptance this verdict was given on, so the review queue
+        # can stop re-issuing an item nobody can move on until one of them changes.
+        from app.services import fleet as fleet_svc
+        detail += fleet_svc.not_yet_suffix(item)
+    item.evidence = append_evidence(item.evidence, [{"kind": "note", "detail": detail}])
 
 
 def release_refusal(db: Session, item_id: str) -> tuple[str, str]:

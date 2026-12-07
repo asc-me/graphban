@@ -110,13 +110,27 @@ EXCLUSIVE_AREAS_RULE = "plan.exclusive_areas"
 EXCLUSIVE_AREAS_DEFAULT: tuple[str, ...] = ("backend/alembic/versions",)
 
 #: GRPH-1424: generated files the supervisor's undeclared-file hold ignores. Only the
-#: supervisor honours it (level `checked`); the default is the built-in list it always had.
+#: supervisor honours it (level `checked`). GRPH-2086: the platform default is EMPTY — the list
+#: this used to be named Graphban's own files, and every project inherited it as its value.
+#: Graphban's own project carries that list as a project row (migration 0244).
 GENERATED_FILES_RULE = "build.generated_files"
-GENERATED_FILES_DEFAULT: list[str] = [
-    ".agents/skills/", ".claude/agents/", ".claude/skills/", ".codex/agents/",
-    ".cursor/agents/", ".cursor/plugins/graphban/", ".cursor/rules/graphban.mdc",
-    "AGENTS.md", "backend/tests/shard_weights.json",
-]
+GENERATED_FILES_DEFAULT: list[str] = []
+#: GRPH-1971: library rules whose pack-template params are this repository's own paths
+#: (`alembic/versions/`, `.agents/skills/`, ...). On another project such a default is not the
+#: project's value, so a rules import compares against nothing (`repo_path_default`).
+#: GRPH-2086: nor is it the project's effective value — `_default_params` blanks each of these
+#: rules' params (a list to `[]`, a string to `""`), whatever the installed pack ships.
+ENGINE_EVIDENCE_RULE = "build.engine_evidence"
+REPO_PATH_DEFAULT_RULES = frozenset({GENERATED_FILES_RULE, ENGINE_EVIDENCE_RULE})
+
+
+def repo_path_default(rule_id: str, state: dict) -> bool:
+    """True when `state` (a `resolve` result) carries the platform default of a rule whose
+    default names this repository's own paths, so the project has no value of its own."""
+    return (rule_id in REPO_PATH_DEFAULT_RULES
+            and state["params"].get("source") == "platform default")
+
+
 #: GRPH-1496: the globs the delegation brief reads for its lane and task class. Level
 #: `checked`: the brief states what matched and nothing is refused. Defaults are Graphban's
 #: own layout, which is what `delegation.PATH_CLASSES_DEFAULT` has always meant.
@@ -151,6 +165,13 @@ DONE_PREDICATES_RULE = "merge.done_predicates"
 CI_FLOOR_PREDICATE = "suite_green"
 
 
+#: GRPH-1940: whether `done` needs an independent `fleet.sign_off` at the item's head. On means
+#: required. A box whose pack carries no template for it reads ON: the open path to `done` that
+#: a planner key with no fleet on it once had was not a rule anyone adopted. A person turns it
+#: off (project or org), or applies a profile that pins it off (`exploratory`).
+SIGN_OFF_BEFORE_DONE_RULE = "review.sign_off_before_done"
+
+
 def _choices(rule_id: str, param: str) -> tuple[str, ...] | None:
     if rule_id == MEMORY_WRITE_MODE_RULE and param == "mode":
         from app.services import memory  # memory imports this module lazily; keep it symmetric
@@ -163,6 +184,11 @@ def _default_params(rule: LibraryRule) -> dict:
     its template declares none, so the param is known and typed."""
     if rule.id == MEMORY_WRITE_MODE_RULE:
         return {"mode": MEMORY_WRITE_MODE_DEFAULT, **rule.default_params}
+    if rule.id in REPO_PATH_DEFAULT_RULES:
+        # GRPH-2086: the template's keys and types (so `_check_params` still knows them), none
+        # of its values — those name Graphban's own repository, not the project's.
+        return {k: (type(v)() if isinstance(v, (str, list, dict)) else v)
+                for k, v in rule.default_params.items()}
     return rule.default_params
 
 
@@ -412,7 +438,7 @@ def exclusive_paths(db: Session, project_id: str | None) -> tuple[str, ...]:
 
 
 def generated_files(db: Session, project_id: str | None) -> list[str]:
-    """The project's generated-file paths; today's list when unset or the rule is absent."""
+    """The project's generated-file paths: what the project (or its org) set, else none."""
     if GENERATED_FILES_RULE not in LIBRARY:
         return list(GENERATED_FILES_DEFAULT)
     paths = resolve(db, GENERATED_FILES_RULE, project_id)["params"]["value"].get("paths")
@@ -469,6 +495,15 @@ def done_predicate_names(db: Session, project_id: str | None) -> list[str]:
     additions. `suite_green` for a linked PR is the cooldown's own gate, not repeated here."""
     return [p["name"] for p in done_predicate_list(db, project_id, enforced=True)
             if "when" not in p]
+
+
+def sign_off_before_done(db: Session, project_id: str | None) -> bool:
+    """Does `done` need an independent sign-off in this project (GRPH-1940)? Read like the
+    other `review.*` rules: the layered `resolve`, project -> org -> platform default. Absent
+    from the loaded pack, or no project to read it for, reads True — refuse is the default."""
+    if SIGN_OFF_BEFORE_DONE_RULE not in LIBRARY or not project_id:
+        return True
+    return bool(resolve(db, SIGN_OFF_BEFORE_DONE_RULE, project_id)["on"]["value"])
 
 
 def effective(db: Session, project_id: str | None) -> list[dict]:
@@ -820,7 +855,7 @@ def org_view(db: Session, org_id: str) -> dict:
             "on": {"value": row.on if own_on else rule.default_on,
                    "source": "org" if own_on else "platform default"},
             "params": {"value": copy.deepcopy(row.params) if own_params
-                       else copy.deepcopy(rule.default_params),
+                       else copy.deepcopy(_default_params(rule)),
                        "source": "org" if own_params else "platform default"},
             "locked": bool(row is not None and row.locked),
             "projects": [{"project_id": pid, "on": per_project[pid][rule.id]["on"],

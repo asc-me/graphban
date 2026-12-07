@@ -34,7 +34,7 @@ import {
 import type { Item, Status } from "@/lib/types";
 
 import { ItemDetailPanel } from "./ItemDetailPanel";
-import { ItemRow } from "./ItemRow";
+import { ItemListHeader, ItemRow } from "./ItemRow";
 import { fixBlockMaps, lineNeeds, type LineInfo } from "./LineBadges";
 import { NewItemDialog } from "./NewItemDialog";
 import { OwnerCloseDialog } from "./OwnerCloseDialog";
@@ -399,31 +399,34 @@ export function TrackerView() {
               />
             )
           ) : (
-            visible.map((item) => {
-              const globalIndex = ordered.findIndex((i) => i.id === item.id);
-              return (
-                <ItemRow
-                  key={item.id}
-                  item={item}
-                  selected={item.id === selectedId}
-                  onSelect={() => setSelectedId(item.id)}
-                  onStatus={(s) => setStatus(item, s)}
-                  onMoveUp={() => moveItem(item.id, -1)}
-                  onMoveDown={() => moveItem(item.id, 1)}
-                  canMoveUp={globalIndex > 0}
-                  canMoveDown={globalIndex >= 0 && globalIndex < ordered.length - 1}
-                  lineInfo={lineInfoOf(item)}
-                  dragging={dragId === item.id}
-                  dragOver={overId === item.id && dragId !== item.id}
-                  dragHandlers={{
-                    onDragStart: () => setDragId(item.id),
-                    onDragEnter: () => setOverId(item.id),
-                    onDragOver: (e) => e.preventDefault(),
-                    onDragEnd: onDrop,
-                  }}
-                />
-              );
-            })
+            <>
+              <ItemListHeader />
+              {visible.map((item) => {
+                const globalIndex = ordered.findIndex((i) => i.id === item.id);
+                return (
+                  <ItemRow
+                    key={item.id}
+                    item={item}
+                    selected={item.id === selectedId}
+                    onSelect={() => setSelectedId(item.id)}
+                    onStatus={(s) => setStatus(item, s)}
+                    onMoveUp={() => moveItem(item.id, -1)}
+                    onMoveDown={() => moveItem(item.id, 1)}
+                    canMoveUp={globalIndex > 0}
+                    canMoveDown={globalIndex >= 0 && globalIndex < ordered.length - 1}
+                    lineInfo={lineInfoOf(item)}
+                    dragging={dragId === item.id}
+                    dragOver={overId === item.id && dragId !== item.id}
+                    dragHandlers={{
+                      onDragStart: () => setDragId(item.id),
+                      onDragEnter: () => setOverId(item.id),
+                      onDragOver: (e) => e.preventDefault(),
+                      onDragEnd: onDrop,
+                    }}
+                  />
+                );
+              })}
+            </>
           )}
         </div>
       )}

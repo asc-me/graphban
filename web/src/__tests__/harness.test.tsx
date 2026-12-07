@@ -5,7 +5,9 @@ import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import { HarnessView } from "@/features/harness/HarnessView";
+import { baselineText, suiteLabel } from "@/features/harness/PerformanceGrid";
 import { ProjectProvider } from "@/features/ProjectContext";
+import * as queries from "@/lib/queries";
 import type { HarnessCell, HarnessReport } from "@/lib/types";
 
 function cell(over: Partial<HarnessCell> = {}): HarnessCell {
@@ -73,6 +75,7 @@ function guidanceData(over: Partial<import("@/lib/types").HarnessGuidance> = {})
 }
 
 const harnessGuidance = vi.fn(async () => guidanceData());
+const benchRequest = vi.fn(async () => ({ request: null as import("@/lib/types").BenchRequest | null }));
 
 vi.mock("@/lib/api", () => ({
   setActiveProjectId: vi.fn(),
@@ -81,6 +84,7 @@ vi.mock("@/lib/api", () => ({
     harness: (...args: unknown[]) => harness(...(args as [])),
     harnessGuidance: (...args: unknown[]) => harnessGuidance(...(args as [])),
     harnessRecommendations: (...args: unknown[]) => harnessRecommendations(...(args as [])),
+    benchRequest: (...args: unknown[]) => benchRequest(...(args as [])),
   },
 }));
 
@@ -196,6 +200,37 @@ describe("Harness page", () => {
     harness.mockResolvedValueOnce(report());
     show();
     expect(await screen.findByTestId("harness-baseline")).toHaveTextContent("no baseline");
+  });
+
+  it("labels a partial or quick result beside no full baseline yet", async () => {
+    harness.mockResolvedValueOnce(
+      report({ cells: [cell({ baseline: null, baseline_incomplete: {
+        status: "partial", label: "12 of 31 tasks", tasks_done: 12, tasks_planned: 31,
+        run_id: null, id: "bnb_1" } })] }),
+    );
+    show();
+    const b = await screen.findByTestId("harness-baseline");
+    expect(b).toHaveTextContent("no full baseline yet");
+    expect(b).toHaveTextContent("12 of 31 tasks");
+  });
+
+  it("shows a quick baseline at a version with no natural attempts on its own row (GRPH-2266)", async () => {
+    harness.mockResolvedValueOnce(
+      report({ cells: [cell({
+        key: { vendor: "anthropic", model: "opus", binary_version: "2.1.337 (Claude Code)",
+               capability: "other", size_band: "" },
+        layer: "baseline", finished: 0, signed_off: 0, bounced: 0, rate: null, below_floor: true,
+        sampling: { first_choice: 0, fallback: 0, explicit: 0, unknown: 0, probe: 0 },
+        series: [], versions_seen: ["2.1.337 (Claude Code)"], baseline: null,
+        baseline_incomplete: { status: "quick", label: "quick", tasks_done: 2, tasks_planned: 3,
+                               run_id: null, id: "bnb_37ebe338085b" },
+      })] }),
+    );
+    show();
+    const b = await screen.findByTestId("harness-baseline");
+    expect(b).toHaveTextContent("no full baseline yet");
+    expect(b).toHaveTextContent("quick");
+    expect(b).toHaveTextContent("2.1.337");
   });
 
   it("greys a baseline under the floor and shows its n, suite and version", async () => {
@@ -565,6 +600,35 @@ describe("Harness page", () => {
     expect(screen.getByTestId("harness-review-below-floor")).toHaveTextContent("3 of 5");
   });
 
+  it("folds the reviewer spellings into one row per pair and names a model-less reviewer (GRPH-2095)", async () => {
+    const f = (vendor: string, model: string, group: { vendor: string; model: string }, checked: number) => ({
+      kind: "review" as const, family: "F" as const, label: "by touchpoint overlap",
+      key: { vendor, model, binary_version: "", capability: "A4", size_band: "S" },
+      group, checked, below_floor: checked < 5,
+      f1: { rate: 1, n: 1, false_bounce: 0, confirmed: 1 },
+      f2: { rate: 0.5, n: 2, miss: 1, miss_unconfirmed: 0, confirmed: 1, label: "by touchpoint overlap" },
+      f3: { unclassified: null, n: 0, other: 0 },
+    });
+    harness.mockResolvedValueOnce(
+      report({
+        review_cells: [
+          f("grok", "grok-4.7", { vendor: "xai", model: "grok-4.7" }, 3),
+          f("xai", "grok-4.7", { vendor: "xai", model: "grok-4.7" }, 3),
+          f("xai", "", { vendor: "xai", model: "" }, 2),
+        ],
+      }),
+    );
+    show();
+    await screen.findAllByTestId("harness-review-cell");
+    const pairs = screen.getAllByTestId("harness-review-pair").map((el) => el.textContent);
+    expect(pairs).toEqual(["xai:grok-4.7", "xai · model not reported"]);
+    expect(pairs.some((p) => p?.startsWith("grok"))).toBe(false);
+    const [folded] = screen.getAllByTestId("harness-review-cell");
+    expect(folded).toHaveTextContent("6 checked verdicts");
+    expect(within(folded).queryByTestId("harness-review-below-floor")).toBeNull();
+    expect(within(folded).getByTestId("harness-f2")).toHaveTextContent("F2 miss 2/4");
+  });
+
   it("composes the profile and policy editors on the performance tab", async () => {
     show();
     await screen.findAllByTestId("harness-grid-cell");
@@ -572,6 +636,28 @@ describe("Harness page", () => {
     expect(screen.getByTestId("fleet-policy")).toBeInTheDocument();
     expect(screen.getByLabelText("Per-period token cap")).toBeInTheDocument();
     expect(screen.getByTestId("fleet-policy-period")).toBeInTheDocument();
+  });
+
+  it("GRPH-2280: shows a tier map row the harness no longer offers, with what it offers", async () => {
+    const cell = {
+      harness: "agy", tier: "cheap", models: ["gemini-3.8-flash-high"], packaged_model: "gemini-3.8-flash-high",
+      override: null, effective_model: "gemini-3.8-flash-high", measured: [], overridden: false, graded_model: null,
+      availability: { status: "unavailable", offered: ["gemini-4-hydrogen-high", "gemini-4-hydrogen-low"],
+        asked_at: "2026-12-07T10:00:00Z" },
+    };
+    const ok = { ...cell, harness: "claude", effective_model: "sonnet", availability: { status: "ok", offered: null, asked_at: null } };
+    const fallback = vi.mocked(queries.useFleet).getMockImplementation();
+    vi.mocked(queries.useFleet).mockReturnValue({
+      data: { profile: null, policy: null, matrix: { rows: [], cells: [cell, ok], overridden: false } },
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof queries.useFleet>);
+    show();
+    const section = await screen.findByTestId("harness-unavailable-rows");
+    expect(section).toHaveTextContent("agy/cheap names gemini-3.8-flash-high");
+    expect(section).toHaveTextContent("gemini-4-hydrogen-high, gemini-4-hydrogen-low");
+    expect(section).not.toHaveTextContent("claude/cheap");
+    expect(within(section).getAllByTestId("tier-map-unavailable")).toHaveLength(1);
+    if (fallback) vi.mocked(queries.useFleet).mockImplementation(fallback);
   });
 });
 
@@ -1029,7 +1115,7 @@ describe("Harness grid", () => {
       await screen.findByTestId("harness-grid");
       await user.click(screen.getByRole("button", { name: /^Expand Change shape/ }));
       await user.click(gridCell(/^alibaba A1:/));
-      expect(screen.getByTestId("harness-panel-title").textContent).toBe("alibaba");
+      expect(screen.getByTestId("harness-panel-title").textContent).toBe("alibaba · model not reported");
     });
 
     it("the effort filter restricts the cell numbers to that band, counted on the leaves", async () => {
@@ -1093,5 +1179,84 @@ describe("Harness grid", () => {
       expect(screen.getByTestId("harness-hide-below-floor-note")).toHaveTextContent(/too few attempts, not none/);
       expect(screen.getAllByTestId("harness-grid-row")).toHaveLength(1);
     });
+  });
+
+  // GRPH-2258: the box stores suite_version as `<suite id>@<version>`; one `v`, never `vv`.
+  it("labels a suite version once, dropping the stored suite-id prefix", () => {
+    const b = { suite_id: "template", suite_version: "gbfleet-template@1.0.1", n: 4, green: 3,
+                rate: 0.75, below_floor: false } as unknown as Parameters<typeof baselineText>[0];
+    const text = baselineText(b, "0.18.58");
+    expect(text).toContain("template v1.0.1 @ 0.18.58");
+    expect(text).not.toContain("vgbfleet");
+    expect(suiteLabel("repo", "repo@2")).toBe("repo v2");
+    expect(suiteLabel("template", "1.0.1")).toBe("template v1.0.1");
+    expect(suiteLabel("template", "v1.0.1")).toBe("template v1.0.1");
+  });
+});
+
+type BenchTask = import("@/lib/types").BenchTask;
+type BenchPair = import("@/lib/types").BenchPair;
+
+function benchTask(over: Partial<BenchTask> = {}): BenchTask {
+  return {
+    task_id: "t", state: "pending", outcome: "", detail: "", claimed_by: null,
+    lease_expires_at: null, drain: null, binary_version: "", ...over,
+  };
+}
+
+function benchPair(over: Partial<BenchPair> = {}): BenchPair {
+  return {
+    vendor: "anthropic", model: "opus", state: "pending", baseline_id: null,
+    failure: "", skip_reason: "", tasks: [], ...over,
+  };
+}
+
+function benchWith(pairs: BenchPair[]) {
+  benchRequest.mockResolvedValueOnce({
+    request: {
+      id: "446c301d", project_id: "core", requested_by: "person", suite: "quick",
+      status: "running", claimed_by: null, lease_expires_at: null, pairs,
+      current: { vendor: "anthropic", model: "opus" }, failure: "", last_task_at: null,
+      created_at: null, started_at: null, finished_at: null,
+    },
+  });
+}
+
+describe("Bench request panel pair lines (GRPH-2267)", () => {
+  it("counts tasks done of tasks planned on a running and a pending pair", async () => {
+    benchWith([
+      benchPair({
+        state: "running",
+        tasks: [
+          benchTask({ task_id: "a", state: "done", outcome: "sign_off" }),
+          benchTask({ task_id: "b", state: "running" }),
+          benchTask({ task_id: "c" }),
+        ],
+      }),
+      benchPair({ model: "sonnet", tasks: [benchTask(), benchTask(), benchTask()] }),
+    ]);
+    show();
+    const lines = await screen.findAllByTestId("bench-pair");
+    expect(lines[0]).toHaveTextContent("anthropic:opus — running · 1 of 3 tasks");
+    expect(lines[1]).toHaveTextContent("anthropic:sonnet — pending · 0 of 3 tasks");
+  });
+
+  it("says no baseline was posted for a done pair whose every task errored", async () => {
+    const errored = [0, 1, 2].map((i) =>
+      benchTask({ task_id: `t${i}`, state: "done", outcome: "harness_error" }));
+    benchWith([
+      benchPair({ vendor: "gbagent", model: "qwen3-coder:30b", state: "done", baseline_id: null, tasks: errored }),
+      benchPair({
+        state: "done", baseline_id: "bl-7",
+        tasks: errored.map((t) => ({ ...t, outcome: "sign_off" })),
+      }),
+    ]);
+    show();
+    const lines = await screen.findAllByTestId("bench-pair");
+    expect(lines[0]).toHaveTextContent(
+      "gbagent:qwen3-coder:30b — 3 of 3 tasks · 3 harness_error · no baseline posted",
+    );
+    expect(lines[0]).not.toHaveTextContent(/recorded/);
+    expect(lines[1]).toHaveTextContent("anthropic:opus — baseline bl-7 · 3 of 3 tasks");
   });
 });

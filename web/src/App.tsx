@@ -2,6 +2,7 @@ import { Navigate, Route, Routes, useLocation, useParams } from "react-router-do
 
 import { ConsoleRedirect } from "@/components/ConsoleRedirect";
 import { AppFrame, ShellBootSkeleton } from "@/components/shell/AppFrame";
+import { AcceptLicensePage } from "@/features/auth/AcceptLicensePage";
 import { useAuth } from "@/features/auth/AuthContext";
 import { LoginPage } from "@/features/auth/LoginPage";
 import { ResetPasswordPage } from "@/features/auth/ResetPasswordPage";
@@ -22,6 +23,8 @@ import { McpToolsView } from "@/features/mcp/McpToolsView";
 import { LessonsView } from "@/features/lessons/LessonsView";
 import { HarnessView } from "@/features/harness/HarnessView";
 import { LiveView } from "@/features/live/LiveView";
+import { RunsView } from "@/features/runs/RunsView";
+import { RunDetailView } from "@/features/runs/RunDetail";
 import { MemoryReviewView } from "@/features/memory/MemoryReviewView";
 import { InviteAcceptPage } from "@/features/onboarding/InviteAcceptPage";
 import { PrdEditorView } from "@/features/prds/PrdEditorView";
@@ -38,6 +41,7 @@ import { SettingsView } from "@/features/settings/SettingsView";
 import { UsageView } from "@/features/usage/UsageView";
 import { RequestsView } from "@/features/requests/RequestsView";
 import { TrackerView } from "@/features/tracker/TrackerView";
+import { OversightView } from "@/features/oversight/OversightView";
 import { TriageView } from "@/features/triage/TriageView";
 import { useConfig } from "@/lib/queries";
 import { ORG_BASE, lastProjectTag, projectPath } from "@/lib/routes";
@@ -79,6 +83,7 @@ const PROJECT_VIEWS: [string, React.ReactNode][] = [
   ["requests", <RequestsView />],
   ["triage", <TriageView />],
   ["links", <LinksGraphView />],
+  ["oversight", <OversightView />],
   ["code", <CodeGraphView />],
   ["stack", <StackView />],
   ["rules", <RulesView />],
@@ -89,6 +94,8 @@ const PROJECT_VIEWS: [string, React.ReactNode][] = [
   ["harness", <HarnessView />],
   ["activity", <ActivityView />],
   ["live", <LiveView />],
+  ["runs", <RunsView />],
+  ["runs/:runId", <RunDetailView />],
   ["memory", <MemoryReviewView />],
   ["lessons", <LessonsView />],
   ["lessons/:id", <LessonsView />],
@@ -108,6 +115,16 @@ function AuthedApp() {
     return <ShellBootSkeleton />;
   }
   if (!user) return <LoginPage />;
+  // License acceptance (GRPH-2107): an account whose accepted version is not the one that
+  // ships now sees only the accept screen. `=== false`: an absent field is not a refusal.
+  if (user.license_current === false) {
+    return (
+      <Routes>
+        <Route path="/accept-license" element={<AcceptLicensePage />} />
+        <Route path="*" element={<Navigate to="/accept-license" replace />} />
+      </Routes>
+    );
+  }
   const hosted = config?.hosted_mode ?? false;
 
   return (

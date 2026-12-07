@@ -13,7 +13,9 @@ interface AuthState {
     email: string,
     handle: string,
     password: string,
+    acceptLicense: boolean,
     inviteToken?: string,
+    productUpdates?: boolean,
   ) => Promise<void>;
   completePasswordReset: (token: string, newPassword: string) => Promise<void>;
   logout: () => void;
@@ -50,8 +52,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const register = React.useCallback(
-    async (name: string, email: string, handle: string, password: string, inviteToken?: string) => {
-      const u = await api.register(name, email, handle, password, inviteToken);
+    async (
+      name: string,
+      email: string,
+      handle: string,
+      password: string,
+      acceptLicense: boolean,
+      inviteToken?: string,
+      productUpdates = false,
+    ) => {
+      const u = await api.register(name, email, handle, password, acceptLicense, inviteToken, productUpdates);
       setUser(u);
     },
     [],

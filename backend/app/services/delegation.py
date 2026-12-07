@@ -177,8 +177,137 @@ def _fleet():
     return fleet_svc
 
 
-def tier_for(previous: Delegation | None, needs: str | None = None) -> dict:
+#: GRPH-P105 D3: the share of first delegations the decider would send to `frontier` that
+#: still ask `cheap`, so cheap outcomes keep being labelled for recalibration.
+HOLDOUT_PERCENT = 10
+TIER_JOB = "delegation.tier"
+TIER_QUESTION_KEY = "first_attempt"
+
+
+def _tier_questions() -> list:
+    from app.providers import noul
+
+    return [noul(
+        TIER_QUESTION_KEY,
+        "a cheap-tier child's first attempt on this item will be signed off",
+        true="a cheap-tier child's first attempt is signed off",
+        false="a cheap-tier child's first attempt is bounced, released or blocked",
+    )]
+
+
+def _tier_state(db: Session, item: Item, *, scorer_cheap_model: str | None = None) -> dict:
+    """D3's state: the item as stored now — nothing averaged, nothing from an estimate.
+
+    A tier scorer's state (GRPH-P107 D3) carries the item's own kind, fidelity, tags, PRD and
+    line membership, project and the cheap model too; a head's state is unchanged."""
+    from app.services import harness, rule_toggles
+
+    classes = rule_toggles.path_classes(db, item.project_id)
+    touchpoints = [t for t in (item.touchpoints or []) if isinstance(t, str) and t.strip()]
+    state = {
+        "title": item.title or "",
+        "description": item.description or "",
+        "touchpoints": list(item.touchpoints or []),
+        "task_class": harness.task_class(item, db),
+        "lane": lane_for(touchpoints, classes)["value"],
+        "size_band": harness.size_band(item),
+        "effort": int(item.effort or 0),
+    }
+    if scorer_cheap_model is not None:
+        state.update({
+            "kind": item.kind or "", "fidelity": item.fidelity or "",
+            "tags": list(item.tags or []), "prd": bool(item.prd_id),
+            "line": bool(item.line_id), "project": item.project_id or "",
+            "cheap_model": scorer_cheap_model,
+        })
+    return state
+
+
+def in_holdout(item_key: str) -> bool:
+    """Stable per item: a hash of its permanent key, never of anything that changes."""
+    import hashlib
+
+    digest = hashlib.sha256((item_key or "").encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big") % 100 < HOLDOUT_PERCENT
+
+
+def _cheap_models(db: Session, project_id: str | None) -> set[str]:
+    from app.services import fleet_matrix
+
+    return {f"{c['harness']}:{c['effective_model']}"
+            for c in fleet_matrix.payload(db, project_id).get("cells", [])
+            if c.get("tier") == "cheap" and c.get("effective_model")}
+
+
+def _decider_tier(db: Session, item: Item) -> dict | None:
+    """The `delegation.tier` decider's suggestion for a first delegation, or None.
+
+    None means "today's rule": no decider, an ungated or uncalibrated head, a tier map whose
+    cheap model is not the one the head was calibrated against (D4), an unreachable decider,
+    or an answer inside the abstain band. Every one of those is stored or silent, never an
+    error to the caller (G5)."""
+    from app.providers import llm_meter
+    from app.services import platform as platform_svc
+
+    try:
+        resolved = platform_svc.resolve_decider(db, item.project_id, TIER_JOB)
+        if not platform_svc.decider_gate_passed(resolved):
+            return None
+        cfg = resolved.role_config or {}
+        calibrated = cfg.get("cheap_model")
+        if not calibrated or calibrated not in _cheap_models(db, item.project_id):
+            return None
+        thresholds = cfg.get("thresholds") or {}
+        accept, reject = thresholds.get("accept"), thresholds.get("reject")
+        if accept is None or reject is None:
+            return None
+        state = _tier_state(
+            db, item, scorer_cheap_model=calibrated if resolved.provider_id == "tier_scorer"
+            else None)
+        with llm_meter.llm_context(feature=TIER_JOB, project_id=item.project_id or ""):
+            row, reused = platform_svc.decide_stored(
+                db, resolved, TIER_JOB, state, _tier_questions(),
+                abstains=lambda a: not (
+                    a.get(TIER_QUESTION_KEY, {}).get("value") is not None
+                    and (float(a[TIER_QUESTION_KEY]["value"]) >= accept
+                         or float(a[TIER_QUESTION_KEY]["value"]) <= reject)))
+        if not reused:
+            db.commit()
+        if row.abstained:
+            return None
+        p = float(row.answer[TIER_QUESTION_KEY]["value"])
+    except Exception:  # noqa: BLE001 — a decider outage must not fail a brief
+        logger.exception("tier decider failed for %s", getattr(item, "key", "?"))
+        return None
+    head = resolved.model or ""
+    if p >= accept:
+        return {"value": "cheap", "basis": "decider", "probability": p, "head": head}
+    if in_holdout(item.key):
+        return {"value": "cheap", "basis": "holdout", "probability": p, "head": head}
+    return {"value": "frontier", "basis": "decider", "probability": p, "head": head}
+
+
+def _first_delegation_tier_basis(db: Session, item: Item, tier: str) -> str | None:
+    """`decider` or `holdout` when this is the item's first delegation ever and the tier the
+    delegator asked is the one the `delegation.tier` decider suggested (D3); else None.
+
+    Recorded so recalibration can tell a cheap outcome the decider chose (never a label) from
+    a held-out one or one chosen by today's rule. A delegator who overrode the suggestion
+    chose the tier themselves, so the decider did not route it. The answer store makes this a
+    lookup, not a second decide, when the brief already asked."""
+    if db.scalar(select(Delegation.id).where(Delegation.item_id == item.id).limit(1)):
+        return None
+    suggested = tier_for(None, _fleet().bounce_needs_tier(item), db=db, item=item)
+    if suggested.get("basis") in ("decider", "holdout") and suggested.get("value") == tier:
+        return suggested["basis"]
+    return None
+
+
+def tier_for(previous: Delegation | None, needs: str | None = None, *,
+             db: Session | None = None, item: Item | None = None) -> dict:
     """The suggestion, with its evidence. `none` when there is no history — cheap first.
+    With `db` and `item`, an item with no previous delegation asks the `delegation.tier`
+    decider (GRPH-P105 D3) after `needs` and the failure rule, and before the default.
     A prior attempt that ended in a bounce, a block or a lost lease suggests one tier up.
     Any other prior attempt (withdrawn, superseded, expired) suggests what was asked last
     time, because nothing was learned from it.
@@ -188,6 +317,10 @@ def tier_for(previous: Delegation | None, needs: str | None = None) -> dict:
     if needs:
         return {"value": needs, "basis": "needs_tier"}
     if previous is None:
+        if db is not None and item is not None:
+            suggested = _decider_tier(db, item)
+            if suggested is not None:
+                return suggested
         return {"value": "cheap", "basis": "none"}
     if previous.outcome in ("bounced", "blocked", "released"):
         return {"value": "frontier", "basis": previous.outcome}
@@ -540,7 +673,7 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
         # to hand out reads all three in one place.
         "reach": reach_svc.describe(item.reach or reach_svc.REPO,
                                     reach_svc.signals(item.description)),
-        "tier": tier_for(prev_row, _fleet().bounce_needs_tier(item)),
+        "tier": tier_for(prev_row, _fleet().bounce_needs_tier(item), db=db, item=item),
         "previous": previous,
         "attempts": attempts,
         "pinned": _pinned(item),
@@ -1086,6 +1219,39 @@ def refuse_bound_collision(db: Session, *, agent: Agent, item: Item) -> None:
             detail={"held_by": ", ".join(holders), "areas": pairs})
 
 
+def _predecessor_on_worktree(db: Session, *, agent: Agent, row: Delegation,
+                             lease_seconds: int, now: datetime) -> bool:
+    """Is `row` the open, unclaimed delegation of this caller's own previous run (GRPH-2117)?
+
+    A service drain registers a NEW supervisor agent on every restart, so the run that
+    delegated an item and the run that comes back to it are different ids on the same
+    worktree. D14 only let the row's own delegator withdraw it, which left the restarted
+    drain refused by itself until the lease ran out.
+
+    The previous run counts as this caller when, and only when: the row is unclaimed (no
+    child has linked to it); its delegator is a planner or all-in-one agent registered on
+    the caller's own non-empty worktree; and that delegator has no live presence. A live
+    planner's row, a row on another worktree, or a row a child has claimed is still refused.
+    """
+    from app.services import fleet as fleet_svc
+
+    if row.agent_id or row.closed_reason or row.outcome:
+        return False
+    worktree = (agent.worktree or "").strip()
+    if not worktree:
+        return False
+    prev = db.get(Agent, row.delegated_by)
+    if prev is None or prev.id == agent.id:
+        return False
+    if (prev.worktree or "").strip() != worktree:
+        return False
+    if prev.project_id != agent.project_id:
+        return False
+    if prev.active_role not in ("planner", fleet_svc.ALL_IN_ONE):
+        return False
+    return fleet_svc.presence_state(prev, lease_seconds=lease_seconds, now=now) == "offline"
+
+
 def withdraw(db: Session, *, agent: Agent, item: Item) -> str | None:
     """Close this caller's open delegation on `item` and open nothing (GRPH-1753).
 
@@ -1130,7 +1296,9 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
     """
     from app.services import fleet as fleet_svc
     from app.services import items as items_svc
+    from app.services import projects as projects_svc
 
+    projects_svc.refuse_if_archived(db, item.project_id, "delegate")  # GRPH-1955
     if lane not in LANES:
         raise DelegationRefused(f"lane must be one of {list(LANES)}", code="validation")
     if tier not in TIERS:
@@ -1182,10 +1350,13 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
             raise Refused(403, str(e), rule_id="review.role_gated_tools", hint=e.hint,
                           target=("item", item.id)) from e
         refuse_bound_collision(db, agent=agent, item=item)
+    tier_basis = _first_delegation_tier_basis(db, item, tier)
     withdrew: str | None = None
     for row in _open_rows(db, item):
-        if row.delegated_by == agent.id:
+        if row.delegated_by == agent.id or _predecessor_on_worktree(
+                db, agent=agent, row=row, lease_seconds=lease_seconds, now=now):
             # D14: the owner withdraws by re-delegating. Nothing else can know its child died.
+            # GRPH-2117: a restarted drain on the same worktree is the same owner.
             row.closed_reason = "withdrawn"
             row.closed_at = now
             withdrew = row.id
@@ -1208,6 +1379,7 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
         # afterwards is a dialog box. This one has an author and a timestamp already.
         reach_acknowledged=bool(acknowledge_reach),
         capabilities_at_delegate=capabilities_of(item),
+        tier_basis=tier_basis,
     )
     db.add(row)
     db.commit()

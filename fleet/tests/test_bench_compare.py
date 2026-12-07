@@ -28,3 +28,40 @@ def test_find_run_by_run_id_or_missing():
     assert c.find_run(rs, "a")["run_id"] == "a"
     with pytest.raises(c.CompareRefused):
         c.find_run(rs, "zzz")
+
+
+def _r(run, status="full", label=""):
+    return {"run_id": run, "id": "b" + run, "vendor": "v", "model": "m", "status": status,
+            "label": label, "suite_id": "s", "suite_version": "1"}
+
+
+def test_refuses_partial_and_quick_naming_each_and_the_full_one():
+    a, b, full = _r("r1", "partial", "12 of 31 tasks"), _r("r2", "quick", "quick"), _r("r3")
+    with pytest.raises(c.CompareRefused) as e:
+        c.refuse_incomplete([a, b, full], a, b)
+    msg = str(e.value)
+    assert "r1 is partial (12 of 31 tasks)" in msg and "r2 is a quick baseline" in msg
+    assert "complete full baseline: r3" in msg
+
+
+def test_refusal_says_no_full_baseline_exists_and_full_pairs_pass():
+    a = _r("r1", "quick", "quick")
+    with pytest.raises(c.CompareRefused, match="no full baseline exists"):
+        c.refuse_incomplete([a], a, _r("r2"))
+    c.refuse_incomplete([_r("r2"), _r("r3")], _r("r2"), _r("r3"))
+
+
+def test_header_drops_the_stored_suite_id_prefix_from_the_version():
+    # GRPH-2258: the box stores suite_version as `<suite id>@<version>`.
+    out = c.compare(_run("a", "gbfleet-template@1.0.1"), _run("b", "gbfleet-template@1.0.1"))
+    assert out[0] == "suite template v1.0.1"
+    with pytest.raises(c.CompareRefused) as e:
+        c.compare(_run("a", "gbfleet-template@1.0.1"), _run("b", "gbfleet-template@1.0.2"))
+    assert "template v1.0.1 vs template v1.0.2" in str(e.value)
+
+
+@pytest.mark.parametrize("version,want", [("repo@2", "repo v2"), ("1.0.1", "repo v1.0.1"),
+                                          ("v1.0.1", "repo v1.0.1"),
+                                          ("gbfleet-template@1.0.1+repo@2", "repo v1.0.1+2")])
+def test_suite_label_never_doubles_the_v(version, want):
+    assert c.suite_label("repo", version) == want
