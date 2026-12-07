@@ -377,3 +377,21 @@ class FakeProc:
             self.left -= 1
             return None
         return 0
+
+
+# Acceptance: "A watcher starts work only for an opted-in PRD, an unreviewed item, an open
+# decision, or a stuck drain, and never for anything else."
+def test_a_watcher_starts_work_only_for_the_four_events_and_never_for_anything_else(
+        git_repo, monkeypatch, capsys):
+    import pytest
+
+    from gbfleet import cli
+
+    assert watcher.EVENTS == ("prd-approved", "wait-decision", "stuck", "review-ready")
+    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
+    for other in ("merge-anything", "deploy", "item-ready", "", "STUCK"):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["until", "--on", other, "--repo", str(git_repo), "--project", "agentledger",
+                      "--server", "http://graphban.invalid", "--adapter", "claude"])
+        assert exc.value.code == 2
+        assert "invalid choice" in capsys.readouterr().err
