@@ -66,7 +66,158 @@ def test_spawn_drain_records_a_live_pid(tmp_path, monkeypatch):
     class P:
         pid = os.getpid()
 
-    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: seen.update(cmd=cmd) or P())
+    monkeypatch.setattr(watcher, "Popen", lambda cmd, **kw: seen.update(cmd=cmd) or P())
     watcher.spawn_drain(["--on", "prd-approved", "--repo", "/r"], tmp_path, "GRPH-P1")
     assert seen["cmd"][1:] == ["until", "--repo", "/r", "--prd", "GRPH-P1"]
     assert watcher.drain_running(tmp_path, "GRPH-P1")
+
+
+# ---- one `until` per clone (lock.py holds the repository) --------------------------------------
+
+def test_two_eligible_prds_start_one_drain_per_clone(tmp_path):
+    started, logs = [], []
+    view = FakeView(_prd("A"), _prd("B"))
+    assert _run(view, tmp_path, started, logs) == ["A"]
+    assert started == ["A"]
+    assert any("B waiting: one until per clone" in line for line in logs)
+    # Next cycle: A's drain is live, so B still waits rather than being refused by the lock.
+    started.clear()
+    assert watcher.cycle(view, directory=tmp_path, start=started.append, log=logs.append,
+                         busy=lambda: watcher.clone_busy(tmp_path, tmp_path)) == []
+
+
+def test_a_clone_held_by_another_supervisor_starts_nothing_and_says_so(tmp_path, git_repo):
+    from gbfleet.lock import hold
+
+    started, logs = [], []
+    with hold(git_repo):
+        reason = watcher.clone_busy(git_repo, tmp_path)
+        assert reason and "another supervisor holds this clone" in reason
+        got = watcher.cycle(FakeView(_prd()), directory=tmp_path, start=started.append,
+                            log=logs.append, busy=lambda: watcher.clone_busy(git_repo, tmp_path))
+    assert got == [] and started == []
+    assert any("GRPH-P1 waiting: one until per clone" in line for line in logs)
+    assert watcher.clone_busy(git_repo, tmp_path) is None
+
+
+# ---- the watcher outlives its drains (systemd KillMode=control-group) --------------------------
+
+class FakeProc:
+    pid = 999999999
+    def __init__(self, polls_alive: int) -> None:
+        self.left = polls_alive
+
+    def poll(self):
+        if self.left > 0:
+            self.left -= 1
+            return None
+        return 0
+
+
+def test_watch_does_not_return_while_a_started_drain_runs(tmp_path):
+    """Returning would end the service's main process and systemd would kill the drain with
+    the cgroup. The watcher keeps cycling every `every` seconds until its drain exits."""
+    proc = FakeProc(polls_alive=3)
+    sleeps: list[float] = []
+    starts: list[str] = []
+
+    def start(prd):
+        starts.append(prd)
+        (tmp_path / f"{prd}.pid").write_text(str(os.getpid()))  # live: later cycles skip it
+        return proc
+
+    sleep = sleeps.append
+
+    watcher.watch(FakeView(_prd()), directory=tmp_path, start=start, every=7,
+                  log=lambda _l: None, sleep=sleep)
+    assert sleeps == [7, 7, 7]
+    assert proc.left == 0
+    assert starts == ["GRPH-P1"]
+
+
+def test_watch_returns_at_once_when_it_started_nothing(tmp_path):
+    sleeps: list[float] = []
+    watcher.watch(FakeView(_prd(opt=False)), directory=tmp_path, start=lambda p: FakeProc(5),
+                  every=7, log=lambda _l: None, sleep=sleeps.append)
+    assert sleeps == []
+
+
+def test_a_zombie_drain_is_not_running(tmp_path):
+    proc = subprocess.Popen(["true"])
+    import time
+    deadline = time.time() + 5
+    from gbfleet.hostos import pid_is_zombie
+    while not pid_is_zombie(proc.pid) and time.time() < deadline:
+        time.sleep(0.02)
+    (tmp_path / "Z.pid").write_text(str(proc.pid))
+    assert not watcher.drain_running(tmp_path, "Z")
+    proc.wait()
+
+
+# ---- against the server's real reply shapes, through `main` ------------------------------------
+
+def test_main_reads_real_reply_shapes_and_starts_until_prd(tmp_path, git_repo, monkeypatch):
+    import json
+
+    import httpx
+
+    from gbfleet import cli
+
+    def reply(payload):
+        return {"content": [{"type": "text", "text": json.dumps(payload)}],
+                "structuredContent": payload}
+
+    calls: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["method"] != "tools/call":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
+        name, args = body["params"]["name"], body["params"]["arguments"]
+        calls.append((name, args))
+        if name == "search_items":
+            rows = {"next": [{"id": "GRPH-1", "prd_id": "GRPH-P7", "status": "next"},
+                             {"id": "GRPH-2", "prd_id": None, "status": "next"}],
+                    "backlog": [{"id": "GRPH-3", "prd_id": "GRPH-P8", "status": "backlog"}]}
+            page = rows.get(args["status"], [])
+            payload = {"results": page, "total": len(page), "limit": args["limit"],
+                       "offset": 0, "has_more": False}
+        elif name == "get_prd":
+            payload = {"id": args["prd_id"], "status": "approved",
+                       "watcher_opt_in": args["prd_id"] == "GRPH-P7", "body": ""}
+        else:
+            raise AssertionError(name)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"],
+                                         "result": reply(payload)})
+
+    real = cli.Graphban
+    monkeypatch.setattr(cli, "Graphban", lambda **kw: real(
+        **kw, transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
+    monkeypatch.setenv("GBFLEET_SERVICE_EVERY", "11")
+    spawned: list[list[str]] = []
+    sleeps: list[float] = []
+
+    def fake_popen(cmd, **kw):
+        spawned.append(cmd)
+        proc = FakeProc(polls_alive=1)
+        proc.pid = os.getpid()  # live, so the second cycle sees the drain running
+        return proc
+
+    monkeypatch.setattr(watcher, "Popen", fake_popen)
+    monkeypatch.setattr(watcher.time, "sleep", sleeps.append)
+
+    code = cli.main(["until", "--on", "prd-approved", "--repo", str(git_repo),
+                     "--server", "http://graphban.invalid", "--project", "agentledger",
+                     "--adapter", "claude"])
+    assert code == 0
+    assert [c[2:] for c in spawned] == [["--repo", str(git_repo), "--server",
+                                         "http://graphban.invalid", "--project", "agentledger",
+                                         "--adapter", "claude",
+                                         "--prd", "GRPH-P7"]]
+    assert spawned[0][1] == "until"
+    assert sleeps == [11]  # held the process while the drain ran, at the service's interval
+    assert {n for n, _ in calls} == {"search_items", "get_prd"}
+    assert all(a.get("project_id") == "agentledger" for _, a in calls)
+    assert sorted(a["prd_id"] for n, a in calls if n == "get_prd") == ["GRPH-P7", "GRPH-P7", "GRPH-P8", "GRPH-P8"]  # two cycles

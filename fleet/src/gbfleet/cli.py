@@ -1004,18 +1004,27 @@ def _acknowledge_reach(text: str | None) -> set[str] | None:
 
 
 def _watch(args, api_key: str) -> int:
-    """One watcher cycle. The service restarts this on its `--every` interval."""
+    """A standing watcher (GRPH-P115 D1): cycle until no drain it started is still running.
+
+    It must not exit while a drain runs: the service manager would kill the drain with the
+    watcher's cgroup. `watcher.watch` holds the process until they finish.
+    """
     directory = watcher_mod.state_dir(args.on)
     client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
                       project_id=args.project)
     argv = list(args._argv)
+    raw = (os.environ.get(service_mod.SERVICE_EVERY_ENV) or "").strip()
+    every = int(raw) if raw.isdigit() and int(raw) > 0 else service_mod.RESTART_SEC
     try:
-        watcher_mod.cycle(
-            watcher_mod.ServerView(client), directory=directory,
+        watcher_mod.watch(
+            watcher_mod.ServerView(client), directory=directory, every=every,
+            busy=lambda: watcher_mod.clone_busy(args.repo, directory),
             start=lambda prd: watcher_mod.spawn_drain(argv, directory, prd))
-    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+    except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1
+    finally:
+        client.close()
     return 0
 
 

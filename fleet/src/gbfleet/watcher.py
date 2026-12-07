@@ -7,16 +7,30 @@ would type, under the watcher's own project credential.
 
 The one thing kept on the box is a pidfile per started drain. That is not memory of events —
 it answers "is a drain for this PRD running right now", which the server cannot see.
+
+**The watcher outlives its drains** (`watch`). An installed service is a systemd unit with the
+default `KillMode=control-group` (or a launchd job): when the watcher's main process exits, the
+manager kills everything left in its cgroup, and `start_new_session` moves a child out of the
+process group, not the cgroup. A watcher that ran one cycle and exited would therefore have its
+drain killed the moment it was started. So the watcher keeps cycling in-process, every
+`--every` seconds, for as long as a drain it started is alive, and exits only once none is —
+then the service's own restart delay is the poll interval, as for any other drain.
+
+**One `until` per clone.** `until` holds a per-repository lock (lock.py), so a second drain in
+the same clone is refused at start. The watcher therefore starts at most one drain, and none
+while any drain — its own or one a person started — is live in this repository.
 """
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Callable, Protocol
 
 from .client import Graphban, ToolFailed
+from .hostos import pid_is_alive, pid_is_zombie
+from .lock import RepoLocked, probe
 from .service import CONFIG_DIR
 
 PRD_APPROVED = "prd-approved"
@@ -43,7 +57,7 @@ class ServerView:
         counts: dict[str, int] = {}
         for status in _OPEN:
             got = self.client.call("search_items", status=status, fields="full", limit=10_000)
-            for item in got.get("items") or got.get("results") or []:
+            for item in got.get("results") or []:
                 prd = item.get("prd_id")
                 if prd:
                     counts[prd] = counts.get(prd, 0) + 1
@@ -62,22 +76,18 @@ class ServerView:
         return out
 
 
+#: The one way a drain is started; a seam for tests, which must not patch `subprocess` itself
+#: (the liveness check shells out to `ps`).
+Popen = subprocess.Popen
+
+
 def state_dir(name: str) -> Path:
     return CONFIG_DIR / "watchers" / name
 
 
 def _alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
+    # A zombie still answers kill(pid, 0); it has exited, so it is not a running drain.
+    return pid > 0 and pid_is_alive(pid) and not pid_is_zombie(pid)
 
 
 def drain_running(directory: Path, prd: str) -> bool:
@@ -85,6 +95,27 @@ def drain_running(directory: Path, prd: str) -> bool:
         return _alive(int((directory / f"{prd}.pid").read_text().strip()))
     except (OSError, ValueError):
         return False
+
+
+def own_drains(directory: Path) -> list[str]:
+    """The PRDs whose drain this watcher started and which are still running."""
+    try:
+        names = sorted(p.stem for p in directory.glob("*.pid"))
+    except OSError:
+        return []
+    return [prd for prd in names if drain_running(directory, prd)]
+
+
+def clone_busy(repo: Path | str, directory: Path) -> str | None:
+    """Why no drain may start in this clone now, or None when one may (one `until` per clone)."""
+    live = own_drains(directory)
+    if live:
+        return f"this watcher's drain for {live[0]} is still running"
+    try:
+        probe(repo)
+    except RepoLocked as exc:
+        return f"another supervisor holds this clone ({exc})"
+    return None
 
 
 def child_argv(argv: list[str], prd: str) -> list[str]:
@@ -103,31 +134,63 @@ def child_argv(argv: list[str], prd: str) -> list[str]:
     return [*out, "--prd", prd]
 
 
-def spawn_drain(argv: list[str], directory: Path, prd: str) -> int:
+def spawn_drain(argv: list[str], directory: Path, prd: str) -> subprocess.Popen:
     directory.mkdir(parents=True, exist_ok=True)
     cmd = [sys.argv[0] if Path(sys.argv[0]).name.startswith("gbfleet") else "gbfleet",
            "until", *child_argv(argv, prd)]
-    proc = subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL)
+    proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL)
     (directory / f"{prd}.pid").write_text(str(proc.pid))
-    return proc.pid
+    return proc
 
 
 def cycle(view: View, *, directory: Path, start: Callable[[str], object],
-          log: Callable[[str], None] = print) -> list[str]:
-    """One poll. Returns the PRDs a drain was started for."""
+          log: Callable[[str], None] = print,
+          busy: Callable[[], str | None] = lambda: None) -> list[str]:
+    """One poll. Starts at most one drain (one `until` per clone); returns the PRDs started."""
     started: list[str] = []
+    held: str | None = None
+    checked = False
     for prd in view.prds():
         pid = prd["id"]
         if prd.get("status") != "approved":
             log(f"watcher: {pid} skipped: status is {prd.get('status')!r}, not approved")
-        elif not prd.get("watcher_opt_in"):
+            continue
+        if not prd.get("watcher_opt_in"):
             log(f"watcher: {pid} skipped: not opted in to a standing watcher")
-        elif not prd.get("task_count"):
+            continue
+        if not prd.get("task_count"):
             log(f"watcher: {pid} skipped: no tasks filed")
-        elif drain_running(directory, pid):
+            continue
+        if drain_running(directory, pid):
             log(f"watcher: {pid} skipped: a drain is already running")
-        else:
-            start(pid)
-            log(f"watcher: {pid} started a PRD drain")
-            started.append(pid)
+            continue
+        if not checked:
+            held, checked = busy(), True
+        if held:
+            log(f"watcher: {pid} waiting: one until per clone, and {held}")
+            continue
+        start(pid)
+        log(f"watcher: {pid} started a PRD drain")
+        started.append(pid)
+        held = f"{pid}'s drain was started this cycle"
     return started
+
+
+def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Popen],
+          every: int, busy: Callable[[], str | None] = lambda: None,
+          log: Callable[[str], None] = print,
+          sleep: Callable[[float], None] | None = None) -> None:
+    """Cycle until no drain this process started is still running, then return.
+
+    Returning while a child runs would let the service manager kill it with the watcher's
+    cgroup (see the module docstring), so this waits, polling every `every` seconds.
+    """
+    sleep = sleep or time.sleep
+    children: list[subprocess.Popen] = []
+    while True:
+        cycle(view, directory=directory, busy=busy, log=log,
+              start=lambda prd: children.append(start(prd)))
+        children = [c for c in children if c.poll() is None]  # poll() reaps a finished child
+        if not children:
+            return
+        sleep(every)
