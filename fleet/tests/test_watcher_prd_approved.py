@@ -348,3 +348,25 @@ def _adapters_report_tokens(monkeypatch):
     (test_watcher_spend_cap.py)."""
     from gbfleet import adapters
     monkeypatch.setattr(adapters, "reports_tokens", lambda name: True)
+
+
+def test_watcher_drain_drops_merge_unless_the_prd_chose_it():
+    argv = ["--on", "prd-approved", "--merge", "--repo", "/r"]
+    assert "--merge" not in watcher.child_argv(argv, "P")
+    assert "--merge" in watcher.child_argv(argv, "P", merge=True)
+    assert watcher.child_argv(["--on", "prd-approved"], "P", merge=True).count("--merge") == 1
+
+
+def test_cycle_passes_the_prds_merge_choice_to_start(tmp_path):
+    seen = []
+
+    def start(prd, merge=False):
+        seen.append((prd, merge))
+
+    view = FakeView({**_prd("A"), "watcher_merge": True}, _prd("B"))
+    watcher.cycle(view, directory=tmp_path, start=start, log=lambda _l: None,
+                  busy=lambda: None)
+    assert seen == [("A", True)]  # one drain per cycle; A is first
+    seen.clear()
+    watcher.cycle(FakeView(_prd("B")), directory=tmp_path, start=start, log=lambda _l: None)
+    assert seen == [("B", False)]

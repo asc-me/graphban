@@ -110,3 +110,15 @@ def test_get_prd_over_mcp_carries_the_opt_in(client, auth):
     assert _mcp_get_prd(client, key, pid)["watcher_opt_in"] is True
     assert _put(client, auth, pid, False).status_code == 200
     assert _mcp_get_prd(client, key, pid)["watcher_opt_in"] is False
+
+
+def test_merge_is_off_by_default_set_by_the_person_and_cleared_on_opt_out(client, auth, prd_id):
+    def get():
+        return client.get(f"/api/prds/{prd_id}", headers=auth).json()["watcher_merge"]
+
+    assert get() is False
+    assert _put(client, auth, prd_id).json()["watcher_merge"] is False
+    r = client.put(f"/api/prds/{prd_id}/watcher-opt-in",
+                   json={"opt_in": True, "merge": True}, headers=auth)
+    assert r.json()["watcher_merge"] is True and get() is True
+    assert _put(client, auth, prd_id, False).json()["watcher_merge"] is False
