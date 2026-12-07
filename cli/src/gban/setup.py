@@ -822,11 +822,77 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
     lines += effective_lines(url, project, repo, home or claude_home())
     lines += skill(repo)
     lines += supervisor(install)
+    lines += env_key_lines(key)
+    lines += stale_drain_lines(key)
     if permissions:
         lines += grant_fleet(repo)
     worst = max((doctor_mod.SEVERITY[l["status"]] for l in lines), default=0)
     extra = {"reused": True} if reused else {"minted": minted_id}
     return lines, (1 if worst == doctor_mod.SEVERITY[FAIL] else 0), extra
+
+
+def env_key_lines(stored: str) -> list[dict]:
+    """D7: a set `$GBFLEET_API_KEY` whose fingerprint differs from the stored key is UNKNOWN.
+
+    Names both fingerprints, never a key. An empty value is unset, as `gban fleet` reads it.
+    """
+    env = os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV, "").strip()
+    if not env or env == stored:
+        return []
+    return [_line("config", UNKNOWN, "env key",
+                  f"${doctor_mod.SUPERVISOR_KEY_ENV} is {fingerprint(env)} but the stored key "
+                  f"is {fingerprint(stored)}; `gban fleet` does not override a key you set")]
+
+
+def _installed_drains() -> list[str]:
+    """Names of drains installed here, from the unit files gbfleet writes (no gbfleet import)."""
+    home = Path.home()
+    found: set[str] = set()
+    patterns = [
+        (home / "Library" / "LaunchAgents", "dev.graphban.fleet.", ".plist"),
+        (home / ".config" / "systemd" / "user", "gbfleet-", ".service"),
+        (home / ".config" / "gbfleet" / "tasks", "gbfleet-", ".xml"),
+    ]
+    for directory, prefix, suffix in patterns:
+        if not directory.is_dir():
+            continue
+        for path in directory.glob(f"{prefix}*{suffix}"):
+            name = path.name[len(prefix):-len(suffix)]
+            if name:
+                found.add(name)
+    return sorted(found)
+
+
+def _env_file_key(path: Path) -> str:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    for raw in text.splitlines():
+        name, sep, value = raw.partition("=")
+        if sep and name.strip() == doctor_mod.SUPERVISOR_KEY_ENV:
+            return value.strip().strip("'\"")
+    return ""
+
+
+def stale_drain_lines(stored: str) -> list[dict]:
+    """D6: one UNKNOWN `stale drain` line per installed drain whose key differs, else one PASS.
+
+    A missing or unreadable `<name>.env` is stale too: a reload rewrites the file.
+    """
+    config_dir = Path.home() / ".config" / "gbfleet"
+    out: list[dict] = []
+    for name in _installed_drains():
+        have = _env_file_key(config_dir / f"{name}.env")
+        if have and have == stored:
+            continue
+        out.append(_line("local", UNKNOWN, "stale drain",
+                         f"{name} runs on {fingerprint(have) if have else '(no key file)'}, "
+                         f"stored key is {fingerprint(stored)}; running drains keep their key "
+                         f"until reloaded: `gban fleet service install --name {name}`"))
+    if not out:
+        out.append(_line("local", PASS, "stale drain", "no installed drain is on an old key"))
+    return out
 
 
 FLEET_GRANT = "Bash(gban fleet:*)"

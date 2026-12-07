@@ -70,12 +70,23 @@ def _read(path: Path) -> dict:
 
 def _write(path: Path, payload: dict) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Created private BEFORE anything is written to it. Writing first and chmod-ing after
-    # leaves a window where the token is world-readable, which is the whole failure.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=1, sort_keys=True)
-        fh.write("\n")
+    # Atomic (GRPH-2299 D6): a temp file in the same directory, created private BEFORE anything
+    # is written to it, then renamed over the target. A reader sees the old file or the new one,
+    # never a half-written key, and the credential is never on disk under a wider mode.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=1, sort_keys=True)
+            fh.write("\n")
+        _make_private(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     _make_private(path)
     return path
 
