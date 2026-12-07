@@ -40,7 +40,7 @@ Neither travels on argv. The key comes from the environment and the seats from a
 because argv is world-readable.
 
 A service drain whose PRD is closed, or that has had no open items for several cycles,
-says so in `gbfleet service status` (`PRD closed; not restarting`, or `no open items
+says so in `gban fleet service status` (`PRD closed; not restarting`, or `no open items
 for N cycles; not restarting`) and unloads its unit so the machine supervisor does not
 start it again. A PRD that still has blocked items keeps its schedule. A one-off
 `until` reports the same reasons and does not unload anything. An idle cycle asks only
@@ -704,7 +704,7 @@ drain registered from this clone on the same credential, because `retire_wave` r
 the seats its caller minted and a drain registers a new planner every cycle. If a worktree
 cannot be reaped, the clone and workspace are left in place and the exit code is 1.
 
-`gbfleet until --teardown-on-done` is not offered. A drain cannot tear itself down while it
+`gban fleet until --teardown-on-done` is not offered. A drain cannot tear itself down while it
 runs: it holds the repository lock, and the service is mid-run.
 
 ## Debug output: what each vendor can be asked for
