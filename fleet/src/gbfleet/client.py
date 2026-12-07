@@ -347,6 +347,28 @@ class Graphban:
             raise ObservationRefused(f"{WATCHER_ATTEMPTS_PATH}: reply had no attempts list")
         return rows
 
+    def get_cap_notice(self, watcher: str, *, timeout: float = 10.0) -> dict:
+        """ONE watcher's latest cap notice on the server (GRPH-2289): `{condition, posted_at,
+        started_since}`, `condition` None when it never posted one. A GET of one fixed path.
+        Raises ObservationRefused on any failure."""
+        path = DRAIN_NOTICES_PATH + "/latest"
+        params = {"watcher": watcher}
+        try:
+            reply = self._client().get(self.base_url.rstrip("/") + path, params=params,
+                                       timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{path}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(f"{path}: HTTP {reply.status_code}: {reply.text[:300]}",
+                                     status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{path}: reply was not JSON")
+        if not isinstance(parsed, dict):
+            raise ObservationRefused(f"{path}: reply was not an object")
+        return parsed
+
     def get_suite(self, project_id: str, *, timeout: float = 20.0) -> dict:
         """The project's repo suite: `{version, tasks}`. A read of one fixed path."""
         url = self.base_url.rstrip("/") + SUITE_PATH
