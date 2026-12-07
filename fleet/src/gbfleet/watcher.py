@@ -174,18 +174,44 @@ def spawn_drain(argv: list[str], directory: Path, prd: str) -> subprocess.Popen:
     return proc
 
 
-def answer_argv(template: list[str], wait: str, binary: str = "claude") -> list[str]:
+#: Vendors whose headless one-shot prompt the watcher knows how to start without a template:
+#: `BINARY [--model M] -p PROMPT`. Any other adapter needs a template after `--`; a guessed
+#: argv would start nothing, or start the wrong thing, on every cycle.
+PROMPT_ADAPTERS: frozenset[str] = frozenset({"claude"})
+
+
+def answer_command(adapter: str, binary: str | None = None) -> list[str]:
+    """The answer child's executable and model flags, resolved through the adapter layer.
+
+    `adapter` is written `vendor[:model]` exactly as for every other `until`. The vendor's
+    binary is found and version-checked HERE, at watcher start, so a bad one refuses once
+    by name instead of failing at every cycle. Raises `AdapterError`."""
+    from .adapters import AdapterError, resolve
+
+    vendor, _, model = adapter.partition(":")
+    if vendor not in PROMPT_ADAPTERS:
+        raise AdapterError(
+            f"--on {WAIT_DECISION} has no default answer command for adapter {vendor!r} "
+            f"(it knows {', '.join(sorted(PROMPT_ADAPTERS))}). Pass the command after `--`, "
+            "with {prompt} where the prompt goes and {wait} for the wait's id.")
+    found = resolve(vendor, binary=binary, model=model)
+    return [str(found.binary), *found.adapter.model_argv(model)]
+
+
+def answer_argv(template: list[str], wait: str, command: list[str] | None = None) -> list[str]:
     """The answer child's command: the operator's template with `{wait}`/`{prompt}` filled in,
-    or `BINARY -p PROMPT` when none was given."""
+    or `COMMAND -p PROMPT` (from `answer_command`) when none was given."""
     prompt = ANSWER_PROMPT.format(wait=wait)
     if not template:
-        return [binary, "-p", prompt]
+        return [*(command or ["claude"]), "-p", prompt]
     return [a.replace("{wait}", wait).replace("{prompt}", prompt) for a in template]
 
 
-def spawn_answer(template: list[str], directory: Path, wait: str, binary: str = "claude") -> subprocess.Popen:
+def spawn_answer(template: list[str], directory: Path, wait: str,
+                 command: list[str] | None = None) -> subprocess.Popen:
     directory.mkdir(parents=True, exist_ok=True)
-    proc = Popen(answer_argv(template, wait, binary), start_new_session=True, stdin=subprocess.DEVNULL)
+    proc = Popen(answer_argv(template, wait, command), start_new_session=True,
+                 stdin=subprocess.DEVNULL)
     (directory / f"{wait}.pid").write_text(str(proc.pid))
     return proc
 
@@ -211,7 +237,12 @@ def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], objec
             state = "is still running" if drain_running(directory, wait) else "ran and left it open"
             log(f"watcher: {wait} skipped: its answer child {state}")
             continue
-        start(wait)
+        try:
+            start(wait)
+        except OSError as exc:
+            # One bad start is logged and tried again next cycle, never a crash loop.
+            log(f"watcher: {wait} could not start an answer child: {exc}")
+            continue
         log(f"watcher: {wait} started an answer child")
         started.append(wait)
     return started

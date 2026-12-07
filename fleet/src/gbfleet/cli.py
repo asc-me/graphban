@@ -1018,8 +1018,15 @@ def _watch(args, api_key: str) -> int:
     every = int(raw) if raw.isdigit() and int(raw) > 0 else service_mod.RESTART_SEC
     template = [a for a in (args.argv or []) if a != "--"]
     if args.on == watcher_mod.WAIT_DECISION:
-        binary = args.binary or args.adapter
-        start = lambda wait: watcher_mod.spawn_answer(template, directory, wait, binary)  # noqa: E731
+        command: list[str] | None = None
+        if not template:
+            try:
+                command = watcher_mod.answer_command(args.adapter, args.binary)
+            except AdapterError as exc:
+                client.close()
+                print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
+                return 2
+        start = lambda wait: watcher_mod.spawn_answer(template, directory, wait, command)  # noqa: E731
     else:
         start = lambda prd: watcher_mod.spawn_drain(argv, directory, prd)  # noqa: E731
     try:

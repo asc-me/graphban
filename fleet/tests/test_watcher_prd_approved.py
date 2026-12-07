@@ -281,3 +281,97 @@ def test_server_view_waits_finds_open_waits_in_every_non_done_status():
 
     assert watcher.ServerView(C()).waits() == ["GRPH-7", "GRPH-9"]
     assert "done" not in seen and {"backlog", "next", "in_progress", "review", "blocked"} <= set(seen)
+
+
+# ---- the default answer command is resolved through the adapter layer (bounce) ------------------
+
+def test_adapter_with_a_model_and_no_template_gives_a_launchable_argv(tmp_path):
+    from conftest import make_stub_binary
+
+    stub = make_stub_binary(tmp_path / "claude", prints="2.1.233 (Claude Code)")
+    command = watcher.answer_command("claude:sonnet", binary=str(stub))
+    got = watcher.answer_argv([], "GRPH-9", command)
+    assert got[0] == str(stub) and os.path.exists(got[0])  # not "claude:sonnet"
+    assert got[1:3] == ["--model", "sonnet"] and got[3] == "-p" and "GRPH-9" in got[4]
+
+
+def test_an_adapter_with_no_known_prompt_shape_refuses_without_a_template():
+    import pytest
+
+    from gbfleet.adapters import AdapterError
+
+    for name in ("grok", "agy", "gbagent", "grok:grok-4"):
+        with pytest.raises(AdapterError, match="after `--`"):
+            watcher.answer_command(name)
+
+
+def test_a_start_that_raises_oserror_is_logged_not_a_crash(tmp_path):
+    logs = []
+
+    def start(w):
+        raise FileNotFoundError(2, "No such file or directory", "claude:sonnet")
+
+    assert watcher.cycle_waits(FakeWaits("GRPH-9"), directory=tmp_path, start=start,
+                               log=logs.append) == []
+    assert any("could not start" in line for line in logs)
+    assert not (tmp_path / "GRPH-9.pid").exists()  # tried again next cycle
+
+
+def test_main_wait_decision_with_adapter_model_spawns_the_resolved_binary(tmp_path, git_repo,
+                                                                          monkeypatch):
+    import json
+
+    import httpx
+
+    from conftest import make_stub_binary
+    from gbfleet import cli
+
+    stub = make_stub_binary(tmp_path / "claude", prints="2.1.233 (Claude Code)")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["method"] != "tools/call":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
+        args = body["params"]["arguments"]
+        assert body["params"]["name"] == "search_items"
+        page = [{"id": "GRPH-9"}] if args["status"] == "blocked" else []
+        payload = {"results": page, "total": len(page), "limit": args.get("limit", 100),
+                   "offset": 0, "has_more": False}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+            "content": [{"type": "text", "text": json.dumps(payload)}],
+            "structuredContent": payload}})
+
+    real = cli.Graphban
+    monkeypatch.setattr(cli, "Graphban", lambda **kw: real(
+        **kw, transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
+    spawned: list[list[str]] = []
+
+    def fake_popen(cmd, **kw):
+        spawned.append(cmd)
+        proc = FakeProc(polls_alive=0)
+        proc.pid = 999999999
+        return proc
+
+    monkeypatch.setattr(watcher, "Popen", fake_popen)
+    monkeypatch.setattr(watcher.time, "sleep", lambda s: None)
+
+    code = cli.main(["until", "--on", "wait-decision", "--repo", str(git_repo),
+                     "--server", "http://graphban.invalid", "--project", "agentledger",
+                     "--adapter", "claude:sonnet", "--binary", str(stub)])
+    assert code == 0
+    assert len(spawned) == 1
+    assert spawned[0][:4] == [str(stub), "--model", "sonnet", "-p"] and "GRPH-9" in spawned[0][4]
+
+
+def test_main_wait_decision_refuses_an_adapter_it_cannot_launch(tmp_path, git_repo, monkeypatch,
+                                                                capsys):
+    from gbfleet import cli
+
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
+    code = cli.main(["until", "--on", "wait-decision", "--repo", str(git_repo),
+                     "--server", "http://graphban.invalid", "--project", "agentledger",
+                     "--adapter", "grok"])
+    assert code == 2 and "after `--`" in capsys.readouterr().err
