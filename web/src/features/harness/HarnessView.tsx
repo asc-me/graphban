@@ -8,13 +8,14 @@ import { Recommendations, defaultVisibleCount } from "@/features/harness/Recomme
 import { GuidanceTab } from "@/features/harness/GuidanceTab";
 import { PerformanceGrid, groupOf, rowName } from "@/features/harness/PerformanceGrid";
 import { EffortCurve } from "@/features/harness/EffortCurve";
+import { UnavailableNote } from "@/features/fleet/matrixTable";
 import { SurfaceReport } from "@/features/harness/Surface";
 import { accentMap, pairKey } from "@/features/harness/look";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { cn } from "@/lib/cn";
 import { useBenchRequest, useCreateBenchRequest, useFleet, useHarness, useHarnessCards, useHarnessGuidance } from "@/lib/queries";
 import { relTime } from "@/lib/relTime";
-import type { BenchPair, BenchRequest, HarnessReport, HarnessReviewCell } from "@/lib/types";
+import type { BenchPair, BenchRequest, HarnessReport, HarnessReviewCell, FleetTierCell } from "@/lib/types";
 
 type TabId = "performance" | "guidance" | "changes" | "capacity";
 
@@ -214,6 +215,7 @@ function PerformanceTab({
       <EffortCurve cells={data.cells} floor={data.floor} />
       {(data.review_cells ?? []).length > 0 && <ReviewQuality cells={data.review_cells ?? []} floor={data.floor} />}
       <SurfaceReport surface={data.surface} />
+      <UnavailableRows cells={fleetData?.matrix?.cells ?? []} />
       <div className="mt-3">
         <Preferences
           projectId={activeId}
@@ -464,6 +466,23 @@ function BenchPanel({ projectId }: { projectId: string }) {
           )}
         </div>
       )}
+    </section>
+  );
+}
+
+/** GRPH-2280: tier map rows whose model the harness no longer offers, with what it offers. */
+function UnavailableRows({ cells }: { cells: FleetTierCell[] }) {
+  const rows = cells.filter((c) => c.availability?.status === "unavailable");
+  if (rows.length === 0) return null;
+  return (
+    <section className="rounded-[12px] border border-line-2 bg-surface px-4 py-3" data-testid="harness-unavailable-rows">
+      <h3 className="mb-1 text-[13px] font-medium">Tier map rows the harness no longer offers</h3>
+      {rows.map((c) => (
+        <div key={`${c.harness}:${c.tier}`} className="text-[12px] text-muted">
+          <code className="font-mono">{c.harness}/{c.tier}</code> names <code className="font-mono">{c.effective_model}</code>
+          <UnavailableNote cell={c} />
+        </div>
+      ))}
     </section>
   );
 }

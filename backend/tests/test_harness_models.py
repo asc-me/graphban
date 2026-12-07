@@ -55,3 +55,25 @@ def test_an_older_report_never_rolls_the_listing_back(client, auth, key, proj):
 def test_a_key_that_cannot_write_the_project_is_refused(client, auth, key, proj):
     other = client.post("/api/projects", json={"name": "Other"}, headers=auth).json()["id"]
     assert _post(client, key, other, "2026-12-07T10:00:00Z", ["x"]).status_code == 404
+
+
+def _cells(client, auth, proj):
+    return client.get(f"/api/fleet/tier-map?project_id={proj}", headers=auth).json()["cells"]
+
+
+def test_a_tier_map_row_on_a_retired_model_is_unavailable_with_the_listing(client, auth, key, proj):
+    _post(client, key, proj, "2026-12-07T10:00:00Z", ["gemini-4-hydrogen-low", "gemini-4-hydrogen-high"], harness="claude")
+    agy = [c for c in _cells(client, auth, proj) if c["harness"] == "claude" and c["effective_model"]]
+    assert agy
+    for c in agy:
+        a = c["availability"]
+        assert a["status"] == "unavailable"
+        assert a["offered"] == ["gemini-4-hydrogen-high", "gemini-4-hydrogen-low"]
+        assert a["asked_at"].startswith("2026-12-07T10:00:00")
+
+
+def test_an_unknown_or_empty_listing_never_marks_a_row(client, auth, key, proj):
+    _post(client, key, proj, "2026-12-07T10:00:00Z", False, harness="claude")
+    assert all(c["availability"]["status"] == "ok" for c in _cells(client, auth, proj))
+    _post(client, key, proj, "2026-12-07T11:00:00Z", [], harness="claude")
+    assert all(c["availability"]["status"] == "ok" for c in _cells(client, auth, proj))

@@ -119,6 +119,18 @@ export function MatrixTable({ rows, harnessHref, loading = false, error = false,
  */
 const USE_PACKAGED = "";
 
+/** GRPH-2280: a row whose model the harness no longer offers. Flags it; never rewrites it. */
+export function UnavailableNote({ cell }: { cell: FleetTierCell }) {
+  const a = cell.availability;
+  if (!a || a.status !== "unavailable") return null;
+  return (
+    <div className="text-[10.5px] text-danger" data-testid="tier-map-unavailable">
+      unavailable · {cell.harness} offers {(a.offered ?? []).join(", ")}
+      {a.asked_at ? ` (listed ${new Date(a.asked_at).toLocaleString()})` : ""}
+    </div>
+  );
+}
+
 /** Harness and tier names both contain `-` and `_`, so the join uses a NUL. */
 function cellKey(harness: string, tier: string): string {
   return `${harness}\u0000${tier}`;
@@ -441,6 +453,7 @@ function TierMapForm({ cells, saving, clearing, saveError, clearError, onSave, o
                               </button>
                             )}
                           </div>
+                          <UnavailableNote cell={cell} />
                         </div>
                       </div>
                     </td>
