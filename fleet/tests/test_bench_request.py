@@ -409,3 +409,38 @@ def test_a_post_the_box_refuses_does_not_stop_the_plan():
     client = _InventoryClient(refuse=True)
     _plan(client, lambda h: ("1.2", frozenset({"m"})))
     assert [p["state"] for post in client.posts for p in post] == ["pending"]
+
+
+class _AgyMatrix:
+    def __init__(self):
+        class _Row:
+            harness, tier, model, vendor = "agy", "frontier", "gemini-4-hydrogen-high", "google"
+        self.rows = (_Row(),)
+        self.path = None
+
+
+def test_a_bench_run_posts_agys_own_listing_through_its_adapter(monkeypatch):
+    """GRPH-2279 acceptance: a fake agy adapter whose known_models returns the hydrogen set is
+    asked through the real listing path, and its row reaches the box before the plan."""
+    from pathlib import Path
+
+    import gbfleet.adapters as adapters
+
+    class _FakeAgy:
+        def known_models(self, binary):
+            return frozenset({"gemini-4-hydrogen-high"})
+
+    monkeypatch.setattr(adapters, "resolve", lambda name, **k: adapters.Resolved(
+        adapter=_FakeAgy(), binary=Path("/bin/agy"), version="1.4.0"))
+    client = _InventoryClient()
+    order: list[str] = []
+    orig = client.bench_request_progress
+    client.bench_request_progress = lambda *a, **k: (order.append("plan"), orig(*a, **k))
+    post = client.post_model_inventory
+    client.post_model_inventory = lambda **p: (order.append("inventory"), post(**p))[1]
+    Q.plan_request({"id": "R1", "pairs": []}, agent_id="A", client=client, matrix=_AgyMatrix(),
+                   task_ids=["t1"], available=lambda h: None, listing_for=Q.default_listing)
+    assert order[0] == "inventory"
+    (row,) = client.inventory
+    assert row["harness"] == "agy" and row["models"] == ["gemini-4-hydrogen-high"]
+    assert row["machine"] and row["binary_version"] == "1.4.0"
