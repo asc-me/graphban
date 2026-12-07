@@ -157,6 +157,11 @@ def build_parser() -> argparse.ArgumentParser:
         "version check)",
     )
     run.add_argument(
+        "--model", default="",
+        help="the model each child runs (passed to the adapter); empty leaves the vendor's "
+             "default. Ignored with a trailing -- command",
+    )
+    run.add_argument(
         "--mcp-server", action="append", default=[], metavar="NAME",
         help="share one of YOUR MCP servers with each child, by exact name (e.g. context7). "
              "Repeatable. Exact names only — no patterns — and an unknown name refuses the "
@@ -417,7 +422,8 @@ def build_parser() -> argparse.ArgumentParser:
              "the server and starts `until --prd` for each approved, opted-in PRD with tasks "
              "and no drain running; `wait-decision` runs the answer skill on each open "
              "wait:decision, leaving it open when the sources do not decide; `stuck` starts one "
-             "unstick child per stuck drain and reason (GRPH-P115 D1)")
+             "unstick child per stuck drain and reason; review-ready starts a review-only child "
+             "for a review item nothing else owns (GRPH-P115 D1)")
     until.add_argument("--repo", default=".", help="repository to supervise (default: cwd)")
     until.add_argument("--server", required=True, help="Graphban base URL")
     until.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718)")
@@ -1012,6 +1018,8 @@ def _watch(args, api_key: str) -> int:
     watcher's cgroup. `watcher.watch` holds the process until they finish.
     """
     directory = watcher_mod.state_dir(args.on)
+    if args.on == watcher_mod.REVIEW_READY:
+        return _watch_reviews(args, api_key, directory)
     client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
                       project_id=args.project)
     argv = list(args._argv)
@@ -1051,6 +1059,40 @@ def _watch(args, api_key: str) -> int:
             view, directory=directory, every=every,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), event=args.on,
             start=start)
+    except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
+        print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        client.close()
+    return 0
+
+
+def _watch_reviews(args, api_key: str, directory) -> int:
+    """`--on review-ready`: one review-only seat and one `gbfleet up` child per review item."""
+    client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
+                      project_id=args.project)
+    try:
+        vendor, model, up_args = watcher_mod.reviewer_up_args(
+            args.adapter, repo=args.repo, server=args.server, project=args.project,
+            binary=args.binary)
+    except AdapterError as exc:
+        # Refused once, here: an adapter the child cannot launch would otherwise mint a seat
+        # for a child that dies at once, every poll interval.
+        client.close()
+        print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
+        return 2
+    raw = (os.environ.get(service_mod.SERVICE_EVERY_ENV) or "").strip()
+    every = int(raw) if raw.isdigit() and int(raw) > 0 else service_mod.RESTART_SEC
+
+    mint = watcher_mod.Minter(client, label=f"gbfleet until --on {args.on} ({args.adapter})",
+                              worktree=str(args.repo))
+
+    try:
+        watcher_mod.watch_reviews(
+            watcher_mod.ReviewServerView(client), adapter=vendor, model=model,
+            directory=directory, every=every, mint=mint,
+            busy=lambda: watcher_mod.clone_busy(args.repo, directory),
+            start=lambda item, code: watcher_mod.spawn_reviewer(up_args, directory, item, code))
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1
@@ -2406,7 +2448,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         factory = (
             make_launch_factory(args.adapter, template)
             if template
-            else make_adapter_factory(args.adapter, args.binary)
+            else make_adapter_factory(args.adapter, args.binary, args.model)
         )
     except AdapterError as exc:
         print(f"gbfleet up: {exc}", file=sys.stderr)
