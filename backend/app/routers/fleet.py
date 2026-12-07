@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.models import Agent, ApiKey, Enrolment, User
 from app.security import authz
-from app.security.deps import get_agent_key, get_current_user
+from app.security.deps import get_agent_key, get_current_user, get_user_or_agent_key
 from app.models import Project
 from app.services import events as events_svc
 from app.services import fleet as fleet_svc
@@ -451,13 +451,21 @@ class TierMapIn(BaseModel):
 
 @router.get("/tier-map")
 def read_tier_map(project_id: str, db: Session = Depends(get_db),
-                  user: User = Depends(get_current_user)):
+                  who=Depends(get_user_or_agent_key)):
     """The harness × tier map: packaged model, stored override, what the fleet will run.
 
     Its own route rather than only a key on `/fleet` because the panel saves and re-reads the
     map without wanting the roster, the review queue and the cluster board with it.
+
+    Either credential (GRPH-2281): a bench or drain reads each cell's `availability` before it
+    spawns, with the fleet's agent key, and that key already reads this map on `fleet_status`.
+    A user is gated by `require_readable`; a key by the projects it can write. 404 either way.
+    Writing the map stays user-only.
     """
-    authz.require_readable(db, user.id, project_id)
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "no such project")
     return fleet_matrix.payload(db, project_id)
 
 

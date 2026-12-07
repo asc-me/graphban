@@ -77,3 +77,34 @@ def test_an_unknown_or_empty_listing_never_marks_a_row(client, auth, key, proj):
     assert all(c["availability"]["status"] == "ok" for c in _cells(client, auth, proj))
     _post(client, key, proj, "2026-12-07T11:00:00Z", [], harness="claude")
     assert all(c["availability"]["status"] == "ok" for c in _cells(client, auth, proj))
+
+
+def test_the_fleets_agent_key_reads_the_tier_map_with_availability(client, auth, key, proj):
+    """GRPH-2281. The bench and drain read availability with the fleet's AGENT key (X-API-Key),
+    which `get_current_user` alone answered 401, so the skip never ran outside the fakes.
+
+    Sabotage: put `get_current_user` back on GET /api/fleet/tier-map and this reads 401.
+    """
+    _post(client, key, proj, "2026-12-07T10:00:00Z", ["gemini-4-hydrogen-high"], harness="claude")
+    r = client.get(f"/api/fleet/tier-map?project_id={proj}", headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    gone = [c for c in r.json()["cells"]
+            if c["harness"] == "claude" and c["effective_model"]
+            and c["availability"]["status"] == "unavailable"]
+    assert gone
+    # The fields gbfleet's `box_unavailable` reads to name the row and what is offered.
+    a = gone[0]["availability"]
+    assert gone[0]["tier"] and a["machine"] == "m1" and a["offered"] == ["gemini-4-hydrogen-high"]
+    assert a["asked_at"]
+
+
+def test_an_agent_key_cannot_read_another_projects_tier_map(client, auth, key, proj):
+    other = client.post("/api/projects", json={"name": "Other"}, headers=auth).json()["id"]
+    r = client.get(f"/api/fleet/tier-map?project_id={other}", headers={"X-API-Key": key})
+    assert r.status_code == 404
+
+
+def test_writing_the_tier_map_stays_user_only(client, auth, key, proj):
+    r = client.put("/api/fleet/tier-map", json={"project_id": proj, "cells": []},
+                   headers={"X-API-Key": key})
+    assert r.status_code == 401

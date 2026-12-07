@@ -17,6 +17,7 @@ import tempfile
 import time
 from typing import Callable
 
+from .. import observe
 from ..client import NotPermitted, ObservationRefused
 
 #: Tiers whose cells are benchmarked (D3: cheap and frontier alike).
@@ -86,6 +87,44 @@ def _why_not(harness: str, model: str, available: Callable[[str], str | None], t
             or models(harness, model))
 
 
+def box_unavailable(client, project_id: str) -> dict[tuple[str, str], str]:
+    """`{(harness, model): reason}` for each tier-map cell the box knows its harness no longer offers.
+
+    Read from the box's tier map (GRPH-2280). Unknown or empty listings are never in it, and a
+    read that fails is `{}`: the spawn-time check still refuses. The reason names the row and
+    what the harness does offer. No replacement is chosen: a different model is a different
+    measurement (GRPH-2281).
+    """
+    reader = getattr(client, "get_tier_map", None)
+    if reader is None:
+        return {}
+    if not project_id:
+        observe.emit("tier_map_unread", detail="no project id to read the tier map for")
+        return {}
+    try:
+        got = reader(project_id)
+    except (ObservationRefused, NotPermitted) as exc:
+        # Not silent: a read that fails turns this check off, and whoever reads the log
+        # should see that the box's availability was not consulted.
+        observe.emit("tier_map_unread", project_id=project_id, detail=str(exc)[:300])
+        return {}
+    out: dict[tuple[str, str], str] = {}
+    cells = got.get("cells") if isinstance(got, dict) else None
+    for cell in cells if isinstance(cells, list) else []:
+        if not isinstance(cell, dict):
+            continue
+        avail = cell.get("availability") or {}
+        model = str(cell.get("effective_model") or "")
+        if avail.get("status") != "unavailable" or not model:
+            continue
+        offered = ", ".join(str(m) for m in avail.get("offered") or []) or "none"
+        out[(str(cell.get("harness") or ""), model)] = (
+            f"{cell.get('harness')}/{cell.get('tier')} names {model!r}, which the harness no "
+            f"longer offers on {avail.get('machine') or 'this machine'} (asked "
+            f"{avail.get('asked_at') or 'unknown'}); it offers: {offered}")
+    return out
+
+
 def _pair(vendor: str, model: str, state: str, **kw) -> dict:
     return {"vendor": vendor, "model": model, "state": state, **kw}
 
@@ -150,7 +189,8 @@ def plan_request(request: dict, *, agent_id: str, client, matrix, task_ids: list
     A pair whose harness cannot run here is posted `skipped` with doctor's reason, which skips
     every one of its tasks; so is one whose adapter refuses the tuning `tuning_for` gives it
     (GRPH-2265: gbagent without --turns/--window), and one whose adapter lists its models and
-    not this one (GRPH-2278). A pair that already has tasks on the request is left as it is.
+    not this one (GRPH-2278), or that the box's tier map shows unavailable, with what the harness
+    does offer (GRPH-2281). A pair that already has tasks on the request is left as it is.
     """
     rid = request["id"]
     if listing_for is not None:
@@ -162,12 +202,13 @@ def plan_request(request: dict, *, agent_id: str, client, matrix, task_ids: list
             rid, agent_id, [], failure="the tier map names no harness and model pair to run",
             line_id=line_id)
         return
-    fresh = [_pair(v, m, "pending", tasks=list(task_ids)) for _h, v, m in cells
-             if (v, m) not in known]
+    gone = box_unavailable(client, request.get("project_id") or getattr(client, "project_id", "") or "")
+    fresh = [_pair(v, m, "pending", tasks=list(task_ids)) for h, v, m in cells
+             if (v, m) not in known and (h, m) not in gone]
     if fresh:
         client.bench_request_progress(rid, agent_id, fresh, line_id=line_id)
     for h, v, m in cells:
-        reason = _why_not(h, m, available, tuning_for, models)
+        reason = gone.get((h, m)) or _why_not(h, m, available, tuning_for, models)
         if reason and (v, m) not in known:
             client.bench_request_progress(
                 rid, agent_id, [_pair(v, m, "skipped", skip_reason=reason, tasks=list(task_ids))],
