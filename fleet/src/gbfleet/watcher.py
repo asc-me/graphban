@@ -39,7 +39,7 @@ EVENTS = (PRD_APPROVED, REVIEW_READY)
 
 #: The reads a watcher makes, and nothing else.
 WATCHER_TOOLS: frozenset[str] = frozenset(
-    {"search_items", "get_prd", "fleet_status", "mint_enrolment"})
+    {"search_items", "get_prd", "fleet_status", "mint_enrolment", "register_agent"})
 
 _OPEN = ("backlog", "next", "in_progress", "review", "blocked")
 
@@ -314,6 +314,10 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
     rows = view.reviews()
     scopes = view.drain_scopes()
     candidates = []
+    #: Rows this cycle refused for a rule the SERVER does not enforce (a live drain, this
+    #: watcher's own harness). The child's `claim_review` picks for itself, so a seat must not
+    #: be able to reach any of them: see `exposure`.
+    unsafe: list[tuple[dict, str]] = []
     for row in rows:
         iid = row["id"]
         if _held(row):
@@ -326,14 +330,17 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
         elif row.get("prd_id") and row["prd_id"] in scopes:
             log(f"watcher: {iid} skipped: PRD {row['prd_id']} has a live drain, which starts "
                 "its own reviewers")
+            unsafe.append((row, f"PRD {row['prd_id']} has a live drain"))
         elif row.get("line_id") and LINE_SCOPE in scopes:
             log(f"watcher: {iid} skipped: line {row['line_id']} has a live drain, which "
                 "starts its own reviewers")
+            unsafe.append((row, f"line {row['line_id']} has a live drain"))
         elif same_harness(adapter, model, row.get("builder_vendor") or "",
                           row.get("builder_model") or ""):
             log(f"watcher: {iid} skipped: built by {row.get('builder_vendor')}:"
                 f"{row.get('builder_model') or '-'}, this watcher's own adapter and model "
                 f"({adapter}:{model or '-'})")
+            unsafe.append((row, "built by this watcher's own adapter and model"))
         else:
             candidates.append(row)
     if not candidates:
@@ -345,11 +352,94 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
     if held:
         log(f"watcher: {candidates[0]['id']} waiting: one until per clone, and {held}")
         return []
-    row = candidates[0]
-    code = mint(row)
-    start(row["id"], code)
-    log(f"watcher: {row['id']} started a review-only child")
-    return [row["id"]]
+    for row in candidates:
+        reach = exposure(row, unsafe)
+        if reach:
+            other, why = reach[0]
+            log(f"watcher: {row['id']} skipped: a seat for {seat_label(row)} could also "
+                f"claim {other['id']} ({why})")
+            continue
+        code = mint(row)
+        start(row["id"], code)
+        log(f"watcher: {row['id']} started a review-only child scoped to {seat_label(row)}")
+        return [row["id"]]
+    return []
+
+
+def seat_scope(row: dict) -> dict:
+    """The `mint_enrolment` scope for a seat that reviews `row`.
+
+    The child picks its own work with `claim_review`, so the watcher cannot hand it one item.
+    What it can do is bound the seat: the server withholds every review item outside a seat's
+    PRD or line (`review_withholding`, `WITHHELD_OUT_OF_SCOPE`). An item with neither gets an
+    unscoped seat, which reaches the whole project.
+    """
+    if row.get("prd_id"):
+        return {"scope": str(row["prd_id"])}
+    if row.get("line_id"):
+        return {"line": str(row["line_id"])}
+    return {}
+
+
+def seat_label(row: dict) -> str:
+    scope = seat_scope(row)
+    if "scope" in scope:
+        return f"PRD {scope['scope']}"
+    if "line" in scope:
+        return f"line {scope['line']}"
+    return "the whole project"
+
+
+def exposure(row: dict, unsafe: list[tuple[dict, str]]) -> list[tuple[dict, str]]:
+    """The refused rows a seat minted for `row` could still be handed by `claim_review`.
+
+    The server's own rules (authorship, holds, a person's wait, independence) it enforces on
+    the child itself. A live drain's scope and this watcher's harness it does not know about,
+    so a seat is minted only where its scope holds none of those rows: a PRD seat is safe when
+    no refused row is in that PRD, a line seat when none is on that line, and an unscoped seat
+    only when no row anywhere was refused.
+    """
+    scope = seat_scope(row)
+    if "scope" in scope:
+        return [(r, w) for r, w in unsafe if str(r.get("prd_id") or "") == scope["scope"]]
+    if "line" in scope:
+        return [(r, w) for r, w in unsafe if str(r.get("line_id") or "") == scope["line"]]
+    return list(unsafe)
+
+
+class Minter:
+    """`mint(row)` for `review_cycle`, through the watcher's own registered agent.
+
+    `mint_enrolment` refuses a minter that is not a registered agent (GRPH-1039), so the
+    watcher registers itself as a planner — once per process and only when it first mints,
+    since every registration is a new roster row and a service restarts this process every
+    poll interval.
+    """
+
+    def __init__(self, client: Graphban, *, label: str, worktree: str = "") -> None:
+        self.client, self.label, self.worktree = client, label, worktree
+        self.agent_id = ""
+
+    def register(self) -> str:
+        if not self.agent_id:
+            got = self.client.call("register_agent", label=self.label, role_hint="planner",
+                                   **({"worktree": self.worktree} if self.worktree else {}))
+            if "mint_enrolment" in set(got.get("tools_off_limits") or []):
+                raise ToolFailed("register_agent", "forbidden",
+                                 "this key cannot mint_enrolment: the review-ready watcher "
+                                 "needs a planner credential")
+            if not got.get("agent_id"):
+                raise ToolFailed("register_agent", "error", "no agent_id returned")
+            self.agent_id = str(got["agent_id"])
+        return self.agent_id
+
+    def __call__(self, row: dict) -> str:
+        got = self.client.call("mint_enrolment", agent_id=self.register(), role="worker",
+                               review_only=True, wave=f"review-{row['id']}", **seat_scope(row))
+        code = got.get("enrolment_code")
+        if not code:
+            raise ToolFailed("mint_enrolment", "error", "no enrolment_code returned")
+        return str(code)
 
 
 def spawn_reviewer(args_: list[str], directory: Path, item: str, code: str) -> subprocess.Popen:

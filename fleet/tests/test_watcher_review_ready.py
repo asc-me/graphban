@@ -197,3 +197,114 @@ def test_run_scope():
     assert run_scope(None, "GRPH-L1") == {"line": "GRPH-L1"}
     assert run_scope(None, "") == {"line": "*"}
     assert run_scope(None, None) is None
+
+
+# ---- the minter and the seat's reach (the second GRPH-2284 bounce) ------------------------------
+
+class MintServer(FakeClient):
+    """FakeClient plus `register_agent` and a `mint_enrolment` that refuses an unregistered
+    minter the way backend/app/mcp_server.py does (GRPH-1039)."""
+
+    def __init__(self, items=(), agents=(), off=()):
+        super().__init__(list(items), list(agents))
+        self.registered: set[str] = set()
+        self.off = list(off)
+
+    def call(self, tool, **kw):
+        if tool == "register_agent":
+            self.calls.append((tool, kw))
+            aid = f"GRPH-W{len(self.registered) + 1}"
+            self.registered.add(aid)
+            return {"agent_id": aid, "active_role": "planner", "tools_off_limits": self.off}
+        if tool == "mint_enrolment":
+            self.calls.append((tool, kw))
+            if kw.get("agent_id") not in self.registered:
+                from gbfleet.client import ToolFailed
+                raise ToolFailed("mint_enrolment", "validation", "unregistered planner")
+            return {"enrolment_code": f"WORKER-{len(self.calls)}", "review_only": True}
+        return super().call(tool, **kw)
+
+
+def test_minter_registers_once_as_a_planner_then_mints_through_that_agent():
+    server = MintServer()
+    mint = watcher.Minter(server, label="gbfleet until --on review-ready (claude)",
+                          worktree="/repo")
+    assert mint(_item("GRPH-1")).startswith("WORKER-")
+    assert mint(_item("GRPH-2", prd=None, line="GRPH-L1")).startswith("WORKER-")
+    regs = [kw for tool, kw in server.calls if tool == "register_agent"]
+    assert regs == [{"label": "gbfleet until --on review-ready (claude)",
+                     "role_hint": "planner", "worktree": "/repo"}]
+    mints = [kw for tool, kw in server.calls if tool == "mint_enrolment"]
+    assert mints == [
+        {"agent_id": "GRPH-W1", "role": "worker", "review_only": True,
+         "wave": "review-GRPH-1", "scope": "GRPH-P1"},
+        {"agent_id": "GRPH-W1", "role": "worker", "review_only": True,
+         "wave": "review-GRPH-2", "line": "GRPH-L1"},
+    ]
+
+
+def test_minter_refuses_a_key_that_cannot_mint():
+    import pytest
+    from gbfleet.client import ToolFailed
+
+    with pytest.raises(ToolFailed, match="planner credential"):
+        watcher.Minter(MintServer(off=["mint_enrolment"]), label="w")(_item("GRPH-1"))
+
+
+def test_real_cycle_through_the_real_minter_starts_a_scoped_child(tmp_path):
+    server = MintServer([_item("GRPH-1")], [_agent("ag-builder", vendor="xai")])
+    started, logs = [], []
+
+    def start(item, code):
+        started.append((item, code))
+        (tmp_path / f"review-{item}.pid").write_text(str(os.getpid()))
+
+    got = watcher.review_cycle(watcher.ReviewServerView(server), adapter="claude",
+                               model="sonnet", directory=tmp_path,
+                               mint=watcher.Minter(server, label="w"), start=start,
+                               log=logs.append)
+    assert got == ["GRPH-1"] and len(started) == 1
+    tools = [tool for tool, _ in server.calls]
+    assert tools.index("register_agent") < tools.index("mint_enrolment")
+    assert any("scoped to PRD GRPH-P1" in line for line in logs)
+
+
+def test_a_seat_whose_prd_holds_an_own_harness_item_is_not_minted(tmp_path):
+    agents = [_agent("ag-x", vendor="xai"), _agent("ag-me", vendor="anthropic", model="sonnet")]
+    items = [_item("GRPH-1", built_by="ag-x"), _item("GRPH-2", built_by="ag-me"),
+             _item("GRPH-3", prd="GRPH-P2", built_by="ag-x")]
+    got, logs = _real(items, agents, tmp_path)
+    assert got == ["GRPH-3"]
+    assert any("GRPH-1 skipped: a seat for PRD GRPH-P1 could also claim GRPH-2" in line
+               for line in logs)
+
+
+def test_a_line_seat_is_refused_only_by_refused_rows_on_that_line(tmp_path):
+    agents = [_agent("ag-x", vendor="xai"), _agent("ag-me", vendor="anthropic", model="sonnet")]
+    items = [_item("GRPH-1", prd=None, line="GRPH-L1", built_by="ag-x"),
+             _item("GRPH-2", prd=None, line="GRPH-L1", built_by="ag-me")]
+    got, logs = _real(items, agents, tmp_path)
+    assert got == [] and any("a seat for line GRPH-L1 could also claim GRPH-2" in line
+                             for line in logs)
+    items[1]["line_id"] = None
+    items[1]["prd_id"] = "GRPH-P9"
+    (tmp_path / "b").mkdir()
+    assert _real(items, agents, tmp_path / "b")[0] == ["GRPH-1"]
+
+
+def test_an_unscoped_seat_needs_no_refused_row_anywhere(tmp_path):
+    agents = [_agent("ag-x", vendor="xai"),
+              _agent("ag-svc", drain={"service": "s", "every": 60, "prd": "GRPH-P1"})]
+    items = [_item("GRPH-1", prd=None, built_by="ag-x"), _item("GRPH-2", built_by="ag-x")]
+    got, logs = _real(items, agents, tmp_path)
+    assert got == [] and any(
+        "a seat for the whole project could also claim GRPH-2 (PRD GRPH-P1 has a live drain)"
+        in line for line in logs)
+    (tmp_path / "b").mkdir()
+    assert _real(items[:1], agents, tmp_path / "b")[0] == ["GRPH-1"]
+
+
+def test_seat_scope():
+    assert watcher.seat_scope({"prd_id": "GRPH-P1", "line_id": None}) == {"scope": "GRPH-P1"}
+    assert watcher.seat_scope({"prd_id": None, "line_id": "GRPH-L1"}) == {"line": "GRPH-L1"}
+    assert watcher.seat_scope({"prd_id": None, "line_id": None}) == {}

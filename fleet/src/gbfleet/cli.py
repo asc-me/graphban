@@ -1042,13 +1042,8 @@ def _watch_reviews(args, api_key: str, directory) -> int:
     if args.project:
         up_args += ["--project", args.project]
 
-    def mint(row: dict) -> str:
-        got = client.call("mint_enrolment", agent_id=f"watcher-{args.on}", role="worker",
-                          review_only=True, wave=f"review-{row['id']}")
-        code = got.get("enrolment_code")
-        if not code:
-            raise ToolFailed("mint_enrolment", "error", "no enrolment_code returned")
-        return str(code)
+    mint = watcher_mod.Minter(client, label=f"gbfleet until --on {args.on} ({args.adapter})",
+                              worktree=str(args.repo))
 
     try:
         watcher_mod.watch_reviews(
