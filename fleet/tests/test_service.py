@@ -1333,7 +1333,8 @@ def test_reload_rewrites_the_key_file_from_the_current_key(tmp_path: Path, monke
     capsys.readouterr()
     env = service.env_path_for(name)
     assert env.read_text() == "GBFLEET_API_KEY=fresh-key-value\n"
-    assert (env.stat().st_mode & 0o777) == 0o600
+    if os.name != "nt":
+        assert (env.stat().st_mode & 0o777) == 0o600
     assert unit.read_bytes() == original
 
 
@@ -1357,7 +1358,7 @@ def test_install_uninstall_install_writes_the_key_file_with_no_person_step(
         out = capsys.readouterr()
         assert code == 0, f"{attempt}: {out.err}{out.out}"
         assert env.read_text() == f"{service.API_KEY_ENV}={KEY}\n", attempt
-        if kind != "schtasks":
+        if os.name != "nt" and kind != "schtasks":
             assert (env.stat().st_mode & 0o777) == 0o600, attempt
         assert KEY not in out.out + out.err
         assert main(["service", "uninstall", "--name", name]) == 0

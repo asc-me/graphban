@@ -1632,15 +1632,16 @@ def _drain(args) -> int:
 def _reload_named_service(args) -> int:
     """`install --name X` with no `until` arguments: load the unit already on disk.
 
-    Does not render a new unit and does not read a key. Both already belong to the
-    file this command is loading; rewriting either would need the arguments the
-    operator was not given.
+    Does not render a new unit: that would need the `until` arguments the operator was
+    not given. It does rewrite the unit's `<name>.env` from the key now in
+    `$GBFLEET_API_KEY` (GRPH-2297 D2), so a reload picks up a rotated key.
     """
     try:
         if args.dry_run:
             path = service_mod.installed_unit_path(args.name)
             print(f"# would load {path} without rewriting it")
             return 0
+        # Called only for its raise: no unit on disk is a named refusal before any write.
         service_mod.installed_unit_path(args.name)
         # D2: a reload rewrites the unit's key file from the key now resolved, so a drain
         # whose key drifted picks up the new one. The unit file itself is not touched.
