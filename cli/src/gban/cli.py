@@ -915,10 +915,11 @@ def cmd_fleet(args) -> int:
             return EXIT_REFUSED
     argv = [binary, *rest]
     takes = _takes_server_flags(rest)
-    if takes == "after--" and "--" not in argv:
-        # `service install` hands what follows `--` to `until`; with none, the flags would
-        # be `service install`'s own, and it takes neither.
-        argv.append("--")
+    reload_form = takes == "after--" and "--" not in argv
+    if reload_form:
+        # No until args: this is the reload form (`service install --name X`). Adding `--`
+        # and the server flags would make it a fresh install that refuses for `--repo`.
+        takes = ""
     url = config.resolve(args.server, config.URL_ENV, "url")
     if takes and url and "--server" not in argv:
         argv += ["--server", url]
@@ -942,8 +943,11 @@ def cmd_fleet(args) -> int:
     # to, so the doctor certified a local half this command could not reproduce. The key
     # is resolved the same way too: env, then the setup-minted agent key, never the login
     # session — a doctor PASS that does not predict `gban fleet` is the original lie.
-    return subprocess.run(argv, env=doctor_mod.child_environment(
-        doctor_mod.resolve_supervisor_key(project))).returncode
+    key = doctor_mod.resolve_supervisor_key(project)
+    source, fingerprint = doctor_mod.supervisor_key_source(project, key)
+    if source:
+        print(f"{PROG}: key from {source} (fingerprint {fingerprint})", file=sys.stderr)
+    return subprocess.run(argv, env=doctor_mod.child_environment(key)).returncode
 
 
 # The gbfleet commands that take `--server` and `--project` (GRPH-2038). argparse refuses a

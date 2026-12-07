@@ -352,6 +352,29 @@ def resolve_supervisor_key(project: str, repo: Path | None = None, url: str = ""
     return candidates[0][1]
 
 
+def key_fingerprint(key: str) -> str:
+    """A short hash for a person to compare by eye; never the key, not a script contract."""
+    import hashlib
+
+    return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+
+def supervisor_key_source(project: str, key: str) -> tuple[str, str]:
+    """(source name, fingerprint) of the key `gban fleet` hands the supervisor.
+
+    A caller-set `$GBFLEET_API_KEY` wins (empty counts as unset). ("", "") with no key.
+    """
+    caller = (os.environ.get(SUPERVISOR_KEY_ENV) or "")
+    if caller:
+        return f"${SUPERVISOR_KEY_ENV} (caller env)", key_fingerprint(caller)
+    if not key:
+        return "", ""
+    for name, candidate in supervisor_key_candidates(project):
+        if candidate == key:
+            return name, key_fingerprint(key)
+    return "the resolved key", key_fingerprint(key)
+
+
 def supervisor_key_verdict(project: str, url: str, repo: Path | None = None) -> str:
     """Why no candidate key can supervise, naming sources and never values; "" when one can
     or when the server could not be asked."""

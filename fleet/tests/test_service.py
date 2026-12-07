@@ -1312,3 +1312,54 @@ def test_status_names_the_credential_file_and_never_the_key(git_repo: Path, monk
     out = capsys.readouterr().out
     assert f"key:    {lender} (borrowed from drain)" in out
     assert KEY not in out
+
+
+def test_reload_rewrites_the_key_file_from_the_current_key(tmp_path: Path, monkeypatch, capsys):
+    """GRPH-2297 D2. A reload with a key in the environment rewrites `<name>.env` (0600).
+
+    Sabotage: drop `refresh_env` from `_reload_named_service` and the file is never written.
+    """
+    name = "p91"
+    kind = "systemd"
+    unit = _unit_on_disk(tmp_path, monkeypatch, name, kind)
+    original = unit.read_bytes()
+    monkeypatch.setattr(service, "SETTLE", 0)
+    monkeypatch.setattr(service, "HEALTH_POLL", 0)
+    monkeypatch.setattr(service, "HEALTH_WINDOW", 0)
+    fake, _calls, _loaded = _supervisor_that_loads(kind, name)
+    monkeypatch.setattr(service, "_run", fake)
+    monkeypatch.setenv("GBFLEET_API_KEY", "fresh-key-value")
+    assert main(["service", "install", "--name", name]) == 0
+    capsys.readouterr()
+    env = service.env_path_for(name)
+    assert env.read_text() == "GBFLEET_API_KEY=fresh-key-value\n"
+    assert (env.stat().st_mode & 0o777) == 0o600
+    assert unit.read_bytes() == original
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_install_uninstall_install_writes_the_key_file_with_no_person_step(
+        git_repo: Path, monkeypatch, capsys, kind):
+    """GRPH-2297 D2. What `gban fleet service install --name <new> -- …` runs: the key is in
+    the environment (gban put it there), `<new>.env` is written 0600 holding it, and an
+    uninstall (which deletes the file) followed by the same install writes it again.
+
+    Sabotage: skip `write_env` in `install` and the first assertion on the file fails.
+    """
+    name = "GRPH-PNEW"
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    _quiet_install(monkeypatch, kind, name)
+    monkeypatch.setenv(service.API_KEY_ENV, KEY)
+    env = service.env_path_for(name)
+    argv = ["service", "install", "--name", name, "--", *_args(git_repo)]
+    for attempt in ("install", "reinstall"):
+        code = main(argv)
+        out = capsys.readouterr()
+        assert code == 0, f"{attempt}: {out.err}{out.out}"
+        assert env.read_text() == f"{service.API_KEY_ENV}={KEY}\n", attempt
+        if kind != "schtasks":
+            assert (env.stat().st_mode & 0o777) == 0o600, attempt
+        assert KEY not in out.out + out.err
+        assert main(["service", "uninstall", "--name", name]) == 0
+        capsys.readouterr()
+        assert not env.exists(), "uninstall left the key file behind"

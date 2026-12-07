@@ -1641,6 +1641,11 @@ def _reload_named_service(args) -> int:
             path = service_mod.installed_unit_path(args.name)
             print(f"# would load {path} without rewriting it")
             return 0
+        service_mod.installed_unit_path(args.name)
+        # D2: a reload rewrites the unit's key file from the key now resolved, so a drain
+        # whose key drifted picks up the new one. The unit file itself is not touched.
+        for warning in service_mod.refresh_env(args.name, os.environ.get(API_KEY_ENV, "")):
+            print(f"WARNING {warning}", file=sys.stderr)
         state = service_mod.reload_installed(args.name)
     except service_mod.Refused as exc:
         print(f"gbfleet service: {exc}", file=sys.stderr)
