@@ -78,6 +78,7 @@ OBSERVATIONS_PATH = "/api/fleet/observations"
 #: A `--prd` drain's outcome (GRPH-P99): the server holds the last notice and answers
 #: `changed` false for a post identical to it.
 DRAIN_NOTICES_PATH = "/api/fleet/drain-notices"
+MODEL_INVENTORY_PATH = "/api/fleet/model-inventory"
 # GRPH-1346: the start-up probe of that route. It must be a body the route VALIDATES, or
 # FastAPI answers 422 before `record_observation` reaches its credential check and the probe
 # reads every key as fine. A real kind and an item id no key can resolve: a key that cannot
@@ -87,7 +88,8 @@ OBSERVATION_PROBE_ITEM = "__gbfleet_probe_no_such_item__"
 OBSERVATION_PROBE = {"item_id": OBSERVATION_PROBE_ITEM, "kind": "cut_from"}
 BENCH_REQUESTS_PATH = "/api/bench/requests"
 ALLOWED_PATHS: frozenset[str] = frozenset(
-    {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, SUITE_ADOPT_PATH,
+    {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, MODEL_INVENTORY_PATH,
+     SUITE_ADOPT_PATH,
      BENCH_RUNS_PATH, BENCH_RESULTS_PATH, BENCH_SEAT_PATH,
      BENCH_REQUESTS_PATH + "/claim", BENCH_REQUESTS_PATH + "/claim-task"})
 
@@ -473,6 +475,17 @@ class Graphban:
         got = self._post(DRAIN_NOTICES_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{DRAIN_NOTICES_PATH}: empty reply")
+        return got
+
+    def post_model_inventory(self, *, timeout: float = 10.0, **payload: Any) -> dict:
+        """One harness's model listing on this machine (GRPH-2279).
+
+        `models=None` is "cannot be asked" and is sent as absent; `[]` is "listed none" and is
+        sent as an empty list. Raises ObservationRefused when it did not land.
+        """
+        got = self._post(MODEL_INVENTORY_PATH, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{MODEL_INVENTORY_PATH}: empty reply")
         return got
 
     def _post(self, path: str, payload: dict, *, timeout: float,

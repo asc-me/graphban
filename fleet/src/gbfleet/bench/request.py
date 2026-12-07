@@ -10,13 +10,14 @@ collaborator is a callable so the policy is testable without a server or a harne
 from __future__ import annotations
 
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Callable
 
-from ..client import ObservationRefused
+from ..client import NotPermitted, ObservationRefused
 
 #: Tiers whose cells are benchmarked (D3: cheap and frontier alike).
 TIERS = ("cheap", "frontier")
@@ -94,9 +95,41 @@ def suite_task_ids(client, project_id: str, *, quick: bool = False) -> list[str]
     return ids
 
 
+def default_listing(harness: str):
+    from ..adapters import model_listing
+
+    return model_listing(harness)
+
+
+def report_inventory(client, matrix, *, listing_for=default_listing,
+                     machine: str | None = None, now=time.time) -> None:
+    """Post each tier-map harness's own fresh model listing to the box, before planning (GRPH-2279).
+
+    A harness that cannot be asked is posted with no models (unknown), never an empty list. A
+    post that does not land is carried past: the plan uses the listing just taken, not the box's,
+    and the spawn-time check still refuses a missing model.
+    """
+    from datetime import datetime, timezone
+
+    host = machine or socket.gethostname()
+    asked = datetime.fromtimestamp(now(), timezone.utc).isoformat()
+    for harness in dict.fromkeys(h for h, _m in pairs_of(matrix)):
+        got = listing_for(harness)
+        if got is None:
+            continue
+        version, models = got
+        try:
+            client.post_model_inventory(
+                project_id=client.project_id, machine=host, harness=harness,
+                binary_version=version or "",
+                models=None if models is None else sorted(models), asked_at=asked)
+        except (ObservationRefused, NotPermitted):
+            continue
+
+
 def plan_request(request: dict, *, agent_id: str, client, matrix, task_ids: list[str],
                  available: Callable[[str], str | None], line_id: str = "",
-                 tuning_for=no_tuning) -> None:
+                 tuning_for=no_tuning, listing_for=None) -> None:
     """Put every pair the tier map names on the request with its tasks (D4).
 
     A pair whose harness cannot run here is posted `skipped` with doctor's reason, which skips
@@ -105,6 +138,8 @@ def plan_request(request: dict, *, agent_id: str, client, matrix, task_ids: list
     request is left as it is.
     """
     rid = request["id"]
+    if listing_for is not None:
+        report_inventory(client, matrix, listing_for=listing_for)
     known = {(p["vendor"], p["model"]) for p in request.get("pairs") or [] if p.get("tasks")}
     cells = [(h, _vendor_of(h, matrix), m) for h, m in pairs_of(matrix)]
     if not cells:
@@ -129,7 +164,7 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
                   run_task: Callable[..., tuple],
                   task_ids: Callable[[bool], list[str]],
                   heartbeat: Callable[[str, str, str, str], None] | None = None,
-                  tuning_for=no_tuning) -> bool:
+                  tuning_for=no_tuning, listing_for=None) -> bool:
     """Claim one task, run it, post its outcome. True when a task was claimed.
 
     `run_task(harness, model, task_id, heartbeat, quick=...)` returns `(outcome, detail,
@@ -146,7 +181,8 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
     if not got.get("claimed") and not (req.get("pairs") or []):
         plan_request(req, agent_id=agent_id, client=client, matrix=matrix,
                      task_ids=task_ids(req.get("suite") == QUICK),
-                     available=available, line_id=line_id, tuning_for=tuning_for)
+                     available=available, line_id=line_id, tuning_for=tuning_for,
+                     listing_for=listing_for)
         got = client.claim_bench_task(agent_id, line_id=line_id, lease_seconds=LEASE_SECONDS)
     if not got.get("claimed"):
         return False

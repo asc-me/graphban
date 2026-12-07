@@ -359,3 +359,53 @@ def test_a_result_line_without_a_detail_is_no_detail():
     assert Q.result_detail("t10: never_registered (x)\n", "t1", "never_registered") == ""
     assert Q.result_detail("t1: never_registered (line one\nline two)\n", "t1",
                            "never_registered") == "line one"
+
+
+class _InventoryClient(_PlanClient):
+    project_id = "P"
+
+    def __init__(self, refuse=False):
+        super().__init__()
+        self.inventory: list[dict] = []
+        self.refuse = refuse
+
+    def post_model_inventory(self, **payload):
+        if self.refuse:
+            raise Q.ObservationRefused("box down")
+        self.inventory.append(payload)
+        return {}
+
+
+def _plan(client, listing_for):
+    Q.plan_request({"id": "R1", "pairs": []}, agent_id="A", client=client, matrix=_Matrix(),
+                   task_ids=["t1"], available=lambda h: None, listing_for=listing_for)
+
+
+def test_a_bench_run_posts_the_harness_listing_before_planning():
+    """GRPH-2279: the listing is posted, from the harness just asked, before the plan."""
+    client = _InventoryClient()
+    order: list[str] = []
+    orig = client.bench_request_progress
+    client.bench_request_progress = lambda *a, **k: (order.append("plan"), orig(*a, **k))
+    post = client.post_model_inventory
+    client.post_model_inventory = lambda **p: (order.append("inventory"), post(**p))[1]
+    _plan(client, lambda h: ("1.2", frozenset({"gemini-4-hydrogen-high"})))
+    assert order[0] == "inventory"
+    (row,) = client.inventory
+    assert row["harness"] == "claude" and row["models"] == ["gemini-4-hydrogen-high"]
+    assert row["binary_version"] == "1.2" and row["asked_at"] and row["machine"]
+
+
+def test_a_harness_that_cannot_be_asked_is_posted_unknown_not_empty():
+    client = _InventoryClient()
+    _plan(client, lambda h: ("1.2", None))
+    assert client.inventory[0]["models"] is None
+    client = _InventoryClient()
+    _plan(client, lambda h: ("1.2", frozenset()))
+    assert client.inventory[0]["models"] == []
+
+
+def test_a_post_the_box_refuses_does_not_stop_the_plan():
+    client = _InventoryClient(refuse=True)
+    _plan(client, lambda h: ("1.2", frozenset({"m"})))
+    assert [p["state"] for post in client.posts for p in post] == ["pending"]
