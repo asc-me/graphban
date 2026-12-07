@@ -48,7 +48,13 @@ class View(Protocol):
 
 
 class ServerView:
-    """The server's current state, read through the watcher's own credential."""
+    """The server's current state, read through the watcher's own credential.
+
+    It finds PRDs by their open items (`search_items`), because no MCP tool lists a project's
+    PRDs. So an approved, opted-in PRD with no open tasks never appears here at all, and the
+    "no tasks filed" log line in `cycle()` fires only for a view that reports such a PRD (the
+    tests' fake). For the real watcher that PRD is simply not a candidate, which is the same
+    outcome: nothing is started for it."""
 
     def __init__(self, client: Graphban) -> None:
         self.client = client

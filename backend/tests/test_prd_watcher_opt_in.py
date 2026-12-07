@@ -79,3 +79,34 @@ def test_an_agent_credential_cannot_set_it(client, auth, prd_id):
                    headers={"Authorization": f"Bearer {key}"})
     assert r.status_code == 401, r.text
     assert _put(client, auth, prd_id).status_code == 200  # control
+
+
+# ---- the MCP read the fleet watcher depends on --------------------------------------------
+
+
+def _mcp_get_prd(client, key, prd_id):
+    """Over HTTP, through tools/call, the way `gbfleet until --on prd-approved` reads it."""
+    res = client.post(
+        "/api/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": "get_prd", "arguments": {"prd_id": prd_id}}},
+        headers={"X-API-Key": key},
+    ).json()["result"]
+    assert not res.get("isError"), res
+    return res["structuredContent"]
+
+
+def test_get_prd_over_mcp_carries_the_opt_in(client, auth):
+    """The PRD watcher starts a drain only when `get_prd` says `watcher_opt_in: true`. If the
+    field were dropped from the MCP reply, every fleet test (which fakes the server) would still
+    pass and the real watcher would log "not opted in" for every PRD forever."""
+    r = client.post("/api/prds", json={"title": "P", "project_id": "core"}, headers=auth)
+    assert r.status_code in (200, 201), r.text
+    pid = r.json()["id"]
+    key = client.post("/api/api-keys", json={"name": "watcher"}, headers=auth).json()["plaintext"]
+
+    assert _mcp_get_prd(client, key, pid)["watcher_opt_in"] is False
+    assert _put(client, auth, pid).status_code == 200
+    assert _mcp_get_prd(client, key, pid)["watcher_opt_in"] is True
+    assert _put(client, auth, pid, False).status_code == 200
+    assert _mcp_get_prd(client, key, pid)["watcher_opt_in"] is False
