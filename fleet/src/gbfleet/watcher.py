@@ -98,7 +98,10 @@ class ServerView:
         for prd, count in sorted(counts.items()):
             try:
                 got = self.client.call("get_prd", prd_id=prd)
-            except ToolFailed:
+            except ToolFailed as exc:
+                # A refusal (revoked key, a PRD outside the project) is never silent: the cycle
+                # posts a notice naming the PRD and the server's words, and asks again next time.
+                out.append({"id": prd, "refused": str(exc)})
                 continue
             out.append({
                 "id": prd,
@@ -250,15 +253,33 @@ def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], objec
     return started
 
 
+def refuse(prd: str, reason: str, notify: Callable[[str, str], None] | None,
+           log: Callable[[str], None] = print) -> None:
+    """The server refused this PRD: log it, post one notice naming the PRD and the refusal, and
+    skip it. Nothing is remembered; the next cycle reads the PRD again, and the server keeps one
+    live notice per PRD, so an unchanged refusal is not a second alert."""
+    log(f"watcher: {prd} refused by the server: {reason}")
+    if notify is None:
+        return
+    try:
+        notify(prd, reason)
+    except Exception as exc:  # noqa: BLE001 - a notice that cannot land must not stop the cycle
+        log(f"watcher: {prd} refusal notice not posted: {exc}")
+
+
 def cycle(view: View, *, directory: Path, start: Callable[[str], object],
           log: Callable[[str], None] = print,
-          busy: Callable[[], str | None] = lambda: None) -> list[str]:
+          busy: Callable[[], str | None] = lambda: None,
+          notify: Callable[[str, str], None] | None = None) -> list[str]:
     """One poll. Starts at most one drain (one `until` per clone); returns the PRDs started."""
     started: list[str] = []
     held: str | None = None
     checked = False
     for prd in view.prds():
         pid = prd["id"]
+        if prd.get("refused"):
+            refuse(pid, str(prd["refused"]), notify, log)
+            continue
         if prd.get("status") != "approved":
             log(f"watcher: {pid} skipped: status is {prd.get('status')!r}, not approved")
             continue
@@ -287,7 +308,8 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
           every: int, busy: Callable[[], str | None] = lambda: None,
           log: Callable[[str], None] = print,
           sleep: Callable[[float], None] | None = None,
-          event: str = PRD_APPROVED) -> None:
+          event: str = PRD_APPROVED,
+          notify: Callable[[str, str], None] | None = None) -> None:
     """Cycle until no drain this process started is still running, then return.
 
     Returning while a child runs would let the service manager kill it with the watcher's
@@ -300,7 +322,7 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
             cycle_waits(view, directory=directory, log=log,
                         start=lambda wait: children.append(start(wait)))
         else:
-            cycle(view, directory=directory, busy=busy, log=log,
+            cycle(view, directory=directory, busy=busy, log=log, notify=notify,
                   start=lambda prd: children.append(start(prd)))
         children = [c for c in children if c.poll() is None]  # poll() reaps a finished child
         if not children:

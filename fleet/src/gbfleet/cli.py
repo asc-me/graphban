@@ -1041,7 +1041,10 @@ def _watch(args, api_key: str) -> int:
         watcher_mod.watch(
             watcher_mod.ServerView(client), directory=directory, every=every,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), event=args.on,
-            start=start)
+            start=start,
+            notify=lambda prd, why: client.post_drain_notice(
+                prd=prd, outcome="stalled",
+                open_items=[{"item": prd, "reason": f"watcher start refused: {why}"[:400]}]))
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1

@@ -375,3 +375,40 @@ def test_main_wait_decision_refuses_an_adapter_it_cannot_launch(tmp_path, git_re
                      "--server", "http://graphban.invalid", "--project", "agentledger",
                      "--adapter", "grok"])
     assert code == 2 and "after `--`" in capsys.readouterr().err
+
+
+# ---- a refused start is never silent (GRPH-P115 D2) ---------------------------------------------
+
+def test_refused_prd_posts_one_notice_and_is_tried_again_next_cycle(tmp_path):
+    notices, started, logs = [], [], []
+    refused = {"id": "GRPH-P9", "refused": "get_prd: forbidden: key revoked"}
+    for _ in range(2):
+        got = watcher.cycle(FakeView(refused, _prd("GRPH-P1")), directory=tmp_path,
+                            start=started.append, log=logs.append,
+                            notify=lambda p, why: notices.append((p, why)))
+        assert got == ["GRPH-P1"] or got == []
+    assert notices == [("GRPH-P9", "get_prd: forbidden: key revoked")] * 2  # asked again each cycle
+    assert any("GRPH-P9 refused by the server: get_prd: forbidden" in l for l in logs)
+    assert "GRPH-P9" not in started
+
+
+def test_notice_that_cannot_post_does_not_stop_the_cycle(tmp_path):
+    def boom(p, why):
+        raise RuntimeError("down")
+    logs, started = [], []
+    watcher.cycle(FakeView({"id": "X", "refused": "no"}, _prd()), directory=tmp_path,
+                  start=started.append, log=logs.append, notify=boom)
+    assert started == ["GRPH-P1"] and any("notice not posted" in l for l in logs)
+
+
+def test_server_view_reports_a_refused_get_prd():
+    from gbfleet.client import ToolFailed
+
+    class C:
+        def call(self, tool, **kw):
+            if tool == "search_items":
+                return {"results": [{"id": "I", "prd_id": "GRPH-P9"}] if kw["status"] == "next" else []}
+            raise ToolFailed("get_prd", "forbidden", "key revoked")
+
+    rows = watcher.ServerView(C()).prds()
+    assert rows == [{"id": "GRPH-P9", "refused": "get_prd: forbidden: key revoked"}]
