@@ -6389,6 +6389,40 @@ def mint_enrolment_as(db: Session, *, minter_id: str, project_id: str, role: str
                            review_only=review_only, bound_only=bound_only)
 
 
+UNSTICK_WAVE_PREFIX = "unstick:"
+
+
+def unstick_wave(drain: str, reason: str) -> str:
+    """The `wave` label an unstick seat carries: the stuck drain and the stuck reason.
+
+    The server is the standing watcher's memory (GRPH-P115 D1). A seat already records its
+    wave, so the pair is stored there and no column is needed."""
+    return f"{UNSTICK_WAVE_PREFIX}{drain}:{reason}"
+
+
+def unstick_attempt(db: Session, project_id: str, drain: str, reason: str) -> dict | None:
+    """The seat recorded for this drain and reason that counts as an attempt, or None.
+
+    A seat that expired unredeemed was never an attempt (the child never registered), so a
+    watcher that crashed before the child came up spawns again. Revoked seats do not count
+    either. Newest first, so the answer is the latest attempt."""
+    for seat in list_enrolments(db, project_id, wave=unstick_wave(drain, reason)):
+        if seat["state"] in ("unused", "consumed"):
+            return seat
+    return None
+
+
+def mint_unstick_seat(db: Session, *, minter_id: str, project_id: str, api_key,
+                      drain: str, reason: str) -> tuple[Enrolment, str] | None:
+    """Mint the one unstick seat for a drain and reason, or None when an attempt is recorded.
+
+    One attempt per stuck reason: the second call returns None rather than a second seat."""
+    if unstick_attempt(db, project_id, drain, reason) is not None:
+        return None
+    return mint_enrolment_as(db, minter_id=minter_id, project_id=project_id, role="worker",
+                             api_key=api_key, wave=unstick_wave(drain, reason))
+
+
 def reissue_enrolment(db: Session, *, enrolment_id: str) -> tuple[Enrolment, str]:
     """Replace a dead seat, pointing back at it.
 

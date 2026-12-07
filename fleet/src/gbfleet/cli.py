@@ -416,7 +416,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="run as a standing watcher for one event instead of one drain: each cycle reads "
              "the server and starts `until --prd` for each approved, opted-in PRD with tasks "
              "and no drain running; `wait-decision` runs the answer skill on each open "
-             "wait:decision, leaving it open when the sources do not decide (GRPH-P115 D1)")
+             "wait:decision, leaving it open when the sources do not decide; `stuck` starts one "
+             "unstick child per stuck drain and reason (GRPH-P115 D1)")
     until.add_argument("--repo", default=".", help="repository to supervise (default: cwd)")
     until.add_argument("--server", required=True, help="Graphban base URL")
     until.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718)")
@@ -1017,7 +1018,21 @@ def _watch(args, api_key: str) -> int:
     raw = (os.environ.get(service_mod.SERVICE_EVERY_ENV) or "").strip()
     every = int(raw) if raw.isdigit() and int(raw) > 0 else service_mod.RESTART_SEC
     template = [a for a in (args.argv or []) if a != "--"]
-    if args.on == watcher_mod.WAIT_DECISION:
+    if args.on == watcher_mod.STUCK:
+        ucommand: list[str] | None = None
+        if not template:
+            try:
+                ucommand = watcher_mod.answer_command(args.adapter, args.binary)
+            except AdapterError as exc:
+                client.close()
+                print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
+                return 2
+        start = lambda drain, reason: watcher_mod.spawn_unstick(  # noqa: E731
+            template, directory, drain, reason, ucommand)
+        view = watcher_mod.ServiceStuckView(
+            client, lambda drain, reason, text: print(
+                f"watcher: Response Needed for {drain} ({reason}): {text}", file=sys.stderr))
+    elif args.on == watcher_mod.WAIT_DECISION:
         command: list[str] | None = None
         if not template:
             try:
@@ -1029,9 +1044,11 @@ def _watch(args, api_key: str) -> int:
         start = lambda wait: watcher_mod.spawn_answer(template, directory, wait, command)  # noqa: E731
     else:
         start = lambda prd: watcher_mod.spawn_drain(argv, directory, prd)  # noqa: E731
+    if args.on != watcher_mod.STUCK:
+        view = watcher_mod.ServerView(client)
     try:
         watcher_mod.watch(
-            watcher_mod.ServerView(client), directory=directory, every=every,
+            view, directory=directory, every=every,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), event=args.on,
             start=start)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:

@@ -35,7 +35,21 @@ from .service import CONFIG_DIR
 
 PRD_APPROVED = "prd-approved"
 WAIT_DECISION = "wait-decision"
-EVENTS = (PRD_APPROVED, WAIT_DECISION)
+STUCK = "stuck"
+EVENTS = (PRD_APPROVED, WAIT_DECISION, STUCK)
+
+#: Stuck reasons. `stuck` is `gbfleet service status` reporting `stuck:` and counts at once;
+#: the others must hold for two cycles in a row (`IDLE_CYCLES`).
+REASON_STUCK = "stuck"
+REASON_IDLE = "idle"
+REASON_REVIEW = "review-unclaimed"
+IDLE_CYCLES = 2
+
+UNSTICK_PROMPT = ("Run the graphban-unstick skill on the stuck drain {drain} (reason: {reason}). "
+                  "Fix only what an agent can: start a reviewer, rerun CI under the red-CI rules, "
+                  "release a stale lease or claim, open bug or follow-up tickets naming the "
+                  "drain's PRD, and list each in your finish notice. Never owner-close, adopt, "
+                  "set reach or acknowledge reach: those are Response Needed for the person.")
 
 ANSWER_PROMPT = ("Run the graphban-answer skill on the open wait:decision item {wait}. Answer it only "
                  "from the sources the skill names. If they do not decide, leave the wait open.")
@@ -54,6 +68,17 @@ class View(Protocol):
 class WaitView(Protocol):
     def waits(self) -> list[str]:
         """The ids of the open `wait:decision` items."""
+
+
+class StuckView(Protocol):
+    def stuck(self) -> list[dict]:
+        """One row per drain/reason that looks stuck: `drain`, `reason`, `prd`, `ci_running`,
+        `live` (a live child or lease), `open_decision`, `person_act` (the action a person must
+        take, with its item, or empty), `seat` (the server's recorded unstick attempt state for
+        this drain and reason: `unused`, `consumed`, or None) and `alert_open`."""
+
+    def post_alert(self, drain: str, reason: str, text: str) -> None:
+        """Post Response Needed for this drain and reason."""
 
 
 class ServerView:
@@ -105,6 +130,34 @@ class ServerView:
                 "task_count": count,
             })
         return out
+
+
+class ServiceStuckView:
+    """`--on stuck` read from the box: each installed drain whose `gbfleet service status`
+    reports `stuck:` is a stuck drain, which counts at once. The seat record comes from the
+    server's seat list (`unstick_attempt`); it posts nothing itself, so Response Needed goes
+    through `alert`, which the caller supplies."""
+
+    def __init__(self, client: Graphban, alert: Callable[[str, str, str], None],
+                 seat_of: Callable[[str, str], str | None] = lambda drain, reason: None) -> None:
+        self.client = client
+        self.alert = alert
+        self.seat_of = seat_of
+
+    def stuck(self) -> list[dict]:
+        from . import service as service_mod
+
+        rows = []
+        for name in service_mod.installed_names():
+            st = service_mod.status(name)
+            if st.run_reason != "stuck":
+                continue
+            rows.append({"drain": name, "reason": REASON_STUCK, "prd": "",
+                         "seat": self.seat_of(name, REASON_STUCK), "alert_open": False})
+        return rows
+
+    def post_alert(self, drain: str, reason: str, text: str) -> None:
+        self.alert(drain, reason, text)
 
 
 #: The one way a drain is started; a seam for tests, which must not patch `subprocess` itself
@@ -294,7 +347,10 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
     sleep = sleep or time.sleep
     children: list[subprocess.Popen] = []
     while True:
-        if event == WAIT_DECISION:
+        if event == STUCK:
+            cycle_stuck(view, directory=directory, log=log,
+                        start=lambda drain, reason: children.append(start(drain, reason)))
+        elif event == WAIT_DECISION:
             cycle_waits(view, directory=directory, log=log,
                         start=lambda wait: children.append(start(wait)))
         else:
@@ -304,3 +360,110 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
         if not children:
             return
         sleep(every)
+
+
+def unstick_argv(template: list[str], drain: str, reason: str,
+                 command: list[str] | None = None) -> list[str]:
+    """The unstick child's command: the template with `{drain}`, `{reason}`, `{prompt}` filled
+    in, or `COMMAND -p PROMPT`. The tier defaults to frontier: unsticking is diagnosis."""
+    prompt = UNSTICK_PROMPT.format(drain=drain, reason=reason)
+    if not template:
+        return [*(command or ["claude"]), "-p", prompt]
+    return [a.replace("{drain}", drain).replace("{reason}", reason).replace("{prompt}", prompt)
+            for a in template]
+
+
+def stuck_key(drain: str, reason: str) -> str:
+    return f"{drain}--{reason}"
+
+
+def spawn_unstick(template: list[str], directory: Path, drain: str, reason: str,
+                  command: list[str] | None = None) -> subprocess.Popen:
+    directory.mkdir(parents=True, exist_ok=True)
+    proc = Popen(unstick_argv(template, drain, reason, command), start_new_session=True,
+                 stdin=subprocess.DEVNULL)
+    (directory / f"{stuck_key(drain, reason)}.pid").write_text(str(proc.pid))
+    return proc
+
+
+def _bump_idle(directory: Path, key: str) -> int:
+    path = directory / f"{key}.idle"
+    try:
+        n = int(path.read_text().strip()) + 1
+    except (OSError, ValueError):
+        n = 1
+    directory.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(n))
+    return n
+
+
+def cycle_stuck(view: StuckView, *, directory: Path, start: Callable[[str, str], object],
+                log: Callable[[str], None] = print) -> list[str]:
+    """One poll for `--on stuck`: at most one unstick child per drain and reason, ever.
+
+    Stuck is not waiting: a drain with a CI run in progress, a live child or lease, or an open
+    `wait:decision` is skipped, and the log says which. Any reason but `stuck` must hold for
+    two cycles in a row (a marker file counts them, so a restart costs one cycle). A child that
+    has exited with the reason still present is one spent attempt: the watcher posts Response
+    Needed once and never spawns again for that reason. A reason that needs a person act spawns
+    no child at all."""
+    started: list[str] = []
+    rows = view.stuck()
+    keys = {stuck_key(r["drain"], r["reason"]) for r in rows}
+    try:
+        stale = [p for p in directory.iterdir() if p.suffix in (".pid", ".idle")
+                 and p.stem not in keys]
+    except OSError:
+        stale = []
+    for path in stale:
+        path.unlink(missing_ok=True)  # the reason cleared: the next one starts fresh
+    for row in rows:
+        drain, reason = row["drain"], row["reason"]
+        key = stuck_key(drain, reason)
+        tag = f"watcher: {drain} ({reason})"
+        if reason != REASON_STUCK:
+            waiting = ("a CI run is in progress" if row.get("ci_running")
+                       else "it has a live child or lease" if row.get("live")
+                       else "it is waiting on an open wait:decision" if row.get("open_decision")
+                       else "")
+            if waiting:
+                (directory / f"{key}.idle").unlink(missing_ok=True)
+                log(f"{tag} not stuck: {waiting}")
+                continue
+            seen = _bump_idle(directory, key)
+            if seen < IDLE_CYCLES:
+                log(f"{tag} idle for {seen} cycle; waiting for {IDLE_CYCLES}")
+                continue
+        act = row.get("person_act")
+        if act:
+            if not row.get("alert_open"):
+                view.post_alert(drain, reason, act)
+                log(f"{tag} needs a person: {act}; posted Response Needed")
+            else:
+                log(f"{tag} needs a person: {act}; Response Needed already open")
+            continue
+        pid_file = directory / f"{key}.pid"
+        if drain_running(directory, key):
+            log(f"{tag} skipped: its unstick child is still running")
+            continue
+        seat = row.get("seat")
+        if pid_file.exists() or seat == "consumed":
+            # The child ran and exited, and the reason is still there on a later cycle.
+            if not row.get("alert_open"):
+                view.post_alert(drain, reason,
+                                f"{drain} is still stuck ({reason}) after one unstick attempt")
+                log(f"{tag} still stuck after its attempt; posted Response Needed")
+            else:
+                log(f"{tag} still stuck after its attempt; Response Needed already open")
+            continue
+        if seat == "unused":
+            log(f"{tag} skipped: an unstick seat is recorded and has not registered yet")
+            continue
+        try:
+            start(drain, reason)
+        except OSError as exc:
+            log(f"{tag} could not start an unstick child: {exc}")
+            continue
+        log(f"{tag} started an unstick child")
+        started.append(key)
+    return started
