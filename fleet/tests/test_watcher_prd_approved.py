@@ -221,3 +221,52 @@ def test_main_reads_real_reply_shapes_and_starts_until_prd(tmp_path, git_repo, m
     assert {n for n, _ in calls} == {"search_items", "get_prd"}
     assert all(a.get("project_id") == "agentledger" for _, a in calls)
     assert sorted(a["prd_id"] for n, a in calls if n == "get_prd") == ["GRPH-P7", "GRPH-P7", "GRPH-P8", "GRPH-P8"]  # two cycles
+
+
+# ---- --on wait-decision ------------------------------------------------------------------------
+
+class FakeWaits:
+    def __init__(self, *ids: str) -> None:
+        self.ids = list(ids)
+
+    def waits(self) -> list[str]:
+        return self.ids
+
+
+def test_wait_decision_one_open_wait_spawns_one_answer_child(tmp_path):
+    started, logs = [], []
+
+    def start(w):
+        started.append(w)
+        (tmp_path / f"{w}.pid").write_text(str(os.getpid()))
+
+    view = FakeWaits("GRPH-9")
+    assert watcher.cycle_waits(view, directory=tmp_path, start=start, log=logs.append) == ["GRPH-9"]
+    assert watcher.cycle_waits(view, directory=tmp_path, start=start, log=logs.append) == []
+    assert started == ["GRPH-9"]
+
+
+def test_wait_left_open_is_not_retried_and_never_closed(tmp_path):
+    (tmp_path / "GRPH-9.pid").write_text("999999999")  # the child ran and exited
+    started, logs = [], []
+    assert watcher.cycle_waits(FakeWaits("GRPH-9"), directory=tmp_path, start=started.append,
+                               log=logs.append) == []
+    assert started == [] and any("left it open" in line for line in logs)
+    # once the wait is gone the marker goes with it
+    watcher.cycle_waits(FakeWaits(), directory=tmp_path, start=started.append, log=logs.append)
+    assert not (tmp_path / "GRPH-9.pid").exists()
+
+
+def test_answer_argv_default_and_template():
+    got = watcher.answer_argv([], "GRPH-9")
+    assert got[:2] == ["claude", "-p"] and "GRPH-9" in got[2]
+    assert watcher.answer_argv(["x", "{wait}"], "GRPH-9") == ["x", "GRPH-9"]
+
+
+def test_server_view_waits_reads_blocked_wait_decision_items():
+    class C:
+        def call(self, tool, **kw):
+            assert tool == "search_items" and kw["tags"] == ["wait:decision"]
+            return {"results": [{"id": "GRPH-9"}]}
+
+    assert watcher.ServerView(C()).waits() == ["GRPH-9"]
