@@ -1365,7 +1365,11 @@ def stop_restarting(name: str) -> str:
 
 
 def _load_launchd(plan: Plan) -> str:
-    domain = f"gui/{os.getuid()}"
+    domain = _launchd_gui_domain()
+    if domain is None:
+        raise Refused(
+            "launchd domain needs a numeric uid; os.getuid is absent, so this unit "
+            "cannot be bootstrapped")
     # Idempotent: a re-install replaces a running job rather than failing against it. The
     # error from booting out something that is not loaded is not interesting.
     _run(["launchctl", "bootout", f"{domain}/{plan.label}"])
@@ -1812,7 +1816,10 @@ def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
     # Read BEFORE the unit goes: the record of a borrowed credential lives in it.
     borrowed = borrowed_credential(name, kind)
     if kind == "launchd":
-        _run(["launchctl", "bootout", f"gui/{os.getuid()}/{label_for(name)}"])
+        # Windows has no os.getuid; a launchd host forced there has nothing to boot out.
+        domain = _launchd_gui_domain()
+        if domain is not None:
+            _run(["launchctl", "bootout", f"{domain}/{label_for(name)}"])
     elif kind == "schtasks":
         _run(["schtasks", "/Delete", "/TN", task_name(name), "/F"])
     else:
