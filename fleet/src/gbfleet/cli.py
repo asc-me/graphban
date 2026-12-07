@@ -328,6 +328,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="run COMMAND (split like a shell line, not run through one) once per drain notice, with the notice as JSON on "
              "stdin (prd, outcome, open, sent_at). A non-zero exit is logged and the drain "
              "carries on; a hook still running after 30s is killed")
+    svc_install.add_argument(
+        "--credential", default="", metavar="SERVICE",
+        help="load the key file of an already-installed service (e.g. drain) instead of "
+             f"writing <name>.env from ${API_KEY_ENV}. No key is copied, and uninstalling "
+             "this unit never deletes the borrowed file")
     svc_install.add_argument("rest", nargs=argparse.REMAINDER,
                              help="arguments for `gbfleet until`")
     svc_status = svc_do.add_parser("status", help="installed? running? and with which PATH?")
@@ -335,8 +340,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--name", default=None,
         help="one drain. Without it, EVERY drain installed here — an operator who ran "
              "`--name nightly` and forgot has a service this program wrote and cannot see")
-    svc_remove = svc_do.add_parser("uninstall",
-                                   help="stop it and remove the unit AND its key file")
+    svc_remove = svc_do.add_parser(
+        "uninstall",
+        help="stop it and remove the unit AND the key file it wrote (never a borrowed one)")
     svc_remove.add_argument("--name", default=service_mod.DEFAULT_NAME)
 
     drn = sub.add_parser(
@@ -1416,7 +1422,8 @@ def _service(args) -> int:
         return _reload_named_service(args)
     try:
         plan = service_mod.make_plan(rest, name=args.name, every=args.every,
-                                      on_notify=args.on_notify)
+                                      on_notify=args.on_notify,
+                                      credential=args.credential)
     except service_mod.Refused as exc:
         print(f"gbfleet service: {exc}", file=sys.stderr)
         return 2
@@ -1424,7 +1431,10 @@ def _service(args) -> int:
     if args.dry_run:
         _print_observations_warning(_observations_warning_for_plan(plan))
         print(f"# would write {plan.unit_path}")
-        print(f"# and {plan.env_path} (owner-only, ${service_mod.API_KEY_ENV})")
+        if plan.credential:
+            print(f"# loads {plan.env_path} (borrowed from {plan.credential}; not written)")
+        else:
+            print(f"# and {plan.env_path} (owner-only, ${service_mod.API_KEY_ENV})")
         print(service_mod.render(plan).decode("utf-8", "replace"))
         return 0
 
@@ -1440,7 +1450,11 @@ def _service(args) -> int:
     print(f"runs  {plan.binary} until {' '.join(plan.until_args)}")
     print(f"every {plan.every}s (one planner registration per cycle)")
     print(f"wrote {plan.unit_path}")
-    print(f"wrote {plan.env_path} (owner-only)")
+    if plan.credential:
+        print(f"loads {plan.env_path} (borrowed from {plan.credential}; not written, and "
+              "uninstall leaves it)")
+    else:
+        print(f"wrote {plan.env_path} (owner-only)")
     print(f"logs  {plan.log_path}")
     # Named because it is a consequence nobody expects: the lock is per git COMMON DIR, so a
     # running drain refuses every interactive `gbfleet up` on this clone for as long as it
@@ -1563,6 +1577,11 @@ def _service_status(state) -> None:
         print(f"  logon:  {state.logon_policy}")
     if not state.installed:
         return
+    if state.env_path is not None:
+        # The file, never its contents (GRPH-2293).
+        whose = (f"borrowed from {state.credential}" if state.credential
+                 else "its own")
+        print(f"  key:    {state.env_path} ({whose})")
     if state.path_env:
         print(f"  PATH:   {state.path_env}")
     else:

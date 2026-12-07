@@ -1178,3 +1178,137 @@ def test_real_status_reads_the_recorded_notice(tmp_path: Path, monkeypatch, caps
     main(["service", "status", "--name", name])
     out = capsys.readouterr().out
     assert "last notice: drained, sent 2026-11-24T10:00:00+00:00" in out
+
+
+# --- a borrowed credential (GRPH-2293) -----------------------------------------------
+
+
+def _lender(name: str = "drain") -> Path:
+    """An installed service's key file, the one `--credential` borrows."""
+    env = service.env_path_for(name)
+    env.parent.mkdir(parents=True, exist_ok=True)
+    env.write_text(f"{service.API_KEY_ENV}={KEY}\n")
+    return env
+
+
+def _quiet_install(monkeypatch, kind: str, name: str):
+    monkeypatch.setattr(service, "_launchd_gui_domain", lambda: "gui/501")
+    monkeypatch.setattr(service, "SETTLE", 0)
+    monkeypatch.setattr(service, "HEALTH_POLL", 0)
+    monkeypatch.setattr(service, "HEALTH_WINDOW", 0)
+    monkeypatch.setattr(service, "linger", lambda: True)
+    fake, calls, _loaded = _supervisor_that_loads(kind, name)
+    monkeypatch.setattr(service, "_run", fake)
+    return calls
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_a_borrowed_credential_is_loaded_and_never_copied(git_repo: Path, monkeypatch,
+                                                          capsys, kind):
+    """`--credential drain` writes no GRPH-P1.env and the unit loads drain.env.
+
+    Sabotage: in `make_plan`, use `env_path_for(name)` whatever `credential` says. The
+    unit then loads GRPH-P1.env, install writes it, and this test fails on both.
+    """
+    lender = _lender()
+    monkeypatch.delenv(service.API_KEY_ENV, raising=False)
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    _quiet_install(monkeypatch, kind, "GRPH-P1")
+    code = main(["service", "install", "--name", "GRPH-P1", "--credential", "drain",
+                 "--", *_args(git_repo)])
+    out = capsys.readouterr()
+    assert code == 0, out.err + out.out
+    assert not service.env_path_for("GRPH-P1").exists(), "a second copy of the key was written"
+    assert lender.read_text() == f"{service.API_KEY_ENV}={KEY}\n", "the lender's file changed"
+    unit = service.unit_path_for("GRPH-P1", kind)
+    text = service._unit_text(unit.read_bytes())
+    assert str(lender) in text or kind == "schtasks"
+    assert str(service.env_path_for("GRPH-P1")) not in text
+    if kind == "schtasks":
+        runner = service.runner_path_for("GRPH-P1").read_text(encoding="utf-8")
+        assert str(lender) in runner
+        assert str(service.env_path_for("GRPH-P1")) not in runner
+    assert KEY not in text
+    assert service.borrowed_credential("GRPH-P1", kind) == "drain"
+    assert "borrowed from drain" in out.out
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_uninstalling_a_borrower_leaves_the_lenders_key(git_repo: Path, monkeypatch, kind):
+    """Uninstalling a PRD drain must not break the line drain.
+
+    Sabotage: in `uninstall`, list `env_path_for(name)` and the borrowed file regardless.
+    drain.env goes, and this test fails.
+    """
+    lender = _lender()
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    _quiet_install(monkeypatch, kind, "GRPH-P1")
+    plan = _plan(git_repo, name="GRPH-P1", kind=kind, credential="drain")
+    service.install(plan, "")
+    unit = service.unit_path_for("GRPH-P1", kind)
+    assert unit.exists()
+    # Even a stray GRPH-P1.env this unit never wrote is not its to delete.
+    stray = service.env_path_for("GRPH-P1")
+    stray.write_text("GBFLEET_API_KEY=someone-elses\n")
+    removed = service.uninstall("GRPH-P1", kind=kind)
+    assert str(unit) in removed
+    assert not unit.exists()
+    assert lender.exists(), "uninstalling the borrower deleted the lender's key"
+    assert stray.exists()
+    assert str(lender) not in removed
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_uninstalling_a_unit_that_wrote_its_own_key_still_deletes_it(git_repo: Path,
+                                                                     monkeypatch, kind):
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    _quiet_install(monkeypatch, kind, "drain")
+    plan = _plan(git_repo, name="drain", kind=kind)
+    service.install(plan, KEY)
+    own = service.env_path_for("drain")
+    assert own.exists()
+    assert service.borrowed_credential("drain", kind) == ""
+    removed = service.uninstall("drain", kind=kind)
+    assert str(own) in removed and not own.exists()
+
+
+def test_a_credential_with_no_env_file_is_refused_and_writes_nothing(git_repo: Path,
+                                                                     monkeypatch, capsys):
+    monkeypatch.setattr(service, "host", lambda: service.Host("systemd"))
+    missing = service.env_path_for("nosuch")
+    code = main(["service", "install", "--name", "GRPH-P1", "--credential", "nosuch",
+                 "--", *_args(git_repo)])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert str(missing) in err
+    assert not service.unit_path_for("GRPH-P1", "systemd").exists()
+    assert not service.env_path_for("GRPH-P1").exists()
+
+
+def test_a_credential_that_is_a_path_is_refused(git_repo: Path):
+    with pytest.raises(Refused, match="not a path"):
+        _plan(git_repo, name="GRPH-P1", kind="systemd", credential="../drain")
+
+
+def test_no_key_and_no_credential_names_credential_as_the_fix(git_repo: Path):
+    plan = _plan(git_repo, name="GRPH-P1", kind="systemd")
+    with pytest.raises(Refused, match="--credential"):
+        service.install(plan, "")
+    assert not plan.unit_path.exists()
+    assert not plan.env_path.exists()
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_status_names_the_credential_file_and_never_the_key(git_repo: Path, monkeypatch,
+                                                            capsys, kind):
+    lender = _lender()
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    _quiet_install(monkeypatch, kind, "GRPH-P1")
+    service.install(_plan(git_repo, name="GRPH-P1", kind=kind, credential="drain"), "")
+    state = service.status("GRPH-P1", kind=kind)
+    assert state.env_path == lender and state.credential == "drain"
+    capsys.readouterr()
+    main(["service", "status", "--name", "GRPH-P1"])
+    out = capsys.readouterr().out
+    assert f"key:    {lender} (borrowed from drain)" in out
+    assert KEY not in out
