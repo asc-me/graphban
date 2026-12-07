@@ -31,6 +31,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import plistlib
 import re
 import ipaddress
 import shutil
@@ -822,11 +823,113 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
     lines += effective_lines(url, project, repo, home or claude_home())
     lines += skill(repo)
     lines += supervisor(install)
+    lines += env_key_lines(key)
+    lines += stale_drain_lines(key)
     if permissions:
         lines += grant_fleet(repo)
     worst = max((doctor_mod.SEVERITY[l["status"]] for l in lines), default=0)
     extra = {"reused": True} if reused else {"minted": minted_id}
     return lines, (1 if worst == doctor_mod.SEVERITY[FAIL] else 0), extra
+
+
+def env_key_lines(stored: str) -> list[dict]:
+    """D7: a set `$GBFLEET_API_KEY` whose fingerprint differs from the stored key is UNKNOWN.
+
+    Names both fingerprints, never a key. An empty value is unset, as `gban fleet` reads it.
+    """
+    env = os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV, "").strip()
+    if not env or env == stored:
+        return []
+    return [_line("config", UNKNOWN, "env key",
+                  f"${doctor_mod.SUPERVISOR_KEY_ENV} is {fingerprint(env)} but the stored key "
+                  f"is {fingerprint(stored)}; `gban fleet` does not override a key you set")]
+
+
+#: The record gbfleet writes into a unit that borrows another service's env file (GRPH-2293):
+#: a comment in systemd / schtasks units, an environment variable in a launchd plist. It names
+#: a SERVICE, never a key. Mirrored here because the CLI does not import gbfleet.
+_CREDENTIAL_COMMENT = "gbfleet-credential:"
+_CREDENTIAL_ENV = "GBFLEET_SERVICE_CREDENTIAL"
+
+
+def _installed_drains() -> dict[str, Path]:
+    """Drains installed here and their unit files, from what gbfleet writes (no gbfleet import)."""
+    home = Path.home()
+    found: dict[str, Path] = {}
+    patterns = [
+        (home / "Library" / "LaunchAgents", "dev.graphban.fleet.", ".plist"),
+        (home / ".config" / "systemd" / "user", "gbfleet-", ".service"),
+        (home / ".config" / "gbfleet" / "tasks", "gbfleet-", ".xml"),
+    ]
+    for directory, prefix, suffix in patterns:
+        if not directory.is_dir():
+            continue
+        for path in directory.glob(f"{prefix}*{suffix}"):
+            name = path.name[len(prefix):-len(suffix)]
+            if name:
+                found.setdefault(name, path)
+    return dict(sorted(found.items()))
+
+
+def _borrowed_credential(unit: Path) -> str:
+    """The service whose env file this unit loads (`--credential`), or "" when it owns its own.
+
+    Read from the unit on disk, as gbfleet's `borrowed_credential` does.
+    """
+    try:
+        raw = unit.read_bytes()
+        if unit.suffix == ".plist":
+            job = plistlib.loads(raw)
+            return str((job.get("EnvironmentVariables") or {}).get(_CREDENTIAL_ENV, "")).strip()
+        text = raw.decode("utf-16", "replace") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") \
+            else raw.decode("utf-8", "replace")
+        for line in text.splitlines():
+            if _CREDENTIAL_COMMENT in line:
+                words = line.split(_CREDENTIAL_COMMENT, 1)[1].split("-->")[0].split()
+                return words[0] if words else ""
+    except (OSError, ValueError):
+        return ""
+    return ""
+
+
+def _env_file_key(path: Path) -> str:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    for raw in text.splitlines():
+        name, sep, value = raw.partition("=")
+        if sep and name.strip() == doctor_mod.SUPERVISOR_KEY_ENV:
+            return value.strip().strip("'\"")
+    return ""
+
+
+def stale_drain_lines(stored: str) -> list[dict]:
+    """D6: one UNKNOWN `stale drain` line per installed drain whose key differs, else one PASS.
+
+    The key compared is the one in the env file the unit actually loads: a unit installed with
+    `--credential X` loads `X.env` and has no file of its own, and its reload is X's (a reload
+    of the borrower writes no key). A missing or unreadable env file is stale too: a reload
+    rewrites the file.
+    """
+    config_dir = Path.home() / ".config" / "gbfleet"
+    out: list[dict] = []
+    for name, unit in _installed_drains().items():
+        lender = _borrowed_credential(unit)
+        if lender and (any(c in lender for c in "/\\") or lender.startswith(".")):
+            lender = ""  # not a service name gbfleet would have written; read the unit's own
+        owner = lender or name
+        have = _env_file_key(config_dir / f"{owner}.env")
+        if have and have == stored:
+            continue
+        via = f" (borrows {lender}.env)" if lender else ""
+        out.append(_line("local", UNKNOWN, "stale drain",
+                         f"{name}{via} runs on {fingerprint(have) if have else '(no key file)'}, "
+                         f"stored key is {fingerprint(stored)}; running drains keep their key "
+                         f"until reloaded: `gban fleet service install --name {owner}`"))
+    if not out:
+        out.append(_line("local", PASS, "stale drain", "no installed drain is on an old key"))
+    return out
 
 
 FLEET_GRANT = "Bash(gban fleet:*)"
