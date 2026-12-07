@@ -24,7 +24,7 @@ Name the item first. A stuck drain is one item, one holder, one timer. Run `flee
 
 ## Do not
 
-Do not start a second `until` on the same repo. It mints another child onto the same cluster. Check `gbfleet service status --name <prd_id>` and leave the running one.
+Do not start a second `until` on the same repo. It mints another child onto the same cluster. Check `gban fleet service status --name <prd_id>` and leave the running one.
 
 Do not `sign_off` the item. You did not review it.
 

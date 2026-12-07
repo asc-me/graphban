@@ -850,7 +850,7 @@ def test_graphban_wave_drains_one_prd_and_does_not_file_tasks():
     assert "--prd" in body
     assert "--merge" in body
     assert "--dry-run" in body
-    assert "gbfleet service install" in body
+    assert "gban fleet service install" in body
     assert "graphban-prd" in body
     assert "graphban-answer" in body
     assert "Do not attach a spawn watcher" in body
