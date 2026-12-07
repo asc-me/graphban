@@ -97,3 +97,62 @@ def test_a_matching_deny_is_unknown_and_left_in_place(repo):
     assert lines[0]["status"] == UNKNOWN
     assert "Bash(gban fleet:*)" in lines[0]["detail"]
     assert _settings(repo)["permissions"]["deny"] == ["Bash(gban fleet:*)"]
+
+
+# ---- the wiring: `gban setup` and `--no-permissions` -----------------------------------------
+
+from test_setup import Server, _context, gban_home, no_grok_config, no_supervisor  # noqa: E402,F401
+
+from gban.cli import _parser  # noqa: E402
+
+
+def _setup_run(repo, tmp_path, monkeypatch, **kw):
+    server = Server()
+    monkeypatch.setattr(setup_mod.Client, "call", _context(server))
+    return setup_mod.run(server, "http://gb.invalid", "core", repo, install=False,
+                         home=tmp_path / ".claude.json", **kw)
+
+
+def test_setup_run_writes_the_grant_by_default(repo, tmp_path, monkeypatch):
+    lines, code, _ = _setup_run(repo, tmp_path, monkeypatch)
+    assert code == 0, lines
+    assert _settings(repo) == {"permissions": {"allow": [GRANT]}}
+    assert any(l["name"] == "permission" and l["status"] == PASS for l in lines), lines
+    assert _ignored(repo)
+
+
+def test_no_permissions_writes_nothing_there(repo, tmp_path, monkeypatch):
+    lines, code, _ = _setup_run(repo, tmp_path, monkeypatch, permissions=False)
+    assert code == 0, lines
+    assert not (repo / REL).exists()
+    # Setup's other steps maintain .gitignore; the grant's own line must not be there.
+    gi = repo / ".gitignore"
+    assert REL not in (gi.read_text() if gi.exists() else "")
+    assert not any(l["name"] == "permission" for l in lines), lines
+
+
+@pytest.mark.parametrize("argv,granted", [(["setup"], True),
+                                           (["setup", "--no-permissions"], False)])
+def test_the_flag_reaches_setup_run_through_the_verb(tmp_path, monkeypatch, argv, granted):
+    """Through `gban setup`, because the flag parsing and `run(permissions=...)` being right
+    are different claims from the verb passing one to the other."""
+    from gban import cli as cli_mod, config
+    from gban.doctor import _line
+    from test_setup import Listing
+
+    here = tmp_path / "atlas"
+    here.mkdir()
+    monkeypatch.chdir(here)
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path / "home"))
+    monkeypatch.delenv(config.PROJECT_ENV, raising=False)
+    config.save_settings(url="http://gb.invalid")
+    config.save_session("r", user="a@b.c")
+    monkeypatch.setattr(cli_mod, "authenticated",
+                        lambda url, act="": Listing([{"id": "atlas", "name": "Atlas"}]))
+    monkeypatch.setattr(setup_mod, "harness_step", lambda url, install=True: [])
+    seen = {}
+    monkeypatch.setattr(setup_mod, "run", lambda client, url, project, repo, **kw: (
+        seen.update(kw), ([_line("config", PASS, "written", "x")], 0, {}))[1])
+
+    assert cli_mod.main(["--server", "http://gb.invalid", *argv, "--no-report"]) == 0
+    assert seen["permissions"] is granted
