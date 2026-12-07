@@ -676,6 +676,44 @@ _NOTHING_TO_RUN = (
 )
 
 
+def watcher_refusal(ons: list[str], cap: int | None, adapter: str) -> str:
+    """Why a standing watcher may not be installed or run, or "" (GRPH-P115 D2, GRPH-2288).
+
+    One event per watcher, a spend cap chosen by the person installing it (no default, so
+    nobody gets a budget they did not choose), and an adapter that reports tokens, because a
+    cap over a vendor that prints no result record can never be reached.
+    """
+    from .adapters import ADAPTERS, reports_tokens
+
+    if len(ons) != 1:
+        return (f"a watcher watches one event, and {len(ons)} --on flags were given. Install "
+                "one watcher per event")
+    if ons[0] == "stuck":
+        # GRPH-2288 after GRPH-2286: an unstick child is a bare `claude -p` on a seat the
+        # server mints; it posts no attempt with tokens, so its spend never reaches the
+        # window either. Refused for the same reason as wait-decision.
+        return ("--on stuck cannot be capped yet: its unstick children report no attempt "
+                "with token counts, so their tokens never reach the 24-hour window. Refused "
+                "rather than installed with a cap that can never be reached")
+    if ons[0] == "wait-decision":
+        # GRPH-2288: an answer child is a bare `claude -p` with no seat, so it leaves no
+        # attempt record and its spend never reaches the cap's window. A cap that can never
+        # be reached only looks like protection, so this watcher is refused until answer
+        # children report an attempt.
+        return ("--on wait-decision cannot be capped yet: its answer children run with no "
+                "seat, so they report no attempt and their tokens never reach the 24-hour "
+                "window. Refused rather than installed with a cap that can never be reached")
+    if not cap or cap < 1:
+        return ("--cap TOKENS is required with --on: one spend cap per watcher per rolling 24 "
+                "hours, and there is no default")
+    if not reports_tokens(adapter):
+        able = sorted(n for n in ADAPTERS if reports_tokens(n))
+        return (f"the {adapter!r} adapter reports no token usage, so the cap could never be "
+                "reached and would only look like protection. "
+                + (f"Adapters that report: {', '.join(able)}" if able else ""))
+    return ""
+
+
 def make_plan(
     until_args: list[str],
     *,
@@ -708,6 +746,16 @@ def make_plan(
     if on_notify:
         # `until` runs the hook; the unit just carries the flag, quoted like any argument.
         until_args = [*until_args, "--on-notify", on_notify]
+    ons = [until_args[i + 1] for i, a in enumerate(until_args)
+           if a == "--on" and i + 1 < len(until_args)]
+    ons += [a.split("=", 1)[1] for a in until_args if a.startswith("--on=")]
+    if ons or "--on" in until_args:
+        cap = _value_of(until_args, "--cap")
+        problem = watcher_refusal(
+            ons, int(cap) if cap and cap.isdigit() else None,
+            _value_of(until_args, "--adapter") or "")
+        if problem:
+            raise Refused(problem)
     missing = [flag for flag in _REQUIRED_ARGS if flag not in until_args]
     if missing:
         raise Refused(
