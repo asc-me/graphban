@@ -65,9 +65,24 @@ def tuning_refusal(harness: str, tuning) -> str | None:
     return None
 
 
-def _why_not(harness: str, available: Callable[[str], str | None], tuning_for) -> str | None:
-    """Doctor's reason this harness cannot run here, or the tuning it is missing."""
-    return available(harness) or tuning_refusal(harness, tuning_for(harness))
+def model_refusal(harness: str, model: str) -> str | None:
+    """Why the harness's adapter will not run `model`: the listing `bench run` refuses on.
+
+    The same `check_model` `resolve` calls for its "does not list a model named" exit 2, so the
+    plan cannot skip a pair `bench run` would run, nor run one it would refuse (GRPH-2278). An
+    adapter that cannot list its models refuses nothing here.
+    """
+    from ..adapters import model_refusal as refusal
+
+    return refusal(harness, model)
+
+
+def _why_not(harness: str, model: str, available: Callable[[str], str | None], tuning_for,
+             models=model_refusal) -> str | None:
+    """Doctor's reason this harness cannot run here, the tuning it is missing, or the model
+    its adapter does not offer."""
+    return (available(harness) or tuning_refusal(harness, tuning_for(harness))
+            or models(harness, model))
 
 
 def _pair(vendor: str, model: str, state: str, **kw) -> dict:
@@ -96,13 +111,13 @@ def suite_task_ids(client, project_id: str, *, quick: bool = False) -> list[str]
 
 def plan_request(request: dict, *, agent_id: str, client, matrix, task_ids: list[str],
                  available: Callable[[str], str | None], line_id: str = "",
-                 tuning_for=no_tuning) -> None:
+                 tuning_for=no_tuning, models=model_refusal) -> None:
     """Put every pair the tier map names on the request with its tasks (D4).
 
     A pair whose harness cannot run here is posted `skipped` with doctor's reason, which skips
     every one of its tasks; so is one whose adapter refuses the tuning `tuning_for` gives it
-    (GRPH-2265: gbagent without --turns/--window). A pair that already has tasks on the
-    request is left as it is.
+    (GRPH-2265: gbagent without --turns/--window), and one whose adapter lists its models and
+    not this one (GRPH-2278). A pair that already has tasks on the request is left as it is.
     """
     rid = request["id"]
     known = {(p["vendor"], p["model"]) for p in request.get("pairs") or [] if p.get("tasks")}
@@ -117,7 +132,7 @@ def plan_request(request: dict, *, agent_id: str, client, matrix, task_ids: list
     if fresh:
         client.bench_request_progress(rid, agent_id, fresh, line_id=line_id)
     for h, v, m in cells:
-        reason = _why_not(h, available, tuning_for)
+        reason = _why_not(h, m, available, tuning_for, models)
         if reason and (v, m) not in known:
             client.bench_request_progress(
                 rid, agent_id, [_pair(v, m, "skipped", skip_reason=reason, tasks=list(task_ids))],
@@ -129,7 +144,7 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
                   run_task: Callable[..., tuple],
                   task_ids: Callable[[bool], list[str]],
                   heartbeat: Callable[[str, str, str, str], None] | None = None,
-                  tuning_for=no_tuning) -> bool:
+                  tuning_for=no_tuning, models=model_refusal) -> bool:
     """Claim one task, run it, post its outcome. True when a task was claimed.
 
     `run_task(harness, model, task_id, heartbeat, quick=...)` returns `(outcome, detail,
@@ -146,7 +161,8 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
     if not got.get("claimed") and not (req.get("pairs") or []):
         plan_request(req, agent_id=agent_id, client=client, matrix=matrix,
                      task_ids=task_ids(req.get("suite") == QUICK),
-                     available=available, line_id=line_id, tuning_for=tuning_for)
+                     available=available, line_id=line_id, tuning_for=tuning_for,
+                     models=models)
         got = client.claim_bench_task(agent_id, line_id=line_id, lease_seconds=LEASE_SECONDS)
     if not got.get("claimed"):
         return False
@@ -158,7 +174,7 @@ def run_next_task(*, agent_id: str, client, matrix, line_id: str = "",
     if harness is None:
         _skip(client, rid, agent_id, vendor, model, STALE_REASON, line_id=line_id)
         return True
-    reason = _why_not(harness, available, tuning_for)
+    reason = _why_not(harness, model, available, tuning_for, models)
     if reason:
         _skip(client, rid, agent_id, vendor, model, reason, line_id=line_id)
         return True

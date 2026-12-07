@@ -359,3 +359,132 @@ def test_a_result_line_without_a_detail_is_no_detail():
     assert Q.result_detail("t10: never_registered (x)\n", "t1", "never_registered") == ""
     assert Q.result_detail("t1: never_registered (line one\nline two)\n", "t1",
                            "never_registered") == "line one"
+
+
+# GRPH-2278. A pair whose adapter lists its models and not this one could never run here: it is
+# skipped at plan time with `check_model`'s own refusal, the one `bench run` exits 2 on, rather
+# than run task by task into harness_error. The fake adapter below is the real `check_model`
+# over a scripted listing, so a `check_model` that accepts every model fails the skip test.
+
+import sys  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import pytest  # noqa: E402
+
+from gbfleet import adapters as adapters_mod  # noqa: E402
+
+OFFERED = frozenset({"gemini-4-hydrogen-high", "gemini-4-hydrogen-low"})
+
+
+class _ListingAdapter:
+    """An agy whose binary is on PATH and whose model listing is scripted."""
+
+    name = "agy"
+
+    def __init__(self, known):
+        self.binary = sys.executable
+        self.known = known
+        self.asked: list[Path] = []
+
+    def known_models(self, binary):
+        self.asked.append(binary)
+        return self.known
+
+    def check_tuning(self, tuning):
+        pass
+
+
+class _AgyMatrix:
+    def __init__(self, model):
+        class _Row:
+            harness, tier, vendor = "agy", "frontier", "google"
+        _Row.model = model
+        self.rows = (_Row(),)
+        self.path = None
+
+
+class _Box:
+    """A bench request box: a skipped pair has no task left to claim."""
+
+    def __init__(self):
+        self.pairs: list[dict] = []
+        self.posts: list[list[dict]] = []
+
+    def claim_bench_task(self, agent_id, line_id="", lease_seconds=0):
+        req = {"id": "R1", "suite": "full", "pairs": list(self.pairs)}
+        for p in self.pairs:
+            if p["state"] == "pending" and p["tasks"]:
+                return {"claimed": True, "request": req, "pair": p,
+                        "task": {"task_id": p["tasks"].pop(0)}}
+        return {"claimed": False, "request": req}
+
+    def bench_request_progress(self, rid, agent_id, pairs, failure=None, line_id=""):
+        self.posts.append(pairs)
+        for p in pairs:
+            have = next((q for q in self.pairs if (q["vendor"], q["model"])
+                         == (p["vendor"], p["model"])), None)
+            if have is None:
+                self.pairs.append({**p, "tasks": list(p.get("tasks") or [])})
+            else:
+                have.update({k: v for k, v in p.items() if k != "tasks"})
+
+    def bench_task_outcome(self, *a, **kw):
+        pass
+
+
+def _drain(monkeypatch, known, model):
+    adapter = _ListingAdapter(known)
+    monkeypatch.setitem(adapters_mod.ADAPTERS, "agy", adapter)
+    box, ran = _Box(), []
+    claimed = Q.run_next_task(
+        agent_id="A", client=box, matrix=_AgyMatrix(model), line_id="L",
+        available=lambda h: None, task_ids=lambda quick: ["t1", "t2", "t3"],
+        run_task=lambda h, m, t, beat, quick=False: ran.append(t) or ("check_green", "", "1"))
+    return box, ran, claimed, adapter
+
+
+def test_a_model_the_adapter_does_not_list_is_skipped_at_plan_and_no_task_runs(monkeypatch):
+    """Sabotage: make `check_model` accept every model and the pair is run, not skipped."""
+    box, ran, claimed, adapter = _drain(monkeypatch, OFFERED, "gemini-3.8-flash-high")
+    assert ran == [] and claimed is False
+    (pair,) = box.pairs
+    assert pair["state"] == "skipped"
+    reason = pair["skip_reason"]
+    assert "does not list a model named 'gemini-3.8-flash-high'" in reason
+    assert "gemini-4-hydrogen-high" in reason and "gemini-4-hydrogen-low" in reason
+    assert adapter.asked
+
+
+def test_the_plan_skip_is_the_refusal_resolve_raises(monkeypatch):
+    """One check, two callers: the skip reason is exactly what `resolve` refuses with."""
+    adapter = _ListingAdapter(OFFERED)
+    monkeypatch.setitem(adapters_mod.ADAPTERS, "agy", adapter)
+    found = Path(sys.executable)
+    with pytest.raises(adapters_mod.ModelUnsupported) as exc:
+        adapters_mod.check_model("agy", adapter, found, "gemini-3.8-flash-high")
+    assert Q.model_refusal("agy", "gemini-3.8-flash-high") == str(exc.value)
+
+
+def test_a_model_the_adapter_lists_is_planned_and_run(monkeypatch):
+    box, ran, claimed, _ = _drain(monkeypatch, OFFERED, "gemini-4-hydrogen-high")
+    assert claimed is True and ran == ["t1"]
+    assert [p["state"] for p in box.pairs] == ["pending"]
+
+
+@pytest.mark.parametrize("known", [None, frozenset()])
+def test_an_adapter_that_cannot_list_its_models_is_not_skipped_on_that_ground(monkeypatch, known):
+    box, ran, claimed, adapter = _drain(monkeypatch, known, "gemini-3.8-flash-high")
+    assert adapter.asked
+    assert claimed is True and ran == ["t1"]
+    assert [p["state"] for p in box.pairs] == ["pending"]
+
+
+def test_a_listing_that_cannot_be_run_refuses_nothing(monkeypatch):
+    adapter = _ListingAdapter(OFFERED)
+
+    def broken(binary):
+        raise adapters_mod.AdapterUnavailable("could not run models")
+
+    adapter.known_models = broken
+    monkeypatch.setitem(adapters_mod.ADAPTERS, "agy", adapter)
+    assert Q.model_refusal("agy", "gemini-3.8-flash-high") is None

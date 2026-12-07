@@ -504,19 +504,49 @@ def resolve(
         )
 
     if model:
-        known = adapter.known_models(found)
-        # `known` is None when the vendor cannot be asked, and that is NOT the same as an
-        # empty set — see `known_models`. Only a non-empty listing can refuse anything.
-        if known and model not in known:
-            raise ModelUnsupported(
-                f"adapter {name!r}: {found} does not list a model named {model!r}. "
-                f"It offers: {', '.join(sorted(known))}. Refusing to spawn, because a "
-                "model the vendor rejects costs a registration window and reads as a "
-                "broken adapter rather than as a typo."
-            )
+        check_model(name, adapter, found, model)
 
     # Fitted once here, so the attempts the supervisor stamps and the bench posts agree (GRPH-2276).
     return Resolved(adapter=adapter, binary=found, version=fit_version(reported))
+
+
+def check_model(name: str, adapter: "Adapter", found: Path, model: str) -> None:
+    """Refuse `model` when `found` lists its models and does not list this one.
+
+    The one place the "does not list a model named" refusal is made: `resolve` calls it before
+    a spawn, and the bench plan calls it through `model_refusal` to skip a pair that could never
+    run (GRPH-2278), so the two cannot disagree.
+    """
+    known = adapter.known_models(found)
+    # `known` is None when the vendor cannot be asked, and that is NOT the same as an
+    # empty set — see `known_models`. Only a non-empty listing can refuse anything.
+    if known and model not in known:
+        raise ModelUnsupported(
+            f"adapter {name!r}: {found} does not list a model named {model!r}. "
+            f"It offers: {', '.join(sorted(known))}. Refusing to spawn, because a "
+            "model the vendor rejects costs a registration window and reads as a "
+            "broken adapter rather than as a typo."
+        )
+
+
+def model_refusal(name: str, model: str) -> str | None:
+    """`check_model`'s refusal for `model` on the named adapter's binary, else None.
+
+    None too when the adapter is unknown, its binary is not on PATH, or its listing could not
+    be run: those are other checks' reasons (doctor's), and a model that could not be looked up
+    is not refused on that ground.
+    """
+    adapter = ADAPTERS.get(name)
+    where = shutil.which(adapter.binary) if adapter is not None and model else None
+    if where is None:
+        return None
+    try:
+        check_model(name, adapter, Path(where), model)
+    except ModelUnsupported as exc:
+        return str(exc)
+    except AdapterError:
+        return None
+    return None
 
 
 from .agy import Agy  # noqa: E402
