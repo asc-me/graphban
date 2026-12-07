@@ -274,7 +274,7 @@ def set_watcher_opt_in(prd_id: str, body: WatcherOptInIn, db: Session = Depends(
     try:
         return prd_svc.set_watcher_opt_in(db, prd, user_id=user.id, opt_in=body.opt_in)
     except prd_svc.WatcherOptInRefused as e:
-        raise HTTPException(403, str(e))
+        raise Refused(403, str(e), rule_id="prd.watcher_opt_in_owner_or_admin")
 
 
 @router.get("/{prd_id}/intent-diff")

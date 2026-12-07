@@ -65,6 +65,7 @@ def test_another_person_is_refused(client, auth, db, prd_id):
     member = _login(client, db, "u_mem", "member", project_id)
     r = _put(client, member, prd_id)
     assert r.status_code == 403, r.text
+    assert r.json()["rule_id"] == "prd.watcher_opt_in_owner_or_admin"
     db.expire_all()
     assert db.get(Prd, prd_id).watcher_opt_in is False
 
