@@ -34,7 +34,11 @@ from .lock import RepoLocked, probe
 from .service import CONFIG_DIR
 
 PRD_APPROVED = "prd-approved"
-EVENTS = (PRD_APPROVED,)
+WAIT_DECISION = "wait-decision"
+EVENTS = (PRD_APPROVED, WAIT_DECISION)
+
+ANSWER_PROMPT = ("Run the graphban-answer skill on the open wait:decision item {wait}. Answer it only "
+                 "from the sources the skill names. If they do not decide, leave the wait open.")
 
 #: The reads a watcher makes, and nothing else.
 WATCHER_TOOLS: frozenset[str] = frozenset({"search_items", "get_prd"})
@@ -45,6 +49,11 @@ _OPEN = ("backlog", "next", "in_progress", "review", "blocked")
 class View(Protocol):
     def prds(self) -> list[dict]:
         """Each PRD with filed tasks: id, status, watcher_opt_in, task_count."""
+
+
+class WaitView(Protocol):
+    def waits(self) -> list[str]:
+        """The ids of the open `wait:decision` items."""
 
 
 class ServerView:
@@ -58,6 +67,22 @@ class ServerView:
 
     def __init__(self, client: Graphban) -> None:
         self.client = client
+
+    def waits(self) -> list[str]:
+        """Open decision waits, as the server defines them (backend `waits._open_decision_state`):
+        an item tagged `wait:decision` in any status but done, with no answer yet. A wait is filed
+        `backlog` by default, so reading only `blocked` would miss most of them."""
+        ids: list[str] = []
+        for status in _OPEN:
+            got = self.client.call("search_items", tags=["wait:decision"], status=status,
+                                   fields="full", limit=10_000)
+            for r in got.get("results") or []:
+                rid = r.get("id")
+                if not rid or (r.get("decision") or {}).get("answer"):
+                    continue
+                if str(rid) not in ids:
+                    ids.append(str(rid))
+        return ids
 
     def prds(self) -> list[dict]:
         counts: dict[str, int] = {}
@@ -149,6 +174,80 @@ def spawn_drain(argv: list[str], directory: Path, prd: str) -> subprocess.Popen:
     return proc
 
 
+#: Vendors whose headless one-shot prompt the watcher knows how to start without a template:
+#: `BINARY [--model M] -p PROMPT`. Any other adapter needs a template after `--`; a guessed
+#: argv would start nothing, or start the wrong thing, on every cycle.
+PROMPT_ADAPTERS: frozenset[str] = frozenset({"claude"})
+
+
+def answer_command(adapter: str, binary: str | None = None) -> list[str]:
+    """The answer child's executable and model flags, resolved through the adapter layer.
+
+    `adapter` is written `vendor[:model]` exactly as for every other `until`. The vendor's
+    binary is found and version-checked HERE, at watcher start, so a bad one refuses once
+    by name instead of failing at every cycle. Raises `AdapterError`."""
+    from .adapters import AdapterError, resolve
+
+    vendor, _, model = adapter.partition(":")
+    if vendor not in PROMPT_ADAPTERS:
+        raise AdapterError(
+            f"--on {WAIT_DECISION} has no default answer command for adapter {vendor!r} "
+            f"(it knows {', '.join(sorted(PROMPT_ADAPTERS))}). Pass the command after `--`, "
+            "with {prompt} where the prompt goes and {wait} for the wait's id.")
+    found = resolve(vendor, binary=binary, model=model)
+    return [str(found.binary), *found.adapter.model_argv(model)]
+
+
+def answer_argv(template: list[str], wait: str, command: list[str] | None = None) -> list[str]:
+    """The answer child's command: the operator's template with `{wait}`/`{prompt}` filled in,
+    or `COMMAND -p PROMPT` (from `answer_command`) when none was given."""
+    prompt = ANSWER_PROMPT.format(wait=wait)
+    if not template:
+        return [*(command or ["claude"]), "-p", prompt]
+    return [a.replace("{wait}", wait).replace("{prompt}", prompt) for a in template]
+
+
+def spawn_answer(template: list[str], directory: Path, wait: str,
+                 command: list[str] | None = None) -> subprocess.Popen:
+    directory.mkdir(parents=True, exist_ok=True)
+    proc = Popen(answer_argv(template, wait, command), start_new_session=True,
+                 stdin=subprocess.DEVNULL)
+    (directory / f"{wait}.pid").write_text(str(proc.pid))
+    return proc
+
+
+def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], object],
+                log: Callable[[str], None] = print) -> list[str]:
+    """One poll for `--on wait-decision`: one answer child per open wait, none twice.
+
+    The watcher only reads. It never answers or closes a wait: a child that cannot settle one
+    leaves it open and the Response Needed alert stands. A pidfile left by a finished child is
+    how the watcher knows it already tried, so it does not spend again on the same wait; the
+    file is removed once the wait is no longer open."""
+    started: list[str] = []
+    open_ids = view.waits()
+    try:
+        stale = [p for p in directory.glob("*.pid") if p.stem not in open_ids]
+    except OSError:
+        stale = []
+    for path in stale:
+        path.unlink(missing_ok=True)
+    for wait in open_ids:
+        if (directory / f"{wait}.pid").exists():
+            state = "is still running" if drain_running(directory, wait) else "ran and left it open"
+            log(f"watcher: {wait} skipped: its answer child {state}")
+            continue
+        try:
+            start(wait)
+        except OSError as exc:
+            # One bad start is logged and tried again next cycle, never a crash loop.
+            log(f"watcher: {wait} could not start an answer child: {exc}")
+            continue
+        log(f"watcher: {wait} started an answer child")
+        started.append(wait)
+    return started
+
+
 def cycle(view: View, *, directory: Path, start: Callable[[str], object],
           log: Callable[[str], None] = print,
           busy: Callable[[], str | None] = lambda: None) -> list[str]:
@@ -185,7 +284,8 @@ def cycle(view: View, *, directory: Path, start: Callable[[str], object],
 def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Popen],
           every: int, busy: Callable[[], str | None] = lambda: None,
           log: Callable[[str], None] = print,
-          sleep: Callable[[float], None] | None = None) -> None:
+          sleep: Callable[[float], None] | None = None,
+          event: str = PRD_APPROVED) -> None:
     """Cycle until no drain this process started is still running, then return.
 
     Returning while a child runs would let the service manager kill it with the watcher's
@@ -194,8 +294,12 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
     sleep = sleep or time.sleep
     children: list[subprocess.Popen] = []
     while True:
-        cycle(view, directory=directory, busy=busy, log=log,
-              start=lambda prd: children.append(start(prd)))
+        if event == WAIT_DECISION:
+            cycle_waits(view, directory=directory, log=log,
+                        start=lambda wait: children.append(start(wait)))
+        else:
+            cycle(view, directory=directory, busy=busy, log=log,
+                  start=lambda prd: children.append(start(prd)))
         children = [c for c in children if c.poll() is None]  # poll() reaps a finished child
         if not children:
             return

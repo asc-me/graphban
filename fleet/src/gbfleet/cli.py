@@ -415,7 +415,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--on", default=None, choices=watcher_mod.EVENTS,
         help="run as a standing watcher for one event instead of one drain: each cycle reads "
              "the server and starts `until --prd` for each approved, opted-in PRD with tasks "
-             "and no drain running (GRPH-P115 D1)")
+             "and no drain running; `wait-decision` runs the answer skill on each open "
+             "wait:decision, leaving it open when the sources do not decide (GRPH-P115 D1)")
     until.add_argument("--repo", default=".", help="repository to supervise (default: cwd)")
     until.add_argument("--server", required=True, help="Graphban base URL")
     until.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718)")
@@ -1015,11 +1016,24 @@ def _watch(args, api_key: str) -> int:
     argv = list(args._argv)
     raw = (os.environ.get(service_mod.SERVICE_EVERY_ENV) or "").strip()
     every = int(raw) if raw.isdigit() and int(raw) > 0 else service_mod.RESTART_SEC
+    template = [a for a in (args.argv or []) if a != "--"]
+    if args.on == watcher_mod.WAIT_DECISION:
+        command: list[str] | None = None
+        if not template:
+            try:
+                command = watcher_mod.answer_command(args.adapter, args.binary)
+            except AdapterError as exc:
+                client.close()
+                print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
+                return 2
+        start = lambda wait: watcher_mod.spawn_answer(template, directory, wait, command)  # noqa: E731
+    else:
+        start = lambda prd: watcher_mod.spawn_drain(argv, directory, prd)  # noqa: E731
     try:
         watcher_mod.watch(
             watcher_mod.ServerView(client), directory=directory, every=every,
-            busy=lambda: watcher_mod.clone_busy(args.repo, directory),
-            start=lambda prd: watcher_mod.spawn_drain(argv, directory, prd))
+            busy=lambda: watcher_mod.clone_busy(args.repo, directory), event=args.on,
+            start=start)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1
