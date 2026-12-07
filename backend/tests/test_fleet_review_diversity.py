@@ -283,10 +283,26 @@ def test_the_same_company_on_a_different_model_is_not_the_same_model():
     assert "anthropic and claude are one vendor" in detail
 
 
+def test_agy_hydrogen_model_ids_fold_onto_google():
+    """GRPH-2295. The packaged matrix names agy's `gemini-4-hydrogen-high` (cheap) and
+    `-xhigh` (frontier). A child that declares the model id as its vendor is Google, the
+    same company as an `agy` or `google` reviewer.
+
+    Sabotage: drop the `gemini-4-hydrogen-` fold from `canonical_vendor` and both stay
+    themselves.
+    """
+    assert fleet_svc.canonical_vendor("gemini-4-hydrogen-high") == "google"
+    assert fleet_svc.canonical_vendor("gemini-4-hydrogen-xhigh") == "google"
+    assert fleet_svc.canonical_vendor("Gemini-4-Hydrogen-XHigh") == "google"
+    assert fleet_svc.canonical_vendor("agy") == fleet_svc.canonical_vendor("gemini-4-hydrogen-high")
+    # Registration still stores the declared spelling: only grok collapses there.
+    assert fleet_svc.recorded_vendor("gemini-4-hydrogen-high") == "gemini-4-hydrogen-high"
+
+
 def test_an_unknown_vendor_string_is_not_mapped(client, key):
     """A spelling the map has not seen twice stays itself. A model id that merely
-    starts with another vendor's name is not that vendor — agy's frontier row is
-    `claude-opus-4-6-thinking` and it is Google."""
+    starts with another vendor's name is not that vendor — agy's retired frontier row
+    was `claude-opus-4-6-thinking` and it was Google."""
     assert fleet_svc.canonical_vendor("acme-labs") == "acme-labs"
     assert fleet_svc.canonical_vendor("claude-opus-4-6-thinking") == "claude-opus-4-6-thinking"
     assert fleet_svc.canonical_vendor("deepseek-flash") == "deepseek-flash"

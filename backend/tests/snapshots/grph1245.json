@@ -5376,16 +5376,16 @@
      "tier": "cheap"
     },
     {
-     "effective_model": "gemini-3.8-flash-high",
+     "effective_model": "gemini-4-hydrogen-high",
      "graded_model": null,
      "harness": "agy",
      "measured": null,
      "models": [
-      "gemini-3.8-flash-high"
+      "gemini-4-hydrogen-high"
      ],
      "overridden": false,
      "override": null,
-     "packaged_model": "gemini-3.8-flash-high",
+     "packaged_model": "gemini-4-hydrogen-high",
      "tier": "cheap"
     },
     {
@@ -5428,16 +5428,16 @@
      "tier": "frontier"
     },
     {
-     "effective_model": "claude-opus-4-6-thinking",
+     "effective_model": "gemini-4-hydrogen-xhigh",
      "graded_model": null,
      "harness": "agy",
      "measured": null,
      "models": [
-      "claude-opus-4-6-thinking"
+      "gemini-4-hydrogen-xhigh"
      ],
      "overridden": false,
      "override": null,
-     "packaged_model": "claude-opus-4-6-thinking",
+     "packaged_model": "gemini-4-hydrogen-xhigh",
      "tier": "frontier"
     },
     {
@@ -5519,7 +5519,7 @@
      "harness": "agy",
      "lane": "any",
      "local": false,
-     "model": "gemini-3.8-flash-high",
+     "model": "gemini-4-hydrogen-high",
      "status": "unverified",
      "tier": "cheap",
      "vendor": "google"
@@ -5559,7 +5559,7 @@
      "harness": "agy",
      "lane": "any",
      "local": false,
-     "model": "claude-opus-4-6-thinking",
+     "model": "gemini-4-hydrogen-xhigh",
      "status": "unverified",
      "tier": "frontier",
      "vendor": "google"
