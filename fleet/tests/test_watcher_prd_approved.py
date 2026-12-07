@@ -474,8 +474,9 @@ def test_main_posts_a_landing_notice_for_a_refused_prd_and_asks_again_next_cycle
                      "--adapter", "claude"])
     assert code == 0
     assert [a["prd_id"] for n, a in calls if n == "get_prd"].count("GRPH-P9") == 2
-    assert len(notices) == 2  # one per cycle; the server dedupes an unchanged refusal
-    n = notices[0]
+    refused = [n for n in notices if n["outcome"] == "refused"]  # not the start/finish notices
+    assert len(refused) == 2  # one per cycle; the server dedupes an unchanged refusal
+    n = refused[0]
     assert n["outcome"] == "refused" and n["prd"] == "GRPH-P9"
     assert n["watcher"] == "watch-prd-approved-" and n["project_id"] == "agentledger"
     assert "GRPH-P9" in n["text"] and "not_found: no such PRD in this project" in n["text"]

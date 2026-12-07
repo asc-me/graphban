@@ -700,9 +700,11 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
         return _post_cap_notice(body, db, key)
     if body.outcome == REFUSED_OUTCOME:
         return _post_refused_notice(body, db, key)
+    if body.outcome in WATCHER_OUTCOMES:
+        return _post_watcher_notice(body, db, key)
     if body.outcome not in alerts_svc.DRAIN_OUTCOMES:
         raise HTTPException(422, "outcome is one of " + ", ".join(
-            (*alerts_svc.DRAIN_OUTCOMES, CAP_OUTCOME, REFUSED_OUTCOME)))
+            (*alerts_svc.DRAIN_OUTCOMES, CAP_OUTCOME, REFUSED_OUTCOME, *WATCHER_OUTCOMES)))
     if not (body.prd or "").strip():
         raise HTTPException(422, "prd names the drained PRD")
     writable = authz.key_writable_ids(db, key)
@@ -729,6 +731,76 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
 #: A standing watcher's spend-cap notice (GRPH-2289, P115 D2): watcher-scoped, no PRD, and no
 #: Response Needed — hitting the cap is the limit working, not a fault.
 CAP_OUTCOME = "cap"
+
+
+#: A watcher's start/idle/stuck notices (GRPH-2292, P115 D3), posted as `outcome`.
+WATCHER_OUTCOMES = tuple(f"watcher_{e}" for e in ("started", "idle", "stuck"))
+_WATCHER_VERBS = {"started": "started work on", "idle": "finished (idle) on",
+                  "stuck": "is stuck on"}
+
+
+def _post_watcher_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
+    from app.services import alerts as alerts_svc
+    from app.services import push as push_svc
+
+    watcher = (body.watcher or "").strip()
+    subject = body.condition.strip()  # the PRD or item the work is on
+    event = body.outcome.removeprefix("watcher_")
+    if not watcher or not subject:
+        raise HTTPException(422, "a watcher notice names its watcher and the PRD or item")
+    pid = _watcher_project(db, key, body.project_id)
+    title = f"watcher {watcher.rstrip('-')} {_WATCHER_VERBS[event]} {subject}"
+    out = alerts_svc.post_watcher_notice(db, pid, key.id, watcher, event, subject, title=title,
+                                         body=(body.text.strip() or title))
+    try:  # after the commit; best-effort, so a push failure never fails the notice
+        push_svc.send_for_alerts(db, out["push"])
+    except Exception:  # noqa: BLE001
+        db.rollback()
+    return {"outcome": body.outcome, "watcher": watcher, "subject": subject,
+            "alerts": len(out["alerts"]), "pushed": len(out["push"]), "changed": True}
+
+
+class WatcherPauseIn(BaseModel):
+    project_id: str
+    #: The watcher's wave tag, as `GET /api/fleet/watchers/paused` and the notices name it.
+    watcher: str
+    paused: bool = True
+
+
+@router.put("/watchers/pause")
+def put_watcher_pause(body: WatcherPauseIn, db: Session = Depends(get_db),
+                      user: User = Depends(get_current_user)):
+    """A person pauses or resumes a watcher from the box UI. A paused watcher starts nothing."""
+    from app.services import alerts as alerts_svc
+
+    watcher = body.watcher.strip()
+    if not watcher:
+        raise HTTPException(422, "watcher names the wave tag to pause")
+    authz.require_writable(db, user.id, body.project_id)
+    alerts_svc.set_watcher_pause(db, body.project_id, user.id, watcher, body.paused)
+    events_svc.record_user(db, user, action="pause_watcher" if body.paused else "resume_watcher",
+                           target_type="project", target_id=body.project_id,
+                           project_id=body.project_id, meta={"watcher": watcher})
+    return {"project_id": body.project_id, "watcher": watcher, "paused": body.paused}
+
+
+@router.get("/watchers/paused")
+def get_paused_watchers(project_id: str | None = None, db: Session = Depends(get_db),
+                        actor=Depends(get_user_or_agent_key)):
+    """The watcher tags paused in a project. A watcher reads this each cycle (its key's
+    projects); the box UI reads it for one project."""
+    from app.services import alerts as alerts_svc
+
+    if isinstance(actor, ApiKey):
+        ids = authz.key_writable_ids(db, actor)
+        if project_id is not None:
+            ids = [project_id] if project_id in ids else []
+    else:
+        if project_id is None:
+            raise HTTPException(422, "project_id is required")
+        authz.require_readable(db, actor.id, project_id)
+        ids = [project_id]
+    return {"paused": alerts_svc.paused_watchers(db, ids)}
 
 
 def _watcher_project(db: Session, key: ApiKey, project_id: str | None) -> str:

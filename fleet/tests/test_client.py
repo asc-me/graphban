@@ -202,7 +202,9 @@ def test_the_model_door_cannot_reach_graphban():
 #: parameter: it reads one watcher's finished children for its spend cap. It claims nothing.
 #: `get_cap_notice` (GRPH-2289) is a GET of the fixed DRAIN_NOTICES_PATH + "/latest": it reads
 #: one watcher's own last cap notice so it posts once per stretch over the cap. Claims nothing.
-NOT_TOOL_CALLS = {"get_cap_notice", "get_tier_map", "get_watcher_attempts", "list_tools", "post_attempt", "post_surface", "post_observation", "get_grid",
+#: `get_paused_watchers` (GRPH-2292) is a GET of the fixed /api/fleet/watchers/paused: it reads
+#: which watchers a person paused, once per cycle. Claims nothing.
+NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "list_tools", "post_attempt", "post_surface", "post_observation", "get_grid",
                  "get_suite", "adopt_suite", "open_bench_run", "post_bench_result",
                  "list_bench_results", "bench_task_seat", "post_drain_notice", "post_model_inventory",
                  "post_unstick", "claim_bench_request", "bench_request_heartbeat",
@@ -239,7 +241,7 @@ def test_every_named_helper_goes_through_the_checked_call():
 def test_the_exemptions_from_the_allowlist_are_pinned():
     """`not in NOT_TOOL_CALLS` passes for every widening of NOT_TOOL_CALLS, so the set is
     pinned. The next method that skips the check should be an edit with a reason attached."""
-    assert NOT_TOOL_CALLS == {"get_cap_notice", "get_tier_map", "get_watcher_attempts", "list_tools", "post_attempt", "post_surface", "post_observation",
+    assert NOT_TOOL_CALLS == {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "list_tools", "post_attempt", "post_surface", "post_observation",
                               "get_grid", "get_suite", "adopt_suite", "open_bench_run",
                               "post_bench_result", "list_bench_results", "bench_task_seat",
                               "post_drain_notice", "post_model_inventory", "post_unstick",

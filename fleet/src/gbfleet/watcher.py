@@ -593,32 +593,73 @@ def cycle(view: View, *, directory: Path, start: Callable[[str], object],
     return started
 
 
+def _finish(children: list[tuple[str, subprocess.Popen]],
+            notify: Callable[[str, str], None]) -> list[tuple[str, subprocess.Popen]]:
+    """Keep the running children; post `idle` (exit 0) or `stuck` (any other exit) for each
+    one that finished, naming its PRD or item (GRPH-2292). `poll()` reaps a finished child."""
+    running = []
+    for subject, child in children:
+        code = child.poll()
+        if code is None:
+            running.append((subject, child))
+        else:
+            notify("idle" if code == 0 else "stuck", subject)
+    return running
+
+
+def paused_now(paused: Callable[[], bool], log: Callable[[str], None]) -> bool:
+    """True, and say so, when a person has paused this watcher (GRPH-2292). A pause that cannot
+    be read is not a pause: the watcher keeps its own spend cap and gates, and says so."""
+    try:
+        stop = paused()
+    except Exception as exc:  # noqa: BLE001 — an unreadable pause must not stop the watcher
+        log(f"watcher: could not read its pause state ({exc}); treating it as running")
+        return False
+    if stop:
+        log("watcher: paused; starting nothing this cycle")
+    return stop
+
+
 def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Popen],
           every: int, busy: Callable[[], str | None] = lambda: None,
           log: Callable[[str], None] = print,
           sleep: Callable[[float], None] | None = None,
           event: str = PRD_APPROVED,
           notify: Callable[[str, str], None] | None = None,
-          gate: Callable[[], str] = lambda: "") -> None:
+          gate: Callable[[], str] = lambda: "",
+          paused: Callable[[], bool] = lambda: False,
+          announce: Callable[[str, str], None] = lambda kind, subject: None) -> None:
     """Cycle until no drain this process started is still running, then return.
 
     Returning while a child runs would let the service manager kill it with the watcher's
     cgroup (see the module docstring), so this waits, polling every `every` seconds.
+
+    A paused watcher (`paused()`) starts nothing and logs that it is paused; children already
+    running are left to finish. `announce(kind, subject)` is called with `started` when a child
+    is started and `idle` or `stuck` when it ends (GRPH-2292). `notify(prd, why)` posts a
+    server refusal (GRPH-2290).
     """
     sleep = sleep or time.sleep
-    children: list[subprocess.Popen] = []
+    children: list[tuple[str, subprocess.Popen]] = []
+
+    def begin(subject: str, proc: subprocess.Popen) -> None:
+        children.append((subject, proc))
+        announce("started", subject)
+
     while True:
-        if event == STUCK:
+        if paused_now(paused, log):
+            pass
+        elif event == STUCK:
             cycle_stuck(view, directory=directory, log=log,
-                        start=lambda drain, reason, code, prd: children.append(
-                            start(drain, reason, code, prd)))
+                        start=lambda drain, reason, code, prd: begin(
+                            prd or drain, start(drain, reason, code, prd)))
         elif event == WAIT_DECISION:
             cycle_waits(view, directory=directory, log=log, gate=gate,
-                        start=lambda wait: children.append(start(wait)))
+                        start=lambda wait: begin(wait, start(wait)))
         else:
             cycle(view, directory=directory, busy=busy, log=log, notify=notify, gate=gate,
-                  start=lambda prd: children.append(start(prd)))
-        children = [c for c in children if c.poll() is None]  # poll() reaps a finished child
+                  start=lambda prd: begin(prd, start(prd)))
+        children = _finish(children, announce)
         if not children:
             return
         sleep(every)
@@ -1119,15 +1160,21 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
                   busy: Callable[[], str | None] = lambda: None,
                   log: Callable[[str], None] = print,
                   sleep: Callable[[float], None] | None = None,
-                  gate: Callable[[], str] = lambda: "") -> None:
+                  gate: Callable[[], str] = lambda: "",
+                  paused: Callable[[], bool] = lambda: False,
+                  announce: Callable[[str, str], None] = lambda kind, subject: None) -> None:
     """As `watch`: stay alive while a reviewer this process started runs."""
     sleep = sleep or time.sleep
     children: list[tuple[str, float, subprocess.Popen]] = []
+
+    def begin(item: str, code: str) -> None:
+        children.append((item, time.monotonic(), start(item, code)))
+        announce("started", item)
+
     while True:
-        review_cycle(view, adapter=adapter, model=model, directory=directory, mint=mint,
-                     busy=busy, log=log, gate=gate,
-                     start=lambda item, code: children.append(
-                         (item, time.monotonic(), start(item, code))))
+        if not paused_now(paused, log):
+            review_cycle(view, adapter=adapter, model=model, directory=directory, mint=mint,
+                         busy=busy, log=log, gate=gate, start=begin)
         running = []
         for item, began, child in children:
             code = child.poll()  # poll() reaps a finished child
@@ -1135,6 +1182,7 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
                 running.append((item, began, child))
             else:
                 note_exit(directory, item, code, time.monotonic() - began, log)
+                announce("idle" if code == 0 else "stuck", item)
         children = running
         if not children:
             return
