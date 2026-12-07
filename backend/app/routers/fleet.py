@@ -595,17 +595,21 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
 
 
 @router.get("/watcher-attempts")
-def get_watcher_attempts(since: datetime, db: Session = Depends(get_db),
+def get_watcher_attempts(since: datetime, wave_prefix: str, db: Session = Depends(get_db),
                          key: ApiKey = Depends(get_agent_key)):
-    """The attempt records of children this credential's watcher started, since `since`
+    """The attempt records of children ONE standing watcher started, since `since`
     (GRPH-2288). The watcher's 24-hour spend window is read from here.
 
-    Only finished children appear, and only ones whose seat was minted by an agent on THIS key,
-    so a credential cannot read another watcher's spend.
+    Only finished children appear, and only ones whose seat's wave starts with `wave_prefix`
+    (the tag the watcher stamps on its children) and was minted by an agent on THIS key, so a
+    credential cannot read another watcher's spend and a person's own drain on the same key
+    does not count against a watcher's cap.
     """
+    if not wave_prefix.strip():
+        raise HTTPException(422, "wave_prefix names the watcher whose children to read")
     if since.tzinfo is None:
         since = since.replace(tzinfo=timezone.utc)
-    return {"attempts": harness_svc.watcher_attempts(db, key, since)}
+    return {"attempts": harness_svc.watcher_attempts(db, key, since, wave_prefix)}
 
 
 class ObservationIn(BaseModel):

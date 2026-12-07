@@ -347,6 +347,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--name", default=None,
         help="one drain. Without it, EVERY drain installed here — an operator who ran "
              "`--name nightly` and forgot has a service this program wrote and cannot see")
+    svc_clear = svc_do.add_parser(
+        "clear-spend",
+        help="a person's act: stop one finished child with no token report blocking a "
+             "standing watcher's starts (GRPH-P115 D2). The watcher's notice names the attempt")
+    svc_clear.add_argument("--name", default=service_mod.DEFAULT_NAME,
+                           help="the watcher service, as given to `install --name`")
+    svc_clear.add_argument("attempt", help="the attempt id the watcher's notice named")
     svc_remove = svc_do.add_parser(
         "uninstall",
         help="stop it and remove the unit AND the key file it wrote (never a borrowed one)")
@@ -1027,8 +1034,9 @@ def _watch(args, api_key: str) -> int:
     hook = service_mod.hook_for(args.on_notify)
     gate_client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
                            project_id=args.project)
+    tag = watcher_mod.wave_tag(args.on)
     gate = spend_mod.gate(
-        gate_client.get_watcher_attempts, args.cap, directory,
+        lambda since: gate_client.get_watcher_attempts(since, tag), args.cap, directory,
         notice=lambda text: (print(f"watcher: {text}"), hook and hook(
             {"event": "watcher_spend_cap", "watcher": args.on, "message": text}))[0])
     if args.on == watcher_mod.REVIEW_READY:
@@ -1050,7 +1058,7 @@ def _watch(args, api_key: str) -> int:
                 return 2
         start = lambda wait: watcher_mod.spawn_answer(template, directory, wait, command)  # noqa: E731
     else:
-        start = lambda prd: watcher_mod.spawn_drain(argv, directory, prd)  # noqa: E731
+        start = lambda prd: watcher_mod.spawn_drain(argv, directory, prd, args.on)  # noqa: E731
     try:
         watcher_mod.watch(
             watcher_mod.ServerView(client), directory=directory, every=every,
@@ -1484,6 +1492,28 @@ def _shared_servers(args) -> dict:
         raise SystemExit(2)
 
 
+def _clear_spend(name: str, attempt: str) -> int:
+    """`gbfleet service clear-spend --name N ATTEMPT` (GRPH-2288): read the watcher's event
+    from its installed unit and clear that one unreported child in the watcher's state."""
+    found = service_mod.host()
+    if not found.kind:
+        print(f"gbfleet service: {found.why}", file=sys.stderr)
+        return 1
+    argv = service_mod.until_args_of(name, found.kind)
+    event = service_mod.value_of(argv or [], "--on")
+    if not event:
+        print(f"gbfleet service: {name!r} is not an installed standing watcher (no `--on` in "
+              "its unit); nothing to clear", file=sys.stderr)
+        return 2
+    if not attempt.strip():
+        print("gbfleet service: name the attempt id the watcher's notice gave", file=sys.stderr)
+        return 2
+    spend_mod.clear_unreported(watcher_mod.state_dir(event), attempt.strip())
+    print(f"{name}: attempt {attempt.strip()} cleared; the watcher's next cycle may start work "
+          "if nothing else blocks it")
+    return 0
+
+
 def _service(args) -> int:
     """`gbfleet service …`. Every refusal is printed and returns 2; nothing half-writes."""
     act = getattr(args, "act", None)
@@ -1511,6 +1541,9 @@ def _service(args) -> int:
             if state.not_loaded:
                 code = 1
         return code
+
+    if act == "clear-spend":
+        return _clear_spend(args.name, args.attempt)
 
     if act == "uninstall":
         try:

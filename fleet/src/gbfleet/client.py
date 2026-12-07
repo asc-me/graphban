@@ -319,12 +319,16 @@ class Graphban:
             raise ObservationRefused(f"{TIER_MAP_PATH}: reply was not an object")
         return parsed
 
-    def get_watcher_attempts(self, since, *, timeout: float = 20.0) -> list[dict]:
-        """Finished attempts of the children this credential's watcher started since `since`
-        (GRPH-2288). Raises ObservationRefused on any failure: an unreadable spend is not zero."""
+    def get_watcher_attempts(self, since, wave_prefix: str, *,
+                             timeout: float = 20.0) -> list[dict]:
+        """Finished attempts of the children ONE watcher started since `since`: seats whose
+        wave starts with `wave_prefix`, minted on this credential (GRPH-2288). A GET of one
+        fixed path. Raises ObservationRefused on any failure: an unreadable spend is not zero."""
         url = self.base_url.rstrip("/") + WATCHER_ATTEMPTS_PATH
         try:
-            reply = self._client().get(url, params={"since": since.isoformat()}, timeout=timeout)
+            reply = self._client().get(
+                url, params={"since": since.isoformat(), "wave_prefix": wave_prefix},
+                timeout=timeout)
         except httpx.HTTPError as exc:
             raise ObservationRefused(f"{WATCHER_ATTEMPTS_PATH}: {exc}") from exc
         if reply.status_code >= 400:

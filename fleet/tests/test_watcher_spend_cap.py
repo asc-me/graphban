@@ -101,6 +101,48 @@ def test_install_refuses_a_watcher_without_a_cap(tmp_path):
                            "--adapter", "gbagent"], kind="systemd")
 
 
+def test_install_refuses_a_wait_decision_watcher(tmp_path):
+    """Its answer children report no attempt, so its cap could never be reached."""
+    assert "cannot be capped" in service.watcher_refusal(["wait-decision"], 5, "gbagent")
+    with pytest.raises(Refused, match="cannot be capped"):
+        service.make_plan(["--on", "wait-decision", "--cap", "9", "--repo", str(tmp_path),
+                           "--server", "http://x", "--adapter", "gbagent"], kind="systemd")
+
+
+def test_children_carry_this_watchers_wave_tag():
+    """The server counts only seats whose wave starts with the watcher's tag, so a person's own
+    drain on the same key (wave `wave`) and another event's watcher are not in this window."""
+    assert watcher.child_argv(["--on", "prd-approved", "--wave", "wave"], "P")[-2:] == [
+        "--wave", "watch-prd-approved-P"]
+    calls = []
+
+    class C:
+        def call(self, tool, **kw):
+            calls.append((tool, kw))
+            return {"agent_id": "A1"} if tool == "register_agent" else {"enrolment_code": "X"}
+    watcher.Minter(C(), label="w")({"id": "GRPH-5", "prd_id": "P"})
+    wave = [kw for t, kw in calls if t == "mint_enrolment"][0]["wave"]
+    assert wave.startswith(watcher.wave_tag(watcher.REVIEW_READY))
+    assert not wave.startswith(watcher.wave_tag(watcher.PRD_APPROVED))
+
+
+def test_clear_spend_command_unblocks_the_named_watcher(tmp_path, monkeypatch, capsys):
+    from gbfleet import cli
+
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind="systemd", why=""))
+    monkeypatch.setattr(service, "until_args_of", lambda name, kind: (
+        ["--on", "prd-approved", "--cap", "300"] if name == "watch" else None))
+    rows, notes = [{"id": "x", "item_id": "GRPH-9", "tokens_in": None, "tokens_out": None,
+                    "reported_at": (NOW - timedelta(hours=1)).isoformat()}], []
+    gate = _gate(rows, tmp_path / "prd-approved", notes)
+    assert gate() != ""
+    assert cli.main(["service", "clear-spend", "--name", "watch", "x"]) == 0
+    assert gate() == ""
+    assert cli.main(["service", "clear-spend", "--name", "drain", "x"]) == 2
+    assert "not an installed standing watcher" in capsys.readouterr().err
+
+
 def test_child_argv_drops_the_cap():
     out = watcher.child_argv(["--on", "prd-approved", "--cap", "5", "--repo", "/r"], "P")
     assert "--cap" not in out and "5" not in out

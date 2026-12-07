@@ -239,9 +239,9 @@ def test_minter_registers_once_as_a_planner_then_mints_through_that_agent():
     mints = [kw for tool, kw in server.calls if tool == "mint_enrolment"]
     assert mints == [
         {"agent_id": "GRPH-W1", "role": "worker", "review_only": True,
-         "wave": "review-GRPH-1", "scope": "GRPH-P1"},
+         "wave": "watch-review-ready-GRPH-1", "scope": "GRPH-P1"},
         {"agent_id": "GRPH-W1", "role": "worker", "review_only": True,
-         "wave": "review-GRPH-2", "line": "GRPH-L1"},
+         "wave": "watch-review-ready-GRPH-2", "line": "GRPH-L1"},
     ]
 
 

@@ -688,6 +688,14 @@ def watcher_refusal(ons: list[str], cap: int | None, adapter: str) -> str:
     if len(ons) != 1:
         return (f"a watcher watches one event, and {len(ons)} --on flags were given. Install "
                 "one watcher per event")
+    if ons[0] == "wait-decision":
+        # GRPH-2288: an answer child is a bare `claude -p` with no seat, so it leaves no
+        # attempt record and its spend never reaches the cap's window. A cap that can never
+        # be reached only looks like protection, so this watcher is refused until answer
+        # children report an attempt.
+        return ("--on wait-decision cannot be capped yet: its answer children run with no "
+                "seat, so they report no attempt and their tokens never reach the 24-hour "
+                "window. Refused rather than installed with a cap that can never be reached")
     if not cap or cap < 1:
         return ("--cap TOKENS is required with --on: one spend cap per watcher per rolling 24 "
                 "hours, and there is no default")

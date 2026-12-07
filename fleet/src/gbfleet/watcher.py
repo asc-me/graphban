@@ -151,26 +151,37 @@ def clone_busy(repo: Path | str, directory: Path) -> str | None:
     return None
 
 
-def child_argv(argv: list[str], prd: str) -> list[str]:
-    """The watcher's own `until` argv with `--on` swapped for `--prd PRD`."""
+def wave_tag(event: str) -> str:
+    """The prefix this watcher stamps on the wave of every seat it causes to be minted
+    (GRPH-2288). The spend cap reads only attempts whose seat carries it, so a person's own
+    `until --prd` drain on the same credential (wave `wave` by default) and a watcher for
+    another event never count against this watcher's cap. Two watchers for the SAME event on
+    one credential (two boxes) share the tag, and so share one cap: install one per event."""
+    return f"watch-{event}-"
+
+
+def child_argv(argv: list[str], prd: str, event: str = PRD_APPROVED) -> list[str]:
+    """The watcher's own `until` argv with `--on` swapped for `--prd PRD`, and `--wave` set to
+    this watcher's tag so the drain's seats are counted against its cap."""
     out: list[str] = []
     skip = False
     for arg in argv:
         if skip:
             skip = False
-        elif arg in ("--on", "--cap"):
+        elif arg in ("--on", "--cap", "--wave"):
             skip = True
-        elif arg.startswith(("--on=", "--cap=")):
+        elif arg.startswith(("--on=", "--cap=", "--wave=")):
             continue
         else:
             out.append(arg)
-    return [*out, "--prd", prd]
+    return [*out, "--prd", prd, "--wave", f"{wave_tag(event)}{prd}"]
 
 
-def spawn_drain(argv: list[str], directory: Path, prd: str) -> subprocess.Popen:
+def spawn_drain(argv: list[str], directory: Path, prd: str,
+                event: str = PRD_APPROVED) -> subprocess.Popen:
     directory.mkdir(parents=True, exist_ok=True)
     cmd = [sys.argv[0] if Path(sys.argv[0]).name.startswith("gbfleet") else "gbfleet",
-           "until", *child_argv(argv, prd)]
+           "until", *child_argv(argv, prd, event)]
     proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL)
     (directory / f"{prd}.pid").write_text(str(proc.pid))
     return proc
@@ -554,7 +565,8 @@ class Minter:
 
     def __call__(self, row: dict) -> str:
         got = self.client.call("mint_enrolment", agent_id=self.register(), role="worker",
-                               review_only=True, wave=f"review-{row['id']}", **seat_scope(row))
+                               review_only=True, wave=f"{wave_tag(REVIEW_READY)}{row['id']}",
+                               **seat_scope(row))
         code = got.get("enrolment_code")
         if not code:
             raise ToolFailed("mint_enrolment", "error", "no enrolment_code returned")
