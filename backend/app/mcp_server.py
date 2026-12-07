@@ -4505,6 +4505,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             "body_hash": prd_svc.body_hash(prd.body or ""),
             "body": prd.body or "",
             "watcher_opt_in": bool(prd.watcher_opt_in),
+            "watcher_merge": bool(prd.watcher_merge),
             "reference_documents": documents_svc.references_for(db, prd_id=prd.id),
         }
 

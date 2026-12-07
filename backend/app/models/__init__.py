@@ -1583,6 +1583,11 @@ class Prd(Base):
     watcher_opt_in: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
+    # The merge choice of the opt-in (GRPH-P115 D2): off by default, so a watcher-started
+    # drain opens pull requests and stops; on, it merges on sign-off as `--merge` does.
+    watcher_merge: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
     # Where the CURRENT interrogation starts in the transcript (GRPH-322). A rebaseline is
     # a new statement of intent and has to earn approval on its own answers; without this
     # the previous grill's answers grade it, and "we edited the spec to match what we

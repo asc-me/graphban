@@ -157,6 +157,7 @@ class ServerView:
                 "id": prd,
                 "status": got.get("status", ""),
                 "watcher_opt_in": bool(got.get("watcher_opt_in")),
+                "watcher_merge": bool(got.get("watcher_merge")),
                 "task_count": count,
             })
         return out
@@ -378,7 +379,8 @@ def wave_tag(event: str) -> str:
     return f"watch-{event}-"
 
 
-def child_argv(argv: list[str], prd: str, event: str = PRD_APPROVED) -> list[str]:
+def child_argv(argv: list[str], prd: str, event: str = PRD_APPROVED,
+               merge: bool = False) -> list[str]:
     """The watcher's own `until` argv with `--on` swapped for `--prd PRD`, and `--wave` set to
     this watcher's tag so the drain's seats are counted against its cap."""
     out: list[str] = []
@@ -390,16 +392,22 @@ def child_argv(argv: list[str], prd: str, event: str = PRD_APPROVED) -> list[str
             skip = True
         elif arg.startswith(("--on=", "--cap=", "--wave=")):
             continue
+        elif arg == "--merge":
+            # Merging is the PRD owner's choice, not the watcher installer's: a drain a
+            # watcher starts opens PRs and stops unless the PRD's opt-in says merge.
+            continue
         else:
             out.append(arg)
+    if merge:
+        out.append("--merge")
     return [*out, "--prd", prd, "--wave", f"{wave_tag(event)}{prd}"]
 
 
 def spawn_drain(argv: list[str], directory: Path, prd: str,
-                event: str = PRD_APPROVED) -> subprocess.Popen:
+                event: str = PRD_APPROVED, merge: bool = False) -> subprocess.Popen:
     directory.mkdir(parents=True, exist_ok=True)
     cmd = [sys.argv[0] if Path(sys.argv[0]).name.startswith("gbfleet") else "gbfleet",
-           "until", *child_argv(argv, prd, event)]
+           "until", *child_argv(argv, prd, event, merge)]
     proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL)
     (directory / f"{prd}.pid").write_text(str(proc.pid))
     return proc
@@ -515,7 +523,10 @@ def cycle(view: View, *, directory: Path, start: Callable[[str], object],
         if (stop := gate()):
             log(f"watcher: {pid} waiting: {stop}")
             break
-        start(pid)
+        if prd.get("watcher_merge"):
+            start(pid, merge=True)
+        else:
+            start(pid)
         log(f"watcher: {pid} started a PRD drain")
         started.append(pid)
         held = f"{pid}'s drain was started this cycle"

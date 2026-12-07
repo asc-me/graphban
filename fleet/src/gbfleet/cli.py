@@ -1089,7 +1089,8 @@ def _watch(args, api_key: str) -> int:
                 return 2
         start = lambda wait: watcher_mod.spawn_answer(template, directory, wait, command)  # noqa: E731
     else:
-        start = lambda prd: watcher_mod.spawn_drain(argv, directory, prd, args.on)  # noqa: E731
+        start = lambda prd, merge=False: watcher_mod.spawn_drain(  # noqa: E731
+            argv, directory, prd, args.on, merge)  # noqa: E731
     if args.on != watcher_mod.STUCK:
         view = watcher_mod.ServerView(client)
     try:

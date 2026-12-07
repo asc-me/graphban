@@ -1614,10 +1614,12 @@ class PrdOut(ORMModel):
     updated_at: datetime
     closed_at: datetime | None = None
     watcher_opt_in: bool = False
+    watcher_merge: bool = False
 
 
 class WatcherOptInIn(BaseModel):
     opt_in: bool
+    merge: bool | None = None
 
 
 class PrdSummary(ORMModel):
