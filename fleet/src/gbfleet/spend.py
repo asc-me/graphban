@@ -143,7 +143,13 @@ def assess(rows: list[dict], cap: int, *, now: datetime, skip: set[str] = frozen
         if running < cap:
             opens = at + WINDOW
             break
-    when = opens.isoformat(timespec="minutes") if opens else "unknown"
+    if opens:
+        # Rounded UP to the next minute: never a time earlier than the real one.
+        if opens.second or opens.microsecond:
+            opens = opens.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        when = opens.isoformat(timespec="minutes")
+    else:
+        when = "unknown"
     return {"blocked": (f"spend cap {cap} tokens per 24 hours reached ({used} spent). Not "
                         f"starting new work; running children finish. Room opens at {when}"),
             "key": f"cap:{cap}", "spent": used}

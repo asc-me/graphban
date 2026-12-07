@@ -154,3 +154,27 @@ def test_clear_spend_command_unblocks_the_named_watcher(tmp_path, monkeypatch, c
 def test_child_argv_drops_the_cap():
     out = watcher.child_argv(["--on", "prd-approved", "--cap", "5", "--repo", "/r"], "P")
     assert "--cap" not in out and "5" not in out
+
+
+def test_cap_notice_rounds_the_reopen_time_up_to_the_next_minute(tmp_path):
+    at = NOW - timedelta(hours=2, seconds=-30)  # drops out at 12:00:30 + 22h... non-minute
+    rows = [{"id": "a", "item_id": "GRPH-1", "tokens_in": 400, "tokens_out": 0,
+             "reported_at": (NOW - timedelta(hours=23, minutes=59, seconds=-30)).isoformat()}]
+    notes = []
+    _gate(rows, tmp_path, notes, cap=300)()
+    opens = NOW - timedelta(hours=23, minutes=59, seconds=-30) + timedelta(hours=24)
+    expect = opens.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    assert expect.isoformat(timespec="minutes") in notes[0]
+    del at
+
+
+def test_cap_notice_is_not_repeated_across_a_pause_but_is_after_a_start(tmp_path):
+    rows, notes = [_row("a", 1), _row("b", 2)], []
+    _gate(rows, tmp_path, notes)()
+    _gate(rows, tmp_path, notes)()  # a restart after a pause: a new gate, same marker
+    assert len(notes) == 1
+    rows[:] = [_row("a", 30)]
+    assert _gate(rows, tmp_path, notes)() == ""  # a start follows
+    rows[:] = [_row("a", 1), _row("b", 2)]
+    _gate(rows, tmp_path, notes)()
+    assert len(notes) == 2
