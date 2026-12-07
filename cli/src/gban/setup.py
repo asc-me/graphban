@@ -31,6 +31,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import plistlib
 import re
 import ipaddress
 import shutil
@@ -844,10 +845,17 @@ def env_key_lines(stored: str) -> list[dict]:
                   f"is {fingerprint(stored)}; `gban fleet` does not override a key you set")]
 
 
-def _installed_drains() -> list[str]:
-    """Names of drains installed here, from the unit files gbfleet writes (no gbfleet import)."""
+#: The record gbfleet writes into a unit that borrows another service's env file (GRPH-2293):
+#: a comment in systemd / schtasks units, an environment variable in a launchd plist. It names
+#: a SERVICE, never a key. Mirrored here because the CLI does not import gbfleet.
+_CREDENTIAL_COMMENT = "gbfleet-credential:"
+_CREDENTIAL_ENV = "GBFLEET_SERVICE_CREDENTIAL"
+
+
+def _installed_drains() -> dict[str, Path]:
+    """Drains installed here and their unit files, from what gbfleet writes (no gbfleet import)."""
     home = Path.home()
-    found: set[str] = set()
+    found: dict[str, Path] = {}
     patterns = [
         (home / "Library" / "LaunchAgents", "dev.graphban.fleet.", ".plist"),
         (home / ".config" / "systemd" / "user", "gbfleet-", ".service"),
@@ -859,8 +867,29 @@ def _installed_drains() -> list[str]:
         for path in directory.glob(f"{prefix}*{suffix}"):
             name = path.name[len(prefix):-len(suffix)]
             if name:
-                found.add(name)
-    return sorted(found)
+                found.setdefault(name, path)
+    return dict(sorted(found.items()))
+
+
+def _borrowed_credential(unit: Path) -> str:
+    """The service whose env file this unit loads (`--credential`), or "" when it owns its own.
+
+    Read from the unit on disk, as gbfleet's `borrowed_credential` does.
+    """
+    try:
+        raw = unit.read_bytes()
+        if unit.suffix == ".plist":
+            job = plistlib.loads(raw)
+            return str((job.get("EnvironmentVariables") or {}).get(_CREDENTIAL_ENV, "")).strip()
+        text = raw.decode("utf-16", "replace") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") \
+            else raw.decode("utf-8", "replace")
+        for line in text.splitlines():
+            if _CREDENTIAL_COMMENT in line:
+                words = line.split(_CREDENTIAL_COMMENT, 1)[1].split("-->")[0].split()
+                return words[0] if words else ""
+    except (OSError, ValueError):
+        return ""
+    return ""
 
 
 def _env_file_key(path: Path) -> str:
@@ -878,18 +907,26 @@ def _env_file_key(path: Path) -> str:
 def stale_drain_lines(stored: str) -> list[dict]:
     """D6: one UNKNOWN `stale drain` line per installed drain whose key differs, else one PASS.
 
-    A missing or unreadable `<name>.env` is stale too: a reload rewrites the file.
+    The key compared is the one in the env file the unit actually loads: a unit installed with
+    `--credential X` loads `X.env` and has no file of its own, and its reload is X's (a reload
+    of the borrower writes no key). A missing or unreadable env file is stale too: a reload
+    rewrites the file.
     """
     config_dir = Path.home() / ".config" / "gbfleet"
     out: list[dict] = []
-    for name in _installed_drains():
-        have = _env_file_key(config_dir / f"{name}.env")
+    for name, unit in _installed_drains().items():
+        lender = _borrowed_credential(unit)
+        if lender and (any(c in lender for c in "/\\") or lender.startswith(".")):
+            lender = ""  # not a service name gbfleet would have written; read the unit's own
+        owner = lender or name
+        have = _env_file_key(config_dir / f"{owner}.env")
         if have and have == stored:
             continue
+        via = f" (borrows {lender}.env)" if lender else ""
         out.append(_line("local", UNKNOWN, "stale drain",
-                         f"{name} runs on {fingerprint(have) if have else '(no key file)'}, "
+                         f"{name}{via} runs on {fingerprint(have) if have else '(no key file)'}, "
                          f"stored key is {fingerprint(stored)}; running drains keep their key "
-                         f"until reloaded: `gban fleet service install --name {name}`"))
+                         f"until reloaded: `gban fleet service install --name {owner}`"))
     if not out:
         out.append(_line("local", PASS, "stale drain", "no installed drain is on an old key"))
     return out
