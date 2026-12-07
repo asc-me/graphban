@@ -47,6 +47,11 @@ class FakeBox:
         self.failure = ""
         self.project_id = "P"
         self.posts: list[tuple] = []
+        self.inventory: list[dict] = []
+
+    def post_model_inventory(self, **payload):
+        self.inventory.append(payload)
+        return {"stored": True}
 
     def get_suite(self, project_id):
         return {"tasks": [{"id": "t1"}, {"id": "t2"}]}
@@ -132,6 +137,15 @@ def _no_template(monkeypatch):
     monkeypatch.setattr(run_mod, "template_suite", lambda: None)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_harness(monkeypatch):
+    """The tick asks each harness for its models (GRPH-2279); here no real binary is run."""
+    monkeypatch.setattr(request_mod, "default_listing", lambda harness: ("1.0", None))
+    # Nor through the plan-time model refusal (GRPH-2278), which asks a binary found on PATH.
+    import gbfleet.adapters as adapters_mod
+    monkeypatch.setattr(adapters_mod, "model_refusal", lambda harness, model: None)
+
+
 def _queued(**kw):
     return {"id": "R1", "status": "queued", "pairs": [], **kw}
 
@@ -160,6 +174,22 @@ def test_one_tick_runs_one_task_and_posts_its_outcome():
     assert ran == [("claude", "sonnet", "t1")]
     assert box.posts == [("anthropic", "sonnet", "t1", "check_green", "9.9")]
     assert box.status == "running"
+
+
+def test_the_drain_tick_posts_each_harness_listing_before_it_plans(monkeypatch):
+    """GRPH-2279: a bench request's first tick reports what the harness offers, then plans."""
+    monkeypatch.setattr(request_mod, "default_listing",
+                        lambda harness: ("2.1", frozenset({"sonnet"})))
+    box = FakeBox(_queued())
+    seen_pairs_at_post: list[int] = []
+    post = box.post_model_inventory
+    box.post_model_inventory = lambda **p: (seen_pairs_at_post.append(len(box.pairs)), post(**p))[1]
+    until._bench_request_tick(
+        box, agent_id="A", matrix=MATRIX, server="s", api_key="k", repo=None,
+        available=lambda h: None, run_pair=lambda *a, **k: ("check_green", "", ""))
+    assert [r["harness"] for r in box.inventory] == ["claude", "grok"]
+    assert box.inventory[0]["models"] == ["sonnet"] and box.inventory[0]["binary_version"] == "2.1"
+    assert seen_pairs_at_post == [0, 0]
 
 
 def test_a_request_is_worked_task_by_task_and_the_unavailable_pair_is_skipped():
