@@ -478,6 +478,10 @@ def test_real_path_outputs_match_the_pre_batching_snapshot(client, auth, db, see
     for part in ("caller_user", "minted_by", "route"):
         # Added after this snapshot; see _snapshot above.
         assert got[part].pop("routing_guidance").startswith("# gbfleet routing guidance")
+    # GRPH-2280 added `availability` to each tier map cell after this snapshot; it is read from
+    # the harness inventory, not the batched paths, and is covered in test_harness_models.py.
+    for cell in got["route"]["matrix"]["cells"]:
+        assert cell.pop("availability")["status"] in ("ok", "unavailable")
     got["minted_by"]["seats"] = _seat_rows(got["minted_by"]["seats"])
     got["route"]["seats"] = _seat_rows(got["route"]["seats"])
     got["route"]["credentials"] = sorted(

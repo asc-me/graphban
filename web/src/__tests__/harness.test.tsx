@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { HarnessView } from "@/features/harness/HarnessView";
 import { baselineText, suiteLabel } from "@/features/harness/PerformanceGrid";
 import { ProjectProvider } from "@/features/ProjectContext";
+import * as queries from "@/lib/queries";
 import type { HarnessCell, HarnessReport } from "@/lib/types";
 
 function cell(over: Partial<HarnessCell> = {}): HarnessCell {
@@ -635,6 +636,28 @@ describe("Harness page", () => {
     expect(screen.getByTestId("fleet-policy")).toBeInTheDocument();
     expect(screen.getByLabelText("Per-period token cap")).toBeInTheDocument();
     expect(screen.getByTestId("fleet-policy-period")).toBeInTheDocument();
+  });
+
+  it("GRPH-2280: shows a tier map row the harness no longer offers, with what it offers", async () => {
+    const cell = {
+      harness: "agy", tier: "cheap", models: ["gemini-3.8-flash-high"], packaged_model: "gemini-3.8-flash-high",
+      override: null, effective_model: "gemini-3.8-flash-high", measured: [], overridden: false, graded_model: null,
+      availability: { status: "unavailable", offered: ["gemini-4-hydrogen-high", "gemini-4-hydrogen-low"],
+        asked_at: "2026-12-07T10:00:00Z" },
+    };
+    const ok = { ...cell, harness: "claude", effective_model: "sonnet", availability: { status: "ok", offered: null, asked_at: null } };
+    const fallback = vi.mocked(queries.useFleet).getMockImplementation();
+    vi.mocked(queries.useFleet).mockReturnValue({
+      data: { profile: null, policy: null, matrix: { rows: [], cells: [cell, ok], overridden: false } },
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof queries.useFleet>);
+    show();
+    const section = await screen.findByTestId("harness-unavailable-rows");
+    expect(section).toHaveTextContent("agy/cheap names gemini-3.8-flash-high");
+    expect(section).toHaveTextContent("gemini-4-hydrogen-high, gemini-4-hydrogen-low");
+    expect(section).not.toHaveTextContent("claude/cheap");
+    expect(within(section).getAllByTestId("tier-map-unavailable")).toHaveLength(1);
+    if (fallback) vi.mocked(queries.useFleet).mockImplementation(fallback);
   });
 });
 
