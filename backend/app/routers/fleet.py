@@ -695,6 +695,91 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
             "pushed": len(out["push"]), "changed": out["changed"]}
 
 
+class UnstickIn(BaseModel):
+    """One act of a `--on stuck` watcher on one drain and stuck reason (GRPH-2286, P115 D1).
+
+    `state` reads what the server remembers for the pair; `mint` mints the one unstick seat
+    (refused 409 once an attempt is recorded); `alert` posts its Response Needed once;
+    `clear` takes the alert down when the reason is gone.
+    """
+
+    project_id: str
+    action: str
+    drain: str
+    reason: str
+    #: `mint`: the watcher's registered agent, recorded as the seat's minter.
+    agent_id: str | None = None
+    #: `alert`: the drain's PRD (key or id), when it has one, and what the person must do.
+    prd: str | None = None
+    text: str = ""
+
+
+UNSTICK_ACTIONS = ("state", "mint", "alert", "clear")
+
+
+@router.post("/unstick")
+def post_unstick(body: UnstickIn, db: Session = Depends(get_db),
+                 key: ApiKey = Depends(get_agent_key)):
+    """The server as a stuck watcher's memory: its seat and its alert per drain and reason.
+
+    Authenticated by the key, like `/drain-notices`. A project this key cannot write answers
+    404, the same as one that does not exist. Not an MCP tool, for the reason the drain notice
+    is not one: it is the supervisor's record, not an agent's act (PRD-22 §4).
+    """
+    from app.services import alerts as alerts_svc
+    from app.services import keys as keys_svc
+    from app.services import push as push_svc
+
+    if body.action not in UNSTICK_ACTIONS:
+        raise HTTPException(422, f"action is one of {', '.join(UNSTICK_ACTIONS)}")
+    if not body.drain.strip() or not body.reason.strip():
+        raise HTTPException(422, "drain and reason are required")
+    if body.project_id not in authz.key_writable_ids(db, key):
+        raise HTTPException(404, "no such project")
+    pid, drain, reason = body.project_id, body.drain.strip(), body.reason.strip()
+    wave = fleet_svc.unstick_wave(drain, reason)
+    if body.action == "state":
+        return fleet_svc.unstick_state(db, pid, drain, reason)
+    if body.action == "mint":
+        try:
+            minter = fleet_svc.minter_for(db, body.agent_id or "", key)
+        except fleet_svc.NotYourAgent as exc:
+            raise HTTPException(422, str(exc)) from exc
+        try:
+            row, code = fleet_svc.mint_enrolment_as(
+                db, minter_id=minter, project_id=pid, role="worker", api_key=key, wave=wave)
+        except fleet_svc.UnstickAttemptRecorded as exc:
+            return JSONResponse(status_code=409, content={
+                "detail": str(exc), **fleet_svc.unstick_state(db, pid, drain, reason)})
+        except authz.Forbidden as exc:
+            # The credential's role ceiling, the same rule that gates the MCP tools by role.
+            from app.errors import Refused
+
+            raise Refused(403, str(exc), rule_id="review.role_gated_tools",
+                          hint=getattr(exc, "hint", None)) from exc
+        return {"enrolment_code": code, "seat_id": row.id, "wave": wave,
+                "expires_at": row.expires_at.isoformat() if row.expires_at else None}
+    if body.action == "alert":
+        prd_id = None
+        if body.prd:
+            from app.models import Prd
+
+            prd_id = keys_svc.resolve_prd(db, body.prd) or body.prd
+            prd = db.get(Prd, prd_id)
+            prd_id = prd.id if prd is not None and prd.project_id == pid else None
+        text = body.text.strip() or f"{drain} is stuck ({reason})"
+        out = alerts_svc.post_stuck_alert(db, pid, wave, title=f"{drain} stuck: {reason}",
+                                          body=text, prd_id=prd_id)
+        try:
+            push_svc.send_for_alerts(db, out["push"])
+        except Exception:  # noqa: BLE001 — after the commit; a push never fails the alert
+            db.rollback()
+        return {"drain": drain, "reason": reason, "posted": out["posted"],
+                "alerts": len(out["alerts"]), "alert_open": bool(out["alerts"])}
+    return {"drain": drain, "reason": reason,
+            "cleared": alerts_svc.clear_stuck_alert(db, pid, wave)}
+
+
 class ModelInventoryIn(BaseModel):
     """One harness's model listing on one machine (GRPH-2279).
 

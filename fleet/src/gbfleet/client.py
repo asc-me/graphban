@@ -79,6 +79,9 @@ OBSERVATIONS_PATH = "/api/fleet/observations"
 #: `changed` false for a post identical to it.
 DRAIN_NOTICES_PATH = "/api/fleet/drain-notices"
 MODEL_INVENTORY_PATH = "/api/fleet/model-inventory"
+#: A `--on stuck` watcher's record per drain and stuck reason (GRPH-2286): the one unstick
+#: seat and the one Response Needed, kept on the server so the watcher keeps no memory.
+UNSTICK_PATH = "/api/fleet/unstick"
 TIER_MAP_PATH = "/api/fleet/tier-map"
 # GRPH-1346: the start-up probe of that route. It must be a body the route VALIDATES, or
 # FastAPI answers 422 before `record_observation` reaches its credential check and the probe
@@ -90,7 +93,7 @@ OBSERVATION_PROBE = {"item_id": OBSERVATION_PROBE_ITEM, "kind": "cut_from"}
 BENCH_REQUESTS_PATH = "/api/bench/requests"
 ALLOWED_PATHS: frozenset[str] = frozenset(
     {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, MODEL_INVENTORY_PATH,
-     SUITE_ADOPT_PATH,
+     UNSTICK_PATH, SUITE_ADOPT_PATH,
      BENCH_RUNS_PATH, BENCH_RESULTS_PATH, BENCH_SEAT_PATH,
      BENCH_REQUESTS_PATH + "/claim", BENCH_REQUESTS_PATH + "/claim-task"})
 
@@ -497,6 +500,14 @@ class Graphban:
         got = self._post(DRAIN_NOTICES_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{DRAIN_NOTICES_PATH}: empty reply")
+        return got
+
+    def post_unstick(self, *, timeout: float = 10.0, **payload: Any) -> dict:
+        """One stuck-watcher act on a drain and reason (GRPH-2286): `state`, `mint`, `alert`
+        or `clear`. Raises ObservationRefused when it did not land (409 on a second mint)."""
+        got = self._post(UNSTICK_PATH, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{UNSTICK_PATH}: empty reply")
         return got
 
     def post_model_inventory(self, *, timeout: float = 10.0, **payload: Any) -> dict:
