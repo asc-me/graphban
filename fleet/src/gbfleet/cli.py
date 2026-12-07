@@ -415,7 +415,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--on", default=None, choices=watcher_mod.EVENTS,
         help="run as a standing watcher for one event instead of one drain: each cycle reads "
              "the server and starts `until --prd` for each approved, opted-in PRD with tasks "
-             "and no drain running (GRPH-P115 D1)")
+             "and no drain running; review-ready starts a review-only child for a review item nothing "
+             "else owns (GRPH-P115 D1)")
     until.add_argument("--repo", default=".", help="repository to supervise (default: cwd)")
     until.add_argument("--server", required=True, help="Graphban base URL")
     until.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718)")
@@ -1010,6 +1011,8 @@ def _watch(args, api_key: str) -> int:
     watcher's cgroup. `watcher.watch` holds the process until they finish.
     """
     directory = watcher_mod.state_dir(args.on)
+    if args.on == watcher_mod.REVIEW_READY:
+        return _watch_reviews(args, api_key, directory)
     client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
                       project_id=args.project)
     argv = list(args._argv)
@@ -1020,6 +1023,39 @@ def _watch(args, api_key: str) -> int:
             watcher_mod.ServerView(client), directory=directory, every=every,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory),
             start=lambda prd: watcher_mod.spawn_drain(argv, directory, prd))
+    except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
+        print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        client.close()
+    return 0
+
+
+def _watch_reviews(args, api_key: str, directory) -> int:
+    """`--on review-ready`: one review-only seat and one `gbfleet up` child per review item."""
+    client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
+                      project_id=args.project)
+    vendor, _, model = args.adapter.partition(":")
+    raw = (os.environ.get(service_mod.SERVICE_EVERY_ENV) or "").strip()
+    every = int(raw) if raw.isdigit() and int(raw) > 0 else service_mod.RESTART_SEC
+    up_args = ["--repo", args.repo, "--server", args.server, "--adapter", args.adapter]
+    if args.project:
+        up_args += ["--project", args.project]
+
+    def mint(row: dict) -> str:
+        got = client.call("mint_enrolment", agent_id=f"watcher-{args.on}", role="worker",
+                          review_only=True, wave=f"review-{row['id']}")
+        code = got.get("enrolment_code")
+        if not code:
+            raise ToolFailed("mint_enrolment", "error", "no enrolment_code returned")
+        return str(code)
+
+    try:
+        watcher_mod.watch_reviews(
+            watcher_mod.ReviewServerView(client), adapter=vendor, model=model,
+            directory=directory, every=every, mint=mint,
+            busy=lambda: watcher_mod.clone_busy(args.repo, directory),
+            start=lambda item, code: watcher_mod.spawn_reviewer(up_args, directory, item, code))
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1

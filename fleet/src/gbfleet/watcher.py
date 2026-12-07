@@ -34,10 +34,12 @@ from .lock import RepoLocked, probe
 from .service import CONFIG_DIR
 
 PRD_APPROVED = "prd-approved"
-EVENTS = (PRD_APPROVED,)
+REVIEW_READY = "review-ready"
+EVENTS = (PRD_APPROVED, REVIEW_READY)
 
 #: The reads a watcher makes, and nothing else.
-WATCHER_TOOLS: frozenset[str] = frozenset({"search_items", "get_prd"})
+WATCHER_TOOLS: frozenset[str] = frozenset(
+    {"search_items", "get_prd", "fleet_status", "mint_enrolment"})
 
 _OPEN = ("backlog", "next", "in_progress", "review", "blocked")
 
@@ -197,6 +199,128 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
         cycle(view, directory=directory, busy=busy, log=log,
               start=lambda prd: children.append(start(prd)))
         children = [c for c in children if c.poll() is None]  # poll() reaps a finished child
+        if not children:
+            return
+        sleep(every)
+
+
+# ---- --on review-ready (GRPH-P115 D1) -----------------------------------------------------------
+
+class ReviewView(Protocol):
+    def reviews(self) -> list[dict]:
+        """Items in review: id, prd_id, line_id, review_claimed_by, review_claim_lapse,
+        built_by, builder_adapter, builder_model, in_review_since."""
+
+    def drain_scopes(self) -> set[str]:
+        """The PRD and line ids a live drain is working right now."""
+
+
+class ReviewServerView:
+    """Review rows and live drains, read through the watcher's own credential."""
+
+    def __init__(self, client: Graphban) -> None:
+        self.client = client
+
+    def reviews(self) -> list[dict]:
+        got = self.client.call("search_items", status="review", fields="full", limit=10_000)
+        out = []
+        for row in got.get("results") or []:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            attempts = row.get("attempts") or []
+            last = attempts[0] if attempts and isinstance(attempts[0], dict) else {}
+            out.append({
+                **row,
+                "builder_adapter": row.get("builder_adapter") or last.get("declared_vendor", ""),
+                "builder_model": row.get("builder_model") or last.get("declared_model", ""),
+            })
+        return out
+
+    def drain_scopes(self) -> set[str]:
+        got = self.client.call("fleet_status", view="live")
+        scopes: set[str] = set()
+        for agent in got.get("agents") or []:
+            caps = agent.get("capabilities") if isinstance(agent, dict) else None
+            drain = (caps or {}).get("drain") if isinstance(caps, dict) else None
+            if isinstance(drain, dict):
+                scopes.update(str(drain[k]) for k in ("prd", "line") if drain.get(k))
+        return scopes
+
+
+def _held(row: dict) -> bool:
+    return bool(row.get("review_claimed_by")) and not row.get("review_claim_lapse")
+
+
+def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: Path,
+                 mint: Callable[[dict], str], start: Callable[[str, str], object],
+                 log: Callable[[str], None] = print,
+                 busy: Callable[[], str | None] = lambda: None) -> list[str]:
+    """One poll. Mints one review-only seat and starts one child for the longest-waiting
+    review item nothing else owns; returns the item ids started."""
+    scopes = view.drain_scopes()
+    candidates = []
+    for row in view.reviews():
+        iid = row["id"]
+        if _held(row):
+            log(f"watcher: {iid} skipped: a reviewer holds it")
+        elif drain_running(directory, f"review-{iid}"):
+            log(f"watcher: {iid} skipped: this watcher's reviewer is already running")
+        elif row.get("prd_id") in scopes:
+            log(f"watcher: {iid} skipped: PRD {row['prd_id']} has a live drain, which starts "
+                "its own reviewers")
+        elif row.get("line_id") and row["line_id"] in scopes:
+            log(f"watcher: {iid} skipped: line {row['line_id']} has a live drain")
+        elif (row.get("builder_adapter") == adapter
+              and (row.get("builder_model") or "") == (model or "")):
+            log(f"watcher: {iid} skipped: built by {adapter}:{model or '-'}, "
+                "this watcher's own adapter and model")
+        else:
+            candidates.append(row)
+    if not candidates:
+        return []
+    candidates.sort(key=lambda r: (r.get("in_review_since") or r.get("updated_at") or 0,
+                                   r["id"]))
+    held = busy()
+    if held:
+        log(f"watcher: {candidates[0]['id']} waiting: one until per clone, and {held}")
+        return []
+    row = candidates[0]
+    code = mint(row)
+    start(row["id"], code)
+    log(f"watcher: {row['id']} started a review-only child")
+    return [row["id"]]
+
+
+def spawn_reviewer(args_: list[str], directory: Path, item: str, code: str) -> subprocess.Popen:
+    """`gbfleet up` with the minted seat in a 0600 file (a code is a credential, never argv)."""
+    import os
+    directory.mkdir(parents=True, exist_ok=True)
+    seats = directory / f"review-{item}.seats"
+    fd = os.open(seats, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(code + "\n")
+    cmd = [sys.argv[0] if Path(sys.argv[0]).name.startswith("gbfleet") else "gbfleet",
+           "up", *args_, "--seats-file", str(seats), "--wave", f"review-{item}",
+           "--max-workers", "1"]
+    proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL)
+    (directory / f"review-{item}.pid").write_text(str(proc.pid))
+    return proc
+
+
+def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory: Path,
+                  mint: Callable[[dict], str],
+                  start: Callable[[str, str], subprocess.Popen], every: int,
+                  busy: Callable[[], str | None] = lambda: None,
+                  log: Callable[[str], None] = print,
+                  sleep: Callable[[float], None] | None = None) -> None:
+    """As `watch`: stay alive while a reviewer this process started runs."""
+    sleep = sleep or time.sleep
+    children: list[subprocess.Popen] = []
+    while True:
+        review_cycle(view, adapter=adapter, model=model, directory=directory, mint=mint,
+                     busy=busy, log=log,
+                     start=lambda item, code: children.append(start(item, code)))
+        children = [c for c in children if c.poll() is None]
         if not children:
             return
         sleep(every)
