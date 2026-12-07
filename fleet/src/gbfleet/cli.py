@@ -1046,8 +1046,21 @@ def _watch(args, api_key: str) -> int:
             **({"project_id": args.project} if args.project else {})),
         notice=lambda text: (print(f"watcher: {text}"), hook and hook(
             {"event": "watcher_spend_cap", "watcher": args.on, "message": text}))[0])
+    def paused() -> bool:
+        return tag in gate_client.get_paused_watchers()
+
+    def notify(kind: str, subject: str) -> None:
+        # One visible notice per start and per finish (GRPH-2292). Best-effort: a notice that
+        # does not land is logged, never a reason to stop the watcher.
+        try:
+            gate_client.post_drain_notice(
+                outcome=f"watcher_{kind}", watcher=tag, condition=subject, text="",
+                **({"project_id": args.project} if args.project else {}))
+        except Exception as exc:  # noqa: BLE001
+            print(f"watcher: the {kind} notice for {subject} did not land: {exc}")
+
     if args.on == watcher_mod.REVIEW_READY:
-        return _watch_reviews(args, api_key, directory, gate)
+        return _watch_reviews(args, api_key, directory, gate, paused, notify)
     client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
                       project_id=args.project)
     argv = list(args._argv)
@@ -1096,7 +1109,7 @@ def _watch(args, api_key: str) -> int:
         watcher_mod.watch(
             view, directory=directory, every=every,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), event=args.on,
-            start=start, gate=gate)
+            start=start, gate=gate, paused=paused, notify=notify)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository,
             ObservationRefused) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
@@ -1106,7 +1119,8 @@ def _watch(args, api_key: str) -> int:
     return 0
 
 
-def _watch_reviews(args, api_key: str, directory, gate) -> int:
+def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
+                   notify=lambda kind, subject: None) -> int:
     """`--on review-ready`: one review-only seat and one `gbfleet up` child per review item."""
     client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
                       project_id=args.project)
@@ -1131,7 +1145,8 @@ def _watch_reviews(args, api_key: str, directory, gate) -> int:
             watcher_mod.ReviewServerView(client), adapter=vendor, model=model,
             directory=directory, every=every, mint=mint,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), gate=gate,
-            start=lambda item, code: watcher_mod.spawn_reviewer(up_args, directory, item, code))
+            start=lambda item, code: watcher_mod.spawn_reviewer(up_args, directory, item, code),
+            paused=paused, notify=notify)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1

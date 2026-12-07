@@ -144,7 +144,7 @@ def _payload(db: Session, alert: Alert) -> str:
         first = (alert.body or "").strip().splitlines()[0] if (alert.body or "").strip() else ""
         return json.dumps({"title": alert.title, "body": first, "project": alert.project_id,
                            "url": _prd_url(db, alert.project_id, alert.prd_id), "alert": alert.id})
-    if alert.kind == "watcher_cap":  # GRPH-2289: a watcher's spend cap names no wait or PRD
+    if alert.kind in ("watcher_cap", "watcher_notice"):  # GRPH-2289: a watcher's spend cap names no wait or PRD
         first = (alert.body or "").strip().splitlines()[0] if (alert.body or "").strip() else ""
         return json.dumps({"title": alert.title, "body": first, "project": alert.project_id,
                            "url": "/fleet", "alert": alert.id})

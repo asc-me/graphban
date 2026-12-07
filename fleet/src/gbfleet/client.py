@@ -369,6 +369,28 @@ class Graphban:
             raise ObservationRefused(f"{path}: reply was not an object")
         return parsed
 
+    def get_paused_watchers(self, *, timeout: float = 10.0) -> list[str]:
+        """The wave tags of watchers a person has paused (GRPH-2292). A GET of one fixed path.
+        Raises ObservationRefused on any failure."""
+        path = "/api/fleet/watchers/paused"
+        params = {"project_id": self.project_id} if self.project_id else None
+        try:
+            reply = self._client().get(self.base_url.rstrip("/") + path, params=params,
+                                       timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{path}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(f"{path}: HTTP {reply.status_code}: {reply.text[:300]}",
+                                     status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{path}: reply was not JSON")
+        got = parsed.get("paused") if isinstance(parsed, dict) else None
+        if not isinstance(got, list):
+            raise ObservationRefused(f"{path}: reply carried no paused list")
+        return [str(x) for x in got]
+
     def get_suite(self, project_id: str, *, timeout: float = 20.0) -> dict:
         """The project's repo suite: `{version, tasks}`. A read of one fixed path."""
         url = self.base_url.rstrip("/") + SUITE_PATH

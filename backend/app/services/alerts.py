@@ -226,6 +226,66 @@ def latest_cap_notice(db: Session, project_ids, key_id: str, watcher: str) -> di
     return None
 
 
+#: A standing watcher's visibility notice (GRPH-2292, P115 D3): one when it starts work and one
+#: when that work ends idle or stuck. Unlike the cap notice, nothing reads these back: each
+#: post is one notice. `item_id` carries `watcher:<key id>:<wave tag>:<event>:<subject>`.
+WATCHER_KIND = "watcher_notice"
+WATCHER_EVENTS = ("started", "idle", "stuck")
+#: A person's pause of a watcher (GRPH-2292). A live row is a paused watcher; resuming clears
+#: it. Never listed in the bell: it is state, not a notice.
+PAUSE_KIND = "watcher_pause"
+
+
+def post_watcher_notice(db: Session, project_id: str, key_id: str, watcher: str, event: str,
+                        subject: str, *, title: str, body: str) -> dict:
+    """Post one watcher start/idle/stuck notice to everyone on the project. Commits."""
+    from app.services.question_recipients import question_recipients
+
+    now = utcnow()
+    users = question_recipients(db, SimpleNamespace(project_id=project_id, prd_id=None))["users"]
+    ids = []
+    for uid in dict.fromkeys(users):
+        row = Alert(id="al_" + uuid.uuid4().hex[:12], user_id=uid, project_id=project_id,
+                    kind=WATCHER_KIND, item_id=f"watcher:{key_id}:{watcher}:{event}:{subject}",
+                    prd_id=None, title=title, body=body, created_at=now, pushed_at=now)
+        db.add(row)
+        ids.append(row.id)
+    db.commit()
+    return {"alerts": ids, "push": list(ids)}
+
+
+def _pause_item(watcher: str) -> str:
+    return f"watcher-pause:{watcher}"
+
+
+def set_watcher_pause(db: Session, project_id: str, user_id: str, watcher: str,
+                      paused: bool) -> bool:
+    """Pause or resume a watcher (by wave tag) in a project. Idempotent. Commits."""
+    item = _pause_item(watcher)
+    live = list(db.scalars(select(Alert).where(
+        Alert.project_id == project_id, Alert.kind == PAUSE_KIND, Alert.item_id == item,
+        Alert.cleared_at.is_(None))))
+    if paused and not live:
+        now = utcnow()
+        db.add(Alert(id="al_" + uuid.uuid4().hex[:12], user_id=user_id, project_id=project_id,
+                     kind=PAUSE_KIND, item_id=item, prd_id=None, title=f"watcher {watcher} paused",
+                     body="", created_at=now, read_at=now))
+    elif not paused:
+        now = utcnow()
+        for row in live:
+            row.cleared_at = now
+    db.commit()
+    return paused
+
+
+def paused_watchers(db: Session, project_ids) -> list[str]:
+    """The watcher tags with a live pause in any of these projects."""
+    prefix = _pause_item("")
+    return sorted({r.item_id[len(prefix):] for r in db.scalars(select(Alert).where(
+        Alert.project_id.in_(list(project_ids)), Alert.kind == PAUSE_KIND,
+        Alert.cleared_at.is_(None)))})
+
+
 #: Tags that make an item never a build item — fleet's `drain_outcome._build_open` rule.
 NOT_BUILD_TAGS = frozenset({"walk", "planner-only"})
 
@@ -330,7 +390,7 @@ def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dic
     """One alert as the bell renders it. `lookup` carries a list's shared reads; without it
     this row's own are made here."""
     seen = lookup if lookup is not None else _Lookup(db, [row])
-    if row.kind == CAP_KIND:  # a watcher's cap notice (GRPH-2289): no wait, no PRD
+    if row.kind in (CAP_KIND, WATCHER_KIND):  # a watcher's cap/visibility notice (GRPH-2289): no wait, no PRD
         project = seen.projects.get(row.project_id)
         return {
             "id": row.id, "kind": row.kind, "project": row.project_id,
@@ -406,7 +466,7 @@ def list_for_user(db: Session, user_id: str) -> dict:
         select(OrgMembership.org_id).where(OrgMembership.user_id == user_id,
                                            OrgMembership.role == "owner")))
     rows = db.scalars(select(Alert).where(
-        Alert.user_id == user_id, Alert.cleared_at.is_(None),
+        Alert.user_id == user_id, Alert.cleared_at.is_(None), Alert.kind != PAUSE_KIND,
         or_(Alert.project_id.in_(readable),
             and_(Alert.kind == "link_stale", Alert.project_id.in_(owned_org_projects))))
                       .order_by(Alert.created_at.desc(), Alert.id.desc())).all()
