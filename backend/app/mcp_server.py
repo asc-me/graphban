@@ -2470,9 +2470,10 @@ _FLEET_ONLY_ARGS = {
     # GRPH-1775. The proposer is stamped from it; same reason as create_item's.
     "propose_rule": {"agent_id": {"type": "string"}},
     "fleet_status": {"view": {
-        "type": "string", "enum": ["lean", "live", "full"],
+        "type": "string", "enum": ["lean", "live", "full", "roster"],
         "description": "lean (default) drops display-only fields; live drops offline agents "
-                       "too; full is every field.",
+                       "too; full is every field; roster is lean without the measured "
+                       "matrix.",
     }},
 }
 
@@ -4317,8 +4318,12 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 minted_by = fleet_svc.minter_for(db, args["agent_id"], key)
             except fleet_svc.NotYourAgent as e:
                 raise errors.Validation(str(e))
-        got = fleet_svc.fleet_status(db, pid, minted_by=minted_by, caller_user_id=key.user_id)
-        return fleet_svc.roster_view(got, args.get("view") or "lean")
+        view = args.get("view") or "lean"
+        # GRPH-2301: `roster` never builds the measured matrix — the drain's worker-sizing
+        # poll reads the roster only, and that matrix was 371KB of a 382KB reply.
+        got = fleet_svc.fleet_status(db, pid, minted_by=minted_by, caller_user_id=key.user_id,
+                                     roster_only=view == "roster")
+        return fleet_svc.roster_view(got, view)
     if name == "bench":
         try:
             if args.get("action") == "open_run":
