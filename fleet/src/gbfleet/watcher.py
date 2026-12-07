@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 from typing import Callable, Protocol
 
-from .client import Graphban, ToolFailed
+from .client import Graphban, ProtocolError, ToolFailed
 from .hostos import pid_is_alive, pid_is_zombie
 from .lock import RepoLocked, probe
 from .service import CONFIG_DIR
@@ -152,7 +152,11 @@ class ServerView:
         for prd, count in sorted(counts.items()):
             try:
                 got = self.client.call("get_prd", prd_id=prd)
-            except ToolFailed:
+            except (ToolFailed, ProtocolError) as exc:
+                # A refusal (a PRD outside the project: ToolFailed; a key revoked mid-cycle: the
+                # server's 401, a ProtocolError) is never silent: the cycle posts a notice naming
+                # the PRD and the server's words, and asks again next time.
+                out.append({"id": prd, "refused": str(exc)})
                 continue
             out.append({
                 "id": prd,
@@ -514,16 +518,51 @@ def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], objec
     return started
 
 
+#: The PRD a refusal names when the server refused the listing itself, before any PRD was read.
+ALL_PRDS = "*"
+
+
+def refuse(prd: str, reason: str, notify: Callable[[str, str], None] | None,
+           log: Callable[[str], None] = print) -> None:
+    """The server refused this PRD: log it, post one notice naming the PRD and the refusal, and
+    skip it. Nothing is remembered; the next cycle reads the PRD again, and the server keeps one
+    live notice per PRD, so an unchanged refusal is not a second alert.
+
+    A notice the server refuses too (a revoked key cannot post one either) leaves the log line
+    and the box's `--on-notify` hook as the only places the refusal shows; it never stops the
+    cycle."""
+    label = "the PRD listing" if prd == ALL_PRDS else prd
+    log(f"watcher: {label} refused by the server: {reason}")
+    if notify is None:
+        return
+    try:
+        notify(prd, reason)
+    except Exception as exc:  # noqa: BLE001 - a notice that cannot land must not stop the cycle
+        log(f"watcher: {label} refusal notice not posted: {exc}")
+
+
 def cycle(view: View, *, directory: Path, start: Callable[[str], object],
           log: Callable[[str], None] = print,
           busy: Callable[[], str | None] = lambda: None,
+          notify: Callable[[str, str], None] | None = None,
           gate: Callable[[], str] = lambda: "") -> list[str]:
     """One poll. Starts at most one drain (one `until` per clone); returns the PRDs started."""
     started: list[str] = []
     held: str | None = None
     checked = False
-    for prd in view.prds():
+    try:
+        prds = view.prds()
+    except (ToolFailed, ProtocolError) as exc:
+        # A revoked key fails the listing itself (`search_items` answers 401) before any PRD is
+        # named. That is a refusal too: say so, start nothing, and read again next cycle rather
+        # than exit the watcher (GRPH-2290).
+        refuse(ALL_PRDS, str(exc), notify, log)
+        return started
+    for prd in prds:
         pid = prd["id"]
+        if prd.get("refused"):
+            refuse(pid, str(prd["refused"]), notify, log)
+            continue
         if prd.get("status") != "approved":
             log(f"watcher: {pid} skipped: status is {prd.get('status')!r}, not approved")
             continue
@@ -558,7 +597,9 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
           every: int, busy: Callable[[], str | None] = lambda: None,
           log: Callable[[str], None] = print,
           sleep: Callable[[float], None] | None = None,
-          event: str = PRD_APPROVED, gate: Callable[[], str] = lambda: "") -> None:
+          event: str = PRD_APPROVED,
+          notify: Callable[[str, str], None] | None = None,
+          gate: Callable[[], str] = lambda: "") -> None:
     """Cycle until no drain this process started is still running, then return.
 
     Returning while a child runs would let the service manager kill it with the watcher's
@@ -575,7 +616,7 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
             cycle_waits(view, directory=directory, log=log, gate=gate,
                         start=lambda wait: children.append(start(wait)))
         else:
-            cycle(view, directory=directory, busy=busy, log=log, gate=gate,
+            cycle(view, directory=directory, busy=busy, log=log, notify=notify, gate=gate,
                   start=lambda prd: children.append(start(prd)))
         children = [c for c in children if c.poll() is None]  # poll() reaps a finished child
         if not children:

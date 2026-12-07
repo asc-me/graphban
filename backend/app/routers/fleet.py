@@ -698,9 +698,11 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
 
     if body.outcome == CAP_OUTCOME:
         return _post_cap_notice(body, db, key)
+    if body.outcome == REFUSED_OUTCOME:
+        return _post_refused_notice(body, db, key)
     if body.outcome not in alerts_svc.DRAIN_OUTCOMES:
-        raise HTTPException(
-            422, f"outcome is one of {', '.join((*alerts_svc.DRAIN_OUTCOMES, CAP_OUTCOME))}")
+        raise HTTPException(422, "outcome is one of " + ", ".join(
+            (*alerts_svc.DRAIN_OUTCOMES, CAP_OUTCOME, REFUSED_OUTCOME)))
     if not (body.prd or "").strip():
         raise HTTPException(422, "prd names the drained PRD")
     writable = authz.key_writable_ids(db, key)
@@ -758,6 +760,35 @@ def _post_cap_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
         db.rollback()
     return {"outcome": CAP_OUTCOME, "watcher": watcher, "condition": condition,
             "alerts": len(out["alerts"]), "pushed": len(out["push"]), "changed": True}
+
+
+#: A standing watcher's refused start (GRPH-2290, P115 D2): the server refused a PRD (or the
+#: PRD listing) the watcher tried to read. Watcher-scoped and posted to the watcher's own
+#: project, because a PRD outside the project resolves in no project the key can write.
+REFUSED_OUTCOME = "refused"
+
+
+def _post_refused_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
+    from app.services import alerts as alerts_svc
+    from app.services import push as push_svc
+
+    watcher = (body.watcher or "").strip()
+    text = body.text.strip()
+    if not watcher or not text:
+        raise HTTPException(422, "a refused notice names its watcher and text")
+    pid = _watcher_project(db, key, body.project_id)
+    prd = (body.prd or "").strip()
+    title = (f"watcher {watcher.rstrip('-')} refused on {prd}" if prd
+             else f"watcher {watcher.rstrip('-')} could not list PRDs")
+    out = alerts_svc.post_refused_notice(db, pid, key.id, watcher, prd, title=title[:200],
+                                         body=text)
+    try:  # after the commit; best-effort, so a push failure never fails the notice
+        push_svc.send_for_alerts(db, out["push"])
+    except Exception:  # noqa: BLE001
+        db.rollback()
+    return {"outcome": REFUSED_OUTCOME, "watcher": watcher, "prd": prd or None,
+            "alerts": len(out["alerts"]), "pushed": len(out["push"]),
+            "changed": out["changed"]}
 
 
 @router.get("/drain-notices/latest")
