@@ -394,7 +394,7 @@ def child_argv(argv: list[str], prd: str, event: str = PRD_APPROVED,
             continue
         elif arg == "--merge":
             # Merging is the PRD owner's choice, not the watcher installer's: a drain a
-            # watcher starts opens pull requests and stops unless the PRD's opt-in says merge.
+            # watcher starts opens PRs and stops unless the PRD's opt-in says merge.
             continue
         else:
             out.append(arg)
