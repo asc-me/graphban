@@ -38,7 +38,7 @@ def test_start_and_idle_finish_each_notify_once(tmp_path):
         return Child(0)
 
     watcher.watch(FakeView(PRD), directory=tmp_path, start=start, every=1, sleep=lambda s: None,
-                  log=lambda m: None, notify=lambda kind, subject: seen.append((kind, subject)))
+                  log=lambda m: None, announce=lambda kind, subject: seen.append((kind, subject)))
     assert seen == [("started", "GRPH-P1"), ("idle", "GRPH-P1")]
 
 
@@ -46,7 +46,7 @@ def test_a_failed_drain_notifies_stuck(tmp_path):
     seen = []
     watcher.watch(FakeView(PRD), directory=tmp_path, start=lambda prd: Child(3), every=1,
                   sleep=lambda s: None, log=lambda m: None,
-                  notify=lambda kind, subject: seen.append((kind, subject)))
+                  announce=lambda kind, subject: seen.append((kind, subject)))
     assert seen == [("started", "GRPH-P1"), ("stuck", "GRPH-P1")]
 
 
@@ -54,7 +54,7 @@ def test_paused_watcher_starts_nothing_and_logs_it(tmp_path):
     started, logs, seen = [], [], []
     watcher.watch(FakeView(PRD), directory=tmp_path, start=lambda prd: started.append(prd),
                   every=1, sleep=lambda s: None, log=logs.append, paused=lambda: True,
-                  notify=lambda kind, subject: seen.append(kind))
+                  announce=lambda kind, subject: seen.append(kind))
     assert started == [] and seen == []
     assert any("paused" in line for line in logs)
 

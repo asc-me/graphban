@@ -1025,6 +1025,35 @@ def _acknowledge_reach(text: str | None) -> set[str] | None:
     return ids
 
 
+def _refusal_notice(client, args, tag: str, hook):
+    """How a watcher says the server refused a start (GRPH-2290, P115 D2).
+
+    A watcher-scoped `refused` drain notice, posted to the watcher's own project rather than the
+    PRD's: a PRD outside the project resolves in no project this key can write, so a notice
+    keyed on the PRD would 404 and alert no one. The server keeps one live notice per watcher
+    and PRD, so a refusal repeated every cycle is one alert. When the server refuses the notice
+    as well (a revoked key cannot post either), the box's `--on-notify` hook is told instead, and
+    the error is raised so the cycle logs that the notice did not land.
+    """
+    def notify(prd: str, why: str) -> None:
+        whole = prd == watcher_mod.ALL_PRDS
+        text = (f"watcher {tag.rstrip('-')} could not list PRDs: {why}" if whole
+                else f"watcher {tag.rstrip('-')} could not start {prd}: {why}")[:400]
+        try:
+            client.post_drain_notice(
+                outcome="refused", watcher=tag, prd=None if whole else prd, text=text,
+                **({"project_id": args.project} if args.project else {}))
+        except Exception:
+            if hook:
+                try:
+                    hook({"event": "watcher_refused", "watcher": args.on,
+                          "prd": None if whole else prd, "message": text})
+                except Exception as exc:  # noqa: BLE001 - the server's refusal is the one to log
+                    print(f"watcher: --on-notify failed: {exc}", file=sys.stderr)
+            raise
+    return notify
+
+
 def _watch(args, api_key: str) -> int:
     """A standing watcher (GRPH-P115 D1): cycle until no drain it started is still running.
 
@@ -1049,7 +1078,7 @@ def _watch(args, api_key: str) -> int:
     def paused() -> bool:
         return tag in gate_client.get_paused_watchers()
 
-    def notify(kind: str, subject: str) -> None:
+    def announce(kind: str, subject: str) -> None:
         # One visible notice per start and per finish (GRPH-2292). Best-effort: a notice that
         # does not land is logged, never a reason to stop the watcher.
         try:
@@ -1060,7 +1089,7 @@ def _watch(args, api_key: str) -> int:
             print(f"watcher: the {kind} notice for {subject} did not land: {exc}")
 
     if args.on == watcher_mod.REVIEW_READY:
-        return _watch_reviews(args, api_key, directory, gate, paused, notify)
+        return _watch_reviews(args, api_key, directory, gate, paused, announce)
     client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
                       project_id=args.project)
     argv = list(args._argv)
@@ -1109,7 +1138,8 @@ def _watch(args, api_key: str) -> int:
         watcher_mod.watch(
             view, directory=directory, every=every,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), event=args.on,
-            start=start, gate=gate, paused=paused, notify=notify)
+            start=start, gate=gate, notify=_refusal_notice(client, args, tag, hook),
+            paused=paused, announce=announce)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository,
             ObservationRefused) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
@@ -1120,7 +1150,7 @@ def _watch(args, api_key: str) -> int:
 
 
 def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
-                   notify=lambda kind, subject: None) -> int:
+                   announce=lambda kind, subject: None) -> int:
     """`--on review-ready`: one review-only seat and one `gbfleet up` child per review item."""
     client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
                       project_id=args.project)
@@ -1146,7 +1176,7 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
             directory=directory, every=every, mint=mint,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), gate=gate,
             start=lambda item, code: watcher_mod.spawn_reviewer(up_args, directory, item, code),
-            paused=paused, notify=notify)
+            paused=paused, announce=announce)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1

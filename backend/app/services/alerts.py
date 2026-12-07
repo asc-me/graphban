@@ -214,6 +214,47 @@ def post_cap_notice(db: Session, project_id: str, key_id: str, watcher: str, con
     return {"alerts": ids, "push": list(ids)}
 
 
+#: A standing watcher's refused start (GRPH-2290, P115 D2). `item_id` carries
+#: `watcher:<key id>:<wave tag>:refused:<prd or *>`; `prd_id` is NULL because the refused PRD
+#: may not resolve in this project at all.
+REFUSED_KIND = "watcher_refused"
+
+#: Watcher-scoped notices: no wait, no PRD row, rendered and pushed alike. `watcher_notice` is
+#: the start/idle/stuck notice (GRPH-2292, `WATCHER_KIND` below).
+WATCHER_KINDS = frozenset({CAP_KIND, REFUSED_KIND, "watcher_notice"})
+
+
+def post_refused_notice(db: Session, project_id: str, key_id: str, watcher: str, prd: str, *,
+                        title: str, body: str) -> dict:
+    """Post one watcher refusal to everyone on the project, once per refusal. Commits.
+
+    The watcher keeps no memory and posts every cycle the server refuses it; this keeps one live
+    row per person for the watcher and PRD. An unchanged live refusal writes nothing
+    (`changed: false`); a different one replaces it. Returns `{"alerts", "push", "changed"}`.
+    """
+    from app.services.question_recipients import question_recipients
+
+    scope = _cap_scope(key_id, watcher) + "refused:" + (prd or "*")
+    live = list(db.scalars(select(Alert).where(
+        Alert.project_id == project_id, Alert.kind == REFUSED_KIND, Alert.item_id == scope,
+        Alert.cleared_at.is_(None))))
+    if live and all(r.body == body for r in live):
+        return {"alerts": [], "push": [], "changed": False}
+    now = utcnow()
+    for row in live:
+        row.cleared_at = now
+    users = question_recipients(db, SimpleNamespace(project_id=project_id, prd_id=None))["users"]
+    ids = []
+    for uid in dict.fromkeys(users):
+        row = Alert(id="al_" + uuid.uuid4().hex[:12], user_id=uid, project_id=project_id,
+                    kind=REFUSED_KIND, item_id=scope, prd_id=None, title=title,
+                    body=body, created_at=now, pushed_at=now)
+        db.add(row)
+        ids.append(row.id)
+    db.commit()
+    return {"alerts": ids, "push": list(ids), "changed": True}
+
+
 def latest_cap_notice(db: Session, project_ids, key_id: str, watcher: str) -> dict | None:
     """The watcher's most recent cap notice, cleared or read or not: `{"condition", "posted_at"}`,
     or None when it has never posted one. The server is the watcher's memory of what it said."""
@@ -390,7 +431,7 @@ def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dic
     """One alert as the bell renders it. `lookup` carries a list's shared reads; without it
     this row's own are made here."""
     seen = lookup if lookup is not None else _Lookup(db, [row])
-    if row.kind in (CAP_KIND, WATCHER_KIND):  # a watcher's cap/visibility notice (GRPH-2289): no wait, no PRD
+    if row.kind in WATCHER_KINDS:  # a watcher's cap, refusal or start/finish notice: no wait, no PRD
         project = seen.projects.get(row.project_id)
         return {
             "id": row.id, "kind": row.kind, "project": row.project_id,
