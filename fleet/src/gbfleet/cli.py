@@ -421,8 +421,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="run as a standing watcher for one event instead of one drain: each cycle reads "
              "the server and starts `until --prd` for each approved, opted-in PRD with tasks "
              "and no drain running; `wait-decision` runs the answer skill on each open "
-             "wait:decision, leaving it open when the sources do not decide; review-ready starts "
-             "a review-only child for a review item nothing else owns (GRPH-P115 D1)")
+             "wait:decision, leaving it open when the sources do not decide; `stuck` starts one "
+             "unstick child per stuck drain and reason; review-ready starts a review-only child "
+             "for a review item nothing else owns (GRPH-P115 D1)")
     until.add_argument("--repo", default=".", help="repository to supervise (default: cwd)")
     until.add_argument("--server", required=True, help="Graphban base URL")
     until.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718)")
@@ -1025,7 +1026,31 @@ def _watch(args, api_key: str) -> int:
     raw = (os.environ.get(service_mod.SERVICE_EVERY_ENV) or "").strip()
     every = int(raw) if raw.isdigit() and int(raw) > 0 else service_mod.RESTART_SEC
     template = [a for a in (args.argv or []) if a != "--"]
-    if args.on == watcher_mod.WAIT_DECISION:
+    if args.on == watcher_mod.STUCK:
+        if not args.project:
+            client.close()
+            print(f"gbfleet until --on {args.on}: --project is required: the server keeps "
+                  "each drain's unstick seat and Response Needed per project", file=sys.stderr)
+            return 2
+        ucommand: list[str] | None = None
+        if not template:
+            # Frontier by default (GRPH-P115 D1); `--request cheap` names another tier, and a
+            # `--tier NAME=ADAPTER[:MODEL]` lane for it wins over the vendor's default model.
+            lane = watcher_mod.unstick_adapter(args.adapter, args.tier,
+                                               args.request or watcher_mod.UNSTICK_TIER)
+            try:
+                ucommand = watcher_mod.answer_command(lane, args.binary, event=args.on)
+            except AdapterError as exc:
+                client.close()
+                print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
+                return 2
+        start = lambda drain, reason, code, prd: watcher_mod.spawn_unstick(  # noqa: E731
+            template, directory, drain, reason, code, prd, ucommand)
+        view = watcher_mod.ServiceStuckView(
+            client, minter=watcher_mod.Minter(
+                client, label=f"gbfleet until --on {args.on} ({args.adapter})",
+                worktree=str(args.repo)))
+    elif args.on == watcher_mod.WAIT_DECISION:
         command: list[str] | None = None
         if not template:
             try:
@@ -1037,15 +1062,18 @@ def _watch(args, api_key: str) -> int:
         start = lambda wait: watcher_mod.spawn_answer(template, directory, wait, command)  # noqa: E731
     else:
         start = lambda prd: watcher_mod.spawn_drain(argv, directory, prd)  # noqa: E731
+    if args.on != watcher_mod.STUCK:
+        view = watcher_mod.ServerView(client)
     try:
         watcher_mod.watch(
-            watcher_mod.ServerView(client), directory=directory, every=every,
+            view, directory=directory, every=every,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), event=args.on,
             start=start,
             notify=lambda prd, why: client.post_drain_notice(
                 prd=prd, outcome="stalled",
                 open_items=[{"item": prd, "reason": f"watcher start refused: {why}"[:400]}]))
-    except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
+    except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository,
+            ObservationRefused) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1
     finally:

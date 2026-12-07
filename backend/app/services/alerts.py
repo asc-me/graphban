@@ -122,6 +122,60 @@ def post_drain_notice(db: Session, project_id: str, prd: Prd, outcome: str,
     return {"alerts": ids, "push": push, "changed": changed}
 
 
+#: A stuck drain's Response Needed (GRPH-2286, P115 D1). `item_id` carries the drain and
+#: stuck reason (`fleet.unstick_wave`), the pair the watcher posts once per; `prd_id` is the
+#: drain's PRD when it has one.
+STUCK_KIND = "drain_stuck"
+
+
+def _live_stuck(db: Session, project_id: str, key: str) -> list[Alert]:
+    return list(db.scalars(select(Alert).where(
+        Alert.project_id == project_id, Alert.kind == STUCK_KIND, Alert.item_id == key,
+        Alert.cleared_at.is_(None)).order_by(Alert.created_at, Alert.id)))
+
+
+def stuck_alert_open(db: Session, project_id: str, key: str) -> bool:
+    """Whether a live Response Needed stands for this drain and stuck reason."""
+    return bool(_live_stuck(db, project_id, key))
+
+
+def post_stuck_alert(db: Session, project_id: str, key: str, *, title: str, body: str,
+                     prd_id: str | None = None) -> dict:
+    """Post Response Needed for one stuck drain and reason, once. Commits.
+
+    A live alert for the same pair means nothing is written: the watcher posts on every cycle
+    the reason holds, and the person sees one row, not one per cycle. Returns
+    `{"posted": bool, "alerts": [ids], "push": [ids to push]}`; the caller pushes after.
+    """
+    from app.services.question_recipients import question_recipients
+
+    live = _live_stuck(db, project_id, key)
+    if live:
+        return {"posted": False, "alerts": [r.id for r in live], "push": []}
+    users = question_recipients(db, SimpleNamespace(project_id=project_id, prd_id=prd_id))["users"]
+    now = utcnow()
+    ids = []
+    for uid in dict.fromkeys(users):
+        row = Alert(id="al_" + uuid.uuid4().hex[:12], user_id=uid, project_id=project_id,
+                    kind=STUCK_KIND, item_id=key, prd_id=prd_id or None, title=title,
+                    body=body, pushed_at=now)
+        db.add(row)
+        ids.append(row.id)
+    db.commit()
+    return {"posted": bool(ids), "alerts": ids, "push": list(ids)}
+
+
+def clear_stuck_alert(db: Session, project_id: str, key: str) -> int:
+    """Clear the live alert for this drain and reason: the reason is gone. Commits."""
+    live = _live_stuck(db, project_id, key)
+    now = utcnow()
+    for row in live:
+        row.cleared_at = now
+    if live:
+        db.commit()
+    return len(live)
+
+
 #: Tags that make an item never a build item — fleet's `drain_outcome._build_open` rule.
 NOT_BUILD_TAGS = frozenset({"walk", "planner-only"})
 
@@ -226,6 +280,20 @@ def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dic
     """One alert as the bell renders it. `lookup` carries a list's shared reads; without it
     this row's own are made here."""
     seen = lookup if lookup is not None else _Lookup(db, [row])
+    if row.kind == STUCK_KIND:  # a stuck drain: `item_id` names the drain, not a wait
+        project = seen.projects.get(row.project_id)
+        prd = db.get(Prd, row.prd_id) if row.prd_id else None
+        return {
+            "id": row.id, "kind": row.kind, "project": row.project_id,
+            "project_tag": project.tag if project is not None else None,
+            "title": row.title, "impact": "drain",
+            "question": row.title, "body": row.body, "wait": None, "ticket": None,
+            "prd": tagging.render(project.tag, "prd", prd.number)
+            if project is not None and prd is not None else None,
+            "asked_by": None, "run_id": None, "prd_id": row.prd_id,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "read": row.read_at is not None,
+        }
     if row.prd_id:  # a drain notice: no wait, no asker, no impact to derive
         project = seen.projects.get(row.project_id)
         prd = db.get(Prd, row.prd_id)
