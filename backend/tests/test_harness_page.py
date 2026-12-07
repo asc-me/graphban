@@ -588,3 +588,24 @@ def test_review_cells_fold_the_vendor_spellings_and_name_a_model_less_reviewer(
     assert rows[("", "grok-4.7")]["checked"] == 1
     assert not any(c["key"]["vendor"] == "grok"
                    for c in _report(client, auth, proj)["review_cells"])
+
+
+def test_the_report_names_a_google_row_removed_by_the_agy_listing(client, key, db, proj, auth):
+    """GRPH-2282. Through `harness.report`: a child declared `google` ran a model that the
+    newest `agy` listing no longer offers, so the page's read names it removed; an unknown
+    listing for another harness hides nothing.
+    """
+    planner = _agent(client, key, "planner")
+    _attempt(client, key, db, planner, "agy-old", vendor="google", model="gemini-3.8-flash-high")
+    _attempt(client, key, db, planner, "cl", vendor="anthropic", model="opus")
+    r = client.post("/api/fleet/model-inventory", headers={"X-API-Key": key}, json={
+        "project_id": proj, "machine": "m1", "harness": "agy", "binary_version": "1.0",
+        "asked_at": "2026-12-07T10:00:00Z", "models": ["gemini-4-hydrogen-high"]})
+    assert r.status_code == 200, r.text
+    r = client.post("/api/fleet/model-inventory", headers={"X-API-Key": key}, json={
+        "project_id": proj, "machine": "m1", "harness": "claude", "binary_version": "1.0",
+        "asked_at": "2026-12-07T10:00:00Z"})
+    assert r.status_code == 200, r.text
+    removed = _report(client, auth, proj)["removed_models"]
+    assert [(m["vendor"], m["model"]) for m in removed] == [("google", "gemini-3.8-flash-high")]
+    assert removed[0]["listed_at"].startswith("2026-12-07T10:00:00")

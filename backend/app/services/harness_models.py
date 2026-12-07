@@ -84,14 +84,23 @@ def removed_models(db: Session, project_id: str, cells: list[dict]) -> list[dict
     box holds for its harness is a non-empty list that omits the model. Unknown and empty
     listings, and harnesses never asked, hide nothing. The listing stores no per-model log, so
     `listed_at` is when that newest listing was asked, not when the model last appeared.
+
+    The listing is keyed by the tier-map harness name (`agy`, `grok`) and a grid cell by the
+    vendor its child declared (`google`, `xai`). Both sides fold through
+    `fleet.canonical_vendor` before they are compared, or an agy row never matches its listing.
     """
+    from app.services.fleet import canonical_vendor
+
+    def _fold(name: str | None) -> str:
+        return str(canonical_vendor((name or "").strip()) or "").strip().lower()
+
     newest: dict[str, tuple[datetime, list[str]]] = {}
     for r in db.scalars(select(HarnessModelInventory).where(
             HarnessModelInventory.project_id == project_id)).all():
         if not r.models:
             continue
         asked = _aware(r.asked_at)
-        name = r.harness.strip().lower()
+        name = _fold(r.harness)
         cur = newest.get(name)
         if cur is None or asked > cur[0]:
             newest[name] = (asked, list(r.models))
@@ -104,7 +113,8 @@ def removed_models(db: Session, project_id: str, cells: list[dict]) -> list[dict
             continue
         shown = group.get("vendor", key.get("vendor", ""))
         for spelling in (key.get("vendor"), group.get("vendor")):
-            hit = newest.get((spelling or "").strip().lower())
+            folded = _fold(spelling)
+            hit = newest.get(folded) if folded else None
             if hit is not None and model not in hit[1]:
                 out[(shown, model)] = {"vendor": shown, "model": model,
                                        "listed_at": hit[0].isoformat()}

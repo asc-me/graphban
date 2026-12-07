@@ -141,3 +141,30 @@ def test_writing_the_tier_map_stays_user_only(client, auth, key, proj):
     r = client.put("/api/fleet/tier-map", json={"project_id": proj, "cells": []},
                    headers={"X-API-Key": key})
     assert r.status_code == 401
+
+
+def test_an_agy_row_declared_as_google_is_removed_against_the_agy_listing(db):
+    """GRPH-2282 bounce. The listing is keyed by the tier-map harness (`agy`, `grok`); a grid
+    cell by the vendor its child declared (`google`, `xai`). Both fold before comparing.
+
+    Sabotage: compare raw spellings again and the google row is never removed.
+    """
+    from datetime import datetime, timezone
+    from app.services import harness_models as hm
+    from app.models import Project
+    p = Project(id="fold-proj", name="Fold", tag="FD")
+    db.add(p)
+    db.flush()
+    t = lambda h: datetime(2026, 12, 7, h, tzinfo=timezone.utc)
+    hm.report(db, p.id, machine="m1", harness="agy", models=["gemini-4-hydrogen-high"], asked_at=t(9))
+    hm.report(db, p.id, machine="m1", harness="grok", models=["grok-5"], asked_at=t(9))
+    cells = [
+        {"key": {"vendor": "google", "model": "gemini-3.8-flash-high"},
+         "group": {"vendor": "google", "model": "gemini-3.8-flash-high"}},
+        {"key": {"vendor": "google", "model": "gemini-4-hydrogen-high"},
+         "group": {"vendor": "google", "model": "gemini-4-hydrogen-high"}},
+        {"key": {"vendor": "xai", "model": "grok-4.7"}, "group": {"vendor": "xai", "model": "grok-4.7"}},
+        {"key": {"vendor": "anthropic", "model": "opus"}, "group": {"vendor": "anthropic", "model": "opus"}},
+    ]
+    got = [(r["vendor"], r["model"]) for r in hm.removed_models(db, p.id, cells)]
+    assert got == [("google", "gemini-3.8-flash-high"), ("xai", "grok-4.7")]
