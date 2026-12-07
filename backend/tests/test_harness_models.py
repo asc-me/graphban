@@ -170,9 +170,10 @@ def test_an_agy_row_declared_as_google_is_removed_against_the_agy_listing(db):
     assert got == [("google", "gemini-3.8-flash-high"), ("xai", "grok-4.7")]
 
 
-def test_the_real_agy_row_is_unavailable_against_a_hydrogen_listing(client, auth, key, proj):
+def test_the_real_agy_rows_are_offered_by_a_hydrogen_listing(client, auth, key, proj):
     """GRPH-2294. On the box the agy listing held only gemini-4-hydrogen-*, and the tier map had
-    no agy row to mark. This reads the REAL catalog: no fake row is added.
+    no agy row to mark. This reads the REAL catalog: no fake row is added. GRPH-2295 moved the
+    packaged agy rows onto that listing, so both cells read ok against it.
 
     Sabotage: delete the agy rows from `fleet_matrix.ROWS` and there is no agy cheap cell.
     """
@@ -181,8 +182,10 @@ def test_the_real_agy_row_is_unavailable_against_a_hydrogen_listing(client, auth
     _post(client, key, proj, "2026-12-07T10:00:00Z", offered, harness="agy")
     cells = {(c["harness"], c["tier"]): c for c in _cells(client, auth, proj)}
     cheap = cells[("agy", "cheap")]
-    assert cheap["effective_model"] == "gemini-3.8-flash-high"
-    assert cheap["availability"]["status"] == "unavailable"
-    assert cheap["availability"]["offered"] == offered
-    assert cells[("agy", "frontier")]["availability"]["status"] == "unavailable"
+    # GRPH-2295: the packaged agy rows now name models the listing offers.
+    assert cheap["effective_model"] == "gemini-4-hydrogen-high"
+    assert cheap["availability"]["status"] == "ok"
+    frontier = cells[("agy", "frontier")]
+    assert frontier["effective_model"] == "gemini-4-hydrogen-xhigh"
+    assert frontier["availability"]["status"] == "ok"
     assert ("dsh", "cheap") in cells

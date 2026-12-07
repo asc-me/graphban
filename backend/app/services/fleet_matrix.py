@@ -94,7 +94,7 @@ ROWS: tuple[dict, ...] = (
     },
     {
         "harness": "agy",
-        "model": "gemini-3.8-flash-high",
+        "model": "gemini-4-hydrogen-high",
         "vendor": "google",
         "lane": "any",
         "tier": "cheap",
@@ -134,7 +134,7 @@ ROWS: tuple[dict, ...] = (
     },
     {
         "harness": "agy",
-        "model": "claude-opus-4-6-thinking",
+        "model": "gemini-4-hydrogen-xhigh",
         "vendor": "google",
         "lane": "any",
         "tier": "frontier",

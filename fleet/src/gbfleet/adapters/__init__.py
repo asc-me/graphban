@@ -611,6 +611,13 @@ def _company_by_alias() -> dict[str, str]:
 _COMPANY_BY_ALIAS = _company_by_alias()
 
 
+#: agy's packaged model ids (GRPH-2295). agy 1.5.25 lists only
+#: `gemini-4-hydrogen-{low,medium,high,xhigh}` and the matrix names two of them,
+#: so a child that declares the model id as its vendor is Google. Only this
+#: family is folded: `gemini-` alone has not been seen as a vendor string.
+_GOOGLE_MODEL_PREFIXES = ("gemini-4-hydrogen-",)
+
+
 def canonical_vendor(name: str) -> str:
     """One spelling per company (GRPH-1090; the grok half was GRPH-1120).
 
@@ -620,7 +627,8 @@ def canonical_vendor(name: str) -> str:
     spelling is kept because that is what the matrix and measured cells are
     already keyed by. Anything else is returned as given — a vendor this
     function has not seen as an adapter name or its company is not a guess.
-    A model id is not an alias except the grok prefix, which was measured.
+    A model id is not an alias except the grok prefix, which was measured,
+    and agy's `gemini-4-hydrogen-` family the matrix names (GRPH-2295).
 
     The backend holds the same map in `app.services.fleet.canonical_vendor`
     and cannot import this package (PRD-22 D-e). Registration there stores
@@ -634,6 +642,8 @@ def canonical_vendor(name: str) -> str:
         return name
     if key.startswith("grok-"):
         return _COMPANY_BY_ALIAS.get("grok", "xai")
+    if key.startswith(_GOOGLE_MODEL_PREFIXES):
+        return _COMPANY_BY_ALIAS.get("agy", "google")
     company = _COMPANY_BY_ALIAS.get(key)
     return company if company is not None else name
 

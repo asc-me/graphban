@@ -66,12 +66,20 @@ _CANONICAL_VENDOR = {
 }
 
 
+#: agy's packaged model ids (GRPH-2295). agy 1.5.25 lists only
+#: `gemini-4-hydrogen-{low,medium,high,xhigh}` and the matrix names two of them,
+#: so a child that declares the model id as its vendor is Google. Only this
+#: family is folded: `gemini-` alone has not been seen as a vendor string.
+_GOOGLE_MODEL_PREFIXES = ("gemini-4-hydrogen-",)
+
+
 def canonical_vendor(vendor: str) -> str:
     """The company spelling of `vendor`, or `vendor` itself when it is not an alias.
 
     Adapter names fold onto the company the matrix already records (`claude` is
     `anthropic`, `grok` is `xai`, and the rest of `_CANONICAL_VENDOR`). A grok
-    model id used as a vendor (`grok-4.7`) is xAI too. An empty string and
+    model id used as a vendor (`grok-4.7`) is xAI too, and an agy model id
+    (`gemini-4-hydrogen-high`) is Google (GRPH-2295). An empty string and
     `undeclared` stay as they are: two unknowns are not one vendor, and a missing
     field must not become a company. Any other spelling is returned unchanged —
     this is not a guess about vendors the ledger has not seen twice.
@@ -83,6 +91,8 @@ def canonical_vendor(vendor: str) -> str:
         return vendor
     if key.startswith("grok-"):
         return "xai"
+    if key.startswith(_GOOGLE_MODEL_PREFIXES):
+        return "google"
     return _CANONICAL_VENDOR.get(key, vendor)
 
 

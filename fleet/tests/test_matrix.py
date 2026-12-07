@@ -34,6 +34,26 @@ EV = m.Evidence(item="GRPH-1", date="2026-09-01", outcome="signed_off")
 
 # ---- the committed matrix (criteria 1, 2) ------------------------------------------------------
 
+def test_the_shipped_agy_rows_name_the_hydrogen_models_agy_still_lists():
+    """GRPH-2295. agy 1.5.25 lists only gemini-4-hydrogen-{low,medium,high,xhigh}; the retired
+    `gemini-3.8-flash-high` and `claude-opus-4-6-thinking` held the cheap and frontier rows.
+    Both rows move onto hydrogen on the same tier and stay unverified.
+
+    Sabotage: put either retired name back in matrix.toml and this fails.
+    """
+    mat = m.load()
+    agy = {(r.tier, r.model): r for r in mat.rows if r.harness == "agy"}
+    assert set(agy) == {("cheap", "gemini-4-hydrogen-high"), ("frontier", "gemini-4-hydrogen-xhigh")}
+    for row in agy.values():
+        assert row.vendor == "google" and row.status == "unverified"
+    assert agy[("cheap", "gemini-4-hydrogen-high")].cost_class == "cheap"
+    assert agy[("frontier", "gemini-4-hydrogen-xhigh")].cost_class == "frontier"
+    retired = {"gemini-3.8-flash-high", "claude-opus-4-6-thinking"}
+    assert not retired & {r.model for r in mat.rows}
+    assert not any(name in mat.path.read_text() for name in retired)
+
+
+
 def test_the_shipped_matrix_loads_and_every_verified_row_names_its_evidence():
     mat = m.load()
     assert mat.path.name == "matrix.toml"
@@ -985,6 +1005,10 @@ def test_a_grok_declaration_carries_one_vendor_spelling():
     assert canonical_vendor("gbagent") == "gbagent"
     assert canonical_vendor("acme-labs") == "acme-labs"
     assert canonical_vendor("claude-opus-4-6-thinking") == "claude-opus-4-6-thinking"
+    # GRPH-2295: agy's packaged hydrogen model ids are Google, as the backend folds them.
+    # Sabotage: drop the `gemini-4-hydrogen-` fold and these stay themselves.
+    assert canonical_vendor("gemini-4-hydrogen-high") == "google"
+    assert canonical_vendor("gemini-4-hydrogen-xhigh") == "google"
     assert m.vendor_of("claude", _matrix()) == "anthropic", \
         "no row: the harness name is still Anthropic"
     assert m.declaration("grok", "grok-4.7", "frontier")["vendor"] == "xai"
