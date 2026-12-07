@@ -1025,6 +1025,35 @@ def _acknowledge_reach(text: str | None) -> set[str] | None:
     return ids
 
 
+def _refusal_notice(client, args, tag: str, hook):
+    """How a watcher says the server refused a start (GRPH-2290, P115 D2).
+
+    A watcher-scoped `refused` drain notice, posted to the watcher's own project rather than the
+    PRD's: a PRD outside the project resolves in no project this key can write, so a notice
+    keyed on the PRD would 404 and alert no one. The server keeps one live notice per watcher
+    and PRD, so a refusal repeated every cycle is one alert. When the server refuses the notice
+    as well (a revoked key cannot post either), the box's `--on-notify` hook is told instead, and
+    the error is raised so the cycle logs that the notice did not land.
+    """
+    def notify(prd: str, why: str) -> None:
+        whole = prd == watcher_mod.ALL_PRDS
+        text = (f"watcher {tag.rstrip('-')} could not list PRDs: {why}" if whole
+                else f"watcher {tag.rstrip('-')} could not start {prd}: {why}")[:400]
+        try:
+            client.post_drain_notice(
+                outcome="refused", watcher=tag, prd=None if whole else prd, text=text,
+                **({"project_id": args.project} if args.project else {}))
+        except Exception:
+            if hook:
+                try:
+                    hook({"event": "watcher_refused", "watcher": args.on,
+                          "prd": None if whole else prd, "message": text})
+                except Exception as exc:  # noqa: BLE001 - the server's refusal is the one to log
+                    print(f"watcher: --on-notify failed: {exc}", file=sys.stderr)
+            raise
+    return notify
+
+
 def _watch(args, api_key: str) -> int:
     """A standing watcher (GRPH-P115 D1): cycle until no drain it started is still running.
 
@@ -1096,7 +1125,7 @@ def _watch(args, api_key: str) -> int:
         watcher_mod.watch(
             view, directory=directory, every=every,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), event=args.on,
-            start=start, gate=gate)
+            start=start, gate=gate, notify=_refusal_notice(client, args, tag, hook))
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository,
             ObservationRefused) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)

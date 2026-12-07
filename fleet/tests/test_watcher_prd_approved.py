@@ -342,6 +342,177 @@ def test_main_wait_decision_is_refused_until_answer_children_report_spend(
     assert code == 2 and "cannot be capped" in capsys.readouterr().err
 
 
+# ---- a refused start is never silent (GRPH-P115 D2) ---------------------------------------------
+
+def test_refused_prd_posts_one_notice_and_is_tried_again_next_cycle(tmp_path):
+    notices, started, logs = [], [], []
+    refused = {"id": "GRPH-P9", "refused": "get_prd: forbidden: key revoked"}
+    for _ in range(2):
+        got = watcher.cycle(FakeView(refused, _prd("GRPH-P1")), directory=tmp_path,
+                            start=started.append, log=logs.append,
+                            notify=lambda p, why: notices.append((p, why)))
+        assert got == ["GRPH-P1"] or got == []
+    assert notices == [("GRPH-P9", "get_prd: forbidden: key revoked")] * 2  # asked again each cycle
+    assert any("GRPH-P9 refused by the server: get_prd: forbidden" in l for l in logs)
+    assert "GRPH-P9" not in started
+
+
+def test_notice_that_cannot_post_does_not_stop_the_cycle(tmp_path):
+    def boom(p, why):
+        raise RuntimeError("down")
+    logs, started = [], []
+    watcher.cycle(FakeView({"id": "X", "refused": "no"}, _prd()), directory=tmp_path,
+                  start=started.append, log=logs.append, notify=boom)
+    assert started == ["GRPH-P1"] and any("notice not posted" in l for l in logs)
+
+
+def test_server_view_reports_a_prd_outside_the_project_as_refused():
+    from gbfleet.client import ToolFailed
+
+    class C:
+        def call(self, tool, **kw):
+            if tool == "search_items":
+                return {"results": [{"id": "I", "prd_id": "GRPH-P9"}] if kw["status"] == "next" else []}
+            raise ToolFailed("get_prd", "not_found", "no such PRD in this project")
+
+    rows = watcher.ServerView(C()).prds()
+    assert rows == [{"id": "GRPH-P9", "refused": "get_prd: not_found: no such PRD in this project"}]
+
+
+def test_a_refused_listing_is_a_refusal_not_an_exit(tmp_path):
+    """A revoked key fails `search_items` before any PRD is named (GRPH-2290 bounce)."""
+    from gbfleet.client import ProtocolError
+
+    class Revoked:
+        def prds(self):
+            raise ProtocolError("http://s/api/mcp: HTTP 401: invalid api key")
+
+    notices, logs = [], []
+    assert watcher.cycle(Revoked(), directory=tmp_path, start=lambda p: pytest.fail("no start"),
+                         log=logs.append, notify=lambda p, why: notices.append((p, why))) == []
+    assert notices == [(watcher.ALL_PRDS, "http://s/api/mcp: HTTP 401: invalid api key")]
+    assert any("the PRD listing refused by the server: " in line for line in logs)
+
+
+# ---- the real wiring, through `main` and the server's reply shapes (GRPH-2290) ----------------
+
+def _mcp_reply(body, payload=None, error=None):
+    import json
+
+    import httpx
+
+    if error is not None:
+        result = {"isError": True, "content": [{"type": "text", "text": error[1]}],
+                  "structuredContent": {"error": {"code": error[0], "message": error[1]}}}
+    else:
+        result = {"content": [{"type": "text", "text": json.dumps(payload)}],
+                  "structuredContent": payload}
+    return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+
+def _wire(monkeypatch, tmp_path, handler):
+    import httpx
+
+    from gbfleet import cli
+
+    real = cli.Graphban
+    monkeypatch.setattr(cli, "Graphban", lambda **kw: real(
+        **kw, transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
+    monkeypatch.setenv("GBFLEET_SERVICE_EVERY", "11")
+    return cli
+
+
+def test_main_posts_a_landing_notice_for_a_refused_prd_and_asks_again_next_cycle(
+        tmp_path, git_repo, monkeypatch):
+    """GRPH-P9 is outside the key's project: `get_prd` refuses it. The watcher posts one
+    watcher-scoped `refused` notice to its own project per cycle (the server keeps one live
+    row), starts the PRD it can read, and on its next cycle asks for GRPH-P9 again."""
+    import json
+
+    import httpx
+
+    calls: list[tuple[str, dict]] = []
+    notices: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/fleet/watcher-attempts":
+            return httpx.Response(200, json={"attempts": []})
+        if request.url.path == "/api/fleet/drain-notices/latest":
+            return httpx.Response(200, json={"condition": None, "started_since": False})
+        if request.url.path == "/api/fleet/drain-notices":
+            notices.append(json.loads(request.content))
+            return httpx.Response(200, json={"outcome": "refused", "changed": len(notices) == 1})
+        body = json.loads(request.content)
+        if body["method"] != "tools/call":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
+        name, args = body["params"]["name"], body["params"]["arguments"]
+        calls.append((name, args))
+        if name == "search_items":
+            page = ([{"id": "GRPH-1", "prd_id": "GRPH-P7"}, {"id": "GRPH-9", "prd_id": "GRPH-P9"}]
+                    if args["status"] == "next" else [])
+            return _mcp_reply(body, {"results": page, "total": len(page), "has_more": False})
+        if name == "get_prd" and args["prd_id"] == "GRPH-P9":
+            return _mcp_reply(body, error=("not_found", "no such PRD in this project"))
+        if name == "get_prd":
+            return _mcp_reply(body, {"id": "GRPH-P7", "status": "approved",
+                                     "watcher_opt_in": True, "body": ""})
+        raise AssertionError(name)
+
+    cli = _wire(monkeypatch, tmp_path, handler)
+
+    def fake_popen(cmd, **kw):
+        proc = FakeProc(polls_alive=1)  # alive through one sleep: a second cycle runs
+        proc.pid = os.getpid()
+        return proc
+
+    monkeypatch.setattr(watcher, "Popen", fake_popen)
+    monkeypatch.setattr(watcher.time, "sleep", lambda s: None)
+    code = cli.main(["until", "--on", "prd-approved", "--cap", "1000", "--repo", str(git_repo),
+                     "--server", "http://graphban.invalid", "--project", "agentledger",
+                     "--adapter", "claude"])
+    assert code == 0
+    assert [a["prd_id"] for n, a in calls if n == "get_prd"].count("GRPH-P9") == 2
+    assert len(notices) == 2  # one per cycle; the server dedupes an unchanged refusal
+    n = notices[0]
+    assert n["outcome"] == "refused" and n["prd"] == "GRPH-P9"
+    assert n["watcher"] == "watch-prd-approved-" and n["project_id"] == "agentledger"
+    assert "GRPH-P9" in n["text"] and "not_found: no such PRD in this project" in n["text"]
+
+
+def test_main_with_a_revoked_key_logs_tells_the_hook_and_does_not_exit_failed(
+        tmp_path, git_repo, monkeypatch, capsys):
+    """A revoked key answers 401 to `search_items` and to the notice. The watcher says so in
+    its log and through `--on-notify`, starts nothing, and returns 0 so the service's next
+    cycle asks again; it does not die with the exit code of a broken watcher."""
+    import httpx
+
+    from gbfleet import service as service_mod
+
+    posts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/api/fleet/drain-notices":
+            posts.append(request.url.path)
+        return httpx.Response(401, json={"detail": "invalid api key"})
+
+    cli = _wire(monkeypatch, tmp_path, handler)
+    hooked: list[dict] = []
+    monkeypatch.setattr(service_mod, "run_hook", lambda command, notice: hooked.append(notice))
+    monkeypatch.setattr(watcher, "Popen", lambda *a, **k: pytest.fail("nothing may start"))
+    code = cli.main(["until", "--on", "prd-approved", "--cap", "1000", "--repo", str(git_repo),
+                     "--server", "http://graphban.invalid", "--project", "agentledger",
+                     "--adapter", "claude", "--on-notify", "notify-me"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "the PRD listing refused by the server" in out and "401" in out
+    assert posts == ["/api/fleet/drain-notices"]  # the notice was attempted
+    assert "refusal notice not posted" in out
+    assert [h["event"] for h in hooked] == ["watcher_refused"]
+    assert "could not list PRDs" in hooked[0]["message"] and "401" in hooked[0]["message"]
+
+
 @pytest.fixture(autouse=True)
 def _adapters_report_tokens(monkeypatch):
     """These tests are about what a watcher starts; the cap's adapter check has its own tests
