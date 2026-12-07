@@ -79,6 +79,7 @@ OBSERVATIONS_PATH = "/api/fleet/observations"
 #: `changed` false for a post identical to it.
 DRAIN_NOTICES_PATH = "/api/fleet/drain-notices"
 MODEL_INVENTORY_PATH = "/api/fleet/model-inventory"
+TIER_MAP_PATH = "/api/fleet/tier-map"
 # GRPH-1346: the start-up probe of that route. It must be a body the route VALIDATES, or
 # FastAPI answers 422 before `record_observation` reaches its credential check and the probe
 # reads every key as fine. A real kind and an item id no key can resolve: a key that cannot
@@ -294,6 +295,27 @@ class Graphban:
             raise ObservationRefused(f"{GRID_PATH}: reply was not JSON")
         if not isinstance(parsed, dict):
             raise ObservationRefused(f"{GRID_PATH}: reply was not an object")
+        return parsed
+
+    def get_tier_map(self, project_id: str, *, timeout: float = 20.0) -> dict:
+        """The Fleet tier map with each cell's `availability` (GRPH-2280). A read of one fixed path.
+
+        Raises ObservationRefused on any failure so a caller can carry on without it.
+        """
+        url = self.base_url.rstrip("/") + TIER_MAP_PATH
+        try:
+            reply = self._client().get(url, params={"project_id": project_id}, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{TIER_MAP_PATH}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(f"{TIER_MAP_PATH}: HTTP {reply.status_code}: {reply.text[:300]}",
+                                     status=reply.status_code)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{TIER_MAP_PATH}: reply was not JSON")
+        if not isinstance(parsed, dict):
+            raise ObservationRefused(f"{TIER_MAP_PATH}: reply was not an object")
         return parsed
 
     def get_suite(self, project_id: str, *, timeout: float = 20.0) -> dict:

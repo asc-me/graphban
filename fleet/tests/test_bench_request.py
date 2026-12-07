@@ -582,3 +582,53 @@ def test_a_bench_run_posts_agys_own_listing_through_its_adapter(monkeypatch):
     (row,) = client.inventory
     assert row["harness"] == "agy" and row["models"] == ["gemini-4-hydrogen-high"]
     assert row["machine"] and row["binary_version"] == "1.4.0"
+
+
+_GONE_CELL = {
+    "harness": "agy", "tier": "frontier", "effective_model": "gemini-3.8-flash-high",
+    "availability": {"status": "unavailable", "machine": "mac1", "asked_at": "2026-12-06T10:00Z",
+                     "offered": ["gemini-4-hydrogen-low", "gemini-4-hydrogen-high"]},
+}
+
+
+class _TierMapBox(_Box):
+    project_id = "P"
+
+    def __init__(self, cells):
+        super().__init__()
+        self.cells = cells
+
+    def get_tier_map(self, project_id):
+        return {"cells": self.cells}
+
+
+def test_a_pair_the_box_shows_unavailable_is_planned_skipped_with_what_is_offered():
+    """Sabotage: drop the `gone` lookup in plan_request and the pair is planned pending."""
+    box = _TierMapBox([_GONE_CELL])
+    Q.plan_request({"id": "R1", "pairs": []}, agent_id="A", client=box,
+                   matrix=_AgyMatrix("gemini-3.8-flash-high"), task_ids=["t1", "t2", "t3"],
+                   available=lambda h: None)
+    states = [p["state"] for post in box.posts for p in post]
+    assert states == ["skipped"]
+    (pair,) = box.pairs
+    assert pair["state"] == "skipped"
+    assert "gemini-3.8-flash-high" in pair["skip_reason"]
+    assert "gemini-4-hydrogen-high" in pair["skip_reason"] and "mac1" in pair["skip_reason"]
+    assert box.claim_bench_task("A")["claimed"] is False
+
+
+def test_an_ok_cell_is_not_skipped_by_the_box_listing():
+    cell = {**_GONE_CELL, "availability": {"status": "ok"}}
+    box = _TierMapBox([cell])
+    Q.plan_request({"id": "R1", "pairs": []}, agent_id="A", client=box,
+                   matrix=_AgyMatrix("gemini-3.8-flash-high"), task_ids=["t1"],
+                   available=lambda h: None, models=lambda h, m: None)
+    assert [p["state"] for post in box.posts for p in post] == ["pending"]
+
+
+def test_an_unreadable_tier_map_leaves_the_plan_to_the_local_checks():
+    class Lost(_TierMapBox):
+        def get_tier_map(self, project_id):
+            raise Q.ObservationRefused("down")
+
+    assert Q.box_unavailable(Lost([]), "P") == {}
