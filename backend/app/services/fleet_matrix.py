@@ -2,7 +2,9 @@
 
 The supervisor still loads `fleet/src/gbfleet/matrix.toml` to resolve spawns. The web app
 cannot read that file (it talks to this API, not the supervisor), so the same facts are
-listed here for display. Status still moves by a commit to the toml; this list is the
+listed here for display. `tests/test_fleet_matrix.py` parses the toml and fails when the two
+name different (harness, model, tier) rows (GRPH-2294): a drifted copy hid every agy and dsh
+row, so no row could ever be shown unavailable. Status still moves by a commit to the toml; this list is the
 catalog the page draws, not a second resolver.
 
 Unique on (harness, model, tier). Duplicate toml rows are not a second cell.
@@ -71,9 +73,39 @@ ROWS: tuple[dict, ...] = (
         "local": False,
     },
     {
+        "harness": "qwen-code",
+        "model": "qwen3.8-max",
+        "vendor": "alibaba",
+        "lane": "any",
+        "tier": "cheap",
+        "status": "unverified",
+        "cost_class": "cheap",
+        "local": False,
+    },
+    {
         "harness": "cursor-agent",
         "model": "composer-2.5",
         "vendor": "cursor",
+        "lane": "any",
+        "tier": "cheap",
+        "status": "unverified",
+        "cost_class": "cheap",
+        "local": False,
+    },
+    {
+        "harness": "agy",
+        "model": "gemini-3.8-flash-high",
+        "vendor": "google",
+        "lane": "any",
+        "tier": "cheap",
+        "status": "unverified",
+        "cost_class": "cheap",
+        "local": False,
+    },
+    {
+        "harness": "dsh",
+        "model": "deepseek-flash",
+        "vendor": "deepseek",
         "lane": "any",
         "tier": "cheap",
         "status": "unverified",
@@ -94,6 +126,16 @@ ROWS: tuple[dict, ...] = (
         "harness": "grok",
         "model": "grok-4.5",
         "vendor": "xai",
+        "lane": "any",
+        "tier": "frontier",
+        "status": "unverified",
+        "cost_class": "frontier",
+        "local": False,
+    },
+    {
+        "harness": "agy",
+        "model": "claude-opus-4-6-thinking",
+        "vendor": "google",
         "lane": "any",
         "tier": "frontier",
         "status": "unverified",
@@ -149,7 +191,7 @@ def _packaged() -> list[dict]:
     """One cell per harness × tier the catalog names, with the models it offers for it.
 
     Catalog order, which mirrors the committed matrix's own `order`. `models` is EMPTY for a
-    cell whose rows name no model (qwen-code/cheap, codex/frontier today) — the harness runs
+    cell whose rows name no model (codex/frontier today) — the harness runs
     its own default and there is nothing to pin. That is a fact about the catalog, not a gap
     in this function, so the cell is served and the panel says so.
     """
@@ -268,12 +310,17 @@ def payload(db: Session | None = None, project_id: str | None = None) -> dict:
     graded = _graded(db, project_id)
     pooled = _measured_by_model(db, project_id)
     vendor_of = {(str(r["harness"]), str(r.get("model") or "")): str(r["vendor"]) for r in ROWS}
+    # The packaged model is the cell's FIRST catalog row, empty model included: qwen-code/cheap
+    # runs the binary's own default (order 4) even though qwen3.8-max (order 5) may be pinned.
+    packaged_of: dict[tuple[str, str], str] = {}
+    for row in ROWS:
+        packaged_of.setdefault((str(row["harness"]), str(row["tier"])), str(row.get("model") or ""))
     cells: list[dict] = []
     latest = _latest_listings(db, project_id)
     for cell in _packaged():
         key = (cell["harness"], cell["tier"])
         override = saved.get(key)
-        packaged = cell["models"][0] if cell["models"] else ""
+        packaged = packaged_of[key]
         # Grading names a model per HARNESS. It reaches a cell only when that model is one the
         # catalog offers for the cell's tier: inheriting anything else would write an override
         # `set_overrides` must refuse, so the button would look like it worked and save nothing.

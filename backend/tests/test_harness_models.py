@@ -168,3 +168,21 @@ def test_an_agy_row_declared_as_google_is_removed_against_the_agy_listing(db):
     ]
     got = [(r["vendor"], r["model"]) for r in hm.removed_models(db, p.id, cells)]
     assert got == [("google", "gemini-3.8-flash-high"), ("xai", "grok-4.7")]
+
+
+def test_the_real_agy_row_is_unavailable_against_a_hydrogen_listing(client, auth, key, proj):
+    """GRPH-2294. On the box the agy listing held only gemini-4-hydrogen-*, and the tier map had
+    no agy row to mark. This reads the REAL catalog: no fake row is added.
+
+    Sabotage: delete the agy rows from `fleet_matrix.ROWS` and there is no agy cheap cell.
+    """
+    offered = ["gemini-4-hydrogen-high", "gemini-4-hydrogen-low",
+               "gemini-4-hydrogen-medium", "gemini-4-hydrogen-xhigh"]
+    _post(client, key, proj, "2026-12-07T10:00:00Z", offered, harness="agy")
+    cells = {(c["harness"], c["tier"]): c for c in _cells(client, auth, proj)}
+    cheap = cells[("agy", "cheap")]
+    assert cheap["effective_model"] == "gemini-3.8-flash-high"
+    assert cheap["availability"]["status"] == "unavailable"
+    assert cheap["availability"]["offered"] == offered
+    assert cells[("agy", "frontier")]["availability"]["status"] == "unavailable"
+    assert ("dsh", "cheap") in cells
