@@ -3135,6 +3135,30 @@ class TierOverride(Base):
     )
 
 
+class HarnessModelInventory(Base):
+    """The models one harness offers on one machine, as the harness itself listed them (GRPH-2279).
+
+    `models` is a JSON list, or NULL when the harness cannot be asked. NULL (unknown) and `[]`
+    (the harness listed no models) are different facts and must stay different. `asked_at` is
+    when the harness was asked, not when the report arrived: an older report never replaces a
+    newer one.
+    """
+
+    __tablename__ = "harness_model_inventory"
+    __table_args__ = (
+        UniqueConstraint("project_id", "machine", "harness", name="uq_harness_model_inventory"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    machine: Mapped[str] = mapped_column(String(200))
+    harness: Mapped[str] = mapped_column(String(80))
+    binary_version: Mapped[str] = mapped_column(String(64), default="")
+    models: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    asked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    reported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class Delegation(Base):
     """One delegation: what a planner asked for, and what turned up to do it (PRD-35).
 

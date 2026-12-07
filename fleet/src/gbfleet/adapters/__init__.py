@@ -549,6 +549,24 @@ def model_refusal(name: str, model: str) -> str | None:
     return None
 
 
+def model_listing(harness: str) -> tuple[str, frozenset[str] | None] | None:
+    """(binary version, what the harness lists) for the box's inventory (GRPH-2279).
+
+    The listing is None when the harness cannot be asked and an empty set when it was asked and
+    listed nothing; the two are never merged. None overall when the harness cannot be resolved
+    here, which is the doctor's business and reports nothing.
+    """
+    try:
+        found = resolve(harness)
+    except AdapterError:
+        return None
+    try:
+        listing = found.adapter.known_models(found.binary)
+    except Exception:  # noqa: BLE001 - a harness that fails when asked is one that cannot be asked
+        listing = None
+    return found.version, listing
+
+
 from .agy import Agy  # noqa: E402
 from .claude import ClaudeCode  # noqa: E402
 from .cursor import CursorAgent  # noqa: E402

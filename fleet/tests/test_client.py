@@ -196,7 +196,7 @@ def test_the_model_door_cannot_reach_graphban():
 #: parameter: it reads the open request so a closed bench can say why. It claims nothing.
 NOT_TOOL_CALLS = {"list_tools", "post_attempt", "post_surface", "post_observation", "get_grid",
                  "get_suite", "adopt_suite", "open_bench_run", "post_bench_result",
-                 "list_bench_results", "bench_task_seat", "post_drain_notice",
+                 "list_bench_results", "bench_task_seat", "post_drain_notice", "post_model_inventory",
                  "claim_bench_request", "bench_request_heartbeat",
                  "bench_request_progress", "claim_bench_task", "bench_task_heartbeat",
                  "bench_task_outcome", "read_bench_request"}
@@ -234,7 +234,7 @@ def test_the_exemptions_from_the_allowlist_are_pinned():
     assert NOT_TOOL_CALLS == {"list_tools", "post_attempt", "post_surface", "post_observation",
                               "get_grid", "get_suite", "adopt_suite", "open_bench_run",
                               "post_bench_result", "list_bench_results", "bench_task_seat",
-                              "post_drain_notice", "claim_bench_request",
+                              "post_drain_notice", "post_model_inventory", "claim_bench_request",
                               "bench_request_heartbeat", "bench_request_progress",
                               "claim_bench_task", "bench_task_heartbeat", "bench_task_outcome",
                               "read_bench_request"}
@@ -253,7 +253,8 @@ def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():
     assert ALLOWED_PATHS == {
         "/api/fleet/attempts", "/api/fleet/observations", "/api/harness/surface",
         "/api/bench/suite/adopt", "/api/bench/runs", "/api/bench/results",
-        "/api/bench/seat", "/api/fleet/drain-notices", "/api/bench/requests/claim",
+        "/api/bench/seat", "/api/fleet/drain-notices", "/api/fleet/model-inventory",
+            "/api/bench/requests/claim",
             "/api/bench/requests/claim-task",
     }
     assert ATTEMPTS_PATH in ALLOWED_PATHS
@@ -493,3 +494,17 @@ def test_bench_task_outcome_sends_baseline_id_only_when_given():
     client.bench_task_outcome("r1", "GRPH-A9", "anthropic", "sonnet", "t2", "harness_error")
     assert bodies[0]["baseline_id"] == "bnb_abc"
     assert "baseline_id" not in bodies[1]
+
+
+def test_post_model_inventory_goes_to_its_own_permitted_path():
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"stored": True})
+
+    c = Graphban("http://graphban.invalid", "gbk_test", transport=httpx.MockTransport(handler))
+    c.post_model_inventory(project_id="P", machine="m", harness="agy", models=None,
+                           asked_at="2026-12-07T10:00:00+00:00")
+    assert seen[0][0] == "/api/fleet/model-inventory"
+    assert "models" not in seen[0][1]
