@@ -1,0 +1,80 @@
+"""A PRD's opt-in to a standing watcher (GRPH-P115 D2).
+
+Refusal tests: each clause is shown by the wrong caller being turned away, next to a control
+showing the right caller let in."""
+from __future__ import annotations
+
+import pytest
+
+from app.models import Membership, Prd, User
+
+
+@pytest.fixture()
+def db(client):
+    from app.db import SessionLocal
+
+    s = SessionLocal()
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+def _login(client, db, uid, role, project_id):
+    from app.security.passwords import hash_password
+
+    db.add(User(id=uid, name=uid, handle=uid, email=f"{uid}@example.com", initials="X",
+                password_hash=hash_password("graphban")))
+    db.add(Membership(user_id=uid, project_id=project_id, role=role))
+    db.commit()
+    t = client.post("/api/auth/login", json={
+        "email": f"{uid}@example.com", "password": "graphban"}).json()["access_token"]
+    return {"Authorization": f"Bearer {t}"}
+
+
+@pytest.fixture()
+def prd_id(client, auth):
+    proj = client.post("/api/projects", json={"name": "Watched"}, headers=auth).json()["id"]
+    r = client.post("/api/prds", json={"title": "P", "project_id": proj}, headers=auth)
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def _put(client, hdr, prd_id, value=True):
+    return client.put(f"/api/prds/{prd_id}/watcher-opt-in", json={"opt_in": value}, headers=hdr)
+
+
+def test_default_is_not_opted_in(client, auth, prd_id):
+    assert client.get(f"/api/prds/{prd_id}", headers=auth).json()["watcher_opt_in"] is False
+
+
+def test_the_prd_owner_can_opt_in_and_out(client, auth, prd_id):
+    assert _put(client, auth, prd_id).json()["watcher_opt_in"] is True
+    assert client.get(f"/api/prds/{prd_id}", headers=auth).json()["watcher_opt_in"] is True
+    assert _put(client, auth, prd_id, False).json()["watcher_opt_in"] is False
+
+
+def test_a_project_admin_who_is_not_the_owner_can_opt_in(client, auth, db, prd_id):
+    project_id = db.get(Prd, prd_id).project_id
+    admin = _login(client, db, "u_adm", "admin", project_id)
+    assert _put(client, admin, prd_id).status_code == 200
+
+
+def test_another_person_is_refused(client, auth, db, prd_id):
+    project_id = db.get(Prd, prd_id).project_id
+    member = _login(client, db, "u_mem", "member", project_id)
+    r = _put(client, member, prd_id)
+    assert r.status_code == 403, r.text
+    db.expire_all()
+    assert db.get(Prd, prd_id).watcher_opt_in is False
+
+
+def test_an_agent_credential_cannot_set_it(client, auth, prd_id):
+    key = client.post("/api/api-keys", json={"name": "k"}, headers=auth).json()["plaintext"]
+    r = client.put(f"/api/prds/{prd_id}/watcher-opt-in", json={"opt_in": True},
+                   headers={"X-API-Key": key})
+    assert r.status_code == 401, r.text
+    r = client.put(f"/api/prds/{prd_id}/watcher-opt-in", json={"opt_in": True},
+                   headers={"Authorization": f"Bearer {key}"})
+    assert r.status_code == 401, r.text
+    assert _put(client, auth, prd_id).status_code == 200  # control

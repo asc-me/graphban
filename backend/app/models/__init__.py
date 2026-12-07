@@ -1578,6 +1578,11 @@ class Prd(Base):
     # owner must not move with it. NULL for PRDs created before the column or with no user.
     created_by: Mapped[str | None] = mapped_column(String, nullable=True)
     promoted_sections: Mapped[list] = mapped_column(JSON, default=list)
+    # Opt-in to a standing watcher (GRPH-P115 D2): a PRD-approved watcher starts only PRDs
+    # that carry this. Per PRD, set by a person who owns the PRD or administers the project.
+    watcher_opt_in: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
     # Where the CURRENT interrogation starts in the transcript (GRPH-322). A rebaseline is
     # a new statement of intent and has to earn approval on its own answers; without this
     # the previous grill's answers grade it, and "we edited the spec to match what we
