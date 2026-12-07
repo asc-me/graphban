@@ -27,6 +27,7 @@ a write: a PASS report with no supervisor server is a lie.
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -681,7 +682,7 @@ def effective_lines(url: str, project: str, repo: Path, home: Path | None = None
 
 def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "user",
         install: bool = True, home: Path | None = None,
-        grok: Path | None = None) -> tuple[list[dict], int, dict]:
+        grok: Path | None = None, permissions: bool = True) -> tuple[list[dict], int, dict]:
     """Enable delegation, and report what is now true rather than what was attempted."""
     lines: list[dict] = []
     if not is_repo(repo):
@@ -821,9 +822,104 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
     lines += effective_lines(url, project, repo, home or claude_home())
     lines += skill(repo)
     lines += supervisor(install)
+    if permissions:
+        lines += grant_fleet(repo)
     worst = max((doctor_mod.SEVERITY[l["status"]] for l in lines), default=0)
     extra = {"reused": True} if reused else {"minted": minted_id}
     return lines, (1 if worst == doctor_mod.SEVERITY[FAIL] else 0), extra
+
+
+FLEET_GRANT = "Bash(gban fleet:*)"
+SETTINGS_REL = ".claude/settings.local.json"
+
+
+def _denies_fleet(entry) -> bool:
+    """Does this `permissions.deny` string match `gban fleet`? Only the Bash(...) shape."""
+    if not isinstance(entry, str) or not (entry.startswith("Bash(") and entry.endswith(")")):
+        return False
+    inner = entry[5:-1]
+    if inner.endswith(":*"):
+        inner = inner[:-2] + " *"
+    return fnmatch.fnmatchcase("gban fleet", inner) or fnmatch.fnmatchcase("gban fleet x", inner)
+
+
+def grant_fleet(repo: Path) -> list[dict]:
+    """Allow Claude Code to run `gban fleet` here (PRD D3, D8, D9, D11).
+
+    Merges one string into `permissions.allow` of the repo's `.claude/settings.local.json`.
+    Every refusal is a FAIL with no write; a matching deny entry is UNKNOWN.
+    """
+    path = repo / SETTINGS_REL
+    name = "permission"
+    try:
+        root = repo.resolve()
+        resolved = path.resolve()
+        resolved.relative_to(root)
+    except ValueError:
+        return [_line("config", FAIL, name, f"{path} resolves outside the repository "
+                      f"({resolved}); not writing it")]
+    except OSError as exc:
+        return [_line("config", FAIL, name, f"cannot resolve {path}: {exc}")]
+    usable = gitignore.usable(repo)
+    if usable and gitignore.tracked(repo, SETTINGS_REL):
+        return [_line("config", FAIL, name,
+                      f"git tracks {SETTINGS_REL}; not writing the grant there. Untrack it "
+                      f"with `git rm --cached {SETTINGS_REL}` and re-run")]
+    data: dict = {}
+    existed = path.is_file()
+    if existed:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return [_line("config", FAIL, name, f"{path} is not valid JSON ({exc}); not writing")]
+        if not isinstance(data, dict):
+            return [_line("config", FAIL, name, f"{path} is not a JSON object; not writing")]
+    perms = data.get("permissions")
+    if perms is not None and not isinstance(perms, dict):
+        return [_line("config", FAIL, name, f"`permissions` in {path} is not an object; "
+                      "not writing")]
+    allow = (perms or {}).get("allow")
+    if allow is not None and not isinstance(allow, list):
+        return [_line("config", FAIL, name, f"`permissions.allow` in {path} is not a list; "
+                      "not writing")]
+    deny = (perms or {}).get("deny")
+    denied = [d for d in deny if _denies_fleet(d)] if isinstance(deny, list) else []
+    if allow is not None and FLEET_GRANT in allow:
+        changed = False
+    else:
+        changed = True
+        perms = {} if perms is None else perms
+        data["permissions"] = perms
+        perms["allow"] = [*(allow or []), FLEET_GRANT]
+    try:
+        if changed:
+            if existed:
+                backup(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        return [_line("config", FAIL, name, f"could not write {path}: {exc}")]
+    out: list[dict] = []
+    if usable and not gitignore.ignored(repo, SETTINGS_REL):
+        try:
+            gi = repo / ".gitignore"
+            old = gi.read_text(encoding="utf-8") if gi.exists() else ""
+            gi.write_text((old.rstrip("\n") + "\n" if old else "") + SETTINGS_REL + "\n",
+                          encoding="utf-8")
+        except OSError as exc:
+            return [_line("config", FAIL, name, f"wrote {path} but could not gitignore it: {exc}")]
+        if not gitignore.ignored(repo, SETTINGS_REL):
+            return [_line("config", FAIL, name, f"wrote {path} but git would still not ignore it")]
+    if denied:
+        out.append(_line("config", UNKNOWN, name,
+                         f"{path} denies {denied[0]!r}; Claude Code will keep blocking "
+                         "`gban fleet` until you remove that entry"))
+    else:
+        verb = "granted" if changed else "already granted"
+        out.append(_line("config", PASS, name,
+                         f"{FLEET_GRANT} {verb} in {path}; restart the Claude Code session "
+                         "to pick it up"))
+    return out
 
 
 def supervisor(install: bool) -> list[dict]:

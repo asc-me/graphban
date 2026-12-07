@@ -84,6 +84,9 @@ def _parser() -> argparse.ArgumentParser:
              "lookup")
     setup_cmd.add_argument("--no-install", action="store_true",
                            help="do not install the supervisor")
+    setup_cmd.add_argument("--no-permissions", action="store_true",
+                           help="do not grant Claude Code `gban fleet` in "
+                                ".claude/settings.local.json")
     setup_cmd.add_argument("--no-report", action="store_true",
                            help="do not send the result to the server (Settings → Machines)")
 
@@ -532,7 +535,8 @@ def cmd_setup(args) -> int:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     lines, code, made = setup_mod.run(client, url, project, Path.cwd(), scope=args.scope,
-                                      install=not args.no_install)
+                                      install=not args.no_install,
+                                      permissions=not args.no_permissions)
     # The bridge before the report, so the report carries its token (GRPH-2125).
     bridge = setup_mod.harness_step(url, install=not args.no_install)
     lines += bridge
@@ -576,7 +580,8 @@ def _setup_auto(args, url: str, client) -> int:
     for pid, repo in sorted(found.items()):
         lines.append(doctor_mod._line("match", doctor_mod.PASS, pid, str(repo)))
         got, code, made = setup_mod.run(client, url, pid, repo, scope=args.scope,
-                                        install=not args.no_install)
+                                        install=not args.no_install,
+                                        permissions=not args.no_permissions)
         lines += [{**l, "name": f"{pid}: {l['name']}"} for l in got]
         if not args.no_report:
             lines += [{**l, "name": f"{pid}: {l['name']}"} for l in machine_mod.send(url, pid, got)]
