@@ -676,6 +676,29 @@ _NOTHING_TO_RUN = (
 )
 
 
+def watcher_refusal(ons: list[str], cap: int | None, adapter: str) -> str:
+    """Why a standing watcher may not be installed or run, or "" (GRPH-P115 D2, GRPH-2288).
+
+    One event per watcher, a spend cap chosen by the person installing it (no default, so
+    nobody gets a budget they did not choose), and an adapter that reports tokens, because a
+    cap over a vendor that prints no result record can never be reached.
+    """
+    from .adapters import ADAPTERS, reports_tokens
+
+    if len(ons) != 1:
+        return (f"a watcher watches one event, and {len(ons)} --on flags were given. Install "
+                "one watcher per event")
+    if not cap or cap < 1:
+        return ("--cap TOKENS is required with --on: one spend cap per watcher per rolling 24 "
+                "hours, and there is no default")
+    if not reports_tokens(adapter):
+        able = sorted(n for n in ADAPTERS if reports_tokens(n))
+        return (f"the {adapter!r} adapter reports no token usage, so the cap could never be "
+                "reached and would only look like protection. "
+                + (f"Adapters that report: {', '.join(able)}" if able else ""))
+    return ""
+
+
 def make_plan(
     until_args: list[str],
     *,
@@ -708,6 +731,16 @@ def make_plan(
     if on_notify:
         # `until` runs the hook; the unit just carries the flag, quoted like any argument.
         until_args = [*until_args, "--on-notify", on_notify]
+    ons = [until_args[i + 1] for i, a in enumerate(until_args)
+           if a == "--on" and i + 1 < len(until_args)]
+    ons += [a.split("=", 1)[1] for a in until_args if a.startswith("--on=")]
+    if ons or "--on" in until_args:
+        cap = _value_of(until_args, "--cap")
+        problem = watcher_refusal(
+            ons, int(cap) if cap and cap.isdigit() else None,
+            _value_of(until_args, "--adapter") or "")
+        if problem:
+            raise Refused(problem)
     missing = [flag for flag in _REQUIRED_ARGS if flag not in until_args]
     if missing:
         raise Refused(

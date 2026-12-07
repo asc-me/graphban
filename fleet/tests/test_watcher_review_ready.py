@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 from gbfleet import watcher
 
 
@@ -360,7 +362,7 @@ def test_an_adapter_that_cannot_launch_refuses_at_watcher_start(monkeypatch, tmp
     minted = []
     monkeypatch.setattr(cli.watcher_mod.Minter, "__call__",
                         lambda self, row: minted.append(row) or "CODE")
-    rc = cli.main(["until", "--on", "review-ready", "--server", "http://127.0.0.1:9",
+    rc = cli.main(["until", "--on", "review-ready", "--cap", "1000", "--server", "http://127.0.0.1:9",
                    "--adapter", "nosuchvendor:sonnet", "--repo", str(tmp_path)])
     assert rc == 2 and minted == []
     assert "nosuchvendor" in capsys.readouterr().err
@@ -411,3 +413,11 @@ def test_the_backoff_lapses_and_a_clean_exit_clears_it(tmp_path):
     # A long run that then fails is a review that ran, not a launch failure.
     watcher.note_exit(tmp_path, "GRPH-2", 1, watcher.EARLY_EXIT_SEC + 1, logs.append)
     assert watcher.launch_failed_recently(tmp_path, "GRPH-2") == 0
+
+
+@pytest.fixture(autouse=True)
+def _adapters_report_tokens(monkeypatch):
+    """These tests are about what a watcher starts; the cap's adapter check has its own tests
+    (test_watcher_spend_cap.py)."""
+    from gbfleet import adapters
+    monkeypatch.setattr(adapters, "reports_tokens", lambda name: True)

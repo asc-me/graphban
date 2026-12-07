@@ -75,3 +75,111 @@ def over(spend: dict[str, dict], budget: int | None) -> str:
         return ""
     return (f"budget {budget} tokens reached: {used} measured across {len(spend)} child(ren) "
             "that reported. Not spawning further")
+
+
+# ---- the standing watcher's daily cap (GRPH-P115 D2, GRPH-2288) --------------------------------
+#
+# One cap per watcher, in tokens, over a rolling 24 hours. The window is read from the server's
+# attempt records for the children THIS watcher started (`GET /api/fleet/watcher-attempts`),
+# because the box keeps no timestamped spend history. A running child has no record yet, so it
+# counts once it exits. A finished child with no token report is not zero: it blocks the next
+# start until a person clears it.
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable
+
+WINDOW = timedelta(hours=24)
+_CLEARED = "cap-cleared.json"
+_NOTICED = "cap-noticed.json"
+
+
+def _when(row: dict) -> datetime:
+    got = datetime.fromisoformat(str(row["reported_at"]).replace("Z", "+00:00"))
+    return got if got.tzinfo else got.replace(tzinfo=timezone.utc)
+
+
+def _tokens(row: dict) -> int | None:
+    """None when the child reported neither count; the sum otherwise."""
+    if row.get("tokens_in") is None and row.get("tokens_out") is None:
+        return None
+    return int(row.get("tokens_in") or 0) + int(row.get("tokens_out") or 0)
+
+
+def cleared(directory: Path) -> set[str]:
+    try:
+        return set(json.loads((directory / _CLEARED).read_text()))
+    except (OSError, ValueError):
+        return set()
+
+
+def clear_unreported(directory: Path, attempt_id: str) -> None:
+    """A person's act: stop an unreported child blocking this watcher's starts."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / _CLEARED).write_text(json.dumps(sorted(cleared(directory) | {attempt_id})))
+
+
+def assess(rows: list[dict], cap: int, *, now: datetime, skip: set[str] = frozenset()) -> dict:
+    """`{"blocked": reason|"", "key": str, "spent": int}` for the attempt records in the window.
+
+    `key` names the condition so a notice is posted once per condition, not once per cycle.
+    """
+    inside = [r for r in rows if now - WINDOW < _when(r) <= now]
+    for row in inside:
+        if row["id"] not in skip and _tokens(row) is None:
+            return {"blocked": (f"child {row.get('item_id') or row['id']} (attempt {row['id']}) "
+                                "finished with no token report, so the spend cannot be known. "
+                                "Not starting new work until a person clears it"),
+                    "key": f"unreported:{row['id']}", "spent": 0}
+    counted = sorted((_when(r), _tokens(r) or 0) for r in inside)
+    used = sum(t for _, t in counted)
+    if used < cap:
+        return {"blocked": "", "key": "", "spent": used}
+    # Room opens when enough of the oldest spend leaves the window to drop below the cap.
+    running, opens = used, None
+    for at, tokens in counted:
+        running -= tokens
+        if running < cap:
+            opens = at + WINDOW
+            break
+    when = opens.isoformat(timespec="minutes") if opens else "unknown"
+    return {"blocked": (f"spend cap {cap} tokens per 24 hours reached ({used} spent). Not "
+                        f"starting new work; running children finish. Room opens at {when}"),
+            "key": f"cap:{cap}", "spent": used}
+
+
+def gate(fetch: Callable[[datetime], list[dict]], cap: int, directory: Path, *,
+         notice: Callable[[str], None] = lambda text: None,
+         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
+         ) -> Callable[[], str]:
+    """The check a watcher runs before each start: "" to go ahead, else why it must not.
+
+    Posts one notice per condition (the cap reached, or a named unreported child) and posts
+    again only after the watcher has been clear in between. A server that cannot be read
+    refuses the start: an unreadable spend is not zero.
+    """
+    def check() -> str:
+        now = clock()
+        try:
+            rows = fetch(now - WINDOW)
+        except Exception as exc:  # noqa: BLE001 — any read failure blocks, never starts
+            return f"spend cap could not be checked ({exc}); not starting new work"
+        got = assess(rows, cap, now=now, skip=cleared(directory))
+        marker = directory / _NOTICED
+        if not got["blocked"]:
+            marker.unlink(missing_ok=True)
+            return ""
+        try:
+            seen = marker.read_text()
+        except OSError:
+            seen = ""
+        if seen != got["key"]:
+            notice(got["blocked"])
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                marker.write_text(got["key"])
+            except OSError:
+                pass
+        return got["blocked"]
+    return check

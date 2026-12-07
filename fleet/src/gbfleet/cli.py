@@ -38,6 +38,7 @@ from .supervisor import DEFAULT_MAX_WORKERS, Limits, Merger, Wave, resolve_wave_
 from .tiers import TierTable
 from . import matrix as matrix_mod
 from .watchdog import STALL_AFTER_S
+from . import spend as spend_mod
 from . import watcher as watcher_mod
 from .until import PLANNER_TOOLS, emit as emit_until, run as run_until
 from .worktree import BaseBranchNotFound, Worktree, default_ref, remote_for
@@ -417,12 +418,18 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     until.add_argument(
-        "--on", default=None, choices=watcher_mod.EVENTS,
+        "--on", action="append", default=None, choices=watcher_mod.EVENTS,
         help="run as a standing watcher for one event instead of one drain: each cycle reads "
              "the server and starts `until --prd` for each approved, opted-in PRD with tasks "
              "and no drain running; `wait-decision` runs the answer skill on each open "
              "wait:decision, leaving it open when the sources do not decide; review-ready starts "
              "a review-only child for a review item nothing else owns (GRPH-P115 D1)")
+    until.add_argument(
+        "--cap", type=int, default=None, metavar="TOKENS",
+        help="a standing watcher's spend cap: tokens its children may spend in any rolling 24 "
+             "hours, read from the server's attempt records. Required with --on; there is no "
+             "default. At the cap the watcher starts nothing, posts a notice, and lets running "
+             "children finish (GRPH-P115 D2)")
     until.add_argument("--repo", default=".", help="repository to supervise (default: cwd)")
     until.add_argument("--server", required=True, help="Graphban base URL")
     until.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718)")
@@ -1017,8 +1024,15 @@ def _watch(args, api_key: str) -> int:
     watcher's cgroup. `watcher.watch` holds the process until they finish.
     """
     directory = watcher_mod.state_dir(args.on)
+    hook = service_mod.hook_for(args.on_notify)
+    gate_client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
+                           project_id=args.project)
+    gate = spend_mod.gate(
+        gate_client.get_watcher_attempts, args.cap, directory,
+        notice=lambda text: (print(f"watcher: {text}"), hook and hook(
+            {"event": "watcher_spend_cap", "watcher": args.on, "message": text}))[0])
     if args.on == watcher_mod.REVIEW_READY:
-        return _watch_reviews(args, api_key, directory)
+        return _watch_reviews(args, api_key, directory, gate)
     client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
                       project_id=args.project)
     argv = list(args._argv)
@@ -1041,7 +1055,7 @@ def _watch(args, api_key: str) -> int:
         watcher_mod.watch(
             watcher_mod.ServerView(client), directory=directory, every=every,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), event=args.on,
-            start=start)
+            start=start, gate=gate)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1
@@ -1050,7 +1064,7 @@ def _watch(args, api_key: str) -> int:
     return 0
 
 
-def _watch_reviews(args, api_key: str, directory) -> int:
+def _watch_reviews(args, api_key: str, directory, gate) -> int:
     """`--on review-ready`: one review-only seat and one `gbfleet up` child per review item."""
     client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
                       project_id=args.project)
@@ -1074,7 +1088,7 @@ def _watch_reviews(args, api_key: str, directory) -> int:
         watcher_mod.watch_reviews(
             watcher_mod.ReviewServerView(client), adapter=vendor, model=model,
             directory=directory, every=every, mint=mint,
-            busy=lambda: watcher_mod.clone_busy(args.repo, directory),
+            busy=lambda: watcher_mod.clone_busy(args.repo, directory), gate=gate,
             start=lambda item, code: watcher_mod.spawn_reviewer(up_args, directory, item, code))
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
@@ -1092,6 +1106,11 @@ def _until(args) -> int:
         return 2
 
     if args.on:
+        problem = service_mod.watcher_refusal(args.on, args.cap, args.adapter)
+        if problem:
+            print(f"gbfleet until: {problem}", file=sys.stderr)
+            return 2
+        args.on = args.on[0]
         if args.prd or args.line is not None:
             print("gbfleet until: --on cannot be combined with --prd or --line", file=sys.stderr)
             return 2

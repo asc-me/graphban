@@ -668,6 +668,44 @@ def target_for(db: Session, *, enrolment_code: str | None = None,
     return None
 
 
+def watcher_attempts(db: Session, api_key, since: datetime) -> list[dict]:
+    """Finished attempts of children a standing watcher started, reported at or after `since`
+    (GRPH-2288, the spend cap's 24-hour window).
+
+    A child is the watcher's when the agent that minted its seat authenticated with `api_key`:
+    the same test `_key_supervises_seat` applies, so a key reads only its own children. A child
+    still running has no exit report and is not returned: it counts once it exits. Tokens come
+    back as stored. NULL is "not reported", never zero, and the caller treats it as a block.
+    """
+    from app.services.fleet import _key_supervises_seat, _minter_keys
+
+    rows = list(db.scalars(select(AttemptTelemetry).where(
+        AttemptTelemetry.reported_at.is_not(None))).all())
+    out: list[dict] = []
+    for row in rows:
+        reported = row.reported_at
+        if reported.tzinfo is None:
+            reported = reported.replace(tzinfo=timezone.utc)
+        if reported < since:
+            continue
+        seat = None
+        if row.enrolment_id:
+            seat = db.get(Enrolment, row.enrolment_id)
+        if seat is None and row.delegation_id:
+            seat = db.scalar(select(Enrolment).where(
+                Enrolment.delegation_id == row.delegation_id))
+        if seat is None or not seat.minted_by:
+            continue
+        if not _key_supervises_seat(api_key, seat, _minter_keys(db, [seat])):
+            continue
+        if getattr(api_key, "project_id", None) and api_key.project_id != row.project_id:
+            continue
+        out.append({"id": row.id, "item_id": row.item_id, "tokens_in": row.tokens_in,
+                    "tokens_out": row.tokens_out, "reported_at": reported.isoformat()})
+    out.sort(key=lambda r: r["reported_at"])
+    return out
+
+
 def record_launch(db: Session, *, target: Target, winner: str | None,
                   runner_up: str | None = None, source: str | None = None,
                   adapter: str | None = None,

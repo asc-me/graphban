@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+
+import pytest
 import subprocess
 
 from gbfleet import watcher
@@ -170,6 +172,8 @@ def test_main_reads_real_reply_shapes_and_starts_until_prd(tmp_path, git_repo, m
     calls: list[tuple[str, dict]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/fleet/watcher-attempts":
+            return httpx.Response(200, json={"attempts": []})
         body = json.loads(request.content)
         if body["method"] != "tools/call":
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
@@ -208,7 +212,7 @@ def test_main_reads_real_reply_shapes_and_starts_until_prd(tmp_path, git_repo, m
     monkeypatch.setattr(watcher, "Popen", fake_popen)
     monkeypatch.setattr(watcher.time, "sleep", sleeps.append)
 
-    code = cli.main(["until", "--on", "prd-approved", "--repo", str(git_repo),
+    code = cli.main(["until", "--on", "prd-approved", "--cap", "1000", "--repo", str(git_repo),
                      "--server", "http://graphban.invalid", "--project", "agentledger",
                      "--adapter", "claude"])
     assert code == 0
@@ -329,6 +333,8 @@ def test_main_wait_decision_with_adapter_model_spawns_the_resolved_binary(tmp_pa
     stub = make_stub_binary(tmp_path / "claude", prints="2.1.233 (Claude Code)")
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/fleet/watcher-attempts":
+            return httpx.Response(200, json={"attempts": []})
         body = json.loads(request.content)
         if body["method"] != "tools/call":
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
@@ -357,7 +363,7 @@ def test_main_wait_decision_with_adapter_model_spawns_the_resolved_binary(tmp_pa
     monkeypatch.setattr(watcher, "Popen", fake_popen)
     monkeypatch.setattr(watcher.time, "sleep", lambda s: None)
 
-    code = cli.main(["until", "--on", "wait-decision", "--repo", str(git_repo),
+    code = cli.main(["until", "--on", "wait-decision", "--cap", "1000", "--repo", str(git_repo),
                      "--server", "http://graphban.invalid", "--project", "agentledger",
                      "--adapter", "claude:sonnet", "--binary", str(stub)])
     assert code == 0
@@ -371,7 +377,15 @@ def test_main_wait_decision_refuses_an_adapter_it_cannot_launch(tmp_path, git_re
 
     monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
     monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
-    code = cli.main(["until", "--on", "wait-decision", "--repo", str(git_repo),
+    code = cli.main(["until", "--on", "wait-decision", "--cap", "1000", "--repo", str(git_repo),
                      "--server", "http://graphban.invalid", "--project", "agentledger",
                      "--adapter", "grok"])
     assert code == 2 and "after `--`" in capsys.readouterr().err
+
+
+@pytest.fixture(autouse=True)
+def _adapters_report_tokens(monkeypatch):
+    """These tests are about what a watcher starts; the cap's adapter check has its own tests
+    (test_watcher_spend_cap.py)."""
+    from gbfleet import adapters
+    monkeypatch.setattr(adapters, "reports_tokens", lambda name: True)

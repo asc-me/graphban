@@ -158,9 +158,9 @@ def child_argv(argv: list[str], prd: str) -> list[str]:
     for arg in argv:
         if skip:
             skip = False
-        elif arg == "--on":
+        elif arg in ("--on", "--cap"):
             skip = True
-        elif arg.startswith("--on="):
+        elif arg.startswith(("--on=", "--cap=")):
             continue
         else:
             out.append(arg)
@@ -219,7 +219,8 @@ def spawn_answer(template: list[str], directory: Path, wait: str,
 
 
 def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], object],
-                log: Callable[[str], None] = print) -> list[str]:
+                log: Callable[[str], None] = print,
+                gate: Callable[[], str] = lambda: "") -> list[str]:
     """One poll for `--on wait-decision`: one answer child per open wait, none twice.
 
     The watcher only reads. It never answers or closes a wait: a child that cannot settle one
@@ -239,6 +240,9 @@ def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], objec
             state = "is still running" if drain_running(directory, wait) else "ran and left it open"
             log(f"watcher: {wait} skipped: its answer child {state}")
             continue
+        if (stop := gate()):
+            log(f"watcher: {wait} waiting: {stop}")
+            break
         try:
             start(wait)
         except OSError as exc:
@@ -252,7 +256,8 @@ def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], objec
 
 def cycle(view: View, *, directory: Path, start: Callable[[str], object],
           log: Callable[[str], None] = print,
-          busy: Callable[[], str | None] = lambda: None) -> list[str]:
+          busy: Callable[[], str | None] = lambda: None,
+          gate: Callable[[], str] = lambda: "") -> list[str]:
     """One poll. Starts at most one drain (one `until` per clone); returns the PRDs started."""
     started: list[str] = []
     held: str | None = None
@@ -276,6 +281,9 @@ def cycle(view: View, *, directory: Path, start: Callable[[str], object],
         if held:
             log(f"watcher: {pid} waiting: one until per clone, and {held}")
             continue
+        if (stop := gate()):
+            log(f"watcher: {pid} waiting: {stop}")
+            break
         start(pid)
         log(f"watcher: {pid} started a PRD drain")
         started.append(pid)
@@ -287,7 +295,7 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
           every: int, busy: Callable[[], str | None] = lambda: None,
           log: Callable[[str], None] = print,
           sleep: Callable[[float], None] | None = None,
-          event: str = PRD_APPROVED) -> None:
+          event: str = PRD_APPROVED, gate: Callable[[], str] = lambda: "") -> None:
     """Cycle until no drain this process started is still running, then return.
 
     Returning while a child runs would let the service manager kill it with the watcher's
@@ -297,10 +305,10 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
     children: list[subprocess.Popen] = []
     while True:
         if event == WAIT_DECISION:
-            cycle_waits(view, directory=directory, log=log,
+            cycle_waits(view, directory=directory, log=log, gate=gate,
                         start=lambda wait: children.append(start(wait)))
         else:
-            cycle(view, directory=directory, busy=busy, log=log,
+            cycle(view, directory=directory, busy=busy, log=log, gate=gate,
                   start=lambda prd: children.append(start(prd)))
         children = [c for c in children if c.poll() is None]  # poll() reaps a finished child
         if not children:
@@ -412,7 +420,8 @@ def same_harness(adapter: str, model: str, builder_vendor: str, builder_model: s
 def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: Path,
                  mint: Callable[[dict], str], start: Callable[[str, str], object],
                  log: Callable[[str], None] = print,
-                 busy: Callable[[], str | None] = lambda: None) -> list[str]:
+                 busy: Callable[[], str | None] = lambda: None,
+                 gate: Callable[[], str] = lambda: "") -> list[str]:
     """One poll. Mints one review-only seat and starts one child for the longest-waiting
     review item nothing else owns; returns the item ids started."""
     rows = view.reviews()
@@ -466,6 +475,9 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
             log(f"watcher: {row['id']} skipped: a seat for {seat_label(row)} could also "
                 f"claim {other['id']} ({why})")
             continue
+        if (stop := gate()):
+            log(f"watcher: {row['id']} waiting: {stop}")
+            return []
         code = mint(row)
         start(row["id"], code)
         log(f"watcher: {row['id']} started a review-only child scoped to {seat_label(row)}")
@@ -628,13 +640,14 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
                   start: Callable[[str, str], subprocess.Popen], every: int,
                   busy: Callable[[], str | None] = lambda: None,
                   log: Callable[[str], None] = print,
-                  sleep: Callable[[float], None] | None = None) -> None:
+                  sleep: Callable[[float], None] | None = None,
+                  gate: Callable[[], str] = lambda: "") -> None:
     """As `watch`: stay alive while a reviewer this process started runs."""
     sleep = sleep or time.sleep
     children: list[tuple[str, float, subprocess.Popen]] = []
     while True:
         review_cycle(view, adapter=adapter, model=model, directory=directory, mint=mint,
-                     busy=busy, log=log,
+                     busy=busy, log=log, gate=gate,
                      start=lambda item, code: children.append(
                          (item, time.monotonic(), start(item, code))))
         running = []

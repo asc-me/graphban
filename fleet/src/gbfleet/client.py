@@ -80,6 +80,7 @@ OBSERVATIONS_PATH = "/api/fleet/observations"
 DRAIN_NOTICES_PATH = "/api/fleet/drain-notices"
 MODEL_INVENTORY_PATH = "/api/fleet/model-inventory"
 TIER_MAP_PATH = "/api/fleet/tier-map"
+WATCHER_ATTEMPTS_PATH = "/api/fleet/watcher-attempts"
 # GRPH-1346: the start-up probe of that route. It must be a body the route VALIDATES, or
 # FastAPI answers 422 before `record_observation` reaches its credential check and the probe
 # reads every key as fine. A real kind and an item id no key can resolve: a key that cannot
@@ -317,6 +318,27 @@ class Graphban:
         if not isinstance(parsed, dict):
             raise ObservationRefused(f"{TIER_MAP_PATH}: reply was not an object")
         return parsed
+
+    def get_watcher_attempts(self, since, *, timeout: float = 20.0) -> list[dict]:
+        """Finished attempts of the children this credential's watcher started since `since`
+        (GRPH-2288). Raises ObservationRefused on any failure: an unreadable spend is not zero."""
+        url = self.base_url.rstrip("/") + WATCHER_ATTEMPTS_PATH
+        try:
+            reply = self._client().get(url, params={"since": since.isoformat()}, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{WATCHER_ATTEMPTS_PATH}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(
+                f"{WATCHER_ATTEMPTS_PATH}: HTTP {reply.status_code}: {reply.text[:300]}",
+                status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{WATCHER_ATTEMPTS_PATH}: reply was not JSON")
+        rows = parsed.get("attempts") if isinstance(parsed, dict) else None
+        if not isinstance(rows, list):
+            raise ObservationRefused(f"{WATCHER_ATTEMPTS_PATH}: reply had no attempts list")
+        return rows
 
     def get_suite(self, project_id: str, *, timeout: float = 20.0) -> dict:
         """The project's repo suite: `{version, tasks}`. A read of one fixed path."""
