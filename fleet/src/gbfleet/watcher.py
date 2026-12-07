@@ -22,6 +22,7 @@ while any drain — its own or one a person started — is live in this reposito
 """
 from __future__ import annotations
 
+import argparse
 import subprocess
 import sys
 import time
@@ -161,6 +162,7 @@ class ServerView:
                 "id": prd,
                 "status": got.get("status", ""),
                 "watcher_opt_in": bool(got.get("watcher_opt_in")),
+                "watcher_merge": bool(got.get("watcher_merge")),
                 "task_count": count,
             })
         return out
@@ -382,28 +384,55 @@ def wave_tag(event: str) -> str:
     return f"watch-{event}-"
 
 
-def child_argv(argv: list[str], prd: str, event: str = PRD_APPROVED) -> list[str]:
+def until_option(name: str) -> str:
+    """The `until` long option NAME stands for, resolved as argparse does: an exact match, or
+    the one option it is an unambiguous prefix of (allow_abbrev is on, so `--merg` IS
+    `--merge` to the child). Anything else comes back unchanged."""
+    from .cli import build_parser  # local: cli imports this module
+    global _UNTIL_OPTIONS
+    if _UNTIL_OPTIONS is None:
+        sub = next(a for a in build_parser()._actions
+                   if isinstance(a, argparse._SubParsersAction))
+        _UNTIL_OPTIONS = frozenset(o for a in sub.choices["until"]._actions
+                                   for o in a.option_strings if o.startswith("--"))
+    if name in _UNTIL_OPTIONS:
+        return name
+    hits = [o for o in _UNTIL_OPTIONS if o.startswith(name)]
+    return hits[0] if len(hits) == 1 else name
+
+
+_UNTIL_OPTIONS: frozenset[str] | None = None
+
+
+def child_argv(argv: list[str], prd: str, event: str = PRD_APPROVED,
+               merge: bool = False) -> list[str]:
     """The watcher's own `until` argv with `--on` swapped for `--prd PRD`, and `--wave` set to
     this watcher's tag so the drain's seats are counted against its cap."""
     out: list[str] = []
     skip = False
     for arg in argv:
+        name, eq, _ = arg.partition("=")
+        name = until_option(name) if name.startswith("--") else name
         if skip:
             skip = False
-        elif arg in ("--on", "--cap", "--wave"):
-            skip = True
-        elif arg.startswith(("--on=", "--cap=", "--wave=")):
+        elif name in ("--on", "--cap", "--wave"):
+            skip = not eq
+        elif name == "--merge":
+            # Merging is the PRD owner's choice, not the watcher installer's: a drain a
+            # watcher starts opens PRs and stops unless the PRD's opt-in says merge.
             continue
         else:
             out.append(arg)
+    if merge:
+        out.append("--merge")
     return [*out, "--prd", prd, "--wave", f"{wave_tag(event)}{prd}"]
 
 
 def spawn_drain(argv: list[str], directory: Path, prd: str,
-                event: str = PRD_APPROVED) -> subprocess.Popen:
+                event: str = PRD_APPROVED, merge: bool = False) -> subprocess.Popen:
     directory.mkdir(parents=True, exist_ok=True)
     cmd = [sys.argv[0] if Path(sys.argv[0]).name.startswith("gbfleet") else "gbfleet",
-           "until", *child_argv(argv, prd, event)]
+           "until", *child_argv(argv, prd, event, merge)]
     proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL)
     (directory / f"{prd}.pid").write_text(str(proc.pid))
     return proc
@@ -554,7 +583,10 @@ def cycle(view: View, *, directory: Path, start: Callable[[str], object],
         if (stop := gate()):
             log(f"watcher: {pid} waiting: {stop}")
             break
-        start(pid)
+        if prd.get("watcher_merge"):
+            start(pid, merge=True)
+        else:
+            start(pid)
         log(f"watcher: {pid} started a PRD drain")
         started.append(pid)
         held = f"{pid}'s drain was started this cycle"

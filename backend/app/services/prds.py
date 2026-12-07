@@ -133,7 +133,8 @@ class WatcherOptInRefused(PermissionError):
     pass
 
 
-def set_watcher_opt_in(db: Session, prd: Prd, *, user_id: str, opt_in: bool) -> Prd:
+def set_watcher_opt_in(db: Session, prd: Prd, *, user_id: str, opt_in: bool,
+                      merge: bool | None = None) -> Prd:
     """Set a PRD's standing-watcher opt-in (GRPH-P115 D2).
 
     A person's act: the caller is a user id, never an agent key. Only the PRD's owner (the
@@ -147,6 +148,12 @@ def set_watcher_opt_in(db: Session, prd: Prd, *, user_id: str, opt_in: bool) -> 
         raise WatcherOptInRefused(
             "only the PRD's owner or a project admin can opt a PRD in to a watcher")
     prd.watcher_opt_in = bool(opt_in)
+    # Merge is the person's separate choice inside the opt-in. Left unset it is unchanged;
+    # opting out clears it, so a later opt-in never inherits a stale merge grant.
+    if not opt_in:
+        prd.watcher_merge = False
+    elif merge is not None:
+        prd.watcher_merge = bool(merge)
     db.commit()
     db.refresh(prd)
     return prd
