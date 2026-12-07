@@ -227,6 +227,31 @@ def overrides_for(db: Session | None, project_id: str | None) -> dict:
     return {"overrides": out, "overridden": bool(out)}
 
 
+def _latest_listings(db: Session | None, project_id: str | None) -> dict[str, dict]:
+    """Newest inventory row per harness across machines, however old (GRPH-2280)."""
+    if db is None or not project_id:
+        return {}
+    from app.services import harness_models
+    out: dict[str, dict] = {}
+    for row in harness_models.inventory(db, project_id):
+        cur = out.get(row["harness"])
+        if cur is None or row["asked_at"] > cur["asked_at"]:
+            out[row["harness"]] = row
+    return out
+
+
+def _availability(listing: dict | None, model: str) -> dict:
+    """`unavailable` only when the latest listing is a known, non-empty list omitting the model.
+
+    Unknown and empty listings never mark a row; there is no maximum age, `asked_at` is shown.
+    """
+    if listing is None or not model or listing["state"] != "listed":
+        return {"status": "ok", "offered": None, "asked_at": None}
+    offered = list(listing["models"])
+    return {"status": "ok" if model in offered else "unavailable", "offered": offered,
+            "asked_at": listing["asked_at"], "machine": listing["machine"]}
+
+
 def payload(db: Session | None = None, project_id: str | None = None) -> dict:
     """What `GET /api/fleet` carries as `matrix`, and what `/api/fleet/tier-map` returns.
 
@@ -244,6 +269,7 @@ def payload(db: Session | None = None, project_id: str | None = None) -> dict:
     pooled = _measured_by_model(db, project_id)
     vendor_of = {(str(r["harness"]), str(r.get("model") or "")): str(r["vendor"]) for r in ROWS}
     cells: list[dict] = []
+    latest = _latest_listings(db, project_id)
     for cell in _packaged():
         key = (cell["harness"], cell["tier"])
         override = saved.get(key)
@@ -269,6 +295,7 @@ def payload(db: Session | None = None, project_id: str | None = None) -> dict:
             "measured": measured,
             "overridden": override is not None,
             "graded_model": best if best in cell["models"] else None,
+            "availability": _availability(latest.get(cell["harness"]), effective),
         })
     return {"rows": [dict(row) for row in ROWS], "cells": cells, "overridden": bool(saved)}
 

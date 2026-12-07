@@ -2708,6 +2708,14 @@ export interface FleetTierCell {
   /** Best-measured model per performance grading, or null when NOT MEASURED. A null here must
    *  never be filled in by a guess (PRD-47 G3). */
   graded_model: string | null;
+  /** GRPH-2280: `unavailable` only when the harness's latest KNOWN listing omits
+   *  `effective_model`. `offered`/`asked_at` are null while the listing is unknown or empty. */
+  availability?: {
+    status: "ok" | "unavailable";
+    offered: string[] | null;
+    asked_at: string | null;
+    machine?: string;
+  };
   /** Finished attempts for `effective_model` over the last 30 days, or null when none finished
    *  (never zeros). `below_floor` means too few runs to call it graded. */
   measured: {
