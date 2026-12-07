@@ -7,6 +7,8 @@ a wave: mint a role-narrowed credential, and end the wave.
 Session-authenticated, unlike the MCP surface beside it. The caller here is a human deciding
 how to spend a fleet, not an agent working inside one.
 """
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -22,6 +24,7 @@ from app.services import fleet as fleet_svc
 from app.services import fleet_matrix
 from app.services import fleet_profiles
 from app.services import harness as harness_svc
+from app.services import harness_models as harness_models_svc
 from app.services import delegation as delegation_svc
 
 router = APIRouter(prefix="/fleet", tags=["fleet"])
@@ -682,3 +685,41 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
     # `--on-notify` hook runs only when it is true (GRPH-1912).
     return {"prd": prd.id, "outcome": body.outcome, "alerts": len(out["alerts"]),
             "pushed": len(out["push"]), "changed": out["changed"]}
+
+
+class ModelInventoryIn(BaseModel):
+    """One harness's model listing on one machine (GRPH-2279).
+
+    `models` null is unknown (the harness cannot be asked); `[]` is a harness that listed no
+    models. Omitting it is unknown, not empty.
+    """
+
+    project_id: str
+    machine: str
+    harness: str
+    binary_version: str = ""
+    models: list[str] | None = None
+    asked_at: datetime
+
+
+@router.post("/model-inventory")
+def post_model_inventory(body: ModelInventoryIn, db: Session = Depends(get_db),
+                         key: ApiKey = Depends(get_agent_key)):
+    """Fleet reports what a harness offers. Authenticated by the key, like `/attempts`."""
+    if body.project_id not in authz.key_writable_ids(db, key):
+        raise HTTPException(404, "no such project")
+    try:
+        out = harness_models_svc.report(
+            db, body.project_id, machine=body.machine, harness=body.harness,
+            binary_version=body.binary_version, models=body.models, asked_at=body.asked_at)
+    except harness_models_svc.InventoryInvalid as exc:
+        raise HTTPException(422, str(exc)) from exc
+    db.commit()
+    return out
+
+
+@router.get("/model-inventory")
+def read_model_inventory(project_id: str, db: Session = Depends(get_db),
+                         user: User = Depends(get_current_user)):
+    authz.require_readable(db, user.id, project_id)
+    return {"project_id": project_id, "inventory": harness_models_svc.inventory(db, project_id)}
