@@ -180,7 +180,8 @@ def test_spawn_unstick_puts_the_code_in_a_0600_file_never_argv(tmp_path, monkeyp
     watcher.spawn_unstick([], tmp_path, "D1", "idle", "WORKER-ABC123", "GRPH-P7", ["claude"])
     seat = tmp_path / "D1--idle.seat"
     assert seat.read_text().strip() == "WORKER-ABC123"
-    assert stat.S_IMODE(seat.stat().st_mode) == 0o600
+    if os.name != "nt":  # Windows has no POSIX mode bits; chmod 0600 reads back as 0o666
+        assert stat.S_IMODE(seat.stat().st_mode) == 0o600
     assert not any("WORKER-ABC123" in a for a in seen[0])
     assert (tmp_path / "D1--idle.pid").read_text() == str(os.getpid())
 

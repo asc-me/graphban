@@ -752,7 +752,11 @@ def post_unstick(body: UnstickIn, db: Session = Depends(get_db),
             return JSONResponse(status_code=409, content={
                 "detail": str(exc), **fleet_svc.unstick_state(db, pid, drain, reason)})
         except authz.Forbidden as exc:
-            raise HTTPException(403, str(exc)) from exc
+            # The credential's role ceiling, the same rule that gates the MCP tools by role.
+            from app.errors import Refused
+
+            raise Refused(403, str(exc), rule_id="review.role_gated_tools",
+                          hint=getattr(exc, "hint", None)) from exc
         return {"enrolment_code": code, "seat_id": row.id, "wave": wave,
                 "expires_at": row.expires_at.isoformat() if row.expires_at else None}
     if body.action == "alert":
