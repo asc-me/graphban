@@ -669,11 +669,17 @@ class DrainOpenItem(BaseModel):
 class DrainNoticeIn(BaseModel):
     """A PRD drain's outcome, posted by `until` (GRPH-1913, P99 S3)."""
 
-    prd: str
+    #: Required for a drain outcome; absent for a watcher's `cap` notice.
+    prd: str | None = None
     outcome: str
     project_id: str | None = None
     #: For `stalled`: the open items and what holds each.
     open_items: list[DrainOpenItem] = []
+    #: For `cap` (GRPH-2289): the watcher's wave tag, the condition it posts once per, and
+    #: the sentence to show.
+    watcher: str | None = None
+    condition: str = ""
+    text: str = ""
 
 
 @router.post("/drain-notices")
@@ -690,8 +696,13 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
     from app.services import keys as keys_svc
     from app.services import push as push_svc
 
+    if body.outcome == CAP_OUTCOME:
+        return _post_cap_notice(body, db, key)
     if body.outcome not in alerts_svc.DRAIN_OUTCOMES:
-        raise HTTPException(422, f"outcome is one of {', '.join(alerts_svc.DRAIN_OUTCOMES)}")
+        raise HTTPException(
+            422, f"outcome is one of {', '.join((*alerts_svc.DRAIN_OUTCOMES, CAP_OUTCOME))}")
+    if not (body.prd or "").strip():
+        raise HTTPException(422, "prd names the drained PRD")
     writable = authz.key_writable_ids(db, key)
     if body.project_id is not None and body.project_id not in writable:
         raise HTTPException(404, "no such PRD")
@@ -711,6 +722,65 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
     # `--on-notify` hook runs only when it is true (GRPH-1912).
     return {"prd": prd.id, "outcome": body.outcome, "alerts": len(out["alerts"]),
             "pushed": len(out["push"]), "changed": out["changed"]}
+
+
+#: A standing watcher's spend-cap notice (GRPH-2289, P115 D2): watcher-scoped, no PRD, and no
+#: Response Needed — hitting the cap is the limit working, not a fault.
+CAP_OUTCOME = "cap"
+
+
+def _watcher_project(db: Session, key: ApiKey, project_id: str | None) -> str:
+    """The project a watcher notice lands in: the one named, else the key's own. A project this
+    key cannot write answers 404, the same as one that does not exist."""
+    pid = project_id or getattr(key, "project_id", None)
+    if not pid:
+        raise HTTPException(422, "project_id names the watcher's project")
+    if pid not in authz.key_writable_ids(db, key):
+        raise HTTPException(404, "no such project")
+    return pid
+
+
+def _post_cap_notice(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
+    from app.services import alerts as alerts_svc
+    from app.services import push as push_svc
+
+    watcher = (body.watcher or "").strip()
+    condition = body.condition.strip()
+    if not watcher or not condition or not body.text.strip():
+        raise HTTPException(422, "a cap notice names its watcher, condition and text")
+    pid = _watcher_project(db, key, body.project_id)
+    title = f"watcher {watcher.rstrip('-')} paused at its spend cap"
+    out = alerts_svc.post_cap_notice(db, pid, key.id, watcher, condition, title=title,
+                                     body=body.text.strip())
+    try:  # after the commit; best-effort, so a push failure never fails the notice
+        push_svc.send_for_alerts(db, out["push"])
+    except Exception:  # noqa: BLE001
+        db.rollback()
+    return {"outcome": CAP_OUTCOME, "watcher": watcher, "condition": condition,
+            "alerts": len(out["alerts"]), "pushed": len(out["push"]), "changed": True}
+
+
+@router.get("/drain-notices/latest")
+def get_latest_cap_notice(watcher: str, db: Session = Depends(get_db),
+                          key: ApiKey = Depends(get_agent_key)):
+    """A watcher's own latest cap notice and whether it has made a start since (GRPH-2289).
+
+    The watcher keeps no memory of its own: before posting a cap notice it reads this, and
+    posts only when there is none, the condition changed, or `started_since` is true. Scoped
+    to the calling key, so another credential's watcher never silences this one; read across
+    the projects that key can write, since the notice's scope already names the key.
+    """
+    from app.services import alerts as alerts_svc
+
+    watcher = watcher.strip()
+    if not watcher:
+        raise HTTPException(422, "watcher names the wave tag whose notice to read")
+    got = alerts_svc.latest_cap_notice(db, authz.key_writable_ids(db, key), key.id, watcher)
+    if got is None:
+        return {"watcher": watcher, "condition": None, "posted_at": None, "started_since": False}
+    return {"watcher": watcher, "condition": got["condition"],
+            "posted_at": got["posted_at"].isoformat(),
+            "started_since": harness_svc.watcher_started_since(db, key, got["posted_at"], watcher)}
 
 
 class UnstickIn(BaseModel):

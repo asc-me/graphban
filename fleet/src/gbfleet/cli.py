@@ -1036,8 +1036,14 @@ def _watch(args, api_key: str) -> int:
     gate_client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
                            project_id=args.project)
     tag = watcher_mod.wave_tag(args.on)
+    # The cap notice is a drain notice on the server (GRPH-2289): everyone on the project sees
+    # it, and the watcher reads its own latest one back instead of remembering it.
     gate = spend_mod.gate(
         lambda since: gate_client.get_watcher_attempts(since, tag), args.cap, directory,
+        latest=lambda: gate_client.get_cap_notice(tag),
+        post=lambda condition, text: gate_client.post_drain_notice(
+            outcome="cap", watcher=tag, condition=condition, text=text,
+            **({"project_id": args.project} if args.project else {})),
         notice=lambda text: (print(f"watcher: {text}"), hook and hook(
             {"event": "watcher_spend_cap", "watcher": args.on, "message": text}))[0])
     if args.on == watcher_mod.REVIEW_READY:

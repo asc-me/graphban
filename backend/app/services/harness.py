@@ -668,6 +668,31 @@ def target_for(db: Session, *, enrolment_code: str | None = None,
     return None
 
 
+def watcher_started_since(db: Session, api_key, since: datetime, wave_prefix: str) -> bool:
+    """Whether ONE standing watcher made a start after `since` (GRPH-2289): a seat whose wave
+    starts with `wave_prefix`, created after `since`, minted by an agent on `api_key` — the same
+    ownership test `watcher_attempts` applies. A start is a seat because the watcher mints one
+    for every child it starts, and a child that is still running has no attempt record yet.
+    """
+    from app.services.fleet import _key_supervises_seat, _minter_keys
+
+    prefix = (wave_prefix or "").strip()
+    if not prefix:
+        return False
+    pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    stmt = select(Enrolment).where(Enrolment.created_at > since,
+                                   Enrolment.wave.like(pattern, escape="\\"),
+                                   Enrolment.minted_by.is_not(None))
+    key_project = getattr(api_key, "project_id", None)
+    if key_project:
+        stmt = stmt.where(Enrolment.project_id == key_project)
+    seats = list(db.scalars(stmt).all())
+    minters = _minter_keys(db, seats)
+    return any(_key_supervises_seat(api_key, seat, minters) for seat in seats)
+
+
 def watcher_attempts(db: Session, api_key, since: datetime, wave_prefix: str) -> list[dict]:
     """Finished attempts of children ONE standing watcher started, reported at or after `since`
     (GRPH-2288, the spend cap's 24-hour window).

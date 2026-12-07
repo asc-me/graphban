@@ -92,7 +92,6 @@ from typing import Callable
 
 WINDOW = timedelta(hours=24)
 _CLEARED = "cap-cleared.json"
-_NOTICED = "cap-noticed.json"
 
 
 def _when(row: dict) -> datetime:
@@ -155,15 +154,33 @@ def assess(rows: list[dict], cap: int, *, now: datetime, skip: set[str] = frozen
             "key": f"cap:{cap}", "spent": used}
 
 
+def due(latest: dict | None, condition: str) -> bool:
+    """Whether a notice for `condition` is due, read from the watcher's latest notice on the
+    server (GRPH-2289) rather than from anything this process remembers.
+
+    Due when the watcher never posted one, when the last one was about another condition, or
+    when it has made a start since: one notice per stretch over the cap. A pause and unpause
+    while still over the cap is none of these, so it posts nothing.
+    """
+    if not latest or not latest.get("condition"):
+        return True
+    return latest.get("condition") != condition or bool(latest.get("started_since"))
+
+
 def gate(fetch: Callable[[datetime], list[dict]], cap: int, directory: Path, *,
+         latest: Callable[[], dict | None],
+         post: Callable[[str, str], None],
          notice: Callable[[str], None] = lambda text: None,
          clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
          ) -> Callable[[], str]:
     """The check a watcher runs before each start: "" to go ahead, else why it must not.
 
-    Posts one notice per condition (the cap reached, or a named unreported child) and posts
-    again only after the watcher has been clear in between. A server that cannot be read
-    refuses the start: an unreadable spend is not zero.
+    Posts one drain notice per stretch over the cap (or per named unreported child) through
+    `post(condition, text)`, deciding from `latest()` — the watcher's last notice on the
+    server and whether it has started anything since — so a restart or a pause loses
+    nothing and repeats nothing. `notice` is the local echo (log line, `--on-notify` hook)
+    of a notice that was due. A server that cannot be read refuses the start: an unreadable
+    spend is not zero; an unreadable last notice posts nothing rather than risk a repeat.
     """
     def check() -> str:
         now = clock()
@@ -172,20 +189,18 @@ def gate(fetch: Callable[[datetime], list[dict]], cap: int, directory: Path, *,
         except Exception as exc:  # noqa: BLE001 — any read failure blocks, never starts
             return f"spend cap could not be checked ({exc}); not starting new work"
         got = assess(rows, cap, now=now, skip=cleared(directory))
-        marker = directory / _NOTICED
         if not got["blocked"]:
-            marker.unlink(missing_ok=True)
             return ""
         try:
-            seen = marker.read_text()
-        except OSError:
-            seen = ""
-        if seen != got["key"]:
-            notice(got["blocked"])
+            last = latest()
+        except Exception:  # noqa: BLE001 — cannot tell whether it already said so
+            return got["blocked"]
+        if due(last, got["key"]):
+            text = got["blocked"]
             try:
-                directory.mkdir(parents=True, exist_ok=True)
-                marker.write_text(got["key"])
-            except OSError:
-                pass
+                post(got["key"], text)
+            except Exception as exc:  # noqa: BLE001 — still said locally; next cycle retries
+                text = f"{text} (the drain notice did not land: {exc})"
+            notice(text)
         return got["blocked"]
     return check

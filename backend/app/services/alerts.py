@@ -176,6 +176,56 @@ def clear_stuck_alert(db: Session, project_id: str, key: str) -> int:
     return len(live)
 
 
+#: A standing watcher's spend-cap notice (GRPH-2289, P115 D2). A notice, not a Response Needed:
+#: reaching the cap is the limit working. `item_id` carries `watcher:<key id>:<wave tag>:<condition>`
+#: so the watcher can read its own latest notice back; `prd_id` is NULL.
+CAP_KIND = "watcher_cap"
+
+
+def _cap_scope(key_id: str, watcher: str) -> str:
+    return f"watcher:{key_id}:{watcher}:"
+
+
+def post_cap_notice(db: Session, project_id: str, key_id: str, watcher: str, condition: str, *,
+                    title: str, body: str) -> dict:
+    """Post one watcher cap notice to everyone on the project. Commits.
+
+    Always writes: the watcher decides when a notice is due (`latest_cap_notice`), so a second
+    post is a second stretch over the cap. The watcher's earlier live cap notice is cleared,
+    leaving one live row per person. Returns `{"alerts": [ids], "push": [ids to push]}`.
+    """
+    from app.services.question_recipients import question_recipients
+
+    scope = _cap_scope(key_id, watcher)
+    now = utcnow()
+    for row in db.scalars(select(Alert).where(
+            Alert.project_id == project_id, Alert.kind == CAP_KIND, Alert.cleared_at.is_(None))):
+        if row.item_id.startswith(scope):
+            row.cleared_at = now
+    users = question_recipients(db, SimpleNamespace(project_id=project_id, prd_id=None))["users"]
+    ids = []
+    for uid in dict.fromkeys(users):
+        row = Alert(id="al_" + uuid.uuid4().hex[:12], user_id=uid, project_id=project_id,
+                    kind=CAP_KIND, item_id=scope + condition, prd_id=None, title=title,
+                    body=body, created_at=now, pushed_at=now)
+        db.add(row)
+        ids.append(row.id)
+    db.commit()
+    return {"alerts": ids, "push": list(ids)}
+
+
+def latest_cap_notice(db: Session, project_ids, key_id: str, watcher: str) -> dict | None:
+    """The watcher's most recent cap notice, cleared or read or not: `{"condition", "posted_at"}`,
+    or None when it has never posted one. The server is the watcher's memory of what it said."""
+    scope = _cap_scope(key_id, watcher)
+    for row in db.scalars(select(Alert).where(
+            Alert.project_id.in_(list(project_ids)), Alert.kind == CAP_KIND)
+            .order_by(Alert.created_at.desc(), Alert.id.desc())):
+        if row.item_id.startswith(scope):
+            return {"condition": row.item_id[len(scope):], "posted_at": _aware(row.created_at)}
+    return None
+
+
 #: Tags that make an item never a build item — fleet's `drain_outcome._build_open` rule.
 NOT_BUILD_TAGS = frozenset({"walk", "planner-only"})
 
@@ -280,6 +330,17 @@ def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dic
     """One alert as the bell renders it. `lookup` carries a list's shared reads; without it
     this row's own are made here."""
     seen = lookup if lookup is not None else _Lookup(db, [row])
+    if row.kind == CAP_KIND:  # a watcher's cap notice (GRPH-2289): no wait, no PRD
+        project = seen.projects.get(row.project_id)
+        return {
+            "id": row.id, "kind": row.kind, "project": row.project_id,
+            "project_tag": project.tag if project is not None else None,
+            "title": row.title, "impact": "watcher",
+            "question": row.title, "body": row.body, "wait": None, "ticket": None,
+            "prd": None, "asked_by": None, "run_id": None, "prd_id": None,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "read": row.read_at is not None,
+        }
     if row.kind == STUCK_KIND:  # a stuck drain: `item_id` names the drain, not a wait
         project = seen.projects.get(row.project_id)
         prd = db.get(Prd, row.prd_id) if row.prd_id else None
