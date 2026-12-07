@@ -632,3 +632,33 @@ def test_an_unreadable_tier_map_leaves_the_plan_to_the_local_checks():
             raise Q.ObservationRefused("down")
 
     assert Q.box_unavailable(Lost([]), "P") == {}
+
+
+def test_a_failed_tier_map_read_is_logged_not_silent(monkeypatch):
+    """Sabotage: drop the emit in box_unavailable and nothing says the check was off."""
+    class Lost(_TierMapBox):
+        def get_tier_map(self, project_id):
+            raise Q.ObservationRefused("HTTP 401")
+
+    seen = []
+    monkeypatch.setattr(Q.observe, "emit", lambda event, **kw: seen.append((event, kw)))
+    assert Q.box_unavailable(Lost([]), "P") == {}
+    assert seen and seen[0][0] == "tier_map_unread" and "401" in seen[0][1]["detail"]
+
+
+def test_the_request_names_the_project_the_tier_map_is_read_for():
+    asked = []
+
+    class Box(_TierMapBox):
+        project_id = ""
+
+        def get_tier_map(self, project_id):
+            asked.append(project_id)
+            return {"cells": [_GONE_CELL]}
+
+    box = Box([])
+    Q.plan_request({"id": "R1", "project_id": "PX", "pairs": []}, agent_id="A", client=box,
+                   matrix=_AgyMatrix("gemini-3.8-flash-high"), task_ids=["t1"],
+                   available=lambda h: None)
+    assert asked == ["PX"]
+    assert [p["state"] for post in box.posts for p in post] == ["skipped"]

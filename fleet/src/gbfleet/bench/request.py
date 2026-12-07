@@ -17,6 +17,7 @@ import tempfile
 import time
 from typing import Callable
 
+from .. import observe
 from ..client import NotPermitted, ObservationRefused
 
 #: Tiers whose cells are benchmarked (D3: cheap and frontier alike).
@@ -94,9 +95,18 @@ def box_unavailable(client, project_id: str) -> dict[tuple[str, str], str]:
     what the harness does offer. No replacement is chosen: a different model is a different
     measurement (GRPH-2281).
     """
+    reader = getattr(client, "get_tier_map", None)
+    if reader is None:
+        return {}
+    if not project_id:
+        observe.emit("tier_map_unread", detail="no project id to read the tier map for")
+        return {}
     try:
-        got = client.get_tier_map(project_id)
-    except (ObservationRefused, NotPermitted, AttributeError):
+        got = reader(project_id)
+    except (ObservationRefused, NotPermitted) as exc:
+        # Not silent: a read that fails turns this check off, and whoever reads the log
+        # should see that the box's availability was not consulted.
+        observe.emit("tier_map_unread", project_id=project_id, detail=str(exc)[:300])
         return {}
     out: dict[tuple[str, str], str] = {}
     cells = got.get("cells") if isinstance(got, dict) else None
@@ -192,7 +202,7 @@ def plan_request(request: dict, *, agent_id: str, client, matrix, task_ids: list
             rid, agent_id, [], failure="the tier map names no harness and model pair to run",
             line_id=line_id)
         return
-    gone = box_unavailable(client, getattr(client, "project_id", "") or "")
+    gone = box_unavailable(client, request.get("project_id") or getattr(client, "project_id", "") or "")
     fresh = [_pair(v, m, "pending", tasks=list(task_ids)) for h, v, m in cells
              if (v, m) not in known and (h, m) not in gone]
     if fresh:
