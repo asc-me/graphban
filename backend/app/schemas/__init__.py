@@ -1613,6 +1613,11 @@ class PrdOut(ORMModel):
     created_at: datetime
     updated_at: datetime
     closed_at: datetime | None = None
+    watcher_opt_in: bool = False
+
+
+class WatcherOptInIn(BaseModel):
+    opt_in: bool
 
 
 class PrdSummary(ORMModel):

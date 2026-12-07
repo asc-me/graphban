@@ -4985,3 +4985,22 @@ def test_an_exited_childs_item_with_no_pr_and_no_gate_is_left_to_the_server(tmp_
     until_mod._track_exits(exited, [_Exited("GRPH-7", "gb/line-407")])
     assert until_mod._settle_exited(server, exited, _Wave(), repo, "") == ([], False)
     assert exited == {} and server.updates == []
+
+
+def test_a_row_the_box_shows_unavailable_is_refused_naming_the_row_and_offered_models():
+    """GRPH-2281. Sabotage: make `_unavailable_reason` return "" and the drain would spawn it."""
+    class Planner:
+        project_id = "P"
+
+        def get_tier_map(self, project_id):
+            return {"cells": [{
+                "harness": "agy", "tier": "frontier", "effective_model": "gemini-3.8-flash-high",
+                "availability": {"status": "unavailable", "machine": "mac1",
+                                 "asked_at": "2026-12-06T10:00Z",
+                                 "offered": ["gemini-4-hydrogen-high"]}}]}
+
+    reason = until._unavailable_reason(Planner(), ("agy", "gemini-3.8-flash-high"))
+    assert "agy/frontier" in reason and "gemini-3.8-flash-high" in reason
+    assert "gemini-4-hydrogen-high" in reason
+    assert until._unavailable_reason(Planner(), ("agy", "gemini-4-hydrogen-high")) == ""
+    assert until._unavailable_reason(Planner(), ("claude", "")) == ""

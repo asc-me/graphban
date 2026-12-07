@@ -59,6 +59,30 @@ has no line filter, so the run filters the clusters to the line's items itself.
 - Run the line drain in its own clone. There is one supervisor lock per checkout, unchanged,
   so do not start `--line` on a checkout a `--prd` drain holds.
 
+### Reusing an installed service's key (`--credential`)
+
+`gbfleet service install` normally reads `$GBFLEET_API_KEY` and writes it to an owner-only
+`~/.config/gbfleet/<name>.env` that the unit loads. A PRD drain that runs on the same key as
+the line drain does not need its own copy:
+
+```
+gbfleet service install --name GRPH-P1 --credential drain -- --repo /srv/graphban ...
+```
+
+- The unit (launchd, systemd and Task Scheduler alike) loads `drain.env`. No `GRPH-P1.env` is
+  written, the shell's `$GBFLEET_API_KEY` is not needed, and the unit records which service it
+  borrowed from (`# gbfleet-credential:` on systemd and Task Scheduler,
+  `GBFLEET_SERVICE_CREDENTIAL` in the plist).
+- `--credential` naming a service with no env file is refused with the missing path, and
+  nothing is written. With neither `$GBFLEET_API_KEY` nor `--credential`, install refuses and
+  names `--credential` as the fix.
+- **Uninstall rule:** `service uninstall` deletes the env file only when the unit wrote it
+  itself. Uninstalling a borrower removes its unit (and Task Scheduler runner) and leaves the
+  borrowed file, so removing a PRD drain cannot break the line drain. Uninstalling the lender
+  still deletes its own file, and every borrower then fails at startup until reinstalled.
+- `service status` prints a `key:` line naming the file the unit loads and whose it is,
+  never the key itself.
+
 ### Opening a held-back branch's PR by hand
 
 gbfleet opens no PR for a branch that changed files outside its item's touchpoints. A planner

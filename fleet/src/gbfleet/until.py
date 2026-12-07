@@ -1804,6 +1804,18 @@ def _loop(
                     return _leave(outcome_mod.ADAPTER_DEAD, 1, waits=waits)
                 _fall_back(wave, chosen, live_lane[1], seed)
                 factory, chosen = live_lane
+                # GRPH-2281. A row the box knows its harness no longer offers is refused here,
+                # before any spawn, with the reason. No other model is tried in its place.
+                gone = _unavailable_reason(planner, chosen)
+                if gone:
+                    observe.emit("delegate_refused", item=seed, detail=gone)
+                    _remember_refused(wave, seed, gone, "unavailable")
+                    _note_refused(wave, seed, gone)
+                    _record_spawn_failed(seed, ConfigError(gone))
+                    _withdraw_spawn(seed, want or "cheap")
+                    cooled.add(seed)
+                    delegated.discard(seed)
+                    continue
                 # GRPH-732: the child is told what it is, because only this side knows.
                 if chosen[0]:
                     seat = replace(seat, declare=matrix_mod.declaration(chosen[0], chosen[1], want or None, matrix))
@@ -4630,6 +4642,16 @@ def _refusal_label(message: str, event: str) -> str:
     if len(clip) > 160:
         clip = clip[:159] + "…"
     return f"{event}: {clip}" if clip else event
+
+
+def _unavailable_reason(planner, chosen: tuple[str, str]) -> str:
+    """Why the box says `chosen` (harness, model) cannot be spawned, else "" (GRPH-2281)."""
+    from .bench.request import box_unavailable
+
+    if not chosen or not chosen[0] or not chosen[1]:
+        return ""
+    gone = box_unavailable(planner, getattr(planner, "project_id", "") or "")
+    return gone.get((chosen[0], chosen[1]), "")
 
 
 def _remember_refused(wave: Wave, item: str, message: str, event: str) -> None:

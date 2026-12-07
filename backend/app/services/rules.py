@@ -139,6 +139,12 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "Turning a project's publish-to-org switches (specs, item digests) off or on is done by "
          "its owner or an admin, not by any member.",
          "enforced", _src("app/routers/projects.py", "set_publish_to_org"), "code"),
+    Rule("prd.watcher_opt_in_owner_or_admin", "build",
+         "A PRD's watcher opt-in is set by its owner or a project admin",
+         "Opting a PRD in to (or out of) standing watchers is done by a signed-in person who "
+         "owns the PRD or administers its project; any other member is refused, and an agent "
+         "API key cannot reach the endpoint.",
+         "enforced", _src("app/routers/prds.py", "set_watcher_opt_in"), "code"),
     Rule("project.archive_person_only", "build", "Archiving a project is a person's act",
          "Archiving or unarchiving a project is done by a signed-in person; an agent API key is "
          "refused with a 403 that names this rule.",

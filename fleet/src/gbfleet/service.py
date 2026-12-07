@@ -471,6 +471,10 @@ class Plan:
     common_dir: Path
     path_env: str
     every: int = RESTART_SEC
+    #: The service whose environment file this unit loads instead of writing its own
+    #: (GRPH-2293). Empty: the unit owns `<name>.env`. Set: `env_path` is that service's
+    #: file, install writes no key, and uninstall never deletes it.
+    credential: str = ""
 
     @property
     def argv(self) -> list[str]:
@@ -609,6 +613,58 @@ def env_path_for(name: str) -> Path:
     return CONFIG_DIR / f"{name}.env"
 
 
+#: Written into every unit that borrows another service's credential file (GRPH-2293), so
+#: `uninstall` and `status` read the borrowing back from disk rather than guessing it.
+_CREDENTIAL_COMMENT = "gbfleet-credential:"
+#: The launchd form of the same record: a plist has no comments, so it is an environment
+#: variable. It names a SERVICE, never a key.
+CREDENTIAL_ENV = "GBFLEET_SERVICE_CREDENTIAL"
+
+
+def _credential_env_path(credential: str) -> Path:
+    """The existing env file `--credential` names, or a refusal naming the missing file."""
+    if not credential or any(c in credential for c in "/\\") or credential.startswith("."):
+        raise Refused(
+            f"--credential takes the name of an installed service (e.g. {DEFAULT_NAME}), "
+            f"not a path (got {credential!r})")
+    path = env_path_for(credential)
+    if not path.is_file():
+        raise Refused(
+            f"--credential {credential}: {path} does not exist, so there is no credential "
+            f"to borrow. Install that service first, or set ${API_KEY_ENV} and drop "
+            "--credential. No unit was written")
+    return path
+
+
+def borrowed_credential(name: str, kind: str) -> str:
+    """The service whose env file `name`'s installed unit loads, or "" when it owns its own.
+
+    Read from the unit on disk. A unit with no record — every unit written before
+    GRPH-2293 — owns `<name>.env`, which is what it loads.
+    """
+    unit = unit_path_for(name, kind)
+    try:
+        if not unit.is_file():
+            return ""
+        if kind == "launchd":
+            job = plistlib.loads(unit.read_bytes())
+            return str((job.get("EnvironmentVariables") or {}).get(CREDENTIAL_ENV, ""))
+        for line in _unit_text(unit.read_bytes()).splitlines():
+            if _CREDENTIAL_COMMENT in line:
+                # The first word: systemd's line carries a note after the name.
+                words = line.split(_CREDENTIAL_COMMENT, 1)[1].split("-->")[0].split()
+                return words[0] if words else ""
+    except (OSError, ValueError):
+        return ""
+    return ""
+
+
+def credential_path(name: str, kind: str) -> Path:
+    """The env file the installed unit for `name` loads. The path only; never its contents."""
+    borrowed = borrowed_credential(name, kind)
+    return env_path_for(borrowed or name)
+
+
 #: What `install` says when it has no `until` arguments and no unit of that name on disk.
 #: `install --name X` with no arguments reloads an existing unit instead (GRPH-1872); this
 #: refusal stays for a name nothing was ever written under, because a fresh install still
@@ -629,6 +685,7 @@ def make_plan(
     path_env: str | None = None,
     every: int = RESTART_SEC,
     on_notify: str | None = None,
+    credential: str = "",
 ) -> Plan:
     """Work out what would be written, refusing anything that cannot be right.
 
@@ -644,6 +701,10 @@ def make_plan(
             "fails at startup respawn as fast as the supervisor can fork it")
     if not until_args:
         raise Refused(_NOTHING_TO_RUN)
+    if credential == name:
+        # Borrowing your own file is owning it, and uninstall would then keep a key it wrote.
+        credential = ""
+    env_path = _credential_env_path(credential) if credential else env_path_for(name)
     if on_notify:
         # `until` runs the hook; the unit just carries the flag, quoted like any argument.
         until_args = [*until_args, "--on-notify", on_notify]
@@ -678,7 +739,7 @@ def make_plan(
         kind=kind,
         label=label_for(name),
         unit_path=unit_path_for(name, kind),
-        env_path=env_path_for(name),
+        env_path=env_path,
         log_path=CONFIG_DIR / "logs" / f"{name}.log",
         err_path=CONFIG_DIR / "logs" / f"{name}.err.log",
         binary=binary,
@@ -689,6 +750,7 @@ def make_plan(
         # supervisor's PATH, and every one of them is the reason this service exists.
         path_env=path_env if path_env is not None else os.environ.get("PATH", ""),
         every=every,
+        credential=credential,
     )
 
 
@@ -798,7 +860,8 @@ def _render_schtasks_runner(plan: Plan) -> str:
     return (
         "@echo off\r\n"
         f"rem {_PATH_COMMENT}{path}\r\n"
-        f'if exist "{env}" for /f "usebackq eol=# tokens=1,* delims==" %%a in ("{env}") '
+        + (f"rem {_CREDENTIAL_COMMENT}{plan.credential}\r\n" if plan.credential else "")
+        + f'if exist "{env}" for /f "usebackq eol=# tokens=1,* delims==" %%a in ("{env}") '
         f'do set "%%a=%%b"\r\n'
         f'set "PATH={path}"\r\n'
         f'set "{SERVICE_NAME_ENV}={plan.name}"\r\n'
@@ -825,9 +888,11 @@ def _render_schtasks(plan: Plan) -> bytes:
     interval = _iso_duration(plan.every)
     # UTF-16 LE with BOM is what `schtasks /Create /XML` accepts most reliably.
     path_comment = f"{_PATH_COMMENT}{plan.path_env}"
+    credential_comment = (f"<!-- {_CREDENTIAL_COMMENT}{plan.credential} -->\n"
+                          if plan.credential else "")
     xml = f"""<?xml version="1.0" encoding="UTF-16"?>
 <!-- {path_comment} -->
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+{credential_comment}<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <URI>\\{task_name(plan.name)}</URI>
     <Description>Graphban fleet drain ({plan.name}) — user-domain Task Scheduler, not a Session-0 service</Description>
@@ -899,7 +964,9 @@ def _render_systemd(plan: Plan) -> str:
     `EnvironmentFile` rather than `Environment=`: the key lives in a file only this user can
     read, and a unit file may never carry one.
     """
-    return f"""[Unit]
+    borrowed = (f"# {_CREDENTIAL_COMMENT} {plan.credential} — borrowed; uninstall never "
+                f"deletes {plan.env_path}\n" if plan.credential else "")
+    return f"""{borrowed}[Unit]
 Description=Graphban fleet drain ({plan.name})
 Documentation=https://github.com/asc-me/graphban/blob/main/fleet/README.md
 After=network-online.target
@@ -969,6 +1036,9 @@ def _render_launchd(plan: Plan) -> bytes:
                                  SERVICE_NAME_ENV: plan.name,
                                  SERVICE_EVERY_ENV: str(plan.every)},
     }
+    if plan.credential:
+        # A service name, not a key: what uninstall reads to leave that file alone.
+        job["EnvironmentVariables"][CREDENTIAL_ENV] = plan.credential
     return plistlib.dumps(job, sort_keys=True)
 
 
@@ -1106,11 +1176,17 @@ def install(plan: Plan, api_key: str) -> Installed:
     a unit that exits immediately. So the last step is a fresh `status()` read, and its answer
     is what gets reported.
     """
-    if not api_key:
+    if not api_key and not plan.credential:
         raise Refused(
             f"${API_KEY_ENV} is not set in this shell. The service needs it, and it is read "
             "from your environment now rather than typed on a command line, because argv is "
-            "world-readable")
+            f"world-readable. To reuse an installed service's key instead, pass "
+            f"`--credential <service>` (e.g. `--credential {DEFAULT_NAME}`)")
+    if plan.credential and not plan.env_path.is_file():
+        # Checked at plan time too; re-read here because the file can go in between.
+        raise Refused(
+            f"--credential {plan.credential}: {plan.env_path} does not exist. "
+            "No unit was written")
     unit = render(plan)
     # Two guards, and the second is the one that cannot be fooled. `secrets_in` finds a
     # credential put where credentials go; this finds THIS key wherever it ended up —
@@ -1134,7 +1210,9 @@ def install(plan: Plan, api_key: str) -> Installed:
             "refusing to write a unit that would carry a credential: "
             + "; ".join(leaked)
             + ". A unit file is world-readable; the key belongs in the environment file")
-    warnings = write_env(plan, api_key)
+    # A borrowed credential is never written: the file belongs to the service that owns it,
+    # and a second copy of the same key is what `--credential` exists to avoid (GRPH-2293).
+    warnings = [] if plan.credential else write_env(plan, api_key)
     plan.log_path.parent.mkdir(parents=True, exist_ok=True)
     plan.unit_path.parent.mkdir(parents=True, exist_ok=True)
     plan.unit_path.write_bytes(unit)
@@ -1287,7 +1365,11 @@ def stop_restarting(name: str) -> str:
 
 
 def _load_launchd(plan: Plan) -> str:
-    domain = f"gui/{os.getuid()}"
+    domain = _launchd_gui_domain()
+    if domain is None:
+        raise Refused(
+            "launchd domain needs a numeric uid; os.getuid is absent, so this unit "
+            "cannot be bootstrapped")
     # Idempotent: a re-install replaces a running job rather than failing against it. The
     # error from booting out something that is not loaded is not interesting.
     _run(["launchctl", "bootout", f"{domain}/{plan.label}"])
@@ -1381,6 +1463,11 @@ class Status:
     #: (GRPH-1852). False is not "loaded": a listed job that has exited stays False
     #: and keeps its exit line. Only True is the fault.
     not_loaded: bool = False
+    #: The environment file the installed unit loads (GRPH-2293). The path only — status
+    #: never reads or prints the key. None when not installed.
+    env_path: Path | None = None
+    #: The service whose file that is, when the unit borrowed it with `--credential`.
+    credential: str = ""
 
     @property
     def idle(self) -> bool:
@@ -1497,13 +1584,15 @@ def status(name: str = DEFAULT_NAME, *, kind: str = "") -> Status:
     else:
         run_reason, unready, stall = None, 0, ""
     stalled, log_state = _drain_log(name) if alive else (False, "")
+    borrowed = borrowed_credential(name, kind)
     return Status(name=name, kind=kind, installed=True, running=alive, unit_path=unit,
                   detail=detail, linger=linger(), path_env=_path_in(unit, kind),
                   last_exit=last_exit, logon_policy=policy,
                   reason=err_reason(name) if died else "",
                   run_reason=run_reason, unready=unready, stall=stall,
                   stalled=stalled, log_state=log_state, not_loaded=not_loaded,
-                  notice=last_notice(name))
+                  notice=last_notice(name), env_path=env_path_for(borrowed or name),
+                  credential=borrowed)
 
 
 def _path_in(unit: Path, kind: str) -> str:
@@ -1711,9 +1800,12 @@ def value_of(args: list[str], flag: str) -> str | None:
 def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
     """Stop it and remove what was written. Returns what was actually removed.
 
-    **The environment file goes too.** It exists only to feed this unit, and a live API key
-    left in `~/.config` after an uninstall is the kind of leftover nobody goes looking for.
-    On Windows the cmd runner that sources it is removed with it.
+    **The environment file goes too** — when this unit wrote it. It exists only to feed this
+    unit, and a live API key left in `~/.config` after an uninstall is the kind of leftover
+    nobody goes looking for. A unit installed with `--credential` (GRPH-2293) borrowed
+    another service's file, and deleting it would break that service: it is left alone, and
+    so is any `<name>.env` the borrowing unit never wrote. On Windows the cmd runner that
+    sources it is removed with it.
     """
     found = host()
     kind = kind or found.kind
@@ -1721,13 +1813,18 @@ def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
         raise Refused(found.why)
     removed: list[str] = []
     unit = unit_path_for(name, kind)
+    # Read BEFORE the unit goes: the record of a borrowed credential lives in it.
+    borrowed = borrowed_credential(name, kind)
     if kind == "launchd":
-        _run(["launchctl", "bootout", f"gui/{os.getuid()}/{label_for(name)}"])
+        # Windows has no os.getuid; a launchd host forced there has nothing to boot out.
+        domain = _launchd_gui_domain()
+        if domain is not None:
+            _run(["launchctl", "bootout", f"{domain}/{label_for(name)}"])
     elif kind == "schtasks":
         _run(["schtasks", "/Delete", "/TN", task_name(name), "/F"])
     else:
         _run(["systemctl", "--user", "disable", "--now", unit_name(name)])
-    paths = [unit, env_path_for(name)]
+    paths = [unit] if borrowed else [unit, env_path_for(name)]
     if kind == "schtasks":
         paths.append(runner_path_for(name))
     for path in paths:
