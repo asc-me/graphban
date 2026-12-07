@@ -87,7 +87,8 @@ def test_a_service_declares_its_drain_record_at_register(git_repo: Path, monkeyp
     assert tool == "register_agent"
     assert kw["capabilities"] == {"host": socket.gethostname().strip(),
                                   "drain": {"service": "P75W-P1", "every": 900,
-                                            "prd": "P75W-P1"}}
+                                            "prd": "P75W-P1"},
+                                  "scope": {"prd": "P75W-P1"}}
 
 
 def test_a_one_off_until_declares_its_host_and_no_drain_record(git_repo: Path, monkeypatch):
@@ -98,7 +99,9 @@ def test_a_one_off_until_declares_its_host_and_no_drain_record(git_repo: Path, m
     until._identify(planner, git_repo, "claude", None, "P75W-P1")
     tool, kw = planner.calls[0]
     assert tool == "register_agent"
-    assert kw["capabilities"] == {"host": socket.gethostname().strip()}
+    # GRPH-2284: no `drain` (nothing restarts it), but the scope it is working right now.
+    assert kw["capabilities"] == {"host": socket.gethostname().strip(),
+                                  "scope": {"prd": "P75W-P1"}}
     assert kw["capabilities"]["host"]
 
 

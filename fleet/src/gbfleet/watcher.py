@@ -35,13 +35,15 @@ from .service import CONFIG_DIR
 
 PRD_APPROVED = "prd-approved"
 WAIT_DECISION = "wait-decision"
-EVENTS = (PRD_APPROVED, WAIT_DECISION)
+REVIEW_READY = "review-ready"
+EVENTS = (PRD_APPROVED, WAIT_DECISION, REVIEW_READY)
 
 ANSWER_PROMPT = ("Run the graphban-answer skill on the open wait:decision item {wait}. Answer it only "
                  "from the sources the skill names. If they do not decide, leave the wait open.")
 
 #: The reads a watcher makes, and nothing else.
-WATCHER_TOOLS: frozenset[str] = frozenset({"search_items", "get_prd"})
+WATCHER_TOOLS: frozenset[str] = frozenset(
+    {"search_items", "get_prd", "fleet_status", "mint_enrolment", "register_agent"})
 
 _OPEN = ("backlog", "next", "in_progress", "review", "blocked")
 
@@ -301,6 +303,348 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
             cycle(view, directory=directory, busy=busy, log=log,
                   start=lambda prd: children.append(start(prd)))
         children = [c for c in children if c.poll() is None]  # poll() reaps a finished child
+        if not children:
+            return
+        sleep(every)
+
+
+# ---- --on review-ready (GRPH-P115 D1) -----------------------------------------------------------
+
+class ReviewView(Protocol):
+    def reviews(self) -> list[dict]:
+        """Items in review, as `search_items` returns them, each with `builder_vendor` and
+        `builder_model` added from the builder's registration ("" when not recorded)."""
+
+    def drain_scopes(self) -> set[str]:
+        """The PRD keys a live `until` is working right now, plus `"line"` when a live
+        `until --line` is draining the maintenance line."""
+
+
+#: Roster states that are not a live process (the backend's `_ABSENT`).
+_ABSENT = ("offline", "quarantined")
+
+#: The scope entry for "a line drain is running". A project has one maintenance line.
+LINE_SCOPE = "line"
+
+
+class ReviewServerView:
+    """Review rows and live drains, read through the watcher's own credential.
+
+    Both halves come from the roster at `view="full"`. `lean` and `live` drop `capabilities`,
+    which is where a builder's vendor and model and a drain's scope are recorded, and `live`
+    drops the offline agents a builder usually is by the time its item is in review.
+    """
+
+    def __init__(self, client: Graphban) -> None:
+        self.client = client
+        self._roster: list[dict] | None = None
+
+    def _agents(self) -> list[dict]:
+        if self._roster is None:
+            got = self.client.call("fleet_status", view="full")
+            self._roster = [a for a in (got.get("agents") or []) if isinstance(a, dict)]
+        return self._roster
+
+    def reviews(self) -> list[dict]:
+        self._roster = None  # one roster read per cycle, shared with drain_scopes
+        by_id: dict[str, dict] = {}
+        for agent in self._agents():
+            caps = agent.get("capabilities") if isinstance(agent.get("capabilities"), dict) else {}
+            for k in ("id", "key"):
+                if agent.get(k):
+                    by_id[str(agent[k])] = caps
+        got = self.client.call("search_items", status="review", fields="full", limit=10_000)
+        out = []
+        for row in got.get("results") or []:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            caps = by_id.get(str(row.get("built_by") or ""), {})
+            out.append({**row, "builder_vendor": _text(caps.get("vendor")),
+                        "builder_model": _text(caps.get("model"))})
+        return out
+
+    def drain_scopes(self) -> set[str]:
+        scopes: set[str] = set()
+        for agent in self._agents():
+            if agent.get("retired") or agent.get("state") in _ABSENT:
+                continue
+            caps = agent.get("capabilities")
+            if not isinstance(caps, dict):
+                continue
+            for record in (caps.get("scope"), caps.get("drain")):
+                if not isinstance(record, dict):
+                    continue
+                if record.get("prd"):
+                    scopes.add(str(record["prd"]))
+                if record.get("line"):
+                    scopes.add(LINE_SCOPE)
+        return scopes
+
+
+def _text(v) -> str:
+    return v.strip() if isinstance(v, str) and v.strip().lower() != "undeclared" else ""
+
+
+def _held(row: dict) -> bool:
+    return bool(row.get("review_claimed_by")) and not row.get("review_claim_lapse")
+
+
+def same_harness(adapter: str, model: str, builder_vendor: str, builder_model: str) -> bool:
+    """Whether this watcher's `adapter:model` is the harness that built the item.
+
+    Vendors compare through `canonical_vendor`: the watcher says `claude`, a registration
+    records `anthropic`. A model this watcher or the builder did not name cannot be told
+    apart, so it counts as the same; otherwise one name containing the other is the same
+    model (`sonnet` and `claude-sonnet-5-5`).
+    """
+    from .adapters import canonical_vendor
+
+    if not builder_vendor or not adapter:
+        return False
+    if canonical_vendor(adapter).lower() != canonical_vendor(builder_vendor).lower():
+        return False
+    mine, theirs = (model or "").strip().lower(), (builder_model or "").strip().lower()
+    if not mine or not theirs:
+        return True
+    return mine in theirs or theirs in mine
+
+
+def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: Path,
+                 mint: Callable[[dict], str], start: Callable[[str, str], object],
+                 log: Callable[[str], None] = print,
+                 busy: Callable[[], str | None] = lambda: None) -> list[str]:
+    """One poll. Mints one review-only seat and starts one child for the longest-waiting
+    review item nothing else owns; returns the item ids started."""
+    rows = view.reviews()
+    scopes = view.drain_scopes()
+    candidates = []
+    #: Rows this cycle refused for a rule the SERVER does not enforce (a live drain, this
+    #: watcher's own harness). The child's `claim_review` picks for itself, so a seat must not
+    #: be able to reach any of them: see `exposure`.
+    unsafe: list[tuple[dict, str]] = []
+    for row in rows:
+        iid = row["id"]
+        if _held(row):
+            log(f"watcher: {iid} skipped: a reviewer holds it")
+        elif str(row.get("review_needs_person") or "").strip():
+            log(f"watcher: {iid} skipped: waiting on a person: "
+                f"{str(row['review_needs_person']).strip()[:200]}")
+        elif drain_running(directory, f"review-{iid}"):
+            log(f"watcher: {iid} skipped: this watcher's reviewer is already running")
+        elif (left := launch_failed_recently(directory, iid)):
+            log(f"watcher: {iid} skipped: its last reviewer failed to launch; next try in "
+                f"{left:.0f}s")
+        elif row.get("prd_id") and row["prd_id"] in scopes:
+            log(f"watcher: {iid} skipped: PRD {row['prd_id']} has a live drain, which starts "
+                "its own reviewers")
+            unsafe.append((row, f"PRD {row['prd_id']} has a live drain"))
+        elif row.get("line_id") and LINE_SCOPE in scopes:
+            log(f"watcher: {iid} skipped: line {row['line_id']} has a live drain, which "
+                "starts its own reviewers")
+            unsafe.append((row, f"line {row['line_id']} has a live drain"))
+        elif same_harness(adapter, model, row.get("builder_vendor") or "",
+                          row.get("builder_model") or ""):
+            log(f"watcher: {iid} skipped: built by {row.get('builder_vendor')}:"
+                f"{row.get('builder_model') or '-'}, this watcher's own adapter and model "
+                f"({adapter}:{model or '-'})")
+            unsafe.append((row, "built by this watcher's own adapter and model"))
+        else:
+            candidates.append(row)
+    if not candidates:
+        return []
+    # Longest in review first where a row says when it got there; the server's item row does
+    # not today, and then the sort is stable and the server's own order stands.
+    candidates.sort(key=lambda r: r.get("in_review_since") or r.get("updated_at") or 0)
+    held = busy()
+    if held:
+        log(f"watcher: {candidates[0]['id']} waiting: one until per clone, and {held}")
+        return []
+    for row in candidates:
+        reach = exposure(row, unsafe)
+        if reach:
+            other, why = reach[0]
+            log(f"watcher: {row['id']} skipped: a seat for {seat_label(row)} could also "
+                f"claim {other['id']} ({why})")
+            continue
+        code = mint(row)
+        start(row["id"], code)
+        log(f"watcher: {row['id']} started a review-only child scoped to {seat_label(row)}")
+        return [row["id"]]
+    return []
+
+
+def seat_scope(row: dict) -> dict:
+    """The `mint_enrolment` scope for a seat that reviews `row`.
+
+    The child picks its own work with `claim_review`, so the watcher cannot hand it one item.
+    What it can do is bound the seat: the server withholds every review item outside a seat's
+    PRD or line (`review_withholding`, `WITHHELD_OUT_OF_SCOPE`). An item with neither gets an
+    unscoped seat, which reaches the whole project.
+    """
+    if row.get("prd_id"):
+        return {"scope": str(row["prd_id"])}
+    if row.get("line_id"):
+        return {"line": str(row["line_id"])}
+    return {}
+
+
+def seat_label(row: dict) -> str:
+    scope = seat_scope(row)
+    if "scope" in scope:
+        return f"PRD {scope['scope']}"
+    if "line" in scope:
+        return f"line {scope['line']}"
+    return "the whole project"
+
+
+def exposure(row: dict, unsafe: list[tuple[dict, str]]) -> list[tuple[dict, str]]:
+    """The refused rows a seat minted for `row` could still be handed by `claim_review`.
+
+    The server's own rules (authorship, holds, a person's wait, independence) it enforces on
+    the child itself. A live drain's scope and this watcher's harness it does not know about,
+    so a seat is minted only where its scope holds none of those rows: a PRD seat is safe when
+    no refused row is in that PRD, a line seat when none is on that line, and an unscoped seat
+    only when no row anywhere was refused.
+    """
+    scope = seat_scope(row)
+    if "scope" in scope:
+        return [(r, w) for r, w in unsafe if str(r.get("prd_id") or "") == scope["scope"]]
+    if "line" in scope:
+        return [(r, w) for r, w in unsafe if str(r.get("line_id") or "") == scope["line"]]
+    return list(unsafe)
+
+
+class Minter:
+    """`mint(row)` for `review_cycle`, through the watcher's own registered agent.
+
+    `mint_enrolment` refuses a minter that is not a registered agent (GRPH-1039), so the
+    watcher registers itself as a planner — once per process and only when it first mints,
+    since every registration is a new roster row and a service restarts this process every
+    poll interval.
+    """
+
+    def __init__(self, client: Graphban, *, label: str, worktree: str = "") -> None:
+        self.client, self.label, self.worktree = client, label, worktree
+        self.agent_id = ""
+
+    def register(self) -> str:
+        if not self.agent_id:
+            got = self.client.call("register_agent", label=self.label, role_hint="planner",
+                                   **({"worktree": self.worktree} if self.worktree else {}))
+            if "mint_enrolment" in set(got.get("tools_off_limits") or []):
+                raise ToolFailed("register_agent", "forbidden",
+                                 "this key cannot mint_enrolment: the review-ready watcher "
+                                 "needs a planner credential")
+            if not got.get("agent_id"):
+                raise ToolFailed("register_agent", "error", "no agent_id returned")
+            self.agent_id = str(got["agent_id"])
+        return self.agent_id
+
+    def __call__(self, row: dict) -> str:
+        got = self.client.call("mint_enrolment", agent_id=self.register(), role="worker",
+                               review_only=True, wave=f"review-{row['id']}", **seat_scope(row))
+        code = got.get("enrolment_code")
+        if not code:
+            raise ToolFailed("mint_enrolment", "error", "no enrolment_code returned")
+        return str(code)
+
+
+def reviewer_up_args(adapter: str, *, repo: str, server: str, project: str = "",
+                     binary: str | None = None) -> tuple[str, str, list[str]]:
+    """`(vendor, model, gbfleet up args)` for `--adapter vendor[:model]`.
+
+    The vendor is resolved and version-checked HERE, at watcher start, with the model the
+    child will run: the same pair `same_harness` compares on. `gbfleet up --adapter` takes a
+    bare vendor, so the model travels as `--model`. Raises `AdapterError`."""
+    from .adapters import resolve
+
+    vendor, _, model = adapter.partition(":")
+    resolve(vendor, binary=binary, model=model)
+    args_ = ["--repo", str(repo), "--server", server, "--adapter", vendor]
+    if model:
+        args_ += ["--model", model]
+    if binary:
+        args_ += ["--binary", str(binary)]
+    if project:
+        args_ += ["--project", project]
+    return vendor, model, args_
+
+
+#: A reviewer that exits inside this many seconds of its start is treated as failed to launch.
+EARLY_EXIT_SEC = 120
+#: How long an item whose reviewer failed to launch waits before the watcher mints again.
+RELAUNCH_BACKOFF_SEC = 3600
+
+
+def _failed_marker(directory: Path, item: str) -> Path:
+    return directory / f"review-{item}.failed"
+
+
+def launch_failed_recently(directory: Path, item: str, *, now: float | None = None) -> float:
+    """Seconds left before `item` may get a new seat after its reviewer failed to launch;
+    0 when it may. The marker lives on disk so a service restart keeps the backoff."""
+    marker = _failed_marker(directory, item)
+    try:
+        at = float(marker.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
+    left = at + RELAUNCH_BACKOFF_SEC - (time.time() if now is None else now)
+    return max(0.0, left)
+
+
+def note_exit(directory: Path, item: str, returncode: int, ran_for: float,
+              log: Callable[[str], None] = print, *, now: float | None = None) -> None:
+    """Record a reviewer's exit. One that died early and non-zero marks the item so the
+    next cycles do not mint it a fresh seat; a clean or long run clears the mark."""
+    marker = _failed_marker(directory, item)
+    if returncode != 0 and ran_for < EARLY_EXIT_SEC:
+        log(f"watcher: {item}'s reviewer exited {returncode} after {ran_for:.0f}s; no new "
+            f"seat for it for {RELAUNCH_BACKOFF_SEC}s")
+        directory.mkdir(parents=True, exist_ok=True)
+        marker.write_text(f"{time.time() if now is None else now} {returncode}\n")
+    else:
+        log(f"watcher: {item}'s reviewer exited {returncode}")
+        marker.unlink(missing_ok=True)
+
+
+def spawn_reviewer(args_: list[str], directory: Path, item: str, code: str) -> subprocess.Popen:
+    """`gbfleet up` with the minted seat in a 0600 file (a code is a credential, never argv)."""
+    import os
+    directory.mkdir(parents=True, exist_ok=True)
+    seats = directory / f"review-{item}.seats"
+    fd = os.open(seats, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(code + "\n")
+    cmd = [sys.argv[0] if Path(sys.argv[0]).name.startswith("gbfleet") else "gbfleet",
+           "up", *args_, "--seats-file", str(seats), "--wave", f"review-{item}",
+           "--max-workers", "1"]
+    proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL)
+    (directory / f"review-{item}.pid").write_text(str(proc.pid))
+    return proc
+
+
+def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory: Path,
+                  mint: Callable[[dict], str],
+                  start: Callable[[str, str], subprocess.Popen], every: int,
+                  busy: Callable[[], str | None] = lambda: None,
+                  log: Callable[[str], None] = print,
+                  sleep: Callable[[float], None] | None = None) -> None:
+    """As `watch`: stay alive while a reviewer this process started runs."""
+    sleep = sleep or time.sleep
+    children: list[tuple[str, float, subprocess.Popen]] = []
+    while True:
+        review_cycle(view, adapter=adapter, model=model, directory=directory, mint=mint,
+                     busy=busy, log=log,
+                     start=lambda item, code: children.append(
+                         (item, time.monotonic(), start(item, code))))
+        running = []
+        for item, began, child in children:
+            code = child.poll()  # poll() reaps a finished child
+            if code is None:
+                running.append((item, began, child))
+            else:
+                note_exit(directory, item, code, time.monotonic() - began, log)
+        children = running
         if not children:
             return
         sleep(every)

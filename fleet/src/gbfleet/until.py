@@ -486,7 +486,7 @@ def run(
                 wave.records = list(ent_mod.load() if records is None else records)
             except (ent_mod.EntitlementError, ValueError) as exc:
                 raise ConfigError(f"the entitlement registry could not be read: {exc}") from exc
-            identity = _identify(planner, repo, adapter, wave, prd)
+            identity = _identify(planner, repo, adapter, wave, prd, line)
             wave.planner_agent_id = str(identity.get("agent_id") or identity.get("id") or "")
             _refresh_entitlement_registry(planner, wave)
             _preflight_observations(supervisor)
@@ -647,7 +647,8 @@ def service_drain(prd: str | None = None, environ=None) -> dict | None:
     return {"service": name, "every": int(raw), "prd": prd or None}
 
 
-def registration_capabilities(drain: dict | None, host: str | None = None) -> dict:
+def registration_capabilities(drain: dict | None, host: str | None = None,
+                              scope: dict | None = None) -> dict:
     """The `capabilities` `until` registers with: this machine's host, and a service's drain.
 
     GRPH-2223: a run's `machine` is the supervisor's `capabilities.host`, and `until` never
@@ -670,11 +671,31 @@ def registration_capabilities(drain: dict | None, host: str | None = None) -> di
     caps: dict = {"host": host} if host else {}
     if drain:
         caps["drain"] = drain
+    if scope:
+        # GRPH-2284. What this run drains, declared by EVERY `until` — a one-off run as
+        # well as a service. `drain` above is a service's promise to come back and stays
+        # service-only; `scope` is only "I am working this PRD or line right now", which a
+        # review-ready watcher reads so it never starts a reviewer that races this run.
+        caps["scope"] = scope
     return caps
 
 
+def run_scope(prd: str | None = None, line: str | None = None) -> dict | None:
+    """`{"prd": key}` or `{"line": key}` for `registration_capabilities` (GRPH-2284).
+
+    `--line` with no value drains the project's one maintenance line, whose key this process
+    does not know; it declares `"*"`, which a reader takes as "the line".
+    """
+    if prd:
+        return {"prd": prd}
+    if line is not None:
+        return {"line": line or "*"}
+    return None
+
+
 def _identify(planner: Graphban, repo: Path, adapter: str = "",
-              wave: Wave | None = None, prd: str | None = None) -> dict:
+              wave: Wave | None = None, prd: str | None = None,
+              line: str | None = None) -> dict:
     """Register this process. A key that cannot mint is refused here, not after a wave.
 
     When the wave names entitlements the supervisor declares them too (GRPH-1258): the
@@ -686,7 +707,7 @@ def _identify(planner: Graphban, repo: Path, adapter: str = "",
     ids = sorted({i for v in (wave.entitlements if wave else {}).values() for i in v})
     # GRPH-1649: a service says so, with its interval, on the registration the server keeps.
     drain = service_drain(prd)
-    caps = registration_capabilities(drain)
+    caps = registration_capabilities(drain, scope=run_scope(prd, line))
     extra = {"capabilities": caps} if caps else {}
     try:
         try:
