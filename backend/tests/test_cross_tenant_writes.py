@@ -37,6 +37,7 @@ PROBE_EXTRA: dict[str, dict] = {
     # project, so the schema's bare minimum (no reason, no entries) never reaches the org check.
     # The outcome is validated in the handler, not declared as an enum in the schema.
     "POST /api/fleet/drain-notices": {"outcome": "stalled"},
+    "POST /api/fleet/model-inventory": {"asked_at": "2026-12-07T10:00:00Z"},
     "PUT /api/rules/toggles": {"reason": "cross-tenant probe",
                                "toggles": [{"rule_id": "probe.rule", "on": True}]},
 }
