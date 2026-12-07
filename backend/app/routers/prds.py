@@ -28,6 +28,7 @@ from app.schemas import (
     PrdUpdate,
     PrdVersionIn,
     PrdVersionOut,
+    WatcherOptInIn,
 )
 from app.security import authz
 from app.security.deps import get_current_user
@@ -260,6 +261,20 @@ def request_rebaseline(prd_id: str, body: RebaselineIn, db: Session = Depends(ge
                                           reason=body.reason, requested_by=f"user:{user.id}")
     except ValueError as e:
         raise HTTPException(422, str(e))
+
+
+@router.put("/{prd_id}/watcher-opt-in", response_model=PrdOut)
+def set_watcher_opt_in(prd_id: str, body: WatcherOptInIn, db: Session = Depends(get_db),
+                       user: User = Depends(get_current_user)):
+    """Opt a PRD in (or out) of standing watchers (GRPH-P115 D2).
+
+    `get_current_user` resolves a person's session only, so an agent credential cannot
+    reach this. The PRD's owner or a project admin may set it; anyone else gets 403."""
+    prd = _require_readable_prd(db, user, prd_id)
+    try:
+        return prd_svc.set_watcher_opt_in(db, prd, user_id=user.id, opt_in=body.opt_in)
+    except prd_svc.WatcherOptInRefused as e:
+        raise Refused(403, str(e), rule_id="prd.watcher_opt_in_owner_or_admin")
 
 
 @router.get("/{prd_id}/intent-diff")

@@ -129,6 +129,29 @@ class PrdApproved(ValueError):
     baseline; new intent goes through `request_rebaseline`, never an in-place edit."""
 
 
+class WatcherOptInRefused(PermissionError):
+    pass
+
+
+def set_watcher_opt_in(db: Session, prd: Prd, *, user_id: str, opt_in: bool) -> Prd:
+    """Set a PRD's standing-watcher opt-in (GRPH-P115 D2).
+
+    A person's act: the caller is a user id, never an agent key. Only the PRD's owner (the
+    creating user) or an owner/admin of the PRD's project may set it; any other person is
+    refused. There is no project-wide or label opt-in — each PRD is an explicit choice."""
+    from app.models import Membership
+
+    role = db.scalar(select(Membership.role).where(
+        Membership.user_id == user_id, Membership.project_id == prd.project_id))
+    if not (prd.created_by == user_id or role in ("owner", "admin")):
+        raise WatcherOptInRefused(
+            "only the PRD's owner or a project admin can opt a PRD in to a watcher")
+    prd.watcher_opt_in = bool(opt_in)
+    db.commit()
+    db.refresh(prd)
+    return prd
+
+
 def update_prd(db: Session, prd_id: str, **fields) -> Prd | None:
     prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
     if prd is None:

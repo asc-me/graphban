@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 439 of the 439. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 440 of the 440. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
@@ -495,6 +495,7 @@ somebody's long-lived key, and revoking it would be a surprise that button never
 | GET | `/api/prds/{id}/baseline` | JWT | The agreed spec, or null if this PRD has never been approved |
 | GET | `/api/prds/{id}/baselines` | JWT | The whole baseline chain, oldest first |
 | POST | `/api/prds/{id}/rebaseline` | JWT | Ask for new frozen intent. Re-opens the grill and does not approve anything |
+| PUT | `/api/prds/{id}/watcher-opt-in` | JWT (person) | `{opt_in}`: opt a PRD in to (or out of) standing watchers. The PRD's owner or a project admin; anyone else is a 403 naming `prd.watcher_opt_in_owner_or_admin`, and an agent key is a 401 |
 | GET | `/api/prds/{id}/intent-diff` | JWT | What a rebaseline would change, section by section |
 | GET | `/api/prds/{id}/drift` | JWT | Structural divergence from the governing baseline |
 | GET | `/api/prds/{id}/scope-drift` | JWT | Mechanical scope drift. No model, no opinion |
