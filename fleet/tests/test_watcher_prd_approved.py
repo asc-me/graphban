@@ -357,6 +357,24 @@ def test_watcher_drain_drops_merge_unless_the_prd_chose_it():
     assert watcher.child_argv(["--on", "prd-approved"], "P", merge=True).count("--merge") == 1
 
 
+def test_watcher_drain_drops_an_abbreviated_merge_too():
+    """argparse allow_abbrev is on for `until`: `--merg` / `--me` reach the child as --merge."""
+    from gbfleet.cli import build_parser
+    for flag in ("--merg", "--mer", "--me"):
+        argv = ["--on", "prd-approved", flag, "--server", "s", "--adapter", "claude", "--repo", "/r"]
+        child = watcher.child_argv(argv, "P")
+        assert flag not in child
+        assert build_parser().parse_args(["until", *child]).merge is False
+    assert watcher.child_argv(["--on", "prd-approved", "--merg"], "P", merge=True).count(
+        "--merge") == 1
+
+
+def test_child_argv_drops_abbreviated_on_cap_and_wave():
+    argv = ["--on", "prd-approved", "--ca", "5", "--wav", "mine", "--repo", "/r"]
+    assert watcher.child_argv(argv, "P") == ["--repo", "/r", "--prd", "P",
+                                             "--wave", f"{watcher.wave_tag(watcher.PRD_APPROVED)}P"]
+
+
 def test_cycle_passes_the_prds_merge_choice_to_start(tmp_path):
     seen = []
 
