@@ -5354,7 +5354,9 @@
      "graded_model": null,
      "harness": "qwen-code",
      "measured": null,
-     "models": [],
+     "models": [
+      "qwen3.8-max"
+     ],
      "overridden": false,
      "override": null,
      "packaged_model": "",
@@ -5371,6 +5373,32 @@
      "overridden": false,
      "override": null,
      "packaged_model": "composer-2.5",
+     "tier": "cheap"
+    },
+    {
+     "effective_model": "gemini-4-hydrogen-high",
+     "graded_model": null,
+     "harness": "agy",
+     "measured": null,
+     "models": [
+      "gemini-4-hydrogen-high"
+     ],
+     "overridden": false,
+     "override": null,
+     "packaged_model": "gemini-4-hydrogen-high",
+     "tier": "cheap"
+    },
+    {
+     "effective_model": "deepseek-flash",
+     "graded_model": null,
+     "harness": "dsh",
+     "measured": null,
+     "models": [
+      "deepseek-flash"
+     ],
+     "overridden": false,
+     "override": null,
+     "packaged_model": "deepseek-flash",
      "tier": "cheap"
     },
     {
@@ -5397,6 +5425,19 @@
      "overridden": false,
      "override": null,
      "packaged_model": "grok-4.5",
+     "tier": "frontier"
+    },
+    {
+     "effective_model": "gemini-4-hydrogen-xhigh",
+     "graded_model": null,
+     "harness": "agy",
+     "measured": null,
+     "models": [
+      "gemini-4-hydrogen-xhigh"
+     ],
+     "overridden": false,
+     "override": null,
+     "packaged_model": "gemini-4-hydrogen-xhigh",
      "tier": "frontier"
     },
     {
@@ -5455,6 +5496,16 @@
     },
     {
      "cost_class": "cheap",
+     "harness": "qwen-code",
+     "lane": "any",
+     "local": false,
+     "model": "qwen3.8-max",
+     "status": "unverified",
+     "tier": "cheap",
+     "vendor": "alibaba"
+    },
+    {
+     "cost_class": "cheap",
      "harness": "cursor-agent",
      "lane": "any",
      "local": false,
@@ -5462,6 +5513,26 @@
      "status": "unverified",
      "tier": "cheap",
      "vendor": "cursor"
+    },
+    {
+     "cost_class": "cheap",
+     "harness": "agy",
+     "lane": "any",
+     "local": false,
+     "model": "gemini-4-hydrogen-high",
+     "status": "unverified",
+     "tier": "cheap",
+     "vendor": "google"
+    },
+    {
+     "cost_class": "cheap",
+     "harness": "dsh",
+     "lane": "any",
+     "local": false,
+     "model": "deepseek-flash",
+     "status": "unverified",
+     "tier": "cheap",
+     "vendor": "deepseek"
     },
     {
      "cost_class": "frontier",
@@ -5482,6 +5553,16 @@
      "status": "unverified",
      "tier": "frontier",
      "vendor": "xai"
+    },
+    {
+     "cost_class": "frontier",
+     "harness": "agy",
+     "lane": "any",
+     "local": false,
+     "model": "gemini-4-hydrogen-xhigh",
+     "status": "unverified",
+     "tier": "frontier",
+     "vendor": "google"
     },
     {
      "cost_class": "frontier",

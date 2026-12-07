@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+
+import pytest
 import subprocess
 
 from gbfleet import watcher
@@ -55,9 +57,10 @@ def test_not_opted_in_not_approved_or_no_tasks_start_nothing_and_say_why(tmp_pat
 def test_child_argv_swaps_on_for_prd():
     argv = ["--repo", "/r", "--on", "prd-approved", "--server", "http://s", "--adapter", "claude"]
     assert watcher.child_argv(argv, "GRPH-P1") == [
-        "--repo", "/r", "--server", "http://s", "--adapter", "claude", "--prd", "GRPH-P1"]
-    assert watcher.child_argv(["--on=prd-approved", "--repo", "/r"], "P") == [
-        "--repo", "/r", "--prd", "P"]
+        "--repo", "/r", "--server", "http://s", "--adapter", "claude", "--prd", "GRPH-P1",
+        "--wave", "watch-prd-approved-GRPH-P1"]
+    assert watcher.child_argv(["--on=prd-approved", "--repo", "/r", "--wave=mine"], "P") == [
+        "--repo", "/r", "--prd", "P", "--wave", "watch-prd-approved-P"]
 
 
 def test_spawn_drain_records_a_live_pid(tmp_path, monkeypatch):
@@ -68,7 +71,8 @@ def test_spawn_drain_records_a_live_pid(tmp_path, monkeypatch):
 
     monkeypatch.setattr(watcher, "Popen", lambda cmd, **kw: seen.update(cmd=cmd) or P())
     watcher.spawn_drain(["--on", "prd-approved", "--repo", "/r"], tmp_path, "GRPH-P1")
-    assert seen["cmd"][1:] == ["until", "--repo", "/r", "--prd", "GRPH-P1"]
+    assert seen["cmd"][1:] == ["until", "--repo", "/r", "--prd", "GRPH-P1",
+                               "--wave", "watch-prd-approved-GRPH-P1"]
     assert watcher.drain_running(tmp_path, "GRPH-P1")
 
 
@@ -170,6 +174,10 @@ def test_main_reads_real_reply_shapes_and_starts_until_prd(tmp_path, git_repo, m
     calls: list[tuple[str, dict]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/fleet/watcher-attempts":
+            # The cap reads only THIS watcher's children (GRPH-2288).
+            assert request.url.params["wave_prefix"] == "watch-prd-approved-"
+            return httpx.Response(200, json={"attempts": []})
         body = json.loads(request.content)
         if body["method"] != "tools/call":
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
@@ -208,14 +216,15 @@ def test_main_reads_real_reply_shapes_and_starts_until_prd(tmp_path, git_repo, m
     monkeypatch.setattr(watcher, "Popen", fake_popen)
     monkeypatch.setattr(watcher.time, "sleep", sleeps.append)
 
-    code = cli.main(["until", "--on", "prd-approved", "--repo", str(git_repo),
+    code = cli.main(["until", "--on", "prd-approved", "--cap", "1000", "--repo", str(git_repo),
                      "--server", "http://graphban.invalid", "--project", "agentledger",
                      "--adapter", "claude"])
     assert code == 0
     assert [c[2:] for c in spawned] == [["--repo", str(git_repo), "--server",
                                          "http://graphban.invalid", "--project", "agentledger",
                                          "--adapter", "claude",
-                                         "--prd", "GRPH-P7"]]
+                                         "--prd", "GRPH-P7",
+                                         "--wave", "watch-prd-approved-GRPH-P7"]]
     assert spawned[0][1] == "until"
     assert sleeps == [11]  # held the process while the drain ran, at the service's interval
     assert {n for n, _ in calls} == {"search_items", "get_prd"}
@@ -317,64 +326,20 @@ def test_a_start_that_raises_oserror_is_logged_not_a_crash(tmp_path):
     assert not (tmp_path / "GRPH-9.pid").exists()  # tried again next cycle
 
 
-def test_main_wait_decision_with_adapter_model_spawns_the_resolved_binary(tmp_path, git_repo,
-                                                                          monkeypatch):
-    import json
-
-    import httpx
-
-    from conftest import make_stub_binary
-    from gbfleet import cli
-
-    stub = make_stub_binary(tmp_path / "claude", prints="2.1.233 (Claude Code)")
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        if body["method"] != "tools/call":
-            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
-        args = body["params"]["arguments"]
-        assert body["params"]["name"] == "search_items"
-        page = [{"id": "GRPH-9"}] if args["status"] == "blocked" else []
-        payload = {"results": page, "total": len(page), "limit": args.get("limit", 100),
-                   "offset": 0, "has_more": False}
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
-            "content": [{"type": "text", "text": json.dumps(payload)}],
-            "structuredContent": payload}})
-
-    real = cli.Graphban
-    monkeypatch.setattr(cli, "Graphban", lambda **kw: real(
-        **kw, transport=httpx.MockTransport(handler)))
-    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
-    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
-    spawned: list[list[str]] = []
-
-    def fake_popen(cmd, **kw):
-        spawned.append(cmd)
-        proc = FakeProc(polls_alive=0)
-        proc.pid = 999999999
-        return proc
-
-    monkeypatch.setattr(watcher, "Popen", fake_popen)
-    monkeypatch.setattr(watcher.time, "sleep", lambda s: None)
-
-    code = cli.main(["until", "--on", "wait-decision", "--repo", str(git_repo),
-                     "--server", "http://graphban.invalid", "--project", "agentledger",
-                     "--adapter", "claude:sonnet", "--binary", str(stub)])
-    assert code == 0
-    assert len(spawned) == 1
-    assert spawned[0][:4] == [str(stub), "--model", "sonnet", "-p"] and "GRPH-9" in spawned[0][4]
-
-
-def test_main_wait_decision_refuses_an_adapter_it_cannot_launch(tmp_path, git_repo, monkeypatch,
-                                                                capsys):
+def test_main_wait_decision_is_refused_until_answer_children_report_spend(
+        tmp_path, git_repo, monkeypatch, capsys):
+    """GRPH-2288: an answer child has no seat and reports no attempt, so a cap on this watcher
+    could never be reached. It is refused at run (and at install, test_watcher_spend_cap.py)
+    rather than running with a cap that only looks like protection."""
     from gbfleet import cli
 
     monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
     monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
-    code = cli.main(["until", "--on", "wait-decision", "--repo", str(git_repo),
+    monkeypatch.setattr(watcher, "Popen", lambda *a, **k: pytest.fail("nothing may start"))
+    code = cli.main(["until", "--on", "wait-decision", "--cap", "1000", "--repo", str(git_repo),
                      "--server", "http://graphban.invalid", "--project", "agentledger",
-                     "--adapter", "grok"])
-    assert code == 2 and "after `--`" in capsys.readouterr().err
+                     "--adapter", "claude:sonnet"])
+    assert code == 2 and "cannot be capped" in capsys.readouterr().err
 
 
 # ---- a refused start is never silent (GRPH-P115 D2) ---------------------------------------------
@@ -412,3 +377,11 @@ def test_server_view_reports_a_refused_get_prd():
 
     rows = watcher.ServerView(C()).prds()
     assert rows == [{"id": "GRPH-P9", "refused": "get_prd: forbidden: key revoked"}]
+
+
+@pytest.fixture(autouse=True)
+def _adapters_report_tokens(monkeypatch):
+    """These tests are about what a watcher starts; the cap's adapter check has its own tests
+    (test_watcher_spend_cap.py)."""
+    from gbfleet import adapters
+    monkeypatch.setattr(adapters, "reports_tokens", lambda name: True)

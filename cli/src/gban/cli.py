@@ -84,6 +84,9 @@ def _parser() -> argparse.ArgumentParser:
              "lookup")
     setup_cmd.add_argument("--no-install", action="store_true",
                            help="do not install the supervisor")
+    setup_cmd.add_argument("--no-permissions", action="store_true",
+                           help="do not grant Claude Code `gban fleet` in "
+                                ".claude/settings.local.json")
     setup_cmd.add_argument("--no-report", action="store_true",
                            help="do not send the result to the server (Settings → Machines)")
 
@@ -532,7 +535,8 @@ def cmd_setup(args) -> int:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     lines, code, made = setup_mod.run(client, url, project, Path.cwd(), scope=args.scope,
-                                      install=not args.no_install)
+                                      install=not args.no_install,
+                                      permissions=not args.no_permissions)
     # The bridge before the report, so the report carries its token (GRPH-2125).
     bridge = setup_mod.harness_step(url, install=not args.no_install)
     lines += bridge
@@ -576,7 +580,8 @@ def _setup_auto(args, url: str, client) -> int:
     for pid, repo in sorted(found.items()):
         lines.append(doctor_mod._line("match", doctor_mod.PASS, pid, str(repo)))
         got, code, made = setup_mod.run(client, url, pid, repo, scope=args.scope,
-                                        install=not args.no_install)
+                                        install=not args.no_install,
+                                        permissions=not args.no_permissions)
         lines += [{**l, "name": f"{pid}: {l['name']}"} for l in got]
         if not args.no_report:
             lines += [{**l, "name": f"{pid}: {l['name']}"} for l in machine_mod.send(url, pid, got)]
@@ -915,10 +920,11 @@ def cmd_fleet(args) -> int:
             return EXIT_REFUSED
     argv = [binary, *rest]
     takes = _takes_server_flags(rest)
-    if takes == "after--" and "--" not in argv:
-        # `service install` hands what follows `--` to `until`; with none, the flags would
-        # be `service install`'s own, and it takes neither.
-        argv.append("--")
+    reload_form = takes == "after--" and "--" not in argv
+    if reload_form:
+        # No until args: this is the reload form (`service install --name X`). Adding `--`
+        # and the server flags would make it a fresh install that refuses for `--repo`.
+        takes = ""
     url = config.resolve(args.server, config.URL_ENV, "url")
     if takes and url and "--server" not in argv:
         argv += ["--server", url]
@@ -942,8 +948,11 @@ def cmd_fleet(args) -> int:
     # to, so the doctor certified a local half this command could not reproduce. The key
     # is resolved the same way too: env, then the setup-minted agent key, never the login
     # session — a doctor PASS that does not predict `gban fleet` is the original lie.
-    return subprocess.run(argv, env=doctor_mod.child_environment(
-        doctor_mod.resolve_supervisor_key(project))).returncode
+    key = doctor_mod.resolve_supervisor_key(project)
+    source, fingerprint = doctor_mod.supervisor_key_source(project, key)
+    if source:
+        print(f"{PROG}: key from {source} (fingerprint {fingerprint})", file=sys.stderr)
+    return subprocess.run(argv, env=doctor_mod.child_environment(key)).returncode
 
 
 # The gbfleet commands that take `--server` and `--project` (GRPH-2038). argparse refuses a

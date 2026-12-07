@@ -668,6 +668,81 @@ def target_for(db: Session, *, enrolment_code: str | None = None,
     return None
 
 
+def watcher_started_since(db: Session, api_key, since: datetime, wave_prefix: str) -> bool:
+    """Whether ONE standing watcher made a start after `since` (GRPH-2289): a seat whose wave
+    starts with `wave_prefix`, created after `since`, minted by an agent on `api_key` — the same
+    ownership test `watcher_attempts` applies. A start is a seat because the watcher mints one
+    for every child it starts, and a child that is still running has no attempt record yet.
+    """
+    from app.services.fleet import _key_supervises_seat, _minter_keys
+
+    prefix = (wave_prefix or "").strip()
+    if not prefix:
+        return False
+    pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    stmt = select(Enrolment).where(Enrolment.created_at > since,
+                                   Enrolment.wave.like(pattern, escape="\\"),
+                                   Enrolment.minted_by.is_not(None))
+    key_project = getattr(api_key, "project_id", None)
+    if key_project:
+        stmt = stmt.where(Enrolment.project_id == key_project)
+    seats = list(db.scalars(stmt).all())
+    minters = _minter_keys(db, seats)
+    return any(_key_supervises_seat(api_key, seat, minters) for seat in seats)
+
+
+def watcher_attempts(db: Session, api_key, since: datetime, wave_prefix: str) -> list[dict]:
+    """Finished attempts of children ONE standing watcher started, reported at or after `since`
+    (GRPH-2288, the spend cap's 24-hour window).
+
+    A child is the watcher's when both hold: its seat's wave starts with `wave_prefix`, the tag
+    the watcher stamps on every seat it causes to be minted, and the agent that minted the seat
+    authenticated with `api_key` (the `_key_supervises_seat` test). The prefix keeps a person's
+    own `until --prd` drain and a second watcher on the same credential out of this window; the
+    key test keeps another credential from reading it. A child still running has no exit
+    report and is not returned: it counts once it exits. NULL tokens are "not reported", never
+    zero, and the caller treats them as a block.
+
+    The time, prefix and project filters run in SQL, so a start check reads only the window.
+    """
+    from app.services.fleet import _key_supervises_seat, _minter_keys
+
+    prefix = (wave_prefix or "").strip()
+    if not prefix:
+        return []
+    pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    by_seat = (Enrolment.id == AttemptTelemetry.enrolment_id) | (
+        (AttemptTelemetry.enrolment_id.is_(None))
+        & (Enrolment.delegation_id == AttemptTelemetry.delegation_id))
+    stmt = (select(AttemptTelemetry, Enrolment).join(Enrolment, by_seat)
+            .where(AttemptTelemetry.reported_at.is_not(None),
+                   AttemptTelemetry.reported_at >= since,
+                   Enrolment.wave.like(pattern, escape="\\"),
+                   Enrolment.minted_by.is_not(None)))
+    key_project = getattr(api_key, "project_id", None)
+    if key_project:
+        stmt = stmt.where(AttemptTelemetry.project_id == key_project)
+    pairs = list(db.execute(stmt).all())
+    minters = _minter_keys(db, [seat for _row, seat in pairs])
+    out: list[dict] = []
+    seen: set[str] = set()
+    for row, seat in pairs:
+        if row.id in seen or not _key_supervises_seat(api_key, seat, minters):
+            continue
+        seen.add(row.id)
+        reported = row.reported_at
+        if reported.tzinfo is None:
+            reported = reported.replace(tzinfo=timezone.utc)
+        out.append({"id": row.id, "item_id": row.item_id, "tokens_in": row.tokens_in,
+                    "tokens_out": row.tokens_out, "reported_at": reported.isoformat()})
+    out.sort(key=lambda r: r["reported_at"])
+    return out
+
+
 def record_launch(db: Session, *, target: Target, winner: str | None,
                   runner_up: str | None = None, source: str | None = None,
                   adapter: str | None = None,

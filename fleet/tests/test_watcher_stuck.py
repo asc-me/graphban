@@ -319,6 +319,9 @@ def test_main_on_stuck_mints_through_the_server_and_starts_one_frontier_child(
     monkeypatch.setattr(cli, "Graphban", lambda **kw: real(
         **kw, transport=httpx.MockTransport(handler)))
     monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    # GRPH-2288 refuses a capped stuck watcher (test_main_on_stuck_is_refused_until_unstick_
+    # children_report_spend); this test is about the wiring behind that refusal.
+    monkeypatch.setattr(service_mod, "watcher_refusal", lambda *a: "")
     monkeypatch.setattr(service_mod, "installed_names", lambda kind="": ["gb-p7"])
     monkeypatch.setattr(service_mod, "status",
                         lambda name, kind="": _st(run_reason="stuck", stall="GRPH-1: red CI"))
@@ -358,10 +361,27 @@ def test_main_on_stuck_mints_through_the_server_and_starts_one_frontier_child(
     assert [n for n, _ in calls].count("register_agent") == 1
 
 
-def test_main_on_stuck_needs_a_project(git_repo, monkeypatch, capsys):
+def test_main_on_stuck_is_refused_until_unstick_children_report_spend(
+        git_repo, monkeypatch, capsys):
+    """GRPH-2288: an unstick child reports no attempt with tokens, so a cap on this watcher
+    could never be reached. Refused at run, as `--on wait-decision` is."""
     from gbfleet import cli
 
     monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
+    monkeypatch.setattr(watcher, "Popen", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("nothing may start")))
+    code = cli.main(["until", "--on", "stuck", "--cap", "1000", "--repo", str(git_repo),
+                     "--server", "http://graphban.invalid", "--project", "agentledger",
+                     "--adapter", "claude"])
+    assert code == 2 and "cannot be capped" in capsys.readouterr().err
+
+
+def test_main_on_stuck_needs_a_project(git_repo, monkeypatch, capsys):
+    from gbfleet import cli
+    from gbfleet import service as service_mod
+
+    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
+    monkeypatch.setattr(service_mod, "watcher_refusal", lambda *a: "")
     code = cli.main(["until", "--on", "stuck", "--repo", str(git_repo),
                      "--server", "http://graphban.invalid", "--adapter", "claude"])
     assert code == 2 and "--project is required" in capsys.readouterr().err

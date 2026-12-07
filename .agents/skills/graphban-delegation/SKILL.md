@@ -139,7 +139,7 @@ at registration rather than racing for it.
 Once its bound item leaves `in_progress`, `claim_review`, `claim_next`, `claim_item`,
 `claim_cluster` and `next_cluster` refuse and name the binding, and the child is told to
 exit. Omit the flag and the child may review other items after it finishes — that is today's
-behaviour, and `gbfleet until` does not set the flag, because a wave relies on finished bound
+behaviour, and `gban fleet until` does not set the flag, because a wave relies on finished bound
 workers reviewing each other.
 
 Delegate whole items, never fragments. If it has no title, touchpoints and acceptance, it is
@@ -226,5 +226,5 @@ So a delegated item needs a second agent to review it. Plan for that, or the wor
 
 ## When not to use this
 
-A whole PRD is `graphban-wave`. It runs `gbfleet until` for that PRD. Fanning the items out
+A whole PRD is `graphban-wave`. It runs `gban fleet until` for that PRD. Fanning the items out
 from here keeps a frontier context polling for the wave's whole length.
