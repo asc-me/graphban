@@ -38,6 +38,7 @@ from .supervisor import DEFAULT_MAX_WORKERS, Limits, Merger, Wave, resolve_wave_
 from .tiers import TierTable
 from . import matrix as matrix_mod
 from .watchdog import STALL_AFTER_S
+from . import watcher as watcher_mod
 from .until import PLANNER_TOOLS, emit as emit_until, run as run_until
 from .worktree import BaseBranchNotFound, Worktree, default_ref, remote_for
 
@@ -410,6 +411,11 @@ def build_parser() -> argparse.ArgumentParser:
             "Stdout: human lines, then one JSON object keyed on reason + exit."
         ),
     )
+    until.add_argument(
+        "--on", default=None, choices=watcher_mod.EVENTS,
+        help="run as a standing watcher for one event instead of one drain: each cycle reads "
+             "the server and starts `until --prd` for each approved, opted-in PRD with tasks "
+             "and no drain running (GRPH-P115 D1)")
     until.add_argument("--repo", default=".", help="repository to supervise (default: cwd)")
     until.add_argument("--server", required=True, help="Graphban base URL")
     until.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718)")
@@ -997,6 +1003,22 @@ def _acknowledge_reach(text: str | None) -> set[str] | None:
     return ids
 
 
+def _watch(args, api_key: str) -> int:
+    """One watcher cycle. The service restarts this on its `--every` interval."""
+    directory = watcher_mod.state_dir(args.on)
+    client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
+                      project_id=args.project)
+    argv = list(args._argv)
+    try:
+        watcher_mod.cycle(
+            watcher_mod.ServerView(client), directory=directory,
+            start=lambda prd: watcher_mod.spawn_drain(argv, directory, prd))
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _until(args) -> int:
     """Planner loop. Two clients, one key: minting never goes through ALLOWED_TOOLS."""
     api_key = os.environ.get(API_KEY_ENV)
@@ -1004,6 +1026,11 @@ def _until(args) -> int:
         print(f"gbfleet until: ${API_KEY_ENV} is not set", file=sys.stderr)
         return 2
 
+    if args.on:
+        if args.prd or args.line is not None:
+            print("gbfleet until: --on cannot be combined with --prd or --line", file=sys.stderr)
+            return 2
+        return _watch(args, api_key)
     if args.line is not None and args.prd:
         print("gbfleet until: --prd and --line cannot be combined", file=sys.stderr)
         return 2
@@ -2264,6 +2291,8 @@ def _scripting(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    raw = list(argv) if argv is not None else sys.argv[1:]
+    args._argv = raw[1:] if raw[:1] == [args.command] else raw
 
     if not args.command:
         parser.print_usage(sys.stderr)
