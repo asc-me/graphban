@@ -1102,6 +1102,19 @@ def installed_unit_path(name: str, *, kind: str = "") -> Path:
     return path
 
 
+def refresh_env(name: str, api_key: str, *, kind: str = "") -> list[str]:
+    """Rewrite the unit's own `<name>.env` from `api_key` (a reload picks up a drifted key).
+
+    A unit that borrows another service's credential does not own that file, so it is left
+    alone; so is a reload with no key. Returns warnings, like `write_env`.
+    """
+    kind = kind or host().kind
+    if not api_key or not kind or borrowed_credential(name, kind):
+        return []
+    from types import SimpleNamespace
+    return write_env(SimpleNamespace(env_path=env_path_for(name)), api_key)  # type: ignore[arg-type]
+
+
 def reload_installed(name: str, *, kind: str = "") -> Status:
     """Load the unit already on disk for `name`, without rewriting it.
 

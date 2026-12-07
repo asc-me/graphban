@@ -1312,3 +1312,26 @@ def test_status_names_the_credential_file_and_never_the_key(git_repo: Path, monk
     out = capsys.readouterr().out
     assert f"key:    {lender} (borrowed from drain)" in out
     assert KEY not in out
+
+
+def test_reload_rewrites_the_key_file_from_the_current_key(tmp_path: Path, monkeypatch, capsys):
+    """GRPH-2297 D2. A reload with a key in the environment rewrites `<name>.env` (0600).
+
+    Sabotage: drop `refresh_env` from `_reload_named_service` and the file is never written.
+    """
+    name = "p91"
+    kind = "systemd"
+    unit = _unit_on_disk(tmp_path, monkeypatch, name, kind)
+    original = unit.read_bytes()
+    monkeypatch.setattr(service, "SETTLE", 0)
+    monkeypatch.setattr(service, "HEALTH_POLL", 0)
+    monkeypatch.setattr(service, "HEALTH_WINDOW", 0)
+    fake, _calls, _loaded = _supervisor_that_loads(kind, name)
+    monkeypatch.setattr(service, "_run", fake)
+    monkeypatch.setenv("GBFLEET_API_KEY", "fresh-key-value")
+    assert main(["service", "install", "--name", name]) == 0
+    capsys.readouterr()
+    env = service.env_path_for(name)
+    assert env.read_text() == "GBFLEET_API_KEY=fresh-key-value\n"
+    assert (env.stat().st_mode & 0o777) == 0o600
+    assert unit.read_bytes() == original

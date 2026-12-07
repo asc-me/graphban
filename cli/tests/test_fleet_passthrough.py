@@ -40,7 +40,8 @@ def fake(tmp_path, monkeypatch):
     def run_via_interpreter(argv, **kw):
         # Windows cannot exec a shebang script, so the fake is run by the interpreter
         # everywhere; the argv after the binary is still exactly what gban built.
-        assert argv[0] == str(binary)
+        if argv[0] != str(binary):  # a helper's own probe (git), not the supervisor
+            return real_run(argv, **kw)
         return real_run([sys.executable, *argv], **kw)
     monkeypatch.setattr("gban.cli.subprocess.run", run_via_interpreter)
 
@@ -76,11 +77,9 @@ def test_service_install_puts_them_after_the_double_dash(fake):
     assert after[after.index("--project") + 1] == PROJECT
 
 
-def test_service_install_with_no_until_args_never_hands_them_to_install(fake):
-    argv = fake("service", "install", "--name", "X")
-    cut = argv.index("--")
-    assert "--server" not in argv[:cut] and "--project" not in argv[:cut]
-    assert "--server" in argv[cut:] and "--project" in argv[cut:]
+def test_service_install_with_no_until_args_is_the_bare_reload_form(fake):
+    # The reload `service status` prints: no `--`, no flags, or gbfleet reads a fresh install.
+    assert fake("service", "install", "--name", "X") == ["service", "install", "--name", "X"]
 
 
 def test_a_two_word_command_that_takes_them_still_gets_both(fake):
