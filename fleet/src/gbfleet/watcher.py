@@ -69,9 +69,20 @@ class ServerView:
         self.client = client
 
     def waits(self) -> list[str]:
-        """Open decision waits: blocked items tagged `wait:decision` (see waits.py)."""
-        got = self.client.call("search_items", tags=["wait:decision"], status="blocked", limit=10_000)
-        return [str(r["id"]) for r in (got.get("results") or []) if r.get("id")]
+        """Open decision waits, as the server defines them (backend `waits._open_decision_state`):
+        an item tagged `wait:decision` in any status but done, with no answer yet. A wait is filed
+        `backlog` by default, so reading only `blocked` would miss most of them."""
+        ids: list[str] = []
+        for status in _OPEN:
+            got = self.client.call("search_items", tags=["wait:decision"], status=status,
+                                   fields="full", limit=10_000)
+            for r in got.get("results") or []:
+                rid = r.get("id")
+                if not rid or (r.get("decision") or {}).get("answer"):
+                    continue
+                if str(rid) not in ids:
+                    ids.append(str(rid))
+        return ids
 
     def prds(self) -> list[dict]:
         counts: dict[str, int] = {}

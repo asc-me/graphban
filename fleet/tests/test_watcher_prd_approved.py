@@ -263,10 +263,21 @@ def test_answer_argv_default_and_template():
     assert watcher.answer_argv(["x", "{wait}"], "GRPH-9") == ["x", "GRPH-9"]
 
 
-def test_server_view_waits_reads_blocked_wait_decision_items():
+def test_server_view_waits_finds_open_waits_in_every_non_done_status():
+    # A wait is filed `backlog` by default (create_item question=...), and the server treats any
+    # unanswered, not-done `wait:decision` as open. Reading only `blocked` missed it (bounce).
+    rows = {
+        "backlog": [{"id": "GRPH-7", "decision": {"question": "q?"}}],
+        "blocked": [{"id": "GRPH-9"}],
+        "next": [{"id": "GRPH-8", "decision": {"question": "q?", "answer": "yes"}}],
+    }
+    seen = []
+
     class C:
         def call(self, tool, **kw):
             assert tool == "search_items" and kw["tags"] == ["wait:decision"]
-            return {"results": [{"id": "GRPH-9"}]}
+            seen.append(kw["status"])
+            return {"results": rows.get(kw["status"], [])}
 
-    assert watcher.ServerView(C()).waits() == ["GRPH-9"]
+    assert watcher.ServerView(C()).waits() == ["GRPH-7", "GRPH-9"]
+    assert "done" not in seen and {"backlog", "next", "in_progress", "review", "blocked"} <= set(seen)
