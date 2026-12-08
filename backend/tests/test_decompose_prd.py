@@ -3406,3 +3406,143 @@ def test_a_partly_restated_clause_sends_its_new_sentence_to_its_piece_or_unassig
     _w, _s, _d, lost = prd_svc.route_level_by_inline(
         ["Zebras quack loudly. The bell rings when a job fails."], pieces, inline)
     assert lost == ["Zebras quack loudly. The bell rings when a job fails."]
+
+
+# GRPH-2305. P117's "Savings measure": three clauses, no piece, so decompose refused it and
+# filed it blocked. The blocker asks for pieces; once the section has them, the blocked item
+# is the refusal, not coverage, and a rerun splits the section and supersedes it.
+_RESPLIT_BEFORE = """\
+# Savings
+
+## Savings measure
+The savings figures are computed once and read two ways.
+
+## Report
+The report reads the figures the Savings measure computes.
+
+## Acceptance
+### Savings measure
+- REST returns the hour figure
+- REST returns the token figure
+- The MCP read returns both figures
+### Report
+- The report shows the figures
+"""
+
+_RESPLIT_PIECES = """\
+The savings figures are computed once and read two ways.
+
+**REST figures.** REST returns the hour figure and REST returns the token figure.
+
+**MCP read.** The MCP read returns both figures.
+"""
+
+_RESPLIT_TPS = {"Savings measure": ["backend/app/savings.py"],
+                "Report": ["backend/app/report.py"]}
+
+
+def _refused_then_reshaped(client, auth):
+    """File the refused section, then give it pieces. Returns (db, prd id, blocked item)."""
+    from app.db import SessionLocal
+    from app.models import Item
+    from sqlalchemy import select
+    from tests.prd_approve import approve_id
+
+    prd = client.post("/api/prds", json={"title": "Savings", "body": _RESPLIT_BEFORE},
+                      headers=auth).json()
+    approve_id(prd["id"])
+    db = SessionLocal()
+    first = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), create=True,
+                              touchpoints=_RESPLIT_TPS)
+    by = {p["section"]: p for p in first["proposals"]}
+    assert "oversized section refused" in by["Savings measure"]["blocker"]
+    rows = {r.prd_section: r for r in db.scalars(select(Item).where(Item.prd_id == prd["id"]))}
+    blocked = rows["Savings measure"]
+    assert blocked.status == "blocked"
+    # Report depends on the refused item: that is the hold the fix has to move.
+    from app.models import Link
+    assert db.scalars(select(Link).where(
+        Link.a == rows["Report"].id, Link.b == blocked.id, Link.type == "dependency")).first()
+    # Unchanged, the section is still covered: a rerun files nothing a second time.
+    again = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), touchpoints=_RESPLIT_TPS)
+    assert again["proposals"] == []
+    # The section gains pieces (the rebaseline the blocker asked for).
+    stored = prd_svc.get_prd(db, prd["id"])
+    stored.body = _RESPLIT_BEFORE.replace(
+        "The savings figures are computed once and read two ways.\n", _RESPLIT_PIECES, 1)
+    db.commit()
+    return db, prd["id"], blocked, rows["Report"]
+
+
+def _assert_resplit(db, prd_id, blocked, report, out):
+    from app.models import Item, Link
+    from sqlalchemy import select
+
+    filed = [db.get(Item, i) for i in out["created"]]
+    pieces = [r for r in filed if r.prd_section == "Savings measure"]
+    titles = {r.title for r in pieces}
+    assert "Implement: Savings measure — REST figures" in titles
+    assert "Implement: Savings measure — MCP read" in titles
+    db.refresh(blocked)
+    assert blocked.status == "done"
+    assert blocked.resolution["kind"] == "superseded"
+    for piece in pieces:
+        assert piece.key in blocked.resolution["reason"]
+    [entry] = out["superseded"]
+    assert entry["superseded"] == blocked.key and entry["resolved"] is True
+    assert sorted(entry["pieces"]) == sorted(r.key for r in pieces)
+    # The dependency moved: Report now waits on every piece, and not on the closed item.
+    for piece in pieces:
+        assert db.scalars(select(Link).where(
+            Link.a == report.id, Link.b == piece.id, Link.type == "dependency")).first()
+    assert db.scalars(select(Link).where(
+        (Link.a == blocked.id) | (Link.b == blocked.id))).first() is None
+    # Nothing left to offer: the pieces cover the section now.
+    rerun = prd_svc.decompose(db, prd_svc.get_prd(db, prd_id), touchpoints=_RESPLIT_TPS)
+    assert rerun["proposals"] == []
+
+
+def test_a_refused_section_that_gains_pieces_is_split_and_supersedes_its_item(client, auth):
+    """GRPH-2305. Counting the refused-blocked item as coverage again fails here: the dry
+    run proposes nothing and create files nothing."""
+    db, prd_id, blocked, report = _refused_then_reshaped(client, auth)
+    try:
+        dry = prd_svc.decompose(db, prd_svc.get_prd(db, prd_id), touchpoints=_RESPLIT_TPS)
+        [savings] = dry["proposals"]
+        assert savings["section"] == "Savings measure"
+        assert savings["supersedes"] == [blocked.key]
+        assert {s["heading"] for s in savings["sub_items"]} >= {"REST figures", "MCP read"}
+        assert dry["superseded"] == []
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd_id), create=True,
+                                touchpoints=_RESPLIT_TPS)
+        _assert_resplit(db, prd_id, blocked, report, out)
+    finally:
+        db.close()
+
+
+def test_splits_on_a_reshaped_refused_section_files_the_named_pieces(client, auth):
+    db, prd_id, blocked, report = _refused_then_reshaped(client, auth)
+    try:
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd_id), create=True,
+                                touchpoints=_RESPLIT_TPS,
+                                splits={"Savings measure": ["REST figures", "MCP read"]})
+        _assert_resplit(db, prd_id, blocked, report, out)
+    finally:
+        db.close()
+
+
+def test_a_section_with_other_work_is_not_reoffered_for_a_refused_item(client, auth):
+    """Any standing item that is not a refusal keeps the section covered."""
+    from app.services import items as items_svc
+
+    db, prd_id, blocked, _report = _refused_then_reshaped(client, auth)
+    try:
+        prd = prd_svc.get_prd(db, prd_id)
+        items_svc.create_item(db, title="by hand", description="x", project_id=prd.project_id,
+                              status="backlog", prd_id=prd.id, prd_section="Savings measure")
+        dry = prd_svc.decompose(db, prd, touchpoints=_RESPLIT_TPS)
+        assert dry["proposals"] == []
+        db.refresh(blocked)
+        assert blocked.status == "blocked"
+    finally:
+        db.close()
