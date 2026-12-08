@@ -40,6 +40,7 @@ from . import waits as wait_mod
 from . import watchdog as watchdog_mod
 from .client import ALLOWED_TOOLS, Graphban, NotPermitted, OBSERVATION_PROBE, ObservationRefused, ServerUnreachable, ToolFailed
 from .lock import hold
+from .state import repo_key, repo_root, state_root
 from .seat import Seat
 from .tiers import TierTable
 from . import matrix as matrix_mod
@@ -307,6 +308,20 @@ class Report:
         return payload
 
 
+def verified_merges_path(repo: Path | str, state: Path | str | None = None) -> Path:
+    """Where GRPH-1645's merge receipts persist between `until` processes.
+
+    GRPH-2320: the CLI and the service never pass `state`, and this used to answer None
+    for that case — so the receipts lived in memory only, and a line drain restarted every
+    poll interval re-emitted `already merged and recorded` for every long-merged item on
+    every cycle. With no `state` the file lives in the default state root beside the lock
+    and the children roster, keyed per repository like them.
+    """
+    if state:
+        return Path(state) / "verified-merges.json"
+    return state_root() / f"{repo_key(repo_root(repo))}.verified-merges.json"
+
+
 def run(
     repo: Path,
     launch_factory: LaunchFactory,
@@ -517,9 +532,7 @@ def run(
                 merge=merge,
                 wave_base=chosen_base,
                 acknowledge_reach=acknowledge_reach,
-                verified_merges=(
-                    Path(state) / "verified-merges.json" if state is not None else None
-                ),
+                verified_merges=verified_merges_path(repo, state),
                 on_notice=on_notice,
               )
             except ToolFailed as exc:

@@ -24,6 +24,7 @@ only one of them means stop.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -4675,7 +4676,11 @@ class Merger:
             return
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(self._verified), encoding="utf-8")
+            # GRPH-2320: replace, not rewrite. The service kills `until` on a timer, and a
+            # half-written file reads as no receipts at all — every one said again.
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(json.dumps(self._verified), encoding="utf-8")
+            os.replace(tmp, path)
         except OSError:
             return
 
