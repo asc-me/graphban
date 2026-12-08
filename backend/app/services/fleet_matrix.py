@@ -164,10 +164,10 @@ ROWS: tuple[dict, ...] = (
     },
     {
         "harness": "codex",
-        "model": "",
+        "model": "gpt-6.2-sol",
         "vendor": "openai",
         "lane": "any",
-        "tier": "frontier",
+        "tier": "s",
         "status": "unverified",
         "cost_class": "frontier",
         "local": False,
@@ -211,7 +211,7 @@ def _packaged() -> list[dict]:
     """One cell per harness × tier the catalog names, with the models it offers for it.
 
     Catalog order, which mirrors the committed matrix's own `order`. `models` is EMPTY for a
-    cell whose rows name no model (codex/frontier today) — the harness runs
+    cell whose rows name no model — the harness runs
     its own default and there is nothing to pin. That is a fact about the catalog, not a gap
     in this function, so the cell is served and the panel says so.
     """
