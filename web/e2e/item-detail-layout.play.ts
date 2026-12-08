@@ -22,9 +22,21 @@ for (const width of [1280, 1600]) {
     await expect(select.locator("option")).toHaveCount(5, COMPILE);
     await select.scrollIntoViewIfNeeded();
 
-    const p = (await panel.boundingBox())!;
-    const s = (await select.boundingBox())!;
-    const box = (await select.locator("xpath=ancestor::div[contains(@class,'h-[420px]')]").boundingBox())!;
+    // The sheet animates in (gbDialogIn). Three separate boundingBox() calls could land on
+    // different frames of that slide, so wait for every animation to finish, then read all
+    // three boxes in one synchronous evaluate. (GRPH-2331)
+    await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => undefined))));
+    const { p, s, box } = await page.evaluate(() => {
+      const rect = (el: Element) => {
+        const r = el.getBoundingClientRect();
+        return { x: r.x, width: r.width };
+      };
+      const dialog = document.querySelector('[role="dialog"]')!;
+      const sel = [...dialog.querySelectorAll("select")].find((el) =>
+        [...el.options].some((o) => o.textContent?.includes("qwen2.5-coder")),
+      )!;
+      return { p: rect(dialog), s: rect(sel), box: rect(sel.closest("div[class*='h-[420px]']")!) };
+    });
 
     await page.screenshot({ path: test.info().outputPath(`item-detail-${width}.png`) });
     test.info().annotations.push({
