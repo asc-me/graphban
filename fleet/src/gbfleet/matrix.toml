@@ -156,15 +156,18 @@ evidence = []
 [[rows]]
 # Adapter registered by GRPH-2324 against codex-cli 0.174.0. The launch and MCP delivery were
 # run live against a stub server, not against a wave, so no outcome exists yet: unverified.
-# Model left empty: the child runs with --ignore-user-config, so codex's own default answers,
-# and the `--json` stream does not name which model that was.
+# GRPH-2341 (GRPH-P118): moved to the S tier as Sol at high effort. `codex exec -m gpt-6.2-sol
+# -c model_reasoning_effort="high"` was run headless on a ChatGPT account (exit 0, 7 s,
+# turn.completed with usage). The adapter checks the model and effort against
+# `codex debug models` and the API's level list at drain startup and at every spawn.
 harness = "codex"
-model = ""
+model = "gpt-6.2-sol"
 vendor = "openai"
 lane = "any"
-tier = "frontier"
+tier = "s"
+effort = "high"
 status = "unverified"
-order = 9
+order = 3
 cost_class = "frontier"
 local = false
 evidence = []

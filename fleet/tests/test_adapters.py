@@ -594,9 +594,9 @@ def test_the_tuning_table_names_the_knob_each_vendor_actually_has():
     )
 
     # The knob names as an operator would type them, mapped to the field an adapter declares.
-    # `effort` is two spellings: grok's `--reasoning-effort` and agy's `--effort`.
+    # `effort` is three spellings: grok's `--reasoning-effort`, agy's `--effort`, codex's `model_reasoning_effort`.
     spellings = {"fallback_model": ("--fallback-model",),
-                 "effort": ("--reasoning-effort", "--effort"),
+                 "effort": ("--reasoning-effort", "--effort", "model_reasoning_effort"),
                  "turns": ("--turns",), "window": ("--window",)}
     for name, adapter in ADAPTERS.items():
         row = rows[name]

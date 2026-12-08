@@ -111,8 +111,10 @@ same way a `--tier s=<adapter:model@effort>` cell is (GRPH-2338). The packaged S
 | --- | --- | --- | --- | --- |
 | `claude` | `fable` | `high` | unverified | 1 |
 | `grok` | `grok-4.7` | `high` | unverified | 2 |
+| `codex` | `gpt-6.2-sol` | `high` | unverified | 3 |
 
-Neither has been proved by a built item, so both say `unverified`. The bench benches them
+None has been proved by a built item, so all say `unverified`. The codex row (GRPH-2341) is
+Sol through ChatGPT's `codex` CLI; it was a frontier row with no model before. The bench benches them
 like the cheap and frontier pairs (`gbfleet.bench.request.TIERS` includes `s`). The frontier
 grok row names `grok-4.7` too, the model `grok models` now defaults to; it named `grok-4.5`
 before. A machine with no S cell, neither a `--tier s=` cell nor a tier-`s` row it can run,
@@ -199,7 +201,7 @@ for cheap reasoning and pay for expensive: the setting evaporates, the bill does
 | `qwen-code` | `--turns <n>` (spelled `--max-session-turns` on the binary) | n/a — a count, not a name |
 | `agy` | `--effort <low\|medium\|high\|xhigh\|max>` | **yes** — `--help` enumerates the set, and `--effort bogus` names it in the error |
 | `dsh` | none | n/a; either knob is refused |
-| `codex` | none | n/a; either knob is refused |
+| `codex` | `-c model_reasoning_effort="<level>"` (a config value; `codex exec --help` has no effort flag) | **yes, against two lists** — see [`codex`](#codex--measured-on-01740-2026-12-08-grph-2324) |
 
 **Both exist because a spawned child is unattended.** An overloaded model on an interactive
 session is a wait; on a child it is a dead registration window — the process starts, cannot
@@ -373,7 +375,7 @@ the code, not declared beside it — and a reader is added only after a real rec
 | `grok` | **yes** (GRPH-2308) | `--output-format json`: one pretty-printed object at exit |
 | `qwen-code` | yes (GRPH-982) | `-o json` stream |
 | `cursor-agent` | no | — |
-| `codex` | no — measured, no reader written | `--json` ends with `turn.completed` carrying `usage` (`input_tokens`, `cached_input_tokens` as a subset of it, `output_tokens`, `reasoning_output_tokens`) |
+| `codex` | **yes** (GRPH-2341) | `--json`: every `turn.completed` carries `usage`. `tokens_in` is `input_tokens` (`cached_input_tokens` is a subset of it) and `tokens_out` is `output_tokens` (`reasoning_output_tokens` is a subset of it), summed over the turns. No model is named in the stream |
 
 Measured 2026-12-07. `claude 2.1.339`, `claude --print --output-format json --model sonnet`:
 
@@ -846,7 +848,7 @@ MCP server on `127.0.0.1` that logged each request's headers and method.
 | version string `resolve` parses | `codex --version` → `codex-cli 0.174.0`. The `exec` banner says `OpenAI Codex v0.174.0`; that is not what `resolve` runs |
 | headless entry | `codex exec`. `--json` prints one event per line |
 | prompt | stdin. argv ends in `-` ("if not provided as an argument (or if `-` is used), instructions are read from stdin"). There is no `--prompt-file`, and the enrolment code never touches argv |
-| approvals | `--dangerously-bypass-approvals-and-sandbox`. Without it `exec` turns down every approval request. It also drops codex's own sandbox, whose `workspace-write` mode would block writes to the worktree's `.git`, which lives outside the worktree |
+| approvals | `--dangerously-bypass-approvals-and-sandbox` and `-c approval_policy="never"` (GRPH-2341). Without them `exec` turns down every approval request. It also drops codex's own sandbox, whose `workspace-write` mode would block writes to the worktree's `.git`, which lives outside the worktree |
 | worktree | `--cd <worktree>` |
 | MCP shape | `-c mcp_servers.graphban.url="<server>/api/mcp"` plus `-c mcp_servers.graphban.env_http_headers={ X-API-Key = "GBFLEET_CODEX_HDR_<n>_0" }`, with the key in that variable in the child's environment. The stub received `X-API-Key` on `initialize`, `notifications/initialized` and `tools/list`, and the model listed the stub's tool as `mcp__graphban__<tool>`. `bearer_token_env_var` works too (measured: `Authorization: Bearer <value>`). The adapter uses the header every other vendor sends |
 | shared servers (GRPH-816) | http: `url` plus `env_http_headers`. stdio: `command`, `args`, and `env_vars = [...]` naming variables codex passes through from its own environment (measured: the stdio server saw the value). No header value or stdio `env` value goes on argv. A key with no `-c` spelling, or a server name that would need quoting in a dotted path, is refused |
@@ -856,11 +858,16 @@ MCP server on `127.0.0.1` that logged each request's headers and method.
 | session history | `--ephemeral`, so a child's session is not written into the operator's `~/.codex` history |
 | a failed MCP server | **does not fail the run.** Against a stub that answered 500, codex logged `MCP server unavailable server_name="graphban"` on stderr, answered the prompt and exited 0. `registration_latency` catches it, as it does for grok |
 | model | `-m <slug>`, checked against `codex debug models` |
-| tokens | not read yet; see [Which adapters report tokens](#which-adapters-report-tokens-grph-2308) |
+| effort (GRPH-2341) | `-c model_reasoning_effort="<level>"`. `codex debug models` lists each model's `supported_reasoning_levels` and `default_reasoning_level`; the API's own 400 (`invalid_enum_value`) lists `none, minimal, low, medium, high, xhigh, max`. An effort runs only when it is in **both**, so `ultra` (in the catalog for gpt-6.2-sol, not in the API list) is refused until a run proves it. A cell that names no effort runs at the catalog default, checked the same way; the launch then passes no effort and codex uses that default |
+| catalog check (GRPH-2341) | read fresh, never cached: at drain startup (`matrix.check_cells` resolves every `--tier` codex cell) and at every spawn (`resolve` → `Codex.check_catalog`). A cell naming a model or an effort is refused before spawn when its model is not listed, its effort is not in both lists, or the catalog read fails, times out (20 s) or cannot be parsed. No retry and no fallback guess. A named effort the catalog has since dropped is refused, never run at the default |
+| account limit (GRPH-2341) | `You've hit your usage limit...` (every variant in the 0.174.0 binary begins so), found in a `--json` `error`/`turn.failed` event or as a plain line on either stream, and quoted back with its reset or upgrade clause. Reported like every other adapter's limit: a vendor refusal before the child registers |
+| tokens | read from `turn.completed`; see [Which adapters report tokens](#which-adapters-report-tokens-grph-2308) |
 | debug log | no flag in `codex exec --help` |
 
-The matrix row is `unverified` with no model. The launch and MCP delivery were run, but no
-codex child has built an item in a wave, so nothing is attested.
+The matrix row is `gpt-6.2-sol` at `high` on tier `s`, `unverified` (GRPH-2341). A headless
+`codex exec --json -m gpt-6.2-sol -c model_reasoning_effort="high" -c approval_policy="never"`
+run on a ChatGPT account wrote a file, exited 0 in 7 s and ended with `turn.completed` carrying
+`usage`, but no codex child has built an item in a wave, so nothing is attested.
 
 ## Headless means weakened permission prompts
 
