@@ -106,12 +106,16 @@ def test_a_blocker_with_an_explicit_backlog_status_is_refused(db):
     assert it.status == "next" and not it.blocker
 
 
-def test_a_blocker_naming_only_done_items_clears_and_keeps_the_status(db):
+def test_a_blocker_naming_only_done_items_is_refused_and_keeps_the_status(db):
+    # GRPH-2348: it used to be written and cleared after commit, answering success.
     dep = items_svc.create_item(db, project_id="core", title="dep")
     attest.complete(db, dep.id)
     it = items_svc.create_item(db, project_id="core", title="t", status="backlog")
-    out = items_svc.update_item(db, it.id, blocker=f"needs {dep.key}")
-    assert out.status == "backlog" and out.blocker == ""
+    with pytest.raises(items_svc.BlockerAlreadySatisfied):
+        items_svc.update_item(db, it.id, blocker=f"needs {dep.key}")
+    db.rollback()
+    db.refresh(it)
+    assert it.status == "backlog" and (it.blocker or "") == ""
 
 
 def test_no_write_leaves_a_backlog_or_next_item_with_a_live_blocker(db):

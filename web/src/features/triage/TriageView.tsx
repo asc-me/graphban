@@ -1,6 +1,7 @@
 import { QUESTION_LABEL } from "@/features/tracker/QuestionStateBadge";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Info } from "lucide-react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 
 import { PlaceHeader } from "@/components/shell/PlaceHeader";
@@ -77,6 +78,8 @@ export function TriageView() {
   const qc = useQueryClient();
   const feedQ = useTriageFeed(projectId);
   const lineQ = useMaintenanceLine(projectId || undefined);
+  // The subtitle says what a person does here; the mechanics sit behind the (i) (GRPH-2328).
+  const [helpOpen, setHelpOpen] = useState(false);
   // A failed read is "unread", not "none": accept stays offered and the server decides.
   const line = lineQ.isError ? "unread" as const : lineQ.isLoading ? undefined : (lineQ.data ?? null);
 
@@ -277,13 +280,30 @@ export function TriageView() {
         viewName="Triage"
         purpose={
           <span className="flex items-center gap-2.5">
-            What is waiting on a person. Clustering reasons over this project's code graph only — overlaps across repos are not computed — a shared package name is a galaxy edge, not a collision.
+            Decide what's waiting on you: blockers, bugs, requests, collisions.
+            <button
+              type="button"
+              aria-label="How Triage works"
+              aria-expanded={helpOpen}
+              aria-controls="triage-help"
+              onClick={() => setHelpOpen((o) => !o)}
+              className="inline-flex h-5 w-5 flex-none items-center justify-center rounded-full text-faint-2 hover:text-fg focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
+            >
+              <Info size={13} aria-hidden="true" />
+            </button>
             <span className="rounded-full border border-st-next/30 bg-st-next/[0.07] px-2 py-0.5 font-mono text-meta uppercase tracking-[0.06em] text-st-next">
               per-project · {active?.tag ?? "—"}
             </span>
           </span>
         }
       />
+      {helpOpen && (
+        <div id="triage-help" role="note" className="border-b border-line bg-surface-2 px-5 py-2.5 text-small leading-relaxed text-muted">
+          One keyboard-driven queue across this project's blockers, bugs, requests and collisions. Number keys
+          switch tabs, j and k move, Enter runs the primary action and Backspace undoes it. Clustering reasons over this project's code graph only — overlaps across repos
+          are not computed — a shared package name is a galaxy edge, not a collision.
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-4 border-b border-line px-6 py-2.5 text-muted">
         <span className="flex items-baseline gap-2">

@@ -73,9 +73,13 @@ def test_a_next_item_given_a_resolved_blocker_becomes_blocked(db):
     assert out.status == "blocked" and out.blocker
 
 
-def test_a_blocker_on_a_delivered_item_still_releases(db):
+def test_a_blocker_written_on_a_delivered_item_is_refused(db):
+    # GRPH-2348: it used to be written and released on the same call, answering success.
     dep = _closed(db)
     waiting = items_svc.create_item(db, project_id="core", title="S2", status="blocked")
-    out = items_svc.update_item(db, waiting.id, blocker=f"needs {dep.key}")
-    assert out.status == "next" and not out.blocker
-    assert any(f"blocker cleared: {dep.key} done" in n for n in _notes(out))
+    with pytest.raises(items_svc.BlockerAlreadySatisfied) as e:
+        items_svc.update_item(db, waiting.id, blocker=f"needs {dep.key}")
+    assert dep.key in str(e.value)
+    db.rollback()
+    db.refresh(waiting)
+    assert waiting.status == "blocked" and not waiting.blocker
