@@ -1105,23 +1105,27 @@ def _watch(args, api_key: str) -> int:
                   "each drain's unstick seat and Response Needed per project", file=sys.stderr)
             return 2
         ucommand: list[str] | None = None
+        # The vendor whose result record the child's stdout is read as at reap (GRPH-2309).
+        uvendor = args.adapter
         if not template:
             # Frontier by default (GRPH-P115 D1); `--request cheap` names another tier, and a
             # `--tier NAME=ADAPTER[:MODEL]` lane for it wins over the vendor's default model.
             lane = watcher_mod.unstick_adapter(args.adapter, args.tier,
                                                args.request or watcher_mod.UNSTICK_TIER)
+            uvendor = lane
             try:
                 ucommand = watcher_mod.answer_command(lane, args.binary, event=args.on)
             except AdapterError as exc:
                 client.close()
                 print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
                 return 2
-        start = lambda drain, reason, code, prd: watcher_mod.spawn_unstick(  # noqa: E731
-            template, directory, drain, reason, code, prd, ucommand)
         view = watcher_mod.ServiceStuckView(
             client, minter=watcher_mod.Minter(
                 client, label=f"gbfleet until --on {args.on} ({args.adapter})",
                 worktree=str(args.repo)))
+        start = lambda drain, reason, code, prd: watcher_mod.spawn_unstick(  # noqa: E731
+            template, directory, drain, reason, code, prd, ucommand,
+            seat_id=view.seat_ids.get(code, ""), adapter=uvendor)
     elif args.on == watcher_mod.WAIT_DECISION:
         command: list[str] | None = None
         if not template:
@@ -1131,7 +1135,15 @@ def _watch(args, api_key: str) -> int:
                 client.close()
                 print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
                 return 2
-        start = lambda wait: watcher_mod.spawn_answer(template, directory, wait, command)  # noqa: E731
+        minter = watcher_mod.Minter(client, label=f"gbfleet until --on {args.on} ({args.adapter})",
+                                    worktree=str(args.repo))
+
+        def start(wait: str):
+            # One seat per answer child, on this watcher's tag (GRPH-2309): its attempt, and
+            # so its tokens, reach the spend cap's window.
+            code, seat_id = minter.answer_seat(wait)
+            return watcher_mod.spawn_answer(template, directory, wait, command, code=code,
+                                            seat_id=seat_id, adapter=args.adapter)
     else:
         start = lambda prd, merge=False: watcher_mod.spawn_drain(  # noqa: E731
             argv, directory, prd, args.on, merge)  # noqa: E731
@@ -1141,7 +1153,10 @@ def _watch(args, api_key: str) -> int:
         watcher_mod.watch(
             view, directory=directory, every=every,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), event=args.on,
-            start=start, gate=gate, notify=_refusal_notice(client, args, tag, hook),
+            start=start, notify=_refusal_notice(client, args, tag, hook),
+            # A finished child whose attempt has not landed is spend the cap cannot see yet.
+            gate=lambda: watcher_mod.owed_attempts(directory) or gate(),
+            settle=lambda: watcher_mod.report_attempts(directory, gate_client.post_attempt),
             paused=paused, announce=announce,
             report=lambda: gate_client.post_watcher_report(watcher=tag, event=args.on,
                                                            every=every))

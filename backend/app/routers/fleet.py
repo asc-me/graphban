@@ -601,7 +601,9 @@ def get_watcher_attempts(since: datetime, wave_prefix: str, db: Session = Depend
     (GRPH-2288). The watcher's 24-hour spend window is read from here.
 
     Only finished children appear, and only ones whose seat's wave starts with `wave_prefix`
-    (the tag the watcher stamps on its children) and was minted by an agent on THIS key, so a
+    (the tag the watcher stamps on its children; for `watch-stuck-`, also the `unstick:`
+    seats this route's sibling `/unstick` mints, GRPH-2309) and was minted by an agent on
+    THIS key, so a
     credential cannot read another watcher's spend and a person's own drain on the same key
     does not count against a watcher's cap.
     """

@@ -13,7 +13,11 @@ import os
 import stat
 from types import SimpleNamespace
 
+from pathlib import Path
+
 from gbfleet import watcher
+
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
 class FakeView:
@@ -334,9 +338,18 @@ def test_main_on_stuck_mints_through_the_server_and_starts_one_frontier_child(
 
     calls: list[tuple[str, dict]] = []
     seats: dict[tuple, str] = {}
+    attempts: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            if request.url.path == "/api/fleet/watcher-attempts":
+                calls.append(("watcher-attempts", dict(request.url.params)))
+                return httpx.Response(200, json={"attempts": []})
+            return httpx.Response(200, json={})
         body = json.loads(request.content)
+        if request.url.path == "/api/fleet/attempts":
+            attempts.append(body)
+            return httpx.Response(202, json={"id": "at_1"})
         if request.url.path == "/api/fleet/unstick":
             calls.append(("unstick", body))
             pair = (body["drain"], body["reason"])
@@ -352,6 +365,8 @@ def test_main_on_stuck_mints_through_the_server_and_starts_one_frontier_child(
                                                  "seat_id": "s1", "wave": "unstick:x",
                                                  "expires_at": None})
             raise AssertionError(body)
+        if "method" not in body:  # watcher report, drain notices: not this test's subject
+            return httpx.Response(200, json={})
         if body["method"] != "tools/call":
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
         name, args = body["params"]["name"], body["params"]["arguments"]
@@ -367,9 +382,6 @@ def test_main_on_stuck_mints_through_the_server_and_starts_one_frontier_child(
     monkeypatch.setattr(cli, "Graphban", lambda **kw: real(
         **kw, transport=httpx.MockTransport(handler)))
     monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
-    # GRPH-2288 refuses a capped stuck watcher (test_main_on_stuck_is_refused_until_unstick_
-    # children_report_spend); this test is about the wiring behind that refusal.
-    monkeypatch.setattr(service_mod, "watcher_refusal", lambda *a: "")
     monkeypatch.setattr(service_mod, "installed_names", lambda kind="": ["gb-p7"])
     monkeypatch.setattr(service_mod, "status",
                         lambda name, kind="": _st(run_reason="stuck", stall="GRPH-1: red CI"))
@@ -384,16 +396,21 @@ def test_main_on_stuck_mints_through_the_server_and_starts_one_frontier_child(
     spawned: list[list[str]] = []
     sleeps: list[float] = []
 
+    procs: list[FakeProc] = []
+
     def fake_popen(cmd, **kw):
         spawned.append(cmd)
+        kw["stdout"].write((FIXTURES / "claude_result.json").read_bytes())
         proc = FakeProc(polls_alive=1)
-        proc.pid = os.getpid()
+        proc.pid = os.getpid()  # alive while the watcher holds it; dead once it exits
+        procs.append(proc)
         return proc
 
     monkeypatch.setattr(watcher, "Popen", fake_popen)
+    monkeypatch.setattr(watcher, "_alive", lambda pid: any(p.left > 0 for p in procs))
     monkeypatch.setattr(watcher.time, "sleep", sleeps.append)
 
-    code = cli.main(["until", "--on", "stuck", "--repo", str(git_repo),
+    code = cli.main(["until", "--on", "stuck", "--cap", "1000000", "--repo", str(git_repo),
                      "--server", "http://graphban.invalid", "--project", "agentledger",
                      "--adapter", "claude"])
     assert code == 0
@@ -408,21 +425,48 @@ def test_main_on_stuck_mints_through_the_server_and_starts_one_frontier_child(
     assert len(mints) == 1 and mints[0]["agent_id"] == "GRPH-A9"
     assert all(b["project_id"] == "agentledger" for n, b in calls if n == "unstick")
     assert [n for n, _ in calls].count("register_agent") == 1
+    # GRPH-2309: the start was gated on the stuck watcher's own window, and once the child
+    # exited its attempt was posted to the seat `/unstick` minted, with the child's tokens.
+    reads = [b for n, b in calls if n == "watcher-attempts"]
+    assert reads and all(b["wave_prefix"] == "watch-stuck-" for b in reads)
+    record = json.loads((FIXTURES / "claude_result.json").read_text())
+    assert len(attempts) == 1 and attempts[0]["enrolment_id"] == "s1"
+    assert attempts[0]["tokens_out"] == record["usage"]["output_tokens"] > 0
+    assert attempts[0]["tokens_in"] > 0
+    assert not list((tmp_path / "stuck").glob("*.attempt"))
 
 
-def test_main_on_stuck_is_refused_until_unstick_children_report_spend(
-        git_repo, monkeypatch, capsys):
-    """GRPH-2288: an unstick child reports no attempt with tokens, so a cap on this watcher
-    could never be reached. Refused at run, as `--on wait-decision` is."""
+def test_on_stuck_and_wait_decision_are_no_longer_refused():
+    """GRPH-2309 reverses GRPH-2288's refusal: both children now post an attempt."""
+    from gbfleet import service as service_mod
+
+    for event in ("stuck", "wait-decision"):
+        for adapter in ("agy", "claude", "claude:sonnet"):
+            assert service_mod.watcher_refusal([event], 1000, adapter) == "", (event, adapter)
+        assert "--cap" in service_mod.watcher_refusal([event], None, "agy")
+
+
+def test_main_on_stuck_with_agy_is_not_refused_for_its_cap(git_repo, monkeypatch, capsys):
+    """`--adapter agy` has no default prompt shape, so it still asks for a command after `--`,
+    but no longer says the cap cannot be reached."""
     from gbfleet import cli
 
     monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
     monkeypatch.setattr(watcher, "Popen", lambda *a, **k: (_ for _ in ()).throw(
         AssertionError("nothing may start")))
-    code = cli.main(["until", "--on", "stuck", "--cap", "1000", "--repo", str(git_repo),
-                     "--server", "http://graphban.invalid", "--project", "agentledger",
-                     "--adapter", "claude"])
-    assert code == 2 and "cannot be capped" in capsys.readouterr().err
+    cli.main(["until", "--on", "stuck", "--cap", "1000", "--repo", str(git_repo),
+              "--server", "http://graphban.invalid", "--project", "agentledger",
+              "--adapter", "agy"])
+    assert "cannot be capped" not in capsys.readouterr().err
+
+
+def test_an_unstick_start_waits_on_the_spend_cap(tmp_path):
+    """The stuck watcher's gate is asked before a mint: blocked, nothing is minted."""
+    view, started, logs = FakeView(_row()), [], []
+    out = watcher.cycle_stuck(view, directory=tmp_path, start=lambda *a: started.append(a),
+                              log=logs.append, gate=lambda: "spend cap 9 tokens reached")
+    assert out == [] and started == [] and view.seats == {}
+    assert any("waiting: spend cap 9 tokens reached" in line for line in logs)
 
 
 def test_main_on_stuck_needs_a_project(git_repo, monkeypatch, capsys):

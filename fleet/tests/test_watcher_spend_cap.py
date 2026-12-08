@@ -160,20 +160,87 @@ def test_install_refuses_a_watcher_without_a_cap(tmp_path):
                            "--adapter", "gbagent"], kind="systemd")
 
 
-def test_install_refuses_a_wait_decision_watcher(tmp_path):
-    """Its answer children report no attempt, so its cap could never be reached."""
-    assert "cannot be capped" in service.watcher_refusal(["wait-decision"], 5, "gbagent")
-    with pytest.raises(Refused, match="cannot be capped"):
-        service.make_plan(["--on", "wait-decision", "--cap", "9", "--repo", str(tmp_path),
+@pytest.mark.parametrize("event", ["wait-decision", "stuck"])
+def test_install_accepts_a_capped_wait_decision_or_stuck_watcher(tmp_path, event):
+    """GRPH-2309: their children post an attempt with tokens, so the cap can be reached. Only
+    the ordinary rules (a cap, a reporting adapter) are left."""
+    assert service.watcher_refusal([event], 5, "gbagent") == ""
+    assert service.watcher_refusal([event], 1000, "agy") == ""
+    try:
+        service.make_plan(["--on", event, "--cap", "9", "--repo", str(tmp_path),
                            "--server", "http://x", "--adapter", "gbagent"], kind="systemd")
+    except Refused as exc:  # tmp_path is no git repository; that refusal is not this test's
+        assert "cannot be capped" not in str(exc)
+    with pytest.raises(Refused, match="--cap"):
+        service.make_plan(["--on", event, "--repo", str(tmp_path), "--server", "http://x",
+                           "--adapter", "gbagent"], kind="systemd")
 
 
-def test_install_refuses_a_stuck_watcher(tmp_path):
-    """Its unstick children report no attempt with tokens either (GRPH-2286)."""
-    assert "cannot be capped" in service.watcher_refusal(["stuck"], 5, "gbagent")
-    with pytest.raises(Refused, match="cannot be capped"):
-        service.make_plan(["--on", "stuck", "--cap", "9", "--repo", str(tmp_path),
-                           "--server", "http://x", "--adapter", "gbagent"], kind="systemd")
+# ---- GRPH-2309: an answer or unstick child's attempt, posted at reap --------------------------
+
+def _owe(directory, key, stdout: str, *, seat_id="seat-1", adapter="claude"):
+    import json
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{key}.out").write_text(stdout)
+    (directory / f"{key}.attempt").write_text(json.dumps(
+        {"seat_id": seat_id, "pid": 0, "out": f"{key}.out", "adapter": adapter,
+         "subject": key}))
+
+
+def test_a_child_with_no_token_record_posts_null_tokens_and_blocks_with_one_notice(tmp_path):
+    """D2: no token record is not zero. The attempt is posted with no tokens (the server keeps
+    them null), and the next cycles are blocked with ONE notice naming that attempt."""
+    _owe(tmp_path, "GRPH-9", "I could not decide.\n")
+    posts, logs = [], []
+    assert watcher.report_attempts(tmp_path, lambda **kw: posts.append(kw) or {"id": "at_9"},
+                                   log=logs.append) == ["GRPH-9"]
+    assert posts == [{"enrolment_id": "seat-1", "adapter": "claude"}]
+    assert "tokens_in" not in posts[0] and "tokens_out" not in posts[0]
+    assert any("reported no tokens" in line for line in logs)
+    assert not list(tmp_path.glob("*.attempt")) and not list(tmp_path.glob("*.out"))
+    # What the server answers for it, and the cap gate over two cycles:
+    rows = [{"id": "at_9", "item_id": None, "tokens_in": None, "tokens_out": None,
+             "reported_at": (NOW - timedelta(minutes=5)).isoformat()}]
+    notes, server = [], Server()
+    gate = _gate(rows, tmp_path, notes, server=server)
+    first, second = gate(), gate()
+    assert "at_9" in first and first == second
+    assert len(notes) == 1 and "at_9" in notes[0]
+    assert [c for c, _t, _a in server.posted] == ["unreported:at_9"]
+
+
+def test_a_childs_tokens_are_read_with_the_adapters_reader(tmp_path):
+    from pathlib import Path
+
+    record = (Path(__file__).parent / "fixtures" / "claude_result.json").read_text()
+    _owe(tmp_path, "D1--idle", record, seat_id="s1", adapter="claude:opus")
+    posts = []
+    watcher.report_attempts(tmp_path, lambda **kw: posts.append(kw) or {}, log=lambda _: None)
+    assert posts[0]["enrolment_id"] == "s1" and posts[0]["adapter"] == "claude:opus"
+    assert posts[0]["tokens_in"] > 0 and posts[0]["tokens_out"] > 0
+
+
+def test_an_attempt_that_did_not_land_is_kept_and_holds_the_next_start(tmp_path):
+    """`post_attempt` answers None when nothing landed: the record stays on disk, and no new
+    child starts while spend the cap cannot see is outstanding."""
+    _owe(tmp_path, "GRPH-9", "{}")
+    logs = []
+    assert watcher.report_attempts(tmp_path, lambda **kw: None, log=logs.append) == []
+    assert (tmp_path / "GRPH-9.attempt").exists()
+    assert "GRPH-9" in watcher.owed_attempts(tmp_path)
+    assert watcher.report_attempts(tmp_path, lambda **kw: {}, log=logs.append) == ["GRPH-9"]
+    assert watcher.owed_attempts(tmp_path) == ""
+
+
+def test_a_running_child_owes_nothing_yet(tmp_path, monkeypatch):
+    import os
+    import json
+    _owe(tmp_path, "GRPH-9", "")
+    (tmp_path / "GRPH-9.attempt").write_text(json.dumps(
+        {"seat_id": "s", "pid": os.getpid(), "out": "GRPH-9.out", "adapter": "claude"}))
+    posts = []
+    assert watcher.report_attempts(tmp_path, lambda **kw: posts.append(kw)) == []
+    assert posts == [] and watcher.owed_attempts(tmp_path) == ""
 
 
 def test_children_carry_this_watchers_wave_tag():
