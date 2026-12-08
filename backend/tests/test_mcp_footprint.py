@@ -24,7 +24,7 @@ from app.services import tool_tiers
 #
 # Raising CEILING is a decision, not a fix. The history below is a series of raises that the
 # docstring itself argues should have been trims.
-CEILING = 19020
+CEILING = 19160
 # 13592 -> 13595 (GRPH-146). `get_code_map` gained `limit`/`offset` so a bounded read is
 # possible at all, and that two-property addition did NOT fit: it cost ~73 tokens against 8 of
 # headroom. It was paid for inside the manifest rather than by raising the ceiling — four
@@ -259,7 +259,12 @@ CEILING = 19020
 # whatever its role, and a directive the agent has no verb to answer is the person-relay the
 # PRD exists to remove. A tier would not have helped this number (CEILING measures every tier).
 # Already at the bone: one-line descriptions, three to six properties, a two-field outputSchema.
-MEASURED_TOKENS = 19006  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# 19006 -> 19148, and CEILING 19020 -> 19160 with it (GRPH-2314, P117): one read tool,
+# `tier_savings`, on the opt-in `fleet` tier (TIER_TOKENS["fleet"] 1881 -> 2023). CORE_TOKENS
+# does not move. The PRD asks that a planner can quote the savings figures, and the
+# below_floor sentence is load-bearing (a figure under the floor is never a saving), so it
+# stays. One-line description, one property, a two-field outputSchema. Headroom 12.
+MEASURED_TOKENS = 19148  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming

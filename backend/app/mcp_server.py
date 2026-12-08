@@ -51,6 +51,7 @@ from app.services import code_graph as code_svc
 from app.services import design_sets as design_sets_svc
 from app.services import documents as documents_svc
 from app.services import handles
+from app.services import harness as harness_svc
 from app.services import scans as scans_svc
 from app.services import threads as threads_svc
 from app.services import touchpoint_check
@@ -674,6 +675,14 @@ TOOLS: list[dict[str, Any]] = [
             "not verified. Says nothing about headroom."
         ),
         "inputSchema": {"type": "object", "properties": {"project_id": {"type": "string"}}},
+    },
+    {
+        "name": "tier_savings",
+        "description": (
+            "Tier routing vs the holdout, a row per scorer. avoided/forgone are estimates. "
+            "below_floor: NOT a saving; quote only with its n."
+        ),
+        "inputSchema": {"type": "object", "properties": {"window_days": {"type": "integer"}}},
     },
     {
         "name": "set_entitlement",
@@ -1670,6 +1679,7 @@ _PROJECT_SCOPED = {
     "open_design", "put_preamble", "put_set_constraints",
     "confirm_tier", "get_design_set",
     "compile_prompts", "put_canvas", "file_finding", "resolve_finding", "propose_rule",
+    "tier_savings",
 }
 # Tools that ACCEPT `project_id`, which is a different question from the one above.
 #
@@ -1723,6 +1733,8 @@ _READ_ONLY = {
     "get_prd",
     # GRPH-P104 S3: a linked pair's threads; posting is `post_comment`.
     "list_threads",
+    # GRPH-P117: the savings rollup `GET /api/harness/savings` reads; it writes nothing.
+    "tier_savings",
 }
 
 _PAGE_META = {  # shared output shape for paged reads (#9)
@@ -1934,6 +1946,8 @@ _OUTPUT_SCHEMAS: dict[str, dict] = {
         },
     },
     "list_entitlements": {"type": "object", "properties": {"entitlements": {"type": "array"}}},
+    "tier_savings": {"type": "object", "properties": {
+        "floor": {"type": "integer"}, "scorers": {"type": "array"}}},
     "get_rule_toggles": {"type": "object", "properties": {"toggles": {"type": "array"}}},
     "propose_rule": {"type": "object", "properties": {"id": {"type": "integer"}}},
     "bench": {"type": "object", "properties": {"id": {"type": "string"}}},
@@ -2654,6 +2668,7 @@ _FILTER_READS = frozenset({
     "collision_clusters",
     "fleet_status", "get_code_map", "graph_query", "search_code", "scan_status",
     "scans_due", "prd_acceptance", "learning_loop", "search_docs", "list_threads",
+    "tier_savings",
 })
 
 
@@ -3868,6 +3883,12 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     if name == "list_entitlements":
         return {"entitlements": entitlements_svc.list_entitlements(
             db, entitlements_svc.org_for_project(db, pid))}
+    if name == "tier_savings":
+        window = args.get("window_days")
+        if window is not None and (not isinstance(window, int) or isinstance(window, bool)
+                                   or window < 1 or window > 1000):
+            raise errors.Validation("window_days must be an integer between 1 and 1000")
+        return harness_svc.savings(db, pid, window_days=window)
     if name == "report_entitlement_event":
         me = _agent_for_call(db, key, args, session_id)
         return headroom_svc.report(
