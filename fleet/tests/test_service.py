@@ -1448,6 +1448,41 @@ def test_status_says_no_reason_rather_than_showing_older_stderr(
         assert "UnrenderableSeat" not in line
 
 
+def test_status_does_not_quote_an_older_summary_after_a_killed_run(
+        tmp_path: Path, monkeypatch):
+    """GRPH-2335: the latest run logged events and was SIGKILLed before its summary.
+
+    Sabotage: in `_summary_in`, drop the `latest` event check (return the newest summary
+    regardless of what follows it) and status names the older run's `config` reason.
+    """
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    monkeypatch.setattr(service, "_run",
+                        _launchctl_list(f"-\t9\t{service.label_for(name)}"))
+    now = 1_796_700_000.0
+    killed = _CONFIG_SUMMARY + '{"event": "line"}\n{"event": "claimed", "id": "X-1"}\n'
+    _logs_with_mtimes(tmp_path, name, err=_STALE_TRACEBACK, err_at=now - 21 * 86400,
+                      out=killed, out_at=now)
+    assert service.exit_reason(name) == service.NO_LATEST_REASON
+    line = service.status(name, kind="launchd").line()
+    assert service.NO_LATEST_REASON in line
+    assert "config" not in line
+    assert "UnrenderableSeat" not in line
+
+
+def test_status_names_the_killed_runs_stderr_over_an_older_summary(
+        tmp_path: Path, monkeypatch):
+    """The killed run did write stderr: that is its word, not the older summary."""
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    monkeypatch.setattr(service, "_run",
+                        _launchctl_list(f"-\t1\t{service.label_for(name)}"))
+    now = 1_796_700_000.0
+    _logs_with_mtimes(tmp_path, name, err="MemoryError: out of memory\n", err_at=now,
+                      out=_CONFIG_SUMMARY + '{"event": "line"}\n', out_at=now - 5)
+    assert service.exit_reason(name) == "MemoryError: out of memory"
+
+
 def test_status_with_no_logs_says_no_reason(tmp_path: Path, monkeypatch):
     name = "p95"
     _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
