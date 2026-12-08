@@ -33,6 +33,7 @@ def db(client):
 
 
 _n = [9000]
+_agent_n = [9000]  # agents number apart: two seats in one test must not share (project, number)
 
 
 def _prd(db, *, status="draft", closed=False, items=(), project=PROJ) -> str:
@@ -67,7 +68,8 @@ def _run(db, *, scope_kind="prd", scope_id=None, closed_outcome=None, seat=None,
                          expires_at=utcnow() + timedelta(days=1)))
         db.flush()
         if seat in ("present", "gone"):
-            db.add(Agent(id=f"ag_{rid}", project_id=project, number=_n[0], enrolment_id=eid,
+            _agent_n[0] += 1
+            db.add(Agent(id=f"ag_{rid}", project_id=project, number=_agent_n[0], enrolment_id=eid,
                          state="working",
                          last_seen_at=utcnow() - (OLD if seat == "gone" else timedelta(0))))
     db.commit()
