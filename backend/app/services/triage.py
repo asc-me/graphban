@@ -12,7 +12,10 @@ kinds are still returned.
 from __future__ import annotations
 
 import logging
+import threading
+import time
 
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models import Item, Request, utcnow
@@ -376,6 +379,86 @@ def waiting_count(db: Session, project_id: str) -> int | None:
         logger.warning("triage waiting count failed", exc_info=True)
         db.rollback()
         return None
+
+
+# ---- The held waiting count (GRPH-2352) ----
+#
+# The sidebar's Triage badge shows the Triage page's "waiting" number, and the shell reads
+# `/counts` on every route. The request part of that number is one COUNT and is always read
+# fresh; the blocker and collision part runs the page's reads, which grow with the item count.
+# So that part is held per project, keyed on a one-statement fingerprint of what it is computed
+# from — the items (count and newest `updated_at`), the dependency links and the live collision
+# decisions — and dropped after `WAITING_HOLD_SECONDS` whatever the fingerprint says, which
+# bounds what the fingerprint cannot see (a snooze running out, a predicted area moving).
+# An edit on the Triage page changes an item, a link or a decision, so the next read misses.
+
+#: How long a held blocker + collision count is served: the shell's polling interval.
+WAITING_HOLD_SECONDS = 30.0
+
+_held: dict[str, tuple[tuple, float, int]] = {}
+_held_lock = threading.Lock()
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+def _waiting_fingerprint(db: Session, project_id: str) -> tuple:
+    """What the blocker and collision rows are computed from, in one statement."""
+    from app.models import CollisionDecision, Link
+
+    def sub(*cols, model, where=()):
+        return select(*cols).select_from(model).where(model.project_id == project_id, *where)
+
+    row = db.execute(select(
+        sub(func.count(), model=Item).scalar_subquery(),
+        sub(func.max(Item.updated_at), model=Item).scalar_subquery(),
+        sub(func.count(), model=Link).scalar_subquery(),
+        sub(func.max(Link.created_at), model=Link).scalar_subquery(),
+        sub(func.count(), model=CollisionDecision,
+            where=(CollisionDecision.undone_at.is_(None),
+                   CollisionDecision.expired_at.is_(None))).scalar_subquery(),
+        sub(func.max(CollisionDecision.created_at), model=CollisionDecision).scalar_subquery(),
+    )).one()
+    return tuple(str(v) for v in row)
+
+
+def held_waiting_count(db: Session, project_id: str) -> int | None:
+    """`waiting_count` for a read made on every route: the same number, with the blocker and
+    collision part held while its fingerprint is unchanged and for at most
+    `WAITING_HOLD_SECONDS`. A hit costs two statements whatever the project holds. None when
+    a source fails, as `waiting_count`; a failure is never held."""
+    try:
+        requests = req_svc.untriaged_count(db, project_id)
+        key = _waiting_fingerprint(db, project_id)
+    except Exception:  # noqa: BLE001 — unknown, never a short count
+        logger.warning("triage waiting count failed", exc_info=True)
+        db.rollback()
+        return None
+    at = _monotonic()
+    with _held_lock:
+        held = _held.get(project_id)
+    if held is not None and held[0] == key and at - held[1] < WAITING_HOLD_SECONDS:
+        return requests + held[2]
+    now = utcnow()
+    try:
+        rest = len(_blocker_rows(db, project_id, now)) + len(_collision_rows(db, project_id, now))
+    except Exception:  # noqa: BLE001
+        logger.warning("triage waiting count failed", exc_info=True)
+        db.rollback()
+        return None
+    with _held_lock:
+        _held[project_id] = (key, at, rest)
+    return requests + rest
+
+
+def forget_held_waiting(project_id: str | None = None) -> None:
+    """Drop the held counts (one project's, or all). Tests use it; nothing else needs to."""
+    with _held_lock:
+        if project_id is None:
+            _held.clear()
+        else:
+            _held.pop(project_id, None)
 
 
 # ---- Console team-triage decisions (GRPH-1679) ----

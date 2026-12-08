@@ -102,8 +102,8 @@ export function ProjectHome() {
     hosted && active?.tag ? projectPath(active.tag, sub) : `/${sub.replace(/^\/+/, "")}`;
 
   const dashQ = useDashboard(projectId) as Read<DashboardData>;
-  // Home is the one surface that shows `triage_waiting`, so it alone pays for it; the shell's
-  // per-route counts read leaves it out (GRPH-2143).
+  // `triage_waiting` (GRPH-2143): the same read and cache entry as the sidebar's Triage badge
+  // (GRPH-2352), so the tile and the badge are one payload.
   const countsQ = useCounts(projectId, HOME_COUNTS) as Read<ShellCounts>;
   const mapQ = useCodeMap(projectId) as Read<{ node_count?: number }>;
   const orgsQ = useOrgs(hosted);

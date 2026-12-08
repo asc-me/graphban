@@ -502,3 +502,96 @@ def test_memory_and_shard_measures_match_the_pages_that_show_them(db):
     usage_shards = db.scalar(select(func.count()).select_from(MemoryShard).where(
         MemoryShard.project_id == pid, MemoryShard.status != "rejected"))
     assert c["shards"] == usage_shards == 5
+
+
+def _blocked_and_colliding(db, pid: str, tag: str):
+    """A project whose Triage page waits on blockers and collisions but no requests."""
+    from app.models import Project
+    from app.services import items as items_svc
+
+    db.add(Project(id=pid, name=f"Waiting {tag}", tag=tag))
+    db.commit()
+    made = [items_svc.create_item(db, title=f"{tag}{i}", project_id=pid,
+                                  touchpoints=["src/shared/one.py"]) for i in range(4)]
+    for it in made[:2]:
+        items_svc.update_item(db, it.id, status="blocked", blocker="needs a person")
+    for it in made[2:]:
+        items_svc.update_item(db, it.id, status="next")
+    return made
+
+
+def test_triage_waiting_counts_blockers_and_collisions_with_no_requests(db):
+    """GRPH-2352: the sidebar badge read 0 ("untriaged requests") above a Triage page saying
+    112 waiting — blockers and collisions, no requests. `triage_waiting` is the page's number."""
+    from app.services import triage as triage_svc
+
+    pid = "gr2352a"
+    _blocked_and_colliding(db, pid, "WTA")
+    c = proj_svc.shell_counts(db, pid, include={"triage_waiting"})
+    assert c["triage_new"] == 0
+    feed = triage_svc.feed(db, pid)
+    assert feed["counts"]["collisions"] >= 1
+    assert c["triage_waiting"] == feed["counts"]["all"] >= 3
+
+
+def test_the_shell_read_with_triage_waiting_is_bounded_once_held(db):
+    """GRPH-2352: the shell now asks for `triage_waiting` on every route. A repeat read while
+    nothing changed is a hit on the held count — the plain read plus exactly two statements
+    (the request COUNT and the fingerprint), however many items, blockers and collisions the
+    project holds. Sabotage: drop the hold (always recompute) and the extra statements grow
+    with the page's blocker and collision reads."""
+    from app.services import items as items_svc
+    from app.services import triage as triage_svc
+
+    pid = "gr2352b"
+    made = _blocked_and_colliding(db, pid, "WTB")
+    for i in range(30):
+        it = items_svc.create_item(db, title=f"more{i}", project_id=pid,
+                                   touchpoints=[f"src/more/{i % 3}.py"])
+        if i % 2:
+            items_svc.update_item(db, it.id, status="blocked", blocker=made[0].key)
+    triage_svc.forget_held_waiting(pid)
+    want = {"triage_waiting"}
+    first = proj_svc.shell_counts(db, pid, include=want)  # computes and holds
+    plain = _statements(db, lambda: proj_svc.shell_counts(db, pid))
+    held = _statements(db, lambda: proj_svc.shell_counts(db, pid, include=want))
+    assert len(held) == len(plain) + 2, (
+        f"a held triage_waiting read made {len(held)} statements; the plain read makes "
+        f"{len(plain)}")
+    again = proj_svc.shell_counts(db, pid, include=want)
+    assert again["triage_waiting"] == first["triage_waiting"] == triage_svc.feed(db, pid)["counts"]["all"]
+
+
+def test_the_held_waiting_count_moves_when_its_sources_do(db, monkeypatch):
+    """A held number is a fresh number: an item change, a new request, or the hold running
+    out all give the Triage page's count again, never the old one."""
+    from app.services import items as items_svc
+    from app.services import requests as req_svc
+    from app.services import triage as triage_svc
+
+    pid = "gr2352c"
+    made = _blocked_and_colliding(db, pid, "WTC")
+    triage_svc.forget_held_waiting(pid)
+    want = {"triage_waiting"}
+
+    def page() -> int:
+        return triage_svc.feed(db, pid)["counts"]["all"]
+
+    before = proj_svc.shell_counts(db, pid, include=want)["triage_waiting"]
+    assert before == page()
+    items_svc.update_item(db, made[0].id, status="next", blocker="")
+    assert proj_svc.shell_counts(db, pid, include=want)["triage_waiting"] == page() < before
+
+    req_svc.create_request(db, type_="feedback", title="new one", project_id=pid)
+    assert proj_svc.shell_counts(db, pid, include=want)["triage_waiting"] == page()
+
+    # The hold expires whatever the fingerprint says: put a stale number in and age it out.
+    clock = [1_000_000.0]
+    monkeypatch.setattr(triage_svc, "_monotonic", lambda: clock[0])
+    triage_svc.forget_held_waiting(pid)
+    proj_svc.shell_counts(db, pid, include=want)
+    key, at, rest = triage_svc._held[pid]
+    triage_svc._held[pid] = (key, at, rest + 50)
+    assert proj_svc.shell_counts(db, pid, include=want)["triage_waiting"] == page() + 50
+    clock[0] += triage_svc.WAITING_HOLD_SECONDS
+    assert proj_svc.shell_counts(db, pid, include=want)["triage_waiting"] == page()

@@ -365,8 +365,9 @@ def shell_counts(db: Session, project_id: str | None, *,
 
     `include` names the measures in `ON_REQUEST_FIELDS`: defined here like every other, but
     priced like a page render rather than a COUNT, so they are computed only for a caller that
-    asks. The app shell fetches this read on every route and must stay one statement per
-    figure whatever the project holds (GRPH-431); Home asks for `triage_waiting` (GRPH-2143).
+    asks. The plain read stays one statement per figure whatever the project holds (GRPH-431).
+    Home and the sidebar ask for `triage_waiting` (GRPH-2143, GRPH-2352), which is held
+    between changes so the shell's per-route read stays bounded with it included.
     A field not asked for is absent, never 0 or null — null means a source failed.
     """
     from app.services import memory as mem_svc
@@ -402,9 +403,12 @@ def shell_counts(db: Session, project_id: str | None, *,
     badges = badge_counts(db, project_id)
     on_request: dict = {}
     if "triage_waiting" in include:
-        # The Triage page's own `all` count: it runs that page's blocker and collision reads,
-        # which grow with the item count — Home's price, not every route's.
-        on_request["triage_waiting"] = triage_svc.waiting_count(db, project_id)
+        # The Triage page's own `all` count. Home and the sidebar's Triage badge ask for it,
+        # and the sidebar reads on every route (GRPH-2352), so the blocker and collision part
+        # — the page's reads, which grow with the item count — is held per project while
+        # nothing it is computed from changes, for at most the polling interval. A hit is two
+        # statements whatever the project holds.
+        on_request["triage_waiting"] = triage_svc.held_waiting_count(db, project_id)
     return {
         "items": _count(Item),
         "items_in_progress": in_progress,

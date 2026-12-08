@@ -154,7 +154,8 @@ describe("GRPH-2143 Home and the sidebar read one counts fixture", { timeout: 20
     renderShell();
 
     const expected: Record<string, [RegExp, string][]> = {
-      Plan: [[/^Triage/, "4 untriaged requests waiting in Triage"]],
+      // The Triage page's own "waiting" number, as Home's tile (GRPH-2352) — not `triage_new`.
+      Plan: [[/^Triage/, "109 items waiting in Triage"]],
       Observe: [[/^Memory/, "227 memories to decide in Memory"], [/^Live/, "2 agents live"]],
     };
     let drawn = 0;
@@ -188,17 +189,16 @@ describe("GRPH-2143 Home and the sidebar read one counts fixture", { timeout: 20
     expect(within(build).getByRole("link", { name: /^Code graph/ }).querySelector("[data-badge]")).toBeNull();
   });
 
-  it("only Home asks the counts read for triage_waiting; the shell's per-route read does not", async () => {
-    // `triage_waiting` runs the Triage page's blocker and collision reads server-side, and the
-    // shell fetches `/counts` on every route. So the sidebar's read leaves it out and Home,
-    // the one surface that shows it, names it in `include`.
+  it("the sidebar and Home ask the counts read for triage_waiting, one payload for both", async () => {
+    // GRPH-2352: the Triage badge reads `triage_waiting`, so the sidebar names it in `include`
+    // as Home does — the same React Query key, so the badge and Home's tile cannot disagree.
+    // The server holds its blocker and collision part, which keeps the per-route read bounded.
     const mock = await counts();
     mock.mockResolvedValue(COUNTS);
     renderShell();
     await screen.findByText("Agents online", { selector: "span" }, LANDED);
-    await waitFor(() => expect(mock).toHaveBeenCalledTimes(2), LANDED);
+    await waitFor(() => expect(mock).toHaveBeenCalled(), LANDED);
     const includes = mock.mock.calls.map((c) => [...((c[1] as readonly string[] | undefined) ?? [])]);
-    expect(includes).toContainEqual([]);
     expect(includes).toContainEqual(["triage_waiting"]);
     for (const [, include] of mock.mock.calls) {
       for (const name of (include as readonly string[] | undefined) ?? []) expect(name).toBe("triage_waiting");

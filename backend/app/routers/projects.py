@@ -307,8 +307,9 @@ def project_counts(project_id: str, include: str | None = None,
     (GRPH-2209).
 
     `triage_waiting` costs the Triage page's blocker and collision reads, so it is returned
-    only for `?include=triage_waiting` (Home asks; the shell, fetching on every route, does
-    not). An unknown name in `include` is a 422, not silently nothing."""
+    only for `?include=triage_waiting`. Home and the sidebar's Triage badge ask (GRPH-2352);
+    that part is held per project between changes, so the shell's per-route read stays
+    bounded. An unknown name in `include` is a 422, not silently nothing."""
     authz.require_readable(db, user.id, project_id)
     wanted = frozenset(n.strip() for n in (include or "").split(",") if n.strip())
     unknown = wanted - projects_svc.ON_REQUEST_FIELDS
