@@ -1,5 +1,7 @@
 import * as React from "react";
 
+import { BoxNotice } from "@/features/home/BoxHealth";
+
 import { Button } from "@/components/ui/button";
 import { DismissButton } from "@/components/ui/dismiss-button";
 import { MachineState, STALE_DAYS, isStaleAt } from "@/features/settings/MachinesPanel";
@@ -58,9 +60,9 @@ export function SetupStatusCard({ projectId }: { projectId: string }) {
   if (!dismissed && setup.isError) {
     const why = setup.error instanceof Error ? setup.error.message : String(setup.error);
     return (
-      <section data-testid="setup-status-card" data-state="unknown" className="mb-4 rounded-lg border border-line p-4">
+      <BoxNotice id="agent-connection"><section data-testid="setup-status-card" data-state="unknown" className="mb-4 rounded-lg border border-line p-4">
         <p className="text-[13px] font-semibold text-muted">? Setup status unknown — could not read setup ({why})</p>
-      </section>
+      </section></BoxNotice>
     );
   }
   if (dismissed || !step) return null;
@@ -93,7 +95,7 @@ export function SetupStatusCard({ projectId }: { projectId: string }) {
       if (!at || isStaleAt(at)) {
         const age = at ? relTime(at) : null;
         return (
-          <section data-testid="setup-status-card" data-state={at ? "stale" : "unknown"} className="mb-4 rounded-lg border border-line p-4">
+          <BoxNotice id="agent-connection"><section data-testid="setup-status-card" data-state={at ? "stale" : "unknown"} className="mb-4 rounded-lg border border-line p-4">
             <p className="text-[13px] font-semibold text-muted">
               {at
                 ? <>Last clean report: {name}, {age} — older than {STALE_DAYS} days, so not current.</>
@@ -103,17 +105,17 @@ export function SetupStatusCard({ projectId }: { projectId: string }) {
             <CommandBlock command="gban doctor" />
             {jobBlock}
             {dismissRow}
-          </section>
+          </section></BoxNotice>
         );
       }
     }
     const how = step.proof === "machine_report" ? `${step.machine ?? "a machine"} reported clean` : "first call seen";
     return (
-      <section data-testid="setup-status-card" data-state="verified" className="mb-4 rounded-lg border border-line p-4">
+      <BoxNotice id="agent-connection"><section data-testid="setup-status-card" data-state="verified" className="mb-4 rounded-lg border border-line p-4">
         <p className="text-[13px] font-semibold text-accent">✓ Agent connection verified — {how}</p>
         {jobBlock}
         {dismissRow}
-      </section>
+      </section></BoxNotice>
     );
   }
 
@@ -128,7 +130,7 @@ export function SetupStatusCard({ projectId }: { projectId: string }) {
            failing: step.reported.failing, at: step.reported.at }]
       : [];
   return (
-    <section data-testid="setup-status-card" data-state="unproven" className="mb-4 rounded-lg border border-line p-4">
+    <BoxNotice id="agent-connection"><section data-testid="setup-status-card" data-state="unproven" className="mb-4 rounded-lg border border-line p-4">
       <h2 className="text-[13px] font-semibold">Setup status — Connect your agent{jobBlock ? " · First job" : ""}</h2>
       {rows.length ? (
         <ul className="mt-2 space-y-2">
@@ -156,7 +158,7 @@ export function SetupStatusCard({ projectId }: { projectId: string }) {
         <DismissButton onClick={dismiss} />
         <span className="text-[12px] text-muted">Hides this card. Settings → Machines keeps the list.</span>
       </div>
-    </section>
+    </section></BoxNotice>
   );
 }
 
@@ -247,7 +249,7 @@ export function SecureAddressNote() {
   };
   const untrusted = !trusted;
   return (
-    <section data-testid="secure-address-note" data-state={untrusted ? "untrusted" : "trusted"}
+    <BoxNotice id="https-trust"><section data-testid="secure-address-note" data-state={untrusted ? "untrusted" : "trusted"}
       className="mb-4 flex items-center gap-2 rounded-lg border border-line p-3 text-[13px] text-fg-2">
       <p className="flex-1">
         {untrusted ? (
@@ -259,6 +261,6 @@ export function SecureAddressNote() {
         <Link className="underline" to={settingsPath("deployment/https")}>HTTPS settings</Link>
       </p>
       <DismissButton onClick={dismiss} />
-    </section>
+    </section></BoxNotice>
   );
 }
