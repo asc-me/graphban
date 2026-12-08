@@ -161,7 +161,8 @@ def test_an_s_lane_with_an_effort_is_accepted_by_until_and_spawn():
     assert until_args.tier == [spec]
     mcp_args = parser.parse_args(["mcp", "--server", "http://gb", "--tier", spec])
     lane = TierTable.parse(mcp_args.tier).resolve("s")
-    assert lane.adapter == "claude" and lane.model == "fable@high"
+    # GRPH-2338: the effort is split off the model and reaches the adapter as Tuning.effort.
+    assert lane.adapter == "claude" and lane.model == "fable" and lane.effort == "high"
 
 
 def test_s_is_the_top_of_the_tier_order_and_the_bench_benches_s_rows():
@@ -219,7 +220,8 @@ def _s_drain(git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch, 
     )
 
     def launch_for(name, model="", tuning=None):
-        launches.append((name, model))
+        # GRPH-2338: a cell's effort reaches the launch as Tuning.effort, recorded when named.
+        launches.append((name, model) + ((tuning.effort,) if tuning and tuning.effort else ()))
         return _factory(scripts, "works_then_exits", adapter=name)
 
     until.run(
@@ -248,5 +250,5 @@ def test_a_drain_with_an_s_lane_runs_it_and_says_nothing(
     asked, launches, events = _s_drain(git_repo, tmp_path, scripts, state, monkeypatch,
                                        ["frontier=fake:opus", "s=fake:fable@high"])
     assert asked and set(asked) == {"s"}
-    assert launches and set(launches) == {("fake", "fable@high")}
+    assert launches and set(launches) == {("fake", "fable", "high")}
     assert not [ev for ev, _kw in events if ev == "s_tier_fallback"]

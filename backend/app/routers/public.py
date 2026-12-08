@@ -123,7 +123,8 @@ def _public_project(
 
 @router.get("/roadmap")
 def public_roadmap(request: FastAPIRequest, project_id: str | None = None,
-                   token: str | None = None, db: Session = Depends(get_db)):
+                   token: str | None = None, view: str = "phases",
+                   db: Session = Depends(get_db)):
     """Read-only public roadmap for the shareable link (opted-in projects only).
 
     Rate limited like every other public route (GRPH-32). It was the one endpoint the
@@ -133,7 +134,15 @@ def public_roadmap(request: FastAPIRequest, project_id: str | None = None,
     """
     pid = _public_project(db, token, project_id)
     _rate_or_429(db, request, pid)
-    return roadmap_svc.list_roadmap(db, project_id=pid)
+    return _roadmap_view(db, pid, view)
+
+
+def _roadmap_view(db: Session, project_id: str | None, view: str):
+    """The same lanes as the project route (GRPH-2345): `view=lanes` or legacy `phases`."""
+    try:
+        return roadmap_svc.read(db, project_id, view)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @router.get("/widget-config")
@@ -703,6 +712,7 @@ def host_feedback(
 def host_roadmap(
     request: FastAPIRequest,
     path_id: str,
+    view: str = "phases",
     db: Session = Depends(get_db),
 ):
     """PRD-43 D8: public roadmap on {org}.graphban.dev/{path_id}/roadmap."""
@@ -719,7 +729,7 @@ def host_roadmap(
     cfg = get_config(db, project_id)
     if not cfg.public_roadmap_enabled:
         raise HTTPException(404, "not found")
-    return roadmap_svc.list_roadmap(db, project_id=project_id)
+    return _roadmap_view(db, project_id, view)
 
 
 @host_router.get("/{path_id}/issues")

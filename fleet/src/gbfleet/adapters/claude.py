@@ -15,7 +15,10 @@ from pathlib import Path
 from ..seat import Seat
 from ..spawn import Launch
 from ..worktree import Worktree
-from . import Adapter, Support, Tuning, result_record, usage_facts
+from . import Adapter, AdapterError, Support, Tuning, result_record, usage_facts
+
+#: What `claude --effort` accepts (GRPH-2338): `low|medium|high|xhigh|max`.
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 #: What goes on argv. Deliberately says nothing and carries nothing: the real
 #: instruction, including the enrolment code, arrives on stdin.
@@ -116,9 +119,25 @@ class ClaudeCode(Adapter):
         handle.close()
         return Path(handle.name)
 
-    tuning = frozenset({"fallback_model"})
+    tuning = frozenset({"fallback_model", "effort"})
+
+    def check_tuning(self, tuning: Tuning) -> None:
+        """Refuse an effort `claude --effort` will not take, before any process starts (GRPH-2338).
+
+        A level outside `EFFORTS` would start a child that dies before registering, and the
+        supervisor would blame the adapter. No fallback to a default effort: a cell that names
+        an effort runs at it or does not run.
+        """
+        if tuning.effort and tuning.effort not in EFFORTS:
+            raise AdapterError(
+                f"adapter 'claude' --effort {tuning.effort!r} is not one of "
+                f"{', '.join(EFFORTS)}")
 
     def tuning_argv(self, tuning: Tuning) -> list[str]:
+        return [*self._fallback_argv(tuning),
+                *(["--effort", tuning.effort] if tuning.effort else [])]
+
+    def _fallback_argv(self, tuning: Tuning) -> list[str]:
         """`--fallback-model`, the one knob that matters most for an UNATTENDED child.
 
         > "Enable automatic fallback to specified model(s) when the default model is

@@ -904,10 +904,17 @@ def _live_lane(wave: Wave, chosen: tuple[str, str], factory, *, adapter: str,
     if tiers is not None and launch_for is not None:
         for _name, lane in sorted(tiers.lanes.items()):
             if lane.adapter and not wave.adapters.is_dead(lane.adapter):
-                return launch_for(lane.adapter, lane.model), (lane.adapter, lane.model)
+                return (launch_for(lane.adapter, lane.model, **lane.launch_kwargs()),
+                        (lane.adapter, lane.model, lane.effort))
     if adapter and not wave.adapters.is_dead(adapter):
         return launch_factory, (adapter, "")
     return None
+
+
+def _effort_of(chosen: tuple) -> str:
+    """The effort a `chosen` cell runs at: `(adapter, model, effort)`, or "" for a 2-tuple
+    (GRPH-2338). A cell's effort rides with it so the launch and the attempt record agree."""
+    return chosen[2] if len(chosen) > 2 else ""
 
 
 def _fall_back(wave: Wave, chosen: tuple[str, str], picked: tuple[str, str], item: str) -> None:
@@ -1311,8 +1318,9 @@ def _loop(
                                                   ("winner", "dropped", "stages",
                                                    "capabilities", "profile")
                                                   if k in explained}})
-        return (launch_for(res.winner.harness, res.winner.model),
-                (res.winner.harness, res.winner.model))
+        return (launch_for(res.winner.harness, res.winner.model,
+                           **matrix_mod.cell_launch(res.winner.effort)),
+                (res.winner.harness, res.winner.model, res.winner.effort))
 
     def _record_spawn_failed(seed: str, exc: BaseException) -> None:
         """One spawn exception, class and message, on the summary and the log."""
@@ -1384,7 +1392,8 @@ def _loop(
                     # The record's handle is selected, or the launch is refused. A record
                     # never launches as the default login.
                     launching = _selecting(
-                        launch_for(chosen[0], chosen[1], entitlement=record), record)
+                        launch_for(chosen[0], chosen[1], entitlement=record,
+                                   **matrix_mod.cell_launch(_effort_of(chosen))), record)
                 try:
                     before = len(children)
                     _spawn_one(
@@ -1511,7 +1520,7 @@ def _loop(
             prev = chosen[0]
             factory, chosen = nxt
             seat = replace(seat, declare=matrix_mod.declaration(
-                chosen[0], chosen[1], want or None, matrix))
+                chosen[0], chosen[1], want or None, matrix, effort=_effort_of(chosen)))
             observe.emit("failover", item=seed,
                          detail=f"{prev} exhausted; continuing on {chosen[0]}")
 
@@ -1868,8 +1877,8 @@ def _loop(
                 chosen = (adapter, "")
                 if want and want in tiers.lanes and launch_for is not None:
                     lane = tiers.resolve(want)
-                    factory = launch_for(lane.adapter, lane.model)
-                    chosen = (lane.adapter, lane.model)
+                    factory = launch_for(lane.adapter, lane.model, **lane.launch_kwargs())
+                    chosen = (lane.adapter, lane.model, lane.effort)
                 elif want and launch_for is not None and matrix is not None:
                     # PRD-37: no flag for this tier — the matrix resolves under the profile and
                     # policy read at launch, and the log says how.
@@ -1881,8 +1890,9 @@ def _loop(
                                          spend=(brief or {}).get("spend"),
                                          mix=(brief or {}).get("mix"))
                     if res.winner is not None:
-                        factory = launch_for(res.winner.harness, res.winner.model)
-                        chosen = (res.winner.harness, res.winner.model)
+                        factory = launch_for(res.winner.harness, res.winner.model,
+                                             **matrix_mod.cell_launch(res.winner.effort))
+                        chosen = (res.winner.harness, res.winner.model, res.winner.effort)
                         explained = res.explain()
                         observe.emit("resolved", item=seed, **{k: v for k, v in explained.items() if k in ("winner", "dropped", "eligible", "profile", "stages", "capabilities")})
                         wave.resolutions.append({"item": seed, **{k: explained[k] for k in
@@ -1927,7 +1937,8 @@ def _loop(
                     continue
                 # GRPH-732: the child is told what it is, because only this side knows.
                 if chosen[0]:
-                    seat = replace(seat, declare=matrix_mod.declaration(chosen[0], chosen[1], want or None, matrix))
+                    seat = replace(seat, declare=matrix_mod.declaration(
+                        chosen[0], chosen[1], want or None, matrix, effort=_effort_of(chosen)))
                 _cap_children(wave, limits, item=seed)
                 if failover(seat, seed, want, factory, chosen) in ("failed", "unstaffed"):
                     continue
@@ -1948,8 +1959,8 @@ def _loop(
                 chosen = (adapter, "")
                 if want and want in tiers.lanes and launch_for is not None:
                     lane = tiers.resolve(want)
-                    factory = launch_for(lane.adapter, lane.model)
-                    chosen = (lane.adapter, lane.model)
+                    factory = launch_for(lane.adapter, lane.model, **lane.launch_kwargs())
+                    chosen = (lane.adapter, lane.model, lane.effort)
                 elif want and launch_for is not None and matrix is not None:
                     # PRD-37: no flag for this tier — the matrix resolves under the profile and
                     # policy read at launch, and the log says how.
@@ -1961,8 +1972,9 @@ def _loop(
                                          spend=(brief or {}).get("spend"),
                                          mix=(brief or {}).get("mix"))
                     if res.winner is not None:
-                        factory = launch_for(res.winner.harness, res.winner.model)
-                        chosen = (res.winner.harness, res.winner.model)
+                        factory = launch_for(res.winner.harness, res.winner.model,
+                                             **matrix_mod.cell_launch(res.winner.effort))
+                        chosen = (res.winner.harness, res.winner.model, res.winner.effort)
                         explained = res.explain()
                         observe.emit("resolved", item=seed, **{k: v for k, v in explained.items() if k in ("winner", "dropped", "eligible", "profile", "stages", "capabilities")})
                         wave.resolutions.append({"item": seed, **{k: explained[k] for k in
@@ -1995,7 +2007,8 @@ def _loop(
                 factory, chosen = live_lane
                 # GRPH-732: the child is told what it is, because only this side knows.
                 if chosen[0]:
-                    seat = replace(seat, declare=matrix_mod.declaration(chosen[0], chosen[1], want or None, matrix))
+                    seat = replace(seat, declare=matrix_mod.declaration(
+                        chosen[0], chosen[1], want or None, matrix, effort=_effort_of(chosen)))
                 _cap_children(wave, limits, item=seed)
                 if failover(seat, seed, want, factory, chosen) in ("failed", "unstaffed"):
                     continue
@@ -2090,7 +2103,8 @@ def _loop(
             review_factory, review_chosen = review_lane
             if review_chosen[0]:
                 seat = replace(seat, declare=matrix_mod.declaration(
-                    review_chosen[0], review_chosen[1], None, matrix))
+                    review_chosen[0], review_chosen[1], None, matrix,
+                    effort=_effort_of(review_chosen)))
             _cap_children(wave, limits)
             before = len(wave.spawned)
             kids = len(children)
