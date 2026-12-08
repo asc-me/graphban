@@ -65,7 +65,8 @@ def test_the_shipped_matrix_carries_unverified_s_rows_and_grok_47_on_frontier():
 
     mat = m.load()
     s = {(r.harness, r.model): r for r in mat.rows if r.tier == "s"}
-    assert set(s) == {("claude", "fable"), ("grok", "grok-4.7")}
+    # GRPH-2341 added codex:gpt-6.2-sol@high (Sol) beside them.
+    assert set(s) == {("claude", "fable"), ("grok", "grok-4.7"), ("codex", "gpt-6.2-sol")}
     for row in s.values():
         assert row.effort == "high" and row.status == "unverified"
     assert s[("claude", "fable")].vendor == "anthropic" and s[("grok", "grok-4.7")].vendor == "xai"
@@ -78,6 +79,7 @@ def test_the_shipped_matrix_carries_unverified_s_rows_and_grok_47_on_frontier():
     # The bench benches them like any other pair.
     pairs = pairs_of(mat)
     assert ("claude", "fable") in pairs and ("grok", "grok-4.7") in pairs
+    assert ("codex", "gpt-6.2-sol") in pairs
 
 
 def test_the_shipped_matrix_loads_and_every_verified_row_names_its_evidence():
@@ -354,14 +356,14 @@ def test_doctor_lists_every_row_and_what_each_tier_resolves_to(git_repo: Path):
     report = doctor.run(repo=git_repo, out=io.StringIO())
     names = {f.name for f in report.findings}
     assert "matrix" in names
-    assert "matrix codex" in names and "matrix gbagent:qwen3.6:35b-a3b-coding-mtp-det" in names
+    assert "matrix codex:gpt-6.2-sol" in names and "matrix gbagent:qwen3.6:35b-a3b-coding-mtp-det" in names
     for tier in m.TIERS:
         assert f"resolve {tier}" in names
     by = {f.name: f for f in report.findings}
     # Registered since GRPH-2324: whether it PASSes depends on the binary being installed here,
     # but it is never reported as having no adapter.
-    assert "unregistered" not in by["matrix codex"].detail
-    assert "no adapter registered" not in by["matrix codex"].detail
+    assert "unregistered" not in by["matrix codex:gpt-6.2-sol"].detail
+    assert "no adapter registered" not in by["matrix codex:gpt-6.2-sol"].detail
 
 
 def test_doctor_names_the_row_that_breaks_a_custom_matrix(git_repo: Path, tmp_path: Path):

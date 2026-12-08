@@ -5467,15 +5467,17 @@
      "tier": "s"
     },
     {
-     "effective_model": "",
+     "effective_model": "gpt-6.2-sol",
      "graded_model": null,
      "harness": "codex",
      "measured": null,
-     "models": [],
+     "models": [
+      "gpt-6.2-sol"
+     ],
      "overridden": false,
      "override": null,
-     "packaged_model": "",
-     "tier": "frontier"
+     "packaged_model": "gpt-6.2-sol",
+     "tier": "s"
     }
    ],
    "overridden": false,
@@ -5615,9 +5617,9 @@
      "harness": "codex",
      "lane": "any",
      "local": false,
-     "model": "",
+     "model": "gpt-6.2-sol",
      "status": "unverified",
-     "tier": "frontier",
+     "tier": "s",
      "vendor": "openai"
     }
    ]

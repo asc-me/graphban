@@ -148,6 +148,39 @@ class ConfigError(RuntimeError):
     """Operator/credential/adapter. Exit 2. Not a cap and not idle."""
 
 
+class SpawnTransient(RuntimeError):
+    """A spawn failed on something that does not repeat: origin unreachable, an SSH timeout.
+
+    GRPH-2349. Not a `ConfigError`: nothing the operator set is wrong, and a fresh process
+    a few minutes later starts the same item. The drain offers it again on the next cycle
+    of the same run instead of keeping it cooled until a restart.
+    """
+
+
+#: GRPH-2349. What a spawn failure says when the network, not the item, failed. The first
+#: is `worktree.create`'s own refusal when `ls-remote` gave no answer; the rest are what
+#: ssh and git print for an origin that did not answer in time.
+_TRANSIENT_SIGNS = (
+    "could not ask ",
+    "operation timed out",
+    "connection timed out",
+    "connection reset",
+    "connection refused",
+    "connection closed by remote host",
+    "kex_exchange_identification",
+    "could not resolve host",
+    "could not read from remote repository",
+    "temporary failure in name resolution",
+    "network is unreachable",
+)
+
+
+def transient_spawn_failure(text: str) -> bool:
+    """True when a spawn failure names an origin that did not answer (GRPH-2349)."""
+    low = (text or "").lower()
+    return any(sign in low for sign in _TRANSIENT_SIGNS)
+
+
 class SlotStall(RuntimeError):
     """No `gb/<wave>-N` slot is free even after the prune (GRPH-2234).
 
@@ -288,6 +321,10 @@ class Report:
         # reads the same way, which is how a process that died on the exception
         # used to leave the summary.
         payload["spawn_failed"] = list(self.wave.spawn_failed) if self.wave else []
+        # GRPH-2349. Always present. item -> why a spawn failure that will repeat (a
+        # ConfigError, an unrenderable seat) kept it out of later cycles while other work
+        # ran. A transient failure (origin unreachable) is retried and is not listed here.
+        payload["spawn_left"] = dict(getattr(self.wave, "spawn_left", None) or {})
         # GRPH-2261. Always present. Branch -> why, for each child this run spawned and
         # never reaped. `spawned` above counts processes; this names the ones with no
         # reap line, so a pass cannot end with fewer reaps than spawns and say nothing.
@@ -1176,6 +1213,11 @@ def _loop(
     # Not `delegated`: marking them delegated hides them until the process
     # restarts, and the restart is what the open row then refuses.
     cooled: set[str] = set()
+    # GRPH-2349. The cooled items whose spawn failed on something transient (origin did
+    # not answer). Uncooled at the end of the next exhausted pass whether or not a child
+    # is live: clearing `cooled` only when nothing was live kept such an item out of a
+    # busy drain for the rest of the run, and only a restart offered it again.
+    retry: set[str] = set()
     # GRPH-P118: an `s` delegation on a machine with no S cell runs as frontier, said once.
     s_fallback_said = False
     fail_rounds = 0
@@ -1291,6 +1333,19 @@ def _loop(
         wave.spawn_failed.append(line)
         observe.emit("spawn_failed", item=seed or "", detail=line,
                      error=type(exc).__name__)
+
+    def _note_left(seed: str, exc: BaseException) -> None:
+        """GRPH-2349. A failure that will repeat, said once per item per run."""
+        left = getattr(wave, "spawn_left", None)
+        if left is None:
+            left = {}
+            wave.spawn_left = left
+        if not seed or seed in left:
+            return
+        why = str(exc).strip() or type(exc).__name__
+        left[seed] = why
+        observe.emit("spawn_left", item=seed,
+                     detail=f"{seed}: not retried while other work runs: {why}")
 
     def _withdraw_spawn(seed: str, tier: str) -> None:
         """Close the delegation this pass opened. A failure here must not kill the run."""
@@ -1442,6 +1497,11 @@ def _loop(
                         _withdraw_spawn(seed, want or "cheap")
                         cooled.add(seed)
                         delegated.discard(seed)
+                        if isinstance(exc, SpawnTransient):
+                            retry.add(seed)
+                        else:
+                            retry.discard(seed)
+                            _note_left(seed, exc)
                     return "failed"
             nxt = next_candidate(seed, want)
             if nxt is None:
@@ -1769,6 +1829,13 @@ def _loop(
             elif seed is None and cooled and not flags.get("pinned_until"):
                 # Every remaining candidate already failed this pass. A live child
                 # is not a failing pass — it may be the item we moved on to.
+                if retry:
+                    # GRPH-2349. A transient failure is offered again next cycle, live
+                    # child or not, as a fresh process would. A ConfigError stays
+                    # cooled while children run; the idle branch below still retries it.
+                    observe.emit("spawn_retry", detail=", ".join(sorted(retry)))
+                    cooled.difference_update(retry)
+                    retry.clear()
                 if not live:
                     fail_rounds += 1
                     if fail_rounds >= empty_ticks:
@@ -2600,7 +2667,11 @@ def _spawn_one(
         stalled["kept_unique"] = pruned.kept_unique() if pruned is not None else None
         raise SlotStall(str(stalled.get("detail") or "no free slot"), stalled)
     if len(wave.spawned) == before and wave.failures:
-        raise ConfigError(wave.failures[-1])
+        last = wave.failures[-1]
+        if transient_spawn_failure(last):
+            # GRPH-2349. Retried on the next cycle; a ConfigError is left for the run.
+            raise SpawnTransient(last)
+        raise ConfigError(last)
 
 
 #: How long an unchanged set of local wave branches is trusted before the prune asks again.

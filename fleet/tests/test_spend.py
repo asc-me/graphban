@@ -120,8 +120,10 @@ def test_reporting_is_derived_from_the_reader_not_a_second_declaration():
     assert reports_tokens("agy") is True
     assert reports_tokens("dsh") is True
     # GRPH-2308 added claude's and grok's readers.
+    # GRPH-2341 added codex's reader (turn.completed usage).
+    assert reports_tokens("codex") is True
     assert reports_tokens("claude") is True
     assert reports_tokens("grok") is True
     assert [n for n in ADAPTERS if reports_tokens(n)] == [
-        "agy", "claude", "dsh", "gbagent", "grok", "qwen-code"]
+        "agy", "claude", "codex", "dsh", "gbagent", "grok", "qwen-code"]
     assert reports_tokens("no-such-adapter") is False
