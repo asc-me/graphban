@@ -5021,3 +5021,37 @@ def test_a_row_the_box_shows_unavailable_is_refused_naming_the_row_and_offered_m
     assert "gemini-4-hydrogen-high" in reason
     assert until._unavailable_reason(Planner(), ("agy", "gemini-4-hydrogen-high")) == ""
     assert until._unavailable_reason(Planner(), ("claude", "")) == ""
+
+
+def _lift_calls(row: dict) -> list[dict]:
+    calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ack = telemetry_ack(request)
+        if ack is not None:
+            return ack
+        body = json.loads(request.content)
+        name = body["params"]["name"]
+        if name == "get_item_details":
+            return _mcp(row, body["id"])
+        calls.append(body["params"]["arguments"])
+        return _mcp({"ok": True}, body["id"])
+
+    planner = Graphban("http://gb.invalid", KEY, allowed=PLANNER_TOOLS,
+                       transport=httpx.MockTransport(handler))
+    until._lift(planner, row["id"])
+    return calls
+
+
+def test_lifting_a_hold_returns_a_blocked_item_to_next():
+    """GRPH-2351: the hold moved the item to `blocked`; lifting it must not leave it there."""
+    from gbfleet import deps
+    row = {"id": "GRPH-5", "status": "blocked",
+           "blocker": deps.hold_text("GRPH-5", [], "main")}
+    calls = _lift_calls(row)
+    assert calls == [{"id": "GRPH-5", "blocker": "", "status": "next"}]
+
+
+def test_lifting_leaves_a_persons_blocker_and_status_alone():
+    calls = _lift_calls({"id": "GRPH-5", "status": "blocked", "blocker": "waiting on legal"})
+    assert calls == []
