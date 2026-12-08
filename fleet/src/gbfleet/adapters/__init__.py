@@ -437,27 +437,40 @@ def result_record(stdout: str) -> dict | None:
     """The `{"type": "result", ...}` object a `--output-format json` run prints at exit.
 
     Claude Code and grok print the same shape (GRPH-2308) with different layout: claude puts
-    the whole object on ONE line, grok pretty-prints it over many. So the whole stream is
-    tried first, then each line from the end. Anything else on stdout (a session-limit line
-    printed before the record) is skipped rather than fatal; a stream with no complete
-    record — a child killed mid-write, or one that never reached the model — is None.
+    the whole object on ONE line, grok pretty-prints it over many. Anything else on stdout
+    (a session-limit line printed before the record) is skipped rather than fatal; a stream
+    with no complete record — a child killed mid-write, or one that never reached the
+    model — is None.
+    """
+    found = result_record_span(stdout)
+    return found[0] if found else None
+
+
+def result_record_span(stdout: str) -> tuple[dict, int, int] | None:
+    """`(record, first, last)`: the result record and the stdout line range it spans.
+
+    Tried as the whole stream, then as every block that opens with `{` at the start of a
+    line and runs to a later line — the LAST complete record wins, since that is the one
+    printed at exit. `first`/`last` index `stdout.splitlines()`, inclusive, so a caller can
+    read the lines printed beside the record (GRPH-2308: the never-registered diagnostics).
     """
     import json as _json
 
-    text = (stdout or "").strip()
-    if not text:
+    lines = (stdout or "").splitlines()
+    if not "".join(lines).strip():
         return None
-    candidates = [text, *reversed(text.splitlines())]
-    for chunk in candidates:
-        chunk = chunk.strip()
-        if not chunk.startswith("{"):
+    for first in reversed(range(len(lines))):
+        if not lines[first].startswith("{"):
             continue
-        try:
-            record = _json.loads(chunk)
-        except ValueError:
-            continue
-        if isinstance(record, dict) and record.get("type") == "result":
-            return record
+        for last in reversed(range(first, len(lines))):
+            if not lines[last].rstrip().endswith("}"):
+                continue
+            try:
+                record = _json.loads("\n".join(lines[first:last + 1]))
+            except ValueError:
+                continue
+            if isinstance(record, dict) and record.get("type") == "result":
+                return record, first, last
     return None
 
 
@@ -764,5 +777,5 @@ __all__ = [
     "ADAPTERS", "Adapter", "AdapterError", "AdapterUnavailable", "Resolved", "Support",
     "UnknownAdapter", "VersionUnsupported", "canonical_vendor", "checked_tuning",
     "default_exit_meaning", "explain_exit", "fit_version", "parse_version", "reports_tokens", "resolve",
-    "result_record", "same_model", "usage_facts",
+    "result_record", "result_record_span", "same_model", "usage_facts",
 ]

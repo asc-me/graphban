@@ -108,3 +108,65 @@ def test_a_session_limit_inside_the_record_is_quoted_as_the_vendor_said_it():
     said = "You've hit your session limit · resets 12:20pm (America/New_York)"
     record = {"type": "result", "subtype": "success", "is_error": True, "result": said}
     assert adapters.ADAPTERS["claude"].account_limit(json.dumps(record), "") == said
+
+
+# --- GRPH-2308 bounce: the never-registered diagnostics read the record's words ------------
+
+def _error_record(text: str, adapter: str) -> str:
+    """A claude-shaped (one line, `result` late) or grok-shaped (pretty-printed) error record,
+    built from the real fixtures so the key order and layout are the measured ones."""
+    record = json.loads(CLAUDE if adapter == "claude" else GROK)
+    record.update(is_error=True, subtype="error", result=text)
+    if adapter == "claude":
+        return json.dumps(record, separators=(",", ":"))
+    record["text"] = text
+    return json.dumps(record, indent=2)
+
+
+@pytest.mark.parametrize("adapter", ["claude", "grok"])
+def test_last_output_line_quotes_the_error_not_the_json(adapter):
+    """Sabotage: read raw stdout in `last_output_line` and claude's 240-char cut is timings,
+    grok's last line is `}`."""
+    from gbfleet.spawn import last_output_line, unregistered_exit_reason
+
+    said = "API Error: 403 model not allowed"
+    out = _error_record(said, adapter)
+    assert last_output_line(out, "runtime noise")[:240] == said
+    assert unregistered_exit_reason(out, "") == ("never_registered", "")
+    # A line printed beside the record is still read; the record's words come last.
+    assert last_output_line("warming up\n" + out, "") == said
+
+
+@pytest.mark.parametrize("adapter", ["claude", "grok"])
+def test_a_quota_refusal_inside_the_record_is_quoted_as_the_vendor_wrote_it(adapter):
+    from gbfleet.spawn import unregistered_exit_reason
+
+    said = "Request failed: rate_limit exceeded for this organization"
+    assert unregistered_exit_reason(_error_record(said, adapter), "") == ("vendor_quota", said)
+
+
+@pytest.mark.parametrize("adapter", ["claude", "grok"])
+def test_a_child_exiting_with_an_error_record_reports_said_as_the_error(
+    adapter, scripts, tmp_path, log_dir, caplog
+):
+    """End to end through `await_registration`: the `said` on the exit event and on the
+    raised error is the vendor's sentence, not a slice of JSON."""
+    import logging
+
+    from gbfleet.seat import Seat
+    from gbfleet.spawn import Launch, LaunchFailed, await_registration, spawn
+
+    said = "API Error: 403 model not allowed"
+    script = tmp_path / "vendor.py"
+    script.write_text(f"print({_error_record(said, adapter)!r})\n", encoding="utf-8")
+    seat = Seat(code="WORKER-J3J4SS", server_url="https://gb.invalid", api_key="gbk_test")
+    child = spawn(Launch(adapter="fake", argv=[str(scripts["python"]), str(script)],
+                         seat_path=tmp_path / "mcp.json", config=seat.mcp_config(),
+                         instruction=""), tmp_path, "gb/w", log_dir)
+    with caplog.at_level(logging.INFO, logger="gbfleet"):
+        with pytest.raises(LaunchFailed) as exc:
+            await_registration(child, lambda: {"agents": []}, window=5, poll=0.05,
+                               sleep=lambda _: None)
+    rows = [r for r in caplog.records if r.message == "child_exit_unregistered"]
+    assert rows[0].gbfleet["said"] == said
+    assert exc.value.said == said
