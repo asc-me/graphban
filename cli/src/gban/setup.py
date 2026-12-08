@@ -33,6 +33,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import ipaddress
 import shutil
 import socket
@@ -824,7 +825,7 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
     lines += skill(repo)
     lines += supervisor(install)
     lines += env_key_lines(key)
-    lines += stale_drain_lines(key)
+    lines += stale_drain_lines(key, project)
     if permissions:
         lines += grant_fleet(repo)
     worst = max((doctor_mod.SEVERITY[l["status"]] for l in lines), default=0)
@@ -904,8 +905,45 @@ def _env_file_key(path: Path) -> str:
     return ""
 
 
-def stale_drain_lines(stored: str) -> list[dict]:
+def _drain_project(name: str, unit: Path) -> str:
+    """The `--project` an installed drain's `until` runs with, read back from its unit; "" if none.
+
+    Mirrors gbfleet's `until_args_of` (no gbfleet import): the launchd plist's `sh -c` line
+    after `exec `, the systemd `ExecStart=`, or the schtasks cmd runner beside the env file.
+    """
+    try:
+        argv: list[str] = []
+        if unit.suffix == ".plist":
+            program = plistlib.loads(unit.read_bytes()).get("ProgramArguments") or []
+            line = str(program[-1]) if program else ""
+            if "exec " in line:
+                argv = shlex.split(line.split("exec ", 1)[1])
+        elif unit.suffix == ".xml":
+            runner = Path.home() / ".config" / "gbfleet" / f"{name}.cmd"
+            for line in runner.read_text(encoding="utf-8").splitlines():
+                if " until " in line and not line.lstrip().lower().startswith("rem"):
+                    argv = [part.strip('"') for part in shlex.split(line, posix=False)]
+        else:
+            for line in unit.read_text(encoding="utf-8").splitlines():
+                if line.startswith("ExecStart="):
+                    argv = shlex.split(line[len("ExecStart="):])
+    except (OSError, ValueError, IndexError, plistlib.InvalidFileException):
+        return ""
+    for i, arg in enumerate(argv):
+        if arg == "--project" and i + 1 < len(argv):
+            return argv[i + 1]
+        if arg.startswith("--project="):
+            return arg.split("=", 1)[1]
+    return ""
+
+
+def stale_drain_lines(stored: str, project: str) -> list[dict]:
     """D6: one UNKNOWN `stale drain` line per installed drain whose key differs, else one PASS.
+
+    Only drains whose `until` names `project` (GRPH-2316): a drain for another project runs on
+    that project's key, so it always differs from this one, and its suggested reload would
+    rewrite its key file with this project's key. A drain naming no `--project` cannot be
+    placed and is left out rather than guessed at.
 
     The key compared is the one in the env file the unit actually loads: a unit installed with
     `--credential X` loads `X.env` and has no file of its own, and its reload is X's (a reload
@@ -915,6 +953,8 @@ def stale_drain_lines(stored: str) -> list[dict]:
     config_dir = Path.home() / ".config" / "gbfleet"
     out: list[dict] = []
     for name, unit in _installed_drains().items():
+        if not project or _drain_project(name, unit) != project:
+            continue
         lender = _borrowed_credential(unit)
         if lender and (any(c in lender for c in "/\\") or lender.startswith(".")):
             lender = ""  # not a service name gbfleet would have written; read the unit's own
@@ -928,7 +968,7 @@ def stale_drain_lines(stored: str) -> list[dict]:
                          f"stored key is {fingerprint(stored)}; running drains keep their key "
                          f"until reloaded: `gban fleet service install --name {owner}`"))
     if not out:
-        out.append(_line("local", PASS, "stale drain", "no installed drain is on an old key"))
+        out.append(_line("local", PASS, "stale drain", f"no installed drain for {project} is on an old key"))
     return out
 
 
