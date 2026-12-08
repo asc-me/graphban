@@ -8326,6 +8326,109 @@ def _covering_items(db: Session, prd: Prd, cov: dict,
     return out
 
 
+#: The blocker line decompose writes on a section it refused as oversized (GRPH-1895).
+_REFUSED_OVERSIZED = "oversized section refused:"
+
+
+def _is_refused_oversized(it) -> bool:
+    """Filed blocked by decompose because its section was too big and had no pieces."""
+    return it.status == "blocked" and _REFUSED_OVERSIZED in (it.blocker or "")
+
+
+def _resplittable_sections(db: Session, prd: Prd, cov: dict,
+                           bodies: dict[str, str]) -> dict[str, list[Item]]:
+    """`{section: [refused item]}` — sections decompose offers again although an item
+    covers them (GRPH-2305).
+
+    The blocker on a refused section asks for pieces. Once the section has them, the
+    refused item is not coverage: it is the request the new pieces answer. Counted as
+    coverage, the reshaped section could never be split, and everything that depended on
+    the refused item was held for good. Only when EVERY standing item on the section is
+    refused-blocked: a section with any other work is left alone. Only when the section
+    now has two or more pieces: a section still without them would only be refused again,
+    and filing a second blocked item for it helps nobody.
+    """
+    out: dict[str, list[Item]] = {}
+    for p in cov["sections"]:
+        if not p["covering_count"]:
+            continue
+        rows = [it for it in db.scalars(select(Item).where(
+            Item.prd_id == prd.id, Item.prd_section == p["section"]))
+            if it.key in p["item_ids"] and not _is_resolved(it)]
+        if not rows or not all(_is_refused_oversized(it) for it in rows):
+            continue
+        _preamble, real = split_pieces(section_groups(bodies.get(p["section"], "").strip()))
+        if len(real) >= 2:
+            out[p["section"]] = sorted(rows, key=lambda r: r.number or 0)
+    return out
+
+
+def _supersede_refused(db: Session, prd: Prd, section: str, old: list[Item],
+                       new: list[tuple[str, str]], links_svc) -> list[dict]:
+    """Hand each refused item's links to the pieces filed for its section, then close it as
+    superseded naming them (GRPH-2305). Links keep their type and direction: what the
+    refused item depended on, each piece depends on, and what depended on it now depends on
+    each piece. The old link is removed, so the closed item holds nothing up or down."""
+    from app.models import Link
+    from app.services.items import ResolutionRefused
+
+    new_ids = {iid for iid, _key in new}
+    piece_keys = [key for _iid, key in new]
+    out = []
+    for item in old:
+        moved: list[dict] = []
+        refused_links: list[dict] = []
+        rows = list(db.scalars(select(Link).where(
+            (Link.a == item.id) | (Link.b == item.id))))
+        for link in rows:
+            outgoing = link.a == item.id
+            other = link.b if outgoing else link.a
+            if other in new_ids:
+                continue
+            for iid, key in new:
+                a, b = (iid, other) if outgoing else (other, iid)
+                exists = db.scalars(select(Link).where(
+                    Link.a == a, Link.b == b, Link.type == link.type)).first()
+                if exists is not None:
+                    continue
+                try:
+                    links_svc.create_link(
+                        db, a=a, b=b, type_=link.type,
+                        reason=(f"decompose_prd: moved from {item.key}, superseded by its "
+                                f"pieces — {link.reason or ''}").rstrip(" —"),
+                        confidence=link.confidence if link.confidence is not None else 1.0,
+                        project_id=link.project_id)
+                except errors.Refused as e:
+                    db.rollback()
+                    refused_links.append({"a": a, "b": b, "type": link.type, "reason": str(e)})
+                    continue
+                moved.append({"a": a, "b": b, "type": link.type})
+            db.delete(link)
+            db.commit()
+        reason = (f"decompose_prd re-split section {section!r} into {', '.join(piece_keys)} "
+                  "once it gained pieces; this item was its oversized refusal")
+        resolved = True
+        why = ""
+        try:
+            items_svc.resolve_item(db, item.id, kind="superseded", of=piece_keys[0],
+                                   reason=reason, actor="decompose_prd")
+        except ResolutionRefused as e:
+            resolved, why = False, str(e)
+        db.refresh(item)
+        out.append({"section": section, "superseded": item.key, "pieces": piece_keys,
+                    "resolved": resolved, "refused": why,
+                    "links_moved": [
+                        {"a": _label(db, m["a"]), "b": _label(db, m["b"]), "type": m["type"]}
+                        for m in moved],
+                    "links_refused": refused_links})
+    return out
+
+
+def _label(db: Session, item_id: str) -> str:
+    row = db.get(Item, item_id)
+    return row.key if row is not None else item_id
+
+
 def _file_walk_item(db: Session, prd: Prd, walks: list[str], build_ids: list[str],
                     links_svc) -> str | None:
     """File (or reuse) the PRD's one walk item and make it depend on `build_ids`.
@@ -8412,10 +8515,13 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     from app.services.fleet import parse_acceptance
 
     proposals = []
+    # GRPH-2305. A section refused as oversized that has since gained pieces is offered
+    # again: its blocked item is the refusal, not coverage.
+    resplit = _resplittable_sections(db, prd, cov, bodies)
     wanted = [
         p["section"] for p in cov["sections"]
         if (include_prose or p["implementable"])
-        and (not p["covering_count"] or p["uncovered_clauses"])
+        and (not p["covering_count"] or p["uncovered_clauses"] or p["section"] in resplit)
         and _section_key(p["section"]) not in _ACCEPTANCE_SECTION_KEYS
     ]
     # Every section a clause could belong to, covered or not: a clause of a section filed
@@ -8818,6 +8924,9 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "oversized": size["oversized"] and offered_split,
             "oversized_reason": size["oversized_reason"] if offered_split else "",
             "split_refused": split_refused,
+            # GRPH-2305. The refused-blocked items this proposal replaces: filing it moves
+            # their links onto what it files and closes them as superseded. [] otherwise.
+            "supersedes": [it.key for it in resplit.get(p["section"], [])],
             "size": size["size"],
             "sub_items": sub_items,
             # Given paths no piece claimed, so the caller can key them to one. Null when
@@ -8891,6 +9000,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # GRPH-2122. Walk clauses never reach a build item; `walk_item` is null unless create ran.
     walks = walk_clauses(prd.body or "")
     walk_item: str | None = None
+    # GRPH-2305. Refused-blocked items this call closed as superseded by what it filed.
+    superseded: list[dict] = []
     if create:
         if prd.status != "approved":
             raise DecomposeRequiresApproval(
@@ -8903,6 +9014,10 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             pieces = [s for s in pr["sub_items"] if not s.get("remainder")]
             accepted = _accepted_headings(
                 splits, pr["section"], [s["heading"] for s in pieces])
+            if not accepted and pr["section"] in resplit:
+                # GRPH-2305. The refusal asked for exactly this split: filing the section
+                # whole would trade the blocked item for one oversized one.
+                accepted = [s["heading"] for s in pieces]
             if accepted:
                 chosen = [s for s in pieces if s["heading"] in accepted]
                 # The offered remainder is rebuilt below from the same scratch, with
@@ -9015,6 +9130,10 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                         project_id=prd.project_id,
                     )
                 created.append(item.id)
+        for section, old_items in resplit.items():
+            if filed.get(section):
+                superseded.extend(_supersede_refused(
+                    db, prd, section, old_items, filed[section], links_svc))
         walk_item = _file_walk_item(db, prd, walks, created, links_svc)
     # Rendered, as in `coverage` above. NOT the same as the `prd_id=prd.id` written onto each
     # created item further up: that column holds the frozen id deliberately (GRPH-319), because
@@ -9033,4 +9152,4 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "ui_skipped": ui_skipped, "ui_without_design": ui_without_design,
             "split_remainders": split_remainders, "unfiled_pieces": unfiled_pieces,
             "links": links, "link_cycles": link_cycles, "links_skipped": links_skipped,
-            "walk_clauses": walks, "walk_item": walk_item}
+            "walk_clauses": walks, "walk_item": walk_item, "superseded": superseded}
