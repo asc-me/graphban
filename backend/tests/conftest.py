@@ -241,6 +241,17 @@ def _reset_rate_limit():
 
 
 @pytest.fixture(autouse=True)
+def _forget_held_waiting():
+    # GRPH-2352: the Triage waiting count is held in-process per project, keyed on a
+    # fingerprint of the project's rows. Every test restores the same template, so two tests
+    # can share a fingerprint — drop the hold so one test never reads another's count.
+    from app.services import triage
+
+    triage.forget_held_waiting()
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_ci_deployment(monkeypatch):
     # GRPH-1633: on a deployment with CI (a non-zero `pr_cooldown_seconds`), an item whose work
     # is on a branch needs a linked PR, and the PR `suite_green`, before `done`. Most tests sign

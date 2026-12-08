@@ -26,7 +26,7 @@ const project = {
 };
 
 const COUNTS: ShellCounts = {
-  items: 1, items_in_progress: 0, requests: 0, review: 0, triage_new: 0, lessons_published: 0,
+  items: 1, items_in_progress: 0, requests: 0, review: 0, triage_new: 0, triage_waiting: 0, lessons_published: 0,
   items_open: 1, requests_untriaged: 0, code_nodes: 0, mcp_tools: 0,
   fleet_agents: 52241, outposts: 0, live_agents: 1,
   agents_online: 1, blocked: 0, in_progress: 0, memory_to_review: 0, shards: 0,
@@ -135,8 +135,8 @@ describe("GRPH-2209 a badge's aria text agrees in number", () => {
     expect(badgeLabel(page("live"), { ...COUNTS, agents_online: 1 })).toBe("1 agent live");
     expect(badgeLabel(page("live"), { ...COUNTS, agents_online: 2 })).toBe("2 agents live");
     expect(badgeLabel(page("fleet"), { ...COUNTS, agents_online: 2 })).toBeUndefined();
-    expect(badgeLabel(page("triage"), { ...COUNTS, triage_new: 1 })).toBe("1 untriaged request waiting in Triage");
-    expect(badgeLabel(page("triage"), { ...COUNTS, triage_new: 3 })).toBe("3 untriaged requests waiting in Triage");
+    expect(badgeLabel(page("triage"), { ...COUNTS, triage_waiting: 1 })).toBe("1 item waiting in Triage");
+    expect(badgeLabel(page("triage"), { ...COUNTS, triage_waiting: 3 })).toBe("3 items waiting in Triage");
     expect(badgeLabel(page("memory"), { ...COUNTS, memory_to_review: 1 })).toBe("1 memory to decide in Memory");
   });
 });
