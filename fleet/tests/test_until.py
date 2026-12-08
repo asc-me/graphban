@@ -5055,3 +5055,87 @@ def test_lifting_a_hold_returns_a_blocked_item_to_next():
 def test_lifting_leaves_a_persons_blocker_and_status_alone():
     calls = _lift_calls({"id": "GRPH-5", "status": "blocked", "blocker": "waiting on legal"})
     assert calls == []
+
+
+def test_a_drain_delegates_the_item_whose_dependency_hold_a_merge_lifted(
+        tmp_path: Path, monkeypatch, scripts, state: Path):
+    """GRPH-2351, the drain shape. GRPH-HELD depends on GRPH-DEP, done but not in the base.
+    The loop holds it, and the server moves it to `blocked` when the hold's blocker lands.
+    A merge lands; the loop lifts the hold. The same run must then see the item ready and
+    delegate it.
+
+    The fake server does what `reconcile_blocker_status` does: a blocker write moves the
+    item to `blocked`, and clearing the blocker leaves the status where it was unless the
+    same call sends one. `collision_clusters` offers only a `next` item with no blocker.
+
+    Sabotage: `_lift` sends only `blocker=""` (the old code). This fails: the item stays
+    `blocked`, is never offered again, and no delegation names it.
+    """
+    from gbfleet import deps
+    from gbfleet.supervisor import Merger as Real
+
+    repo = _repo_with_remote(tmp_path)
+    row = {"id": "GRPH-HELD", "status": "next", "blocker": ""}
+    merged = {"yes": False, "ticked": False}
+    absent = [{"id": "GRPH-DEP", "status": "done", "commits": ["a" * 40]}]
+
+    def check(_planner, item_id, _repo, _base):
+        if item_id == "GRPH-HELD" and not merged["yes"]:
+            return list(absent), []
+        return [], []
+
+    monkeypatch.setattr(deps, "check", check)
+
+    class OneMerge(Real):
+        def tick(self, wave, **kw):
+            # The dependency's PR merges once the hold is on the item.
+            if row["blocker"] and not merged["ticked"]:
+                merged["yes"] = merged["ticked"] = True
+                return True
+            return False
+
+    monkeypatch.setattr("gbfleet.until.Merger", OneMerge)
+
+    workspace = tmp_path / "ws"
+    delegations: list[dict] = []
+    status_trail: list[str] = []
+    planner, supervisor = _clients(workspace, workers=0, delegations=delegations)
+    real_call = planner.call
+
+    def server(tool, **kw):
+        if tool == "collision_clusters":
+            ready = row["status"] == "next" and not row["blocker"]
+            items = ["GRPH-HELD"] if ready and not delegations else []
+            return {"clusters": [{"items": items}] if items else [],
+                    "total": 1 if items else 0}
+        if tool == "get_item_details" and kw.get("id") == "GRPH-HELD":
+            got = real_call(tool, **kw)
+            got.update(row)
+            got["brief"] = {**(got.get("brief") or {}), "blocked_by": []}
+            return got
+        if tool == "update_item" and kw.get("id") == "GRPH-HELD":
+            if "blocker" in kw:
+                row["blocker"] = kw["blocker"]
+                if kw["blocker"]:
+                    row["status"] = "blocked"
+            if kw.get("status"):
+                row["status"] = kw["status"]
+            status_trail.append(row["status"])
+            return dict(row)
+        return real_call(tool, **kw)
+
+    planner.call = server
+
+    result = run(
+        repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=3,
+        limits=Limits(max_workers=1), base_branch="main",
+    )
+    assert merged["ticked"], "the hold was never written, so no merge was driven"
+    assert status_trail[0] == "blocked", status_trail
+    assert row["status"] != "blocked", f"the lifted hold left the item blocked: {status_trail}"
+    assert [d.get("id") for d in delegations] == ["GRPH-HELD"], (
+        f"the same run must delegate the lifted item; reason={result.reason} "
+        f"detail={result.detail}")
+    assert result.reason != "stuck"
