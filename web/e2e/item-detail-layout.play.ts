@@ -23,9 +23,21 @@ for (const width of [1280, 1600]) {
     await select.scrollIntoViewIfNeeded();
 
     // The sheet animates in (gbDialogIn). Three separate boundingBox() calls could land on
-    // different frames of that slide, so wait for every animation to finish, then read all
-    // three boxes in one synchronous evaluate. (GRPH-2331)
-    await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => undefined))));
+    // different frames of that slide, so wait for the finite animations to finish, then read
+    // all three boxes in one synchronous evaluate. (GRPH-2331)
+    // An infinite animation's `finished` never resolves, and the panel runs one (the
+    // `claimed by` blink — the fixture item is claimed so this wait is proved to return).
+    // Report how many infinite ones were skipped so the guard below can see one was there.
+    const skippedInfinite = await page.evaluate(async () => {
+      const all = document.getAnimations();
+      const finite = all.filter((a) => a.effect?.getComputedTiming().iterations !== Infinity);
+      await Promise.all(finite.map((a) => a.finished.catch(() => undefined)));
+      return all.length - finite.length;
+    });
+    // The fixture's claimed_by puts the infinite `.blink` on the page; without it this test
+    // would stop proving the wait survives an infinite animation.
+    await expect(panel.getByText("claimed by")).toBeVisible();
+    expect(skippedInfinite).toBeGreaterThan(0);
     const { p, s, box } = await page.evaluate(() => {
       const rect = (el: Element) => {
         const r = el.getBoundingClientRect();

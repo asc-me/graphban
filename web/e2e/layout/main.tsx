@@ -76,6 +76,9 @@ const item = {
   fidelity: "low",
   reach: "repo",
   prd_id: null,
+  // Claimed, so the panel renders its infinite `.blink` dot: item-detail-layout.play.ts must
+  // wait out the sheet's enter animation without waiting on that one (GRPH-2331).
+  claimed_by: "agent-7",
 } as unknown as Item;
 
 /**
