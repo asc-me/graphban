@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 import subprocess
@@ -350,7 +351,10 @@ def test_adapter_with_a_model_and_no_template_gives_a_launchable_argv(tmp_path):
     command = watcher.answer_command("claude:sonnet", binary=str(stub))
     got = watcher.answer_argv([], "GRPH-9", command)
     assert got[0] == str(stub) and os.path.exists(got[0])  # not "claude:sonnet"
-    assert got[1:3] == ["--model", "sonnet"] and got[3] == "-p" and "GRPH-9" in got[4]
+    assert got[1:3] == ["--model", "sonnet"]
+    # GRPH-2309: the result record is where the child's tokens are read from at reap.
+    assert got[3:5] == ["--output-format", "json"]
+    assert got[5] == "-p" and "GRPH-9" in got[6]
 
 
 def test_an_adapter_with_no_known_prompt_shape_refuses_without_a_template():
@@ -375,20 +379,106 @@ def test_a_start_that_raises_oserror_is_logged_not_a_crash(tmp_path):
     assert not (tmp_path / "GRPH-9.pid").exists()  # tried again next cycle
 
 
-def test_main_wait_decision_is_refused_until_answer_children_report_spend(
-        tmp_path, git_repo, monkeypatch, capsys):
-    """GRPH-2288: an answer child has no seat and reports no attempt, so a cap on this watcher
-    could never be reached. It is refused at run (and at install, test_watcher_spend_cap.py)
-    rather than running with a cap that only looks like protection."""
+def test_main_wait_decision_mints_one_seat_and_posts_the_childs_attempt(
+        tmp_path, git_repo, monkeypatch):
+    """GRPH-2309. One cycle against a fake server: one seat minted on this watcher's tag, one
+    answer child started on it (the code in a 0600 file, never argv), and once the child exits
+    its attempt is posted to that seat with the tokens its stdout reported."""
+    import json
+    import stat
+
+    import httpx
+
     from gbfleet import cli
 
+    fixture = Path(__file__).parent / "fixtures" / "claude_result.json"
+    calls: list[tuple[str, dict]] = []
+    attempts: list[dict] = []
+
+    def reply(rid, payload):
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": rid, "result": {
+            "content": [{"type": "text", "text": json.dumps(payload)}],
+            "structuredContent": payload}})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            if request.url.path == "/api/fleet/watcher-attempts":
+                calls.append(("watcher-attempts", dict(request.url.params)))
+                return httpx.Response(200, json={"attempts": []})
+            return httpx.Response(200, json={})
+        body = json.loads(request.content)
+        if request.url.path == "/api/fleet/attempts":
+            attempts.append(body)
+            return httpx.Response(202, json={"id": "at_1"})
+        if "method" not in body:
+            return httpx.Response(200, json={})
+        if body["method"] != "tools/call":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
+        name, args = body["params"]["name"], body["params"]["arguments"]
+        calls.append((name, args))
+        if name == "search_items":
+            rows = [{"id": "GRPH-9", "decision": {"question": "q?"}}] \
+                if args["status"] == "backlog" else []
+            return reply(body["id"], {"results": rows})
+        if name == "register_agent":
+            return reply(body["id"], {"agent_id": "GRPH-A9", "active_role": "planner",
+                                      "tools_off_limits": []})
+        if name == "mint_enrolment":
+            return reply(body["id"], {"enrolment_code": "WORKER-ANS001", "seat_id": "seat-9",
+                                      "role": "worker", "review_only": True})
+        raise AssertionError(name)
+
+    real = cli.Graphban
+    monkeypatch.setattr(cli, "Graphban", lambda **kw: real(
+        **kw, transport=httpx.MockTransport(handler)))
     monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(watcher, "answer_command",
+                        lambda adapter, binary=None, event="": ["claude", "--output-format",
+                                                               "json"])
     monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
-    monkeypatch.setattr(watcher, "Popen", lambda *a, **k: pytest.fail("nothing may start"))
-    code = cli.main(["until", "--on", "wait-decision", "--cap", "1000", "--repo", str(git_repo),
-                     "--server", "http://graphban.invalid", "--project", "agentledger",
-                     "--adapter", "claude:sonnet"])
-    assert code == 2 and "cannot be capped" in capsys.readouterr().err
+    monkeypatch.setenv("GBFLEET_SERVICE_EVERY", "7")
+    spawned, procs = [], []
+
+    class Proc:
+        def __init__(self):
+            self.left, self.pid = 1, os.getpid()
+
+        def poll(self):
+            if self.left:
+                self.left -= 1
+                return None
+            return 0
+
+    def fake_popen(cmd, **kw):
+        spawned.append(cmd)
+        kw["stdout"].write(fixture.read_bytes())
+        procs.append(Proc())
+        return procs[-1]
+
+    monkeypatch.setattr(watcher, "Popen", fake_popen)
+    monkeypatch.setattr(watcher, "_alive", lambda pid: any(p.left for p in procs))
+    monkeypatch.setattr(watcher.time, "sleep", lambda s: None)
+
+    code = cli.main(["until", "--on", "wait-decision", "--cap", "1000000",
+                     "--repo", str(git_repo), "--server", "http://graphban.invalid",
+                     "--project", "agentledger", "--adapter", "claude:sonnet"])
+    assert code == 0
+    mints = [a for n, a in calls if n == "mint_enrolment"]
+    assert len(mints) == 1 and mints[0]["wave"] == "watch-wait-decision-GRPH-9"
+    assert mints[0]["agent_id"] == "GRPH-A9" and mints[0]["review_only"] is True
+    assert len(spawned) == 1
+    seat = tmp_path / "wait-decision" / "GRPH-9.seat"
+    assert seat.read_text().strip() == "WORKER-ANS001" and str(seat) in spawned[0][-1]
+    assert "WORKER-ANS001" not in " ".join(spawned[0])
+    if os.name != "nt":
+        assert stat.S_IMODE(seat.stat().st_mode) == 0o600
+    reads = [a for n, a in calls if n == "watcher-attempts"]
+    assert reads and all(a["wave_prefix"] == "watch-wait-decision-" for a in reads)
+    record = json.loads(fixture.read_text())
+    assert len(attempts) == 1 and attempts[0]["enrolment_id"] == "seat-9"
+    assert attempts[0]["tokens_out"] == record["usage"]["output_tokens"]
+    assert attempts[0]["tokens_in"] > 0 and attempts[0]["adapter"] == "claude:sonnet"
+    assert not list((tmp_path / "wait-decision").glob("*.attempt"))
 
 
 # ---- a refused start is never silent (GRPH-P115 D2) ---------------------------------------------

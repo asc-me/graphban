@@ -669,6 +669,35 @@ def target_for(db: Session, *, enrolment_code: str | None = None,
     return None
 
 
+#: The tag a `--on stuck` watcher stamps on its children (`gbfleet.watcher.wave_tag("stuck")`).
+STUCK_WATCHER_TAG = "watch-stuck-"
+
+
+def _like(prefix: str) -> str:
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def watcher_wave_filter(wave_prefix: str):
+    """The SQL test that a seat's wave belongs to the watcher whose tag is `wave_prefix`.
+
+    A plain prefix match, plus one alias (GRPH-2309): an unstick seat's wave is
+    `unstick:<drain>:<reason>` (`fleet.unstick_wave`), because the server keeps the one-attempt
+    rule and the stuck alert on that string. Those seats are the `--on stuck` watcher's
+    children, so its tag reads them too: `unstick:X` counts as `watch-stuck-X`. A prefix
+    shorter than the tag (`watch-`) reads every unstick seat; a longer one reads the unstick
+    seats whose rest matches.
+    """
+    from app.services.fleet import UNSTICK_WAVE_PREFIX
+
+    test = Enrolment.wave.like(_like(wave_prefix), escape="\\")
+    if STUCK_WATCHER_TAG.startswith(wave_prefix):
+        return test | Enrolment.wave.like(_like(UNSTICK_WAVE_PREFIX), escape="\\")
+    if wave_prefix.startswith(STUCK_WATCHER_TAG):
+        rest = wave_prefix[len(STUCK_WATCHER_TAG):]
+        return test | Enrolment.wave.like(_like(UNSTICK_WAVE_PREFIX + rest), escape="\\")
+    return test
+
+
 def watcher_started_since(db: Session, api_key, since: datetime, wave_prefix: str) -> bool:
     """Whether ONE standing watcher made a start after `since` (GRPH-2289): a seat whose wave
     starts with `wave_prefix`, created after `since`, minted by an agent on `api_key` — the same
@@ -680,11 +709,10 @@ def watcher_started_since(db: Session, api_key, since: datetime, wave_prefix: st
     prefix = (wave_prefix or "").strip()
     if not prefix:
         return False
-    pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     if since.tzinfo is None:
         since = since.replace(tzinfo=timezone.utc)
     stmt = select(Enrolment).where(Enrolment.created_at > since,
-                                   Enrolment.wave.like(pattern, escape="\\"),
+                                   watcher_wave_filter(prefix),
                                    Enrolment.minted_by.is_not(None))
     key_project = getattr(api_key, "project_id", None)
     if key_project:
@@ -699,7 +727,8 @@ def watcher_attempts(db: Session, api_key, since: datetime, wave_prefix: str) ->
     (GRPH-2288, the spend cap's 24-hour window).
 
     A child is the watcher's when both hold: its seat's wave starts with `wave_prefix`, the tag
-    the watcher stamps on every seat it causes to be minted, and the agent that minted the seat
+    the watcher stamps on every seat it causes to be minted (for the stuck watcher, also an
+    `unstick:` seat: `watcher_wave_filter`), and the agent that minted the seat
     authenticated with `api_key` (the `_key_supervises_seat` test). The prefix keeps a person's
     own `until --prd` drain and a second watcher on the same credential out of this window; the
     key test keeps another credential from reading it. A child still running has no exit
@@ -713,7 +742,6 @@ def watcher_attempts(db: Session, api_key, since: datetime, wave_prefix: str) ->
     prefix = (wave_prefix or "").strip()
     if not prefix:
         return []
-    pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     if since.tzinfo is None:
         since = since.replace(tzinfo=timezone.utc)
     by_seat = (Enrolment.id == AttemptTelemetry.enrolment_id) | (
@@ -722,7 +750,7 @@ def watcher_attempts(db: Session, api_key, since: datetime, wave_prefix: str) ->
     stmt = (select(AttemptTelemetry, Enrolment).join(Enrolment, by_seat)
             .where(AttemptTelemetry.reported_at.is_not(None),
                    AttemptTelemetry.reported_at >= since,
-                   Enrolment.wave.like(pattern, escape="\\"),
+                   watcher_wave_filter(prefix),
                    Enrolment.minted_by.is_not(None)))
     key_project = getattr(api_key, "project_id", None)
     if key_project:

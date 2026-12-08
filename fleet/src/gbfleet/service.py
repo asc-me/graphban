@@ -752,31 +752,21 @@ def watcher_refusal(ons: list[str], cap: int | None, adapter: str) -> str:
     One event per watcher, a spend cap chosen by the person installing it (no default, so
     nobody gets a budget they did not choose), and an adapter that reports tokens, because a
     cap over a vendor that prints no result record can never be reached.
+
+    Every event qualifies (GRPH-2309): answer and unstick children run on seats carrying the
+    watcher's tag (an unstick seat's `unstick:` wave is read under `watch-stuck-`), and the
+    watcher posts each one's attempt with the tokens its stdout reported.
     """
     from .adapters import ADAPTERS, reports_tokens
 
     if len(ons) != 1:
         return (f"a watcher watches one event, and {len(ons)} --on flags were given. Install "
                 "one watcher per event")
-    if ons[0] == "stuck":
-        # GRPH-2288 after GRPH-2286: an unstick child is a bare `claude -p` on a seat the
-        # server mints; it posts no attempt with tokens, so its spend never reaches the
-        # window either. Refused for the same reason as wait-decision.
-        return ("--on stuck cannot be capped yet: its unstick children report no attempt "
-                "with token counts, so their tokens never reach the 24-hour window. Refused "
-                "rather than installed with a cap that can never be reached")
-    if ons[0] == "wait-decision":
-        # GRPH-2288: an answer child is a bare `claude -p` with no seat, so it leaves no
-        # attempt record and its spend never reaches the cap's window. A cap that can never
-        # be reached only looks like protection, so this watcher is refused until answer
-        # children report an attempt.
-        return ("--on wait-decision cannot be capped yet: its answer children run with no "
-                "seat, so they report no attempt and their tokens never reach the 24-hour "
-                "window. Refused rather than installed with a cap that can never be reached")
     if not cap or cap < 1:
         return ("--cap TOKENS is required with --on: one spend cap per watcher per rolling 24 "
                 "hours, and there is no default")
-    if not reports_tokens(adapter):
+    # `vendor[:model]`, as every `until --adapter` is written: the vendor is what reports.
+    if not reports_tokens(adapter.partition(":")[0]):
         able = sorted(n for n in ADAPTERS if reports_tokens(n))
         return (f"the {adapter!r} adapter reports no token usage, so the cap could never be "
                 "reached and would only look like protection. "

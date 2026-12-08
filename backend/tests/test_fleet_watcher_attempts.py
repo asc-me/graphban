@@ -111,3 +111,50 @@ def test_a_blank_prefix_is_refused(client, auth, db):
     setup, _kid = _setup_key(client, auth, proj)
     got = _get(client, setup, datetime.now(timezone.utc), prefix=" ")
     assert got.status_code == 422
+
+
+# ---- GRPH-2309: an unstick child's attempt is in the stuck watcher's window -------------------
+
+def test_an_unstick_childs_attempt_is_in_the_stuck_watchers_window(client, auth, db):
+    """Minted, posted and read through the routes the watcher uses: `/unstick` mints a seat
+    whose wave is `unstick:<drain>:<reason>`, the exit post records its tokens, and the stuck
+    watcher's tag (`watch-stuck-`) reads it. No other watcher's tag does."""
+    proj, _hand, _planner = _project(client, auth)
+    setup, _kid = _setup_key(client, auth, proj)
+    sup = _ok(client, setup, "register_agent", {"label": "w", "branch": "gb/w"})
+    minted = client.post("/api/fleet/unstick", headers={"X-API-Key": setup}, json={
+        "project_id": proj, "action": "mint", "drain": "gb-p7", "reason": "idle",
+        "agent_id": sup["agent_id"]})
+    assert minted.status_code == 200, minted.text
+    assert minted.json()["wave"] == "unstick:gb-p7:idle"
+    since = datetime.now(timezone.utc) - timedelta(hours=24)
+    assert _get(client, setup, since, prefix="watch-stuck-").json()["attempts"] == []
+    posted = client.post("/api/fleet/attempts", headers={"X-API-Key": setup}, json={
+        "enrolment_id": minted.json()["seat_id"], "tokens_in": 700, "tokens_out": 50,
+        "adapter": "claude"})
+    assert posted.status_code in (200, 202), posted.text
+    rows = _get(client, setup, since, prefix="watch-stuck-").json()["attempts"]
+    assert [(r["tokens_in"], r["tokens_out"]) for r in rows] == [(700, 50)]
+    assert _get(client, setup, since, prefix="watch-stuck-gb-p7").json()["attempts"] == rows
+    assert _get(client, setup, since, prefix="watch-stuck-other").json()["attempts"] == []
+    for other in ("watch-wait-decision-", "watch-prd-approved-", "watch-review-ready-"):
+        assert _get(client, setup, since, prefix=other).json()["attempts"] == [], other
+
+
+def test_an_unstick_seat_counts_as_a_start_of_the_stuck_watcher(client, auth, db):
+    """`watcher_started_since` reads the same seats, so a cap notice repeats after a start."""
+    from app.services import harness as harness_svc
+    from app.models import ApiKey
+    from app.services.fleet import mint_unstick_seat
+
+    proj, _hand, _planner = _project(client, auth)
+    setup, kid = _setup_key(client, auth, proj)
+    sup = _ok(client, setup, "register_agent", {"label": "w", "branch": "gb/w"})
+    before = datetime.now(timezone.utc) - timedelta(seconds=5)
+    key = db.get(ApiKey, kid)
+    assert not harness_svc.watcher_started_since(db, key, before, "watch-stuck-")
+    assert mint_unstick_seat(db, minter_id=sup["agent_id"], project_id=proj, api_key=key,
+                             drain="gb-p7", reason="stuck") is not None
+    db.commit()
+    assert harness_svc.watcher_started_since(db, key, before, "watch-stuck-")
+    assert not harness_svc.watcher_started_since(db, key, before, "watch-wait-decision-")

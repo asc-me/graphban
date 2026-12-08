@@ -23,6 +23,7 @@ while any drain — its own or one a person started — is live in this reposito
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 import time
@@ -75,6 +76,10 @@ UNSTICK_PROMPT = ("Run the graphban-unstick skill on the stuck drain {drain} (re
 
 ANSWER_PROMPT = ("Run the graphban-answer skill on the open wait:decision item {wait}. Answer it only "
                  "from the sources the skill names. If they do not decide, leave the wait open.")
+#: Added to the answer prompt when the child has a seat (GRPH-2309): the seat is how its
+#: attempt, and so its spend, reaches the watcher's cap.
+ANSWER_SEAT = (" Register with register_agent using the enrolment code in the file {seat_file}: "
+               "it is a seat minted for this wait, so read it and never print it.")
 
 #: The reads a watcher makes, and nothing else.
 WATCHER_TOOLS: frozenset[str] = frozenset(
@@ -200,6 +205,8 @@ class ServiceStuckView:
         #: `(drain, why)` for each installed drain the last `stuck()` passed over, so the
         #: cycle can say so in one line each.
         self.skipped: list[tuple[str, str]] = []
+        #: The seat row id of each code `mint` returned: the address of the child's attempt.
+        self.seat_ids: dict[str, str] = {}
 
     # -- reads ---------------------------------------------------------------------------
     def _items(self, prd: str) -> list[dict]:
@@ -325,6 +332,7 @@ class ServiceStuckView:
         code = got.get("enrolment_code")
         if not code:
             raise ToolFailed("unstick", "error", "no enrolment_code returned")
+        self.seat_ids[str(code)] = str(got.get("seat_id") or "")
         return str(code)
 
 
@@ -514,25 +522,157 @@ def answer_command(adapter: str, binary: str | None = None,
             "with {prompt} where the prompt goes and {wait} (wait-decision) or {drain}, "
             "{reason}, {prd} and {seat_file} (stuck) for the rest.")
     found = resolve(vendor, binary=binary, model=model)
-    return [str(found.binary), *found.adapter.model_argv(model)]
+    # GRPH-2309: the result record is where the child's tokens are read from at reap. Plain
+    # text carries none, and an attempt with no tokens blocks the watcher's next start.
+    return [str(found.binary), *found.adapter.model_argv(model), "--output-format", "json"]
 
 
-def answer_argv(template: list[str], wait: str, command: list[str] | None = None) -> list[str]:
-    """The answer child's command: the operator's template with `{wait}`/`{prompt}` filled in,
-    or `COMMAND -p PROMPT` (from `answer_command`) when none was given."""
+def answer_argv(template: list[str], wait: str, command: list[str] | None = None,
+                seat_file: str = "") -> list[str]:
+    """The answer child's command: the operator's template with `{wait}`, `{seat_file}` and
+    `{prompt}` filled in, or `COMMAND -p PROMPT` (from `answer_command`) when none was given."""
     prompt = ANSWER_PROMPT.format(wait=wait)
+    if seat_file:
+        prompt += ANSWER_SEAT.format(seat_file=seat_file)
     if not template:
         return [*(command or ["claude"]), "-p", prompt]
-    return [a.replace("{wait}", wait).replace("{prompt}", prompt) for a in template]
+    return [a.replace("{wait}", wait).replace("{seat_file}", seat_file)
+            .replace("{prompt}", prompt) for a in template]
+
+
+def _write_secret(path: Path, text: str) -> None:
+    import os
+
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+
+
+def _child_stdout(directory: Path, key: str):
+    """A 0600 file the child's stdout goes to: its result record is read from it at reap.
+    Private because it holds what the child said, which may quote the work it read."""
+    import os
+
+    fd = os.open(directory / f"{key}.out", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    return os.fdopen(fd, "wb")
+
+
+def _start_child(argv: list[str], directory: Path, key: str, *, seat_id: str = "",
+                 adapter: str = "", subject: str = "") -> subprocess.Popen:
+    """Start one watcher child with stdout captured, and record the attempt the watcher owes
+    the server for it (GRPH-2309). Without a seat there is nowhere to post, so no record."""
+    if not seat_id:
+        return Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                     env=child_environment())
+    with _child_stdout(directory, key) as out:
+        proc = Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL, stdout=out,
+                     env=child_environment())
+    (directory / f"{key}{ATTEMPT}").write_text(json.dumps({
+        "seat_id": seat_id, "pid": proc.pid, "out": f"{key}.out",
+        "adapter": adapter, "subject": subject or key}))
+    return proc
 
 
 def spawn_answer(template: list[str], directory: Path, wait: str,
-                 command: list[str] | None = None) -> subprocess.Popen:
+                 command: list[str] | None = None, *, code: str = "", seat_id: str = "",
+                 adapter: str = "") -> subprocess.Popen:
+    """Start one answer child. With a seat (GRPH-2309) the code goes in a 0600 file named in
+    the prompt, never argv, and the child's attempt is posted with its tokens at reap."""
     directory.mkdir(parents=True, exist_ok=True)
-    proc = Popen(answer_argv(template, wait, command), start_new_session=True,
-                 stdin=subprocess.DEVNULL, env=child_environment())
+    seat_file = ""
+    if code:
+        seat = directory / f"{wait}.seat"
+        _write_secret(seat, code + "\n")
+        seat_file = str(seat)
+    proc = _start_child(answer_argv(template, wait, command, seat_file), directory, wait,
+                        seat_id=seat_id, adapter=adapter, subject=wait)
     (directory / f"{wait}.pid").write_text(str(proc.pid))
     return proc
+
+
+# ---- the attempt each seated child owes the server (GRPH-2309) ----------------------------------
+#
+# The spend cap reads only attempt records (`/api/fleet/watcher-attempts`). An answer or unstick
+# child is a bare vendor run, not an `until` drain, so nothing else posts one for it: the
+# watcher does, at reap, with the tokens the adapter's `result_facts` reads off the child's
+# stdout. The record lives on disk until it lands, so a watcher that restarts still owes it.
+
+ATTEMPT = ".attempt"
+
+
+def _owed(directory: Path) -> list[tuple[Path, dict]]:
+    """The attempt records of children that have exited and are not on the server yet."""
+    try:
+        paths = sorted(directory.glob(f"*{ATTEMPT}"))
+    except OSError:
+        return []
+    out = []
+    for path in paths:
+        try:
+            rec = json.loads(path.read_text())
+            pid = int(rec.get("pid") or 0)
+        except (OSError, ValueError, AttributeError):
+            rec, pid = {}, 0
+        if not _alive(pid):
+            out.append((path, rec if isinstance(rec, dict) else {}))
+    return out
+
+
+def report_attempts(directory: Path, post: Callable[..., object],
+                    log: Callable[[str], None] = print) -> list[str]:
+    """Post the attempt of every seated child that has exited; returns their subjects.
+
+    `post(**payload)` is `Graphban.post_attempt`, which answers None when the post did not
+    land: the record is kept and posted next cycle. Tokens the child's stdout did not report
+    are left out, never sent as zero, so the server keeps them null and the spend cap blocks
+    the next start with a notice naming the attempt (GRPH-P115 D2)."""
+    from .adapters import result_facts
+
+    done: list[str] = []
+    for path, rec in _owed(directory):
+        subject = str(rec.get("subject") or path.stem)
+        seat_id = str(rec.get("seat_id") or "")
+        out = directory / str(rec.get("out") or f"{path.stem}.out")
+        if not seat_id:
+            log(f"watcher: {subject}'s attempt record is unreadable; dropped")
+            path.unlink(missing_ok=True)
+            continue
+        try:
+            text = out.read_text(errors="replace")
+        except OSError:
+            text = ""
+        adapter = str(rec.get("adapter") or "")
+        facts = result_facts(adapter.partition(":")[0], text)
+        payload = {"enrolment_id": seat_id, "adapter": adapter or None,
+                   **{k: facts[k] for k in ("tokens_in", "tokens_out", "turns_used")
+                      if facts.get(k) is not None}}
+        if post(**payload) is None:
+            log(f"watcher: {subject}'s attempt could not be posted; tried again next cycle")
+            continue
+        if facts.get("tokens_in") is None and facts.get("tokens_out") is None:
+            log(f"watcher: {subject}'s child reported no tokens; its attempt is recorded "
+                "with none, which blocks new starts until a person clears it")
+        else:
+            log(f"watcher: {subject}'s attempt posted "
+                f"({int(facts.get('tokens_in') or 0) + int(facts.get('tokens_out') or 0)} "
+                "tokens)")
+        path.unlink(missing_ok=True)
+        out.unlink(missing_ok=True)
+        done.append(subject)
+    return done
+
+
+def owed_attempts(directory: Path) -> str:
+    """Why no child may start while a finished child's attempt is not on the server, or "".
+
+    Its tokens are not in the cap's window until the post lands, so starting more would spend
+    against a window that reads low."""
+    owed = _owed(directory)
+    if not owed:
+        return ""
+    path, rec = owed[0]
+    return (f"the attempt of {rec.get('subject') or path.stem}'s finished child is not on the "
+            "server yet, so the spend cap cannot count it; not starting new work until it is")
 
 
 def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], object],
@@ -552,6 +692,7 @@ def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], objec
         stale = []
     for path in stale:
         path.unlink(missing_ok=True)
+        path.with_suffix(".seat").unlink(missing_ok=True)
     for wait in open_ids:
         if (directory / f"{wait}.pid").exists():
             state = "is still running" if drain_running(directory, wait) else "ran and left it open"
@@ -682,7 +823,8 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
           gate: Callable[[], str] = lambda: "",
           paused: Callable[[], bool] = lambda: False,
           announce: Callable[[str, str], None] = lambda kind, subject: None,
-          report: Callable[[], None] = lambda: None) -> None:
+          report: Callable[[], None] = lambda: None,
+          settle: Callable[[], object] = lambda: None) -> None:
     """Cycle until no drain this process started is still running, then return.
 
     Returning while a child runs would let the service manager kill it with the watcher's
@@ -692,7 +834,9 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
     running are left to finish. `announce(kind, subject)` is called with `started` when a child
     is started and `idle` or `stuck` when it ends (GRPH-2292). `notify(prd, why)` posts a
     server refusal (GRPH-2290). `report()` is called once per cycle that is not paused
-    (GRPH-2342): a paused watcher is not watching, so it does not say it is.
+    (GRPH-2342): a paused watcher is not watching, so it does not say it is. `settle()` posts
+    the attempts of children that have exited (GRPH-2309): before each cycle, so the spend cap
+    reads them, and once more before returning.
     """
     sleep = sleep or time.sleep
     children: list[tuple[str, subprocess.Popen]] = []
@@ -701,7 +845,14 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
         children.append((subject, proc))
         announce("started", subject)
 
+    def settled() -> None:
+        try:
+            settle()
+        except Exception as exc:  # noqa: BLE001 — the record stays on disk; next cycle retries
+            log(f"watcher: could not post finished children's attempts ({exc})")
+
     while True:
+        settled()
         stop = paused_now(paused, log)
         if not stop:
             try:
@@ -711,7 +862,7 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
         if stop:
             pass
         elif event == STUCK:
-            cycle_stuck(view, directory=directory, log=log,
+            cycle_stuck(view, directory=directory, log=log, gate=gate,
                         start=lambda drain, reason, code, prd: begin(
                             prd or drain, start(drain, reason, code, prd)))
         elif event == WAIT_DECISION:
@@ -722,6 +873,7 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
                   start=lambda prd: begin(prd, start(prd)))
         children = _finish(children, announce)
         if not children:
+            settled()
             return
         sleep(every)
 
@@ -758,20 +910,18 @@ def stuck_key(drain: str, reason: str) -> str:
 
 
 def spawn_unstick(template: list[str], directory: Path, drain: str, reason: str, code: str,
-                  prd: str = "", command: list[str] | None = None) -> subprocess.Popen:
+                  prd: str = "", command: list[str] | None = None, *, seat_id: str = "",
+                  adapter: str = "") -> subprocess.Popen:
     """Start one unstick child on its minted seat. The code goes in a 0600 file named in the
-    prompt: a seat code is a credential, never argv."""
-    import os
-
+    prompt: a seat code is a credential, never argv. With the seat's row id the child's
+    attempt is posted with its tokens at reap (GRPH-2309)."""
     directory.mkdir(parents=True, exist_ok=True)
     key = stuck_key(drain, reason)
     seat = directory / f"{key}.seat"
-    fd = os.open(seat, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        fh.write(code + "\n")
-    proc = Popen(unstick_argv(template, drain, reason, str(seat), prd, command),
-                 start_new_session=True, stdin=subprocess.DEVNULL,
-                 env=child_environment())
+    _write_secret(seat, code + "\n")
+    proc = _start_child(unstick_argv(template, drain, reason, str(seat), prd, command),
+                        directory, key, seat_id=seat_id, adapter=adapter,
+                        subject=f"{drain} ({reason})")
     (directory / f"{key}.pid").write_text(str(proc.pid))
     return proc
 
@@ -830,7 +980,8 @@ def _respond(view: StuckView, directory: Path, row: dict, text: str,
 
 def cycle_stuck(view: StuckView, *, directory: Path,
                 start: Callable[[str, str, str, str], object],
-                log: Callable[[str], None] = print) -> list[str]:
+                log: Callable[[str], None] = print,
+                gate: Callable[[], str] = lambda: "") -> list[str]:
     """One poll for `--on stuck`: at most one unstick child per drain and reason, ever.
 
     Stuck is not waiting: a drain with a CI run in progress, a live child or lease, or an open
@@ -842,7 +993,8 @@ def cycle_stuck(view: StuckView, *, directory: Path,
     child was started and has not registered yet; None means no attempt, including a seat
     that expired never registered, so the watcher mints one and starts a child on it. A
     reason that needs a person act spawns nothing and posts Response Needed naming it.
-    `start(drain, reason, seat_code, prd)` starts the child."""
+    `start(drain, reason, seat_code, prd)` starts the child, and `gate()` (the spend cap,
+    GRPH-2309) is asked before each mint: a non-empty answer mints and starts nothing more."""
     started: list[str] = []
     rows = view.stuck()
     for drain, why in getattr(view, "skipped", None) or ():
@@ -883,6 +1035,9 @@ def cycle_stuck(view: StuckView, *, directory: Path,
             log(f"{tag} skipped: an unstick seat is minted and its child has not registered; "
                 "it counts once it registers, and not at all if it expires unused")
             continue
+        if (stop := gate()):
+            log(f"{tag} waiting: {stop}")
+            break
         (directory / f"{key}.pid").unlink(missing_ok=True)  # a child that never registered
         code = view.mint(drain, reason)
         if code is None:
@@ -1128,7 +1283,8 @@ class Minter:
             if "mint_enrolment" in set(got.get("tools_off_limits") or []):
                 raise ToolFailed("register_agent", "forbidden",
                                  "this key cannot mint_enrolment: a watcher that mints seats "
-                                 "(review-ready, stuck) needs a planner credential")
+                                 "(review-ready, stuck, wait-decision) needs a planner "
+                                 "credential")
             if not got.get("agent_id"):
                 raise ToolFailed("register_agent", "error", "no agent_id returned")
             self.agent_id = str(got["agent_id"])
@@ -1142,6 +1298,19 @@ class Minter:
         if not code:
             raise ToolFailed("mint_enrolment", "error", "no enrolment_code returned")
         return str(code)
+
+    def answer_seat(self, wait: str) -> tuple[str, str]:
+        """`(code, seat_id)` of the seat one answer child runs on (GRPH-2309).
+
+        Its wave carries this watcher's tag, so the attempt posted for it at reap is in the
+        spend cap's window. Review-only: an answer child settles a wait and never takes build
+        work."""
+        got = self.client.call("mint_enrolment", agent_id=self.register(), role="worker",
+                               review_only=True, wave=f"{wave_tag(WAIT_DECISION)}{wait}")
+        code = got.get("enrolment_code")
+        if not code:
+            raise ToolFailed("mint_enrolment", "error", "no enrolment_code returned")
+        return str(code), str(got.get("seat_id") or "")
 
 
 def reviewer_up_args(adapter: str, *, repo: str, server: str, project: str = "",
