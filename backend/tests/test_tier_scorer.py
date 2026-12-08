@@ -106,3 +106,58 @@ def test_scorer_refused_on_other_roles(db, monkeypatch, role):
         platform_svc.set_project_decider_roles(db, "p1", {role: {"credential_id": cred.id}})
     with pytest.raises(ValueError, match="delegation.tier"):
         platform_svc.set_project_roles(db, "p1", {role: {"credential_id": cred.id}})
+
+
+# ---- GRPH-2306: switching a stored scorer on from Settings ---------------------------------
+
+S0 = {"pass": True, "metrics": {"auc": 0.741}, "accept_threshold": 0.66,
+      "reject_threshold": 0.21, "abstain_band": [0.21, 0.66], "cheap_adapter_model": CHEAP}
+
+
+def test_use_scorer_writes_its_s0_numbers_and_creates_the_credential(db):
+    db.get(TierScorer, NAME).s0 = dict(S0)
+    db.commit()
+    project = platform_svc.use_tier_scorer(db, "p1", NAME)
+    spec = project.decider_roles["delegation.tier"]
+    assert spec["head"] == NAME and spec["calibrated_head"] == NAME
+    assert spec["thresholds"] == {"accept": 0.66, "reject": 0.21}
+    assert spec["abstain_band"] == [0.21, 0.66]
+    assert spec["gate_passed"] is True and spec["cheap_model"] == CHEAP
+    cred = db.get(platform_svc.Credential, spec["credential_id"])
+    assert cred.kind == "tier_scorer"
+    resolved = platform_svc.resolve_decider(db, "p1", "delegation.tier")
+    assert resolved.model == NAME and platform_svc.decider_gate_passed(resolved)
+    # a second use reuses the credential rather than adding another
+    again = platform_svc.use_tier_scorer(db, "p1", NAME)
+    assert again.decider_roles["delegation.tier"]["credential_id"] == cred.id
+    # turning it off clears the pointer and leaves other roles alone
+    off = platform_svc.clear_tier_scorer(db, "p1")
+    assert "delegation.tier" not in (off.decider_roles or {})
+
+
+def test_use_scorer_refuses_a_failed_gate(db):
+    db.get(TierScorer, NAME).s0 = dict(S0, **{"pass": False})
+    db.commit()
+    with pytest.raises(ValueError, match="gate"):
+        platform_svc.use_tier_scorer(db, "p1", NAME)
+    assert "delegation.tier" not in (db.get(Project, "p1").decider_roles or {})
+
+
+def test_use_scorer_route(client, auth, db):
+    db.get(TierScorer, NAME).s0 = dict(S0)
+    db.commit()
+    r = client.put("/api/platform/credentials/decider-roles/tier-scorer?project_id=core",
+                   json={"name": NAME}, headers=auth)
+    assert r.status_code == 200, r.text
+    spec = r.json()["decider_roles"]["delegation.tier"]
+    assert spec["thresholds"] == {"accept": 0.66, "reject": 0.21}
+    view = client.get("/api/platform/credentials/decider-roles?project_id=core", headers=auth).json()
+    tier = next(x for x in view["roles"] if x["role"] == "delegation.tier")
+    assert tier["head"] == NAME and tier["gate_passed"] is True
+    assert isinstance(view["tier_cheap_models"], list)
+    r = client.delete("/api/platform/credentials/decider-roles/tier-scorer?project_id=core",
+                      headers=auth)
+    assert r.status_code == 200 and "delegation.tier" not in r.json()["decider_roles"]
+    missing = client.put("/api/platform/credentials/decider-roles/tier-scorer?project_id=core",
+                         json={"name": "nope"}, headers=auth)
+    assert missing.status_code == 404

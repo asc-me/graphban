@@ -900,6 +900,72 @@ def tier_scorers_view(db: Session) -> list[dict]:
     return out
 
 
+TIER_JOB = "delegation.tier"
+
+
+def tier_cheap_models(db: Session, project_id: str) -> list[str]:
+    """The project's tier-map cheap cells as `harness:model` — the set `_decider_tier` checks a
+    scorer's `cheap_model` against. A scorer pinned outside it is inert (GRPH-2306)."""
+    from app.services import delegation as delegation_svc
+
+    try:
+        return sorted(delegation_svc._cheap_models(db, project_id))
+    except Exception:  # noqa: BLE001 — a view must not fail on an unreadable tier map
+        logger.exception("tier map unreadable for %s", project_id)
+        return []
+
+
+def tier_scorer_pointer(row: TierScorer) -> dict:
+    """The `delegation.tier` pointer calibration a stored scorer carries in its `s0` (GRPH-2306):
+    head, thresholds, abstain band, gate and cheap model — nothing typed by a person.
+
+    Refuses a scorer whose gate did not pass, or whose `s0` lacks the numbers."""
+    s0 = row.s0 or {}
+    if not s0.get("pass"):
+        raise ValueError(f"{row.name} did not pass its gate; it cannot be pointed at")
+    accept, reject = s0.get("accept_threshold"), s0.get("reject_threshold")
+    band = s0.get("abstain_band")
+    if accept is None or reject is None or not band or None in band:
+        raise ValueError(f"{row.name} has no stored thresholds or abstain band in s0")
+    return {"head": row.name, "calibrated_head": row.name,
+            "thresholds": {"accept": accept, "reject": reject},
+            "abstain_band": [band[0], band[1]], "gate_passed": True,
+            "cheap_model": row.cheap_model or s0.get("cheap_adapter_model") or ""}
+
+
+def use_tier_scorer(db: Session, project_id: str, name: str) -> Project:
+    """Point the project's `delegation.tier` role at stored scorer `name` (GRPH-2306).
+
+    Reuses the scope's `tier_scorer` credential, creating one if there is none, and writes the
+    pointer from the scorer's `s0`. Other roles' pointers are left as they are."""
+    project = db.get(Project, project_id)
+    if project is None:
+        raise LookupError(project_id)
+    row = db.get(TierScorer, name)
+    if row is None:
+        raise LookupError(name)
+    spec = tier_scorer_pointer(row)
+    scope = scope_for(db, project_id)
+    found = db.scalars(select(Credential).where(Credential.kind == "tier_scorer").order_by(
+        Credential.created_at)).all()
+    cred = next((c for c in found if (c.org_id or "") == scope and usable(c)), None)
+    if cred is None:
+        cred = create_credential(db, scope, kind="tier_scorer", label="Tier scorer", model=name)
+    roles = dict(getattr(project, "decider_roles", None) or {})
+    roles[TIER_JOB] = {"credential_id": cred.id, **spec}
+    return set_project_decider_roles(db, project_id, roles)
+
+
+def clear_tier_scorer(db: Session, project_id: str) -> Project:
+    """Turn the project's `delegation.tier` pointer off (GRPH-2306): its other roles stay."""
+    project = db.get(Project, project_id)
+    if project is None:
+        raise LookupError(project_id)
+    roles = {k: v for k, v in (getattr(project, "decider_roles", None) or {}).items()
+             if k != TIER_JOB}
+    return set_project_decider_roles(db, project_id, roles)
+
+
 # ---- The shared answer store (GRPH-P105 D5) ----------------------------------------------
 
 

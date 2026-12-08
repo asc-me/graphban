@@ -33,7 +33,7 @@ import { useProjectCtx } from "@/features/ProjectContext";
 import { LocalHarnessesPanel } from "@/features/settings/LocalHarnessesPanel";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { keys, useCredentials, useDeciderRoles, useModelLoads, useProjects, useReindexStatus } from "@/lib/queries";
+import { keys, useCredentials, useDeciderRoles, useModelLoads, useProjects, useReindexStatus, useSetTierScorer } from "@/lib/queries";
 import { settingsPath } from "@/lib/routes";
 import type { AiProvider, Credential, Project } from "@/lib/types";
 import { Link } from "react-router-dom";
@@ -515,8 +515,10 @@ function TaskRoles({
  *  (GRPH-P105 S1). A role with no pointer reads "none" — it has no decider. */
 function DeciderPointers({ projectId }: { projectId: string }) {
   const { data } = useDeciderRoles(projectId);
+  const setScorer = useSetTierScorer(projectId);
   const roles = data?.roles ?? [];
   const scorers = data?.scorers ?? {};
+  const tierCheap = data?.tier_cheap_models ?? [];
   if (roles.length === 0) return null;
   return (
     <section className="flex flex-col gap-2" data-testid="decider-pointers">
@@ -529,8 +531,11 @@ function DeciderPointers({ projectId }: { projectId: string }) {
       <ul className="flex flex-col gap-1">
         {roles.map((r) => {
           const none = r.source === "none" || !r.head;
+          const isTier = r.role === "delegation.tier";
+          const pinned = typeof r.calibration?.cheap_model === "string" ? r.calibration.cheap_model : "";
+          const inert = isTier && !none && !!pinned && !tierCheap.includes(pinned);
           return (
-            <li key={r.role} className="flex items-center gap-3" data-testid={`decider-pointer-${r.role}`}>
+            <li key={r.role} className="flex flex-wrap items-center gap-3" data-testid={`decider-pointer-${r.role}`}>
               <span className="w-44 flex-none font-mono text-[12px] text-fg-2">{r.role}</span>
               {none ? (
                 <span className="text-[12px] text-faint">none</span>
@@ -543,6 +548,11 @@ function DeciderPointers({ projectId }: { projectId: string }) {
                   </span>
                 </>
               )}
+              {isTier && r.project && (
+                <TinyButton disabled={setScorer.isPending} onClick={() => setScorer.mutate(null)}>
+                  Turn off
+                </TinyButton>
+              )}
               {(scorers[r.role] ?? []).length > 0 && (
                 <ul className="ml-auto flex flex-col gap-0.5" data-testid={`decider-scorers-${r.role}`}>
                   {(scorers[r.role] ?? []).map((sc) => (
@@ -552,14 +562,32 @@ function DeciderPointers({ projectId }: { projectId: string }) {
                       <span className={cn(chip, sc.gate_passed ? "text-emerald-300" : "text-amber-300")}>
                         {sc.gate_passed ? "gate passed" : "gate not passed"}
                       </span>
+                      {!none && r.head === sc.name ? (
+                        <span className={cn(chip, "text-emerald-300")}>in use</span>
+                      ) : isTier && sc.gate_passed ? (
+                        <TinyButton disabled={setScorer.isPending}
+                                    onClick={() => setScorer.mutate(sc.name)}>
+                          Use this scorer
+                        </TinyButton>
+                      ) : null}
                     </li>
                   ))}
                 </ul>
+              )}
+              {inert && (
+                <p className="basis-full text-small text-amber-300" data-testid="decider-tier-inert">
+                  Inert: this scorer is pinned to {pinned}, but the tier map&apos;s cheap model is{" "}
+                  {tierCheap.length > 0 ? tierCheap.join(", ") : "not set"}. Delegation falls back
+                  to today&apos;s rule until they match.
+                </p>
               )}
             </li>
           );
         })}
       </ul>
+      {setScorer.error && (
+        <p className="text-small text-red-300" role="alert">{(setScorer.error as Error).message}</p>
+      )}
     </section>
   );
 }

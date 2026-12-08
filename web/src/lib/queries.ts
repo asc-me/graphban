@@ -679,6 +679,19 @@ export function useDeciderRoles(projectId: string) {
   });
 }
 
+/** Switch a stored tier scorer on for delegation.tier, or off (`name: null`) — GRPH-2306. */
+export function useSetTierScorer(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (name: string | null) =>
+      name ? api.pointTierScorer(projectId, name) : api.clearTierScorer(projectId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["decider-roles", projectId] });
+      qc.invalidateQueries({ queryKey: ["credentials", projectId] });
+    },
+  });
+}
+
 /** Re-index progress, PER TABLE. Polls only while a run is in flight. */
 export function useReindexStatus(projectId: string) {
   return useQuery({

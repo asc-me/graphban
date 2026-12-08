@@ -47,6 +47,9 @@ const proj = (id: string, over: Partial<Project> = {}): Project => ({
 let projectList: Project[] = [];
 let deciderRoles: DeciderRoleView[] = [];
 let deciderScorers: Record<string, TierScorerView[]> = {};
+let tierCheapModels: string[] = [];
+const pointTierScorer = vi.fn(async (_p: string, _name: string) => ({ project_id: "core", decider_roles: {} }));
+const clearTierScorer = vi.fn(async (_p: string) => ({ project_id: "core", decider_roles: {} }));
 const role = (over: Partial<DeciderRoleView>): DeciderRoleView => ({
   role: "memory.decide", project: null, org: null, platform: null, source: "none",
   credential_id: null, head: "", gate_passed: false, calibration: {}, ...over,
@@ -116,7 +119,10 @@ vi.mock("@/lib/api", () => ({
           base_url: "http://ms-s1-ubt:8090", chat_model: "", embed_model: "", auth: false },
       ],
     })),
-    deciderRoles: vi.fn(async () => ({ project_id: "core", roles: deciderRoles, scorers: deciderScorers })),
+    deciderRoles: vi.fn(async () => ({ project_id: "core", roles: deciderRoles, scorers: deciderScorers,
+                                       tier_cheap_models: tierCheapModels })),
+    pointTierScorer: (p: string, name: string) => pointTierScorer(p, name),
+    clearTierScorer: (p: string) => clearTierScorer(p),
     machineHarnesses: vi.fn(async () => []),
     reindexStatus: vi.fn(async () => ({ running: false, tables: [] })),
     config: vi.fn(async () => ({ hosted_mode: false, signup_mode: "closed" })),
@@ -169,6 +175,7 @@ beforeEach(() => {
   projectList = [proj("core"), proj("web")];
   deciderRoles = [];
   deciderScorers = {};
+  tierCheapModels = [];
   vi.clearAllMocks();
 });
 
@@ -916,5 +923,60 @@ describe("the model-load reading (why OLLAMA_KEEP_ALIVE is not a field here)", (
     expect(bad).toHaveTextContent("gate not passed");
     const mem = screen.getByTestId("decider-pointer-memory.decide");
     expect(within(mem).queryByTestId(/decider-scorer-/)).toBeNull();
+  });
+
+  // ---- GRPH-2306: switching a scorer on and off ---------------------------------------
+  const GOOD = "tier-scorer-20261201-27e85096";
+  const BAD = "tier-scorer-20261101-00ff00ff";
+  const tierScorers = (): Record<string, TierScorerView[]> => ({ "delegation.tier": [
+    { name: GOOD, job: "delegation.tier", auc: 0.741, gate_passed: true,
+      cheap_model: "claude:sonnet", created_at: null },
+    { name: BAD, job: "delegation.tier", auc: 0.61, gate_passed: false,
+      cheap_model: "claude:sonnet", created_at: null },
+  ] });
+  const inUse = (cheap: string) => role({
+    role: "delegation.tier", source: "project", credential_id: "cred_ts", head: GOOD,
+    gate_passed: true, project: { credential_id: "cred_ts", head: GOOD },
+    calibration: { cheap_model: cheap, gate_passed: true, calibrated_head: GOOD },
+  });
+
+  it("offers 'Use this scorer' on a passing scorer only, and sends just its name", async () => {
+    deciderRoles = [role({ role: "delegation.tier" })];
+    deciderScorers = tierScorers();
+    show();
+    const tier = await screen.findByTestId("decider-pointer-delegation.tier");
+    const good = within(tier).getByTestId(`decider-scorer-${GOOD}`);
+    const bad = within(tier).getByTestId(`decider-scorer-${BAD}`);
+    expect(within(bad).queryByRole("button", { name: /use this scorer/i })).toBeNull();
+    expect(within(tier).queryByRole("button", { name: /turn off/i })).toBeNull();
+    await userEvent.click(within(good).getByRole("button", { name: /use this scorer/i }));
+    await waitFor(() => expect(pointTierScorer).toHaveBeenCalledWith("core", GOOD));
+  });
+
+  it("shows the scorer in use and turns it off", async () => {
+    deciderRoles = [inUse("claude:sonnet")];
+    deciderScorers = tierScorers();
+    tierCheapModels = ["claude:sonnet"];
+    show();
+    const tier = await screen.findByTestId("decider-pointer-delegation.tier");
+    const good = within(tier).getByTestId(`decider-scorer-${GOOD}`);
+    expect(good).toHaveTextContent("in use");
+    expect(within(good).queryByRole("button", { name: /use this scorer/i })).toBeNull();
+    expect(within(tier).queryByTestId("decider-tier-inert")).toBeNull();
+    await userEvent.click(within(tier).getByRole("button", { name: /turn off/i }));
+    await waitFor(() => expect(clearTierScorer).toHaveBeenCalledWith("core"));
+    expect(pointTierScorer).not.toHaveBeenCalled();
+  });
+
+  it("says the scorer is inert and names both models when the tier map's cheap model differs", async () => {
+    deciderRoles = [inUse("claude:sonnet")];
+    deciderScorers = tierScorers();
+    tierCheapModels = ["codex:gpt-5-mini"];
+    show();
+    const tier = await screen.findByTestId("decider-pointer-delegation.tier");
+    const inert = within(tier).getByTestId("decider-tier-inert");
+    expect(inert).toHaveTextContent(/inert/i);
+    expect(inert).toHaveTextContent("claude:sonnet");
+    expect(inert).toHaveTextContent("codex:gpt-5-mini");
   });
 });
