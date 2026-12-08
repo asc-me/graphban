@@ -134,6 +134,7 @@ _FILTERS = {
     "collision_clusters",
     "fleet_status", "get_code_map", "graph_query", "search_code", "scan_status",
     "scans_due", "prd_acceptance", "learning_loop", "search_docs", "list_threads",
+    "tier_savings",
 }
 # One subject, named by a required id. A dropped extra cannot widen a page.
 _IDENTITY = {

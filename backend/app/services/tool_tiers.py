@@ -109,6 +109,8 @@ TOOL_TIERS: dict[str, str] = {
         "delegate",
         # GRPH-1856: opening a baseline run mints seats; running a fleet is the tier.
         "bench",
+        # GRPH-P117: what tier routing saved is a planner's figure to quote about its fleet.
+        "tier_savings",
     )},
 
     # ---- misc: rare, and none of it mid-task -----------------------------------------------
