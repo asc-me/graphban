@@ -524,6 +524,7 @@ def derive(db: Session, row: Delegation) -> AttemptTelemetry | None:
     # within it was resolved). Never a null over a value: the merge rule's spirit.
     if getattr(row, "tier_basis", None):
         telemetry.tier_source = row.tier_basis
+        telemetry.tier_head = getattr(row, "tier_head", None)
     telemetry.task_class = task_class(item, db)
     telemetry.size_band = size_band(item)
     telemetry.attempt_no = _attempt_no(db, row)
@@ -1342,6 +1343,24 @@ def savings(db: Session, project_id: str, *, window_days: int | None = None) -> 
                 AttemptTelemetry.item_id.in_(item_ids),
                 AttemptTelemetry.derived_at.is_not(None))).all():
             by_item.setdefault(r.item_id, []).append(r)
+    heads = sorted({r.tier_head or "" for r in firsts})
+    scorers = [_savings_scorer(h, [r for r in firsts if (r.tier_head or "") == h], by_item)
+               for h in heads]
+    return {
+        "project_id": project_id,
+        "window_days": window,
+        "floor": SAVINGS_FLOOR,
+        # One row per scorer head; a refit is a new head, so a window spanning one shows two
+        # rows. There is no pooled total: figures from different scorers are not summed.
+        "per_scorer": True,
+        "scorers": scorers,
+        "estimate": True,
+        "calibration": _savings_calibration(db, project_id),
+    }
+
+
+def _savings_scorer(head: str, firsts: list, by_item: dict[str, list]) -> dict:
+    """One scorer head's figures (head "" = attempts recorded before heads were kept)."""
     groups = {g: _savings_group([r for r in firsts if r.tier_source == g], by_item)
               for g in SAVINGS_GROUPS}
     routed, holdout = groups["decider"], groups["holdout"]
@@ -1359,24 +1378,17 @@ def savings(db: Session, project_id: str, *, window_days: int | None = None) -> 
         return None if a is None or b is None else round(a - b, 1)
 
     return {
-        "project_id": project_id,
-        "window_days": window,
-        "floor": SAVINGS_FLOOR,
+        "head": head or None,
         "below_floor": routed["below_floor"] or holdout["below_floor"],
         "routed": routed,
         "holdout": holdout,
         "frontier_routed": frontier_routed,
         "cheap_failures_avoided": avoided,
         "cheap_sign_offs_forgone": forgone,
-        "estimate": True,
         "saved_per_sign_off": {
             "wall_seconds": _diff("wall_seconds_per_sign_off"),
             "tokens": _diff("tokens_per_sign_off"),
         },
-        # Attempts do not yet record which scorer head routed them, so a window spanning a
-        # refit is one row here, not one per scorer.
-        "per_scorer": False,
-        "calibration": _savings_calibration(db, project_id),
     }
 
 
