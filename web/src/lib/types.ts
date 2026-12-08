@@ -277,6 +277,29 @@ export interface ProjectSetup {
   offline: boolean;
   steps: SetupStep[];
   onboarding: Onboarding | null;
+  /** When the project first met the established thresholds (GRPH-2342); null = never. One way. */
+  established_at?: string | null;
+}
+
+/** One stalled drain: a drain with an open stuck notice (GRPH-2342). */
+export interface StalledDrain {
+  drain: string;
+  reasons: string[];
+  prd_id: string | null;
+  since: string | null;
+}
+
+/** GET /projects/{id}/waiting-on-you (GRPH-2342). Triage and memory come from the counts read. */
+export interface WaitingOnYou {
+  project_id: string;
+  /** Items in review: the Tracker's Review column. */
+  review_unsigned: number;
+  stalled_drains: {
+    /** null while the stuck watcher is not reporting — unknown, never 0. */
+    count: number | null;
+    drains: StalledDrain[] | null;
+    watcher: { reporting: boolean; reported_at: string | null; every: number | null };
+  };
 }
 
 export type SetupConfirm =

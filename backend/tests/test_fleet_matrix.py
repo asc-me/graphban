@@ -2,11 +2,18 @@
 from app.services import fleet_matrix
 
 
-def test_unregistered_harnesses_are_catalogued_but_not_mixable():
+def test_unregistered_harnesses_are_catalogued_but_not_mixable(monkeypatch):
+    rows = (*fleet_matrix.ROWS, {**fleet_matrix.ROWS[0], "harness": "nobody", "status": "unregistered"})
+    monkeypatch.setattr(fleet_matrix, "ROWS", rows)
     names = {row["harness"] for row in fleet_matrix.payload()["rows"]}
-    assert "codex" in names
-    assert "codex" not in fleet_matrix.harnesses()
+    assert "nobody" in names
+    assert "nobody" not in fleet_matrix.harnesses()
     assert "gbagent" in fleet_matrix.harnesses()
+
+
+def test_codex_is_mixable_once_its_adapter_is_registered():
+    """GRPH-2324 registered the codex adapter; its row stopped saying `unregistered`."""
+    assert "codex" in fleet_matrix.harnesses()
 
 
 def test_duplicate_toml_rows_are_one_cell():

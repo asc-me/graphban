@@ -82,6 +82,9 @@ MODEL_INVENTORY_PATH = "/api/fleet/model-inventory"
 #: A `--on stuck` watcher's record per drain and stuck reason (GRPH-2286): the one unstick
 #: seat and the one Response Needed, kept on the server so the watcher keeps no memory.
 UNSTICK_PATH = "/api/fleet/unstick"
+#: A standing watcher's cycle (GRPH-2342): its tag, event and `--every`, posted once per cycle so
+#: Home can say "watcher not reporting" instead of reading a silent watcher as zero stalled drains.
+WATCHER_REPORT_PATH = "/api/fleet/watchers/report"
 TIER_MAP_PATH = "/api/fleet/tier-map"
 WATCHER_ATTEMPTS_PATH = "/api/fleet/watcher-attempts"
 # GRPH-1346: the start-up probe of that route. It must be a body the route VALIDATES, or
@@ -94,7 +97,7 @@ OBSERVATION_PROBE = {"item_id": OBSERVATION_PROBE_ITEM, "kind": "cut_from"}
 BENCH_REQUESTS_PATH = "/api/bench/requests"
 ALLOWED_PATHS: frozenset[str] = frozenset(
     {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, MODEL_INVENTORY_PATH,
-     UNSTICK_PATH, SUITE_ADOPT_PATH,
+     UNSTICK_PATH, WATCHER_REPORT_PATH, SUITE_ADOPT_PATH,
      BENCH_RUNS_PATH, BENCH_RESULTS_PATH, BENCH_SEAT_PATH,
      BENCH_REQUESTS_PATH + "/claim", BENCH_REQUESTS_PATH + "/claim-task"})
 
@@ -578,6 +581,17 @@ class Graphban:
         got = self._post(UNSTICK_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{UNSTICK_PATH}: empty reply")
+        return got
+
+    def post_watcher_report(self, *, watcher: str, event: str, every: int,
+                            timeout: float = 10.0) -> dict:
+        """One watcher cycle (GRPH-2342): tag, event and interval, in the client's project.
+        Raises ObservationRefused when it did not land."""
+        payload = {"watcher": watcher, "event": event, "every": every,
+                   "project_id": self.project_id or None}
+        got = self._post(WATCHER_REPORT_PATH, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{WATCHER_REPORT_PATH}: empty reply")
         return got
 
     def post_model_inventory(self, *, timeout: float = 10.0, **payload: Any) -> dict:

@@ -5570,7 +5570,7 @@
      "lane": "any",
      "local": false,
      "model": "",
-     "status": "unregistered",
+     "status": "unverified",
      "tier": "frontier",
      "vendor": "openai"
     }

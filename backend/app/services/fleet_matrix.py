@@ -148,7 +148,7 @@ ROWS: tuple[dict, ...] = (
         "vendor": "openai",
         "lane": "any",
         "tier": "frontier",
-        "status": "unregistered",
+        "status": "unverified",
         "cost_class": "frontier",
         "local": False,
     },

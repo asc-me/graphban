@@ -1142,7 +1142,9 @@ def _watch(args, api_key: str) -> int:
             view, directory=directory, every=every,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), event=args.on,
             start=start, gate=gate, notify=_refusal_notice(client, args, tag, hook),
-            paused=paused, announce=announce)
+            paused=paused, announce=announce,
+            report=lambda: gate_client.post_watcher_report(watcher=tag, event=args.on,
+                                                           every=every))
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository,
             ObservationRefused) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
