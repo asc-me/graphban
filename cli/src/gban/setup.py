@@ -920,11 +920,13 @@ def _drain_project(name: str, unit: Path) -> str:
                 argv = shlex.split(line.split("exec ", 1)[1])
         elif unit.suffix == ".xml":
             runner = Path.home() / ".config" / "gbfleet" / f"{name}.cmd"
-            for line in runner.read_text(encoding="utf-8").splitlines():
+            for line in runner.read_text(encoding="utf-8", errors="replace").splitlines():
                 if " until " in line and not line.lstrip().lower().startswith("rem"):
                     argv = [part.strip('"') for part in shlex.split(line, posix=False)]
         else:
-            for line in unit.read_text(encoding="utf-8").splitlines():
+            # Lenient, as `_borrowed_credential`: a unit's comment (the borrowed-credential
+            # note carries an em dash) must not hide the ExecStart line on a non-UTF-8 write.
+            for line in unit.read_text(encoding="utf-8", errors="replace").splitlines():
                 if line.startswith("ExecStart="):
                     argv = shlex.split(line[len("ExecStart="):])
     except (OSError, ValueError, IndexError, plistlib.InvalidFileException):

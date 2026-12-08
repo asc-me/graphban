@@ -105,7 +105,7 @@ def _borrower(home: Path, name: str, lender: str, kind: str = "systemd") -> None
     units.mkdir(parents=True, exist_ok=True)
     (units / f"gbfleet-{name}.service").write_text(
         f"# gbfleet-credential: {lender} — borrowed; uninstall never deletes x\n"
-        f"[Service]\nExecStart={_exec(PROJECT)}\n")
+        f"[Service]\nExecStart={_exec(PROJECT)}\n", encoding="utf-8")
 
 
 @pytest.mark.parametrize("kind", ["systemd", "launchd"])
@@ -200,3 +200,15 @@ def test_setup_run_never_writes_or_prints_the_env_key(tmp_path, home, monkeypatc
     for path in tmp_path.rglob("*"):
         if path.is_file() and path.name != f"a.env":
             assert env_key not in path.read_text(errors="replace"), path
+
+
+def test_a_unit_not_written_as_utf8_still_names_its_project(home):
+    """A Windows `write_text` encodes the borrowed-credential note's em dash as cp1252; the
+    unit's project must still be read, or the borrower drops out of the stale list."""
+    _drain(home, "lender", OLD)
+    units = home / ".config" / "systemd" / "user"
+    (units / "gbfleet-borrower.service").write_bytes(
+        (f"# gbfleet-credential: lender — borrowed; uninstall never deletes x\n"
+         f"[Service]\nExecStart={_exec(PROJECT)}\n").encode("cp1252"))
+    lines = setup_mod.stale_drain_lines(NEW, PROJECT)
+    assert {l["detail"].split()[0] for l in lines} == {"lender", "borrower"}
