@@ -172,7 +172,7 @@ for cheap reasoning and pay for expensive: the setting evaporates, the bill does
 
 | vendor | knob | validated? |
 | --- | --- | --- |
-| `claude` | `--fallback-model <a,b>` | no — no listing flag exists to check a name against |
+| `claude` | `--fallback-model <a,b>`; `--effort <low\|medium\|high\|xhigh\|max>` (GRPH-2338) | fallback: no — no listing flag exists to check a name against; effort: **yes**, checked before spawn |
 | `grok` | `--reasoning-effort <effort>` (alias `--effort`) | no — see below |
 | `cursor-agent` | none | n/a; either knob is refused |
 | `gbagent` | `--turns <n>` and `--window <tokens>` | n/a — neither is a name to validate, and neither has a default anywhere |
