@@ -188,8 +188,13 @@ def test_spawn_unstick_puts_the_code_in_a_0600_file_never_argv(tmp_path, monkeyp
 
 # ---- ServiceStuckView: what the server and the box say -----------------------------------------
 
+SERVER = "http://gb.test"
+OURS = ["--server", SERVER, "--project", "agentledger"]
+
+
 class FakeClient:
     project_id = "agentledger"
+    base_url = SERVER + "/"
 
     def __init__(self, items, agents=(), state=None):
         self.items, self.agents = items, list(agents)
@@ -213,11 +218,12 @@ class FakeClient:
         return {}
 
 
-def _view(client, statuses, args):
+def _view(client, statuses, args, *, ours=True):
+    """`ours` puts each drain on the watcher's own server and project, as `install` writes it."""
     return watcher.ServiceStuckView(
         client, minter=SimpleNamespace(register=lambda: "GRPH-A1"),
         names=lambda: list(statuses), status=lambda n: statuses[n],
-        args_of=lambda n, kind: args[n])
+        args_of=lambda n, kind: [*args[n], *(OURS if ours else [])])
 
 
 def _st(**kw):
@@ -269,6 +275,48 @@ def test_view_skips_a_prd_with_nothing_unfinished_and_a_running_drain_is_live():
     rows = _view(client, {"a": _st(), "b": _st(running=True)},
                  {"a": ["--prd", "GRPH-P1"], "b": ["--prd", "GRPH-P2"]}).stuck()
     assert [(r["drain"], r["live"]) for r in rows] == [("b", True)]
+
+
+def test_view_reads_only_loaded_drains_on_its_own_server_and_project(tmp_path):
+    """GRPH-2310: every `gbfleet service` on the box is installed side by side. A drain in
+    another project, on another server, or installed but not loaded (stopped or finished) is
+    not this watcher's: it is skipped, the cycle says why, and nothing is posted for it."""
+    items = [{"id": f"I{i}", "prd_id": f"GRPH-P{i}", "status": "next", "tags": []}
+             for i in range(1, 6)]
+    client = FakeClient(items)
+    real_post = client.post_unstick
+    client.post_unstick = lambda **p: (real_post(**p) or {}) if p["action"] != "mint" \
+        else (client.posts.append(p) or {"enrolment_code": "WORKER-X"})
+    statuses = {
+        "ours": _st(run_reason="stuck", stall="GRPH-1: blocked"),
+        "gbc": _st(run_reason="stuck", stall="GBC-1: blocked"),
+        "other-server": _st(run_reason="stuck"),
+        "stopped": _st(not_loaded=True),
+        "no-project": _st(),
+    }
+    args = {
+        "ours": ["--prd", "GRPH-P1", *OURS],
+        "gbc": ["--prd", "GBC-P24", "--server", SERVER, "--project", "graphban-control"],
+        "other-server": ["--prd", "GRPH-P3", "--server", "http://elsewhere",
+                         "--project", "agentledger"],
+        "stopped": ["--prd", "GRPH-P4", *OURS],
+        "no-project": ["--prd", "GRPH-P5", "--server", SERVER],
+    }
+    view = _view(client, statuses, args, ours=False)
+    logs: list[str] = []
+    started: list[tuple] = []
+    out = watcher.cycle_stuck(view, directory=tmp_path,
+                              start=lambda *a: started.append(a), log=logs.append)
+    assert out == ["ours--stuck"] and [a[0] for a in started] == ["ours"]
+    assert {p["drain"] for p in client.posts} == {"ours"}
+    skipped = dict(view.skipped)
+    assert set(skipped) == {"gbc", "other-server", "stopped", "no-project"}
+    assert "--project graphban-control" in skipped["gbc"]
+    assert "--server http://elsewhere" in skipped["other-server"]
+    assert "not loaded" in skipped["stopped"]
+    assert "--project (none)" in skipped["no-project"]
+    for name, why in skipped.items():
+        assert sum(line == f"watcher: {name} skipped: {why}" for line in logs) == 1
 
 
 # ---- against the server's real reply shapes, through `main` ------------------------------------
@@ -326,7 +374,8 @@ def test_main_on_stuck_mints_through_the_server_and_starts_one_frontier_child(
     monkeypatch.setattr(service_mod, "status",
                         lambda name, kind="": _st(run_reason="stuck", stall="GRPH-1: red CI"))
     monkeypatch.setattr(service_mod, "until_args_of",
-                        lambda name, kind: ["--prd", "GRPH-P7"])
+                        lambda name, kind: ["--prd", "GRPH-P7", "--server",
+                                            "http://graphban.invalid", "--project", "agentledger"])
     monkeypatch.setattr(watcher, "answer_command",
                         lambda adapter, binary=None, event="": ["claude", "--model",
                                                                adapter.partition(":")[2]])

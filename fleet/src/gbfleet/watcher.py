@@ -181,7 +181,8 @@ class ServiceStuckView:
     def __init__(self, client: Graphban, *, minter: "Minter",
                  names: Callable[[], list[str]] | None = None,
                  status: Callable[[str], object] | None = None,
-                 args_of: Callable[[str, str], list[str] | None] | None = None) -> None:
+                 args_of: Callable[[str, str], list[str] | None] | None = None,
+                 server: str | None = None, project: str | None = None) -> None:
         from . import service as service_mod
 
         self.client = client
@@ -189,6 +190,16 @@ class ServiceStuckView:
         self.names = names or service_mod.installed_names
         self.status = status or service_mod.status
         self.args_of = args_of or service_mod.until_args_of
+        # The drains this watcher answers for (GRPH-2310): those on its own server and in its
+        # own project. Every `gbfleet service` on the box is installed side by side, whichever
+        # project it drains, and the watcher's credential reads and mints in its own project.
+        self.server = _norm_server(getattr(client, "base_url", "") if server is None
+                                   else server)
+        self.project = str((getattr(client, "project_id", "") if project is None
+                            else project) or "")
+        #: `(drain, why)` for each installed drain the last `stuck()` passed over, so the
+        #: cycle can say so in one line each.
+        self.skipped: list[tuple[str, str]] = []
 
     # -- reads ---------------------------------------------------------------------------
     def _items(self, prd: str) -> list[dict]:
@@ -214,6 +225,27 @@ class ServiceStuckView:
                     held.add(str(h["id"]))
         return held
 
+    def _not_ours(self, st: object, args: list[str]) -> str:
+        """Why this installed drain is not one this watcher answers for; empty when it is.
+
+        A unit the supervisor holds no job for was stopped or has finished: nothing will
+        start it again, so it is not stuck. A drain on another server or in another project
+        is somebody else's: its PRD read through this credential reads the wrong project,
+        and a seat minted for it would land in this one."""
+        from . import service as service_mod
+
+        if getattr(st, "not_loaded", False):
+            return "installed but not loaded (stopped or finished)"
+        server = _norm_server(service_mod.value_of(args, "--server") or "")
+        if server != self.server:
+            return (f"its --server {server or '(none)'} is not this watcher's "
+                    f"{self.server or '(none)'}")
+        project = service_mod.value_of(args, "--project") or ""
+        if project != self.project:
+            return (f"its --project {project or '(none)'} is not this watcher's "
+                    f"{self.project or '(none)'}")
+        return ""
+
     def _state(self, drain: str, reason: str) -> dict:
         got = self.client.post_unstick(action="state", drain=drain, reason=reason,
                                        project_id=self.client.project_id or None)
@@ -224,6 +256,7 @@ class ServiceStuckView:
 
         rows: list[dict] = []
         held: set[str] | None = None
+        self.skipped = []
         for name in self.names():
             st = self.status(name)
             if not getattr(st, "installed", False):
@@ -231,6 +264,10 @@ class ServiceStuckView:
             args = self.args_of(name, getattr(st, "kind", "")) or []
             if service_mod.value_of(args, "--on") is not None:
                 continue  # a watcher, not a drain
+            why = self._not_ours(st, args)
+            if why:
+                self.skipped.append((name, why))
+                continue
             prd = service_mod.value_of(args, "--prd") or ""
             if getattr(st, "run_reason", None) == "stuck":
                 rows.append({"drain": name, "reason": REASON_STUCK, "prd": prd,
@@ -291,6 +328,10 @@ class ServiceStuckView:
         return str(code)
 
 
+def _norm_server(url: object) -> str:
+    return str(url or "").strip().rstrip("/")
+
+
 def _not_build(row: dict) -> bool:
     tags = {str(t).lower() for t in row.get("tags") or []}
     return bool(tags & NOT_BUILD_TAGS) or any(t.startswith("wait:") for t in tags)
@@ -336,6 +377,17 @@ def ci_in_progress(row: dict) -> bool:
 #: The one way a drain is started; a seam for tests, which must not patch `subprocess` itself
 #: (the liveness check shells out to `ps`).
 Popen = subprocess.Popen
+
+
+def child_environment() -> dict[str, str]:
+    """The environment every process the watcher starts runs under: this one's, minus the
+    service's own variables. A drain that inherited the watcher's `GBFLEET_SERVICE_NAME`
+    would take itself for the watcher's service and could boot it out of launchd."""
+    import os
+
+    from .spawn import SERVICE_ONLY_ENV
+
+    return {k: v for k, v in os.environ.items() if k not in SERVICE_ONLY_ENV}
 
 
 def state_dir(name: str) -> Path:
@@ -433,7 +485,8 @@ def spawn_drain(argv: list[str], directory: Path, prd: str,
     directory.mkdir(parents=True, exist_ok=True)
     cmd = [sys.argv[0] if Path(sys.argv[0]).name.startswith("gbfleet") else "gbfleet",
            "until", *child_argv(argv, prd, event, merge)]
-    proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL)
+    proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
+                 env=child_environment())
     (directory / f"{prd}.pid").write_text(str(proc.pid))
     return proc
 
@@ -477,7 +530,7 @@ def spawn_answer(template: list[str], directory: Path, wait: str,
                  command: list[str] | None = None) -> subprocess.Popen:
     directory.mkdir(parents=True, exist_ok=True)
     proc = Popen(answer_argv(template, wait, command), start_new_session=True,
-                 stdin=subprocess.DEVNULL)
+                 stdin=subprocess.DEVNULL, env=child_environment())
     (directory / f"{wait}.pid").write_text(str(proc.pid))
     return proc
 
@@ -709,7 +762,8 @@ def spawn_unstick(template: list[str], directory: Path, drain: str, reason: str,
     with os.fdopen(fd, "w") as fh:
         fh.write(code + "\n")
     proc = Popen(unstick_argv(template, drain, reason, str(seat), prd, command),
-                 start_new_session=True, stdin=subprocess.DEVNULL)
+                 start_new_session=True, stdin=subprocess.DEVNULL,
+                 env=child_environment())
     (directory / f"{key}.pid").write_text(str(proc.pid))
     return proc
 
@@ -783,6 +837,8 @@ def cycle_stuck(view: StuckView, *, directory: Path,
     `start(drain, reason, seat_code, prd)` starts the child."""
     started: list[str] = []
     rows = view.stuck()
+    for drain, why in getattr(view, "skipped", None) or ():
+        log(f"watcher: {drain} skipped: {why}")
     _sweep_stuck(view, directory, {stuck_key(r["drain"], r["reason"]) for r in rows}, log)
     for row in rows:
         drain, reason = row["drain"], row["reason"]
@@ -1149,7 +1205,8 @@ def spawn_reviewer(args_: list[str], directory: Path, item: str, code: str) -> s
     cmd = [sys.argv[0] if Path(sys.argv[0]).name.startswith("gbfleet") else "gbfleet",
            "up", *args_, "--seats-file", str(seats), "--wave", f"review-{item}",
            "--max-workers", "1"]
-    proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL)
+    proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
+                 env=child_environment())
     (directory / f"review-{item}.pid").write_text(str(proc.pid))
     return proc
 

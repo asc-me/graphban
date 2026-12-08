@@ -33,7 +33,11 @@ from . import adapters as adapters_mod
 
 STATUSES = ("verified", "unverified", "failed", "unregistered")
 LANES = ("frontend", "backend", "mixed", "any")
-TIERS = ("cheap", "frontier")
+#: Ordered: `cheap < frontier < s` (GRPH-P118). `s` sits above frontier: Fable, Sol, high effort.
+TIERS = ("cheap", "frontier", "s")
+#: GRPH-P118: what a drain says, once, when work asked for `s` and this machine has no S cell.
+S_FALLBACK_NOTICE = ("no S cell on this machine (no --tier s=<adapter:model[@effort]> and no "
+                     "tier-s matrix row): S delegations run as frontier")
 AXES = ("cost", "quality", "latency", "locality")
 COST_AXIS = {"local": 1.0, "cheap": 0.6, "frontier": 0.2}
 #: D7: finished attempts before a measured axis is allowed to score.
@@ -1227,6 +1231,9 @@ def doctor_lines(matrix: Matrix, installed: Callable[[Row], tuple[bool, str]],
         else:
             out.append((f"matrix {r.key}", "PASS", detail))
     for tier in TIERS:
+        if tier == "s" and not has_tier(matrix, "s"):
+            out.append(("resolve s", "PASS", S_FALLBACK_NOTICE))
+            continue
         res = matrix.resolve(tier=tier, profile=profile, policy=policy,
                              installed=installed, measured=measured,
                              cap_measured=cap_measured)
@@ -1238,3 +1245,26 @@ def doctor_lines(matrix: Matrix, installed: Callable[[Row], tuple[bool, str]],
                         f"{w['harness']}:{w['model']} ({w['status']}, score {w['score']}) · profile "
                         f"{res.profile.user if res.profile else 'none'} · dropped {sum(len(v) for v in res.dropped.values())}"))
     return out
+
+
+def has_tier(matrix, tier: str) -> bool:
+    """Whether the matrix names any row for `tier`."""
+    return any(getattr(r, "tier", None) == tier for r in (getattr(matrix, "rows", ()) or ()))
+
+
+def launch_tier(want: str, tiers=None, matrix=None) -> tuple[str, str | None]:
+    """The tier a child for a `want` delegation runs at on this machine, and a notice when
+    that differs (GRPH-P118).
+
+    `s` runs at `s` when the operator mapped it (`--tier s=...`) or the matrix names an S row.
+    Otherwise it runs as `frontier` and the notice says so — the delegation still records `s`
+    as asked, so the ledger shows what was wanted beside the model that ran. Every other tier
+    is returned unchanged with no notice.
+    """
+    if want != "s":
+        return want, None
+    if tiers is not None and "s" in getattr(tiers, "lanes", {}):
+        return want, None
+    if matrix is not None and has_tier(matrix, "s"):
+        return want, None
+    return "frontier", S_FALLBACK_NOTICE

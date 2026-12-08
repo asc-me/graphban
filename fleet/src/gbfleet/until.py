@@ -1169,6 +1169,8 @@ def _loop(
     # Not `delegated`: marking them delegated hides them until the process
     # restarts, and the restart is what the open row then refuses.
     cooled: set[str] = set()
+    # GRPH-P118: an `s` delegation on a machine with no S cell runs as frontier, said once.
+    s_fallback_said = False
     fail_rounds = 0
     # GRPH-1315: which child each delegated item was handed to. `delegated` stops THIS loop
     # offering an item while a child has it; once that child exits the server's state is the
@@ -1732,6 +1734,12 @@ def _loop(
                 # The server accepted this item. Its pin, if any, is over.
                 prefix = f"{seed}: "
                 wave.pin_waits = [w for w in wave.pin_waits if not w.startswith(prefix)]
+                # GRPH-P118. The delegation records `s` as asked; the child runs at the tier
+                # this machine can staff. No S cell: frontier, and the drain says so once.
+                want, s_notice = matrix_mod.launch_tier(want, tiers, matrix)
+                if s_notice and not s_fallback_said:
+                    s_fallback_said = True
+                    observe.emit("s_tier_fallback", item=seed, detail=s_notice)
             if (seed is None and (cooled or flags.get("refused"))
                     and not flags.get("pinned_until")
                     and any(not review_held(r) for r in rows)

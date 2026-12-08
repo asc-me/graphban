@@ -18,7 +18,10 @@ one parent harness. Claude Code reads `~/.claude.json`'s per-project `mcpServers
 preference to a repository's `.mcp.json`. Grok reads `~/.grok/config.toml`'s `mcp_servers`
 (TOML, snake_case — `mcpServers` parses and loads nothing, GRPH-575). Writing only Claude's
 file while a Grok session holds a different key reports success and leaves `delegate`
-unadvertised, which the agent reads as the tool not existing (GRPH-825). So setup writes
+unadvertised, which the agent reads as the tool not existing (GRPH-825). Codex reads
+`$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), also `mcp_servers`, but an HTTP
+server's headers are an `http_headers` inline table there, not Grok's `headers` subtable
+(GRPH-2323). So setup writes
 every file that would actually be read, and verifies a key from those files — not only the
 Claude one.
 
@@ -91,6 +94,29 @@ def grok_home() -> Path:
     Grok itself has no such env; the default path is what it actually reads.
     """
     return Path(os.environ.get("GROK_CONFIG_PATH") or (Path.home() / ".grok" / "config.toml"))
+
+
+def codex_home() -> Path:
+    """Codex's user MCP file. `CODEX_HOME` is Codex's own override, so it is also the seam."""
+    root = os.environ.get("CODEX_HOME")
+    return (Path(root) if root else Path.home() / ".codex") / "config.toml"
+
+
+def codex_installed() -> bool:
+    """The same test `machine._harnesses` uses to say Codex is on this machine."""
+    return shutil.which("codex") is not None
+
+
+def codex_dest_path() -> Path | None:
+    """Codex's user file when Codex is installed and that file already exists, else None.
+
+    Not created: a machine that has never run Codex is not given a harness (GRPH-2323), the
+    same rule as Grok's file.
+    """
+    if not codex_installed():
+        return None
+    path = codex_home()
+    return path if path.exists() else None
 
 
 def grok_workspace(repo: Path, grok_config: Path | None = None) -> Path:
@@ -183,7 +209,8 @@ def target(repo: Path, scope: str, home: Path | None = None) -> tuple[str, Path,
     return "user", user, ""
 
 
-def destinations(repo: Path, scope: str, home: Path, grok: Path) -> tuple[list[Dest], list[dict]]:
+def destinations(repo: Path, scope: str, home: Path, grok: Path,
+                 codex: Path | None = None) -> tuple[list[Dest], list[dict]]:
     """Every parent-harness file that would actually be read, plus findings about the ones
     that will not.
 
@@ -191,7 +218,12 @@ def destinations(repo: Path, scope: str, home: Path, grok: Path) -> tuple[list[D
     user file is a destination only when it already exists: creating `~/.grok/config.toml` for
     a machine that has never run Grok would be inventing a harness. `--scope project` also
     writes `repo/.grok/config.toml` unless git tracks it, the same refusal as `.mcp.json`.
+
+    Codex's user file (`codex`, default `codex_dest_path()`) follows Grok's rule: written only
+    when Codex is installed and the file already exists, and never under `--scope project`.
     """
+    if codex is None:
+        codex = codex_dest_path()
     lines: list[dict] = []
     dests: list[Dest] = []
 
@@ -207,12 +239,14 @@ def destinations(repo: Path, scope: str, home: Path, grok: Path) -> tuple[list[D
 
     if grok.exists() and scope != "project":
         dests.append(Dest("grok", "user", grok, "toml"))
+    if codex is not None and codex.exists() and scope != "project":
+        dests.append(Dest("codex", "user", codex, "toml"))
 
     if scope == "project":
         # GRPH-1661. `--scope project` writes beside the repo and nothing else. Grok's user
         # file has ONE `mcp_servers` table for every repository, so writing it here repointed
         # the operator's main repo at this one — and `--auto` did it once per sibling.
-        untouched = [str(p) for p in (home, grok) if p.exists()
+        untouched = [str(p) for p in (home, grok, codex) if p is not None and p.exists()
                      and not any(d.path == p for d in dests)]
         if untouched:
             lines.append(_line("config", PASS, "user config",
@@ -337,7 +371,35 @@ def _render_grok_server(name: str, spec: dict) -> str:
     return "\n".join(lines)
 
 
-def write_grok_toml(path: Path, servers: dict) -> None:
+def _render_codex_server(name: str, spec: dict) -> str:
+    """Codex 0.174's shape: an HTTP server's headers are `http_headers`, an inline table.
+
+    `codex mcp add --bearer-token-env-var` would keep the key out of the file, but Claude and
+    Grok carry it in the file, and so does this — measured to load with `codex mcp list`.
+    """
+    table = f"mcp_servers.{name}"
+    lines = [f"[{table}]"]
+    if spec.get("url"):
+        lines.append(f"url = {_toml_string(str(spec['url']))}")
+        headers = spec.get("headers") or {}
+        if headers:
+            inner = ", ".join(f"{_toml_string(str(h))} = {_toml_string(str(v))}"
+                              for h, v in headers.items())
+            lines.append(f"http_headers = {{ {inner} }}")
+        return "\n".join(lines)
+    if spec.get("command"):
+        lines.append(f"command = {_toml_string(str(spec['command']))}")
+    args = spec.get("args") or []
+    if args:
+        lines.append("args = [" + ", ".join(_toml_string(str(a)) for a in args) + "]")
+    env = spec.get("env") or {}
+    if env:
+        inner = ", ".join(f"{k} = {_toml_string(str(v))}" for k, v in env.items())
+        lines.append(f"env = {{ {inner} }}")
+    return "\n".join(lines)
+
+
+def write_grok_toml(path: Path, servers: dict, render=_render_grok_server) -> None:
     """Merge our two servers into Grok's user/project config without rewriting the rest.
 
     The file holds UI, hooks, sandbox, and other people's servers. `json.dumps` of a parsed
@@ -349,7 +411,7 @@ def write_grok_toml(path: Path, servers: dict) -> None:
     except OSError:
         text = ""
     text = _drop_grok_servers(text, set(servers)).rstrip()
-    blocks = [_render_grok_server(name, spec) for name, spec in servers.items()]
+    blocks = [render(name, spec) for name, spec in servers.items()]
     body = ("\n\n".join(blocks) + "\n") if not text else (text + "\n\n" + "\n\n".join(blocks) + "\n")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(body, encoding="utf-8")
@@ -413,6 +475,9 @@ def backup(path: Path, now: float | None = None) -> Path:
 
 
 def write_dest(dest: Dest, repo: Path, servers: dict) -> None:
+    if dest.harness == "codex":
+        write_grok_toml(dest.path, servers, render=_render_codex_server)
+        return
     if dest.dialect == "toml":
         write_grok_toml(dest.path, servers)
         return
@@ -427,7 +492,10 @@ def _key_from_servers(servers: dict) -> str:
     reads; a lookup that only knows the ledger header would miss a dest that has the
     supervisor entry and not the ledger one.
     """
-    header = str(((servers.get(LEDGER_SERVER) or {}).get("headers") or {}).get("X-API-Key") or "")
+    ledger = servers.get(LEDGER_SERVER) or {}
+    # `http_headers` is Codex's spelling of the same table (GRPH-2323).
+    headers = ledger.get("headers") or ledger.get("http_headers") or {}
+    header = str(headers.get("X-API-Key") or "") if isinstance(headers, dict) else ""
     if header:
         return header
     env = (servers.get(FLEET_SERVER) or {}).get("env") or {}

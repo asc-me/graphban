@@ -282,9 +282,9 @@ def build_parser() -> argparse.ArgumentParser:
     stdio.add_argument("--registration-window", type=float, default=_env_window(),
         help="seconds a child gets to register before it is killed as never_registered (default: the adapter's own window, 240s for claude, else 90s; env GBFLEET_REGISTRATION_WINDOW)")
     stdio.add_argument(
-        "--tier", action="append", default=[], metavar="NAME=ADAPTER[:MODEL]",
-        help="what a tier means on this machine, e.g. cheap=gbagent:qwen3.6:35b-a3b-coding-mtp-det "
-             "or frontier=claude:opus; repeatable. spawn(tier=...) resolves through it (PRD-36). "
+        "--tier", action="append", default=[], metavar="NAME=ADAPTER[:MODEL[@EFFORT]]",
+        help="what a tier means on this machine, e.g. cheap=gbagent:qwen3.6:35b-a3b-coding-mtp-det, "
+             "frontier=claude:opus or s=claude:fable@high (tiers: cheap < frontier < s); repeatable. spawn(tier=...) resolves through it (PRD-36). "
              "Fixed for the life of the process",
     )
 
@@ -392,7 +392,7 @@ def build_parser() -> argparse.ArgumentParser:
                             help="Graphban base URL (default: --like's, then `gban login`'s)")
     drn_create.add_argument("--project", default="", help="`until --project`")
     drn_create.add_argument("--adapter", default="", help="`until --adapter`")
-    drn_create.add_argument("--tier", action="append", default=[], metavar="NAME=ADAPTER[:MODEL]",
+    drn_create.add_argument("--tier", action="append", default=[], metavar="NAME=ADAPTER[:MODEL[@EFFORT]]",
                             help="`until --tier`; repeatable, replaces every copied --tier")
     drn_create.add_argument("--max-workers", type=int, default=None)
     drn_create.add_argument("--allow", action="append", default=[], metavar="NAME",
@@ -464,9 +464,11 @@ def build_parser() -> argparse.ArgumentParser:
              "the brief's suggestion. Observational: the child declares what it actually is",
     )
     until.add_argument(
-        "--tier", action="append", default=[], metavar="NAME=ADAPTER[:MODEL]",
-        help="what a tier means on this machine (PRD-36 D6), repeatable. When the requested "
-             "tier is mapped here its adapter runs the child; otherwise --adapter does",
+        "--tier", action="append", default=[], metavar="NAME=ADAPTER[:MODEL[@EFFORT]]",
+        help="what a tier means on this machine (PRD-36 D6), repeatable; cheap, frontier or s "
+             "(e.g. s=claude:fable@high). When the requested tier is mapped here its adapter "
+             "runs the child; otherwise --adapter does. An s delegation with no S cell here "
+             "(no --tier s=..., no tier-s matrix row) runs as frontier and the drain says so once",
     )
     until.add_argument(
         "--prd", default="",

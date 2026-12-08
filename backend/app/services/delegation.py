@@ -51,7 +51,19 @@ from app.services.harness import WINDOW_DAYS
 logger = logging.getLogger(__name__)
 
 LANES = ("frontend", "backend", "mixed")
-TIERS = ("cheap", "frontier")
+#: Ordered: `cheap < frontier < s` (GRPH-P118). `s` is above frontier — Fable, Sol, high effort.
+TIERS = ("cheap", "frontier", "s")
+#: What sent a delegation to `s` (GRPH-P118): a frontier attempt that failed, or a planner who
+#: asked for it. Never `decider` or `holdout` — the scorer does not choose S, so the savings
+#: report (GRPH-P117), which counts those two, never counts an S attempt.
+S_BASES = ("escalation", "planner")
+#: The tag a planner puts on an item it knows is S-class work (GRPH-P118): its first
+#: delegation suggests `s` with basis `planner`, and the tier scorer is not asked.
+S_TAG = "tier:s"
+#: An attempt at one of these tiers that bounced, blocked or lost its lease escalates to `s`.
+#: `s` itself is here: a failed S attempt is retried on S with no cap (owner decision).
+ESCALATES_TO_S = ("frontier", "s")
+FAILED_OUTCOMES = ("bounced", "blocked", "released")
 STATES = ("open", "claimed", "finished", "expired", "closed")
 BASES = ("none", "bounced", "blocked", "released", "previous")
 CLOSE_REASONS = ("withdrawn", "superseded")
@@ -296,13 +308,40 @@ def _first_delegation_tier_basis(db: Session, item: Item,
     a held-out one or one chosen by today's rule. A delegator who overrode the suggestion
     chose the tier themselves, so the decider did not route it. The answer store makes this a
     lookup, not a second decide, when the brief already asked. `head` is the scorer head that
-    routed it (GRPH-2315); (None, None) when the decider did not route it."""
+    routed it (GRPH-2315); (None, None) when the decider did not route it.
+
+    An `s` delegation always records a basis, `escalation` or `planner` (GRPH-P118), and
+    never `decider` or `holdout`: the scorer does not choose S."""
+    if tier == "s":
+        return _s_tier_basis(db, item), None
     if db.scalar(select(Delegation.id).where(Delegation.item_id == item.id).limit(1)):
         return None, None
     suggested = tier_for(None, _fleet().bounce_needs_tier(item), db=db, item=item)
     if suggested.get("basis") in ("decider", "holdout") and suggested.get("value") == tier:
         return suggested["basis"], (suggested.get("head") or None)
     return None, None
+
+
+def _s_tier_basis(db: Session, item: Item) -> str:
+    """`escalation` when the item's latest FINISHED attempt was a frontier or S one that
+    bounced, blocked or lost its lease; else `planner` — whoever asked for S without that history
+    chose it (GRPH-P118). Rows with no outcome (withdrawn, superseded, expired, open) taught
+    nothing, so a re-delegation after a withdraw still reads the failure behind it."""
+    last = db.scalars(select(Delegation).where(Delegation.item_id == item.id,
+                                               Delegation.outcome.is_not(None))
+                      .order_by(Delegation.created_at.desc(), Delegation.id.desc())
+                      .limit(1)).first()
+    if (last is not None and last.requested_tier in ESCALATES_TO_S
+            and last.outcome in FAILED_OUTCOMES):
+        return "escalation"
+    return "planner"
+
+
+def marked_s(item: Item | None) -> bool:
+    """Whether a planner marked this item S-class with the `tier:s` tag (GRPH-P118)."""
+    if item is None:
+        return False
+    return any(isinstance(t, str) and t.strip().lower() == S_TAG for t in (item.tags or []))
 
 
 def tier_for(previous: Delegation | None, needs: str | None = None, *,
@@ -315,16 +354,24 @@ def tier_for(previous: Delegation | None, needs: str | None = None, *,
     time, because nothing was learned from it.
 
     `needs` is the tier the last bounce NAMED (GRPH-933). It outranks every inference, and its
-    basis is `needs_tier` so a harness can tell a reviewer's statement from a suggestion."""
+    basis is `needs_tier` so a harness can tell a reviewer's statement from a suggestion.
+
+    GRPH-P118: a failed `frontier` or `s` attempt suggests `s` with basis `escalation` (a failed
+    cheap one still suggests `frontier`), and S retries have no cap. An item a planner tagged
+    `tier:s` starts at `s` with basis `planner`, and the decider is never asked for it."""
     if needs:
         return {"value": needs, "basis": "needs_tier"}
     if previous is None:
+        if marked_s(item):
+            return {"value": "s", "basis": "planner"}
         if db is not None and item is not None:
             suggested = _decider_tier(db, item)
             if suggested is not None:
                 return suggested
         return {"value": "cheap", "basis": "none"}
-    if previous.outcome in ("bounced", "blocked", "released"):
+    if previous.outcome in FAILED_OUTCOMES:
+        if previous.requested_tier in ESCALATES_TO_S:
+            return {"value": "s", "basis": "escalation"}
         return {"value": "frontier", "basis": previous.outcome}
     return {"value": previous.requested_tier, "basis": "previous"}
 
