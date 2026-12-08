@@ -170,3 +170,54 @@ def test_a_child_exiting_with_an_error_record_reports_said_as_the_error(
     rows = [r for r in caplog.records if r.message == "child_exit_unregistered"]
     assert rows[0].gbfleet["said"] == said
     assert exc.value.said == said
+
+
+def _stream_json(n: int) -> str:
+    """A qwen/agy-style stream-json stdout: n one-line events and no result record."""
+    return "\n".join(
+        json.dumps({"type": "assistant", "message": {"content": [{"text": f"step {i}"}]}})
+        for i in range(n)
+    )
+
+
+def test_a_long_stream_with_no_result_record_is_read_in_linear_time():
+    """Bounce on 16943b2e: the span search tried every (first, last) pair, so 2,000 lines
+    of stream JSON took 13.7s and 10k would block the spawn loop for about half an hour."""
+    import time
+
+    from gbfleet.spawn import last_output_line, unregistered_exit_reason
+
+    stdout = _stream_json(5000)
+    started = time.monotonic()
+    assert adapters.result_record_span(stdout) is None
+    last_output_line(stdout, "")
+    unregistered_exit_reason(stdout, "")
+    assert time.monotonic() - started < 2.0
+
+
+def test_many_pretty_printed_objects_before_the_record_stay_linear():
+    import time
+
+    noise = "\n".join(json.dumps({"type": "event", "n": i}, indent=2) for i in range(3000))
+    stdout = noise + "\n" + GROK
+    started = time.monotonic()
+    found = adapters.result_record_span(stdout)
+    assert time.monotonic() - started < 2.0
+    assert found is not None and found[0]["type"] == "result"
+    lines = stdout.splitlines()
+    assert lines[found[1]] == "{" and lines[found[2]] == "}"
+    assert found[2] == len(lines) - 1
+
+
+def test_the_last_one_line_record_wins_and_its_span_is_one_line():
+    first = json.dumps({"type": "result", "result": "old"})
+    last = json.dumps({"type": "result", "result": "new"})
+    stdout = "\n".join([first, "noise", last, "after"])
+    record, a, b = adapters.result_record_span(stdout)
+    assert record["result"] == "new" and (a, b) == (2, 2)
+
+
+def test_the_vendor_prefix_alone_is_not_an_alias_of_a_claude_model():
+    impl = adapters.ADAPTERS["claude"]
+    assert not impl.same_model("claude", "claude-opus-5-5")
+    assert impl.same_model("opus", "claude-opus-5-5")

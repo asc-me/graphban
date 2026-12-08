@@ -449,28 +449,54 @@ def result_record(stdout: str) -> dict | None:
 def result_record_span(stdout: str) -> tuple[dict, int, int] | None:
     """`(record, first, last)`: the result record and the stdout line range it spans.
 
-    Tried as the whole stream, then as every block that opens with `{` at the start of a
-    line and runs to a later line — the LAST complete record wins, since that is the one
-    printed at exit. `first`/`last` index `stdout.splitlines()`, inclusive, so a caller can
-    read the lines printed beside the record (GRPH-2308: the never-registered diagnostics).
+    Scanned from the end, since the record that counts is the one printed at exit. Two
+    layouts are recognised, and only those two: a record on ONE line (claude) and a record
+    pretty-printed from a line that is exactly `{` (grok), whose object is decoded forward
+    with `raw_decode` from that line. `first`/`last` index `stdout.splitlines()`,
+    inclusive, so a caller can read the lines printed beside the record (the
+    never-registered diagnostics).
+
+    LINEAR in the stream, and that is a requirement, not a nicety: `spawn.readable_stdout`
+    calls this on EVERY adapter's stdout when a child exits unregistered, and a stream-json
+    vendor (qwen-code, agy, gbagent) prints thousands of `{...}` lines with no result
+    record among them. Each line is parsed once on its own; a multi-line decode starts only
+    at a bare `{` line, which nested pretty-printed objects never are (they are indented).
     """
     import json as _json
 
-    lines = (stdout or "").splitlines()
-    if not "".join(lines).strip():
+    text = stdout or ""
+    lines = text.splitlines()
+    if not text.strip():
         return None
+    decoder = _json.JSONDecoder()
+    offsets: list[int] | None = None
     for first in reversed(range(len(lines))):
-        if not lines[first].startswith("{"):
+        line = lines[first]
+        if not line.startswith("{"):
             continue
-        for last in reversed(range(first, len(lines))):
-            if not lines[last].rstrip().endswith("}"):
-                continue
+        if line.rstrip() == "{":
+            if offsets is None:
+                offsets, pos = [], 0
+                body = "\n".join(lines)
+                for each in lines:
+                    offsets.append(pos)
+                    pos += len(each) + 1
             try:
-                record = _json.loads("\n".join(lines[first:last + 1]))
+                record, end = decoder.raw_decode(body, offsets[first])
             except ValueError:
                 continue
+            last = body.count("\n", offsets[first], end)
             if isinstance(record, dict) and record.get("type") == "result":
-                return record, first, last
+                return record, first, first + last
+            continue
+        if not line.rstrip().endswith("}"):
+            continue
+        try:
+            record = _json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("type") == "result":
+            return record, first, first
     return None
 
 

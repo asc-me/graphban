@@ -101,7 +101,10 @@ class ClaudeCode(Adapter):
         if not asked or not answered or asked == answered:
             return asked == answered
         bare = answered.split("[", 1)[0]
-        return asked.split("[", 1)[0] == bare or asked in bare.split("-")
+        # `claude` is the vendor prefix every wire name carries, not an alias of any one
+        # model, so it never satisfies `claude-opus-5-5` by itself.
+        return asked.split("[", 1)[0] == bare or (
+            asked != "claude" and asked in bare.split("-"))
 
     def seat_path(self, worktree: Path) -> Path:
         # Not under the worktree: nothing forces it here, and a credential that never
