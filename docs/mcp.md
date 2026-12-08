@@ -48,11 +48,30 @@ config lives:
 | --- | --- | --- |
 | Claude Code | `claude mcp add` (CLI) | `--transport http … --header "X-API-Key: …"` |
 | Cursor | `~/.cursor/mcp.json` | `mcpServers.<name>.{url, headers}` — full guide: [cursor.md](cursor.md) |
-| Codex | `~/.codex/config.toml` | `[mcp_servers.<name>]` with `url` + `http_headers` |
+| Codex | `codex mcp add` (CLI) or `~/.codex/config.toml` | `--url … --bearer-token-env-var <VAR>`, or `[mcp_servers.<name>]` with `url` + `http_headers` |
 | opencode | `opencode.json` | `mcp.<name>.{type: "remote", url, headers}` |
 | Hermes | `~/.hermes/config.yaml` | `mcp_servers.<name>.{url, headers}` |
 | OpenClaw | `~/.openclaw/openclaw.json` | `mcp.servers.<name>.{url, transport, headers}` |
 | Grok Build | `grok mcp add --transport http …` (`~/.grok/config.toml`) | streamable-HTTP, direct — see [grok-build.md](grok-build.md) |
+
+**Codex** — `codex mcp add` declares remote servers as well as stdio ones (Codex CLI
+0.174.0: `codex mcp add NAME (--url URL | -- COMMAND...)`). The command stores the *name* of
+an environment variable, which Codex sends as `Authorization: Bearer` — so that variable must
+hold the Graphban API key in every environment Codex starts from:
+
+```sh
+export GRAPHBAN_API_KEY="gb_sk_…"   # in your shell profile, not just this terminal
+codex mcp add graphban --url https://<your-host>/api/mcp --bearer-token-env-var GRAPHBAN_API_KEY
+```
+
+This writes `bearer_token_env_var = "GRAPHBAN_API_KEY"` under `[mcp_servers.graphban]`. The
+config-file form with the key inline in an `http_headers` stanza works too:
+
+```toml
+[mcp_servers.graphban]
+url = "https://<your-host>/api/mcp"
+http_headers = { "X-API-Key" = "gb_sk_…" }
+```
 
 **Hermes** — add under `mcp_servers` in `~/.hermes/config.yaml`, then run `/reload-mcp`:
 

@@ -35,6 +35,9 @@ type Client = {
   noCommand?: string;
 };
 
+/** The variable `codex mcp add --bearer-token-env-var` names. Codex stores the name, never the key. */
+const CODEX_KEY_VAR = "GRAPHBAN_API_KEY";
+
 const OPENCLAW_JSON = (u: string, k: string) =>
   JSON.stringify({ url: u, transport: "streamable-http", headers: { "X-API-Key": k } });
 
@@ -46,10 +49,13 @@ const OPENCLAW_JSON = (u: string, k: string) =>
 // rather than into a flag that may not exist.
 // Command availability is NOT uniform,
 // and having a `mcp add` is not the same as being able to declare THIS server with it: Cursor
-// ships no MCP CLI at all; opencode's `mcp` subcommands cover auth/list/logout; `codex mcp add`
-// takes stdio servers exclusively; `hermes mcp add` installs catalog entries. None of the four
-// can add a remote server with a header from a terminal, so for them the config file is the
-// whole story — and each says so, since a missing Command tab otherwise reads as our omission.
+// ships no MCP CLI at all; opencode's `mcp` subcommands cover auth/list/logout; `hermes mcp add`
+// installs catalog entries. None of the three can add a remote server with a header from a
+// terminal, so for them the config file is the whole story — and each says so, since a missing
+// Command tab otherwise reads as our omission. Codex is NOT one of them: since 0.174.0
+// `codex mcp add NAME (--url URL | -- COMMAND...)` declares a remote server, and
+// `--bearer-token-env-var` names the variable Codex sends as `Authorization: Bearer`, which
+// Graphban accepts as the API key (backend/app/security/deps.py).
 export const CLIENTS: Client[] = [
   {
     id: "claude",
@@ -83,7 +89,14 @@ export const CLIENTS: Client[] = [
   {
     id: "codex",
     label: "Codex",
-    noCommand: "`codex mcp add` takes stdio servers only; a remote server with a header must go in the config.",
+    // The command stores the variable's NAME, not the key: Codex reads it at launch and sends
+    // it as `Authorization: Bearer`. So the snippet exports it too — and the note says that one
+    // export is not enough, since the variable must be set wherever Codex later starts.
+    command: {
+      note: `${CODEX_KEY_VAR} must hold your Graphban API key in the environment Codex starts from — put the export in your shell profile.`,
+      build: (u, k) =>
+        `export ${CODEX_KEY_VAR}="${k}"\ncodex mcp add graphban --url ${u} --bearer-token-env-var ${CODEX_KEY_VAR}`,
+    },
     config: {
       file: "~/.codex/config.toml",
       build: (u, k) => `[mcp_servers.graphban]\nurl = "${u}"\nhttp_headers = { "X-API-Key" = "${k}" }`,
