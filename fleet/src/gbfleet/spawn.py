@@ -243,10 +243,19 @@ class Launch:
     debug_path: Path | None = None
 
 
+#: Variables no child inherits, whatever its launch says (GRPH-2334). A supervisor run by
+#: `gbfleet service` carries its own service name in these; a child that inherited them
+#: would make every `gbfleet` command and fleet test it runs believe it IS that service,
+#: and `until`'s quiet path, `service install` and `service uninstall` each answer that by
+#: running `launchctl bootout` on the real job. A child is never the service.
+SERVICE_ONLY_ENV = ("GBFLEET_SERVICE_NAME", "GBFLEET_SERVICE_EVERY")
+
+
 def inherited_environment(launch: Launch, base: dict[str, str] | None = None) -> dict[str, str]:
-    """The child's environment before the shim: this process's, minus `env_unset`, plus `env`."""
+    """The child's environment before the shim: this process's, minus `env_unset` and the
+    service's own variables (`SERVICE_ONLY_ENV`), plus `env`."""
     base = dict(os.environ) if base is None else base
-    drop = set(launch.env_unset)
+    drop = {*launch.env_unset, *SERVICE_ONLY_ENV}
     return {**{k: v for k, v in base.items() if k not in drop}, **launch.env}
 
 
