@@ -194,6 +194,8 @@ def test_the_model_door_cannot_reach_graphban():
 #: `post_drain_notice` (GRPH-1912) POSTs the fixed DRAIN_NOTICES_PATH through the checked `_post`.
 #: `post_unstick` (GRPH-2286) POSTs the fixed UNSTICK_PATH through the checked `_post`: the
 #: `--on stuck` watcher's seat and Response Needed per drain and reason.
+#: `post_watcher_report` (GRPH-2342) POSTs the fixed WATCHER_REPORT_PATH through the checked
+#: `_post`: one watcher cycle, so a silent watcher reads as not reporting, not as zero.
 #: `read_bench_request` (GRPH-2263) is a GET of the fixed BENCH_REQUESTS_PATH, no path
 #: parameter: it reads the open request so a closed bench can say why. It claims nothing.
 #: `get_tier_map` (GRPH-2281) is a GET of the fixed TIER_MAP_PATH, no path parameter: it reads
@@ -207,7 +209,7 @@ def test_the_model_door_cannot_reach_graphban():
 NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "list_tools", "post_attempt", "post_surface", "post_observation", "get_grid",
                  "get_suite", "adopt_suite", "open_bench_run", "post_bench_result",
                  "list_bench_results", "bench_task_seat", "post_drain_notice", "post_model_inventory",
-                 "post_unstick", "claim_bench_request", "bench_request_heartbeat",
+                 "post_unstick", "post_watcher_report", "claim_bench_request", "bench_request_heartbeat",
                  "bench_request_progress", "claim_bench_task", "bench_task_heartbeat",
                  "bench_task_outcome", "read_bench_request"}
 
@@ -245,7 +247,7 @@ def test_the_exemptions_from_the_allowlist_are_pinned():
                               "get_grid", "get_suite", "adopt_suite", "open_bench_run",
                               "post_bench_result", "list_bench_results", "bench_task_seat",
                               "post_drain_notice", "post_model_inventory", "post_unstick",
-                              "claim_bench_request",
+                              "post_watcher_report", "claim_bench_request",
                               "bench_request_heartbeat", "bench_request_progress",
                               "claim_bench_task", "bench_task_heartbeat", "bench_task_outcome",
                               "read_bench_request"}
@@ -265,7 +267,7 @@ def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():
         "/api/fleet/attempts", "/api/fleet/observations", "/api/harness/surface",
         "/api/bench/suite/adopt", "/api/bench/runs", "/api/bench/results",
         "/api/bench/seat", "/api/fleet/drain-notices", "/api/fleet/model-inventory",
-        "/api/fleet/unstick",
+        "/api/fleet/unstick", "/api/fleet/watchers/report",
             "/api/bench/requests/claim",
             "/api/bench/requests/claim-task",
     }

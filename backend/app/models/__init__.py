@@ -197,6 +197,10 @@ class Project(Base):
     publish_item_digests: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default=true(), nullable=False
     )
+    # When the project first met the established thresholds (GRPH-2342, P119): a reported
+    # machine, more than 20 items, an independent sign-off. Set once and never cleared, so a
+    # later lapse does not bring the onboarding Home back. NULL = never established.
+    established_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     @property
     def publish_to_org(self) -> dict:
@@ -2909,6 +2913,22 @@ class Alert(Base):
     # last fired for this row, read by the 30-minute throttle.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     pushed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WatcherReport(Base):
+    """A standing watcher's latest cycle in a project (GRPH-2342): one row per watcher tag.
+
+    The watcher posts each cycle with its own `--every`; Home reads the stuck watcher's row to
+    say "unknown, watcher not reporting" instead of a zero stalled-drain count when the last
+    report is older than that interval plus the restart margin."""
+
+    __tablename__ = "watcher_reports"
+
+    project_id: Mapped[str] = mapped_column(String, primary_key=True)
+    watcher: Mapped[str] = mapped_column(String, primary_key=True)
+    event: Mapped[str] = mapped_column(String(32), default="")
+    every_seconds: Mapped[int] = mapped_column(Integer, default=0)
+    reported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class PushSubscription(Base):
