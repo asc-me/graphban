@@ -771,6 +771,8 @@ def test_a_nonsense_short_key_does_not_trip_the_literal_guard(git_repo: Path, mo
     through here and fails at the server, which is the right place for it to fail.
     """
     plan = _plan(git_repo, kind="systemd")
+    # The install goes on to enable the unit; that must not reach the real systemd.
+    monkeypatch.setattr(service, "_run", lambda cmd, timeout=20.0: (0, ""))
     # No exception: the guard does not fire, and the install proceeds to write.
     service.install(plan, "x")
     assert plan.unit_path.exists()
