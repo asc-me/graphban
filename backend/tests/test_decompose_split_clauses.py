@@ -160,3 +160,97 @@ def test_p110_install_command_pieces_keep_their_lead_and_every_step(client, auth
         step = re.compile(rf"(?m)^\s*{n}\.\s")
         assert any(step.search(s["description"]) for s in ic["sub_items"]), f"step {n} lost"
 
+
+
+# GRPH-2317. The GRPH-P118 shape: each `## Acceptance` clause is led by the bold piece it
+# tests, and two of those pieces ("Planner mark", "Claude effort") sit in sections whose
+# titles share no word with them, while another section is dense in the clause's words.
+_P118_SHAPE = """\
+## Problem
+
+Work runs on one model tier whatever its size.
+
+## S tier
+
+The S tier is the small tier. A tier cell names the tier, and the tier decides the model.
+Every tier has a tier cell; the S tier is the cheapest tier and an item tagged for a tier
+is claimed on that tier only.
+
+**Server tier.** The server reads the tier from the item and records the tier it claimed on.
+
+**Fleet tier.** The fleet seats a worker on the tier the item asks for.
+
+## Routing to S
+
+**Planner mark.** The planner marks an item for S with a tag the claim reads.
+
+**Escalation.** A bounced S item is re-seated one tier up, once.
+
+**Override.** A person may pin an item off S with a note.
+
+## Effort on a tier cell
+
+**Cell syntax.** A cell is written `model@effort`; a bare model keeps its default effort.
+
+**Claude effort.** The Claude runner hands the effort through as its own flag.
+
+## Codex adapter for Sol
+
+The codex adapter passes the model and the effort to the codex command. The adapter
+passes every cell field it is given, and an adapter that passes no effort uses the
+command's default. Sol runs through this adapter.
+
+## Acceptance
+
+- Server tier: the server records the tier an item was claimed on (test).
+- Fleet tier: the fleet seats a worker on the tier an item asks for (test).
+- Planner mark: an item tagged for the S tier is claimed on the S tier only, and every tier is read from the tier tag (test).
+- Escalation: a bounced S item is re-seated one tier up, once (test).
+- Override: a pinned item is never routed to S (test).
+- Cell syntax: `model@effort` parses, and a bare model keeps its default (test).
+- Claude effort: the claude adapter passes the effort to the command it runs (test).
+"""
+
+
+def _dry_body(client, auth, monkeypatch, body):
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = client.post("/api/prds", json={"title": "P118", "body": body},
+                      headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return {p["section"]: p for p in dry["proposals"]}
+
+
+def test_p118_clause_led_by_a_piece_goes_to_the_section_holding_the_piece(
+        client, auth, monkeypatch):
+    """"Planner mark" is a piece of Routing to S and "Claude effort" one of Effort on a
+    tier cell, though S tier and the codex adapter share more of their words."""
+    by = _dry_body(client, auth, monkeypatch, _P118_SHAPE)
+    owners = {lead: [s for s, p in by.items() if _starting(p["acceptance"], lead)]
+              for lead in ("Server tier", "Fleet tier", "Planner mark", "Escalation",
+                           "Override", "Cell syntax", "Claude effort")}
+    assert owners["Planner mark"] == ["Routing to S"], owners
+    assert owners["Claude effort"] == ["Effort on a tier cell"], owners
+    assert owners["Server tier"] == ["S tier"], owners
+    assert owners["Fleet tier"] == ["S tier"], owners
+    assert owners["Escalation"] == ["Routing to S"], owners
+    assert owners["Cell syntax"] == ["Effort on a tier cell"], owners
+    assert len(by["Effort on a tier cell"]["acceptance"]) == 2
+    assert not by["Codex adapter for Sol"]["acceptance"]
+
+
+def test_p118_split_pieces_take_the_clauses_their_headings_lead(client, auth, monkeypatch):
+    """Routing to S has three clauses and splits: each piece gets the clause its heading
+    leads, and no other section makes a remainder out of one of them."""
+    by = _dry_body(client, auth, monkeypatch, _P118_SHAPE)
+    routing = by["Routing to S"]
+    assert routing["sub_items"], routing["split_refused"]
+    subs = {s["heading"]: s for s in routing["sub_items"]}
+    for heading in ("Planner mark", "Escalation", "Override"):
+        assert _starting(subs[heading]["clauses"], heading) == \
+            _starting(routing["acceptance"], heading), (heading, subs[heading]["clauses"])
+        assert len(_starting(subs[heading]["clauses"], heading)) == 1
+    for section, proposal in by.items():
+        for sub in proposal.get("sub_items") or []:
+            if sub.get("remainder"):
+                assert not _starting(sub["clauses"], "Planner mark"), (section, sub)
+                assert not _starting(sub["clauses"], "Claude effort"), (section, sub)

@@ -5773,8 +5773,40 @@ def _clause_owners(clause: str, group: str, titles: list[str],
     named = _lead_named(clause, group, list(bodies) if bodies else pool)
     if named:
         return named
+    held = _lead_piece_sections(clause, pool, bodies)
+    if held:
+        return held
     target = _clause_section(clause, group, pool, bodies)
     return [target] if target is not None else []
+
+
+def _lead_key(clause: str) -> str:
+    """The clause's lead — its opening bold label or text before its first colon — keyed
+    as `_section_key` keys a heading, or "" when the clause has no lead."""
+    lead = _CLAUSE_LEAD.match(clause or "")
+    if lead is None:
+        return ""
+    return _section_key(next(g for g in lead.groups() if g))
+
+
+def _lead_piece_sections(clause: str, pool: list[str],
+                         bodies: dict[str, str] | None) -> list[str]:
+    """The sections in `pool` holding a piece whose heading is the clause's lead.
+
+    GRPH-2317. P118's acceptance leads each clause with the bold piece it tests
+    ("Planner mark: an item tagged …"), and the piece sits inside a section titled
+    something else ("Routing to S"). Matched against titles, the lead named nothing and
+    the clause fell to word overlap, which a section dense in the clause's common words
+    ("tier") won over the one that holds the piece. The piece heading is the same one
+    `section_groups` cuts a split on, keyed as `_section_key` keys it. A piece held by two
+    sections names both, as a lead naming two slice labels does (GRPH-1980).
+    """
+    key = _lead_key(clause)
+    if not key or not bodies:
+        return []
+    return [title for title in pool
+            if any(heading and _section_key(heading) == key
+                   for heading, _b in section_groups(bodies.get(title, "")))]
 
 
 def lead_owned_elsewhere(clause: str, group: str, titles: list[str],
@@ -7380,6 +7412,13 @@ def place_level_clauses(clauses: list[str], pieces: list[tuple[str, str]],
              for t in titles}
     out: dict[str, list[str]] = {}
     for clause in clauses:
+        # GRPH-2317. A clause led by a piece's own heading is that piece's, whatever
+        # another piece's prose shares with it.
+        key = _lead_key(clause)
+        led = [t for t in titles if t and key and _section_key(t) == key]
+        if len(led) == 1:
+            out.setdefault(led[0], []).append(clause)
+            continue
         owner = _body_cover(clause, titles, bodies)
         # Word cover counts incidental nouns as readily as the subject. On P106 the
         # Setup wizard piece is longer and names "Claude Code" as an example choice, so
