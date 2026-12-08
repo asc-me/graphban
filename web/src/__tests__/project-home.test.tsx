@@ -167,6 +167,27 @@ describe("Project home", () => {
     expect(within(screen.getByTestId("activity-legend")).getByText("Review")).toBeInTheDocument();
   });
 
+  it("GRPH-2343: the legend names every dot colour in use, and an unattributed row says so", async () => {
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.dashboard).mockResolvedValue({
+      ...dash,
+      recent_items: [
+        { id: "GRPH-1", title: "One", status: "done", date: "Oct 22", actor: "alex" },
+        { id: "GRPH-2", title: "Two", status: "blocked", date: "Oct 22", actor: null },
+      ],
+    } as never);
+    renderHome();
+    const legend = await screen.findByTestId("activity-legend");
+    expect(within(legend).getAllByRole("listitem").map((li) => li.textContent)).toEqual(
+      expect.arrayContaining(["Done", "Blocked"]),
+    );
+    expect(within(legend).getAllByRole("listitem")).toHaveLength(2);
+    const two = screen.getByText("GRPH-2").closest("a")!;
+    // No placeholder person: the server did not know who, and the row says that.
+    expect(within(two).getByTestId("activity-actor")).toHaveTextContent("unattributed");
+    expect(within(screen.getByText("GRPH-1").closest("a")!).getByTestId("activity-actor")).toHaveTextContent("alex");
+  });
+
   it("routes into the surfaces that already exist", async () => {
     // D7 adds no capability — it gives the existing app a place in the hierarchy.
     renderHome();
