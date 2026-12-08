@@ -1,4 +1,5 @@
-import { StartupPromptsWidget } from "@/features/onboarding/StartupPrompts";
+import { BoxNotice } from "@/features/home/BoxHealth";
+import { StartupPromptsWidget, graduated, useGettingStartedRequested } from "@/features/onboarding/StartupPrompts";
 import {
   Activity,
   BarChart3,
@@ -30,9 +31,11 @@ import {
   useDashboard,
   useGalaxy,
   useOrgs,
+  useProjectSetup,
+  useWaitingOnYou,
 } from "@/lib/queries";
 import { consoleHref, orgPath, projectPath, tagFromPath } from "@/lib/routes";
-import type { CountsInclude, DashboardData, GalaxyEdge, RequestType, ShellCounts } from "@/lib/types";
+import type { CountsInclude, DashboardData, GalaxyEdge, ProjectSetup, RequestType, ShellCounts, WaitingOnYou } from "@/lib/types";
 import { formatCount } from "@/lib/format";
 import { HOME_COLUMN } from "@/lib/layout";
 import { cn } from "@/lib/cn";
@@ -105,11 +108,18 @@ export function ProjectHome() {
   const mapQ = useCodeMap(projectId) as Read<{ node_count?: number }>;
   const orgsQ = useOrgs(hosted);
   const galaxyQ = useGalaxy(hosted ? orgsQ.data?.[0]?.id : undefined);
+  // Established (GRPH-2342): the server stamps it once and never clears it. A failed read is
+  // today's onboarding Home, never the graduated one.
+  const setupQ = useProjectSetup(projectId) as Read<ProjectSetup>;
+  const gettingStarted = useGettingStartedRequested();
+  const grad = graduated(setupQ.data?.established_at, gettingStarted);
+  const waitQ = useWaitingOnYou(projectId, grad) as Read<WaitingOnYou>;
 
   if (!active) return null;
 
   const reads = [dashQ, countsQ, mapQ];
-  const settling = reads.some(waiting);
+  // Waiting on the setup read keeps an established Home from flashing its onboarding cards.
+  const settling = reads.some(waiting) || waiting(setupQ);
   const failed = reads.filter(missed);
   // A failed refresh after a good read. The numbers below are that read, not a new one.
   const stale = reads.some(lastGood);
@@ -182,9 +192,9 @@ export function ProjectHome() {
         </div>
       ) : fresh ? (
         <>
-          <AgentLoopInfo to={to} />
+          {!grad && <AgentLoopInfo to={to} />}
 
-          <StartupPromptsWidget />
+          {!grad && <StartupPromptsWidget />}
           <PlannerEmpty
             title="Nothing to summarise yet"
             description="Every count that was read came back zero. That is an empty project, not a measured one — file the first item and the counts start."
@@ -192,6 +202,15 @@ export function ProjectHome() {
         </>
       ) : (
         <>
+          {grad && (
+            <WaitingOnYouRow
+              to={to}
+              triage={triageWaiting}
+              memory={review}
+              waitingOn={waitQ}
+            />
+          )}
+
           <StatGrid
             items={items}
             inFlight={inFlight}
@@ -210,9 +229,9 @@ export function ProjectHome() {
 
           {nodes === 0 && <NoGraphYet tag={active.tag} hosted={hosted} />}
 
-          <StartupPromptsWidget />
+          {!grad && <StartupPromptsWidget />}
 
-          <AgentLoopInfo to={to} />
+          {!grad && <AgentLoopInfo to={to} />}
 
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1.4fr_1fr]">
             <div className="space-y-6">
@@ -276,6 +295,107 @@ export function ProjectHome() {
         </>
       )}
     </div>
+  );
+}
+
+/** What a "Waiting on you" entry shows when its watcher is silent (GRPH-2342): never a 0. */
+export const WATCHER_SILENT = "unknown, watcher not reporting";
+
+/**
+ * "Waiting on you" (GRPH-2342): what needs a person, first on an established Home. Each entry
+ * is the integer its page reads and links there; a zero is drawn as 0, an unread one as —.
+ * Stalled drains are the open stuck notices, one per drain, and the list it expands to is the
+ * same read as the count, so the two cannot disagree.
+ */
+function WaitingOnYouRow({
+  to, triage, memory, waitingOn,
+}: {
+  to: (sub: string) => string;
+  triage: number | null;
+  memory: number | null;
+  waitingOn: Read<WaitingOnYou>;
+}) {
+  const [open, setOpen] = useState(false);
+  const data = waitingOn.data;
+  const review = num(data !== undefined, data?.review_unsigned);
+  const stalled = data?.stalled_drains;
+  const silent = stalled !== undefined && stalled.count === null;
+  const drains = stalled?.drains ?? [];
+  const stalledCount = silent ? null : num(stalled !== undefined, stalled?.count);
+  const entries: { id: string; label: string; value: number | null; href: string; text?: string }[] = [
+    { id: "triage", label: "Waiting in Triage", value: triage, href: to("triage") },
+    { id: "review", label: "Review unsigned", value: review, href: to("tracker") },
+    { id: "stalled", label: "Stalled drains", value: stalledCount, href: to("runs"),
+      text: silent ? WATCHER_SILENT : undefined },
+    { id: "memory", label: "Memory to decide", value: memory, href: to("memory") },
+  ];
+  return (
+    <section data-testid="waiting-on-you" aria-labelledby="waiting-on-you-h" className="mt-4">
+      <h2 id="waiting-on-you-h" className="mb-2 text-[13.5px] font-semibold tracking-[-0.2px]">Waiting on you</h2>
+      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[13px] border border-line bg-line lg:grid-cols-4">
+        {entries.map((e) => (
+          <div key={e.id} data-testid={`waiting-${e.id}`} className="bg-surface px-3.5 py-3">
+            <Link to={e.href} className="block font-mono text-[10px] uppercase tracking-[0.07em] text-faint-2 transition-colors hover:text-fg">
+              {e.label} →
+            </Link>
+            {e.text ? (
+              <div data-testid={`waiting-${e.id}-value`} className="mt-2 text-body text-st-review">{e.text}</div>
+            ) : (
+              <div data-testid={`waiting-${e.id}-value`}>
+                <Figure value={e.value} tone={e.value ? "text-st-review" : undefined} />
+              </div>
+            )}
+            {e.id === "stalled" && !silent && drains.length > 0 && (
+              <button
+                type="button"
+                aria-expanded={open}
+                onClick={() => setOpen((v) => !v)}
+                className="mt-1.5 text-small text-muted underline transition-colors hover:text-fg"
+              >
+                {open ? "Hide drains" : "Show drains"}
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
+      {open && !silent && drains.length > 0 && (
+        <ul data-testid="stalled-drains" className="mt-2 divide-y divide-line-2 rounded-[11px] border border-line bg-surface px-3 text-body">
+          {drains.map((d) => (
+            <li key={d.drain} className="flex flex-wrap items-baseline gap-x-2 py-1.5">
+              <span className="font-mono text-small text-fg">{d.drain}</span>
+              <span className="text-small text-muted">stuck: {d.reasons.join(", ") || "no reason given"}</span>
+              {d.since && <span className="ml-auto font-mono text-[10px] text-faint-2">{relTime(d.since)}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/**
+ * The Box health line for a silent stuck watcher (GRPH-2342). Rendered inside <BoxHealth>;
+ * only an established Home shows the stalled-drains entry, so only it carries this line.
+ */
+export function DrainWatcherNotice({ projectId }: { projectId: string }) {
+  const setupQ = useProjectSetup(projectId);
+  const gettingStarted = useGettingStartedRequested();
+  const grad = graduated(setupQ.data?.established_at, gettingStarted);
+  const waitQ = useWaitingOnYou(projectId, grad);
+  const watcher = waitQ.data?.stalled_drains.watcher;
+  if (!grad || !watcher || watcher.reporting) return null;
+  return (
+    <BoxNotice id="drain-watcher">
+      <section data-testid="drain-watcher-notice" className="mb-4 rounded-lg border border-line p-4">
+        <p className="text-[13px] font-semibold text-muted">
+          Drain watcher not reporting —{" "}
+          {watcher.reported_at
+            ? <>last report {relTime(watcher.reported_at)}, past its {watcher.every ?? "?"}s interval.</>
+            : <>no stuck watcher has reported for this project.</>}{" "}
+          Stalled drains are unknown until it reports: <code>gbfleet until --on stuck</code>.
+        </p>
+      </section>
+    </BoxNotice>
   );
 }
 

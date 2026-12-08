@@ -176,7 +176,80 @@ def checklist(db: Session, project_id: str, user_id: str | None = None) -> dict:
                     lambda: _n(db, Item, project_id), "item(s)", sources=_ITEM_SOURCES),
     ]
     steps.append(_connect_step(db, project_id, user_id))
-    return {"project_id": project_id, "offline": bool(d.get("offline")), "steps": steps}
+    at = established_at(db, project_id)
+    return {"project_id": project_id, "offline": bool(d.get("offline")), "steps": steps,
+            "established_at": at.isoformat() if at else None}
+
+
+# ---- Home graduates out of onboarding (GRPH-2342, P119) ---------------------------------------
+
+#: Established needs MORE than this many items.
+ESTABLISHED_MIN_ITEMS = 20
+
+
+def established_checks(db: Session, project_id: str) -> dict:
+    """The three established thresholds, each measured on its own.
+
+    `machine`: any machine has reported for this project (any state — a report is a reported
+    machine). `items`: the item count. `signoff`: a done item signed off by someone other than
+    its builder — a self-review (`allow_self_review`) is not independent."""
+    from app.services import machines as machines_svc
+
+    items = _n(db, Item, project_id)
+    builder = func.coalesce(Item.built_by, Item.claimed_by, "")
+    signoff = db.scalar(select(func.count()).select_from(Item).where(
+        Item.project_id == project_id, Item.status == "done", Item.reviewed_by.is_not(None),
+        Item.reviewed_by != "", Item.reviewed_by != builder)) or 0
+    machine = bool(machines_svc.project_proof(db, project_id)["machines"])
+    return {"machine": machine, "items": items, "signoff": signoff > 0}
+
+
+def established_at(db: Session, project_id: str) -> datetime | None:
+    """When the project became established, stamping it the first time the thresholds hold.
+
+    One-way: once set it is returned as is, whatever the thresholds say now, so a later lapse
+    (a stale machine, deleted items) never brings the onboarding Home back. Commits on the
+    stamp only. A threshold that cannot be checked leaves an unestablished project as it is:
+    a failed check is not evidence."""
+    project = db.get(Project, project_id)
+    if project is None:
+        return None
+    if project.established_at is None:
+        try:
+            c = established_checks(db, project_id)
+        except Exception:  # noqa: BLE001 — a check that could not run establishes nothing
+            db.rollback()
+            return None
+        if not (c["machine"] and c["items"] > ESTABLISHED_MIN_ITEMS and c["signoff"]):
+            return None
+        project.established_at = utcnow()
+        db.commit()
+    at = project.established_at
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)  # SQLite reads back naive
+
+
+def waiting_on_you(db: Session, project_id: str) -> dict:
+    """The "Waiting on you" entries Home leads with once established (GRPH-2342) that the
+    counts read does not already carry: `review_unsigned` and `stalled_drains`.
+
+    Triage and memory come from `GET /projects/{id}/counts` (`triage_waiting`,
+    `memory_to_review`), the integers those pages read. `review_unsigned` is the items in
+    `review` — the Tracker's Review column: signing off is what moves one out. Stalled drains
+    are the open stuck notices, one per drain (`alerts.stalled_drains`); `count` is the list's
+    length. When the stuck watcher has not reported within its own interval the count and the
+    list are None: a silent watcher posts no notice, so its zero would be a guess."""
+    from app.services import alerts as alerts_svc
+
+    review = db.scalar(select(func.count()).select_from(Item).where(
+        Item.project_id == project_id, Item.status == "review")) or 0
+    watcher = alerts_svc.stuck_watcher(db, project_id)
+    drains = alerts_svc.stalled_drains(db, project_id) if watcher["reporting"] else None
+    return {
+        "project_id": project_id,
+        "review_unsigned": review,
+        "stalled_drains": {"count": len(drains) if drains is not None else None,
+                           "drains": drains, "watcher": watcher},
+    }
 
 
 CONNECT_STEP = 5  # quick-start ③; numbered last so ①–④ keep the ids agents already read

@@ -9,20 +9,26 @@ import { CloudOrgLinkDialog, onOrgWindowRequested } from "@/features/settings/Cl
 import { cn } from "@/lib/cn";
 import {
   useCounts,
-  useFleet,
   useGitops,
   useIsPlatformAdmin,
   useLive,
   useOrgs,
   useSyncStatus,
+  useWaitingOnYou,
 } from "@/lib/queries";
 import type { ShellCounts } from "@/lib/types";
 import { adminPath, consoleHref, orgPath, projectPath, settingsPath, tagFromPath, usableHttpUrl, viewSegment } from "@/lib/routes";
 import { formatCount } from "@/lib/format";
 
-/** The `ShellCounts` field each page's badge restates (GRPH-P59 §D4, GRPH-1132, GRPH-2143). */
-type CountKey = Extract<keyof ShellCounts,
-  "items_open" | "requests_untriaged" | "agents_online" | "live_agents" | "memory_to_review" | "review">;
+/**
+ * The counts a badge reads: the shell's `/counts` (GRPH-P59 §D4, GRPH-1132, GRPH-2143), plus
+ * `review_unsigned` from `GET /projects/{id}/waiting-on-you` (GRPH-2342) — the items in review
+ * that a sign-off moves on, which `/counts` does not carry.
+ */
+type BadgeCounts = Partial<ShellCounts> & { review_unsigned?: number };
+/** The field each page's badge restates. */
+type CountKey = Extract<keyof BadgeCounts,
+  "triage_new" | "agents_online" | "live_agents" | "memory_to_review" | "review" | "review_unsigned">;
 type Page = {
   view: string;
   icon: React.ReactNode;
@@ -42,7 +48,24 @@ type Page = {
   /** The count reads as presence ("2 live"), so it is green. */
   live?: boolean;
   hostedOnly?: boolean;
+  /** A muted dot when this count is above zero, never a number (Live). */
+  dot?: CountKey;
+  dotFallback?: CountKey;
 };
+
+/**
+ * The only pages allowed a numeric badge: counts that ask a person to act (GRPH-2326).
+ * Adding a page with `count` that is not listed here fails nav-badges.test.tsx.
+ *
+ * Triage reads `triage_new` (untriaged requests) and its tooltip says so. The Triage page's
+ * own "waiting" number (`triage_waiting`: requests + blockers + collisions) costs a page render
+ * server-side, so the shell's per-route read does not ask for it (GRPH-431) — the badge names
+ * the narrower measure it actually shows rather than borrowing the page's word.
+ *
+ * Review-unsigned sits on Tracker, whose Review column those items are in — the same place
+ * Home's "Waiting on you" entry links to. It is the only number Tracker carries.
+ */
+export const NUMERIC_BADGE_PAGES: readonly string[] = ["triage", "tracker", "memory"];
 type Section = "plan" | "build" | "observe";
 type SectionDef = { key: Section; label: string; icon: React.ReactNode; pages: Page[] };
 
@@ -56,9 +79,9 @@ type SectionDef = { key: Section; label: string; icon: React.ReactNode; pages: P
 export const SECTIONS: SectionDef[] = [
   {
     key: "plan", label: "Plan", icon: <ClipboardCheck size={16} />, pages: [
-      { view: "triage", icon: <Radar size={15} />, label: "Triage", desc: "Overlaps and duplicates before work starts" },
-      { view: "tracker", icon: <ListChecks size={15} />, label: "Tracker", desc: "One linear stream of work", count: "items_open", measure: "open items", measureOne: "open item" },
-      { view: "requests", icon: <Star size={15} />, label: "Requests", desc: "Submissions from the public form", count: "requests_untriaged", measure: "untriaged requests", measureOne: "untriaged request" },
+      { view: "triage", icon: <Radar size={15} />, label: "Triage", desc: "Overlaps and duplicates before work starts", count: "triage_new", measure: "untriaged requests waiting in Triage", measureOne: "untriaged request waiting in Triage" },
+      { view: "tracker", icon: <ListChecks size={15} />, label: "Tracker", desc: "One linear stream of work", count: "review_unsigned", measure: "items in Review waiting for a sign-off", measureOne: "item in Review waiting for a sign-off" },
+      { view: "requests", icon: <Star size={15} />, label: "Requests", desc: "Submissions from the public form" },
       { view: "prds", icon: <BarChart3 size={15} />, label: "Specs", desc: "Specs, the preamble and set constraints" },
       { view: "roadmap", icon: <Map size={15} />, label: "Roadmap", desc: "MVP → Post-MVP → Later" },
     ],
@@ -70,16 +93,16 @@ export const SECTIONS: SectionDef[] = [
       { view: "stack", icon: <Layers size={15} />, label: "Stack", desc: "Languages, frameworks and services" },
       { view: "rules", icon: <GitBranch size={15} />, label: "Rules", desc: "What may move work, and what holds each rule" },
       { view: "mcp-tools", icon: <Plug size={15} />, label: "MCP Tools", desc: "How agents connect and call tools", hostedOnly: true },
-      { view: "fleet", icon: <Users size={15} />, label: "Fleet", desc: "Who works here and what they spawn as", count: "agents_online", fallback: "live_agents", measure: "agents online", measureOne: "agent online", suffix: "online", live: true },
+      { view: "fleet", icon: <Users size={15} />, label: "Fleet", desc: "Who works here and what they spawn as" },
       { view: "outposts", icon: <Server size={15} />, label: "Outposts", desc: "Machines your agents run on" },
     ],
   },
   {
     key: "observe", label: "Observe", icon: <Activity size={16} />, pages: [
-      { view: "memory", icon: <Brain size={15} />, label: "Memory", desc: "Candidates waiting to be published", count: "memory_to_review", fallback: "review", measure: "memories to review", measureOne: "memory to review" },
+      { view: "memory", icon: <Brain size={15} />, label: "Memory", desc: "Candidates waiting to be published", count: "memory_to_review", fallback: "review", measure: "memories to decide in Memory", measureOne: "memory to decide in Memory" },
       { view: "lessons", icon: <BookOpen size={15} />, label: "Lessons", desc: "Published memory, scored for usefulness" },
       { view: "activity", icon: <History size={15} />, label: "Activity", desc: "Every accepted mutation, attributed" },
-      { view: "live", icon: <Radio size={15} />, label: "Live", desc: "Who is on the project right now", count: "agents_online", fallback: "live_agents", measure: "agents online", measureOne: "agent online", suffix: "live", live: true },
+      { view: "live", icon: <Radio size={15} />, label: "Live", desc: "Who is on the project right now", dot: "agents_online", dotFallback: "live_agents", measure: "agents live", measureOne: "agent live" },
       { view: "runs", icon: <PlayCircle size={15} />, label: "Runs", desc: "Every supervisor drain on this box" },
       { view: "harness", icon: <Gauge size={15} />, label: "Harness", desc: "Which agent can review which change" },
     ],
@@ -116,12 +139,11 @@ function prefersReducedMotion(): boolean {
 
 const EASE = "cubic-bezier(.2,.8,.2,1)";
 
-/** The counts a badge reads: the shell's `/counts`, or that read with one field restated. */
-type BadgeCounts = Partial<ShellCounts>;
-
 function badgeCount(page: Page, counts: BadgeCounts | undefined): number | undefined {
-  if (!page.count || !counts) return undefined;
-  const n = counts[page.count] ?? (page.fallback ? counts[page.fallback] : undefined);
+  const key = page.count ?? page.dot;
+  if (!key || !counts) return undefined;
+  const fb = page.count ? page.fallback : page.dotFallback;
+  const n = counts[key] ?? (fb ? counts[fb] : undefined);
   return typeof n === "number" ? n : undefined;
 }
 
@@ -136,6 +158,8 @@ function badgeCount(page: Page, counts: BadgeCounts | undefined): number | undef
 export function badgeText(page: Page, counts: BadgeCounts | undefined): string | undefined {
   const n = badgeCount(page, counts);
   if (n === undefined) return undefined;
+  // Live: a muted dot when anything is live, never a number.
+  if (page.dot) return n > 0 ? "•" : undefined;
   const text = formatCount(n);
   return page.suffix ? `${text} ${page.suffix}` : text;
 }
@@ -148,13 +172,18 @@ export function badgeLabel(page: Page, counts: BadgeCounts | undefined): string 
   return `${formatCount(n)} ${measure ?? page.label.toLowerCase()}`;
 }
 
+/** The sidebar's counts with `review_unsigned` (GRPH-2342's read) added when it was read. */
+export function withReviewUnsigned(counts: BadgeCounts | undefined, reviewUnsigned: number | undefined): BadgeCounts | undefined {
+  if (typeof reviewUnsigned !== "number") return counts;
+  return { ...(counts ?? {}), review_unsigned: reviewUnsigned };
+}
+
 /**
  * The sidebar's counts, with `agents_online` restated from the page on screen when that page
- * shows its own online number (GRPH-2209). Fleet and Live each poll their own read on their
- * own clock, and `/counts` is a third read on a third clock — so the walk saw "2 of 52,241
- * online" in Fleet's header beside a badge reading "1 online". On those two pages the badges
- * read the very query the page renders from (same React Query key, so the same cached
- * payload in the same render); everywhere else they read `/counts`.
+ * shows its own online number (GRPH-2209). Live polls its own read on its own clock, and
+ * `/counts` is a second read on a second clock — so the walk saw "ONLINE 2" beside a badge
+ * reading "1 live". On Live the dot reads the very query the page renders from (same React
+ * Query key, so the same cached payload in the same render); everywhere else `/counts`.
  */
 export function withPageOnline(counts: ShellCounts | undefined, pageOnline: number | undefined): BadgeCounts | undefined {
   if (typeof pageOnline !== "number") return counts;
@@ -180,17 +209,19 @@ export function LeftNav({ hosted = false }: { hosted?: boolean }) {
   const countsQ = useCounts(activeId);
   // A failed refetch keeps the last data; a failed read still shows no number.
   const shellCounts = countsQ.isError ? undefined : countsQ.data;
-  // Fleet and Live show their own online number; on those pages the badges read it from the
-  // page's own query, not from `/counts` (GRPH-2209). Disabled (no project id) elsewhere, so
-  // no route pays for a read it does not render.
+  // Live shows its own online number; on that page the Live dot reads it from the page's own
+  // query, not from `/counts` (GRPH-2209). Fleet carries no badge (GRPH-2326). Disabled (no
+  // project id) elsewhere, so no route pays for a read it does not render.
   const { pathname } = useLocation();
   const [search] = useSearchParams();
   const onView = viewSegment(pathname);
-  const fleetQ = useFleet(onView === "fleet" ? activeId : undefined);
   const liveQ = useLive(onView === "live" ? activeId : undefined, search.get("user"));
-  const pageOnline = onView === "fleet" ? fleetQ.data?.online
-    : onView === "live" ? liveQ.data?.online_agents : undefined;
-  const counts = withPageOnline(shellCounts, pageOnline);
+  const pageOnline = onView === "live" ? liveQ.data?.online_agents : undefined;
+  // Review-unsigned (GRPH-2326): the same read and cache key as Home's "Waiting on you" row,
+  // so the two cannot show different numbers. A failed read shows no number, never a 0.
+  const waitQ = useWaitingOnYou(activeId);
+  const reviewUnsigned = waitQ.isError ? undefined : waitQ.data?.review_unsigned;
+  const counts = withReviewUnsigned(withPageOnline(shellCounts, pageOnline), reviewUnsigned);
   const { data: orgs = [] } = useOrgs(hosted);
   const org = hosted ? (orgs[0] ?? null) : null;
   const canAdminister = org?.role === "owner" || org?.role === "admin";

@@ -814,6 +814,33 @@ def list_watchers(project_id: str, db: Session = Depends(get_db),
     return {"project_id": project_id, "watchers": alerts_svc.project_watchers(db, project_id)}
 
 
+class WatcherReportIn(BaseModel):
+    """One standing watcher cycle (GRPH-2342): its wave tag, event and `--every` seconds."""
+
+    project_id: str | None = None
+    watcher: str
+    event: str
+    every: int
+
+
+@router.post("/watchers/report")
+def post_watcher_report(body: WatcherReportIn, db: Session = Depends(get_db),
+                        key: ApiKey = Depends(get_agent_key)):
+    """A watcher says it ran a cycle. Home reads the stuck watcher's latest one: older than its
+    own interval plus the restart margin and the stalled-drains count is unknown, never 0."""
+    from app.services import alerts as alerts_svc
+
+    watcher, event = body.watcher.strip(), body.event.strip()
+    if not watcher or not event or len(watcher) > 120 or len(event) > 32:
+        raise HTTPException(422, "a watcher report names its watcher tag and event")
+    if body.every <= 0:
+        raise HTTPException(422, "every is the watcher's interval in seconds, above zero")
+    pid = _watcher_project(db, key, body.project_id)
+    row = alerts_svc.record_watcher_report(db, pid, watcher, event, body.every)
+    return {"project_id": pid, "watcher": watcher, "event": event, "every": row.every_seconds,
+            "reported_at": row.reported_at.isoformat()}
+
+
 def _watcher_project(db: Session, key: ApiKey, project_id: str | None) -> str:
     """The project a watcher notice lands in: the one named, else the key's own. A project this
     key cannot write answers 404, the same as one that does not exist."""

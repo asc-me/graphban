@@ -27,7 +27,7 @@ const project = {
 // Every canonical measure differs from the legacy field a surface used to read, so a
 // surface wired to the old one shows the decoy and fails.
 const COUNTS: ShellCounts = {
-  items: 148, items_in_progress: 905, requests: 1, review: 906, triage_new: 0, lessons_published: 3,
+  items: 148, items_in_progress: 905, requests: 1, review: 906, triage_new: 4, lessons_published: 3,
   items_open: 148, requests_untriaged: 1, code_nodes: 2231, mcp_tools: 24,
   fleet_agents: 52112, outposts: 1027, live_agents: 907,
   agents_online: 2, triage_waiting: 109, blocked: 105, in_progress: 5,
@@ -125,7 +125,9 @@ describe("GRPH-2143 Home and the sidebar read one counts fixture", { timeout: 20
     expect(homeTile("Agents online")).toHaveTextContent("2");
 
     const build = await foldOut(user, "Build");
-    await waitFor(() => expect(navBadge(build, /^Fleet/)).toHaveTextContent("2 online"), LANDED);
+    await waitFor(() => expect(within(build).getByRole("link", { name: /^Fleet/ })).toBeInTheDocument(), LANDED);
+    // Fleet is not a call to action: no badge (GRPH-2326).
+    expect(within(build).getByRole("link", { name: /^Fleet/ }).querySelector("[data-badge]")).toBeNull();
 
     // The rest of Home's figures are the counts read too, not the dashboard's or the map's.
     expect(homeTile("In progress")).toHaveTextContent("5");
@@ -143,7 +145,7 @@ describe("GRPH-2143 Home and the sidebar read one counts fixture", { timeout: 20
 
     const observe = await foldOut(user, "Observe");
     expect(navBadge(observe, /^Memory/)).toHaveTextContent(/^227$/);
-    expect(navBadge(observe, /^Live/)).toHaveTextContent("2 live");
+    expect(navBadge(observe, /^Live/)).toHaveTextContent(/^•$/);
   });
 
   it("names each sidebar badge's measure and shows Fleet no lifetime total", async () => {
@@ -152,9 +154,8 @@ describe("GRPH-2143 Home and the sidebar read one counts fixture", { timeout: 20
     renderShell();
 
     const expected: Record<string, [RegExp, string][]> = {
-      Plan: [[/^Tracker/, "148 open items"], [/^Requests/, "1 untriaged request"]],
-      Build: [[/^Fleet/, "2 agents online"]],
-      Observe: [[/^Memory/, "227 memories to review"], [/^Live/, "2 agents online"]],
+      Plan: [[/^Triage/, "4 untriaged requests waiting in Triage"]],
+      Observe: [[/^Memory/, "227 memories to decide in Memory"], [/^Live/, "2 agents live"]],
     };
     let drawn = 0;
     for (const [section, rows] of Object.entries(expected)) {
@@ -174,7 +175,7 @@ describe("GRPH-2143 Home and the sidebar read one counts fixture", { timeout: 20
       }
       drawn += all.length;
     }
-    expect(drawn).toBe(5);
+    expect(drawn).toBe(3);
 
     // Fleet is who is online now, never every agent ever registered.
     const build = await foldOut(user, "Build");

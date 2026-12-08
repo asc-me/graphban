@@ -270,3 +270,45 @@ describe("API down (GRPH-1547)", () => {
     }
   });
 });
+
+describe("an established project (GRPH-2342)", () => {
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+  const cleanAt = (at: string) => ({
+    status: "done" as const, proof: "machine_report" as const, machine: "laptop",
+    machines: [{ id: "a", machine: "laptop", state: "clean" as const, fails: 0, unknowns: 0, at, failing: [] }],
+  });
+
+  function renderEstablished(step: Partial<SetupStep>, path = "/home") {
+    const base = setup(step);
+    vi.mocked(api.projectSetup).mockResolvedValue({ ...base, established_at: "2026-11-01T10:00:00+00:00" });
+    vi.mocked(api.machines).mockResolvedValue([]);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return render(
+      <QueryClientProvider client={qc}><MemoryRouter initialEntries={[path]}><BoxHealth defaultOpen><SetupStatusCard projectId="core" /></BoxHealth></MemoryRouter></QueryClientProvider>,
+    );
+  }
+
+  it("a current connection shows no setup card at all", async () => {
+    renderEstablished(cleanAt(ago(3600_000)));
+    await vi.waitFor(() => expect(api.projectSetup).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId("setup-status-card")).toBeNull();
+    expect(screen.getByTestId("box-health").getAttribute("data-count")).toBe("0");
+  });
+
+  it("a stale machine is one Box health line, not the onboarding card", async () => {
+    renderEstablished(cleanAt(ago(16 * 86400_000)));
+    const card = await screen.findByTestId("setup-status-card");
+    await vi.waitFor(() => expect(card.dataset.state).toBe("lapsed"));
+    expect(card).toHaveTextContent("Agent connection lapsed");
+    expect(screen.queryByTestId("setup-status-first-job")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Verify with a key instead" })).toBeNull();
+    expect(screen.getByTestId("box-health").getAttribute("data-count")).toBe("1");
+  });
+
+  it("Help ▸ Getting started shows the full card again", async () => {
+    renderEstablished({}, "/home?getting-started=1");
+    const card = await screen.findByTestId("setup-status-card");
+    await vi.waitFor(() => expect(card.dataset.state).toBe("unproven"));
+  });
+});

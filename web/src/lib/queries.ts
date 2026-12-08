@@ -10,6 +10,7 @@ export const keys = {
   me: ["me"] as const,
   onboarding: ["onboarding"] as const,
   setup: (projectId: string) => ["setup", projectId] as const,
+  waitingOnYou: (projectId: string) => ["waiting-on-you", projectId] as const,
   config: ["config"] as const,
   projects: ["projects"] as const,
   projectSummaries: ["projects", "summaries"] as const,
@@ -121,6 +122,15 @@ export function useProjectSetup(projectId: string, pollMs?: number) {
     queryFn: () => api.projectSetup(projectId),
     enabled: !!projectId,
     refetchInterval: pollMs || false,
+  });
+}
+
+/** Home's "Waiting on you" row once the project is established (GRPH-2342). */
+export function useWaitingOnYou(projectId: string, enabled = true) {
+  return useQuery({
+    queryKey: keys.waitingOnYou(projectId),
+    queryFn: () => api.waitingOnYou(projectId),
+    enabled: !!projectId && enabled,
   });
 }
 
