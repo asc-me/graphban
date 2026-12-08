@@ -67,9 +67,10 @@ without stopping the other.
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
 | `agy` | `1.3.5` | 1.3 – 2.0 | workspace `.agents/mcp_config.json`; entry must be `serverUrl` (not `url` / `httpUrl`) | stdin — do **not** pass `--print`, it swallows the next argv token as the prompt | **yes** — `.agents/mcp_config.json` |
 | `dsh` | `0.2.0-rc.2` | 0.2 – 0.3 | `--patch <path>` Cordis YAML overlay (`@deepseek-ai/dsh-mcp-client`, `transport: streamable-http`, `url` + `headers`); `DSH_PERMISSION_MODE=danger-full-access` | stdin | **no** — private temp file |
-| `codex` | — | — | — | — | **not implemented** |
+| `codex` | `codex-cli 0.174.0` (`--version`; the `exec` banner says `OpenAI Codex v0.174.0`) | 0.174 – 1.0 | no file: `-c mcp_servers.<name>.url=...` and `-c mcp_servers.<name>.env_http_headers={ X-API-Key = "<VAR>" }`, the value in the child's environment; `--ignore-user-config --disable apps` | stdin — `codex exec ... -` (there is no `--prompt-file`) | **no** — a credential-free record in a private temp file; codex reads nothing from it |
 
-Every row above was read off a binary that was actually run on macOS, except `codex`.
+Every row above was read off a binary that was actually run on macOS. `codex` was the last,
+registered by GRPH-2324 once the binary was on the machine; see [`codex`](#codex--measured-on-01740-2026-12-08-grph-2324).
 `gbagent` is the one first-party row — see below for why its version column looks different
 from the rest.
 
@@ -85,8 +86,8 @@ refined by tokens-to-sign-off, or the profile's `budget_tokens` curve when a tar
 Policy `caps` filter before any score, and a vendor that reports no tokens is dropped with
 `tokens not reported`. The spawn reply, the log, `until`'s report and the launch post carry
 the stage record (what each step dropped, and the winner's four axes with their sources).
-`codex` is a `status = "unregistered"` row so the file's existence never reads as support;
-`gbfleet doctor` prints every row against this machine, per-capability status, layer labels,
+`codex` was a `status = "unregistered"` row until its adapter was registered (GRPH-2324);
+it is `unverified` now, with no model named. `gbfleet doctor` prints every row against this machine, per-capability status, layer labels,
 the platform snapshot date beside the local grid (PRD-41 D12), and what each tier would
 resolve to under the operator's profile. See `fleet/README.md`.
 
@@ -116,6 +117,7 @@ Omit it and the argv is byte-identical to before this existed.
 | `gbagent` | `--model <model>` | **when an endpoint is configured.** `gbagent models` asks it what it serves; with no `GBAGENT_BASE_URL` there is nothing to ask and the model passes through |
 | `qwen-code` | `-m <model>` | **no.** No listing flag, and worse than unchecked: `-m bogus-model-name` ran the configured default (`qwen3.7-plus`) with no warning anywhere (measured 2026-09-05 on 0.23.0). A named model for this vendor is a claim the binary will not enforce |
 | `agy` | `--model <model>` | **yes.** `agy --output-format json models` enumerated `gemini-3.8-flash-high`, `gemini-3.8-flash-medium`, `gemini-3.8-flash-low`, `claude-sonnet-4-6`, `claude-opus-4-6-thinking`, `gpt-oss-120b-medium` on the machine this was written on; agy 1.5.25 lists only `gemini-4-hydrogen-{low,medium,high,xhigh}`, so the packaged rows name `gemini-4-hydrogen-high` (cheap) and `gemini-4-hydrogen-xhigh` (frontier) (GRPH-2295). A name the listing does not contain is refused at `resolve`, because the binary itself refuses it before a turn |
+| `codex` | `-m <model>` | **yes.** `codex debug models` prints the catalog as JSON and every `slug` in it counts, hidden ones included. An unknown `-m` gets through startup and then fails the turn (`model is not supported`, exit 1), so it is refused at `resolve` |
 | `dsh` | no `--model` flag; the adapter writes `agent-default-model` into the `--patch` overlay (`provider: deepseek-account`, named model or `deepseek-flash`) | **no.** `--model` is `unknown option`; `dsh models` boots a profile named `models`. A named model is passed through UNCHECKED |
 
 **Checked and unchecked must not read the same.** A validated model and one nobody could
@@ -179,6 +181,7 @@ for cheap reasoning and pay for expensive: the setting evaporates, the bill does
 | `qwen-code` | `--turns <n>` (spelled `--max-session-turns` on the binary) | n/a — a count, not a name |
 | `agy` | `--effort <low\|medium\|high\|xhigh\|max>` | **yes** — `--help` enumerates the set, and `--effort bogus` names it in the error |
 | `dsh` | none | n/a; either knob is refused |
+| `codex` | none | n/a; either knob is refused |
 
 **Both exist because a spawned child is unattended.** An overloaded model on an interactive
 session is a wait; on a child it is a dead registration window — the process starts, cannot
@@ -189,7 +192,7 @@ reports the *adapter* as broken. `--fallback-model` turns that into a slower chi
 rather than assumed: `--help` says only *"Reasoning effort for reasoning models"* and
 enumerates nothing, and `grok --reasoning-effort bogus-value models` is accepted without
 complaint. So the accepted set is not discoverable from the binary, and declaring one here
-would be exactly the fabrication `codex.py` refuses to make. It passes through unchecked and
+would be exactly the fabrication the old `codex.py` placeholder refused to make. It passes through unchecked and
 this table says so.
 
 ## `gbagent` — the first-party adapter (PRD-24 D8)
@@ -352,6 +355,7 @@ the code, not declared beside it — and a reader is added only after a real rec
 | `grok` | **yes** (GRPH-2308) | `--output-format json`: one pretty-printed object at exit |
 | `qwen-code` | yes (GRPH-982) | `-o json` stream |
 | `cursor-agent` | no | — |
+| `codex` | no — measured, no reader written | `--json` ends with `turn.completed` carrying `usage` (`input_tokens`, `cached_input_tokens` as a subset of it, `output_tokens`, `reasoning_output_tokens`) |
 
 Measured 2026-12-07. `claude 2.1.339`, `claude --print --output-format json --model sonnet`:
 
@@ -418,8 +422,8 @@ The roster answers "who is out there" and "what is stuck with them". It now also
 adapter is asked to send it.
 
 That is the whole design constraint. We own `gbagent`'s loop and can make it report
-anything; we own none of `claude`, `cursor-agent` or `grok`, and `codex` is not
-implemented. A reported phase would be populated for one adapter out of four, and a blank
+anything; we own none of `claude`, `cursor-agent`, `grok` or `codex`. A reported phase would be
+populated for one adapter out of five, and a blank
 column reads as an idle agent — the failure would look like the fleet working.
 
 So the server derives it in `holding_phase()` from signals every vendor already writes
@@ -773,11 +777,12 @@ not assumed, and the answers differ enough that the gaps matter more than the co
 | `cursor-agent` | **none** | output sampling only |
 | `gbagent` | **none** | output sampling only |
 | `dsh` | **none** | output sampling only |
+| `codex` | **none** in `codex exec --help` | output sampling only |
 
 `cursor-agent` has `--output-format stream-json` and `--stream-partial-output`, which
 give structured progress rather than a debug log. That is a different feature reached a
 different way, and quietly substituting it **as debug** would be the fabrication
-`codex.py` refuses to make. Launch does pass `--output-format stream-json` for
+the old `codex.py` placeholder refused to make. Launch does pass `--output-format stream-json` for
 touchpoint capture (GRPH-215): write-tool paths are parsed in
 `adapters/cursor_stream.py` and unioned onto the git-diff measurement. That is not a
 debug log, and the debug gap above stays announced. `gbagent` is ours and has no flag either; it already has a per-turn trace
@@ -810,20 +815,39 @@ are buffered, so output arrives in bursts with real gaps between them. `--quiet-
 sets when it is *reported* (default 300s), and `Limits.disowned_after` remains the only
 thing that stops a child on silence, at 1800s and for the server-side signal only.
 
-## One thing that is not solved
+## `codex` — measured on 0.174.0, 2026-12-08 (GRPH-2324)
 
-**`codex` is declared and deliberately not implemented.** It was not installed on the
-machine this was written on, so its version string, its flags and its config mechanism
-would all have been invented. A fabricated adapter fails in exactly the way S2 exists to
-prevent: a child that starts, does not understand its arguments, and never registers —
-burning a registration window and blaming the vendor for the supervisor's mistake.
-`resolve("codex")` raises and lists the vendors that do work. Finishing it is four
-declarations and a version string, for somebody with the binary in front of them.
+Until GRPH-2324 this section was "one thing that is not solved". `codex` was declared and
+refused by name because nobody had the binary, and a fabricated adapter fails as a child that
+never registers. The binary is now installed, and every
+fact below was read from it. The MCP facts were checked live with `codex exec` against a stub
+MCP server on `127.0.0.1` that logged each request's headers and method.
+
+| question | answer on 0.174.0 |
+|---|---|
+| version string `resolve` parses | `codex --version` → `codex-cli 0.174.0`. The `exec` banner says `OpenAI Codex v0.174.0`; that is not what `resolve` runs |
+| headless entry | `codex exec`. `--json` prints one event per line |
+| prompt | stdin. argv ends in `-` ("if not provided as an argument (or if `-` is used), instructions are read from stdin"). There is no `--prompt-file`, and the enrolment code never touches argv |
+| approvals | `--dangerously-bypass-approvals-and-sandbox`. Without it `exec` turns down every approval request. It also drops codex's own sandbox, whose `workspace-write` mode would block writes to the worktree's `.git`, which lives outside the worktree |
+| worktree | `--cd <worktree>` |
+| MCP shape | `-c mcp_servers.graphban.url="<server>/api/mcp"` plus `-c mcp_servers.graphban.env_http_headers={ X-API-Key = "GBFLEET_CODEX_HDR_<n>_0" }`, with the key in that variable in the child's environment. The stub received `X-API-Key` on `initialize`, `notifications/initialized` and `tools/list`, and the model listed the stub's tool as `mcp__graphban__<tool>`. `bearer_token_env_var` works too (measured: `Authorization: Bearer <value>`). The adapter uses the header every other vendor sends |
+| shared servers (GRPH-816) | http: `url` plus `env_http_headers`. stdio: `command`, `args`, and `env_vars = [...]` naming variables codex passes through from its own environment (measured: the stdio server saw the value). No header value or stdio `env` value goes on argv. A key with no `-c` spelling, or a server name that would need quoting in a dotted path, is refused |
+| seat inside the worktree? | **No.** Codex reads its seat from argv and the environment. The supervisor still writes `Launch.config` to a private temp file outside the worktree, holding the servers' URLs, commands and the NAMES of the variables, but no credential |
+| operator's `~/.codex/config.toml` | **Unchanged.** Its SHA-1 was the same before and after each live run. `--trust` is never passed: `--help` says it saves trust "for this project and future chats" and "persists even with `--ephemeral`", in the operator's config. A per-child `CODEX_HOME` was ruled out because `auth.json` lives there too |
+| what else is in the child | `--ignore-user-config --disable apps`. Measured: by default the child also loads the operator's servers and the ChatGPT account's `codex_apps` connectors, whose tools include site deploys and setting environment variables on a hosted site. With `--ignore-user-config` alone it loads graphban and `codex_apps`. With both flags it loads graphban only. Auth still works: `--help` says it "still uses `CODEX_HOME`", and the run answered. The catch: the operator's model and provider settings are not read either, so name a model with `-m` |
+| session history | `--ephemeral`, so a child's session is not written into the operator's `~/.codex` history |
+| a failed MCP server | **does not fail the run.** Against a stub that answered 500, codex logged `MCP server unavailable server_name="graphban"` on stderr, answered the prompt and exited 0. `registration_latency` catches it, as it does for grok |
+| model | `-m <slug>`, checked against `codex debug models` |
+| tokens | not read yet; see [Which adapters report tokens](#which-adapters-report-tokens-grph-2308) |
+| debug log | no flag in `codex exec --help` |
+
+The matrix row is `unverified` with no model. The launch and MCP delivery were run, but no
+codex child has built an item in a wave, so nothing is attested.
 
 ## Headless means weakened permission prompts
 
 `claude` gets `--dangerously-skip-permissions`; `cursor-agent` gets `--force`,
-`--approve-mcps` and `--trust`. There is nobody to answer a prompt in a headless run.
+`--approve-mcps` and `--trust`; `codex` gets `--dangerously-bypass-approvals-and-sandbox`. There is nobody to answer a prompt in a headless run.
 
 **`grok` gets nothing, and that is correct rather than an oversight.** This section used
 to name two vendors and say nothing about the third, which reads as "grok needs
