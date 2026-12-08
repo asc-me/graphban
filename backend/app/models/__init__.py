@@ -2777,6 +2777,9 @@ class SyncLink(Base):
     last_floors: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     last_redacted_models: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_snapshot_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    #: GRPH-2304: the tier-routing savings rows the last contribution carried, exactly as
+    #: sent, so the sync page can show what left the box. Null before the first post.
+    last_savings_rows: Mapped[list | None] = mapped_column(JSON, nullable=True)
     #: This box's stable identity for registration (GRPH-2108, P109). Minted once by
     #: `services/registration.py:deployment_id` — the console `deployment_id` above when the
     #: box is already linked, else a fresh uuid — and never changed after, so every
@@ -3770,6 +3773,35 @@ class PlatformContributionCell(Base):
     explicit: Mapped[int] = mapped_column(Integer, default=0)
     unknown: Mapped[int] = mapped_column(Integer, default=0)
     probe: Mapped[int] = mapped_column(Integer, default=0)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PlatformSavingsCell(Base):
+    """One contributed weekly tier-routing savings row (GRPH-2304, GRPH-P117). Hosted only.
+
+    Raw sums per group, never a computed saving: the platform computes the aggregate from
+    the sums. One row per box, week, scorer (as a sha256 of its name) and cheap/frontier
+    `adapter:model` + binary version pair. A box's next post replaces its rows whole; an
+    opt-out deletes them.
+    """
+
+    __tablename__ = "platform_savings_cells"
+
+    instance_id: Mapped[str] = mapped_column(String, primary_key=True)
+    week: Mapped[str] = mapped_column(String(8), primary_key=True)
+    scorer_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    cheap_model: Mapped[str] = mapped_column(String(128), primary_key=True)
+    cheap_binary_version: Mapped[str] = mapped_column(String(32), primary_key=True)
+    frontier_model: Mapped[str] = mapped_column(String(128), primary_key=True)
+    frontier_binary_version: Mapped[str] = mapped_column(String(32), primary_key=True)
+    routed_n: Mapped[int] = mapped_column(Integer, default=0)
+    routed_signed_off: Mapped[int] = mapped_column(Integer, default=0)
+    routed_wall_seconds: Mapped[int] = mapped_column(BigInteger, default=0)
+    routed_tokens: Mapped[int] = mapped_column(BigInteger, default=0)
+    holdout_n: Mapped[int] = mapped_column(Integer, default=0)
+    holdout_signed_off: Mapped[int] = mapped_column(Integer, default=0)
+    holdout_wall_seconds: Mapped[int] = mapped_column(BigInteger, default=0)
+    holdout_tokens: Mapped[int] = mapped_column(BigInteger, default=0)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

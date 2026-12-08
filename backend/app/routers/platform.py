@@ -43,6 +43,8 @@ router = APIRouter(prefix="/platform", tags=["platform"])
 
 class ContributionIn(BaseModel):
     rows: list[dict] = []
+    #: GRPH-2304: the weekly tier-routing savings rollup, `SAVINGS_CONTRIBUTION_KEYS` only.
+    savings: list[dict] = []
     opted_out: bool = False
     snapshot_version_seen: str = ""
 
@@ -54,7 +56,8 @@ def accept_contributions(body: ContributionIn, db: Session = Depends(get_db),
 
     Authenticated by the deployment-sync credential. The payload is the D11 field set
     and nothing else; a unique model string is stored as `other` until three instances
-    report it.
+    report it. `savings` carries the box's weekly tier-routing savings rollup (GRPH-2304):
+    raw sums per group, exactly the savings field set, replaced whole on each accept.
     """
     if "sync" not in (key.scopes or []):
         raise HTTPException(403, "a sync credential is required")
@@ -62,7 +65,7 @@ def accept_contributions(body: ContributionIn, db: Session = Depends(get_db),
         out = harness_svc.accept_contributions(
             db, instance_id=key.id, rows=list(body.rows or []),
             snapshot_version_seen=body.snapshot_version_seen,
-            opted_out=body.opted_out)
+            opted_out=body.opted_out, savings_rows=list(body.savings or []))
     except harness_svc.AttemptRefused as e:
         raise HTTPException(e.status, str(e))
     db.commit()
@@ -71,7 +74,8 @@ def accept_contributions(body: ContributionIn, db: Session = Depends(get_db),
 
 @router.get("/snapshot")
 def platform_snapshot(db: Session = Depends(get_db), key=Depends(get_agent_key)):
-    """The published capability prior. `n` as a band, no identifier (D12)."""
+    """The published capability prior. `n` as a band, no identifier (D12). `savings` is the
+    cross-install tier-routing savings figure, served only when D13's floors hold (GRPH-2304)."""
     if "sync" not in (key.scopes or []) and "read" not in (key.scopes or []):
         raise HTTPException(403, "a sync or read credential is required")
     return harness_svc.served_snapshot(db)

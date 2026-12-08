@@ -147,18 +147,21 @@ def link_status(db: Session) -> dict:
                 "last_contribution_rows": link.last_contribution_rows,
                 "last_floors": link.last_floors,
                 "last_redacted_models": link.last_redacted_models,
-                "last_snapshot_at": link.last_snapshot_at}
+                "last_snapshot_at": link.last_snapshot_at,
+                "last_savings_rows": link.last_savings_rows}
     if settings.sync_cloud_url and settings.sync_api_key:
         return {"linked": True, "source": "env", "cloud_url": settings.sync_cloud_url,
                 "org": "", "credential_set": True, "linked_at": None,
                 "telemetry_share": False, "last_contribution_at": None,
                 "last_contribution_rows": None, "last_floors": None,
-                "last_redacted_models": None, "last_snapshot_at": None}
+                "last_redacted_models": None, "last_snapshot_at": None,
+            "last_savings_rows": None}
     return {"linked": False, "source": "", "cloud_url": "", "org": "",
             "credential_set": False, "linked_at": None,
             "telemetry_share": False, "last_contribution_at": None,
             "last_contribution_rows": None, "last_floors": None,
-            "last_redacted_models": None, "last_snapshot_at": None}
+            "last_redacted_models": None, "last_snapshot_at": None,
+            "last_savings_rows": None}
 
 
 def compute_diff(local: dict[str, str], pushed: dict[str, str]) -> tuple[list[str], list[str]]:

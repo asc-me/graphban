@@ -1360,6 +1360,8 @@ class SyncStatusOut(BaseModel):
     last_floors: dict | None = None
     last_redacted_models: int | None = None
     last_snapshot_at: str | None = None
+    #: GRPH-2304: the savings rollup rows the last contribution carried, as sent.
+    last_savings_rows: list[dict] | None = None
     # GRPH-1517: the deployment link. Never the token, never the legacy key.
     linked_email: str = ""
     signed_in: bool = False
