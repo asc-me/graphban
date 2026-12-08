@@ -100,6 +100,24 @@ a wave's routing therefore means reading the override: the wheel version no long
 it, and two boxes on the same release can route differently by design. `gbfleet doctor`'s
 `tier map` finding says which map the resolutions beside it were drawn under.
 
+## The S cells (GRPH-P118, GRPH-2340)
+
+Tier `s` sits above `frontier`: work reaches it by
+escalation after a frontier attempt bounced, blocked or lost its lease, or because the planner
+marked the item S-class. A row may carry an `effort`, checked against the adapter at load the
+same way a `--tier s=<adapter:model@effort>` cell is (GRPH-2338). The packaged S rows:
+
+| harness | model | effort | status | order |
+| --- | --- | --- | --- | --- |
+| `claude` | `fable` | `high` | unverified | 1 |
+| `grok` | `grok-4.7` | `high` | unverified | 2 |
+
+Neither has been proved by a built item, so both say `unverified`. The bench benches them
+like the cheap and frontier pairs (`gbfleet.bench.request.TIERS` includes `s`). The frontier
+grok row names `grok-4.7` too, the model `grok models` now defaults to; it named `grok-4.5`
+before. A machine with no S cell, neither a `--tier s=` cell nor a tier-`s` row it can run,
+runs S delegations as frontier and says so.
+
 ## Naming a model (GRPH-483)
 
 Every vendor takes one and spells it differently. The supervisor **carries** the value and
