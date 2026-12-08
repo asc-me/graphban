@@ -5021,3 +5021,170 @@ def test_a_row_the_box_shows_unavailable_is_refused_naming_the_row_and_offered_m
     assert "gemini-4-hydrogen-high" in reason
     assert until._unavailable_reason(Planner(), ("agy", "gemini-4-hydrogen-high")) == ""
     assert until._unavailable_reason(Planner(), ("claude", "")) == ""
+
+
+# --- GRPH-2349: a transient spawn failure is offered again in the same run ---------------
+
+
+def _clone_with_origin(tmp_path: Path) -> Path:
+    """A repository with an `origin`, so cutting a child's branch asks `ls-remote`."""
+    bare = tmp_path / "origin.git"
+    bare.mkdir()
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def g(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True)
+
+    g("init", "-q", "-b", "main")
+    g("config", "user.email", "t@t.t")
+    g("config", "user.name", "t")
+    g("remote", "add", "origin", str(bare))
+    (repo / "README.md").write_text("x\n")
+    g("add", "-A")
+    g("commit", "-qm", "first")
+    g("push", "-q", "-u", "origin", "main")
+    return repo
+
+
+_SSH_TIMEOUT = (
+    "kex_exchange_identification: read: Operation timed out\n"
+    "Connection to 140.82.112.3 port 22: Operation timed out\n"
+    "fatal: Could not read from remote repository."
+)
+
+
+def _origin_times_out_once(monkeypatch) -> dict:
+    """The first `git ls-remote --heads` times out the way ssh does; every later one is real."""
+    from gbfleet import worktree as wt_mod
+
+    real = wt_mod._bounded_git
+    seen = {"ls_remote": 0}
+
+    def fake(cmd, *args, **kwargs):
+        if list(cmd[:3]) == ["git", "ls-remote", "--heads"]:
+            seen["ls_remote"] += 1
+            if seen["ls_remote"] == 1:
+                return subprocess.CompletedProcess(cmd, 128, stdout="", stderr=_SSH_TIMEOUT)
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(wt_mod, "_bounded_git", fake)
+    return seen
+
+
+def _launch_log(scripts, fail_for: str | None = None):
+    """Each launch's bound item, and whether the other child had already exited by then.
+
+    Launching GRPH-A releases every held child, so the run ends on its own. Ordering, not
+    elapsed time (GRPH-1536): `builder-exited` is written by the child when it stops.
+    """
+    from gbfleet.seat import UnrenderableSeat
+
+    inner = _factory(scripts, "works_until_released")
+    here = scripts["works_until_released"].parent
+    launches: list[tuple[str, bool]] = []
+
+    def factory(seat, tree, instruction_file, debug_file=None):
+        launches.append((seat.item, (here / "builder-exited").exists()))
+        if seat.item == fail_for:
+            raise UnrenderableSeat("oauth token cannot be rendered")
+        if seat.item == "GRPH-A":
+            (here / "release").write_text("", encoding="utf-8")
+        return inner(seat, tree, instruction_file, debug_file)
+
+    return factory, launches, here
+
+
+def test_a_transient_spawn_failure_is_delegated_again_while_another_child_runs(
+    tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """GRPH-2349. GRPH-A's first spawn fails because origin timed out on `ls-remote`.
+    GRPH-B's child starts and stays live. On a later cycle of the same run GRPH-A is
+    delegated again and its child starts, while GRPH-B's child is still running.
+
+    Sabotage: drop the `retry` uncooling in `_loop`. GRPH-A stays cooled while a child is
+    live and is offered again only after GRPH-B's child exits (its 10 s cap), so the
+    launch for GRPH-A sees `builder-exited`.
+    """
+    repo = _clone_with_origin(tmp_path)
+    workspace = tmp_path / "ws"
+    seen = _origin_times_out_once(monkeypatch)
+    events = _capture_emit(monkeypatch)
+    delegations: list[dict] = []
+    planner, supervisor = _clients(
+        workspace, clusters=2, bound_seats=True, sticky_clusters=True,
+        cluster_items=[["GRPH-A"], ["GRPH-B"]], delegations=delegations,
+    )
+    factory, launches, _here = _launch_log(scripts)
+    result = run(
+        repo, factory, planner, supervisor, api_key=KEY, server="http://gb.invalid",
+        adapter="fake", state=state, workspace=workspace, poll=0, sleep=lambda _: None,
+        empty_ticks=2, limits=Limits(max_workers=2, max_children=2),
+        base_branch="main",
+    )
+    summary = result.as_json()
+    assert seen["ls_remote"] >= 2, seen
+    failed = [f for name, f in events if name == "spawn_failed"]
+    assert failed and failed[0].get("item") == "GRPH-A", failed
+    assert "timed out" in failed[0]["detail"], failed
+    opened_a = [d for d in delegations if d.get("id") == "GRPH-A" and not d.get("withdraw")]
+    assert len(opened_a) >= 2, delegations
+    # GRPH-B launched first (GRPH-A's first cut never reached the factory), then GRPH-A,
+    # and GRPH-B's child was still live when GRPH-A's started.
+    assert [item for item, _ in launches[:2]] == ["GRPH-B", "GRPH-A"], launches
+    assert launches[1][1] is False, launches
+    assert len(result.wave.spawned) >= 2, summary
+    # A transient failure is retried, not left.
+    assert summary["spawn_left"] == {}, summary
+
+
+def test_a_config_spawn_failure_is_not_retried_while_other_work_runs_and_is_named(
+    tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """GRPH-2349. An unrenderable seat (a ConfigError) for GRPH-C is not delegated again
+    every cycle while GRPH-B's child runs, and the summary's `spawn_left` names the item
+    and the reason, once.
+
+    Sabotage: treat every failure as transient (`retry.add(seed)` for all). GRPH-C is
+    delegated again on every cycle while GRPH-B is live, and `spawn_left` is empty.
+    """
+    repo = _clone_with_origin(tmp_path)
+    workspace = tmp_path / "ws"
+    events = _capture_emit(monkeypatch)
+    delegations: list[dict] = []
+    planner, supervisor = _clients(
+        workspace, clusters=2, bound_seats=True, sticky_clusters=True,
+        cluster_items=[["GRPH-C"], ["GRPH-B"]], delegations=delegations,
+    )
+    factory, launches, here = _launch_log(scripts, fail_for="GRPH-C")
+    # Let GRPH-B go after enough planner reads (several per cycle) that a per-cycle
+    # retry would have shown.
+    real_call = planner.call
+    cycles = {"n": 0}
+
+    def call(tool, /, **arguments):
+        if tool == "collision_clusters" and launches:
+            cycles["n"] += 1
+            if cycles["n"] == 16:
+                (here / "release").write_text("", encoding="utf-8")
+        return real_call(tool, **arguments)
+
+    planner.call = call
+    result = run(
+        repo, factory, planner, supervisor, api_key=KEY, server="http://gb.invalid",
+        adapter="fake", state=state, workspace=workspace, poll=0, sleep=lambda _: None,
+        empty_ticks=2, limits=Limits(max_workers=2, max_children=4),
+        base_branch="main",
+    )
+    summary = result.as_json()
+    # Launches of GRPH-C while GRPH-B's child was still live: only the first. The child
+    # cap is above what one failed launch and GRPH-B use, so it is not what stops a retry.
+    live_c = [item for item, exited in launches if item == "GRPH-C" and not exited]
+    assert len(live_c) == 1, launches
+    assert cycles["n"] >= 16, cycles
+    left = summary["spawn_left"]
+    assert list(left) == ["GRPH-C"], summary
+    assert "oauth token cannot be rendered" in left["GRPH-C"], left
+    said = [f for name, f in events if name == "spawn_left"]
+    assert len(said) == 1 and said[0]["item"] == "GRPH-C", said
