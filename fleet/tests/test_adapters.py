@@ -299,6 +299,30 @@ def test_claude_keeps_its_seat_out_of_the_repository_entirely(git_repo: Path, tm
         Path(seat_path).resolve().relative_to(tree.path.resolve())
 
 
+def test_claude_passes_the_cells_effort_and_refuses_a_bogus_one_before_spawn(
+        git_repo: Path, tmp_path: Path):
+    """GRPH-2338. A cell naming `@high` reaches `claude` as `--effort high`, before the
+    positional prompt; `@bogus` is refused by `checked_tuning` — the check every spawn path
+    asks before a worktree or process exists — naming the adapter and its valid levels.
+    Sabotage: drop the `--effort` argv or the EFFORTS check and this fails."""
+    from gbfleet.adapters import AdapterError, Tuning, checked_tuning
+    from gbfleet.adapters.claude import POINTER
+
+    tree = create(git_repo, tmp_path / "eff", "wave", "1")
+    instruction = tmp_path / "instr"
+    instruction.write_text("build it", encoding="utf-8")
+    claude = ADAPTERS["claude"]
+    argv = claude.launch(SEAT, tree, instruction, Path("/usr/bin/true"), "fable",
+                         checked_tuning(claude, Tuning(effort="high"))).argv
+    assert argv[argv.index("--effort") + 1] == "high"
+    assert argv.index("--effort") < argv.index(POINTER), "a flag after the prompt is prompt text"
+    plain = claude.launch(SEAT, tree, instruction, Path("/usr/bin/true"), "fable").argv
+    assert "--effort" not in plain, "no effort named, none passed — the vendor default stands"
+
+    with pytest.raises(AdapterError, match=r"'claude'.*'bogus'.*low, medium, high, xhigh, max"):
+        checked_tuning("claude", Tuning(effort="bogus"))
+
+
 # --- the support matrix ------------------------------------------------------------
 
 
@@ -415,7 +439,15 @@ def test_a_real_installed_binary_resolves(name: str):
     if binary is None:
         pytest.skip(f"{ADAPTERS[name].binary} is not installed here")
 
-    found = resolve(name)
+    try:
+        found = resolve(name)
+    except VersionUnsupported as refused:
+        # The version line WAS read and parsed (the message quotes what it parsed), so the
+        # format this test guards has not changed; the machine just carries a release outside
+        # the adapter's range. That is a fact about the box, not the code: an old `codex` on a
+        # CI runner must not turn every branch red (GRPH-2338 CI at 9d3afa59).
+        assert "(parsed " in str(refused), f"refused without parsing a version: {refused}"
+        pytest.skip(f"installed {name} is outside the supported range: {refused}")
     assert found.adapter.name == name
     assert Path(found.binary) == Path(binary)
     assert found.version, "a real binary reported no version at all"
