@@ -203,7 +203,7 @@ describe("GRPH-1142 rail flyout", () => {
     expect(fly).toHaveTextContent("PLAN");
     expect(fly).toHaveTextContent("CORE");
     expect(within(fly).getByRole("link", { name: /Tracker/ })).toHaveTextContent("One linear stream of work");
-    expect(await within(fly).findByText("41")).toBeInTheDocument();
+    expect(await within(fly).findByText("4")).toBeInTheDocument(); // Triage (GRPH-2326)
     expect(fly).toHaveTextContent("esc to close");
     expect(screen.getByTestId("here")).toHaveTextContent("/p/CORE/code");
   });

@@ -67,7 +67,6 @@ const layer = (name: "rail" | "expanded") => document.querySelector<HTMLElement>
 const row = (label: string) => within(layer("expanded")).getByRole("link", { name: new RegExp(`^${label}`) });
 /** Every badge in the expanded layer, folded up or out. */
 const badges = () => layer("expanded").querySelectorAll("[data-badge]");
-const openBadges = () => layer("expanded").querySelectorAll('[data-inline="open"] [data-badge]');
 
 /**
  * The row label is in the first paint. The badge is a later commit: the project
@@ -106,36 +105,20 @@ afterEach(() => {
 });
 
 describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
-  it("shows each page's mapped field inline", async () => {
+  it("shows Triage and Memory numbers and no number on Tracker, Requests or Specs", async () => {
     counts.mockResolvedValue(COUNTS);
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
-    // The badge, not the row: the row's text is the label until the count commits.
-    expect(await shownBadge("Tracker")).toHaveTextContent(/^10$/);
-    expect(await shownBadge("Requests")).toHaveTextContent(/^6$/);
-    expect(row("Triage")).not.toHaveTextContent(/\d/);
-    expect(row("Specs")).not.toHaveTextContent(/\d/);
-    expect(row("Triage").querySelector("[data-badge]")).toBeNull();
-    expect(row("Specs").querySelector("[data-badge]")).toBeNull();
+    expect(await shownBadge("Triage")).toHaveTextContent(/^11$/);
+    for (const l of ["Tracker", "Requests", "Specs"]) expect(row(l).querySelector("[data-badge]")).toBeNull();
   });
 
-  it("shows Build counts in its folded-out rows and Live green with the live suffix", async () => {
+  it("shows no number on Build rows", async () => {
     const user = userEvent.setup();
     counts.mockResolvedValue(COUNTS);
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
-    expect(await shownBadge("Tracker")).toHaveTextContent(/^10$/);
-
+    await shownBadge("Triage");
     const build = await fold(user, "Build");
-    // Only a number that needs attention is a badge (GRPH-2143): who is online, not every
-    // agent ever registered, and no lifetime totals of nodes, tools or hosts.
-    expect(within(build).getByRole("link", { name: /Fleet/ })).toHaveTextContent("5 online");
-    expect(within(build).getByRole("link", { name: /Code graph/ }).querySelector("[data-badge]")).toBeNull();
-    expect(within(build).getByRole("link", { name: /MCP Tools/ }).querySelector("[data-badge]")).toBeNull();
-    expect(within(build).getByRole("link", { name: /Outposts/ }).querySelector("[data-badge]")).toBeNull();
-
-    const observe = await fold(user, "Observe");
-    const live = within(observe).getByText("5 live");
-    expect(live.className).toContain("text-st-done");
-    expect(within(observe).getByRole("link", { name: /Memory/ })).toHaveTextContent("7");
+    expect(build.querySelectorAll("[data-badge]")).toHaveLength(0);
   });
 
   it("shows counts on the collapsed rail's flyout rows", async () => {
@@ -146,11 +129,10 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
     await waitFor(() => expect(counts).toHaveBeenCalled(), COUNTS_LANDED);
     await user.click(within(layer("rail")).getByRole("button", { name: "Build" }));
     const build = await screen.findByRole("dialog", { name: "Build" }, COUNTS_LANDED);
-    await waitFor(() => expect(within(build).getByRole("link", { name: /Fleet/ })).toHaveTextContent("5 online"), COUNTS_LANDED);
-    expect(within(build).getByRole("link", { name: /Code graph/ })).not.toHaveTextContent(/\d/);
+    expect(within(build).getByRole("link", { name: /Fleet/ })).not.toHaveTextContent(/\d/);
   });
 
-  it("puts the count in the rail tooltip", async () => {
+  it("puts the Live dot in the rail tooltip", async () => {
     localStorage.setItem(SIDEBAR_STORAGE_KEY, "1");
     counts.mockResolvedValue(COUNTS);
     wrap(<LeftNav hosted />, "/p/CORE/live");
@@ -159,9 +141,8 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
     await waitFor(() => {
       fireEvent.mouseEnter(live);
       expect(tip).toHaveTextContent("OBSERVE");
-      expect(tip).toHaveTextContent("5 live");
+      expect(tip).toHaveTextContent("•");
     }, COUNTS_LANDED);
-    expect(within(tip).getByText("5 live").className).toContain("text-st-done");
   });
 
   it("renders no badge while the counts are loading", async () => {
@@ -169,7 +150,6 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
     await waitFor(() => expect(counts).toHaveBeenCalled(), COUNTS_LANDED);
     expect(badges()).toHaveLength(0);
-    expect(row("Tracker")).not.toHaveTextContent("0");
   });
 
   it("renders no badge, and no 0 stand-in, after a failed read", async () => {
@@ -177,22 +157,45 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
     counts.mockRejectedValue(new Error("500"));
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
     await waitFor(() => expect(counts).toHaveBeenCalled(), COUNTS_LANDED);
-    // Let the rejection settle before asserting the absence.
     await new Promise((r) => setTimeout(r, 0));
     expect(badges()).toHaveLength(0);
-    expect(row("Tracker")).not.toHaveTextContent("0");
     const observe = await fold(user, "Observe");
     expect(observe).not.toHaveTextContent(/\d/);
   });
 
-  it("renders a real zero as 0 when the read succeeded", async () => {
+  it("renders a real zero as 0 when the read succeeded; Live shows no dot at zero", async () => {
     const user = userEvent.setup();
-    counts.mockResolvedValue({ ...COUNTS, items_open: 0, memory_to_review: 0, agents_online: 0 });
+    counts.mockResolvedValue({ ...COUNTS, triage_waiting: 0, memory_to_review: 0, agents_online: 0 });
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
-    await waitFor(() => expect(openBadges()).toHaveLength(2), COUNTS_LANDED);
-    expect(row("Tracker")).toHaveTextContent("0");
+    expect(await shownBadge("Triage")).toHaveTextContent(/^0$/);
     const observe = await fold(user, "Observe");
-    expect(within(observe).getByText("0 live")).toBeInTheDocument();
     expect(within(observe).getByRole("link", { name: /Memory/ })).toHaveTextContent("0");
+    expect(within(observe).getByRole("link", { name: /Live/ }).querySelector("[data-badge]")).toBeNull();
+  });
+});
+
+describe("GRPH-2326 badges ask for action", { timeout: 20_000 }, () => {
+  it("allow-lists only Triage and Memory for numbers; every other entry has none", async () => {
+    const { SECTIONS, NUMERIC_BADGE_PAGES } = await import("@/components/shell/LeftNav");
+    const numeric = SECTIONS.flatMap((s) => s.pages).filter((p) => p.count).map((p) => p.view).sort();
+    expect(numeric).toEqual([...NUMERIC_BADGE_PAGES].sort());
+    expect(numeric).toEqual(["memory", "triage"]);
+  });
+
+  it("names the measure in each tooltip and shows Live as a dot without a number", async () => {
+    const user = userEvent.setup();
+    counts.mockResolvedValue(COUNTS);
+    wrap(<LeftNav hosted />, "/p/CORE/tracker");
+    const triage = await shownBadge("Triage");
+    expect(triage).toHaveTextContent(/^11$/);
+    expect(triage.getAttribute("title")).toMatch(/waiting in Triage$/);
+    expect(row("Tracker").querySelector("[data-badge]")).toBeNull();
+    expect(row("Requests").querySelector("[data-badge]")).toBeNull();
+    const observe = await fold(user, "Observe");
+    expect(within(observe).getByRole("link", { name: /Memory/ }).querySelector("[data-badge]")!.getAttribute("title")).toBe("7 memories to decide in Memory");
+    const live = within(observe).getByRole("link", { name: /Live/ }).querySelector("[data-badge]")!;
+    expect(live).toHaveTextContent(/^•$/);
+    expect(live).not.toHaveTextContent(/\d/);
+    expect(live.className).not.toContain("text-st-done");
   });
 });
