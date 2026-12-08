@@ -150,7 +150,7 @@ describe("Project home", () => {
     vi.mocked(api.dashboard).mockResolvedValue({
       ...dash,
       recent_items: [
-        { id: "GRPH-2135", title: "Ship the home", status: "review", date: "Oct 22", updated_at: twoHoursAgo },
+        { id: "GRPH-2135", title: "Ship the home", status: "review", date: "Oct 22", updated_at: twoHoursAgo, actor: "agent-7" },
       ],
     } as never);
     renderHome();
@@ -160,7 +160,11 @@ describe("Project home", () => {
     const row = key.closest("a")!;
     expect(within(row).getByTestId("activity-when")).toHaveTextContent("2h ago");
     // The event is named, not only coloured.
-    expect(within(row).getByText("Review")).toBeInTheDocument();
+    expect(within(row).getByText("moved to Review")).toBeInTheDocument();
+    // Actor and item title are on the row; the legend names every dot colour in use.
+    expect(within(row).getByTestId("activity-actor")).toHaveTextContent("agent-7");
+    expect(within(row).getByText("Ship the home")).toBeInTheDocument();
+    expect(within(screen.getByTestId("activity-legend")).getByText("Review")).toBeInTheDocument();
   });
 
   it("routes into the surfaces that already exist", async () => {
