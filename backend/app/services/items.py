@@ -4277,6 +4277,21 @@ def _blocker_text_satisfied(db: Session, item: Item, text: str) -> bool:
     return True
 
 
+class BlockerAlreadySatisfied(BlockerDisagrees):
+    """The blocker being written names only done items: it would clear at once (GRPH-2348)."""
+
+
+def _named_done_keys(db: Session, item: Item, text: str) -> list[str]:
+    """Keys of the items `text` names, other than `item` itself, in order of mention."""
+    shown: list[str] = []
+    for token in keys_named_in(text):
+        stored = keys.resolve_item(db, token)
+        other = db.get(Item, stored) if stored else None
+        if other is not None and other.id != item.id and other.key not in shown:
+            shown.append(other.key)
+    return shown
+
+
 def reconcile_blocker_status(db: Session, item: Item, fields: dict) -> tuple[dict, str]:
     """Keep `status` and `blocker` in agreement on this write (GRPH-1961).
 
@@ -4287,8 +4302,10 @@ def reconcile_blocker_status(db: Session, item: Item, fields: dict) -> tuple[dic
        naming the blocker, while it waits on an open item or a typed wait.
        Otherwise the blocker clears in the same call and the caller writes a note.
     2. A non-empty blocker on a `backlog`/`next` item: the item becomes `blocked`.
-       Refused when the same call asks for `backlog`/`next` explicitly. A blocker
-       naming only done items is left to GRPH-1530, which clears it after commit.
+       Refused when the same call asks for `backlog`/`next` explicitly.
+    3. A blocker naming only done items, on a `blocked`/`backlog`/`next` item: refused
+       (`BlockerAlreadySatisfied`, GRPH-2348). GRPH-1530 would clear it after commit
+       and the call would answer success on a write it had undone.
     """
     asked_status = fields.get("status")
     new_status = asked_status if asked_status is not None else item.status
@@ -4304,9 +4321,17 @@ def reconcile_blocker_status(db: Session, item: Item, fields: dict) -> tuple[dic
                 "blocker in the same call (blocker=\"\") or leave it blocked")
         return {**fields, "blocker": ""}, current
     incoming = (fields.get("blocker") or "").strip() if blocker_given else ""
+    if (incoming and new_status in ("blocked", *UNBLOCKED_OPEN_STATUSES)
+            and _blocker_text_satisfied(db, item, incoming)):
+        # GRPH-2348. GRPH-1530 would clear this blocker right after the commit, so the
+        # call would answer 200 with the item unblocked and nothing saying why.
+        done_keys = _named_done_keys(db, item, incoming)
+        raise BlockerAlreadySatisfied(
+            f"{item.key}: blocker {incoming!r} names only items that are already done "
+            f"({', '.join(done_keys)}), so it would be released at once and the item "
+            "would not be blocked. Nothing was written. Name the open work it waits on "
+            "(file it first if it has no item), a person or a decision, or a typed wait")
     if incoming and new_status in UNBLOCKED_OPEN_STATUSES:
-        if _blocker_text_satisfied(db, item, incoming):
-            return fields, ""
         if asked_status is not None:
             raise BlockerDisagrees(
                 f"{item.key} cannot be {asked_status} with blocker {incoming!r}: a "
