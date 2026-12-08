@@ -184,7 +184,19 @@ from tests.test_tier_decider import (  # noqa: E402,F401 — fixtures and helper
     _delegate_and_finish, _item, db, wire, FakeDecider)
 
 
-def test_first_delegation_records_the_routing_head_on_delegation_and_telemetry(db, wire):
-    wire(FakeDecider(p=0.9))
-    row, tel = _delegate_and_finish(db, _item(db, held_out=False), "cheap")
+@pytest.mark.parametrize("p,held_out,tier,basis", [
+    (0.9, False, "cheap", "decider"),
+    (0.1, True, "cheap", "holdout"),
+])
+def test_first_delegation_records_the_routing_head_on_delegation_and_telemetry(
+        db, wire, p, held_out, tier, basis):
+    wire(FakeDecider(p=p))
+    row, tel = _delegate_and_finish(db, _item(db, held_out=held_out), tier)
+    assert (row.tier_basis, tel.tier_source) == (basis, basis)
     assert row.tier_head == tel.tier_head == "tier-head"
+
+
+def test_an_overridden_tier_records_no_head(db, wire):
+    wire(FakeDecider(p=0.9))
+    row, tel = _delegate_and_finish(db, _item(db, held_out=False), "frontier")
+    assert row.tier_basis is None and row.tier_head is None and tel.tier_head is None
