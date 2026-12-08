@@ -51,7 +51,12 @@ from app.services.harness import WINDOW_DAYS
 logger = logging.getLogger(__name__)
 
 LANES = ("frontend", "backend", "mixed")
-TIERS = ("cheap", "frontier")
+#: Ordered: `cheap < frontier < s` (GRPH-P118). `s` is above frontier — Fable, Sol, high effort.
+TIERS = ("cheap", "frontier", "s")
+#: What sent a delegation to `s` (GRPH-P118): a frontier attempt that failed, or a planner who
+#: asked for it. Never `decider` or `holdout` — the scorer does not choose S, so the savings
+#: report (GRPH-P117), which counts those two, never counts an S attempt.
+S_BASES = ("escalation", "planner")
 STATES = ("open", "claimed", "finished", "expired", "closed")
 BASES = ("none", "bounced", "blocked", "released", "previous")
 CLOSE_REASONS = ("withdrawn", "superseded")
@@ -296,13 +301,33 @@ def _first_delegation_tier_basis(db: Session, item: Item,
     a held-out one or one chosen by today's rule. A delegator who overrode the suggestion
     chose the tier themselves, so the decider did not route it. The answer store makes this a
     lookup, not a second decide, when the brief already asked. `head` is the scorer head that
-    routed it (GRPH-2315); (None, None) when the decider did not route it."""
+    routed it (GRPH-2315); (None, None) when the decider did not route it.
+
+    An `s` delegation always records a basis, `escalation` or `planner` (GRPH-P118), and
+    never `decider` or `holdout`: the scorer does not choose S."""
+    if tier == "s":
+        return _s_tier_basis(db, item), None
     if db.scalar(select(Delegation.id).where(Delegation.item_id == item.id).limit(1)):
         return None, None
     suggested = tier_for(None, _fleet().bounce_needs_tier(item), db=db, item=item)
     if suggested.get("basis") in ("decider", "holdout") and suggested.get("value") == tier:
         return suggested["basis"], (suggested.get("head") or None)
     return None, None
+
+
+def _s_tier_basis(db: Session, item: Item) -> str:
+    """`escalation` when the item's latest FINISHED attempt was a frontier one that bounced,
+    blocked or lost its lease; else `planner` — whoever asked for S without that history
+    chose it (GRPH-P118). Rows with no outcome (withdrawn, superseded, expired, open) taught
+    nothing, so a re-delegation after a withdraw still reads the failure behind it."""
+    last = db.scalars(select(Delegation).where(Delegation.item_id == item.id,
+                                               Delegation.outcome.is_not(None))
+                      .order_by(Delegation.created_at.desc(), Delegation.id.desc())
+                      .limit(1)).first()
+    if (last is not None and last.requested_tier == "frontier"
+            and last.outcome in ("bounced", "blocked", "released")):
+        return "escalation"
+    return "planner"
 
 
 def tier_for(previous: Delegation | None, needs: str | None = None, *,
