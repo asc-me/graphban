@@ -8,6 +8,11 @@ count only `in_progress`/`review` as started and the all-done card leaves Now; d
 `scope_kind == "prd"` filter in `list_lanes` and the line-drain test fails; drop the
 settle checks in `_drain_live` and the settled-run tests fail; drop the Next sort and the
 decomposed-first test fails.
+
+Card flags (GRPH-2346): drop the `blocked` flag, the `follow_up_of` flag or the
+`waiting_on` flag in `roadmap._flags` and its test below fails; drop the item, person or
+decision naming in `_waits_on` and the Blocked test fails; drop the `dep.prd_id == prd.id`
+skip and the same-PRD dependency test fails.
 """
 from __future__ import annotations
 
@@ -16,7 +21,7 @@ from datetime import timedelta
 import pytest
 
 from app.db import SessionLocal
-from app.models import Agent, Enrolment, Item, Prd, Run, utcnow
+from app.models import Agent, Enrolment, Item, Link, Prd, Run, utcnow
 
 PROJ = "core"  # seeded and opted into public sharing (token below)
 TOKEN = "demo-core-roadmap"
@@ -207,3 +212,111 @@ def test_an_unknown_view_is_refused_and_the_default_is_unchanged(client, auth):
     assert client.get(f"/api/roadmap?project_id={PROJ}&view=gantt",
                       headers=auth).status_code == 422
     assert isinstance(client.get(f"/api/roadmap?project_id={PROJ}", headers=auth).json(), list)
+
+
+# ---- Card flags (GRPH-2346) ---------------------------------------------------------------
+
+
+def _item(db, pid, k) -> Item:
+    return db.get(Item, f"CORE-{int(pid.split('P')[-1]) * 10 + k}")
+
+
+def _dep(db, a: Item, b: Item) -> None:
+    db.add(Link(project_id=PROJ, a=a.id, b=b.id, type="dependency"))
+    db.commit()
+
+
+def _flag(card, kind):
+    hits = [f for f in card["flags"] if f["kind"] == kind]
+    return hits[0] if hits else None
+
+
+@pytest.mark.parametrize("items,reason", [
+    ([], "approved, not decomposed"),
+    (["backlog"] * 6, "approved, 6 tasks, none started"),
+    (["done", "in_progress", "next"], "approved, 3 tasks, 1 done, 1 in flight"),
+    (["done"], "approved, 1 task, all done"),
+])
+def test_the_card_carries_its_state_reason(client, auth, db, items, reason):
+    pid = _prd(db, status="approved", items=items)
+    card = _card(_lanes(client, auth), pid)
+    assert card["reason"] == reason
+    assert card["flags"] == []
+
+
+def test_a_closed_card_reads_closed(client, auth, db):
+    pid = _prd(db, status="approved", closed=True, items=["done", "next"])
+    assert _card(_lanes(client, auth), pid)["reason"] == "closed, 2 tasks, 1 done"
+
+
+def test_a_blocked_item_flags_the_card_naming_what_it_waits_on(client, auth, db):
+    pid = _prd(db, status="approved", items=["blocked", "blocked", "blocked", "blocked", "next"])
+    other = _prd(db, status="approved", items=["next"])
+    on_item, on_person, on_decision, on_note, free = (_item(db, pid, k) for k in range(5))
+    dep = _item(db, other, 0)
+    _dep(db, on_item, dep)
+    on_person.blocker = "needs a human to rotate the key"
+    on_decision.tags = ["wait:decision"]
+    on_decision.decision = {"question": "Postgres or SQLite?", "options": []}
+    on_note.blocker = "upstream is flaky"
+    db.commit()
+
+    card = _card(_lanes(client, auth), pid)
+    flag = _flag(card, "blocked")
+    assert flag is not None
+    by_id = {row["id"]: row["waits_on"] for row in flag["items"]}
+    assert set(by_id) == {on_item.id, on_person.id, on_decision.id, on_note.id}
+    assert free.id not in by_id
+    assert by_id[on_item.id] == [{"kind": "item", "id": dep.id, "key": dep.key,
+                                  "title": dep.title}]
+    assert by_id[on_person.id] == [{"kind": "person",
+                                    "label": "needs a human to rotate the key"}]
+    assert by_id[on_decision.id] == [{"kind": "decision", "label": "Postgres or SQLite?"}]
+    assert by_id[on_note.id] == [{"kind": "note", "label": "upstream is flaky"}]
+
+
+def test_no_blocked_item_no_blocked_flag(client, auth, db):
+    pid = _prd(db, status="approved", items=["next", "in_progress"])
+    assert _flag(_card(_lanes(client, auth), pid), "blocked") is None
+
+
+def test_a_promoted_or_superseding_prd_is_a_follow_up_of_its_parent(client, auth, db):
+    parent = _prd(db, status="approved", closed=True, items=["done"])
+    child = _prd(db, status="draft")
+    db.get(Prd, child).supersedes_prd_id = parent
+    db.commit()
+    body = _lanes(client, auth)
+    flag = _flag(_card(body, child), "follow_up_of")
+    p = db.get(Prd, parent)
+    assert flag == {"kind": "follow_up_of",
+                    "parent": {"id": parent, "key": p.key, "title": p.title}}
+    assert _flag(_card(body, parent), "follow_up_of") is None
+
+
+def test_a_cross_prd_dependency_is_waiting_on_that_prd(client, auth, db):
+    upstream = _prd(db, status="approved", items=["in_progress", "done"])
+    downstream = _prd(db, status="approved", items=["next", "next"])
+    waiter, also = _item(db, downstream, 0), _item(db, downstream, 1)
+    open_dep, done_dep = _item(db, upstream, 0), _item(db, upstream, 1)
+    _dep(db, waiter, open_dep)
+    _dep(db, also, done_dep)  # a finished dependency waits on nothing
+    body = _lanes(client, auth)
+    up = db.get(Prd, upstream)
+    assert _flag(_card(body, downstream), "waiting_on") == {
+        "kind": "waiting_on",
+        "prds": [{"id": upstream, "key": up.key, "title": up.title, "items": [open_dep.key]}],
+    }
+    assert _flag(_card(body, upstream), "waiting_on") is None
+
+
+def test_a_dependency_inside_the_same_prd_is_not_waiting_on(client, auth, db):
+    pid = _prd(db, status="approved", items=["next", "in_progress"])
+    _dep(db, _item(db, pid, 0), _item(db, pid, 1))
+    assert _flag(_card(_lanes(client, auth), pid), "waiting_on") is None
+
+
+def test_flags_read_the_same_on_the_public_route(client, auth, db):
+    up = _prd(db, status="approved", items=["in_progress"])
+    down = _prd(db, status="approved", items=["blocked"])
+    _dep(db, _item(db, down, 0), _item(db, up, 0))
+    assert _lanes(client, auth, "public") == _lanes(client, auth, "project")
