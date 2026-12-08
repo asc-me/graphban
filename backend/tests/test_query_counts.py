@@ -421,6 +421,14 @@ def _snapshot(client, auth, db, seeded):
     }, names)
 
 
+def _bounded(status: dict) -> dict:
+    """The snapshot roster as MCP `fleet_status` lists it since GRPH-2319: offline agents that
+    hold nothing are counted, not listed. The fixture's offline agents were silent for days, so
+    none is inside the recent window. `total` and `online` are compared unchanged."""
+    return {**status, "agents": [a for a in status["agents"]
+                                 if a["state"] != "offline" or a["holdings"]]}
+
+
 def test_outputs_match_the_pre_batching_snapshot(client, auth, db, seeded):
     got = json.loads(json.dumps(_snapshot(client, auth, db, seeded), default=str))
     if os.environ.get("GRPH1243_WRITE_SNAPSHOT"):
@@ -432,6 +440,9 @@ def test_outputs_match_the_pre_batching_snapshot(client, auth, db, seeded):
     assert want["measured"] and want["finished_by_model"]
     assert any(c["predicted"] for c in want["cluster_board"])
     assert any(a["holdings"] for a in want["fleet_status"]["agents"])
+    assert any(a["state"] == "offline" and not a["holdings"]
+               for a in want["fleet_status"]["agents"])
+    want["fleet_status"] = _bounded(want["fleet_status"])
     for part in want:
         assert got[part] == want[part], part
 
@@ -495,6 +506,8 @@ def test_real_path_outputs_match_the_pre_batching_snapshot(client, auth, db, see
     assert want["minted_by"]["seats"] and want["route"]["review_queue"]
     assert any(r["needs_human"] for r in want["route"]["review_queue"])
     assert any(a["assigned"] for a in want["caller_user"]["agents"])
+    for part in ("caller_user", "minted_by"):
+        want[part] = _bounded(want[part])
     for part in want:
         assert got[part] == want[part], part
 
