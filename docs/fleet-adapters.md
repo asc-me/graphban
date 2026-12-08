@@ -100,7 +100,9 @@ a wave's routing therefore means reading the override: the wheel version no long
 it, and two boxes on the same release can route differently by design. `gbfleet doctor`'s
 `tier map` finding says which map the resolutions beside it were drawn under.
 
-**The S cells (GRPH-P118, GRPH-2340).** Tier `s` sits above `frontier`: work reaches it by
+## The S cells (GRPH-P118, GRPH-2340)
+
+Tier `s` sits above `frontier`: work reaches it by
 escalation after a frontier attempt bounced, blocked or lost its lease, or because the planner
 marked the item S-class. A row may carry an `effort`, checked against the adapter at load the
 same way a `--tier s=<adapter:model@effort>` cell is (GRPH-2338). The packaged S rows:
