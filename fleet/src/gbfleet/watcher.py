@@ -640,7 +640,8 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
           notify: Callable[[str, str], None] | None = None,
           gate: Callable[[], str] = lambda: "",
           paused: Callable[[], bool] = lambda: False,
-          announce: Callable[[str, str], None] = lambda kind, subject: None) -> None:
+          announce: Callable[[str, str], None] = lambda kind, subject: None,
+          report: Callable[[], None] = lambda: None) -> None:
     """Cycle until no drain this process started is still running, then return.
 
     Returning while a child runs would let the service manager kill it with the watcher's
@@ -649,7 +650,8 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
     A paused watcher (`paused()`) starts nothing and logs that it is paused; children already
     running are left to finish. `announce(kind, subject)` is called with `started` when a child
     is started and `idle` or `stuck` when it ends (GRPH-2292). `notify(prd, why)` posts a
-    server refusal (GRPH-2290).
+    server refusal (GRPH-2290). `report()` is called once per cycle that is not paused
+    (GRPH-2342): a paused watcher is not watching, so it does not say it is.
     """
     sleep = sleep or time.sleep
     children: list[tuple[str, subprocess.Popen]] = []
@@ -659,7 +661,13 @@ def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Pope
         announce("started", subject)
 
     while True:
-        if paused_now(paused, log):
+        stop = paused_now(paused, log)
+        if not stop:
+            try:
+                report()
+            except Exception as exc:  # noqa: BLE001 — a report that did not land costs nothing
+                log(f"watcher: its cycle report did not land ({exc})")
+        if stop:
             pass
         elif event == STUCK:
             cycle_stuck(view, directory=directory, log=log,

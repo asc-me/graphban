@@ -1,4 +1,5 @@
 import * as React from "react";
+import { useSearchParams } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
 import { DismissButton } from "@/components/ui/dismiss-button";
@@ -37,6 +38,23 @@ export function StartupPromptRows() {
       ))}
     </ul>
   );
+}
+
+/**
+ * Help ▸ Getting started (GRPH-2342) opens Home with this set: an established project's Home
+ * shows its onboarding cards again — setup status, start-up prompts, "Put agents on the
+ * backlog" — for that visit. Nothing is stored; established stays established.
+ */
+export const GETTING_STARTED_PARAM = "getting-started";
+
+export function useGettingStartedRequested(): boolean {
+  const [params] = useSearchParams();
+  return params.get(GETTING_STARTED_PARAM) === "1";
+}
+
+/** True when the established project's Home leaves onboarding out (GRPH-2342). */
+export function graduated(establishedAt: string | null | undefined, gettingStarted: boolean): boolean {
+  return !!establishedAt && !gettingStarted;
 }
 
 const DISMISS_KEY = "graphban.startup-prompts-dismissed";

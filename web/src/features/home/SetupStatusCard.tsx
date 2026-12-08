@@ -10,6 +10,7 @@ import { relTime } from "@/lib/relTime";
 import type { SetupMachineReport, SetupStep } from "@/lib/types";
 import { settingsPath } from "@/lib/routes";
 import { countFrom, deriveMarks, storedAddress, storedWhere } from "@/features/onboarding/quickStartProgress";
+import { graduated, useGettingStartedRequested } from "@/features/onboarding/StartupPrompts";
 import { Link } from "react-router-dom";
 import { copyText } from "@/lib/clipboard";
 
@@ -43,6 +44,7 @@ export function SetupStatusCard({ projectId }: { projectId: string }) {
   // the counter without a reload; slowly once both are ✓ (a failed read must still surface);
   // not at all once the card is dismissed.
   const [unprovenSeen, setUnprovenSeen] = React.useState(true);
+  const gettingStarted = useGettingStartedRequested();
   const [dismissed, setDismissed] = React.useState(() => {
     try {
       return localStorage.getItem(dismissKey(projectId)) === "1";
@@ -66,6 +68,29 @@ export function SetupStatusCard({ projectId }: { projectId: string }) {
     );
   }
   if (dismissed || !step) return null;
+
+  // An established project (GRPH-2342) has left onboarding: a proven connection says nothing,
+  // and a lapse — a stale or failing machine, a key that stopped calling — is one Box health
+  // line rather than the setup card coming back. Help ▸ Getting started shows the full card.
+  if (graduated(setup.data?.established_at, gettingStarted)) {
+    const report = step.proof === "machine_report"
+      ? step.machines?.find((m) => m.machine === step.machine && m.state === "clean") : undefined;
+    const current = step.status === "done"
+      && (step.proof !== "machine_report" || (!!report && Number.isFinite(Date.parse(report.at)) && !isStaleAt(report.at)));
+    if (current) return null;
+    return (
+      <BoxNotice id="agent-connection"><section data-testid="setup-status-card" data-state="lapsed" className="mb-4 rounded-lg border border-line p-4">
+        <p className="text-[13px] font-semibold text-muted">
+          Agent connection lapsed — {step.status === "done" && report
+            ? <>last clean report from {step.machine ?? "a machine"} was {relTime(report.at)}, older than {STALE_DAYS} days.</>
+            : step.detail || "not proven now."}{" "}
+          Run <code>gban doctor</code> to report again.
+        </p>
+        <CommandBlock command="gban doctor" />
+        <Link className="mt-2 inline-block text-[12px] text-muted underline" to={settingsPath("account/machines")}>Machines</Link>
+      </section></BoxNotice>
+    );
+  }
 
   const dismiss = () => {
     try {

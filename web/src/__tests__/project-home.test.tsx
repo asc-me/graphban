@@ -5,7 +5,8 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
-import { ProjectHome } from "@/features/projecthome/ProjectHome";
+import { BoxHealth } from "@/features/home/BoxHealth";
+import { DrainWatcherNotice, ProjectHome } from "@/features/projecthome/ProjectHome";
 import { consoleHref, orgPath } from "@/lib/routes";
 import type { Project } from "@/lib/types";
 
@@ -101,8 +102,29 @@ vi.mock("@/lib/api", () => ({
       clusters: [], seats: [], waves: [],
     })),
     orgGalaxy: vi.fn(async () => galaxy()),
+    projectSetup: vi.fn(async () => setup(null)),
+    waitingOnYou: vi.fn(async () => waitingOnYou()),
   },
 }));
+
+/** GET /setup: only `established_at` matters to Home (GRPH-2342). */
+function setup(established_at: string | null) {
+  return { project_id: "prj_core", offline: false, steps: [], onboarding: null, established_at };
+}
+
+function waitingOnYou(over: { review_unsigned?: number; drains?: unknown[] | null; reporting?: boolean } = {}) {
+  const reporting = over.reporting ?? true;
+  const drains = reporting ? (over.drains ?? []) : null;
+  return {
+    project_id: "prj_core",
+    review_unsigned: over.review_unsigned ?? 3,
+    stalled_drains: {
+      count: drains === null ? null : drains.length,
+      drains,
+      watcher: { reporting, reported_at: reporting ? new Date().toISOString() : null, every: reporting ? 300 : null },
+    },
+  };
+}
 
 function renderHome(path = "/p/CORE", route = "/p/:tag") {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -142,6 +164,8 @@ describe("Project home", () => {
     vi.mocked(api.prds).mockResolvedValue([] as never);
     vi.mocked(api.fleet).mockResolvedValue(fleet as never);
     vi.mocked(api.orgGalaxy).mockResolvedValue(galaxy() as never);
+    vi.mocked(api.projectSetup).mockResolvedValue(setup(null) as never);
+    vi.mocked(api.waitingOnYou).mockResolvedValue(waitingOnYou() as never);
   });
 
   it("GRPH-2145: a Recent activity key never wraps mid-key, and the row says what and when", async () => {
@@ -493,5 +517,132 @@ describe("Project home", () => {
     // The failed refresh must not replace the last read with — or with the first-load error.
     expect(screen.getByText("Items", { selector: "span" }).parentElement).toHaveTextContent("4");
     expect(screen.queryByText(/A count showing — was not read/i)).not.toBeInTheDocument();
+  });
+
+  describe("GRPH-2342: Home graduates out of onboarding", () => {
+    const ESTABLISHED = "2026-11-01T10:00:00+00:00";
+
+    it("a project never established keeps the onboarding cards and has no Waiting on you row", async () => {
+      renderHome();
+      expect(await screen.findByText("Put agents on the backlog")).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Start-up prompts" })).toBeInTheDocument();
+      expect(screen.queryByTestId("waiting-on-you")).not.toBeInTheDocument();
+    });
+
+    it("an established project leads with Waiting on you and drops every onboarding card", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockResolvedValue(setup(ESTABLISHED) as never);
+      vi.mocked(api.counts).mockResolvedValue({ ...counts, memory_to_review: 0 } as never);
+      vi.mocked(api.waitingOnYou).mockResolvedValue(waitingOnYou({
+        drains: [{ drain: "gb-p7", reasons: ["stuck"], prd_id: null, since: null }],
+      }) as never);
+      renderHome();
+      const row = await screen.findByTestId("waiting-on-you");
+      // First: the row comes before the stat grid.
+      const stat = screen.getByText("Items", { selector: "span" });
+      expect(row.compareDocumentPosition(stat) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(screen.queryByText("Put agents on the backlog")).not.toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Start-up prompts" })).not.toBeInTheDocument();
+
+      // Each count is the one its page reads, and links there. A zero is drawn as 0.
+      const entry = (id: string) => screen.getByTestId(`waiting-${id}`);
+      await waitFor(() => expect(screen.getByTestId("waiting-review-value")).toHaveTextContent("3"));
+      expect(screen.getByTestId("waiting-triage-value")).toHaveTextContent("5");
+      expect(screen.getByTestId("waiting-stalled-value")).toHaveTextContent("1");
+      expect(screen.getByTestId("waiting-memory-value")).toHaveTextContent("0");
+      expect(within(entry("triage")).getByRole("link")).toHaveAttribute("href", "/p/CORE/triage");
+      expect(within(entry("review")).getByRole("link")).toHaveAttribute("href", "/p/CORE/tracker");
+      expect(within(entry("stalled")).getByRole("link")).toHaveAttribute("href", "/p/CORE/runs");
+      expect(within(entry("memory")).getByRole("link")).toHaveAttribute("href", "/p/CORE/memory");
+    });
+
+    it("the stalled-drains count and the list it expands to are the same read", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockResolvedValue(setup(ESTABLISHED) as never);
+      vi.mocked(api.waitingOnYou).mockResolvedValue(waitingOnYou({
+        drains: [
+          { drain: "GRPH-P9", reasons: ["idle"], prd_id: null, since: null },
+          { drain: "gb-p7", reasons: ["review-unclaimed", "stuck"], prd_id: null, since: null },
+        ],
+      }) as never);
+      renderHome();
+      await waitFor(() => expect(screen.getByTestId("waiting-stalled-value")).toHaveTextContent("2"));
+      await userEvent.click(screen.getByRole("button", { name: "Show drains" }));
+      const list = screen.getByTestId("stalled-drains");
+      expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+      expect(list).toHaveTextContent("gb-p7");
+      expect(list).toHaveTextContent("stuck: review-unclaimed, stuck");
+    });
+
+    it("zero stalled drains is 0 while the watcher reports, and unknown when it does not", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockResolvedValue(setup(ESTABLISHED) as never);
+      const view = renderHome();
+      await waitFor(() => expect(screen.getByTestId("waiting-stalled-value")).toHaveTextContent(/^0$/));
+      view.unmount();
+
+      vi.mocked(api.waitingOnYou).mockResolvedValue(waitingOnYou({ reporting: false }) as never);
+      renderHome();
+      await waitFor(() => expect(screen.getByTestId("waiting-stalled-value"))
+        .toHaveTextContent("unknown, watcher not reporting"));
+      expect(screen.queryByRole("button", { name: "Show drains" })).not.toBeInTheDocument();
+    });
+
+    it("an unread Waiting on you entry is —, never 0", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockResolvedValue(setup(ESTABLISHED) as never);
+      vi.mocked(api.waitingOnYou).mockRejectedValue(new Error("down"));
+      renderHome();
+      await screen.findByTestId("waiting-on-you");
+      await waitFor(() => expect(screen.getByTestId("waiting-review-value")).toHaveTextContent("—"));
+      expect(screen.getByTestId("waiting-stalled-value")).toHaveTextContent("—");
+    });
+
+    it("stays graduated after a lapse: established_at alone decides, not today's counts", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockResolvedValue(setup(ESTABLISHED) as never);
+      vi.mocked(api.counts).mockResolvedValue({ ...counts, items: 1 } as never);
+      renderHome();
+      expect(await screen.findByTestId("waiting-on-you")).toBeInTheDocument();
+      expect(screen.queryByText("Put agents on the backlog")).not.toBeInTheDocument();
+    });
+
+    it("a failed setup read is the onboarding Home, never the graduated one", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockRejectedValue(new Error("down"));
+      renderHome();
+      expect(await screen.findByText("Put agents on the backlog")).toBeInTheDocument();
+      expect(screen.queryByTestId("waiting-on-you")).not.toBeInTheDocument();
+    });
+
+    it("a silent stuck watcher carries a Box health line; a reporting one does not", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockResolvedValue(setup(ESTABLISHED) as never);
+      vi.mocked(api.waitingOnYou).mockResolvedValue(waitingOnYou({ reporting: false }) as never);
+      const box = () => render(
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <MemoryRouter><BoxHealth defaultOpen><DrainWatcherNotice projectId="prj_core" /></BoxHealth></MemoryRouter>
+        </QueryClientProvider>,
+      );
+      const view = box();
+      expect(await screen.findByTestId("drain-watcher-notice")).toHaveTextContent("Drain watcher not reporting");
+      expect(screen.getByTestId("box-health").getAttribute("data-count")).toBe("1");
+      view.unmount();
+
+      vi.mocked(api.waitingOnYou).mockClear().mockResolvedValue(waitingOnYou() as never);
+      box();
+      await waitFor(() => expect(api.waitingOnYou).toHaveBeenCalledTimes(1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(screen.queryByTestId("drain-watcher-notice")).not.toBeInTheDocument();
+    });
+
+    it("Help ▸ Getting started brings the onboarding cards back on an established project", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockResolvedValue(setup(ESTABLISHED) as never);
+      renderHome("/p/CORE?getting-started=1");
+      expect(await screen.findByText("Put agents on the backlog")).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Start-up prompts" })).toBeInTheDocument();
+      expect(screen.queryByTestId("waiting-on-you")).not.toBeInTheDocument();
+    });
   });
 });
