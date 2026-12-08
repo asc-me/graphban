@@ -9,7 +9,6 @@ import { CloudOrgLinkDialog, onOrgWindowRequested } from "@/features/settings/Cl
 import { cn } from "@/lib/cn";
 import {
   useCounts,
-  useFleet,
   useGitops,
   useIsPlatformAdmin,
   useLive,
@@ -88,7 +87,7 @@ export const SECTIONS: SectionDef[] = [
       { view: "memory", icon: <Brain size={15} />, label: "Memory", desc: "Candidates waiting to be published", count: "memory_to_review", fallback: "review", measure: "memories to decide in Memory", measureOne: "memory to decide in Memory" },
       { view: "lessons", icon: <BookOpen size={15} />, label: "Lessons", desc: "Published memory, scored for usefulness" },
       { view: "activity", icon: <History size={15} />, label: "Activity", desc: "Every accepted mutation, attributed" },
-      { view: "live", icon: <Radio size={15} />, label: "Live", desc: "Who is on the project right now", dot: "agents_online", dotFallback: "live_agents", measure: "agents live" },
+      { view: "live", icon: <Radio size={15} />, label: "Live", desc: "Who is on the project right now", dot: "agents_online", dotFallback: "live_agents", measure: "agents live", measureOne: "agent live" },
       { view: "runs", icon: <PlayCircle size={15} />, label: "Runs", desc: "Every supervisor drain on this box" },
       { view: "harness", icon: <Gauge size={15} />, label: "Harness", desc: "Which agent can review which change" },
     ],
@@ -163,11 +162,10 @@ export function badgeLabel(page: Page, counts: BadgeCounts | undefined): string 
 
 /**
  * The sidebar's counts, with `agents_online` restated from the page on screen when that page
- * shows its own online number (GRPH-2209). Fleet and Live each poll their own read on their
- * own clock, and `/counts` is a third read on a third clock — so the walk saw "2 of 52,241
- * online" in Fleet's header beside a badge reading "1 online". On those two pages the badges
- * read the very query the page renders from (same React Query key, so the same cached
- * payload in the same render); everywhere else they read `/counts`.
+ * shows its own online number (GRPH-2209). Live polls its own read on its own clock, and
+ * `/counts` is a second read on a second clock — so the walk saw "ONLINE 2" beside a badge
+ * reading "1 live". On Live the dot reads the very query the page renders from (same React
+ * Query key, so the same cached payload in the same render); everywhere else `/counts`.
  */
 export function withPageOnline(counts: ShellCounts | undefined, pageOnline: number | undefined): BadgeCounts | undefined {
   if (typeof pageOnline !== "number") return counts;
@@ -193,16 +191,14 @@ export function LeftNav({ hosted = false }: { hosted?: boolean }) {
   const countsQ = useCounts(activeId);
   // A failed refetch keeps the last data; a failed read still shows no number.
   const shellCounts = countsQ.isError ? undefined : countsQ.data;
-  // Fleet and Live show their own online number; on those pages the badges read it from the
-  // page's own query, not from `/counts` (GRPH-2209). Disabled (no project id) elsewhere, so
-  // no route pays for a read it does not render.
+  // Live shows its own online number; on that page the Live dot reads it from the page's own
+  // query, not from `/counts` (GRPH-2209). Fleet carries no badge (GRPH-2326). Disabled (no
+  // project id) elsewhere, so no route pays for a read it does not render.
   const { pathname } = useLocation();
   const [search] = useSearchParams();
   const onView = viewSegment(pathname);
-  const fleetQ = useFleet(onView === "fleet" ? activeId : undefined);
   const liveQ = useLive(onView === "live" ? activeId : undefined, search.get("user"));
-  const pageOnline = onView === "fleet" ? fleetQ.data?.online
-    : onView === "live" ? liveQ.data?.online_agents : undefined;
+  const pageOnline = onView === "live" ? liveQ.data?.online_agents : undefined;
   const counts = withPageOnline(shellCounts, pageOnline);
   const { data: orgs = [] } = useOrgs(hosted);
   const org = hosted ? (orgs[0] ?? null) : null;

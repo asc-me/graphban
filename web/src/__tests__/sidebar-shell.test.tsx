@@ -215,16 +215,16 @@ describe("GRPH-1141 rail labels", () => {
     localStorage.setItem(SIDEBAR_STORAGE_KEY, "1");
     wrap(<LeftNav />, "/tracker");
     const tip = document.querySelector<HTMLElement>('[role="tooltip"]')!;
-    const requests = within(layer("rail")).getByRole("link", { name: "Requests" });
-    await screen.findAllByText("41", { exact: false }).catch(() => undefined);
+    // Triage carries a number (GRPH-2326): triage_new = 4 as the fallback measure.
+    const triage = within(layer("rail")).getByRole("link", { name: "Triage" });
     await waitFor(() => {
-      fireEvent.mouseEnter(requests);
+      fireEvent.mouseEnter(triage);
       expect(tip).toHaveTextContent("PLAN");
-      expect(tip).toHaveTextContent("Requests");
-      expect(tip).toHaveTextContent("7");
+      expect(tip).toHaveTextContent("Triage");
+      expect(tip).toHaveTextContent("4");
     });
     expect(tip.style.opacity).toBe("1");
-    fireEvent.mouseLeave(requests);
+    fireEvent.mouseLeave(triage);
     expect(tip.style.opacity).toBe("0");
 
     act(() => within(layer("rail")).getByRole("button", { name: "Expand sidebar" }).focus());
