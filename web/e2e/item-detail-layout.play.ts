@@ -22,9 +22,33 @@ for (const width of [1280, 1600]) {
     await expect(select.locator("option")).toHaveCount(5, COMPILE);
     await select.scrollIntoViewIfNeeded();
 
-    const p = (await panel.boundingBox())!;
-    const s = (await select.boundingBox())!;
-    const box = (await select.locator("xpath=ancestor::div[contains(@class,'h-[420px]')]").boundingBox())!;
+    // The sheet animates in (gbDialogIn). Three separate boundingBox() calls could land on
+    // different frames of that slide, so wait for the finite animations to finish, then read
+    // all three boxes in one synchronous evaluate. (GRPH-2331)
+    // An infinite animation's `finished` never resolves, and the panel runs one (the
+    // `claimed by` blink — the fixture item is claimed so this wait is proved to return).
+    // Report how many infinite ones were skipped so the guard below can see one was there.
+    const skippedInfinite = await page.evaluate(async () => {
+      const all = document.getAnimations();
+      const finite = all.filter((a) => a.effect?.getComputedTiming().iterations !== Infinity);
+      await Promise.all(finite.map((a) => a.finished.catch(() => undefined)));
+      return all.length - finite.length;
+    });
+    // The fixture's claimed_by puts the infinite `.blink` on the page; without it this test
+    // would stop proving the wait survives an infinite animation.
+    await expect(panel.getByText("claimed by")).toBeVisible();
+    expect(skippedInfinite).toBeGreaterThan(0);
+    const { p, s, box } = await page.evaluate(() => {
+      const rect = (el: Element) => {
+        const r = el.getBoundingClientRect();
+        return { x: r.x, width: r.width };
+      };
+      const dialog = document.querySelector('[role="dialog"]')!;
+      const sel = [...dialog.querySelectorAll("select")].find((el) =>
+        [...el.options].some((o) => o.textContent?.includes("qwen2.5-coder")),
+      )!;
+      return { p: rect(dialog), s: rect(sel), box: rect(sel.closest("div[class*='h-[420px]']")!) };
+    });
 
     await page.screenshot({ path: test.info().outputPath(`item-detail-${width}.png`) });
     test.info().annotations.push({
