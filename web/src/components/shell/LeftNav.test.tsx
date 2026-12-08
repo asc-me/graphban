@@ -125,7 +125,9 @@ describe("GRPH-2143 Home and the sidebar read one counts fixture", { timeout: 20
     expect(homeTile("Agents online")).toHaveTextContent("2");
 
     const build = await foldOut(user, "Build");
-    await waitFor(() => expect(navBadge(build, /^Fleet/)).toHaveTextContent("2 online"), LANDED);
+    await waitFor(() => expect(within(build).getByRole("link", { name: /^Fleet/ })).toBeInTheDocument(), LANDED);
+    // Fleet is not a call to action: no badge (GRPH-2326).
+    expect(within(build).getByRole("link", { name: /^Fleet/ }).querySelector("[data-badge]")).toBeNull();
 
     // The rest of Home's figures are the counts read too, not the dashboard's or the map's.
     expect(homeTile("In progress")).toHaveTextContent("5");
@@ -143,7 +145,7 @@ describe("GRPH-2143 Home and the sidebar read one counts fixture", { timeout: 20
 
     const observe = await foldOut(user, "Observe");
     expect(navBadge(observe, /^Memory/)).toHaveTextContent(/^227$/);
-    expect(navBadge(observe, /^Live/)).toHaveTextContent("2 live");
+    expect(navBadge(observe, /^Live/)).toHaveTextContent(/^•$/);
   });
 
   it("names each sidebar badge's measure and shows Fleet no lifetime total", async () => {
@@ -152,9 +154,8 @@ describe("GRPH-2143 Home and the sidebar read one counts fixture", { timeout: 20
     renderShell();
 
     const expected: Record<string, [RegExp, string][]> = {
-      Plan: [[/^Tracker/, "148 open items"], [/^Requests/, "1 untriaged request"]],
-      Build: [[/^Fleet/, "2 agents online"]],
-      Observe: [[/^Memory/, "227 memories to review"], [/^Live/, "2 agents online"]],
+      Plan: [[/^Triage/, "109 items waiting in Triage"]],
+      Observe: [[/^Memory/, "227 memories to decide in Memory"], [/^Live/, "2 agents live"]],
     };
     let drawn = 0;
     for (const [section, rows] of Object.entries(expected)) {
@@ -174,7 +175,7 @@ describe("GRPH-2143 Home and the sidebar read one counts fixture", { timeout: 20
       }
       drawn += all.length;
     }
-    expect(drawn).toBe(5);
+    expect(drawn).toBe(3);
 
     // Fleet is who is online now, never every agent ever registered.
     const build = await foldOut(user, "Build");
