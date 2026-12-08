@@ -42,6 +42,8 @@ vi.mock("@/lib/queries", () => ({
   // The panel's decider pointers (GRPH-P105 S1). No roles renders nothing — the pointers
   // have their own tests in CredentialsPanel.test.tsx.
   useDeciderRoles: (_projectId: string) => ({ data: { roles: [] } }),
+  // The tier-scorer switch on the pointer row (GRPH-2306); inert with no roles.
+  useSetTierScorer: (_projectId: string) => ({ mutate: () => {}, isPending: false }),
   // The panel's local-harness offer (GRPH-P106). None detected renders nothing — the offer
   // has its own tests in LocalHarnessesPanel.test.tsx.
   useHarnessOffer: () => ({ data: [] }),
