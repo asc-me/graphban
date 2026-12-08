@@ -24,7 +24,8 @@ from typing import Callable, Iterable
 #: Claude Code keeps them at `<tmp>/claude-<uid>/<project>/<session>/scratchpad`.
 def builtin_scratchpad_roots() -> list[str]:
     tmp = os.path.realpath(tempfile.gettempdir())
-    roots = {tmp, "/tmp", "/private/tmp", "/var/tmp"}
+    # Match patterns only: nothing is created or written under these temp dirs.
+    roots = {tmp, "/tmp", "/private/tmp", "/var/tmp"}  # nosec B108 - path patterns, no file IO
     return sorted(f"{r}/claude-*/**/scratchpad" for r in roots) + sorted(
         f"{r}/claude-*/scratchpad" for r in roots
     )
