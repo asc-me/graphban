@@ -208,6 +208,47 @@ describe("TrackerView", () => {
     expect(api.updateItem).not.toHaveBeenCalledWith("AL-01", { status: "done" });
   });
 
+  it("opens owner-close for a CI-attested item nobody signed off — no PATCH (GRPH-2312)", async () => {
+    served = [{ ...items[0], id: "AL-A1", title: "Attested only", has_attestation: true, reviewed_by: null }];
+    try {
+      const user = userEvent.setup();
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.updateItem).mockClear();
+      renderTracker();
+      const row = (await screen.findByText("Attested only")).closest("div")!;
+      const statusBtn = within(row).getByRole("button", { name: /Actions for/ });
+      statusBtn.focus();
+      await user.keyboard("{Enter}");
+      await user.click(await screen.findByRole("menuitem", { name: /Set Done/ }));
+
+      expect(await screen.findByRole("heading", { name: /Close as merged/ })).toBeInTheDocument();
+      expect(api.updateItem).not.toHaveBeenCalled();
+    } finally {
+      served = items;
+    }
+  });
+
+  it("still PATCHes done on a signed-off item (GRPH-2312)", async () => {
+    served = [{ ...items[0], id: "AL-R1", title: "Signed off", status: "review",
+                has_attestation: true, reviewed_by: "GRPH-A1" }];
+    try {
+      const user = userEvent.setup();
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.ownerClose).mockClear();
+      renderTracker();
+      const row = (await screen.findByText("Signed off")).closest("div")!;
+      const statusBtn = within(row).getByRole("button", { name: /Actions for/ });
+      statusBtn.focus();
+      await user.keyboard("{Enter}");
+      await user.click(await screen.findByRole("menuitem", { name: /Set Done/ }));
+      await waitFor(() => expect(api.updateItem).toHaveBeenCalledWith("AL-R1", { status: "done" }));
+      expect(api.ownerClose).not.toHaveBeenCalled();
+      expect(screen.queryByRole("heading", { name: /Close as merged/ })).not.toBeInTheDocument();
+    } finally {
+      served = items;
+    }
+  });
+
   it("still PATCHes done on a typed wait (GRPH-1030)", async () => {
     served = [{ ...items[0], id: "AL-W1", title: "Wait for merge", tags: ["wait:merge"],
                 status: "blocked" }];
