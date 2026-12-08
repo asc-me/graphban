@@ -10,6 +10,7 @@ import { PerformanceGrid, groupOf, rowName } from "@/features/harness/Performanc
 import { EffortCurve } from "@/features/harness/EffortCurve";
 import { UnavailableNote } from "@/features/fleet/matrixTable";
 import { SurfaceReport } from "@/features/harness/Surface";
+import { SavingsPanel } from "@/features/harness/SavingsPanel";
 import { accentMap, pairKey } from "@/features/harness/look";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { cn } from "@/lib/cn";
@@ -154,6 +155,8 @@ export function HarnessView() {
             onRefetchFleet={() => { void refetchFleet(); }}
           />
         )}
+        {/* GRPH-P117: what tier routing saved, beside the scorer's calibration. */}
+        {tab === "performance" && <SavingsPanel projectId={activeId} />}
         {tab === "guidance" && (
           <GuidanceTab
             guidance={guidance}

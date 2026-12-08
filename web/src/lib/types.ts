@@ -3367,6 +3367,45 @@ export interface HarnessSurface {
   notes?: HarnessSurfaceNote[];
 }
 
+/** GRPH-P117 Savings measure — one group (routed or holdout) of one scorer head. Every cost
+ *  arrives with its n; a null per-sign-off figure is unreported, never 0. */
+export interface SavingsGroup {
+  n: number;
+  signed_off: number;
+  sign_off_rate: number | null;
+  signed_off_items: number;
+  wall_seconds_per_sign_off: number | null;
+  tokens_per_sign_off: number | null;
+  wall_reported: number;
+  tokens_reported: number;
+  size_bands: Record<"S" | "M" | "L", number>;
+  below_floor: boolean;
+}
+
+/** One scorer head's routed-against-holdout row. `below_floor` is never a saving. */
+export interface SavingsScorer {
+  head: string | null;
+  below_floor: boolean;
+  routed: SavingsGroup;
+  holdout: SavingsGroup;
+  frontier_routed: number;
+  cheap_failures_avoided: number | null;
+  cheap_sign_offs_forgone: number | null;
+  saved_per_sign_off: { wall_seconds: number | null; tokens: number | null };
+}
+
+/** GET /api/harness/savings (GRPH-2313/2315). */
+export interface HarnessSavings {
+  project_id: string;
+  window_days: number;
+  floor: number;
+  per_scorer: boolean;
+  scorers: SavingsScorer[];
+  estimate: boolean;
+  /** The resolved tier scorer's own calibration (its stored `s0`), or null. */
+  calibration: { head: string; s0: Record<string, unknown> | null } | null;
+}
+
 export interface HarnessReport {
   project_id?: string;
   org_id?: string;

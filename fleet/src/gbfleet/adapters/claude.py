@@ -15,7 +15,7 @@ from pathlib import Path
 from ..seat import Seat
 from ..spawn import Launch
 from ..worktree import Worktree
-from . import Adapter, Support, Tuning
+from . import Adapter, Support, Tuning, result_record, usage_facts
 
 #: What goes on argv. Deliberately says nothing and carries nothing: the real
 #: instruction, including the enrolment code, arrives on stdin.
@@ -62,12 +62,49 @@ class ClaudeCode(Adapter):
         because a vendor that moves it there should not silently stop being recognised — the
         absence of a message is what made this look like a crash the first time.
         """
+        # GRPH-2308: children run `--output-format json`, so the message now arrives as the
+        # record's `result` string rather than a bare line. Quoted from there, so the reset
+        # clause reads as the vendor wrote it instead of as one line of JSON.
+        record = result_record(stdout)
+        said = record.get("result") if record else None
+        if isinstance(said, str) and self._LIMIT in said.lower():
+            return said.strip()
         for stream in (stdout or "", stderr or ""):
             for line in stream.splitlines():
                 text = line.strip()
                 if self._LIMIT in text.lower():
                     return text
         return ""
+
+    @staticmethod
+    def result_facts(stdout: str) -> dict:
+        """Tokens, turns and answering model from claude's `--output-format json` record.
+
+        GRPH-2308. Without this reader `reports_tokens('claude')` was false, so every
+        standing watcher refused `--adapter claude` and every claude drain reported its
+        spend as `unreported`. Measured on 2.1.339 (fixture `claude_result.json`): one
+        line, `type: result`, with `usage` (input, output, cache write, cache read),
+        `num_turns`, and `modelUsage` keyed by the model that ran — `--model sonnet`
+        answered as `claude-sonnet-5-5`.
+
+        A truncated or empty stdout is `{}`, never zeros.
+        """
+        return usage_facts(result_record(stdout))
+
+    def same_model(self, asked: str, answered: str) -> bool:
+        """`--model sonnet` answers as `claude-sonnet-5-5` (measured, 2.1.339).
+
+        So an alias is satisfied by a wire name carrying it as a dash-separated part, and a
+        full name by itself with or without a context suffix (`[1m]`). `opus` answered by
+        `claude-sonnet-5-5` is still a substitution.
+        """
+        if not asked or not answered or asked == answered:
+            return asked == answered
+        bare = answered.split("[", 1)[0]
+        # `claude` is the vendor prefix every wire name carries, not an alias of any one
+        # model, so it never satisfies `claude-opus-5-5` by itself.
+        return asked.split("[", 1)[0] == bare or (
+            asked != "claude" and asked in bare.split("-"))
 
     def seat_path(self, worktree: Path) -> Path:
         # Not under the worktree: nothing forces it here, and a credential that never
@@ -148,6 +185,9 @@ class ClaudeCode(Adapter):
             argv=[
                 str(binary),
                 "--print",
+                # GRPH-2308. The exit record carries `usage` and `modelUsage`; plain text
+                # carries neither, and a budget over a vendor that reports nothing never fires.
+                "--output-format", "json",
                 # Before POINTER, which is positional: a flag after it is prompt text.
                 *(self.debug_argv(debug_file) if debug_file else []),
                 # --mcp-config ADDS to the servers Claude Code already has; it does not

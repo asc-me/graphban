@@ -4693,7 +4693,8 @@ class Merger:
         observe.emit("merge_disabled", detail=why)
 
 
-def substitution(asked: str | None, answered: str | None) -> tuple[str, str] | None:
+def substitution(asked: str | None, answered: str | None,
+                 adapter: str = "") -> tuple[str, str] | None:
     """`(asked, answered)` when a child ran a model nobody chose, else None (GRPH-982).
 
     THREE INPUTS THAT ARE NOT SUBSTITUTIONS, and keeping them out is the whole care here:
@@ -4708,9 +4709,15 @@ def substitution(asked: str | None, answered: str | None) -> tuple[str, str] | N
     through unchecked by at least one vendor and an unknown name is replaced by the configured
     default with no warning anywhere, so this is the only place a wave can learn it ran
     something the operator did not pick.
+
+    `adapter`, when given, lets a vendor say an alias came back under its wire name
+    (GRPH-2308: `claude --model sonnet` answers as `claude-sonnet-5-5`). That is the same
+    model under a longer spelling, not a substitution.
     """
     asked, answered = str(asked or ""), str(answered or "")
     if not asked or not answered or asked == answered:
+        return None
+    if adapter and adapters.same_model(adapter, asked, answered):
         return None
     return asked, answered
 
@@ -4759,7 +4766,7 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
             # nobody chose and report the one they typed. Recorded only when both are known
             # and they DIFFER: "we could not read the stream" is not a substitution, and
             # flagging it as one would manufacture a finding out of an absence.
-            swap = substitution(child.model, facts.get("model"))
+            swap = substitution(child.model, facts.get("model"), child.adapter)
             if swap is not None:
                 wave.substituted[child.branch] = swap
         if not child.seat_id:
