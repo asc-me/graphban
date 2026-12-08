@@ -59,7 +59,17 @@ class AdapterUnavailable(AdapterError):
 
 
 class VersionUnsupported(AdapterError):
-    pass
+    """The binary's version is outside the adapter's range — or could not be read at all.
+
+    `parsed` is what `parse_version` made of the version line: empty when the line held no
+    dotted number. The two cases share this exception (both refuse to spawn), but only an
+    empty `parsed` means the vendor's version FORMAT changed; a non-empty one is an install
+    outside the range, a fact about the machine rather than the code (GRPH-2350).
+    """
+
+    def __init__(self, message: str, *, parsed: tuple[int, ...] = ()):
+        super().__init__(message)
+        self.parsed = parsed
 
 
 class TuningUnsupported(AdapterError):
@@ -637,7 +647,8 @@ def resolve(
     if not adapter.support.permits(version):
         raise VersionUnsupported(
             f"adapter {name!r}: {found} reports {reported!r} (parsed {_fmt(version)}), "
-            f"and this adapter supports {adapter.support.describe()}. Refusing to spawn."
+            f"and this adapter supports {adapter.support.describe()}. Refusing to spawn.",
+            parsed=version,
         )
 
     asked = (tuning or Tuning()).named()
