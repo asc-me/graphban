@@ -880,7 +880,7 @@ def list_agents(db: Session, project_id: str | None = None, *,
         stmt = stmt.where(Agent.project_id == project_id)
     # `where`, `limit` and `offset` narrow WHICH agents are built (GRPH-1253): the REST roster
     # and Live ask for the few they show and count the rest in SQL (`roster_counts`). Left
-    # out, this is the whole roster, which is what MCP `fleet_status` keeps returning.
+    # out, this is the whole roster; MCP `fleet_status` passes `listed_clause` (GRPH-2319).
     if where is not None:
         stmt = stmt.where(where)
     stmt = stmt.order_by(Agent.project_id, Agent.number)
@@ -1049,6 +1049,23 @@ def roster_clauses(db: Session, *, now: datetime,
                      or_(orphaned, Agent.last_seen_at.is_(None),
                          Agent.last_seen_at < quiet_cut))
     return {"offline": offline, "held": held, "orphaned": orphaned, "collapsed": collapsed}
+
+
+def listed_clause(db: Session, *, now: datetime,
+                  lease_seconds: int = DEFAULT_LEASE_SECONDS,
+                  recent_seconds: int | None = None):
+    """Which agents MCP `fleet_status` builds in full (GRPH-2319): not offline, or holding a
+    lease or review claim, or seen within `recent_seconds`. Everything else is only counted."""
+    c = roster_clauses(db, now=now, lease_seconds=lease_seconds, recent_seconds=recent_seconds)
+    recent = ROSTER_RECENT_SECONDS if recent_seconds is None else recent_seconds
+    return or_(~c["offline"], c["held"],
+               Agent.last_seen_at >= now - timedelta(seconds=recent))
+
+
+def present_clause(db: Session, *, now: datetime, lease_seconds: int = DEFAULT_LEASE_SECONDS):
+    """Agents `list_agents` could call anything but offline (GRPH-2319) — the SQL twin of its
+    state rule, so a caller that drops offline rows never builds them first."""
+    return ~roster_clauses(db, now=now, lease_seconds=lease_seconds)["offline"]
 
 
 def roster_counts(db: Session, project_id: str | None, *, now: datetime,
@@ -1281,19 +1298,26 @@ def fleet_status(db: Session, project_id: str | None = None, *,
                                  "collapsed"])
         by_role, online, total = counts["by_role"], counts["online"], counts["total"]
     else:
-        agents = list_agents(db, project_id, lease_seconds=lease_seconds)
-        live = [a for a in agents if a["state"] != "offline"]
+        # GRPH-2319: the MCP roster used to build EVERY agent in the project and keep them all —
+        # 53,939 rows on the box, 8.5 s and 431 KB per call for 5 agents worth reading. It now
+        # builds only the agents a supervisor can act on: present ones (and quarantined), any
+        # agent holding a lease or a review claim whatever its presence — the dead holder is
+        # the row a human most needs — and offline agents seen inside ROSTER_RECENT_SECONDS,
+        # so a child that just finished is still matched to its row. The rest are counted in
+        # SQL, so `total` and `online` still cover the whole table.
+        #
         # Counted BY ROLE, not just totalled. "4 agents online" is the same number whether it
         # is a balanced fleet or four workers with nobody to review them, and those need
         # opposite actions — the second is a review queue about to back up. `all-in-one` is
         # reported beside the roles rather than folded into one of them, because an
         # unspecialised agent is the DEFAULT posture and showing it as a worker would
         # misdescribe the commonest deployment. Pre-merge "reviewer" agents resolve to
-        # "worker" on read (S3 D-b).
-        by_role = {r: sum(1 for a in live
-                           if _resolve_stored_role(a["active_role"]) == r) for r in ROLES}
-        by_role[ALL_IN_ONE] = sum(1 for a in live if a["active_role"] == ALL_IN_ONE)
-        online, total = len(live), len(agents)
+        # "worker" on read (S3 D-b) — `roster_counts` applies the same rule.
+        now = datetime.now(timezone.utc)
+        counts = roster_counts(db, project_id, now=now, lease_seconds=lease_seconds)
+        agents = list_agents(db, project_id, lease_seconds=lease_seconds, now=now,
+                             where=listed_clause(db, now=now, lease_seconds=lease_seconds))
+        by_role, online, total = counts["by_role"], counts["online"], counts["total"]
     seats = list_enrolments(db, project_id, minted_by=minted_by) if minted_by else None
     matrix = {} if roster_only else _measured_block(db, project_id, routing_project)
     return {
@@ -2402,7 +2426,10 @@ def could_review(db: Session, *, item: Item, exclude_agent_id: str,
     Anything offline, quarantined, dismissed or on an expired seat cannot act at all, so
     counting it would let a dead agent hold a gate open.
     """
-    for row in list_agents(db, item.project_id, lease_seconds=lease_seconds):
+    # Only agents that can be present are built (GRPH-2319): the whole roster was 54k rows.
+    now = datetime.now(timezone.utc)
+    for row in list_agents(db, item.project_id, lease_seconds=lease_seconds, now=now,
+                           where=present_clause(db, now=now, lease_seconds=lease_seconds)):
         if row["id"] == exclude_agent_id or row["state"] in ("offline", "quarantined"):
             continue
         cand = db.get(Agent, row["id"])
@@ -7102,7 +7129,11 @@ def propose_allocation(db: Session, project_id: str | None = None, *,
     """
     from app.services import collision as collision_svc
 
-    roster = [a for a in list_agents(db, project_id, lease_seconds=lease_seconds)
+    # Offline agents are cut in SQL, not built and then dropped (GRPH-2319).
+    now = datetime.now(timezone.utc)
+    roster = [a for a in list_agents(db, project_id, lease_seconds=lease_seconds, now=now,
+                                     where=present_clause(db, now=now,
+                                                          lease_seconds=lease_seconds))
               if a["state"] not in ("offline", "quarantined")]
     reserved = {_normalise_area(r.area) for r in active_reservations(db, project_id)}
     free_clusters = [

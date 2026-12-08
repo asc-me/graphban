@@ -106,11 +106,22 @@ def test_scoped_roster_loads_only_the_shown_agents(db, roster):
 
 def test_scoped_counts_equal_the_whole_roster_ones(db, roster):
     proj, _ = roster
-    want = fleet_svc.collapse_roster(fleet_svc.fleet_status(db, proj))
+    # The whole roster, built in Python, is the reference the SQL counts must equal. MCP
+    # `fleet_status` no longer builds it (GRPH-2319), so it is read from `list_agents` here.
+    whole = fleet_svc.list_agents(db, proj)
+    want = fleet_svc.collapse_roster({"agents": whole})
     got = fleet_svc.fleet_status(db, proj, collapsed=True)
-    for k in ("total", "online", "by_role", "posture", "collapsed"):
-        assert got[k] == want[k], k
+    live = [a for a in whole if a["state"] != "offline"]
+    assert got["total"] == len(whole)
+    assert got["online"] == len(live)
+    for role in fleet_svc.ROLES:
+        assert got["by_role"][role] == sum(
+            1 for a in live if fleet_svc._resolve_stored_role(a["active_role"]) == role), role
+    assert got["collapsed"] == want["collapsed"]
     assert got["agents"] == want["agents"]
+    mcp = fleet_svc.fleet_status(db, proj)
+    for k in ("total", "online", "by_role", "posture"):
+        assert mcp[k] == got[k], k
 
 
 def test_collapsed_page_is_exact_and_loads_only_the_page(db, roster):
@@ -141,10 +152,15 @@ def test_live_loads_online_plus_the_cap_not_every_agent(db, roster):
     assert board["online_agents"] == 5
 
 
-def test_mcp_fleet_status_still_returns_every_agent(db, roster):
-    proj, _ = roster
-    status = fleet_svc.fleet_status(db, proj)
-    assert len(status["agents"]) == status["total"] == SHOWN + OLD
+def test_mcp_fleet_status_lists_present_holding_and_recent_agents(db, roster):
+    """GRPH-2319: MCP `fleet_status` no longer lists every agent — the long-offline ones that
+    hold nothing are counted, not built. The dismissed agent here is two days quiet."""
+    proj, shown = roster
+    ids, status = _loaded_agent_ids(db, lambda: fleet_svc.fleet_status(db, proj))
+    listed = {a["id"] for a in status["agents"]}
+    assert ids == listed and len(listed) == SHOWN - 1
+    assert listed < shown
+    assert status["total"] == SHOWN + OLD
     assert "collapsed" not in status
 
 
