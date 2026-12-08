@@ -1,5 +1,6 @@
 // The page is on the plain-http port an operator set (WEB_PORT=28080), as in GRPH-2098's walk.
 // @vitest-environment-options {"url": "http://localhost:28080/"}
+import { BoxHealth } from "@/features/home/BoxHealth";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -14,7 +15,7 @@ const ready = { tier: "box-ca", ready: true, names: [{ name: "box", source: "aut
 
 function mount() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={qc}><MemoryRouter><SecureAddressNote /></MemoryRouter></QueryClientProvider>);
+  return render(<QueryClientProvider client={qc}><MemoryRouter><BoxHealth defaultOpen><SecureAddressNote /></BoxHealth></MemoryRouter></QueryClientProvider>);
 }
 
 async function settle() {
