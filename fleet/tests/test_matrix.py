@@ -54,6 +54,32 @@ def test_the_shipped_agy_rows_name_the_hydrogen_models_agy_still_lists():
 
 
 
+def test_the_shipped_matrix_carries_unverified_s_rows_and_grok_47_on_frontier():
+    """GRPH-2340. Tier `s` has packaged rows for claude:fable@high and grok:grok-4.7@high, both
+    unverified, and the frontier grok row names grok-4.7, not the retired grok-4.5. The bench
+    plans every one of them as a pair, as it plans cheap and frontier cells.
+
+    Sabotage: drop either S row, or put grok-4.5 back on the frontier row, and this fails.
+    """
+    from gbfleet.bench.request import pairs_of
+
+    mat = m.load()
+    s = {(r.harness, r.model): r for r in mat.rows if r.tier == "s"}
+    assert set(s) == {("claude", "fable"), ("grok", "grok-4.7")}
+    for row in s.values():
+        assert row.effort == "high" and row.status == "unverified"
+    assert s[("claude", "fable")].vendor == "anthropic" and s[("grok", "grok-4.7")].vendor == "xai"
+    frontier_grok = {r.model for r in mat.rows if r.harness == "grok" and r.tier == "frontier"}
+    assert frontier_grok == {"grok-4.7"}
+    assert "grok-4.5" not in {r.model for r in mat.rows}
+    # The S cells resolve, and carry their effort to the winner.
+    res = mat.resolve(tier="s", lane="any", installed=ALL_INSTALLED)
+    assert res.winner is not None and res.winner.tier == "s" and res.winner.effort == "high"
+    # The bench benches them like any other pair.
+    pairs = pairs_of(mat)
+    assert ("claude", "fable") in pairs and ("grok", "grok-4.7") in pairs
+
+
 def test_the_shipped_matrix_loads_and_every_verified_row_names_its_evidence():
     mat = m.load()
     assert mat.path.name == "matrix.toml"
