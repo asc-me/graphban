@@ -66,9 +66,19 @@ def dashboard(project_id: str | None = None, db: Session = Depends(get_db), user
 
 
 @router.get("/roadmap")
-def roadmap(project_id: str | None = None, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def roadmap(project_id: str | None = None, view: str = "phases", db: Session = Depends(get_db),
+            user: User = Depends(get_current_user)):
+    """`view=lanes`: every PRD in one of Now/Next/Later/Shipped with the rule that placed it
+    (GRPH-2345). Default `phases`: the legacy milestone list."""
     authz.require_readable(db, user.id, project_id)
-    return roadmap_svc.list_roadmap(db, project_id=project_id)
+    return _roadmap_view(db, project_id, view)
+
+
+def _roadmap_view(db: Session, project_id: str | None, view: str):
+    try:
+        return roadmap_svc.read(db, project_id, view)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @router.get("/links")
