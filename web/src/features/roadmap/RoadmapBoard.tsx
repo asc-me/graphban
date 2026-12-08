@@ -95,7 +95,7 @@ function LaneCard({ card, color }: { card: RoadmapCard; color: string }) {
           {card.done} / {card.total}
         </span>
       </div>
-      {card.note && <div className="mt-1.5 text-[11px] font-medium text-accent">{card.note}</div>}
+      {card.note && <div className="mt-1.5 text-small font-medium text-accent">{card.note}</div>}
       {card.flags.length > 0 && (
         <ul className="mt-2 flex flex-wrap gap-1.5" aria-label="Flags">
           {card.flags.map((f) => (
