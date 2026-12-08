@@ -180,8 +180,12 @@ def last_run(name: str) -> tuple[str, int, str]:
     return doc["reason"], len(un) if isinstance(un, list) else 0, stall
 
 
-def _newest_summary(name: str) -> dict | None:
-    """The newest `until` JSON summary in the drain's stdout log, or None."""
+def _newest_summary(name: str, *, latest: bool = False) -> dict | None:
+    """The newest `until` JSON summary in the drain's stdout log, or None.
+
+    `latest`: None when a later run's event lines follow that summary — the latest run
+    was killed before printing its own (GRPH-2335).
+    """
     path = CONFIG_DIR / "logs" / f"{name}.log"
     window = 65536
     try:
@@ -195,7 +199,9 @@ def _newest_summary(name: str) -> dict | None:
                 if start > 0 and lines:
                     # The first line may begin mid-record; only whole lines are read.
                     lines = lines[1:]
-                found = _summary_in(lines)
+                found = _summary_in(lines, latest=latest)
+                if found is _NO_LATEST:
+                    return None
                 if found is not None:
                     return found
                 if start == 0:
@@ -220,7 +226,8 @@ def exit_reason(name: str, *, limit: int = 400) -> str:
     `<name>.err.log`. The err log is appended to forever, so its last line can be weeks
     older than the exit being explained: it is used only when it was written at or after
     the stdout log's last write, i.e. during or after the last run. Otherwise the
-    summary's `reason` and `detail` are the answer. When neither is from the latest run,
+    summary's `reason` and `detail` are the answer — unless event lines follow it, which
+    means a later run was killed before printing its own (GRPH-2335). When neither is from the latest run,
     this says so — `NO_LATEST_REASON` — rather than quoting older text as the cause.
     """
     logs = CONFIG_DIR / "logs"
@@ -231,7 +238,7 @@ def exit_reason(name: str, *, limit: int = 400) -> str:
         if said:
             return said
     if out_m is not None:
-        doc = _newest_summary(name)
+        doc = _newest_summary(name, latest=True)
         if doc is not None:
             detail = doc.get("detail")
             said = doc["reason"]
@@ -303,7 +310,17 @@ def _stall_phrase(refused: object) -> str:
     return "; ".join(parts)
 
 
-def _summary_in(lines: list[str]) -> dict | None:
+#: `_summary_in(latest=True)` met a later run's event before any summary (GRPH-2335).
+_NO_LATEST = {}
+
+
+def _summary_in(lines: list[str], *, latest: bool = False) -> dict | None:
+    """The newest `until` summary in `lines`, or None if they hold none.
+
+    `latest`: only the latest run's own summary counts (GRPH-2335). An `{"event": ...}`
+    line newer than every summary was written by a later run that was killed before it
+    printed one, so the older summary is not its answer: `_NO_LATEST`.
+    """
     for ln in reversed(lines):
         ln = ln.strip()
         if not ln.startswith("{"):
@@ -312,8 +329,12 @@ def _summary_in(lines: list[str]) -> dict | None:
             doc = json.loads(ln)
         except ValueError:
             continue
-        if isinstance(doc, dict) and isinstance(doc.get("reason"), str) and doc["reason"]:
+        if not isinstance(doc, dict):
+            continue
+        if isinstance(doc.get("reason"), str) and doc["reason"]:
             return doc
+        if latest and "event" in doc:
+            return _NO_LATEST
     return None
 
 
