@@ -38,6 +38,8 @@ export const keys = {
   apiKeys: ["api-keys"] as const,
   prds: ["prds"] as const,
   prd: (id: string) => ["prd", id] as const,
+  prdWatcherOptIn: (id: string) => ["prd-watcher-opt-in", id] as const,
+  watchers: (projectId: string) => ["watchers", projectId] as const,
   prdVersions: (id: string) => ["prd-versions", id] as const,
   specPrd: (projectId: string, id: string) => ["spec-prd", projectId, id] as const,
   specPreamble: (projectId: string) => ["spec-preamble", projectId] as const,
@@ -524,6 +526,41 @@ export function useGrillDefer(id: string) {
 
 export function usePrd(id: string) {
   return useQuery({ queryKey: keys.prd(id), queryFn: () => api.prd(id), enabled: !!id });
+}
+
+/** GRPH-2307: the PRD's watcher opt-in and merge choice, and whether this person may switch them. */
+export function usePrdWatcherOptIn(id: string) {
+  return useQuery({ queryKey: keys.prdWatcherOptIn(id), queryFn: () => api.prdWatcherOptIn(id), enabled: !!id });
+}
+
+export function useSetPrdWatcherOptIn(id: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { opt_in: boolean; merge?: boolean }) => api.setPrdWatcherOptIn(id, body),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.prdWatcherOptIn(id) });
+      void qc.invalidateQueries({ queryKey: keys.prd(id) });
+    },
+  });
+}
+
+/** GRPH-2307: the project's watchers by wave tag, for the Fleet page's Pause/Resume. */
+export function useWatchers(projectId: string) {
+  return useQuery({
+    queryKey: keys.watchers(projectId),
+    queryFn: () => api.watchers(projectId),
+    enabled: !!projectId,
+    refetchInterval: 30_000,
+  });
+}
+
+export function useSetWatcherPause(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ watcher, paused }: { watcher: string; paused: boolean }) =>
+      api.setWatcherPause(projectId, watcher, paused),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.watchers(projectId) }),
+  });
 }
 
 /** Hashes and design set for the Spec reader's header (GRPH-1319). */

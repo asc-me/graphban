@@ -133,6 +133,20 @@ class WatcherOptInRefused(PermissionError):
     pass
 
 
+def watcher_opt_in_refusal(db: Session, prd: Prd, user_id: str) -> str | None:
+    """Why this person may not set the PRD's watcher opt-in, or None when they may.
+
+    The one rule behind both the write and the box UI's read (GRPH-2307): the PRD's owner (the
+    creating user) or an owner/admin of the PRD's project."""
+    from app.models import Membership
+
+    role = db.scalar(select(Membership.role).where(
+        Membership.user_id == user_id, Membership.project_id == prd.project_id))
+    if prd.created_by == user_id or role in ("owner", "admin"):
+        return None
+    return "only the PRD's owner or a project admin can opt a PRD in to a watcher"
+
+
 def set_watcher_opt_in(db: Session, prd: Prd, *, user_id: str, opt_in: bool,
                       merge: bool | None = None) -> Prd:
     """Set a PRD's standing-watcher opt-in (GRPH-P115 D2).
@@ -140,13 +154,9 @@ def set_watcher_opt_in(db: Session, prd: Prd, *, user_id: str, opt_in: bool,
     A person's act: the caller is a user id, never an agent key. Only the PRD's owner (the
     creating user) or an owner/admin of the PRD's project may set it; any other person is
     refused. There is no project-wide or label opt-in — each PRD is an explicit choice."""
-    from app.models import Membership
-
-    role = db.scalar(select(Membership.role).where(
-        Membership.user_id == user_id, Membership.project_id == prd.project_id))
-    if not (prd.created_by == user_id or role in ("owner", "admin")):
-        raise WatcherOptInRefused(
-            "only the PRD's owner or a project admin can opt a PRD in to a watcher")
+    refusal = watcher_opt_in_refusal(db, prd, user_id)
+    if refusal is not None:
+        raise WatcherOptInRefused(refusal)
     prd.watcher_opt_in = bool(opt_in)
     # Merge is the person's separate choice inside the opt-in. Left unset it is unchanged;
     # opting out clears it, so a later opt-in never inherits a stale merge grant.

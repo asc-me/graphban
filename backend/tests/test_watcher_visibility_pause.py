@@ -71,3 +71,37 @@ def test_pause_is_state_not_a_bell_alert(client, auth, db, pushes):  # noqa: F81
     proj, _hand, _setup_key = _setup(client, auth, db)
     _pause(client, auth, proj)
     assert client.get("/api/me/alerts", headers=auth).json()["alerts"] == []
+
+
+# GRPH-2307: the box UI lists the project's watchers by tag.
+
+def _watchers(client, auth, proj):
+    r = client.get("/api/fleet/watchers", headers=auth, params={"project_id": proj})
+    assert r.status_code == 200, r.text
+    return r.json()["watchers"]
+
+
+def test_watchers_list_names_each_tag_with_its_latest_notice(client, auth, db, pushes):  # noqa: F811
+    proj, _hand, setup = _setup(client, auth, db)
+    assert _watchers(client, auth, proj) == []
+    _notice(client, setup, proj, "watcher_started")
+    _notice(client, setup, proj, "watcher_idle")
+    [row] = _watchers(client, auth, proj)
+    assert row["watcher"] == W and row["paused"] is False
+    assert row["last_kind"] == "watcher_notice" and "finished (idle)" in row["last_title"]
+
+
+def test_watchers_list_reads_paused_and_resumed(client, auth, db, pushes):  # noqa: F811
+    proj, _hand, setup = _setup(client, auth, db)
+    _notice(client, setup, proj, "watcher_started")
+    _pause(client, auth, proj)
+    assert [r["paused"] for r in _watchers(client, auth, proj)] == [True]
+    _pause(client, auth, proj, paused=False)
+    assert [r["paused"] for r in _watchers(client, auth, proj)] == [False]
+
+
+def test_a_paused_tag_with_no_notice_is_still_listed(client, auth, db, pushes):  # noqa: F811
+    proj, _hand, _setup_key = _setup(client, auth, db)
+    _pause(client, auth, proj)
+    assert _watchers(client, auth, proj) == [
+        {"watcher": W, "paused": True, "last_kind": None, "last_title": None, "last_at": None}]

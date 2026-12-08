@@ -263,6 +263,17 @@ def request_rebaseline(prd_id: str, body: RebaselineIn, db: Session = Depends(ge
         raise HTTPException(422, str(e))
 
 
+@router.get("/{prd_id}/watcher-opt-in")
+def get_watcher_opt_in(prd_id: str, db: Session = Depends(get_db),
+                       user: User = Depends(get_current_user)):
+    """The PRD's watcher opt-in and merge choice, and whether THIS person may switch them
+    (GRPH-2307). Anyone who can read the PRD reads it; `reason` says why `can_set` is false."""
+    prd = _require_readable_prd(db, user, prd_id)
+    refusal = prd_svc.watcher_opt_in_refusal(db, prd, user.id)
+    return {"prd": prd.key, "opt_in": bool(prd.watcher_opt_in), "merge": bool(prd.watcher_merge),
+            "can_set": refusal is None, "reason": refusal}
+
+
 @router.put("/{prd_id}/watcher-opt-in", response_model=PrdOut)
 def set_watcher_opt_in(prd_id: str, body: WatcherOptInIn, db: Session = Depends(get_db),
                        user: User = Depends(get_current_user)):
