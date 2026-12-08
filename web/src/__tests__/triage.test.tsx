@@ -615,6 +615,26 @@ describe("Triage inbox", () => {
     expect(screen.getByText("GRPH-2")).toBeInTheDocument();
   });
 
+  it("subtitle says what a person does; the mechanics sit behind the (i) help (P119)", async () => {
+    m.projectTriage.mockResolvedValue(feed([blocker]));
+    renderTriage();
+    const user = userEvent.setup();
+    expect(
+      await screen.findByText(/Decide what's waiting on you: blockers, bugs, requests, collisions\./),
+    ).toBeInTheDocument();
+    const help = screen.getByRole("button", { name: "How Triage works" });
+    expect(help).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(/keyboard-driven queue/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/galaxy edge, not a collision/)).not.toBeInTheDocument();
+    await user.click(help);
+    expect(help).toHaveAttribute("aria-expanded", "true");
+    const note = screen.getByRole("note");
+    expect(note).toHaveTextContent(/keyboard-driven queue/);
+    expect(note).toHaveTextContent(/galaxy edge, not a collision/);
+    await user.click(help);
+    expect(screen.queryByText(/keyboard-driven queue/)).not.toBeInTheDocument();
+  });
+
   it("pins PRD-47 S3 copy for duplicate, collisions, and scope", async () => {
     m.projectTriage.mockResolvedValue(feed([dupBug, collisionBlocked, collisionSerialize]));
     renderTriage();
