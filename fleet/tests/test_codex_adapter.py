@@ -91,7 +91,8 @@ def test_the_launch_is_a_headless_exec_in_the_childs_worktree(git_repo: Path, tm
     tree, instruction, launch = _launch(git_repo, tmp_path)
     argv = launch.argv
 
-    assert argv[:2] == ["/opt/bin/codex", "exec"]
+    # str(binary) on argv: compare as paths so Windows' backslashes read the same.
+    assert Path(argv[0]) == Path("/opt/bin/codex") and argv[1] == "exec"
     assert "--json" in argv
     assert argv[argv.index("--cd") + 1] == str(tree.path)
     # Without it `codex exec` turns down every approval request, so the first command fails.
