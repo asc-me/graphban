@@ -1681,8 +1681,10 @@ export function useShards(projectId?: string, limit?: number) {
  * for the whole project: 765 KB of items, 740 KB of shards, 621 KB of candidates (GRPH-431).
  * Anything that needs the rows themselves still fetches them — this is only for counting.
  *
- * `include` asks for a measure the server computes only on request (`triage_waiting`, which
- * runs the Triage page's reads). Home passes it; the shell must not (GRPH-2143).
+ * `include` asks for a measure the server computes only on request (`triage_waiting`, the
+ * Triage page's own count, GRPH-2143). Home and the sidebar's Triage badge pass it; the server
+ * holds its blocker and collision part between changes, so the shell's read stays bounded
+ * (GRPH-2352).
  */
 export function useCounts(projectId?: string, include: readonly CountsInclude[] = []) {
   return useQuery({

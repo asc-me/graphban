@@ -16,7 +16,7 @@ import {
   useSyncStatus,
   useWaitingOnYou,
 } from "@/lib/queries";
-import type { ShellCounts } from "@/lib/types";
+import type { CountsInclude, ShellCounts } from "@/lib/types";
 import { adminPath, consoleHref, orgPath, projectPath, settingsPath, tagFromPath, usableHttpUrl, viewSegment } from "@/lib/routes";
 import { formatCount } from "@/lib/format";
 
@@ -28,7 +28,7 @@ import { formatCount } from "@/lib/format";
 type BadgeCounts = Partial<ShellCounts> & { review_unsigned?: number };
 /** The field each page's badge restates. */
 type CountKey = Extract<keyof BadgeCounts,
-  "triage_new" | "agents_online" | "live_agents" | "memory_to_review" | "review" | "review_unsigned">;
+  "triage_waiting" | "agents_online" | "live_agents" | "memory_to_review" | "review" | "review_unsigned">;
 type Page = {
   view: string;
   icon: React.ReactNode;
@@ -57,15 +57,18 @@ type Page = {
  * The only pages allowed a numeric badge: counts that ask a person to act (GRPH-2326).
  * Adding a page with `count` that is not listed here fails nav-badges.test.tsx.
  *
- * Triage reads `triage_new` (untriaged requests) and its tooltip says so. The Triage page's
- * own "waiting" number (`triage_waiting`: requests + blockers + collisions) costs a page render
- * server-side, so the shell's per-route read does not ask for it (GRPH-431) — the badge names
- * the narrower measure it actually shows rather than borrowing the page's word.
+ * Triage reads `triage_waiting`: the Triage page's own "waiting" number (requests + blockers +
+ * collisions), the same integer Home's Triage tile shows (GRPH-2352). It read `triage_new`
+ * (untriaged requests) before, and so said 0 above a page with 112 blockers and collisions
+ * waiting. The server holds the blocker and collision part between changes, so asking for it
+ * on every route stays a bounded read (GRPH-431). A null (a source failed) draws no badge.
  *
  * Review-unsigned sits on Tracker, whose Review column those items are in — the same place
  * Home's "Waiting on you" entry links to. It is the only number Tracker carries.
  */
 export const NUMERIC_BADGE_PAGES: readonly string[] = ["triage", "tracker", "memory"];
+/** What the sidebar's counts read asks for beyond the plain read: Triage's number. */
+const SHELL_COUNTS: readonly CountsInclude[] = ["triage_waiting"];
 type Section = "plan" | "build" | "observe";
 type SectionDef = { key: Section; label: string; icon: React.ReactNode; pages: Page[] };
 
@@ -79,7 +82,7 @@ type SectionDef = { key: Section; label: string; icon: React.ReactNode; pages: P
 export const SECTIONS: SectionDef[] = [
   {
     key: "plan", label: "Plan", icon: <ClipboardCheck size={16} />, pages: [
-      { view: "triage", icon: <Radar size={15} />, label: "Triage", desc: "Overlaps and duplicates before work starts", count: "triage_new", measure: "untriaged requests waiting in Triage", measureOne: "untriaged request waiting in Triage" },
+      { view: "triage", icon: <Radar size={15} />, label: "Triage", desc: "Overlaps and duplicates before work starts", count: "triage_waiting", measure: "items waiting in Triage", measureOne: "item waiting in Triage" },
       { view: "tracker", icon: <ListChecks size={15} />, label: "Tracker", desc: "One linear stream of work", count: "review_unsigned", measure: "items in Review waiting for a sign-off", measureOne: "item in Review waiting for a sign-off" },
       { view: "requests", icon: <Star size={15} />, label: "Requests", desc: "Submissions from the public form" },
       { view: "prds", icon: <BarChart3 size={15} />, label: "Specs", desc: "Specs, the preamble and set constraints" },
@@ -206,7 +209,9 @@ export function LeftNav({ hosted = false }: { hosted?: boolean }) {
   const { active, activeId } = useProjectCtx();
   // Badge numbers only — never the collections (GRPH-431). The review count is candidates
   // PLUS anything auto-published without them (AL-287), summed server-side.
-  const countsQ = useCounts(activeId);
+  // `triage_waiting` is the Triage badge's number (GRPH-2352); asking for it shares Home's
+  // cache entry, so the badge and Home's tile are one payload.
+  const countsQ = useCounts(activeId, SHELL_COUNTS);
   // A failed refetch keeps the last data; a failed read still shows no number.
   const shellCounts = countsQ.isError ? undefined : countsQ.data;
   // Live shows its own online number; on that page the Live dot reads it from the page's own

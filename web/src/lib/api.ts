@@ -888,9 +888,9 @@ export const api = {
   item: (id: string) => request<ItemDetail>(`/items/${encodeURIComponent(id)}`),
   // The shell's badge numbers. It used to fetch four whole collections to call `.length` on
   // them — 2.1 MB on every route to draw three badges and a stat (GRPH-431).
-  // `include` names measures the server prices like a page render (GRPH-2143:
-  // `triage_waiting`), so only the view that shows one asks; the shell's per-route read stays
-  // one COUNT per figure.
+  // `include` names measures the server computes only on request (GRPH-2143:
+  // `triage_waiting`), so only a view that shows one asks — Home and the sidebar's Triage
+  // badge, which the server answers from a held count between changes (GRPH-2352).
   counts: (projectId: string, include: readonly CountsInclude[] = []) =>
     request<ShellCounts>(
       `/projects/${projectId}/counts${include.length ? `?include=${include.join(",")}` : ""}`,

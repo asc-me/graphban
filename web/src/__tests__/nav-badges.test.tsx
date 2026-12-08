@@ -124,7 +124,7 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
   it("shows Triage and review-unsigned numbers and no number on Requests or Specs", async () => {
     counts.mockResolvedValue(COUNTS);
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
-    expect(await shownBadge("Triage")).toHaveTextContent(/^903$/);
+    expect(await shownBadge("Triage")).toHaveTextContent(/^11$/);
     expect(await shownBadge("Tracker")).toHaveTextContent(/^4$/);
     for (const l of ["Requests", "Specs"]) expect(row(l).querySelector("[data-badge]")).toBeNull();
   });
@@ -185,7 +185,7 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
 
   it("renders a real zero as 0 when the read succeeded; Live shows no dot at zero", async () => {
     const user = userEvent.setup();
-    counts.mockResolvedValue({ ...COUNTS, triage_new: 0, memory_to_review: 0, agents_online: 0 });
+    counts.mockResolvedValue({ ...COUNTS, triage_waiting: 0, memory_to_review: 0, agents_online: 0 });
     waitingOnYou.mockResolvedValue(waiting(0));
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
     expect(await shownBadge("Triage")).toHaveTextContent(/^0$/);
@@ -205,7 +205,7 @@ describe("GRPH-2326 badges ask for action", { timeout: 20_000 }, () => {
     expect(numeric).toEqual(["memory", "tracker", "triage"]);
     // The three measures, one each: Tracker's number is review-unsigned and nothing else.
     expect(Object.fromEntries(pages.map((p) => [p.view, p.count]))).toEqual({
-      triage: "triage_new", tracker: "review_unsigned", memory: "memory_to_review",
+      triage: "triage_waiting", tracker: "review_unsigned", memory: "memory_to_review",
     });
   });
 
@@ -224,10 +224,9 @@ describe("GRPH-2326 badges ask for action", { timeout: 20_000 }, () => {
     counts.mockResolvedValue(COUNTS);
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
     const triage = await shownBadge("Triage");
-    expect(triage).toHaveTextContent(/^903$/);
-    // The shell does not ask for `triage_waiting` (11 here), so the badge shows untriaged
-    // requests and its tooltip names exactly that measure, not the page's "waiting" total.
-    expect(triage.getAttribute("title")).toBe("903 untriaged requests waiting in Triage");
+    expect(triage).toHaveTextContent(/^11$/);
+    // The Triage page's own "waiting" number (GRPH-2352), not `triage_new` (903 here).
+    expect(triage.getAttribute("title")).toBe("11 items waiting in Triage");
     const tracker = await shownBadge("Tracker");
     expect(tracker).toHaveTextContent(/^4$/);
     expect(tracker.getAttribute("title")).toBe("4 items in Review waiting for a sign-off");
@@ -238,5 +237,33 @@ describe("GRPH-2326 badges ask for action", { timeout: 20_000 }, () => {
     expect(live).toHaveTextContent(/^•$/);
     expect(live).not.toHaveTextContent(/\d/);
     expect(live.className).not.toContain("text-st-done");
+  });
+});
+
+describe("GRPH-2352 the Triage badge is the Triage page's waiting number", { timeout: 20_000 }, () => {
+  it("counts blockers and collisions waiting when no request is untriaged", async () => {
+    // The walk: the badge read 0 ("0 untriaged requests") above a Triage page saying 112
+    // waiting — 104 blockers, 3 collisions, no new requests. Revert the badge to `triage_new`
+    // and this reads 0.
+    counts.mockResolvedValue({ ...COUNTS, triage_new: 0, requests_untriaged: 0, triage_waiting: 112 });
+    wrap(<LeftNav hosted />, "/p/CORE/tracker");
+    const triage = await shownBadge("Triage");
+    expect(triage).toHaveTextContent(/^112$/);
+    expect(triage.getAttribute("title")).toBe("112 items waiting in Triage");
+    expect(triage.getAttribute("aria-label")).toBe("112 items waiting in Triage");
+    expect(counts.mock.calls.some(([, include]) => (include ?? []).includes("triage_waiting"))).toBe(true);
+  });
+
+  it("says item, not items, for one", async () => {
+    counts.mockResolvedValue({ ...COUNTS, triage_new: 0, triage_waiting: 1 });
+    wrap(<LeftNav hosted />, "/p/CORE/tracker");
+    expect((await shownBadge("Triage")).getAttribute("title")).toBe("1 item waiting in Triage");
+  });
+
+  it("draws no Triage number when a triage source failed (null), never a 0", async () => {
+    counts.mockResolvedValue({ ...COUNTS, triage_new: 0, triage_waiting: null });
+    wrap(<LeftNav hosted />, "/p/CORE/tracker");
+    await shownBadge("Tracker");
+    expect(row("Triage").querySelector("[data-badge]")).toBeNull();
   });
 });
