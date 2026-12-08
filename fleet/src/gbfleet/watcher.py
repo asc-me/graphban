@@ -181,7 +181,8 @@ class ServiceStuckView:
     def __init__(self, client: Graphban, *, minter: "Minter",
                  names: Callable[[], list[str]] | None = None,
                  status: Callable[[str], object] | None = None,
-                 args_of: Callable[[str, str], list[str] | None] | None = None) -> None:
+                 args_of: Callable[[str, str], list[str] | None] | None = None,
+                 server: str | None = None, project: str | None = None) -> None:
         from . import service as service_mod
 
         self.client = client
@@ -189,6 +190,16 @@ class ServiceStuckView:
         self.names = names or service_mod.installed_names
         self.status = status or service_mod.status
         self.args_of = args_of or service_mod.until_args_of
+        # The drains this watcher answers for (GRPH-2310): those on its own server and in its
+        # own project. Every `gbfleet service` on the box is installed side by side, whichever
+        # project it drains, and the watcher's credential reads and mints in its own project.
+        self.server = _norm_server(getattr(client, "base_url", "") if server is None
+                                   else server)
+        self.project = str((getattr(client, "project_id", "") if project is None
+                            else project) or "")
+        #: `(drain, why)` for each installed drain the last `stuck()` passed over, so the
+        #: cycle can say so in one line each.
+        self.skipped: list[tuple[str, str]] = []
 
     # -- reads ---------------------------------------------------------------------------
     def _items(self, prd: str) -> list[dict]:
@@ -214,6 +225,27 @@ class ServiceStuckView:
                     held.add(str(h["id"]))
         return held
 
+    def _not_ours(self, st: object, args: list[str]) -> str:
+        """Why this installed drain is not one this watcher answers for; empty when it is.
+
+        A unit the supervisor holds no job for was stopped or has finished: nothing will
+        start it again, so it is not stuck. A drain on another server or in another project
+        is somebody else's: its PRD read through this credential reads the wrong project,
+        and a seat minted for it would land in this one."""
+        from . import service as service_mod
+
+        if getattr(st, "not_loaded", False):
+            return "installed but not loaded (stopped or finished)"
+        server = _norm_server(service_mod.value_of(args, "--server") or "")
+        if server != self.server:
+            return (f"its --server {server or '(none)'} is not this watcher's "
+                    f"{self.server or '(none)'}")
+        project = service_mod.value_of(args, "--project") or ""
+        if project != self.project:
+            return (f"its --project {project or '(none)'} is not this watcher's "
+                    f"{self.project or '(none)'}")
+        return ""
+
     def _state(self, drain: str, reason: str) -> dict:
         got = self.client.post_unstick(action="state", drain=drain, reason=reason,
                                        project_id=self.client.project_id or None)
@@ -224,6 +256,7 @@ class ServiceStuckView:
 
         rows: list[dict] = []
         held: set[str] | None = None
+        self.skipped = []
         for name in self.names():
             st = self.status(name)
             if not getattr(st, "installed", False):
@@ -231,6 +264,10 @@ class ServiceStuckView:
             args = self.args_of(name, getattr(st, "kind", "")) or []
             if service_mod.value_of(args, "--on") is not None:
                 continue  # a watcher, not a drain
+            why = self._not_ours(st, args)
+            if why:
+                self.skipped.append((name, why))
+                continue
             prd = service_mod.value_of(args, "--prd") or ""
             if getattr(st, "run_reason", None) == "stuck":
                 rows.append({"drain": name, "reason": REASON_STUCK, "prd": prd,
@@ -289,6 +326,10 @@ class ServiceStuckView:
         if not code:
             raise ToolFailed("unstick", "error", "no enrolment_code returned")
         return str(code)
+
+
+def _norm_server(url: object) -> str:
+    return str(url or "").strip().rstrip("/")
 
 
 def _not_build(row: dict) -> bool:
@@ -796,6 +837,8 @@ def cycle_stuck(view: StuckView, *, directory: Path,
     `start(drain, reason, seat_code, prd)` starts the child."""
     started: list[str] = []
     rows = view.stuck()
+    for drain, why in getattr(view, "skipped", None) or ():
+        log(f"watcher: {drain} skipped: {why}")
     _sweep_stuck(view, directory, {stuck_key(r["drain"], r["reason"]) for r in rows}, log)
     for row in rows:
         drain, reason = row["drain"], row["reason"]
