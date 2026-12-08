@@ -2170,6 +2170,59 @@ export interface RoadmapPhase {
   milestones: { title: string; tag: string; done: boolean }[];
 }
 
+/** GRPH-2345/2346/2347: the roadmap built from PRD state. Every PRD sits in one lane, placed
+ *  on read by the rule named in `rule`. */
+export type RoadmapLaneKey = "now" | "next" | "later" | "shipped";
+
+export interface RoadmapRef {
+  id: string;
+  key: string | null;
+  title: string | null;
+}
+
+export interface RoadmapWait {
+  kind: "item" | "person" | "decision" | "note";
+  /** Set for a person, decision or note. */
+  label?: string;
+  /** Set for an item. */
+  id?: string;
+  key?: string;
+  title?: string;
+}
+
+export type RoadmapFlag =
+  | { kind: "blocked"; items: (RoadmapRef & { waits_on: RoadmapWait[] })[] }
+  | { kind: "follow_up_of"; parent: RoadmapRef }
+  | { kind: "waiting_on"; prds: (RoadmapRef & { items: string[] })[] };
+
+export interface RoadmapCard {
+  id: string;
+  title: string;
+  status: string;
+  lane: RoadmapLaneKey;
+  /** The lane rule that placed this card, e.g. "item started". */
+  rule: string;
+  /** The one-line state reason, e.g. "approved, 6 tasks, none started". */
+  reason: string;
+  done: number;
+  total: number;
+  active: number;
+  drain_live: boolean;
+  /** "all tasks done, ready to close" when every item of an unclosed PRD is done. */
+  note: string | null;
+  flags: RoadmapFlag[];
+}
+
+export interface RoadmapLane {
+  key: RoadmapLaneKey;
+  name: string;
+  prds: RoadmapCard[];
+}
+
+export interface RoadmapLanes {
+  lanes: RoadmapLane[];
+}
+
 export type LinkType = "dependency" | "code" | "semantic" | "tag";
 
 export interface GraphLink {

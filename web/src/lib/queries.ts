@@ -642,8 +642,32 @@ export function useDashboard(projectId?: string) {
   return useQuery({ queryKey: ["dashboard", projectId], queryFn: () => api.dashboard(projectId), enabled: !!projectId });
 }
 
+/**
+ * The roadmap's two reads — PRD lanes and the legacy hand-entered milestones (GRPH-2347).
+ * The lanes are placed on read from PRD state, so the board stays current by refetching:
+ * on window focus and every minute. No push channel and no cross-page invalidation — Home
+ * and Roadmap may disagree for one interval, and each is right as of its own last read.
+ */
+export const roadmapTiming = { pollMs: 60_000 };
+
+export function useRoadmapLanes(projectId?: string) {
+  return useQuery({
+    queryKey: ["roadmap", "lanes", projectId],
+    queryFn: () => api.roadmapLanes(projectId),
+    enabled: !!projectId,
+    refetchOnWindowFocus: true,
+    refetchInterval: roadmapTiming.pollMs,
+  });
+}
+
 export function useRoadmap(projectId?: string) {
-  return useQuery({ queryKey: ["roadmap", projectId], queryFn: () => api.roadmap(projectId), enabled: !!projectId });
+  return useQuery({
+    queryKey: ["roadmap", projectId],
+    queryFn: () => api.roadmap(projectId),
+    enabled: !!projectId,
+    refetchOnWindowFocus: true,
+    refetchInterval: roadmapTiming.pollMs,
+  });
 }
 
 export function useLinks(projectId?: string) {
