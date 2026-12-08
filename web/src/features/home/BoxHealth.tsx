@@ -30,7 +30,7 @@ export function BoxHealth({ children, defaultOpen = false }: { children: React.R
           aria-expanded={open}
           aria-controls="box-health-notices"
           onClick={() => setOpen((v) => !v)}
-          className="mb-4 flex w-full items-center gap-2 rounded-lg border border-line p-3 text-left text-[13px] text-fg-2"
+          className="mb-4 flex w-full items-center gap-2 rounded-lg border border-control p-3 text-left text-[13px] text-fg-2"
         >
           <span className="font-semibold">Box health</span>
           <span data-testid="box-health-count" className="rounded-full bg-surface-3 px-2 text-[12px] tabular-nums">
