@@ -663,6 +663,9 @@ def grill_questions(db: Session, prd_id: str) -> tuple[str, bool]:
     prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
     if prd is None:
         raise ValueError(f"prd not found: {prd_id}")
+    # A finished grill is told so, not asked a fresh round (GRPH-2357).
+    if completion(db, prd.id)["complete"]:
+        return _GRILL_STOP, False
     history = grill_history(db, prd.id, since=grill_window(db, prd.id))
     resolved = platform_svc.resolve_role(db, prd.project_id, "grill.converse")
     if resolved.provider_id == "stub":
@@ -1043,6 +1046,12 @@ def _label_words(text: str | None) -> set[str]:
     return _answer_words(m.group(1)) if m else set()
 
 
+def _names_a_question(part: str, questions: list[str]) -> bool:
+    """`part` opens with a topic label naming one of `questions`' labels."""
+    label = _label_words(part)
+    return bool(label) and any((ql := _label_words(q)) and label <= ql for q in questions)
+
+
 def _matching_question(part: str, open_: list[str]) -> int:
     """Index into `open_` of the question one answer part retires.
 
@@ -1070,6 +1079,31 @@ def _matching_question(part: str, open_: list[str]) -> int:
         if score > best_score:
             best, best_score = i, score
     return best
+
+
+# How much of a question an answer part must say to retire it besides the one it matched
+# best (GRPH-2357): most of the question's own words, and at least two of them. Strict on
+# purpose — the best match is always retired, so this only decides the extras, and a long
+# answer sharing a word or two with every question must not empty the round.
+_COVER_FRACTION = 0.5
+_COVER_MIN_WORDS = 2
+
+
+def _covered_questions(part: str, open_: list[str]) -> set[int]:
+    """Indexes into `open_` of the questions `part` answers outright: it holds at least
+    `_COVER_MIN_WORDS` of each one's content words and at least `_COVER_FRACTION` of them.
+
+    Seen on GRPH-P120: "a worktree at the root itself is kept as one under it is" answered
+    "is a worktree at the scratchpad root itself kept?" word for word, in a reply that
+    answered another question too, and the question stayed open."""
+    words = _answer_words(part)
+    out = set()
+    for i, q in enumerate(open_):
+        qwords = _answer_words(q)
+        shared = len(words & qwords)
+        if shared >= _COVER_MIN_WORDS and shared >= _COVER_FRACTION * len(qwords):
+            out.add(i)
+    return out
 
 
 # A round's questions are counted in the unit answers retire them in (GRPH-2233). A grader
@@ -1215,6 +1249,15 @@ def _round_state(db: Session, prd_id: str) -> tuple[list[str], int | None]:
             if not open_:
                 break
             open_.pop(_matching_question(part, open_))
+            # A part whose topic label names a question answers that one; the words it
+            # quotes from its source vote for no other (GRPH-2244).
+            if _names_a_question(part, open_ + questions):
+                continue
+            # One part that answers several questions retires each it covers (GRPH-2357),
+            # not only the one it matched best: an author who answers three questions in
+            # one reply was otherwise left with two open, and every later round added more.
+            covered = _covered_questions(part, open_)
+            open_ = [q for i, q in enumerate(open_) if i not in covered]
     return open_, last_retiring
 
 
@@ -1228,6 +1271,12 @@ def remember_grill_round(db: Session, prd_id: str, text: str) -> list[str]:
     """
     prd = db.get(Prd, prd_id)
     if prd is None:
+        return []
+    # A finished grill opens no new round (GRPH-2357): every dimension resolved, no round
+    # question open, answers recorded. Storing the grader's further questions would hold
+    # `complete` false again, and each `grill_prd` would add three more.
+    # The finished round is left as it is: its retiring answers still count for `stall`.
+    if completion(db, prd_id)["complete"]:
         return []
     carried, last_retiring = _round_state(db, prd_id)
     # The round being replaced took its retiring answers with it; the progress they made
