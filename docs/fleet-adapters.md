@@ -336,6 +336,59 @@ drain to. See [Running a fleet on Windows](fleet-remote.md) for the full sequenc
 has spawned a `qwen-code` child on Windows and signed off an item; the adapter's host
 support is verified (GRPH-576) but the end-to-end walk on that platform has not been run.
 
+## Which adapters report tokens (GRPH-2308)
+
+A spend cap (`gbfleet until --budget`, a standing watcher's `--cap`) is refused for an adapter
+that reports no token usage, because a cap that can never be reached only looks like protection.
+An adapter reports tokens exactly when it has a `result_facts` reader — the list is derived from
+the code, not declared beside it — and a reader is added only after a real record was measured.
+
+| adapter | reports tokens | read from |
+|---|---|---|
+| `agy` | yes | `--output-format json` |
+| `claude` | **yes** (GRPH-2308) | `--output-format json`: one line at exit |
+| `dsh` | yes | its result record |
+| `gbagent` | yes | its `{"gbagent": ...}` line |
+| `grok` | **yes** (GRPH-2308) | `--output-format json`: one pretty-printed object at exit |
+| `qwen-code` | yes (GRPH-982) | `-o json` stream |
+| `cursor-agent` | no | — |
+
+Measured 2026-12-07. `claude 2.1.339`, `claude --print --output-format json --model sonnet`:
+
+```json
+{"type":"result","subtype":"success","num_turns":1,
+ "usage":{"input_tokens":2,"cache_creation_input_tokens":35999,"cache_read_input_tokens":0,"output_tokens":4, ...},
+ "modelUsage":{"claude-sonnet-5-5":{"inputTokens":2,"outputTokens":4,"canonicalModel":"claude-sonnet-5-5", ...}}, ...}
+```
+
+`grok 1.0.100`, `grok --prompt-file p.txt --output-format json`:
+
+```json
+{"type":"result","subtype":"success","num_turns":1,
+ "usage":{"input_tokens":18660,"cache_read_input_tokens":6656,"cache_creation_input_tokens":0,
+          "output_tokens":32,"total_tokens":25348, ...},
+ "modelUsage":{"grok-4.7-build":{"inputTokens":18660,"outputTokens":32, ...}}, ...}
+```
+
+The full records are the test fixtures `fleet/tests/fixtures/{claude,grok}_result.json`.
+
+- **`tokens_in` counts cached input too:** `input_tokens + cache_creation_input_tokens +
+  cache_read_input_tokens`. Both vendors keep the three separate. Counting `input_tokens` alone
+  would put claude's one-word answer at 2 input tokens when it actually sent 36,001. grok's
+  own `total_tokens` equals this `tokens_in` plus output.
+- **`model` is the model that answered**, meaning the `modelUsage` entry with the most
+  output. Both CLIs report a short name under its full model name: `--model sonnet` comes
+  back as `claude-sonnet-5-5`, and grok's default `grok-4.7` comes back as `grok-4.7-build`.
+  These are not counted as a substitution: each adapter's `same_model` decides what counts as
+  the same model. `opus` answered by `claude-sonnet-5-5` still is a substitution.
+- **No record means `{}`, never zeros.** That covers a truncated record, empty stdout, and
+  grok's record from a run whose prompt never reached the model (grok's headless guide says
+  the spend fields are present only "when the prompt reached the model").
+- Children now launch with `--output-format json`, so claude's session-limit message
+  arrives as the record's `result` string. `account_limit` reads it from there and quotes it
+  as the vendor wrote it. grok's `--output-format` flag was measured on 1.0.100 only; the
+  table above still says `1.0.25` for every other grok fact.
+
 ## Versions do not share a scheme
 
 Measured, not assumed. `claude` is semver, `cursor-agent` is **CalVer with a git hash**,

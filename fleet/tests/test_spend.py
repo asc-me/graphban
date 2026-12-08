@@ -95,9 +95,10 @@ def test_a_budget_over_an_adapter_that_reports_nothing_is_refused():
     run to completion believing it was bounded.
 
     Sabotage: return early from `check_budget_can_be_enforced` and every other test here stays
-    green while `--budget 500 --adapter claude` silently means nothing."""
+    green while `--budget 500 --adapter cursor-agent` silently means nothing. (`claude` was the
+    example until GRPH-2308 gave it a reader.)"""
     with pytest.raises(until.ConfigError) as exc:
-        until.check_budget_can_be_enforced("claude", 500)
+        until.check_budget_can_be_enforced("cursor-agent", 500)
 
     said = str(exc.value)
     assert "reports no token usage" in said
@@ -118,5 +119,9 @@ def test_reporting_is_derived_from_the_reader_not_a_second_declaration():
     assert reports_tokens("qwen-code") is True
     assert reports_tokens("agy") is True
     assert reports_tokens("dsh") is True
-    assert [n for n in ADAPTERS if reports_tokens(n)] == ["agy", "dsh", "gbagent", "qwen-code"]
+    # GRPH-2308 added claude's and grok's readers.
+    assert reports_tokens("claude") is True
+    assert reports_tokens("grok") is True
+    assert [n for n in ADAPTERS if reports_tokens(n)] == [
+        "agy", "claude", "dsh", "gbagent", "grok", "qwen-code"]
     assert reports_tokens("no-such-adapter") is False
