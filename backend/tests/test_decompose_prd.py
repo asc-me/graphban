@@ -2741,13 +2741,18 @@ def test_p104r_rerun_files_s2_with_only_its_own_clauses(client, auth, monkeypatc
     db = SessionLocal()
     out = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), create=True)
     assert out["unassigned_clauses"] == []
-    s2 = next(it for it in (items_svc.get_item(db, i) for i in out["created"])
-              if it.prd_section == _P104_S2_T)
-    acceptance = s2.description.split("## Acceptance", 1)[1].split("\n\n", 1)[0]
-    lines = [ln for ln in acceptance.splitlines() if ln.startswith("- ")]
+    # S2 is oversized (3 clauses) and offers two pieces, so it is filed as those pieces
+    # (GRPH-2329). Together they carry S2's three clauses and nothing of S1's.
+    s2_items = [it for it in (items_svc.get_item(db, i) for i in out["created"])
+                if it.prd_section == _P104_S2_T]
+    assert len(s2_items) == 2
+    lines = []
+    for s2 in s2_items:
+        acceptance = s2.description.split("## Acceptance", 1)[1].split("\n\n", 1)[0]
+        lines += [ln for ln in acceptance.splitlines() if ln.startswith("- ")]
     assert len(lines) == 3, lines
-    assert lines[0].startswith("- **S2:**") and lines[1].startswith("- **S2:**")
-    assert lines[2].startswith(f"- {_SAB_SENDER}")
+    assert sum(ln.startswith("- **S2:**") for ln in lines) == 2
+    assert sum(ln.startswith(f"- {_SAB_SENDER}") for ln in lines) == 1
     db.close()
 
 
