@@ -63,7 +63,8 @@ def test_alembic_head_is_the_proposal_migration():
     cfg.set_main_option("script_location", str(backend / "alembic"))
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0257"]
+    assert script.get_heads() == ["0258"]
+    assert script.get_revision("0258").down_revision == "0257"  # GRPH-2315, tier scorer head
     assert script.get_revision("0257").down_revision == "0256"  # GRPH-2291, PRD watcher merge choice
     assert script.get_revision("0256").down_revision == "0255"  # GRPH-2287, PRD watcher opt-in
     assert script.get_revision("0255").down_revision == "0254"  # GRPH-2279, harness model inventory
