@@ -110,6 +110,8 @@ def test_the_child_holds_only_the_seats_servers(git_repo: Path, tmp_path: Path):
     assert "--ignore-user-config" in launch.argv
     assert launch.argv[launch.argv.index("--disable") + 1] == "apps"
     assert "--trust" not in launch.argv, "--trust writes the operator's config"
+    # Without it the child's session lands in the operator's ~/.codex history.
+    assert "--ephemeral" in launch.argv
 
 
 def test_the_seat_reaches_the_child_without_putting_the_key_on_argv(git_repo: Path, tmp_path: Path):
