@@ -1364,3 +1364,93 @@ def test_install_uninstall_install_writes_the_key_file_with_no_person_step(
         assert main(["service", "uninstall", "--name", name]) == 0
         capsys.readouterr()
         assert not env.exists(), "uninstall left the key file behind"
+
+
+def _logs_with_mtimes(tmp_path: Path, name: str, *, err: str | None, err_at: float | None,
+                      out: str | None, out_at: float | None) -> None:
+    import os
+
+    logs = tmp_path / "logs"
+    logs.mkdir(exist_ok=True)
+    if err is not None:
+        path = logs / f"{name}.err.log"
+        path.write_text(err, encoding="utf-8")
+        os.utime(path, (err_at, err_at))
+    if out is not None:
+        path = logs / f"{name}.log"
+        path.write_text(out, encoding="utf-8")
+        os.utime(path, (out_at, out_at))
+
+
+_STALE_TRACEBACK = ("Traceback (most recent call last):\n  ...\n"
+                    "gbfleet.seat.UnrenderableSeat: grok's config.toml has no place for "
+                    "['args', 'command'] on server 'browser'.\n")
+_CONFIG_SUMMARY = ('{"event": "line"}\n'
+                   '{"ok": false, "reason": "config", "exit": 2, '
+                   '"detail": "--line could not be resolved: HTTP 502"}\n')
+
+
+def test_status_names_the_latest_summary_not_a_weeks_old_stderr_line(
+        tmp_path: Path, monkeypatch, capsys):
+    """GRPH-2318: the err log was last written three weeks before this exit.
+
+    Sabotage: in `exit_reason`, read stderr unconditionally (drop the mtime test) and
+    status names the stale UnrenderableSeat traceback instead of `config`.
+    """
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    label = service.label_for(name)
+    monkeypatch.setattr(service, "_run", _launchctl_list(f"-\t2\t{label}"))
+    now = 1_796_700_000.0
+    _logs_with_mtimes(tmp_path, name, err=_STALE_TRACEBACK, err_at=now - 21 * 86400,
+                      out=_CONFIG_SUMMARY, out_at=now)
+    state = service.status(name, kind="launchd")
+    line = state.line()
+    assert "NOT running, last exit 2" in line
+    assert "config: --line could not be resolved: HTTP 502" in line
+    assert "UnrenderableSeat" not in line
+    main(["service", "status", "--name", name])
+    out = capsys.readouterr()
+    assert "UnrenderableSeat" not in out.out
+    assert "config: --line could not be resolved" in out.out
+
+
+def test_status_names_stderr_written_after_the_last_summary(tmp_path: Path, monkeypatch):
+    """A crash before `until` printed a summary: stderr is the latest run's word."""
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    monkeypatch.setattr(service, "_run",
+                        _launchctl_list(f"-\t1\t{service.label_for(name)}"))
+    now = 1_796_700_000.0
+    _logs_with_mtimes(tmp_path, name, err="Traceback ...\nRuntimeError: boom\n", err_at=now,
+                      out=_CONFIG_SUMMARY, out_at=now - 3600)
+    line = service.status(name, kind="launchd").line()
+    assert line.endswith("— RuntimeError: boom")
+
+
+@pytest.mark.parametrize("out", [None, "plain text, no summary\n"])
+def test_status_says_no_reason_rather_than_showing_older_stderr(
+        tmp_path: Path, monkeypatch, out):
+    """Nothing from the latest run: say so, and do not quote the older stderr line."""
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    monkeypatch.setattr(service, "_run",
+                        _launchctl_list(f"-\t2\t{service.label_for(name)}"))
+    now = 1_796_700_000.0
+    _logs_with_mtimes(tmp_path, name, err=_STALE_TRACEBACK, err_at=now - 21 * 86400,
+                      out=out, out_at=now)
+    line = service.status(name, kind="launchd").line()
+    if out is None:
+        # No stdout log at all: the err log is the only record, and it is the latest one.
+        assert "UnrenderableSeat" in line
+    else:
+        assert service.NO_LATEST_REASON in line
+        assert "UnrenderableSeat" not in line
+
+
+def test_status_with_no_logs_says_no_reason(tmp_path: Path, monkeypatch):
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    monkeypatch.setattr(service, "_run",
+                        _launchctl_list(f"-\t2\t{service.label_for(name)}"))
+    assert service.NO_LATEST_REASON in service.status(name, kind="launchd").line()
