@@ -195,6 +195,21 @@ def backup_dir_for(repo: str) -> Path:
     return Path(done.stdout.strip()) / BACKUP_DIRNAME
 
 
+_IS_WINDOWS = os.name == "nt"
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Make the rename durable. POSIX only: Windows cannot open a directory
+    as a file (EACCES), and NTFS journals the rename itself."""
+    if _IS_WINDOWS:
+        return
+    dfd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
 def write_backup(plan: Plan, directory: Path, now: float | None = None) -> Path:
     """Write and fsync the backup of every candidate. Any failure is BackupFailed."""
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(time.time() if now is None else now))
@@ -222,11 +237,7 @@ def write_backup(plan: Plan, directory: Path, now: float | None = None) -> Path:
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
-        dfd = os.open(directory, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+        _fsync_directory(directory)
         if Path(path).read_text(encoding="utf-8") != body:
             raise OSError("backup read back differently from what was written")
     except OSError as exc:

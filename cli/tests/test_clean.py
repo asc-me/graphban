@@ -190,6 +190,19 @@ def test_backup_fsync_failure_removes_nothing(world, tmp_path, monkeypatch):
     assert not list((tmp_path / "b").glob("backup-*"))
 
 
+def test_backup_on_windows_does_not_open_the_directory(tmp_path, monkeypatch):
+    """Windows refuses os.open on a directory (EACCES); the file fsync stands."""
+    real_open = clean.os.open
+
+    def no_dirs(path, flags, *a, **k):
+        if Path(path).is_dir():
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(path, flags, *a, **k)
+    monkeypatch.setattr(clean.os, "open", no_dirs)
+    monkeypatch.setattr(clean, "_IS_WINDOWS", True)
+    clean._fsync_directory(tmp_path)  # no raise
+
+
 def test_cli_backup_failure_exits_refused(world, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(cli.clean_mod, "run", lambda start, **k: _run(start, world, **k))
     blocker = tmp_path / "file"
