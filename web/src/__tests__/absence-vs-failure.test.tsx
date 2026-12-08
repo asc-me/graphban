@@ -47,7 +47,7 @@ import { TriageView } from "@/features/triage/TriageView";
 const FAILING_ENDPOINTS = [
   "dashboard", "counts", "events", "projectTriage", "fleet", "harness", "harnessProbeCandidates",
   "items", "shards", "codeMap", "prds", "orgs", "galaxy", "platform", "mcpTools",
-  "links", "apiKeys", "roadmap", "requests",
+  "links", "apiKeys", "roadmap", "roadmapLanes", "requests",
 ];
 
 vi.mock("@/lib/api", () => {
@@ -55,7 +55,7 @@ vi.mock("@/lib/api", () => {
   const endpoints = [
     "dashboard", "counts", "events", "projectTriage", "fleet", "harness", "harnessProbeCandidates",
     "items", "shards", "codeMap", "prds", "orgs", "galaxy", "platform", "mcpTools",
-    "links", "apiKeys", "roadmap", "requests",
+    "links", "apiKeys", "roadmap", "roadmapLanes", "requests",
   ];
   return {
     setActiveProjectId: vi.fn(),

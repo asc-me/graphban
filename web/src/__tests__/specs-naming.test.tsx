@@ -34,6 +34,7 @@ vi.mock("@/lib/api", () => ({
     })),
     codeMap: vi.fn(async () => ({ nodes: [], edges: [], node_count: 0, edge_count: 0, outbound: [] })),
     roadmap: vi.fn(async () => []),
+    roadmapLanes: vi.fn(async () => ({ lanes: [] })),
     orgs: vi.fn(async () => []),
     adminWhoami: vi.fn(async () => ({ is_platform_admin: false })),
   },

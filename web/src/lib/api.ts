@@ -113,6 +113,7 @@ import type {
   ProjectSummary,
   RequestComment,
   RequestItem,
+  RoadmapLanes,
   RoadmapPhase,
   ApplyRecommendationResult,
   CandidateJudge,
@@ -1410,6 +1411,9 @@ export const api = {
     request<DashboardData>(`/dashboard${projectId ? `?project_id=${projectId}` : ""}`),
   roadmap: (projectId?: string) =>
     request<RoadmapPhase[]>(`/roadmap${projectId ? `?project_id=${projectId}` : ""}`),
+  /** The PRD lane board (GRPH-2345): every PRD in Now, Next, Later or Shipped. */
+  roadmapLanes: (projectId?: string) =>
+    request<RoadmapLanes>(`/roadmap?view=lanes${projectId ? `&project_id=${projectId}` : ""}`),
   links: (projectId?: string) =>
     request<GraphLink[]>(`/links${projectId ? `?project_id=${projectId}` : ""}`),
   mcpTools: () => request<{ live: number; tools: McpToolInfo[] }>("/mcp/tools"),

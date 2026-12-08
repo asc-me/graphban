@@ -20,7 +20,7 @@ const project = {
   agent_adjudication: false, allow_self_review: false,
 };
 
-const m = vi.hoisted(() => ({ roadmap: vi.fn() }));
+const m = vi.hoisted(() => ({ roadmap: vi.fn(), roadmapLanes: vi.fn() }));
 
 vi.mock("@/lib/api", () => ({
   hasSession: () => true,
@@ -28,6 +28,7 @@ vi.mock("@/lib/api", () => ({
     projects: vi.fn(async () => [project]),
     counts: vi.fn(async () => ({})),
     roadmap: m.roadmap,
+    roadmapLanes: m.roadmapLanes,
     orgs: vi.fn(async () => []),
     adminWhoami: vi.fn(async () => ({ is_platform_admin: false })),
   },
@@ -54,7 +55,11 @@ const phase = (milestones: RoadmapPhase["milestones"]): RoadmapPhase => ({
 });
 
 describe("GRPH-2328 Roadmap empty state", { timeout: 20_000 }, () => {
-  beforeEach(() => m.roadmap.mockReset());
+  beforeEach(() => {
+    m.roadmap.mockReset();
+    m.roadmapLanes.mockReset();
+    m.roadmapLanes.mockResolvedValue({ lanes: [] });
+  });
 
   it("says what the roadmap shows, offers Write a PRD, and hides Copy public link", async () => {
     m.roadmap.mockResolvedValue([]);
