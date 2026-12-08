@@ -25,6 +25,8 @@ export const keys = {
   harnessGuidance: (projectId: string, windowDays?: number) =>
     ["harness-guidance", projectId, windowDays ?? null] as const,
   harnessCapacity: (projectId: string) => ["harness-capacity", projectId] as const,
+  harnessSavings: (projectId: string, windowDays?: number) =>
+    ["harness-savings", projectId, windowDays ?? null] as const,
   harnessLadder: (projectId: string) => ["harness-ladder", projectId] as const,
   benchRequest: (projectId: string) => ["bench-request", projectId] as const,
   harnessCards: (projectId: string) => ["harness-cards", projectId] as const,
@@ -1842,6 +1844,16 @@ export function useHarnessGuidance(projectId?: string, opts: { windowDays?: numb
   return useQuery({
     queryKey: keys.harnessGuidance(projectId ?? "", opts.windowDays),
     queryFn: () => api.harnessGuidance(projectId!, { windowDays: opts.windowDays }),
+    enabled: !!projectId,
+  });
+}
+
+/** GRPH-P117: the savings measure for the chosen window. A below-floor row is still served
+ *  with its n — the panel greys it; it is never a saving. */
+export function useHarnessSavings(projectId?: string, opts: { windowDays?: number } = {}) {
+  return useQuery({
+    queryKey: keys.harnessSavings(projectId ?? "", opts.windowDays),
+    queryFn: () => api.harnessSavings(projectId!, { windowDays: opts.windowDays }),
     enabled: !!projectId,
   });
 }
