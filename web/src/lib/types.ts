@@ -868,10 +868,13 @@ export interface Item {
   reporter: Reporter;
   pr: PR | null;
   github_url: string;
-  /** A valid attestation receipt exists, so `done` will not 409 (GRPH-1228: the list omits `evidence`). */
+  /** A valid attestation receipt exists (GRPH-1228: the list omits `evidence`). Not a sign-off:
+   *  `done` can still 409 without `reviewed_by` (GRPH-2312). */
   has_attestation?: boolean;
   assignee: string;
   claimed_by: string | null;
+  /** Who signed it off independently (GRPH-2312); null/absent until then. A CI attestation is not a sign-off. */
+  reviewed_by?: string | null;
   prd_id: string | null;
   prd_section: string;
   fidelity: Fidelity;
@@ -2003,6 +2006,29 @@ export interface Prd extends PrdSummary {
   body: string;
   created_at: string;
   updated_at: string;
+  /** GRPH-P115 D2: opted in to standing watchers, and the merge choice inside that opt-in. */
+  watcher_opt_in?: boolean;
+  watcher_merge?: boolean;
+}
+
+/** GRPH-2307: `GET /prds/{id}/watcher-opt-in` — the state, and whether THIS person may switch it. */
+export interface WatcherOptIn {
+  prd: string;
+  opt_in: boolean;
+  merge: boolean;
+  can_set: boolean;
+  /** Why `can_set` is false (the PUT's refusal); null when it is true. */
+  reason: string | null;
+}
+
+/** GRPH-2307: one row of `GET /fleet/watchers` — a watcher by its wave tag. */
+export interface WatcherRow {
+  watcher: string;
+  paused: boolean;
+  /** Its newest notice; null for a tag known only by its pause. */
+  last_kind: "watcher_cap" | "watcher_refused" | "watcher_notice" | null;
+  last_title: string | null;
+  last_at: string | null;
 }
 
 export interface PrdCoverageSection {
@@ -4092,7 +4118,7 @@ export type FoundBugMode = "fix_in_build" | "file_ticket";
 /** One row of the bell's panel (GRPH-1527). */
 export interface AlertRow {
   id: string;
-  kind: "response_needed" | "drain_drained" | "drain_stalled";
+  kind: "response_needed" | "drain_drained" | "drain_stalled" | "drain_stuck" | "watcher_cap" | "watcher_refused" | "watcher_notice";
   /** The project the wait lives in — the Triage row is there. */
   project: string;
   /** The project's tag, for the meta line. */
@@ -4100,7 +4126,8 @@ export interface AlertRow {
   /** The wait item's own title: the row headline. `question` is the secondary line. */
   title?: string;
   /** Derived impact (GRPH-1607): a live drain is held on it, a ticket is blocked, or neither. */
-  impact?: "drain_waiting" | "blocks" | "question" | "drain";
+  /** `watcher` (GRPH-2307): a standing watcher's cap, refused start or started/idle/stuck notice. */
+  impact?: "drain_waiting" | "blocks" | "question" | "drain" | "watcher";
   /** `live | scheduled | not_live | unknown` — the drain-status read behind `impact`. */
   drain?: "live" | "scheduled" | "not_live" | "unknown";
   question: string;

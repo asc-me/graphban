@@ -186,6 +186,25 @@ def harness_grid(project_id: str, window_days: int | None = None,
     return out
 
 
+@router.get("/savings")
+def harness_savings(project_id: str, window_days: int | None = None,
+                    db: Session = Depends(get_db), who=Depends(get_user_or_agent_key)):
+    """GRPH-P117 — what tier routing saved over the window, routed against the holdout.
+
+    Both groups' n, sign-off rates, wall seconds and tokens per sign-off, and the estimated
+    cheap failures avoided and sign-offs forgone. Below the floor in either group the figures
+    come back with `below_floor: true` and must never be shown as a saving. Same credential
+    rule as `/grid`: a user reads what they can read, a key the projects it can write.
+    """
+    if window_days is not None and (window_days < 1 or window_days > 1000):
+        raise HTTPException(422, "window_days must be between 1 and 1000")
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "no such project")
+    return harness_svc.savings(db, project_id, window_days=window_days)
+
+
 @router.get("/recommendations")
 def recommendations(project_id: str | None = None, org_id: str | None = None,
                     window_days: int | None = None,

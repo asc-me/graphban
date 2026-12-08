@@ -796,6 +796,10 @@ class ItemOut(ORMModel):
     evidence: list[dict] = []
     assignee: str = ""
     claimed_by: str | None = None
+    #: Who signed it off (GRPH-2312); null until an independent `sign_off`, and cleared again
+    #: by a bounce. The board routes `done` on an item without one through owner-close, since
+    #: a PATCH would 409 on `review.sign_off_before_done` — a CI attestation is not a review.
+    reviewed_by: str | None = None
     # Why a reviewer sent it back (GRPH-378). A human opening a bounced item asks the same
     # question its author does, and the board had no answer either.
     bounce_reason: str = ""

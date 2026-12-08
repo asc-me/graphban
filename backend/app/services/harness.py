@@ -524,6 +524,7 @@ def derive(db: Session, row: Delegation) -> AttemptTelemetry | None:
     # within it was resolved). Never a null over a value: the merge rule's spirit.
     if getattr(row, "tier_basis", None):
         telemetry.tier_source = row.tier_basis
+        telemetry.tier_head = getattr(row, "tier_head", None)
     telemetry.task_class = task_class(item, db)
     telemetry.size_band = size_band(item)
     telemetry.attempt_no = _attempt_no(db, row)
@@ -1244,6 +1245,151 @@ def report(db: Session, project_id: str, *, window_days: int | None = None,
     if overlay:
         attach_platform(db, out)
     return out
+
+
+# ---- tier routing savings (GRPH-P117 "Savings measure") --------------------------------------
+
+#: Attempts per group before a savings figure may be read as a saving (GRPH-P117 owner
+#: decision). Matches `PLATFORM_MIN_N`; with a 10% holdout that is ~200 first delegations.
+SAVINGS_FLOOR = 20
+
+SAVINGS_GROUPS = ("decider", "holdout")
+
+
+def _per(total: int, reported: int, signed: int) -> float | None:
+    """A per-sign-off figure, or None when nothing reported it or nothing signed off. A
+    numerator nobody reported is not a zero, and a cost over no sign-offs is not a cost."""
+    if not reported or not signed:
+        return None
+    return round(total / signed, 1)
+
+
+def _savings_group(firsts: list[AttemptTelemetry], by_item: dict[str, list]) -> dict:
+    """One group's figures. `n` and `sign_off_rate` are over the ROUTED attempt (the item's
+    first, which carries `tier_source`); the per-sign-off costs follow the item through every
+    later attempt, so a bounce's wall clock and tokens land in the numerator (PRD-41 D16)."""
+    n = len(firsts)
+    signed_first = sum(1 for r in firsts if r.outcome == "signed_off")
+    wall = tokens = wall_reported = tokens_reported = signed_items = 0
+    bands = {"S": 0, "M": 0, "L": 0}
+    for first in firsts:
+        bands[first.size_band if first.size_band in bands else "M"] += 1
+        rows = by_item.get(first.item_id) or [first]
+        if any(r.outcome == "signed_off" for r in rows):
+            signed_items += 1
+        for r in rows:
+            if r.wall_seconds is not None:
+                wall += int(r.wall_seconds)
+                wall_reported += 1
+            if r.tokens_in is not None or r.tokens_out is not None:
+                tokens += int(r.tokens_in or 0) + int(r.tokens_out or 0)
+                tokens_reported += 1
+    return {
+        "n": n,
+        "signed_off": signed_first,
+        "sign_off_rate": round(signed_first / n, 3) if n else None,
+        "signed_off_items": signed_items,
+        "wall_seconds_per_sign_off": _per(wall, wall_reported, signed_items),
+        "tokens_per_sign_off": _per(tokens, tokens_reported, signed_items),
+        "wall_reported": wall_reported,
+        "tokens_reported": tokens_reported,
+        "size_bands": bands,
+        "below_floor": n < SAVINGS_FLOOR,
+    }
+
+
+def _savings_calibration(db: Session, project_id: str) -> dict | None:
+    """The scorer's own calibration figures, shown beside the measured ones (never instead
+    of them). None when no tier scorer is resolved for the project."""
+    from app.models import TierScorer
+    from app.services import platform as platform_svc
+    from app.services.delegation import TIER_JOB
+
+    try:
+        resolved = platform_svc.resolve_decider(db, project_id, TIER_JOB)
+    except Exception:  # noqa: BLE001 — a decider lookup must not fail a read
+        return None
+    head = getattr(resolved, "model", None) if resolved is not None else None
+    if not head:
+        return None
+    scorer = db.get(TierScorer, head)
+    return {"head": head, "s0": dict(scorer.s0 or {}) if scorer is not None else None}
+
+
+def savings(db: Session, project_id: str, *, window_days: int | None = None) -> dict:
+    """What tier routing saved over the window, measured against the holdout (GRPH-P117).
+
+    Routed attempts (`tier_source = decider`) against held-out ones (`tier_source = holdout`),
+    same project, same window (by the routed attempt's finish). There is no fallback baseline:
+    below `SAVINGS_FLOOR` in either group, every figure is still returned with its n and
+    `below_floor: true`, and no reader may present it as a saving.
+
+    `avoided` and `forgone` are ESTIMATES from the holdout's rates, the measure the scorer's
+    calibration used: frontier-routed items x the holdout's cheap failure rate, and the same
+    count x its cheap sign-off rate. `saved_per_sign_off` is holdout minus routed, so a
+    positive number is what routing saved per signed-off item.
+    """
+    window = WINDOW_DAYS if window_days is None else window_days
+    since = _now() - timedelta(days=window)
+    firsts = [r for r in db.scalars(select(AttemptTelemetry).where(
+        AttemptTelemetry.project_id == project_id,
+        AttemptTelemetry.tier_source.in_(SAVINGS_GROUPS),
+        AttemptTelemetry.derived_at.is_not(None))).all()
+        if _aware(r.derived_at) >= since]
+    item_ids = {r.item_id for r in firsts if r.item_id}
+    by_item: dict[str, list] = {}
+    if item_ids:
+        for r in db.scalars(select(AttemptTelemetry).where(
+                AttemptTelemetry.item_id.in_(item_ids),
+                AttemptTelemetry.derived_at.is_not(None))).all():
+            by_item.setdefault(r.item_id, []).append(r)
+    heads = sorted({r.tier_head or "" for r in firsts})
+    scorers = [_savings_scorer(h, [r for r in firsts if (r.tier_head or "") == h], by_item)
+               for h in heads]
+    return {
+        "project_id": project_id,
+        "window_days": window,
+        "floor": SAVINGS_FLOOR,
+        # One row per scorer head; a refit is a new head, so a window spanning one shows two
+        # rows. There is no pooled total: figures from different scorers are not summed.
+        "per_scorer": True,
+        "scorers": scorers,
+        "estimate": True,
+        "calibration": _savings_calibration(db, project_id),
+    }
+
+
+def _savings_scorer(head: str, firsts: list, by_item: dict[str, list]) -> dict:
+    """One scorer head's figures (head "" = attempts recorded before heads were kept)."""
+    groups = {g: _savings_group([r for r in firsts if r.tier_source == g], by_item)
+              for g in SAVINGS_GROUPS}
+    routed, holdout = groups["decider"], groups["holdout"]
+    frontier_routed = sum(1 for r in firsts
+                          if r.tier_source == "decider" and r.tier_requested == "frontier")
+    if holdout["n"]:
+        fail_rate = (holdout["n"] - holdout["signed_off"]) / holdout["n"]
+        avoided = round(frontier_routed * fail_rate, 1)
+        forgone = round(frontier_routed * holdout["signed_off"] / holdout["n"], 1)
+    else:
+        avoided = forgone = None
+
+    def _diff(key: str):
+        a, b = holdout[key], routed[key]
+        return None if a is None or b is None else round(a - b, 1)
+
+    return {
+        "head": head or None,
+        "below_floor": routed["below_floor"] or holdout["below_floor"],
+        "routed": routed,
+        "holdout": holdout,
+        "frontier_routed": frontier_routed,
+        "cheap_failures_avoided": avoided,
+        "cheap_sign_offs_forgone": forgone,
+        "saved_per_sign_off": {
+            "wall_seconds": _diff("wall_seconds_per_sign_off"),
+            "tokens": _diff("tokens_per_sign_off"),
+        },
+    }
 
 
 def _coverage(db: Session, project_ids: list[str], cutoff: str) -> dict:

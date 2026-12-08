@@ -97,7 +97,15 @@ function BrowserPush() {
   );
 }
 
-function impactLabel(a: AlertRow): string {
+/** A standing watcher's notice (GRPH-2307): its own label, never an unknown impact. */
+const WATCHER_LABEL: Record<string, string> = {
+  watcher_cap: "Watcher cap",
+  watcher_refused: "Watcher refused",
+  watcher_notice: "Watcher",
+};
+
+export function impactLabel(a: AlertRow): string {
+  if (a.impact === "watcher") return WATCHER_LABEL[a.kind] ?? "Watcher";
   if (a.kind === "drain_drained") return "Drained";
   if (a.kind === "drain_stalled") return "Stalled";
   if (a.impact === "drain_waiting") return "Drain waiting";
@@ -108,6 +116,8 @@ function impactLabel(a: AlertRow): string {
 /** Pill tone per alert: a finished drain is not a failure, so it does not wear the blocked red (GRPH-2151). */
 export function impactTone(a: AlertRow): string {
   if (a.kind === "drain_drained") return "border-st-done/40 bg-st-done/[0.08] text-st-done";
+  // A watcher's start/idle/stuck notice is information; its cap and refusal keep the red.
+  if (a.kind === "watcher_notice") return "border-line-2 bg-surface-2 text-muted";
   return "border-st-blocked/40 bg-st-blocked/[0.08] text-st-blocked";
 }
 
@@ -148,6 +158,8 @@ export function AlertsBell() {
     if ((a.kind === "drain_drained" || a.kind === "drain_stalled") && a.prd) {
       return hosted && tag ? projectPath(tag, `prds/${a.prd}`) : `/prds/${a.prd}`;
     }
+    // A watcher's notice has no wait and no PRD: it opens the Fleet page, where it is paused (GRPH-2307).
+    if (a.impact === "watcher") return hosted && tag ? projectPath(tag, "fleet") : "/fleet";
     const base = hosted && tag ? projectPath(tag, "triage") : "/triage";
     return `${base}?item=${encodeURIComponent(a.ticket ?? a.wait ?? "")}`;
   };

@@ -37,6 +37,9 @@ vi.mock("@/lib/queries", () => ({
   useFleet: () => fleet,
   useConfig: () => ({ data: { hosted_mode: false } }),
   useRuns: () => ({ data: runsData }),
+  // GRPH-2307: the watchers panel has its own test; here it reads an empty project.
+  useWatchers: () => ({ data: { project_id: "p", watchers: [] } }),
+  useSetWatcherPause: () => ({ mutateAsync: async () => undefined, isPending: false }),
 }));
 
 function renderView() {

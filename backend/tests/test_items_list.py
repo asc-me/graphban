@@ -24,6 +24,8 @@ LEAN_FIELDS = {
     # GRPH-1671: the board shows "Duplicate of X" from the list row, so it rides lean; null
     # on every item that was not closed that way.
     "resolution",
+    # GRPH-2312: the board routes `done` through owner-close unless the item is signed off.
+    "reviewed_by",
 }
 
 

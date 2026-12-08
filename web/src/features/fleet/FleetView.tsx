@@ -17,6 +17,7 @@ import { projectPath, settingsPath } from "@/lib/routes";
 import { FleetPageTabs } from "./FleetPageTabs";
 import { FLEET_ADAPTERS, INSTALL_CLI, INSTALL_SUPERVISOR } from "./install";
 import { WAVE_ROLES } from "./wave";
+import { WatchersPanel } from "./WatchersPanel";
 import type { FleetAgent } from "@/lib/types";
 import { formatCount } from "@/lib/format";
 
@@ -797,6 +798,8 @@ export function FleetView() {
       <div className="min-h-0 flex-1 overflow-y-auto p-6">
        <div data-testid="fleet-content">
         {error && <p className="mb-3 text-[12px] text-red-400">{error}</p>}
+
+        {activeId && <WatchersPanel projectId={activeId} />}
 
         {confirming && (
           <div className="mb-5 rounded-[11px] border border-[color:var(--color-st-blocked)]/50 bg-surface-2 p-4">

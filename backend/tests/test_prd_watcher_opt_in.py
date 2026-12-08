@@ -122,3 +122,38 @@ def test_merge_is_off_by_default_set_by_the_person_and_cleared_on_opt_out(client
                    json={"opt_in": True, "merge": True}, headers=auth)
     assert r.json()["watcher_merge"] is True and get() is True
     assert _put(client, auth, prd_id, False).json()["watcher_merge"] is False
+
+
+# GRPH-2307: the box UI reads the opt-in and whether THIS person may switch it.
+
+def _read(client, hdr, prd_id):
+    return client.get(f"/api/prds/{prd_id}/watcher-opt-in", headers=hdr)
+
+
+def test_the_owner_reads_the_state_and_may_set_it(client, auth, prd_id):
+    client.put(f"/api/prds/{prd_id}/watcher-opt-in", json={"opt_in": True, "merge": False},
+               headers=auth)
+    got = _read(client, auth, prd_id)
+    assert got.status_code == 200, got.text
+    assert got.json() == {"prd": prd_id, "opt_in": True, "merge": False, "can_set": True,
+                          "reason": None}
+
+
+def test_a_member_reads_it_read_only_with_the_reason(client, auth, db, prd_id):
+    project_id = db.get(Prd, prd_id).project_id
+    member = _login(client, db, "u_ro", "member", project_id)
+    got = _read(client, member, prd_id).json()
+    assert got["can_set"] is False
+    assert "owner or a project admin" in got["reason"]
+    # The control: an admin who is not the owner may set it.
+    admin = _login(client, db, "u_ad2", "admin", project_id)
+    assert _read(client, admin, prd_id).json()["can_set"] is True
+
+
+def test_opting_out_clears_merge_on_the_read(client, auth, prd_id):
+    client.put(f"/api/prds/{prd_id}/watcher-opt-in", json={"opt_in": True, "merge": True},
+               headers=auth)
+    assert _read(client, auth, prd_id).json()["merge"] is True
+    _put(client, auth, prd_id, False)
+    got = _read(client, auth, prd_id).json()
+    assert got["opt_in"] is False and got["merge"] is False

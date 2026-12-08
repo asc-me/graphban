@@ -803,6 +803,17 @@ def get_paused_watchers(project_id: str | None = None, db: Session = Depends(get
     return {"paused": alerts_svc.paused_watchers(db, ids)}
 
 
+@router.get("/watchers")
+def list_watchers(project_id: str, db: Session = Depends(get_db),
+                  user: User = Depends(get_current_user)):
+    """The project's watchers by wave tag, for the box UI's Pause/Resume (GRPH-2307): every tag
+    with a notice or a live pause, its latest notice and whether it is paused."""
+    from app.services import alerts as alerts_svc
+
+    authz.require_readable(db, user.id, project_id)
+    return {"project_id": project_id, "watchers": alerts_svc.project_watchers(db, project_id)}
+
+
 def _watcher_project(db: Session, key: ApiKey, project_id: str | None) -> str:
     """The project a watcher notice lands in: the one named, else the key's own. A project this
     key cannot write answers 404, the same as one that does not exist."""

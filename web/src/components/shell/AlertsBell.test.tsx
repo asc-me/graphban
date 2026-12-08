@@ -84,4 +84,18 @@ describe("AlertsBell (GRPH-2151)", () => {
     expect(bell).toHaveFocus();
     expect(bell).toHaveAttribute("aria-expanded", "false");
   });
+
+  it("a watcher_cap alert renders with a watcher label and opens the Fleet page (GRPH-2307)", async () => {
+    state.feed = {
+      unread: 1,
+      alerts: [{ ...drain("al_w", "watcher_cap", "watcher watch-prd-approved hit its spend cap"),
+                 impact: "watcher", prd: null, prd_id: null, run_id: null }],
+    };
+    mount();
+    await userEvent.click(await screen.findByRole("button", { name: /alerts/i }));
+    const [pill] = await screen.findAllByTestId("alert-impact");
+    expect(pill.textContent).toBe("Watcher cap");
+    const hrefs = (await screen.findAllByRole("link")).map((l) => l.getAttribute("href"));
+    expect(hrefs).toContain("/p/OTH/fleet");
+  });
 });
