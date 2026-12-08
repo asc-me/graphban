@@ -7,8 +7,8 @@
 # `tomllib` is in the standard library; PRD-37 wrote "yaml" before that constraint was checked.
 #
 # status: verified | unverified | failed | unregistered (the harness has no adapter in ADAPTERS,
-#         which is a fact worth a row rather than a silence — codex today, qwen-code until its
-#         adapter lands).
+#         which is a fact worth a row rather than a silence — codex until GRPH-2324, qwen-code
+#         until its adapter landed).
 # evidence: newest LAST. `status` is read against the newest entry; history stays here.
 #           An entry may name `capability` (PRD-41 D10); the newest entry naming a capability
 #           is that capability's status, else the row's status.
@@ -121,12 +121,16 @@ local = false
 evidence = []
 
 [[rows]]
+# Adapter registered by GRPH-2324 against codex-cli 0.174.0. The launch and MCP delivery were
+# run live against a stub server, not against a wave, so no outcome exists yet: unverified.
+# Model left empty: the child runs with --ignore-user-config, so codex's own default answers,
+# and the `--json` stream does not name which model that was.
 harness = "codex"
 model = ""
 vendor = "openai"
 lane = "any"
 tier = "frontier"
-status = "unregistered"
+status = "unverified"
 order = 9
 cost_class = "frontier"
 local = false

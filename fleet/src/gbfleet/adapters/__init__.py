@@ -19,6 +19,7 @@ until something puts a bound on it (`spawn.await_registration` is the other half
     claude        2.1.233 (Claude Code)          semver
     cursor-agent  2026.04.17-787b533             CalVer plus a git hash
     grok          grok 1.0.5 (5115b46bc909) [stable]
+    codex         codex-cli 0.174.0
 
 So there is no single semver comparison to make. What works for all three is the first
 run of dotted numbers, compared as a tuple of ints: `2.1.233` -> (2, 1, 233) and
@@ -700,36 +701,31 @@ def model_listing(harness: str) -> tuple[str, frozenset[str] | None] | None:
 
 from .agy import Agy  # noqa: E402
 from .claude import ClaudeCode  # noqa: E402
+from .codex import Codex  # noqa: E402
 from .cursor import CursorAgent  # noqa: E402
 from .dsh import Dsh  # noqa: E402
 from .gbagent import GbAgent  # noqa: E402
 from .grok import Grok  # noqa: E402
 from .qwen_code import QwenCode  # noqa: E402
 
-#: Only vendors whose flags and version strings were read off a real binary. `codex` is
-#: absent on purpose — see `adapters/codex.py`. A fabricated adapter fails as a child
-#: that starts and never registers, which costs a registration window and blames the
-#: vendor for the supervisor's mistake.
+#: Only vendors whose flags and version strings were read off a real binary. A fabricated
+#: adapter fails as a child that starts and never registers, which costs a registration
+#: window and blames the vendor for the supervisor's mistake. `codex` joined once its binary
+#: was run (GRPH-2324); until then it was refused by name.
 #: `gbagent` is the first-party one (PRD-24 D8). It is in this list on the same terms as
 #: the rest and gets no special handling anywhere in `resolve` — G4 says deleting it must
 #: change nothing about how the fleet is arbitrated.
 ADAPTERS: dict[str, Adapter] = {
     a.name: a for a in (
-        Agy(), ClaudeCode(), CursorAgent(), Dsh(), GbAgent(), Grok(), QwenCode(),
+        Agy(), ClaudeCode(), Codex(), CursorAgent(), Dsh(), GbAgent(), Grok(), QwenCode(),
     )
 }
 
 
 def _company_by_alias() -> dict[str, str]:
-    """Adapter name and company spelling → the company spelling each adapter declares.
-
-    Codex is absent from `ADAPTERS` on purpose (see `adapters/codex.py`) and the
-    matrix still records its company, so a declared `codex` has to fold too.
-    """
-    from .codex import Codex
-
+    """Adapter name and company spelling → the company spelling each adapter declares."""
     aliases: dict[str, str] = {}
-    for adapter in (*ADAPTERS.values(), Codex):
+    for adapter in ADAPTERS.values():
         company = getattr(adapter, "vendor", None)
         if not isinstance(company, str) or not company.strip():
             continue

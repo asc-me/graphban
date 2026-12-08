@@ -64,11 +64,13 @@ def test_the_shipped_matrix_loads_and_every_verified_row_names_its_evidence():
 
 
 def test_every_adapter_file_without_a_registration_has_a_row_saying_so():
-    """Criterion 2: codex.py exists and is not in ADAPTERS; the matrix must say so rather than
-    let the absence read as 'no such harness'."""
+    """Criterion 2: an adapter file that is not in ADAPTERS must have a matrix row saying so
+    rather than let the absence read as 'no such harness'. codex was that file until
+    GRPH-2324 registered it, so today there is none, and the row has to say so too."""
     mat = m.load()
     orphans = m.unregistered_adapter_files()
-    assert "codex" in orphans
+    assert "codex" not in orphans and "codex" in ADAPTERS
+    assert not [r for r in mat.rows if r.harness == "codex" and r.status == "unregistered"]
     for name in orphans:
         assert name not in ADAPTERS
         assert any(r.harness == name and r.status == "unregistered" for r in mat.rows), name
@@ -283,8 +285,10 @@ def test_doctor_lists_every_row_and_what_each_tier_resolves_to(git_repo: Path):
     for tier in m.TIERS:
         assert f"resolve {tier}" in names
     by = {f.name: f for f in report.findings}
-    assert by["matrix codex"].status == "UNKNOWN"
-    assert "unregistered" in by["matrix codex"].detail
+    # Registered since GRPH-2324: whether it PASSes depends on the binary being installed here,
+    # but it is never reported as having no adapter.
+    assert "unregistered" not in by["matrix codex"].detail
+    assert "no adapter registered" not in by["matrix codex"].detail
 
 
 def test_doctor_names_the_row_that_breaks_a_custom_matrix(git_repo: Path, tmp_path: Path):
