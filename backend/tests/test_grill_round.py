@@ -183,7 +183,10 @@ def test_the_acceptance_question_goes_once_the_body_has_the_list(client, auth, k
 
 
 def test_replay_grph_p113(client, auth, key, rounds):
-    """3 rounds, 6 answers, the acceptance list added mid-grill: it completes."""
+    """The acceptance list added mid-grill: once it is there, nothing holds the grill.
+
+    Before GRPH-2357 the next `grill_prd` opened a fresh round on a finished grill, and the
+    replay needed four more answers to clear it. A finished grill now opens none."""
     from app.services import prds as prd_svc
 
     prd = _prd(client, auth, INLINE)
@@ -194,7 +197,6 @@ def test_replay_grph_p113(client, auth, key, rounds):
         "1. What is the finding shape? Does it carry the rule id?\n"
         "2. Who reads the report?\n"
         "3. What happens on timeout? If it retries, how often?\n",
-        "1. Is the order stable? If not, why not?\n",
     ])
 
     _call(client, key, "grill_prd", {"prd_id": prd["id"]})
@@ -208,21 +210,10 @@ def test_replay_grph_p113(client, auth, key, rounds):
     assert r.status_code == 200, r.text
 
     asked = _call(client, key, "grill_prd", {"prd_id": prd["id"]})
-    assert len(asked["outstanding_questions"]) == 3
-    _answer(client, key, prd, "Path, rule id and summary.")
-    out = _answer(client, key, prd, "The owner reads it.")
-    assert out["complete"] is False
-    assert out["stalled"] is False
-
-    asked = _call(client, key, "grill_prd", {"prd_id": prd["id"]})
-    assert asked["outstanding_questions"] == [
-        "What happens on timeout? If it retries, how often?",
-        "Is the order stable? If not, why not?",
-    ]
-    _answer(client, key, prd, "One retry, then reported incomplete.")
-    out = _answer(client, key, prd, "Stable: sorted by path then rule.")
-
-    assert out["answers"] == 6
+    assert asked["outstanding_questions"] == []
+    assert asked["complete"] is True, asked
+    out = _answer(client, key, prd, "Nothing further.")
+    assert out["answers"] == 3
     assert out["outstanding_questions"] == []
     assert out["stalled"] is False
     assert out["complete"] is True, out
