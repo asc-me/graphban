@@ -21,7 +21,7 @@ import { formatCount } from "@/lib/format";
 
 /** The `ShellCounts` field each page's badge restates (GRPH-P59 §D4, GRPH-1132, GRPH-2143). */
 type CountKey = Extract<keyof ShellCounts,
-  "triage_waiting" | "triage_new" | "agents_online" | "live_agents" | "memory_to_review" | "review">;
+  "triage_new" | "agents_online" | "live_agents" | "memory_to_review" | "review">;
 type Page = {
   view: string;
   icon: React.ReactNode;
@@ -49,6 +49,12 @@ type Page = {
 /**
  * The only pages allowed a numeric badge: counts that ask a person to act (GRPH-2326).
  * Adding a page with `count` that is not listed here fails nav-badges.test.tsx.
+ *
+ * Triage reads `triage_new` (untriaged requests) and its tooltip says so. The Triage page's
+ * own "waiting" number (`triage_waiting`: requests + blockers + collisions) costs a page render
+ * server-side, so the shell's per-route read does not ask for it (GRPH-431) — the badge names
+ * the narrower measure it actually shows rather than borrowing the page's word.
+ * Review-unsigned has no count in `ShellCounts` yet; it is a blocker on GRPH-2326, not wired.
  */
 export const NUMERIC_BADGE_PAGES: readonly string[] = ["triage", "memory"];
 type Section = "plan" | "build" | "observe";
@@ -64,7 +70,7 @@ type SectionDef = { key: Section; label: string; icon: React.ReactNode; pages: P
 export const SECTIONS: SectionDef[] = [
   {
     key: "plan", label: "Plan", icon: <ClipboardCheck size={16} />, pages: [
-      { view: "triage", icon: <Radar size={15} />, label: "Triage", desc: "Overlaps and duplicates before work starts", count: "triage_waiting", fallback: "triage_new", measure: "items waiting in Triage", measureOne: "item waiting in Triage" },
+      { view: "triage", icon: <Radar size={15} />, label: "Triage", desc: "Overlaps and duplicates before work starts", count: "triage_new", measure: "untriaged requests waiting in Triage", measureOne: "untriaged request waiting in Triage" },
       { view: "tracker", icon: <ListChecks size={15} />, label: "Tracker", desc: "One linear stream of work" },
       { view: "requests", icon: <Star size={15} />, label: "Requests", desc: "Submissions from the public form" },
       { view: "prds", icon: <BarChart3 size={15} />, label: "Specs", desc: "Specs, the preamble and set constraints" },

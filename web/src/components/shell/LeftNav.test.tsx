@@ -27,7 +27,7 @@ const project = {
 // Every canonical measure differs from the legacy field a surface used to read, so a
 // surface wired to the old one shows the decoy and fails.
 const COUNTS: ShellCounts = {
-  items: 148, items_in_progress: 905, requests: 1, review: 906, triage_new: 0, lessons_published: 3,
+  items: 148, items_in_progress: 905, requests: 1, review: 906, triage_new: 4, lessons_published: 3,
   items_open: 148, requests_untriaged: 1, code_nodes: 2231, mcp_tools: 24,
   fleet_agents: 52112, outposts: 1027, live_agents: 907,
   agents_online: 2, triage_waiting: 109, blocked: 105, in_progress: 5,
@@ -154,7 +154,7 @@ describe("GRPH-2143 Home and the sidebar read one counts fixture", { timeout: 20
     renderShell();
 
     const expected: Record<string, [RegExp, string][]> = {
-      Plan: [[/^Triage/, "109 items waiting in Triage"]],
+      Plan: [[/^Triage/, "4 untriaged requests waiting in Triage"]],
       Observe: [[/^Memory/, "227 memories to decide in Memory"], [/^Live/, "2 agents live"]],
     };
     let drawn = 0;

@@ -135,8 +135,8 @@ describe("GRPH-2209 a badge's aria text agrees in number", () => {
     expect(badgeLabel(page("live"), { ...COUNTS, agents_online: 1 })).toBe("1 agent live");
     expect(badgeLabel(page("live"), { ...COUNTS, agents_online: 2 })).toBe("2 agents live");
     expect(badgeLabel(page("fleet"), { ...COUNTS, agents_online: 2 })).toBeUndefined();
-    expect(badgeLabel(page("triage"), { ...COUNTS, triage_waiting: 1 })).toBe("1 item waiting in Triage");
-    expect(badgeLabel(page("triage"), { ...COUNTS, triage_waiting: 3 })).toBe("3 items waiting in Triage");
+    expect(badgeLabel(page("triage"), { ...COUNTS, triage_new: 1 })).toBe("1 untriaged request waiting in Triage");
+    expect(badgeLabel(page("triage"), { ...COUNTS, triage_new: 3 })).toBe("3 untriaged requests waiting in Triage");
     expect(badgeLabel(page("memory"), { ...COUNTS, memory_to_review: 1 })).toBe("1 memory to decide in Memory");
   });
 });

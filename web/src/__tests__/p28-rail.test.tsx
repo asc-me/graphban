@@ -105,7 +105,7 @@ describe("P28 self-host rail", () => {
     expect(screen.queryByText("Galaxy")).not.toBeInTheDocument();
     expect(screen.queryByText("Users & access")).not.toBeInTheDocument();
     // The Triage badge (GRPH-2326): the only Plan row that carries a number.
-    await waitFor(() => expect(screen.getByRole("link", { name: /^Triage/ }).querySelector("[data-badge]")).toHaveTextContent(/^9$/), { timeout: 10_000 });
+    await waitFor(() => expect(screen.getByRole("link", { name: /^Triage/ }).querySelector("[data-badge]")).toHaveTextContent(/^4$/), { timeout: 10_000 });
   });
 
   it("folds Build out inline, and Plan up, without leaving the current page", async () => {

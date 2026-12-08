@@ -108,7 +108,7 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
   it("shows Triage and Memory numbers and no number on Tracker, Requests or Specs", async () => {
     counts.mockResolvedValue(COUNTS);
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
-    expect(await shownBadge("Triage")).toHaveTextContent(/^11$/);
+    expect(await shownBadge("Triage")).toHaveTextContent(/^903$/);
     for (const l of ["Tracker", "Requests", "Specs"]) expect(row(l).querySelector("[data-badge]")).toBeNull();
   });
 
@@ -165,7 +165,7 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
 
   it("renders a real zero as 0 when the read succeeded; Live shows no dot at zero", async () => {
     const user = userEvent.setup();
-    counts.mockResolvedValue({ ...COUNTS, triage_waiting: 0, memory_to_review: 0, agents_online: 0 });
+    counts.mockResolvedValue({ ...COUNTS, triage_new: 0, memory_to_review: 0, agents_online: 0 });
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
     expect(await shownBadge("Triage")).toHaveTextContent(/^0$/);
     const observe = await fold(user, "Observe");
@@ -187,8 +187,10 @@ describe("GRPH-2326 badges ask for action", { timeout: 20_000 }, () => {
     counts.mockResolvedValue(COUNTS);
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
     const triage = await shownBadge("Triage");
-    expect(triage).toHaveTextContent(/^11$/);
-    expect(triage.getAttribute("title")).toMatch(/waiting in Triage$/);
+    expect(triage).toHaveTextContent(/^903$/);
+    // The shell does not ask for `triage_waiting` (11 here), so the badge shows untriaged
+    // requests and its tooltip names exactly that measure, not the page's "waiting" total.
+    expect(triage.getAttribute("title")).toBe("903 untriaged requests waiting in Triage");
     expect(row("Tracker").querySelector("[data-badge]")).toBeNull();
     expect(row("Requests").querySelector("[data-badge]")).toBeNull();
     const observe = await fold(user, "Observe");

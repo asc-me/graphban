@@ -215,7 +215,7 @@ describe("GRPH-1141 rail labels", () => {
     localStorage.setItem(SIDEBAR_STORAGE_KEY, "1");
     wrap(<LeftNav />, "/tracker");
     const tip = document.querySelector<HTMLElement>('[role="tooltip"]')!;
-    // Triage carries a number (GRPH-2326): triage_new = 4 as the fallback measure.
+    // Triage carries a number (GRPH-2326): triage_new = 4, untriaged requests.
     const triage = within(layer("rail")).getByRole("link", { name: "Triage" });
     await waitFor(() => {
       fireEvent.mouseEnter(triage);

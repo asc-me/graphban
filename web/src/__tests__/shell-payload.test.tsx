@@ -41,7 +41,7 @@ vi.mock("@/lib/api", () => ({
   setActiveProjectId: vi.fn(),
   api: {
     projects: vi.fn(async () => [project]),
-    counts: vi.fn(async () => ({ items: 41, items_in_progress: 3, requests: 7, review: 5, items_open: 41, triage_waiting: 41 })),
+    counts: vi.fn(async () => ({ items: 41, items_in_progress: 3, requests: 7, review: 5, items_open: 41, triage_new: 41 })),
     orgs: vi.fn(async () => []),
     adminWhoami: vi.fn(async () => ({ is_platform_admin: false })),
     syncStatus: vi.fn(async () => ({
@@ -69,7 +69,7 @@ describe("the app shell", () => {
 
   it("renders nav badges from counts, never from collections", async () => {
     renderShell(<LeftNav />);
-    // 41 waiting in Triage comes from `counts`, and the mocked `items` collection has length 1 — so a
+    // 41 untriaged requests in Triage comes from `counts`, and the mocked `items` collection has length 1 — so a
     // component that regressed to `.length` would render 1 and fail here as well.
     expect(await screen.findByText("41")).toBeInTheDocument();
 
