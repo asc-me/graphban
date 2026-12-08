@@ -79,7 +79,7 @@ def test_an_unparseable_version_is_refused_not_treated_as_zero():
 # --- selection is explicit ---------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["codex", "gpt-5", "CLAUDE", ""])
+@pytest.mark.parametrize("name", ["openai", "gpt-5", "CLAUDE", ""])
 def test_an_unknown_vendor_is_refused_and_the_known_ones_named(name: str):
     with pytest.raises(UnknownAdapter) as exc:
         resolve(name)
@@ -151,6 +151,7 @@ def test_a_binary_inside_the_range_resolves(tmp_path: Path):
 CONFINEMENT: dict[str, str | None] = {
     "claude": "--strict-mcp-config",
     "qwen-code": "--allowed-mcp-server-names",
+    "codex": "--ignore-user-config",  # measured: drops the operator's servers, keeps auth
     "cursor-agent": None,   # reads .cursor/mcp.json from inside the worktree
     "grok": None,           # project-scoped .grok/config.toml inside the worktree
     "gbagent": None,        # first-party: reads one server out of the file, merges no global
@@ -361,20 +362,9 @@ def test_the_matrix_lists_exactly_the_registered_adapters():
     assert set(ADAPTERS) <= set(rows), (
         f"registered but missing a table row: {sorted(set(ADAPTERS) - set(rows))}"
     )
-    assert set(rows) - set(ADAPTERS) == {"codex"}, (
-        f"the table names vendors that are not registered: "
-        f"{sorted(set(rows) - set(ADAPTERS) - {'codex'})}"
+    assert set(rows) == set(ADAPTERS), (
+        f"the table names vendors that are not registered: {sorted(set(rows) - set(ADAPTERS))}"
     )
-
-
-def test_the_matrix_says_codex_is_not_implemented():
-    """The absence has to be visible IN THE TABLE. A vendor missing from a matrix reads
-    as an oversight; one listed as deliberately absent, with the reason, is a decision —
-    and it is the row somebody scans, not the paragraph."""
-    assert "codex" not in ADAPTERS
-    row = _matrix_rows().get("codex")
-    assert row, "codex is absent from the registry AND from the table, which reads as forgotten"
-    assert "not implemented" in row.lower()
 
 
 @pytest.mark.parametrize("name", sorted(ADAPTERS))
