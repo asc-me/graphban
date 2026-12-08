@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { LeftNav, SIDEBAR_STORAGE_KEY } from "@/components/shell/LeftNav";
 import { ProjectProvider } from "@/features/ProjectContext";
@@ -38,6 +38,7 @@ vi.mock("@/lib/api", () => ({
   api: {
     projects: vi.fn(async () => [project]),
     counts: vi.fn(),
+    waitingOnYou: vi.fn(),
     orgs: vi.fn(async () => [{ id: "org1", name: "Acme", plan: "pro", role: "owner" }]),
     adminWhoami: vi.fn(async () => ({ is_platform_admin: false })),
     syncStatus: vi.fn(async () => ({
@@ -47,6 +48,15 @@ vi.mock("@/lib/api", () => ({
 }));
 
 const counts = vi.mocked(api.counts);
+const waitingOnYou = vi.mocked(api.waitingOnYou);
+
+/** GRPH-2342's read: 4 items in review, distinct from every `/counts` field above. */
+function waiting(review_unsigned = 4) {
+  return {
+    project_id: "core", review_unsigned,
+    stalled_drains: { count: 0, drains: [], watcher: { reporting: true, reported_at: null, every: 60 } },
+  };
+}
 
 function wrap(ui: ReactNode, path: string) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -102,14 +112,21 @@ async function fold(user: ReturnType<typeof userEvent.setup>, section: string) {
 afterEach(() => {
   localStorage.clear();
   counts.mockReset();
+  waitingOnYou.mockReset();
+  waitingOnYou.mockResolvedValue(waiting());
+});
+
+beforeEach(() => {
+  waitingOnYou.mockResolvedValue(waiting());
 });
 
 describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
-  it("shows Triage and Memory numbers and no number on Tracker, Requests or Specs", async () => {
+  it("shows Triage and review-unsigned numbers and no number on Requests or Specs", async () => {
     counts.mockResolvedValue(COUNTS);
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
     expect(await shownBadge("Triage")).toHaveTextContent(/^903$/);
-    for (const l of ["Tracker", "Requests", "Specs"]) expect(row(l).querySelector("[data-badge]")).toBeNull();
+    expect(await shownBadge("Tracker")).toHaveTextContent(/^4$/);
+    for (const l of ["Requests", "Specs"]) expect(row(l).querySelector("[data-badge]")).toBeNull();
   });
 
   it("shows no number on Build rows", async () => {
@@ -147,6 +164,7 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
 
   it("renders no badge while the counts are loading", async () => {
     counts.mockReturnValue(new Promise<ShellCounts>(() => {}));
+    waitingOnYou.mockReturnValue(new Promise(() => {}));
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
     await waitFor(() => expect(counts).toHaveBeenCalled(), COUNTS_LANDED);
     expect(badges()).toHaveLength(0);
@@ -155,8 +173,10 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
   it("renders no badge, and no 0 stand-in, after a failed read", async () => {
     const user = userEvent.setup();
     counts.mockRejectedValue(new Error("500"));
+    waitingOnYou.mockRejectedValue(new Error("500"));
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
     await waitFor(() => expect(counts).toHaveBeenCalled(), COUNTS_LANDED);
+    await waitFor(() => expect(waitingOnYou).toHaveBeenCalled(), COUNTS_LANDED);
     await new Promise((r) => setTimeout(r, 0));
     expect(badges()).toHaveLength(0);
     const observe = await fold(user, "Observe");
@@ -166,8 +186,10 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
   it("renders a real zero as 0 when the read succeeded; Live shows no dot at zero", async () => {
     const user = userEvent.setup();
     counts.mockResolvedValue({ ...COUNTS, triage_new: 0, memory_to_review: 0, agents_online: 0 });
+    waitingOnYou.mockResolvedValue(waiting(0));
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
     expect(await shownBadge("Triage")).toHaveTextContent(/^0$/);
+    expect(await shownBadge("Tracker")).toHaveTextContent(/^0$/);
     const observe = await fold(user, "Observe");
     expect(within(observe).getByRole("link", { name: /Memory/ })).toHaveTextContent("0");
     expect(within(observe).getByRole("link", { name: /Live/ }).querySelector("[data-badge]")).toBeNull();
@@ -175,11 +197,26 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
 });
 
 describe("GRPH-2326 badges ask for action", { timeout: 20_000 }, () => {
-  it("allow-lists only Triage and Memory for numbers; every other entry has none", async () => {
+  it("allow-lists only Triage, Memory and review-unsigned for numbers; every other entry has none", async () => {
     const { SECTIONS, NUMERIC_BADGE_PAGES } = await import("@/components/shell/LeftNav");
-    const numeric = SECTIONS.flatMap((s) => s.pages).filter((p) => p.count).map((p) => p.view).sort();
+    const pages = SECTIONS.flatMap((s) => s.pages).filter((p) => p.count);
+    const numeric = pages.map((p) => p.view).sort();
     expect(numeric).toEqual([...NUMERIC_BADGE_PAGES].sort());
-    expect(numeric).toEqual(["memory", "triage"]);
+    expect(numeric).toEqual(["memory", "tracker", "triage"]);
+    // The three measures, one each: Tracker's number is review-unsigned and nothing else.
+    expect(Object.fromEntries(pages.map((p) => [p.view, p.count]))).toEqual({
+      triage: "triage_new", tracker: "review_unsigned", memory: "memory_to_review",
+    });
+  });
+
+  it("shows no review-unsigned number when that read fails, while the other badges still show", async () => {
+    counts.mockResolvedValue(COUNTS);
+    waitingOnYou.mockRejectedValue(new Error("500"));
+    wrap(<LeftNav hosted />, "/p/CORE/tracker");
+    await shownBadge("Triage");
+    await waitFor(() => expect(waitingOnYou).toHaveBeenCalled(), COUNTS_LANDED);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(row("Tracker").querySelector("[data-badge]")).toBeNull();
   });
 
   it("names the measure in each tooltip and shows Live as a dot without a number", async () => {
@@ -191,7 +228,9 @@ describe("GRPH-2326 badges ask for action", { timeout: 20_000 }, () => {
     // The shell does not ask for `triage_waiting` (11 here), so the badge shows untriaged
     // requests and its tooltip names exactly that measure, not the page's "waiting" total.
     expect(triage.getAttribute("title")).toBe("903 untriaged requests waiting in Triage");
-    expect(row("Tracker").querySelector("[data-badge]")).toBeNull();
+    const tracker = await shownBadge("Tracker");
+    expect(tracker).toHaveTextContent(/^4$/);
+    expect(tracker.getAttribute("title")).toBe("4 items in Review waiting for a sign-off");
     expect(row("Requests").querySelector("[data-badge]")).toBeNull();
     const observe = await fold(user, "Observe");
     expect(within(observe).getByRole("link", { name: /Memory/ }).querySelector("[data-badge]")!.getAttribute("title")).toBe("7 memories to decide in Memory");
