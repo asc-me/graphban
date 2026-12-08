@@ -64,7 +64,7 @@ function ScorerRow({ s, floor }: { s: SavingsScorer; floor: number }) {
           {s.head ?? "scorer not recorded"}
         </span>
         {grey && (
-          <span data-testid="savings-below-floor" className="text-[11px]">
+          <span data-testid="savings-below-floor" className="text-small">
             below the floor — routed n={s.routed.n}, holdout n={s.holdout.n} of {floor} per group. Not a saving.
           </span>
         )}
