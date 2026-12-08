@@ -1559,8 +1559,20 @@ export const api = {
   scopeDefaultCredential: () =>
     request<{ default: ScopeDefaultCredential | null }>("/platform/credentials/scope-default"),
   deciderRoles: (projectId: string) =>
-    request<{ project_id: string; roles: DeciderRoleView[]; scorers?: Record<string, TierScorerView[]> }>(
+    request<{ project_id: string; roles: DeciderRoleView[]; scorers?: Record<string, TierScorerView[]>;
+              tier_cheap_models?: string[] }>(
       `/platform/credentials/decider-roles${projectQuery(projectId)}`),
+  /** Point delegation.tier at a stored scorer whose gate passed; its numbers come from `s0`
+   *  server-side (GRPH-2306). */
+  pointTierScorer: (projectId: string, name: string) =>
+    request<{ project_id: string; decider_roles: Record<string, unknown> }>(
+      `/platform/credentials/decider-roles/tier-scorer${projectQuery(projectId)}`, {
+        method: "PUT", body: JSON.stringify({ name }),
+      }),
+  /** Turn the project's delegation.tier pointer off (GRPH-2306). */
+  clearTierScorer: (projectId: string) =>
+    request<{ project_id: string; decider_roles: Record<string, unknown> }>(
+      `/platform/credentials/decider-roles/tier-scorer${projectQuery(projectId)}`, { method: "DELETE" }),
   createCredential: (projectId: string, body: CredentialIn) =>
     request<{ id: string; state: string }>(`/platform/credentials${projectQuery(projectId)}`, {
       method: "POST", body: JSON.stringify(body),

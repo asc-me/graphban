@@ -468,7 +468,40 @@ def get_decider_roles(project_id: str = "core", db: Session = Depends(get_db),
     authz.require_readable(db, user.id, project_id)
     return {"project_id": project_id,
             "roles": platform_svc.decider_roles_view(db, project_id),
-            "scorers": {"delegation.tier": platform_svc.tier_scorers_view(db)}}
+            "scorers": {"delegation.tier": platform_svc.tier_scorers_view(db)},
+            "tier_cheap_models": platform_svc.tier_cheap_models(db, project_id)}
+
+
+class TierScorerUseIn(BaseModel):
+    name: str
+
+
+@router.put("/credentials/decider-roles/tier-scorer")
+def use_tier_scorer(body: TierScorerUseIn, project_id: str = "core",
+                    db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Point the project's delegation.tier role at a stored scorer whose gate passed (GRPH-2306):
+    the tier_scorer credential is created if missing, and the pointer's numbers come from the
+    scorer's stored `s0`."""
+    _scope(db, user, project_id)
+    try:
+        project = platform_svc.use_tier_scorer(db, project_id, body.name)
+    except LookupError:
+        raise HTTPException(404, "no such scorer or project") from None
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+    return {"project_id": project_id, "decider_roles": project.decider_roles or {}}
+
+
+@router.delete("/credentials/decider-roles/tier-scorer")
+def clear_tier_scorer(project_id: str = "core", db: Session = Depends(get_db),
+                      user: User = Depends(get_current_user)):
+    """Turn the project's delegation.tier pointer off (GRPH-2306)."""
+    _scope(db, user, project_id)
+    try:
+        project = platform_svc.clear_tier_scorer(db, project_id)
+    except LookupError:
+        raise HTTPException(404, "no such project") from None
+    return {"project_id": project_id, "decider_roles": project.decider_roles or {}}
 
 
 @router.put("/credentials/decider-roles")

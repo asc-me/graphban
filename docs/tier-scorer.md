@@ -44,9 +44,26 @@ row count, holdout row count, date range, hash of the holdout ids file) and the 
 
 ## 3. Pointing the role at it
 
-Fitting does not wire anything. To use a passing scorer, a person:
+Fitting does not wire anything. A person switches a passing scorer on.
 
-1. Creates a credential of kind `tier_scorer` (it is accepted on `delegation.tier` only).
+**In Settings** (This box → AI providers → Decider pointers): the `delegation.tier` row lists
+every stored scorer with its AUC and gate. A scorer whose gate passed has **Use this scorer**.
+It creates a `tier_scorer` credential in the scope if there is none, and it points the
+project's `delegation.tier` role at the scorer. The head, `calibrated_head`, thresholds,
+abstain band, `gate_passed` and `cheap_model` all come from the scorer's stored `s0`, so nobody
+types a number. A scorer whose gate did not pass has no such action. The row then marks the
+scorer **in use** and offers **Turn off**, which clears the project's `delegation.tier` pointer.
+If the scorer's `cheap_model` is not a cheap cell in the project's tier map, the row says the
+scorer is **inert** and names both models. Delegation then falls back to today's rule, as
+`_decider_tier` already does.
+
+The same action over the API is
+`PUT /api/platform/credentials/decider-roles/tier-scorer?project_id=<p>` with
+`{"name": "<scorer name>"}`. `DELETE` on the same path turns the pointer off.
+
+**By hand, as an alternative:**
+
+1. Create a credential of kind `tier_scorer` (it is accepted on `delegation.tier` only).
 2. `PUT /api/platform/credentials/decider-roles` with
    `{"roles": {"delegation.tier": {"credential_id": "<that credential>", "head": "<scorer name>",
    "thresholds": {"accept": <accept>, "reject": <reject>}, "abstain_band": [<low>, <high>],
