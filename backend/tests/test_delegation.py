@@ -657,7 +657,8 @@ def test_redelegation_after_a_bounce_carries_the_history(client, key, db):
     assert [a["requested_tier"] for a in brief["attempts"]] == ["cheap", "frontier"]
     assert [a["outcome"] for a in brief["attempts"]] == ["bounced", "released"]
     assert brief["previous"]["declared_model"] == "opus-5"
-    assert brief["tier"] == {"value": "frontier", "basis": "released"}
+    # GRPH-2339: the last attempt was a FRONTIER one that lost its lease, so it escalates.
+    assert brief["tier"] == {"value": "s", "basis": "escalation"}
 
 
 def test_the_suggestion_is_not_a_default(client, key, db):
@@ -881,3 +882,84 @@ def test_the_tier_map_serves_an_s_cell(db, proj, monkeypatch):
     fleet_matrix.set_overrides(db, proj, [{"harness": "claude", "tier": "s", "model": "fable"}])
     cells = {(c["harness"], c["tier"]): c for c in fleet_matrix.payload(db, proj)["cells"]}
     assert cells[("claude", "s")]["overridden"] is True
+
+
+# ---- GRPH-2339: routing to S ----------------------------------------------------------------
+
+@pytest.mark.parametrize("outcome", ["bounced", "blocked", "released"])
+def test_a_failed_frontier_attempt_escalates_to_s_and_a_cheap_one_to_frontier(outcome):
+    """Escalation. Sabotage: drop the `ESCALATES_TO_S` branch from `tier_for` — the frontier
+    case reads `frontier` and this fails."""
+    frontier = Delegation(requested_tier="frontier", outcome=outcome)
+    assert dsvc.tier_for(frontier) == {"value": "s", "basis": "escalation"}
+    cheap = Delegation(requested_tier="cheap", outcome=outcome)
+    assert dsvc.tier_for(cheap) == {"value": "frontier", "basis": outcome}
+
+
+def test_a_failed_s_attempt_is_retried_on_s_with_no_cap():
+    """Owner decision: a failed S attempt suggests `s` again, basis `escalation`."""
+    for outcome in ("bounced", "blocked", "released"):
+        assert dsvc.tier_for(Delegation(requested_tier="s", outcome=outcome)) == {
+            "value": "s", "basis": "escalation"}
+    # A withdrawn/superseded S row taught nothing: S again, basis `previous`.
+    assert dsvc.tier_for(Delegation(requested_tier="s", outcome=None)) == {
+        "value": "s", "basis": "previous"}
+
+
+def test_a_frontier_bounce_briefs_s_and_its_delegation_records_escalation(client, key, db):
+    """End to end: a bounced frontier attempt → the brief suggests `s` / `escalation`."""
+    planner = _agent(client, key, "planner")
+    item, _did, _child = _bounced(client, key, db, planner, "frontier-bounce",
+                                  model="opus", tier="frontier")
+    # _bounced delegates at the default `cheap`; re-read with a frontier attempt instead.
+    row = db.get(Delegation, _did); row.requested_tier = "frontier"; db.commit()
+    assert _details(client, key, item)["brief"]["tier"] == {"value": "s", "basis": "escalation"}
+    d = _ok(_delegate(client, key, item, planner, tier="s"))
+    assert db.get(Delegation, d["delegation_id"]).tier_basis == "escalation"
+
+
+def test_a_failed_s_attempt_records_escalation_on_the_next_s_delegation(client, key, db):
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "s released")
+    _ok(_delegate(client, key, item, planner, tier="s"))
+    child = _child(client, key, planner, label="child-s2", instance="s2", model="fable", tier="s")
+    assert items_svc.claim_item(db, item, child) is not None
+    _ok(_mcp(client, key, "release_item", {"id": item, "agent_id": child}))
+    assert _details(client, key, item)["brief"]["tier"] == {"value": "s", "basis": "escalation"}
+    d = _ok(_delegate(client, key, item, planner, tier="s"))
+    assert db.get(Delegation, d["delegation_id"]).tier_basis == "escalation"
+
+
+def test_a_needs_tier_s_bounce_sends_the_next_attempt_to_s(client, key, db):
+    planner = _agent(client, key, "planner")
+    item, _did, child = _linked(client, key, db, planner, "needs-s", model="opus",
+                                tier="frontier")
+    _ok(_mcp(client, key, "update_item", {"id": item, "status": "review", "agent_id": child}))
+    reviewer = _agent(client, key, "reviewer-ns", capabilities={"instance": "rev-ns"})
+    _ok(_mcp(client, key, "bounce", {"id": item, "agent_id": reviewer, "needs_tier": "s",
+                                      "reason": "needs a stronger model"}))
+    assert fleet_svc.bounce_needs_tier(_stored(db, item)) == "s"
+    assert _details(client, key, item)["brief"]["tier"] == {"value": "s", "basis": "needs_tier"}
+
+
+def test_a_tier_s_tag_starts_at_s_with_basis_planner_and_the_decider_is_not_asked(
+        client, key, db, monkeypatch):
+    """Planner mark. Sabotage: drop the `marked_s` check from `tier_for` — the decider is
+    called and the suggestion reads `frontier` / `decider`."""
+    asked: list[str] = []
+
+    def decider(_db, item):
+        asked.append(item.key)
+        return {"value": "frontier", "basis": "decider", "probability": 0.1, "head": "h1"}
+
+    monkeypatch.setattr(dsvc, "_decider_tier", decider)
+    item = _item(client, key, "known hard", tags=["tier:s"])
+    assert _details(client, key, item)["brief"]["tier"] == {"value": "s", "basis": "planner"}
+    planner = _agent(client, key, "planner")
+    d = _ok(_delegate(client, key, item, planner, tier="s"))
+    assert db.get(Delegation, d["delegation_id"]).tier_basis == "planner"
+    assert asked == []
+    # An untagged item still asks the decider — the stub is live.
+    plain = _item(client, key, "plain")
+    assert _details(client, key, plain)["brief"]["tier"]["basis"] == "decider"
+    assert asked
