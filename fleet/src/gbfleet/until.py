@@ -3676,7 +3676,12 @@ def _lift(planner: Graphban, item_id: str) -> None:
     try:
         got = planner.call("get_item_details", id=item_id) or {}
         if isinstance(got, dict) and deps.is_hold(str(got.get("blocker") or "")):
-            planner.call("update_item", id=item_id, blocker="")
+            args: dict = {"id": item_id, "blocker": ""}
+            # GRPH-2351: writing the hold moved the item to `blocked`; clearing the text alone
+            # left it there, and the drain read it as not ready and exited stuck.
+            if str(got.get("status") or "") == "blocked":
+                args["status"] = "next"
+            planner.call("update_item", **args)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         observe.emit("hold_unlifted", item=item_id, detail=str(exc))
 
