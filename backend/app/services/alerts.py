@@ -13,7 +13,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app import tagging
-from app.models import Alert, Item, Link, OrgMembership, Prd, Project, Run, utcnow
+from app.models import Alert, Item, Link, OrgMembership, Prd, Project, Run, WatcherReport, utcnow
 from app.security.authz import readable_project_ids
 from app.services import runs as runs_svc
 
@@ -174,6 +174,83 @@ def clear_stuck_alert(db: Session, project_id: str, key: str) -> int:
     if live:
         db.commit()
     return len(live)
+
+
+def _drain_and_reason(key: str) -> tuple[str, str]:
+    """(drain, reason) from a stuck alert's `item_id` (`fleet.unstick_wave`:
+    `unstick:<drain>:<reason>`). Reasons are the watcher's fixed words, none with a colon, so
+    the drain is everything before the last one."""
+    from app.services.fleet import UNSTICK_WAVE_PREFIX
+
+    rest = key[len(UNSTICK_WAVE_PREFIX):] if key.startswith(UNSTICK_WAVE_PREFIX) else key
+    drain, _, reason = rest.rpartition(":")
+    return (drain, reason) if drain else (rest, "")
+
+
+def stalled_drains(db: Session, project_id: str) -> list[dict]:
+    """The project's stalled drains (GRPH-2342): one row per drain with an open stuck notice.
+
+    A notice is written once per person, so rows are grouped by drain; a drain stuck for two
+    reasons is still one drain. Home's count is this list's length, so the two cannot differ.
+    Each row: `drain`, `reasons` (sorted), `prd_id` (or None), `since` (the oldest open notice).
+    """
+    out: dict[str, dict] = {}
+    for row in db.scalars(select(Alert).where(
+            Alert.project_id == project_id, Alert.kind == STUCK_KIND,
+            Alert.cleared_at.is_(None)).order_by(Alert.created_at, Alert.id)):
+        drain, reason = _drain_and_reason(row.item_id)
+        entry = out.setdefault(drain, {"drain": drain, "reasons": [], "prd_id": row.prd_id,
+                                       "since": _aware(row.created_at).isoformat()
+                                       if row.created_at else None})
+        if reason and reason not in entry["reasons"]:
+            entry["reasons"].append(reason)
+        entry["prd_id"] = entry["prd_id"] or row.prd_id
+    for entry in out.values():
+        entry["reasons"].sort()
+    return [out[d] for d in sorted(out)]
+
+
+#: The event whose watcher posts the stuck notices Home counts (gbfleet `watcher.STUCK`).
+STUCK_WATCHER_EVENT = "stuck"
+
+
+def record_watcher_report(db: Session, project_id: str, watcher: str, event: str,
+                          every: int) -> WatcherReport:
+    """Stamp one watcher cycle (GRPH-2342): the latest report per project and tag. Commits."""
+    row = db.get(WatcherReport, (project_id, watcher))
+    now = utcnow()
+    if row is None:
+        row = WatcherReport(project_id=project_id, watcher=watcher)
+        db.add(row)
+    row.event, row.every_seconds, row.reported_at = event, every, now
+    db.commit()
+    return row
+
+
+def stuck_watcher(db: Session, project_id: str, *, now=None) -> dict:
+    """Is the stuck watcher reporting? (GRPH-2342)
+
+    Reporting means a watcher on the `stuck` event reported within its own interval plus the
+    restart margin service drains get (`fleet.DRAIN_RESTART_MARGIN_SECONDS`). No report at all
+    is not reporting: nothing is watching, so no stuck notice would be posted either.
+    `{"reporting": bool, "reported_at": iso | None, "every": int | None}`, newest report first.
+    """
+    from app.services.fleet import DRAIN_RESTART_MARGIN_SECONDS
+
+    now = now or utcnow()
+    rows = list(db.scalars(select(WatcherReport).where(
+        WatcherReport.project_id == project_id,
+        WatcherReport.event == STUCK_WATCHER_EVENT).order_by(WatcherReport.reported_at.desc())))
+    for row in rows:
+        at = _aware(row.reported_at)
+        if at is not None and now - at <= timedelta(
+                seconds=row.every_seconds + DRAIN_RESTART_MARGIN_SECONDS):
+            return {"reporting": True, "reported_at": at.isoformat(), "every": row.every_seconds}
+    if rows:
+        at = _aware(rows[0].reported_at)
+        return {"reporting": False, "reported_at": at.isoformat() if at else None,
+                "every": rows[0].every_seconds}
+    return {"reporting": False, "reported_at": None, "every": None}
 
 
 #: A standing watcher's spend-cap notice (GRPH-2289, P115 D2). A notice, not a Response Needed:

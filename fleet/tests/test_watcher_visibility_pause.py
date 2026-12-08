@@ -67,3 +67,46 @@ def test_unreadable_pause_does_not_stop_the_watcher(tmp_path):
 
     assert watcher.paused_now(boom, logs.append) is False
     assert "could not read its pause state" in logs[0]
+
+
+# ---- the cycle report (GRPH-2342): Home tells a silent watcher from zero stalled drains -------
+
+def test_every_unpaused_cycle_reports_and_a_paused_one_does_not(tmp_path):
+    reports = []
+    watcher.watch(FakeView(), directory=tmp_path, start=lambda prd: Child(0), every=1,
+                  sleep=lambda s: None, log=lambda m: None, report=lambda: reports.append(1))
+    assert reports == [1]
+    reports.clear()
+    watcher.watch(FakeView(), directory=tmp_path, start=lambda prd: Child(0), every=1,
+                  sleep=lambda s: None, log=lambda m: None, paused=lambda: True,
+                  report=lambda: reports.append(1))
+    assert reports == []
+
+
+def test_a_report_that_does_not_land_does_not_stop_the_cycle(tmp_path):
+    started, logs = [], []
+
+    def boom():
+        raise RuntimeError("server down")
+
+    watcher.watch(FakeView(PRD), directory=tmp_path,
+                  start=lambda prd: (started.append(prd), Child(0))[1], every=1,
+                  sleep=lambda s: None, log=logs.append, report=boom)
+    assert started == ["GRPH-P1"]
+    assert any("cycle report did not land" in line for line in logs)
+
+
+def test_the_client_posts_the_report_to_its_fixed_path():
+    from gbfleet.client import WATCHER_REPORT_PATH, Graphban
+
+    sent = []
+
+    class C(Graphban):
+        def _post(self, path, payload, *, timeout, strict=False):
+            sent.append((path, payload))
+            return {"ok": True}
+
+    c = C(base_url="http://x", api_key="k", project_id="p1")
+    c.post_watcher_report(watcher="watch-stuck-", event="stuck", every=300)
+    assert sent == [(WATCHER_REPORT_PATH, {"watcher": "watch-stuck-", "event": "stuck",
+                                           "every": 300, "project_id": "p1"})]

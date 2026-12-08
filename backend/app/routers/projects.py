@@ -329,9 +329,20 @@ class SetupConfirmIn(BaseModel):
 @router.get("/{project_id}/setup")
 def project_setup(project_id: str, db: Session = Depends(get_db),
                   user: User = Depends(get_current_user)):
-    """The quick-start checklist (steps ⓪–④) plus the caller's UI progress. Ticks are server state."""
+    """The quick-start checklist (steps ⓪–④) plus the caller's UI progress. Ticks are server state.
+    `established_at` (GRPH-2342) is set once, the first time the established thresholds hold."""
     authz.require_readable(db, user.id, project_id)
     return {**setup_svc.checklist(db, project_id, user.id), "onboarding": user.onboarding}
+
+
+@router.get("/{project_id}/waiting-on-you")
+def project_waiting_on_you(project_id: str, db: Session = Depends(get_db),
+                           user: User = Depends(get_current_user)):
+    """Home's "Waiting on you" entries the counts read does not carry (GRPH-2342):
+    `review_unsigned` and `stalled_drains` ({count, drains, watcher}). `count` and `drains` are
+    null when the stuck watcher is not reporting — unknown, not zero."""
+    authz.require_readable(db, user.id, project_id)
+    return setup_svc.waiting_on_you(db, project_id)
 
 
 @router.post("/{project_id}/setup/confirm")
