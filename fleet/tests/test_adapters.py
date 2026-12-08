@@ -425,6 +425,43 @@ def test_the_matrix_quotes_the_version_that_was_actually_run(name: str):
 # --- against the binaries that are actually here -----------------------------------
 
 
+def _out_of_range_skip_reason(name: str, refused: VersionUnsupported) -> str:
+    """Why a real binary's refusal is a skip — or a failure, when it is not one.
+
+    A refusal that PARSED a version means the format this suite guards has not changed;
+    the machine just carries a release outside the adapter's range. That is a fact about
+    the box, not the code: an old `codex` on a CI runner must not turn every branch red
+    (GRPH-2338, GRPH-2350). A refusal that parsed NOTHING is exactly the vendor-format
+    change the real-binary test exists to notice, so it fails. The message alone cannot
+    tell them apart — it says "(parsed unknown)" either way — so this reads `parsed`.
+    """
+    if not refused.parsed:
+        pytest.fail(f"{name}: the installed binary's version could not be parsed: {refused}")
+    return f"installed {name} is outside the supported range: {refused}"
+
+
+def test_an_unparseable_version_is_refused_with_nothing_parsed(tmp_path: Path):
+    fake = make_stub_binary(tmp_path / "claude", prints="Claude Code (build unknown)")
+    with pytest.raises(VersionUnsupported) as exc:
+        resolve("claude", binary=fake)
+    assert exc.value.parsed == ()
+
+
+def test_an_out_of_range_real_binary_skips_but_an_unparseable_one_fails(tmp_path: Path):
+    """The CI-runner case (codex 0.162.1 below a 0.174 floor) skips; a format change fails."""
+    old = make_stub_binary(tmp_path / "codex-old", prints="codex-cli 0.162.1")
+    with pytest.raises(VersionUnsupported) as exc:
+        resolve("codex", binary=old)
+    assert exc.value.parsed == (0, 162, 1)
+    assert "outside the supported range" in _out_of_range_skip_reason("codex", exc.value)
+
+    garbled = make_stub_binary(tmp_path / "codex-garbled", prints="codex-cli (nightly)")
+    with pytest.raises(VersionUnsupported) as exc:
+        resolve("codex", binary=garbled)
+    with pytest.raises(pytest.fail.Exception, match="could not be parsed"):
+        _out_of_range_skip_reason("codex", exc.value)
+
+
 @pytest.mark.parametrize("name", sorted(set(ADAPTERS) - {"gbagent"}))
 def test_a_real_installed_binary_resolves(name: str):
     """Run against real data, not a fixture.
@@ -442,12 +479,7 @@ def test_a_real_installed_binary_resolves(name: str):
     try:
         found = resolve(name)
     except VersionUnsupported as refused:
-        # The version line WAS read and parsed (the message quotes what it parsed), so the
-        # format this test guards has not changed; the machine just carries a release outside
-        # the adapter's range. That is a fact about the box, not the code: an old `codex` on a
-        # CI runner must not turn every branch red (GRPH-2338 CI at 9d3afa59).
-        assert "(parsed " in str(refused), f"refused without parsing a version: {refused}"
-        pytest.skip(f"installed {name} is outside the supported range: {refused}")
+        pytest.skip(_out_of_range_skip_reason(name, refused))
     assert found.adapter.name == name
     assert Path(found.binary) == Path(binary)
     assert found.version, "a real binary reported no version at all"
