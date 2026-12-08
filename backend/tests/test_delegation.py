@@ -800,3 +800,84 @@ def test_needs_tier_is_advertised_to_the_fleet_tier_only():
     assert "needs_tier" not in bounce_props(mcp_server.TOOLS)
     fleet = bounce_props(mcp_server._with_fleet_args(mcp_server.TOOLS))
     assert fleet["needs_tier"]["enum"] == list(dsvc.TIERS)
+
+
+# ---- GRPH-P118: the S tier ------------------------------------------------------------------
+
+def test_the_tier_vocabulary_is_ordered_cheap_frontier_s():
+    assert dsvc.TIERS == ("cheap", "frontier", "s")
+    assert fleet_svc.tier_is_below("frontier", "s") and not fleet_svc.tier_is_below("s", "frontier")
+
+
+def test_the_delegate_tool_advertises_s():
+    from app import mcp_server
+
+    tool = next(t for t in mcp_server.TOOLS if t["name"] == "delegate")
+    assert tool["inputSchema"]["properties"]["tier"]["enum"] == ["cheap", "frontier", "s"]
+
+
+def test_an_s_delegation_with_no_failed_frontier_attempt_reads_planner(client, key, db):
+    """Delegated at `s` and read back: the row, the brief's attempt and the basis."""
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "hard from the start")
+    d = _ok(_delegate(client, key, item, planner, tier="s"))
+    row = db.get(Delegation, d["delegation_id"])
+    assert row.requested_tier == "s"
+    assert row.tier_basis == "planner" and row.tier_head is None
+    child = _child(client, key, planner, label="child-s", instance="s", model="fable", tier="s")
+    assert items_svc.claim_item(db, item, child) is not None
+    _ok(_mcp(client, key, "release_item", {"id": item, "agent_id": child}))
+    brief = _details(client, key, item)["brief"]
+    assert brief["previous"]["requested_tier"] == "s"
+    assert brief["previous"]["declared_tier"] == "s"
+
+
+def test_an_s_delegation_after_a_failed_frontier_attempt_reads_escalation(client, key, db):
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "frontier bounced")
+    _ok(_delegate(client, key, item, planner, tier="frontier"))
+    child = _child(client, key, planner, label="child-f", instance="f", model="opus",
+                   tier="frontier")
+    assert items_svc.claim_item(db, item, child) is not None
+    _ok(_mcp(client, key, "release_item", {"id": item, "agent_id": child}))
+    d = _ok(_delegate(client, key, item, planner, tier="s"))
+    assert db.get(Delegation, d["delegation_id"]).tier_basis == "escalation"
+    # A withdraw-and-redelegate taught nothing: the failure behind it still escalates.
+    d2 = _ok(_delegate(client, key, item, planner, tier="s"))
+    assert db.get(Delegation, d2["delegation_id"]).tier_basis == "escalation"
+
+
+def test_a_failed_cheap_attempt_does_not_make_s_an_escalation(client, key, db):
+    planner = _agent(client, key, "planner")
+    item, _did, _child_id = _bounced(client, key, db, planner, "cheap-bounced")
+    stored = _stored(db, item)
+    stored.bounce_pinned_until = None; stored.bounce_pinned_to = None
+    db.commit()
+    d = _ok(_delegate(client, key, item, planner, tier="s"))
+    assert db.get(Delegation, d["delegation_id"]).tier_basis == "planner"
+
+
+def test_an_s_first_delegation_never_records_decider_or_holdout(client, key, db, monkeypatch):
+    """Even when the scorer would have routed the item, S is never the decider's call."""
+    monkeypatch.setattr(dsvc, "_decider_tier",
+                        lambda _db, _item: {"value": "frontier", "basis": "decider",
+                                            "probability": 0.1, "head": "h1"})
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "scored")
+    d = _ok(_delegate(client, key, item, planner, tier="s"))
+    row = db.get(Delegation, d["delegation_id"])
+    assert row.tier_basis in dsvc.S_BASES and row.tier_basis not in ("decider", "holdout")
+    assert row.tier_head is None
+
+
+def test_the_tier_map_serves_an_s_cell(db, proj, monkeypatch):
+    from app.services import fleet_matrix
+
+    s_row = {"harness": "claude", "model": "fable", "vendor": "anthropic", "lane": "any",
+             "tier": "s", "status": "unverified", "cost_class": "frontier", "local": False}
+    monkeypatch.setattr(fleet_matrix, "ROWS", fleet_matrix.ROWS + (s_row,))
+    cells = {(c["harness"], c["tier"]): c for c in fleet_matrix.payload(db, proj)["cells"]}
+    assert cells[("claude", "s")]["effective_model"] == "fable"
+    fleet_matrix.set_overrides(db, proj, [{"harness": "claude", "tier": "s", "model": "fable"}])
+    cells = {(c["harness"], c["tier"]): c for c in fleet_matrix.payload(db, proj)["cells"]}
+    assert cells[("claude", "s")]["overridden"] is True
