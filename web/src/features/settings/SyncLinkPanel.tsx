@@ -23,6 +23,7 @@ import { useProjects, useSyncBudget, useSyncLocal, useSyncOrg, useSyncStatus } f
 import type {
   CloudProject,
   LocalSyncProject,
+  SavingsContributionRow,
   SyncBudget,
   SyncMappingRow,
   SyncProjectState,
@@ -184,6 +185,55 @@ function ContributionCard({
           </>
         )}
       </dl>
+      <SavingsSent rows={status.last_savings_rows} />
+    </div>
+  );
+}
+
+/** GRPH-2304: the weekly tier-routing savings rows the last contribution sent, as sent. */
+function SavingsSent({ rows }: { rows?: SavingsContributionRow[] | null }) {
+  return (
+    <div data-testid="sync-savings-sent" className="mt-3">
+      <h4 className="text-[12px] font-medium">Savings rollup sent</h4>
+      {!rows || rows.length === 0 ? (
+        <p className="mt-1 text-small text-faint">
+          {rows ? "the last contribution carried no savings rows" : "none sent yet"}
+        </p>
+      ) : (
+        <table className="mt-1 w-full font-mono text-small text-faint">
+          <thead>
+            <tr className="text-left">
+              <th className="pr-2 font-normal">week</th>
+              <th className="pr-2 font-normal">scorer</th>
+              <th className="pr-2 font-normal">cheap / frontier</th>
+              <th className="pr-2 font-normal">routed n / signed</th>
+              <th className="font-normal">holdout n / signed</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr
+                key={`${r.week}-${r.scorer_hash}-${r.cheap_model}-${r.cheap_binary_version}-${r.frontier_model}-${r.frontier_binary_version}`}
+                data-testid="sync-savings-row"
+              >
+                <td className="pr-2">{r.week}</td>
+                <td className="pr-2" title={r.scorer_hash}>
+                  {r.scorer_hash.slice(0, 8)}
+                </td>
+                <td className="pr-2">
+                  {r.cheap_model || "—"} / {r.frontier_model || "—"}
+                </td>
+                <td className="pr-2">
+                  {r.routed_n} / {r.routed_signed_off}
+                </td>
+                <td>
+                  {r.holdout_n} / {r.holdout_signed_off}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
     </div>
   );
 }
