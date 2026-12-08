@@ -14,16 +14,18 @@ import { CLIENTS, McpInstall, type KeyScope } from "@/features/settings/McpInsta
  *
  * **A terminal command is the preferred form and the default — but it is not universal, and
  * that asymmetry is the thing to protect.** Cursor ships no MCP CLI, opencode's `mcp`
- * subcommands cover auth/list/logout only, and `codex mcp add` takes stdio servers
- * exclusively. None of the three can add a remote server with a header from a terminal, so
- * handing them one produces a command that does not exist — which is exactly the bug the
- * Fleet view shipped when it reused a single `claude mcp add` stub for every client.
+ * subcommands cover auth/list/logout only. Neither can add a remote server with a header
+ * from a terminal, so handing them one produces a command that does not exist — which is
+ * exactly the bug the Fleet view shipped when it reused a single `claude mcp add` stub for
+ * every client.
  *
  * Note that *having* an `mcp add` is not the same as being able to declare this server with
- * it: Codex's takes stdio only, and `hermes mcp add` installs catalog entries. Both read like
- * a command exists until you try the one case we need.
+ * it: `hermes mcp add` installs catalog entries, and reads like a command exists until you
+ * try the one case we need. The reverse mistake is as bad: Codex was listed here as
+ * stdio-only, but `codex mcp add NAME --url URL --bearer-token-env-var VAR` has declared a
+ * remote server since 0.174.0, and telling its users otherwise sent them to hand-edit TOML.
  */
-const CONFIG_ONLY = ["Cursor", "Codex", "opencode", "Hermes"];
+const CONFIG_ONLY = ["Cursor", "opencode", "Hermes"];
 
 async function open(client: string, form?: "Command" | "Config file", keyScope?: KeyScope) {
   const user = userEvent.setup();
@@ -44,6 +46,7 @@ describe("MCP install snippets", () => {
   it("defaults to the terminal command wherever the client has one", async () => {
     for (const [client, command] of [
       ["Claude Code", "claude mcp add"],
+      ["Codex", "codex mcp add"],
       ["Grok CLI", "grok mcp add"],
       ["OpenClaw", "openclaw mcp set"],
     ] as const) {
@@ -101,10 +104,6 @@ describe("MCP install snippets", () => {
   it("says why the command form is missing rather than just omitting it", async () => {
     // An absent tab with no explanation reads as something we forgot. Each of these is a fact
     // about the vendor, taken from their docs.
-    const { unmount } = await open("Codex");
-    expect(screen.getByText(/stdio servers only/)).toBeInTheDocument();
-    unmount();
-
     const cursor = await open("Cursor");
     expect(screen.getByText(/no MCP CLI/)).toBeInTheDocument();
     cursor.unmount();
@@ -124,6 +123,25 @@ describe("MCP install snippets", () => {
         expect(c.noCommand, `${c.label} has no command form and does not explain why`).toBeTruthy();
       }
     }
+  });
+
+  it("gives Codex a remote-server command whose bearer variable holds the key", async () => {
+    // `codex mcp add` is not stdio-only: 0.174.0's argv is `NAME (--url URL | -- COMMAND...)`,
+    // and `--bearer-token-env-var` names the variable it sends as `Authorization: Bearer`.
+    const { snippet, unmount } = await open("Codex", "Command");
+    const lines = snippet().split("\n");
+    const add = lines.find((l) => l.startsWith("codex mcp add"));
+    expect(add).toMatch(/^codex mcp add graphban --url \S+\/api\/mcp --bearer-token-env-var (\w+)$/);
+    const variable = add!.match(/--bearer-token-env-var (\w+)$/)![1];
+    // The command stores only the variable's name — the key has to reach that variable, and
+    // the operator has to be told it must stay set wherever Codex starts.
+    expect(lines).toContain(`export ${variable}="gb_sk_secret"`);
+    expect(screen.getByText(new RegExp(`${variable} must hold your Graphban API key`))).toBeInTheDocument();
+    expect(screen.queryByText(/stdio/)).not.toBeInTheDocument();
+    unmount();
+
+    // The config stanza still works, so it stays as the other form.
+    expect(await snippetFor("Codex", "Config file")).toContain('http_headers = { "X-API-Key" = "gb_sk_secret" }');
   });
 
   it("offers the config stanza as the other option where both exist", async () => {
@@ -163,7 +181,7 @@ describe("MCP install snippets", () => {
     }
 
     expect(new Set(seen.values()).size).toBe(clients.length);
-    expect(seen.get("Codex")).toContain("http_headers");
+    expect(seen.get("Codex")).toContain("--bearer-token-env-var");
     expect(seen.get("Cursor")).toContain('"mcpServers"');
     expect(seen.get("opencode")).toContain("opencode.ai/config.json");
   });
