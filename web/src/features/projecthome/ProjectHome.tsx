@@ -360,7 +360,9 @@ function ActivityList({
   items: DashboardData["recent_items"];
   href: string;
 }) {
+  const used = STATUS_ORDER.filter((s) => items.some((it) => it.status === s));
   return (
+    <div>
     <div className="divide-y divide-line-2">
       {items.map((it) => (
         <Link
@@ -377,14 +379,26 @@ function ActivityList({
           <span data-testid="activity-key" className="min-w-[78px] flex-none whitespace-nowrap font-mono text-[10px] text-faint">
             {it.id}
           </span>
+          {/* WHO moved it (GRPH-2343): the server's newest audit event, else the builder. An
+              unattributed row says so — it does not invent somebody. */}
+          <span data-testid="activity-actor" className={`flex-none whitespace-nowrap text-small ${it.actor ? "text-fg-2" : "italic text-faint"}`}>{it.actor || "unattributed"}</span>
+          {/* The event: the verb names the status the item moved to — the dot alone said nothing. */}
+          <span className="flex-none whitespace-nowrap text-small text-muted">moved to {STATUS_META[it.status].label}</span>
           <span className="min-w-0 flex-1 truncate text-body text-fg-2">{it.title}</span>
-          {/* The event: the status the item moved to, named — the dot alone said nothing. */}
-          <span className="flex-none whitespace-nowrap text-small text-muted">{STATUS_META[it.status].label}</span>
           <span data-testid="activity-when" className="flex-none whitespace-nowrap font-mono text-[10px] text-faint-2">
             {relTime(it.updated_at) ?? it.date}
           </span>
         </Link>
       ))}
+    </div>
+    <ul data-testid="activity-legend" aria-label="Dot colour legend" className="mt-3 flex flex-wrap gap-x-3 gap-y-1 border-t border-line-2 pt-2 text-small text-muted">
+      {used.map((s) => (
+        <li key={s} className="flex items-center gap-1.5">
+          <span aria-hidden className="h-1.5 w-1.5 rounded-full" style={{ background: STATUS_META[s].color }} />
+          {STATUS_META[s].label}
+        </li>
+      ))}
+    </ul>
     </div>
   );
 }

@@ -2472,7 +2472,7 @@ export interface DashboardData {
   prd_count: number;
   mcp_calls: number;
   /** `updated_at` (GRPH-2145) is when the item last moved; older servers omit it. */
-  recent_items: { id: string; title: string; status: Status; date: string; updated_at?: string | null }[];
+  recent_items: { id: string; title: string; status: Status; date: string; updated_at?: string | null; actor?: string | null }[];
 }
 
 export interface DuplicateHit {
