@@ -421,3 +421,23 @@ def _adapters_report_tokens(monkeypatch):
     (test_watcher_spend_cap.py)."""
     from gbfleet import adapters
     monkeypatch.setattr(adapters, "reports_tokens", lambda name: True)
+
+
+def test_a_cycle_with_nothing_in_review_logs_a_summary(tmp_path):
+    """GRPH-2311: an empty cycle is not silent."""
+    minted, started, logs = [], [], []
+    assert _run(FakeView([]), tmp_path, minted, started, logs) == []
+    assert logs == ["watcher: review-ready cycle read 0 review items, skipped 0, started 0"]
+
+
+def test_a_cycle_that_starts_one_child_says_so_in_its_summary(tmp_path):
+    minted, started, logs = [], [], []
+    assert _run(FakeView([_row()]), tmp_path, minted, started, logs) == ["GRPH-1"]
+    assert logs[-1] == "watcher: review-ready cycle read 1 review item, skipped 0, started 1"
+
+
+def test_the_summary_counts_skipped_rows(tmp_path):
+    minted, started, logs = [], [], []
+    row = _row(builder_vendor="anthropic", builder_model="sonnet")
+    assert _run(FakeView([row]), tmp_path, minted, started, logs) == []
+    assert logs[-1] == "watcher: review-ready cycle read 1 review item, skipped 1, started 0"

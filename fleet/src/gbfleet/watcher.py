@@ -1160,8 +1160,18 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
                  busy: Callable[[], str | None] = lambda: None,
                  gate: Callable[[], str] = lambda: "") -> list[str]:
     """One poll. Mints one review-only seat and starts one child for the longest-waiting
-    review item nothing else owns; returns the item ids started."""
+    review item nothing else owns; returns the item ids started.
+
+    Every cycle ends on one summary line (read, skipped, started), so a cycle that found
+    nothing to review is told apart from one that never ran."""
     rows = view.reviews()
+    skipped = 0
+
+    def done(started: list[str]) -> list[str]:
+        log(f"watcher: review-ready cycle read {len(rows)} review item"
+            f"{'' if len(rows) == 1 else 's'}, skipped {skipped}, started {len(started)}")
+        return started
+
     scopes = view.drain_scopes()
     candidates = []
     #: Rows this cycle refused for a rule the SERVER does not enforce (a live drain, this
@@ -1196,30 +1206,33 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
             unsafe.append((row, "built by this watcher's own adapter and model"))
         else:
             candidates.append(row)
+            continue
+        skipped += 1
     if not candidates:
-        return []
+        return done([])
     # Longest in review first where a row says when it got there; the server's item row does
     # not today, and then the sort is stable and the server's own order stands.
     candidates.sort(key=lambda r: r.get("in_review_since") or r.get("updated_at") or 0)
     held = busy()
     if held:
         log(f"watcher: {candidates[0]['id']} waiting: one until per clone, and {held}")
-        return []
+        return done([])
     for row in candidates:
         reach = exposure(row, unsafe)
         if reach:
             other, why = reach[0]
             log(f"watcher: {row['id']} skipped: a seat for {seat_label(row)} could also "
                 f"claim {other['id']} ({why})")
+            skipped += 1
             continue
         if (stop := gate()):
             log(f"watcher: {row['id']} waiting: {stop}")
-            return []
+            return done([])
         code = mint(row)
         start(row["id"], code)
         log(f"watcher: {row['id']} started a review-only child scoped to {seat_label(row)}")
-        return [row["id"]]
-    return []
+        return done([row["id"]])
+    return done([])
 
 
 def seat_scope(row: dict) -> dict:
