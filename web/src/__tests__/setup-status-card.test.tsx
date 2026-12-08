@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { BoxHealth } from "@/features/home/BoxHealth";
 import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
@@ -26,7 +27,7 @@ function renderCard(step: Partial<SetupStep>, extra: SetupStep[] = []) {
   vi.mocked(api.machines).mockResolvedValue([]);
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
-    <QueryClientProvider client={qc}><MemoryRouter><SetupStatusCard projectId="core" /></MemoryRouter></QueryClientProvider>,
+    <QueryClientProvider client={qc}><MemoryRouter><BoxHealth defaultOpen><SetupStatusCard projectId="core" /></BoxHealth></MemoryRouter></QueryClientProvider>,
   );
 }
 
@@ -255,7 +256,7 @@ describe("API down (GRPH-1547)", () => {
     vi.mocked(api.machines).mockResolvedValue([]);
     try {
       const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-      render(<QueryClientProvider client={qc}><MemoryRouter><SetupStatusCard projectId="core" /></MemoryRouter></QueryClientProvider>);
+      render(<QueryClientProvider client={qc}><MemoryRouter><BoxHealth defaultOpen><SetupStatusCard projectId="core" /></BoxHealth></MemoryRouter></QueryClientProvider>);
       await screen.findByText(/Agent connection verified/);
       expect(screen.queryByTestId("setup-status-first-job")).toBeNull();
       down = true;
