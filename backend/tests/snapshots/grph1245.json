@@ -5415,16 +5415,16 @@
      "tier": "frontier"
     },
     {
-     "effective_model": "grok-4.5",
+     "effective_model": "grok-4.7",
      "graded_model": null,
      "harness": "grok",
      "measured": null,
      "models": [
-      "grok-4.5"
+      "grok-4.7"
      ],
      "overridden": false,
      "override": null,
-     "packaged_model": "grok-4.5",
+     "packaged_model": "grok-4.7",
      "tier": "frontier"
     },
     {
@@ -5439,6 +5439,32 @@
      "override": null,
      "packaged_model": "gemini-4-hydrogen-xhigh",
      "tier": "frontier"
+    },
+    {
+     "effective_model": "fable",
+     "graded_model": null,
+     "harness": "claude",
+     "measured": null,
+     "models": [
+      "fable"
+     ],
+     "overridden": false,
+     "override": null,
+     "packaged_model": "fable",
+     "tier": "s"
+    },
+    {
+     "effective_model": "grok-4.7",
+     "graded_model": null,
+     "harness": "grok",
+     "measured": null,
+     "models": [
+      "grok-4.7"
+     ],
+     "overridden": false,
+     "override": null,
+     "packaged_model": "grok-4.7",
+     "tier": "s"
     },
     {
      "effective_model": "",
@@ -5549,7 +5575,7 @@
      "harness": "grok",
      "lane": "any",
      "local": false,
-     "model": "grok-4.5",
+     "model": "grok-4.7",
      "status": "unverified",
      "tier": "frontier",
      "vendor": "xai"
@@ -5563,6 +5589,26 @@
      "status": "unverified",
      "tier": "frontier",
      "vendor": "google"
+    },
+    {
+     "cost_class": "frontier",
+     "harness": "claude",
+     "lane": "any",
+     "local": false,
+     "model": "fable",
+     "status": "unverified",
+     "tier": "s",
+     "vendor": "anthropic"
+    },
+    {
+     "cost_class": "frontier",
+     "harness": "grok",
+     "lane": "any",
+     "local": false,
+     "model": "grok-4.7",
+     "status": "unverified",
+     "tier": "s",
+     "vendor": "xai"
     },
     {
      "cost_class": "frontier",
