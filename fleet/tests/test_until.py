@@ -506,12 +506,12 @@ def test_a_budget_the_adapter_cannot_enforce_refuses_the_wave(
     anything calls it, which is how a guard ends up defined and never wired.
 
     Sabotage: remove the call in `run` and the unit test stays green while `--budget 500
-    --adapter claude` silently means nothing."""
+    --adapter cursor-agent` silently means nothing."""
     workspace = tmp_path / "ws"
     planner, supervisor = _clients(workspace, clusters=1, workers=0)
     result = run(
         git_repo, _factory(scripts, "works_then_exits"),
-        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="claude",
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="cursor-agent",
         state=state, workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=3,
         limits=Limits(max_workers=1), budget=500,
     )
