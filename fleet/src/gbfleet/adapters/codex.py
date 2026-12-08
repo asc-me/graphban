@@ -60,24 +60,108 @@ anyway and exited 0, the same as grok. `registration_latency` is what catches it
 turn with "model is not supported", exit 1. So a slug the catalog does not list is refused
 in `resolve`, before a registration window is spent on it.
 
-**Tokens are not read yet.** `--json` ends with
+**Tokens are read from `turn.completed` (GRPH-2341).** `--json` ends with
 `{"type":"turn.completed","usage":{"input_tokens","cached_input_tokens","output_tokens",
-"reasoning_output_tokens"}}`, and `cached_input_tokens` is a SUBSET of `input_tokens`. No
-`result_facts` reader is written here, so `reports_tokens("codex")` is False and a token cap
-on a codex wave is refused rather than accepted and never enforced.
+"reasoning_output_tokens"}}`. `cached_input_tokens` is a SUBSET of `input_tokens` and
+`reasoning_output_tokens` a subset of `output_tokens` (the Responses API counts reasoning
+inside output), so `tokens_in` is `input_tokens` and `tokens_out` is `output_tokens`, summed
+over every `turn.completed` in the stream. No `turn.completed` is `{}`, never zeros.
+
+**Effort is a config value, not a flag (GRPH-2341).** `codex exec --help` has no effort flag;
+`-c model_reasoning_effort="<level>"` is how a run gets one. `approval_policy="never"` is
+passed as well, measured: without it an exec run rejects every approval request it gets.
+
+**A cell is checked against the catalog before it spawns (GRPH-2341).** `codex debug models`
+lists each model's `supported_reasoning_levels` and `default_reasoning_level`. The API's own
+400 (`invalid_enum_value`) names `none, minimal, low, medium, high, xhigh, max`, and the
+catalog also lists `ultra` for gpt-6.2-sol, which no run has proved. So an effort runs only
+when it is in BOTH lists. A cell that names no effort runs at the catalog default, which is
+checked the same way. The catalog is read at drain startup (`matrix.check_cells`) and again
+at every spawn (`resolve`), never cached; a read that fails, times out or cannot be parsed
+refuses every codex cell that names a model or an effort. There is no fallback guess.
+
+**An account limit** is codex's "You've hit your usage limit..." message (the wording read
+out of the 0.174.0 binary), found in a `--json` error event or as a plain line on either
+stream, and quoted back with whatever reset or upgrade clause codex put after it.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import subprocess
 import tempfile
 from pathlib import Path
 
 from ..seat import Seat, UnrenderableSeat, _toml_key, _toml_string
 from ..spawn import Launch
 from ..worktree import Worktree
-from . import Adapter, Support, Tuning
+from . import Adapter, AdapterError, ModelUnsupported, Support, Tuning
+
+#: The levels the API's own `invalid_enum_value` error lists (measured 2026-12-08). An effort
+#: runs only when it is in this list AND in the model's catalog levels; `ultra` is in the
+#: catalog but not here, so it is refused until a run proves it.
+API_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+#: Seconds `codex debug models` gets. A slower read is a failed read: the cell is refused,
+#: never spawned on a guess and never retried as if the item were at fault.
+CATALOG_TIMEOUT = 20.0
+
+#: Codex's account-limit wording, read out of the 0.174.0 binary: every variant begins
+#: "You've hit your usage limit" and goes on to a reset time or an upgrade link.
+_LIMIT = "hit your usage limit"
+
+
+class CatalogUnreadable(AdapterError):
+    """`codex debug models` failed, timed out, or printed something that is not a catalog.
+
+    Every codex cell is refused on it: the effort and model a cell names cannot be checked,
+    and running one unchecked is exactly what the catalog check exists to prevent.
+    """
+
+
+class EffortUnsupported(AdapterError):
+    """An effort (named, or the catalog default) not in both the catalog and the API list."""
+
+
+def read_catalog(binary: Path, timeout: float = CATALOG_TIMEOUT) -> dict[str, dict]:
+    """`{slug: model}` from `codex debug models`, or `CatalogUnreadable` naming why."""
+    try:
+        proc = subprocess.run([str(binary), "debug", "models"], capture_output=True,
+                              text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise CatalogUnreadable(
+            f"adapter 'codex': `{binary} debug models` timed out after {timeout:g}s; "
+            "every codex cell is refused until the catalog can be read") from None
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CatalogUnreadable(
+            f"adapter 'codex': `{binary} debug models` could not run: {exc}") from None
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [""]
+        raise CatalogUnreadable(
+            f"adapter 'codex': `{binary} debug models` exited {proc.returncode}: {tail[0][:200]}")
+    try:
+        data = json.loads(proc.stdout or "")
+    except ValueError:
+        data = None
+    models = data.get("models") if isinstance(data, dict) else None
+    catalog = {m["slug"]: m for m in models or []
+               if isinstance(m, dict) and isinstance(m.get("slug"), str) and m["slug"]} \
+        if isinstance(models, list) else {}
+    if not catalog:
+        raise CatalogUnreadable(
+            f"adapter 'codex': `{binary} debug models` printed no model catalog that could be "
+            "parsed; every codex cell is refused rather than run on a guess")
+    return catalog
+
+
+def _levels(model: dict) -> list[str]:
+    out = []
+    for level in model.get("supported_reasoning_levels") or []:
+        name = level.get("effort") if isinstance(level, dict) else level
+        if isinstance(name, str) and name:
+            out.append(name)
+    return out
 
 #: The seat's own server name. Shared servers keep their names (GRPH-816).
 SERVER = "graphban"
@@ -107,6 +191,7 @@ def _toml_inline(pairs: dict) -> str:
 class Codex(Adapter):
     name = "codex"
     vendor = "openai"
+    reads_catalog = True
     binary = "codex"
     #: 0.x minors come out often. The floor is the build that was measured, because
     #: `--ignore-user-config` and `--disable` were read off this one and nothing older was
@@ -119,8 +204,12 @@ class Codex(Adapter):
         "~/.codex/config.toml is untouched. --ignore-user-config --disable apps limit the "
         "child to the seat's servers: the operator's servers and the account's codex_apps "
         "connectors (site deploys, hosted env vars) are not loaded, and neither is the "
-        "operator's model setting. --dangerously-bypass-approvals-and-sandbox is required "
-        "headless. A failed MCP server does not fail the run."
+        "operator's model setting. --dangerously-bypass-approvals-and-sandbox and "
+        "-c approval_policy=\"never\" are required headless. Effort is "
+        "-c model_reasoning_effort; a cell's model and effort (or the catalog default) are "
+        "checked against `codex debug models` and the API's level list at drain startup and "
+        "at every spawn, and an unreadable catalog refuses the cell. Tokens come from "
+        "turn.completed. A failed MCP server does not fail the run."
     )
 
     def seat_path(self, worktree: Path) -> Path:
@@ -135,8 +224,107 @@ class Codex(Adapter):
         handle.close()
         return Path(handle.name)
 
+    tuning = frozenset({"effort"})
+
     def model_argv(self, model: str) -> list[str]:
         return ["-m", model] if model else []
+
+    def tuning_argv(self, tuning: Tuning) -> list[str]:
+        """`-c model_reasoning_effort="<level>"`: effort is config in codex, not a flag."""
+        if not tuning.effort:
+            return []
+        return ["-c", f"model_reasoning_effort={_toml_string(tuning.effort)}"]
+
+    def check_tuning(self, tuning: Tuning) -> None:
+        """Refuse an effort the API does not accept, before any process starts.
+
+        The model's own levels need the catalog, which `check_catalog` reads; this is the half
+        that needs nothing, so a typo refuses even where codex is not installed.
+        """
+        if tuning.effort and tuning.effort not in API_EFFORTS:
+            raise EffortUnsupported(
+                f"adapter 'codex' model_reasoning_effort {tuning.effort!r} is not one the API "
+                f"accepts ({', '.join(API_EFFORTS)})")
+
+    def check_catalog(self, binary: Path, model: str, tuning: Tuning | None = None, *,
+                      timeout: float = CATALOG_TIMEOUT) -> str:
+        """The effort this cell will run at, or a refusal naming why it cannot run.
+
+        Asked by `resolve` at every spawn and by `matrix.check_cells` at drain startup, and
+        read fresh each time. Only a cell that names a model or an effort is checked: with
+        neither, codex picks its own default model, which the catalog does not name. A model
+        not in the catalog is refused; an effort, named or the model's catalog default, must
+        be in the model's levels AND in `API_EFFORTS`. A named effort the catalog dropped is
+        refused, never run at the default instead.
+        """
+        effort = (tuning or Tuning()).effort
+        if not model and not effort:
+            return ""
+        self.check_tuning(Tuning(effort=effort))
+        catalog = read_catalog(binary, timeout)
+        if not model:
+            # An effort with codex's own default model: the levels cannot be looked up.
+            return effort
+        entry = catalog.get(model)
+        if entry is None:
+            raise ModelUnsupported(
+                f"adapter 'codex': {binary} debug models does not list {model!r}. "
+                f"It offers: {', '.join(sorted(catalog))}. Refusing to spawn.")
+        levels = _levels(entry)
+        runs = effort or entry.get("default_reasoning_level") or ""
+        if not isinstance(runs, str) or not runs:
+            raise EffortUnsupported(
+                f"adapter 'codex': the catalog gives {model!r} no default effort and the cell "
+                "names none; refusing rather than guessing one")
+        where = "named" if effort else "the catalog default"
+        if runs not in levels or runs not in API_EFFORTS:
+            accepted = [lvl for lvl in levels if lvl in API_EFFORTS]
+            raise EffortUnsupported(
+                f"adapter 'codex': effort {runs!r} ({where}) for {model!r} is not in both the "
+                f"catalog ({', '.join(levels) or 'none'}) and the API list "
+                f"({', '.join(API_EFFORTS)}); it accepts {', '.join(accepted) or 'none'}. "
+                "Refusing to spawn.")
+        return runs
+
+    def account_limit(self, stdout: str, stderr: str) -> str:
+        """Codex's usage-limit message, with its reset or upgrade clause, or ""."""
+        for stream in (stdout or "", stderr or ""):
+            for line in stream.splitlines():
+                text = line.strip()
+                if _LIMIT not in text.lower():
+                    continue
+                said = _event_message(text)
+                return (said or text).strip()
+        return ""
+
+    @staticmethod
+    def result_facts(stdout: str) -> dict:
+        """`tokens_in`/`tokens_out` summed over every `turn.completed` in the `--json` stream.
+
+        `cached_input_tokens` is inside `input_tokens` and `reasoning_output_tokens` inside
+        `output_tokens`, so neither is added again. The stream does not name the model that
+        answered, so none is reported. No usable `turn.completed` is `{}`, never zeros.
+        """
+        tin = tout = 0
+        seen = False
+        for line in (stdout or "").splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or event.get("type") != "turn.completed":
+                continue
+            usage = event.get("usage")
+            if not isinstance(usage, dict):
+                continue
+            i, o = usage.get("input_tokens"), usage.get("output_tokens")
+            if not isinstance(i, int) or not isinstance(o, int):
+                continue
+            tin, tout, seen = tin + i, tout + o, True
+        return {"tokens_in": tin, "tokens_out": tout} if seen else {}
 
     def known_models(self, binary: Path) -> frozenset[str] | None:
         """Every `slug` in `codex debug models`, or None when that cannot be read.
@@ -247,9 +435,12 @@ class Codex(Adapter):
                 # Headless: nobody answers an approval, and codex's sandbox would stop
                 # writes to the worktree's `.git`, which is outside it.
                 "--dangerously-bypass-approvals-and-sandbox",
+                # Measured: without it an exec run rejects every approval request.
+                "-c", 'approval_policy="never"',
                 "--cd", str(tree.path),
                 *overrides,
                 *self.model_argv(model),
+                *self.tuning_argv(tuning or Tuning()),
                 # The prompt comes from stdin. Last, because it is the positional.
                 "-",
             ],
@@ -262,3 +453,17 @@ class Codex(Adapter):
             stdin_file=instruction_file,
             env=env,
         )
+
+
+def _event_message(line: str) -> str:
+    """The `message` a `--json` error event carries (`error` or `turn.failed`), else ""."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return ""
+    if not isinstance(event, dict):
+        return ""
+    for holder in (event, event.get("error")):
+        if isinstance(holder, dict) and isinstance(holder.get("message"), str):
+            return holder["message"]
+    return ""

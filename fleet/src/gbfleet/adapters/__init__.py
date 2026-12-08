@@ -300,6 +300,20 @@ class Adapter:
         """
         return None
 
+    #: True when `check_catalog` asks the binary, so drain startup resolves this adapter's
+    #: cells (`startup_refusal`) rather than only checking their syntax (GRPH-2341).
+    reads_catalog: ClassVar[bool] = False
+
+    def check_catalog(self, binary: Path, model: str, tuning: "Tuning | None" = None) -> str:
+        """The effort a cell will run at, or an `AdapterError` refusing it (GRPH-2341).
+
+        Asked by `resolve` at every spawn, after the model listing. Default: nothing more to
+        check, and the effort is whatever the cell named. `codex` overrides it to read its
+        model catalog fresh and refuse a model or effort the catalog and the API do not both
+        accept.
+        """
+        return (tuning or Tuning()).effort
+
     def account_limit(self, stdout: str, stderr: str) -> str:
         """What this vendor said about the ACCOUNT when the child died, or "" (GRPH-829).
 
@@ -637,6 +651,9 @@ def resolve(
 
     if model:
         check_model(name, adapter, found, model)
+    # GRPH-2341: read fresh at every spawn, never cached, so a catalog that dropped an effort
+    # since drain startup refuses here instead of starting a child that fails its first turn.
+    adapter.check_catalog(found, model, tuning)
 
     # Fitted once here, so the attempts the supervisor stamps and the bench posts agree (GRPH-2276).
     return Resolved(adapter=adapter, binary=found, version=fit_version(reported))
@@ -659,6 +676,24 @@ def check_model(name: str, adapter: "Adapter", found: Path, model: str) -> None:
             "model the vendor rejects costs a registration window and reads as a "
             "broken adapter rather than as a typo."
         )
+
+
+def startup_refusal(name: str, model: str, effort: str,
+                    binary: str | Path | None = None) -> str | None:
+    """Why a cell on an adapter that reads its catalog cannot run, checked at drain startup.
+
+    None for an adapter that does not read one (`reads_catalog`), whose cells keep the
+    syntax-only check. For one that does, the cell is resolved exactly as a spawn resolves it,
+    so startup and spawn refuse on the same grounds (GRPH-2341).
+    """
+    adapter = ADAPTERS.get(name)
+    if adapter is None or not adapter.reads_catalog:
+        return None
+    try:
+        resolve(name, binary=binary, model=model, tuning=Tuning(effort=effort))
+    except AdapterError as exc:
+        return str(exc)
+    return None
 
 
 def model_refusal(name: str, model: str) -> str | None:

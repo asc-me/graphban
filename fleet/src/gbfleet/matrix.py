@@ -1339,10 +1339,16 @@ def check_cells(cells: dict) -> None:
     """Every `--tier` cell, checked at drain startup: the first bad one refuses, by name.
 
     Takes anything with `adapter`, `model` and `effort` — a `Cell` or a `tiers.TierLane`.
+    An adapter that reads a model catalog (codex, GRPH-2341) has its cell resolved against
+    that catalog here as well, so a model or effort it does not accept, or a catalog that
+    cannot be read, refuses the drain before it starts.
     """
     for name, cell in sorted(cells.items()):
         try:
             check_cell(cell.adapter, cell.effort)
+            refused = adapters_mod.startup_refusal(cell.adapter, cell.model, cell.effort)
+            if refused:
+                raise MatrixError(refused.rstrip("."))
         except MatrixError as exc:
             raise MatrixError(f"--tier {name}={cell.adapter}"
                               f"{':' + cell.model if cell.model else ''}@{cell.effort}: "
