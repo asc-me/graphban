@@ -97,6 +97,10 @@ No item, path, project or scorer name leaves. The sync page lists the rows the l
 
 The hosted platform pools the rows across contributors and serves one savings figure in
 `GET /api/platform/snapshot` under `savings`. Each box is one independent contributor, and no
-cross-box dedup is attempted (the figure says so). It is served only when PRD-38 D13's floors
-hold: at least three contributors with n ≥ 5 of their own, aggregate n ≥ 20, and no
-contributor above 60% of it (exactly 60% passes). `n` leaves as a band.
+cross-box dedup is attempted (the figure says so). PRD-38 D13's floors are checked per week:
+a week enters the figure only with at least three contributors that have n ≥ 5 of their own
+that week (a contributor with no attempts that week does not count), week n ≥ 20, and no
+contributor above 60% of it (exactly 60% passes). The figure pools the weeks that pass and
+counts the rest as `weeks_withheld`; with none passing it is null. `n` leaves as a band.
+A box's rows are unique on week, scorer hash and model pair (a walk back to an earlier pair
+folds into that row), and an accept that repeats a key is refused with 422.

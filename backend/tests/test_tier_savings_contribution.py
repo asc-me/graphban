@@ -268,3 +268,70 @@ def test_turning_contribution_off_posts_an_opt_out_with_no_savings(db, project, 
     assert len(sent) == 1
     assert sent[0]["opted_out"] is True
     assert sent[0]["savings"] == [] and sent[0]["rows"] == []
+
+
+# ---- bounce fixes: unique row keys, per-week floors -----------------------------------------
+
+def test_a_walk_back_to_an_earlier_pair_folds_into_that_row(db, project):
+    when = _monday_noon()
+    _attempt(db, project, source="decider", tier="cheap", outcome="signed_off", when=when)
+    _attempt(db, project, source="decider", tier="cheap", outcome="signed_off",
+             model="haiku", when=when + timedelta(hours=1))
+    _attempt(db, project, source="decider", tier="cheap", outcome="bounced",
+             when=when + timedelta(hours=2))
+    db.commit()
+
+    rows = hsvc.savings_contribution_rows(db)
+    keys = [tuple(r[k] for k in hsvc.SAVINGS_ROW_KEY) for r in rows]
+    assert len(keys) == len(set(keys)) == 2
+    by_model = {r["cheap_model"]: r for r in rows}
+    assert (by_model["claude:sonnet"]["routed_n"],
+            by_model["claude:sonnet"]["routed_signed_off"]) == (2, 1)
+    assert by_model["claude:haiku"]["routed_n"] == 1
+    # And the hosted accept takes them without a key collision.
+    out = hsvc.accept_contributions(db, "box_aba", [], savings_rows=rows)
+    assert out["savings_accepted"] == 2
+
+
+def test_duplicate_row_keys_are_refused_and_the_last_accept_stands(db, hosted):
+    hsvc.accept_contributions(db, "box_d", [], savings_rows=[_row()])
+    with pytest.raises(hsvc.AttemptRefused) as e:
+        hsvc.accept_contributions(db, "box_d", [], savings_rows=[_row(), _row(routed_n=1)])
+    assert e.value.status == 422
+    cells = db.scalars(select(PlatformSavingsCell).where(
+        PlatformSavingsCell.instance_id == "box_d")).all()
+    assert [c.routed_n for c in cells] == [6]
+
+
+def test_http_accept_refuses_duplicate_rows_with_422(client, auth, project):
+    key = client.post("/api/api-keys",
+                      json={"name": "spoke", "scopes": ["sync"], "project_id": project},
+                      headers=auth).json()["plaintext"]
+    r = client.post("/api/platform/contributions",
+                    json={"rows": [], "savings": [_row(), _row()]},
+                    headers={"X-API-Key": key})
+    assert r.status_code == 422, r.text
+
+
+def test_the_floors_are_per_week_not_pooled_across_weeks(db, hosted):
+    # Each box has n=6 in total, but only 3 in each of two weeks: no week has three
+    # contributors with five of their own, so there is no figure.
+    for box in ("box_a", "box_b", "box_c", "box_d"):
+        hsvc.accept_contributions(db, box, [], savings_rows=[
+            _row(week="2026-W47", routed_n=2, holdout_n=1),
+            _row(week="2026-W48", routed_n=2, holdout_n=1)])
+    out = hsvc.savings_aggregate(db)
+    assert out["figure"] is None and "no week clears" in out["reason"]
+
+
+def test_only_weeks_that_clear_the_floors_enter_the_figure(db, hosted):
+    for box in ("box_a", "box_b", "box_c"):
+        rows = [_row(week="2026-W48")]
+        if box == "box_a":
+            # A week only box_a ran: withheld, and its sums stay out of the figure.
+            rows.append(_row(week="2026-W47", routed_wall_seconds=999999))
+        hsvc.accept_contributions(db, box, [], savings_rows=rows)
+    fig = hsvc.savings_aggregate(db)["figure"]
+    assert fig["weeks"] == ["2026-W48", "2026-W48"]
+    assert (fig["weeks_published"], fig["weeks_withheld"]) == (1, 1)
+    assert fig["routed"]["wall_seconds_per_sign_off"] == 120.0

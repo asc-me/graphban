@@ -1403,6 +1403,10 @@ SAVINGS_CONTRIBUTION_KEYS = frozenset({
     "routed_n", "routed_signed_off", "routed_wall_seconds", "routed_tokens",
     "holdout_n", "holdout_signed_off", "holdout_wall_seconds", "holdout_tokens",
 })
+#: What identifies one savings row: the week, the scorer and the model pair. A box's rows
+#: are unique on it, and the hosted accept refuses a body that repeats one.
+SAVINGS_ROW_KEY = ("week", "scorer_hash", "cheap_model", "cheap_binary_version",
+                   "frontier_model", "frontier_binary_version")
 _SAVINGS_PREFIX = {"decider": "routed", "holdout": "holdout"}
 _TIERS = ("cheap", "frontier")
 
@@ -1489,15 +1493,23 @@ def savings_contribution_rows(db: Session, *, project_ids: list[str] | None = No
         # The row's pair is whatever it ran on; a tier not yet seen in it stays "" until one
         # of its attempts lands, and is then filled in rather than opening a new row.
         row["_pair"] = dict(pair)
-    out = []
+    # A walk that returns to an earlier pair (A, B, A) opens a row whose key repeats an
+    # earlier one; fold it back in, so the rows are unique on SAVINGS_ROW_KEY as the hosted
+    # accept requires.
+    folded: dict[tuple, dict] = {}
     for row in rows:
         pair = row.pop("_pair")
         cheap = pair.get("cheap") or ("", "")
         frontier = pair.get("frontier") or ("", "")
         row.update(cheap_model=cheap[0], cheap_binary_version=cheap[1],
                    frontier_model=frontier[0], frontier_binary_version=frontier[1])
-        out.append(row)
-    return out
+        key = tuple(row[k] for k in SAVINGS_ROW_KEY)
+        if key in folded:
+            for k in SAVINGS_CONTRIBUTION_KEYS - set(SAVINGS_ROW_KEY):
+                folded[key][k] += row[k]
+        else:
+            folded[key] = row
+    return list(folded.values())
 
 
 def _coverage(db: Session, project_ids: list[str], cutoff: str) -> dict:
@@ -2377,6 +2389,10 @@ def accept_contributions(db: Session, instance_id: str, rows: list[dict], *,
         if not isinstance(raw, dict) or set(raw) != SAVINGS_CONTRIBUTION_KEYS:
             raise AttemptRefused(
                 "savings rows must be exactly the savings rollup field set", status=422)
+    keys = [tuple(str(raw[k] or "") for k in SAVINGS_ROW_KEY) for raw in savings_rows]
+    if len(set(keys)) != len(keys):
+        raise AttemptRefused(
+            "savings rows must be unique on week, scorer and model pair", status=422)
     if opted_out or (not rows and not savings_rows):
         for old in db.scalars(select(PlatformContributionCell).where(
                 PlatformContributionCell.instance_id == instance_id)).all():
@@ -2467,10 +2483,11 @@ def savings_aggregate(db: Session) -> dict:
     Contributors are each opted-in self-hosted box (one independent contributor per box,
     like the capability rollups) and, on the hosted service, each opted-in org. There is no
     cross-box dedup: two boxes run by one company are two contributors, and the payload says
-    so. The figure is served only when PRD-38 D13's floors hold over the pooled rows: at least
-    three contributors with `n >= PLATFORM_MIN_ORG_N` of their own, aggregate `n >=
-    PLATFORM_MIN_N`, and no contributor above `PLATFORM_MAX_ORG_SHARE` of it (exactly 60%
-    passes). `n` is first attempts, both groups together, and leaves as a band.
+    so. PRD-38 D13's floors are evaluated per week: a week enters the figure only with at
+    least three contributors that have `n >= PLATFORM_MIN_ORG_N` of their own that week,
+    week `n >= PLATFORM_MIN_N`, and no contributor above `PLATFORM_MAX_ORG_SHARE` of it
+    (exactly 60% passes). The figure pools the weeks that pass; the rest are withheld and
+    counted. `n` is first attempts, both groups together, and leaves as a band.
     """
     from app.models import Organization, PlatformSavingsCell, Project
 
@@ -2489,26 +2506,44 @@ def savings_aggregate(db: Session) -> dict:
     def _n(rows: list[dict]) -> int:
         return sum(int(r["routed_n"]) + int(r["holdout_n"]) for r in rows)
 
-    by_contributor = {c: _n(rows) for c, rows in per.items()}
-    n = sum(by_contributor.values())
-    counting = [c for c, v in by_contributor.items() if v >= PLATFORM_MIN_ORG_N]
-    top = max(by_contributor.values(), default=0)
-    share = (top / n) if n else None
     floors = {"min_contributors": PLATFORM_MIN_ORGS, "min_n": PLATFORM_MIN_N,
               "max_contributor_share": PLATFORM_MAX_ORG_SHARE,
-              "min_contributor_n": PLATFORM_MIN_ORG_N}
+              "min_contributor_n": PLATFORM_MIN_ORG_N, "per": "week"}
     dedup = ("each contributing box is one contributor; no cross-box dedup is attempted, "
              "so two boxes run by one organisation count twice")
-    reason = ""
-    if len(counting) < PLATFORM_MIN_ORGS:
-        reason = "fewer than three contributors with enough attempts of their own"
-    elif n < PLATFORM_MIN_N:
-        reason = f"fewer than {PLATFORM_MIN_N} attempts behind it"
-    elif share is not None and share > PLATFORM_MAX_ORG_SHARE:
-        reason = "one contributor holds most of the attempts, so a figure would be about them"
-    if reason:
-        return {"figure": None, "reason": reason, "floors": floors, "dedup": dedup}
-    rows = [r for c in per.values() for r in c]
+
+    # The floors are evaluated per week (GRPH-2304): a contributor counts toward the three
+    # only with n >= PLATFORM_MIN_ORG_N of its own THAT week, and one with no attempts that
+    # week does not count. Only weeks that clear all three floors enter the figure.
+    by_week: dict[str, dict[str, list[dict]]] = {}
+    for c, crow in per.items():
+        for r in crow:
+            by_week.setdefault(str(r["week"]), {}).setdefault(c, []).append(r)
+    passing: dict[str, dict[str, list[dict]]] = {}
+    reasons: list[str] = []
+    for week, contribs in sorted(by_week.items()):
+        per_n = {c: _n(rs) for c, rs in contribs.items()}
+        wn = sum(per_n.values())
+        counting_w = [c for c, v in per_n.items() if v >= PLATFORM_MIN_ORG_N]
+        top = max(per_n.values(), default=0)
+        if len(counting_w) < PLATFORM_MIN_ORGS:
+            reasons.append("fewer than three contributors with enough attempts of their own")
+        elif wn < PLATFORM_MIN_N:
+            reasons.append(f"fewer than {PLATFORM_MIN_N} attempts behind it")
+        elif wn and top / wn > PLATFORM_MAX_ORG_SHARE:
+            reasons.append("one contributor holds most of the attempts, so a figure would "
+                           "be about them")
+        else:
+            passing[week] = contribs
+    if not passing:
+        reason = (reasons[-1] if reasons else
+                  "fewer than three contributors with enough attempts of their own")
+        return {"figure": None, "reason": f"no week clears the floors: {reason}",
+                "floors": floors, "dedup": dedup}
+    counting = sorted({c for contribs in passing.values() for c, rs in contribs.items()
+                       if _n(rs) >= PLATFORM_MIN_ORG_N})
+    n = sum(_n(rs) for contribs in passing.values() for rs in contribs.values())
+    rows = [r for contribs in passing.values() for rs in contribs.values() for r in rs]
     groups = {}
     for prefix in _SAVINGS_PREFIX.values():
         gn = sum(int(r[f"{prefix}_n"]) for r in rows)
@@ -2526,12 +2561,14 @@ def savings_aggregate(db: Session) -> dict:
         a, b = groups["holdout"][key], groups["routed"][key]
         return None if a is None or b is None else round(a - b, 1)
 
-    weeks = sorted({r["week"] for r in rows})
+    weeks = sorted(passing)
     return {
         "figure": {
             "contributors": len(counting),
             "n": _band_n(n),
             "weeks": [weeks[0], weeks[-1]] if weeks else [],
+            "weeks_published": len(weeks),
+            "weeks_withheld": len(by_week) - len(weeks),
             "scorers": len({r["scorer_hash"] for r in rows}),
             "routed": groups["routed"],
             "holdout": groups["holdout"],
