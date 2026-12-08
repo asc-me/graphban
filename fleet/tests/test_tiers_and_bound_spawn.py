@@ -146,3 +146,107 @@ def test_spawn_passes_turns_and_window_through_to_the_tuning(git_repo: Path, tmp
     assert not out.get("isError"), out
     assert seen[0].turns == "40" and seen[0].window == "262144"
     assert seen[0].named() == {"turns", "window"}
+
+
+# ---- GRPH-P118: the S tier --------------------------------------------------------------------
+
+def test_an_s_lane_with_an_effort_is_accepted_by_until_and_spawn():
+    """`--tier s=claude:fable@high` parses for `until` and for `mcp`, whose spawn resolves it."""
+    from gbfleet.cli import build_parser
+
+    parser = build_parser()
+    spec = "s=claude:fable@high"
+    until_args = parser.parse_args(["until", "--server", "http://gb", "--adapter", "claude", "--tier", spec,
+                                    "--prd", "GRPH-P1"])
+    assert until_args.tier == [spec]
+    mcp_args = parser.parse_args(["mcp", "--server", "http://gb", "--tier", spec])
+    lane = TierTable.parse(mcp_args.tier).resolve("s")
+    assert lane.adapter == "claude" and lane.model == "fable@high"
+
+
+def test_s_is_the_top_of_the_tier_order_and_the_bench_benches_s_rows():
+    from gbfleet import matrix as matrix_mod
+    from gbfleet.bench import request as request_mod
+
+    assert matrix_mod.TIERS == ("cheap", "frontier", "s")
+
+    class _Row:
+        def __init__(self, harness, tier, model):
+            self.harness, self.tier, self.model = harness, tier, model
+
+    class _Matrix:
+        rows = (_Row("claude", "frontier", "opus"), _Row("claude", "s", "fable"),
+                _Row("codex", "s", "gpt-6.2-sol"))
+
+    assert request_mod.pairs_of(_Matrix()) == [
+        ("claude", "opus"), ("claude", "fable"), ("codex", "gpt-6.2-sol")]
+
+
+def test_launch_tier_falls_back_to_frontier_only_without_an_s_cell():
+    from gbfleet import matrix as matrix_mod
+
+    class _Row:
+        def __init__(self, tier):
+            self.tier = tier
+
+    class _Matrix:
+        def __init__(self, *tiers):
+            self.rows = tuple(_Row(t) for t in tiers)
+
+    none = TierTable.parse(["frontier=claude:opus"])
+    tier, notice = matrix_mod.launch_tier("s", none, _Matrix("cheap", "frontier"))
+    assert tier == "frontier" and "S delegations run as frontier" in notice
+    assert matrix_mod.launch_tier("s", TierTable.parse(["s=claude:fable@high"]), None) == ("s", None)
+    assert matrix_mod.launch_tier("s", none, _Matrix("s")) == ("s", None)
+    assert matrix_mod.launch_tier("frontier", none, None) == ("frontier", None)
+    assert matrix_mod.launch_tier("cheap", none, None) == ("cheap", None)
+
+
+def _s_drain(git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch, tiers: list[str]):
+    """Two `s` items drained by `until` with `tiers`; returns (delegated tiers, launches, events)."""
+    from gbfleet import until
+    from tests.test_supervisor import KEY
+    from tests.test_until import _clients
+
+    workspace = tmp_path / "ws"
+    delegations: list = []
+    launches: list[tuple[str, str]] = []
+    events: list = []
+    monkeypatch.setattr("gbfleet.until.observe.emit", lambda ev, **kw: events.append((ev, kw)))
+    planner, supervisor = _clients(
+        workspace, clusters=2, cluster_items=[["GRPH-7"], ["GRPH-8"]], delegations=delegations,
+        brief_tier={"value": "s", "basis": "escalation"},
+    )
+
+    def launch_for(name, model="", tuning=None):
+        launches.append((name, model))
+        return _factory(scripts, "works_then_exits", adapter=name)
+
+    until.run(
+        git_repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=1,
+        tiers=TierTable.parse(tiers), launch_for=launch_for,
+    )
+    return [d["tier"] for d in delegations], launches, events
+
+
+def test_a_drain_with_no_s_cell_runs_s_as_frontier_and_says_so_once(
+        git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch):
+    """Sabotage: drop the `launch_tier` call in `until.run` and the child runs on `--adapter`
+    with no notice; emit on every spawn and the notice count is 2."""
+    asked, launches, events = _s_drain(git_repo, tmp_path, scripts, state, monkeypatch,
+                                       ["frontier=fake:opus"])
+    assert asked and set(asked) == {"s"}  # the ledger records what was asked
+    assert launches and set(launches) == {("fake", "opus")}
+    said = [kw for ev, kw in events if ev == "s_tier_fallback"]
+    assert len(said) == 1 and "run as frontier" in said[0]["detail"]
+
+
+def test_a_drain_with_an_s_lane_runs_it_and_says_nothing(
+        git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch):
+    asked, launches, events = _s_drain(git_repo, tmp_path, scripts, state, monkeypatch,
+                                       ["frontier=fake:opus", "s=fake:fable@high"])
+    assert asked and set(asked) == {"s"}
+    assert launches and set(launches) == {("fake", "fable@high")}
+    assert not [ev for ev, _kw in events if ev == "s_tier_fallback"]

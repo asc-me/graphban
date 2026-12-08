@@ -167,6 +167,25 @@ def last_run(name: str) -> tuple[str, int, str]:
     `stalled`; it names the ready items under `refused` so status can say which one stayed
     refused (GRPH-1643). `("", 0, "")` means the log held no readable reason.
     """
+    doc = _newest_summary(name)
+    if doc is None:
+        return "", 0, ""
+    un = doc.get("unready")
+    stall = ""
+    if doc["reason"] == "stalled":
+        stall = _stall_phrase(doc.get("refused"))
+    elif doc["reason"] == "stuck":
+        # GRPH-1962: the unfinished PRD items and why, the same clause shape.
+        stall = _stall_phrase(doc.get("stuck"))
+    return doc["reason"], len(un) if isinstance(un, list) else 0, stall
+
+
+def _newest_summary(name: str, *, latest: bool = False) -> dict | None:
+    """The newest `until` JSON summary in the drain's stdout log, or None.
+
+    `latest`: None when a later run's event lines follow that summary — the latest run
+    was killed before printing its own (GRPH-2335).
+    """
     path = CONFIG_DIR / "logs" / f"{name}.log"
     window = 65536
     try:
@@ -180,16 +199,60 @@ def last_run(name: str) -> tuple[str, int, str]:
                 if start > 0 and lines:
                     # The first line may begin mid-record; only whole lines are read.
                     lines = lines[1:]
-                found = _reason_in(lines)
+                found = _summary_in(lines, latest=latest)
+                if found is _NO_LATEST:
+                    return None
                 if found is not None:
                     return found
                 if start == 0:
-                    return "", 0, ""
+                    return None
                 # The newest record may be longer than the window (a large `resolutions`):
                 # widen rather than answer with an older run's reason.
                 window *= 4
     except OSError:
-        return "", 0, ""
+        return None
+
+
+#: What status says when it found nothing written by the latest run (GRPH-2318). Older
+#: text is never shown as the cause in its place.
+NO_LATEST_REASON = "no reason recorded by the latest run"
+
+
+def exit_reason(name: str, *, limit: int = 400) -> str:
+    """Why the latest run exited, from that run's own words (GRPH-2318).
+
+    Two sources, and only the one the latest run wrote counts. `until`'s final JSON
+    summary goes to `<name>.log`; a crash before it prints one leaves a traceback in
+    `<name>.err.log`. The err log is appended to forever, so its last line can be weeks
+    older than the exit being explained: it is used only when it was written at or after
+    the stdout log's last write, i.e. during or after the last run. Otherwise the
+    summary's `reason` and `detail` are the answer — unless event lines follow it, which
+    means a later run was killed before printing its own (GRPH-2335). When neither is from the latest run,
+    this says so — `NO_LATEST_REASON` — rather than quoting older text as the cause.
+    """
+    logs = CONFIG_DIR / "logs"
+    out_m = _mtime(logs / f"{name}.log")
+    err_m = _mtime(logs / f"{name}.err.log")
+    if err_m is not None and (out_m is None or err_m >= out_m):
+        said = err_reason(name, limit=limit)
+        if said:
+            return said
+    if out_m is not None:
+        doc = _newest_summary(name, latest=True)
+        if doc is not None:
+            detail = doc.get("detail")
+            said = doc["reason"]
+            if isinstance(detail, str) and detail.strip():
+                said = f"{said}: {detail.strip()}"
+            return said if len(said) <= limit else said[: limit - 1] + "…"
+    return NO_LATEST_REASON
+
+
+def _mtime(path: Path) -> float | None:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
 
 
 def _drain_log(name: str) -> tuple[bool, str]:
@@ -247,7 +310,17 @@ def _stall_phrase(refused: object) -> str:
     return "; ".join(parts)
 
 
-def _reason_in(lines: list[str]) -> tuple[str, int, str] | None:
+#: `_summary_in(latest=True)` met a later run's event before any summary (GRPH-2335).
+_NO_LATEST = {}
+
+
+def _summary_in(lines: list[str], *, latest: bool = False) -> dict | None:
+    """The newest `until` summary in `lines`, or None if they hold none.
+
+    `latest`: only the latest run's own summary counts (GRPH-2335). An `{"event": ...}`
+    line newer than every summary was written by a later run that was killed before it
+    printed one, so the older summary is not its answer: `_NO_LATEST`.
+    """
     for ln in reversed(lines):
         ln = ln.strip()
         if not ln.startswith("{"):
@@ -256,15 +329,12 @@ def _reason_in(lines: list[str]) -> tuple[str, int, str] | None:
             doc = json.loads(ln)
         except ValueError:
             continue
-        if isinstance(doc, dict) and isinstance(doc.get("reason"), str) and doc["reason"]:
-            un = doc.get("unready")
-            stall = ""
-            if doc["reason"] == "stalled":
-                stall = _stall_phrase(doc.get("refused"))
-            elif doc["reason"] == "stuck":
-                # GRPH-1962: the unfinished PRD items and why, the same clause shape.
-                stall = _stall_phrase(doc.get("stuck"))
-            return doc["reason"], len(un) if isinstance(un, list) else 0, stall
+        if not isinstance(doc, dict):
+            continue
+        if isinstance(doc.get("reason"), str) and doc["reason"]:
+            return doc
+        if latest and "event" in doc:
+            return _NO_LATEST
     return None
 
 
@@ -1500,8 +1570,9 @@ class Status:
     last_exit: int | None = None
     #: Windows logout policy, named rather than guessed (GRPH-852). Empty on POSIX.
     logon_policy: str = ""
-    #: Why it died, from the err log's last line, when it is not running and last exited
-    #: non-zero (GRPH-1312). Empty otherwise, and empty when the log is unreadable.
+    #: Why it died, when it is not running and last exited non-zero (GRPH-1312): the
+    #: latest run's summary, or its stderr when that was written during or after the run
+    #: (GRPH-2318); `NO_LATEST_REASON` when neither is from the latest run. Empty otherwise.
     reason: str = ""
     #: The newest `until` run's JSON `reason` from the drain's log (GRPH-1698). None means the
     #: log was not consulted; "" means it was and held no reason.
@@ -1649,7 +1720,7 @@ def status(name: str = DEFAULT_NAME, *, kind: str = "") -> Status:
     return Status(name=name, kind=kind, installed=True, running=alive, unit_path=unit,
                   detail=detail, linger=linger(), path_env=_path_in(unit, kind),
                   last_exit=last_exit, logon_policy=policy,
-                  reason=err_reason(name) if died else "",
+                  reason=exit_reason(name) if died else "",
                   run_reason=run_reason, unready=unready, stall=stall,
                   stalled=stalled, log_state=log_state, not_loaded=not_loaded,
                   notice=last_notice(name), env_path=env_path_for(borrowed or name),

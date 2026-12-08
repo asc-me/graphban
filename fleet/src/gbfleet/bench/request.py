@@ -20,8 +20,8 @@ from typing import Callable
 from .. import observe
 from ..client import NotPermitted, ObservationRefused
 
-#: Tiers whose cells are benchmarked (D3: cheap and frontier alike).
-TIERS = ("cheap", "frontier")
+#: Tiers whose cells are benchmarked (D3: cheap and frontier alike; GRPH-P118: S too).
+TIERS = ("cheap", "frontier", "s")
 HEARTBEAT_SECONDS = 60.0
 LEASE_SECONDS = 300
 #: One task's `bench run` is bounded; a hung child must not hold the line forever.
@@ -31,7 +31,7 @@ STALE_REASON = "no longer in this drain's tier map"
 
 
 def pairs_of(matrix) -> list[tuple[str, str]]:
-    """Distinct (harness, model) cells of the tier map, cheap and frontier, in matrix order."""
+    """Distinct (harness, model) cells of the tier map, cheap, frontier and S, in matrix order."""
     out: list[tuple[str, str]] = []
     for row in getattr(matrix, "rows", ()) or ():
         if row.tier in TIERS and row.model and (row.harness, row.model) not in out:

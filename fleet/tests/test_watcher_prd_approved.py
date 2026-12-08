@@ -5,6 +5,7 @@ import os
 
 import pytest
 import subprocess
+import sys
 
 from gbfleet import watcher
 
@@ -74,6 +75,54 @@ def test_spawn_drain_records_a_live_pid(tmp_path, monkeypatch):
     assert seen["cmd"][1:] == ["until", "--repo", "/r", "--prd", "GRPH-P1",
                                "--wave", "watch-prd-approved-GRPH-P1"]
     assert watcher.drain_running(tmp_path, "GRPH-P1")
+
+
+def test_a_spawned_drain_does_not_inherit_the_watchers_service_name(tmp_path, monkeypatch):
+    """GRPH-2336: a drain started by a watcher running as a `gbfleet service` must not read the
+    watcher's service name as its own, or quieting its PRD would boot the watcher out."""
+    # The stub is a Python script run through this interpreter, not a `#!/bin/sh` file: Windows
+    # cannot exec a shebang script. The real `spawn_drain` still builds the command and the env;
+    # only the executable at cmd[0] is swapped for the interpreter running the stub.
+    stub = tmp_path / "gbfleet-stub.py"
+    dump = tmp_path / "env.txt"
+    stub.write_text(
+        "import os, sys\n"
+        "open(sys.argv[1], 'w').write('\\n'.join(os.environ))\n")
+    monkeypatch.setattr(watcher.sys, "argv", [str(stub)])
+    real_popen = watcher.Popen
+    commands = []
+
+    def popen(cmd, **kw):
+        commands.append(cmd)
+        return real_popen([sys.executable, cmd[0], str(dump)], **kw)
+
+    monkeypatch.setattr(watcher, "Popen", popen)
+    monkeypatch.setenv("GBFLEET_SERVICE_NAME", "gbfleet-watch-prd")
+    monkeypatch.setenv("GBFLEET_SERVICE_EVERY", "300")
+    monkeypatch.setenv("GBFLEET_KEPT", "yes")
+    proc = watcher.spawn_drain(["--on", "prd-approved", "--repo", "/r"], tmp_path / "d", "P")
+    assert proc.wait(timeout=10) == 0
+    assert commands[0][0] == str(stub) and commands[0][1] == "until"
+    names = set(dump.read_text().splitlines())
+    assert "GBFLEET_SERVICE_NAME" not in names
+    assert "GBFLEET_SERVICE_EVERY" not in names
+    assert "GBFLEET_KEPT" in names
+
+
+def test_every_watcher_child_runs_without_the_service_env(tmp_path, monkeypatch):
+    """The answer, unstick and reviewer children go through the same environment."""
+    envs = []
+
+    class P:
+        pid = os.getpid()
+
+    monkeypatch.setenv("GBFLEET_SERVICE_NAME", "gbfleet-watch")
+    monkeypatch.setattr(watcher, "Popen", lambda cmd, **kw: envs.append(kw["env"]) or P())
+    watcher.spawn_answer([], tmp_path, "W-1", ["claude"])
+    watcher.spawn_unstick([], tmp_path, "drain", "reason", "CODE", command=["claude"])
+    watcher.spawn_reviewer([], tmp_path, "GRPH-1", "CODE")
+    assert len(envs) == 3
+    assert all("GBFLEET_SERVICE_NAME" not in env for env in envs)
 
 
 # ---- one `until` per clone (lock.py holds the repository) --------------------------------------

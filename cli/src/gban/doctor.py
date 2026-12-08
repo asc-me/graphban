@@ -480,8 +480,13 @@ def harness_entries(repo: Path) -> list[dict]:
               (repo / ".mcp.json", lambda b: b.get("mcpServers") or {})]
     grok = [(setup.grok_home(), lambda b: b.get("mcp_servers") or {}),
             (repo / ".grok" / "config.toml", lambda b: b.get("mcp_servers") or {})]
+    # GRPH-2323: only when Codex is installed — setup writes it under the same condition, so
+    # a FAIL here is always one `gban setup` can clear.
+    codex = ([(setup.codex_home(), lambda b: b.get("mcp_servers") or {})]
+             if setup.codex_installed() else [])
     out: list[dict] = []
-    for harness, files, toml in (("claude", claude, False), ("grok", grok, True)):
+    for harness, files, toml in (("claude", claude, False), ("grok", grok, True),
+                                 ("codex", codex, True)):
         present = [(p, pick) for p, pick in files if p.exists()]
         if not present:
             continue
@@ -519,6 +524,7 @@ def repo_projects(repo: Path) -> list[str]:
         (read(repo / ".grok" / "config.toml", True).get("mcp_servers") or {})
         .get(setup.FLEET_SERVER),
         (read(setup.grok_home(), True).get("mcp_servers") or {}).get(setup.FLEET_SERVER),
+        (read(setup.codex_home(), True).get("mcp_servers") or {}).get(setup.FLEET_SERVER),
     ]
     out: list[str] = []
     for spec in found:

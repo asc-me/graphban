@@ -40,6 +40,7 @@ from . import waits as wait_mod
 from . import watchdog as watchdog_mod
 from .client import ALLOWED_TOOLS, Graphban, NotPermitted, OBSERVATION_PROBE, ObservationRefused, ServerUnreachable, ToolFailed
 from .lock import hold
+from .state import repo_key, repo_root, state_root
 from .seat import Seat
 from .tiers import TierTable
 from . import matrix as matrix_mod
@@ -307,6 +308,20 @@ class Report:
         return payload
 
 
+def verified_merges_path(repo: Path | str, state: Path | str | None = None) -> Path:
+    """Where GRPH-1645's merge receipts persist between `until` processes.
+
+    GRPH-2320: the CLI and the service never pass `state`, and this used to answer None
+    for that case — so the receipts lived in memory only, and a line drain restarted every
+    poll interval re-emitted `already merged and recorded` for every long-merged item on
+    every cycle. With no `state` the file lives in the default state root beside the lock
+    and the children roster, keyed per repository like them.
+    """
+    if state:
+        return Path(state) / "verified-merges.json"
+    return state_root() / f"{repo_key(repo_root(repo))}.verified-merges.json"
+
+
 def run(
     repo: Path,
     launch_factory: LaunchFactory,
@@ -517,9 +532,7 @@ def run(
                 merge=merge,
                 wave_base=chosen_base,
                 acknowledge_reach=acknowledge_reach,
-                verified_merges=(
-                    Path(state) / "verified-merges.json" if state is not None else None
-                ),
+                verified_merges=verified_merges_path(repo, state),
                 on_notice=on_notice,
               )
             except ToolFailed as exc:
@@ -1156,6 +1169,8 @@ def _loop(
     # Not `delegated`: marking them delegated hides them until the process
     # restarts, and the restart is what the open row then refuses.
     cooled: set[str] = set()
+    # GRPH-P118: an `s` delegation on a machine with no S cell runs as frontier, said once.
+    s_fallback_said = False
     fail_rounds = 0
     # GRPH-1315: which child each delegated item was handed to. `delegated` stops THIS loop
     # offering an item while a child has it; once that child exits the server's state is the
@@ -1719,6 +1734,12 @@ def _loop(
                 # The server accepted this item. Its pin, if any, is over.
                 prefix = f"{seed}: "
                 wave.pin_waits = [w for w in wave.pin_waits if not w.startswith(prefix)]
+                # GRPH-P118. The delegation records `s` as asked; the child runs at the tier
+                # this machine can staff. No S cell: frontier, and the drain says so once.
+                want, s_notice = matrix_mod.launch_tier(want, tiers, matrix)
+                if s_notice and not s_fallback_said:
+                    s_fallback_said = True
+                    observe.emit("s_tier_fallback", item=seed, detail=s_notice)
             if (seed is None and (cooled or flags.get("refused"))
                     and not flags.get("pinned_until")
                     and any(not review_held(r) for r in rows)

@@ -2422,7 +2422,7 @@ _FLEET_ONLY_ARGS = {
     # headroom (test_tool_tiers), and the tier a bounce names is only read by the fleet's
     # brief and `gbfleet until`. The dispatcher accepts it whether or not it was advertised.
     "bounce": {"needs_tier": {
-        "type": "string", "enum": ["cheap", "frontier"],
+        "type": "string", "enum": list(delegation_svc.TIERS),
         "description": "The author's tier cannot do this: no pin; re-seated at this tier.",
     }},
     # GRPH-1645. Fleet-only for the reason every entry here is: the ceiling is measured

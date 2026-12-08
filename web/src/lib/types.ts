@@ -1485,6 +1485,8 @@ export interface SyncStatus {
   last_floors?: { cleared?: boolean; reason?: string; orgs?: number; n_band?: string } | null;
   last_redacted_models?: number | null;
   last_snapshot_at?: string | null;
+  /** GRPH-2304: the tier-routing savings rows the last contribution sent, as sent. */
+  last_savings_rows?: SavingsContributionRow[] | null;
   projects: SyncProjectState[];
   /** GRPH-1517 deployment link — never the token or the key. */
   linked_email?: string;
@@ -4472,4 +4474,22 @@ export interface RunDetail {
   children: RunChild[];
   left_behind: { checks: LeftBehindCheck[]; nothing_left_behind: boolean };
   call_detail_retention_days: number;
+}
+
+/** One weekly tier-routing savings row a box contributes (GRPH-2304). Raw sums per group. */
+export interface SavingsContributionRow {
+  week: string;
+  scorer_hash: string;
+  cheap_model: string;
+  cheap_binary_version: string;
+  frontier_model: string;
+  frontier_binary_version: string;
+  routed_n: number;
+  routed_signed_off: number;
+  routed_wall_seconds: number;
+  routed_tokens: number;
+  holdout_n: number;
+  holdout_signed_off: number;
+  holdout_wall_seconds: number;
+  holdout_tokens: number;
 }

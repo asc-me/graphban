@@ -7356,8 +7356,15 @@ def claim_subheading_clauses(
         if clause_sections(route, group, titles, section_texts, universe):
             assigned.add(i)
     per_heading: dict[tuple[str, str], list[str]] = {}
-    groups_of = {title: section_groups(section_texts.get(title, "")) for title in titles}
+    # GRPH-2329. Pieces of every section a clause could belong to, the ones on offer
+    # first. A clause grouped under a piece of a section an earlier call filed is that
+    # call's: on P119's rerun, Home's piece clauses came back unassigned although the
+    # items filed for Home's pieces carry them.
+    elsewhere = [t for t in (universe or []) if t not in titles]
+    groups_of = {title: section_groups(section_texts.get(title, ""))
+                 for title in [*titles, *elsewhere]}
     combined: dict[str, list[str]] = {title: list(clauses) for title, clauses in section_level.items()}
+    owned_elsewhere: set[int] = set()
     for i, (clause, _route, group) in enumerate(indexed):
         if i in assigned or not group:
             continue
@@ -7369,14 +7376,18 @@ def claim_subheading_clauses(
             hit = next((heading for heading in real if _section_key(heading) == gkey), None)
             if hit is None:
                 continue
-            per_heading.setdefault((title, hit), []).append(clause)
-            combined.setdefault(title, []).append(clause)
-            assigned.add(i)
+            if title in titles:
+                per_heading.setdefault((title, hit), []).append(clause)
+                combined.setdefault(title, []).append(clause)
+                assigned.add(i)
+            else:
+                owned_elsewhere.add(i)
             break
     unassigned: list[str] = []
     unfiled: list[dict] = []
     for i, (clause, route, group) in enumerate(indexed):
-        if i in assigned or lead_owned_elsewhere(route, group, titles, section_texts, universe):
+        if (i in assigned or i in owned_elsewhere
+                or lead_owned_elsewhere(route, group, titles, section_texts, universe)):
             continue
         sections = unfiled_owners(route, group, titles, section_texts, universe)
         if sections:
@@ -7548,8 +7559,9 @@ def _piece_blocker(prd_key: str, no_clause: bool, no_touchpoints: bool, gate_blo
 def _accepted_headings(splits: dict | None, section: str, headings: list[str]) -> list[str]:
     """Headings the caller accepted for `section`, in suggestion order.
 
-    An empty list means "file the section as one item". A name that was not
-    suggested does not invent a piece.
+    An empty list means the caller named none of them; `decompose` then files every
+    offered piece (GRPH-2329), never the oversized section as one item. A name that was
+    not suggested does not invent a piece.
     """
     if not isinstance(splits, dict):
         return []
@@ -8542,6 +8554,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     is refused in ``split_refused`` and is not reported ``oversized`` with empty
     ``sub_items``. ``splits={section: [headings]}`` with
     create=True files those pieces instead of the one item: blocked, linked, then backlog.
+    A section offered as pieces that ``splits`` does not name files every offered piece
+    the same way; an oversized section is never filed as one unblocked item (GRPH-2329).
     A piece of a split gets only the ``touchpoints`` its own text names, not the section's
     whole list; a key of ``"<section> — <piece heading>"`` gives one piece a list of its
     own, and that list wins. ``unassigned_touchpoints`` names the section's given paths no
@@ -9063,9 +9077,13 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             pieces = [s for s in pr["sub_items"] if not s.get("remainder")]
             accepted = _accepted_headings(
                 splits, pr["section"], [s["heading"] for s in pieces])
-            if not accepted and pr["section"] in resplit:
+            if not accepted and pieces:
                 # GRPH-2305. The refusal asked for exactly this split: filing the section
                 # whole would trade the blocked item for one oversized one.
+                # GRPH-2329. The same holds for any section the dry run offered pieces
+                # for: `splits` that does not name it is not a request to file it whole.
+                # Filed whole it was one unblocked oversized item, which neither the
+                # drain nor the resplit path could tell apart from a right-sized one.
                 accepted = [s["heading"] for s in pieces]
             if accepted:
                 chosen = [s for s in pieces if s["heading"] in accepted]
