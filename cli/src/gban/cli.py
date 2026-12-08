@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from gban import codemap, codemap_service, config, doctor as doctor_mod, harness as harness_mod, machine as machine_mod, playbooks, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
+from gban import clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, harness as harness_mod, machine as machine_mod, playbooks, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
 from gban.client import (EXIT_NO_SESSION, EXIT_NO_SUPERVISOR, EXIT_REFUSED, EXIT_UNREACHABLE,
                        Client, NoSession,
                        Refused, Unreachable, authenticated, login, pair_poll,
@@ -229,6 +229,22 @@ def _parser() -> argparse.ArgumentParser:
                           help="print the plan (component, scanner, installed?) and record nothing")
     scan_cmd.add_argument("--timeout", type=int, default=scan_mod.DEFAULT_TIMEOUT,
                           help="seconds per scanner (default 600)")
+
+    clean_cmd = sub.add_parser(
+        "clean", help="prune local branches and worktrees whose work is already on the remote",
+        description=("A dry run by default: lists each branch and worktree that is safe to "
+                     "remove, with the reason, every kept one with its reason, and the totals. "
+                     "--apply first writes a backup of every branch it will delete (name and "
+                     "commit), then removes them. Local-only branches are listed, never deleted; "
+                     "remote branches are never touched."))
+    clean_cmd.add_argument("--apply", action="store_true",
+                           help="remove the candidates (after writing the backup)")
+    clean_cmd.add_argument("--repo", default=None,
+                           help="repository to clean (default: the git checkout of the current directory)")
+    clean_cmd.add_argument("--base", default=None,
+                           help="remote base branch (default: origin/HEAD, else origin/main)")
+    clean_cmd.add_argument("--backup-dir", default=None,
+                           help="where --apply writes the backup (default: <git dir>/gban-clean)")
 
     fleet = sub.add_parser(
         "fleet", help="hand off to gbfleet (the supervisor)",
@@ -1237,6 +1253,23 @@ def cmd_server(args) -> int:
     return res.code
 
 
+def cmd_clean(args) -> int:
+    """Prune merged local branches and finished worktrees (PRD GRPH-P120)."""
+    start = Path(args.repo).expanduser() if args.repo else Path.cwd()
+    try:
+        roots = clean_mod.configured_roots(config.settings())
+        data = clean_mod.run(start, apply=args.apply, base_ref=args.base, extra_roots=roots,
+                             backup_dir=Path(args.backup_dir).expanduser() if args.backup_dir else None)
+    except (clean_mod.CleanError, clean_worktrees.InvalidScratchpadRoot) as exc:
+        print(f"{PROG} clean: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    if args.as_json:
+        print(json.dumps(data, indent=2))
+    else:
+        print("\n".join(clean_mod.render(data)))
+    return 0
+
+
 def cmd_update(args) -> int:
     return 0  # the poll itself runs in main(), forced for this verb
 
@@ -1244,7 +1277,7 @@ def cmd_update(args) -> int:
 COMMANDS = {"update": cmd_update, "login": cmd_login, "logout": cmd_logout, "whoami": cmd_whoami,
             "doctor": cmd_doctor, "setup": cmd_setup, "fleet": cmd_fleet, "seats": cmd_seats,
             "agents": cmd_agents, "keys": cmd_keys, "swamp": cmd_swamp, "stack": cmd_stack, "code": cmd_code, "scan": cmd_scan,
-            "rules": cmd_rules, "harness": cmd_harness, "server": cmd_server}
+            "clean": cmd_clean, "rules": cmd_rules, "harness": cmd_harness, "server": cmd_server}
 
 
 def _poll(args) -> None:
@@ -1252,6 +1285,8 @@ def _poll(args) -> None:
     if args.command in ("logout", "harness", "server"):
         # `harness serve` runs under a service: it must not rewrite agent files on a start.
         return
+    if args.command == "clean" and not args.apply:
+        return  # a dry run changes nothing, agent files included
     if getattr(args, "dry_run", False):
         # A dry run writes nothing (GRPH-2164): not the record, and not the agent files either.
         return
