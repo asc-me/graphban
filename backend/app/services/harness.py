@@ -1392,6 +1392,126 @@ def _savings_scorer(head: str, firsts: list, by_item: dict[str, list]) -> dict:
     }
 
 
+# ---- cross-install savings contribution (GRPH-2304, GRPH-P117) --------------------------------
+
+#: The weekly savings rollup's field set: the week, the scorer as a hash of its name, the
+#: cheap/frontier model pair, and per group (routed = `decider`, holdout) the raw sums. Never
+#: a computed saving, an item, a path, a project or the scorer's name.
+SAVINGS_CONTRIBUTION_KEYS = frozenset({
+    "week", "scorer_hash",
+    "cheap_model", "cheap_binary_version", "frontier_model", "frontier_binary_version",
+    "routed_n", "routed_signed_off", "routed_wall_seconds", "routed_tokens",
+    "holdout_n", "holdout_signed_off", "holdout_wall_seconds", "holdout_tokens",
+})
+#: What identifies one savings row: the week, the scorer and the model pair. A box's rows
+#: are unique on it, and the hosted accept refuses a body that repeats one.
+SAVINGS_ROW_KEY = ("week", "scorer_hash", "cheap_model", "cheap_binary_version",
+                   "frontier_model", "frontier_binary_version")
+_SAVINGS_PREFIX = {"decider": "routed", "holdout": "holdout"}
+_TIERS = ("cheap", "frontier")
+
+
+def scorer_hash(name: str) -> str:
+    """sha256 of the scorer name. The name pins the coefficients (docs/tier-scorer.md), so a
+    refit is a new hash; the holdout share is not part of the scorer and does not move it."""
+    import hashlib
+
+    return hashlib.sha256(name.encode()).hexdigest()
+
+
+def _model_key(row: AttemptTelemetry) -> tuple[str, str]:
+    """The `adapter:model` string and binary version a tier ran on, as the tier map keys a
+    cell (docs/tier-scorer.md); the vendor stands in when no adapter was recorded."""
+    adapter = row.adapter_launched or row.vendor or ""
+    return f"{adapter}:{row.model or ''}", row.binary_version or ""
+
+
+def savings_contribution_rows(db: Session, *, project_ids: list[str] | None = None,
+                              window_days: int | None = None) -> list[dict]:
+    """The weekly savings rollup a box contributes (GRPH-2304), `SAVINGS_CONTRIBUTION_KEYS`
+    only. Every project on the box unless `project_ids` narrows it.
+
+    One row per week (of the routed attempt's finish), scorer head and cheap/frontier model
+    pair. The pair is the `adapter:model` string plus binary version each tier ran on, and a
+    change to either starts a new row (PRD-41 D13's rule for capability cells): attempts are
+    walked in finish order and the first one whose tier ran on a different model than the
+    current row's opens the next row, carrying the other tier's model over. So a cheap model
+    swapped mid-week splits that week in two.
+
+    Per group the sums are the on-box figures' inputs: `n` first attempts, `signed_off` items
+    that reached sign-off on any attempt, and wall seconds and tokens summed over every
+    attempt on those items (bounces included, PRD-41 D16; an unreported figure adds 0).
+    Attempts recorded before scorer heads were kept (`tier_head` null) carry no scorer and
+    are not contributed.
+    """
+    window = WINDOW_DAYS if window_days is None else window_days
+    since = _now() - timedelta(days=window)
+    query = select(AttemptTelemetry).where(
+        AttemptTelemetry.tier_source.in_(SAVINGS_GROUPS),
+        AttemptTelemetry.tier_head.is_not(None),
+        AttemptTelemetry.derived_at.is_not(None))
+    if project_ids is not None:
+        if not project_ids:
+            return []
+        query = query.where(AttemptTelemetry.project_id.in_(project_ids))
+    firsts = [r for r in db.scalars(query).all()
+              if r.tier_head and _aware(r.derived_at) >= since
+              and (r.tier_requested or r.tier_declared) in _TIERS]
+    item_ids = {r.item_id for r in firsts if r.item_id}
+    by_item: dict[str, list] = {}
+    if item_ids:
+        for r in db.scalars(select(AttemptTelemetry).where(
+                AttemptTelemetry.item_id.in_(item_ids),
+                AttemptTelemetry.derived_at.is_not(None))).all():
+            by_item.setdefault(r.item_id, []).append(r)
+
+    firsts.sort(key=lambda r: (_aware(r.derived_at), r.id))
+    current: dict[tuple, dict] = {}  # (week, head) -> the open row's tier -> model key
+    rows: list[dict] = []
+    open_row: dict[tuple, dict] = {}
+    for r in firsts:
+        week, head = week_of(r.derived_at), r.tier_head
+        tier = r.tier_requested if r.tier_requested in _TIERS else r.tier_declared
+        model = _model_key(r)
+        pair = current.setdefault((week, head), {})
+        row = open_row.get((week, head))
+        if row is None or (pair.get(tier) is not None and pair[tier] != model):
+            row = {"week": week, "scorer_hash": scorer_hash(head),
+                   **{f"{p}_{k}": 0 for p in _SAVINGS_PREFIX.values()
+                      for k in ("n", "signed_off", "wall_seconds", "tokens")}}
+            rows.append(row)
+            open_row[(week, head)] = row
+        pair[tier] = model
+        attempts = by_item.get(r.item_id) or [r]
+        prefix = _SAVINGS_PREFIX[r.tier_source]
+        row[f"{prefix}_n"] += 1
+        if any(a.outcome == "signed_off" for a in attempts):
+            row[f"{prefix}_signed_off"] += 1
+        row[f"{prefix}_wall_seconds"] += sum(int(a.wall_seconds or 0) for a in attempts)
+        row[f"{prefix}_tokens"] += sum(int(a.tokens_in or 0) + int(a.tokens_out or 0)
+                                       for a in attempts)
+        # The row's pair is whatever it ran on; a tier not yet seen in it stays "" until one
+        # of its attempts lands, and is then filled in rather than opening a new row.
+        row["_pair"] = dict(pair)
+    # A walk that returns to an earlier pair (A, B, A) opens a row whose key repeats an
+    # earlier one; fold it back in, so the rows are unique on SAVINGS_ROW_KEY as the hosted
+    # accept requires.
+    folded: dict[tuple, dict] = {}
+    for row in rows:
+        pair = row.pop("_pair")
+        cheap = pair.get("cheap") or ("", "")
+        frontier = pair.get("frontier") or ("", "")
+        row.update(cheap_model=cheap[0], cheap_binary_version=cheap[1],
+                   frontier_model=frontier[0], frontier_binary_version=frontier[1])
+        key = tuple(row[k] for k in SAVINGS_ROW_KEY)
+        if key in folded:
+            for k in SAVINGS_CONTRIBUTION_KEYS - set(SAVINGS_ROW_KEY):
+                folded[key][k] += row[k]
+        else:
+            folded[key] = row
+    return list(folded.values())
+
+
 def _coverage(db: Session, project_ids: list[str], cutoff: str) -> dict:
     """Attempts that derived to ≥1 leaf over attempts. The number the page shows so a
     rotting heuristic is a fact, not a silent reclassification (criterion 2)."""
@@ -2253,7 +2373,8 @@ def _record_sighting(db: Session, instance_id: str, vendor: str, model: str,
 
 def accept_contributions(db: Session, instance_id: str, rows: list[dict], *,
                          snapshot_version_seen: str = "",
-                         opted_out: bool = False) -> dict:
+                         opted_out: bool = False,
+                         savings_rows: list[dict] | None = None) -> dict:
     """Hosted accept of a self-hosted instance's rollups (D11, criterion 12, 29).
 
     The payload is the D11 key set and nothing else. A model string seen from fewer
@@ -2262,10 +2383,21 @@ def accept_contributions(db: Session, instance_id: str, rows: list[dict], *,
     """
     from app.models import PlatformContribution, PlatformContributionCell
 
-    if opted_out or not rows:
+    savings_rows = list(savings_rows or [])
+    # Validated before anything is replaced: a refused body leaves the last accept standing.
+    for raw in savings_rows:
+        if not isinstance(raw, dict) or set(raw) != SAVINGS_CONTRIBUTION_KEYS:
+            raise AttemptRefused(
+                "savings rows must be exactly the savings rollup field set", status=422)
+    keys = [tuple(str(raw[k] or "") for k in SAVINGS_ROW_KEY) for raw in savings_rows]
+    if len(set(keys)) != len(keys):
+        raise AttemptRefused(
+            "savings rows must be unique on week, scorer and model pair", status=422)
+    if opted_out or (not rows and not savings_rows):
         for old in db.scalars(select(PlatformContributionCell).where(
                 PlatformContributionCell.instance_id == instance_id)).all():
             db.delete(old)
+        _replace_savings_cells(db, instance_id, [])
         db.add(PlatformContribution(
             id=f"pc_{uuid.uuid4().hex[:12]}", instance_id=instance_id,
             received_at=_now(), row_count=0, snapshot_version_seen=snapshot_version_seen,
@@ -2310,6 +2442,7 @@ def accept_contributions(db: Session, instance_id: str, rows: list[dict], *,
             probe=int(raw.get("probe") or 0), received_at=now))
         stored += 1
     db.flush()
+    _replace_savings_cells(db, instance_id, savings_rows)
     written = platform_roll(db)
     snap = publish_snapshot(db)
     floors = snapshot_floors(db)
@@ -2320,7 +2453,133 @@ def accept_contributions(db: Session, instance_id: str, rows: list[dict], *,
     db.flush()
     return {"accepted": stored, "redacted_models": redacted, "opted_out": False,
             "platform_cells": written, "snapshot_at": snap.get("snapshot_at"),
-            "floors": floors}
+            "floors": floors, "savings_accepted": len(savings_rows)}
+
+
+def _replace_savings_cells(db: Session, instance_id: str, rows: list[dict]) -> None:
+    """A box's savings rows, replaced whole by each accept (none on an opt-out)."""
+    from app.models import PlatformSavingsCell
+
+    for old in db.scalars(select(PlatformSavingsCell).where(
+            PlatformSavingsCell.instance_id == instance_id)).all():
+        db.delete(old)
+    db.flush()
+    now = _now()
+    for raw in rows:
+        db.merge(PlatformSavingsCell(
+            instance_id=instance_id, received_at=now,
+            **{k: (str(raw[k] or "") if k in _SAVINGS_TEXT_KEYS else max(int(raw[k] or 0), 0))
+               for k in SAVINGS_CONTRIBUTION_KEYS}))
+    db.flush()
+
+
+_SAVINGS_TEXT_KEYS = frozenset({"week", "scorer_hash", "cheap_model", "cheap_binary_version",
+                                "frontier_model", "frontier_binary_version"})
+
+
+def savings_aggregate(db: Session) -> dict:
+    """The published cross-install savings figure (GRPH-2304), or why there is none.
+
+    Contributors are each opted-in self-hosted box (one independent contributor per box,
+    like the capability rollups) and, on the hosted service, each opted-in org. There is no
+    cross-box dedup: two boxes run by one company are two contributors, and the payload says
+    so. PRD-38 D13's floors are evaluated per week: a week enters the figure only with at
+    least three contributors that have `n >= PLATFORM_MIN_ORG_N` of their own that week,
+    week `n >= PLATFORM_MIN_N`, and no contributor above `PLATFORM_MAX_ORG_SHARE` of it
+    (exactly 60% passes). The figure pools the weeks that pass; the rest are withheld and
+    counted. `n` is first attempts, both groups together, and leaves as a band.
+    """
+    from app.models import Organization, PlatformSavingsCell, Project
+
+    per: dict[str, list[dict]] = {}
+    for cell in db.scalars(select(PlatformSavingsCell)).all():
+        per.setdefault(f"instance:{cell.instance_id}", []).append(
+            {k: getattr(cell, k) for k in SAVINGS_CONTRIBUTION_KEYS})
+    for org in db.scalars(select(Organization).where(
+            Organization.telemetry_share.is_(True))).all():
+        projects = [p.id for p in db.scalars(select(Project).where(
+            Project.org_id == org.id)).all()]
+        rows = savings_contribution_rows(db, project_ids=projects)
+        if rows:
+            per.setdefault(f"org:{org.id}", []).extend(rows)
+
+    def _n(rows: list[dict]) -> int:
+        return sum(int(r["routed_n"]) + int(r["holdout_n"]) for r in rows)
+
+    floors = {"min_contributors": PLATFORM_MIN_ORGS, "min_n": PLATFORM_MIN_N,
+              "max_contributor_share": PLATFORM_MAX_ORG_SHARE,
+              "min_contributor_n": PLATFORM_MIN_ORG_N, "per": "week"}
+    dedup = ("each contributing box is one contributor; no cross-box dedup is attempted, "
+             "so two boxes run by one organisation count twice")
+
+    # The floors are evaluated per week (GRPH-2304): a contributor counts toward the three
+    # only with n >= PLATFORM_MIN_ORG_N of its own THAT week, and one with no attempts that
+    # week does not count. Only weeks that clear all three floors enter the figure.
+    by_week: dict[str, dict[str, list[dict]]] = {}
+    for c, crow in per.items():
+        for r in crow:
+            by_week.setdefault(str(r["week"]), {}).setdefault(c, []).append(r)
+    passing: dict[str, dict[str, list[dict]]] = {}
+    reasons: list[str] = []
+    for week, contribs in sorted(by_week.items()):
+        per_n = {c: _n(rs) for c, rs in contribs.items()}
+        wn = sum(per_n.values())
+        counting_w = [c for c, v in per_n.items() if v >= PLATFORM_MIN_ORG_N]
+        top = max(per_n.values(), default=0)
+        if len(counting_w) < PLATFORM_MIN_ORGS:
+            reasons.append("fewer than three contributors with enough attempts of their own")
+        elif wn < PLATFORM_MIN_N:
+            reasons.append(f"fewer than {PLATFORM_MIN_N} attempts behind it")
+        elif wn and top / wn > PLATFORM_MAX_ORG_SHARE:
+            reasons.append("one contributor holds most of the attempts, so a figure would "
+                           "be about them")
+        else:
+            passing[week] = contribs
+    if not passing:
+        reason = (reasons[-1] if reasons else
+                  "fewer than three contributors with enough attempts of their own")
+        return {"figure": None, "reason": f"no week clears the floors: {reason}",
+                "floors": floors, "dedup": dedup}
+    counting = sorted({c for contribs in passing.values() for c, rs in contribs.items()
+                       if _n(rs) >= PLATFORM_MIN_ORG_N})
+    n = sum(_n(rs) for contribs in passing.values() for rs in contribs.values())
+    rows = [r for contribs in passing.values() for rs in contribs.values() for r in rs]
+    groups = {}
+    for prefix in _SAVINGS_PREFIX.values():
+        gn = sum(int(r[f"{prefix}_n"]) for r in rows)
+        signed = sum(int(r[f"{prefix}_signed_off"]) for r in rows)
+        wall = sum(int(r[f"{prefix}_wall_seconds"]) for r in rows)
+        tokens = sum(int(r[f"{prefix}_tokens"]) for r in rows)
+        groups[prefix] = {
+            "n": _band_n(gn),
+            "sign_off_rate": round(signed / gn, 2) if gn else None,
+            "wall_seconds_per_sign_off": round(wall / signed, 1) if signed else None,
+            "tokens_per_sign_off": round(tokens / signed, 1) if signed else None,
+        }
+
+    def _diff(key: str):
+        a, b = groups["holdout"][key], groups["routed"][key]
+        return None if a is None or b is None else round(a - b, 1)
+
+    weeks = sorted(passing)
+    return {
+        "figure": {
+            "contributors": len(counting),
+            "n": _band_n(n),
+            "weeks": [weeks[0], weeks[-1]] if weeks else [],
+            "weeks_published": len(weeks),
+            "weeks_withheld": len(by_week) - len(weeks),
+            "scorers": len({r["scorer_hash"] for r in rows}),
+            "routed": groups["routed"],
+            "holdout": groups["holdout"],
+            # Holdout minus routed: positive is what routing saved per signed-off item.
+            "saved_per_sign_off": {"wall_seconds": _diff("wall_seconds_per_sign_off"),
+                                   "tokens": _diff("tokens_per_sign_off")},
+        },
+        "reason": "",
+        "floors": floors,
+        "dedup": dedup,
+    }
 
 
 def snapshot_floors(db: Session) -> dict:
@@ -2370,11 +2629,13 @@ def publish_snapshot(db: Session) -> dict:
     if existing is None:
         existing = CapabilitySnapshot(snapshot_at=stamp)
         db.add(existing)
-    existing.payload = {"snapshot_at": stamp, "cells": cells}
+    savings_out = savings_aggregate(db)
+    existing.payload = {"snapshot_at": stamp, "cells": cells, "savings": savings_out}
     existing.cell_count = len(cells)
     existing.published_at = _now()
     db.flush()
-    return {"snapshot_at": stamp, "cells": cells, "cell_count": len(cells)}
+    return {"snapshot_at": stamp, "cells": cells, "cell_count": len(cells),
+            "savings": savings_out}
 
 
 def latest_snapshot_at(db: Session) -> str | None:
@@ -2400,7 +2661,8 @@ def served_snapshot(db: Session) -> dict:
     payload = snap.payload if isinstance(snap.payload, dict) else {}
     return {"snapshot_at": snap.snapshot_at,
             "cells": list(payload.get("cells") or []),
-            "cell_count": snap.cell_count}
+            "cell_count": snap.cell_count,
+            "savings": payload.get("savings") or savings_aggregate(db)}
 
 
 def replace_priors(db: Session, snapshot: dict) -> int:
@@ -2447,7 +2709,10 @@ def post_contributions(db: Session, *, opted_out: bool = False) -> dict:
         return {"posted": False, "reason": "no sync credential"}
     url, key = creds
     rows = [] if opted_out or not share else contribution_rows_for_instance(db)
-    body = {"rows": rows, "opted_out": bool(opted_out or not share),
+    # GRPH-2304: the weekly savings rollup rides the same opt-in; nothing when it is off.
+    savings_rows = [] if opted_out or not share else savings_contribution_rows(db)
+    body = {"rows": rows, "savings": savings_rows,
+            "opted_out": bool(opted_out or not share),
             "snapshot_version_seen": latest_snapshot_at(db) or ""}
     try:
         resp = httpx.post(
@@ -2466,6 +2731,7 @@ def post_contributions(db: Session, *, opted_out: bool = False) -> dict:
     link.last_floors = payload.get("floors")
     link.last_redacted_models = payload.get("redacted_models")
     link.last_snapshot_at = payload.get("snapshot_at")
+    link.last_savings_rows = savings_rows
     db.flush()
     return {"posted": True, **payload}
 
@@ -2510,6 +2776,7 @@ def instance_share(db: Session) -> dict:
         "last_floors": (link.last_floors if link is not None else None),
         "last_redacted_models": (link.last_redacted_models if link is not None else None),
         "last_snapshot_at": (link.last_snapshot_at if link is not None else None),
+        "last_savings_rows": (link.last_savings_rows if link is not None else None),
     }
 
 

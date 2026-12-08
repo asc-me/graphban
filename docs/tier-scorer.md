@@ -72,3 +72,35 @@ The same action over the API is
 
 Replacing a scorer means fitting a new one and pointing the role at its new name; the gate
 re-opens whenever `head` and `calibrated_head` differ.
+
+## 4. What leaves the box (cross-install contribution)
+
+When the operator has turned on capability contribution (Settings → Sync, the same
+`telemetry_share` toggle as the capability rollups — there is no second toggle), the nightly
+contribution also carries a **weekly savings rollup** (GRPH-2304). With the toggle off nothing
+is sent.
+
+Each row is one week, one scorer and one cheap/frontier model pair, and carries exactly:
+
+- `week` (ISO week of the routed attempt's finish);
+- `scorer_hash`, the sha256 of the scorer name. The name pins the coefficients, so a refit is
+  a new hash; the holdout share is not part of the scorer and does not change it. Attempts
+  recorded before scorer heads were kept carry no scorer and are not sent;
+- `cheap_model`, `cheap_binary_version`, `frontier_model`, `frontier_binary_version`: the
+  `adapter:model` string and binary version each tier ran on. A change to either starts a new
+  row, so a cheap model swapped mid-week splits that week in two;
+- per group, routed (`routed_*`, `tier_source = decider`) and holdout (`holdout_*`): `n` first
+  attempts, `signed_off` items, and `wall_seconds` and `tokens` summed over every attempt on
+  those items. Raw sums only; an unreported figure adds 0.
+
+No item, path, project or scorer name leaves. The sync page lists the rows the last post sent.
+
+The hosted platform pools the rows across contributors and serves one savings figure in
+`GET /api/platform/snapshot` under `savings`. Each box is one independent contributor, and no
+cross-box dedup is attempted (the figure says so). PRD-38 D13's floors are checked per week:
+a week enters the figure only with at least three contributors that have n ≥ 5 of their own
+that week (a contributor with no attempts that week does not count), week n ≥ 20, and no
+contributor above 60% of it (exactly 60% passes). The figure pools the weeks that pass and
+counts the rest as `weeks_withheld`; with none passing it is null. `n` leaves as a band.
+A box's rows are unique on week, scorer hash and model pair (a walk back to an earlier pair
+folds into that row), and an accept that repeats a key is refused with 422.

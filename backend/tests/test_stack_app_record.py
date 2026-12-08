@@ -488,8 +488,8 @@ def test_alembic_stays_single_head_with_0140_in_the_chain():
     # on 0146 (GRPH-1137, decision waits) on 0145 (GRPH-1134, item done_at)
     # on 0144 (GRPH-1133, per-user UI preferences) on 0143
     # (GRPH-1127, scan finding grain); linear through 0140.
-    assert script.get_heads() == ["0258"]
-    assert script.get_revision("0258").down_revision == "0257"  # GRPH-2315, tier scorer head
+    assert script.get_heads() == ["0259"]
+    assert script.get_revision("0259").down_revision == "0258"  # GRPH-2304, savings contribution
     assert script.get_revision("0257").down_revision == "0256"  # GRPH-2291, PRD watcher merge choice
     assert script.get_revision("0256").down_revision == "0255"  # GRPH-2287, PRD watcher opt-in
     assert script.get_revision("0255").down_revision == "0254"  # GRPH-2279, harness model inventory
