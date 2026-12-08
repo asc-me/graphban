@@ -25,7 +25,7 @@ def project(client, auth):
 
 
 def _attempt(s, project_id, *, source, tier, outcome, wall=None, tokens=None, band="M",
-             item=None, days_ago=1):
+             item=None, days_ago=1, head=None):
     """One finished attempt. `item=None` makes a fresh item (a first delegation)."""
     if item is None:
         num = next(_n)
@@ -35,11 +35,15 @@ def _attempt(s, project_id, *, source, tier, outcome, wall=None, tokens=None, ba
         s.flush()
     s.add(AttemptTelemetry(
         id=f"at_{uuid.uuid4().hex[:12]}", project_id=project_id, item_id=item.id,
-        tier_source=source, tier_requested=tier, outcome=outcome, size_band=band,
+        tier_source=source, tier_head=head, tier_requested=tier, outcome=outcome, size_band=band,
         wall_seconds=wall, tokens_in=tokens, tokens_out=0 if tokens is not None else None,
         derived_at=datetime.now(timezone.utc) - timedelta(days=days_ago)))
     s.flush()
     return item
+
+
+def _one(out):
+    return {**out, **out["scorers"][0]}
 
 
 def _seed(project_id, *, routed=20, holdout=20):
@@ -77,6 +81,9 @@ def test_both_groups_figures_with_routed_and_holdout_on_record(client, auth, pro
     r = client.get(f"/api/harness/savings?project_id={project}", headers=auth)
     assert r.status_code == 200, r.text
     out = r.json()
+    assert out["per_scorer"] is True and len(out["scorers"]) == 1
+    assert "routed" not in out and "below_floor" not in out
+    out = {**out, **out["scorers"][0]}
     routed, hold = out["routed"], out["holdout"]
 
     assert (routed["n"], hold["n"]) == (20, 20)
@@ -105,7 +112,7 @@ def test_both_groups_figures_with_routed_and_holdout_on_record(client, auth, pro
 
 def test_below_the_floor_in_either_group_still_returns_figures_flagged(client, auth, project):
     _seed(project, routed=20, holdout=19)
-    out = client.get(f"/api/harness/savings?project_id={project}", headers=auth).json()
+    out = _one(client.get(f"/api/harness/savings?project_id={project}", headers=auth).json())
     assert out["below_floor"] is True
     assert out["holdout"]["below_floor"] is True and out["routed"]["below_floor"] is False
     # Figures come back with their n, never withheld and never zeroed.
@@ -116,7 +123,7 @@ def test_below_the_floor_in_either_group_still_returns_figures_flagged(client, a
 
 def test_no_holdout_has_no_fallback_baseline(client, auth, project):
     _seed(project, routed=25, holdout=0)
-    out = client.get(f"/api/harness/savings?project_id={project}", headers=auth).json()
+    out = _one(client.get(f"/api/harness/savings?project_id={project}", headers=auth).json())
     assert out["below_floor"] is True
     assert out["holdout"]["n"] == 0 and out["holdout"]["sign_off_rate"] is None
     assert out["cheap_failures_avoided"] is None and out["cheap_sign_offs_forgone"] is None
@@ -134,7 +141,7 @@ def test_unreported_tokens_are_not_a_zero(client, auth, project):
     finally:
         s.close()
     routed = client.get(f"/api/harness/savings?project_id={project}",
-                        headers=auth).json()["routed"]
+                        headers=auth).json()["scorers"][0]["routed"]
     assert routed["wall_seconds_per_sign_off"] == 60.0
     assert routed["tokens_per_sign_off"] is None and routed["tokens_reported"] == 0
 
@@ -144,3 +151,52 @@ def test_the_route_refuses_a_bad_window_and_an_unreachable_project(client, auth,
     assert r.status_code == 422
     assert client.get("/api/harness/savings?project_id=nope",
                       headers=auth).status_code in (403, 404)
+
+
+def test_a_window_spanning_a_refit_returns_one_row_per_head_and_no_pooled_total(
+        client, auth, project):
+    from app.db import SessionLocal
+
+    s = SessionLocal()
+    try:
+        for head, n, tier in (("head-a", 20, "cheap"), ("head-b", 3, "frontier")):
+            for _ in range(n):
+                _attempt(s, project, source="decider", tier=tier, outcome="signed_off",
+                         head=head)
+            for _ in range(2):
+                _attempt(s, project, source="holdout", tier="cheap", outcome="signed_off",
+                         head=head)
+        s.commit()
+    finally:
+        s.close()
+    out = client.get(f"/api/harness/savings?project_id={project}", headers=auth).json()
+    rows = {r["head"]: r for r in out["scorers"]}
+    assert set(rows) == {"head-a", "head-b"}
+    assert (rows["head-a"]["routed"]["n"], rows["head-a"]["below_floor"]) == (20, True)
+    assert (rows["head-b"]["routed"]["n"], rows["head-b"]["below_floor"]) == (3, True)
+    assert rows["head-a"]["holdout"]["n"] == rows["head-b"]["holdout"]["n"] == 2
+    assert rows["head-b"]["frontier_routed"] == 3 and rows["head-a"]["frontier_routed"] == 0
+    for pooled in ("routed", "holdout", "below_floor", "frontier_routed"):
+        assert pooled not in out
+
+
+from tests.test_tier_decider import (  # noqa: E402,F401 — fixtures and helpers
+    _delegate_and_finish, _item, db, wire, FakeDecider)
+
+
+@pytest.mark.parametrize("p,held_out,tier,basis", [
+    (0.9, False, "cheap", "decider"),
+    (0.1, True, "cheap", "holdout"),
+])
+def test_first_delegation_records_the_routing_head_on_delegation_and_telemetry(
+        db, wire, p, held_out, tier, basis):
+    wire(FakeDecider(p=p))
+    row, tel = _delegate_and_finish(db, _item(db, held_out=held_out), tier)
+    assert (row.tier_basis, tel.tier_source) == (basis, basis)
+    assert row.tier_head == tel.tier_head == "tier-head"
+
+
+def test_an_overridden_tier_records_no_head(db, wire):
+    wire(FakeDecider(p=0.9))
+    row, tel = _delegate_and_finish(db, _item(db, held_out=False), "frontier")
+    assert row.tier_basis is None and row.tier_head is None and tel.tier_head is None
