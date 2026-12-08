@@ -4,7 +4,7 @@ from __future__ import annotations
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import Item, MemoryShard, Prd, Request
+from app.models import Event, Item, MemoryShard, Prd, Request
 from app.services import mcp_stats
 from app.services.items import STATUSES
 
@@ -34,6 +34,7 @@ def build(db: Session, project_id: str | None = None) -> dict:
         req_by_status[r.status] = req_by_status.get(r.status, 0) + 1
 
     recent = sorted(items, key=lambda it: it.updated_at, reverse=True)[:6]
+    actors = _last_actors(db, recent)
 
     return {
         "items_total": len(items),
@@ -58,7 +59,38 @@ def build(db: Session, project_id: str | None = None) -> dict:
                 "status": it.status,
                 "date": it.date,
                 "updated_at": it.updated_at.isoformat() if it.updated_at else None,
+                # WHO moved it (GRPH-2343): the newest audit event on the item, else the
+                # agent that built it. None when neither knows — the row says so rather than
+                # inventing somebody.
+                "actor": actors.get(it.id) or it.built_by or it.assignee or None,
             }
             for it in recent
         ],
     }
+
+
+def _last_actors(db: Session, items: list[Item]) -> dict[str, str]:
+    """Item id -> who made its newest audited change. Events name an item by id or by key
+    (the MCP dispatcher echoes the key), so both are matched. The agent behind a shared
+    key wins over the key's label, as Activity does."""
+    if not items:
+        return {}
+    by_ref: dict[str, str] = {}
+    for it in items:
+        by_ref[it.id] = it.id
+        by_ref[it.key] = it.id
+    rows = db.scalars(
+        select(Event)
+        .where(Event.target_type == "item", Event.target_id.in_(list(by_ref)))
+        .order_by(Event.ts.desc(), Event.id.desc())
+    ).all()
+    out: dict[str, str] = {}
+    for e in rows:
+        item_id = by_ref[e.target_id]
+        if item_id in out:
+            continue
+        meta = e.meta or {}
+        who = str(meta.get("agent_id") or "") or e.actor_label or e.actor_id
+        if who:
+            out[item_id] = who
+    return out

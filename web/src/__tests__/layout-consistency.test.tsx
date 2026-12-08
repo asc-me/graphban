@@ -10,7 +10,7 @@
  * 3. Every dismissible card on Home uses the same dismiss control.
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { MemoryRouter } from "react-router-dom";
@@ -159,6 +159,7 @@ describe("Home's dismissible cards use one dismiss control (GRPH-2155)", () => {
     wrap(<ProjectProvider><HomeView /></ProjectProvider>);
     const secure = await screen.findByTestId("secure-address-note");
     const setup = await screen.findByTestId("setup-status-card");
+    fireEvent.click(screen.getByTestId("box-health-toggle"));
     const prompts = (await screen.findByRole("heading", { name: "Start-up prompts" })).closest("section")!;
     const agentLoop = (await screen.findByText("Put agents on the backlog")).closest("div.rounded-\\[14px\\]") as HTMLElement;
 
@@ -179,6 +180,7 @@ describe("Home's dismissible cards use one dismiss control (GRPH-2155)", () => {
     } as never);
     wrap(<ProjectProvider><HomeView /></ProjectProvider>);
     const card = await screen.findByText(/Agent connection verified/);
+    fireEvent.click(screen.getByTestId("box-health-toggle"));
     const section = card.closest("section")!;
     expect(within(section).getByRole("button", { name: "Dismiss" })).toHaveAttribute("data-dismiss");
   });
@@ -192,6 +194,7 @@ describe("Home's dismissible cards use one dismiss control (GRPH-2155)", () => {
     } as never);
     wrap(<ProjectProvider><HomeView /></ProjectProvider>);
     const section = (await screen.findByText(/Last clean report: laptop/)).closest("section")!;
+    fireEvent.click(screen.getByTestId("box-health-toggle"));
     expect(section.dataset.state).toBe("stale");
     expect(within(section).getByRole("button", { name: "Dismiss" })).toHaveAttribute("data-dismiss");
   });
