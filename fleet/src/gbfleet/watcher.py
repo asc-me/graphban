@@ -338,6 +338,17 @@ def ci_in_progress(row: dict) -> bool:
 Popen = subprocess.Popen
 
 
+def child_environment() -> dict[str, str]:
+    """The environment every process the watcher starts runs under: this one's, minus the
+    service's own variables. A drain that inherited the watcher's `GBFLEET_SERVICE_NAME`
+    would take itself for the watcher's service and could boot it out of launchd."""
+    import os
+
+    from .spawn import SERVICE_ONLY_ENV
+
+    return {k: v for k, v in os.environ.items() if k not in SERVICE_ONLY_ENV}
+
+
 def state_dir(name: str) -> Path:
     return CONFIG_DIR / "watchers" / name
 
@@ -433,7 +444,8 @@ def spawn_drain(argv: list[str], directory: Path, prd: str,
     directory.mkdir(parents=True, exist_ok=True)
     cmd = [sys.argv[0] if Path(sys.argv[0]).name.startswith("gbfleet") else "gbfleet",
            "until", *child_argv(argv, prd, event, merge)]
-    proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL)
+    proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
+                 env=child_environment())
     (directory / f"{prd}.pid").write_text(str(proc.pid))
     return proc
 
@@ -477,7 +489,7 @@ def spawn_answer(template: list[str], directory: Path, wait: str,
                  command: list[str] | None = None) -> subprocess.Popen:
     directory.mkdir(parents=True, exist_ok=True)
     proc = Popen(answer_argv(template, wait, command), start_new_session=True,
-                 stdin=subprocess.DEVNULL)
+                 stdin=subprocess.DEVNULL, env=child_environment())
     (directory / f"{wait}.pid").write_text(str(proc.pid))
     return proc
 
@@ -709,7 +721,8 @@ def spawn_unstick(template: list[str], directory: Path, drain: str, reason: str,
     with os.fdopen(fd, "w") as fh:
         fh.write(code + "\n")
     proc = Popen(unstick_argv(template, drain, reason, str(seat), prd, command),
-                 start_new_session=True, stdin=subprocess.DEVNULL)
+                 start_new_session=True, stdin=subprocess.DEVNULL,
+                 env=child_environment())
     (directory / f"{key}.pid").write_text(str(proc.pid))
     return proc
 
@@ -1149,7 +1162,8 @@ def spawn_reviewer(args_: list[str], directory: Path, item: str, code: str) -> s
     cmd = [sys.argv[0] if Path(sys.argv[0]).name.startswith("gbfleet") else "gbfleet",
            "up", *args_, "--seats-file", str(seats), "--wave", f"review-{item}",
            "--max-workers", "1"]
-    proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL)
+    proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
+                 env=child_environment())
     (directory / f"review-{item}.pid").write_text(str(proc.pid))
     return proc
 
