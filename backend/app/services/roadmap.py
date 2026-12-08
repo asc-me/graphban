@@ -97,23 +97,115 @@ def _place(prd, statuses: list[str], drain: bool) -> tuple[str, str]:
     return "later", RULE_UNGRILLED
 
 
+def _tasks(n: int) -> str:
+    return f"{n} task" if n == 1 else f"{n} tasks"
+
+
+def state_reason(prd, statuses: list[str]) -> str:
+    """The card's one-line state reason, e.g. "approved, 6 tasks, none started"."""
+    word = "closed" if prd.close_record is not None else prd.status
+    if not statuses:
+        return f"{word}, not decomposed"
+    n, done = len(statuses), statuses.count("done")
+    active = sum(1 for s in statuses if s in ACTIVE)
+    if done == n:
+        progress = "all done"
+    elif prd.close_record is not None:
+        progress = f"{done} done"
+    elif not any(s in STARTED for s in statuses):
+        progress = "none started"
+    else:
+        progress = f"{done} done, {active} in flight"
+    return f"{word}, {_tasks(n)}, {progress}"
+
+
+def _ref(obj) -> dict:
+    return {"id": obj.id, "key": obj.key, "title": obj.title}
+
+
+def _waits_on(item, open_deps: list) -> list[dict]:
+    """What one blocked item waits on: items, a person, a decision — each named."""
+    from app.services import items as items_svc
+    from app.services.waits import wait_tags_on
+
+    out: list[dict] = []
+    for tag in wait_tags_on(item):
+        if str(tag).lower() == "wait:decision":
+            question = (item.decision or {}).get("question") or item.blocker or "decision"
+            out.append({"kind": "decision", "label": question})
+        else:
+            out.append({"kind": "person", "label": str(tag).lower()})
+    for dep in open_deps:
+        out.append({"kind": "item", **_ref(dep)})
+    text = (item.blocker or "").strip()
+    if text and not out:
+        if items_svc.blocker_names_person_or_decision(text):
+            kind = "decision" if "decision" in text.lower() else "person"
+        else:
+            kind = "note"
+        out.append({"kind": kind, "label": text})
+    return out
+
+
+def _flags(prd, items: list, deps: dict[str, list], prds_by_id: dict) -> list[dict]:
+    """The card's flags, in a fixed order: Blocked, Follow-up of, Waiting on.
+
+    - `blocked`: one or more of the PRD's items is `blocked`; `items` names each with what
+      it waits on (an unfinished item, a person, a decision).
+    - `follow_up_of`: the PRD was promoted from a closed PRD's disposition or supersedes
+      another (`supersedes_prd_id`); `parent` links it.
+    - `waiting_on`: an unfinished item of this PRD depends on an unfinished item of another
+      PRD; `prds` names each such PRD and the items waited on.
+    """
+    flags: list[dict] = []
+    blocked = [
+        {**_ref(it), "waits_on": _waits_on(it, deps.get(it.id, []))}
+        for it in items if it.status == "blocked"
+    ]
+    if blocked:
+        flags.append({"kind": "blocked", "items": blocked})
+    parent = prds_by_id.get(prd.supersedes_prd_id) if prd.supersedes_prd_id else None
+    if parent is not None:
+        flags.append({"kind": "follow_up_of", "parent": _ref(parent)})
+    elif prd.supersedes_prd_id:
+        flags.append({"kind": "follow_up_of",
+                      "parent": {"id": prd.supersedes_prd_id, "key": None, "title": None}})
+    waiting: dict[str, dict] = {}
+    for it in items:
+        if it.status == "done":
+            continue
+        for dep in deps.get(it.id, []):
+            if not dep.prd_id or dep.prd_id == prd.id:
+                continue
+            other = prds_by_id.get(dep.prd_id)
+            if other is None:
+                continue
+            row = waiting.setdefault(other.id, {**_ref(other), "items": []})
+            if dep.key not in row["items"]:
+                row["items"].append(dep.key)
+    if waiting:
+        flags.append({"kind": "waiting_on", "prds": list(waiting.values())})
+    return flags
+
+
 def list_lanes(db: Session, project_id: str | None = None, *, now=None) -> dict:
     """`{"lanes": [{key, name, prds: [card]}]}` in Now, Next, Later, Shipped order.
 
-    A card: `id`, `title`, `status`, `lane`, `rule` (what placed it), `done`, `total`,
-    `active` (items in progress or review), `drain_live`, and `note` — "all tasks done,
-    ready to close" when every item of an unclosed PRD is done.
+    A card: `id`, `title`, `status`, `lane`, `rule` (what placed it), `reason` (the state
+    reason, `state_reason`), `done`, `total`, `active` (items in progress or review),
+    `drain_live`, `note` — "all tasks done, ready to close" when every item of an unclosed
+    PRD is done — and `flags` (`_flags`: Blocked, Follow-up of, Waiting on).
 
     A drain is live on a PRD only through a run STARTED with that PRD id (`scope_kind`
     "prd"). A line or unscoped drain scopes no PRD and has no effect on any card.
     """
     from datetime import datetime, timezone
 
-    from app.models import Item, Prd, Run
+    from app.models import Item, Link, Prd, Run
 
     now = now or datetime.now(timezone.utc)
     pstmt = select(Prd)
-    istmt = select(Item.prd_id, Item.status).where(Item.prd_id.is_not(None))
+    istmt = select(Item).where(Item.prd_id.is_not(None))
     rstmt = select(Run).where(Run.closed_at.is_(None), Run.scope_kind == "prd",
                               Run.scope_id.is_not(None))
     if project_id:
@@ -122,22 +214,48 @@ def list_lanes(db: Session, project_id: str | None = None, *, now=None) -> dict:
         rstmt = rstmt.where(Run.project_id == project_id)
     prds = list(db.scalars(pstmt.order_by(Prd.number.asc())))
     by_prd: dict[str, list] = {}
-    for prd_id, status in db.execute(istmt):
-        by_prd.setdefault(prd_id, []).append(status)
+    for it in db.scalars(istmt.order_by(Item.number.asc())):
+        by_prd.setdefault(it.prd_id, []).append(it)
     live = {r.scope_id for r in db.scalars(rstmt) if _drain_live(db, r, now)}
+
+    # Unfinished dependencies of every PRD item: what Blocked and Waiting on name.
+    item_ids = [it.id for its in by_prd.values() for it in its]
+    edges = list(db.execute(select(Link.a, Link.b).where(
+        Link.type == "dependency", Link.a.in_(item_ids)))) if item_ids else []
+    # Scoped to the project: the public route serves this, and another project's item or
+    # PRD title is not this board's to show.
+    tstmt = select(Item).where(Item.id.in_({b for _a, b in edges}), Item.status != "done")
+    if project_id:
+        tstmt = tstmt.where(Item.project_id == project_id)
+    targets = {it.id: it for it in db.scalars(tstmt)} if edges else {}
+    deps: dict[str, list] = {}
+    for a, b in edges:
+        if b in targets and b != a and targets[b] not in deps.setdefault(a, []):
+            deps[a].append(targets[b])
+    prds_by_id = {p.id: p for p in prds}
+    wanted = ({p.supersedes_prd_id for p in prds if p.supersedes_prd_id}
+              | {t.prd_id for t in targets.values() if t.prd_id}) - set(prds_by_id)
+    if wanted:
+        wstmt = select(Prd).where(Prd.id.in_(wanted))
+        if project_id:
+            wstmt = wstmt.where(Prd.project_id == project_id)
+        prds_by_id.update({p.id: p for p in db.scalars(wstmt)})
 
     lanes: dict[str, list[dict]] = {k: [] for k in LANES}
     for prd in prds:
-        statuses = by_prd.get(prd.id, [])
+        items = by_prd.get(prd.id, [])
+        statuses = [it.status for it in items]
         lane, rule = _place(prd, statuses, prd.id in live)
         done = statuses.count("done")
         all_done = lane == "now" and bool(statuses) and done == len(statuses)
         lanes[lane].append({
             "id": prd.id, "title": prd.title, "status": prd.status, "lane": lane,
-            "rule": rule, "done": done, "total": len(statuses),
+            "rule": rule, "reason": state_reason(prd, statuses),
+            "done": done, "total": len(statuses),
             "active": sum(1 for s in statuses if s in ACTIVE),
             "drain_live": prd.id in live,
             "note": READY_TO_CLOSE if all_done else None,
+            "flags": _flags(prd, items, deps, prds_by_id),
         })
     # Next: a decomposed PRD with nothing started heads the lane; not-decomposed follows.
     lanes["next"].sort(key=lambda c: 0 if c["rule"] == RULE_DECOMPOSED else 1)
