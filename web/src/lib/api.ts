@@ -987,6 +987,12 @@ export const api = {
     if (opts.versions) q.set("versions", opts.versions);
     return request<HarnessReport>(`/harness?${q.toString()}`);
   },
+  /** GRPH-P117: what tier routing saved over the window, per scorer head, against the holdout. */
+  harnessSavings: (projectId: string, opts: { windowDays?: number } = {}) => {
+    const q = new URLSearchParams({ project_id: projectId });
+    if (opts.windowDays) q.set("window_days", String(opts.windowDays));
+    return request<import("@/lib/types").HarnessSavings>(`/harness/savings?${q.toString()}`);
+  },
   /** GRPH-P108: the open bench request, else the latest, else null. */
   benchRequest: (projectId: string) =>
     request<{ request: import("@/lib/types").BenchRequest | null }>(
