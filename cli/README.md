@@ -297,6 +297,21 @@ Runs the installed deterministic scanners at a commit and records each result wi
 - `--dry-run` prints component, scanner and whether it is installed, and records nothing.
 - Prints `scans: N recorded, M tool_missing, K incomplete at <sha>`. Exit is non-zero only when the step itself fails (fetch, worktree, server).
 
+## `gban clean`
+
+```bash
+gban clean                 # dry run: lists, changes nothing
+gban clean --apply [--base origin/main] [--repo DIR] [--backup-dir DIR]
+```
+
+Prunes local branches and worktrees whose work is already on the remote (PRD GRPH-P120). Reads git, `gh pr list --state all` and gbfleet's live-children ledger; never deletes a remote branch and never a branch with no remote copy.
+
+- **Dry run by default.** Lists every candidate with the reason it is safe, every kept branch and worktree with its reason, local-only branches with age and last commit (`git branch -D` stays yours), and the totals. It does not fetch, so `git for-each-ref` and `git worktree list` read the same afterwards.
+- **Branches:** removable when an ancestor of the remote base (`origin/HEAD`, else `origin/main`; `--base` overrides), or when its merged pull request's head equals or contains the local tip. Kept when checked out, with an open PR, commits beyond the merged PR, a PR closed unmerged, or no PR. If `gh` fails, only ancestor-merged branches are candidates and the output names the failure.
+- **Worktrees:** removable when clean and detached on the base, or on a removable branch (which is then deleted too). Kept when dirty, locked, under a scratchpad root (built-in agent patterns plus `clean.scratchpad_roots` in `~/.graphban/gban.json`), or named by gbfleet's ledger as a live child's worktree; an unreadable ledger keeps every worktree. An invalid `clean.scratchpad_roots` glob stops the command before anything is read or removed.
+- **`--apply` backs up first.** The name and commit of every branch it will delete are written to `<git dir>/gban-clean/backup-<time>.txt` (or `--backup-dir`) and fsynced before the first removal; if that fails, nothing is removed and the exit is 1. The path is printed with the restore command, `git branch <name> <sha>`. A removed worktree comes back with `git worktree add <path> <branch>` after its branch is restored.
+- Worktrees go through `git worktree remove` (never `--force`), each re-judged just before removal. Branches are deleted with `git update-ref -d <ref> <sha>`, so a branch that moved since the scan is kept, not deleted.
+
 ## `gban login` wants a real terminal
 
 It refuses without one, rather than prompting. `getpass` falls back to a plain **echoing**
