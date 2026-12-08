@@ -15,6 +15,8 @@ import type {
   TriageRow,
   AlertsFeed,
   PushStatus,
+  WatcherOptIn,
+  WatcherRow,
   TriageFeed,
   DrainNote,
   AdminInvite,
@@ -559,6 +561,15 @@ export const api = {
   declineLinkSuggestion: (id: string, message: number, reason: string) =>
     request<unknown>(`/prd-links/${encodeURIComponent(id)}/messages/${message}/decline`,
       { method: "POST", body: JSON.stringify({ reason }) }),
+  /** GRPH-2307: the project's watchers by wave tag, each with its latest notice and pause. */
+  watchers: (projectId: string) =>
+    request<{ project_id: string; watchers: WatcherRow[] }>(`/fleet/watchers?project_id=${encodeURIComponent(projectId)}`),
+  /** A person pauses or resumes a watcher from the box UI (P115 D3). */
+  setWatcherPause: (projectId: string, watcher: string, paused: boolean) =>
+    request<{ project_id: string; watcher: string; paused: boolean }>("/fleet/watchers/pause", {
+      method: "PUT",
+      body: JSON.stringify({ project_id: projectId, watcher, paused }),
+    }),
   /** The signed-in user's open alerts and unread count (GRPH-1527). */
   myAlerts: () => request<AlertsFeed>("/me/alerts"),
   pushStatus: () => request<PushStatusWithOrigins>("/me/push"),
@@ -1186,6 +1197,12 @@ export const api = {
   prds: (projectId?: string) =>
     request<PrdSummary[]>(`/prds${projectId ? `?project_id=${projectId}` : ""}`),
   prd: (id: string) => request<Prd>(`/prds/${id}`),
+  /** GRPH-2307: the PRD's watcher opt-in, and whether this person may switch it. */
+  prdWatcherOptIn: (id: string) =>
+    request<WatcherOptIn>(`/prds/${encodeURIComponent(id)}/watcher-opt-in`),
+  /** A person's opt-in (P115 D2). Opting out clears merge on the server; `merge` left out is unchanged. */
+  setPrdWatcherOptIn: (id: string, body: { opt_in: boolean; merge?: boolean }) =>
+    request<Prd>(`/prds/${encodeURIComponent(id)}/watcher-opt-in`, { method: "PUT", body: JSON.stringify(body) }),
   prdCoverage: (id: string) => request<PrdCoverage>(`/prds/${id}/coverage`),
   // GRPH-80: mechanical completeness + coverage gaps. Does not call the chat model.
   prdEvaluate: (id: string) => request<PrdEval>(`/prds/${id}/evaluate`),

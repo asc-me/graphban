@@ -29,6 +29,7 @@ import { ApprovedIsEarned, GrillProgress } from "./GrillProgress";
 import { PrdRequestsPanel } from "./PrdRequests";
 import { AcceptancePanel } from "./AcceptancePanel";
 import { IntentDiff } from "./IntentDiff";
+import { WatcherOptInBand } from "./WatcherOptInBand";
 import { TargetActivity } from "@/features/activity/TargetActivity";
 import { DesignSetSummary, HashChip, LinkedItemsList, ReaderHeader, errText } from "./SpecReaderView";
 
@@ -181,6 +182,7 @@ export function PrdEditorView() {
       </ReaderHeader>
 
       <SpecFactsBand status={prd.status} facts={facts} closed={closed} />
+      <WatcherOptInBand prdId={id} />
       {saveErr && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{saveErr}</p>}
 
       {/* Toolbar */}

@@ -327,6 +327,36 @@ def paused_watchers(db: Session, project_ids) -> list[str]:
         Alert.cleared_at.is_(None)))})
 
 
+def _watcher_tag(item_id: str) -> str | None:
+    """The wave tag in a watcher notice's `watcher:<key id>:<wave tag>:...` item id."""
+    parts = (item_id or "").split(":", 3)
+    if len(parts) < 3 or parts[0] != "watcher" or not parts[2]:
+        return None
+    return parts[2]
+
+
+def project_watchers(db: Session, project_id: str) -> list[dict]:
+    """The watchers a project has heard from or paused, by wave tag (GRPH-2307).
+
+    Each row: `watcher`, `paused`, and its latest notice (`last_kind`, `last_title`, `last_at`;
+    None for a tag known only by its pause). A notice is written once per person, so the newest
+    row per tag stands for all of them. Sorted by tag."""
+    out: dict[str, dict] = {}
+    for row in db.scalars(select(Alert).where(
+            Alert.project_id == project_id, Alert.kind.in_(WATCHER_KINDS))
+            .order_by(Alert.created_at.desc(), Alert.id.desc())):
+        tag = _watcher_tag(row.item_id)
+        if tag is None or tag in out:
+            continue
+        out[tag] = {"watcher": tag, "paused": False, "last_kind": row.kind,
+                    "last_title": row.title,
+                    "last_at": _aware(row.created_at).isoformat() if row.created_at else None}
+    for tag in paused_watchers(db, [project_id]):
+        out.setdefault(tag, {"watcher": tag, "paused": False, "last_kind": None,
+                             "last_title": None, "last_at": None})["paused"] = True
+    return [out[t] for t in sorted(out)]
+
+
 #: Tags that make an item never a build item — fleet's `drain_outcome._build_open` rule.
 NOT_BUILD_TAGS = frozenset({"walk", "planner-only"})
 
