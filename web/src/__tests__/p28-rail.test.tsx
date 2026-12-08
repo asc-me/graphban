@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
@@ -104,7 +104,8 @@ describe("P28 self-host rail", () => {
     expect(screen.getByText("Feedback Kit")).toBeInTheDocument();
     expect(screen.queryByText("Galaxy")).not.toBeInTheDocument();
     expect(screen.queryByText("Users & access")).not.toBeInTheDocument();
-    expect(await screen.findByText("41")).toBeInTheDocument();
+    // The Triage badge (GRPH-2326): the only Plan row that carries a number.
+    await waitFor(() => expect(screen.getByRole("link", { name: /^Triage/ }).querySelector("[data-badge]")).toHaveTextContent(/^4$/), { timeout: 10_000 });
   });
 
   it("folds Build out inline, and Plan up, without leaving the current page", async () => {

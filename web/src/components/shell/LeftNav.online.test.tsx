@@ -102,35 +102,41 @@ function badge(section: string, label: RegExp): HTMLElement | null {
 }
 
 describe("GRPH-2209 the online badge reads the page's own source", { timeout: 20_000 }, () => {
-  it("on Fleet, the Fleet badge matches the header's online count, not /counts", async () => {
+  it("on Fleet, no badge restates the online count (GRPH-2326: Fleet carries no number)", async () => {
     renderAt("/p/CORE/fleet", <FleetPageTabs active="manage" />);
     const tabs = await screen.findByTestId("fleet-page-tabs", {}, LANDED);
     await waitFor(() => expect(tabs).toHaveTextContent("2 online now"), LANDED);
-    await waitFor(() => expect(badge("build", /^Fleet/)).toHaveTextContent("2 online"), LANDED);
-    expect(badge("build", /^Fleet/)).toHaveAttribute("aria-label", "2 agents online");
+    expect(badge("build", /^Fleet/)).toBeNull();
     expect(sidebar()).not.toHaveTextContent("1 online");
   });
 
-  it("on Live, the Live badge matches the page's ONLINE figure and header, not /counts", async () => {
+  it("on Live, the Live dot's label matches the page's ONLINE figure and header, not /counts", async () => {
     renderAt("/p/CORE/live", <LiveView />);
     const header = await screen.findByTestId("live-online", {}, LANDED);
     expect(header).toHaveTextContent("2 online");
     const kpi = screen.getByText("Online", { selector: "div" }).parentElement!;
     expect(kpi).toHaveTextContent("2");
-    await waitFor(() => expect(badge("observe", /^Live/)).toHaveTextContent("2 live"), LANDED);
-    expect(sidebar()).not.toHaveTextContent("1 live");
+    await waitFor(() => expect(badge("observe", /^Live/)).toHaveAttribute("aria-label", "2 agents live"), LANDED);
+    expect(badge("observe", /^Live/)).toHaveTextContent(/^•$/);
+  });
+
+  it("on Live, the dot shows when the page sees agents even though /counts says none", async () => {
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.counts).mockResolvedValueOnce({ ...COUNTS, agents_online: 0, live_agents: 0 });
+    renderAt("/p/CORE/live", <LiveView />);
+    await screen.findByTestId("live-online", {}, LANDED);
+    await waitFor(() => expect(badge("observe", /^Live/)).toHaveTextContent(/^•$/), LANDED);
   });
 });
 
 describe("GRPH-2209 a badge's aria text agrees in number", () => {
   const page = (view: string) => SECTIONS.flatMap((s) => s.pages).find((p) => p.view === view)!;
-  it("says '1 agent online', not '1 agents online'", () => {
-    expect(badgeLabel(page("fleet"), { ...COUNTS, agents_online: 1 })).toBe("1 agent online");
-    expect(badgeLabel(page("live"), { ...COUNTS, agents_online: 1 })).toBe("1 agent online");
-    expect(badgeLabel(page("fleet"), { ...COUNTS, agents_online: 2 })).toBe("2 agents online");
-    expect(badgeLabel(page("fleet"), { ...COUNTS, agents_online: 0 })).toBe("0 agents online");
-    expect(badgeLabel(page("tracker"), { ...COUNTS, items_open: 1 })).toBe("1 open item");
-    expect(badgeLabel(page("requests"), { ...COUNTS, requests_untriaged: 1 })).toBe("1 untriaged request");
-    expect(badgeLabel(page("memory"), { ...COUNTS, memory_to_review: 1 })).toBe("1 memory to review");
+  it("says '1 agent live', not '1 agents live'", () => {
+    expect(badgeLabel(page("live"), { ...COUNTS, agents_online: 1 })).toBe("1 agent live");
+    expect(badgeLabel(page("live"), { ...COUNTS, agents_online: 2 })).toBe("2 agents live");
+    expect(badgeLabel(page("fleet"), { ...COUNTS, agents_online: 2 })).toBeUndefined();
+    expect(badgeLabel(page("triage"), { ...COUNTS, triage_new: 1 })).toBe("1 untriaged request waiting in Triage");
+    expect(badgeLabel(page("triage"), { ...COUNTS, triage_new: 3 })).toBe("3 untriaged requests waiting in Triage");
+    expect(badgeLabel(page("memory"), { ...COUNTS, memory_to_review: 1 })).toBe("1 memory to decide in Memory");
   });
 });
