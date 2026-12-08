@@ -200,3 +200,61 @@ def test_an_overridden_tier_records_no_head(db, wire):
     wire(FakeDecider(p=0.9))
     row, tel = _delegate_and_finish(db, _item(db, held_out=False), "frontier")
     assert row.tier_basis is None and row.tier_head is None and tel.tier_head is None
+
+
+# ---- the MCP read (GRPH-2314) ----------------------------------------------------------------
+
+def _mcp(client, key, tool, arguments):
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}}
+    return client.post("/api/mcp", json=body, headers={"X-API-Key": key}).json()
+
+
+def _key(client, auth, scopes=("read", "write"), tiers=("fleet",)):
+    r = client.post("/api/api-keys", json={"name": "sav", "scopes": list(scopes),
+                                           "tool_tiers": list(tiers)}, headers=auth)
+    assert r.status_code == 201, r.text
+    return r.json()["plaintext"]
+
+
+def test_the_mcp_tool_returns_the_rest_figures(client, auth, project):
+    """A planner quotes the same figures the page and the REST client read: one service."""
+    _seed(project)
+    key = _key(client, auth)
+    out = _mcp(client, key, "tier_savings", {"project_id": project})["result"]
+    assert out.get("isError") is not True, out
+    mcp = out["structuredContent"]
+    rest = client.get(f"/api/harness/savings?project_id={project}", headers=auth).json()
+    assert mcp == rest
+    row = mcp["scorers"][0]
+    assert row["below_floor"] is False and row["cheap_failures_avoided"] == 2.5
+
+
+def test_the_mcp_tool_returns_below_floor_figures_with_their_n(client, auth, project):
+    _seed(project, routed=20, holdout=19)
+    key = _key(client, auth)
+    row = _mcp(client, key, "tier_savings",
+               {"project_id": project})["result"]["structuredContent"]["scorers"][0]
+    assert row["below_floor"] is True and row["holdout"]["n"] == 19
+
+
+def test_the_mcp_tool_is_a_read_on_the_fleet_tier_and_says_below_floor_is_no_saving(
+        client, auth):
+    from app.mcp_server import _READ_ONLY, TOOLS
+    from app.services import tool_tiers
+
+    (tool,) = [t for t in TOOLS if t["name"] == "tier_savings"]
+    assert "below_floor" in tool["description"] and "NOT a saving" in tool["description"]
+    assert "tier_savings" in _READ_ONLY
+    assert tool_tiers.TOOL_TIERS["tier_savings"] == "fleet"
+    # A read-only key may call it: the manifest is not the authorisation boundary.
+    ro = _key(client, auth, scopes=("read",))
+    listed = client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                         headers={"X-API-Key": ro}).json()["result"]["tools"]
+    assert "tier_savings" in [t["name"] for t in listed]
+
+
+def test_the_mcp_tool_refuses_a_bad_window(client, auth, project):
+    key = _key(client, auth)
+    out = _mcp(client, key, "tier_savings", {"project_id": project, "window_days": 0})
+    assert "error" in out or out["result"].get("isError") is True, out
