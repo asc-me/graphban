@@ -65,7 +65,7 @@ from .. import seat as seat_mod
 from ..seat import Seat
 from ..spawn import Launch
 from ..worktree import Worktree
-from . import Adapter, Support, Tuning
+from . import Adapter, Support, Tuning, result_record, usage_facts
 
 
 class Grok(Adapter):
@@ -147,6 +147,27 @@ class Grok(Adapter):
                 names.add(token)
         return frozenset(names) or None
 
+    @staticmethod
+    def result_facts(stdout: str) -> dict:
+        """Tokens, turns and answering model from grok's `--output-format json` record.
+
+        GRPH-2308, measured on 1.0.100 (fixture `grok_result.json`): one pretty-printed
+        object at exit, `type: result`, with `usage` in claude's snake_case spelling
+        (`input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`,
+        `output_tokens`; `total_tokens` = input + cache read + output), `num_turns`, and
+        `modelUsage` keyed by the wire model — the default `grok-4.7` answered as
+        `grok-4.7-build`. grok's own headless guide says the spend fields are present only
+        "when the prompt reached the model", so a run that never did reads `{}`.
+        """
+        return usage_facts(result_record(stdout))
+
+    def same_model(self, asked: str, answered: str) -> bool:
+        """`grok-4.7` answers as `grok-4.7-build` (measured, 1.0.100): a listed name is
+        satisfied by a wire name that extends it with a `-` suffix."""
+        if not asked or not answered:
+            return asked == answered
+        return answered == asked or answered.startswith(asked + "-")
+
     def debug_argv(self, path: Path) -> list[str]:
         """`--debug` plus `--debug-file <FILE>`, both in `--help` on 1.0.5 and 1.0.25.
 
@@ -180,6 +201,9 @@ class Grok(Adapter):
                 *(["--sandbox", "off"] if hostos.sandboxed() else []),
                 *(self.debug_argv(debug_file) if debug_file else []),
                 "--prompt-file", str(instruction_file),
+                # GRPH-2308. `json` prints one result record at exit carrying `usage`; the
+                # default `plain` carries no token counts at all.
+                "--output-format", "json",
                 "--cwd", str(tree.path),
                 *self.model_argv(model),
                 *self.tuning_argv(tuning or Tuning()),

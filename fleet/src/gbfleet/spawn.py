@@ -488,6 +488,44 @@ VENDOR_QUOTA = "vendor_quota"
 VENDOR_AUTH = "vendor_auth"
 
 
+def _vendor_said(record: dict) -> str:
+    """The words inside a claude/grok result record: `result`, else its error text."""
+    said = record.get("result")
+    if isinstance(said, str) and said.strip():
+        return said.strip()
+    errors = record.get("errors")
+    if isinstance(errors, list):
+        joined = "; ".join(str(e).strip() for e in errors if str(e).strip())
+        if joined:
+            return joined
+    error = record.get("error")
+    if isinstance(error, str) and error.strip():
+        return error.strip()
+    if isinstance(error, dict) and isinstance(error.get("message"), str):
+        return error["message"].strip()
+    return ""
+
+
+def readable_stdout(stdout: str) -> str:
+    """Stdout with a `--output-format json` result record replaced by the words in it.
+
+    GRPH-2308 launches claude and grok with `--output-format json`, so a child that exits
+    before registering prints its refusal INSIDE a JSON record: claude's on one long line
+    whose `result` comes late in key order (a 240-char cut kept only timings), grok's
+    pretty-printed so its last line is `}`. The diagnostics below read lines, so the record
+    is swapped for its `result` (or error) text; any line printed beside it is kept.
+    """
+    from .adapters import result_record_span  # lazy: adapters import this module
+
+    found = result_record_span(stdout)
+    if found is None:
+        return stdout or ""
+    record, first, last = found
+    lines = (stdout or "").splitlines()
+    said = _vendor_said(record)
+    return "\n".join([*lines[:first], *lines[last + 1:], *([said] if said else [])])
+
+
 def unregistered_exit_reason(stdout: str, stderr: str) -> tuple[str, str]:
     """`(reason, line)` for a child that exited before `register_agent` (GRPH-1040).
 
@@ -495,6 +533,7 @@ def unregistered_exit_reason(stdout: str, stderr: str) -> tuple[str, str]:
     own line that decided it, or "". Quota outranks auth: an exhausted plan is the clock an
     operator waits on, and a login prompt printed beside it is not the cause.
     """
+    stdout = readable_stdout(stdout)
     for reason, marks in ((VENDOR_QUOTA, _VENDOR_QUOTA_MARKS), (VENDOR_AUTH, _VENDOR_AUTH_MARKS)):
         for stream in (stdout or "", stderr or ""):
             for line in stream.splitlines():
@@ -508,9 +547,10 @@ def last_output_line(stdout: str, stderr: str) -> str:
 
     Stdout first because the measured refusals (`[API Error: 403 ...]`, GRPH-829's 67
     bytes) were printed there, while a vendor CLI's stderr is often runtime noise. A crash
-    with nothing on stdout still names its traceback's last line from stderr.
+    with nothing on stdout still names its traceback's last line from stderr. A JSON
+    result record on stdout is read for its words, not its last line (GRPH-2308).
     """
-    for stream in (stdout or "", stderr or ""):
+    for stream in (readable_stdout(stdout), stderr or ""):
         for line in reversed(stream.splitlines()):
             if line.strip():
                 return line.strip()

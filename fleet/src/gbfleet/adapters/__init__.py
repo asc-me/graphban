@@ -241,6 +241,14 @@ class Adapter:
         """Vendor flags for the knobs this adapter declares. Empty unless overridden."""
         return []
 
+    def same_model(self, asked: str, answered: str) -> bool:
+        """Is `answered` (from the vendor's result record) the model `asked` named?
+
+        Equality by default. Overridden only where an alias was measured to come back under
+        its wire name (claude, grok); see `adapters.same_model`.
+        """
+        return asked == answered
+
     def stream_touched(self, text: str) -> list[str]:
         """Paths this vendor's stdout says the run wrote. Default: the stream is silent.
 
@@ -399,9 +407,9 @@ def reports_tokens(adapter: str) -> bool:
     declaration, so the two cannot drift: adding the reader is what makes a vendor reportable,
     and a flag saying otherwise would be a second source for one fact.
 
-    Today only `gbagent` answers true, and that is a statement about the vendors rather than
-    about this package — a vendor is added to `result_facts` after its record has been
-    measured, never on the strength of documentation.
+    Which vendors answer true is a statement about the vendors rather than about this
+    package — a vendor is added to `result_facts` after its record has been measured, never
+    on the strength of documentation. `docs/fleet-adapters.md` lists them.
     """
     impl = ADAPTERS.get(adapter)
     return impl is not None and getattr(impl, "result_facts", None) is not None
@@ -423,6 +431,103 @@ def result_facts(adapter: str, stdout: str) -> dict:
         return reader(stdout) or {}
     except Exception:  # noqa: BLE001 — a vendor's malformed record is not this process's crash
         return {}
+
+
+def result_record(stdout: str) -> dict | None:
+    """The `{"type": "result", ...}` object a `--output-format json` run prints at exit.
+
+    Claude Code and grok print the same shape (GRPH-2308) with different layout: claude puts
+    the whole object on ONE line, grok pretty-prints it over many. Anything else on stdout
+    (a session-limit line printed before the record) is skipped rather than fatal; a stream
+    with no complete record — a child killed mid-write, or one that never reached the
+    model — is None.
+    """
+    found = result_record_span(stdout)
+    return found[0] if found else None
+
+
+def result_record_span(stdout: str) -> tuple[dict, int, int] | None:
+    """`(record, first, last)`: the result record and the stdout line range it spans.
+
+    Tried as the whole stream, then as every block that opens with `{` at the start of a
+    line and runs to a later line — the LAST complete record wins, since that is the one
+    printed at exit. `first`/`last` index `stdout.splitlines()`, inclusive, so a caller can
+    read the lines printed beside the record (GRPH-2308: the never-registered diagnostics).
+    """
+    import json as _json
+
+    lines = (stdout or "").splitlines()
+    if not "".join(lines).strip():
+        return None
+    for first in reversed(range(len(lines))):
+        if not lines[first].startswith("{"):
+            continue
+        for last in reversed(range(first, len(lines))):
+            if not lines[last].rstrip().endswith("}"):
+                continue
+            try:
+                record = _json.loads("\n".join(lines[first:last + 1]))
+            except ValueError:
+                continue
+            if isinstance(record, dict) and record.get("type") == "result":
+                return record, first, last
+    return None
+
+
+def usage_facts(record: dict | None) -> dict:
+    """`tokens_in`, `tokens_out`, `turns_used` and `model` from a claude/grok result record.
+
+    `tokens_in` is EVERY input token the run sent, cached or not: `input_tokens` +
+    `cache_creation_input_tokens` + `cache_read_input_tokens`. Both vendors count the three
+    apart — measured, claude's 1-word answer was `input_tokens: 2` beside 35,999 cache-write
+    tokens, and grok's `total_tokens` equals input + cache_read + output. Reporting
+    `input_tokens` alone would make a cap over a claude child read 2 while it spent 36,005.
+
+    `model` is the one that ANSWERED: the `modelUsage` key that produced the most output.
+    A run can call more than one (a cheap model for a side task), and the one that wrote
+    the answer is the one the attempt is about.
+
+    No `usage`, or a non-numeric count, is `{}` — never zeros. "Not reported" and "used
+    nothing" are different facts, and the ledger renders the first as NULL.
+    """
+    if not isinstance(record, dict):
+        return {}
+    usage = record.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    tin, tout = usage.get("input_tokens"), usage.get("output_tokens")
+    if not isinstance(tin, int) or not isinstance(tout, int):
+        return {}
+    cached = sum(v for k in ("cache_creation_input_tokens", "cache_read_input_tokens")
+                 if isinstance(v := usage.get(k), int))
+    out: dict = {"tokens_in": tin + cached, "tokens_out": tout}
+    if isinstance(record.get("num_turns"), int):
+        out["turns_used"] = record["num_turns"]
+    models = record.get("modelUsage")
+    if isinstance(models, dict) and models:
+        def produced(item):
+            stats = item[1] if isinstance(item[1], dict) else {}
+            n = stats.get("outputTokens")
+            return n if isinstance(n, int) else -1
+        name, stats = max(models.items(), key=produced)
+        canonical = stats.get("canonicalModel") if isinstance(stats, dict) else None
+        out["model"] = str(canonical or name)
+    return out
+
+
+def same_model(adapter: str, asked: str | None, answered: str | None) -> bool:
+    """Does the model that answered satisfy the one that was asked for? (GRPH-2308)
+
+    Equality for every vendor except where the CLI is measured to resolve a short name to a
+    longer wire name: `claude --model sonnet` answers as `claude-sonnet-5-5`, and grok's
+    `grok-4.7` answers as `grok-4.7-build`. Without this every claude child asked for an
+    alias would be reported as a substitution — a finding manufactured from a spelling.
+    """
+    impl = ADAPTERS.get(adapter)
+    asked, answered = str(asked or ""), str(answered or "")
+    if impl is not None:
+        return impl.same_model(asked, answered)
+    return asked == answered
 
 
 def explain_exit(adapter: str, code: int | None) -> str | None:
@@ -672,4 +777,5 @@ __all__ = [
     "ADAPTERS", "Adapter", "AdapterError", "AdapterUnavailable", "Resolved", "Support",
     "UnknownAdapter", "VersionUnsupported", "canonical_vendor", "checked_tuning",
     "default_exit_meaning", "explain_exit", "fit_version", "parse_version", "reports_tokens", "resolve",
+    "result_record", "result_record_span", "same_model", "usage_facts",
 ]
