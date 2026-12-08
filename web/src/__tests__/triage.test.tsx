@@ -620,6 +620,7 @@ describe("Triage inbox", () => {
     renderTriage();
     const user = userEvent.setup();
     expect(await screen.findByText("looks like CORE-R7 — 86% similar")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "How Triage works" }));
     expect(screen.getByText(/galaxy edge, not a collision/)).toBeInTheDocument();
     await user.keyboard("5");
     expect(

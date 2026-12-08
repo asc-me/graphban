@@ -73,7 +73,7 @@ describe("GRPH-2147 the /prds page has one name", { timeout: 20_000 }, () => {
 
   it("the empty Roadmap uses the sidebar's noun and is not a tautology", async () => {
     renderAt(<RoadmapView />);
-    const empty = await screen.findByText(/No milestones in this project/, undefined, LANDED);
+    const empty = await screen.findByText(/Nothing on the roadmap yet/, undefined, LANDED);
     const copy = empty.parentElement!.textContent!;
     expect(copy).toContain(sidebarNoun);
     expect(copy).not.toMatch(/PRDs/);
