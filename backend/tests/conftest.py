@@ -163,7 +163,52 @@ from tests import schema_probe
 # read statically.
 
 
+#: GRPH-2333. Set by CI's sharded pytest steps; unset, nothing below does anything.
+STACKDUMP_ENV = "GB_STACKDUMP_DIR"
+
+
+def _install_stackdump() -> None:
+    """Make this process (controller or xdist worker) answer SIGUSR1 with every thread's
+    stack, written to `$GB_STACKDUMP_DIR/stacks-<pid>`.
+
+    SQLite shard 3/3 was killed at its 15-minute job bound on several branches with no
+    FAILED line, while the same shard passes in ~100s on a seat. The per-test pytest-timeout
+    (SIGALRM, 300s) names a test stuck in Python, so a kill that names nothing is either a
+    wedge SIGALRM cannot reach (blocked in C) or a run that is slow everywhere. faulthandler
+    dumps from a C-level handler, so it reaches the first case. The CI step's watchdog
+    sends the signal before the job is killed. The dump goes to a FILE, not fd 2, because
+    pytest's fd capture points fd 2 at a temp file while a test runs.
+    """
+    import faulthandler
+    import signal
+
+    where = os.environ.get(STACKDUMP_ENV)
+    if not where or not hasattr(signal, "SIGUSR1"):
+        return
+    os.makedirs(where, exist_ok=True)
+    import atexit
+
+    path = os.path.join(where, f"stacks-{os.getpid()}")
+    # Append mode: the watchdog empties the file after printing it, and O_APPEND puts the
+    # next dump at the new end rather than at the old offset.
+    fh = open(path, "a")  # held for the process
+    faulthandler.register(signal.SIGUSR1, file=fh, all_threads=True, chain=False)
+    # Gone with the process, so the watchdog never signals a pid that has been reused.
+    atexit.register(lambda: os.path.exists(path) and os.unlink(path))
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_protocol(item, nextitem):
+    """GRPH-2333: the test this process is running now, for the watchdog to print. This
+    hook runs only in the process that executes the test, not in an xdist controller."""
+    where = os.environ.get(STACKDUMP_ENV)
+    if where:
+        with open(os.path.join(where, f"current-{os.getpid()}"), "w") as f:
+            f.write(item.nodeid + "\n")
+
+
 def pytest_configure(config):
+    _install_stackdump()
     # The controller mints the directory; xdist workers inherit it through the environment
     # when execnet spawns them. `setdefault` is what makes the worker keep the inherited
     # value instead of minting a second one nobody reads.

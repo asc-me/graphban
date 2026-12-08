@@ -204,12 +204,46 @@ jobs:
       # The suite is serial otherwise and the runner has cores going spare.
       # GB_SCHEMA_PROBE_DIR is a known path so the every-tool ratchet's observations (and the
       # manifest this shard ran against) can leave the job: see backend-sqlite-ratchet.
+      #
+      # GRPH-2333: shard 3/3 has been killed by timeout-minutes with no FAILED line on several
+      # branches (runs 48016728333, 48032678573, 47895653281, ...), and a killed job names
+      # no test. The per-test pytest-timeout would have named a test stuck in Python, so this
+      # is either a wedge it cannot reach or a run slow everywhere. The watchdog below does
+      # not move any bound. If pytest is still running at 9 and again at 11.5 minutes (it
+      # takes ~2 min on a seat), it asks every pytest process for its current test and all
+      # thread stacks (tests/conftest.py `_install_stackdump`) and prints them. That is
+      # before the job is killed, so the log names what held the shard. Two dumps 150s
+      # apart tell a hang (same frames) from a slow run (moved on). `--durations` names the
+      # slowest tests on runs that do finish.
       - name: pytest (this shard)
         env:
           GB_SCHEMA_PROBE_DIR: ${{ runner.temp }}/schema-probe
+          GB_STACKDUMP_DIR: ${{ runner.temp }}/stackdump
         run: |
-          mkdir -p "$GB_SCHEMA_PROBE_DIR"
-          .venv/bin/python -m pytest -q -n auto
+          mkdir -p "$GB_SCHEMA_PROBE_DIR" "$GB_STACKDUMP_DIR"
+          .venv/bin/python -m pytest -q -n auto --durations=15 &
+          pytest_pid=$!
+          (
+            trap 'kill "$s" 2>/dev/null; exit 0' TERM
+            for wait_s in 540 150; do
+              sleep "$wait_s" & s=$!; wait "$s"
+              kill -0 "$pytest_pid" 2>/dev/null || exit 0
+              echo "::warning::GRPH-2333 watchdog: pytest still running; dumping every pytest process's current test and stacks"
+              for f in "$GB_STACKDUMP_DIR"/stacks-*; do kill -USR1 "${f##*-}" 2>/dev/null || true; done
+              sleep 3
+              for f in "$GB_STACKDUMP_DIR"/stacks-*; do
+                p="${f##*-}"
+                echo "===== pid $p, last test started: $(cat "$GB_STACKDUMP_DIR/current-$p" 2>/dev/null || echo '(no test started)')"
+                cat "$f"; : > "$f"
+              done
+            done
+          ) &
+          watch_pid=$!
+          status=0
+          wait "$pytest_pid" || status=$?
+          kill "$watch_pid" 2>/dev/null || true
+          wait "$watch_pid" 2>/dev/null || true
+          exit "$status"
       - uses: actions/upload-artifact@v4
         with:
           name: schema-probe-sqlite-${{ matrix.shard }}
