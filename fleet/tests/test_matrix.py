@@ -95,6 +95,53 @@ def test_an_unregistered_row_for_a_registered_harness_is_refused_at_load(tmp_pat
         m.load(p)
 
 
+# ---- effort on a tier cell (GRPH-2338) ---------------------------------------------------------
+
+def test_a_tier_cell_parses_its_effort_and_an_unsupported_one_refuses_naming_the_cell():
+    """`--tier s=claude:fable@high` carries `high` to the lane; a model with colons keeps
+    them; `@bogus` and an effort on an adapter with none both refuse at parse — startup —
+    naming the cell, the adapter and (where it has them) its valid levels."""
+    tiers = TierTable.parse(["s=claude:fable@high", "frontier=claude:opus"])
+    assert tiers.lanes["s"].adapter == "claude" and tiers.lanes["s"].model == "fable"
+    assert tiers.lanes["s"].effort == "high"
+    assert tiers.lanes["frontier"].effort == ""
+    assert tiers.describe()["s"] == {"adapter": "claude", "model": "fable", "effort": "high"}
+    assert m.parse_cell("gbagent:qwen3.6:35b-a3b@low") == m.Cell("gbagent", "qwen3.6:35b-a3b", "low")
+    assert tiers.lanes["s"].launch_kwargs()["tuning"].effort == "high"
+    assert tiers.lanes["frontier"].launch_kwargs() == {}
+
+    with pytest.raises(ValueError, match=r"--tier s=claude:fable@bogus.*'claude'.*low, medium, high"):
+        TierTable.parse(["s=claude:fable@bogus"])
+    with pytest.raises(ValueError, match=r"--tier cheap=cursor-agent:x@high.*no effort setting"):
+        TierTable.parse(["cheap=cursor-agent:x@high"])
+    with pytest.raises(ValueError, match="adapter"):
+        TierTable.parse(["s=claude:fable@"])
+
+
+def _effort_row(tmp_path: Path, effort: str) -> Path:
+    p = tmp_path / "m.toml"
+    p.write_text('[[rows]]\nharness="claude"\nmodel="fable"\nvendor="anthropic"\nlane="any"\n'
+                 f'tier="s"\nstatus="unverified"\norder=1\ncost_class="frontier"\neffort="{effort}"\n')
+    return p
+
+
+def test_a_matrix_rows_effort_loads_rides_the_resolution_and_the_attempt_record(tmp_path: Path):
+    """A row's `effort` is checked as a `--tier` cell is, and the declaration the child
+    registers with — its attempt record — carries the effort that ran."""
+    mat = m.load(_effort_row(tmp_path, "max"))
+    assert mat.rows[0].effort == "max"
+    res = mat.resolve(tier="s", lane="any", installed=ALL_INSTALLED)
+    assert res.winner is mat.rows[0]
+    assert res.explain()["winner"]["effort"] == "max"
+    assert m.declaration("claude", "fable", "s", mat, effort=res.winner.effort) == {
+        "vendor": "anthropic", "model": "fable", "tier": "s", "effort": "max"}
+    assert "effort" not in m.declaration("claude", "fable", "s", mat)
+    assert m.explicit_resolution("claude", "fable", matrix=mat)["winner"]["effort"] == "max"
+
+    with pytest.raises(m.MatrixError, match=r"row 1: .*'claude'.*'bogus'"):
+        m.load(_effort_row(tmp_path, "bogus"))
+
+
 # ---- resolution order (criteria 5, 7, 8) ---------------------------------------------------------
 
 def test_policy_filters_before_profile_and_the_explanation_shows_the_score_it_lost_with():
