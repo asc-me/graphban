@@ -868,10 +868,13 @@ export interface Item {
   reporter: Reporter;
   pr: PR | null;
   github_url: string;
-  /** A valid attestation receipt exists, so `done` will not 409 (GRPH-1228: the list omits `evidence`). */
+  /** A valid attestation receipt exists (GRPH-1228: the list omits `evidence`). Not a sign-off:
+   *  `done` can still 409 without `reviewed_by` (GRPH-2312). */
   has_attestation?: boolean;
   assignee: string;
   claimed_by: string | null;
+  /** Who signed it off independently (GRPH-2312); null/absent until then. A CI attestation is not a sign-off. */
+  reviewed_by?: string | null;
   prd_id: string | null;
   prd_section: string;
   fidelity: Fidelity;
