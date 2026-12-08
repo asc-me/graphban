@@ -5,6 +5,7 @@ import os
 
 import pytest
 import subprocess
+import sys
 
 from gbfleet import watcher
 
@@ -79,17 +80,30 @@ def test_spawn_drain_records_a_live_pid(tmp_path, monkeypatch):
 def test_a_spawned_drain_does_not_inherit_the_watchers_service_name(tmp_path, monkeypatch):
     """GRPH-2336: a drain started by a watcher running as a `gbfleet service` must not read the
     watcher's service name as its own, or quieting its PRD would boot the watcher out."""
-    stub = tmp_path / "gbfleet-stub"
+    # The stub is a Python script run through this interpreter, not a `#!/bin/sh` file: Windows
+    # cannot exec a shebang script. The real `spawn_drain` still builds the command and the env;
+    # only the executable at cmd[0] is swapped for the interpreter running the stub.
+    stub = tmp_path / "gbfleet-stub.py"
     dump = tmp_path / "env.txt"
-    stub.write_text(f"#!/bin/sh\nenv > {dump}\n")
-    stub.chmod(0o755)
+    stub.write_text(
+        "import os, sys\n"
+        "open(sys.argv[1], 'w').write('\\n'.join(os.environ))\n")
     monkeypatch.setattr(watcher.sys, "argv", [str(stub)])
+    real_popen = watcher.Popen
+    commands = []
+
+    def popen(cmd, **kw):
+        commands.append(cmd)
+        return real_popen([sys.executable, cmd[0], str(dump)], **kw)
+
+    monkeypatch.setattr(watcher, "Popen", popen)
     monkeypatch.setenv("GBFLEET_SERVICE_NAME", "gbfleet-watch-prd")
     monkeypatch.setenv("GBFLEET_SERVICE_EVERY", "300")
     monkeypatch.setenv("GBFLEET_KEPT", "yes")
     proc = watcher.spawn_drain(["--on", "prd-approved", "--repo", "/r"], tmp_path / "d", "P")
     assert proc.wait(timeout=10) == 0
-    names = {line.partition("=")[0] for line in dump.read_text().splitlines()}
+    assert commands[0][0] == str(stub) and commands[0][1] == "until"
+    names = set(dump.read_text().splitlines())
     assert "GBFLEET_SERVICE_NAME" not in names
     assert "GBFLEET_SERVICE_EVERY" not in names
     assert "GBFLEET_KEPT" in names
