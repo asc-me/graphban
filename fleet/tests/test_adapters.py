@@ -439,7 +439,15 @@ def test_a_real_installed_binary_resolves(name: str):
     if binary is None:
         pytest.skip(f"{ADAPTERS[name].binary} is not installed here")
 
-    found = resolve(name)
+    try:
+        found = resolve(name)
+    except VersionUnsupported as refused:
+        # The version line WAS read and parsed (the message quotes what it parsed), so the
+        # format this test guards has not changed; the machine just carries a release outside
+        # the adapter's range. That is a fact about the box, not the code: an old `codex` on a
+        # CI runner must not turn every branch red (GRPH-2338 CI at 9d3afa59).
+        assert "(parsed " in str(refused), f"refused without parsing a version: {refused}"
+        pytest.skip(f"installed {name} is outside the supported range: {refused}")
     assert found.adapter.name == name
     assert Path(found.binary) == Path(binary)
     assert found.version, "a real binary reported no version at all"
