@@ -170,7 +170,6 @@ def item_rows(db: Session, project_id: str, *, since: datetime | None = None,
     return out
 
 
-
 def _aware(when: datetime) -> datetime:
     return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
 
@@ -188,15 +187,18 @@ def first_signoffs(db: Session, project_id: str, *, since: datetime | None = Non
     source `rule_measure` reads: the item row keeps no sign-off time, and `reviewed_by` is
     rewritten by a later sign-off.
 
-    A sign-off event names the item by the key it had then; it is resolved to the item id,
-    so a retag does not split one item in two. An item signed off before `since` and again
+    A sign-off event is matched on its action, project and target alone. The MCP audit is
+    the only writer of one and stamps it with an EMPTY `target_type` (`sign_off` is not in
+    `mcp_server._ITEM_WRITE_TOOLS`), so a filter on `target_type == "item"` reads zero
+    sign-offs from real data. The target names the item by the key it had then; it is
+    resolved to the item id, so a retag does not split one item in two, and a target that
+    resolves to no item is not counted. An item signed off before `since` and again
     inside the window is not counted again: a later sign-off never moves the first
     (GRPH-P121 "First sign-off anchors the window"). The lookback for that is bounded to the
     items signed off inside the window, not a scan of the project's history.
     """
     q = select(Event.target_id, Event.ts).where(
-        Event.project_id == project_id, Event.action == "sign_off",
-        Event.target_type == "item")
+        Event.project_id == project_id, Event.action == "sign_off")
     if until is not None:
         q = q.where(Event.ts < until)
     if since is not None:
@@ -219,8 +221,7 @@ def first_signoffs(db: Session, project_id: str, *, since: datetime | None = Non
         names |= {it.key for it in db.scalars(select(Item).where(Item.id.in_(list(first))))}
         for target, _ts in db.execute(select(Event.target_id, Event.ts).where(
                 Event.project_id == project_id, Event.action == "sign_off",
-                Event.target_type == "item", Event.ts < since,
-                Event.target_id.in_(sorted(names)))):
+                Event.ts < since, Event.target_id.in_(sorted(names)))):
             first.pop(item_of(target) or "", None)
     return first
 
@@ -322,6 +323,7 @@ def attention_rows(db: Session, project_id: str, *, since: datetime | None = Non
             del row["wait_seconds"]
         out.append(row)
     return out
+
 
 #: Weeks every push re-sends: the current week and the 8 before it (GRPH-P121).
 RECENT_WEEKS = 9

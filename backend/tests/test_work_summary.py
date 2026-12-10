@@ -376,11 +376,13 @@ def _wait(db, *, created, tag="wait:decision", answered=None, done=None, own_wor
     return row
 
 
-def _signoff(db, item, at, *, project="ws"):
-    # The MCP boundary writes the item's KEY as the target, not its stored id.
+def _signoff(db, item, at, *, project="ws", target_type=""):
+    # The row the MCP audit writes for an accepted `sign_off`: the item's KEY as the target,
+    # not its stored id, and an EMPTY target_type. `test_attention_counts_a_sign_off_made_
+    # through_the_mcp_tool` holds this helper to that shape.
     from app.models import Event
     db.add(Event(ts=at, actor_type="apikey", surface="mcp", action="sign_off",
-                 target_type="item", target_id=item.key, project_id=project))
+                 target_type=target_type, target_id=item.key, project_id=project))
 
 
 def _kinded(db, kind, *, created=W1 - timedelta(days=1), project="ws"):
@@ -478,3 +480,67 @@ def test_attention_bare_project_has_no_rows(db, proj):
     _item(db, created=W1)
     db.commit()
     assert work_summary.attention_rows(db, proj) == []
+
+
+def _mcp(client, key, tool, args):
+    res = client.post(
+        "/api/mcp", headers={"X-API-Key": key},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": tool, "arguments": args}}).json()["result"]
+    assert not res.get("isError"), res
+    return res["structuredContent"]
+
+
+def test_attention_counts_a_sign_off_made_through_the_mcp_tool(client, auth, db):
+    """The sign-off the fleet really makes, not a hand-written ledger row: built by one
+    agent, signed off by another through `sign_off`. The audit row it leaves is the only
+    sign-off record there is, and it carries no target_type."""
+    from app.models import Event
+
+    pid = client.post("/api/projects", json={"name": "Attention"}, headers=auth).json()["id"]
+    key = client.post("/api/api-keys", json={"name": "att", "project_id": pid},
+                      headers=auth).json()["plaintext"]
+    worker = _mcp(client, key, "register_agent",
+                  {"branch": "gb/test", "label": "w", "capabilities": {"instance": "w"}})
+    _mcp(client, key, "create_item",
+         {"title": "some work", "status": "next", "effort": 0, "kind": "feature"})
+    item = _mcp(client, key, "claim_next", {"agent_id": worker["agent_id"]})["item"]["id"]
+    _mcp(client, key, "update_item", {
+        "id": item, "agent_id": worker["agent_id"], "evidence": [{
+            "kind": "note", "detail": f"gbfleet: branch cut from {'0' * 40} (`gb/test`)"}]})
+    _mcp(client, key, "update_item",
+         {"id": item, "status": "review", "agent_id": worker["agent_id"]})
+    reviewer = _mcp(client, key, "register_agent", {
+        "branch": "gb/test", "label": "r", "role_hint": "reviewer",
+        "capabilities": {"instance": "r"}})
+    assert work_summary.attention_rows(db, pid) == []
+
+    out = _mcp(client, key, "sign_off", {"id": item, "agent_id": reviewer["agent_id"]})
+    assert out["status"] == "done"
+
+    db.expire_all()
+    (event,) = db.query(Event).filter_by(project_id=pid, action="sign_off").all()
+    assert (event.target_type, event.target_id) == ("", item)
+    (row,) = work_summary.attention_rows(db, pid)
+    assert row == {"week": week_of(datetime.now(timezone.utc)), "waits_opened": 0,
+                   "waits_answered": 0, "wait_count": 0, "signed_off_items": 1,
+                   "signed_off_fix": 0, "signed_off_feature": 1, "signed_off_chore": 0}
+    assert list(work_summary.first_signoffs(db, pid)) == [db.query(Item).filter_by(
+        project_id=pid).one().id]
+
+
+def test_attention_counts_a_sign_off_row_whatever_its_target_type(db, proj):
+    # Typed "item" or not typed at all, a `sign_off` row on the item is its sign-off: the
+    # first one anchors the week, and a typed row before the window still holds it there.
+    item, other = _kinded(db, "chore"), _kinded(db, "fix")
+    db.flush()
+    _signoff(db, item, W1, target_type="item")
+    _signoff(db, item, W2)
+    _signoff(db, other, W2, target_type="item")
+    db.commit()
+    assert [(r["week"], r["signed_off_items"], r["signed_off_chore"], r["signed_off_fix"])
+            for r in work_summary.attention_rows(db, proj)] == [
+        (week_of(W1), 1, 1, 0), (week_of(W2), 1, 0, 1)]
+    (late,) = work_summary.attention_rows(db, proj, since=W2 - timedelta(days=1))
+    assert (late["signed_off_items"], late["signed_off_chore"], late["signed_off_fix"]) == (
+        1, 0, 1)
