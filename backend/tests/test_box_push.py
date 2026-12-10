@@ -894,3 +894,92 @@ def test_work_summary_window_is_bounded_to_its_weeks(_clean_database, monkeypatc
         assert [b["week"] for b in bodies] == _recent(9)
     finally:
         db.close()
+
+
+# ---- the call site: the summary rides the sync, after the box push whose receipt gates it ---
+
+_BOX_PUSH = "/api/sync/box-push"
+_SUMMARY = "/api/sync/work-summary"
+
+
+def _summary_sync(monkeypatch, capabilities):
+    """The `_summary_box` data behind a console that answers the box push with a receipt
+    listing `capabilities`. The rest of the sync tail is stubbed out: only the box push and
+    the summary run. Returns every POST the sync makes, in order."""
+    _summary_box(monkeypatch, advertise=False)
+    _install(monkeypatch)  # resets the seen capabilities: the gate starts shut
+    for name in ("_pull_rules_on_sync", "_publish_specs_on_sync", "_pull_specs_on_sync",
+                 "_sync_choice_on_sync", "_publish_digests_on_sync", "_push_people_on_sync",
+                 "_pull_triage_on_sync", "_pull_destination_on_sync"):
+        monkeypatch.setattr(code_sync, name, lambda *_a, **_k: None)
+    posts = []
+
+    def post(url, json=None, headers=None, timeout=None):
+        posts.append({"url": url, "json": json, "headers": headers})
+        return _Receipt(capabilities if url.endswith(_BOX_PUSH) else [])
+
+    monkeypatch.setattr(httpx, "post", post)
+    return posts
+
+
+def _paths(posts):
+    return ["/api/" + p["url"].split("/api/", 1)[1] for p in posts]
+
+
+def test_a_sync_sends_the_work_summary_after_the_box_push_that_advertised_it(
+        _clean_database, monkeypatch):
+    # The whole key-path sync: graph batch, box push, then the summary. Nothing opened the
+    # gate before this sync, so the summary rides on the receipt this sync's box push got.
+    posts = _summary_sync(monkeypatch, ["box_build", "work_summary"])
+    db = _db()
+    try:
+        out = code_sync.push(db, project_id="ws", cloud_url="https://c", api_key="k")
+        paths = _paths(posts)
+        summaries = [p for p in posts if p["url"].endswith(_SUMMARY)]
+        # The recent 9 weeks always go, whatever today's date makes of the older rows.
+        assert len(summaries) >= 9
+        assert paths.count(_BOX_PUSH) == 1
+        assert paths.index(_BOX_PUSH) < paths.index(_SUMMARY)
+        # One request at a time, nothing else in between.
+        first = paths.index(_SUMMARY)
+        assert paths[first:first + len(summaries)] == [_SUMMARY] * len(summaries)
+        for p in summaries:
+            assert p["url"] == "https://c" + _SUMMARY
+            assert p["headers"] == {"Authorization": "Bearer tok", "X-Cloud-Project": "cp-ws"}
+            assert p["json"]["record"] == "work_summary"
+        assert out["box"]["pushed"] is True
+        assert out["work_summary"] == {
+            "sent": [{"project_id": "ws", "weeks": len(summaries)}], "errors": []}
+    finally:
+        db.close()
+
+
+def test_a_sync_whose_receipt_does_not_advertise_it_sends_no_work_summary(
+        _clean_database, monkeypatch):
+    posts = _summary_sync(monkeypatch, ["box_build"])
+    # An earlier receipt had opened the gate. This sync's box push comes first and its
+    # receipt shuts it, so the summary that follows sends nothing.
+    box_push._read_receipt(_Receipt(["box_build", "work_summary"]))
+    db = _db()
+    try:
+        out = code_sync._sync_tail(db, "https://c", "k")
+        assert _paths(posts) == [_BOX_PUSH]
+        assert out["box"]["pushed"] is True
+        assert "work_summary" not in out
+    finally:
+        db.close()
+
+
+def test_a_sync_with_the_box_switch_off_sends_no_work_summary(_clean_database, monkeypatch):
+    from app.config import settings
+
+    posts = _summary_sync(monkeypatch, ["box_build", "work_summary"])
+    monkeypatch.setattr(settings, "work_summary_push", False)
+    db = _db()
+    try:
+        out = code_sync._sync_tail(db, "https://c", "k")
+        assert _paths(posts) == [_BOX_PUSH]
+        assert box_push.work_summary_seen() is True
+        assert "work_summary" not in out
+    finally:
+        db.close()
