@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session
@@ -13,8 +14,16 @@ from app.security.authz import Forbidden
 from app.services import events as events_svc
 from app.services import keys
 
-LINK_TYPES = ["dependency", "code", "semantic", "tag", "found_during"]
+LINK_TYPES = ["dependency", "code", "semantic", "tag", "found_during", "fixes"]
 DEPENDENCY_CYCLE_RULE = "plan.dependency_links_are_acyclic"
+
+#: GRPH-P121 "Fixes link". `a` fixes `b`: the link runs FROM the fix TO the item it repairs.
+#: It is set explicitly — by `link_items` or by the call that files the fix — and never
+#: inferred from a commit message, PR body or free text. A fix without one counts nowhere.
+FIXES = "fixes"
+#: How long after an item's first sign-off (or a fix being done) a later fix still counts
+#: against it. Measured by the later fix's `created_at`, not by when the link was added.
+FIXES_WINDOW = timedelta(days=30)
 
 
 def create_link(
@@ -23,6 +32,8 @@ def create_link(
 ) -> Link:
     if type_ not in LINK_TYPES:
         raise ValueError(f"invalid link type: {type_}")
+    if type_ == FIXES and a == b:
+        raise ValueError("a fixes link joins a fix to a different item; an item cannot fix itself")
     if type_ == "dependency":
         # GRPH-2114. Two dependency links pointing at each other (GRPH-2107 <-> GRPH-2108)
         # leave neither item ever ready, and the drain stalls until a person finds the edge.
@@ -39,6 +50,69 @@ def create_link(
     db.commit()
     db.refresh(link)
     return link
+
+
+def _aware(when: datetime) -> datetime:
+    return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+
+
+def _in_window(filed: datetime | None, anchor: datetime) -> bool:
+    """Filed strictly after `anchor` and no more than `FIXES_WINDOW` after it. A fix filed
+    before the anchor is not a fix after it; one filed on day 31 is outside the window."""
+    if filed is None:
+        return False
+    filed, anchor = _aware(filed), _aware(anchor)
+    return anchor < filed <= anchor + FIXES_WINDOW
+
+
+def fixes_against(db: Session, targets) -> dict[str, list[tuple[str, datetime]]]:
+    """For each target item id, the fixes linked to it by a DIRECT `fixes` link, as
+    (fix id, fix created_at). No transitive closure: a fix of a fix is the first fix's, never
+    the original target's. A link removed and added again is one fix (the pair is deduped)."""
+    targets = list(targets)
+    out: dict[str, list[tuple[str, datetime]]] = {t: [] for t in targets}
+    if not targets:
+        return out
+    seen: set[tuple[str, str]] = set()
+    rows = db.execute(
+        select(Link.b, Link.a, Item.created_at).join(Item, Item.id == Link.a)
+        .where(Link.type == FIXES, Link.b.in_(targets))).all()
+    for target, fix, created in rows:
+        if (target, fix) in seen:
+            continue
+        seen.add((target, fix))
+        out[target].append((fix, created))
+    return out
+
+
+def fixes_after_signoff(db: Session, first_signoffs: dict[str, datetime]) -> dict[str, int]:
+    """How many fixes were filed against each signed-off item within `FIXES_WINDOW` of its
+    FIRST sign-off. The caller supplies that first sign-off per item; a later sign-off does
+    not move it. Only direct `fixes` links count."""
+    linked = fixes_against(db, first_signoffs)
+    return {item: sum(1 for _, filed in linked[item] if _in_window(filed, at))
+            for item, at in first_signoffs.items()}
+
+
+def fixes_refixed(db: Session, done_fixes: dict[str, datetime]) -> set[str]:
+    """The fixes in `done_fixes` (fix id -> its done time) that needed another fix: a later
+    fix, filed after the original was done and no more than `FIXES_WINDOW` after it, links
+    `fixes` to the original itself or to an item the original fixes. Each link in a chain is
+    judged on its own window; the original fix is what is counted, never the later one."""
+    if not done_fixes:
+        return set()
+    # What each original fixes, so a later fix of the same target counts too.
+    targets: dict[str, set[str]] = {f: set() for f in done_fixes}
+    for fix, target in db.execute(select(Link.a, Link.b).where(
+            Link.type == FIXES, Link.a.in_(list(done_fixes)))).all():
+        targets[fix].add(target)
+    linked = fixes_against(db, set(done_fixes) | {t for ts in targets.values() for t in ts})
+    out: set[str] = set()
+    for orig, done in done_fixes.items():
+        later = linked[orig] + [row for t in targets[orig] for row in linked[t]]
+        if any(fix != orig and _in_window(filed, done) for fix, filed in later):
+            out.add(orig)
+    return out
 
 
 def dependency_path(db: Session, start: str, target: str) -> list[str] | None:
