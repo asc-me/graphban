@@ -21,6 +21,7 @@ from app.db import SessionLocal
 from app.models import Credential, LlmCallSpan, Project
 from app.security import secrets
 from app.services import platform as platform_svc
+from tests.stubserver import StubServer
 
 
 def _serve(script: list):
@@ -44,8 +45,8 @@ def _serve(script: list):
         def log_message(self, *_a):
             pass
 
-    httpd = HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    # StubServer: its `server_close()` also ends the serve loop (GRPH-2333).
+    httpd = StubServer(("127.0.0.1", 0), Handler).start()
     return httpd, Handler, f"http://127.0.0.1:{httpd.server_address[1]}/v1"
 
 
@@ -388,8 +389,8 @@ def _bridge(token="bridge-tok"):
         def log_message(self, *_a):
             pass
 
-    httpd = HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    # StubServer: its `server_close()` also ends the serve loop (GRPH-2333).
+    httpd = StubServer(("127.0.0.1", 0), Handler).start()
     return httpd, Handler, f"http://127.0.0.1:{httpd.server_address[1]}/v1"
 
 

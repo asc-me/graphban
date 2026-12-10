@@ -235,6 +235,22 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
 
 
 @pytest.fixture(autouse=True)
+def _no_serve_loop_on_a_closed_socket():
+    # GRPH-2333: a test that closes a server's socket without `shutdown()` leaves its
+    # `serve_forever` thread spinning for the rest of the worker's session. Ten of them made
+    # one test take 112s where it takes 6s, and that is what ran SQLite shard 3/3 (and
+    # Postgres 2/3) into the job bound with no FAILED line. The test that leaves one fails
+    # here, and the loop is stopped so later tests do not pay for it. See tests/stubserver.py.
+    yield
+    from tests import stubserver
+
+    left = stubserver.closed_but_serving()
+    if left:
+        stubserver.stop(left)
+        pytest.fail(stubserver.describe(left), pytrace=False)
+
+
+@pytest.fixture(autouse=True)
 def _reset_rate_limit():
     # The spam limiter keeps in-process state; clear it so tests don't leak counts.
     from app.services import spam
