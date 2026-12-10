@@ -1060,3 +1060,101 @@ def test_attention_until_is_exclusive_and_an_unresolved_sign_off_counts_nowhere(
     # The same instant as `since` is inside the next window.
     (nxt,) = work_summary.attention_rows(db, proj, since=W2)
     assert (nxt["week"], nxt["waits_opened"], nxt["waits_answered"]) == (week_of(W2), 1, 1)
+
+
+# ---- v2 line and delivery rows, v2 bodies (GRPH-2375) ----------------------------------------
+
+def _fix(db, *, created, done=None, kind="fix", n=None):
+    global _n
+    _n += 1
+    db.add(Item(id=f"it-v2-{_n}", project_id="ws", number=900 + _n, title="SECRET-TITLE",
+                kind=kind, status="done" if done else "next", created_at=created))
+    db.flush()
+    if done:
+        db.get(Item, f"it-v2-{_n}").done_at = done
+    db.commit()
+    return f"it-v2-{_n}"
+
+
+def test_delivery_rows_bucket_created_to_done_time(db, proj):
+    for hours in (0.5, 1, 3, 5, 30, 100, 24 * 8):
+        _fix(db, created=W1, done=W1 + timedelta(hours=hours), kind="feature")
+    _fix(db, created=W1, kind="feature")  # not done: no bucket
+    rows = work_summary.delivery_rows(db, "ws")
+    total = {k: sum(r[k] for r in rows) for k in rows[0] if k != "week"}
+    assert total == {"under_1h": 1, "1h_to_4h": 2, "4h_to_24h": 1, "1d_to_3d": 1,
+                     "3d_to_7d": 1, "over_7d": 1}
+    # Done in the week of `done_at`: the 30-hour and longer ones fall after W1's Sunday.
+    assert [r["week"] for r in rows] == sorted({week_of(W1 + timedelta(hours=h))
+                                                for h in (0.5, 30, 100, 192)})
+
+
+def test_line_rows_count_fixes_blocking_and_refixed(db, proj):
+    from app.models import Link
+    from app.services.items import BLOCKING_FIX_REASON
+
+    blocked = _fix(db, created=W1, kind="feature")
+    a = _fix(db, created=W1, done=W1 + timedelta(hours=2))
+    b = _fix(db, created=W1 + timedelta(days=1), done=W1 + timedelta(days=2))
+    db.add(Link(project_id="ws", a=blocked, b=a, type="dependency",
+                reason=BLOCKING_FIX_REASON, confidence=1.0))
+    db.add(Link(project_id="ws", a=a, b=blocked, type="fixes", reason="", confidence=1.0))
+    db.add(Link(project_id="ws", a=b, b=blocked, type="fixes", reason="", confidence=1.0))
+    db.add(Link(project_id="ws", a=a, b=blocked, type="found_during", reason="",
+                confidence=1.0))
+    db.commit()
+    (row,) = work_summary.line_rows(db, "ws")
+    assert row == {"week": week_of(W1), "fixes_created": 2, "fixes_done": 2,
+                   "fixes_found_by_agent": 1, "blocking_fixes_done": 1,
+                   "blocked_seconds": 7200, "blocked_count": 1, "fixes_refixed": 1}
+    # No tokens reported: the sums are omitted, never 0.
+    assert "line_tokens_in" not in row
+
+
+def test_line_rows_sum_tokens_of_fix_attempts(db, proj):
+    fix = _fix(db, created=W1)
+    feature = _fix(db, created=W1, kind="feature")
+    for item, tokens in ((fix, (10, 2)), (feature, (500, 50))):
+        _attempt(db, at=W1, cell=CHEAP, tokens=tokens)
+        db.flush()
+        db.query(AttemptTelemetry).filter(AttemptTelemetry.item_id.is_(None)).update(
+            {"item_id": item})
+    db.commit()
+    (row,) = work_summary.line_rows(db, "ws")
+    assert (row["line_tokens_in"], row["line_tokens_out"]) == (10, 2)
+
+
+def test_weekly_bodies_v2_adds_the_four_kinds_and_never_names_an_item(db, proj):
+    _fix(db, created=W1, done=W1 + timedelta(hours=2))
+    now = W1 + timedelta(days=1)
+    v1 = work_summary.weekly_bodies(db, "ws", now=now, weeks=3)
+    v2 = work_summary.weekly_bodies(db, "ws", now=now, weeks=3, v2=True)
+    for body in v1:
+        assert not set(body) & set(work_summary.V2_KINDS)
+    assert [{k: v for k, v in b.items() if k not in work_summary.V2_KINDS} for b in v2] == v1
+    current = v2[-1]
+    assert set(current) >= set(work_summary.V2_KINDS)
+    assert current["line_rows"][0]["fixes_done"] == 1
+    assert current["delivery_rows"][0]["1h_to_4h"] == 1
+    assert "SECRET-TITLE" not in str(v2) and "it-v2" not in str(v2)
+
+
+def test_no_row_kind_carries_an_item_id_title_text_or_a_name(db, proj):
+    """Privacy schema over every v2 body: a key that names an item, title, text, person,
+    agent or user fails. A sabotage that adds `title` to a row fails the key check."""
+    _fix(db, created=W1, done=W1 + timedelta(hours=2))
+    (body,) = work_summary.weekly_bodies(db, "ws", now=W1, weeks=1, v2=True)
+    banned = ("id", "item", "title", "text", "name", "user", "agent_id", "assignee")
+
+    def keys(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                yield k
+                yield from keys(v)
+        elif isinstance(node, list):
+            for v in node:
+                yield from keys(v)
+
+    for key in keys(body):
+        assert key not in banned, key
+    assert "SECRET-TITLE" not in str(body) and "it-v2" not in str(body)

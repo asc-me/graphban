@@ -517,6 +517,130 @@ def attention_rows(db: Session, project_id: str, *, since: datetime | None = Non
     return out
 
 
+# ---- v2 line and delivery rows (GRPH-2375) ---------------------------------------------------
+
+#: Created-to-done buckets of a delivery row: (column, lower bound s inclusive, upper bound s
+#: exclusive). An edge falls in the higher bucket: exactly 1 hour is `1h_to_4h`.
+DELIVERY_BUCKETS = (
+    ("under_1h", 0, 3600),
+    ("1h_to_4h", 3600, 4 * 3600),
+    ("4h_to_24h", 4 * 3600, 24 * 3600),
+    ("1d_to_3d", 24 * 3600, 3 * 86400),
+    ("3d_to_7d", 3 * 86400, 7 * 86400),
+    ("over_7d", 7 * 86400, None),
+)
+
+
+def delivery_rows(db: Session, project_id: str, *, since: datetime | None = None,
+                  until: datetime | None = None) -> list[dict]:
+    """One row per ISO week (UTC) of the items done that week, counted into created-to-done
+    buckets. Every bucket of a row that exists is sent, 0 included. An item recorded as done
+    before it was created has no duration and is in no bucket; a week with no item in any
+    bucket has no row."""
+    q = select(Item.created_at, Item.done_at).where(
+        Item.project_id == project_id, Item.done_at.is_not(None))
+    if since is not None:
+        q = q.where(Item.done_at >= since)
+    if until is not None:
+        q = q.where(Item.done_at < until)
+    buckets: dict[str, dict] = {}
+    for created, done in db.execute(q):
+        seconds = int((_aware(done) - _aware(created)).total_seconds())
+        if seconds < 0:
+            continue
+        acc = buckets.setdefault(week_of(done), {name: 0 for name, _, _ in DELIVERY_BUCKETS})
+        for name, low, high in DELIVERY_BUCKETS:
+            if seconds >= low and (high is None or seconds < high):
+                acc[name] += 1
+                break
+    return [{"week": week, **acc} for week, acc in sorted(buckets.items())]
+
+
+def line_rows(db: Session, project_id: str, *, since: datetime | None = None,
+              until: datetime | None = None) -> list[dict]:
+    """One row per ISO week (UTC) of the project's fixes (`kind` `fix`): `fixes_created`
+    (week of `created_at`), `fixes_done` (week of `done_at`), `fixes_found_by_agent` (created
+    that week with a `found_during` link: filed while an agent held an item),
+    `blocking_fixes_done` (done that week with an item depending on it by the blocking-fix
+    link), `blocked_seconds` with `blocked_count` (the created-to-done time of those blocking
+    fixes: how long the blocked item had a fix in front of it), `fixes_refixed` (counted in
+    the week the ORIGINAL fix was done, see `links.fixes_refixed`) and `line_tokens_in` /
+    `line_tokens_out` (tokens of attempts on fix items, in the attempt's week).
+
+    A sum with nothing behind it is omitted, never 0: `blocked_seconds` when no blocking fix
+    was done, the token sums when no attempt reported tokens. A week with nothing in any
+    column has no row."""
+    from app.models import Link
+    from app.services import links as links_svc
+    from app.services.items import BLOCKING_FIX_REASON
+
+    def span(col):
+        clauses = []
+        if since is not None:
+            clauses.append(col >= since)
+        if until is not None:
+            clauses.append(col < until)
+        return clauses
+
+    buckets: dict[str, dict] = {}
+
+    def bucket(when: datetime) -> dict:
+        return buckets.setdefault(week_of(when), {
+            "fixes_created": 0, "fixes_done": 0, "fixes_found_by_agent": 0,
+            "blocking_fixes_done": 0, "blocked_seconds": 0, "blocked_count": 0,
+            "fixes_refixed": 0, "line_tokens_in": 0, "line_tokens_out": 0, "_tokens": 0})
+
+    base = (Item.project_id == project_id, Item.kind == "fix")
+    created = list(db.execute(select(Item.id, Item.created_at).where(
+        *base, *span(Item.created_at))))
+    found = set(db.scalars(select(Link.a).where(
+        Link.type == "found_during", Link.a.in_([i for i, _ in created])))) if created else set()
+    for item_id, at in created:
+        acc = bucket(at)
+        acc["fixes_created"] += 1
+        if item_id in found:
+            acc["fixes_found_by_agent"] += 1
+
+    done = {i: (c, d) for i, c, d in db.execute(select(
+        Item.id, Item.created_at, Item.done_at).where(
+        *base, Item.done_at.is_not(None), *span(Item.done_at)))}
+    blocking = set(db.scalars(select(Link.b).where(
+        Link.type == "dependency", Link.reason == BLOCKING_FIX_REASON,
+        Link.b.in_(list(done))))) if done else set()
+    for item_id, (made, at) in done.items():
+        acc = bucket(at)
+        acc["fixes_done"] += 1
+        if item_id in blocking:
+            acc["blocking_fixes_done"] += 1
+            seconds = int((_aware(at) - _aware(made)).total_seconds())
+            if seconds >= 0:
+                acc["blocked_seconds"] += seconds
+                acc["blocked_count"] += 1
+    for item_id in links_svc.fixes_refixed(db, {i: _aware(d) for i, (_, d) in done.items()}):
+        bucket(done[item_id][1])["fixes_refixed"] += 1
+
+    tq = select(AttemptTelemetry.derived_at, AttemptTelemetry.tokens_in,
+                AttemptTelemetry.tokens_out).join(Item, Item.id == AttemptTelemetry.item_id).where(
+        AttemptTelemetry.project_id == project_id, Item.kind == "fix",
+        AttemptTelemetry.tokens_in.is_not(None), AttemptTelemetry.tokens_out.is_not(None),
+        *span(AttemptTelemetry.derived_at))
+    for at, tin, tout in db.execute(tq):
+        acc = bucket(at)
+        acc["line_tokens_in"] += int(tin)
+        acc["line_tokens_out"] += int(tout)
+        acc["_tokens"] += 1
+
+    out: list[dict] = []
+    for week, acc in sorted(buckets.items()):
+        row = {"week": week, **acc}
+        if not row.pop("_tokens"):
+            del row["line_tokens_in"], row["line_tokens_out"]
+        if not acc["blocked_count"]:
+            del row["blocked_seconds"]
+        out.append(row)
+    return out
+
+
 #: Weeks every push re-sends: the current week and the 8 before it (GRPH-P121).
 RECENT_WEEKS = 9
 #: Weeks the first push for a project may cover.
@@ -532,7 +656,13 @@ def week_start(now: datetime) -> datetime:
     return day - timedelta(days=day.weekday())
 
 
-def weekly_bodies(db: Session, project_id: str, *, now: datetime, weeks: int) -> list[dict]:
+#: The v2 row kinds of a body: body key -> the function that reads them (GRPH-2375).
+V2_KINDS = {"gate_rows": "gate_rows", "line_rows": "line_rows",
+            "attention_rows": "attention_rows", "delivery_rows": "delivery_rows"}
+
+
+def weekly_bodies(db: Session, project_id: str, *, now: datetime, weeks: int,
+                  v2: bool = False) -> list[dict]:
     """The `POST /api/sync/work-summary` bodies for one project: one per week, oldest first.
 
     The console takes one week per request and replaces that week's rows whole (its
@@ -544,6 +674,11 @@ def weekly_bodies(db: Session, project_id: str, *, now: datetime, weeks: int) ->
     nothing still reaches the console: its item counts arrive as measured zeros and its
     attempt cells, omitted, are cleared. An older week (only a first push reaches back that
     far) is sent only when it has a row: an empty week there would say nothing new.
+
+    With `v2` (the console advertises `work_summary_v2`) every v1 part stays and the body
+    also carries `gate_rows`, `line_rows`, `attention_rows` and `delivery_rows`: the week's
+    rows of each kind, a list that is empty when the week has none. Rows are never made up to
+    fill the shape.
     """
     start = week_start(now)
     since = start - timedelta(weeks=weeks - 1)
@@ -557,15 +692,27 @@ def weekly_bodies(db: Session, project_id: str, *, now: datetime, weeks: int) ->
         counts = dict(row)
         items[counts.pop("week")] = counts
 
+    v2_rows: dict[str, dict[str, list[dict]]] = {}
+    if v2:
+        for kind, fn in V2_KINDS.items():
+            by_week: dict[str, list[dict]] = {}
+            for row in globals()[fn](db, project_id, since=since, until=until):
+                cell = dict(row)
+                by_week.setdefault(cell.pop("week"), []).append(cell)
+            v2_rows[kind] = by_week
+
     out: list[dict] = []
     for back in range(weeks - 1, -1, -1):
         week = week_of(start - timedelta(weeks=back))
         recent = back < RECENT_WEEKS
-        if not recent and week not in attempts and week not in items:
+        if not recent and week not in attempts and week not in items and not any(
+                week in by_week for by_week in v2_rows.values()):
             continue
         body: dict = {"record": "work_summary", "week": week}
         if week in attempts:
             body["attempts"] = attempts[week]
         body["item_counts"] = items.get(week) or dict(_ITEM_COUNTS_ZERO)
+        for kind, by_week in v2_rows.items():
+            body[kind] = by_week.get(week, [])
         out.append(body)
     return out

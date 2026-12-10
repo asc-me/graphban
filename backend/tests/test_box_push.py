@@ -721,7 +721,7 @@ class _Receipt:
         return {"record": "box_push", "published": True, "capabilities": self.caps}
 
 
-def _summary_box(monkeypatch, *, advertise=True, answer=None):
+def _summary_box(monkeypatch, *, advertise=True, answer=None, caps=None):
     """A linked box with one mapped project (`ws`) and one local-only project (`local`).
 
     Attempts in the current week, 30 weeks back and 60 weeks back; an item done 8 weeks
@@ -752,7 +752,9 @@ def _summary_box(monkeypatch, *, advertise=True, answer=None):
         return answer(len(posts)) if answer else _Receipt([])
 
     monkeypatch.setattr(box_push.httpx, "post", post)
-    box_push._read_receipt(_Receipt(["box_build", "work_summary"] if advertise else ["box_build"]))
+    box_push._read_receipt(_Receipt(
+        caps if caps is not None
+        else ["box_build", "work_summary"] if advertise else ["box_build"]))
     return posts
 
 
@@ -1161,5 +1163,51 @@ def test_work_summary_push_omits_an_unreported_token_count_never_sends_zero(
         assert cell["attempts_finished"] == 1 and cell["tokens_attempts"] == 0
         assert "tokens_in" not in cell and "tokens_out" not in cell
         assert "wall_seconds" not in cell and cell["wall_attempts"] == 0
+    finally:
+        db.close()
+
+
+_V2_KINDS = {"gate_rows", "line_rows", "attention_rows", "delivery_rows"}
+
+
+@pytest.mark.parametrize("caps", [["work_summary_v2"], ["work_summary", "work_summary_v2"]])
+def test_v2_advertised_sends_every_v1_row_and_the_four_v2_kinds(
+        _clean_database, monkeypatch, caps):
+    posts = _summary_box(monkeypatch, caps=caps)
+    db = _db()
+    try:
+        assert box_push.push_work_summary(db, now=NOW)["errors"] == []
+        assert posts
+        for p in posts:
+            assert _V2_KINDS <= set(p["json"])
+            assert "item_counts" in p["json"]
+            assert _SECRET not in str(p["json"])
+        current = {p["json"]["week"]: p["json"] for p in posts}[week_of(NOW)]
+        assert current["attempts"][0]["tokens_in"] == 100
+    finally:
+        db.close()
+
+
+def test_only_work_summary_advertised_sends_the_v1_shape(_clean_database, monkeypatch):
+    posts = _summary_box(monkeypatch, caps=["work_summary"])
+    db = _db()
+    try:
+        box_push.push_work_summary(db, now=NOW)
+        assert posts
+        for p in posts:
+            assert not _V2_KINDS & set(p["json"])
+    finally:
+        db.close()
+
+
+def test_the_off_switch_stops_v2_too(_clean_database, monkeypatch):
+    from app.config import settings
+
+    posts = _summary_box(monkeypatch, caps=["work_summary_v2"])
+    monkeypatch.setattr(settings, "work_summary_push", False)
+    db = _db()
+    try:
+        assert box_push.push_work_summary(db, now=NOW) is None
+        assert posts == []
     finally:
         db.close()

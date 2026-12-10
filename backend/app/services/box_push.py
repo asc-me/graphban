@@ -72,6 +72,10 @@ _assignable_self_seen = False
 #: summary. Same seen-capabilities state as `box_build`.
 WORK_SUMMARY_CAPABILITY = "work_summary"
 _work_summary_seen = False
+#: GRPH-P121 S-v2: the capability that adds the gate, line, attention and delivery rows. It is
+#: additive: a console that lists it gets the summary whether or not it lists `work_summary`.
+WORK_SUMMARY_V2_CAPABILITY = "work_summary_v2"
+_work_summary_v2_seen = False
 #: Projects whose first work summary (up to 52 weeks) the console has taken in full. Every
 #: later push in this process sends the 9-week window. A restart backfills again, which the
 #: console's last-write-wins makes harmless.
@@ -94,11 +98,12 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 def reset_refusal() -> None:
     """Tests start from a box that has not just been refused."""
     global _refused_key, _box_build_seen, _assignable_self_seen, _failing_since
-    global _work_summary_seen
+    global _work_summary_seen, _work_summary_v2_seen
     _refused_key = None
     _box_build_seen = False
     _assignable_self_seen = False
     _work_summary_seen = False
+    _work_summary_v2_seen = False
     _summary_backfilled.clear()
     _failing_since = None
 
@@ -418,7 +423,7 @@ def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
 def _read_receipt(resp: object) -> None:
     """Note whether the receipt's `capabilities` names `box_build`, `assignable_self` and
     `work_summary`."""
-    global _box_build_seen, _assignable_self_seen, _work_summary_seen
+    global _box_build_seen, _assignable_self_seen, _work_summary_seen, _work_summary_v2_seen
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001 — a receipt we cannot read grants nothing
@@ -428,6 +433,7 @@ def _read_receipt(resp: object) -> None:
     _box_build_seen = listed and BUILD_CAPABILITY in caps
     _assignable_self_seen = listed and SELF_CAPABILITY in caps
     _work_summary_seen = listed and WORK_SUMMARY_CAPABILITY in caps
+    _work_summary_v2_seen = listed and WORK_SUMMARY_V2_CAPABILITY in caps
 
 
 def assignable_self_seen() -> bool:
@@ -437,12 +443,18 @@ def assignable_self_seen() -> bool:
 
 def work_summary_seen() -> bool:
     """Has the latest box-push receipt listed `work_summary`? Until it has, no summary."""
-    return _work_summary_seen
+    return _work_summary_seen or _work_summary_v2_seen
+
+
+def work_summary_v2_seen() -> bool:
+    """Has the latest box-push receipt listed `work_summary_v2`? Until it has, no v2 rows."""
+    return _work_summary_v2_seen
 
 
 def push_work_summary(db: Session, *, now: datetime | None = None) -> dict | None:
     """Send each mapped project's weekly work summary (GRPH-P121). None when nothing is sent
-    because the box switch is off or the console has not advertised `work_summary`.
+    because the box switch is off or the console has advertised neither `work_summary` nor
+    `work_summary_v2` (which adds the v2 rows to every v1 one).
 
     It runs in the sync, after the box push whose receipt it reads, and sends one request at
     a time, each answered before the next is sent: the console takes one week of one project
@@ -461,7 +473,7 @@ def push_work_summary(db: Session, *, now: datetime | None = None) -> dict | Non
 
     if not settings.work_summary_push:
         return None
-    if not _work_summary_seen:
+    if not (_work_summary_seen or _work_summary_v2_seen):
         return None
     with _one_summary_push(db):
         return _push_work_summary_locked(db, now=now)
@@ -523,7 +535,8 @@ def _push_work_summary_locked(db: Session, *, now: datetime | None) -> dict:
         headers = {**auth, "X-Cloud-Project": row.cloud_project_id}
         sent = 0
         try:
-            for body in work_summary.weekly_bodies(db, project_id, now=now, weeks=weeks):
+            for body in work_summary.weekly_bodies(
+                    db, project_id, now=now, weeks=weeks, v2=_work_summary_v2_seen):
                 resp = httpx.post(url, json=body, headers=headers, timeout=_TIMEOUT)
                 if resp.status_code == 422:
                     try:
