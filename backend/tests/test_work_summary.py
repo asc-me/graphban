@@ -362,6 +362,8 @@ def test_fixes_refixed_counts_the_original_within_30_days_of_done(db, proj):
 
 SAB = "review.sabotage_required"   # a library rule marked high
 ENGINE = "build.engine_evidence"   # a library rule marked high
+ADVERSARIAL = "review.adversarial_evidence"   # refuses a sign-off; its pass is recorded nowhere
+RISK_OF_ADVERSARIAL = "high"
 _g = 0
 
 
@@ -472,6 +474,62 @@ def test_an_override_or_an_unmarked_refusal_resolves_nothing(db, proj):
     _refusal(db, old, W1)                                              # no mark
     _held(db, old, W1 + timedelta(hours=1), work=_mark())
     assert _counts(_gates(db)[(week_of(W1), "rule", SAB, "enforce", "high")]) == (2, 0, 0)
+
+
+def test_a_pass_after_an_override_does_not_reach_back_over_it(db, proj):
+    """`against the item's next pass and nothing later`: the override closed the first
+    refusal's hold with no mark, so that refusal stays unresolved for good. The marked pass
+    that follows belongs to the second refusal only. Sabotage: skip unmarked closes when
+    collecting a rule's passes and the first refusal is judged against the later pass."""
+    it = _gitem(db)
+    _refusal(db, it, W1, work=_mark(evidence=1))
+    _held(db, it, W1 + timedelta(hours=1))                             # override: no mark
+    _refusal(db, it, W1 + timedelta(hours=2), work=_mark(evidence=1))
+    _held(db, it, W1 + timedelta(hours=3), work=_mark(evidence=1))      # friction for the 2nd
+    assert _counts(_gates(db)[(week_of(W1), "rule", SAB, "enforce", "high")]) == (2, 0, 1)
+
+
+def test_the_same_count_of_different_evidence_is_a_catch(db, proj):
+    """A refused call's receipts are never stored, so `[a note]` refused and `[a sabotage]`
+    passed carry the same count. The digest is what tells them apart."""
+    it = _gitem(db)
+    _refusal(db, it, W1, work={**_mark(evidence=2), "digest": "aaaa"})
+    _held(db, it, W1 + timedelta(hours=1), work={**_mark(evidence=2), "digest": "bbbb"})
+    assert _counts(_gates(db)[(week_of(W1), "rule", SAB, "enforce", "high")]) == (1, 1, 0)
+
+
+def test_a_rule_whose_pass_is_never_recorded_sends_no_split(db, proj):
+    """Only a sign-off's library rules and the engine-evidence rule close a hold. Any other
+    rule's refusal can never be resolved, so its row says how many it refused and omits both
+    splits: a 0 would read as "none was a catch", which nobody measured. Sabotage: pass
+    `judged=True` for every rule in `gate_rows` and this fails."""
+    assert ADVERSARIAL not in work_summary._pass_recorded_rules()
+    it = _gitem(db)
+    _refusal(db, it, W1, rule=ADVERSARIAL, work=_mark())
+    _held(db, it, W1 + timedelta(hours=1), rule=ADVERSARIAL, work=_mark())   # never written live
+    _refusal(db, it, W1, rule=SAB, work=_mark())
+    rows = _gates(db)
+    assert rows[(week_of(W1), "rule", ADVERSARIAL, "enforce", RISK_OF_ADVERSARIAL)] == {
+        "week": week_of(W1), "source": "rule", "rule_id": ADVERSARIAL, "level": "enforce",
+        "risk_class": RISK_OF_ADVERSARIAL, "refusals": 1}
+    assert _counts(rows[(week_of(W1), "rule", SAB, "enforce", "high")]) == (1, 0, 0)
+
+
+def test_the_rules_a_gate_passes_are_the_rules_whose_refusals_are_judged():
+    """`_pass_recorded_rules` is the set the two `on_rules_passed` callers hand over. A rule
+    added to a sign-off's set is judged with no change here; one handed over by a new caller
+    has to be added, and this is the reminder."""
+    from pathlib import Path
+
+    import app
+    from app.services import fleet, items
+
+    assert work_summary._pass_recorded_rules() == {*fleet.SIGN_OFF_RULES,
+                                                   items.ENGINE_EVIDENCE_RULE}
+    root = Path(app.__file__).parent
+    callers = sorted(str(f.relative_to(root)) for f in root.rglob("*.py")
+                     if ".on_rules_passed(" in f.read_text())
+    assert callers == ["services/fleet.py", "services/items.py"]
 
 
 def test_two_rules_on_one_item_each_count_in_their_own_row(db, proj):
@@ -610,6 +668,145 @@ def test_a_rule_refusal_then_the_sabotage_it_asked_for_is_a_catch(client, gkey, 
     with SessionLocal() as db:
         row = _live_gates(db, gate_proj)[("rule", SAB, "enforce", "high")]
     assert _counts(row) == (1, 1, 0)
+
+
+NOTE = {"kind": "note", "detail": "read the diff"}
+
+
+def _work_marks(db, item, kind):
+    """The work marks on the item's observations of `kind`, oldest first."""
+    from app.models import Observation
+    from sqlalchemy import select
+
+    return [(o.ref or {}).get("work") for o in db.scalars(select(Observation).where(
+        Observation.item_id == item, Observation.kind == kind)
+        .order_by(Observation.occurred_at, Observation.id))]
+
+
+def test_an_identical_sign_off_refused_and_then_let_through_is_friction(
+        client, gkey, gate_proj, sabotage_rule_on, monkeypatch):
+    """The live friction path (GRPH-2370's bounce). The rule refuses a sign-off that brings a
+    receipt; the rule stops applying with no change to the item and the IDENTICAL call lands.
+    The refusal's mark counts what the refused call brought, as the pass's does, so the two
+    are the same work. Marked from the stored record alone, the passing call's own receipt
+    was the difference and every refusal read as a catch.
+    Sabotage: drop `e.work = rule_work` in `fleet.sign_off`, or `refused_work(e)` from the
+    SabotageRequired mapping in `mcp_server`, and this reads (1, 1, 0)."""
+    from app.db import SessionLocal
+    from app.services import fleet
+
+    item, reviewer = _ready_for_review(client, gkey, effort=0)
+    call = {"id": item, "agent_id": reviewer["agent_id"], "evidence": [NOTE]}
+    err = _rpc(client, gkey, "sign_off", call)
+    assert SAB in err["structuredContent"]["error"]["message"]
+    monkeypatch.setattr(fleet, "require_reviewer_sabotage", lambda *a, **k: None)
+    _ok(client, gkey, "sign_off", call)
+    with SessionLocal() as db:
+        row = _live_gates(db, gate_proj)[("rule", SAB, "enforce", "high")]
+        (refused,), (passed,) = (_work_marks(db, item, k) for k in ("refusal", "rule_held"))
+    assert _counts(row) == (1, 0, 1)
+    assert refused == passed and set(refused) == {"commit", "evidence", "digest"}
+
+
+def test_a_refused_note_then_a_sabotage_alone_is_a_catch_on_the_same_count(
+        client, gkey, gate_proj, sabotage_rule_on):
+    """The refused call's note was never stored, so the call that passes with ONE different
+    receipt carries the same evidence count. The digest makes it a catch.
+    Sabotage: leave `digest` out of `_judge` and this reads (1, 0, 1)."""
+    from app.db import SessionLocal
+
+    item, reviewer = _ready_for_review(client, gkey, effort=0)
+    err = _rpc(client, gkey, "sign_off",
+               {"id": item, "agent_id": reviewer["agent_id"], "evidence": [NOTE]})
+    assert SAB in err["structuredContent"]["error"]["message"]
+    _ok(client, gkey, "sign_off",
+        {"id": item, "agent_id": reviewer["agent_id"], "evidence": [SABOTAGE]})
+    with SessionLocal() as db:
+        row = _live_gates(db, gate_proj)[("rule", SAB, "enforce", "high")]
+        (refused,), (passed,) = (_work_marks(db, item, k) for k in ("refusal", "rule_held"))
+    assert refused["evidence"] == passed["evidence"] and refused["digest"] != passed["digest"]
+    assert _counts(row) == (1, 1, 0)
+
+
+MIGRATION = ["backend/alembic/versions/0999_x.py"]
+PARTIAL = {"kind": "test", "detail": "Postgres on 4 files only: 61 passed"}
+FULL = {"kind": "test", "detail": "Postgres full suite: 4210 passed"}
+
+
+@pytest.fixture()
+def engine_rule_on(monkeypatch):
+    from app.services import rule_toggles as T
+    from app.services import rules as R
+
+    monkeypatch.setattr(T, "LIBRARY", {})
+    T.register(T.LibraryRule(
+        id=ENGINE, stage="build", title="Engine evidence", summary="s", enforcement="enforced",
+        enforcer=R.Enforcer("graphban_source", "app/services/items.py"), default_on=True,
+        default_params={"path": "alembic/versions/", "engine": "postgres"}))
+
+
+def _building_a_migration(client, key):
+    from tests.test_fleet_adversarial_gate import CUT_FROM
+
+    worker = _ok(client, key, "register_agent",
+                 {"branch": "gb/test", "label": "w", "capabilities": {"vendor": "anthropic"}})
+    _ok(client, key, "create_item", {"title": "some work", "status": "next", "effort": 0})
+    item = _ok(client, key, "claim_next", {"agent_id": worker["agent_id"]})["item"]["id"]
+    _ok(client, key, "update_item",
+        {"id": item, "agent_id": worker["agent_id"], "touchpoints": MIGRATION,
+         "evidence": [{"kind": "note",
+                       "detail": f"gbfleet: branch cut from {CUT_FROM} (`gb/test`)"}]})
+    return item, worker["agent_id"]
+
+
+def test_the_move_to_review_refused_then_let_through_unchanged_is_friction_changed_a_catch(
+        client, gkey, gate_proj, engine_rule_on, monkeypatch):
+    """The engine-evidence rule reads the stored record plus what the move to review brings,
+    so its refusal and its pass are marked from that too. `same` sends one call twice;
+    `fixed` is refused with a partial run and passes with a full one (the same COUNT of
+    receipts, since a refused call stores nothing).
+    Sabotage: drop `e.work = engine_work` in `items.update_item` and `same` reads as a
+    catch."""
+    from app.db import SessionLocal
+    from app.services import items as items_svc
+
+    same, fixed = (_building_a_migration(client, gkey) for _ in range(2))
+    calls = {}
+    for item, agent in (same, fixed):
+        calls[item] = {"id": item, "status": "review", "agent_id": agent, "evidence": [PARTIAL]}
+        err = _rpc(client, gkey, "update_item", calls[item])
+        assert ENGINE in err["structuredContent"]["error"]["message"]
+    _ok(client, gkey, "update_item", {**calls[fixed[0]], "evidence": [FULL]})
+    monkeypatch.setattr(items_svc, "require_engine_evidence", lambda *a, **k: None)
+    _ok(client, gkey, "update_item", calls[same[0]])
+    with SessionLocal() as db:
+        row = _live_gates(db, gate_proj)[("rule", ENGINE, "enforce", "high")]
+        marks = {item: [_work_marks(db, item, k) for k in ("refusal", "rule_held")]
+                 for item in (same[0], fixed[0])}
+    assert _counts(row) == (2, 1, 1)
+    (refused,), (passed,) = marks[same[0]]
+    assert refused == passed and refused["evidence"] == 2      # the base note + PARTIAL
+    (refused,), (passed,) = marks[fixed[0]]
+    assert refused["evidence"] == passed["evidence"] == 2
+    assert refused["digest"] != passed["digest"]
+
+
+def test_a_rest_move_to_review_refused_carries_the_mark_the_rule_read(
+        client, auth, gkey, gate_proj, engine_rule_on):
+    """The REST boundary records its refusal on a session of its own, so the mark has to ride
+    in the refusal's meta: stored record (1 receipt) plus the one this PATCH brought.
+    Sabotage: drop `meta=` from the EvidenceRequired mapping in `routers/items.py` and the
+    refusal is marked from the stored record alone (evidence 1)."""
+    from app.db import SessionLocal
+
+    item, _agent = _building_a_migration(client, gkey)
+    r = client.patch(f"/api/items/{item}", headers=auth,
+                     json={"status": "review", "evidence": [PARTIAL]})
+    assert r.status_code == 409 and r.json()["rule_id"] == ENGINE
+    with SessionLocal() as db:
+        stored = len(db.get(Item, item).evidence)
+        (mark,) = _work_marks(db, item, "refusal")
+    assert mark["evidence"] == stored + 1
 
 
 def _builder_resubmits(client, key, item, evidence=None):

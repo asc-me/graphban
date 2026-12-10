@@ -202,13 +202,25 @@ def _judge(refused_mark, pass_mark) -> str | None:
     no pass yet, or either side recorded no work mark, so the box cannot say which."""
     if not isinstance(refused_mark, dict) or not isinstance(pass_mark, dict):
         return None
-    same = (refused_mark.get("commit") == pass_mark.get("commit")
-            and refused_mark.get("evidence") == pass_mark.get("evidence"))
+    same = all(refused_mark.get(part) == pass_mark.get(part)
+               for part in ("commit", "evidence", "digest"))
     return "unchanged" if same else "changed"
 
 
+def _pass_recorded_rules() -> frozenset[str]:
+    """The rules whose PASS the box records, so a refusal of theirs can be judged: the ones a
+    gate hands to `observations.on_rules_passed` — a sign-off (`fleet.SIGN_OFF_RULES`) and the
+    move to review (`items.ENGINE_EVIDENCE_RULE`). Every other rule's refusal is recorded and
+    its pass is not, so whether the work changed before it passed is unmeasured."""
+    from app.services import fleet, items
+
+    return frozenset((*fleet.SIGN_OFF_RULES, items.ENGINE_EVIDENCE_RULE))
+
+
 def _next_pass(passes: list[tuple[datetime, int, dict | None]], at: datetime):
-    """The first pass at or after `at` (passes sorted by time, then id), or None."""
+    """The first pass at or after `at` (passes sorted by time, then id), or None. Its mark
+    may be None: the gate let the item past and recorded no work, which `_judge` leaves
+    unresolved."""
     for when, _, mark in passes:
         if when >= at:
             return (when, mark)
@@ -233,13 +245,23 @@ def gate_rows(db: Session, project_id: str, *, since: datetime | None = None,
     (`rules.bounce_risk_class`). A bounce without a kind is in no row.
 
     **Catch and friction.** Each refusal is judged on its own against the item's NEXT pass
-    and nothing later — for a rule, the next time that rule let the item past (a closed hold
-    carrying a work mark; an override is a person letting it through, not a pass); for
-    review, the item's next sign-off. If the item's commit or evidence count differs between
-    the refusal's work mark and the pass's, it is `refusals_then_changed` (a catch); if both
-    are the same, `refusals_then_unchanged` (friction). A refusal with no pass yet, or one
-    whose mark was never recorded (before GRPH-2370, or an override), counts in `refusals`
-    and in neither split. Both splits are measured counts and are sent, 0 included.
+    and nothing later — for a rule, the next time that rule's hold on the item closed; for
+    review, the item's next sign-off. Both marks are the work as that gate read it
+    (`observations.work_mark`): the refusal's is the stored record plus what the refused call
+    brought, the pass's the stored record plus what the passing call brought, so the same
+    call refused and then let through is the same work. If the commit or the evidence differs
+    between the two, it is `refusals_then_changed` (a catch); if both are the same,
+    `refusals_then_unchanged` (friction). A refusal with no pass yet counts in `refusals` and
+    in neither split. So does one whose next close carries no mark — a person switching the
+    rule off closes the hold as an override, which is not the work passing the rule, and a
+    record written before GRPH-2370 has none — and it stays there: a later pass belongs to a
+    later refusal and never resolves it.
+
+    **A rule whose pass is not recorded sends no split.** Only the rules in
+    `_pass_recorded_rules` ever close a hold. A refusal by any other rule can never be
+    resolved, so its row carries `refusals` and omits both splits: a 0 there would read as
+    "none of these was a catch", which nobody measured. For a rule in that set, and for
+    review, both splits are measured counts and are sent, 0 included.
 
     **Not sent.** `passes`, `signed_off_items` and `fixes_after_signoff` are omitted: a rule's
     passes are recorded only where they close a hold it held, so a pass of an item the rule
@@ -265,11 +287,13 @@ def gate_rows(db: Session, project_id: str, *, since: datetime | None = None,
     risks: dict = {}
     buckets: dict[tuple, dict] = {}
 
-    def enforce(key: tuple, verdict: str | None) -> None:
-        acc = buckets.setdefault(key, {"refusals": 0, "refusals_then_changed": 0,
-                                       "refusals_then_unchanged": 0})
+    judged_rules = _pass_recorded_rules()
+
+    def enforce(key: tuple, verdict: str | None, judged: bool = True) -> None:
+        acc = buckets.setdefault(key, {"refusals": 0, **(
+            {"refusals_then_changed": 0, "refusals_then_unchanged": 0} if judged else {})})
         acc["refusals"] += 1
-        if verdict is not None:
+        if judged and verdict is not None:
             acc[f"refusals_then_{verdict}"] += 1
 
     # Rule refusals, and the rule's passes of the items it refused.
@@ -285,10 +309,11 @@ def gate_rows(db: Session, project_id: str, *, since: datetime | None = None,
                 Observation.id, Observation.ref).where(
                 Observation.project_id == project_id, Observation.kind == HELD_KIND,
                 Observation.item_id.in_(refused_items))):
-            mark = (ref or {}).get("work")
-            if mark is None:
-                continue  # an override, or a hold closed before marks were kept: no pass
-            rule_passes.setdefault((item_id, rule_id), []).append((_aware(at), oid, mark))
+            # A close with no mark (an override, or one from before marks were kept) is
+            # kept: it ends the refusals before it, unresolved, so a later pass cannot
+            # reach back over it.
+            rule_passes.setdefault((item_id, rule_id), []).append(
+                (_aware(at), oid, (ref or {}).get("work")))
         for passes in rule_passes.values():
             passes.sort(key=lambda p: (p[0], p[1]))
     for item_id, rule_id, at, ref in refusals:
@@ -298,7 +323,8 @@ def gate_rows(db: Session, project_id: str, *, since: datetime | None = None,
         at = _aware(at)
         nxt = _next_pass(rule_passes.get((item_id, rule_id), []), at) if item_id else None
         verdict = _judge((ref or {}).get("work"), nxt[1]) if nxt else None
-        enforce((week_of(at), "rule", rule_id, "enforce", risk), verdict)
+        enforce((week_of(at), "rule", rule_id, "enforce", risk), verdict,
+                judged=rule_id in judged_rules)
 
     # Review bounces with a recorded kind, and the item's next sign-off. Both are the MCP
     # audit rows, whose `target_id` is the item; they are written with no `target_type`

@@ -16,6 +16,7 @@ failing to write must not fail the sign-off or refusal it describes.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 from datetime import datetime, timezone
@@ -280,21 +281,35 @@ def on_bounce(db: Session, item: Item) -> None:
     _safe(db, "bounce", go)
 
 
-def work_mark(item: Item) -> dict:
-    """The item's work as it stands on the record: its head commit and how many receipts it
-    carries (GRPH-2370). A gate stores this at a refusal and at the pass after it; the work
-    summary's gate rows compare the two to tell a catch (the work changed before it passed)
-    from friction (the same work passed unchanged). Evidence only grows, so its count is
-    enough to say whether it changed. Ids and counts only, never text."""
-    return {"commit": str(getattr(item, "head_commit", "") or "").strip().lower(),
-            "evidence": len(getattr(item, "evidence", None) or [])}
+def work_mark(item: Item, *, evidence: list | None = None, commit: str | None = None) -> dict:
+    """The item's work as a gate read it: its head commit, how many receipts it carries and
+    a digest of them (GRPH-2370). A gate stores this at a refusal and at the pass after it;
+    the work summary's gate rows compare the two to tell a catch (the work changed before it
+    passed) from friction (the same work passed unchanged).
+
+    `evidence` and `commit` are what the CALL would have written, for a gate that reads the
+    stored record plus what the call brings (a sign-off's rules, the move to review): a
+    refused call writes nothing, so the stored record alone is not what the rule turned away,
+    and a refusal marked from it would differ from the pass of the identical call. Left out,
+    the mark is the stored record.
+
+    The digest is there because a refused call's receipts are never stored: `[a note]`
+    refused and `[a sabotage]` passed are the same COUNT and different evidence. An id, a
+    count and a hash, never text."""
+    rows = list(getattr(item, "evidence", None) or []) if evidence is None else list(evidence)
+    head = commit if (commit or "").strip() else getattr(item, "head_commit", "")
+    digest = hashlib.sha256(
+        json.dumps(rows, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    return {"commit": str(head or "").strip().lower(), "evidence": len(rows), "digest": digest}
 
 
 def on_refusal(db: Session, event: Event) -> None:
     """A typed refusal (PRD-61 §6) that names its rule. Unmapped refusals have no rule to imply.
 
-    A refusal on an item stores the item's `work_mark` as it stood when refused: a refused call
-    writes nothing, so that is the work the rule turned away (GRPH-2370)."""
+    A refusal on an item stores the work the rule turned away (GRPH-2370): the mark the gate
+    took and sent in the refusal's `meta["work"]` (the stored record PLUS what the refused
+    call brought, the same basis its pass is marked on), else the item's `work_mark` as it
+    stands, for a gate that reads only the stored record."""
     meta = event.meta or {}
     rule_id = meta.get("rule_id")
     if event.action != "refusal" or not rule_id or not event.project_id:
@@ -302,7 +317,8 @@ def on_refusal(db: Session, event: Event) -> None:
     item = db.get(Item, event.target_id) if event.target_type == "item" and event.target_id else None
     ref = {"where": meta.get("where"), "status": meta.get("status"), "event_id": event.id}
     if item is not None:
-        ref["work"] = work_mark(item)
+        sent = meta.get("work")
+        ref["work"] = dict(sent) if isinstance(sent, dict) and sent else work_mark(item)
     _safe(db, "refusal", lambda: _add(
         db, item, kind="refusal", key=f"refusal:event:{event.id}", origin="live",
         stage=_refusal_stage(rule_id), rule_id=rule_id, project_id=event.project_id,

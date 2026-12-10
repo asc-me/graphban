@@ -4476,6 +4476,18 @@ def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str
 #: so any hold they had on the item ends there (GRPH-1283).
 SIGN_OFF_RULES = (SABOTAGE_REQUIRED_RULE, GAP_BLOCKS_RULE, DISTINCT_VENDOR_RULE,
                   HUMAN_CLAUSE_RULE)
+#: What each of those rules raises when it refuses a sign-off, in the same order. `sign_off`
+#: hangs the work mark its rules read on the one raised (GRPH-2370).
+SIGN_OFF_RULE_REFUSALS = (SabotageRequired, GapUnlinked, ReviewerPropertyRequired,
+                          HumanClauseBlocked)
+
+
+def refused_work(exc: BaseException) -> dict:
+    """`{"work": mark}` for a refusal's `meta` when the gate that raised `exc` marked the work
+    it turned away, else `{}` (GRPH-2370). `observations.on_refusal` stores it on the refusal
+    so the gate rows judge it against a pass marked on the same basis."""
+    work = getattr(exc, "work", None)
+    return {"work": dict(work)} if isinstance(work, dict) and work else {}
 
 
 def _predicate(name: str, *, compared: bool, detail: str, waived: dict) -> dict:
@@ -4668,7 +4680,11 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     # GRPH-2370. The work as this sign-off's RULES read it: the stored record plus the receipts
     # this call brings (a sabotage the rule asked for is a change to what it refused). The
     # review pass keeps `work_before`: the reviewer's receipts are not a change to the work.
-    rule_work = {**work_before, "evidence": len(merged)}
+    # ONE mark for both outcomes of this call: a rule that refuses it carries this mark out on
+    # its exception (below), and a pass stores it on the holds it closes. Marking the refusal
+    # from the stored record instead made every refusal read as a catch, because the passing
+    # call's own receipts were then the difference.
+    rule_work = observations_svc.work_mark(item, evidence=merged)
     if needs_adversarial_evidence(item) and not items_svc.has_effective_sabotage(merged):
         vacuous = items_svc.vacuous_sabotages(merged)
         raise MissingAdversarialEvidence(
@@ -4678,10 +4694,14 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
             + (f" — {len(vacuous)} recorded sabotage(s) broke NOTHING, which means the test "
                "cannot fail rather than that the claim is guarded" if vacuous else "")
         )
-    require_reviewer_sabotage(db, item, fresh)
-    require_gap_followups(db, item, merged)
-    require_reviewer_property(db, item, agent_id)
-    require_no_human_clause(db, item, agent_id)
+    try:
+        require_reviewer_sabotage(db, item, fresh)
+        require_gap_followups(db, item, merged)
+        require_reviewer_property(db, item, agent_id)
+        require_no_human_clause(db, item, agent_id)
+    except SIGN_OFF_RULE_REFUSALS as e:
+        e.work = rule_work  # the boundary puts it in the refusal's meta (`refused_work`)
+        raise
     # THE ACCEPTANCE COVERAGE GATE (GRPH-884). Each acceptance clause in the item's `## Tests`
     # section must have a named test in the evidence. A sabotage receipt does NOT substitute —
     # that is the defect this closes: sabotage can only mutate code some test already reaches,
