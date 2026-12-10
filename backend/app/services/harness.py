@@ -1374,16 +1374,175 @@ def savings(db: Session, project_id: str, *, window_days: int | None = None) -> 
     heads = sorted({r.tier_head or "" for r in firsts})
     scorers = [_savings_scorer(h, [r for r in firsts if (r.tier_head or "") == h], by_item)
                for h in heads]
+    from app.services import work_summary as work_summary_svc
+
     return {
         "project_id": project_id,
         "window_days": window,
         "floor": SAVINGS_FLOOR,
+        # The console's routing saving (GBC-449), computed here from the very rows the work
+        # summary pushes for this window, so box and console state the same number.
+        "routing_saving": routing_saving(
+            [_routing_row(r) for r in work_summary_svc.attempt_rows(db, project_id, since=since)]),
         # One row per scorer head; a refit is a new head, so a window spanning one shows two
         # rows. There is no pooled total: figures from different scorers are not summed.
         "per_scorer": True,
         "scorers": scorers,
         "estimate": True,
         "calibration": _savings_calibration(db, project_id),
+    }
+
+
+# ---- routing saving, shared with the console (GRPH-P121, GBC-449) ------------------------------
+#
+# The console computes the routing saving from the weekly attempt rows the box pushes
+# (`work_summary.attempt_rows`). `routing_saving` is the same computation on the box, checked
+# against a copy of the console's fixture `server/src/fixtures/routing-saving.json`
+# (`backend/tests/fixtures/routing-saving.json`), so both sides state the same number.
+#
+# A cell is a `tier_requested`. Its holdout group is the rows whose `tier_source` is
+# `holdout`; its routed group is every other row. saving = (holdout per sign-off - routed per
+# sign-off) x routed sign-offs, for tokens (in + out) and wall seconds. Money is not computed
+# here: the box keeps no list-price table (PRD-41 D19), so prices are the console's alone.
+
+#: Sign-offs each group needs before a cell has a saving (the console's HOLDOUT_FLOOR).
+ROUTING_SAVING_FLOOR = 20
+_HOLDOUT_SOURCE = "holdout"
+
+
+def _routing_row(row: dict) -> dict:
+    """A work-summary attempt row in the console's field names. An omitted sum is None."""
+    return {
+        "tier_requested": row.get("tier_requested") or "",
+        "tier_source": row.get("tier_source") or "",
+        "model": row.get("model") or "",
+        "signed_off": row.get("signed_off"),
+        "attempts_finished": row.get("attempts_finished"),
+        "tokens_in": row.get("tokens_in"),
+        "tokens_out": row.get("tokens_out"),
+        "tokens_attempts": row.get("tokens_reported"),
+        "wall_seconds": row.get("wall_seconds"),
+        "wall_attempts": row.get("wall_seconds_reported"),
+    }
+
+
+def _row_tokens(r: dict) -> int | None:
+    a, b = r.get("tokens_in"), r.get("tokens_out")
+    return None if a is None and b is None else (a or 0) + (b or 0)
+
+
+def _fully_reported(value, measured, finished) -> bool:
+    """The row reported the measure for every attempt it finished. Unknown is not complete."""
+    return value is not None and measured is not None and finished is not None \
+        and measured >= finished
+
+
+def _must_cover(finished) -> bool:
+    """Finished attempts that must be covered: a positive count, or an unknown one."""
+    return finished is None or finished > 0
+
+
+_ROUTING_MEASURES = {
+    "tokens": (_row_tokens, lambda r: r.get("tokens_attempts")),
+    "seconds": (lambda r: r.get("wall_seconds"), lambda r: r.get("wall_attempts")),
+}
+
+
+def _group_measure(rows: list[dict], measure: str) -> dict:
+    value_of, measured_of = _ROUTING_MEASURES[measure]
+    total = reported = 0
+    any_value = False
+    all_covered = True
+    for r in rows:
+        v = value_of(r)
+        if v is not None:
+            any_value = True
+        if _fully_reported(v, measured_of(r), r.get("attempts_finished")):
+            total += v
+            reported += r.get("signed_off") or 0
+        elif _must_cover(r.get("attempts_finished")):
+            all_covered = False
+    return {"total": total if any_value else None, "reported": reported,
+            "any": any_value, "all_covered": all_covered}
+
+
+def _cell_saving(routed: list[dict], holdout: list[dict], rs: int, hs: int,
+                 measure: str) -> tuple[float | None, str | None, dict]:
+    r = _group_measure(routed, measure)
+    h = _group_measure(holdout, measure)
+    reporting = {"routed_signed_off_reported": r["reported"],
+                 "holdout_signed_off_reported": h["reported"]}
+    if not r["any"] or not h["any"]:
+        return None, "not_reported", reporting
+    if not r["all_covered"] or not h["all_covered"] or r["reported"] < rs or h["reported"] < hs:
+        return None, "partially_reported", reporting
+    return (h["total"] / hs - r["total"] / rs) * rs, None, reporting
+
+
+def routing_saving(rows: list[dict], *, floor: int = ROUTING_SAVING_FLOOR) -> dict:
+    """The routing saving over console-shaped attempt rows, as the console states it.
+
+    Below the floor a cell is left out with its own reason and counts, never merged with
+    another cell's. A measure a group did not fully report is null with `partially_reported`
+    (or `not_reported`), never a rate that reads the missing row as 0.
+    """
+    by_tier: dict[str, dict[str, list[dict]]] = {}
+    for r in rows:
+        g = by_tier.setdefault(r.get("tier_requested") or "", {"routed": [], "holdout": []})
+        g["holdout" if r.get("tier_source") == _HOLDOUT_SOURCE else "routed"].append(r)
+
+    cells: list[dict] = []
+    left_out: list[dict] = []
+    any_sign_off = False
+    for tier in sorted(by_tier):
+        g = by_tier[tier]
+        rs = sum(r.get("signed_off") or 0 for r in g["routed"])
+        hs = sum(r.get("signed_off") or 0 for r in g["holdout"])
+        if rs > 0 or hs > 0 or g["holdout"]:
+            any_sign_off = True
+        if rs < floor or hs < floor:
+            left_out.append({"tier_requested": tier,
+                             "reason": "holdout_too_small" if g["holdout"] else "no_holdout",
+                             "routed_signed_off": rs, "holdout_signed_off": hs})
+            continue
+        cell = {"tier_requested": tier, "routed_signed_off": rs, "holdout_signed_off": hs}
+        for measure in ("tokens", "seconds"):
+            saving, reason, reporting = _cell_saving(g["routed"], g["holdout"], rs, hs, measure)
+            cell[f"saving_{measure}"] = saving
+            cell[f"{measure}_reporting"] = reporting
+            if reason:
+                cell[f"{measure}_reason"] = reason
+        cells.append(cell)
+
+    if not cells:
+        reasons = {c["reason"] for c in left_out}
+        reason = ("nothing_reported" if not any_sign_off
+                  else next(iter(reasons)) if len(reasons) == 1 else "mixed")
+        out = {"status": "unavailable", "reason": reason, "cells": left_out, "floor": floor}
+        if len(left_out) == 1:
+            out["routed_signed_off"] = left_out[0]["routed_signed_off"]
+            out["holdout_signed_off"] = left_out[0]["holdout_signed_off"]
+        return out
+
+    def _total(key: str):
+        seen = [c[key] for c in cells if c[key] is not None]
+        return sum(seen) if seen else None
+
+    return {
+        "status": "available",
+        "tokens": _total("saving_tokens"),
+        "seconds": _total("saving_seconds"),
+        "cells": cells,
+        "partial": bool(left_out),
+        "cells_left_out": {
+            "count": len(left_out),
+            "no_holdout": sum(1 for c in left_out if c["reason"] == "no_holdout"),
+            "holdout_too_small": sum(1 for c in left_out if c["reason"] == "holdout_too_small"),
+            "cells": left_out,
+        },
+        "tokens_partial": any(c["saving_tokens"] is None for c in cells),
+        "seconds_partial": any(c["saving_seconds"] is None for c in cells),
+        "floor": floor,
     }
 
 
