@@ -846,3 +846,217 @@ def test_a_review_bounce_then_unchanged_work_is_friction_and_changed_work_a_catc
         rows = _live_gates(db, gate_proj)
     assert _counts(rows[("review", "", "enforce", "standard")]) == (1, 0, 1)
     assert _counts(rows[("review", "", "enforce", "high")]) == (1, 1, 0)
+
+
+# ---- GRPH-2374: attention rows ------------------------------------------------------------
+
+ATTENTION_KEYS = {"week", "waits_opened", "waits_answered", "wait_seconds", "wait_count",
+                  "signed_off_items", "signed_off_fix", "signed_off_feature",
+                  "signed_off_chore"}
+
+
+def _wait(db, *, created, tag="wait:decision", answered=None, done=None, own_work=False,
+          project="ws"):
+    """A wait filed at `created`. A decision is answered by a stored `answer.at`; a typed
+    wait without an answer is answered by reaching `done`."""
+    row = _item(db, created=created, done=done, status="blocked", project=project)
+    row.tags = [] if own_work and answered else [tag]
+    if tag == "wait:decision":
+        row.decision = {"question": "which?", "options": ["a", "b"]}
+        if answered is not None:
+            row.decision = {**row.decision, "answer": {
+                "choice": "a", "text": "", "by": {"user": "someone"},
+                "at": int(answered.timestamp())}}
+            if own_work:
+                row.status = "next"
+    return row
+
+
+def _signoff(db, item, at, *, project="ws", target_type=""):
+    # The row the MCP audit writes for an accepted `sign_off`: the item's KEY as the target,
+    # not its stored id, and an EMPTY target_type. `test_attention_counts_a_sign_off_made_
+    # through_the_mcp_tool` holds this helper to that shape.
+    from app.models import Event
+    db.add(Event(ts=at, actor_type="apikey", surface="mcp", action="sign_off",
+                 target_type=target_type, target_id=item.key, project_id=project))
+
+
+def _kinded(db, kind, *, created=W1 - timedelta(days=1), project="ws"):
+    row = _item(db, created=created, project=project)
+    row.kind = kind
+    return row
+
+
+def test_attention_rows_match_a_fixture_of_waits_and_signoffs_across_two_weeks(db, proj):
+    # W1: three waits opened. A decision answered 1 h later (W1), a merge wait done in W2,
+    # a question on the work itself answered in W2 (its tag removed, its decision kept).
+    _wait(db, created=W1, answered=W1 + timedelta(hours=1), done=W1 + timedelta(hours=1))
+    _wait(db, created=W1 + timedelta(hours=2), tag="wait:merge", done=W2)
+    _wait(db, created=W1 + timedelta(hours=3), answered=W2 + timedelta(hours=3), own_work=True)
+    # W2: one opened and still open.
+    _wait(db, created=W2 + timedelta(hours=1), tag="wait:secret")
+    # Not waits: a plain blocked item, and another project's wait.
+    _item(db, created=W1, status="blocked")
+    _wait(db, created=W1, answered=W1 + timedelta(minutes=1), project="other")
+
+    fix, feat, chore, bare = (_kinded(db, k) for k in ("fix", "feature", "chore", ""))
+    late_fix = _kinded(db, "fix")
+    db.flush()
+    _signoff(db, fix, W1)
+    _signoff(db, feat, W1 + timedelta(hours=4))
+    _signoff(db, chore, W2)
+    _signoff(db, bare, W2 + timedelta(hours=1))
+    # Signed off twice: counts once, in the week of the first sign-off.
+    _signoff(db, fix, W2 + timedelta(hours=2))
+    _signoff(db, late_fix, W2 + timedelta(hours=5))
+    other = _kinded(db, "fix", project="other")
+    db.flush()
+    _signoff(db, other, W1, project="other")
+    db.commit()
+
+    rows = work_summary.attention_rows(db, proj)
+    w1, w2 = week_of(W1), week_of(W2)
+    assert [r["week"] for r in rows] == [w1, w2]
+    first, second = rows
+    assert first == {"week": w1, "waits_opened": 3, "waits_answered": 1,
+                     "wait_seconds": 3600, "wait_count": 1,
+                     "signed_off_items": 2, "signed_off_fix": 1, "signed_off_feature": 1,
+                     "signed_off_chore": 0}
+    merge = int((W2 - (W1 + timedelta(hours=2))).total_seconds())
+    asked = int((W2 + timedelta(hours=3) - (W1 + timedelta(hours=3))).total_seconds())
+    assert second == {"week": w2, "waits_opened": 1, "waits_answered": 2,
+                      "wait_seconds": merge + asked, "wait_count": 2,
+                      "signed_off_items": 3, "signed_off_fix": 1, "signed_off_feature": 0,
+                      "signed_off_chore": 1}
+    for row in rows:
+        assert set(row) == ATTENTION_KEYS
+        assert all(isinstance(v, int) for k, v in row.items() if k != "week")
+
+
+def test_attention_week_with_no_answered_wait_omits_the_sum_and_sends_zero_counts(db, proj):
+    _wait(db, created=W1)
+    db.commit()
+    (row,) = work_summary.attention_rows(db, proj)
+    assert row == {"week": week_of(W1), "waits_opened": 1, "waits_answered": 0,
+                   "wait_count": 0, "signed_off_items": 0, "signed_off_fix": 0,
+                   "signed_off_feature": 0, "signed_off_chore": 0}
+
+
+def test_attention_window_bounds_waits_and_first_signoffs(db, proj):
+    _wait(db, created=W1, answered=W2 + timedelta(hours=1), own_work=True)
+    item = _kinded(db, "feature")
+    db.flush()
+    _signoff(db, item, W1)
+    _signoff(db, item, W2)  # a later sign-off never moves the first
+    db.commit()
+    edge = W2 - timedelta(days=1)
+
+    (late,) = work_summary.attention_rows(db, proj, since=edge)
+    # Opened before the window, answered in it: answered with its whole wait. The item's
+    # first sign-off was before the window, so the second one in it counts nowhere.
+    assert late == {"week": week_of(W2), "waits_opened": 0, "waits_answered": 1,
+                    "wait_seconds": 7 * 86400 + 3600, "wait_count": 1,
+                    "signed_off_items": 0, "signed_off_fix": 0, "signed_off_feature": 0,
+                    "signed_off_chore": 0}
+
+    (early,) = work_summary.attention_rows(db, proj, until=edge)
+    assert (early["waits_opened"], early["waits_answered"], early["signed_off_items"],
+            early["signed_off_feature"]) == (1, 0, 1, 1)
+
+
+def test_attention_wait_answered_before_it_was_filed_adds_to_no_sum(db, proj):
+    _wait(db, created=W1, answered=W1 - timedelta(seconds=30), done=W1)
+    db.commit()
+    (row,) = work_summary.attention_rows(db, proj)
+    assert (row["waits_opened"], row["waits_answered"], row["wait_count"]) == (1, 1, 0)
+    assert "wait_seconds" not in row
+
+
+def test_attention_bare_project_has_no_rows(db, proj):
+    _item(db, created=W1)
+    db.commit()
+    assert work_summary.attention_rows(db, proj) == []
+
+
+def _mcp(client, key, tool, args):
+    res = client.post(
+        "/api/mcp", headers={"X-API-Key": key},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": tool, "arguments": args}}).json()["result"]
+    assert not res.get("isError"), res
+    return res["structuredContent"]
+
+
+def test_attention_counts_a_sign_off_made_through_the_mcp_tool(client, auth, db):
+    """The sign-off the fleet really makes, not a hand-written ledger row: built by one
+    agent, signed off by another through `sign_off`. The audit row it leaves is the only
+    sign-off record there is, and it carries no target_type."""
+    from app.models import Event
+
+    pid = client.post("/api/projects", json={"name": "Attention"}, headers=auth).json()["id"]
+    key = client.post("/api/api-keys", json={"name": "att", "project_id": pid},
+                      headers=auth).json()["plaintext"]
+    worker = _mcp(client, key, "register_agent",
+                  {"branch": "gb/test", "label": "w", "capabilities": {"instance": "w"}})
+    _mcp(client, key, "create_item",
+         {"title": "some work", "status": "next", "effort": 0, "kind": "feature"})
+    item = _mcp(client, key, "claim_next", {"agent_id": worker["agent_id"]})["item"]["id"]
+    _mcp(client, key, "update_item", {
+        "id": item, "agent_id": worker["agent_id"], "evidence": [{
+            "kind": "note", "detail": f"gbfleet: branch cut from {'0' * 40} (`gb/test`)"}]})
+    _mcp(client, key, "update_item",
+         {"id": item, "status": "review", "agent_id": worker["agent_id"]})
+    reviewer = _mcp(client, key, "register_agent", {
+        "branch": "gb/test", "label": "r", "role_hint": "reviewer",
+        "capabilities": {"instance": "r"}})
+    assert work_summary.attention_rows(db, pid) == []
+
+    out = _mcp(client, key, "sign_off", {"id": item, "agent_id": reviewer["agent_id"]})
+    assert out["status"] == "done"
+
+    db.expire_all()
+    (event,) = db.query(Event).filter_by(project_id=pid, action="sign_off").all()
+    assert (event.target_type, event.target_id) == ("", item)
+    (row,) = work_summary.attention_rows(db, pid)
+    assert row == {"week": week_of(datetime.now(timezone.utc)), "waits_opened": 0,
+                   "waits_answered": 0, "wait_count": 0, "signed_off_items": 1,
+                   "signed_off_fix": 0, "signed_off_feature": 1, "signed_off_chore": 0}
+    assert list(work_summary.first_signoffs(db, pid)) == [db.query(Item).filter_by(
+        project_id=pid).one().id]
+
+
+def test_attention_counts_a_sign_off_row_whatever_its_target_type(db, proj):
+    # Typed "item" or not typed at all, a `sign_off` row on the item is its sign-off: the
+    # first one anchors the week, and a typed row before the window still holds it there.
+    item, other = _kinded(db, "chore"), _kinded(db, "fix")
+    db.flush()
+    _signoff(db, item, W1, target_type="item")
+    _signoff(db, item, W2)
+    _signoff(db, other, W2, target_type="item")
+    db.commit()
+    assert [(r["week"], r["signed_off_items"], r["signed_off_chore"], r["signed_off_fix"])
+            for r in work_summary.attention_rows(db, proj)] == [
+        (week_of(W1), 1, 1, 0), (week_of(W2), 1, 0, 1)]
+    (late,) = work_summary.attention_rows(db, proj, since=W2 - timedelta(days=1))
+    assert (late["signed_off_items"], late["signed_off_chore"], late["signed_off_fix"]) == (
+        1, 0, 1)
+
+
+def test_attention_until_is_exclusive_and_an_unresolved_sign_off_counts_nowhere(db, proj):
+    from app.models import Event
+
+    # Opened at W1 and answered exactly at `until`; a second wait filed exactly at `until`.
+    _wait(db, created=W1, answered=W2, own_work=True)
+    _wait(db, created=W2, tag="wait:merge")
+    # A sign-off whose target names no item of the box.
+    db.add(Event(ts=W1, actor_type="apikey", surface="mcp", action="sign_off",
+                 target_type="", target_id="WS-99999", project_id="ws"))
+    db.commit()
+
+    (row,) = work_summary.attention_rows(db, proj, until=W2)
+    assert row == {"week": week_of(W1), "waits_opened": 1, "waits_answered": 0,
+                   "wait_count": 0, "signed_off_items": 0, "signed_off_fix": 0,
+                   "signed_off_feature": 0, "signed_off_chore": 0}
+    # The same instant as `since` is inside the next window.
+    (nxt,) = work_summary.attention_rows(db, proj, since=W2)
+    assert (nxt["week"], nxt["waits_opened"], nxt["waits_answered"]) == (week_of(W2), 1, 1)
