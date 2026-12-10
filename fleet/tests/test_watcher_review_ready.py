@@ -127,13 +127,18 @@ def test_real_shape_builder_on_another_vendor_or_model_is_reviewed(tmp_path):
     assert _real([_item("GRPH-1")], agents, tmp_path / "b")[0] == ["GRPH-1"]
 
 
-def test_real_shape_model_aliases_and_unknown_models_count_as_same(tmp_path):
+def test_real_shape_model_aliases_count_as_same_and_unknown_models_do_not(tmp_path):
     agents = [_agent("ag-builder", vendor="anthropic", model="claude-sonnet-5-5")]
     assert _real([_item("GRPH-1")], agents, tmp_path)[0] == []
+    # An unknown model is not the same model (GRPH-2360): started, and the gap is logged.
     agents = [_agent("ag-builder", vendor="anthropic")]  # builder declared no model
-    assert _real([_item("GRPH-1")], agents, tmp_path / "b")[0] == []
+    (tmp_path / "b").mkdir()
+    got, logs = _real([_item("GRPH-1")], agents, tmp_path / "b")
+    assert got == ["GRPH-1"] and any("the builder named no model" in line for line in logs)
     agents = [_agent("ag-builder", vendor="anthropic", model="opus")]  # watcher names none
-    assert _real([_item("GRPH-1")], agents, tmp_path / "c", model="")[0] == []
+    (tmp_path / "c").mkdir()
+    got, logs = _real([_item("GRPH-1")], agents, tmp_path / "c", model="")
+    assert got == ["GRPH-1"] and any("this watcher named no model" in line for line in logs)
 
 
 def test_real_shape_service_prd_drain_is_skipped(tmp_path):
@@ -441,3 +446,37 @@ def test_the_summary_counts_skipped_rows(tmp_path):
     row = _row(builder_vendor="anthropic", builder_model="sonnet")
     assert _run(FakeView([row]), tmp_path, minted, started, logs) == []
     assert logs[-1] == "watcher: review-ready cycle read 1 review item, skipped 1, started 0"
+
+
+# ---- an unknown model is not the same model (GRPH-2360) ------------------------------------------
+
+def test_item_built_by_anthropic_with_no_model_is_started_by_a_claude_opus_watcher(tmp_path):
+    minted, started, logs = [], [], []
+    row = _row(builder_vendor="anthropic", builder_model="")
+    assert _run(FakeView([row]), tmp_path, minted, started, logs, model="opus") == ["GRPH-1"]
+    assert minted == ["GRPH-1"]
+    assert not any("own adapter and model" in line for line in logs)
+    assert any("GRPH-1 model unknown" in line and "the builder named no model" in line
+               for line in logs)
+
+
+def test_item_built_by_claude_opus_is_still_skipped_by_a_claude_opus_watcher(tmp_path):
+    minted, started, logs = [], [], []
+    row = _row(builder_vendor="anthropic", builder_model="claude-opus-5-5")
+    assert _run(FakeView([row]), tmp_path, minted, started, logs, model="opus") == []
+    assert minted == [] and any("own adapter and model" in line for line in logs)
+
+
+def test_a_watcher_with_no_model_starts_its_vendors_items_and_logs_why_it_cannot_tell(tmp_path):
+    minted, started, logs = [], [], []
+    row = _row(builder_vendor="anthropic", builder_model="claude-sonnet-5-5")
+    assert _run(FakeView([row]), tmp_path, minted, started, logs, model="") == ["GRPH-1"]
+    undecided = [line for line in logs if "GRPH-1 model unknown" in line]
+    assert len(undecided) == 1 and "this watcher named no model" in undecided[0]
+
+
+def test_same_harness_unknown_model_is_not_a_match():
+    assert watcher.same_harness("claude", "opus", "anthropic", "") is False
+    assert watcher.same_harness("claude", "", "anthropic", "claude-opus-5-5") is False
+    assert watcher.same_harness("claude", "opus", "anthropic", "claude-opus-5-5") is True
+    assert watcher.harness_undecided("claude", "opus", "xai", "") == ""
