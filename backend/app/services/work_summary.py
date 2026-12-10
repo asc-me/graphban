@@ -170,9 +170,201 @@ def item_rows(db: Session, project_id: str, *, since: datetime | None = None,
     return out
 
 
-def _aware(when: datetime) -> datetime:
-    return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+# ---- v2 gate rows (GRPH-2370) ---------------------------------------------------------------
 
+#: A gate row's key fields, in order.
+GATE_KEY = ("week", "source", "rule_id", "level", "risk_class")
+
+
+def _aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _rule_risk(db: Session, rule_id: str, project_id: str, cache: dict) -> str | None:
+    """The rule's risk class: the library's mark, or an org's own rule's (standard unless
+    marked high). None when nothing marks it — such a rule's events are left out, never put
+    in a guessed class."""
+    if rule_id not in cache:
+        from app.services import custom_rules, rules
+
+        risk = None
+        if custom_rules.is_custom(rule_id):
+            try:
+                risk = custom_rules.risk_of(custom_rules.get(db, rule_id, project_id))
+            except Exception:  # noqa: BLE001 — a rule no longer held has no mark to read
+                risk = None
+        else:
+            risk = rules.risk_of(rule_id)
+        cache[rule_id] = risk if risk in ("high", "standard") else None
+    return cache[rule_id]
+
+
+def _judge(refused_mark, pass_mark) -> str | None:
+    """`changed` (a catch), `unchanged` (friction), or None when the refusal is unresolved:
+    no pass yet, or either side recorded no work mark, so the box cannot say which."""
+    if not isinstance(refused_mark, dict) or not isinstance(pass_mark, dict):
+        return None
+    same = all(refused_mark.get(part) == pass_mark.get(part)
+               for part in ("commit", "evidence", "digest"))
+    return "unchanged" if same else "changed"
+
+
+def _pass_recorded_rules() -> frozenset[str]:
+    """The rules whose PASS the box records, so a refusal of theirs can be judged: the ones a
+    gate hands to `observations.on_rules_passed` — a sign-off (`fleet.SIGN_OFF_RULES`) and the
+    move to review (`items.ENGINE_EVIDENCE_RULE`). Every other rule's refusal is recorded and
+    its pass is not, so whether the work changed before it passed is unmeasured."""
+    from app.services import fleet, items
+
+    return frozenset((*fleet.SIGN_OFF_RULES, items.ENGINE_EVIDENCE_RULE))
+
+
+def _next_pass(passes: list[tuple[datetime, int, dict | None]], at: datetime):
+    """The first pass at or after `at` (passes sorted by time, then id), or None. Its mark
+    may be None: the gate let the item past and recorded no work, which `_judge` leaves
+    unresolved."""
+    for when, _, mark in passes:
+        if when >= at:
+            return (when, mark)
+    return None
+
+
+def gate_rows(db: Session, project_id: str, *, since: datetime | None = None,
+              until: datetime | None = None) -> list[dict]:
+    """One row per ISO week (UTC), gate source, rule id, rule level and risk class.
+
+    **Rule gates.** An `enforce` row counts the rule's typed refusals (the `refusal`
+    observations, each naming its rule); an `observe` row counts the `would_refuse` rows the
+    rule wrote to `rule_observations` while it observed. A refusal is only ever recorded while
+    the rule enforced and a would-refuse only while it observed, so each event counts at the
+    level the rule had when it fired, in exactly one row: a rule switched observe, enforce,
+    observe in one week has one `observe` and one `enforce` row. An `observe` row carries
+    `would_refuse` and no refusal counts; an `enforce` row carries the refusal counts and no
+    `would_refuse`.
+
+    **Review gate.** `source` `review`, `rule_id` "", level `enforce`: each review bounce
+    whose reviewer recorded a kind, in the risk class that kind reads back as
+    (`rules.bounce_risk_class`). A bounce without a kind is in no row.
+
+    **Catch and friction.** Each refusal is judged on its own against the item's NEXT pass
+    and nothing later — for a rule, the next time that rule's hold on the item closed; for
+    review, the item's next sign-off. Both marks are the work as that gate read it
+    (`observations.work_mark`): the refusal's is the stored record plus what the refused call
+    brought, the pass's the stored record plus what the passing call brought, so the same
+    call refused and then let through is the same work. If the commit or the evidence differs
+    between the two, it is `refusals_then_changed` (a catch); if both are the same,
+    `refusals_then_unchanged` (friction). A refusal with no pass yet counts in `refusals` and
+    in neither split. So does one whose next close carries no mark — a person switching the
+    rule off closes the hold as an override, which is not the work passing the rule, and a
+    record written before GRPH-2370 has none — and it stays there: a later pass belongs to a
+    later refusal and never resolves it.
+
+    **A rule whose pass is not recorded sends no split.** Only the rules in
+    `_pass_recorded_rules` ever close a hold. A refusal by any other rule can never be
+    resolved, so its row carries `refusals` and omits both splits: a 0 there would read as
+    "none of these was a catch", which nobody measured. For a rule in that set, and for
+    review, both splits are measured counts and are sent, 0 included.
+
+    **Not sent.** `passes`, `signed_off_items` and `fixes_after_signoff` are omitted: a rule's
+    passes are recorded only where they close a hold it held, so a pass of an item the rule
+    never refused is not counted anywhere, and a sign-off carries no risk class to key a
+    review row by. An unmeasured count is omitted, never sent as 0.
+
+    The row's week is the week of the refusal. Rows are recomputed from current data: a
+    refusal resolved by a later pass moves into its split on the next computation.
+    """
+    from app.models import Event, Observation
+    from app.services import rule_observations
+    from app.services.rule_measure import HELD_KIND
+    from app.services.rules import bounce_risk_class
+
+    def window(col):
+        clauses = []
+        if since is not None:
+            clauses.append(col >= since)
+        if until is not None:
+            clauses.append(col < until)
+        return clauses
+
+    risks: dict = {}
+    buckets: dict[tuple, dict] = {}
+
+    judged_rules = _pass_recorded_rules()
+
+    def enforce(key: tuple, verdict: str | None, judged: bool = True) -> None:
+        acc = buckets.setdefault(key, {"refusals": 0, **(
+            {"refusals_then_changed": 0, "refusals_then_unchanged": 0} if judged else {})})
+        acc["refusals"] += 1
+        if judged and verdict is not None:
+            acc[f"refusals_then_{verdict}"] += 1
+
+    # Rule refusals, and the rule's passes of the items it refused.
+    refusals = list(db.execute(select(
+        Observation.item_id, Observation.rule_id, Observation.occurred_at, Observation.ref)
+        .where(Observation.project_id == project_id, Observation.kind == "refusal",
+               Observation.rule_id.is_not(None), *window(Observation.occurred_at))))
+    refused_items = {i for i, _, _, _ in refusals if i}
+    rule_passes: dict[tuple[str, str], list] = {}
+    if refused_items:
+        for item_id, rule_id, at, oid, ref in db.execute(select(
+                Observation.item_id, Observation.rule_id, Observation.occurred_at,
+                Observation.id, Observation.ref).where(
+                Observation.project_id == project_id, Observation.kind == HELD_KIND,
+                Observation.item_id.in_(refused_items))):
+            # A close with no mark (an override, or one from before marks were kept) is
+            # kept: it ends the refusals before it, unresolved, so a later pass cannot
+            # reach back over it.
+            rule_passes.setdefault((item_id, rule_id), []).append(
+                (_aware(at), oid, (ref or {}).get("work")))
+        for passes in rule_passes.values():
+            passes.sort(key=lambda p: (p[0], p[1]))
+    for item_id, rule_id, at, ref in refusals:
+        risk = _rule_risk(db, rule_id, project_id, risks)
+        if risk is None:
+            continue
+        at = _aware(at)
+        nxt = _next_pass(rule_passes.get((item_id, rule_id), []), at) if item_id else None
+        verdict = _judge((ref or {}).get("work"), nxt[1]) if nxt else None
+        enforce((week_of(at), "rule", rule_id, "enforce", risk), verdict,
+                judged=rule_id in judged_rules)
+
+    # Review bounces with a recorded kind, and the item's next sign-off. Both are the MCP
+    # audit rows, whose `target_id` is the item; they are written with no `target_type`
+    # (`mcp_server._ITEM_WRITE_TOOLS` does not list them), so it is not filtered on.
+    bounces = []
+    for target, at, meta in db.execute(select(Event.target_id, Event.ts, Event.meta).where(
+            Event.project_id == project_id, Event.action == "bounce", *window(Event.ts))):
+        risk = bounce_risk_class((meta or {}).get("bounce_kind"))
+        if risk is not None and target:
+            bounces.append((target, _aware(at), (meta or {}).get("work"), risk))
+    signoffs: dict[str, list] = {}
+    if bounces:
+        for target, at, eid, meta in db.execute(select(
+                Event.target_id, Event.ts, Event.id, Event.meta).where(
+                Event.project_id == project_id, Event.action == "sign_off",
+                Event.target_id.in_({b[0] for b in bounces}))):
+            signoffs.setdefault(target, []).append((_aware(at), eid, (meta or {}).get("work")))
+        for passes in signoffs.values():
+            passes.sort(key=lambda p: (p[0], p[1]))
+    for target, at, mark, risk in bounces:
+        nxt = _next_pass(signoffs.get(target, []), at)
+        verdict = _judge(mark, nxt[1]) if nxt else None
+        enforce((week_of(at), "review", "", "enforce", risk), verdict)
+
+    # Observe level: what an observing rule would have refused.
+    for rule_id, at in rule_observations.would_refuse_events(db, project_id, since=since,
+                                                             until=until):
+        risk = _rule_risk(db, rule_id, project_id, risks)
+        if risk is None:
+            continue
+        acc = buckets.setdefault((week_of(_aware(at)), "rule", rule_id, "observe", risk),
+                                 {"would_refuse": 0})
+        acc["would_refuse"] += 1
+
+    return [{**dict(zip(GATE_KEY, key)), **acc} for key, acc in sorted(buckets.items())]
+
+
+# ---- v2 attention rows (GRPH-2374) ----------------------------------------------------------
 
 def _in(when: datetime, since: datetime | None, until: datetime | None) -> bool:
     when = _aware(when)

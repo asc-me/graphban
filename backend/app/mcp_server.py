@@ -4090,6 +4090,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         # `sign_off_refused`, which rows written before then are still keyed by. 409, not
         # 403: the caller IS permitted to sign this off — the work simply is not accounted
         # for yet, and `unauthorized` would send a worker hunting a permissions problem.
+        #
+        # GRPH-2370. The four library rules whose pass a sign-off records (`SIGN_OFF_RULES`)
+        # also send the work mark the rule read, receipts of this call included, so the
+        # refusal and the pass after it are marked on one basis (`fleet.refused_work`).
         except fleet_svc.MissingAdversarialEvidence as e:
             raise errors.Refused(
                 409, str(e), rule_id="review.adversarial_evidence", meta=_who, hint=(
@@ -4098,26 +4102,30 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             ) from e
         except fleet_svc.SabotageRequired as e:
             raise errors.Refused(
-                409, str(e), rule_id="review.sabotage_required", meta=_who, hint=(
+                409, str(e), rule_id="review.sabotage_required",
+                meta={**_who, **fleet_svc.refused_work(e)}, hint=(
                     "run a sabotage yourself and pass it in this sign_off's evidence as "
                     "{kind: sabotage, claim, mutation, tests_failed} with tests_failed at or "
                     "above the rule's min_tests_failed"),
             ) from e
         except fleet_svc.GapUnlinked as e:
             raise errors.Refused(
-                409, str(e), rule_id="review.gap_blocks_sign_off", meta=_who, hint=(
+                409, str(e), rule_id="review.gap_blocks_sign_off",
+                meta={**_who, **fleet_svc.refused_work(e)}, hint=(
                     "create a follow-up item for each gap and put its key in the note's `url` "
                     "(a note with done:false); the builder or you may re-send the note"),
             ) from e
         except fleet_svc.HumanClauseBlocked as e:
             raise errors.Refused(
-                409, str(e), rule_id="accept.human_clause_blocks", meta=_who, hint=(
+                409, str(e), rule_id="accept.human_clause_blocks",
+                meta={**_who, **fleet_svc.refused_work(e)}, hint=(
                     "the item is blocked on a human-only clause; a person with "
                     "capabilities.human signs it off. Do not bounce it"),
             ) from e
         except fleet_svc.ReviewerPropertyRequired as e:
             raise errors.Refused(
-                409, str(e), rule_id="review.distinct_vendor", meta=_who, hint=(
+                409, str(e), rule_id="review.distinct_vendor",
+                meta={**_who, **fleet_svc.refused_work(e)}, hint=(
                     "leave it for a reviewer of a different vendor than the builder, and make "
                     "sure both declared capabilities.vendor at register_agent"),
             ) from e
@@ -5021,6 +5029,13 @@ def _audit_tool(db: Session, key: ApiKey, name: str, result: Any,
     # the review gate rows count bounces per week. A bounce with no kind writes no key.
     if name == "bounce" and isinstance(result, dict) and result.get("bounce_kind"):
         meta = {**(meta or {}), "bounce_kind": result["bounce_kind"]}
+    # GRPH-2370. A review verdict keeps the work mark its service call took (the work turned
+    # away, or the work the reviewer passed before adding receipts of their own), so the gate
+    # rows can tell a catch from friction. Ids and counts only.
+    if name in ("sign_off", "bounce") and target_id:
+        work = fleet_svc.gate_work(db, target_id)
+        if work is not None:
+            meta = {**(meta or {}), "work": work}
     events_svc.record_key(
         db, key, action=name,
         target_type="item" if name in _ITEM_WRITE_TOOLS else "",
@@ -5495,6 +5510,7 @@ async def mcp_endpoint(
         except items_svc.EvidenceRequired as e:
             return _refused(errors.Refused(
                 409, str(e), rule_id=items_svc.ENGINE_EVIDENCE_RULE,
+                meta=fleet_svc.refused_work(e),  # GRPH-2370: the work the rule read
                 hint="run the FULL suite on the named engine and attach a test receipt whose "
                      "detail says so, e.g. 'Postgres full suite: N passed', then send review again"))
         except items_svc.PRCINotGreen as e:
