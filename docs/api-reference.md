@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 450 of the 450. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 451 of the 451. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
@@ -501,7 +501,8 @@ somebody's long-lived key, and revoking it would be a surprise that button never
 | POST | `/api/prds/{id}/grill/prototype/verdict` | JWT | carry the prototype's human verdict back into the grill (screenshot attachment cited); PROPOSES the high→low fidelity flip — never applies it (GRPH-235) |
 | GET / POST | `/api/prds/{id}/evaluate` | JWT | pre-approval quality (GRPH-80). GET is mechanical (sections + coverage gaps, no chat). POST asks the LLM for ambiguity/testability. Ungraded is not a fail; never mutates status |
 | GET | `/api/prds/{id}/coverage` | JWT | Per-section task rollup. `gap` is a missing task on a buildable section; `empty` is a heading with no substance. Does not emit an occupancy percentage |
-| POST | `/api/prds/{id}/decompose` | JWT | Propose one tracked task per uncovered section. `create=true` files them and requires approval; a dry run still proposes on a draft. Framing sections are skipped unless `include_prose=true` |
+| POST | `/api/prds/{id}/decompose` | JWT | Propose one tracked task per uncovered section. `create=true` files them and requires approval; a dry run still proposes on a draft. Framing sections are skipped unless `include_prose=true`. Not done within 45 s, it answers `pending: true` with a `job`; the same call again joins that job and returns its result (GRPH-2377) |
+| GET | `/api/prds/{id}/decompose/jobs/{job}` | JWT | A decompose that answered `pending`: its result once done, else `pending` again. Never waits. 404 for a job of another PRD or one whose result expired (GRPH-2377) |
 | GET | `/api/prds/{id}/grill` | JWT | The grill as the server knows it. No client transcript |
 | POST | `/api/prds/{id}/grill/defer` | JWT | Deliberately leave a dimension open |
 | GET | `/api/prds/{id}/baseline` | JWT | The agreed spec, or null if this PRD has never been approved |

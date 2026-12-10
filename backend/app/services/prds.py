@@ -1,13 +1,16 @@
 """PRD tracker service (Phase 3): CRUD, version snapshots, item links, AI commands."""
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import fnmatch
+import functools
 import hashlib
 import itertools
 import json
 import logging
 import re
+import time
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -5941,6 +5944,10 @@ def _file_name_in_text(base: str, text: str) -> bool:
     """
     if len(base) <= 3 or ("." not in base and "/" not in base):
         return False
+    # GRPH-2377. Asked once per graph node per section: a substring miss answers it
+    # without compiling a pattern for every file name in the repository.
+    if base not in text:
+        return False
     return re.search(rf"(?<![A-Za-z0-9]){re.escape(base)}(?![A-Za-z0-9])", text) is not None
 
 
@@ -5951,6 +5958,17 @@ def _mention_cues(text: str) -> list[tuple[int, str]]:
     P92's D1 lists `"DO NOT EDIT" headers` as a marker a parser looks for, and that
     "edit" was the nearest cue for every path the section named after it (GRPH-1895).
     """
+    return list(_mention_cues_of(text))
+
+
+@functools.lru_cache(maxsize=64)
+def _mention_cues_of(text: str) -> tuple[tuple[int, str], ...]:
+    """`_mention_cues`, memoized on the text (GRPH-2377).
+
+    `propose_touchpoints` asks `_is_read_only_path` once per graph node, and every ask
+    rescanned the same section for verbs: 300k scans of one text on a repo-sized graph
+    were most of a two-minute decompose.
+    """
     quoted = [(m.start(), m.end()) for m in _QUOTED_SPAN.finditer(text)]
     out: list[tuple[int, str]] = []
     for pattern, kind in ((_WRITE_CUE, "write"), (_READ_CUE, "read")):
@@ -5958,7 +5976,7 @@ def _mention_cues(text: str) -> list[tuple[int, str]]:
             if not any(start <= m.start() < end for start, end in quoted):
                 out.append((m.start(), kind))
     out.sort()
-    return out
+    return tuple(out)
 
 
 #: A blank line: the end of a paragraph, list block or heading block.
@@ -5991,7 +6009,11 @@ def _mention_role(text: str, needle: str, paragraph: bool = False) -> str:
     raw = text or ""
     low = raw.lower()
     needle_l = needle.lower()
-    cues = _mention_cues(raw)
+    # GRPH-2377. Most callers ask about a node the section never names: answered before
+    # any verb, paragraph or aside is scanned.
+    if needle_l not in low:
+        return ""
+    cues = _mention_cues_of(raw)
     breaks = [m.end() for m in _PARAGRAPH_BREAK.finditer(raw)] if paragraph else []
     # GRPH-2024. A verb inside a parenthetical is the aside's, not the sentence's: P105's
     # S1 says "(…, calibration it was read under) is shared by every job, with its model
@@ -7064,6 +7086,70 @@ def _live_nodes(all_nodes) -> tuple[list, set[str]]:
     return live, gone
 
 
+class _DecomposeRun:
+    """One decompose's shared reads and its clock (GRPH-2377).
+
+    `propose_touchpoints` runs once per section and once per split piece, and each run
+    used to reload every code-graph node and edge. On a repository-sized graph that was
+    seconds per call, times sections plus pieces. The graph does not change under one
+    decompose, so it is read once here. `phases` is milliseconds per phase, so the log
+    line of the next slow call names where the time went.
+    """
+
+    def __init__(self) -> None:
+        self.graph: dict[str, tuple] = {}
+        self.phases: dict[str, float] = {}
+        self.counts: dict[str, int] = {}
+
+    def add(self, phase: str, seconds: float) -> None:
+        self.phases[phase] = self.phases.get(phase, 0.0) + seconds * 1000.0
+        self.counts[phase] = self.counts.get(phase, 0) + 1
+
+
+_DECOMPOSE_RUN: contextvars.ContextVar[_DecomposeRun | None] = contextvars.ContextVar(
+    "decompose_run", default=None)
+
+
+@contextlib.contextmanager
+def _phase(name: str):
+    """Time a block into the current decompose's `phases`; free outside a decompose."""
+    run = _DECOMPOSE_RUN.get()
+    if run is None:
+        yield
+        return
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        run.add(name, time.perf_counter() - started)
+
+
+def _lap(name: str, started: float) -> float:
+    """Add `now - started` to the current decompose's `name` phase; return now."""
+    now = time.perf_counter()
+    run = _DECOMPOSE_RUN.get()
+    if run is not None:
+        run.add(name, now - started)
+    return now
+
+
+def _graph_for(db: Session, project_id: str):
+    """`(all_nodes, edges)` for the project, read once per decompose (GRPH-2377)."""
+    from app.services import code_graph
+
+    run = _DECOMPOSE_RUN.get()
+    if run is not None and project_id in run.graph:
+        return run.graph[project_id]
+    all_nodes = code_graph.list_nodes(db, project_id)
+    try:
+        edges = code_graph.list_edges(db, project_id)
+    except Exception:  # noqa: BLE001 - edges only sharpen a mention; without them it places nothing
+        edges = []
+    if run is not None:
+        run.graph[project_id] = (all_nodes, edges)
+    return all_nodes, edges
+
+
 def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[dict]:
     """Code-graph paths a section likely changes, each with the evidence that matched.
 
@@ -7093,7 +7179,8 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
 
     raw = f"{section}\n{body}"
     text = raw.lower()
-    all_nodes = code_graph.list_nodes(db, prd.project_id)
+    graph_clock = time.perf_counter()
+    all_nodes, edges = _graph_for(db, prd.project_id)
     nodes, gone = _live_nodes(all_nodes)
     roots = _path_roots(all_nodes)
     bare_text = _without_rooted_paths(text, roots)
@@ -7151,10 +7238,6 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
     for path, evidence in named.items():
         if not _shadowed_directory(path, text, matched):
             add(path, evidence, outright=path in outright)
-    try:
-        edges = code_graph.list_edges(db, prd.project_id)
-    except Exception:  # noqa: BLE001 - edges only sharpen a mention; without them it places nothing
-        edges = []
     qualifiers = module_qualifiers(getattr(prd, "body", "") or "")
     for _order, path, evidence, create in _resolve_named_things(nodes, raw, edges, creates,
                                                                 qualifiers):
@@ -7170,10 +7253,12 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
         add(entry["path"], entry["evidence"], entry["create"])
         if entry.get("records") and entry["path"] in found:
             found[entry["path"]].setdefault("records", []).extend(entry["records"])
-    try:
-        hits = code_graph.search_code(db, raw[:2000], prd.project_id, top_k=_TP_MAX)
-    except Exception:  # noqa: BLE001 - semantic search is best effort; lexical hits still stand
-        hits = []
+    _lap("graph", graph_clock)
+    with _phase("search"):
+        try:
+            hits = code_graph.search_code(db, raw[:2000], prd.project_id, top_k=_TP_MAX)
+        except Exception:  # noqa: BLE001 - semantic search is best effort; lexical hits still stand
+            hits = []
     for node, score in hits:
         path = _node_file(node)
         # `named`, not `found`: a container dropped for shadowing must not come back
@@ -8573,6 +8658,47 @@ def _file_walk_item(db: Session, prd: Prd, walks: list[str], build_ids: list[str
     return item.key
 
 
+def _timed_decompose(fn):
+    """`decompose`, timed per phase and logged (GRPH-2377).
+
+    One log line per call names the PRD, the sections and pieces it proposed, the total,
+    and milliseconds per phase: `coverage`, `clauses`, `links` (dependency inference),
+    `touchpoints` (every `propose_touchpoints`, of which `graph` is the code-graph
+    lookups and `search` the semantic search), `split` (the oversized split, including
+    its pieces' touchpoints), `design` and `create`. Phases nest as named, so they do not
+    sum to the total. The reply carries the same numbers as `timings`. A slow call then
+    says which phase grew instead of leaving it unexplained.
+    """
+    @functools.wraps(fn)
+    def timed(db: Session, prd: Prd, create: bool = False, *args, **kwargs) -> dict:
+        run = _DecomposeRun()
+        token = _DECOMPOSE_RUN.set(run)
+        started = time.perf_counter()
+        outcome = "error"
+        out: dict | None = None
+        try:
+            out = fn(db, prd, create, *args, **kwargs)
+            outcome = "ok"
+            return out
+        finally:
+            _DECOMPOSE_RUN.reset(token)
+            total_ms = (time.perf_counter() - started) * 1000.0
+            proposals = (out or {}).get("proposals") or []
+            phases = {k: round(v, 1) for k, v in run.phases.items()}
+            logger.info(
+                "decompose prd=%s create=%s outcome=%s sections=%d pieces=%d created=%d "
+                "total_ms=%.1f phases=%s calls=%s",
+                getattr(prd, "key", None) or getattr(prd, "id", ""), create, outcome,
+                len(proposals), sum(len(p.get("sub_items") or []) for p in proposals),
+                len((out or {}).get("created") or []), total_ms,
+                json.dumps(phases, sort_keys=True), json.dumps(run.counts, sort_keys=True),
+            )
+            if out is not None:
+                out["timings"] = {"total_ms": round(total_ms, 1), "phases": phases}
+    return timed
+
+
+@_timed_decompose
 def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool = False,
               touchpoints: dict[str, list[str]] | None = None,
               splits: dict[str, list[str]] | None = None,
@@ -8621,6 +8747,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     from app.services import design_sets as design_svc
     from app.services import links as links_svc
 
+    clock = time.perf_counter()
     cov = coverage(db, prd)
     bodies = section_bodies(prd.body)
     context = framing_context(prd)
@@ -8630,6 +8757,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # GRPH-2305. A section refused as oversized that has since gained pieces is offered
     # again: its blocked item is the refusal, not coverage.
     resplit = _resplittable_sections(db, prd, cov, bodies)
+    clock = _lap("coverage", clock)
     wanted = [
         p["section"] for p in cov["sections"]
         if (include_prose or p["implementable"])
@@ -8647,6 +8775,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     ]
     combined, section_level, per_heading, unassigned, unfiled_clauses = (
         claim_subheading_clauses(prd.body or "", wanted, bodies, owners))
+    clock = _lap("clauses", clock)
     no_acceptance: list[str] = []
     no_touchpoints: list[str] = []
     ui_items: list[dict] = []
@@ -8661,6 +8790,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         and _section_key(p["section"]) not in _ACCEPTANCE_SECTION_KEYS
     ]
     edges, links_skipped = propose_section_links(universe, bodies, proposed)
+    clock = _lap("links", clock)
     # GRPH-2045. A section no clause maps to is filed blocked and sign-off refuses it, so
     # it is never what another section waits on, and never owns a create. Read off the
     # same clauses and body the proposal loop files (GRPH-2047): a follow-up section whose
@@ -8677,12 +8807,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                         "signed off; a section waiting on it would never drain"}
         for e in edges if e["depends_on"] in clauseless)]
     edges = [e for e in edges if e["depends_on"] not in clauseless]
+    clock = _lap("clauses", clock)
     # Touchpoints first, so an edge can follow what a section CREATES (GRPH-1957). A
     # section the caller typed paths for is not read as a creator: its list says nothing
     # about what it makes.
     overrides = touchpoints or {}
     section_evidence: dict[str, list[dict]] = {
         s: propose_touchpoints(db, prd, s, bodies.get(s, "").strip()) for s in wanted}
+    clock = _lap("touchpoints", clock)
     # GRPH-2049. Paths only clause-less sections would create: reported, never assigned.
     unowned_creates: list[dict] = []
     creation_texts = {
@@ -8703,6 +8835,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # target. The UI item hung off a behaviour section is not what a sibling builds on.
     covering = _covering_items(
         db, prd, cov, {e["depends_on"] for e in edges if e.get("existing")})
+    clock = _lap("links", clock)
     depends_by_section: dict[str, list[dict]] = {}
     for edge in edges:
         entry = {"section": edge["depends_on"], "why": edge["why"], "matched": edge["matched"]}
@@ -8715,6 +8848,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # never the acceptance list, which is split across items. One list, so the clause-less
     # set and `no_acceptance` cannot be computed over different sections (GRPH-2047).
     for p in (by_name[s] for s in wanted):
+        clock = time.perf_counter()
         follow_up = list(p["uncovered_clauses"]) if p["covering_count"] else []
         clauses, body, _delivered = filed_text[p["section"]]
         follows: list[str] = []
@@ -8746,6 +8880,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             design = design_svc.named_design(db, prd.id, p["section"], body)
             if design is not None:
                 design_text = design_svc.design_block(design)
+        clock = _lap("design", clock)
         described = _compose_task(prd, body, clauses, context, gate_text, design_text)
         tp_evidence = section_evidence.get(p["section"])
         if tp_evidence is None:
@@ -8772,6 +8907,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if unplaced_nouns:
             blocker = (f"{blocker}\nthe code graph placed none of: "
                        f"{', '.join(unplaced_nouns)}").strip()
+        clock = _lap("touchpoints", clock)
         size = measure_size(body, clauses, tps)
         groups = section_groups(body)
         preamble, real = split_pieces(groups)
@@ -8840,8 +8976,9 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     if inherited:
                         sub_tps = list(given)
                 else:
-                    sub_tps = [e["path"] for e in propose_touchpoints(
-                        db, prd, f"{p['section']} {heading}", piece)]
+                    with _phase("touchpoints"):
+                        sub_tps = [e["path"] for e in propose_touchpoints(
+                            db, prd, f"{p['section']} {heading}", piece)]
                     # GRPH-1906. A piece names less of the world than the section it was
                     # cut out of, and "this piece resolved nothing" must not read as
                     # "nobody knows where this work lands" — the section does. The
@@ -8969,6 +9106,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             sub_items, claimed_by_pieces, remainder_pieces = [], [], []
             unplaced = folded = None
             split_framing = preamble
+        # `split` includes the pieces' own `propose_touchpoints`, also in `touchpoints`.
+        clock = _lap("split", clock)
         # Null when the section was not split: every given path is on the section's own
         # item then, and an empty list would read as "distributed, nothing left over".
         unassigned_tps: list[str] | None = None
@@ -9114,6 +9253,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     walk_item: str | None = None
     # GRPH-2305. Refused-blocked items this call closed as superseded by what it filed.
     superseded: list[dict] = []
+    clock = _lap("design", clock)
     if create:
         if prd.status != "approved":
             raise DecomposeRequiresApproval(
@@ -9251,6 +9391,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 superseded.extend(_supersede_refused(
                     db, prd, section, old_items, filed[section], links_svc))
         walk_item = _file_walk_item(db, prd, walks, created, links_svc)
+        clock = _lap("create", clock)
     # Rendered, as in `coverage` above. NOT the same as the `prd_id=prd.id` written onto each
     # created item further up: that column holds the frozen id deliberately (GRPH-319), because
     # a stored rendering would rot the moment the project is retagged. Displayed keys render;

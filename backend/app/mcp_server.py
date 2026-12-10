@@ -4488,7 +4488,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             raise errors.NotFound(f"prd not found: {args['prd_id']}")
         if prd.project_id not in allowed:
             raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
-        return prd_svc.decompose(
+        # GRPH-2377. Answered inside the client's timeout, or `pending` with a job: the
+        # same call sent again resumes it.
+        from app.services import decompose as decompose_svc
+        return decompose_svc.run(
             db, prd,
             create=bool(args.get("create", False)),
             include_prose=bool(args.get("include_prose", False)),
