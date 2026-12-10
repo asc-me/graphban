@@ -670,6 +670,67 @@ def test_a_rule_refusal_then_the_sabotage_it_asked_for_is_a_catch(client, gkey, 
     assert _counts(row) == (1, 1, 0)
 
 
+def _set_level(project_id, level):
+    """Put SAB at `level` in the project, as a stored toggle: `observe` is on and observing,
+    `enforce` is on and active (what a person's promote leaves)."""
+    from app.db import SessionLocal
+    from app.models import RuleToggle, utcnow
+
+    with SessionLocal() as db:
+        row = db.query(RuleToggle).filter_by(rule_id=SAB, project_id=project_id).one_or_none()
+        if row is None:
+            row = RuleToggle(rule_id=SAB, project_id=project_id, on=True)
+            db.add(row)
+        row.on = True
+        row.observing_since = utcnow() if level == "observe" else None
+        db.commit()
+
+
+def test_observe_mode_never_blocks_and_an_observe_enforce_observe_week_keeps_both_rows(
+        client, gkey, gate_proj, sabotage_rule_on):
+    """GRPH-2371, the live path. The same sign-off with no sabotage, three times in one week:
+    observing, the rule lets it through and writes one `would_refuse`; enforcing, it refuses;
+    observing again, it lets it through and writes another. The week has one `observe` row
+    (would_refuse 2, no refusal counts) and one `enforce` row (refusals 1, no would_refuse):
+    each event in exactly one row, nothing deleted by the switch back.
+    Sabotage: make the observing branch of `fleet.require_reviewer_sabotage` raise, or count
+    `would_refuse` into the enforce bucket in `gate_rows`, and this fails."""
+    from app.db import SessionLocal
+    from app.models import RuleObservation
+
+    def attempt():
+        item, reviewer = _ready_for_review(client, gkey, effort=0)
+        res = _rpc(client, gkey, "sign_off", {"id": item, "agent_id": reviewer["agent_id"]})
+        return item, res
+
+    _set_level(gate_proj, "observe")
+    first, res = attempt()
+    assert not res.get("isError"), res
+    assert _ok(client, gkey, "get_item_details", {"id": first})["status"] == "done"
+
+    _set_level(gate_proj, "enforce")
+    second, res = attempt()
+    assert SAB in res["structuredContent"]["error"]["message"]
+    assert _ok(client, gkey, "get_item_details", {"id": second})["status"] == "review"
+
+    _set_level(gate_proj, "observe")
+    third, res = attempt()
+    assert not res.get("isError"), res
+    assert _ok(client, gkey, "get_item_details", {"id": third})["status"] == "done"
+
+    with SessionLocal() as db:
+        observed = {o.item_id for o in db.query(RuleObservation).filter_by(
+            project_id=gate_proj, rule_id=SAB, outcome="would_refuse")}
+        rows = _live_gates(db, gate_proj)
+    assert len(observed) == 2 and second not in observed
+    assert {k for k in rows if k[1] == SAB} == {("rule", SAB, "observe", "high"),
+                                                ("rule", SAB, "enforce", "high")}
+    observe, enforce = rows[("rule", SAB, "observe", "high")], rows[("rule", SAB, "enforce", "high")]
+    assert observe["would_refuse"] == 2 and "refusals" not in observe
+    assert enforce["refusals"] == 1 and "would_refuse" not in enforce
+    assert len({observe["week"], enforce["week"]}) == 1
+
+
 NOTE = {"kind": "note", "detail": "read the diff"}
 
 
