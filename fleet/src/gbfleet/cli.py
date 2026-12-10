@@ -1176,14 +1176,16 @@ def _watch(args, api_key: str) -> int:
 REVIEW_MERGE_TOOLS: frozenset[str] = SPAWN_READS | MERGE_TOOLS | frozenset({"bounce"})
 
 
-def _review_merge_hooks(args, api_key: str, mint, log=print) -> tuple[dict, Graphban]:
+def _review_merge_hooks(args, api_key: str, mint, directory, log=print) -> tuple[dict, Graphban]:
     """The merger `--on review-ready --merge` drives, as hooks for `watch_reviews`.
 
     Built as `up --merge` builds its own: a `base` resolved like a wave's, so a merge is
     recorded only once its commit is on the default branch (GRPH-1348). `discover=False`:
     only items this watcher's own reviewers finished are handed over — the merger's own
     discovery walks every done item, which is a drain's scope, not the watcher's. The bounce
-    goes out as the watcher's registered agent. Raises `BaseBranchNotFound`.
+    goes out as the watcher's registered agent. `directory` holds the watcher's merge records,
+    so a restarted watcher still merges what an earlier one's reviewers took (GRPH-2376).
+    Raises `BaseBranchNotFound`.
     """
     merge_client = Graphban(base_url=args.server, api_key=api_key, allowed=REVIEW_MERGE_TOOLS,
                             project_id=args.project)
@@ -1195,7 +1197,8 @@ def _review_merge_hooks(args, api_key: str, mint, log=print) -> tuple[dict, Grap
         raise
     merger = Merger(repo, merge_client, enabled=True, remote=remote_for(repo),
                     base=chosen.ref, discover=False)
-    return (watcher_mod.merge_hooks(merger, Wave(), log=log, agent_id=mint.register),
+    return (watcher_mod.merge_hooks(merger, Wave(), directory=Path(directory), log=log,
+                                    agent_id=mint.register),
             merge_client)
 
 
@@ -1224,7 +1227,7 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
     merge_hooks: dict = {}
     if args.merge:
         try:
-            merge_hooks, merge_client = _review_merge_hooks(args, api_key, mint)
+            merge_hooks, merge_client = _review_merge_hooks(args, api_key, mint, directory)
         except BaseBranchNotFound as exc:
             client.close()
             print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)

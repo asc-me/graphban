@@ -497,7 +497,8 @@ def _merge_run(tmp_path, forge_head, *, merge, monkeypatch, allowed=None, logs=N
         def reviews(self):
             return self.rows if ledger.items["GRPH-1"]["status"] == "review" else []
 
-    hooks = (watcher.merge_hooks(merger, Wave(), log=logs.append, agent_id=lambda: "W")
+    hooks = (watcher.merge_hooks(merger, Wave(), directory=tmp_path, log=logs.append,
+                                 agent_id=lambda: "W")
              if merge else {})
     watcher.watch_reviews(View([_row()]), adapter="claude", model="sonnet",
                           directory=tmp_path, mint=lambda row: "CODE", start=start,
@@ -575,6 +576,161 @@ def test_a_disabled_merger_is_said_once_and_does_not_hold_the_watcher(tmp_path, 
 
 def test_without_merge_the_watcher_merges_nothing(tmp_path, monkeypatch):
     forge, ledger = _merge_run(tmp_path, "a" * 40, merge=False, monkeypatch=monkeypatch)
+    assert forge.calls == [] and ledger.wrote("update_item") == []
+    # GRPH-2376: nor does it leave a merge record for a later `--merge` watcher to act on.
+    assert list(tmp_path.glob("*.merge")) == []
+
+
+def test_a_finished_merge_clears_its_record(tmp_path, monkeypatch):
+    from tests.test_propose import REVIEWED
+    forge, _ledger = _merge_run(tmp_path, REVIEWED, merge=True, monkeypatch=monkeypatch)
+    assert "pr merge" in forge.verbs()
+    assert watcher.recorded_merges(tmp_path) == []
+
+
+# ---- the hand-over survives a watcher restart (GRPH-2376) ---------------------------------------
+
+class _Killed(Exception):
+    """The watcher process ending mid-loop: a service restart, a reboot, a crash."""
+
+
+def _restart_rig(monkeypatch, *, status="review", green=None):
+    """One fake ledger and forge shared by successive watcher PROCESSES. Each `run` builds a
+    fresh `Merger` (empty `watching`) as a new process would; only `directory` carries over."""
+    from pathlib import Path
+
+    from gbfleet import cli
+    from gbfleet import propose as propose_mod
+    from gbfleet import supervisor
+    from gbfleet.supervisor import Merger, Wave
+    from tests.test_merge_after_sign_off import _Ledger, _done_item, _only_gh
+    from tests.test_propose import REVIEWED, _Forge
+
+    monkeypatch.setattr(supervisor, "MERGE_RECHECK_S", 0.0)
+    forge = _Forge(draft=False, head=REVIEWED)
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose_mod.subprocess, "run", _only_gh(forge))
+    ledger = _Ledger({"GRPH-1": _done_item("GRPH-1", status=status, green=green or REVIEWED)},
+                     allowed=cli.REVIEW_MERGE_TOOLS)
+
+    class View(FakeView):
+        def reviews(self):
+            return self.rows if ledger.items["GRPH-1"]["status"] == "review" else []
+
+    def run(directory, *, start, on_sleep=lambda n: None, merge=True, logs=None):
+        merger = Merger(Path("/tmp/does-not-matter"), ledger, enabled=True, discover=False)
+        logs = [] if logs is None else logs
+        ticks = []
+
+        def sleep(_s):
+            ticks.append(1)
+            assert len(ticks) < 20, "the watcher never returned"
+            on_sleep(len(ticks))
+
+        hooks = (watcher.merge_hooks(merger, Wave(), directory=directory, log=logs.append,
+                                     agent_id=lambda: "W") if merge else {})
+        watcher.watch_reviews(View([_row()]), adapter="claude", model="sonnet",
+                              directory=directory, mint=lambda row: "CODE", start=start,
+                              every=1, log=logs.append, sleep=sleep, **hooks)
+        return logs
+
+    return forge, ledger, run
+
+
+def _receipts(ledger):
+    return [e for w in ledger.wrote("update_item") for e in w.get("evidence") or []
+            if e.get("kind") == "url"]
+
+
+def _never_start(item, code):
+    raise AssertionError(f"started a second reviewer for {item}")
+
+
+def test_a_restarted_watcher_merges_what_the_last_ones_reviewer_signed_off(tmp_path, monkeypatch):
+    """The first watcher's reviewer signs off at REVIEWED while CI has attested another commit;
+    the process ends with the merge waiting. A second process — fresh merger, same directory —
+    merges it pinned to REVIEWED once CI attests REVIEWED, and records the receipt."""
+    from tests.test_merge_after_sign_off import _att
+    from tests.test_propose import MERGE_OID, REVIEWED
+    forge, ledger, run = _restart_rig(monkeypatch, green="c" * 40)
+
+    class Child:
+        def poll(self):
+            ledger.items["GRPH-1"]["status"] = "done"
+            return 0
+
+    def start(item, code):
+        (tmp_path / f"review-{item}.pid").write_text("999999999")
+        return Child()
+
+    def die(_n):
+        raise _Killed
+
+    with pytest.raises(_Killed):
+        run(tmp_path, start=start, on_sleep=die)
+    assert "pr merge" not in forge.verbs() and _receipts(ledger) == []
+    assert watcher.recorded_merges(tmp_path) == ["GRPH-1"]
+
+    ledger.items["GRPH-1"]["evidence"].append(
+        _att("github-actions", REVIEWED, ("suite_green", True)))
+    run(tmp_path, start=_never_start)
+    merges = [c for c in forge.calls if c[1:3] == ["pr", "merge"]]
+    assert len(merges) == 1
+    assert merges[0][merges[0].index("--match-head-commit") + 1] == REVIEWED
+    assert [r["commit"] for r in _receipts(ledger)] == [MERGE_OID]
+    assert watcher.recorded_merges(tmp_path) == []
+
+
+def test_a_reviewer_that_outlives_its_watcher_is_merged_by_the_next_one(tmp_path, monkeypatch):
+    """The first watcher ends while its reviewer still runs. The next one does not start a
+    second reviewer, stays up while that one runs without asking the merger about an item
+    still in review, and merges once it has signed off and exited."""
+    from tests.test_propose import MERGE_OID, REVIEWED
+    forge, ledger, run = _restart_rig(monkeypatch)
+    pidfile = tmp_path / "review-GRPH-1.pid"
+
+    class Running:
+        def poll(self):
+            return None
+
+    def start(item, code):
+        pidfile.write_text(str(os.getpid()))  # alive: the child outlives this watcher
+        return Running()
+
+    def die(_n):
+        raise _Killed
+
+    with pytest.raises(_Killed):
+        run(tmp_path, start=start, on_sleep=die)
+
+    def sign_off_and_exit(n):
+        if n == 3:
+            assert "pr merge" not in forge.verbs()
+            assert watcher.recorded_merges(tmp_path) == ["GRPH-1"]
+            ledger.items["GRPH-1"]["status"] = "done"
+            pidfile.write_text("999999999")
+
+    run(tmp_path, start=_never_start, on_sleep=sign_off_and_exit)
+    merges = [c for c in forge.calls if c[1:3] == ["pr", "merge"]]
+    assert len(merges) == 1
+    assert merges[0][merges[0].index("--match-head-commit") + 1] == REVIEWED
+    assert [r["commit"] for r in _receipts(ledger)] == [MERGE_OID]
+
+
+def test_an_item_no_watcher_reviewer_took_is_not_merged(tmp_path, monkeypatch):
+    """Done and signed off, even with a stale reviewer pidfile from a run without `--merge`:
+    no merge record, so this watcher does not merge it."""
+    forge, ledger, run = _restart_rig(monkeypatch, status="done")
+    (tmp_path / "review-GRPH-1.pid").write_text("999999999")
+    run(tmp_path, start=_never_start)
+    assert forge.calls == [] and ledger.wrote("update_item") == []
+    assert not any(tool == "get_item_details" for tool, _kw in ledger.calls)
+
+
+def test_without_merge_a_record_left_by_an_earlier_watcher_is_not_merged(tmp_path, monkeypatch):
+    forge, ledger, run = _restart_rig(monkeypatch, status="done")
+    watcher.record_merge(tmp_path, "GRPH-1")
+    run(tmp_path, start=_never_start, merge=False)
     assert forge.calls == [] and ledger.wrote("update_item") == []
 
 
