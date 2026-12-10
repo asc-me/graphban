@@ -12,6 +12,11 @@ attempts reporting tokens is a fact, a token total of zero would be a guess.
 Field names are the console's (`docs/contract.md` there, "The weekly work summary"): it
 refuses a whole push over one name it does not know, so a count is spelled here exactly
 as its intake spells it.
+
+An attempt with an unrecorded cell part (tier_requested, tier_source, vendor or model NULL,
+empty, or longer than the console's 128 characters) is LEFT OUT of the attempt rows. The
+console refuses a whole push over one empty cell key, and the box must not invent a word
+for "unrecorded" that would then show up as a cell in the console's report.
 """
 from __future__ import annotations
 
@@ -36,9 +41,12 @@ _SUMS = (
 )
 
 
-def _cell(row: AttemptTelemetry) -> tuple[str, str, str, str]:
-    # A row key is always sent; an unrecorded part of it is the empty string, not null.
-    return (row.tier_requested or "", row.tier_source or "", row.vendor or "", row.model or "")
+def _cell(row: AttemptTelemetry) -> tuple[str, str, str, str] | None:
+    # None when any part is unrecorded: such an attempt is left out, never keyed as "".
+    parts = (row.tier_requested, row.tier_source, row.vendor, row.model)
+    if any(not p or len(p) > 128 for p in parts):
+        return None
+    return parts  # type: ignore[return-value]
 
 
 def attempt_rows(db: Session, project_id: str, *, since: datetime | None = None,
@@ -67,7 +75,10 @@ def attempt_rows(db: Session, project_id: str, *, since: datetime | None = None,
     buckets: dict[tuple, dict] = {}
     for row in db.scalars(q):
         week = week_of(row.derived_at)
-        tier_requested, tier_source, vendor, model = _cell(row)
+        cell = _cell(row)
+        if cell is None:
+            continue
+        tier_requested, tier_source, vendor, model = cell
         acc = buckets.setdefault((week, tier_requested, tier_source, vendor, model), {
             "attempts_finished": 0, **{k: 0 for k in _OUTCOME_COLUMNS},
             "tokens_in": 0, "tokens_out": 0, "tokens_attempts": 0,

@@ -149,13 +149,25 @@ def test_window_bounds_the_rows(db, proj):
     assert [r["week"] for r in rows] == [week_of(W1)]
 
 
-def test_unrecorded_cell_parts_key_as_empty_and_rows_carry_no_ids(db, proj):
+@pytest.mark.parametrize("part", ["tier_requested", "tier_source", "vendor", "model"])
+@pytest.mark.parametrize("blank", [None, ""])
+def test_attempt_with_an_unrecorded_cell_part_is_left_out(db, proj, part, blank):
+    _attempt(db, at=W1, cell=CHEAP)
+    _attempt(db, at=W1, cell={**CHEAP, part: blank})
+    db.commit()
+    rows = work_summary.attempt_rows(db, proj)
+    assert len(rows) == 1 and rows[0]["attempts_finished"] == 1
+    for r in rows:
+        for k in ("tier_requested", "tier_source", "vendor", "model"):
+            assert isinstance(r[k], str) and 1 <= len(r[k]) <= 128
+
+
+def test_bare_attempt_yields_no_row_and_rows_carry_no_ids(db, proj):
     db.add(AttemptTelemetry(id="at-ws-bare", project_id="ws", outcome="bounced",
                             derived_at=W1))
+    _attempt(db, at=W1, cell=CHEAP)
     db.commit()
     (row,) = work_summary.attempt_rows(db, proj)
-    assert (row["tier_requested"], row["tier_source"], row["vendor"], row["model"]) == \
-        ("", "", "", "")
     assert set(row) == {
         "week", "tier_requested", "tier_source", "vendor", "model", "attempts_finished",
         "signed_off", "bounced", "blocked", "released", "tokens_attempts",
