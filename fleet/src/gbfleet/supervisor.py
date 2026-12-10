@@ -4519,6 +4519,12 @@ class Merger:
                 # with the reason, as `_leave_done` does, and stop watching it.
                 self._block(wave, item_id, got.reason, exc)
                 return
+            if isinstance(exc, NotPermitted):
+                # GRPH-2359. Refused by this process's own allowlist: no later tick holds a
+                # tool this one lacked, so the item would sit in `watching` for ever, done with
+                # its PR open. Block it with the reason, which says so on the ledger.
+                self._block(wave, item_id, got.reason, exc)
+                return
             wave.failures.append(f"{item_id}: {got.reason} (could not bounce: {exc})")
             return
         # GRPH-1577. `bounce` stores `bounce_reason` and sets `next`. That field is not
@@ -4545,6 +4551,10 @@ class Merger:
         except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
             wave.failures.append(
                 f"{item_id}: {reason} (could not bounce: {refused}; could not block: {exc})")
+            if isinstance(exc, NotPermitted) and isinstance(refused, NotPermitted):
+                # GRPH-2359: neither write is in this client's allowlist, so no tick can
+                # change the outcome. Reported above; stop asking.
+                self.watching.pop(item_id, None)
             return
         self.watching.pop(item_id, None)
         wave.failures.append(f"{item_id}: {reason} (bounce refused, blocked instead: {refused})")

@@ -583,6 +583,18 @@ Under `up --merge` the supervisor's client gains three tools it does not otherwi
 widening PRD-22 §4 warns about, taken only under the flag that asks for it by name; a plain
 `up` keeps the client it always had, and `ALLOWED_TOOLS` itself is unchanged.
 
+**`until --on review-ready --merge`** (GRPH-2359) finishes the merge for items the standing
+review watcher's own reviewers signed off — items no drain owns, which `until --merge` would
+otherwise leave done with their PR open. It is the same merge with the same checks: pinned to
+the signed-off commit, waiting while CI has not attested or a cooldown runs, recorded only once
+the merge commit is on the base (resolved as a wave resolves it; `--base` names another). Only
+items this watcher's children reviewed are asked; it never walks every `done` item. Its client
+holds `up --merge`'s tools plus `bounce`, so a moved head or a conflict goes back to its author
+as the watcher's registered agent; a write it is refused is logged as `watcher: merge …` and the
+item is blocked with the reason rather than watched for ever. The watcher stays up while a
+merge it was handed is still pending and exits once none is. Without `--merge` it merges
+nothing.
+
 A dependency whose commit this clone has never seen is reported and **not** acted on — that is
 an unknown, not an absence, and refusing on it would stop every wave on a fresh clone. The
 base is fetched once per wave first, or a stale remote-tracking ref would measure everything

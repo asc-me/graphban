@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from typing import ClassVar
 
 import pytest
 
@@ -450,10 +451,14 @@ def test_the_summary_counts_skipped_rows(tmp_path):
 
 # ---- `--merge` (GRPH-2359) ----------------------------------------------------------------------
 
-def _merge_run(tmp_path, forge_head, *, merge, monkeypatch):
-    """One review item, one child that signs it off at REVIEWED, one fake ledger and forge."""
+def _merge_run(tmp_path, forge_head, *, merge, monkeypatch, allowed=None, logs=None):
+    """One review item, one child that signs it off at REVIEWED, one fake ledger and forge.
+
+    `allowed` defaults to the allowlist the CLI really gives the watcher's merger, so a tool
+    the CLI forgets is a refusal here too, as it would be in production."""
     from pathlib import Path
 
+    from gbfleet import cli
     from gbfleet import propose as propose_mod
     from gbfleet.supervisor import Merger, Wave
     from tests.test_merge_after_sign_off import _Ledger, _done_item, _only_gh
@@ -462,9 +467,10 @@ def _merge_run(tmp_path, forge_head, *, merge, monkeypatch):
     forge = _Forge(draft=False, head=forge_head)
     monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
     monkeypatch.setattr(propose_mod.subprocess, "run", _only_gh(forge))
-    ledger = _Ledger({"GRPH-1": _done_item("GRPH-1", status="review")})
-    merger = Merger(Path("/tmp/does-not-matter"), ledger, enabled=True, discover=False,
-                    agent_id="W")
+    ledger = _Ledger({"GRPH-1": _done_item("GRPH-1", status="review")},
+                     allowed=cli.REVIEW_MERGE_TOOLS if allowed is None else allowed)
+    merger = Merger(Path("/tmp/does-not-matter"), ledger, enabled=True, discover=False)
+    logs = [] if logs is None else logs
 
     class Child:
         def poll(self):
@@ -475,10 +481,17 @@ def _merge_run(tmp_path, forge_head, *, merge, monkeypatch):
         (tmp_path / f"review-{item}.pid").write_text("999999999")
         return Child()
 
-    hooks = watcher.merge_hooks(merger, Wave()) if merge else {}
+    ticks = []
+
+    def sleep(_s):
+        ticks.append(1)
+        assert len(ticks) < 20, "the watcher never returned"
+
+    hooks = (watcher.merge_hooks(merger, Wave(), log=logs.append, agent_id=lambda: "W")
+             if merge else {})
     watcher.watch_reviews(FakeView([_row()]), adapter="claude", model="sonnet",
                           directory=tmp_path, mint=lambda row: "CODE", start=start,
-                          every=1, log=lambda line: None, sleep=lambda s: None, **hooks)
+                          every=1, log=logs.append, sleep=sleep, **hooks)
     return forge, ledger
 
 
@@ -491,14 +504,102 @@ def test_merge_merges_what_the_watchers_child_signed_off_at_the_pr_head(tmp_path
 
 
 def test_merge_does_not_merge_a_sign_off_at_another_commit(tmp_path, monkeypatch):
+    """With the CLI's own allowlist: the bounce goes out as the watcher's agent."""
     forge, ledger = _merge_run(tmp_path, "b" * 40, merge=True, monkeypatch=monkeypatch)
     assert "pr merge" not in forge.verbs()
-    assert len(ledger.wrote("bounce")) == 1
+    bounces = ledger.wrote("bounce")
+    assert len(bounces) == 1 and bounces[0]["agent_id"] == "W"
+
+
+def test_a_refused_bounce_blocks_the_item_logs_it_and_the_watcher_returns(tmp_path, monkeypatch):
+    """The bounced build's wiring: an allowlist with no `bounce`. The item is not left done
+    with its PR open and the loop does not wait on it for ever."""
+    from gbfleet import cli
+    logs: list[str] = []
+    forge, ledger = _merge_run(tmp_path, "b" * 40, merge=True, monkeypatch=monkeypatch,
+                               allowed=cli.SPAWN_READS | cli.MERGE_TOOLS, logs=logs)
+    assert "pr merge" not in forge.verbs() and ledger.wrote("bounce") == []
+    assert [w.get("status") for w in ledger.wrote("update_item")] == ["blocked"]
+    assert any(line.startswith("watcher: merge GRPH-1:") and "blocked instead" in line
+               for line in logs)
+
+
+def test_a_disabled_merger_is_said_once_and_does_not_hold_the_watcher(tmp_path, monkeypatch):
+    from gbfleet import cli
+    logs: list[str] = []
+    _merge_run(tmp_path, "a" * 40, merge=True, monkeypatch=monkeypatch,
+               allowed=cli.SPAWN_READS, logs=logs)
+    assert len([line for line in logs if line.startswith("watcher: merge stopped:")]) == 1
 
 
 def test_without_merge_the_watcher_merges_nothing(tmp_path, monkeypatch):
     forge, ledger = _merge_run(tmp_path, "a" * 40, merge=False, monkeypatch=monkeypatch)
     assert forge.calls == [] and ledger.wrote("update_item") == []
+
+
+def test_the_review_merge_allowlist_holds_bounce():
+    from gbfleet import cli
+    assert cli.REVIEW_MERGE_TOOLS == cli.SPAWN_READS | cli.MERGE_TOOLS | {"bounce"}
+
+
+class _CliClient:
+    made: ClassVar[list] = []
+
+    def __init__(self, **kw):
+        self.kw = kw
+        _CliClient.made.append(self)
+
+    def close(self):
+        pass
+
+
+def _drive_cli(tmp_path, monkeypatch, *, merge: bool):
+    """`_watch_reviews` as `until --on review-ready` calls it, `watch_reviews` captured."""
+    import argparse
+    from types import SimpleNamespace
+
+    from gbfleet import cli
+    _CliClient.made = []
+    monkeypatch.setattr(cli, "Graphban", _CliClient)
+    monkeypatch.setattr(cli, "remote_for", lambda repo: "origin")
+    monkeypatch.setattr(cli, "resolve_wave_base",
+                        lambda repo, client, base_branch="": SimpleNamespace(ref="origin/main"))
+    monkeypatch.setattr(watcher, "reviewer_up_args",
+                        lambda adapter, **kw: ("anthropic", "opus", ["up"]))
+    seen: dict = {}
+    monkeypatch.setattr(watcher, "watch_reviews", lambda view, **kw: seen.update(kw))
+    args = argparse.Namespace(server="http://x", project="P", adapter="claude", repo=tmp_path,
+                              binary=None, on="review-ready", merge=merge, base=None)
+    assert cli._watch_reviews(args, "KEY", tmp_path, gate=lambda: "") == 0
+    return seen
+
+
+def test_cli_review_ready_with_merge_hands_the_watcher_a_merger(tmp_path, monkeypatch):
+    from gbfleet import cli
+    seen = _drive_cli(tmp_path, monkeypatch, merge=True)
+    assert callable(seen.get("merge_note")) and callable(seen.get("merge_tick"))
+    allowed = [c.kw["allowed"] for c in _CliClient.made]
+    assert cli.REVIEW_MERGE_TOOLS in allowed and "bounce" in cli.REVIEW_MERGE_TOOLS
+
+
+def test_cli_review_ready_merger_is_pinned_to_the_resolved_base(tmp_path, monkeypatch):
+    from gbfleet import cli
+    built = {}
+    real = cli.Merger
+
+    def spy(*a, **kw):
+        built.update(kw)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(cli, "Merger", spy)
+    _drive_cli(tmp_path, monkeypatch, merge=True)
+    assert built["base"] == "origin/main" and built["discover"] is False
+
+
+def test_cli_review_ready_without_merge_passes_no_merge_hooks(tmp_path, monkeypatch):
+    seen = _drive_cli(tmp_path, monkeypatch, merge=False)
+    assert "merge_note" not in seen and "merge_tick" not in seen
+    assert len(_CliClient.made) == 1
 
 
 # ---- an unknown model is not the same model (GRPH-2360) ------------------------------------------

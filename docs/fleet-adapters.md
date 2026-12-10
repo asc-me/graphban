@@ -27,7 +27,9 @@ The supervisor authenticates with an ordinary API key; the seats are what it giv
 children. Its own reach is deliberately narrow — `fleet_status` and `propose_allocation`,
 nothing that claims work — so a supervisor cannot quietly become a worker. One flag widens
 it, by name: `--merge` (GRPH-846) adds the reads and the single receipt write the supervisor
-needs to finish a signed-off item's merge, and without the flag the client is what it was.
+needs to finish a signed-off item's merge, and without the flag the client is what it was. Under
+`until --on review-ready --merge` (GRPH-2359) the watcher's merger also holds `bounce`, so a
+signed-off item whose head moved goes back to its author instead of staying done.
 
 **`gh` is the one binary the supervisor runs that is not a vendor.** It opens the draft PR for
 a reaped branch (GRPH-804) and, under `--merge`, marks it ready and enables squash auto-merge —
