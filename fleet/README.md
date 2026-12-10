@@ -592,8 +592,13 @@ items this watcher's children reviewed are asked; it never walks every `done` it
 holds `up --merge`'s tools plus `bounce`, so a moved head or a conflict goes back to its author
 as the watcher's registered agent; a write it is refused is logged as `watcher: merge …` and the
 item is blocked with the reason rather than watched for ever. The watcher stays up while a
-merge it was handed is still pending and exits once none is. Without `--merge` it merges
-nothing.
+merge it was handed is still pending and exits once none is. Each reviewer it starts leaves a
+merge record (`review-<item>.merge`) in the watcher's state directory, cleared once the merger
+is finished with the item (merged, bounced, blocked or skipped), and every watcher process
+reads those records (GRPH-2376): one restarted while a merge waits on CI still finishes it, and
+one that finds an earlier watcher's reviewer still running stays up and merges once that
+reviewer exits. An item no reviewer of the watcher took has no record and is never merged by
+it. Without `--merge` it records nothing and merges nothing.
 
 A dependency whose commit this clone has never seen is reported and **not** acted on — that is
 an unknown, not an absence, and refusing on it would stop every wave on a fresh clone. The
