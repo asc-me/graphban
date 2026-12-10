@@ -3551,3 +3551,63 @@ def test_a_section_with_other_work_is_not_reoffered_for_a_refused_item(client, a
         assert blocked.status == "blocked"
     finally:
         db.close()
+
+
+# GRPH-2380. GRPH-P121 writes each section as bold pieces followed by one `Touches:` line
+# for the whole section. The line landed in the last piece's text alone, so Gate rows,
+# Observe mode and Attention rows were filed without `work_summary.py`, and the child
+# building one stopped for an undeclared file.
+_TOUCHES_SECTION = (
+    "# Spec\n\n## Summary v2\n"
+    "**Gate rows.** Counted per rule. Tested in `backend/tests/test_work_summary.py`.\n\n"
+    "**Line rows.** Counted per week. Tested in `backend/tests/test_work_summary.py`.\n\n"
+    "**v2 push.** Sent on the route. Tested in `backend/tests/test_box_push.py`.\n\n"
+    "Touches: `backend/app/services/work_summary.py`, `backend/app/services/box_push.py`, "
+    "`backend/alembic/versions/*`, `backend/tests/test_work_summary.py`, "
+    "`backend/tests/test_box_push.py`.\n\n"
+    "## Acceptance\n"
+    "### Gate rows\n- gate rows count a refusal once\n"
+    "### Line rows\n- line rows count fixes created\n"
+    "### v2 push\n- v2 push sends the v2 rows\n"
+)
+_TOUCHES = [
+    "backend/app/services/work_summary.py", "backend/app/services/box_push.py",
+    "backend/alembic/versions/*", "backend/tests/test_work_summary.py",
+    "backend/tests/test_box_push.py",
+]
+
+
+def test_section_touches_reads_every_path_on_the_line():
+    text = ("Prose naming `x.py`.\n\n**Touches:** `a/b.py`, c/d/, `e/*`; f.md (docs).\n"
+            "```\nTouches: not/this.py\n```\n")
+    assert prd_svc.section_touches(text) == ["a/b.py", "c/d/", "e/*", "f.md"]
+    assert prd_svc.section_touches("No such line.") == []
+
+
+def test_every_split_piece_carries_the_whole_touches_line(client, auth):
+    prd = client.post("/api/prds", json={"title": "Touches", "body": _TOUCHES_SECTION},
+                      headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    wide = {p["section"]: p for p in dry["proposals"]}["Summary v2"]
+    assert [s["heading"] for s in wide["sub_items"]] == ["Gate rows", "Line rows", "v2 push"]
+    for sub in wide["sub_items"]:
+        missing = [t for t in _TOUCHES if t not in sub["touchpoints"]]
+        assert not missing, f"{sub['heading']} dropped {missing}"
+
+    # Filed, every item still carries the line (and may carry more).
+    from app.db import SessionLocal
+    from app.models import Item
+
+    db = SessionLocal()
+    try:
+        prd_row = prd_svc.get_prd(db, prd["id"])
+        prd_row.status = "approved"
+        db.commit()
+        out = prd_svc.decompose(db, prd_row, create=True)
+        made = db.query(Item).filter(Item.id.in_(out["created"])).all()
+        assert len(made) == 3
+        for item in made:
+            missing = [t for t in _TOUCHES if t not in (item.touchpoints or [])]
+            assert not missing, f"{item.title} dropped {missing}"
+    finally:
+        db.close()

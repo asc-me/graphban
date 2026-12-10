@@ -7774,6 +7774,46 @@ def piece_files(text: str) -> list[str]:
     return out
 
 
+#: A section's own `Touches:` line, bold or bulleted too (GRPH-2380).
+_TOUCHES_LINE = re.compile(
+    r"^(?:[-*+]\s+)?(?:\*\*|__)?Touches(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.+)$",
+    re.IGNORECASE)
+#: A `Touches:` entry: a path as `_FILES_PATH` reads it, or a glob over one
+#: (`backend/alembic/versions/*`).
+_TOUCHES_PATH = re.compile(r"^(?:[\w.\-*]+/)+[\w.\-*]*$|^[\w\-*][\w.\-*]*\.[\w*]+$")
+
+
+def section_touches(text: str) -> list[str]:
+    """The paths a section's `Touches:` line names, in order (GRPH-2380).
+
+    The line lists what the whole section changes, so every piece split from the section
+    carries all of it: a piece may carry more, never fewer. Placed after the last bold
+    piece, as GRPH-P121 writes it, the line used to land in that piece's text alone, and
+    the other pieces were filed without the paths their children then had to edit.
+    Text inside a code fence is not a `Touches:` line.
+    """
+    out: list[str] = []
+    in_fence = False
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        m = None if in_fence else _TOUCHES_LINE.match(stripped)
+        if not m:
+            continue
+        for entry in re.split(r"[,;]", m.group(1)):
+            words = entry.strip().split()
+            if not words:
+                continue
+            # A glob keeps its `*`: only backticks, quotes and bold markers go.
+            word = re.sub(r"^(?:\*\*|__)|(?:\*\*|__)$", "", words[0].strip("`\"'()"))
+            word = word.rstrip(".:").strip("`\"'")
+            if word and _TOUCHES_PATH.match(word) and word not in out:
+                out.append(word)
+    return out
+
+
 #: A sentence boundary inside one acceptance clause: end punctuation, then a capital, a
 #: code span or a flag. "e.g. foo" and "0.6" do not split.
 _CLAUSE_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z`$\"'(<\[*_-])")
@@ -9106,6 +9146,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             sub_items, claimed_by_pieces, remainder_pieces = [], [], []
             unplaced = folded = None
             split_framing = preamble
+        # GRPH-2380. The section's `Touches:` line belongs to every piece of it, the
+        # remainder included: a piece may carry more of it, never less.
+        touches = section_touches(body)
+        if sub_items and touches:
+            extra = [t for t in touches if not (split_ui and _is_web_touchpoint(t))]
+            for sub in sub_items:
+                sub["touchpoints"] = list(dict.fromkeys([*sub["touchpoints"], *extra]))
+            claimed_by_pieces = [list(dict.fromkeys([*c, *touches])) for c in claimed_by_pieces]
         # `split` includes the pieces' own `propose_touchpoints`, also in `touchpoints`.
         clock = _lap("split", clock)
         # Null when the section was not split: every given path is on the section's own
