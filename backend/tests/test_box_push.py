@@ -691,3 +691,295 @@ def test_the_fake_enforces_the_contract(client, monkeypatch):
     legacy = _FakeConsole([])
     assert legacy("u", json={"record": "box_push", "projects": [], "failing": None}).status_code == 422
     db.close()
+
+
+# ---- GRPH-P121: the weekly work summary rides the sync, gated on `work_summary` ----------
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+from app.models import AttemptTelemetry, Item, SyncProject  # noqa: E402
+from app.services import code_sync, work_summary  # noqa: E402
+from app.services.harness import week_of  # noqa: E402
+
+# A Wednesday: the current ISO week is 2026-W50.
+NOW = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+CELL = dict(tier_requested="cheap", tier_source="decider", vendor="anthropic", model="haiku")
+
+
+class _Receipt:
+    status_code = 200
+
+    def __init__(self, caps, status=200):
+        self.caps = caps
+        self.status_code = status
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError("boom", request=None, response=None)
+
+    def json(self):
+        return {"record": "box_push", "published": True, "capabilities": self.caps}
+
+
+def _summary_box(monkeypatch, *, advertise=True, answer=None):
+    """A linked box with one mapped project (`ws`) and one local-only project (`local`).
+
+    Attempts in the current week, 30 weeks back and 60 weeks back; an item done 8 weeks
+    back. Returns the list every work-summary POST lands in."""
+    db = _db()
+    db.add(Project(id="ws", name="Summary", tag="ZWS"))
+    db.add(Project(id="local", name="Local only", tag="ZLO"))
+    db.flush()
+    db.add(SyncProject(local_project_id="ws", cloud_project_id="cp-ws"))
+    for i, back in enumerate((0, 30, 60)):
+        db.add(AttemptTelemetry(
+            id=f"at-sum-{i}", project_id="ws", outcome="signed_off",
+            derived_at=NOW - timedelta(weeks=back), tokens_in=100, tokens_out=10, **CELL))
+    db.add(AttemptTelemetry(id="at-sum-local", project_id="local", outcome="signed_off",
+                            derived_at=NOW, **CELL))
+    db.add(Item(id="it-sum-1", project_id="ws", number=1, title=_SECRET, status="done",
+                created_at=NOW - timedelta(weeks=8, hours=2),
+                done_at=NOW - timedelta(weeks=8)))
+    db.commit()
+    db.close()
+    box_push.reset_refusal()
+    monkeypatch.setattr(code_sync, "_console_auth",
+                        lambda db: ("https://c", {"Authorization": "Bearer tok"}))
+    posts = []
+
+    def post(url, json=None, headers=None, timeout=None):
+        posts.append({"url": url, "json": json, "headers": headers})
+        return answer(len(posts)) if answer else _Receipt([])
+
+    monkeypatch.setattr(box_push.httpx, "post", post)
+    box_push._read_receipt(_Receipt(["box_build", "work_summary"] if advertise else ["box_build"]))
+    return posts
+
+
+def _weeks(posts):
+    return [p["json"]["week"] for p in posts]
+
+
+def _recent(n):
+    return [week_of(NOW - timedelta(weeks=b)) for b in range(n - 1, -1, -1)]
+
+
+def test_work_summary_not_advertised_sends_nothing(_clean_database, monkeypatch):
+    posts = _summary_box(monkeypatch, advertise=False)
+    db = _db()
+    try:
+        assert box_push.push_work_summary(db, now=NOW) is None
+        assert posts == []
+    finally:
+        db.close()
+
+
+def test_work_summary_first_push_backfills_52_weeks_then_sends_the_9_week_window(
+        _clean_database, monkeypatch):
+    posts = _summary_box(monkeypatch)
+    db = _db()
+    try:
+        out = box_push.push_work_summary(db, now=NOW)
+        # Every week of the recent 9, plus the one older week inside 52 that has rows; the
+        # week 60 back is outside the first push's reach.
+        expect = [week_of(NOW - timedelta(weeks=30))] + _recent(9)
+        assert _weeks(posts) == expect
+        assert out == {"sent": [{"project_id": "ws", "weeks": 10}], "errors": []}
+        for p in posts:
+            assert p["url"] == "https://c/api/sync/work-summary"
+            assert p["headers"]["X-Cloud-Project"] == "cp-ws"
+            assert p["headers"]["Authorization"] == "Bearer tok"
+            assert set(p["json"]) <= {"record", "week", "attempts", "item_counts"}
+            assert _SECRET not in str(p["json"]) and "it-sum" not in str(p["json"])
+        by_week = {p["json"]["week"]: p["json"] for p in posts}
+        current = by_week[week_of(NOW)]
+        (cell,) = current["attempts"]
+        assert "week" not in cell
+        assert cell["tokens_in"] == 100 and cell["tokens_attempts"] == 1
+        assert {k: cell[k] for k in CELL} == CELL
+        assert by_week[week_of(NOW - timedelta(weeks=8))]["item_counts"]["items_done"] == 1
+        # A recent week with nothing: measured zeros, its attempt cells cleared.
+        quiet = by_week[week_of(NOW - timedelta(weeks=3))]
+        assert "attempts" not in quiet
+        assert quiet["item_counts"] == {"items_created": 0, "items_done": 0,
+                                        "created_to_done_count": 0}
+
+        posts.clear()
+        box_push.push_work_summary(db, now=NOW)
+        assert _weeks(posts) == _recent(9)
+    finally:
+        db.close()
+
+
+def test_work_summary_box_switch_off_sends_nothing(_clean_database, monkeypatch):
+    from app.config import settings
+
+    posts = _summary_box(monkeypatch)
+    monkeypatch.setattr(settings, "work_summary_push", False)
+    db = _db()
+    try:
+        assert box_push.push_work_summary(db, now=NOW) is None
+        assert posts == []
+    finally:
+        db.close()
+
+
+def test_work_summary_failed_push_is_retried_with_fresh_rows(_clean_database, monkeypatch):
+    # The third request is refused: the project is not marked backfilled, and the next sync
+    # recomputes the whole first window from the box's data as it is then.
+    calls = []
+
+    def answer(_n):
+        calls.append(1)
+        return _Receipt([], status=422 if len(calls) == 3 else 200)
+
+    posts = _summary_box(monkeypatch, answer=answer)
+    db = _db()
+    try:
+        out = box_push.push_work_summary(db, now=NOW)
+        assert len(posts) == 3 and out["sent"] == [] and out["errors"][0]["project_id"] == "ws"
+        db.add(AttemptTelemetry(id="at-sum-late", project_id="ws", outcome="bounced",
+                                derived_at=NOW, **CELL))
+        db.commit()
+        posts.clear()
+        box_push.push_work_summary(db, now=NOW)
+        assert len(posts) == 10
+        (cell,) = posts[-1]["json"]["attempts"]
+        assert cell["attempts_finished"] == 2 and cell["bounced"] == 1
+        # The late attempt stored no tokens: its count is not raised, nothing is sent as 0.
+        assert cell["tokens_attempts"] == 1 and cell["tokens_in"] == 100
+    finally:
+        db.close()
+
+
+def test_box_push_receipt_opens_and_closes_the_work_summary_gate(_clean_database, monkeypatch):
+    db = _db()
+    try:
+        _projects(db)
+        _install(monkeypatch)
+        receipts = [["box_push_counts", "work_summary"], ["box_push_counts"]]
+        monkeypatch.setattr(box_push.httpx, "post",
+                            lambda *a, **k: _Receipt(receipts.pop(0)))
+        box_push.push_box_view(db, cloud_url="https://c", api_key="k")
+        assert box_push.work_summary_seen() is True
+        db.add(Project(id="west", name="West", tag="ZZW"))  # a new payload, not a replay
+        db.commit()
+        box_push.push_box_view(db, cloud_url="https://c", api_key="k")
+        assert box_push.work_summary_seen() is False
+    finally:
+        db.close()
+
+
+def test_work_summary_needs_a_deployment_credential(_clean_database, monkeypatch):
+    posts = _summary_box(monkeypatch)
+
+    def unlinked(db):
+        raise code_sync.NotLinked("no link")
+
+    monkeypatch.setattr(code_sync, "_console_auth", unlinked)
+    db = _db()
+    try:
+        assert box_push.push_work_summary(db, now=NOW) == {
+            "sent": [], "skipped": "no deployment credential"}
+        assert posts == []
+    finally:
+        db.close()
+
+
+def test_work_summary_window_is_bounded_to_its_weeks(_clean_database, monkeypatch):
+    _summary_box(monkeypatch)
+    db = _db()
+    try:
+        bodies = work_summary.weekly_bodies(db, "ws", now=NOW, weeks=9)
+        assert [b["week"] for b in bodies] == _recent(9)
+    finally:
+        db.close()
+
+
+# ---- the call site: the summary rides the sync, after the box push whose receipt gates it ---
+
+_BOX_PUSH = "/api/sync/box-push"
+_SUMMARY = "/api/sync/work-summary"
+
+
+def _summary_sync(monkeypatch, capabilities):
+    """The `_summary_box` data behind a console that answers the box push with a receipt
+    listing `capabilities`. The rest of the sync tail is stubbed out: only the box push and
+    the summary run. Returns every POST the sync makes, in order."""
+    _summary_box(monkeypatch, advertise=False)
+    _install(monkeypatch)  # resets the seen capabilities: the gate starts shut
+    for name in ("_pull_rules_on_sync", "_publish_specs_on_sync", "_pull_specs_on_sync",
+                 "_sync_choice_on_sync", "_publish_digests_on_sync", "_push_people_on_sync",
+                 "_pull_triage_on_sync", "_pull_destination_on_sync"):
+        monkeypatch.setattr(code_sync, name, lambda *_a, **_k: None)
+    posts = []
+
+    def post(url, json=None, headers=None, timeout=None):
+        posts.append({"url": url, "json": json, "headers": headers})
+        return _Receipt(capabilities if url.endswith(_BOX_PUSH) else [])
+
+    monkeypatch.setattr(httpx, "post", post)
+    return posts
+
+
+def _paths(posts):
+    return ["/api/" + p["url"].split("/api/", 1)[1] for p in posts]
+
+
+def test_a_sync_sends_the_work_summary_after_the_box_push_that_advertised_it(
+        _clean_database, monkeypatch):
+    # The whole key-path sync: graph batch, box push, then the summary. Nothing opened the
+    # gate before this sync, so the summary rides on the receipt this sync's box push got.
+    posts = _summary_sync(monkeypatch, ["box_build", "work_summary"])
+    db = _db()
+    try:
+        out = code_sync.push(db, project_id="ws", cloud_url="https://c", api_key="k")
+        paths = _paths(posts)
+        summaries = [p for p in posts if p["url"].endswith(_SUMMARY)]
+        # The recent 9 weeks always go, whatever today's date makes of the older rows.
+        assert len(summaries) >= 9
+        assert paths.count(_BOX_PUSH) == 1
+        assert paths.index(_BOX_PUSH) < paths.index(_SUMMARY)
+        # One request at a time, nothing else in between.
+        first = paths.index(_SUMMARY)
+        assert paths[first:first + len(summaries)] == [_SUMMARY] * len(summaries)
+        for p in summaries:
+            assert p["url"] == "https://c" + _SUMMARY
+            assert p["headers"] == {"Authorization": "Bearer tok", "X-Cloud-Project": "cp-ws"}
+            assert p["json"]["record"] == "work_summary"
+        assert out["box"]["pushed"] is True
+        assert out["work_summary"] == {
+            "sent": [{"project_id": "ws", "weeks": len(summaries)}], "errors": []}
+    finally:
+        db.close()
+
+
+def test_a_sync_whose_receipt_does_not_advertise_it_sends_no_work_summary(
+        _clean_database, monkeypatch):
+    posts = _summary_sync(monkeypatch, ["box_build"])
+    # An earlier receipt had opened the gate. This sync's box push comes first and its
+    # receipt shuts it, so the summary that follows sends nothing.
+    box_push._read_receipt(_Receipt(["box_build", "work_summary"]))
+    db = _db()
+    try:
+        out = code_sync._sync_tail(db, "https://c", "k")
+        assert _paths(posts) == [_BOX_PUSH]
+        assert out["box"]["pushed"] is True
+        assert "work_summary" not in out
+    finally:
+        db.close()
+
+
+def test_a_sync_with_the_box_switch_off_sends_no_work_summary(_clean_database, monkeypatch):
+    from app.config import settings
+
+    posts = _summary_sync(monkeypatch, ["box_build", "work_summary"])
+    monkeypatch.setattr(settings, "work_summary_push", False)
+    db = _db()
+    try:
+        out = code_sync._sync_tail(db, "https://c", "k")
+        assert _paths(posts) == [_BOX_PUSH]
+        assert box_push.work_summary_seen() is True
+        assert "work_summary" not in out
+    finally:
+        db.close()
