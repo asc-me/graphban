@@ -508,7 +508,10 @@ def _merge_run(tmp_path, forge_head, *, merge, monkeypatch, allowed=None, logs=N
 def test_merge_merges_what_the_watchers_child_signed_off_at_the_pr_head(tmp_path, monkeypatch):
     from tests.test_propose import MERGE_OID, REVIEWED
     forge, ledger = _merge_run(tmp_path, REVIEWED, merge=True, monkeypatch=monkeypatch)
-    assert "pr merge" in forge.verbs()
+    merges = [c for c in forge.calls if c[1:3] == ["pr", "merge"]]
+    assert len(merges) == 1
+    # Pinned to the signed-off commit: `gh` refuses if the head moved after the check.
+    assert merges[0][merges[0].index("--match-head-commit") + 1] == REVIEWED
     receipt = ledger.wrote("update_item")[0]["evidence"][0]
     assert receipt["kind"] == "url" and receipt["commit"] == MERGE_OID
 
