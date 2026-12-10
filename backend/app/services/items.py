@@ -2605,10 +2605,23 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
                 "reviewer has nothing to read. Claim it from a registered agent with a "
                 "branch, or attach the PR url as evidence, then move it to review"
             )
+    engine_work = None
     if fields.get("status") == "review" and prev_status != "review":
         refuse_review_over_open_fix(db, item)
-        require_engine_evidence(db, item, fields.get("evidence"),
-                                head=fields.get("head_commit"))
+        # GRPH-2370. The work as the rule reads it: the stored record plus the receipts and
+        # head this call brings. One mark for both outcomes — a refusal carries it out on the
+        # exception, a pass stores it on the hold it closes — so the same call refused and
+        # then let through reads as the same work.
+        from app.services import observations as observations_svc
+        engine_work = observations_svc.work_mark(
+            item, evidence=append_evidence(item.evidence, fields.get("evidence") or []),
+            commit=fields.get("head_commit"))
+        try:
+            require_engine_evidence(db, item, fields.get("evidence"),
+                                    head=fields.get("head_commit"))
+        except EvidenceRequired as e:
+            e.work = engine_work
+            raise
     # THE COMPLETION GATE (GRPH-543). Before this, `update_item` validated a status
     # transition for MEMBERSHIP IN A LIST and nothing else, so an agent working without a
     # reviewer reached `done` by writing the string — and the result was indistinguishable
@@ -2930,12 +2943,18 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
     if reopened:
         observations_svc.on_reopen(db, item)
     if item.status == "review" and prev_status != "review":
-        observations_svc.on_rules_passed(db, item, (ENGINE_EVIDENCE_RULE,))
+        # GRPH-2370: the mark is the work as the rule read it on the way in (`engine_work`),
+        # receipts of this call included: the builder's own evidence is part of the work the
+        # rule passed. An item that reached review without asking for it in this call was
+        # not read by the rule here, and is marked as it stands.
+        observations_svc.on_rules_passed(db, item, (ENGINE_EVIDENCE_RULE,),
+                                         work=engine_work or observations_svc.work_mark(item))
     for sib in returned_on_green:
         # This item is covered by the transition above. A sibling mutated in the same
         # session never entered `update_item`, so its hold closes here.
         if sib.id != item.id and sib.status == "review":
-            observations_svc.on_rules_passed(db, sib, (ENGINE_EVIDENCE_RULE,))
+            observations_svc.on_rules_passed(db, sib, (ENGINE_EVIDENCE_RULE,),
+                                             work=observations_svc.work_mark(sib))
     if fields.get("evidence"):
         observations_svc.on_evidence(db, item)
     if bounced_on_red_hold:

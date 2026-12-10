@@ -15,6 +15,7 @@ from app.schemas import (
 from app.security import authz
 from app.security.deps import get_current_user
 from app.services import collision as collision_svc
+from app.services import fleet as fleet_svc
 from app.services import items as items_svc
 from app.services import projects as projects_svc
 from app.services import handles
@@ -246,7 +247,9 @@ def update_item(
         # (GRPH-399). Scheduled here so the response does not wait on them.
         item = items_svc.update_item(db, item_id, defer=background.add_task, **changes)
     except items_svc.EvidenceRequired as e:
-        raise errors.Refused(409, str(e), rule_id=items_svc.ENGINE_EVIDENCE_RULE)
+        # GRPH-2370: `meta` carries the work mark the rule read, as the MCP boundary does.
+        raise errors.Refused(409, str(e), rule_id=items_svc.ENGINE_EVIDENCE_RULE,
+                             meta=fleet_svc.refused_work(e))
     except items_svc.MissingAttestation as e:
         # 409, not 422: the request is well formed and the caller is permitted — the ITEM is
         # not in a state that may be completed (GRPH-543). A 422 would read as "you sent
