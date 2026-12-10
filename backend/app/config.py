@@ -333,6 +333,9 @@ class Settings(BaseSettings):
     # local-only tool that never reaches out to a cloud (the D2 default).
     sync_cloud_url: str = ""  # e.g. https://graphban-console-console-production-ascme-labs.unkey.app
     sync_api_key: str = ""    # gb_sk_… with the 'sync' scope, minted org-side
+    # GRPH-P121: the box's one switch for the weekly work summary (`POST /api/sync/work-summary`).
+    # On, it rides every sync once the console advertises `work_summary`; off, nothing is sent.
+    work_summary_push: bool = True
 
     # How often (seconds) a linked box checks whether its plan grant needs refreshing from the
     # control plane (GRPH-1344). It fetches only when under half the grant's lifetime remains

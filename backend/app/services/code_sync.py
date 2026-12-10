@@ -754,6 +754,18 @@ def _push_box_on_sync(db: Session, url: str, key: str) -> dict:
         return {"pushed": False, "error": f"{type(e).__name__}: {e}"}
 
 
+def _push_work_summary_on_sync(db: Session) -> dict | None:
+    """The weekly work summary rides the sync right after the box push, whose receipt says
+    whether the console takes it (GRPH-P121). Never fatal; None when nothing is sent."""
+    from app.services import box_push
+
+    try:
+        return box_push.push_work_summary(db)
+    except Exception as e:  # noqa: BLE001 — the graph push already landed; never undo it
+        db.rollback()
+        return {"sent": [], "error": f"{type(e).__name__}: {e}"}
+
+
 def _publish_digests_on_sync(db: Session, url: str, key: str) -> dict | None:
     """Team-triage digests ride the sync too (GRPH-1678). Never fatal to the graph push.
     None when the console does not serve digests: the sync result is then unchanged."""
@@ -839,6 +851,9 @@ def _sync_tail(db: Session, url: str, key: str) -> dict:
         "rules": _pull_rules_on_sync(db, url, key),
         "box": _push_box_on_sync(db, url, key),
     }
+    summary = _push_work_summary_on_sync(db)
+    if summary is not None:
+        out["work_summary"] = summary
     specs = _publish_specs_on_sync(db, url, key)
     if specs is not None:
         out["specs"] = specs
