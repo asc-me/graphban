@@ -451,23 +451,27 @@ def test_the_summary_counts_skipped_rows(tmp_path):
 
 # ---- `--merge` (GRPH-2359) ----------------------------------------------------------------------
 
-def _merge_run(tmp_path, forge_head, *, merge, monkeypatch, allowed=None, logs=None):
+def _merge_run(tmp_path, forge_head, *, merge, monkeypatch, allowed=None, logs=None,
+               green=None, on_sleep=None):
     """One review item, one child that signs it off at REVIEWED, one fake ledger and forge.
 
     `allowed` defaults to the allowlist the CLI really gives the watcher's merger, so a tool
-    the CLI forgets is a refusal here too, as it would be in production."""
+    the CLI forgets is a refusal here too, as it would be in production. `green` is the
+    commit CI attested (REVIEWED unless given); `on_sleep(n, forge, ledger)` runs at the
+    watcher's n-th sleep, and the review row is listed only while the item is in review."""
     from pathlib import Path
 
     from gbfleet import cli
     from gbfleet import propose as propose_mod
     from gbfleet.supervisor import Merger, Wave
     from tests.test_merge_after_sign_off import _Ledger, _done_item, _only_gh
-    from tests.test_propose import _Forge
+    from tests.test_propose import REVIEWED, _Forge
 
     forge = _Forge(draft=False, head=forge_head)
     monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
     monkeypatch.setattr(propose_mod.subprocess, "run", _only_gh(forge))
-    ledger = _Ledger({"GRPH-1": _done_item("GRPH-1", status="review")},
+    ledger = _Ledger({"GRPH-1": _done_item("GRPH-1", status="review",
+                                           green=green or REVIEWED)},
                      allowed=cli.REVIEW_MERGE_TOOLS if allowed is None else allowed)
     merger = Merger(Path("/tmp/does-not-matter"), ledger, enabled=True, discover=False)
     logs = [] if logs is None else logs
@@ -486,10 +490,16 @@ def _merge_run(tmp_path, forge_head, *, merge, monkeypatch, allowed=None, logs=N
     def sleep(_s):
         ticks.append(1)
         assert len(ticks) < 20, "the watcher never returned"
+        if on_sleep is not None:
+            on_sleep(len(ticks), forge, ledger)
+
+    class View(FakeView):
+        def reviews(self):
+            return self.rows if ledger.items["GRPH-1"]["status"] == "review" else []
 
     hooks = (watcher.merge_hooks(merger, Wave(), log=logs.append, agent_id=lambda: "W")
              if merge else {})
-    watcher.watch_reviews(FakeView([_row()]), adapter="claude", model="sonnet",
+    watcher.watch_reviews(View([_row()]), adapter="claude", model="sonnet",
                           directory=tmp_path, mint=lambda row: "CODE", start=start,
                           every=1, log=logs.append, sleep=sleep, **hooks)
     return forge, ledger
@@ -501,6 +511,34 @@ def test_merge_merges_what_the_watchers_child_signed_off_at_the_pr_head(tmp_path
     assert "pr merge" in forge.verbs()
     receipt = ledger.wrote("update_item")[0]["evidence"][0]
     assert receipt["kind"] == "url" and receipt["commit"] == MERGE_OID
+
+
+def test_the_watcher_stays_up_for_a_merge_waiting_on_ci_and_merges_once_it_attests(
+        tmp_path, monkeypatch):
+    """Signed off at REVIEWED while CI has attested only another commit: no reviewer is left
+    running, and the watcher must not exit — nothing else owns this merge. It asks again each
+    cycle, merges nothing until `suite_green` names REVIEWED, then merges and records it."""
+    from gbfleet import supervisor
+    from tests.test_merge_after_sign_off import _att
+    from tests.test_propose import MERGE_OID, REVIEWED
+    monkeypatch.setattr(supervisor, "MERGE_RECHECK_S", 0.0)
+    before: list[list[str]] = []
+
+    def on_sleep(n, forge, ledger):
+        if n == 3:
+            before.append(list(forge.verbs()))
+            ledger.items["GRPH-1"]["evidence"].append(
+                _att("github-actions", REVIEWED, ("suite_green", True)))
+
+    forge, ledger = _merge_run(tmp_path, REVIEWED, merge=True, monkeypatch=monkeypatch,
+                               green="c" * 40, on_sleep=on_sleep)
+    assert before, "the watcher exited with a merge still waiting on CI"
+    assert "pr merge" not in before[0], "merged before CI attested the sign-off"
+    assert "pr merge" in forge.verbs()
+    receipts = [e for w in ledger.wrote("update_item") for e in w.get("evidence") or []
+                if e.get("kind") == "url"]
+    assert [r["commit"] for r in receipts] == [MERGE_OID]
+    assert ledger.wrote("bounce") == []
 
 
 def test_merge_does_not_merge_a_sign_off_at_another_commit(tmp_path, monkeypatch):
