@@ -22,11 +22,13 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.models import AttemptTelemetry, Item
+from app.models import AttemptTelemetry, Event, Item
+from app.services import keys
 from app.services.harness import week_of
+from app.services.waits import wait_tags_on
 
 #: The outcomes an attempt row can end in that get their own column. An attempt counts in
 #: `attempts_finished` whatever its outcome is.
@@ -167,6 +169,159 @@ def item_rows(db: Session, project_id: str, *, since: datetime | None = None,
         out.append(row)
     return out
 
+
+
+def _aware(when: datetime) -> datetime:
+    return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+
+
+def _in(when: datetime, since: datetime | None, until: datetime | None) -> bool:
+    when = _aware(when)
+    return ((since is None or when >= _aware(since))
+            and (until is None or when < _aware(until)))
+
+
+def first_signoffs(db: Session, project_id: str, *, since: datetime | None = None,
+                   until: datetime | None = None) -> dict[str, datetime]:
+    """Item id -> its FIRST sign-off time, for the items whose first sign-off falls in
+    [`since`, `until`). Read from the audit ledger (`events`, action `sign_off`), the same
+    source `rule_measure` reads: the item row keeps no sign-off time, and `reviewed_by` is
+    rewritten by a later sign-off.
+
+    A sign-off event names the item by the key it had then; it is resolved to the item id,
+    so a retag does not split one item in two. An item signed off before `since` and again
+    inside the window is not counted again: a later sign-off never moves the first
+    (GRPH-P121 "First sign-off anchors the window"). The lookback for that is bounded to the
+    items signed off inside the window, not a scan of the project's history.
+    """
+    q = select(Event.target_id, Event.ts).where(
+        Event.project_id == project_id, Event.action == "sign_off",
+        Event.target_type == "item")
+    if until is not None:
+        q = q.where(Event.ts < until)
+    if since is not None:
+        q = q.where(Event.ts >= since)
+    resolved: dict[str, str | None] = {}
+
+    def item_of(target: str) -> str | None:
+        if target not in resolved:
+            resolved[target] = keys.resolve_item(db, target) if target else None
+        return resolved[target]
+
+    first: dict[str, datetime] = {}
+    for target, ts in db.execute(q.order_by(Event.ts, Event.id)):
+        item_id = item_of(target)
+        if item_id is not None:
+            first.setdefault(item_id, _aware(ts))
+    if since is not None and first:
+        # Signed off before the window under the raw key or the item's current key.
+        names = set(resolved) | set(first)
+        names |= {it.key for it in db.scalars(select(Item).where(Item.id.in_(list(first))))}
+        for target, _ts in db.execute(select(Event.target_id, Event.ts).where(
+                Event.project_id == project_id, Event.action == "sign_off",
+                Event.target_type == "item", Event.ts < since,
+                Event.target_id.in_(sorted(names)))):
+            first.pop(item_of(target) or "", None)
+    return first
+
+
+def _is_wait(item: Item) -> bool:
+    """A typed wait (`wait:*` tag) or an item that asked a decision. An item that asked its
+    own question loses `wait:decision` once answered; its `decision` payload stays, so it
+    is still read as the wait it was."""
+    return bool(wait_tags_on(item)) or bool(item.decision)
+
+
+def _answered_at(item: Item) -> datetime | None:
+    """When a wait was answered: the stored decision answer's time, else the time a wait
+    with no stored answer (a merge, secret, access or deploy wait) reached `done`. None while
+    it is open — and for a decision answered before answers were timestamped, which the box
+    cannot place in a week."""
+    decision = item.decision if isinstance(item.decision, dict) else {}
+    answer = decision.get("answer")
+    if isinstance(answer, dict) and answer:
+        at = answer.get("at")
+        if isinstance(at, (int, float)) and not isinstance(at, bool):
+            return datetime.fromtimestamp(at, tz=timezone.utc)
+        return None
+    if item.status == "done" and item.done_at is not None:
+        return _aware(item.done_at)
+    return None
+
+
+#: The item kinds a signed-off item is split by. An item with no kind (or another value)
+#: counts in `signed_off_items` and in none of the three.
+_SIGNED_OFF_KINDS = ("fix", "feature", "chore")
+
+
+def attention_rows(db: Session, project_id: str, *, since: datetime | None = None,
+                   until: datetime | None = None) -> list[dict]:
+    """One row per ISO week (UTC): `waits_opened`, `waits_answered`, the sum and count of
+    `wait_seconds` for the waits answered that week, `signed_off_items`, and
+    `signed_off_fix`, `signed_off_feature`, `signed_off_chore` (GRPH-P121 "Attention rows").
+
+    A wait opens in the week it was filed (`created_at`): a decision is only ever asked by
+    the call that files the item. It is answered in the week its answer was recorded, or —
+    for a typed wait that carries no answer — the week it reached `done`. One wait can add
+    to two rows. `wait_seconds` is the opened-to-answered time of the week's answered waits,
+    `wait_count` how many the sum covers; the sum is omitted when it covers none, and a wait
+    answered before it was filed adds to neither.
+
+    A signed-off item counts once, in the week of its FIRST sign-off (`first_signoffs`), and
+    in the column of its kind.
+
+    `since`/`until` bound every timestamp to the push window (inclusive / exclusive). A week
+    with nothing in any column has no row; every count of a row that exists is sent, 0
+    included.
+    """
+    buckets: dict[str, dict] = {}
+
+    def bucket(when: datetime) -> dict:
+        return buckets.setdefault(week_of(when), {
+            "waits_opened": 0, "waits_answered": 0, "wait_seconds": 0, "wait_count": 0,
+            "signed_off_items": 0, **{f"signed_off_{k}": 0 for k in _SIGNED_OFF_KINDS}})
+
+    # Opened in the window, or possibly answered in it: an answered wait is either not done
+    # (it asked its own question) or done no earlier than its answer.
+    q = select(Item).where(Item.project_id == project_id)
+    if until is not None:
+        q = q.where(Item.created_at < until)
+    if since is not None:
+        q = q.where(or_(Item.created_at >= since, Item.done_at.is_(None),
+                        Item.done_at >= since))
+    for item in db.scalars(q):
+        if not _is_wait(item):
+            continue
+        opened = _aware(item.created_at)
+        if _in(opened, since, until):
+            bucket(opened)["waits_opened"] += 1
+        answered = _answered_at(item)
+        if answered is None or not _in(answered, since, until):
+            continue
+        acc = bucket(answered)
+        acc["waits_answered"] += 1
+        seconds = int((answered - opened).total_seconds())
+        if seconds >= 0:
+            acc["wait_seconds"] += seconds
+            acc["wait_count"] += 1
+
+    signed = first_signoffs(db, project_id, since=since, until=until)
+    kinds = dict(db.execute(select(Item.id, Item.kind).where(Item.id.in_(list(signed)))).all()) \
+        if signed else {}
+    for item_id, at in signed.items():
+        acc = bucket(at)
+        acc["signed_off_items"] += 1
+        kind = kinds.get(item_id) or ""
+        if kind in _SIGNED_OFF_KINDS:
+            acc[f"signed_off_{kind}"] += 1
+
+    out: list[dict] = []
+    for week, acc in sorted(buckets.items()):
+        row = {"week": week, **acc}
+        if not acc["wait_count"]:
+            del row["wait_seconds"]
+        out.append(row)
+    return out
 
 #: Weeks every push re-sends: the current week and the 8 before it (GRPH-P121).
 RECENT_WEEKS = 9
