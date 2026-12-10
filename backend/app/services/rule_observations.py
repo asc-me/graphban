@@ -153,6 +153,22 @@ def summary(db: Session, project_id: str | None, rule_id: str,
             **_sources(db, project_id, rule_id, since)}
 
 
+def would_refuse_events(db: Session, project_id: str, *, since: datetime | None = None,
+                        until: datetime | None = None) -> list[tuple[str, datetime]]:
+    """(rule id, when) for each `would_refuse` an observing rule recorded in the project, oldest
+    first; `since`/`until` bound it (inclusive / exclusive). The work summary's `observe` gate
+    rows count these (GRPH-2370). A row exists only while the rule observed, so each one is an
+    observe-level event and never a refusal."""
+    q = select(RuleObservation.rule_id, RuleObservation.at).where(
+        RuleObservation.project_id == project_id, RuleObservation.outcome == "would_refuse")
+    if since is not None:
+        q = q.where(RuleObservation.at >= since)
+    if until is not None:
+        q = q.where(RuleObservation.at < until)
+    return [(rule_id, at) for rule_id, at in db.execute(q.order_by(RuleObservation.at,
+                                                                   RuleObservation.id))]
+
+
 def history(db: Session, project_id: str, rule_id: str) -> list[RuleObservation]:
     return list(db.scalars(select(RuleObservation).where(
         RuleObservation.project_id == project_id, RuleObservation.rule_id == rule_id)
