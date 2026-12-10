@@ -457,7 +457,8 @@ def _stage_adoption(db: Session, user, p: RuleProposal, reason: str, batch: bool
             row = CustomRule(rule_id=row.rule_id, project_id=pid, primitive=row.primitive,
                              primitive_api=row.primitive_api, stage=row.stage,
                              params={}, title=row.title, why=row.why, claims=row.claims,
-                             state=row.state, author_id=user.id, reason=reason)
+                             state=row.state, author_id=user.id, reason=reason,
+                             risk=row.risk or custom_rules.DEFAULT_RISK)
             db.add(row)
         row.params = copy.deepcopy(p.params or {})
         if p.kind == "turn_on":

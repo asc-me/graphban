@@ -4603,6 +4603,10 @@ class CustomRule(Base):
     state: Mapped[str] = mapped_column(String, default="active")
     author_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     reason: Mapped[str] = mapped_column(Text, default="")
+    #: GRPH-2368 / GRPH-P121: the risk class a refusal under this rule carries — `standard`
+    #: unless the org (or project) that wrote it marked it `high` (`rules.RISKS`).
+    risk: Mapped[str] = mapped_column(String, default="standard", server_default="standard",
+                                      nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     __table_args__ = (
