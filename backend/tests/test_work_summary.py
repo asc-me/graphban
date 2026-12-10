@@ -1060,3 +1060,38 @@ def test_attention_until_is_exclusive_and_an_unresolved_sign_off_counts_nowhere(
     # The same instant as `since` is inside the next window.
     (nxt,) = work_summary.attention_rows(db, proj, since=W2)
     assert (nxt["week"], nxt["waits_opened"], nxt["waits_answered"]) == (week_of(W2), 1, 1)
+
+
+# ---- GRPH-2386: sign-offs and fixes after sign-off on the review gate rows -------------------
+
+def _signed_kinded(db, bounce_kind, *, bounce_at, signoff_at, n):
+    row = _wsitem(db, n, created=W1 - timedelta(days=5), kind="feature")
+    item = db.get(Item, row)
+    if bounce_kind:
+        _event(db, "bounce", item.key, bounce_at, bounce_kind=bounce_kind)
+    _event(db, "sign_off", item.key, signoff_at)
+    return row
+
+
+def test_review_rows_carry_signed_off_items_and_fixes_after_signoff(db, proj):
+    """Sabotage: drop the `fixes_after_signoff` read, or count a later sign-off again, and
+    this fails."""
+    from app.services import links
+
+    hi = _signed_kinded(db, "defect", bounce_at=W1, signoff_at=W1 + timedelta(hours=1), n=201)
+    rec = _signed_kinded(db, "record", bounce_at=W1, signoff_at=W1 + timedelta(hours=2), n=202)
+    _signed_kinded(db, None, bounce_at=W1, signoff_at=W1 + timedelta(hours=3), n=203)  # no class
+    _event(db, "sign_off", db.get(Item, hi).key, W2)  # a later sign-off never moves the first
+    fix = _wsitem(db, 204, created=W1 + timedelta(days=3))
+    day31 = _wsitem(db, 205, created=W1 + timedelta(days=40))
+    links.create_link(db, a=fix, b=hi, type_="fixes", project_id="ws")
+    links.create_link(db, a=day31, b=hi, type_="fixes", project_id="ws")
+
+    rows = _gates(db)
+    w1 = week_of(W1)
+    high = rows[(w1, "review", "", "enforce", "high")]
+    std = rows[(w1, "review", "", "enforce", "standard")]
+    assert (high["signed_off_items"], high["fixes_after_signoff"]) == (1, 1)
+    assert (std["signed_off_items"], std["fixes_after_signoff"]) == (1, 0)
+    assert all("passes" not in r for r in rows.values())
+    assert not [k for k in rows if k[0] == week_of(W2) and k[1] == "review"]

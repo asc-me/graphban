@@ -265,16 +265,20 @@ def gate_rows(db: Session, project_id: str, *, since: datetime | None = None,
     "none of these was a catch", which nobody measured. For a rule in that set, and for
     review, both splits are measured counts and are sent, 0 included.
 
-    **Not sent.** `passes`, `signed_off_items` and `fixes_after_signoff` are omitted: a rule's
-    passes are recorded only where they close a hold it held, so a pass of an item the rule
-    never refused is not counted anywhere, and a sign-off carries no risk class to key a
-    review row by. An unmeasured count is omitted, never sent as 0.
+    **Sign-offs.** A review row carries `signed_off_items` (each item once, in the week of its
+    first sign-off) and `fixes_after_signoff` (`links.fixes_after_signoff`, counted in that
+    sign-off week), in the risk class `_signoff_classes` reads for the item. An item with no
+    kinded bounce has no class and is in no row.
+
+    **Not sent.** `passes` is omitted: a rule's passes are recorded only where they close a
+    hold it held, so a pass of an item the rule never refused is not counted anywhere. An
+    unmeasured count is omitted, never sent as 0.
 
     The row's week is the week of the refusal. Rows are recomputed from current data: a
     refusal resolved by a later pass moves into its split on the next computation.
     """
     from app.models import Event, Observation
-    from app.services import rule_observations
+    from app.services import links, rule_observations
     from app.services.rule_measure import HELD_KIND
     from app.services.rules import bounce_risk_class
 
@@ -361,7 +365,44 @@ def gate_rows(db: Session, project_id: str, *, since: datetime | None = None,
                                  {"would_refuse": 0})
         acc["would_refuse"] += 1
 
+    # Sign-offs and the fixes after them, on the review row of the item's risk class.
+    signed = first_signoffs(db, project_id, since=since, until=until)
+    if signed:
+        classes = _signoff_classes(db, project_id, signed)
+        fixes = links.fixes_after_signoff(db, signed)
+        for item_id, at in signed.items():
+            risk = classes.get(item_id)
+            if risk is None:
+                continue
+            key = (week_of(at), "review", "", "enforce", risk)
+            acc = buckets.setdefault(key, {
+                "refusals": 0, "refusals_then_changed": 0, "refusals_then_unchanged": 0})
+            acc["signed_off_items"] = acc.get("signed_off_items", 0) + 1
+            acc["fixes_after_signoff"] = acc.get("fixes_after_signoff", 0) + fixes.get(item_id, 0)
+
     return [{**dict(zip(GATE_KEY, key)), **acc} for key, acc in sorted(buckets.items())]
+
+
+def _signoff_classes(db: Session, project_id: str, signed: dict[str, datetime]) -> dict[str, str]:
+    """Item id -> the risk class its first sign-off is keyed to: the highest class among the
+    item's kinded review bounces before that sign-off (`high` over `standard`). A sign-off
+    carries no class of its own, so an item never bounced with a kind has none and is left
+    out of the gate rows, never put in a guessed class (it still counts in attention rows)."""
+    from app.services.rules import bounce_risk_class
+
+    keys_of = {it.id: it.key for it in db.scalars(select(Item).where(Item.id.in_(list(signed))))}
+    by_key = {k: i for i, k in keys_of.items()}
+    out: dict[str, str] = {}
+    for target, ts, meta in db.execute(select(Event.target_id, Event.ts, Event.meta).where(
+            Event.project_id == project_id, Event.action == "bounce",
+            Event.target_id.in_(sorted({*by_key, *signed})))):
+        item_id = by_key.get(target) or (target if target in signed else None)
+        risk = bounce_risk_class((meta or {}).get("bounce_kind"))
+        if item_id is None or risk is None or _aware(ts) >= signed[item_id]:
+            continue
+        if out.get(item_id) != "high":
+            out[item_id] = risk
+    return out
 
 
 # ---- v2 attention rows (GRPH-2374) ----------------------------------------------------------
