@@ -295,6 +295,42 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
 
 RULES_BY_ID = {r.id: r for r in RULES}
 
+#: The two risk classes (GRPH-P121, owner 2026-12-10): `high` when the work itself was wrong
+#: or unproven, `standard` when the record was incomplete.
+RISK_CLASSES = ("high", "standard")
+
+#: A review bounce's KIND, as the reviewer records it, and the risk class it reads back as
+#: (GRPH-2369). For a review bounce the reviewer's recorded kind decides the class — nothing
+#: derives it from the reason text (`harness.bounce_category` is a keyword guess).
+BOUNCE_KIND_RISK = {"defect": "high", "record": "standard"}
+BOUNCE_KINDS = tuple(BOUNCE_KIND_RISK)
+
+
+def bounce_risk_class(kind: str | None) -> str | None:
+    """The risk class a bounce's recorded kind reads back as, or None when it names none.
+
+    None is not a class. A bounce without a kind is left out of the review gate rows, so an
+    unrecorded class is never guessed; a kind outside `BOUNCE_KINDS` is refused at the bounce
+    and reads back as None here too.
+    """
+    return BOUNCE_KIND_RISK.get(kind) if isinstance(kind, str) else None
+
+
+def review_gate_bounces(kinds) -> dict[str, int]:
+    """Review bounces counted per risk class — the review gate rows' bounce input.
+
+    Takes each bounce's recorded kind. A bounce whose kind is missing (or unreadable) adds to
+    no class: it appears in no review gate row, rather than in a guessed one. A class with no
+    bounce is absent, not 0, because the caller decides which rows it sends.
+    """
+    out: dict[str, int] = {}
+    for kind in kinds:
+        risk = bounce_risk_class(kind)
+        if risk is not None:
+            out[risk] = out.get(risk, 0) + 1
+    return out
+
+
 #: Library rules (the signed pack's, `rule_toggles.LIBRARY`) whose primitive's refusal cites the
 #: rule id from code. They are drawn from the pack, not from `RULES` — a static entry here would
 #: draw each twice — so a refusal citing one is valid without being in `RULES_BY_ID`.

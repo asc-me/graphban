@@ -3197,6 +3197,12 @@ def bounce_fields(item) -> dict:
     out: dict = {}
     if item.bounce_reason:
         out["bounce_reason"] = item.bounce_reason
+    # GRPH-2369. Absent, not null, when the reviewer recorded no kind: no class is guessed.
+    kind = getattr(item, "bounce_kind", None)
+    if kind:
+        from app.services.rules import bounce_risk_class
+        out["bounce_kind"] = kind
+        out["bounce_risk"] = bounce_risk_class(kind)
     from app.services import fleet as fleet_svc
     holder = fleet_svc.bounce_pin_holder(item)
     if holder:

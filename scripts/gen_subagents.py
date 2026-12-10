@@ -197,7 +197,9 @@ check.
    - `bounce(id, reason="...")` — sends it back. **The reason is required and it is
      the whole value of the bounce**: it goes to the author, who still has the
      worktree and the context, and a bounce they cannot act on costs them a full
-     cycle to discover that.
+     cycle to discover that. Set `kind`: `defect` when the work is wrong or
+     unproven, `record` when only the record is incomplete (evidence, PR link,
+     attestation, naming). A bounce without `kind` counts in no review gate row.
 5. Repeat from 1.
 
 ## What you cannot do

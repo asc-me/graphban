@@ -5169,8 +5169,13 @@ def tier_is_below(declared: str | None, needs: str | None) -> bool:
 
 
 def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
-           lease_seconds: int = DEFAULT_LEASE_SECONDS, needs_tier: str | None = None) -> Item:
+           lease_seconds: int = DEFAULT_LEASE_SECONDS, needs_tier: str | None = None,
+           kind: str | None = None) -> Item:
     """Send an item back to `next`, pinned to its AUTHOR for one lease period (D-f).
+
+    `kind` is the reviewer's recorded reason kind (GRPH-2369): `defect` or `record`, read
+    back through `rules.bounce_risk_class`. Optional; absent is stored as NULL, which the
+    review gate rows leave out rather than guess. Any other value is refused.
 
     The author still has the worktree, the branch and the context; handing half-finished work
     to a cold agent throws away exactly what cluster assignment exists to preserve.
@@ -5200,6 +5205,13 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
         needs_tier = needs_tier.strip()
         if needs_tier not in TIERS:
             raise ValueError(f"needs_tier must be one of {list(TIERS)}")
+    from app.services.rules import BOUNCE_KINDS
+    if kind is not None:
+        # Checked before anything moves: a refused kind leaves the item where it was. A blank
+        # is not a kind the reviewer chose, so it is refused rather than stored as unknown.
+        if not isinstance(kind, str) or kind.strip() not in BOUNCE_KINDS:
+            raise ValueError(f"kind must be one of {list(BOUNCE_KINDS)}")
+        kind = kind.strip()
     release_reservations(db, item_id=item.id)
     author = None if needs_tier else item.built_by
     item.status = "next"
@@ -5219,6 +5231,9 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     # KEPT, not just demanded (GRPH-378). Requiring a reason and dropping it left the author
     # exactly where a reasonless bounce would — the rejection arrives, the fix does not.
     item.bounce_reason = (f"{NEEDS_TIER_PREFIX}{needs_tier}: " if needs_tier else "") + reason.strip()
+    # Rewritten on every bounce, like the reason: a bounce without a kind must not inherit the
+    # last one's class.
+    item.bounce_kind = kind
     from app.services import delegation as delegation_svc
     from app.services import harness as harness_svc
     if not unmerged:

@@ -805,6 +805,11 @@ class Item(Base):
     # and here is what for" is history worth having, and clearing it would leave the author
     # reading a blank field for the one question they need answered.
     bounce_reason: Mapped[str] = mapped_column(String, default="")
+    # The reviewer's recorded KIND for the last bounce (GRPH-2369, P121 "Bounce kind"):
+    # `defect` (the work was wrong — risk class high) or `record` (the record was incomplete —
+    # standard). NULL when the reviewer named none, and NULL stays unknown: the review gate rows
+    # leave such a bounce out rather than guess its class from the reason text.
+    bounce_kind: Mapped[str | None] = mapped_column(String, nullable=True)
     # Spec traceability (feature D): the PRD + section this item implements.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # The project's maintenance line this item belongs to (GRPH-1681). Holds the line's

@@ -52,6 +52,7 @@ from app.services import design_sets as design_sets_svc
 from app.services import documents as documents_svc
 from app.services import handles
 from app.services import harness as harness_svc
+from app.services import rules as rules_svc
 from app.services import scans as scans_svc
 from app.services import threads as threads_svc
 from app.services import touchpoint_check
@@ -2424,6 +2425,12 @@ _FLEET_ONLY_ARGS = {
     "bounce": {"needs_tier": {
         "type": "string", "enum": list(delegation_svc.TIERS),
         "description": "The author's tier cannot do this: no pin; re-seated at this tier.",
+    }, "kind": {
+        # GRPH-2369. The reviewer's reason kind, the only source of a review bounce's risk
+        # class. Omitted: the bounce counts in no review gate row.
+        "type": "string", "enum": list(rules_svc.BOUNCE_KINDS),
+        "description": "defect: the work was wrong (risk high). record: the record was "
+                       "incomplete (standard). Omit and no class is recorded.",
     }},
     # GRPH-1645. Fleet-only for the reason every entry here is: the ceiling is measured
     # on the base manifest, and only a drain sends this. The dispatcher still filters,
@@ -4183,7 +4190,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
         try:
             item = fleet_svc.bounce(
                 db, item_id=keys.resolve_item(db, args["id"]) or args["id"],
-                agent_id=agent, reason=args["reason"], needs_tier=args.get("needs_tier"))
+                agent_id=agent, reason=args["reason"], needs_tier=args.get("needs_tier"),
+                kind=args.get("kind"))
         except fleet_svc.NotInReview as e:
             raise errors.Conflict(str(e), hint=(
                 "a bounce is a review verdict; an item still being worked on is released with "
@@ -5004,6 +5012,10 @@ def _audit_tool(db: Session, key: ApiKey, name: str, result: Any,
             meta = {"status": result.get("status"), "evidence": result["evidence"]}
     if agent_id:
         meta = {**(meta or {}), "agent_id": agent_id}
+    # GRPH-2369. Each bounce event keeps its own kind: the item holds only the last one, and
+    # the review gate rows count bounces per week. A bounce with no kind writes no key.
+    if name == "bounce" and isinstance(result, dict) and result.get("bounce_kind"):
+        meta = {**(meta or {}), "bounce_kind": result["bounce_kind"]}
     events_svc.record_key(
         db, key, action=name,
         target_type="item" if name in _ITEM_WRITE_TOOLS else "",
