@@ -383,3 +383,33 @@ def test_a_failure_on_another_worker_is_reported_not_swallowed(client, auth, mon
                               create=False, include_prose=False)
     finally:
         db.close()
+
+
+def test_a_create_sent_while_a_dry_run_is_pending_is_its_own_job(client, auth, monkeypatch):
+    """The job key holds the call's arguments (GRPH-2379). A `create=true` sent while a dry
+    run of the same PRD is pending must not join the dry run's job — it would be handed the
+    dry run's proposals with nothing filed — and the dry run must not join a create."""
+    prd = _prd(client, auth, "# S\n\n## Ingest\nread the feed\n\n## Transform\nnormalize\n")
+    approve_id(prd["id"])
+    gate, calls = threading.Event(), []
+    _slow_decompose(monkeypatch, gate, calls)
+    dry_url = f"/api/prds/{prd['id']}/decompose"
+    create_url = f"{dry_url}?create=true"
+
+    dry = client.post(dry_url, headers=auth).json()
+    assert dry["pending"] is True and dry["create"] is False
+    created = client.post(create_url, headers=auth).json()
+    assert created["pending"] is True and created["create"] is True
+    assert created["job"] != dry["job"]
+    assert calls == [False, True]  # the create started its own decompose
+
+    gate.set()
+    done = _until(lambda: (r := client.post(create_url, headers=auth).json())
+                  and not r.get("pending") and r)
+    assert done["job"] == created["job"] and len(done["created"]) == 2
+    dry_done = _until(lambda: (r := client.post(dry_url, headers=auth).json())
+                      and not r.get("pending") and r)
+    assert dry_done["job"] == dry["job"] and not dry_done.get("created")
+    assert calls == [False, True]
+    items = client.get("/api/items?project_id=core", headers=auth).json()
+    assert len([i for i in items if i.get("prd_id") == prd["id"]]) == 2
