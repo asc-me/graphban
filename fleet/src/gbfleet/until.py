@@ -5917,7 +5917,7 @@ def transport_flake_jobs(repo: Path, branch: str) -> list[str]:
     """Job ids of failed checks whose log shows a transport error and no test failure.
 
     GRPH-1501: a check that could not talk to the server did not run, which is not a fail.
-    A log with any pytest `FAILED` line is a real failure and is never listed.
+    A log with any pytest `FAILED` or `ERROR <nodeid>` line is a real failure and is never listed.
     """
     from . import propose
     not_failed = propose._PASSING | propose._RUNNING
@@ -5977,8 +5977,19 @@ def _rerun_transport_flake(repo: Path, branch: str, item: str, head: str, logged
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _JOB_ID = re.compile(r"/job/(\d+)")
-_FAILED_LINE = re.compile(r"^\s*(?:\d{4}-\d\d-\d\dT[\d:.]+Z\s+)?(FAILED\s+\S.*)$")
-_TALLY_LINE = re.compile(r"=+\s*(\d+ failed.*?)\s*=+\s*$|^(\d+ failed, .*)$")
+#: A pytest short-summary outcome line. `ERROR <nodeid>` is how pytest reports a failure in a
+#: fixture's setup or teardown — a pytest-timeout hit there, a DB error in a fixture — and it
+#: names the test as plainly as `FAILED` does (GRPH-2389). The ERROR form must name a test file
+#: (`path.py` or `path.py::id`), so a captured `ERROR    app.mod:file.py:12 ...` log record or a
+#: bare `ERROR:` message is not taken for one.
+_FAILED_LINE = re.compile(
+    r"^\s*(?:\d{4}-\d\d-\d\dT[\d:.]+Z\s+)?"
+    r"(FAILED\s+\S.*|ERROR\s+\S*\.py(?:::\S+)?(?:\s.*)?)$")
+#: The tally: `N failed` or `N error(s)` anywhere in pytest's counts, so `41 passed, 1 error
+#: in 4.23s` is kept as well as `2 failed, 40 passed` (GRPH-2389).
+_TALLY_COUNTS = r"(?:\d+ [a-z]+, )*\d+ (?:failed|errors?)\b"
+_TALLY_LINE = re.compile(rf"=+\s*({_TALLY_COUNTS}.*?)\s*=+\s*$|^(\d+ failed, .*)$"
+                         rf"|^({_TALLY_COUNTS}.* in [\d.]+s\b.*)$")
 
 
 #: What an Actions log says when the runner killed the job rather than a step failing: the
@@ -6010,7 +6021,7 @@ def job_killed(log: str, verdict: str = "") -> str:
 
 
 def _failed_tests_from_log(log: str, max_lines: int = 10, max_bytes: int = 2048) -> str:
-    """The pytest `FAILED <nodeid> - <message>` lines of a job log plus its last tally line."""
+    """The pytest `FAILED`/`ERROR <nodeid> - <message>` lines of a job log plus its last tally line."""
     log = _ANSI.sub("", log).replace("\r", "")
     failed: list[str] = []
     tally = ""
@@ -6020,7 +6031,7 @@ def _failed_tests_from_log(log: str, max_lines: int = 10, max_bytes: int = 2048)
             failed.append(m.group(1).strip())
         t = _TALLY_LINE.search(re.sub(r"^\d{4}-\d\d-\d\dT[\d:.]+Z\s+", "", line.strip()))
         if t:
-            tally = (t.group(1) or t.group(2) or "").strip()
+            tally = (t.group(1) or t.group(2) or t.group(3) or "").strip()
     out = failed[:max_lines]
     if tally:
         out.append(tally)
@@ -6072,7 +6083,7 @@ def failed_test_summary(repo: Path, branch: str) -> str:
         elif killed:
             parts.append(f"{name}: {killed}")
         else:
-            parts.append(f"{name}: log read, no pytest FAILED lines found")
+            parts.append(f"{name}: log read, no pytest FAILED or ERROR lines found")
     return "\n".join(parts) or "failing test names unavailable: no failed check in the rollup"
 
 
