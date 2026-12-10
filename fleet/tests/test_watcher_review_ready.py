@@ -177,6 +177,81 @@ def test_real_shape_dead_drain_leaves_its_items_to_the_watcher(tmp_path):
     assert _real([_item("GRPH-1")], agents, tmp_path)[0] == ["GRPH-1"]
 
 
+# ---- a drain between its service runs (GRPH-2378) ------------------------------------------------
+
+_NOW = 1_800_000_000.0
+
+
+def _iso(epoch: float) -> str:
+    from datetime import UTC, datetime
+
+    return datetime.fromtimestamp(epoch, tz=UTC).isoformat()
+
+
+def _gap(items, agents, tmp_path):
+    minted, started, logs = [], [], []
+    view = watcher.ReviewServerView(FakeClient(items, agents), now=lambda: _NOW)
+    return _run(view, tmp_path, minted, started, logs), logs
+
+
+def _line_drain(aid, ago, **extra):
+    from gbfleet.until import registration_capabilities, run_scope
+
+    caps = registration_capabilities({"service": "drain", "every": 300, "prd": None},
+                                     host="box", scope=run_scope(None, ""))
+    return {**_agent(aid, state="offline", **caps), "last_seen_at": _iso(_NOW - ago), **extra}
+
+
+def test_line_drain_between_service_runs_still_covers_its_line(tmp_path):
+    # The drain service's run exited idle 200s ago; launchd starts the next at 300s.
+    agents = [_agent("ag-builder", vendor="xai"), _line_drain("ag-line", 200)]
+    items = [_item("GRPH-1", prd=None, line="GRPH-L1"), _item("GRPH-2")]
+    got, logs = _gap(items, agents, tmp_path)
+    assert got == ["GRPH-2"]
+    assert any("GRPH-1 skipped: line GRPH-L1 has a live drain" in line for line in logs)
+
+
+def test_line_drain_absent_past_the_grace_window_no_longer_covers(tmp_path):
+    ago = watcher.drain_grace({"drain": {"every": 300}}) + 1
+    agents = [_agent("ag-builder", vendor="xai"), _line_drain("ag-line", ago)]
+    got, _ = _gap([_item("GRPH-1", prd=None, line="GRPH-L1")], agents, tmp_path)
+    assert got == ["GRPH-1"]
+
+
+def test_dismissed_drain_covers_nothing_even_inside_the_window(tmp_path):
+    agents = [_agent("ag-builder", vendor="xai"),
+              _line_drain("ag-line", 10, retired=True, dismissed=True)]
+    got, _ = _gap([_item("GRPH-1", prd=None, line="GRPH-L1")], agents, tmp_path)
+    assert got == ["GRPH-1"]
+
+
+def test_prd_drain_between_runs_covers_then_lapses(tmp_path):
+    def prd_drain(ago):
+        return {**_agent("ag-svc", state="offline",
+                         drain={"service": "s", "every": 60, "prd": "GRPH-P1"},
+                         scope={"prd": "GRPH-P1"}),
+                "last_seen_at": _iso(_NOW - ago)}
+
+    grace = watcher.drain_grace({"drain": {"every": 60}})
+    assert grace == 60 + watcher.DRAIN_GAP_SLACK
+    got, logs = _gap([_item("GRPH-1")], [_agent("ag-builder", vendor="xai"),
+                                         prd_drain(grace - 5)], tmp_path)
+    assert got == [] and any("PRD GRPH-P1 has a live drain" in line for line in logs)
+    (tmp_path / "b").mkdir()
+    got, _ = _gap([_item("GRPH-1")], [_agent("ag-builder", vendor="xai"),
+                                      prd_drain(grace + 5)], tmp_path / "b")
+    assert got == ["GRPH-1"]
+
+
+def test_drain_with_no_recorded_interval_uses_the_service_default():
+    from gbfleet.service import RESTART_SEC
+
+    assert watcher.drain_grace({"scope": {"prd": "GRPH-P1"}}) == RESTART_SEC + \
+        watcher.DRAIN_GAP_SLACK
+    assert watcher.drain_grace({"drain": {"every": "x"}}) == RESTART_SEC + \
+        watcher.DRAIN_GAP_SLACK
+
+
 def test_real_shape_needs_person_is_skipped(tmp_path):
     agents = [_agent("ag-builder", vendor="xai")]
     items = [_item("GRPH-1", review_needs_person="two reviewers said NOT YET")]

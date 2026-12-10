@@ -1065,7 +1065,8 @@ class ReviewView(Protocol):
 
     def drain_scopes(self) -> set[str]:
         """The PRD keys a live `until` is working right now, plus `"line"` when a live
-        `until --line` is draining the maintenance line."""
+        `until --line` is draining the maintenance line. A drain whose planner went absent
+        within `drain_grace` still counts: it is between a service's runs (GRPH-2378)."""
 
 
 #: Roster states that are not a live process (the backend's `_ABSENT`).
@@ -1083,8 +1084,9 @@ class ReviewServerView:
     drops the offline agents a builder usually is by the time its item is in review.
     """
 
-    def __init__(self, client: Graphban) -> None:
+    def __init__(self, client: Graphban, *, now: Callable[[], float] = time.time) -> None:
         self.client = client
+        self._now = now
         self._roster: list[dict] | None = None
 
     def _agents(self) -> list[dict]:
@@ -1113,11 +1115,13 @@ class ReviewServerView:
 
     def drain_scopes(self) -> set[str]:
         scopes: set[str] = set()
+        now = self._now()
         for agent in self._agents():
-            if agent.get("retired") or agent.get("state") in _ABSENT:
-                continue
             caps = agent.get("capabilities")
             if not isinstance(caps, dict):
+                continue
+            if (agent.get("retired") or agent.get("state") in _ABSENT) \
+                    and not _between_runs(agent, caps, now):
                 continue
             for record in (caps.get("scope"), caps.get("drain")):
                 if not isinstance(record, dict):
@@ -1127,6 +1131,57 @@ class ReviewServerView:
                 if record.get("line"):
                     scopes.add(LINE_SCOPE)
         return scopes
+
+
+#: Seconds past a drain's restart interval that its planner still covers its scope
+#: (GRPH-2378). `last_seen_at` is its last heartbeat, which can be a heartbeat interval before
+#: the run exited, and the next run takes a moment to start and register.
+DRAIN_GAP_SLACK = 120
+
+
+def _seen_at(agent: dict) -> float | None:
+    """The server's `last_seen_at` for this agent as epoch seconds, or None if unreadable."""
+    from datetime import UTC, datetime
+
+    raw = agent.get("last_seen_at")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        at = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=UTC)
+    return at.timestamp()
+
+
+def drain_grace(caps: dict) -> float:
+    """How long after a drain planner's last heartbeat its scope stays covered (GRPH-2378).
+
+    A service drain exits when idle and the service starts the next run `every` seconds
+    later, so between runs no planner is live; the window is that interval (the default
+    `service.RESTART_SEC` when the drain did not record one) plus `DRAIN_GAP_SLACK`."""
+    from .service import RESTART_SEC
+
+    drain = caps.get("drain") if isinstance(caps.get("drain"), dict) else {}
+    every = drain.get("every")
+    interval = every if isinstance(every, (int, float)) and not isinstance(every, bool) \
+        and every > 0 else RESTART_SEC
+    return float(interval) + DRAIN_GAP_SLACK
+
+
+def _between_runs(agent: dict, caps: dict, now: float) -> bool:
+    """Whether an absent drain planner is only in the gap before its next run (GRPH-2378).
+
+    Read from the server's `last_seen_at`, not this machine's view of the drain, so it holds
+    when the watcher runs elsewhere. A dismissed agent was stopped by a person and covers
+    nothing; one with no readable last-seen time cannot be shown recent and covers nothing."""
+    if agent.get("dismissed"):
+        return False
+    seen = _seen_at(agent)
+    if seen is None:
+        return False
+    return now - seen < drain_grace(caps)
 
 
 def _text(v) -> str:
