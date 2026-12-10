@@ -1211,3 +1211,117 @@ def test_the_off_switch_stops_v2_too(_clean_database, monkeypatch):
         assert posts == []
     finally:
         db.close()
+
+
+# ---- GRPH-2373 (GRPH-P121 "A link added later"): a late `fixes` link at the wire -------------
+
+_SIGNED_RULE = "review.sabotage_required"   # a library rule marked high
+
+
+def _late_link_box(client, auth, monkeypatch):
+    """The v2 summary box plus a second mapped project (cloud id `cp-late`) a key can write:
+    an item first signed off 20 days before NOW (2026-W47), with `_SIGNED_RULE` enforcing at
+    that moment, and a fix filed 14 days after that sign-off (W49) and done in the current
+    week (W50). Nothing links the two yet. Returns the posts list and that project's key."""
+    from app.models import Event
+
+    posts = _summary_box(monkeypatch, caps=["work_summary_v2"])
+    pid = client.post("/api/projects", json={"name": "Late link"}, headers=auth).json()["id"]
+    key = client.post("/api/api-keys", json={"name": "late-linker", "project_id": pid},
+                      headers=auth).json()["plaintext"]
+    signed_off = NOW - timedelta(days=20)
+    db = _db()
+    db.add(SyncProject(local_project_id=pid, cloud_project_id="cp-late"))
+    db.add(Item(id="it-late-signed", project_id=pid, number=1, title=_SECRET, status="done",
+                kind="feature", created_at=signed_off - timedelta(days=2), done_at=signed_off))
+    db.add(Item(id="it-late-fix", project_id=pid, number=2, title=_SECRET, status="done",
+                kind="fix", created_at=signed_off + timedelta(days=14),
+                done_at=NOW - timedelta(hours=1)))
+    db.flush()
+    db.add(Event(ts=signed_off, actor_type="apikey", surface="mcp", action="sign_off",
+                 target_type="", target_id=db.get(Item, "it-late-signed").key, project_id=pid,
+                 meta={"rules": {_SIGNED_RULE: "enforce"}}))
+    db.commit()
+    db.close()
+    return posts, key
+
+
+def _pushed(posts, cloud="cp-late"):
+    """Push once, on a session closed before anything else writes; the bodies that push
+    sent for the project the console knows as `cloud`, by week."""
+    posts.clear()
+    db = _db()
+    try:
+        assert box_push.push_work_summary(db, now=NOW)["errors"] == []
+    finally:
+        db.close()
+    return {p["json"]["week"]: p["json"] for p in posts
+            if p["headers"]["X-Cloud-Project"] == cloud}
+
+
+def _tool(client, key, name, args):
+    import json
+
+    r = client.post("/api/mcp", headers={"X-API-Key": key}, json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": args}})
+    out = r.json()["result"]
+    assert not out.get("isError"), out
+    return json.loads(out["content"][0]["text"])
+
+
+def test_a_fixes_link_added_20_days_after_sign_off_moves_the_sign_off_week_on_the_next_push(
+        client, auth, monkeypatch):
+    """GRPH-P121 "A link added later", at the wire. A `fixes` link set by hand (`link_items`)
+    20 days after an item's sign-off raises the SIGN-OFF week's `fixes_after_signoff` on the
+    next push and no other week's; `unlink_items` lowers it again and the push sends the
+    measured 0. The fix stays in `fixes_created` / `fixes_done` of the weeks it was created
+    and done, linked or not. Each of those pushes is the 9-week window, nothing older.
+    Sabotage: stop `gate_rows` reading `links.fixes_after_signoff`, count the fix in the week
+    it was filed, or send the count only when it is above 0, and this fails."""
+    posts, key = _late_link_box(client, auth, monkeypatch)
+    signed_week, filed_week, now_week = (
+        week_of(NOW - timedelta(days=20)), week_of(NOW - timedelta(days=6)), week_of(NOW))
+    assert len({signed_week, filed_week, now_week}) == 3
+
+    def gate(bodies, week):
+        return {(r["source"], r["rule_id"], r["level"]): r for r in bodies[week]["gate_rows"]}
+
+    def fixes_elsewhere(bodies):
+        return {w: r for w, b in bodies.items() if w != signed_week
+                for r in b["gate_rows"] if r.get("fixes_after_signoff")}
+
+    def line(bodies):
+        return {w: (r["fixes_created"], r["fixes_done"])
+                for w, b in bodies.items() for r in b["line_rows"]}
+
+    _pushed(posts)                                 # the first push: the 52-week backfill
+    before = _pushed(posts)
+    row = gate(before, signed_week)[("rule", _SIGNED_RULE, "enforce")]
+    assert row == {"source": "rule", "rule_id": _SIGNED_RULE, "level": "enforce",
+                   "risk_class": "high", "refusals": 0, "refusals_then_changed": 0,
+                   "refusals_then_unchanged": 0, "signed_off_items": 1,
+                   "fixes_after_signoff": 0}
+    fix_weeks = {filed_week: (1, 0), now_week: (0, 1)}
+    assert line(before) == fix_weeks
+
+    # The link is added by hand, today: 20 days after the sign-off.
+    _tool(client, key, "link_items", {"a": "it-late-fix", "b": "it-late-signed",
+                                      "type": "fixes"})
+    linked = _pushed(posts)
+    assert list(linked) == _recent(work_summary.RECENT_WEEKS)
+    assert gate(linked, signed_week)[("rule", _SIGNED_RULE, "enforce")] == {
+        **row, "fixes_after_signoff": 1}
+    assert fixes_elsewhere(linked) == {}           # not the week the fix was filed or linked
+    assert line(linked) == fix_weeks               # the fix still counts where it was
+
+    # Removed while the week is still in the window: the next push lowers it to a sent 0.
+    assert _tool(client, key, "unlink_items", {
+        "a": "it-late-fix", "b": "it-late-signed", "type": "fixes"}) == {"removed": 1}
+    unlinked = _pushed(posts)
+    assert gate(unlinked, signed_week)[("rule", _SIGNED_RULE, "enforce")] == row
+    assert "fixes_after_signoff" in gate(unlinked, signed_week)[
+        ("rule", _SIGNED_RULE, "enforce")]
+    assert fixes_elsewhere(unlinked) == {} and line(unlinked) == fix_weeks
+    assert all(_SECRET not in str(b) and "it-late" not in str(b)
+               for b in (*before.values(), *linked.values(), *unlinked.values()))
