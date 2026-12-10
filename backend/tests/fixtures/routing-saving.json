@@ -1,0 +1,588 @@
+{
+  "_note": "GBC-449 / GBC-P25 S8. Shared with the box's harness.savings: both sides run these cases. A cell is a tier_requested; its holdout group is tier_source 'holdout', its routed group is every other row. saving = (holdout per sign-off - routed per sign-off) * routed sign-offs, for tokens (in + out) and for wall seconds. Floor: 20 sign-offs in each group. A row counts for a measure only when it reported it for every finished attempt (tokens_attempts, or wall_attempts, >= attempts_finished). A group is complete only when every row with finished attempts (attempts_finished > 0, or unknown) fully reported the measure, including a row with no sign-offs; otherwise the cell is partially_reported with the reporting counts, never a rate that reads that row as 0. A fully reported row's value is in the total whatever its sign-offs. Money prices exactly those token rows, not every row that carries a token count. A cell below the floor keeps its own reason and counts; reasons are never merged across cells.",
+  "floor": 20,
+  "cases": [
+    {
+      "name": "25 routed and 25 holdout sign-offs",
+      "groups": [
+        {
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "sonnet",
+          "signed_off": 25,
+          "tokens_in": 2000,
+          "tokens_out": 500,
+          "wall_seconds": 1250,
+          "attempts_finished": 25,
+          "tokens_attempts": 25,
+          "wall_attempts": 25
+        },
+        {
+          "tier_requested": "cheap",
+          "tier_source": "holdout",
+          "model": "sonnet",
+          "signed_off": 25,
+          "tokens_in": 6000,
+          "tokens_out": 1500,
+          "wall_seconds": 3750,
+          "attempts_finished": 25,
+          "tokens_attempts": 25,
+          "wall_attempts": 25
+        }
+      ],
+      "expected": {
+        "status": "available",
+        "tokens": 5000,
+        "seconds": 2500,
+        "tokens_partial": false,
+        "seconds_partial": false
+      }
+    },
+    {
+      "name": "19 routed sign-offs",
+      "groups": [
+        {
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "sonnet",
+          "signed_off": 19,
+          "tokens_in": 2000,
+          "tokens_out": 500,
+          "wall_seconds": 1250,
+          "attempts_finished": 19,
+          "tokens_attempts": 19,
+          "wall_attempts": 19
+        },
+        {
+          "tier_requested": "cheap",
+          "tier_source": "holdout",
+          "model": "sonnet",
+          "signed_off": 25,
+          "tokens_in": 6000,
+          "tokens_out": 1500,
+          "wall_seconds": 3750,
+          "attempts_finished": 25,
+          "tokens_attempts": 25,
+          "wall_attempts": 25
+        }
+      ],
+      "expected": {
+        "status": "unavailable",
+        "reason": "holdout_too_small",
+        "routed_signed_off": 19,
+        "holdout_signed_off": 25
+      }
+    },
+    {
+      "name": "19 holdout sign-offs",
+      "groups": [
+        {
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "sonnet",
+          "signed_off": 25,
+          "tokens_in": 2000,
+          "tokens_out": 500,
+          "wall_seconds": 1250,
+          "attempts_finished": 25,
+          "tokens_attempts": 25,
+          "wall_attempts": 25
+        },
+        {
+          "tier_requested": "cheap",
+          "tier_source": "holdout",
+          "model": "sonnet",
+          "signed_off": 19,
+          "tokens_in": 6000,
+          "tokens_out": 1500,
+          "wall_seconds": 3750,
+          "attempts_finished": 19,
+          "tokens_attempts": 19,
+          "wall_attempts": 19
+        }
+      ],
+      "expected": {
+        "status": "unavailable",
+        "reason": "holdout_too_small",
+        "routed_signed_off": 25,
+        "holdout_signed_off": 19
+      }
+    },
+    {
+      "name": "no holdout rows",
+      "groups": [
+        {
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "sonnet",
+          "signed_off": 40,
+          "tokens_in": 2000,
+          "tokens_out": 500,
+          "wall_seconds": 1250,
+          "attempts_finished": 40,
+          "tokens_attempts": 40,
+          "wall_attempts": 40
+        }
+      ],
+      "expected": {
+        "status": "unavailable",
+        "reason": "no_holdout",
+        "routed_signed_off": 40,
+        "holdout_signed_off": 0
+      }
+    },
+    {
+      "name": "routed group only partly reported tokens and time",
+      "groups": [
+        {
+          "deployment_id": "d1",
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "sonnet",
+          "signed_off": 10,
+          "attempts_finished": 10,
+          "tokens_in": 2500,
+          "tokens_attempts": 10,
+          "wall_seconds": 100,
+          "wall_attempts": 10
+        },
+        {
+          "deployment_id": "d2",
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "sonnet",
+          "signed_off": 15,
+          "attempts_finished": 15
+        },
+        {
+          "tier_requested": "cheap",
+          "tier_source": "holdout",
+          "model": "sonnet",
+          "signed_off": 25,
+          "attempts_finished": 25,
+          "tokens_in": 7500,
+          "tokens_attempts": 25,
+          "wall_seconds": 300,
+          "wall_attempts": 25
+        }
+      ],
+      "expected": {
+        "status": "available",
+        "tokens": null,
+        "seconds": null,
+        "usd": null,
+        "tokens_partial": true,
+        "seconds_partial": true,
+        "usd_partial": true,
+        "cells": [
+          {
+            "tier_requested": "cheap",
+            "routed_signed_off": 25,
+            "holdout_signed_off": 25,
+            "saving_tokens": null,
+            "saving_seconds": null,
+            "saving_usd": null,
+            "tokens_reason": "partially_reported",
+            "seconds_reason": "partially_reported",
+            "usd_reason": "tokens_partially_reported",
+            "tokens_reporting": {
+              "routed_signed_off_reported": 10,
+              "holdout_signed_off_reported": 25
+            },
+            "seconds_reporting": {
+              "routed_signed_off_reported": 10,
+              "holdout_signed_off_reported": 25
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "weeks summed into one row with fewer token attempts than finished attempts",
+      "groups": [
+        {
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "sonnet",
+          "signed_off": 25,
+          "attempts_finished": 25,
+          "tokens_in": 2500,
+          "tokens_attempts": 10,
+          "wall_seconds": 1250,
+          "wall_attempts": 25
+        },
+        {
+          "tier_requested": "cheap",
+          "tier_source": "holdout",
+          "model": "sonnet",
+          "signed_off": 25,
+          "attempts_finished": 25,
+          "tokens_in": 7500,
+          "tokens_attempts": 25,
+          "wall_seconds": 3750,
+          "wall_attempts": 25
+        }
+      ],
+      "expected": {
+        "status": "available",
+        "tokens": null,
+        "seconds": 2500,
+        "tokens_partial": true,
+        "seconds_partial": false,
+        "cells": [
+          {
+            "tier_requested": "cheap",
+            "saving_tokens": null,
+            "tokens_reason": "partially_reported",
+            "saving_seconds": 2500,
+            "tokens_reporting": {
+              "routed_signed_off_reported": 0,
+              "holdout_signed_off_reported": 25
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "two cells below the floor for different reasons are not merged",
+      "groups": [
+        {
+          "tier_requested": "a",
+          "tier_source": "item",
+          "model": "sonnet",
+          "signed_off": 30,
+          "attempts_finished": 30
+        },
+        {
+          "tier_requested": "b",
+          "tier_source": "item",
+          "model": "sonnet",
+          "signed_off": 3,
+          "attempts_finished": 3
+        },
+        {
+          "tier_requested": "b",
+          "tier_source": "holdout",
+          "model": "sonnet",
+          "signed_off": 5,
+          "attempts_finished": 5
+        }
+      ],
+      "expected": {
+        "status": "unavailable",
+        "reason": "mixed",
+        "cells": [
+          {
+            "tier_requested": "a",
+            "reason": "no_holdout",
+            "routed_signed_off": 30,
+            "holdout_signed_off": 0
+          },
+          {
+            "tier_requested": "b",
+            "reason": "holdout_too_small",
+            "routed_signed_off": 3,
+            "holdout_signed_off": 5
+          }
+        ]
+      }
+    },
+    {
+      "name": "finished attempts with zero sign-offs and no tokens are not read as zero",
+      "groups": [
+        {
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "sonnet",
+          "signed_off": 25,
+          "attempts_finished": 25,
+          "tokens_in": 2500,
+          "tokens_attempts": 25,
+          "wall_seconds": 100,
+          "wall_attempts": 25
+        },
+        {
+          "tier_requested": "cheap",
+          "tier_source": "holdout",
+          "model": "sonnet",
+          "signed_off": 25,
+          "attempts_finished": 25,
+          "tokens_in": 7500,
+          "tokens_attempts": 25,
+          "wall_seconds": 300,
+          "wall_attempts": 25
+        },
+        {
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "haiku",
+          "signed_off": 0,
+          "bounced": 30,
+          "attempts_finished": 30
+        }
+      ],
+      "expected": {
+        "status": "available",
+        "tokens": null,
+        "seconds": null,
+        "usd": null,
+        "tokens_partial": true,
+        "seconds_partial": true,
+        "usd_partial": true,
+        "cells": [
+          {
+            "tier_requested": "cheap",
+            "routed_signed_off": 25,
+            "holdout_signed_off": 25,
+            "saving_tokens": null,
+            "saving_seconds": null,
+            "saving_usd": null,
+            "tokens_reason": "partially_reported",
+            "seconds_reason": "partially_reported",
+            "usd_reason": "tokens_partially_reported",
+            "tokens_reporting": {
+              "routed_signed_off_reported": 25,
+              "holdout_signed_off_reported": 25
+            },
+            "seconds_reporting": {
+              "routed_signed_off_reported": 25,
+              "holdout_signed_off_reported": 25
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "known tokens on a zero-sign-off row that did not cover its attempts are not a clean saving",
+      "groups": [
+        {
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "sonnet",
+          "signed_off": 25,
+          "attempts_finished": 25,
+          "tokens_in": 2500,
+          "tokens_attempts": 25,
+          "wall_seconds": 100,
+          "wall_attempts": 25
+        },
+        {
+          "tier_requested": "cheap",
+          "tier_source": "holdout",
+          "model": "sonnet",
+          "signed_off": 25,
+          "attempts_finished": 25,
+          "tokens_in": 7500,
+          "tokens_attempts": 25,
+          "wall_seconds": 300,
+          "wall_attempts": 25
+        },
+        {
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "haiku",
+          "signed_off": 0,
+          "attempts_finished": 30,
+          "tokens_in": 9000,
+          "tokens_attempts": 10,
+          "wall_seconds": 50,
+          "wall_attempts": 10
+        }
+      ],
+      "expected": {
+        "status": "available",
+        "tokens": null,
+        "seconds": null,
+        "usd": null,
+        "tokens_partial": true,
+        "seconds_partial": true,
+        "usd_partial": true,
+        "cells": [
+          {
+            "tier_requested": "cheap",
+            "saving_tokens": null,
+            "saving_seconds": null,
+            "saving_usd": null,
+            "tokens_reason": "partially_reported",
+            "seconds_reason": "partially_reported",
+            "usd_reason": "tokens_partially_reported",
+            "tokens_reporting": {
+              "routed_signed_off_reported": 25,
+              "holdout_signed_off_reported": 25
+            },
+            "seconds_reporting": {
+              "routed_signed_off_reported": 25,
+              "holdout_signed_off_reported": 25
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "unknown sign-offs on a row that finished attempts are not read as zero",
+      "groups": [
+        {
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "sonnet",
+          "signed_off": 25,
+          "attempts_finished": 25,
+          "tokens_in": 2500,
+          "tokens_attempts": 25,
+          "wall_seconds": 100,
+          "wall_attempts": 25
+        },
+        {
+          "tier_requested": "cheap",
+          "tier_source": "holdout",
+          "model": "sonnet",
+          "signed_off": 25,
+          "attempts_finished": 25,
+          "tokens_in": 7500,
+          "tokens_attempts": 25,
+          "wall_seconds": 300,
+          "wall_attempts": 25
+        },
+        {
+          "deployment_id": "d2",
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "attempts_finished": 30,
+          "signed_off": null
+        }
+      ],
+      "expected": {
+        "status": "available",
+        "tokens": null,
+        "seconds": null,
+        "usd": null,
+        "tokens_partial": true,
+        "seconds_partial": true,
+        "usd_partial": true,
+        "cells": [
+          {
+            "tier_requested": "cheap",
+            "routed_signed_off": 25,
+            "holdout_signed_off": 25,
+            "saving_tokens": null,
+            "saving_seconds": null,
+            "saving_usd": null,
+            "tokens_reason": "partially_reported",
+            "seconds_reason": "partially_reported",
+            "usd_reason": "tokens_partially_reported"
+          }
+        ]
+      }
+    },
+    {
+      "name": "unknown finished-attempt count with no sign-offs is not read as zero",
+      "groups": [
+        {
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "sonnet",
+          "signed_off": 25,
+          "attempts_finished": 25,
+          "tokens_in": 2500,
+          "tokens_attempts": 25,
+          "wall_seconds": 100,
+          "wall_attempts": 25
+        },
+        {
+          "tier_requested": "cheap",
+          "tier_source": "holdout",
+          "model": "sonnet",
+          "signed_off": 25,
+          "attempts_finished": 25,
+          "tokens_in": 7500,
+          "tokens_attempts": 25,
+          "wall_seconds": 300,
+          "wall_attempts": 25
+        },
+        {
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "haiku",
+          "signed_off": 0,
+          "attempts_finished": null
+        }
+      ],
+      "expected": {
+        "status": "available",
+        "tokens": null,
+        "seconds": null,
+        "usd": null,
+        "tokens_partial": true,
+        "seconds_partial": true,
+        "usd_partial": true,
+        "cells": [
+          {
+            "tokens_reason": "partially_reported",
+            "seconds_reason": "partially_reported",
+            "saving_tokens": null,
+            "saving_seconds": null,
+            "tokens_reporting": {
+              "routed_signed_off_reported": 25,
+              "holdout_signed_off_reported": 25
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a fully reported row with no sign-offs is in the total, and money prices only those rows",
+      "groups": [
+        {
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "sonnet",
+          "signed_off": 25,
+          "attempts_finished": 25,
+          "tokens_in": 2500,
+          "tokens_attempts": 25,
+          "wall_seconds": 100,
+          "wall_attempts": 25
+        },
+        {
+          "tier_requested": "cheap",
+          "tier_source": "holdout",
+          "model": "sonnet",
+          "signed_off": 25,
+          "attempts_finished": 25,
+          "tokens_in": 7500,
+          "tokens_attempts": 25,
+          "wall_seconds": 300,
+          "wall_attempts": 25
+        },
+        {
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "haiku",
+          "signed_off": 0,
+          "attempts_finished": 10,
+          "tokens_in": 1000,
+          "tokens_attempts": 10,
+          "wall_seconds": 40,
+          "wall_attempts": 10
+        },
+        {
+          "tier_requested": "cheap",
+          "tier_source": "item",
+          "model": "sonnet",
+          "signed_off": 0,
+          "attempts_finished": 0,
+          "tokens_in": 5000
+        }
+      ],
+      "expected": {
+        "status": "available",
+        "tokens": 4000,
+        "seconds": 160,
+        "tokens_partial": false,
+        "seconds_partial": false,
+        "usd_partial": false,
+        "partial": false
+      }
+    }
+  ]
+}
