@@ -1,8 +1,11 @@
-"""GRPH-P121 Work summary v1 — attempt rows.
+"""GRPH-P121 Work summary v1 — attempt rows and item rows.
 
-One row per ISO week (UTC) and cell (tier_requested, tier_source, vendor, model). A sum
-covers only the attempts that stored its value, its count says how many, and a sum no
-attempt stored is omitted rather than sent as 0.
+Attempt rows: one row per ISO week (UTC) and cell (tier_requested, tier_source, vendor,
+model). A sum covers only the attempts that stored its value, its count says how many,
+and a sum no attempt stored is omitted rather than sent as 0.
+
+Item rows: one row per ISO week (UTC) with items created, items done, and the sum and
+count of created-to-done seconds for the items done that week.
 """
 from __future__ import annotations
 
@@ -10,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.models import AttemptTelemetry, Project
+from app.models import AttemptTelemetry, Item, Project
 from app.services import work_summary
 from app.services.harness import week_of
 
@@ -83,27 +86,27 @@ def test_two_weeks_two_cells_one_row_each_with_sums_and_counts(db, proj):
     c1 = got[(w1, "cheap", "decider", "anthropic", "haiku")]
     assert c1["attempts_finished"] == 3
     assert (c1["signed_off"], c1["bounced"], c1["blocked"], c1["released"]) == (1, 1, 0, 1)
-    assert (c1["tokens_in"], c1["tokens_out"], c1["tokens_reported"]) == (300, 30, 2)
-    assert (c1["wall_seconds"], c1["wall_seconds_reported"]) == (90, 2)
-    assert (c1["claim_to_finish_seconds"], c1["claim_to_finish_reported"]) == (130, 2)
+    assert (c1["tokens_in"], c1["tokens_out"], c1["tokens_attempts"]) == (300, 30, 2)
+    assert (c1["wall_seconds"], c1["wall_attempts"]) == (90, 2)
+    assert (c1["claim_to_finish_seconds"], c1["claim_to_finish_attempts"]) == (130, 2)
 
     f1 = got[(w1, "frontier", "holdout", "openai", "gpt")]
     assert f1["attempts_finished"] == 1 and f1["blocked"] == 1
-    assert (f1["tokens_in"], f1["tokens_out"], f1["tokens_reported"]) == (5, 1, 1)
+    assert (f1["tokens_in"], f1["tokens_out"], f1["tokens_attempts"]) == (5, 1, 1)
     # Measured as "no attempt reported timing": counts sent as 0, sums omitted.
-    assert f1["wall_seconds_reported"] == 0 and "wall_seconds" not in f1
-    assert f1["claim_to_finish_reported"] == 0 and "claim_to_finish_seconds" not in f1
+    assert f1["wall_attempts"] == 0 and "wall_seconds" not in f1
+    assert f1["claim_to_finish_attempts"] == 0 and "claim_to_finish_seconds" not in f1
 
     c2 = got[(w2, "cheap", "decider", "anthropic", "haiku")]
     assert c2["attempts_finished"] == 1
-    assert c2["tokens_reported"] == 0
+    assert c2["tokens_attempts"] == 0
     assert "tokens_in" not in c2 and "tokens_out" not in c2
-    assert (c2["wall_seconds"], c2["wall_seconds_reported"]) == (7, 1)
+    assert (c2["wall_seconds"], c2["wall_attempts"]) == (7, 1)
 
     f2 = got[(w2, "frontier", "holdout", "openai", "gpt")]
     assert (f2["signed_off"], f2["bounced"], f2["attempts_finished"]) == (1, 1, 2)
-    assert (f2["tokens_in"], f2["tokens_out"], f2["tokens_reported"]) == (1003, 102, 2)
-    assert (f2["claim_to_finish_seconds"], f2["claim_to_finish_reported"]) == (15, 2)
+    assert (f2["tokens_in"], f2["tokens_out"], f2["tokens_attempts"]) == (1003, 102, 2)
+    assert (f2["claim_to_finish_seconds"], f2["claim_to_finish_attempts"]) == (15, 2)
 
 
 def test_unreported_tokens_are_omitted_never_sent_as_zero(db, proj):
@@ -112,7 +115,7 @@ def test_unreported_tokens_are_omitted_never_sent_as_zero(db, proj):
     db.commit()
     (row,) = work_summary.attempt_rows(db, proj)
     assert row["attempts_finished"] == 2
-    assert row["tokens_reported"] == 0
+    assert row["tokens_attempts"] == 0
     assert "tokens_in" not in row and "tokens_out" not in row
 
 
@@ -120,8 +123,8 @@ def test_measured_zero_is_sent_as_zero(db, proj):
     _attempt(db, at=W1, cell=CHEAP, tokens=(0, 0), wall=0)
     db.commit()
     (row,) = work_summary.attempt_rows(db, proj)
-    assert (row["tokens_in"], row["tokens_out"], row["tokens_reported"]) == (0, 0, 1)
-    assert (row["wall_seconds"], row["wall_seconds_reported"]) == (0, 1)
+    assert (row["tokens_in"], row["tokens_out"], row["tokens_attempts"]) == (0, 0, 1)
+    assert (row["wall_seconds"], row["wall_attempts"]) == (0, 1)
     assert row["bounced"] == 0
 
 
@@ -133,7 +136,7 @@ def test_half_a_token_report_adds_to_neither_sum(db, proj):
     db.commit()
     (row,) = work_summary.attempt_rows(db, proj)
     assert row["attempts_finished"] == 2
-    assert (row["tokens_in"], row["tokens_out"], row["tokens_reported"]) == (50, 5, 1)
+    assert (row["tokens_in"], row["tokens_out"], row["tokens_attempts"]) == (50, 5, 1)
 
 
 def test_window_bounds_the_rows(db, proj):
@@ -155,5 +158,130 @@ def test_unrecorded_cell_parts_key_as_empty_and_rows_carry_no_ids(db, proj):
         ("", "", "", "")
     assert set(row) == {
         "week", "tier_requested", "tier_source", "vendor", "model", "attempts_finished",
-        "signed_off", "bounced", "blocked", "released", "tokens_reported",
-        "wall_seconds_reported", "claim_to_finish_reported"}
+        "signed_off", "bounced", "blocked", "released", "tokens_attempts",
+        "wall_attempts", "claim_to_finish_attempts"}
+
+
+# --- item rows (GRPH-2363) ---------------------------------------------------------------
+
+ITEM_KEYS = {"week", "items_created", "items_done", "created_to_done_seconds",
+             "created_to_done_count"}
+
+
+def _item(db, *, created, done=None, status="next", project="ws"):
+    global _n
+    _n += 1
+    row = Item(id=f"it-ws-{_n}", project_id=project, number=_n, title=f"secret title {_n}",
+               status="done" if done is not None else status, created_at=created)
+    if done is not None:
+        # The status event stamped "now"; the fixture needs the item done at a known time.
+        row.done_at = done
+    db.add(row)
+    return row
+
+
+def test_item_rows_match_a_fixture_of_items_across_two_weeks(db, proj):
+    _item(db, created=W1, done=W1 + timedelta(hours=2))                 # 7200 s, in W1
+    _item(db, created=W1 + timedelta(hours=1), done=W2)                 # done in W2
+    _item(db, created=W1 + timedelta(days=2))                           # never done
+    _item(db, created=W2, done=W2 + timedelta(seconds=90))              # 90 s, in W2
+    _item(db, created=W2 + timedelta(days=1), status="in_progress")
+    # Another project's items never count here.
+    _item(db, created=W1, done=W1 + timedelta(hours=5), project="other")
+    _item(db, created=W2, project="other")
+    db.commit()
+
+    rows = work_summary.item_rows(db, proj)
+    w1, w2 = week_of(W1), week_of(W2)
+    assert [r["week"] for r in rows] == [w1, w2]
+    first, second = rows
+    assert first == {"week": w1, "items_created": 3, "items_done": 1,
+                     "created_to_done_seconds": 7200, "created_to_done_count": 1}
+    carried = int((W2 - (W1 + timedelta(hours=1))).total_seconds())
+    assert second == {"week": w2, "items_created": 2, "items_done": 2,
+                      "created_to_done_seconds": carried + 90, "created_to_done_count": 2}
+
+
+def test_item_row_is_one_sum_per_week_and_carries_no_item_field(db, proj):
+    for n in range(5):
+        _item(db, created=W1 + timedelta(hours=n), done=W1 + timedelta(hours=n, seconds=10))
+    db.commit()
+    (row,) = work_summary.item_rows(db, proj)
+    assert set(row) == ITEM_KEYS
+    assert (row["items_created"], row["items_done"]) == (5, 5)
+    assert (row["created_to_done_seconds"], row["created_to_done_count"]) == (50, 5)
+    assert all(isinstance(v, int) for k, v in row.items() if k != "week")
+
+
+def test_item_week_with_nothing_done_sends_zero_counts_and_omits_the_sum(db, proj):
+    _item(db, created=W1)
+    db.commit()
+    (row,) = work_summary.item_rows(db, proj)
+    assert row == {"week": week_of(W1), "items_created": 1, "items_done": 0,
+                   "created_to_done_count": 0}
+
+
+def test_item_week_with_nothing_created_sends_created_as_zero(db, proj):
+    _item(db, created=W1, done=W2)
+    db.commit()
+    rows = {r["week"]: r for r in work_summary.item_rows(db, proj)}
+    assert rows[week_of(W2)]["items_created"] == 0
+    assert rows[week_of(W2)]["items_done"] == 1
+    assert rows[week_of(W1)]["items_done"] == 0
+
+
+def test_reopened_item_leaves_the_done_count_on_the_next_read(db, proj):
+    kept = _item(db, created=W1, done=W1 + timedelta(minutes=5))
+    db.commit()
+    (row,) = work_summary.item_rows(db, proj)
+    assert (row["items_done"], row["created_to_done_seconds"]) == (1, 300)
+
+    kept.status = "next"
+    db.commit()
+    (row,) = work_summary.item_rows(db, proj)
+    # Measured and now zero: sent as 0, not left out of the row.
+    assert row == {"week": week_of(W1), "items_created": 1, "items_done": 0,
+                   "created_to_done_count": 0}
+
+
+def test_item_window_bounds_created_and_done_alike(db, proj):
+    _item(db, created=W1, done=W2)
+    _item(db, created=W2 + timedelta(hours=1))
+    db.commit()
+    edge = W2 - timedelta(days=1)
+
+    (late,) = work_summary.item_rows(db, proj, since=edge)
+    # The first item was created before the window: it is done in it, with its whole age.
+    assert late == {"week": week_of(W2), "items_created": 1, "items_done": 1,
+                    "created_to_done_seconds": 7 * 86400, "created_to_done_count": 1}
+
+    (early,) = work_summary.item_rows(db, proj, until=edge)
+    assert early == {"week": week_of(W1), "items_created": 1, "items_done": 0,
+                     "created_to_done_count": 0}
+
+    # `since` is inclusive and `until` exclusive, on both timestamps.
+    assert work_summary.item_rows(db, proj, since=W1, until=W2) == [early]
+
+
+def test_item_done_before_it_was_created_counts_done_and_adds_to_no_sum(db, proj):
+    _item(db, created=W1, done=W1 - timedelta(seconds=30))
+    db.commit()
+    (row,) = work_summary.item_rows(db, proj)
+    assert row == {"week": week_of(W1), "items_created": 1, "items_done": 1,
+                   "created_to_done_count": 0}
+
+    _item(db, created=W1, done=W1 + timedelta(seconds=40))
+    db.commit()
+    (row,) = work_summary.item_rows(db, proj)
+    assert (row["items_done"], row["created_to_done_seconds"],
+            row["created_to_done_count"]) == (2, 40, 1)
+
+
+def test_item_created_already_done_is_a_measured_zero_seconds(db, proj):
+    # An item created with status done has `done_at` stamped at construction and
+    # `created_at` defaulted at flush, a few microseconds later. That is 0 seconds, measured.
+    _item(db, created=W1, done=W1 - timedelta(microseconds=400))
+    db.commit()
+    (row,) = work_summary.item_rows(db, proj)
+    assert (row["items_created"], row["items_done"]) == (1, 1)
+    assert (row["created_to_done_seconds"], row["created_to_done_count"]) == (0, 1)
