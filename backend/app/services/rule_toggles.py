@@ -62,6 +62,13 @@ class LibraryRule:
     #: UNMEASURED with this reason and is never half-enforced.
     unmeasured_reason: str = ""
 
+    @property
+    def risk(self) -> str | None:
+        """The rule's risk mark (GRPH-2367), read from the library's one source of truth —
+        `rules.risk_of` — never from the template; None for an id the library does not mark."""
+        from app.services import rules  # rules imports this module lazily too
+        return rules.risk_of(self.id)
+
 
 #: rule id -> its declaration. The platform default layer.
 LIBRARY: dict[str, LibraryRule] = {}
