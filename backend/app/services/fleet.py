@@ -4234,6 +4234,7 @@ def reopen_on_red(db: Session, item: Item, arrived: list,
     item.bounce_pinned_until = (datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
                                 if author else None)
     item.bounce_reason = reason
+    item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
     item.evidence = items_svc.append_evidence(item.evidence, [{
         "kind": "note", "detail": reason,
         "url": run if str(run).startswith("http") else ""}])
@@ -4329,6 +4330,7 @@ def _apply_ci_green_return(item: Item, passing: dict, *, copy_receipt: bool) -> 
     }])
     item.status = "review"
     item.bounce_reason = ""
+    item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
     item.bounce_pinned_to = None
     item.bounce_pinned_until = None
     item.review_claimed_by = None
@@ -4463,6 +4465,7 @@ def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str
     item.bounce_pinned_until = (datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
                                 if author else None)
     item.bounce_reason = reason
+    item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
     item.evidence = items_svc.append_evidence(item.evidence, [{
         "kind": "note", "detail": reason, "url": run if run.startswith("http") else ""}])
     delegation_svc.on_outcome(db, item, "bounced")
@@ -5169,8 +5172,13 @@ def tier_is_below(declared: str | None, needs: str | None) -> bool:
 
 
 def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
-           lease_seconds: int = DEFAULT_LEASE_SECONDS, needs_tier: str | None = None) -> Item:
+           lease_seconds: int = DEFAULT_LEASE_SECONDS, needs_tier: str | None = None,
+           kind: str | None = None) -> Item:
     """Send an item back to `next`, pinned to its AUTHOR for one lease period (D-f).
+
+    `kind` is the reviewer's recorded reason kind (GRPH-2369): `defect` or `record`, read
+    back through `rules.bounce_risk_class`. Optional; absent is stored as NULL, which the
+    review gate rows leave out rather than guess. Any other value is refused.
 
     The author still has the worktree, the branch and the context; handing half-finished work
     to a cold agent throws away exactly what cluster assignment exists to preserve.
@@ -5200,6 +5208,13 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
         needs_tier = needs_tier.strip()
         if needs_tier not in TIERS:
             raise ValueError(f"needs_tier must be one of {list(TIERS)}")
+    from app.services.rules import BOUNCE_KINDS
+    if kind is not None:
+        # Checked before anything moves: a refused kind leaves the item where it was. A blank
+        # is not a kind the reviewer chose, so it is refused rather than stored as unknown.
+        if not isinstance(kind, str) or kind.strip() not in BOUNCE_KINDS:
+            raise ValueError(f"kind must be one of {list(BOUNCE_KINDS)}")
+        kind = kind.strip()
     release_reservations(db, item_id=item.id)
     author = None if needs_tier else item.built_by
     item.status = "next"
@@ -5219,6 +5234,12 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     # KEPT, not just demanded (GRPH-378). Requiring a reason and dropping it left the author
     # exactly where a reasonless bounce would — the rejection arrives, the fix does not.
     item.bounce_reason = (f"{NEEDS_TIER_PREFIX}{needs_tier}: " if needs_tier else "") + reason.strip()
+    # Rewritten on every bounce, like the reason: a bounce without a kind must not inherit the
+    # last one's class. Every other writer of `bounce_reason` (a red CI return, the behind and
+    # undeclared holds, the green return) sets it to None for the same reason: CI and the
+    # supervisor are not a reviewer, and a kind left over from an earlier review would read
+    # back as their return's class.
+    item.bounce_kind = kind
     from app.services import delegation as delegation_svc
     from app.services import harness as harness_svc
     if not unmerged:
@@ -7760,6 +7781,7 @@ def _send_back_behind(db: Session, item: Item, *, branch: str, reason: str) -> N
     item.review_claimed_at = None
     item.branch = branch or item.branch
     item.bounce_reason = reason
+    item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
 
 
 #: The directive kind `_hold_undeclared` queues on the builder (GRPH-1591).
@@ -7792,6 +7814,7 @@ def _hold_undeclared(db: Session, item: Item, *, branch: str, reason: str) -> No
         item.claimed_at = datetime.now(timezone.utc)
     item.branch = branch or item.branch
     item.bounce_reason = reason
+    item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
     who = item.claimed_by or item.built_by
     agent = db.get(Agent, who) if who else None
     if agent is None:
