@@ -20,7 +20,7 @@ for "unrecorded" that would then show up as a cell in the console's report.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -165,4 +165,58 @@ def item_rows(db: Session, project_id: str, *, since: datetime | None = None,
         if not acc["created_to_done_count"]:
             del row["created_to_done_seconds"]
         out.append(row)
+    return out
+
+
+#: Weeks every push re-sends: the current week and the 8 before it (GRPH-P121).
+RECENT_WEEKS = 9
+#: Weeks the first push for a project may cover.
+FIRST_WEEKS = 52
+
+_ITEM_COUNTS_ZERO = {"items_created": 0, "items_done": 0, "created_to_done_count": 0}
+
+
+def week_start(now: datetime) -> datetime:
+    """Monday 00:00 UTC of the ISO week `now` falls in."""
+    now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    day = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    return day - timedelta(days=day.weekday())
+
+
+def weekly_bodies(db: Session, project_id: str, *, now: datetime, weeks: int) -> list[dict]:
+    """The `POST /api/sync/work-summary` bodies for one project: one per week, oldest first.
+
+    The console takes one week per request and replaces that week's rows whole (its
+    contract, "The weekly work summary"), so each body carries every attempt cell and the
+    item counts of its week. The window is the current week and the `weeks - 1` before it,
+    recomputed now; nothing is carried over from an earlier push.
+
+    Each of the newest `RECENT_WEEKS` weeks is always sent, so a week whose counts fell to
+    nothing still reaches the console: its item counts arrive as measured zeros and its
+    attempt cells, omitted, are cleared. An older week (only a first push reaches back that
+    far) is sent only when it has a row: an empty week there would say nothing new.
+    """
+    start = week_start(now)
+    since = start - timedelta(weeks=weeks - 1)
+    until = start + timedelta(weeks=1)
+    attempts: dict[str, list[dict]] = {}
+    for row in attempt_rows(db, project_id, since=since, until=until):
+        cell = dict(row)
+        attempts.setdefault(cell.pop("week"), []).append(cell)
+    items: dict[str, dict] = {}
+    for row in item_rows(db, project_id, since=since, until=until):
+        counts = dict(row)
+        items[counts.pop("week")] = counts
+
+    out: list[dict] = []
+    for back in range(weeks - 1, -1, -1):
+        week = week_of(start - timedelta(weeks=back))
+        recent = back < RECENT_WEEKS
+        if not recent and week not in attempts and week not in items:
+            continue
+        body: dict = {"record": "work_summary", "week": week}
+        if week in attempts:
+            body["attempts"] = attempts[week]
+        body["item_counts"] = items.get(week) or dict(_ITEM_COUNTS_ZERO)
+        out.append(body)
     return out

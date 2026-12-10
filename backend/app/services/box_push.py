@@ -16,6 +16,9 @@ GRPH-2262: the same push may carry one `publication` record for this deployment 
 destination it served, whether publishing is on, the last commit, the last result). It is
 sent only when the console advertises `box_push_publication`. It never carries the
 credential path or the credential bytes. An older console gets the push without it.
+
+GRPH-P121: the weekly work summary (`push_work_summary`) rides the same sync, right after
+the box push, and only once that push's receipt lists `work_summary`. See its docstring.
 """
 from __future__ import annotations
 
@@ -62,6 +65,14 @@ _box_build_seen = False
 #: linked engineer's own entry `self: true`. Same seen-capabilities state as `box_build`.
 SELF_CAPABILITY = "assignable_self"
 _assignable_self_seen = False
+#: GRPH-P121 / GBC-P25 S7: the receipt capability that lets the box send the weekly work
+#: summary. Same seen-capabilities state as `box_build`.
+WORK_SUMMARY_CAPABILITY = "work_summary"
+_work_summary_seen = False
+#: Projects whose first work summary (up to 52 weeks) the console has taken in full. Every
+#: later push in this process sends the 9-week window. A restart backfills again, which the
+#: console's last-write-wins makes harmless.
+_summary_backfilled: set[str] = set()
 #: Start of the current run of failed project pushes; None while nothing is failing.
 _failing_since: datetime | None = None
 _SHA = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -73,9 +84,12 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 def reset_refusal() -> None:
     """Tests start from a box that has not just been refused."""
     global _refused_key, _box_build_seen, _assignable_self_seen, _failing_since
+    global _work_summary_seen
     _refused_key = None
     _box_build_seen = False
     _assignable_self_seen = False
+    _work_summary_seen = False
+    _summary_backfilled.clear()
     _failing_since = None
 
 
@@ -392,8 +406,9 @@ def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
 
 
 def _read_receipt(resp: object) -> None:
-    """Note whether the receipt's `capabilities` names `box_build` and `assignable_self`."""
-    global _box_build_seen, _assignable_self_seen
+    """Note whether the receipt's `capabilities` names `box_build`, `assignable_self` and
+    `work_summary`."""
+    global _box_build_seen, _assignable_self_seen, _work_summary_seen
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001 — a receipt we cannot read grants nothing
@@ -402,11 +417,74 @@ def _read_receipt(resp: object) -> None:
     listed = isinstance(caps, (list, tuple))
     _box_build_seen = listed and BUILD_CAPABILITY in caps
     _assignable_self_seen = listed and SELF_CAPABILITY in caps
+    _work_summary_seen = listed and WORK_SUMMARY_CAPABILITY in caps
 
 
 def assignable_self_seen() -> bool:
     """Has the latest box-push receipt listed `assignable_self`? Until it has, no `self`."""
     return _assignable_self_seen
+
+
+def work_summary_seen() -> bool:
+    """Has the latest box-push receipt listed `work_summary`? Until it has, no summary."""
+    return _work_summary_seen
+
+
+def push_work_summary(db: Session, *, now: datetime | None = None) -> dict | None:
+    """Send each mapped project's weekly work summary (GRPH-P121). None when nothing is sent
+    because the box switch is off or the console has not advertised `work_summary`.
+
+    It runs in the sync, after the box push whose receipt it reads, and sends one request at
+    a time, each answered before the next is sent: the console takes one week of one project
+    per request (`X-Cloud-Project` names it) and the newest request it receives is always
+    built from the newest rows, so the body carries no timestamp or sequence. A project's
+    first summary covers up to 52 weeks; every later one the current week and the 8 before
+    it. A refusal or an error stops that project for this sync and leaves it to the next,
+    which recomputes its rows rather than resending these. The deployment credential is the
+    only auth the route takes; a box without one sends nothing.
+    """
+    from app.config import settings
+    from app.services import code_sync, link_device, work_summary
+
+    if not settings.work_summary_push:
+        return None
+    if not _work_summary_seen:
+        return None
+    try:
+        base, auth = code_sync._console_auth(db)
+    except code_sync.NotLinked:
+        return {"sent": [], "skipped": "no deployment credential"}
+    now = now or datetime.now(timezone.utc)
+    url = f"{base.rstrip('/')}/api/sync/work-summary"
+    out: dict = {"sent": [], "errors": []}
+    for row in sorted(link_device.mappings(db).values(), key=lambda m: m.local_project_id):
+        if not row.cloud_project_id:
+            continue
+        project_id = row.local_project_id
+        weeks = (work_summary.RECENT_WEEKS if project_id in _summary_backfilled
+                 else work_summary.FIRST_WEEKS)
+        headers = {**auth, "X-Cloud-Project": row.cloud_project_id}
+        sent = 0
+        try:
+            for body in work_summary.weekly_bodies(db, project_id, now=now, weeks=weeks):
+                resp = httpx.post(url, json=body, headers=headers, timeout=_TIMEOUT)
+                if resp.status_code == 422:
+                    try:
+                        detail = resp.json()
+                    except ValueError:
+                        detail = None
+                    logger.warning("console refused the work summary for %s week %s: %s",
+                                   project_id, body["week"], detail)
+                    raise RuntimeError(f"refused week {body['week']}: {detail}")
+                resp.raise_for_status()
+                sent += 1
+        except Exception as e:  # noqa: BLE001 — the next sync recomputes and sends again
+            db.rollback()
+            out["errors"].append({"project_id": project_id, "error": f"{type(e).__name__}: {e}"})
+            continue
+        _summary_backfilled.add(project_id)
+        out["sent"].append({"project_id": project_id, "weeks": sent})
+    return out
 
 
 def publish_enabled(db: Session, project_id: str, flag: str) -> bool:
