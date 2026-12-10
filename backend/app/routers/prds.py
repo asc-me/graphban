@@ -35,6 +35,7 @@ from app.security.deps import get_current_user
 from app.services import events as events_svc
 from app.services import items as items_svc
 from app.services import platform as platform_svc
+from app.services import decompose as decompose_svc
 from app.services import prds as prd_svc
 from app.services import spec_pull as spec_pull_svc
 from app.services import prototypes as proto_svc
@@ -486,11 +487,25 @@ def decompose_prd(prd_id: str, create: bool = False, include_prose: bool = False
     if create:  # proposing tasks is a read; creating them is a write
         authz.require_writable(db, user.id, prd.project_id, "prd")
     try:
-        return prd_svc.decompose(db, prd, create=create, include_prose=include_prose)
+        # GRPH-2377. Answered inside the proxy's timeout, or `pending` with a job to resume.
+        return decompose_svc.run(db, prd, create=create, include_prose=include_prose)
     except prd_svc.DecomposeRequiresApproval as e:
         # 409, like ApprovalNotEarned: the request is well-formed; the PRD is not there yet.
         # 422 would read as a malformed payload.
         raise Refused(409, str(e), rule_id="gate.decompose_requires_approval")
+
+
+@router.get("/{prd_id}/decompose/jobs/{job_id}")
+def decompose_job(prd_id: str, job_id: str, db: Session = Depends(get_db),
+                  user: User = Depends(get_current_user)):
+    """A decompose that answered `pending` (GRPH-2377): its result once done, else a reply
+    whose `status` is `running`, `failed` or `lost`. Read from the job's row, so any worker
+    answers it. Never waits, so polling it cannot itself time out."""
+    prd = _require_readable_prd(db, user, prd_id)
+    job = decompose_svc.get_job(job_id)
+    if job is None or job.prd_id != prd.id:
+        raise HTTPException(404, "decompose job not found (unknown, or its result expired)")
+    return decompose_svc.read_job(job, prd.key)
 
 
 @router.get("/{prd_id}", response_model=PrdOut)
