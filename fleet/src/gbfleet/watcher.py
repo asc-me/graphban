@@ -1138,9 +1138,13 @@ def same_harness(adapter: str, model: str, builder_vendor: str, builder_model: s
     """Whether this watcher's `adapter:model` is the harness that built the item.
 
     Vendors compare through `canonical_vendor`: the watcher says `claude`, a registration
-    records `anthropic`. A model this watcher or the builder did not name cannot be told
-    apart, so it counts as the same; otherwise one name containing the other is the same
-    model (`sonnet` and `claude-sonnet-5-5`).
+    records `anthropic`. When both name a model, one name containing the other is the same
+    model (`sonnet` and `claude-sonnet-5-5`). A model this watcher or the builder did not name
+    is NOT a match (GRPH-2360): an unknown model is not the same model, and counting it as one
+    stranded every hand-built Anthropic item, every cycle. Independence is the server's to
+    enforce (`claim_review` and `sign_off` refuse the builder); this guard only keeps the
+    watcher off the exact harness that built the item. `review_cycle` logs the rows it cannot
+    tell apart (`harness_undecided`), so they are visible rather than silently decided.
     """
     from .adapters import canonical_vendor
 
@@ -1150,8 +1154,27 @@ def same_harness(adapter: str, model: str, builder_vendor: str, builder_model: s
         return False
     mine, theirs = (model or "").strip().lower(), (builder_model or "").strip().lower()
     if not mine or not theirs:
-        return True
+        return False
     return mine in theirs or theirs in mine
+
+
+def harness_undecided(adapter: str, model: str, builder_vendor: str, builder_model: str) -> str:
+    """Why `same_harness` could not compare models for a same-vendor row, or "" when it could.
+
+    The row is still started: the server refuses a builder its own review, so starting is
+    safe, and this names the gap in the cycle's log instead of skipping on a guess."""
+    from .adapters import canonical_vendor
+
+    if not builder_vendor or not adapter:
+        return ""
+    if canonical_vendor(adapter).lower() != canonical_vendor(builder_vendor).lower():
+        return ""
+    missing = [who for who, m in (("this watcher", model), ("the builder", builder_model))
+               if not (m or "").strip()]
+    if not missing:
+        return ""
+    return (f"same vendor ({builder_vendor}) but {' and '.join(missing)} named no model, so "
+            "the harness cannot be told apart; starting it (the server refuses the builder)")
 
 
 def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: Path,
@@ -1205,6 +1228,9 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
                 f"({adapter}:{model or '-'})")
             unsafe.append((row, "built by this watcher's own adapter and model"))
         else:
+            if (why := harness_undecided(adapter, model, row.get("builder_vendor") or "",
+                                         row.get("builder_model") or "")):
+                log(f"watcher: {iid} model unknown: {why}")
             candidates.append(row)
             continue
         skipped += 1
