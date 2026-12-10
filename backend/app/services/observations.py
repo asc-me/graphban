@@ -280,26 +280,44 @@ def on_bounce(db: Session, item: Item) -> None:
     _safe(db, "bounce", go)
 
 
+def work_mark(item: Item) -> dict:
+    """The item's work as it stands on the record: its head commit and how many receipts it
+    carries (GRPH-2370). A gate stores this at a refusal and at the pass after it; the work
+    summary's gate rows compare the two to tell a catch (the work changed before it passed)
+    from friction (the same work passed unchanged). Evidence only grows, so its count is
+    enough to say whether it changed. Ids and counts only, never text."""
+    return {"commit": str(getattr(item, "head_commit", "") or "").strip().lower(),
+            "evidence": len(getattr(item, "evidence", None) or [])}
+
+
 def on_refusal(db: Session, event: Event) -> None:
-    """A typed refusal (PRD-61 §6) that names its rule. Unmapped refusals have no rule to imply."""
+    """A typed refusal (PRD-61 §6) that names its rule. Unmapped refusals have no rule to imply.
+
+    A refusal on an item stores the item's `work_mark` as it stood when refused: a refused call
+    writes nothing, so that is the work the rule turned away (GRPH-2370)."""
     meta = event.meta or {}
     rule_id = meta.get("rule_id")
     if event.action != "refusal" or not rule_id or not event.project_id:
         return
     item = db.get(Item, event.target_id) if event.target_type == "item" and event.target_id else None
+    ref = {"where": meta.get("where"), "status": meta.get("status"), "event_id": event.id}
+    if item is not None:
+        ref["work"] = work_mark(item)
     _safe(db, "refusal", lambda: _add(
         db, item, kind="refusal", key=f"refusal:event:{event.id}", origin="live",
         stage=_refusal_stage(rule_id), rule_id=rule_id, project_id=event.project_id,
-        ref={"where": meta.get("where"), "status": meta.get("status"), "event_id": event.id},
-        occurred_at=event.ts))
+        ref=ref, occurred_at=event.ts))
 
 
-def on_rules_passed(db: Session, item: Item, rule_ids) -> None:
+def on_rules_passed(db: Session, item: Item, rule_ids, work: dict | None = None) -> None:
     """The item got past a gate these library rules guard (a sign-off, a move to review): any
-    hold they had on it ends now and is recorded as held time per rule (GRPH-1283)."""
+    hold they had on it ends now and is recorded as held time per rule (GRPH-1283).
+
+    `work` is the item's `work_mark` as the pass found it, stored on each closed hold so the
+    gate rows can judge the refusals before it (GRPH-2370); None records no mark."""
     from app.services import rule_measure
 
-    _safe(db, "rule hold", lambda: rule_measure.close_holds(db, item, rule_ids))
+    _safe(db, "rule hold", lambda: rule_measure.close_holds(db, item, rule_ids, work=work))
 
 
 def on_rule_switched_off(db: Session, rule_id: str, project_ids: list[str], actor_id: str) -> None:

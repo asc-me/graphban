@@ -350,3 +350,302 @@ def test_fixes_refixed_counts_the_original_within_30_days_of_done(db, proj):
     d = _wsitem(db, 18, created=W1 + timedelta(days=3))
     links.create_link(db, a=d, b=target, type_="fixes", project_id="ws")
     assert links.fixes_refixed(db, done) == {a, sib}
+
+
+# ---- GRPH-2370: v2 gate rows -----------------------------------------------------------------
+#
+# A refusal is a catch when the item's commit or evidence changed before its NEXT pass, and
+# friction when the next pass came on the same work. One with no pass yet is in `refusals`
+# only. Rule refusals are `refusal` observations; a rule's pass is the closed hold
+# (`rule_held`) carrying a work mark. Review refusals are `bounce` events with a recorded
+# kind; the review pass is the item's next `sign_off` event.
+
+SAB = "review.sabotage_required"   # a library rule marked high
+ENGINE = "build.engine_evidence"   # a library rule marked high
+_g = 0
+
+
+def _gitem(db, n=None):
+    global _g
+    _g += 1
+    db.add(Item(id=f"ws-g-{_g}", project_id="ws", number=2000 + _g, title="t", status="review"))
+    db.commit()
+    return f"ws-g-{_g}"
+
+
+def _mark(commit="a" * 40, evidence=1):
+    return {"commit": commit, "evidence": evidence}
+
+
+def _refusal(db, item, at, *, rule=SAB, work=None):
+    from app.models import Observation
+    global _g
+    _g += 1
+    ref = {"event_id": _g}
+    if work is not None:
+        ref["work"] = work
+    db.add(Observation(project_id="ws", item_id=item, kind="refusal", stage="review",
+                       rule_id=rule, dedupe_key=f"refusal:t:{_g}", ref=ref, occurred_at=at))
+    db.commit()
+
+
+def _held(db, item, at, *, rule=SAB, work=None):
+    from app.models import Observation
+    global _g
+    _g += 1
+    ref = {"seconds": 1}
+    if work is not None:
+        ref["work"] = work
+    db.add(Observation(project_id="ws", item_id=item, kind="rule_held", stage="review",
+                       rule_id=rule, dedupe_key=f"held:t:{_g}", ref=ref, occurred_at=at))
+    db.commit()
+
+
+def _event(db, action, item, at, **meta):
+    from app.models import Event
+    db.add(Event(ts=at, actor_type="apikey", surface="mcp", action=action, target_type="",
+                 target_id=item, project_id="ws", meta=meta or None))
+    db.commit()
+
+
+def _gates(db, **kw):
+    return {(r["week"], r["source"], r["rule_id"], r["level"], r["risk_class"]): r
+            for r in work_summary.gate_rows(db, "ws", **kw)}
+
+
+def _counts(row):
+    return (row["refusals"], row["refusals_then_changed"], row["refusals_then_unchanged"])
+
+
+def test_a_refusal_then_a_changed_commit_is_one_catch(db, proj):
+    """Sabotage: make `_judge` compare nothing (always `unchanged`) and this fails."""
+    it = _gitem(db)
+    _refusal(db, it, W1, work=_mark("a" * 40, 1))
+    _held(db, it, W1 + timedelta(hours=2), work=_mark("b" * 40, 1))
+    row = _gates(db)[(week_of(W1), "rule", SAB, "enforce", "high")]
+    assert _counts(row) == (1, 1, 0)
+
+
+def test_a_refusal_then_new_evidence_on_the_same_commit_is_a_catch(db, proj):
+    it = _gitem(db)
+    _refusal(db, it, W1, work=_mark(evidence=1))
+    _held(db, it, W1 + timedelta(hours=2), work=_mark(evidence=2))
+    assert _counts(_gates(db)[(week_of(W1), "rule", SAB, "enforce", "high")]) == (1, 1, 0)
+
+
+def test_a_refusal_then_an_unchanged_pass_is_one_friction(db, proj):
+    """Sabotage: make `_judge` always return `changed` and this fails."""
+    it = _gitem(db)
+    _refusal(db, it, W1, work=_mark())
+    _held(db, it, W1 + timedelta(hours=2), work=_mark())
+    assert _counts(_gates(db)[(week_of(W1), "rule", SAB, "enforce", "high")]) == (1, 0, 1)
+
+
+def test_a_refusal_with_no_pass_yet_counts_in_refusals_only(db, proj):
+    """Sabotage: count an unresolved refusal as friction and this fails."""
+    it = _gitem(db)
+    _refusal(db, it, W1, work=_mark())
+    row = _gates(db)[(week_of(W1), "rule", SAB, "enforce", "high")]
+    assert _counts(row) == (1, 0, 0)
+    assert "would_refuse" not in row and "passes" not in row
+
+
+def test_each_refusal_is_judged_against_the_next_pass_only(db, proj):
+    """Two refusals before one pass are each judged against that pass; a later pass on
+    changed work does not turn them into catches, and the refusal after the first pass is
+    judged against the second."""
+    it = _gitem(db)
+    _refusal(db, it, W1, work=_mark(evidence=1))
+    _refusal(db, it, W1 + timedelta(hours=1), work=_mark(evidence=1))
+    _held(db, it, W1 + timedelta(hours=2), work=_mark(evidence=1))      # friction for both
+    _refusal(db, it, W1 + timedelta(hours=3), work=_mark(evidence=1))
+    _held(db, it, W1 + timedelta(hours=4), work=_mark(evidence=3))      # a catch
+    assert _counts(_gates(db)[(week_of(W1), "rule", SAB, "enforce", "high")]) == (3, 1, 2)
+
+
+def test_an_override_or_an_unmarked_refusal_resolves_nothing(db, proj):
+    """A hold closed by a person's override carries no mark: not a pass. A refusal recorded
+    before marks were kept cannot be judged. Both stay in `refusals` and in neither split."""
+    overridden, old = _gitem(db), _gitem(db)
+    _refusal(db, overridden, W1, work=_mark())
+    _held(db, overridden, W1 + timedelta(hours=1))                     # override: no mark
+    _refusal(db, old, W1)                                              # no mark
+    _held(db, old, W1 + timedelta(hours=1), work=_mark())
+    assert _counts(_gates(db)[(week_of(W1), "rule", SAB, "enforce", "high")]) == (2, 0, 0)
+
+
+def test_two_rules_on_one_item_each_count_in_their_own_row(db, proj):
+    it = _gitem(db)
+    _refusal(db, it, W1, rule=SAB, work=_mark())
+    _refusal(db, it, W1, rule=ENGINE, work=_mark())
+    _held(db, it, W1 + timedelta(hours=1), rule=SAB, work=_mark())
+    _held(db, it, W1 + timedelta(hours=1), rule=ENGINE, work=_mark(evidence=2))
+    rows = _gates(db)
+    assert _counts(rows[(week_of(W1), "rule", SAB, "enforce", "high")]) == (1, 0, 1)
+    assert _counts(rows[(week_of(W1), "rule", ENGINE, "enforce", "high")]) == (1, 1, 0)
+
+
+def test_an_unmarked_rule_is_in_no_row(db, proj):
+    it = _gitem(db)
+    _refusal(db, it, W1, rule="no.such_rule", work=_mark())
+    assert work_summary.gate_rows(db, "ws") == []
+
+
+def test_a_refusal_counts_in_its_own_week_and_resolves_across_weeks(db, proj):
+    it = _gitem(db)
+    _refusal(db, it, W1, work=_mark())
+    _held(db, it, W2, work=_mark("c" * 40))
+    rows = _gates(db)
+    assert set(rows) == {(week_of(W1), "rule", SAB, "enforce", "high")}
+    assert _counts(rows[(week_of(W1), "rule", SAB, "enforce", "high")]) == (1, 1, 0)
+    # The push window bounds the refusals, not the pass that resolves them.
+    assert work_summary.gate_rows(db, "ws", since=W2 - timedelta(days=1)) == []
+    only = _gates(db, since=W1 - timedelta(days=1), until=W1 + timedelta(days=1))
+    assert _counts(only[(week_of(W1), "rule", SAB, "enforce", "high")]) == (1, 1, 0)
+
+
+def test_review_bounces_count_by_kind_and_a_kindless_bounce_is_in_no_row(db, proj):
+    caught, friction, open_, kindless = _gitem(db), _gitem(db), _gitem(db), _gitem(db)
+    _event(db, "bounce", caught, W1, bounce_kind="defect", work=_mark("a" * 40, 2))
+    _event(db, "sign_off", caught, W1 + timedelta(hours=5), work=_mark("b" * 40, 4))
+    _event(db, "bounce", friction, W1, bounce_kind="record", work=_mark("a" * 40, 2))
+    _event(db, "sign_off", friction, W1 + timedelta(hours=5), work=_mark("a" * 40, 2))
+    _event(db, "bounce", open_, W1, bounce_kind="defect", work=_mark())
+    _event(db, "bounce", kindless, W1, work=_mark())
+    rows = _gates(db)
+    assert set(rows) == {(week_of(W1), "review", "", "enforce", "high"),
+                         (week_of(W1), "review", "", "enforce", "standard")}
+    assert _counts(rows[(week_of(W1), "review", "", "enforce", "high")]) == (2, 1, 0)
+    assert _counts(rows[(week_of(W1), "review", "", "enforce", "standard")]) == (1, 0, 1)
+
+
+def test_a_sign_off_before_the_bounce_is_not_its_pass(db, proj):
+    it = _gitem(db)
+    _event(db, "sign_off", it, W1 - timedelta(hours=1), work=_mark())
+    _event(db, "bounce", it, W1, bounce_kind="defect", work=_mark())
+    assert _counts(_gates(db)[(week_of(W1), "review", "", "enforce", "high")]) == (1, 0, 0)
+
+
+def test_observe_rows_carry_would_refuse_and_enforce_rows_carry_refusals(db, proj):
+    """A rule switched observe, enforce, observe in one week: one `observe` row and one
+    `enforce` row, each event in exactly one. Sabotage: add `would_refuse` events into the
+    enforce bucket and this fails."""
+    from app.models import RuleObservation
+
+    it = _gitem(db)
+    db.add(RuleObservation(project_id="ws", rule_id=SAB, outcome="would_refuse", item_id=it,
+                           at=W1))
+    _refusal(db, it, W1 + timedelta(days=1), work=_mark())
+    db.add(RuleObservation(project_id="ws", rule_id=SAB, outcome="would_refuse", item_id=it,
+                           at=W1 + timedelta(days=2)))
+    db.add(RuleObservation(project_id="ws", rule_id=SAB, outcome="would_hold", item_id=it,
+                           at=W1 + timedelta(days=2)))
+    db.commit()
+    rows = _gates(db)
+    observe = rows[(week_of(W1), "rule", SAB, "observe", "high")]
+    enforce = rows[(week_of(W1), "rule", SAB, "enforce", "high")]
+    assert observe == {"week": week_of(W1), "source": "rule", "rule_id": SAB,
+                       "level": "observe", "risk_class": "high", "would_refuse": 2}
+    assert _counts(enforce) == (1, 0, 0) and "would_refuse" not in enforce
+
+
+def test_gate_rows_carry_no_item_ids_or_text(db, proj):
+    it = _gitem(db)
+    _refusal(db, it, W1, work=_mark())
+    _event(db, "bounce", it, W1, bounce_kind="defect", work=_mark(), reason="secret words")
+    allowed = set(work_summary.GATE_KEY) | {"refusals", "refusals_then_changed",
+                                            "refusals_then_unchanged", "would_refuse"}
+    for row in work_summary.gate_rows(db, "ws"):
+        assert set(row) <= allowed, row
+        assert it not in {str(v) for v in row.values()}
+
+
+# ---- GRPH-2370 end to end: the marks the gates write ----------------------------------------
+
+from tests.test_fleet_adversarial_gate import (  # noqa: E402  (helpers)
+    SABOTAGE, _ok, _ready_for_review, _rpc)
+
+
+@pytest.fixture()
+def gate_proj(client, auth):
+    return client.post("/api/projects", json={"name": "Gate rows"}, headers=auth).json()["id"]
+
+
+@pytest.fixture()
+def gkey(client, auth, gate_proj):
+    return client.post("/api/api-keys", json={"name": "gate", "project_id": gate_proj},
+                       headers=auth).json()["plaintext"]
+
+
+@pytest.fixture()
+def sabotage_rule_on(monkeypatch):
+    from app.services import rule_toggles as T
+    from app.services import rules as R
+
+    monkeypatch.setattr(T, "LIBRARY", {})
+    T.register(T.LibraryRule(
+        id=SAB, stage="review", title="Sabotage required", summary="s", enforcement="enforced",
+        enforcer=R.Enforcer("graphban_source", "app/services/fleet.py"),
+        default_on=True, default_params={"min_tests_failed": 1}))
+
+
+def _live_gates(db, project_id):
+    db.expire_all()
+    return {(r["source"], r["rule_id"], r["level"], r["risk_class"]): r
+            for r in work_summary.gate_rows(db, project_id)}
+
+
+def test_a_rule_refusal_then_the_sabotage_it_asked_for_is_a_catch(client, gkey, gate_proj,
+                                                                  sabotage_rule_on):
+    """The live path: the rule refuses a sign-off, the reviewer brings the sabotage it asked
+    for and the sign-off lands. The receipt the rule read is a change to what it refused.
+    Sabotage: drop `work=` from `on_rules_passed` in `fleet.sign_off` and this fails."""
+    from app.db import SessionLocal
+
+    item, reviewer = _ready_for_review(client, gkey, effort=0)
+    err = _rpc(client, gkey, "sign_off", {"id": item, "agent_id": reviewer["agent_id"]})
+    assert SAB in err["structuredContent"]["error"]["message"]
+    _ok(client, gkey, "sign_off",
+        {"id": item, "agent_id": reviewer["agent_id"], "evidence": [SABOTAGE]})
+    with SessionLocal() as db:
+        row = _live_gates(db, gate_proj)[("rule", SAB, "enforce", "high")]
+    assert _counts(row) == (1, 1, 0)
+
+
+def _builder_resubmits(client, key, item, evidence=None):
+    worker = _ok(client, key, "register_agent",
+                 {"branch": "gb/test", "label": "w2", "capabilities": {"instance": "w2"}})
+    from app.db import SessionLocal
+    with SessionLocal() as db:
+        row = db.get(Item, item)
+        row.bounce_pinned_to = None
+        row.bounce_pinned_until = None
+        db.commit()
+    _ok(client, key, "claim_next", {"agent_id": worker["agent_id"]})
+    args = {"id": item, "status": "review", "agent_id": worker["agent_id"]}
+    if evidence:
+        args["evidence"] = evidence
+    _ok(client, key, "update_item", args)
+
+
+def test_a_review_bounce_then_unchanged_work_is_friction_and_changed_work_a_catch(
+        client, gkey, gate_proj):
+    """The live path through the MCP `bounce` and `sign_off`: the bounce stores the work it
+    turned away, the sign-off the work the reviewer found before adding receipts of its own.
+    Sabotage: drop the `work` meta from `_audit_tool` and both stay unresolved."""
+    from app.db import SessionLocal
+
+    same, changed = (_ready_for_review(client, gkey, effort=0) for _ in range(2))
+    for item, reviewer, kind in ((*same, "record"), (*changed, "defect")):
+        _ok(client, gkey, "bounce", {"id": item, "agent_id": reviewer["agent_id"],
+                                    "reason": "not yet", "kind": kind})
+    _builder_resubmits(client, gkey, same[0])
+    _builder_resubmits(client, gkey, changed[0], evidence=[
+        {"kind": "test", "detail": "fixed and rerun", "passed": 3, "failed": 0}])
+    for item, reviewer in (same, changed):
+        _ok(client, gkey, "sign_off", {"id": item, "agent_id": reviewer["agent_id"],
+                                      "evidence": [{"kind": "note", "detail": "read it"}]})
+    with SessionLocal() as db:
+        rows = _live_gates(db, gate_proj)
+    assert _counts(rows[("review", "", "enforce", "standard")]) == (1, 0, 1)
+    assert _counts(rows[("review", "", "enforce", "high")]) == (1, 1, 0)

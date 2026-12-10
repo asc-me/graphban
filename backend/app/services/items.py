@@ -2930,12 +2930,16 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
     if reopened:
         observations_svc.on_reopen(db, item)
     if item.status == "review" and prev_status != "review":
-        observations_svc.on_rules_passed(db, item, (ENGINE_EVIDENCE_RULE,))
+        # GRPH-2370: the mark is the work as handed to review, receipts of this call included:
+        # the builder's own evidence is part of the work the rule passed.
+        observations_svc.on_rules_passed(db, item, (ENGINE_EVIDENCE_RULE,),
+                                         work=observations_svc.work_mark(item))
     for sib in returned_on_green:
         # This item is covered by the transition above. A sibling mutated in the same
         # session never entered `update_item`, so its hold closes here.
         if sib.id != item.id and sib.status == "review":
-            observations_svc.on_rules_passed(db, sib, (ENGINE_EVIDENCE_RULE,))
+            observations_svc.on_rules_passed(db, sib, (ENGINE_EVIDENCE_RULE,),
+                                             work=observations_svc.work_mark(sib))
     if fields.get("evidence"):
         observations_svc.on_evidence(db, item)
     if bounced_on_red_hold:
