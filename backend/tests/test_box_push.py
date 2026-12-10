@@ -1276,9 +1276,11 @@ def test_a_fixes_link_added_20_days_after_sign_off_moves_the_sign_off_week_on_th
     20 days after an item's sign-off raises the SIGN-OFF week's `fixes_after_signoff` on the
     next push and no other week's; `unlink_items` lowers it again and the push sends the
     measured 0. The fix stays in `fixes_created` / `fixes_done` of the weeks it was created
-    and done, linked or not. Each of those pushes is the 9-week window, nothing older.
+    and done, linked or not. Each of those pushes is the 9-week window, nothing older. A link
+    removed and added again, even by two calls, counts once.
     Sabotage: stop `gate_rows` reading `links.fixes_after_signoff`, count the fix in the week
-    it was filed, or send the count only when it is above 0, and this fails."""
+    it was filed, send the count only when it is above 0, or count every link row in
+    `links.fixes_against`, and this fails."""
     posts, key = _late_link_box(client, auth, monkeypatch)
     signed_week, filed_week, now_week = (
         week_of(NOW - timedelta(days=20)), week_of(NOW - timedelta(days=6)), week_of(NOW))
@@ -1323,5 +1325,16 @@ def test_a_fixes_link_added_20_days_after_sign_off_moves_the_sign_off_week_on_th
     assert "fixes_after_signoff" in gate(unlinked, signed_week)[
         ("rule", _SIGNED_RULE, "enforce")]
     assert fixes_elsewhere(unlinked) == {} and line(unlinked) == fix_weeks
+
+    # Removed and added again, and then set a second time by another call: two link rows
+    # for one pair are one fix, so the next push counts it once.
+    link_ids = {_tool(client, key, "link_items", {
+        "a": "it-late-fix", "b": "it-late-signed", "type": "fixes"})["id"] for _ in range(2)}
+    assert len(link_ids) == 2
+    relinked = _pushed(posts)
+    assert gate(relinked, signed_week)[("rule", _SIGNED_RULE, "enforce")] == {
+        **row, "fixes_after_signoff": 1}
+    assert fixes_elsewhere(relinked) == {} and line(relinked) == fix_weeks
     assert all(_SECRET not in str(b) and "it-late" not in str(b)
-               for b in (*before.values(), *linked.values(), *unlinked.values()))
+               for b in (*before.values(), *linked.values(), *unlinked.values(),
+                         *relinked.values()))
