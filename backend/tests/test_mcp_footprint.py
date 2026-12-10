@@ -266,7 +266,9 @@ CEILING = 19160
 # stays. One-line description, one property, a two-field outputSchema. Headroom 12.
 # 19148 -> 19149 (GRPH-2337, P118): `delegate.tier` names `s`; the fleet tier carries the
 # same +1 (TIER_TOKENS["fleet"] 2023 -> 2024). CEILING does not move. Headroom 11.
-MEASURED_TOKENS = 19149  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# 19149 -> 19153 (GRPH-2372, P121): `link_items.type` names `fixes`. CEILING does not move.
+# Headroom 7.
+MEASURED_TOKENS = 19153  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming

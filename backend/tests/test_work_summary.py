@@ -285,3 +285,56 @@ def test_item_created_already_done_is_a_measured_zero_seconds(db, proj):
     (row,) = work_summary.item_rows(db, proj)
     assert (row["items_created"], row["items_done"]) == (1, 1)
     assert (row["created_to_done_seconds"], row["created_to_done_count"]) == (0, 1)
+
+
+# ---- GRPH-2372: the `fixes` link behind fixes_after_signoff and fixes_refixed ----------------
+
+def _wsitem(db, n, *, created, kind="fix"):
+    from app.models import Item
+    db.add(Item(id=f"ws-fx-{n}", project_id="ws", number=1000 + n, title="t", kind=kind,
+                status="next", created_at=created))
+    db.commit()
+    return f"ws-fx-{n}"
+
+
+def test_fixes_after_signoff_counts_day_30_not_day_31_and_unlinked_never(db, proj):
+    from app.services import links
+
+    signed = _wsitem(db, 1, created=W1 - timedelta(days=3), kind="feature")
+    in_window = _wsitem(db, 2, created=W1 + timedelta(days=30))
+    day31 = _wsitem(db, 3, created=W1 + timedelta(days=31))
+    _wsitem(db, 4, created=W1 + timedelta(days=1))  # filed with no link: counts in neither
+    for f in (in_window, day31):
+        links.create_link(db, a=f, b=signed, type_="fixes", project_id="ws")
+
+    assert links.fixes_after_signoff(db, {signed: W1}) == {signed: 1}
+
+
+def test_fixes_refixed_counts_the_original_within_30_days_of_done(db, proj):
+    from app.services import links
+
+    target = _wsitem(db, 10, created=W1 - timedelta(days=10), kind="feature")
+    a = _wsitem(db, 11, created=W1 - timedelta(days=2))     # done at W1
+    b = _wsitem(db, 12, created=W1 + timedelta(days=5))     # fixes A within 30 days
+    c = _wsitem(db, 13, created=W1 + timedelta(days=50))    # fixes B, 45 days after B done
+    lone = _wsitem(db, 14, created=W1 - timedelta(days=1))  # done, never refixed
+    late = _wsitem(db, 15, created=W1 + timedelta(days=40))  # same target as `lone`, too late
+    sib = _wsitem(db, 16, created=W1 - timedelta(days=1))   # done, a later fix hits its target
+    links.create_link(db, a=a, b=target, type_="fixes", project_id="ws")
+    links.create_link(db, a=b, b=a, type_="fixes", project_id="ws")
+    links.create_link(db, a=c, b=b, type_="fixes", project_id="ws")
+    other = _wsitem(db, 17, created=W1 - timedelta(days=9), kind="feature")
+    links.create_link(db, a=lone, b=other, type_="fixes", project_id="ws")
+    links.create_link(db, a=late, b=other, type_="fixes", project_id="ws")
+    links.create_link(db, a=sib, b=target, type_="fixes", project_id="ws")
+
+    done = {a: W1, b: W1 + timedelta(days=5), lone: W1, sib: W1 - timedelta(days=1)}
+    # A: refixed by B. B: C came 45 days after B was done. lone: the only later fix of its
+    # target is day 40. sib: A was filed before sib was done, but B? B fixes A, not `target`,
+    # and no later fix of `target` exists after sib was done -> not refixed.
+    assert links.fixes_refixed(db, done) == {a}
+
+    # A later fix of the SAME target within 30 days of the original being done counts.
+    d = _wsitem(db, 18, created=W1 + timedelta(days=3))
+    links.create_link(db, a=d, b=target, type_="fixes", project_id="ws")
+    assert links.fixes_refixed(db, done) == {a, sib}
