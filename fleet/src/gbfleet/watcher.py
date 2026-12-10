@@ -6,7 +6,10 @@ its loop: it starts `gbfleet until --prd X` as a child process, the same command
 would type, under the watcher's own project credential.
 
 The one thing kept on the box is a pidfile per started drain. That is not memory of events —
-it answers "is a drain for this PRD running right now", which the server cannot see.
+it answers "is a drain for this PRD running right now", which the server cannot see. Under
+`--on review-ready --merge` a reviewer also leaves a merge record (`review-<item>.merge`): which
+items this watcher's reviewers took, so a restarted watcher still finishes their merge
+(GRPH-2376). The server cannot answer that either without walking every `done` item.
 
 **The watcher outlives its drains** (`watch`). An installed service is a systemd unit with the
 default `KillMode=control-group` (or a launchd job): when the watcher's main process exits, the
@@ -1427,6 +1430,80 @@ def spawn_reviewer(args_: list[str], directory: Path, item: str, code: str) -> s
     return proc
 
 
+def _merge_record(directory: Path, item: str) -> Path:
+    return directory / f"review-{item}.merge"
+
+
+def record_merge(directory: Path, item: str) -> None:
+    """Note on disk that this watcher's reviewer took `item` under `--merge` (GRPH-2376)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    _merge_record(directory, item).write_text(f"{time.time()}\n")
+
+
+def recorded_merges(directory: Path) -> list[str]:
+    """Items a reviewer of this watcher (this process or an earlier one) took under `--merge`
+    whose merge the merger has not finished with."""
+    try:
+        paths = sorted(directory.glob("review-*.merge"))
+    except OSError:
+        return []
+    return [p.stem[len("review-"):] for p in paths]
+
+
+def clear_merge(directory: Path, item: str) -> None:
+    try:
+        _merge_record(directory, item).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def merge_hooks(merger, wave, *, directory: Path, log: Callable[[str], None] = print,
+                agent_id: Callable[[], str] = lambda: "") -> dict:
+    """The `merge_note` / `merge_tick` pair `watch_reviews` takes under `--merge` (GRPH-2359).
+
+    `agent_id` is the watcher's own registered agent (its `Minter`): a bounce for a moved head
+    or a conflict is refused to an unidentified caller, and the merger asks for it only when an
+    item has reached it, by which time the watcher has minted and so registered. What the
+    merger could not do — a refused bounce or block, a receipt it could not write — lands in
+    `wave.failures`, which no drain report reads here, so each new line is logged. A merger
+    that disabled itself (a tool its client does not hold) is said once and stops holding the
+    loop open: nothing it watches can change.
+
+    GRPH-2376: `watch_reviews` records on disk each item a reviewer is started for and hands
+    every record over, so `directory` is where an item the merger has finished with — merged,
+    bounced, blocked, skipped — has its record cleared. Without that clear a dropped item would
+    be handed back each cycle and held open for ever.
+    """
+    reported = {"failures": 0, "disabled": False}
+    noted: set[str] = set()
+
+    def note(item: str) -> None:
+        noted.add(item)
+        merger.watching.setdefault(item, "")
+
+    def tick() -> bool:
+        if not merger.agent_id:
+            try:
+                merger.agent_id = agent_id() or ""
+            except Exception as exc:  # noqa: BLE001 - a bounce then reports its own refusal
+                log(f"watcher: merge has no agent to bounce as: {exc}")
+        merger.tick(wave)
+        for line in wave.failures[reported["failures"]:]:
+            log(f"watcher: merge {line}")
+        reported["failures"] = len(wave.failures)
+        for item in sorted(noted - set(merger.watching)):
+            clear_merge(directory, item)
+            noted.discard(item)
+        if merger.disabled_because:
+            if not reported["disabled"]:
+                reported["disabled"] = True
+                log(f"watcher: merge stopped: {merger.disabled_because}")
+            return False
+        return bool(merger.watching)
+
+    return {"merge_note": note, "merge_tick": tick}
+
+
 def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory: Path,
                   mint: Callable[[dict], str],
                   start: Callable[[str, str], subprocess.Popen], every: int,
@@ -1435,13 +1512,32 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
                   sleep: Callable[[float], None] | None = None,
                   gate: Callable[[], str] = lambda: "",
                   paused: Callable[[], bool] = lambda: False,
-                  announce: Callable[[str, str], None] = lambda kind, subject: None) -> None:
-    """As `watch`: stay alive while a reviewer this process started runs."""
+                  announce: Callable[[str, str], None] = lambda kind, subject: None,
+                  merge_note: Callable[[str], None] | None = None,
+                  merge_tick: Callable[[], bool] = lambda: False) -> None:
+    """As `watch`: stay alive while a reviewer this process started runs.
+
+    GRPH-2359. With `--merge` the caller passes `merge_note` (hand an item to the merger) and
+    `merge_tick` (ask the merger once; True while a merge is still waiting). An item is handed
+    over when its reviewer child EXITS, because the merger only takes an item that is `done`
+    with a sign-off naming a commit; a bounced item is dropped by the merger itself. Without
+    them nothing is merged and the loop is what it was.
+
+    GRPH-2376. The hand-over is durable: a reviewer started under `--merge` leaves a record in
+    `directory` (`record_merge`), and every cycle hands the merger each recorded item whose
+    reviewer is no longer running — this process's child or one an earlier watcher process
+    started. So a watcher restarted while a merge waits on CI, or replaced while its reviewer
+    still runs, finishes the merge; the loop stays up while such a reviewer runs. An item no
+    reviewer of this watcher took has no record and is never handed over.
+    """
     sleep = sleep or time.sleep
     children: list[tuple[str, float, subprocess.Popen]] = []
 
     def begin(item: str, code: str) -> None:
-        children.append((item, time.monotonic(), start(item, code)))
+        proc = start(item, code)
+        children.append((item, time.monotonic(), proc))
+        if merge_note is not None:
+            record_merge(directory, item)
         announce("started", item)
 
     while True:
@@ -1456,7 +1552,21 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
             else:
                 note_exit(directory, item, code, time.monotonic() - began, log)
                 announce("idle" if code == 0 else "stuck", item)
+                if merge_note is not None:
+                    merge_note(item)
         children = running
-        if not children:
+        orphans = False
+        if merge_note is not None:
+            mine = {item for item, _began, _child in children}
+            for item in recorded_merges(directory):
+                if item in mine:
+                    continue
+                if drain_running(directory, f"review-{item}"):
+                    # An earlier watcher's reviewer, still running: hand it over once it exits.
+                    orphans = True
+                else:
+                    merge_note(item)
+        waiting = merge_tick() if merge_note is not None else False
+        if not children and not waiting and not orphans:
             return
         sleep(every)

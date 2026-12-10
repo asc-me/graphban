@@ -1169,11 +1169,45 @@ def _watch(args, api_key: str) -> int:
     return 0
 
 
+#: What `until --on review-ready --merge` holds for its merger (GRPH-2359): `up --merge`'s set
+#: plus `bounce`. A watcher's merges are of items no drain owns, so a moved head or a conflict
+#: must go back to its author from here — without `bounce` the merger's refusal left the item
+#: `done` with its PR open and the watcher waiting on it for ever.
+REVIEW_MERGE_TOOLS: frozenset[str] = SPAWN_READS | MERGE_TOOLS | frozenset({"bounce"})
+
+
+def _review_merge_hooks(args, api_key: str, mint, directory, log=print) -> tuple[dict, Graphban]:
+    """The merger `--on review-ready --merge` drives, as hooks for `watch_reviews`.
+
+    Built as `up --merge` builds its own: a `base` resolved like a wave's, so a merge is
+    recorded only once its commit is on the default branch (GRPH-1348). `discover=False`:
+    only items this watcher's own reviewers finished are handed over — the merger's own
+    discovery walks every done item, which is a drain's scope, not the watcher's. The bounce
+    goes out as the watcher's registered agent. `directory` holds the watcher's merge records,
+    so a restarted watcher still merges what an earlier one's reviewers took (GRPH-2376).
+    Raises `BaseBranchNotFound`.
+    """
+    merge_client = Graphban(base_url=args.server, api_key=api_key, allowed=REVIEW_MERGE_TOOLS,
+                            project_id=args.project)
+    repo = Path(args.repo)
+    try:
+        chosen = resolve_wave_base(repo, merge_client, base_branch=getattr(args, "base", "") or "")
+    except BaseBranchNotFound:
+        merge_client.close()
+        raise
+    merger = Merger(repo, merge_client, enabled=True, remote=remote_for(repo),
+                    base=chosen.ref, discover=False)
+    return (watcher_mod.merge_hooks(merger, Wave(), directory=Path(directory), log=log,
+                                    agent_id=mint.register),
+            merge_client)
+
+
 def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
                    announce=lambda kind, subject: None) -> int:
     """`--on review-ready`: one review-only seat and one `gbfleet up` child per review item."""
     client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
                       project_id=args.project)
+    merge_client = None
     try:
         vendor, model, up_args = watcher_mod.reviewer_up_args(
             args.adapter, repo=args.repo, server=args.server, project=args.project,
@@ -1190,18 +1224,29 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
     mint = watcher_mod.Minter(client, label=f"gbfleet until --on {args.on} ({args.adapter})",
                               worktree=str(args.repo))
 
+    merge_hooks: dict = {}
+    if args.merge:
+        try:
+            merge_hooks, merge_client = _review_merge_hooks(args, api_key, mint, directory)
+        except BaseBranchNotFound as exc:
+            client.close()
+            print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
+            return 2
+
     try:
         watcher_mod.watch_reviews(
             watcher_mod.ReviewServerView(client), adapter=vendor, model=model,
             directory=directory, every=every, mint=mint,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), gate=gate,
             start=lambda item, code: watcher_mod.spawn_reviewer(up_args, directory, item, code),
-            paused=paused, announce=announce)
+            paused=paused, announce=announce, **merge_hooks)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1
     finally:
         client.close()
+        if merge_client is not None:
+            merge_client.close()
     return 0
 
 
