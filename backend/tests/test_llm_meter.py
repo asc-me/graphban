@@ -12,10 +12,9 @@ and a mock that agrees with the adapter's own assumptions proves nothing.
 from __future__ import annotations
 
 import json
-import threading
 import uuid
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import httpx
 import pytest
@@ -25,6 +24,7 @@ from app.db import SessionLocal
 from app.models import LlmCallSpan
 from app.providers import llm_meter
 from app import providers
+from tests.stubserver import StubServer
 
 
 def _tok() -> str:
@@ -90,8 +90,9 @@ def _serve(script: list):
         def log_message(self, *_args):
             pass
 
-    httpd = HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    # StubServer, not HTTPServer: every test here ends with `httpd.server_close()`, which on a
+    # plain HTTPServer leaves the serve loop spinning on the closed socket (GRPH-2333).
+    httpd = StubServer(("127.0.0.1", 0), Handler).start()
     return httpd, Handler
 
 
