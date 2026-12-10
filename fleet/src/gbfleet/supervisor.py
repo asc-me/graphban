@@ -4178,6 +4178,9 @@ class Merger:
     #: merge so the GRPH-798 hold clears on the next tick without a restart.
     remote: str = ""
     base: str = ""
+    #: False: only items put in `watching` by the caller are asked (GRPH-2359, the review-ready
+    #: watcher), never every done item in scope.
+    discover: bool = True
     #: Set once the client turned out not to hold a tool this needs. Reported once and the
     #: merger stops asking, rather than a refusal per tick for the length of the wave.
     disabled_because: str = ""
@@ -4213,7 +4216,8 @@ class Merger:
         if not self.enabled or self.disabled_because:
             return False
         # GRPH-880: discover candidates from the attestation, not from observing departures.
-        self._discover_candidates(wave)
+        if self.discover:
+            self._discover_candidates(wave)
         merged_any = False
         release: str | None = None
         for item_id in list(self.watching):
@@ -4515,6 +4519,12 @@ class Merger:
                 # with the reason, as `_leave_done` does, and stop watching it.
                 self._block(wave, item_id, got.reason, exc)
                 return
+            if isinstance(exc, NotPermitted):
+                # GRPH-2359. Refused by this process's own allowlist: no later tick holds a
+                # tool this one lacked, so the item would sit in `watching` for ever, done with
+                # its PR open. Block it with the reason, which says so on the ledger.
+                self._block(wave, item_id, got.reason, exc)
+                return
             wave.failures.append(f"{item_id}: {got.reason} (could not bounce: {exc})")
             return
         # GRPH-1577. `bounce` stores `bounce_reason` and sets `next`. That field is not
@@ -4541,6 +4551,10 @@ class Merger:
         except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
             wave.failures.append(
                 f"{item_id}: {reason} (could not bounce: {refused}; could not block: {exc})")
+            if isinstance(exc, NotPermitted) and isinstance(refused, NotPermitted):
+                # GRPH-2359: neither write is in this client's allowlist, so no tick can
+                # change the outcome. Reported above; stop asking.
+                self.watching.pop(item_id, None)
             return
         self.watching.pop(item_id, None)
         wave.failures.append(f"{item_id}: {reason} (bounce refused, blocked instead: {refused})")
