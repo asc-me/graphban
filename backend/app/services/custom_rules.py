@@ -40,6 +40,25 @@ STATES = ("observing", "active")
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 SLUG_WORDS = "`slug` must be lower-case letters, digits and hyphens only (no `_`), 1-64 long"
 SOURCE = "custom"
+#: GRPH-2368 / GRPH-P121 "Custom rule mark": an org's own rule is `standard` unless the org
+#: marks it `high`. The vocabulary is the library's (`rules.RISKS`).
+DEFAULT_RISK = "standard"
+
+
+def _risk(risk: str | None) -> str:
+    """The mark a write stores: `standard` when none is given; anything outside `rules.RISKS`
+    is refused, never coerced."""
+    from app.services import rules
+    if risk is None:
+        return DEFAULT_RISK
+    if risk not in rules.RISKS:
+        raise Validation(f"`risk` must be one of {', '.join(rules.RISKS)}, not {risk!r}")
+    return risk
+
+
+def risk_of(row: CustomRule) -> str:
+    """A custom rule's risk mark: what its author marked, else `standard`."""
+    return row.risk or DEFAULT_RISK
 
 
 def is_custom(rule_id: str) -> bool:
@@ -236,7 +255,7 @@ def view(db: Session, row: CustomRule, project_id: str | None = None) -> dict:
             "state": row.state, "author": _author(db, row), "reason": row.reason,
             "created_at": row.created_at, "on": r["on"]["value"], "source": r["on"]["source"],
             "scope": r["scope"], "locked": r["locked"], "override": r["override"],
-            "unmeasured_reason": r["unmeasured_reason"]}
+            "unmeasured_reason": r["unmeasured_reason"], "risk": risk_of(row)}
 
 
 def list_for_project(db: Session, project_id: str) -> list[dict]:
@@ -265,13 +284,14 @@ def _validated(slug: str, primitive: str, title: str, why: str, params: dict | N
 
 def create(db: Session, actor: object, project_id: str, *, slug: str, primitive: str,
            title: str, why: str, reason: str, params: dict | None = None,
-           claims: str | None = None) -> CustomRule:
+           claims: str | None = None, risk: str | None = None) -> CustomRule:
     """Save a custom rule, `active` at once. A person's write, validated by `validate_draft`.
     When the org owns the same id this becomes the project's kept override; when the org has
     locked it, the write is refused naming `rules.org_lock_holds`."""
     user = T._check_project_writer(db, actor, project_id)
     reason = T._reason(reason)
     rule_id, draft, _ = _validated(slug, primitive, title, why, params, claims)
+    mark = _risk(risk)
     refuse_if_locked(db, rule_id, project_id)
     if _row(db, rule_id, project_id) is not None:
         raise Validation(f"{rule_id} already exists in this project",
@@ -280,12 +300,13 @@ def create(db: Session, actor: object, project_id: str, *, slug: str, primitive:
                      primitive_api=rule_pack.PRIMITIVE_API, stage=draft["stage"],
                      params=copy.deepcopy(draft["params"]), title=draft["title"],
                      why=draft["summary"], claims=draft["claims"], state="active",
-                     author_id=user.id, reason=reason)
+                     author_id=user.id, reason=reason, risk=mark)
     db.add(row)
     db.flush()
     events_svc.record_user(db, user, action="create_custom_rule", target_type="rule",
                            target_id=rule_id, project_id=project_id,
-                           meta={"primitive": primitive, "params": row.params, "reason": reason})
+                           meta={"primitive": primitive, "params": row.params, "reason": reason,
+                                 "risk": mark})
     db.commit()
     return row
 
@@ -347,14 +368,14 @@ def _org_projects(db: Session, org_id: str) -> list[str]:
 
 def stage_org_row(db: Session, user: User, org_id: str, *, rule_id: str, primitive: str,
                   stage: str, params: dict, title: str, why: str, claims: str, state: str,
-                  reason: str) -> CustomRule:
+                  reason: str, risk: str | None = None) -> CustomRule:
     """Add the org's one row for `rule_id`, uncommitted. Refused when the org has one already."""
     if _org_row(db, rule_id, org_id) is not None:
         raise Validation(f"{rule_id} already exists in this org", hint="pick another slug")
     row = CustomRule(rule_id=rule_id, org_id=org_id, primitive=primitive,
                      primitive_api=rule_pack.PRIMITIVE_API, stage=stage,
                      params=copy.deepcopy(params or {}), title=title, why=why, claims=claims,
-                     state=state, author_id=user.id, reason=reason)
+                     state=state, author_id=user.id, reason=reason, risk=_risk(risk))
     db.add(row)
     db.flush()
     return row
@@ -370,22 +391,23 @@ def org_effect(db: Session, org_id: str, rule_id: str) -> dict:
 
 def create_org(db: Session, actor: object, org_id: str, *, slug: str, primitive: str,
                title: str, why: str, reason: str, params: dict | None = None,
-               claims: str | None = None) -> CustomRule:
+               claims: str | None = None, risk: str | None = None) -> CustomRule:
     """An org admin authors the org's one rule `custom.<slug>`; it takes effect at once. It
     resolves into every project; a project that adopted it first keeps its own row as an
     override. One audit event names the projects it changed."""
     user = _org_admin(db, actor, org_id)
     why_reason = T._reason(reason)
     rule_id, draft, _ = _validated(slug, primitive, title, why, params, claims)
+    mark = _risk(risk)
     row = stage_org_row(db, user, org_id, rule_id=rule_id, primitive=primitive,
                         stage=draft["stage"], params=draft["params"], title=draft["title"],
                         why=draft["summary"], claims=draft["claims"], state="active",
-                        reason=why_reason)
+                        reason=why_reason, risk=mark)
     db.commit()
     events_svc.record_user(
         db, user, action="create_org_custom_rule", target_type="rule", target_id=rule_id,
         meta={"scope": "org", "org_id": org_id, "reason": why_reason, "primitive": primitive,
-              "params": row.params, **org_effect(db, org_id, rule_id)})
+              "params": row.params, "risk": mark, **org_effect(db, org_id, rule_id)})
     return row
 
 

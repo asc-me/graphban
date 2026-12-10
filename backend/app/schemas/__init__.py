@@ -2121,6 +2121,8 @@ class CustomRuleWrite(BaseModel):
     reason: str = ""
     params: dict = {}
     claims: str | None = None
+    #: GRPH-2368: `high` or `standard`; omitted is `standard`.
+    risk: str | None = None
 
 
 class RuleProposalWrite(BaseModel):
@@ -2237,6 +2239,8 @@ class CustomRuleOut(BaseModel):
     locked: bool = False
     override: bool = False
     unmeasured_reason: str | None = None
+    #: GRPH-2368: the rule's risk mark, `high` or `standard`.
+    risk: str = "standard"
 
 
 class PublishToOrgWrite(BaseModel):
