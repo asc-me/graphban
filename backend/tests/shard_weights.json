@@ -585,5 +585,6 @@
 "tests/test_signup_email_domains.py": 1.84,
 "tests/test_tag_only_decision_wait.py": 0.09,
 "tests/test_tier_decider.py": 1.91,
-"tests/test_tier_scorer.py": 0.21
+"tests/test_tier_scorer.py": 0.21,
+"tests/test_links.py": 0.29
 }
