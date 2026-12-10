@@ -511,7 +511,8 @@ def test_a_rule_whose_pass_is_never_recorded_sends_no_split(db, proj):
     rows = _gates(db)
     assert rows[(week_of(W1), "rule", ADVERSARIAL, "enforce", RISK_OF_ADVERSARIAL)] == {
         "week": week_of(W1), "source": "rule", "rule_id": ADVERSARIAL, "level": "enforce",
-        "risk_class": RISK_OF_ADVERSARIAL, "refusals": 1}
+        "risk_class": RISK_OF_ADVERSARIAL, "refusals": 1,
+        "signed_off_items": 0, "fixes_after_signoff": 0}   # no sign-off that week: a real 0
     assert _counts(rows[(week_of(W1), "rule", SAB, "enforce", "high")]) == (1, 0, 0)
 
 
@@ -603,7 +604,8 @@ def test_observe_rows_carry_would_refuse_and_enforce_rows_carry_refusals(db, pro
     observe = rows[(week_of(W1), "rule", SAB, "observe", "high")]
     enforce = rows[(week_of(W1), "rule", SAB, "enforce", "high")]
     assert observe == {"week": week_of(W1), "source": "rule", "rule_id": SAB,
-                       "level": "observe", "risk_class": "high", "would_refuse": 2}
+                       "level": "observe", "risk_class": "high", "would_refuse": 2,
+                       "signed_off_items": 0, "fixes_after_signoff": 0}
     assert _counts(enforce) == (1, 0, 0) and "would_refuse" not in enforce
 
 
@@ -611,8 +613,11 @@ def test_gate_rows_carry_no_item_ids_or_text(db, proj):
     it = _gitem(db)
     _refusal(db, it, W1, work=_mark())
     _event(db, "bounce", it, W1, bounce_kind="defect", work=_mark(), reason="secret words")
+    _event(db, "sign_off", db.get(Item, it).key, W1 + timedelta(hours=1), work=_mark(),
+           rules={SAB: "enforce", ADVERSARIAL: "enforce"})
     allowed = set(work_summary.GATE_KEY) | {"refusals", "refusals_then_changed",
-                                            "refusals_then_unchanged", "would_refuse"}
+                                            "refusals_then_unchanged", "would_refuse",
+                                            "signed_off_items", "fixes_after_signoff"}
     for row in work_summary.gate_rows(db, "ws"):
         assert set(row) <= allowed, row
         assert it not in {str(v) for v in row.values()}
@@ -1221,36 +1226,162 @@ def test_no_row_kind_carries_an_item_id_title_text_or_a_name(db, proj):
     assert "SECRET-TITLE" not in str(body) and "it-v2" not in str(body)
 
 
-# ---- GRPH-2386: sign-offs and fixes after sign-off on the review gate rows -------------------
+# ---- GRPH-2386: sign-offs and fixes after sign-off on the RULE gate rows ---------------------
 
-def _signed_kinded(db, bounce_kind, *, bounce_at, signoff_at, n):
+def _signed(db, n, at, rules=None, **meta):
+    """An item and the audit row of its sign-off at `at`. `rules` is what the sign-off kept:
+    rule id -> the level it had at that moment; None is a sign-off that kept none."""
     row = _wsitem(db, n, created=W1 - timedelta(days=5), kind="feature")
-    item = db.get(Item, row)
-    if bounce_kind:
-        _event(db, "bounce", item.key, bounce_at, bounce_kind=bounce_kind)
-    _event(db, "sign_off", item.key, signoff_at)
+    _event(db, "sign_off", db.get(Item, row).key, at,
+           **({"rules": rules} if rules is not None else {}), **meta)
     return row
 
 
-def test_review_rows_carry_signed_off_items_and_fixes_after_signoff(db, proj):
-    """Sabotage: drop the `fixes_after_signoff` read, or count a later sign-off again, and
-    this fails."""
+def test_rule_rows_carry_sign_offs_and_the_fixes_after_them_at_the_level_of_the_sign_off(
+        db, proj):
+    """GRPH-P121 "Sign-offs on gate rows". Each item counts once, in the week of its first
+    sign-off, in the row of every rule the sign-off kept, at that rule's level then; the
+    fixes filed within 30 days count in the same rows; review rows carry neither count and
+    nothing sends `passes`.
+    Sabotage: count the sign-offs into the review rows, key every rule at `enforce`, drop
+    the `fixes_after_signoff` read, or read the LAST sign-off's rules, and this fails."""
     from app.services import links
 
-    hi = _signed_kinded(db, "defect", bounce_at=W1, signoff_at=W1 + timedelta(hours=1), n=201)
-    rec = _signed_kinded(db, "record", bounce_at=W1, signoff_at=W1 + timedelta(hours=2), n=202)
-    _signed_kinded(db, None, bounce_at=W1, signoff_at=W1 + timedelta(hours=3), n=203)  # no class
-    _event(db, "sign_off", db.get(Item, hi).key, W2)  # a later sign-off never moves the first
+    both = {SAB: "observe", ADVERSARIAL: "enforce"}
+    a = _signed(db, 201, W1 + timedelta(hours=1), both)
+    _signed(db, 202, W1 + timedelta(hours=2), {SAB: "enforce", ADVERSARIAL: "enforce",
+                                             "gone.unmarked_rule": "enforce",   # no risk mark
+                                             ENGINE: "advisory"})               # not a level
+    # A later sign-off never moves the first, nor the rules it is counted under.
+    _event(db, "sign_off", db.get(Item, a).key, W2, rules={SAB: "enforce"})
+    _event(db, "bounce", db.get(Item, a).key, W1, bounce_kind="defect", work=_mark())
     fix = _wsitem(db, 204, created=W1 + timedelta(days=3))
     day31 = _wsitem(db, 205, created=W1 + timedelta(days=40))
-    links.create_link(db, a=fix, b=hi, type_="fixes", project_id="ws")
-    links.create_link(db, a=day31, b=hi, type_="fixes", project_id="ws")
+    links.create_link(db, a=fix, b=a, type_="fixes", project_id="ws")
+    links.create_link(db, a=day31, b=a, type_="fixes", project_id="ws")
 
     rows = _gates(db)
     w1 = week_of(W1)
-    high = rows[(w1, "review", "", "enforce", "high")]
-    std = rows[(w1, "review", "", "enforce", "standard")]
-    assert (high["signed_off_items"], high["fixes_after_signoff"]) == (1, 1)
-    assert (std["signed_off_items"], std["fixes_after_signoff"]) == (1, 0)
+    key = dict(week=w1, source="rule")
+    assert set(rows) == {(w1, "rule", SAB, "observe", "high"), (w1, "rule", SAB, "enforce", "high"),
+                         (w1, "rule", ADVERSARIAL, "enforce", RISK_OF_ADVERSARIAL),
+                         (w1, "review", "", "enforce", "high")}
+    assert rows[(w1, "rule", SAB, "observe", "high")] == {
+        **key, "rule_id": SAB, "level": "observe", "risk_class": "high",
+        "would_refuse": 0, "signed_off_items": 1, "fixes_after_signoff": 1}
+    assert rows[(w1, "rule", SAB, "enforce", "high")] == {
+        **key, "rule_id": SAB, "level": "enforce", "risk_class": "high", "refusals": 0,
+        "refusals_then_changed": 0, "refusals_then_unchanged": 0,
+        "signed_off_items": 1, "fixes_after_signoff": 0}
+    # Both items, each once; a rule whose pass is never recorded still sends no split.
+    assert rows[(w1, "rule", ADVERSARIAL, "enforce", RISK_OF_ADVERSARIAL)] == {
+        **key, "rule_id": ADVERSARIAL, "level": "enforce", "risk_class": RISK_OF_ADVERSARIAL,
+        "refusals": 0, "signed_off_items": 2, "fixes_after_signoff": 1}
+    review = rows[(w1, "review", "", "enforce", "high")]
+    assert "signed_off_items" not in review and "fixes_after_signoff" not in review
     assert all("passes" not in r for r in rows.values())
-    assert not [k for k in rows if k[0] == week_of(W2) and k[1] == "review"]
+
+    # Recomputed from the links that exist: the fix unlinked, the count is sent as 0.
+    links.delete_link(db, a=fix, b=a, type_="fixes", project_id="ws")
+    after = _gates(db)[(w1, "rule", SAB, "observe", "high")]
+    assert (after["signed_off_items"], after["fixes_after_signoff"]) == (1, 0)
+
+
+def test_a_week_with_a_sign_off_that_kept_no_rules_sends_no_sign_off_counts(db, proj):
+    """A sign-off made before its rules were kept cannot be placed in a row. Its week's rule
+    rows omit both counts, rather than count only the sign-offs that could be placed; the
+    next week, where every sign-off kept its rules, is measured.
+    Sabotage: drop the `unplaced_weeks` check in `gate_rows` and W1 reads 1 of its 2."""
+    it = _gitem(db)
+    _refusal(db, it, W1, work=_mark())
+    _signed(db, 211, W1 + timedelta(hours=1), {SAB: "enforce", ADVERSARIAL: "enforce"})
+    _signed(db, 212, W1 + timedelta(hours=2))                     # kept no rules
+    _signed(db, 213, W2, {SAB: "enforce"})
+    rows = _gates(db)
+    assert set(rows) == {(week_of(W1), "rule", SAB, "enforce", "high"),
+                         (week_of(W2), "rule", SAB, "enforce", "high")}
+    w1 = rows[(week_of(W1), "rule", SAB, "enforce", "high")]
+    assert w1["refusals"] == 1
+    assert "signed_off_items" not in w1 and "fixes_after_signoff" not in w1
+    w2 = rows[(week_of(W2), "rule", SAB, "enforce", "high")]
+    assert (w2["refusals"], w2["signed_off_items"], w2["fixes_after_signoff"]) == (0, 1, 0)
+
+
+def test_a_rule_nothing_can_measure_a_refusal_of_sends_its_sign_offs_and_no_event_count(
+        db, proj):
+    """`build.test_scope` is applied by a brief: nothing records its refusals or would-have
+    outcomes. Its rows carry the sign-offs made under it and omit the event count — a 0
+    there would read as "never refused", which nobody measured."""
+    from app.services import rule_observations
+
+    scope = "build.test_scope"
+    assert scope in rule_observations.UNMEASURED_RULES
+    _signed(db, 221, W1, {scope: "observe"})
+    _signed(db, 222, W1 + timedelta(hours=1), {scope: "enforce"})
+    rows = _gates(db)
+    for level in ("observe", "enforce"):
+        assert rows[(week_of(W1), "rule", scope, level, "standard")] == {
+            "week": week_of(W1), "source": "rule", "rule_id": scope, "level": level,
+            "risk_class": "standard", "signed_off_items": 1, "fixes_after_signoff": 0}
+
+
+def test_a_sign_off_keeps_the_rules_in_force_and_each_item_counts_at_that_level(
+        client, gkey, gate_proj, sabotage_rule_on):
+    """The live path. One item is signed off while the sabotage rule observes, a second after
+    it was switched to enforce. Each sign-off's audit row keeps the rules in force and their
+    level at that moment, and each item counts once: the first in the rule's `observe` row,
+    the second in its `enforce` row, both in the row of a static rule that has no switch.
+    Sabotage: drop the `rules` key from the sign-off audit in `mcp_server._audit_tool` and
+    no row carries a sign-off count; make `rules.levels_in_force` read every rule as
+    `enforce` and the observe row is empty."""
+    from app.db import SessionLocal
+    from app.models import Event
+
+    _set_level(gate_proj, "observe")
+    first, reviewer = _ready_for_review(client, gkey, effort=0)
+    _ok(client, gkey, "sign_off", {"id": first, "agent_id": reviewer["agent_id"]})
+    _set_level(gate_proj, "enforce")
+    second, reviewer = _ready_for_review(client, gkey, effort=0)
+    _ok(client, gkey, "sign_off",
+        {"id": second, "agent_id": reviewer["agent_id"], "evidence": [SABOTAGE]})
+
+    with SessionLocal() as db:
+        kept = [e.meta["rules"] for e in db.query(Event).filter_by(
+            project_id=gate_proj, action="sign_off").order_by(Event.ts, Event.id)]
+        rows = _live_gates(db, gate_proj)
+    assert [k[SAB] for k in kept] == ["observe", "enforce"]
+    # A static rule with a refusal path is in force at `enforce`; an advisory one gates
+    # nothing and has no level.
+    assert kept[0]["review.not_own_work"] == "enforce" and "gitops.base_branch" not in kept[0]
+    observe, enforce = rows[("rule", SAB, "observe", "high")], rows[("rule", SAB, "enforce", "high")]
+    assert (observe["signed_off_items"], observe["would_refuse"]) == (1, 1)
+    assert (enforce["signed_off_items"], enforce["refusals"]) == (1, 0)
+    static = [r for k, r in rows.items() if k[1] == "review.not_own_work"]
+    assert [(r["level"], r["signed_off_items"], r["fixes_after_signoff"]) for r in static] == [
+        ("enforce", 2, 0)]
+    assert not [k for k in rows if k[0] == "review"]
+
+
+def test_levels_in_force_lists_what_is_on_at_its_level_and_nothing_that_is_off(
+        gate_proj, sabotage_rule_on):
+    """`rules.levels_in_force`: a library rule that is off is absent, an observing one of the
+    org's own rules is `observe` (it resolves `on: false` while it observes, so reading `on`
+    alone would drop it), an active one `enforce`."""
+    from app.db import SessionLocal
+    from app.models import CustomRule, RuleToggle
+    from app.services import rule_pack, rules
+
+    with SessionLocal() as db:
+        assert rules.levels_in_force(db, gate_proj)[SAB] == "enforce"   # on by default
+        db.add(RuleToggle(rule_id=SAB, project_id=gate_proj, on=False))
+        for slug, state in (("watching", "observing"), ("holding", "active")):
+            db.add(CustomRule(
+                rule_id=f"custom.{slug}", project_id=gate_proj, primitive="exclusive_areas",
+                primitive_api=rule_pack.PRIMITIVE_API, stage="Plan", params={"paths": ["x"]},
+                title=slug, why="w", claims="enforced", state=state, author_id=None,
+                reason="r"))
+        db.commit()
+        levels = rules.levels_in_force(db, gate_proj)
+    assert SAB not in levels
+    assert (levels["custom.watching"], levels["custom.holding"]) == ("observe", "enforce")
+    assert set(levels.values()) <= set(rules.GATE_LEVELS)

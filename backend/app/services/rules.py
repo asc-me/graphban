@@ -345,6 +345,38 @@ def risk_of(rule_id: str) -> str | None:
     return rule.risk if rule is not None else LIBRARY_RISK.get(rule_id)
 
 
+#: The two levels a gate row is keyed by (GRPH-P121 "Gate rows").
+GATE_LEVELS = ("observe", "enforce")
+
+
+def levels_in_force(db: Session, project_id: str | None) -> dict[str, str]:
+    """Rule id -> its level (one of `GATE_LEVELS`) for every rule that applies to the project
+    right now (GRPH-2386). A sign-off keeps this beside its audit row, so the work summary's
+    gate rows can count the item in the row of each rule, at the level the rule had at that
+    moment, without rebuilding toggle history.
+
+    - A static rule with a server refusal path (`enforced`) has no switch: it is in force for
+      every project, at `enforce`. A static rule that is advisory, checked or external gates
+      nothing and has no level, so it is not listed — never drawn as enforcing.
+    - A library rule or an org's own rule that is on is `observe` while it observes and
+      `enforce` once active. One that is off, or that no longer loads against its primitive
+      (unmeasured), is not listed.
+    """
+    from app.services import rule_toggles
+
+    out = {r.id: "enforce" for r in RULES
+           if r.enforcement == "enforced" and r.id not in rule_toggles.LIBRARY}
+    for t in rule_toggles.effective(db, project_id):
+        lib = rule_toggles.LIBRARY.get(t["rule_id"])
+        if t.get("unmeasured_reason") or (lib is not None and lib.unmeasured_reason):
+            continue
+        if t.get("state") == "observing":
+            out[t["rule_id"]] = "observe"
+        elif t["on"]["value"]:
+            out[t["rule_id"]] = "enforce"
+    return out
+
+
 #: A review bounce's KIND, as the reviewer records it, and the risk class (one of `RISKS`) it
 #: reads back as (GRPH-2369). For a review bounce the reviewer's recorded kind decides the
 #: class — nothing derives it from the reason text (`harness.bounce_category` is a keyword
