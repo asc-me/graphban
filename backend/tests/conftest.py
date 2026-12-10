@@ -409,6 +409,7 @@ def _build_templates() -> None:
     short-circuits on `select(User).limit(1)`, so the lifespan's call becomes one SELECT.
     """
     from app.db import SessionLocal, engine
+    from app.providers.llm_meter import spans_unpersisted
     from app.seed import seed
 
     from tests.dbnames import template_name
@@ -418,7 +419,12 @@ def _build_templates() -> None:
     _copy_database(live, template_name(live, _TMPL_EMPTY))
     db = SessionLocal()
     try:
-        seed(db)          # commits
+        # The seed embeds its shards inside its own write transaction, so on SQLite every
+        # span write waited out its busy timeout and then failed: ~7.5s of every session
+        # start, no row ever written (GRPH-2393). The template carried no span rows then
+        # and carries none now; the spans are still logged.
+        with spans_unpersisted():
+            seed(db)      # commits
     finally:
         db.close()
     _copy_database(live, template_name(live, _TMPL_SEEDED))

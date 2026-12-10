@@ -13,6 +13,16 @@ The claims, and the sabotage that turns each red:
 - THE CALL: conftest runs the check after every test. Delete the body of
   `_no_serve_loop_on_a_closed_socket` in tests/conftest.py and
   `test_conftest_fails_the_test_that_leaves_one` fails.
+
+The inner pytest's own cost (GRPH-2393), from 24s to about 2s:
+
+- The seed template is built without span writes. Drop `with spans_unpersisted():` from
+  `_build_templates` in tests/conftest.py and `test_conftest_fails_the_test_that_leaves_one`
+  fails on the `llm span write failed` lines the inner seed then logs.
+- `--confcutdir`. With `-c os.devnull` and no `--confcutdir`, the inner pytest's collection
+  started above the rootdir and made a node for every entry of each ancestor directory —
+  on the measuring machine `$TMPDIR` held 107,409 entries, ~15s of `os.stat`. That, not
+  anything about running nested, is why the same command was 8s from a shell in `/tmp`.
 """
 from __future__ import annotations
 
@@ -115,10 +125,13 @@ def test_conftest_fails_the_test_that_leaves_one(tmp_path):
         env.pop(name, None)
     run = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "tests.conftest", "-p", "no:cacheprovider",
-         "-p", "no:xdist", "--rootdir", str(tmp_path), "-c", os.devnull, str(case)],
+         "-p", "no:xdist", "--rootdir", str(tmp_path), "--confcutdir", str(tmp_path),
+         "-c", os.devnull, str(case)],
         cwd=BACKEND, env=env, capture_output=True, text=True, timeout=240)
     out = run.stdout + run.stderr
     assert run.returncode == 1, out
     assert "1 error" in out and "2 passed" in out, out
     assert "ERROR" in out and "test_leaves_a_serve_loop_on_a_closed_socket" in out, out
     assert "leaked" in out and "Call `shutdown()` before `server_close()`" in out, out
+    # GRPH-2393: the template's seed writes no spans, so it never waits on its own lock.
+    assert "llm span write failed" not in out, out

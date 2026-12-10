@@ -79,6 +79,10 @@ _sink_var: contextvars.ContextVar[dict | None] = contextvars.ContextVar("llm_usa
 #: through unmetered (see the one-span invariant in the module docstring).
 _inside_var: contextvars.ContextVar[bool] = contextvars.ContextVar("llm_inside", default=False)
 
+#: False inside `spans_unpersisted()`: spans are still timed and logged, but no row is
+#: written. For a caller that holds the database's write lock while it makes the calls.
+_persist_var: contextvars.ContextVar[bool] = contextvars.ContextVar("llm_persist", default=True)
+
 
 # The sink keys that are TOKEN COUNTS. `tokens_source` is decided by whether any of
 # these arrived, so a non-token measurement landing in the same sink must not be mistaken
@@ -120,6 +124,26 @@ def llm_context(*, feature: str = "", project_id: str = ""):
     finally:
         for var, tok in reversed(tokens):
             var.reset(tok)
+
+
+@contextmanager
+def spans_unpersisted():
+    """Log every span made inside this block, but write no `llm_call_spans` row.
+
+    For a caller that holds the write lock while it makes LLM calls — the seed embeds its
+    memory shards after flushing, inside its own open transaction. On SQLite the span's
+    second connection cannot write until that transaction ends, so each write waited out
+    its busy timeout and then failed anyway: five embeds, ~1.5s each (a 250ms
+    `busy_timeout` measured 1.52s to give up on this machine's sqlite 3.50.4), ~7.5s of
+    a nested test run's 8s (GRPH-2393). Skipping the write loses nothing the wait kept.
+
+    SYNCHRONOUS SCOPES ONLY, for the same reason as `llm_context`.
+    """
+    tok = _persist_var.set(False)
+    try:
+        yield
+    finally:
+        _persist_var.reset(tok)
 
 
 def tag(obj: Any, *, feature: str = "", project_id: str = "") -> None:
@@ -301,6 +325,8 @@ def _emit(meta: dict, kind: str, sink: dict, started: float, *,
                     extra={"llm": {k: v for k, v in row.items() if v is not None}})
     except Exception:  # noqa: BLE001 — logging must not break the feature either  # nosec B110
         pass
+    if not _persist_var.get():
+        return  # spans_unpersisted(): logged above, no row, no lock wait
     try:
         from sqlalchemy import text
 

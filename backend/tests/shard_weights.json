@@ -489,6 +489,7 @@
 "tests/test_stamp_only.py": 0.09,
 "tests/test_stored_id_semantics.py": 0.3,
 "tests/test_stream_turn.py": 0.23,
+"tests/test_stubserver.py": 3.03,
 "tests/test_subagent_fleet.py": 0.24,
 "tests/test_sync.py": 0.62,
 "tests/test_sync_credential.py": 0.3,
