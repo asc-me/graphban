@@ -321,8 +321,22 @@ jobs:
       # -n auto: one worker per core, each with its own database (see tests/conftest.py).
       # The suite is serial otherwise and the runner has cores going spare.
       # The same stack-dump watchdog as backend-sqlite (GRPH-2384).
+      # --dist worksteal (GRPH-2033). xdist's default `load` hands each worker its tests in
+      # chunks and never moves them again, so every test queued behind a slow or wedged one
+      # waits for it while the other workers sit idle. That is the shape run 48500483335 died
+      # in: leg 2/3 printed 94% at 08:12:50Z and nothing more until the bound cancelled it at
+      # 08:15:45Z. Measured on pytest-xdist 3.8.0, 3000 10-ms tests with one parked 40s,
+      # `-n 4`: under `load` the run stops at 94.4% with 167 tests queued behind the parked
+      # one, all on its worker, and three workers idle; under `worksteal` the others take that
+      # queue, the run reaches 99.9% and 1 test is left. On this shard against
+      # pgvector/pgvector:pg16 (3039 passed both ways, 4 workers, darwin, two runs side by
+      # side): 94% of the tests were done at 446s under `load` and 364s under `worksteal`, and
+      # at 246s and 187s with the containers swapped. Total wall was the same within 6%, so
+      # this does not make a loaded host faster, and it does not name what held the worker on
+      # that run — the watchdog's dump does that. It makes one held worker cost the job that
+      # one test and not the queue behind it. Same four workers, same bounds, no retry.
       - name: pytest (this shard)
-        run: scripts/stackdump_watchdog.sh 540,690 -- .venv/bin/python -m pytest -q -n auto
+        run: scripts/stackdump_watchdog.sh 540,690 -- .venv/bin/python -m pytest -q -n auto --dist worksteal
         env:
           GB_STACKDUMP_DIR: ${{ runner.temp }}/stackdump
           # The service's host port is assigned per job (see `ports` above), and the `job`
