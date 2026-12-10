@@ -210,7 +210,21 @@ def test_a_zombie_drain_is_not_running(tmp_path):
 
 # ---- against the server's real reply shapes, through `main` ------------------------------------
 
-def test_main_reads_real_reply_shapes_and_starts_until_prd(tmp_path, git_repo, monkeypatch):
+#: Shorter than any service interval: what `gbfleet.lock`'s reclaim loop polls at while a
+#: byte-range lock's release trails process teardown on Windows (GRPH-2000). `time.sleep` is
+#: patched process-wide, so such polls land in the same record as the watcher's wait (GRPH-2382).
+LOCK_POLL = 0.05
+
+
+def watcher_waits(sleeps: list[float]) -> list[float]:
+    """The watcher's own interval waits among every `time.sleep` the run made: a service
+    interval is whole seconds, so a sub-second sleep is some other module polling."""
+    return [s for s in sleeps if s >= 1]
+
+
+@pytest.mark.parametrize("lock_polls", [0, 3])
+def test_main_reads_real_reply_shapes_and_starts_until_prd(tmp_path, git_repo, monkeypatch,
+                                                           lock_polls):
     import json
 
     import httpx
@@ -259,6 +273,8 @@ def test_main_reads_real_reply_shapes_and_starts_until_prd(tmp_path, git_repo, m
 
     def fake_popen(cmd, **kw):
         spawned.append(cmd)
+        for _ in range(lock_polls):  # a lock reclaim polling before the drain starts
+            watcher.time.sleep(LOCK_POLL)
         proc = FakeProc(polls_alive=1)
         proc.pid = os.getpid()  # live, so the second cycle sees the drain running
         return proc
@@ -276,7 +292,10 @@ def test_main_reads_real_reply_shapes_and_starts_until_prd(tmp_path, git_repo, m
                                          "--prd", "GRPH-P7",
                                          "--wave", "watch-prd-approved-GRPH-P7"]]
     assert spawned[0][1] == "until"
-    assert sleeps == [11]  # held the process while the drain ran, at the service's interval
+    # Held the process while the drain ran, at the service's interval — however many short
+    # polls other modules made through the same patched `time.sleep` (GRPH-2382).
+    assert watcher_waits(sleeps) == [11]
+    assert sleeps.count(LOCK_POLL) == lock_polls
     assert {n for n, _ in calls} == {"search_items", "get_prd"}
     assert all(a.get("project_id") == "agentledger" for _, a in calls)
     assert sorted(a["prd_id"] for n, a in calls if n == "get_prd") == ["GRPH-P7", "GRPH-P7", "GRPH-P8", "GRPH-P8"]  # two cycles

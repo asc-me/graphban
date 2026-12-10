@@ -117,3 +117,12 @@ def test_harness_savings_carries_the_saving_the_pushed_rows_give(client, auth):
     _matches(out["routing_saving"], case["expected"], case["name"])
     assert out["routing_saving"]["tokens"] == 5000
     assert out["routing_saving"]["seconds"] == 2500
+
+
+def test_routing_row_reads_attempt_counts_by_the_console_names():
+    from app.services.harness import _routing_row
+
+    new = _routing_row({"tokens_attempts": 3, "wall_attempts": 2})
+    assert (new["tokens_attempts"], new["wall_attempts"]) == (3, 2)
+    old = _routing_row({"tokens_reported": 4, "wall_seconds_reported": 5})
+    assert (old["tokens_attempts"], old["wall_attempts"]) == (4, 5)
