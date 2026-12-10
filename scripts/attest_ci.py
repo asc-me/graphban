@@ -229,7 +229,57 @@ def _minutes(start: str, end: str) -> str:
     return f"{(b - a).total_seconds() / 60:.1f} min"
 
 
-def killed_jobs(jobs_json: str, log: str = "") -> list[str]:
+#: The stack-dump watchdog's per-process line (backend/scripts/stackdump_watchdog.sh,
+#: GRPH-2384): `=== pid N running: <nodeid>`, `?` when the process was between tests. In
+#: `gh run view --log` output every line is prefixed `<job>\t<step>\t<timestamp> `.
+WATCHDOG_RUNNING = re.compile(r"=== pid (\d+) running: (.+?)\s*$")
+#: The group header each dump opens with, so "fired with no test running" is told apart
+#: from "never fired".
+WATCHDOG_FIRED = re.compile(r"stackdump at (\d+)s:")
+MAX_RUNNING = 8
+
+
+def _job_of(line: str) -> str:
+    """The job a `gh run view --log` line belongs to: its first tab field, or `""`."""
+    return line.split("\t", 1)[0] if "\t" in line else ""
+
+
+def watchdog_running(log: str) -> dict[str, list[str]]:
+    """Per job, the node ids the watchdog saw running (GRPH-2388). Node ids only, no stacks.
+
+    A job appears once the watchdog fired in it, even with no node id (every process was
+    between tests); a job absent from the result is one the watchdog never fired in. A fleet
+    seat cannot read a job log, so these lines are the only way it learns which test a
+    killed shard was in.
+    """
+    out: dict[str, list[str]] = {}
+    for line in (log or "").splitlines():
+        if WATCHDOG_FIRED.search(line):
+            out.setdefault(_job_of(line), [])
+        m = WATCHDOG_RUNNING.search(line)
+        if not m:
+            continue
+        ids = out.setdefault(_job_of(line), [])
+        node = m.group(2)
+        if node != "?" and node not in ids and len(ids) < MAX_RUNNING:
+            ids.append(node)
+    return out
+
+
+def _watchdog_note(name: str, running: dict[str, list[str]]) -> str:
+    ids = running.get(name)
+    if ids is None and len(running) == 1 and "" in running:
+        ids = running[""]  # an unprefixed log: one job's output, read directly
+    if ids is None:
+        return ("the stack-dump watchdog did not fire (no `=== pid N running:` line in its "
+                "log)")
+    if not ids:
+        return "the stack-dump watchdog fired with no test running"
+    return "running when the stack-dump watchdog fired: " + ", ".join(ids)
+
+
+def killed_jobs(jobs_json: str, log: str = "",
+                watchdog_log: str | None = None) -> list[str]:
     """The red jobs the runner KILLED rather than a step failing (GRPH-1968).
 
     A job cancelled by its own `timeout-minutes` stops mid-pytest: no FAILED line, so the
@@ -238,7 +288,12 @@ def killed_jobs(jobs_json: str, log: str = "") -> list[str]:
     exist. `jobs_json` is `gh run view <id> --json jobs`; a killed job is one concluded
     `cancelled`/`timed_out`, or one whose running step was cancelled. Unreadable input yields
     nothing rather than raising, like `failing_jobs`.
+
+    With `watchdog_log` (the killed jobs' own logs, GRPH-2388) each entry also says which
+    tests the stack-dump watchdog saw running — or that it did not fire. `None` leaves the
+    entry as before, for a caller that fetched no such log.
     """
+    running = None if watchdog_log is None else watchdog_running(watchdog_log)
     try:
         jobs = (json.loads(jobs_json or "{}") or {}).get("jobs") or []
     except (ValueError, AttributeError):
@@ -260,8 +315,10 @@ def killed_jobs(jobs_json: str, log: str = "") -> list[str]:
         after = f" after {took}" if took else ""
         why = (f"its {bound.group(1)}-minute timeout-minutes" if bound
                else "its timeout-minutes, or a cancel")
-        out.append(f"{job.get('name') or 'unnamed job'} timed out{where}{after} — killed by "
-                   f"{why}, not a test failure")
+        name = job.get('name') or 'unnamed job'
+        note = "" if running is None else " — " + _watchdog_note(name, running)
+        out.append(f"{name} timed out{where}{after} — killed by {why}, not a test failure"
+                   + note)
     return out
 
 
@@ -536,6 +593,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--jobs-file", default="",
                     help="`gh run view <id> --json jobs`; names the jobs that timed out "
                          "rather than failed a test (mode failed, GRPH-1968)")
+    ap.add_argument("--watchdog-log", default="",
+                    help="the killed jobs' `gh run view --job <id> --log` output; the "
+                         "receipt names the tests the stack-dump watchdog saw running "
+                         "(mode failed, GRPH-2388)")
     args = ap.parse_args(argv)
 
     url = os.environ.get("GRAPHBAN_URL", "").strip()
@@ -588,7 +649,14 @@ def main(argv: list[str] | None = None) -> int:
                     jobs_json = fh.read()
             except OSError:
                 jobs_json = ""
-        killed = killed_jobs(jobs_json, log)
+        watchdog = None
+        if args.watchdog_log:
+            try:
+                with open(args.watchdog_log, encoding="utf-8", errors="replace") as fh:
+                    watchdog = fh.read()
+            except OSError:
+                watchdog = ""
+        killed = killed_jobs(jobs_json, log, watchdog)
         receipt = failed_attestation(
             commit=args.commit, branch=args.branch, jobs=failing_jobs(args.needs_json),
             tests=failing_tests(log), run_url=args.run_url, run_attempt=args.run_attempt,
