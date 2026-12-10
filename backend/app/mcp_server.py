@@ -2427,10 +2427,12 @@ _FLEET_ONLY_ARGS = {
         "description": "The author's tier cannot do this: no pin; re-seated at this tier.",
     }, "kind": {
         # GRPH-2369. The reviewer's reason kind, the only source of a review bounce's risk
-        # class. Omitted: the bounce counts in no review gate row.
-        "type": "string", "enum": list(rules_svc.BOUNCE_KINDS),
-        "description": "defect: the work was wrong (risk high). record: the record was "
-                       "incomplete (standard). Omit and no class is recorded.",
+        # class. Omitted: the bounce counts in no review gate row. The enum alone, with no
+        # `type` or description: a planner key carries `bounce`, and its manifest saving had
+        # 44 chars left above the 7% floor (test_mcp_role_manifest). The described form cost
+        # 193 and took it to 6.8%. What each kind means is in the review skill and the
+        # reviewer prompt, and `fleet.bounce` refuses any other value.
+        "enum": list(rules_svc.BOUNCE_KINDS),
     }},
     # GRPH-1645. Fleet-only for the reason every entry here is: the ceiling is measured
     # on the base manifest, and only a drain sends this. The dispatcher still filters,
