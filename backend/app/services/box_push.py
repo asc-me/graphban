@@ -27,9 +27,11 @@ import json
 import logging
 import re
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from datetime import datetime, timedelta, timezone
@@ -74,10 +76,13 @@ _work_summary_seen = False
 #: later push in this process sends the 9-week window. A restart backfills again, which the
 #: console's last-write-wins makes harmless.
 _summary_backfilled: set[str] = set()
-#: One work-summary push at a time in this process (GRPH-2365). A sync started from the API
-#: while the sync loop is mid-push waits here, and computes its rows only once it holds the
-#: lock, so the newest request the console receives is always built from the newest data.
+#: One work-summary push at a time in this worker process (GRPH-2365). Two sync requests
+#: handled by the same worker queue here. Workers do not share it: `_one_summary_push`
+#: adds the Postgres lock that holds across them.
 _summary_lock = threading.Lock()
+#: Postgres advisory-lock key for the work-summary push: one push at a time across every
+#: API worker of this box. Fixed and distinct from `leader._BOOT_KEY` and `_LEADER_KEY`.
+_SUMMARY_PUSH_KEY = 0x4752_4248_0003
 #: Start of the current run of failed project pushes; None while nothing is failing.
 _failing_since: datetime | None = None
 _SHA = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -448,8 +453,9 @@ def push_work_summary(db: Session, *, now: datetime | None = None) -> dict | Non
     which recomputes its rows rather than resending these. The deployment credential is the
     only auth the route takes; a box without one sends nothing.
 
-    Two syncs never push at once: a second caller waits for the first to finish and then
-    recomputes (GRPH-2365), so "latest push wins" on the console is enough.
+    Two syncs never push at once, whichever API workers handle them: the second waits for
+    the first to finish and only then reads the box (GRPH-2365, `_one_summary_push`), so
+    "latest push wins" on the console is enough.
     """
     from app.config import settings
 
@@ -457,13 +463,48 @@ def push_work_summary(db: Session, *, now: datetime | None = None) -> dict | Non
         return None
     if not _work_summary_seen:
         return None
-    with _summary_lock:
+    with _one_summary_push(db):
         return _push_work_summary_locked(db, now=now)
 
 
+@contextmanager
+def _one_summary_push(db: Session) -> Iterator[None]:
+    """Hold this box's one work-summary push slot for the length of the block (GRPH-2365).
+
+    The thread lock queues the sync requests of one worker process. On Postgres the box runs
+    several workers (`WEB_CONCURRENCY`) and any of them may take a sync, so a session-level
+    advisory lock queues them all. It is held on its own connection, not the caller's, so
+    the commits and rollbacks of the push never touch it, and it is session-level so that
+    no transaction stays open while the console answers. Postgres frees it when that
+    connection ends, so a worker killed mid-push never blocks the next sync. SQLite is
+    always one process (`serve.effective_workers`): the thread lock is the whole guarantee.
+    """
+    with _summary_lock:
+        bind = db.get_bind()
+        if bind.dialect.name != "postgresql":
+            yield
+            return
+        with bind.engine.connect() as conn:
+            conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": _SUMMARY_PUSH_KEY})
+            conn.commit()
+            try:
+                yield
+            finally:
+                try:
+                    conn.execute(text("SELECT pg_advisory_unlock(:k)"),
+                                 {"k": _SUMMARY_PUSH_KEY})
+                    conn.commit()
+                except Exception:  # noqa: BLE001 — the push is over; only the unlock failed
+                    # Returned to the pool, this session would keep the lock and block
+                    # every later push. Closing it is what makes Postgres let go.
+                    logger.exception(
+                        "work summary push lock was not released; closing its connection")
+                    conn.invalidate()
+
+
 def _push_work_summary_locked(db: Session, *, now: datetime | None) -> dict:
-    # Every row below is read after the lock is held: a push that waited sends what the
-    # box holds now, never what it held when it started waiting.
+    # Every row below is read after `_one_summary_push` is held: a push that waited sends
+    # what the box holds now, never what it held when it started waiting.
     from app.services import code_sync, link_device, work_summary
 
     try:
