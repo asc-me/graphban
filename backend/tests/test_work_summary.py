@@ -1362,6 +1362,48 @@ def test_a_sign_off_keeps_the_rules_in_force_and_each_item_counts_at_that_level(
     assert not [k for k in rows if k[0] == "review"]
 
 
+def test_a_sign_off_whose_rule_read_fails_keeps_its_audit_row_and_its_week_sends_no_counts(
+        client, gkey, gate_proj, sabotage_rule_on, monkeypatch):
+    """The stamp is a read made after the sign-off has landed. When that read fails — here on
+    a statement the database refuses, which on Postgres ends the transaction it ran in — the
+    sign-off still answers, its audit row is kept with everything but `rules`, and the week
+    sends no sign-off counts: one of two would read as all of them.
+    Sabotage: drop the `try` around the stamp in `mcp_server._audit_tool` and the sign-off
+    answers 500 on both engines; drop its savepoint and on Postgres the audit row is lost
+    with the stamp (SQLite keeps the transaction, so only the Postgres run sees that one)."""
+    from sqlalchemy import text
+
+    from app.db import SessionLocal
+    from app.models import Event
+    from app.services import rules
+
+    first, reviewer = _ready_for_review(client, gkey, effort=0)
+    _rpc(client, gkey, "sign_off", {"id": first, "agent_id": reviewer["agent_id"]})  # refused
+    _ok(client, gkey, "sign_off",
+        {"id": first, "agent_id": reviewer["agent_id"], "evidence": [SABOTAGE]})
+    with SessionLocal() as db:
+        before = _live_gates(db, gate_proj)[("rule", SAB, "enforce", "high")]
+    assert (before["refusals"], before["signed_off_items"]) == (1, 1)
+
+    def refused_by_the_database(db, project_id):
+        db.execute(text("select 1 from grph_2386_no_such_table"))
+
+    monkeypatch.setattr(rules, "levels_in_force", refused_by_the_database)
+    second, reviewer = _ready_for_review(client, gkey, effort=0)
+    done = _ok(client, gkey, "sign_off",
+               {"id": second, "agent_id": reviewer["agent_id"], "evidence": [SABOTAGE]})
+    assert done["status"] == "done"
+
+    with SessionLocal() as db:
+        kept = [e.meta for e in db.query(Event).filter_by(
+            project_id=gate_proj, action="sign_off").order_by(Event.ts, Event.id)]
+        row = _live_gates(db, gate_proj)[("rule", SAB, "enforce", "high")]
+    assert ["rules" in m for m in kept] == [True, False]
+    assert {"status", "evidence", "work"} <= set(kept[1])       # the rest of the row is kept
+    assert row["refusals"] == 1
+    assert "signed_off_items" not in row and "fixes_after_signoff" not in row
+
+
 def test_levels_in_force_lists_what_is_on_at_its_level_and_nothing_that_is_off(
         gate_proj, sabotage_rule_on):
     """`rules.levels_in_force`: a library rule that is off is absent, an observing one of the

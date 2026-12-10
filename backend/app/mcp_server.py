@@ -5040,9 +5040,14 @@ def _audit_tool(db: Session, key: ApiKey, name: str, result: Any,
     # that moment, so the gate rows count the item in each rule's row at that level. Rule ids
     # only. A read that fails leaves no key: the sign-off is then unmeasured for those rows,
     # which is what `work_summary.gate_rows` reads a missing key as, and its audit row is kept.
+    # The read runs in a savepoint because on Postgres a statement the database refuses ends
+    # the whole transaction: without one the audit row below is lost with the stamp, and the
+    # sign-off, which has already landed, answers 500.
     if name == "sign_off" and target_id and project_id:
         try:
-            meta = {**(meta or {}), "rules": rules_svc.levels_in_force(db, project_id)}
+            with db.begin_nested():
+                levels = rules_svc.levels_in_force(db, project_id)
+            meta = {**(meta or {}), "rules": levels}
         except Exception:  # noqa: BLE001 — the audit row matters more than its stamp
             logger.exception("sign_off %s: rule levels not read", target_id)
     events_svc.record_key(
