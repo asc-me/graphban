@@ -149,17 +149,23 @@ def record_override(db: Session, item: Item, rule_id: str, actor: str,
 
 
 def record_held(db: Session, item: Item, rule_id: str, started_at: datetime,
-                ended_at: datetime) -> bool:
+                ended_at: datetime, work: dict | None = None) -> bool:
     """The item was held by the rule from `started_at` to `ended_at`. Seconds are stored per
-    rule; a hold that ends before it starts is refused rather than recorded as zero."""
+    rule; a hold that ends before it starts is refused rather than recorded as zero.
+
+    `work` is the item's work mark when the rule let it pass (GRPH-2370). An override passes
+    no mark: a person letting the item through is not the work passing the rule."""
     rule_toggles._rule(rule_id)
     started, ended = _aware(started_at), _aware(ended_at)
     if ended < started:
         raise ValueError("a hold cannot end before it starts")
+    ref: dict = {"seconds": int((ended - started).total_seconds())}
+    if work is not None:
+        ref["work"] = dict(work)
     return observations_svc._add(
         db, item, kind=HELD_KIND, key=f"held:{item.id}:{rule_id}:{started.isoformat()}",
         origin="live", stage=rule_toggles.LIBRARY[rule_id].stage, rule_id=rule_id,
-        ref={"seconds": int((ended - started).total_seconds())}, occurred_at=ended)
+        ref=ref, occurred_at=ended)
 
 
 def open_hold(db: Session, item_id: str, rule_id: str) -> datetime | None:
@@ -178,16 +184,18 @@ def open_hold(db: Session, item_id: str, rule_id: str) -> datetime | None:
     return _aware(start) if start is not None else None
 
 
-def close_holds(db: Session, item: Item, rule_ids, ended_at: datetime | None = None) -> int:
+def close_holds(db: Session, item: Item, rule_ids, ended_at: datetime | None = None,
+                work: dict | None = None) -> int:
     """The item got past these rules: each open hold is recorded as held time. A rule not in
-    the loaded library holds nothing. Returns how many holds were closed."""
+    the loaded library holds nothing. Returns how many holds were closed. `work` is the item's
+    work mark at the pass (`observations.work_mark`), kept on each closed hold."""
     ended, n = _aware(ended_at or _now()), 0
     for rule_id in rule_ids:
         if rule_id not in rule_toggles.LIBRARY:
             continue
         start = open_hold(db, item.id, rule_id)
         if start is not None:
-            n += record_held(db, item, rule_id, start, max(start, ended))
+            n += record_held(db, item, rule_id, start, max(start, ended), work=work)
     return n
 
 
