@@ -209,9 +209,13 @@ def test_a_server_whose_machines_are_not_its_host_offers_no_harness_provider(
 
 def test_an_available_same_host_harness_can_be_chosen_with_the_bridge_url(
         client, auth, monkeypatch):
+    from app.providers import probe
     from app.services import machines as machines_svc
 
     monkeypatch.setattr(machines_svc, "is_same_host", lambda request: True)
+    # The save probes the bridge at host.docker.internal, a name only Docker resolves. No
+    # bridge runs here: "cannot be asked", without the lookup (GRPH-2387).
+    monkeypatch.setattr(probe, "_local_harness", lambda base_url, api_key: None)
     _report(client, auth, [_h("claude"), _h("grok", "not_signed_in")])
     r = _create(client, auth, "claude")
     assert r.status_code == 201, r.text

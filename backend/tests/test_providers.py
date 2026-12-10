@@ -12,7 +12,12 @@ def test_provider_registry_endpoint(client, auth):
     assert {"stub", "anthropic", "openai", "ollama", "groq", "deepseek", "mistral", "xai", "gemini"} <= ids
 
 
-def test_set_active_provider_config_redacted_and_live(client, auth):
+def test_set_active_provider_config_redacted_and_live(client, auth, monkeypatch):
+    # Saving a model asks the endpoint for its catalog; api.openai.com cannot be asked from
+    # the suite, and "cannot be asked" is what an unreachable host answers (GRPH-2387).
+    from app.services import platform as platform_svc
+
+    monkeypatch.setattr(platform_svc.probe, "known_models", lambda *a, **k: None)
     r = client.patch(
         "/api/platform",
         json={
@@ -45,7 +50,11 @@ def test_provider_key_is_write_only(client, auth):
     assert providers._active["api_key"] == "sk-keep"
 
 
-def test_ollama_rich_config_drives_provider(client, auth):
+def test_ollama_rich_config_drives_provider(client, auth, monkeypatch):
+    # As above: the tailnet host is not asked for its tags (GRPH-2387).
+    from app.services import platform as platform_svc
+
+    monkeypatch.setattr(platform_svc.probe, "known_models", lambda *a, **k: None)
     r = client.patch("/api/platform", json={
         "active_chat_provider": "ollama",
         "providers": {"ollama": {"base_url": "https://ollama.example.ts.net", "chat_model": "qwen2.5",

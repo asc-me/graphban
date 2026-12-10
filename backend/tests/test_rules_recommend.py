@@ -10,6 +10,17 @@ PID = "core"
 
 
 @pytest.fixture(autouse=True)
+def _no_github(monkeypatch):
+    """The seeded project is connected to GitHub, so every read of its recommendations asked
+    api.github.com for pull requests (GRPH-2387). Here GitHub does not answer, which the
+    engine reports as `fetch_failed`; a test about the GitHub source replaces this."""
+    def unreachable(repo):
+        raise ConnectionError("api.github.com is not reachable from the test suite")
+
+    monkeypatch.setattr(rr, "_fetch_pr_titles", unreachable)
+
+
+@pytest.fixture(autouse=True)
 def _fresh(client):
     rr.clear_cache()
     yield
