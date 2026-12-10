@@ -204,12 +204,16 @@ jobs:
       # The suite is serial otherwise and the runner has cores going spare.
       # GB_SCHEMA_PROBE_DIR is a known path so the every-tool ratchet's observations (and the
       # manifest this shard ran against) can leave the job: see backend-sqlite-ratchet.
+      # GRPH-2384: the watchdog makes every pytest process print its running test and every
+      # thread's stack at 9 and 11.5 min of this step, before the job's 15-minute bound
+      # cancels it with no FAILED line (see scripts/stackdump_watchdog.sh, tests/stackdump.py).
       - name: pytest (this shard)
         env:
           GB_SCHEMA_PROBE_DIR: ${{ runner.temp }}/schema-probe
+          GB_STACKDUMP_DIR: ${{ runner.temp }}/stackdump
         run: |
           mkdir -p "$GB_SCHEMA_PROBE_DIR"
-          .venv/bin/python -m pytest -q -n auto
+          scripts/stackdump_watchdog.sh 540,690 -- .venv/bin/python -m pytest -q -n auto
       - uses: actions/upload-artifact@v4
         with:
           name: schema-probe-sqlite-${{ matrix.shard }}
@@ -316,8 +320,11 @@ jobs:
         run: .venv/bin/python scripts/lock_constraints.py check uv.lock --strict
       # -n auto: one worker per core, each with its own database (see tests/conftest.py).
       # The suite is serial otherwise and the runner has cores going spare.
-      - run: .venv/bin/python -m pytest -q -n auto
+      # The same stack-dump watchdog as backend-sqlite (GRPH-2384).
+      - name: pytest (this shard)
+        run: scripts/stackdump_watchdog.sh 540,690 -- .venv/bin/python -m pytest -q -n auto
         env:
+          GB_STACKDUMP_DIR: ${{ runner.temp }}/stackdump
           # The service's host port is assigned per job (see `ports` above), and the `job`
           # context is only readable at step level.
           DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:${{ job.services.db.ports['5432'] }}/graphban_test
