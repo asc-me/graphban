@@ -169,6 +169,9 @@ def pytest_configure(config):
     # value instead of minting a second one nobody reads.
     os.environ.setdefault(schema_probe.ENV_DIR, schema_probe.make_dir())
     schema_probe.install()
+    # GRPH-2384: with GB_STACKDUMP_DIR set (CI's pytest steps), SIGUSR1 dumps every thread's
+    # stack and the running test. A no-op otherwise. See tests/stackdump.py.
+    config.pluginmanager.import_plugin("tests.stackdump")
     config.addinivalue_line(
         "markers", "sign_off_gate: run `review.sign_off_before_done` as production does (on)")
 
