@@ -983,3 +983,183 @@ def test_a_sync_with_the_box_switch_off_sends_no_work_summary(_clean_database, m
         assert "work_summary" not in out
     finally:
         db.close()
+
+
+# ---- GRPH-2365: recompute on every push, one push at a time ------------------------------
+
+from app.config import settings as _settings  # noqa: E402
+
+_pg = pytest.mark.skipif(_settings.is_sqlite,
+                         reason="advisory locks are Postgres-only; SQLite is one process")
+
+
+def _two_syncs_at_once(monkeypatch):
+    """Start a second work-summary push while the first is held mid-POST, add an attempt
+    while the second waits, then let both finish. Returns what the console saw."""
+    import threading
+
+    _summary_box(monkeypatch)
+    box_push._summary_backfilled.add("ws")
+    state = {"in_flight": 0, "max": 0, "posts": []}
+    lock = threading.Lock()
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    def post(url, json=None, headers=None, timeout=None):
+        with lock:
+            state["in_flight"] += 1
+            state["max"] = max(state["max"], state["in_flight"])
+            state["posts"].append(json)
+        if not first_started.is_set():
+            first_started.set()
+            release_first.wait(5)
+        with lock:
+            state["in_flight"] -= 1
+        return _Receipt([])
+
+    monkeypatch.setattr(box_push.httpx, "post", post)
+    results = {}
+
+    def run(name):
+        s = _db()
+        try:
+            results[name] = box_push.push_work_summary(s, now=NOW)
+        finally:
+            s.close()
+
+    first = threading.Thread(target=run, args=("first",))
+    first.start()
+    assert first_started.wait(5)
+    second = threading.Thread(target=run, args=("second",))
+    second.start()
+    # Data that lands while the second sync waits is in what the second sync sends.
+    db = _db()
+    try:
+        db.add(AttemptTelemetry(id="at-sum-while-waiting", project_id="ws", outcome="bounced",
+                                derived_at=NOW, tokens_in=7, tokens_out=3, **CELL))
+        db.commit()
+    finally:
+        db.close()
+    second.join(0.3)
+    state["second_waited"] = second.is_alive()
+    release_first.set()
+    first.join(5)
+    second.join(5)
+    assert not first.is_alive() and not second.is_alive()
+    state["results"] = results
+    return state
+
+
+def _assert_one_push_at_a_time(state):
+    assert state["second_waited"], "the second push must wait for the first"
+    assert state["max"] == 1
+    assert len(state["posts"]) == 18
+    assert state["results"]["first"]["sent"] == state["results"]["second"]["sent"] == [
+        {"project_id": "ws", "weeks": 9}]
+    (cell,) = state["posts"][-1]["attempts"]
+    assert cell["attempts_finished"] == 2 and cell["tokens_in"] == 107
+
+
+def test_two_syncs_never_push_the_work_summary_at_once(_clean_database, monkeypatch):
+    # Two sync requests on one worker: the second waits for the first, so no POST is ever
+    # in flight alongside another, and the waiting push reads the box only once it runs.
+    _assert_one_push_at_a_time(_two_syncs_at_once(monkeypatch))
+
+
+@_pg
+def test_two_workers_never_push_the_work_summary_at_once(_clean_database, monkeypatch):
+    # Two sync requests on two uvicorn workers. Each worker has its own `_summary_lock`,
+    # so here the thread lock excludes nobody and only the Postgres lock can queue them.
+    import contextlib
+
+    monkeypatch.setattr(box_push, "_summary_lock", contextlib.nullcontext())
+    _assert_one_push_at_a_time(_two_syncs_at_once(monkeypatch))
+
+
+@_pg
+def test_work_summary_push_holds_the_box_wide_lock_only_while_it_pushes(
+        _clean_database, monkeypatch):
+    # What another worker's session sees: the push slot is taken while a POST is in flight
+    # and free again once the push returns, also after a push whose every request failed.
+    from sqlalchemy import create_engine, text
+
+    def try_lock(conn):
+        got = conn.execute(text("SELECT pg_try_advisory_lock(:k)"),
+                           {"k": box_push._SUMMARY_PUSH_KEY}).scalar()
+        if got:
+            conn.execute(text("SELECT pg_advisory_unlock(:k)"),
+                         {"k": box_push._SUMMARY_PUSH_KEY})
+        return got
+
+    other = create_engine(_settings.database_url)
+    seen = []
+
+    def answer(n):
+        with other.connect() as conn:
+            seen.append(try_lock(conn))
+        if n > 9:
+            raise httpx.ConnectError("console unreachable")
+        return _Receipt([])
+
+    _summary_box(monkeypatch, answer=answer)
+    box_push._summary_backfilled.add("ws")
+    db = _db()
+    try:
+        with other.connect() as conn:
+            assert try_lock(conn) is True
+        assert box_push.push_work_summary(db, now=NOW)["sent"] == [
+            {"project_id": "ws", "weeks": 9}]
+        assert seen == [False] * 9
+        with other.connect() as conn:
+            assert try_lock(conn) is True
+        assert box_push.push_work_summary(db, now=NOW)["errors"]
+        assert seen == [False] * 10
+        with other.connect() as conn:
+            assert try_lock(conn) is True
+    finally:
+        db.close()
+        other.dispose()
+
+
+def test_work_summary_sends_whole_values_so_a_count_falling_to_zero_arrives_as_zero(
+        _clean_database, monkeypatch):
+    # Replace, never delta: the week whose item was done shows items_done 1, and once the
+    # item is reopened the next push sends that week's measured 0, not a -1 and not nothing.
+    posts = _summary_box(monkeypatch)
+    week = week_of(NOW - timedelta(weeks=8))
+    db = _db()
+    try:
+        box_push.push_work_summary(db, now=NOW)
+        assert {p["json"]["week"]: p["json"] for p in posts}[week]["item_counts"][
+            "items_done"] == 1
+        item = db.get(Item, "it-sum-1")
+        item.status, item.done_at = "next", None
+        db.commit()
+        posts.clear()
+        box_push.push_work_summary(db, now=NOW)
+        counts = {p["json"]["week"]: p["json"] for p in posts}[week]["item_counts"]
+        assert counts["items_done"] == 0 and counts["created_to_done_count"] == 0
+        assert "created_to_done_seconds" not in counts
+    finally:
+        db.close()
+
+
+def test_work_summary_push_omits_an_unreported_token_count_never_sends_zero(
+        _clean_database, monkeypatch):
+    # The acceptance bar of GRPH-2365, at the wire: a cell whose attempts reported no tokens
+    # carries its measured count (0) and no token sums at all.
+    posts = _summary_box(monkeypatch)
+    db = _db()
+    try:
+        db.add(AttemptTelemetry(id="at-sum-notok", project_id="ws", outcome="signed_off",
+                                derived_at=NOW - timedelta(weeks=1), tier_requested="frontier",
+                                tier_source="decider", vendor="anthropic", model="opus"))
+        db.commit()
+        box_push.push_work_summary(db, now=NOW)
+        body = {p["json"]["week"]: p["json"] for p in posts}[week_of(NOW - timedelta(weeks=1))]
+        (cell,) = body["attempts"]
+        assert cell["attempts_finished"] == 1 and cell["tokens_attempts"] == 0
+        assert "tokens_in" not in cell and "tokens_out" not in cell
+        assert "wall_seconds" not in cell and cell["wall_attempts"] == 0
+    finally:
+        db.close()
