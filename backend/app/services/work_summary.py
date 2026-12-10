@@ -8,6 +8,10 @@ ids, titles, text or names.
 A sum the box could not measure is OMITTED, never sent as 0. Its count — how many
 attempts stored the value — is always sent, because that count was measured: zero
 attempts reporting tokens is a fact, a token total of zero would be a guess.
+
+Field names are the console's (`docs/contract.md` there, "The weekly work summary"): it
+refuses a whole push over one name it does not know, so a count is spelled here exactly
+as its intake spells it.
 """
 from __future__ import annotations
 
@@ -16,7 +20,7 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import AttemptTelemetry
+from app.models import AttemptTelemetry, Item
 from app.services.harness import week_of
 
 #: The outcomes an attempt row can end in that get their own column. An attempt counts in
@@ -25,10 +29,10 @@ _OUTCOME_COLUMNS = ("signed_off", "bounced", "blocked", "released")
 
 #: (sum key, count key) pairs. A sum is present only when its count is above zero.
 _SUMS = (
-    ("tokens_in", "tokens_reported"),
-    ("tokens_out", "tokens_reported"),
-    ("wall_seconds", "wall_seconds_reported"),
-    ("claim_to_finish_seconds", "claim_to_finish_reported"),
+    ("tokens_in", "tokens_attempts"),
+    ("tokens_out", "tokens_attempts"),
+    ("wall_seconds", "wall_attempts"),
+    ("claim_to_finish_seconds", "claim_to_finish_attempts"),
 )
 
 
@@ -66,9 +70,9 @@ def attempt_rows(db: Session, project_id: str, *, since: datetime | None = None,
         tier_requested, tier_source, vendor, model = _cell(row)
         acc = buckets.setdefault((week, tier_requested, tier_source, vendor, model), {
             "attempts_finished": 0, **{k: 0 for k in _OUTCOME_COLUMNS},
-            "tokens_in": 0, "tokens_out": 0, "tokens_reported": 0,
-            "wall_seconds": 0, "wall_seconds_reported": 0,
-            "claim_to_finish_seconds": 0, "claim_to_finish_reported": 0,
+            "tokens_in": 0, "tokens_out": 0, "tokens_attempts": 0,
+            "wall_seconds": 0, "wall_attempts": 0,
+            "claim_to_finish_seconds": 0, "claim_to_finish_attempts": 0,
         })
         acc["attempts_finished"] += 1
         if row.outcome in _OUTCOME_COLUMNS:
@@ -76,13 +80,13 @@ def attempt_rows(db: Session, project_id: str, *, since: datetime | None = None,
         if row.tokens_in is not None and row.tokens_out is not None:
             acc["tokens_in"] += int(row.tokens_in)
             acc["tokens_out"] += int(row.tokens_out)
-            acc["tokens_reported"] += 1
+            acc["tokens_attempts"] += 1
         if row.wall_seconds is not None:
             acc["wall_seconds"] += int(row.wall_seconds)
-            acc["wall_seconds_reported"] += 1
+            acc["wall_attempts"] += 1
         if row.claim_to_finish_s is not None:
             acc["claim_to_finish_seconds"] += int(row.claim_to_finish_s)
-            acc["claim_to_finish_reported"] += 1
+            acc["claim_to_finish_attempts"] += 1
 
     out: list[dict] = []
     for (week, tier_requested, tier_source, vendor, model), acc in sorted(buckets.items()):
@@ -92,5 +96,62 @@ def attempt_rows(db: Session, project_id: str, *, since: datetime | None = None,
         for sum_key, count_key in _SUMS:
             if not acc[count_key]:
                 del row[sum_key]
+        out.append(row)
+    return out
+
+
+def item_rows(db: Session, project_id: str, *, since: datetime | None = None,
+              until: datetime | None = None) -> list[dict]:
+    """One row per ISO week (UTC): `items_created`, `items_done`, and the sum and count of
+    created-to-done seconds for the items done that week.
+
+    An item counts as created in the week of its `created_at` and as done in the week of
+    its `done_at`, so one item can add to two rows. `done_at` is the time the item last
+    arrived at `done` and is NULL on anything not done: an item reopened after a push
+    leaves its week's `items_done` on the next one, which is the recompute the console
+    expects. Every item of the project counts, whatever its kind or how it was closed.
+
+    `since`/`until` bound both timestamps to the push window (inclusive / exclusive). A
+    week inside the window with no item created and none done has no row. Both counts are
+    always sent in a row that exists, 0 included. `created_to_done_count` says how many of
+    the week's done items the sum covers, and the sum is omitted when it covers none. An
+    item recorded as done a second or more before it was created has no duration the box
+    can state: it counts in `items_done` and adds to neither the sum nor its count, and
+    the sum the console requires to be non-negative stays so.
+    """
+    def window(col):
+        clauses = [Item.project_id == project_id, col.is_not(None)]
+        if since is not None:
+            clauses.append(col >= since)
+        if until is not None:
+            clauses.append(col < until)
+        return clauses
+
+    buckets: dict[str, dict] = {}
+
+    def bucket(when: datetime) -> dict:
+        return buckets.setdefault(week_of(when), {
+            "items_created": 0, "items_done": 0,
+            "created_to_done_seconds": 0, "created_to_done_count": 0})
+
+    for (created_at,) in db.execute(select(Item.created_at).where(*window(Item.created_at))):
+        bucket(created_at)["items_created"] += 1
+    done = select(Item.created_at, Item.done_at).where(*window(Item.done_at))
+    for created_at, done_at in db.execute(done):
+        acc = bucket(done_at)
+        acc["items_done"] += 1
+        # Both come from one row, so both are naive (SQLite) or both aware (Postgres).
+        # Truncation toward zero keeps an item created already done at 0 seconds: its
+        # `done_at` is stamped a few microseconds before its `created_at` default.
+        seconds = int((done_at - created_at).total_seconds())
+        if seconds >= 0:
+            acc["created_to_done_seconds"] += seconds
+            acc["created_to_done_count"] += 1
+
+    out: list[dict] = []
+    for week, acc in sorted(buckets.items()):
+        row = {"week": week, **acc}
+        if not acc["created_to_done_count"]:
+            del row["created_to_done_seconds"]
         out.append(row)
     return out
