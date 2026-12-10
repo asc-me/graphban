@@ -4178,6 +4178,9 @@ class Merger:
     #: merge so the GRPH-798 hold clears on the next tick without a restart.
     remote: str = ""
     base: str = ""
+    #: False: only items put in `watching` by the caller are asked (GRPH-2359, the review-ready
+    #: watcher), never every done item in scope.
+    discover: bool = True
     #: Set once the client turned out not to hold a tool this needs. Reported once and the
     #: merger stops asking, rather than a refusal per tick for the length of the wave.
     disabled_because: str = ""
@@ -4213,7 +4216,8 @@ class Merger:
         if not self.enabled or self.disabled_because:
             return False
         # GRPH-880: discover candidates from the attestation, not from observing departures.
-        self._discover_candidates(wave)
+        if self.discover:
+            self._discover_candidates(wave)
         merged_any = False
         release: str | None = None
         for item_id in list(self.watching):

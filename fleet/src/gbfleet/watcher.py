@@ -1401,6 +1401,16 @@ def spawn_reviewer(args_: list[str], directory: Path, item: str, code: str) -> s
     return proc
 
 
+def merge_hooks(merger, wave) -> dict:
+    """The `merge_note` / `merge_tick` pair `watch_reviews` takes under `--merge` (GRPH-2359)."""
+    def tick() -> bool:
+        merger.tick(wave)
+        return bool(merger.watching)
+
+    return {"merge_note": lambda item: merger.watching.setdefault(item, ""),
+            "merge_tick": tick}
+
+
 def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory: Path,
                   mint: Callable[[dict], str],
                   start: Callable[[str, str], subprocess.Popen], every: int,
@@ -1409,8 +1419,17 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
                   sleep: Callable[[float], None] | None = None,
                   gate: Callable[[], str] = lambda: "",
                   paused: Callable[[], bool] = lambda: False,
-                  announce: Callable[[str, str], None] = lambda kind, subject: None) -> None:
-    """As `watch`: stay alive while a reviewer this process started runs."""
+                  announce: Callable[[str, str], None] = lambda kind, subject: None,
+                  merge_note: Callable[[str], None] | None = None,
+                  merge_tick: Callable[[], bool] = lambda: False) -> None:
+    """As `watch`: stay alive while a reviewer this process started runs.
+
+    GRPH-2359. With `--merge` the caller passes `merge_note` (hand an item to the merger) and
+    `merge_tick` (ask the merger once; True while a merge is still waiting). An item is handed
+    over when its reviewer child EXITS, because the merger only takes an item that is `done`
+    with a sign-off naming a commit; a bounced item is dropped by the merger itself. Without
+    them nothing is merged and the loop is what it was.
+    """
     sleep = sleep or time.sleep
     children: list[tuple[str, float, subprocess.Popen]] = []
 
@@ -1430,7 +1449,10 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
             else:
                 note_exit(directory, item, code, time.monotonic() - began, log)
                 announce("idle" if code == 0 else "stuck", item)
+                if merge_note is not None:
+                    merge_note(item)
         children = running
-        if not children:
+        waiting = merge_tick() if merge_note is not None else False
+        if not children and not waiting:
             return
         sleep(every)

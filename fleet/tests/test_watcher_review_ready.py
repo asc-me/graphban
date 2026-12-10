@@ -441,3 +441,56 @@ def test_the_summary_counts_skipped_rows(tmp_path):
     row = _row(builder_vendor="anthropic", builder_model="sonnet")
     assert _run(FakeView([row]), tmp_path, minted, started, logs) == []
     assert logs[-1] == "watcher: review-ready cycle read 1 review item, skipped 1, started 0"
+
+
+# ---- `--merge` (GRPH-2359) ----------------------------------------------------------------------
+
+def _merge_run(tmp_path, forge_head, *, merge, monkeypatch):
+    """One review item, one child that signs it off at REVIEWED, one fake ledger and forge."""
+    from pathlib import Path
+
+    from gbfleet import propose as propose_mod
+    from gbfleet.supervisor import Merger, Wave
+    from tests.test_merge_after_sign_off import _Ledger, _done_item, _only_gh
+    from tests.test_propose import _Forge
+
+    forge = _Forge(draft=False, head=forge_head)
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose_mod.subprocess, "run", _only_gh(forge))
+    ledger = _Ledger({"GRPH-1": _done_item("GRPH-1", status="review")})
+    merger = Merger(Path("/tmp/does-not-matter"), ledger, enabled=True, discover=False,
+                    agent_id="W")
+
+    class Child:
+        def poll(self):
+            ledger.items["GRPH-1"]["status"] = "done"  # the reviewer signed off
+            return 0
+
+    def start(item, code):
+        (tmp_path / f"review-{item}.pid").write_text("999999999")
+        return Child()
+
+    hooks = watcher.merge_hooks(merger, Wave()) if merge else {}
+    watcher.watch_reviews(FakeView([_row()]), adapter="claude", model="sonnet",
+                          directory=tmp_path, mint=lambda row: "CODE", start=start,
+                          every=1, log=lambda line: None, sleep=lambda s: None, **hooks)
+    return forge, ledger
+
+
+def test_merge_merges_what_the_watchers_child_signed_off_at_the_pr_head(tmp_path, monkeypatch):
+    from tests.test_propose import MERGE_OID, REVIEWED
+    forge, ledger = _merge_run(tmp_path, REVIEWED, merge=True, monkeypatch=monkeypatch)
+    assert "pr merge" in forge.verbs()
+    receipt = ledger.wrote("update_item")[0]["evidence"][0]
+    assert receipt["kind"] == "url" and receipt["commit"] == MERGE_OID
+
+
+def test_merge_does_not_merge_a_sign_off_at_another_commit(tmp_path, monkeypatch):
+    forge, ledger = _merge_run(tmp_path, "b" * 40, merge=True, monkeypatch=monkeypatch)
+    assert "pr merge" not in forge.verbs()
+    assert len(ledger.wrote("bounce")) == 1
+
+
+def test_without_merge_the_watcher_merges_nothing(tmp_path, monkeypatch):
+    forge, ledger = _merge_run(tmp_path, "a" * 40, merge=False, monkeypatch=monkeypatch)
+    assert forge.calls == [] and ledger.wrote("update_item") == []

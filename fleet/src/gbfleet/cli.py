@@ -1174,6 +1174,7 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
     """`--on review-ready`: one review-only seat and one `gbfleet up` child per review item."""
     client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
                       project_id=args.project)
+    merge_client = None
     try:
         vendor, model, up_args = watcher_mod.reviewer_up_args(
             args.adapter, repo=args.repo, server=args.server, project=args.project,
@@ -1190,18 +1191,32 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
     mint = watcher_mod.Minter(client, label=f"gbfleet until --on {args.on} ({args.adapter})",
                               worktree=str(args.repo))
 
+    merge_hooks: dict = {}
+    if args.merge:
+        # GRPH-2359. The one widening, under the one flag that asks for it, as `up --merge`.
+        # Only items this watcher's own reviewers finished are handed over: the merger's own
+        # discovery walks every done item, which is a drain's scope, not the watcher's.
+        merge_client = Graphban(base_url=args.server, api_key=api_key,
+                                allowed=SPAWN_READS | MERGE_TOOLS, project_id=args.project)
+        repo = Path(args.repo)
+        merger = Merger(repo, merge_client, enabled=True, remote=remote_for(repo),
+                        discover=False)
+        merge_hooks = watcher_mod.merge_hooks(merger, Wave())
+
     try:
         watcher_mod.watch_reviews(
             watcher_mod.ReviewServerView(client), adapter=vendor, model=model,
             directory=directory, every=every, mint=mint,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), gate=gate,
             start=lambda item, code: watcher_mod.spawn_reviewer(up_args, directory, item, code),
-            paused=paused, announce=announce)
+            paused=paused, announce=announce, **merge_hooks)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1
     finally:
         client.close()
+        if merge_client is not None:
+            merge_client.close()
     return 0
 
 
