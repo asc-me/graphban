@@ -89,3 +89,26 @@ def test_33rd_name_refused_and_removal_rules(db):
                                   "2001:db8::1"])
 def test_non_rfc1918_addresses_not_added_from_host(db, host):
     assert tls_names.add_seen_host(db, host) is False
+
+
+def test_hostname_lookup_is_real_and_stubbed_only_for_the_suite(monkeypatch):
+    """GRPH-2387: conftest stubs `hostname_addresses` so an app start never reaches the
+    resolver. The real function still asks getaddrinfo for the machine hostname, and a
+    resolver that fails is "no addresses", not an error."""
+    real = tls_names.hostname_addresses.__wrapped__
+    assert tls_names.hostname_addresses() == []
+    monkeypatch.setattr(tls_names, "hostname_addresses", real)
+    monkeypatch.setattr(tls_names.socket, "gethostname", lambda: "ubuntu-srv")
+    asked = []
+
+    def getaddrinfo(name, *a, **k):
+        asked.append(name)
+        if name == "ubuntu-srv":
+            return [(2, 1, 6, "", ("192.168.1.20", 0)), (30, 1, 6, "", ("fe80::1%en0", 0, 0, 4))]
+        raise OSError("no such name")
+
+    monkeypatch.setattr(tls_names.socket, "getaddrinfo", getaddrinfo)
+    assert tls_names.hostname_addresses() == ["192.168.1.20", "fe80::1"]
+    assert asked == ["ubuntu-srv"]
+    monkeypatch.setattr(tls_names.socket, "gethostname", lambda: "elsewhere")
+    assert tls_names.hostname_addresses() == []

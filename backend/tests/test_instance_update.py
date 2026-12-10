@@ -115,6 +115,9 @@ def test_rest_call_returns_available_not_a_green_check(client, auth, monkeypatch
         svc, "fetch_latest",
         lambda: {"tag": "2026.10.1", "url": "https://example/2026.10.1"},
     )
+    # The running tag's notes and contract are fetched too; neither may reach GitHub (GRPH-2387).
+    monkeypatch.setattr(svc, "fetch_tag", lambda tag: None)
+    monkeypatch.setattr(svc, "fetch_contract_api", lambda tag: None)
     monkeypatch.setattr(
         svc, "running",
         lambda: {"version": "2026.09.1", "git_sha": "d596e57"},
@@ -479,6 +482,7 @@ def test_THE_CALL_rest_notes_unknown_is_not_empty(client, auth, monkeypatch):
         lambda: {"tag": "2026.10.1", "url": "https://example/x", "notes_body": "latest notes"},
     )
     monkeypatch.setattr(svc, "fetch_tag", lambda tag: None)
+    monkeypatch.setattr(svc, "fetch_contract_api", lambda tag: None)  # no GitHub (GRPH-2387)
     monkeypatch.setattr(
         svc, "running",
         lambda: {"version": "2026.09.1", "git_sha": "d596e57"},
@@ -545,11 +549,11 @@ def test_stalled_name_lookup_is_bounded_by_the_deadline(monkeypatch):
     path must still come back as unknown inside CHECK_DEADLINE."""
     monkeypatch.setattr(svc, "CHECK_DEADLINE", 0.3)
     release = _threading.Event()
-    real = _socket.getaddrinfo
 
-    def slow_dns(*a, **k):
+    def slow_dns(host, *a, **k):
+        # Stall, then fail as an absent resolver would — never a real lookup (GRPH-2387).
         release.wait(5)
-        return real(*a, **k)
+        raise _socket.gaierror(_socket.EAI_NONAME, f"{host}: stalled lookup (test)")
 
     monkeypatch.setattr(_socket, "getaddrinfo", slow_dns)
     monkeypatch.setattr(svc, "fetch_tag", lambda tag: None)

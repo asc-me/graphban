@@ -68,14 +68,21 @@ def is_private_ip(ip) -> bool:
     return any(ip.version == n.version and ip in n for n in PRIVATE_NETWORKS)
 
 
+def hostname_addresses() -> list[str]:
+    """What the machine hostname resolves to — a real resolver call (GRPH-2387).
+
+    Its own seam so the test suite can stub it once rather than pay the resolver on every app
+    start; `interface_addresses` is otherwise local (the UDP probes send nothing)."""
+    try:
+        return [info[4][0].split("%", 1)[0]
+                for info in socket.getaddrinfo(socket.gethostname(), None)]
+    except OSError:
+        return []
+
+
 def interface_addresses() -> list[str]:
     """Best-effort: every non-loopback address of this machine."""
-    found: set[str] = set()
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None):
-            found.add(info[4][0].split("%", 1)[0])
-    except OSError:
-        pass
+    found: set[str] = set(hostname_addresses())
     for family, probe in ((socket.AF_INET, "10.255.255.255"), (socket.AF_INET6, "2001:db8::1")):
         try:
             with socket.socket(family, socket.SOCK_DGRAM) as s:

@@ -163,7 +163,80 @@ from tests import schema_probe
 # read statically.
 
 
+# ---- no name resolution (GRPH-2387) -------------------------------------------------
+#
+# The suite must not depend on the runner's resolver: on a box where it is slow or absent,
+# every lookup waits for the resolver's own timeout. `socket.getaddrinfo` is replaced for the
+# whole process; loopback names and literals pass through (Postgres on `localhost`, the
+# stub servers on 127.0.0.1), anything else raises `ResolverRefused` naming the host. It is
+# deliberately NOT an OSError, which most callers swallow as "no network". A call that is
+# swallowed anyway is still recorded, and `_no_name_resolution` fails the test that made it.
+#
+# The machine hostname at app start (`tls_names.hostname_addresses`, twice per TestClient
+# start) is stubbed to "no addresses"; the stub carries the real function as `__wrapped__`,
+# which test_tls_names exercises against a fake resolver.
+
+import ipaddress  # noqa: E402
+import socket  # noqa: E402
+
+_REAL_GETADDRINFO = socket.getaddrinfo
+REFUSED_LOOKUPS: list[str] = []
+
+
+class ResolverRefused(RuntimeError):
+    """A test asked the real resolver for a name."""
+
+
+def _resolver_free(host) -> bool:
+    if host is None:  # passive / any-address: no lookup
+        return True
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    name = str(host).strip("[]").split("%", 1)[0].lower().rstrip(".")
+    if name in ("", "localhost") or name.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_unspecified
+
+
+def _guarded_getaddrinfo(host, *args, **kwargs):
+    if not _resolver_free(host):
+        REFUSED_LOOKUPS.append(str(host))
+        raise ResolverRefused(
+            f"the test suite asked the real resolver for {host!r} (GRPH-2387): stub the lookup "
+            "or the client that makes it; only localhost and loopback literals resolve here")
+    return _REAL_GETADDRINFO(host, *args, **kwargs)
+
+
+def _install_resolver_guard() -> None:
+    socket.getaddrinfo = _guarded_getaddrinfo
+    from app.services import tls_names
+
+    real = getattr(tls_names.hostname_addresses, "__wrapped__", tls_names.hostname_addresses)
+
+    def no_hostname_addresses() -> list[str]:
+        return []
+
+    no_hostname_addresses.__wrapped__ = real
+    tls_names.hostname_addresses = no_hostname_addresses
+
+
+@pytest.fixture(autouse=True)
+def _no_name_resolution():
+    REFUSED_LOOKUPS.clear()
+    yield
+    if REFUSED_LOOKUPS:
+        hosts = sorted(set(REFUSED_LOOKUPS))
+        REFUSED_LOOKUPS.clear()
+        pytest.fail(f"the test asked the real resolver for {hosts} (GRPH-2387); stub the lookup",
+                    pytrace=False)
+
+
 def pytest_configure(config):
+    _install_resolver_guard()
     # The controller mints the directory; xdist workers inherit it through the environment
     # when execnet spawns them. `setdefault` is what makes the worker keep the inherited
     # value instead of minting a second one nobody reads.
