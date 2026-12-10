@@ -1410,6 +1410,14 @@ ROUTING_SAVING_FLOOR = 20
 _HOLDOUT_SOURCE = "holdout"
 
 
+def _first(row: dict, *keys: str):
+    """The first of `keys` the row carries (the console's name, then the older one)."""
+    for k in keys:
+        if k in row:
+            return row[k]
+    return None
+
+
 def _routing_row(row: dict) -> dict:
     """A work-summary attempt row in the console's field names. An omitted sum is None."""
     return {
@@ -1420,9 +1428,9 @@ def _routing_row(row: dict) -> dict:
         "attempts_finished": row.get("attempts_finished"),
         "tokens_in": row.get("tokens_in"),
         "tokens_out": row.get("tokens_out"),
-        "tokens_attempts": row.get("tokens_reported"),
+        "tokens_attempts": _first(row, "tokens_attempts", "tokens_reported"),
         "wall_seconds": row.get("wall_seconds"),
-        "wall_attempts": row.get("wall_seconds_reported"),
+        "wall_attempts": _first(row, "wall_attempts", "wall_seconds_reported"),
     }
 
 
