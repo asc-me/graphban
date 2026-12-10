@@ -983,3 +983,109 @@ def test_a_sync_with_the_box_switch_off_sends_no_work_summary(_clean_database, m
         assert "work_summary" not in out
     finally:
         db.close()
+
+
+# ---- GRPH-2365: recompute on every push, one push at a time ------------------------------
+
+def test_two_syncs_never_push_the_work_summary_at_once(_clean_database, monkeypatch):
+    # A sync started from the API while the loop is mid-push waits for it: no POST is ever
+    # in flight alongside another, and the waiting push reads the box only once it runs.
+    import threading
+
+    _summary_box(monkeypatch)
+    box_push._summary_backfilled.add("ws")
+    state = {"in_flight": 0, "max": 0, "posts": []}
+    lock = threading.Lock()
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    def post(url, json=None, headers=None, timeout=None):
+        with lock:
+            state["in_flight"] += 1
+            state["max"] = max(state["max"], state["in_flight"])
+            state["posts"].append(json)
+        if not first_started.is_set():
+            first_started.set()
+            release_first.wait(5)
+        with lock:
+            state["in_flight"] -= 1
+        return _Receipt([])
+
+    monkeypatch.setattr(box_push.httpx, "post", post)
+    results = {}
+
+    def run(name):
+        s = _db()
+        try:
+            results[name] = box_push.push_work_summary(s, now=NOW)
+        finally:
+            s.close()
+
+    first = threading.Thread(target=run, args=("first",))
+    first.start()
+    assert first_started.wait(5)
+    second = threading.Thread(target=run, args=("second",))
+    second.start()
+    # Data that lands while the second sync waits is in what the second sync sends.
+    db = _db()
+    try:
+        db.add(AttemptTelemetry(id="at-sum-while-waiting", project_id="ws", outcome="bounced",
+                                derived_at=NOW, tokens_in=7, tokens_out=3, **CELL))
+        db.commit()
+    finally:
+        db.close()
+    second.join(0.3)
+    assert second.is_alive(), "the second push must wait for the first"
+    release_first.set()
+    first.join(5)
+    second.join(5)
+    assert state["max"] == 1
+    assert len(state["posts"]) == 18
+    assert results["first"]["sent"] == results["second"]["sent"] == [
+        {"project_id": "ws", "weeks": 9}]
+    (cell,) = state["posts"][-1]["attempts"]
+    assert cell["attempts_finished"] == 2 and cell["tokens_in"] == 107
+
+
+def test_work_summary_sends_whole_values_so_a_count_falling_to_zero_arrives_as_zero(
+        _clean_database, monkeypatch):
+    # Replace, never delta: the week whose item was done shows items_done 1, and once the
+    # item is reopened the next push sends that week's measured 0, not a -1 and not nothing.
+    posts = _summary_box(monkeypatch)
+    week = week_of(NOW - timedelta(weeks=8))
+    db = _db()
+    try:
+        box_push.push_work_summary(db, now=NOW)
+        assert {p["json"]["week"]: p["json"] for p in posts}[week]["item_counts"][
+            "items_done"] == 1
+        item = db.get(Item, "it-sum-1")
+        item.status, item.done_at = "next", None
+        db.commit()
+        posts.clear()
+        box_push.push_work_summary(db, now=NOW)
+        counts = {p["json"]["week"]: p["json"] for p in posts}[week]["item_counts"]
+        assert counts["items_done"] == 0 and counts["created_to_done_count"] == 0
+        assert "created_to_done_seconds" not in counts
+    finally:
+        db.close()
+
+
+def test_work_summary_push_omits_an_unreported_token_count_never_sends_zero(
+        _clean_database, monkeypatch):
+    # The acceptance bar of GRPH-2365, at the wire: a cell whose attempts reported no tokens
+    # carries its measured count (0) and no token sums at all.
+    posts = _summary_box(monkeypatch)
+    db = _db()
+    try:
+        db.add(AttemptTelemetry(id="at-sum-notok", project_id="ws", outcome="signed_off",
+                                derived_at=NOW - timedelta(weeks=1), tier_requested="frontier",
+                                tier_source="decider", vendor="anthropic", model="opus"))
+        db.commit()
+        box_push.push_work_summary(db, now=NOW)
+        body = {p["json"]["week"]: p["json"] for p in posts}[week_of(NOW - timedelta(weeks=1))]
+        (cell,) = body["attempts"]
+        assert cell["attempts_finished"] == 1 and cell["tokens_attempts"] == 0
+        assert "tokens_in" not in cell and "tokens_out" not in cell
+        assert "wall_seconds" not in cell and cell["wall_attempts"] == 0
+    finally:
+        db.close()

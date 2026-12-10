@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 
 import httpx
 from sqlalchemy import func, select
@@ -73,6 +74,10 @@ _work_summary_seen = False
 #: later push in this process sends the 9-week window. A restart backfills again, which the
 #: console's last-write-wins makes harmless.
 _summary_backfilled: set[str] = set()
+#: One work-summary push at a time in this process (GRPH-2365). A sync started from the API
+#: while the sync loop is mid-push waits here, and computes its rows only once it holds the
+#: lock, so the newest request the console receives is always built from the newest data.
+_summary_lock = threading.Lock()
 #: Start of the current run of failed project pushes; None while nothing is failing.
 _failing_since: datetime | None = None
 _SHA = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -442,14 +447,25 @@ def push_work_summary(db: Session, *, now: datetime | None = None) -> dict | Non
     it. A refusal or an error stops that project for this sync and leaves it to the next,
     which recomputes its rows rather than resending these. The deployment credential is the
     only auth the route takes; a box without one sends nothing.
+
+    Two syncs never push at once: a second caller waits for the first to finish and then
+    recomputes (GRPH-2365), so "latest push wins" on the console is enough.
     """
     from app.config import settings
-    from app.services import code_sync, link_device, work_summary
 
     if not settings.work_summary_push:
         return None
     if not _work_summary_seen:
         return None
+    with _summary_lock:
+        return _push_work_summary_locked(db, now=now)
+
+
+def _push_work_summary_locked(db: Session, *, now: datetime | None) -> dict:
+    # Every row below is read after the lock is held: a push that waited sends what the
+    # box holds now, never what it held when it started waiting.
+    from app.services import code_sync, link_device, work_summary
+
     try:
         base, auth = code_sync._console_auth(db)
     except code_sync.NotLinked:
