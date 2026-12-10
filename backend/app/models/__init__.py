@@ -2931,6 +2931,30 @@ class WatcherReport(Base):
     reported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class DecomposeJob(Base):
+    """One `decompose_prd` call that may outlive its request (GRPH-2377).
+
+    In the database, not process memory, because the API runs several worker processes on
+    Postgres and a resend or a poll lands on whichever one is free. `live_key` is the call's
+    hash while the job answers a resend and null afterwards; it is unique, so the insert is
+    the claim and only one worker runs a given call. `heartbeat_at` is written by the worker
+    while it runs: a `running` row whose heartbeat stopped is a job whose process died.
+    `prd_id` is not a foreign key — the row is gone within the hour and must not hold a PRD."""
+
+    __tablename__ = "decompose_jobs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    live_key: Mapped[str | None] = mapped_column(String, unique=True, nullable=True)
+    prd_id: Mapped[str] = mapped_column(String, index=True)
+    creates: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(16), default="running")  # running|done|failed|lost
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    error: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class PushSubscription(Base):
     """One browser's Web Push subscription for a user (GRPH-1528, P75 D4). A user may have
     several. A 404/410 from the push service deletes the row; any other failure sets

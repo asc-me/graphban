@@ -498,16 +498,14 @@ def decompose_prd(prd_id: str, create: bool = False, include_prose: bool = False
 @router.get("/{prd_id}/decompose/jobs/{job_id}")
 def decompose_job(prd_id: str, job_id: str, db: Session = Depends(get_db),
                   user: User = Depends(get_current_user)):
-    """A decompose that answered `pending` (GRPH-2377): its result once done, else
-    `pending` again. Never waits, so polling it cannot itself time out."""
+    """A decompose that answered `pending` (GRPH-2377): its result once done, else a reply
+    whose `status` is `running`, `failed` or `lost`. Read from the job's row, so any worker
+    answers it. Never waits, so polling it cannot itself time out."""
     prd = _require_readable_prd(db, user, prd_id)
     job = decompose_svc.get_job(job_id)
     if job is None or job.prd_id != prd.id:
         raise HTTPException(404, "decompose job not found (unknown, or its result expired)")
-    try:
-        return decompose_svc.read_job(job, prd.key)
-    except prd_svc.DecomposeRequiresApproval as e:
-        raise Refused(409, str(e), rule_id="gate.decompose_requires_approval")
+    return decompose_svc.read_job(job, prd.key)
 
 
 @router.get("/{prd_id}", response_model=PrdOut)

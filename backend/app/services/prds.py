@@ -9221,6 +9221,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             })
         elif design is not None:
             ui_skipped.append({"section": p["section"], "why": _UI_ALREADY_WEB})
+        clock = _lap("assemble", clock)
     filed = {pr["section"] for pr in proposals}
     for title, text in bodies.items():
         if title in filed or _section_key(title) in _ACCEPTANCE_SECTION_KEYS:
@@ -9253,7 +9254,9 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     walk_item: str | None = None
     # GRPH-2305. Refused-blocked items this call closed as superseded by what it filed.
     superseded: list[dict] = []
-    clock = _lap("design", clock)
+    # The scan after the section loop for UI nothing was filed for. Its own phase: booked
+    # to `design` it read as the per-section design lookups being slow.
+    clock = _lap("ui_scan", clock)
     if create:
         if prd.status != "approved":
             raise DecomposeRequiresApproval(

@@ -14,11 +14,23 @@ says so — `pending: true`, a `job` id, and how to resume — and the work carr
   second time by the resend: the resend is the same job.
 - `GET /api/prds/{prd_id}/decompose/jobs/{job}` reads it without waiting.
 
-A finished job's result is handed out once by a resend, within `RESUME_SECONDS` of it
-finishing (the next identical call is a new decompose, which is what a caller re-running a
-dry run after editing nothing expects), and kept for `RESULT_TTL_SECONDS` for the GET. Jobs live in this process: a restart loses a
-pending one, and a resend then starts it again — for `create=true` that is the rerun
-GRPH-1995 already makes safe.
+**The job is a `decompose_jobs` row, not process memory.** On Postgres the API runs several
+worker processes (`serve.effective_workers`), and a resend or a poll lands on whichever is
+free. The row's unique `live_key` is the call's hash, so inserting it is the claim: one
+worker runs a given call and every other worker finds that row, waits on it by reading it,
+and answers from it. `_LOCAL` holds only what cannot cross a process — the thread's event
+and the exception object — so the worker that owns a job wakes at once and raises the
+error with its own type; another worker raises the recorded text.
+
+The owning worker writes `heartbeat_at` every `BEAT_SECONDS` while the job runs. A `running`
+row whose heartbeat is older than `STALE_SECONDS` belongs to a process that died (a restart).
+It reads as `lost`, never as still running, and a resend then claims the call again — for
+`create=true` that is the rerun GRPH-1995 already makes safe.
+
+A finished job answers one resend, within `RESUME_SECONDS` of finishing; the next identical
+call is a new decompose. A resend that finds the job already finished gets
+`computed_seconds_ago` with the result, because nothing was read again for it. The row
+stays readable by the GET for `RESULT_TTL_SECONDS`.
 """
 from __future__ import annotations
 
@@ -30,9 +42,15 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+
+from app import errors
+from app.models import DecomposeJob
 
 logger = logging.getLogger("graphban.decompose")
 
@@ -44,25 +62,64 @@ RESULT_TTL_SECONDS = 3600.0
 #: How long after finishing a job still answers a resend. Later, the resend is a new
 #: decompose: a result nobody came back for is not handed to a fresh call as current.
 RESUME_SECONDS = 600.0
+#: How often the owning worker writes the job's heartbeat.
+BEAT_SECONDS = 5.0
+#: A running job with no heartbeat for this long is lost. Twelve missed beats: a slow
+#: database delays a beat by seconds, and calling a live `create=true` dead would start a
+#: second one beside it.
+STALE_SECONDS = 60.0
+#: How often a worker that does not own the job reads its row while waiting on it.
+POLL_SECONDS = 0.25
+
+
+class DecomposeJobFailed(errors.AppError):
+    """The decompose failed on another worker; the message carries that error's type and
+    text. An `AppError`, so an MCP caller is given the message and not a bare internal error."""
 
 
 @dataclass
-class _Job:
-    id: str
-    key: str
-    prd_id: str
-    project_id: str
-    create: bool
-    started: float = field(default_factory=time.monotonic)
-    finished: float | None = None
+class _Local:
+    """The part of a running job only its own process has."""
+    done: threading.Event = field(default_factory=threading.Event)
     result: dict | None = None
     error: BaseException | None = None
-    done: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass(frozen=True)
+class Job:
+    """A `decompose_jobs` row as read. `state` is `running`, `done`, `failed` or `lost`."""
+    id: str
+    prd_id: str
+    create: bool
+    state: str
+    result: dict | None
+    error: dict | None
+    started_at: datetime
+    finished_at: datetime | None
 
 
 _LOCK = threading.Lock()
-_BY_KEY: dict[str, _Job] = {}
-_BY_ID: dict[str, _Job] = {}
+_LOCAL: dict[str, _Local] = {}
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _aware(dt: datetime | None) -> datetime | None:
+    """SQLite hands back naive datetimes; every one stored here is UTC."""
+    return dt if dt is None or dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _session() -> Session:
+    from app.db import SessionLocal
+    return SessionLocal()
+
+
+def _sql(statement):
+    """A bulk UPDATE or DELETE run as written. The default also replays the WHERE in Python
+    over the session's loaded rows, where SQLite's naive datetimes do not compare with ours."""
+    return statement.execution_options(synchronize_session=False)
 
 
 def _key(prd_id: str, body: str, kwargs: dict) -> str:
@@ -71,50 +128,173 @@ def _key(prd_id: str, body: str, kwargs: dict) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def _expire(now: float) -> None:
-    for key, job in list(_BY_KEY.items()):
-        if job.finished is not None and now - job.finished > RESUME_SECONDS:
-            _BY_KEY.pop(key, None)
-    for job in list(_BY_ID.values()):
-        if job.finished is not None and now - job.finished > RESULT_TTL_SECONDS:
-            _BY_ID.pop(job.id, None)
-            if _BY_KEY.get(job.key) is job:
-                _BY_KEY.pop(job.key, None)
+def _job(row: DecomposeJob, now: datetime) -> Job:
+    state = row.status
+    # The heartbeat decides for a job another process runs. One this process runs is alive
+    # while its thread is, whatever a late beat says.
+    if (state == "running" and row.id not in _LOCAL
+            and (now - _aware(row.heartbeat_at)).total_seconds() > STALE_SECONDS):
+        state = "lost"
+    return Job(id=row.id, prd_id=row.prd_id, create=bool(row.creates), state=state,
+               result=row.result, error=row.error, started_at=_aware(row.started_at),
+               finished_at=_aware(row.finished_at))
 
 
-def _work(job: _Job, kwargs: dict) -> None:
-    from app.db import SessionLocal
+def _load(job_id: str) -> Job | None:
+    with _session() as s:
+        row = s.get(DecomposeJob, job_id)
+        return None if row is None else _job(row, _now())
+
+
+def _expire(s: Session, now: datetime) -> None:
+    """Finished jobs stop answering resends after `RESUME_SECONDS`; rows go after the TTL.
+    `heartbeat_at` is the last time anything was written, for every status."""
+    s.execute(_sql(update(DecomposeJob))
+              .where(DecomposeJob.live_key.is_not(None), DecomposeJob.status != "running",
+                     DecomposeJob.heartbeat_at < now - timedelta(seconds=RESUME_SECONDS))
+              .values(live_key=None))
+    s.execute(_sql(delete(DecomposeJob))
+              .where(DecomposeJob.heartbeat_at < now - timedelta(seconds=RESULT_TTL_SECONDS)))
+
+
+def _claim(db: Session, key: str, prd_id: str,
+           create: bool) -> tuple[Job, _Local | None, bool]:
+    """The job answering `key`, this process's half of it if it runs here, and whether
+    this call started it.
+
+    The insert is the claim: `live_key` is unique, so of two workers sending the same call
+    at once one inserts and the other reads the row the first one wrote.
+    """
+    # Whatever this request's session holds is committed first: the claim and the worker
+    # write on their own connections, and on SQLite an open write here would lock them out.
+    db.commit()
+    for _attempt in range(5):
+        now = _now()
+        with _session() as s:
+            _expire(s, now)
+            s.commit()
+            row = s.scalar(select(DecomposeJob).where(DecomposeJob.live_key == key))
+            if row is not None:
+                # Read before the state: a job that finishes in between is then still
+                # collected from this process, with its own exception.
+                local = _LOCAL.get(row.id)
+                job = _job(row, now)
+                if job.state != "lost":
+                    return job, local, False
+                # Its process died. Retire the row so the call can be claimed again; the
+                # heartbeat condition leaves a job that beat in the meantime alone.
+                s.execute(_sql(update(DecomposeJob))
+                          .where(DecomposeJob.id == row.id, DecomposeJob.status == "running",
+                                 DecomposeJob.heartbeat_at
+                                 < now - timedelta(seconds=STALE_SECONDS))
+                          .values(status="lost", live_key=None, heartbeat_at=now,
+                                  finished_at=now))
+                s.commit()
+                logger.warning("decompose job %s for %s was lost (no heartbeat for %.0fs); "
+                               "the call is claimed again", job.id, prd_id, STALE_SECONDS)
+                continue
+            row = DecomposeJob(id=f"dj_{uuid.uuid4().hex[:16]}", live_key=key, prd_id=prd_id,
+                               creates=create, status="running", started_at=now,
+                               heartbeat_at=now)
+            s.add(row)
+            # Registered before the row is visible, so no reader in this process can take
+            # the new job for one another process runs.
+            local = _Local()
+            with _LOCK:
+                _LOCAL[row.id] = local
+            try:
+                s.commit()
+            except IntegrityError:  # another worker claimed the same call first
+                s.rollback()
+                with _LOCK:
+                    _LOCAL.pop(row.id, None)
+                continue
+            return _job(row, now), local, True
+    raise DecomposeJobFailed(f"could not claim a decompose job for {prd_id}; send the call again")
+
+
+def _beat(job_id: str, stop: threading.Event) -> None:
+    while not stop.wait(BEAT_SECONDS):
+        try:
+            with _session() as s:
+                s.execute(_sql(update(DecomposeJob))
+                          .where(DecomposeJob.id == job_id, DecomposeJob.status == "running")
+                          .values(heartbeat_at=_now()))
+                s.commit()
+        except Exception:  # noqa: BLE001 - a missed beat is retried in BEAT_SECONDS
+            logger.warning("decompose job %s heartbeat failed", job_id, exc_info=True)
+
+
+def _error(e: BaseException) -> dict:
     from app.services import prds as prd_svc
 
-    db = SessionLocal()
+    kind = ("approval" if isinstance(e, prd_svc.DecomposeRequiresApproval)
+            else "validation" if isinstance(e, ValueError) else "error")
+    return {"kind": kind, "type": type(e).__name__, "message": str(e)}
+
+
+def _work(job_id: str, prd_id: str, kwargs: dict, local: _Local) -> None:
+    from app.services import prds as prd_svc
+
+    stop = threading.Event()
+    threading.Thread(target=_beat, args=(job_id, stop), name=f"decompose-beat-{job_id}",
+                     daemon=True).start()
+    db = _session()
     try:
-        prd = prd_svc.get_prd(db, job.prd_id)
+        prd = prd_svc.get_prd(db, prd_id)
         if prd is None:
-            raise LookupError(f"prd not found: {job.prd_id}")
-        job.result = prd_svc.decompose(db, prd, **kwargs)
+            raise LookupError(f"prd not found: {prd_id}")
+        local.result = prd_svc.decompose(db, prd, **kwargs)
     except BaseException as e:  # noqa: BLE001 - handed to whoever collects the job
-        job.error = e
-        if job.result is None:
-            logger.warning("decompose job %s for %s failed", job.id, job.prd_id, exc_info=True)
+        local.error = e
+        logger.warning("decompose job %s for %s failed", job_id, prd_id, exc_info=True)
     finally:
         db.close()
-        job.finished = time.monotonic()
-        job.done.set()
+        stop.set()
+        try:
+            now = _now()
+            values: dict[str, Any] = {"heartbeat_at": now, "finished_at": now}
+            if local.error is None:
+                # Through JSON once, so another worker reads what this one returns.
+                values |= {"status": "done",
+                           "result": json.loads(json.dumps(local.result, default=str))}
+            else:
+                values |= {"status": "failed", "error": _error(local.error)}
+            with _session() as s:
+                wrote = s.execute(_sql(update(DecomposeJob))
+                                  .where(DecomposeJob.id == job_id,
+                                         DecomposeJob.status == "running")
+                                  .values(**values)).rowcount
+                s.commit()
+            if not wrote:
+                logger.warning("decompose job %s finished after it was retired as lost; "
+                               "its result is not stored", job_id)
+        except Exception:  # noqa: BLE001 - this process still answers from `local`
+            logger.warning("decompose job %s could not store its outcome", job_id,
+                           exc_info=True)
+        with _LOCK:
+            _LOCAL.pop(job_id, None)
+        local.done.set()
 
 
-def _pending(job: _Job, prd_key: str) -> dict:
-    elapsed = time.monotonic() - job.started
+def _base(job: Job, prd_key: str) -> dict:
     return {
         "prd_id": prd_key,
-        # Declared on the tool's output schema; empty because nothing has been returned YET,
-        # which `pending` says. Not "nothing to propose".
+        # Declared on the tool's output schema; empty because this reply carries no
+        # result, which `status` says. Not "nothing to propose".
         "proposals": [],
         "created": [],
-        "pending": True,
         "job": job.id,
+        "create": job.create,
+    }
+
+
+def _pending(job: Job, prd_key: str) -> dict:
+    elapsed = max((_now() - job.started_at).total_seconds(), 0.0)
+    return _base(job, prd_key) | {
+        "pending": True,
         "status": "running",
         "elapsed_seconds": round(elapsed, 1),
-        "create": job.create,
         "resume": (
             f"this decompose is still running after {elapsed:.0f}s; it was not cut off. "
             "Send the same decompose_prd call again (same prd_id and arguments) to wait "
@@ -126,25 +306,70 @@ def _pending(job: _Job, prd_key: str) -> dict:
     }
 
 
-def _collect(job: _Job, prd_key: str, wait: float, consume: bool) -> dict:
-    if not job.done.wait(timeout=max(wait, 0.0)):
-        return _pending(job, prd_key)
-    if consume:
-        with _LOCK:
-            if _BY_KEY.get(job.key) is job:
-                _BY_KEY.pop(job.key, None)
-    if job.error is not None:
-        raise job.error
-    out = dict(job.result or {})
-    out["job"] = job.id
-    return out
+def _lost(job: Job, prd_key: str) -> dict:
+    return _base(job, prd_key) | {
+        "pending": False,
+        "status": "lost",
+        "resume": (
+            "the server process running this decompose stopped before it finished, so it "
+            "has no result. Send the same decompose_prd call again: it starts a new "
+            "decompose"
+            + ("; items the lost one already filed are kept and are not filed twice"
+               if job.create else "")
+        ),
+    }
+
+
+def _failed(job: Job, prd_key: str) -> dict:
+    err = job.error or {}
+    return _base(job, prd_key) | {
+        "pending": False,
+        "status": "failed",
+        "error": f"{err.get('type', 'Error')}: {err.get('message', '')}",
+    }
+
+
+def _raise_recorded(job: Job) -> None:
+    from app.services import prds as prd_svc
+
+    err = job.error or {}
+    message = err.get("message", "")
+    if err.get("kind") == "approval":
+        raise prd_svc.DecomposeRequiresApproval(message)
+    if err.get("kind") == "validation":
+        raise ValueError(message)
+    raise DecomposeJobFailed(
+        f"decompose job {job.id} failed: {err.get('type', 'Error')}: {message}")
+
+
+def _consume(job_id: str) -> None:
+    """The result has been handed to a resend: the next identical call is a new decompose."""
+    with _session() as s:
+        s.execute(_sql(update(DecomposeJob)).where(DecomposeJob.id == job_id).values(live_key=None))
+        s.commit()
+
+
+def _wait(job: Job, local: _Local | None, wait: float) -> tuple[Job, bool]:
+    """`job` once it is no longer running, or as it stands after `wait` seconds; and
+    whether it finished in this process, so `local` holds its outcome."""
+    if local is not None:
+        # This process runs it: its event wakes the caller the moment it finishes.
+        return job, local.done.wait(timeout=max(wait, 0.0))
+    deadline = time.monotonic() + max(wait, 0.0)
+    while job.state == "running":
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(POLL_SECONDS, left))
+        job = _load(job.id) or job
+    return job, False
 
 
 def run(db: Session, prd: Any, **kwargs) -> dict:
     """`prds.decompose(db, prd, **kwargs)`, answered within `INLINE_SECONDS` or `pending`.
 
     A refusal the call can know up front (`create=true` on an unapproved PRD) is raised
-    here, before any thread, so its status code is the one the caller always got.
+    here, before any job, so its status code is the one the caller always got.
     """
     from app.services import prds as prd_svc
 
@@ -155,41 +380,52 @@ def run(db: Session, prd: Any, **kwargs) -> dict:
         )
     prd_key = getattr(prd, "key", None) or prd.id
     key = _key(prd.id, prd.body or "", kwargs)
-    with _LOCK:
-        now = time.monotonic()
-        _expire(now)
-        job = _BY_KEY.get(key)
-        if job is None:
-            job = _Job(id=f"dj_{uuid.uuid4().hex[:16]}", key=key, prd_id=prd.id,
-                       project_id=prd.project_id, create=bool(kwargs.get("create")))
-            _BY_KEY[key] = job
-            _BY_ID[job.id] = job
-            fresh = True
+    deadline = time.monotonic() + INLINE_SECONDS
+    while True:
+        job, local, fresh = _claim(db, key, prd.id, bool(kwargs.get("create")))
+        if fresh:
+            ctx = contextvars.copy_context()
+            threading.Thread(target=ctx.run,
+                             args=(_work, job.id, prd.id, dict(kwargs), local),
+                             name=f"decompose-{job.id}", daemon=True).start()
         else:
-            fresh = False
-    if fresh:
-        # Whatever this request's session holds is committed first: the worker writes on
-        # its own connection, and on SQLite an open write here would lock it out.
-        db.commit()
-        ctx = contextvars.copy_context()
-        threading.Thread(target=ctx.run, args=(_work, job, dict(kwargs)),
-                         name=f"decompose-{job.id}", daemon=True).start()
-    else:
-        logger.info("decompose %s resumed job %s (%.0fs in)", prd_key, job.id,
-                    time.monotonic() - job.started)
-    return _collect(job, prd_key, INLINE_SECONDS, consume=True)
+            logger.info("decompose %s resumed job %s (%s, %s)", prd_key, job.id, job.state,
+                        "running on this worker" if local is not None
+                        else "read from its row")
+        # Finished before this call arrived: the result was computed for an earlier one.
+        stored = job.finished_at if job.state == "done" else None
+        job, here = _wait(job, local, deadline - time.monotonic())
+        if here:
+            _consume(job.id)
+            if local.error is not None:
+                raise local.error
+            return dict(local.result or {}) | {"job": job.id}
+        if job.state == "lost":
+            continue  # its process died while this call waited: claim the call again
+        if job.state == "running":
+            return _pending(job, prd_key)
+        _consume(job.id)
+        if job.state == "failed":
+            _raise_recorded(job)
+        out = dict(job.result or {}) | {"job": job.id}
+        if stored is not None:
+            out["computed_seconds_ago"] = round(
+                max((_now() - stored).total_seconds(), 0.0), 1)
+        return out
 
 
-def get_job(job_id: str, project_ids: set[str] | None = None) -> _Job | None:
-    """The job by id, or None when unknown, expired, or outside `project_ids`."""
-    with _LOCK:
-        _expire(time.monotonic())
-        job = _BY_ID.get(job_id)
-    if job is None or (project_ids is not None and job.project_id not in project_ids):
-        return None
-    return job
+def get_job(job_id: str) -> Job | None:
+    """The job by id as any worker sees it, or None when unknown or expired."""
+    return _load(job_id)
 
 
-def read_job(job: _Job, prd_key: str) -> dict:
-    """The job's result if it is done, its `pending` reply if not. Never waits."""
-    return _collect(job, prd_key, 0.0, consume=False)
+def read_job(job: Job, prd_key: str) -> dict:
+    """What the job has to say now, without waiting: its result when `done`, else a reply
+    whose `status` is `running` (with `pending: true`), `failed` (with `error`) or `lost`."""
+    if job.state == "done":
+        return dict(job.result or {}) | {"job": job.id}
+    if job.state == "running":
+        return _pending(job, prd_key)
+    if job.state == "failed":
+        return _failed(job, prd_key)
+    return _lost(job, prd_key)
