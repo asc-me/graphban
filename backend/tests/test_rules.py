@@ -103,3 +103,52 @@ def test_library_rule_reads_its_mark_from_the_library():
     assert lib.risk == "high"
     assert T.LibraryRule("org.acme.custom", "review", "t", "s", "enforced",
                          R.Enforcer("doc", "x")).risk is None
+
+
+# ---- GRPH-2368 / GRPH-P121 "Risk mark on rules" — Custom rule mark -------------------------
+# An org's own rule (`CustomRule`) is standard unless the org marks it high.
+
+from tests.test_custom_rules_org import BODY as _ORG_BODY  # noqa: E402
+from tests.test_custom_rules_org import _db, _user, org  # noqa: E402,F401
+from tests.test_rule_proposals import env  # noqa: E402,F401
+
+
+def test_unmarked_org_rule_reports_standard_and_marked_high_reports_high(client, org):  # noqa: F811
+    from app.services import custom_rules as C
+    db = _db()
+    try:
+        user = _user(db, org["uid"])
+        plain = C.create_org(db, user, org["org"], **_ORG_BODY)
+        high = C.create_org(db, user, org["org"], **{**_ORG_BODY, "slug": "hot", "risk": "high"})
+        assert plain.risk == "standard" and C.risk_of(plain) == "standard"
+        assert high.risk == "high" and C.risk_of(high) == "high"
+        # The library never marks an org's own rule; its mark lives on the row alone.
+        assert R.risk_of(plain.rule_id) is None
+    finally:
+        db.close()
+    # The org's list and each project's list report the mark.
+    h = org["h"]
+    rows = {r["rule_id"]: r["risk"] for r in client.get(
+        f"/api/orgs/{org['org']}/rules/custom", headers=h).json()}
+    assert rows == {"custom.areas": "standard", "custom.hot": "high"}
+    rows = {r["rule_id"]: r["risk"] for r in client.get(
+        f"/api/projects/{org['pid']}/rules/custom", headers=h).json()}
+    assert rows == {"custom.areas": "standard", "custom.hot": "high"}
+
+
+def test_org_rule_mark_is_set_over_http_and_an_unknown_mark_is_refused(client, org):  # noqa: F811
+    h = org["h"]
+    r = client.post(f"/api/orgs/{org['org']}/rules/custom",
+                    json={**_ORG_BODY, "risk": "high"}, headers=h)
+    assert r.status_code == 201 and r.json()["risk"] == "high"
+    r = client.post(f"/api/orgs/{org['org']}/rules/custom",
+                    json={**_ORG_BODY, "slug": "plain"}, headers=h)
+    assert r.status_code == 201 and r.json()["risk"] == "standard"
+    for bad in ("medium", "", "HIGH"):
+        r = client.post(f"/api/orgs/{org['org']}/rules/custom",
+                        json={**_ORG_BODY, "slug": "bad", "risk": bad}, headers=h)
+        assert r.status_code == 422, (bad, r.text)
+    # A project's own rule follows the same mark.
+    r = client.post(f"/api/projects/{org['pid']}/rules/custom",
+                    json={**_ORG_BODY, "slug": "own", "risk": "high"}, headers=h)
+    assert r.status_code == 201 and r.json()["risk"] == "high"
