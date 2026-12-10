@@ -5021,6 +5021,13 @@ def _audit_tool(db: Session, key: ApiKey, name: str, result: Any,
     # the review gate rows count bounces per week. A bounce with no kind writes no key.
     if name == "bounce" and isinstance(result, dict) and result.get("bounce_kind"):
         meta = {**(meta or {}), "bounce_kind": result["bounce_kind"]}
+    # GRPH-2370. A review verdict keeps the work mark its service call took (the work turned
+    # away, or the work the reviewer passed before adding receipts of their own), so the gate
+    # rows can tell a catch from friction. Ids and counts only.
+    if name in ("sign_off", "bounce") and target_id:
+        work = fleet_svc.gate_work(db, target_id)
+        if work is not None:
+            meta = {**(meta or {}), "work": work}
     events_svc.record_key(
         db, key, action=name,
         target_type="item" if name in _ITEM_WRITE_TOOLS else "",
