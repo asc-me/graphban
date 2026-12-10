@@ -26,9 +26,12 @@ import hashlib
 import json
 import logging
 import re
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from datetime import datetime, timedelta, timezone
@@ -69,10 +72,21 @@ _assignable_self_seen = False
 #: summary. Same seen-capabilities state as `box_build`.
 WORK_SUMMARY_CAPABILITY = "work_summary"
 _work_summary_seen = False
+#: GRPH-P121 S-v2: the capability that adds the gate, line, attention and delivery rows. It is
+#: additive: a console that lists it gets the summary whether or not it lists `work_summary`.
+WORK_SUMMARY_V2_CAPABILITY = "work_summary_v2"
+_work_summary_v2_seen = False
 #: Projects whose first work summary (up to 52 weeks) the console has taken in full. Every
 #: later push in this process sends the 9-week window. A restart backfills again, which the
 #: console's last-write-wins makes harmless.
 _summary_backfilled: set[str] = set()
+#: One work-summary push at a time in this worker process (GRPH-2365). Two sync requests
+#: handled by the same worker queue here. Workers do not share it: `_one_summary_push`
+#: adds the Postgres lock that holds across them.
+_summary_lock = threading.Lock()
+#: Postgres advisory-lock key for the work-summary push: one push at a time across every
+#: API worker of this box. Fixed and distinct from `leader._BOOT_KEY` and `_LEADER_KEY`.
+_SUMMARY_PUSH_KEY = 0x4752_4248_0003
 #: Start of the current run of failed project pushes; None while nothing is failing.
 _failing_since: datetime | None = None
 _SHA = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -84,11 +98,12 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 def reset_refusal() -> None:
     """Tests start from a box that has not just been refused."""
     global _refused_key, _box_build_seen, _assignable_self_seen, _failing_since
-    global _work_summary_seen
+    global _work_summary_seen, _work_summary_v2_seen
     _refused_key = None
     _box_build_seen = False
     _assignable_self_seen = False
     _work_summary_seen = False
+    _work_summary_v2_seen = False
     _summary_backfilled.clear()
     _failing_since = None
 
@@ -408,7 +423,7 @@ def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
 def _read_receipt(resp: object) -> None:
     """Note whether the receipt's `capabilities` names `box_build`, `assignable_self` and
     `work_summary`."""
-    global _box_build_seen, _assignable_self_seen, _work_summary_seen
+    global _box_build_seen, _assignable_self_seen, _work_summary_seen, _work_summary_v2_seen
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001 — a receipt we cannot read grants nothing
@@ -418,6 +433,7 @@ def _read_receipt(resp: object) -> None:
     _box_build_seen = listed and BUILD_CAPABILITY in caps
     _assignable_self_seen = listed and SELF_CAPABILITY in caps
     _work_summary_seen = listed and WORK_SUMMARY_CAPABILITY in caps
+    _work_summary_v2_seen = listed and WORK_SUMMARY_V2_CAPABILITY in caps
 
 
 def assignable_self_seen() -> bool:
@@ -427,12 +443,18 @@ def assignable_self_seen() -> bool:
 
 def work_summary_seen() -> bool:
     """Has the latest box-push receipt listed `work_summary`? Until it has, no summary."""
-    return _work_summary_seen
+    return _work_summary_seen or _work_summary_v2_seen
+
+
+def work_summary_v2_seen() -> bool:
+    """Has the latest box-push receipt listed `work_summary_v2`? Until it has, no v2 rows."""
+    return _work_summary_v2_seen
 
 
 def push_work_summary(db: Session, *, now: datetime | None = None) -> dict | None:
     """Send each mapped project's weekly work summary (GRPH-P121). None when nothing is sent
-    because the box switch is off or the console has not advertised `work_summary`.
+    because the box switch is off or the console has advertised neither `work_summary` nor
+    `work_summary_v2` (which adds the v2 rows to every v1 one).
 
     It runs in the sync, after the box push whose receipt it reads, and sends one request at
     a time, each answered before the next is sent: the console takes one week of one project
@@ -442,14 +464,61 @@ def push_work_summary(db: Session, *, now: datetime | None = None) -> dict | Non
     it. A refusal or an error stops that project for this sync and leaves it to the next,
     which recomputes its rows rather than resending these. The deployment credential is the
     only auth the route takes; a box without one sends nothing.
+
+    Two syncs never push at once, whichever API workers handle them: the second waits for
+    the first to finish and only then reads the box (GRPH-2365, `_one_summary_push`), so
+    "latest push wins" on the console is enough.
     """
     from app.config import settings
-    from app.services import code_sync, link_device, work_summary
 
     if not settings.work_summary_push:
         return None
-    if not _work_summary_seen:
+    if not (_work_summary_seen or _work_summary_v2_seen):
         return None
+    with _one_summary_push(db):
+        return _push_work_summary_locked(db, now=now)
+
+
+@contextmanager
+def _one_summary_push(db: Session) -> Iterator[None]:
+    """Hold this box's one work-summary push slot for the length of the block (GRPH-2365).
+
+    The thread lock queues the sync requests of one worker process. On Postgres the box runs
+    several workers (`WEB_CONCURRENCY`) and any of them may take a sync, so a session-level
+    advisory lock queues them all. It is held on its own connection, not the caller's, so
+    the commits and rollbacks of the push never touch it, and it is session-level so that
+    no transaction stays open while the console answers. Postgres frees it when that
+    connection ends, so a worker killed mid-push never blocks the next sync. SQLite is
+    always one process (`serve.effective_workers`): the thread lock is the whole guarantee.
+    """
+    with _summary_lock:
+        bind = db.get_bind()
+        if bind.dialect.name != "postgresql":
+            yield
+            return
+        with bind.engine.connect() as conn:
+            conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": _SUMMARY_PUSH_KEY})
+            conn.commit()
+            try:
+                yield
+            finally:
+                try:
+                    conn.execute(text("SELECT pg_advisory_unlock(:k)"),
+                                 {"k": _SUMMARY_PUSH_KEY})
+                    conn.commit()
+                except Exception:  # noqa: BLE001 — the push is over; only the unlock failed
+                    # Returned to the pool, this session would keep the lock and block
+                    # every later push. Closing it is what makes Postgres let go.
+                    logger.exception(
+                        "work summary push lock was not released; closing its connection")
+                    conn.invalidate()
+
+
+def _push_work_summary_locked(db: Session, *, now: datetime | None) -> dict:
+    # Every row below is read after `_one_summary_push` is held: a push that waited sends
+    # what the box holds now, never what it held when it started waiting.
+    from app.services import code_sync, link_device, work_summary
+
     try:
         base, auth = code_sync._console_auth(db)
     except code_sync.NotLinked:
@@ -466,7 +535,8 @@ def push_work_summary(db: Session, *, now: datetime | None = None) -> dict | Non
         headers = {**auth, "X-Cloud-Project": row.cloud_project_id}
         sent = 0
         try:
-            for body in work_summary.weekly_bodies(db, project_id, now=now, weeks=weeks):
+            for body in work_summary.weekly_bodies(
+                    db, project_id, now=now, weeks=weeks, v2=_work_summary_v2_seen):
                 resp = httpx.post(url, json=body, headers=headers, timeout=_TIMEOUT)
                 if resp.status_code == 422:
                     try:

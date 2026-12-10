@@ -241,6 +241,38 @@ def test_the_per_test_ceiling_is_still_configured():
     )
 
 
+def test_the_postgres_shards_let_idle_workers_take_a_held_workers_queue():
+    """GRPH-2033: one held worker stalled a Postgres shard at 94% until the job bound.
+
+    Run 48500483335, `Backend tests (Postgres + pgvector) (2/3)`, printed 94% and then
+    nothing for the three minutes before `timeout-minutes` cancelled it, with no FAILED
+    line. xdist's default `--dist load` gives each worker its tests in chunks and never
+    moves them, so the tests queued behind one slow or wedged test wait for it while every
+    other worker is idle. Measured on the locked pytest-xdist (3.8.0), 3000 10-ms tests with
+    one parked 40s, `-n 4`: `load` stops at 94.4% with 167 tests queued on the parked
+    test's worker; `worksteal` reaches 99.9% and leaves 1.
+
+    This pins the scheduler and that the change is only the scheduler: the worker count and
+    the job bound are what they were, and the step has no retry.
+
+    Sabotage: drop `--dist worksteal` from the backend-postgres pytest step, or set it to
+    `--dist load`.
+    """
+    job = _workflow()["jobs"]["backend-postgres"]
+    runs = [s["run"] for s in job["steps"] if "-m pytest" in (s.get("run") or "")]
+    assert len(runs) == 1, f"backend-postgres runs pytest in {len(runs)} steps, expected one"
+    args = runs[0].split()
+    assert "--dist" in args and args[args.index("--dist") + 1] == "worksteal", (
+        f"backend-postgres runs `{runs[0]}`: without `--dist worksteal` the tests queued "
+        "behind one held test wait for it while the other workers idle (GRPH-2033)."
+    )
+    # Only the scheduler changed. Four workers, the 15-minute bound, and no rerun plugin flag.
+    assert "-n" in args and args[args.index("-n") + 1] == "auto", runs[0]
+    assert job["env"]["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "4"
+    assert job["timeout-minutes"] == 15
+    assert not [a for a in args if a.startswith(("--reruns", "--maxschedchunk"))], runs[0]
+
+
 def test_ci_gate_covers_every_job():
     jobs = _workflow()["jobs"]
     assert GATE in jobs, f"no `{GATE}` job in {WORKFLOW}"
