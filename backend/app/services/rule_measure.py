@@ -42,6 +42,7 @@ from app.config import settings
 from app.errors import Validation
 from app.models import Event, Item, Observation, Organization, PlatformObservationRollup, PlatformRuleRollup, Project
 from app.services import harness as harness_svc
+from app.services import keys as keys_svc
 from app.services import observations as observations_svc
 from app.services import quotas
 from app.services import rule_toggles
@@ -238,12 +239,23 @@ def _caught(db: Session, rule_id: str, project_id: str) -> list[Observation]:
 
 
 def _signoffs(db: Session, project_id: str) -> dict[str, datetime]:
-    """item id -> first sign-off time, from the audit ledger."""
+    """Stored item id -> first sign-off time, from the audit ledger.
+
+    GRPH-2390. The only writer of a `sign_off` event is the MCP audit, which leaves
+    `target_type` empty for it (`sign_off` is not an item-write tool there), so the action
+    alone selects the rows; filtering on `target_type == "item"` read none of them, and
+    dropping the filter also reads every row already written. The row's `target_id` is the
+    item KEY the tool echoed (`GRPH-12`), while the bounce observations `_window_counts`
+    compares against carry the stored item id, so each key is resolved to its stored id. A
+    target that resolves to nothing is kept under its own text."""
     out: dict[str, datetime] = {}
+    resolved: dict[str, str] = {}
     for e in db.scalars(select(Event).where(
             Event.project_id == project_id, Event.action == "sign_off",
-            Event.target_type == "item").order_by(Event.ts, Event.id)):
-        out.setdefault(e.target_id, _aware(e.ts))
+            Event.target_id != "").order_by(Event.ts, Event.id)):
+        if e.target_id not in resolved:
+            resolved[e.target_id] = keys_svc.resolve_item(db, e.target_id) or e.target_id
+        out.setdefault(resolved[e.target_id], _aware(e.ts))
     return out
 
 
