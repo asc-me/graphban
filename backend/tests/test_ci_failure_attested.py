@@ -79,6 +79,8 @@ def test_mode_failed_posts_the_failed_receipt(monkeypatch):
     sent = []
     monkeypatch.setattr(attest_ci, "_call", lambda url, key, args, **kw: sent.append(args))
     monkeypatch.setenv("GRAPHBAN_URL", "http://gb.invalid")
+    # The branch lookup would resolve gb.invalid for real; it is the unreachable server (GRPH-2387).
+    monkeypatch.setattr(attest_ci, "_search_items", lambda *a, **k: [])
     monkeypatch.setenv("GRAPHBAN_GATE_KEY", "k")
     rc = attest_ci.main(["--commit", HEAD, "--branch", "gb/x", "--mode", "failed",
                          "--needs-json", json.dumps({"backend": {"result": "failure"}}),
@@ -132,6 +134,8 @@ def test_mode_failed_writes_the_timeout_to_the_run_summary(monkeypatch, tmp_path
     sent = []
     monkeypatch.setattr(attest_ci, "_call", lambda url, key, args, **kw: sent.append(args))
     monkeypatch.setenv("GRAPHBAN_URL", "http://gb.invalid")
+    # The branch lookup would resolve gb.invalid for real; it is the unreachable server (GRPH-2387).
+    monkeypatch.setattr(attest_ci, "_search_items", lambda *a, **k: [])
     monkeypatch.setenv("GRAPHBAN_GATE_KEY", "k")
     summary = tmp_path / "summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
@@ -171,6 +175,8 @@ def test_a_ledger_timeout_in_post_head_exits_zero_and_attests_no_failure(monkeyp
     monkeypatch.setattr(attest_ci, "LEDGER_BACKOFF", 0)
     monkeypatch.setattr(attest_ci, "call_tool", lambda *a, **kw: (sent.append(a), _timeout())[1])
     monkeypatch.setenv("GRAPHBAN_URL", "http://gb.invalid")
+    # The branch lookup would resolve gb.invalid for real; it is the unreachable server (GRPH-2387).
+    monkeypatch.setattr(attest_ci, "_search_items", lambda *a, **k: [])
     monkeypatch.setenv("GRAPHBAN_GATE_KEY", "k")
     monkeypatch.setattr(attest_ci.time, "sleep", lambda s: None)
     rc = attest_ci.main(["--commit", HEAD, "--branch", "gb/x", "--mode", "head",

@@ -438,6 +438,9 @@ class _Server:
 def wired(monkeypatch):
     def _wire(server):
         monkeypatch.setattr(attest_ci, "_call", server)
+        # `items_on_branch` asks the server too, and would resolve gb.invalid for real
+        # (GRPH-2387). It is the unreachable server: nothing recorded on the branch.
+        monkeypatch.setattr(attest_ci, "_search_items", lambda *a, **k: [])
         monkeypatch.setenv("GRAPHBAN_URL", "http://gb.invalid")
         monkeypatch.setenv("GRAPHBAN_GATE_KEY", "gb_sk_test")
         return server

@@ -164,6 +164,9 @@ from tests import schema_probe
 
 
 def pytest_configure(config):
+    from tests import noresolver
+
+    noresolver.install()
     # The controller mints the directory; xdist workers inherit it through the environment
     # when execnet spawns them. `setdefault` is what makes the worker keep the inherited
     # value instead of minting a second one nobody reads.
@@ -248,6 +251,21 @@ def _no_serve_loop_on_a_closed_socket():
     if left:
         stubserver.stop(left)
         pytest.fail(stubserver.describe(left), pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_name_resolution():
+    # GRPH-2387: the suite must not depend on the runner's resolver. `socket.getaddrinfo` is
+    # replaced for the whole process (pytest_configure): a lookup of anything but localhost
+    # or a loopback literal raises, naming the host. A caller that swallows the refusal still
+    # fails its test here. See tests/noresolver.py.
+    from tests import noresolver
+
+    noresolver.take()
+    yield
+    hosts = noresolver.take()
+    if hosts:
+        pytest.fail(noresolver.describe(hosts), pytrace=False)
 
 
 @pytest.fixture(autouse=True)

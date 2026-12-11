@@ -492,7 +492,16 @@ def test_a_console_without_the_people_route_is_not_pushed(client, auth, db, monk
 
 
 def test_the_sync_tail_pushes_people_before_it_pulls_decisions(client, auth, db, monkeypatch):
+    import httpx
     from app.services import code_sync
+
+    def unreachable(url, **k):
+        # The tail's other steps (rules, box, digests, destination) call the console too.
+        # There is none at https://c: each reports that and the tail carries on (GRPH-2387).
+        raise httpx.ConnectError("no console in this test", request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", unreachable)
+    monkeypatch.setattr(httpx, "post", unreachable)
     calls = []
     monkeypatch.setattr(triage, "push_assignable_people",
                         lambda db, **k: calls.append("people") or {"pushed": [], "errors": []})
