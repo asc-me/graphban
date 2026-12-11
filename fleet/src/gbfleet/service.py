@@ -816,6 +816,15 @@ def make_plan(
             _value_of(until_args, "--adapter") or "")
         if problem:
             raise Refused(problem)
+    if _value_of(until_args, "--drain") and (
+            _value_of(until_args, "--prd") is not None or "--line" in until_args
+            or any(a.startswith("--line=") for a in until_args)):
+        # GRPH-2395. `until` refuses the pair at every start; a unit that carries it would
+        # be a service that fails on every restart.
+        raise Refused(
+            "--drain takes its scopes from the drain record; it cannot be combined with "
+            "--prd or --line. Install the drain with --drain alone, and add each PRD or line "
+            "to it with add_to_drain")
     missing = [flag for flag in _REQUIRED_ARGS if flag not in until_args]
     if missing:
         raise Refused(

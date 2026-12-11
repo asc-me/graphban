@@ -162,6 +162,42 @@ One supervisor key mints and records every seat of the drain: a planner on the p
 `gban setup` mints a seat scoped to each scope in the record, and that same key's seat check
 and receipts pass for all of them.
 
+#### Running a drain from its record (GRPH-2395)
+
+`gbfleet until --drain <name-or-id>` (or `gbfleet service install --drain <name> -- ...`) runs
+the scopes the record names. It reads the record from `fleet_status` at the start of every
+cycle, so a scope added with `add_to_drain` runs on the next cycle and a removed scope does
+not run again, with no restart, no reinstall and no new key. The one process holds one
+planner and one supervisor client, and every scope's seats are minted and recorded through
+them.
+
+A cycle runs each scope in turn, by `priority` (ascending, a scope with no priority after
+every number, ties in the order added). Each scope runs exactly as a `--prd` or `--line`
+drain does: its seats, review staffing, holds and notices are unchanged. The drain cycles
+while a cycle started work, and exits once a whole cycle spawned nothing; a service restarts
+it on its interval, and that start reads the record again.
+
+A scope that ends on its own terms (`idle`, `idle-with-waits`, `review-unsigned`,
+`review-needs-person`, `unready`, `stuck`, `merge-pending`, or `config` for a scope this key
+cannot run) leaves the drain running the rest. Any other ending (a cap, capacity, a vendor
+limit, a dead adapter, a server error, a stall) is about the host or the key and stops the
+drain with that scope's reason. A drain with no scopes exits `idle`. The JSON summary carries
+`drain` and one `scopes` row per scope run (`scope`, `kind`, `cycle`, `reason`, `exit`,
+`spawned`, `minted`).
+
+`--drain` is refused beside `--prd`, `--line` or `--seats`, by `until` and by `service
+install`. `--dry-run` with `--drain` is not supported yet; dry-run each scope with `--prd` or
+`--line`. Filling seats across scopes in one pass is the Parallel scheduler's (GRPH-2396), and
+the shared spend cap is Spend's (GRPH-2400); until those land, `--max-workers` and `--budget`
+apply to each scope's run.
+
+`--prd X` and `--line L` keep working unchanged. At start each creates or reuses a one-scope
+record: when a drain already holds the scope it is reused, otherwise `add_to_drain` puts it in
+a drain named after the service (or the scope's key for a one-off run). This is best effort:
+a refusal (an unapproved PRD, coverage gaps, an older server) is one log line, and the run
+drains its one scope as before. To move a single-PRD service into a shared drain, call
+`add_to_drain` for its PRD and uninstall the old unit.
+
 ## Harness config
 
 - **Tier map**: harness × tier, editable for this deployment. An override is stored beside the
