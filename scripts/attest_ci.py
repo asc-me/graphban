@@ -229,57 +229,182 @@ def _minutes(start: str, end: str) -> str:
     return f"{(b - a).total_seconds() / 60:.1f} min"
 
 
-#: The stack-dump watchdog's per-process line (backend/scripts/stackdump_watchdog.sh,
-#: GRPH-2384): `=== pid N running: <nodeid>`, `?` when the process was between tests. In
-#: `gh run view --log` output every line is prefixed `<job>\t<step>\t<timestamp> `.
-WATCHDOG_RUNNING = re.compile(r"=== pid (\d+) running: (.+?)\s*$")
-#: The group header each dump opens with, so "fired with no test running" is told apart
-#: from "never fired".
-WATCHDOG_FIRED = re.compile(r"stackdump at (\d+)s:")
-MAX_RUNNING = 8
+#: A job conclusion the failed receipt has something to say about.
+RED_CONCLUSIONS = ("failure", "cancelled", "timed_out")
 
 
-def _job_of(line: str) -> str:
-    """The job a `gh run view --log` line belongs to: its first tab field, or `""`."""
-    return line.split("\t", 1)[0] if "\t" in line else ""
+def _red_jobs(jobs_json: str) -> list[dict]:
+    """The red jobs in `gh run view <id> --json jobs`, the KILLED ones first.
 
-
-def watchdog_running(log: str) -> dict[str, list[str]]:
-    """Per job, the node ids the watchdog saw running (GRPH-2388). Node ids only, no stacks.
-
-    A job appears once the watchdog fired in it, even with no node id (every process was
-    between tests); a job absent from the result is one the watchdog never fired in. A fleet
-    seat cannot read a job log, so these lines are the only way it learns which test a
-    killed shard was in.
+    Unreadable input yields nothing rather than raising, like `failing_jobs`.
     """
-    out: dict[str, list[str]] = {}
-    for line in (log or "").splitlines():
-        if WATCHDOG_FIRED.search(line):
-            out.setdefault(_job_of(line), [])
-        m = WATCHDOG_RUNNING.search(line)
-        if not m:
+    try:
+        jobs = (json.loads(jobs_json or "{}") or {}).get("jobs") or []
+    except (ValueError, AttributeError):
+        jobs = []
+    red = [j for j in (jobs if isinstance(jobs, list) else [])
+           if isinstance(j, dict) and str(j.get("conclusion") or "").lower() in RED_CONCLUSIONS]
+    return sorted(red, key=lambda j: not _was_killed(j))  # stable: killed first
+
+
+def _cut_step(job: dict) -> dict | None:
+    """The step the runner cancelled under this job, if any."""
+    steps = [s for s in job.get("steps") or [] if isinstance(s, dict)]
+    return next((s for s in steps if str(s.get("conclusion") or "").lower() == "cancelled"),
+                None)
+
+
+def _was_killed(job: dict) -> bool:
+    """Concluded `cancelled`/`timed_out`, or failed with its running step cancelled."""
+    conclusion = str(job.get("conclusion") or "").lower()
+    return conclusion in ("cancelled", "timed_out") or (
+        conclusion == "failure" and _cut_step(job) is not None)
+
+
+# ---- a red job's own log (GRPH-2388) ---------------------------------------------------
+#
+# `gh run view --log` and `--log-failed` refuse a run that is still in progress ("logs will
+# be available when it is complete"), and the step that writes the failed receipt is a step
+# OF that run. The per-job REST endpoint answers for a job that has finished whatever the
+# run is doing, so each red job's log is asked for by the `databaseId` the job list gave —
+# never by matching a job name against a log prefix.
+
+GH_LOG_ATTEMPTS = 2
+GH_LOG_BACKOFF = 3.0
+GH_LOG_TIMEOUT = 45.0
+#: Wall clock for ALL the job logs of one receipt. A forge that is down must not hold the
+#: failed receipt for minutes per job; what was not fetched is said, per job.
+GH_LOG_BUDGET = 180.0
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+#: The timestamp Actions puts in front of every line of a job's log file.
+_LOG_STAMP = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?", re.MULTILINE)
+_REPO = re.compile(r"^[\w.-]+/[\w.-]+$")
+
+
+def plain_log(text: str) -> str:
+    """A job log without colour codes or the per-line timestamp, so a line starts where the
+    program that printed it started it."""
+    return _LOG_STAMP.sub("", _ANSI.sub("", (text or "").replace("\r\n", "\n")))
+
+
+def job_log(repo: str, job_id, *, run=subprocess.run, sleep=time.sleep,
+            attempts: int = GH_LOG_ATTEMPTS) -> tuple[str | None, str]:
+    """One job's own log: `(text, "")`, or `(None, why)` when it could not be read.
+
+    The two are never collapsed. A log that was not read says nothing about what the job
+    printed, and a receipt that turned "not read" into "printed nothing" would send its
+    reader after the wrong cause.
+    """
+    job_id = str(job_id or "").strip()
+    if not job_id.isdigit():
+        return None, "the run's job list gave no job id"
+    if not _REPO.match(repo or ""):
+        return None, "no repository was named to read it from"
+    # Actions logs carry pytest colour, and `gh api` refuses such a body without this flag
+    # (GRPH-1758). An older gh does not know the flag; it also did not refuse.
+    cmd = ["gh", "api", f"repos/{repo}/actions/jobs/{job_id}/logs", "--allow-escape-sequences"]
+    why = "it was not asked for"
+    n = 0
+    while n < attempts:
+        try:
+            done = run(cmd, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=GH_LOG_TIMEOUT)
+        except FileNotFoundError:
+            return None, "`gh` is not installed on the runner"
+        except subprocess.TimeoutExpired:
+            why = f"`gh api` gave no answer in {GH_LOG_TIMEOUT:.0f}s"
+        except (OSError, subprocess.SubprocessError) as e:
+            why = f"`gh api` could not be run: {type(e).__name__}"
+        else:
+            if done.returncode == 0 and (done.stdout or "").strip():
+                return done.stdout, ""
+            err = " ".join((done.stderr or "").split())[:160]
+            if done.returncode != 0 and "unknown flag" in err and cmd[-1].startswith("--allow"):
+                cmd = cmd[:-1]
+                continue  # the same attempt, asked the way this gh understands
+            why = (f"`gh api` exited {done.returncode}" + (f": {err}" if err else "")
+                   if done.returncode != 0 else "the job log came back empty")
+        n += 1
+        if n < attempts:
+            sleep(GH_LOG_BACKOFF * n)
+    return None, why
+
+
+def red_job_logs(jobs_json: str, repo: str, *, fetch=None, clock=time.monotonic,
+                 budget: float = GH_LOG_BUDGET) -> dict[str, tuple[str | None, str]]:
+    """Each red job's own log, keyed by its `databaseId`: `(text, "")` or `(None, why)`.
+
+    Killed jobs are read first, so the budget is spent on the jobs that have no FAILED line
+    to go on. A job the job list gave no id for has no entry; `killed_jobs` says so.
+    """
+    fetch = fetch or job_log  # looked up at call time, so a test can replace it
+    out: dict[str, tuple[str | None, str]] = {}
+    started = clock()
+    for job in _red_jobs(jobs_json):
+        jid = str(job.get("databaseId") or "").strip()
+        if not jid or jid in out:
             continue
-        ids = out.setdefault(_job_of(line), [])
-        node = m.group(2)
-        if node != "?" and node not in ids and len(ids) < MAX_RUNNING:
-            ids.append(node)
+        if clock() - started > budget:
+            out[jid] = (None, f"the {budget:.0f}s allowed for reading job logs ran out "
+                              "before it was asked for")
+            continue
+        out[jid] = fetch(repo, jid)
     return out
 
 
-def _watchdog_note(name: str, running: dict[str, list[str]]) -> str:
-    ids = running.get(name)
-    if ids is None and len(running) == 1 and "" in running:
-        ids = running[""]  # an unprefixed log: one job's output, read directly
+#: The stack-dump watchdog's per-process line (backend/scripts/stackdump_watchdog.sh,
+#: GRPH-2384): `=== pid N running: <nodeid>`, `?` when the process was between tests.
+#: Anchored at the start of a `plain_log` line: the same words inside an assertion diff or a
+#: quoted fixture are indented or quoted, and must not be read as a test that was running.
+WATCHDOG_RUNNING = re.compile(r"^=== pid (\d+) running: (.+?)\s*$")
+#: The group header each dump opens with (`::group::` as printed, `##[group]` as stored), so
+#: "fired with no test running" is told apart from "never fired".
+WATCHDOG_FIRED = re.compile(r"^(?:##\[group\]|::group::)stackdump at (\d+)s:")
+MAX_RUNNING = 8
+MAX_NODEID = 240
+
+
+def watchdog_running(log: str) -> list[str] | None:
+    """The node ids the watchdog saw running in ONE job's log (GRPH-2388), no stacks.
+
+    `None` when the watchdog never fired in it; `[]` when it fired and every process was
+    between tests. A fleet seat cannot read a job log, so these lines are the only way it
+    learns which test a killed shard was in.
+    """
+    ids: list[str] | None = None
+    for line in plain_log(log).splitlines():
+        if WATCHDOG_FIRED.match(line):
+            ids = [] if ids is None else ids
+            continue
+        m = WATCHDOG_RUNNING.match(line)
+        if not m:
+            continue
+        ids = [] if ids is None else ids
+        node = m.group(2)[:MAX_NODEID]
+        if node != "?" and node not in ids and len(ids) < MAX_RUNNING:
+            ids.append(node)
+    return ids
+
+
+def _watchdog_note(job: dict, job_logs: dict[str, tuple[str | None, str]]) -> str:
+    """What the receipt says about the watchdog for one killed job. Four answers, and the
+    unread one is never worded as the watchdog's silence."""
+    jid = str(job.get("databaseId") or "").strip()
+    text, why = job_logs.get(jid) or (
+        None, "it was not asked for" if jid else "the run's job list gave no job id")
+    if text is None:
+        return (f"its job log could not be read ({why}), so whether the stack-dump watchdog "
+                "fired is not known")
+    ids = watchdog_running(text)
     if ids is None:
-        return ("the stack-dump watchdog did not fire (no `=== pid N running:` line in its "
-                "log)")
+        return "the stack-dump watchdog did not fire (its job log was read and has no dump)"
     if not ids:
         return "the stack-dump watchdog fired with no test running"
     return "running when the stack-dump watchdog fired: " + ", ".join(ids)
 
 
 def killed_jobs(jobs_json: str, log: str = "",
-                watchdog_log: str | None = None) -> list[str]:
+                job_logs: dict[str, tuple[str | None, str]] | None = None) -> list[str]:
     """The red jobs the runner KILLED rather than a step failing (GRPH-1968).
 
     A job cancelled by its own `timeout-minutes` stops mid-pytest: no FAILED line, so the
@@ -289,34 +414,25 @@ def killed_jobs(jobs_json: str, log: str = "",
     `cancelled`/`timed_out`, or one whose running step was cancelled. Unreadable input yields
     nothing rather than raising, like `failing_jobs`.
 
-    With `watchdog_log` (the killed jobs' own logs, GRPH-2388) each entry also says which
-    tests the stack-dump watchdog saw running — or that it did not fire. `None` leaves the
-    entry as before, for a caller that fetched no such log.
+    With `job_logs` (`red_job_logs`, GRPH-2388) each entry also says which tests the
+    stack-dump watchdog saw running, that it did not fire, or that the job's log could not
+    be read. `None` leaves the entry as before, for a caller that asked for no job log.
     """
-    running = None if watchdog_log is None else watchdog_running(watchdog_log)
-    try:
-        jobs = (json.loads(jobs_json or "{}") or {}).get("jobs") or []
-    except (ValueError, AttributeError):
-        jobs = []
-    bound = TIMEOUT_LINE.search(log or "")
     out: list[str] = []
-    for job in jobs if isinstance(jobs, list) else []:
-        if not isinstance(job, dict):
+    for job in _red_jobs(jobs_json):
+        if not _was_killed(job):
             continue
-        conclusion = str(job.get("conclusion") or "").lower()
-        steps = [s for s in job.get("steps") or [] if isinstance(s, dict)]
-        cut = next((s for s in steps if str(s.get("conclusion") or "").lower() == "cancelled"),
-                   None)
-        if conclusion not in ("cancelled", "timed_out") and not (
-                conclusion == "failure" and cut is not None):
-            continue
+        cut = _cut_step(job)
+        own = (job_logs or {}).get(str(job.get("databaseId") or "").strip())
+        bound = (TIMEOUT_LINE.search(own[0]) if own and own[0] else None) or \
+            TIMEOUT_LINE.search(log or "")
         took = _minutes(str(job.get("startedAt") or ""), str(job.get("completedAt") or ""))
         where = f" in step '{cut.get('name')}'" if cut else ""
         after = f" after {took}" if took else ""
         why = (f"its {bound.group(1)}-minute timeout-minutes" if bound
                else "its timeout-minutes, or a cancel")
         name = job.get('name') or 'unnamed job'
-        note = "" if running is None else " — " + _watchdog_note(name, running)
+        note = "" if job_logs is None else " — " + _watchdog_note(job, job_logs)
         out.append(f"{name} timed out{where}{after} — killed by {why}, not a test failure"
                    + note)
     return out
@@ -593,10 +709,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--jobs-file", default="",
                     help="`gh run view <id> --json jobs`; names the jobs that timed out "
                          "rather than failed a test (mode failed, GRPH-1968)")
-    ap.add_argument("--watchdog-log", default="",
-                    help="the killed jobs' `gh run view --job <id> --log` output; the "
-                         "receipt names the tests the stack-dump watchdog saw running "
-                         "(mode failed, GRPH-2388)")
+    ap.add_argument("--repo", default="",
+                    help="`owner/name`. When given, each red job's own log is read by job id "
+                         "(`gh api repos/<repo>/actions/jobs/<id>/logs`): the receipt names "
+                         "the tests the stack-dump watchdog saw running in a killed job, or "
+                         "says its log could not be read (mode failed, GRPH-2388)")
     args = ap.parse_args(argv)
 
     url = os.environ.get("GRAPHBAN_URL", "").strip()
@@ -649,14 +766,19 @@ def main(argv: list[str] | None = None) -> int:
                     jobs_json = fh.read()
             except OSError:
                 jobs_json = ""
-        watchdog = None
-        if args.watchdog_log:
-            try:
-                with open(args.watchdog_log, encoding="utf-8", errors="replace") as fh:
-                    watchdog = fh.read()
-            except OSError:
-                watchdog = ""
-        killed = killed_jobs(jobs_json, log, watchdog)
+        # GRPH-2388: each red job's own log, asked for by job id. A log that could not be
+        # read is carried as that, per job, into the receipt and the run's annotations.
+        job_logs = None
+        if args.repo:
+            job_logs = red_job_logs(jobs_json, args.repo)
+            names = {str(j.get("databaseId") or ""): j.get("name") or "unnamed job"
+                     for j in _red_jobs(jobs_json)}
+            for jid, (text, why) in job_logs.items():
+                if text is None:
+                    print(f"::warning title=Job log not read::{names.get(jid, jid)}: {why}")
+                else:
+                    log += "\n" + plain_log(text)
+        killed = killed_jobs(jobs_json, log, job_logs)
         receipt = failed_attestation(
             commit=args.commit, branch=args.branch, jobs=failing_jobs(args.needs_json),
             tests=failing_tests(log), run_url=args.run_url, run_attempt=args.run_attempt,
