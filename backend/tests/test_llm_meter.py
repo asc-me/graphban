@@ -462,6 +462,36 @@ def test_every_span_is_mirrored_to_a_structured_log_line(client):
     assert "http_status" not in payload  # None is filtered out, not serialized as null-noise
 
 
+
+def test_spans_unpersisted_logs_the_span_and_writes_no_row(client):
+    """GRPH-2393: the seed template is built inside `spans_unpersisted()`, because the seed
+    holds its write transaction while it embeds. Inside the block the span is logged and no
+    row is written; outside it the next call writes again. Sabotage: drop the early return
+    in `_emit` and the first assertion fails."""
+    import logging
+
+    records: list[logging.LogRecord] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    lg = logging.getLogger("graphban.llm")
+    handler = Capture(level=logging.INFO)
+    lg.addHandler(handler)
+    tok = _tok()
+    chat = providers.build_chat("stub", project_id=tok)
+    try:
+        with llm_meter.spans_unpersisted():
+            chat.chat(system="s", context="c", question="q")
+    finally:
+        lg.removeHandler(handler)
+    assert _spans(project=tok) == []
+    assert [r for r in records if getattr(r, "llm", None)], "the span was not logged"
+
+    chat.chat(system="s", context="c", question="q")
+    assert len(_spans(project=tok)) == 1
+
 # ---------------------------------------------------------------------- retention
 
 def _insert_span(ts, provider="stub", project=None):
