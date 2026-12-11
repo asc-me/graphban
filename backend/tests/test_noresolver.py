@@ -16,6 +16,11 @@ The claims, and the sabotage that turns each red:
 - THE CALL: conftest installs the guard and judges every test. Drop `noresolver.install()`
   from `pytest_configure`, or the body of `_no_name_resolution`, in tests/conftest.py and
   `test_conftest_fails_the_test_that_asks_the_resolver` fails.
+
+That inner pytest passes `--confcutdir`: without it, collection walks every entry of each
+directory above its rootdir, which was 16 of this test's 17.5 seconds (GRPH-2393; the
+measurement is in tests/test_stubserver.py). Drop the flag and the test fails on the
+conftest it plants a directory above that rootdir.
 """
 from __future__ import annotations
 
@@ -103,7 +108,13 @@ def test_a_request_host_seen_for_the_first_time_asks_the_resolver_for_nothing(as
 def test_conftest_fails_the_test_that_asks_the_resolver(tmp_path):
     """THE CALL. The guard is only worth anything if conftest installs it and judges each
     test: a real pytest process, this repository's conftest, and four tests."""
-    case = tmp_path / "test_resolver_case.py"
+    # Nothing above the inner rootdir is the inner run's business. This conftest fails the
+    # run if it is ever loaded, which is what dropping `--confcutdir` does (GRPH-2393).
+    (tmp_path / "conftest.py").write_text(
+        "raise RuntimeError('the inner pytest looked above its --confcutdir')\n")
+    root = tmp_path / "inner"
+    root.mkdir()
+    case = root / "test_resolver_case.py"
     case.write_text(textwrap.dedent('''
         import socket
 
@@ -136,7 +147,8 @@ def test_conftest_fails_the_test_that_asks_the_resolver(tmp_path):
         env.pop(name, None)
     run = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "tests.conftest", "-p", "no:cacheprovider",
-         "-p", "no:xdist", "--rootdir", str(tmp_path), "-c", os.devnull, str(case)],
+         "-p", "no:xdist", "--rootdir", str(root), "--confcutdir", str(root),
+         "-c", os.devnull, str(case)],
         cwd=BACKEND, env=env, capture_output=True, text=True, timeout=240)
     out = run.stdout + run.stderr
     assert run.returncode == 1, out

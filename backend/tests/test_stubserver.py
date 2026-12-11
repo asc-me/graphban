@@ -23,6 +23,8 @@ The inner pytest's own cost (GRPH-2393), from 24s to about 2s:
   started above the rootdir and made a node for every entry of each ancestor directory —
   on the measuring machine `$TMPDIR` held 107,409 entries, ~15s of `os.stat`. That, not
   anything about running nested, is why the same command was 8s from a shell in `/tmp`.
+  Drop `--confcutdir` from the inner command and the test fails: the walk that makes those
+  nodes is the walk that loads conftests, and one is planted a directory above the rootdir.
 """
 from __future__ import annotations
 
@@ -100,7 +102,13 @@ def test_a_server_closed_without_shutdown_is_found_and_stopped():
 def test_conftest_fails_the_test_that_leaves_one(tmp_path):
     """THE CALL. The helpers above are only worth anything if conftest runs them: a real
     pytest process, this repository's conftest, one test that leaks and one that does not."""
-    case = tmp_path / "test_leak_case.py"
+    # Nothing above the inner rootdir is the inner run's business. This conftest fails the
+    # run if it is ever loaded, which is what dropping `--confcutdir` does (GRPH-2393).
+    (tmp_path / "conftest.py").write_text(
+        "raise RuntimeError('the inner pytest looked above its --confcutdir')\n")
+    root = tmp_path / "inner"
+    root.mkdir()
+    case = root / "test_leak_case.py"
     case.write_text(textwrap.dedent('''
         import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -125,7 +133,7 @@ def test_conftest_fails_the_test_that_leaves_one(tmp_path):
         env.pop(name, None)
     run = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "tests.conftest", "-p", "no:cacheprovider",
-         "-p", "no:xdist", "--rootdir", str(tmp_path), "--confcutdir", str(tmp_path),
+         "-p", "no:xdist", "--rootdir", str(root), "--confcutdir", str(root),
          "-c", os.devnull, str(case)],
         cwd=BACKEND, env=env, capture_output=True, text=True, timeout=240)
     out = run.stdout + run.stderr
