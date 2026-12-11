@@ -24,9 +24,10 @@ limited to one PRD adds and removes that PRD only (`authz.PRD_KEY_PRD_ARGS`).
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -124,6 +125,7 @@ def payload(db: Session, drain: Drain, keys: dict[str, str] | None = None) -> di
         "tiers": dict(drain.tiers or {}),
         "allows": list(drain.allows or []),
         "scopes": [scope_payload(s, keys) for s in drain.scopes],
+        "merger": merger_payload(drain),
     }
 
 
@@ -415,3 +417,95 @@ def remove_from_drain(db: Session, *, project_id: str, drain_ref: str, scope_ref
     db.commit()
     db.refresh(drain)
     return payload(db, drain)
+
+
+# ---- the merger lease (GRPH-2398, PRD "Merge and review") ------------------------------------
+#
+# A drain has one merger, even when several hosts serve it. Each host's Merger asks for the
+# lease before it lands a PR; the answer comes from ONE conditional UPDATE, so two hosts asking
+# at once cannot both be told they hold it, and neither lands a PR the other is landing. The
+# holder renews by asking again; a host that dies stops asking, the lease lapses, and the next
+# attached host to ask takes merging over. No host keeps a list of who else is attached.
+
+def merger_lease_seconds() -> int:
+    """How long a grant lasts without renewal: the agent presence timeout (150s), the window
+    the PRD gives a dead host's cluster leases, so a dead merger is replaced on the same clock."""
+    from app.services.fleet import presence_ttl_seconds
+
+    return presence_ttl_seconds()
+
+
+def _aware(stamp: datetime | None) -> datetime | None:
+    # SQLite hands back a naive datetime for a timezone=True column; it was written in UTC.
+    if stamp is not None and stamp.tzinfo is None:
+        return stamp.replace(tzinfo=timezone.utc)
+    return stamp
+
+
+def merger_payload(drain: Drain, *, now: datetime | None = None) -> dict:
+    """Who merges this drain now. `agent_id: null` is nobody — any attached host may take it;
+    a lapsed lease is reported with `live: false`, never as still held."""
+    now = now or datetime.now(timezone.utc)
+    expires = _aware(drain.merger_expires_at)
+    live = bool(drain.merger_agent_id) and expires is not None and expires > now
+    return {"agent_id": drain.merger_agent_id or None,
+            "expires_at": expires.isoformat() if expires else None,
+            "live": live}
+
+
+def drain_for_scope(db: Session, scope_ref: str) -> Drain | None:
+    """The drain holding this PRD or line, or None when it is in no drain (or is no scope)."""
+    try:
+        kind, target = _resolve_scope(db, scope_ref)
+    except DrainNotFound:
+        return None
+    row = _scope_row(db, kind, target.id)
+    return db.get(Drain, row.drain_id) if row is not None else None
+
+
+def merger_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str = "",
+                 scope_ref: str = "", release: bool = False,
+                 now: datetime | None = None) -> dict:
+    """Take, renew or give back a drain's merger lease for `agent_id`.
+
+    The drain is named directly (`drain_ref`), or found through a scope it holds
+    (`scope_ref` — a `--prd`/`--line` Merger knows its scope, not its drain). A scope in no
+    drain answers `drain: null, held: true`: there is no drain-wide merger to elect, so the
+    Merger merges as it did before drains existed.
+
+    `held` is whether `agent_id` holds the lease after this call; `holder` names who does
+    when it is somebody else, so the host that is refused can say who merges instead.
+    """
+    now = now or datetime.now(timezone.utc)
+    if drain_ref.strip():
+        drain = get(db, project_id, drain_ref)
+    else:
+        drain = drain_for_scope(db, scope_ref)
+        if drain is not None and drain.project_id != project_id:
+            drain = None
+        if drain is None:
+            return {"drain": None, "held": True, "holder": None, "expires_at": None,
+                    "reason": f"{(scope_ref or '').strip()!r} is in no drain of this project"}
+    if release:
+        stmt = (update(Drain).where(Drain.id == drain.id, Drain.merger_agent_id == agent_id)
+                .values(merger_agent_id=None, merger_expires_at=None))
+    else:
+        # The one write that elects: it lands only when nobody holds the lease, the caller
+        # already does (a renewal), or the holder's lease lapsed. Rowcount 0 = refused.
+        stmt = (update(Drain)
+                .where(Drain.id == drain.id,
+                       or_(Drain.merger_agent_id.is_(None),
+                           Drain.merger_agent_id == agent_id,
+                           Drain.merger_expires_at.is_(None),
+                           Drain.merger_expires_at <= now))
+                .values(merger_agent_id=agent_id,
+                        merger_expires_at=now + timedelta(seconds=merger_lease_seconds())))
+    db.execute(stmt.execution_options(synchronize_session=False))
+    db.commit()
+    db.refresh(drain)
+    state = merger_payload(drain, now=now)
+    held = state["live"] and drain.merger_agent_id == agent_id
+    return {"drain": drain.name, "drain_id": drain.id, "held": held,
+            "holder": None if held else state["agent_id"] if state["live"] else None,
+            "expires_at": state["expires_at"] if state["live"] else None,
+            "released": bool(release)}
