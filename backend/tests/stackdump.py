@@ -7,9 +7,17 @@ Python-level signal handler does not run. A cancelled job prints nothing about w
 This plugin is OFF unless `GB_STACKDUMP_DIR` is set. When it is, each pytest process (the
 xdist controller and every worker) at configure time:
 
-- registers a `faulthandler` handler for SIGUSR1 that writes every thread's stack to
-  `stacks-<pid>` in that directory. faulthandler runs in C from the signal handler itself,
-  so it answers even when the interpreter's main thread is stuck in C code or a lock;
+- registers a SIGUSR1 dump to `stacks-<pid>` in that directory, in two parts (GRPH-2391):
+  1. a `faulthandler` handler that writes the stack of the thread the signal interrupted.
+     It runs in C from the signal handler itself, so it answers even when the interpreter
+     is stuck in C code or a lock;
+  2. chained after it, a Python-level handler that writes EVERY thread's stack. It runs on
+     the main thread between bytecodes, holding the GIL, so no other thread can push, pop
+     or free a frame or a thread state while it walks them.
+  Never `faulthandler.register(..., all_threads=True)`: that walks every other thread from
+  inside the signal handler, without the GIL, while those threads keep running. One dump
+  of a process that is starting or ending threads (a TestClient request does) segfaults
+  it, and the CI watchdog turned a slow but passing shard red as "worker 'gwN' crashed";
 - keeps `current-<pid>` holding the nodeid of the test this process is running.
 
 The CI step's watchdog (`scripts/stackdump_watchdog.sh`) finds the processes by their
@@ -47,8 +55,37 @@ def install() -> bool:
     current = open(os.path.join(directory, f"current-{pid}"), "w")
     _files["stacks"] = stacks
     _files["current"] = current
-    faulthandler.register(signal.SIGUSR1, file=stacks, all_threads=True)
+    # Python's handler first, then faulthandler chained in front of it: the signal runs the
+    # C dump at once and then trips the Python one for the main thread's next bytecode.
+    signal.signal(signal.SIGUSR1, _dump_all_threads)
+    faulthandler.register(signal.SIGUSR1, file=stacks, all_threads=False, chain=True)
     return True
+
+
+def pytest_unconfigure(config):
+    """Ignore SIGUSR1 from here to exit (GRPH-2391).
+
+    Interpreter shutdown resets a handler Python installed to the default action, which
+    ends the process: a dump landing on a worker that has run its last test would kill it
+    on its way out. SIG_IGN survives shutdown; the handlers are no use past this point.
+    """
+    if "stacks" not in _files:
+        return
+    faulthandler.unregister(signal.SIGUSR1)
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+
+
+def _dump_all_threads(signum, frame):
+    """Every thread's stack, written with the GIL held (see the module docstring)."""
+    stacks = _files.get("stacks")
+    if stacks is None:
+        return
+    try:
+        stacks.write("--- all threads, taken holding the GIL:\n")
+        stacks.flush()
+        faulthandler.dump_traceback(file=stacks, all_threads=True)
+    except Exception:
+        pass    # a dump must never be what ends the test it was asked to describe
 
 
 def pytest_runtest_logstart(nodeid, location):
