@@ -307,3 +307,249 @@ def test_a_started_marker_alone_does_not_open_the_gate(db, monkeypatch):
     with pytest.raises(items_svc.MissingAttestation) as exc:
         items_svc.update_item(db, item.id, status="done", head_commit=HEAD)
     assert "nothing has attested it" in str(exc.value)
+
+
+# ---- the watchdog's "running" lines reach the receipt (GRPH-2388) -----------------------
+
+_SHARD_ID = "7001"
+#: `gh run view <id> --json jobs` carries each job's `databaseId`; the log is asked for by it.
+_KILLED_IDS = {"jobs": [dict(_KILLED["jobs"][0], databaseId=7001),
+                        dict(_KILLED["jobs"][1], databaseId=7002),
+                        dict(_KILLED["jobs"][2], databaseId=7003)]}
+
+
+def _job_log(*lines: str) -> str:
+    """A job's log file as the REST endpoint serves it: BOM, a timestamp on every line."""
+    return "﻿" + "".join(f"2026-11-30T13:18:{i % 60:02d}.1234567Z {line}\n"
+                              for i, line in enumerate(lines))
+
+
+_DUMPED = _job_log(
+    "........................................ [ 94%]",
+    "##[group]stackdump at 540s: running test and every thread's stack, per pytest process",
+    "=== pid 4101 running: tests/test_fleet.py::test_wave_drains[postgres]",
+    "Thread 0x00007f0001 (most recent call first):",
+    '  File "/w/backend/app/db.py", line 88 in checkout',
+    "=== pid 4102 running: ?",
+    "##[endgroup]",
+    "##[group]stackdump at 690s: running test and every thread's stack, per pytest process",
+    "=== pid 4101 running: tests/test_fleet.py::test_wave_drains[postgres]",
+    "=== pid 4102 running: tests/test_items.py::test_claim",
+    "##[endgroup]",
+    "##[error]The job running on runner ubuntu-srv-3 has exceeded the maximum execution "
+    "time of 15 minutes.",
+)
+_QUIET = _job_log("........................................ [ 12%]",
+                  "##[error]The operation was canceled.")
+_NOT_KNOWN = "so whether the stack-dump watchdog fired is not known"
+
+
+def _killed(job_logs) -> str:
+    [entry] = attest_ci.killed_jobs(json.dumps(_KILLED_IDS), "", job_logs)
+    return entry
+
+
+def test_the_receipt_names_the_tests_the_watchdog_saw_running():
+    """Sabotage: make `watchdog_running` return None and the node ids vanish from the receipt
+    — the seat is back to "killed by its timeout" with no test to look at."""
+    entry = _killed({_SHARD_ID: (_DUMPED, "")})
+    assert entry.endswith(" — running when the stack-dump watchdog fired: "
+                          "tests/test_fleet.py::test_wave_drains[postgres], "
+                          "tests/test_items.py::test_claim")
+    # The job's own log names its bound, with nothing in --log-failed's output.
+    assert "killed by its 15-minute timeout-minutes" in entry
+    detail = attest_ci.failed_attestation(commit=HEAD, branch="gb/x", jobs=["backend-sqlite"],
+                                          tests=[], killed=[entry])["predicates"][0]["detail"]
+    assert "tests/test_fleet.py::test_wave_drains[postgres]" in detail
+    assert "tests/test_items.py::test_claim" in detail
+    assert "Thread 0x" not in detail and "checkout" not in detail and "?" not in detail
+
+
+def test_a_log_that_was_read_and_has_no_dump_says_the_watchdog_did_not_fire():
+    entry = _killed({_SHARD_ID: (_QUIET, "")})
+    assert entry.endswith(" — the stack-dump watchdog did not fire (its job log was read and "
+                          "has no dump)")
+    assert _NOT_KNOWN not in entry
+
+
+def test_a_job_log_that_could_not_be_read_is_not_called_a_silent_watchdog():
+    """The bounce on 7cda3e1c: an unread log read "the stack-dump watchdog did not fire",
+    which tells a seat the shard died before the first dump. Sabotage: let a `None` log fall
+    through to `watchdog_running("")` and this and the two tests below fail."""
+    entry = _killed({_SHARD_ID: (None, "`gh api` exited 1: HTTP 404: Not Found")})
+    assert entry.endswith(" — its job log could not be read (`gh api` exited 1: HTTP 404: "
+                          f"Not Found), {_NOT_KNOWN}")
+    assert "did not fire" not in entry
+
+
+def test_a_killed_job_whose_log_was_never_asked_for_is_not_called_silent_either():
+    # Selected by nothing: the fetch map has other jobs in it, or none at all.
+    for job_logs in ({}, {"7002": (_DUMPED, "")}):
+        entry = _killed(job_logs)
+        assert f"could not be read (it was not asked for), {_NOT_KNOWN}" in entry
+        assert "did not fire" not in entry and "test_wave_drains" not in entry
+    # The job list gave the killed job no id to ask by.
+    no_id = attest_ci.killed_jobs(json.dumps(_KILLED), "", {_SHARD_ID: (_DUMPED, "")})[0]
+    assert f"could not be read (the run's job list gave no job id), {_NOT_KNOWN}" in no_id
+    assert "did not fire" not in no_id
+
+
+def test_a_caller_that_asked_for_no_job_log_gets_the_entry_it_always_got():
+    assert "watchdog" not in attest_ci.killed_jobs(json.dumps(_KILLED_IDS), _TIMEOUT_LOG)[0]
+
+
+def test_a_watchdog_that_fired_between_tests_is_not_called_silent():
+    log = _job_log("##[group]stackdump at 540s: x", "=== pid 1 running: ?", "##[endgroup]")
+    assert _killed({_SHARD_ID: (log, "")}).endswith(
+        " — the stack-dump watchdog fired with no test running")
+    # As the script prints it, before the runner rewrites the group marker.
+    assert attest_ci.watchdog_running("::group::stackdump at 540s: x\n") == []
+
+
+def test_watchdog_words_quoted_inside_other_output_are_not_read_as_a_running_test():
+    """This file's own fixtures, printed in an assertion diff by a shard that then wedged."""
+    log = _job_log("E     - === pid 4101 running: tests/test_a.py::test_quoted",
+                   "    '=== pid 4101 running: tests/test_a.py::test_quoted',",
+                   "E   AssertionError: ##[group]stackdump at 540s: x")
+    assert attest_ci.watchdog_running(log) is None
+    coloured = _job_log("\x1b[31m=== pid 9 running: tests/test_a.py::test_b\x1b[0m")
+    assert attest_ci.watchdog_running(coloured) == ["tests/test_a.py::test_b"]
+
+
+# ---- reading a job's own log -----------------------------------------------------------
+
+class _Gh:
+    """Stands in for `subprocess.run`: answers in order, records what was asked."""
+
+    def __init__(self, *answers):
+        self.answers, self.calls = list(answers), []
+
+    def __call__(self, cmd, **kw):
+        self.calls.append(cmd)
+        answer = self.answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        code, out, err = answer
+        return attest_ci.subprocess.CompletedProcess(cmd, code, out, err)
+
+
+def _read(gh, job="7001", repo="asc-me/graphban"):
+    return attest_ci.job_log(repo, job, run=gh, sleep=lambda s: None)
+
+
+def test_a_job_log_is_asked_for_by_job_id_from_the_rest_endpoint():
+    gh = _Gh((0, _DUMPED, ""))
+    assert _read(gh) == (_DUMPED, "")
+    assert gh.calls == [["gh", "api", "repos/asc-me/graphban/actions/jobs/7001/logs",
+                         "--allow-escape-sequences"]]
+
+
+def test_a_refused_job_log_is_retried_and_then_reported_with_what_gh_said():
+    gh = _Gh((1, "", "gh: Not Found (HTTP 404)\n"), (1, "", "gh: Not Found (HTTP 404)\n"))
+    assert _read(gh) == (None, "`gh api` exited 1: gh: Not Found (HTTP 404)")
+    assert len(gh.calls) == attest_ci.GH_LOG_ATTEMPTS
+    # A second answer that works is the log.
+    assert _read(_Gh((1, "", "HTTP 502"), (0, _QUIET, ""))) == (_QUIET, "")
+
+
+def test_every_way_a_job_log_goes_unread_names_itself():
+    T = attest_ci.subprocess.TimeoutExpired(["gh"], 45)
+    assert _read(_Gh(FileNotFoundError("gh")))[1] == "`gh` is not installed on the runner"
+    assert _read(_Gh(T, T)) == (None, "`gh api` gave no answer in 45s")
+    # Exit 0 and nothing in it is not a log that was read.
+    assert _read(_Gh((0, " \n", ""), (0, "", ""))) == (None, "the job log came back empty")
+    assert _read(_Gh(), job="") == (None, "the run's job list gave no job id")
+    assert _read(_Gh(), job="7001; rm -rf /")[0] is None
+    assert _read(_Gh(), repo="") == (None, "no repository was named to read it from")
+
+
+def test_a_gh_that_does_not_know_the_escape_flag_is_asked_without_it():
+    gh = _Gh((1, "", "unknown flag: --allow-escape-sequences\n"), (0, _DUMPED, ""))
+    assert _read(gh) == (_DUMPED, "")
+    assert gh.calls[1] == ["gh", "api", "repos/asc-me/graphban/actions/jobs/7001/logs"]
+
+
+def test_every_red_job_is_read_once_killed_first_and_within_the_budget():
+    asked = []
+
+    def fetch(repo, jid):
+        asked.append((repo, jid))
+        return ("log", "")
+
+    jobs = {"jobs": [_KILLED_IDS["jobs"][1], _KILLED_IDS["jobs"][2], _KILLED_IDS["jobs"][0],
+                     {"name": "no id", "conclusion": "cancelled"}]}
+    got = attest_ci.red_job_logs(json.dumps(jobs), "o/r", fetch=fetch)
+    # The green job is not read; the killed shard is read before the one that failed a test.
+    assert asked == [("o/r", "7001"), ("o/r", "7002")] and set(got) == {"7001", "7002"}
+    assert attest_ci.red_job_logs("not json", "o/r", fetch=fetch) == {}
+
+    ticks = iter([0.0, 1.0, 500.0])
+    late = attest_ci.red_job_logs(json.dumps(jobs), "o/r", fetch=fetch,
+                                  clock=lambda: next(ticks), budget=180.0)
+    assert late["7001"] == ("log", "")
+    assert late["7002"][0] is None and "ran out" in late["7002"][1]
+
+
+# ---- end to end through `main` ---------------------------------------------------------
+
+def _run_failed(monkeypatch, tmp_path, *extra, fetch=None):
+    sent, asked = [], []
+    monkeypatch.setattr(attest_ci, "_call", lambda url, key, args, **kw: sent.append(args))
+    monkeypatch.setattr(attest_ci, "_search_items", lambda *a, **k: [])
+    monkeypatch.setenv("GRAPHBAN_URL", "http://gb.invalid")
+    monkeypatch.setenv("GRAPHBAN_GATE_KEY", "k")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+
+    def job_log(repo, jid, **kw):
+        asked.append((repo, jid))
+        return fetch(jid)
+
+    monkeypatch.setattr(attest_ci, "job_log", job_log)
+    jobs = tmp_path / "jobs.json"
+    jobs.write_text(json.dumps(_KILLED_IDS))
+    assert attest_ci.main(["--commit", HEAD, "--branch", "gb/x", "--mode", "failed",
+                           "--jobs-file", str(jobs), "--text", "GRPH-1 fix", *extra]) == 0
+    return sent[0]["evidence"][0]["predicates"][0]["detail"], asked
+
+
+def test_mode_failed_carries_the_watchdog_node_ids_to_the_ledger(monkeypatch, tmp_path):
+    failed_shard = _job_log(
+        "\x1b[31mFAILED\x1b[0m tests/test_sharding.py::test_weights - AssertionError: boom",
+        "1 failed, 40 passed in 200.1s")
+    detail, asked = _run_failed(
+        monkeypatch, tmp_path, "--repo", "asc-me/graphban",
+        fetch=lambda jid: ({"7001": _DUMPED, "7002": failed_shard}[jid], ""))
+    assert asked == [("asc-me/graphban", "7001"), ("asc-me/graphban", "7002")]
+    assert "running when the stack-dump watchdog fired: " \
+           "tests/test_fleet.py::test_wave_drains[postgres], tests/test_items.py::test_claim" \
+           in detail
+    # The step's own run is still in progress, so `--log-failed` gave nothing: the failing
+    # test is named from the failed job's own log, timestamp and colour stripped.
+    assert "first failing tests: tests/test_sharding.py::test_weights" in detail
+
+
+def test_mode_failed_says_a_job_log_was_not_read_in_the_receipt_and_the_run(
+        monkeypatch, tmp_path, capsys):
+    detail, _ = _run_failed(monkeypatch, tmp_path, "--repo", "asc-me/graphban",
+                            fetch=lambda jid: (None, "`gh api` exited 1: HTTP 403"))
+    assert f"its job log could not be read (`gh api` exited 1: HTTP 403), {_NOT_KNOWN}" in detail
+    assert "did not fire" not in detail
+    assert ("::warning title=Job log not read::Backend tests (SQLite) (2/3): "
+            "`gh api` exited 1: HTTP 403") in capsys.readouterr().out
+
+
+def test_mode_failed_without_a_repo_reads_no_job_log_and_claims_nothing(monkeypatch, tmp_path):
+    detail, asked = _run_failed(monkeypatch, tmp_path, fetch=lambda jid: (_DUMPED, ""))
+    assert asked == [] and "watchdog" not in detail and "timed out" in detail
+
+
+def test_the_failure_step_has_the_script_read_each_red_jobs_own_log():
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["ci"]["steps"]
+    step = next(s for s in steps if "--mode failed" in (s.get("run") or ""))
+    assert '--repo "$GITHUB_REPOSITORY"' in step["run"]
+    assert "--jobs-file jobs.json" in step["run"]
+    # `gh api` reads the job log with the run's own token.
+    assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
+    # The shell no longer selects jobs or greps their logs: one selection, in the script,
+    # so the jobs it fetched and the jobs it reports cannot differ.
+    assert "watchdog.log" not in step["run"] and "jq " not in step["run"]

@@ -750,6 +750,12 @@ jobs:
           # GRPH-1968: a job killed by its timeout-minutes has no FAILED line; its conclusion
           # and its cancelled step are how the receipt names it a timeout.
           gh run view "$RUN_ID" --json jobs > jobs.json 2>/dev/null || echo '{}' > jobs.json
+          # GRPH-2388: this step is part of the run, and `gh run view --log` / `--log-failed`
+          # refuse a run that is still in progress — so failed.log is normally empty here.
+          # `--repo` has the script read each red job's OWN log by job id (the REST job-log
+          # endpoint answers for a finished job in a running run). The receipt then quotes the
+          # node ids the stack-dump watchdog saw running in a killed shard (no stacks), and a
+          # job whose log could not be read is named as that, never as a silent watchdog.
           python3 scripts/attest_ci.py --mode failed \
             --commit "$HEAD_SHA" \
             --base "$BASE_SHA" \
@@ -758,6 +764,7 @@ jobs:
             --needs-json "$NEEDS_JSON" \
             --log-file failed.log \
             --jobs-file jobs.json \
+            --repo "$GITHUB_REPOSITORY" \
             --title "$PR_TITLE" \
             --body "$PR_BODY"
       - name: Attest the items this green run vouches for
