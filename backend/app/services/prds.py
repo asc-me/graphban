@@ -5516,6 +5516,9 @@ def _subject_ratio(title: str, text: str) -> float:
     return sum(1 for w in words if _word_in(w, text)) / len(words)
 
 
+_SIBILANT_ENDINGS = ("s", "x", "z", "ch", "sh")
+
+
 def _stem(word: str) -> str:
     """Cheap singulariser, so a clause and a section agree on "express"/"expresses".
 
@@ -5524,8 +5527,12 @@ def _stem(word: str) -> str:
     directions, and on the real P92 the missing one is decisive — D2 says "no primitive
     can express it", the acceptance clause says "no primitive expresses", and without this
     the layering clause ties D1 and lands nowhere (GRPH-1905).
+
+    "-es" comes off only after a sibilant, where it is the plural ending (GRPH-2401).
+    Taken off everywhere, "merges" became "merg" and "leases" "leas", which no "merge" or
+    "lease" in a section or a heading ever matched.
     """
-    if word.endswith("es") and len(word) > 4:
+    if word.endswith("es") and len(word) > 4 and word[:-2].endswith(_SIBILANT_ENDINGS):
         return word[:-2]
     if word.endswith("s") and len(word) > 3:
         return word[:-1]
@@ -5582,14 +5589,31 @@ _BODY_COVER_FLOOR = 1 / 3
 _SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+|\n+")
 
 
-def _sentence_cover(want: set[str], body: str) -> float:
-    """The share of `want` the body's single best sentence restates (GRPH-2105)."""
-    if not want:
-        return 0.0
-    best = 0
-    for sentence in _SENTENCE_BREAK.split(body or ""):
-        best = max(best, len(want & set(_content_tokens(sentence, prose_only=True))))
-    return best / len(want)
+def _sentence_cover(want: set[str], body: str, weight: dict[str, float]) -> float:
+    """The weighted share of `want` the body's single best sentence restates (GRPH-2105)."""
+    return max((_weighted(want & set(_content_tokens(sentence, prose_only=True)), weight)
+                for sentence in _SENTENCE_BREAK.split(body or "")), default=0.0)
+
+
+def _specificity(want: set[str], held: dict[str, set[str]]) -> dict[str, float]:
+    """Each clause word's weight: 1 / the number of sections that say it, normalised so
+    the words some section says sum to 1 (GRPH-2401).
+
+    Unweighted, every shared word counted alike, and a PRD's own topic words are shared
+    by every section. On GRPH-P122 "drain", "host" and "lease" run through most of it, so
+    "Only one host merges a drain's PRs at a time." went to Outposts, which says "host"
+    throughout, and "Two hosts … never build the same cluster … after lease expiry" went
+    to Merge and review for its "lease". A word one section alone says is the evidence;
+    one every section says is close to none."""
+    raw = {w: 1.0 / n for w in want if (n := sum(1 for words in held.values() if w in words))}
+    total = sum(raw.values()) or 1.0
+    return {w: v / total for w, v in raw.items()}
+
+
+def _weighted(words: set[str], weight: dict[str, float]) -> float:
+    # Summed in sorted order and rounded, so two sections saying the same words tie
+    # exactly whatever order the set iterates in: the tie-breaks below need `==`.
+    return round(sum(weight.get(w, 0.0) for w in sorted(words)), 9)
 
 
 def _body_cover(clause: str, titles: list[str], bodies: dict[str, str],
@@ -5618,8 +5642,22 @@ def _body_cover(clause: str, titles: list[str], bodies: dict[str, str],
     # lands on the accept screen … declining signs out", which only License acceptance
     # states, in one sentence. With `by_sentence` the best single sentence is added, so the
     # section that says the behaviour outranks one that only echoes its words.
-    scored = sorted(((cover[t] + (_sentence_cover(want, bodies.get(t, "")) if by_sentence
-                                  else 0.0), t) for t in titles), reverse=True)
+    #
+    # Both are weighted by `_specificity` (GRPH-2401), and a section is also credited with
+    # the clause words its own heading says, when they are words fewer than half the
+    # sections say. P122's "Only one host merges …" shares "drain" with Drain record and
+    # "merge" with both Drain record's field list and the heading "Merge and review"; the
+    # heading is what says the section is about merging. A word most sections say — P104's
+    # "item" and "PRD" — is the PRD's topic, and crediting it to the heading that happens to
+    # carry it broke a tie the phrase pairs below decide.
+    held = {t: set(texts[t]) for t in titles}
+    weight = _specificity(want, held)
+    distinct = {w for w in want if 2 * sum(1 for t in titles if w in held[t]) < len(titles)}
+    scored = sorted(((round(_weighted(want & held[t], weight)
+                            + (_sentence_cover(want, bodies.get(t, ""), weight) if by_sentence
+                               else 0.0)
+                            + _weighted(want & distinct & set(_content_tokens(t)), weight), 9),
+                      t) for t in titles), reverse=True)
     # A decisions list restates the whole PRD in brief, so it echoes every clause; the
     # section that specifies the surface the clause tests is the owner whenever one
     # clears the floor. On P106 D5 and D6 outscored Settings UI for "AI settings lists
