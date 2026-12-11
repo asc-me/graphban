@@ -1,8 +1,8 @@
 """GRPH-2384: a pytest process answers SIGUSR1 with its stacks and running test — only when asked.
 
 Each test drives a REAL pytest subprocess with `tests.stackdump` loaded as a plugin, running a
-test that parks in `time.sleep`, and signals it from outside the way the CI watchdog does
-(scripts/stackdump_watchdog.sh). The suite's own conftest loads the same plugin; the last
+test that parks in `time.sleep` or (GRPH-2391) keeps starting and ending threads, and signals
+it from outside the way the CI watchdog does (scripts/stackdump_watchdog.sh). The suite's own conftest loads the same plugin; the last
 tests pin that wiring and the CI steps that set the directory.
 """
 from __future__ import annotations
@@ -33,6 +33,34 @@ def test_parked_in_sleep():
     time.sleep(60)
 '''
 
+# GRPH-2391: what a TestClient request does to a dump — threads start and end while it walks
+# them. An all-threads faulthandler dump from inside the signal handler segfaulted this after
+# one or two signals (darwin arm64, CPython 3.12); the test must survive and pass.
+CHURNING = '''
+import os, threading, time
+from pathlib import Path
+
+def _recurse(n):
+    return 0 if n == 0 else 1 + _recurse(n - 1)
+
+def _churn_threads(stop):
+    while not stop.is_set():
+        t = threading.Thread(target=_recurse, args=(20,))
+        t.start()
+        t.join()
+
+def test_busy_starting_threads():
+    stop = threading.Event()
+    churner = threading.Thread(target=_churn_threads, args=(stop,), name="churner")
+    churner.start()
+    Path(os.environ["PARK_MARKER"]).write_text("ready")
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        time.sleep(0.001)
+    stop.set()
+    churner.join()
+'''
+
 
 def _wait_for(predicate, seconds=30.0):
     deadline = time.monotonic() + seconds
@@ -43,11 +71,12 @@ def _wait_for(predicate, seconds=30.0):
     return False
 
 
-def _start(tmp_path: Path, dump_dir: Path | None) -> tuple[subprocess.Popen, Path]:
+def _start(tmp_path: Path, dump_dir: Path | None,
+           source: str = PARKED) -> tuple[subprocess.Popen, Path]:
     work = tmp_path / "work"
     work.mkdir()
     (work / "pytest.ini").write_text("[pytest]\n")
-    (work / "test_parked.py").write_text(PARKED)
+    (work / "test_parked.py").write_text(source)
     marker = tmp_path / "ready"
     env = {k: v for k, v in os.environ.items()
            if k not in (stackdump.ENV_DIR, "PYTEST_XDIST_WORKER", "PYTEST_ADDOPTS")}
@@ -79,6 +108,8 @@ def test_sigusr1_dumps_every_stack_and_the_running_test(tmp_path):
         assert _wait_for(lambda: "test_parked_in_sleep" in stacks.read_text()), (
             f"SIGUSR1 wrote no stack naming the parked test; stacks-<pid> holds "
             f"{stacks.read_text()!r}")
+        # The all-threads part comes from the Python-level handler, a moment after the C one.
+        assert _wait_for(lambda: "--- all threads" in stacks.read_text()), stacks.read_text()
         text = stacks.read_text()
         assert "Current thread" in text or "Thread 0x" in text, text
         assert current.read_text().strip() == "test_parked.py::test_parked_in_sleep"
@@ -90,6 +121,34 @@ def test_sigusr1_dumps_every_stack_and_the_running_test(tmp_path):
     finally:
         proc.kill()
         proc.communicate()
+
+
+def test_repeated_dumps_of_a_test_starting_threads_neither_kill_it_nor_fail_it(tmp_path):
+    """GRPH-2391: the watchdog's dump cannot end a pytest process that would have finished."""
+    dump_dir = tmp_path / "dumps"
+    proc, _ = _start(tmp_path, dump_dir, CHURNING)
+    sent = 0
+    try:
+        while proc.poll() is None and sent < 40:
+            try:
+                os.kill(proc.pid, signal.SIGUSR1)
+            except ProcessLookupError:
+                break
+            sent += 1
+            time.sleep(0.05)
+        out = proc.communicate(timeout=60)[0].decode(errors="replace")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+    assert proc.returncode == 0, (
+        f"a stack dump ended the pytest process (exit {proc.returncode}) after {sent} "
+        f"signals:\n{out}")
+    assert "1 passed" in out, out
+    assert sent >= 10, f"only {sent} dumps landed before the test finished; the test proves nothing"
+    text = (dump_dir / f"stacks-{proc.pid}").read_text()
+    # Every thread, the second one included, not only the one the signal interrupted.
+    assert "--- all threads" in text and "_churn_threads" in text, text
 
 
 def test_unset_writes_nothing_and_installs_no_handler(tmp_path):
