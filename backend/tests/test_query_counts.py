@@ -412,6 +412,9 @@ def _snapshot(client, auth, db, seeded):
     # carries a wall-clock stamp, so it is checked for presence here and covered in
     # test_harness_guidance.py.
     assert status.pop("routing_guidance").startswith("# gbfleet routing guidance")
+    # GRPH-2394 added the project's drain records after the snapshot; the fixture has none.
+    # Their shape is covered in test_drains.py.
+    assert status.pop("drains") == []
     return _normalise({
         "measured": dsvc.measured(db, proj, window_days=10_000),
         "finished_by_model": {f"{v}/{m}": c for (v, m), c in sorted(
@@ -489,6 +492,8 @@ def test_real_path_outputs_match_the_pre_batching_snapshot(client, auth, db, see
     for part in ("caller_user", "minted_by", "route"):
         # Added after this snapshot; see _snapshot above.
         assert got[part].pop("routing_guidance").startswith("# gbfleet routing guidance")
+        # GRPH-2394: the drain records, added after this snapshot; the fixture has none.
+        assert got[part].pop("drains") == []
     # GRPH-2280 added `availability` to each tier map cell after this snapshot; it is read from
     # the harness inventory, not the batched paths, and is covered in test_harness_models.py.
     for cell in got["route"]["matrix"]["cells"]:

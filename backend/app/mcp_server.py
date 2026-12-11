@@ -50,6 +50,7 @@ from app.services import clustering as cluster_svc
 from app.services import code_graph as code_svc
 from app.services import design_sets as design_sets_svc
 from app.services import documents as documents_svc
+from app.services import drains as drains_svc
 from app.services import handles
 from app.services import harness as harness_svc
 from app.services import rules as rules_svc
@@ -946,6 +947,32 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "add_to_drain",
+        "description": (
+            "PLANNER ONLY. Put a PRD or line in a drain (made on first use). Refused, naming "
+            "why: unapproved, coverage gaps, unshaped, in another drain, other repo."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "drain": {"type": "string"},
+                "scope": {"type": "string"},
+                "settings": {"type": "object",
+                             "description": "priority, tiers, allow, max_seats"},
+            },
+            "required": ["drain", "scope"],
+        },
+    },
+    {
+        "name": "remove_from_drain",
+        "description": "PLANNER ONLY. Take a scope out of a drain.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"drain": {"type": "string"}, "scope": {"type": "string"}},
+            "required": ["drain", "scope"],
+        },
+    },
+    {
         "name": "fleet_status",
         "description": (
             "Who else is working this project: agents, roles, presence, and what each holds. "
@@ -1680,7 +1707,7 @@ _PROJECT_SCOPED = {
     "open_design", "put_preamble", "put_set_constraints",
     "confirm_tier", "get_design_set",
     "compile_prompts", "put_canvas", "file_finding", "resolve_finding", "propose_rule",
-    "tier_savings",
+    "tier_savings", "add_to_drain", "remove_from_drain",
 }
 # Tools that ACCEPT `project_id`, which is a different question from the one above.
 #
@@ -2027,6 +2054,8 @@ _OUTPUT_SCHEMAS: dict[str, dict] = {
             "stopped_no_processes": {"type": "boolean"},
         },
     },
+    "add_to_drain": {"type": "object", "properties": {"scopes": {"type": "array"}}},
+    "remove_from_drain": {"type": "object", "properties": {"scopes": {"type": "array"}}},
     "fleet_status": {
         "type": "object",
         "properties": {
@@ -4350,6 +4379,21 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 "expires_at": row.expires_at.isoformat() if row.expires_at else None,
                 # GRPH-1648: only when no supervisor on this key could record the seat.
                 **({"warning": warning} if warning else {})}
+    if name in ("add_to_drain", "remove_from_drain"):
+        try:
+            if name == "add_to_drain":
+                return drains_svc.add_to_drain(
+                    db, project_id=pid, drain_ref=args["drain"], scope_ref=args["scope"],
+                    settings=args.get("settings"), added_by=args.get("agent_id") or key.name,
+                    # The projects this key may WRITE (`allowed`, for a mutating tool), not
+                    # the ones it may read: a scope in the drain is one this key mints for.
+                    allowed_project_ids=allowed)
+            return drains_svc.remove_from_drain(db, project_id=pid, drain_ref=args["drain"],
+                                                scope_ref=args["scope"])
+        except drains_svc.DrainNotFound as e:
+            raise errors.NotFound(str(e), hint="fleet_status lists this project's drains")
+        except drains_svc.DrainRefused as e:
+            raise errors.Validation(str(e))
     if name == "fleet_status":
         minted_by = None
         if args.get("agent_id"):

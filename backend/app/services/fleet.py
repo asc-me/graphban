@@ -1275,6 +1275,7 @@ def fleet_status(db: Session, project_id: str | None = None, *,
     empty: an empty `measured` would read as "nothing measured", which is a different claim
     from "not asked for". Every other view still computes them.
     """
+    from app.services import drains as drains_svc
     from app.services import fleet_matrix
     from app.services import fleet_profiles
     from app.services import projects as projects_svc
@@ -1357,6 +1358,10 @@ def fleet_status(db: Session, project_id: str | None = None, *,
         # installed, and nothing here infers `main`.
         "release_ref": projects_svc.release_ref_view(db, project_id),
         **_line_unready(db, project_id),
+        # GRPH-2394 (P122 "Drain record"): this project's drain records, read on the call the
+        # supervisor already makes each cycle, so a scope `add_to_drain` wrote lands with no
+        # restart. Always present: `[]` means this project has no drain, not "not looked at".
+        "drains": drains_svc.list_drains(db, project_id),
     }
 
 
@@ -1620,6 +1625,10 @@ TOOL_ROLES: dict[str, tuple[str, ...]] = {
     # `claim_next` two entries up, so a planner has NO AUTHORED WORK TO LAUNDER. If this ever
     # gains a second role, that argument evaporates silently; a test asserts it does not.
     "mint_enrolment": ("planner",),
+    # GRPH-2394 (P122 "Drain record"): only a planner adds a scope to a drain or removes one.
+    # Adding one is what makes a supervisor mint seats for it, so it sits with minting.
+    "add_to_drain": ("planner",),
+    "remove_from_drain": ("planner",),
     # GRPH-1856. A planner opens a bench run: it mints seats on a scratch project, as it does
     # for a wave. A worker has no seats to mint.
     "bench": ("planner",),
