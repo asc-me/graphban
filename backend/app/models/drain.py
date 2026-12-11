@@ -36,7 +36,9 @@ class Drain(Base):
 
     `repo` is pinned at creation from the project's `repo_url` (normalized). NULL means the
     project never said which repository it is, not "any repository": a scope from ANOTHER
-    project is then refused, because nothing can show it is the same checkout.
+    project is then refused, because nothing can show it is the same checkout. A NULL is
+    pinned by the drain's next write once the project has a `repo_url`; a pinned repo is never
+    rewritten (`services/drains.py:_pin_repo`).
 
     `max_workers` and `spend_cap` NULL mean the drain sets no cap of its own; the host and the
     deployment/org limits still apply (PRD "Spend"). `spend_cap` is tokens over a rolling 24h,

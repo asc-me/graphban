@@ -13,6 +13,7 @@ cycle. What these tests pin:
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 
 from app.models import Line, Prd, Project
@@ -164,6 +165,37 @@ def test_the_drain_pins_its_projects_repo(client, auth, db, proj, key, planner):
     assert got["repo"] == "github.com/acme/app" and got["repo_known"] is True
 
 
+def test_a_drain_made_before_its_project_named_a_repo_pins_it_on_the_next_write(
+        client, auth, db, proj):
+    """`repo: null` is "nobody said", and it must be able to stop being true: the project
+    sets `repo_url` later, and the drain learns it on its next write instead of refusing every
+    sibling-project scope for good. Once pinned it does not move. Sabotage: drop `_pin_repo`
+    from `ensure` and the sibling PRD is refused as "no repo_url"."""
+    mine = _prd(client, auth, db, proj, "mine")
+    got = drains_svc.add_to_drain(db, project_id=proj, drain_ref="main", scope_ref=mine)
+    assert got["repo"] is None and got["repo_known"] is False
+
+    db.get(Project, proj).repo_url = "github.com/acme/app"
+    db.commit()
+    other = _other_project(client, auth, db, "github.com/acme/other")
+    stranger = _prd(client, auth, db, other, "stranger")
+    with pytest.raises(drains_svc.DrainRefused) as e:
+        drains_svc.add_to_drain(db, project_id=proj, drain_ref="main", scope_ref=stranger)
+    assert "github.com/acme/other" in str(e.value) and "github.com/acme/app" in str(e.value)
+
+    db.rollback()
+    db.get(Project, other).repo_url = "github.com/acme/app"
+    db.commit()
+    got = drains_svc.add_to_drain(db, project_id=proj, drain_ref="main", scope_ref=stranger)
+    assert got["repo"] == "github.com/acme/app" and got["repo_known"] is True
+    assert [s["scope"] for s in got["scopes"]] == [mine, stranger]
+
+    db.get(Project, proj).repo_url = "github.com/acme/renamed"
+    db.commit()
+    got = drains_svc.update_settings(db, project_id=proj, ref="main", settings={"merge": True})
+    assert got["repo"] == "github.com/acme/app", "a pinned repo moved"
+
+
 # ---- refusals, each named ---------------------------------------------------------------------
 
 def test_an_unapproved_prd_is_refused_and_the_reason_says_so(
@@ -280,6 +312,89 @@ def test_a_scope_outside_the_callers_projects_is_not_found_not_described(
                                 allowed_project_ids=[proj])
 
 
+def test_a_scope_the_key_can_read_but_not_write_is_not_found_over_mcp(client, auth, db, proj):
+    """The caller's WRITABLE projects bound the scope, not its readable ones: a scope in the
+    drain is one the supervisor key mints seats for, so a PRD the key can only read would sit
+    in the record as a 403 on every mint — the thing the acceptance says is never on record.
+
+    An account-wide key whose owner writes `proj` and only reads the other project. Sabotage:
+    pass `readable` from the dispatcher and the read-only project's PRD joins the drain.
+    """
+    from app.models import Membership
+
+    db.get(Project, proj).repo_url = "github.com/acme/app"
+    db.commit()
+    other = _other_project(client, auth, db, "github.com/acme/app")
+    foreign = _prd(client, auth, db, other, "foreign")
+    wide = client.post("/api/api-keys", json={"name": "wide", "expires_in_days": None,
+                                              "tool_tiers": ["fleet", "prd"]}, headers=auth)
+    assert wide.status_code == 201, wide.text
+    wide = wide.json()["plaintext"]
+    planner = _ok(_mcp(client, wide, "register_agent",
+                       {"label": "p", "role_hint": "planner", "project_id": proj}))["agent_id"]
+    args = {"agent_id": planner, "project_id": proj, "drain": "main", "scope": foreign}
+
+    for row in db.query(Membership).filter(Membership.project_id == other):
+        row.access = "read"
+    db.commit()
+    err = _err(_mcp(client, wide, "add_to_drain", args))
+    assert err["code"] == "not_found", err
+    assert db.query(Drain).count() == 0
+
+    # The control: the same call once the owner may write that project too.
+    for row in db.query(Membership).filter(Membership.project_id == other):
+        row.access = "write"
+    db.commit()
+    got = _ok(_mcp(client, wide, "add_to_drain", args))
+    assert [s["scope"] for s in got["scopes"]] == [foreign]
+
+
+# ---- two writers at once ----------------------------------------------------------------------
+
+def test_a_race_past_the_check_is_refused_by_name_not_as_an_integrity_error(
+        client, auth, db, proj, monkeypatch):
+    """Two planners put one PRD in two drains at the same moment: both pass the service's
+    "already in a drain?" read, and the schema's UNIQUE stops the second. That used to leave
+    the caller a bare IntegrityError — a 500 naming nothing. The race is reproduced by blinding
+    that read once. Sabotage: drop the retry in `add_to_drain` and this raises IntegrityError.
+    """
+    a = _prd(client, auth, db, proj, "alpha")
+    drains_svc.add_to_drain(db, project_id=proj, drain_ref="main", scope_ref=a)
+    real, calls = drains_svc._scope_row, []
+
+    def blind_once(*args, **kwargs):
+        calls.append(1)
+        return None if len(calls) == 1 else real(*args, **kwargs)
+
+    monkeypatch.setattr(drains_svc, "_scope_row", blind_once)
+    with pytest.raises(drains_svc.DrainRefused) as e:
+        drains_svc.add_to_drain(db, project_id=proj, drain_ref="other", scope_ref=a)
+    assert len(calls) == 2, "the refusal did not come from the second look"
+    assert a in str(e.value) and "'main'" in str(e.value)
+    assert [d.name for d in db.query(Drain)] == ["main"], "the losing write left a drain behind"
+
+
+def test_two_first_writes_to_one_new_drain_name_both_land_in_the_one_drain(
+        client, auth, db, proj, monkeypatch):
+    """The other UNIQUE two planners can meet at: project + name, when both create the drain.
+    The loser joins the drain that now exists. `find` is blinded for the first attempt (its
+    two looks: the add's own and `ensure`'s), which is what the other writer's uncommitted
+    row looks like."""
+    a = _prd(client, auth, db, proj, "alpha")
+    b = _prd(client, auth, db, proj, "beta")
+    drains_svc.add_to_drain(db, project_id=proj, drain_ref="main", scope_ref=a)
+    real, calls = drains_svc.find, []
+
+    def blind_first_attempt(*args, **kwargs):
+        calls.append(1)
+        return None if len(calls) <= 2 else real(*args, **kwargs)
+
+    monkeypatch.setattr(drains_svc, "find", blind_first_attempt)
+    got = drains_svc.add_to_drain(db, project_id=proj, drain_ref="main", scope_ref=b)
+    assert [s["scope"] for s in got["scopes"]] == [a, b]
+    assert db.query(Drain).count() == 1
+
+
 # ---- who may write ----------------------------------------------------------------------------
 
 def test_only_a_planner_may_add_or_remove_a_scope(client, auth, db, proj, key, planner):
@@ -378,3 +493,53 @@ def test_a_person_sets_the_drains_own_caps_and_reads_them_back(client, auth, pro
 def test_the_payload_is_what_fleet_status_lists(client, auth, db, proj):
     drains_svc.update_settings(db, project_id=proj, ref="main", settings={"max_workers": 2})
     assert fleet_svc.fleet_status(db, proj)["drains"] == drains_svc.list_drains(db, proj)
+
+
+class _Statements:
+    def __init__(self, db):
+        self.engine, self.sql = db.get_bind(), []
+
+    def _hit(self, conn, cursor, statement, *a, **k):
+        self.sql.append(" ".join(statement.split()))
+
+    def __enter__(self):
+        event.listen(self.engine, "before_cursor_execute", self._hit)
+        return self
+
+    def __exit__(self, *exc):
+        event.remove(self.engine, "before_cursor_execute", self._hit)
+
+
+def test_listing_the_drains_costs_the_same_statements_for_one_scope_as_for_six(
+        client, auth, db, proj):
+    """`fleet_status` carries the drains on every poll, and a repo's one drain holds every
+    PRD being built. Rendering each scope's key through `Prd.key` was a full PRD row — its
+    markdown body — and its project, per scope, per poll. Sabotage: render a scope with
+    `db.get(Prd, ...).key` and the count grows with the scopes."""
+    keys = [_prd(client, auth, db, proj, "s0")]
+    drains_svc.add_to_drain(db, project_id=proj, drain_ref="main", scope_ref=keys[0])
+    line = client.post("/api/mcp", json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "create_line", "arguments": {}}},
+        headers={"X-API-Key": client.post(
+            "/api/api-keys", json={"name": "k", "project_id": proj, "expires_in_days": None,
+                                   "tool_tiers": ["prd"]}, headers=auth).json()["plaintext"]},
+    ).json()["result"]["structuredContent"]["id"]
+    drains_svc.add_to_drain(db, project_id=proj, drain_ref="main", scope_ref=line)
+
+    def listed():
+        db.expire_all()
+        with _Statements(db) as seen:
+            out = drains_svc.list_drains(db, proj)
+        return out, seen.sql
+
+    _, few = listed()
+    for i in range(1, 6):
+        keys.append(_prd(client, auth, db, proj, f"s{i}"))
+        drains_svc.add_to_drain(db, project_id=proj, drain_ref="main", scope_ref=keys[-1])
+    out, many = listed()
+
+    [drain] = out
+    assert [s["scope"] for s in drain["scopes"]] == [keys[0], line, *keys[1:]]
+    assert len(many) == len(few), many
+    assert not any("prds.body" in sql for sql in many), "listing drains read a PRD body"

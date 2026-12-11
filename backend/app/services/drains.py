@@ -14,7 +14,9 @@ What `add_to_drain` refuses, and says why:
 - a PRD or line from another repo. The drain pins one repo, its project's `repo_url`. A scope
   from the drain's own project is the same repo by definition; a scope from another project
   must carry the same normalized `repo_url`, and when either side never set one the call is
-  refused as UNCONFIRMED rather than allowed — "nobody said" is not "same repo".
+  refused as UNCONFIRMED rather than allowed — "nobody said" is not "same repo";
+- a PRD or line in a project the caller cannot WRITE, as not found: the drain's one supervisor
+  key mints the seats for every scope in the record.
 
 Only a planner may add or remove a scope; that gate is `fleet.TOOL_ROLES`, at call time.
 """
@@ -24,8 +26,10 @@ import uuid
 from typing import Iterable
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
+from app import tagging
 from app.models import Line, Prd, Project
 from app.models.drain import Drain, DrainScope
 from app.services import keys as keys_svc
@@ -67,17 +71,31 @@ def get(db: Session, project_id: str, ref: str) -> Drain:
     return row
 
 
-def _scope_key(db: Session, scope: DrainScope) -> str:
-    if scope.prd_id:
-        prd = db.get(Prd, scope.prd_id)
-        return prd.key if prd is not None else scope.prd_id
-    line = db.get(Line, scope.line_id) if scope.line_id else None
-    return line.key if line is not None else (scope.line_id or "")
+def _scope_keys(db: Session, drains: Iterable[Drain]) -> dict[str, str]:
+    """`{stored id: user-visible key}` for every PRD and line these drains name.
+
+    Two statements whatever the number of scopes, and neither loads a PRD body: this rides on
+    every `fleet_status` poll, and `Prd.key` per scope would be a full PRD row (markdown body
+    included) plus its project for each one. A scope whose PRD or line is gone is absent from
+    the map and renders as its stored id, the way `_key_of` degrades.
+    """
+    scopes = [s for d in drains for s in d.scopes]
+    out: dict[str, str] = {}
+    for model, kind, ids in ((Prd, "prd", {s.prd_id for s in scopes if s.prd_id}),
+                             (Line, "line", {s.line_id for s in scopes if s.line_id})):
+        if not ids:
+            continue
+        rows = db.execute(select(model.id, model.number, Project.tag)
+                          .join(Project, Project.id == model.project_id)
+                          .where(model.id.in_(ids)))
+        out.update({id_: tagging.render(tag, kind, number) for id_, number, tag in rows})
+    return out
 
 
-def scope_payload(db: Session, scope: DrainScope) -> dict:
+def scope_payload(scope: DrainScope, keys: dict[str, str]) -> dict:
+    stored = scope.prd_id or scope.line_id or ""
     return {
-        "scope": _scope_key(db, scope),
+        "scope": keys.get(stored, stored),
         "kind": "prd" if scope.prd_id else "line",
         "priority": scope.priority,
         "tiers": dict(scope.tiers or {}),
@@ -88,9 +106,11 @@ def scope_payload(db: Session, scope: DrainScope) -> dict:
     }
 
 
-def payload(db: Session, drain: Drain) -> dict:
+def payload(db: Session, drain: Drain, keys: dict[str, str] | None = None) -> dict:
     """The record as every surface returns it. `repo: null` is "the project never said",
     and is stated as `repo_known: false` so it cannot read as "no repo restriction"."""
+    if keys is None:
+        keys = _scope_keys(db, [drain])
     return {
         "id": drain.id,
         "name": drain.name,
@@ -102,19 +122,21 @@ def payload(db: Session, drain: Drain) -> dict:
         "merge": bool(drain.merge),
         "tiers": dict(drain.tiers or {}),
         "allows": list(drain.allows or []),
-        "scopes": [scope_payload(db, s) for s in drain.scopes],
+        "scopes": [scope_payload(s, keys) for s in drain.scopes],
     }
 
 
 def list_drains(db: Session, project_id: str | None) -> list[dict]:
     if not project_id:
         return []
-    # One statement for the drains and one for all their scopes, whatever the count: this
-    # rides on every `fleet_status` poll (test_query_counts).
+    # A bounded number of statements whatever the count of drains or scopes — the drains, all
+    # their scopes, and the keys of the PRDs and lines those name — because this rides on every
+    # `fleet_status` poll (test_drains pins that it does not grow with the scopes).
     rows = db.scalars(select(Drain).where(Drain.project_id == project_id)
                       .options(selectinload(Drain.scopes))
                       .order_by(Drain.created_at)).all()
-    return [payload(db, d) for d in rows]
+    keys = _scope_keys(db, rows)
+    return [payload(db, d, keys) for d in rows]
 
 
 # ---- settings --------------------------------------------------------------------------------
@@ -173,18 +195,35 @@ def _scope_settings(settings: dict | None) -> dict:
 
 # ---- writes ----------------------------------------------------------------------------------
 
+def _pin_repo(db: Session, drain: Drain) -> None:
+    """Pin the repo on a drain made before its project said which repository it is.
+
+    A pinned repo never moves. An UNPINNED one is "nobody said" (`repo_known: false`), and
+    without this it stayed that way for good: the project sets `repo_url` a day later and the
+    drain still refuses every scope from a sibling project, with no write that could fix it.
+    Pinning late cannot contradict a scope already in the drain — while `repo` is NULL only
+    the drain's own project's scopes are accepted, and those are this repo by definition.
+    """
+    if drain.repo is None:
+        project = db.get(Project, drain.project_id)
+        if project is not None and project.repo_url:
+            drain.repo = project.repo_url
+
+
 def ensure(db: Session, project_id: str, name: str, *, created_by: str | None = None) -> Drain:
     """The drain named `name` in this project, created on first use.
 
-    Created with the project's `repo_url` pinned and no caps of its own. Not committed: the
-    caller's write (the scope it is adding) commits both, so a refused scope leaves no empty
-    drain behind.
+    Created with the project's `repo_url` pinned and no caps of its own; an existing drain
+    with no repo yet takes the project's if it has since been set (`_pin_repo`). Not
+    committed: the caller's write (the scope it is adding) commits both, so a refused scope
+    leaves no empty drain behind.
     """
     name = (name or "").strip()
     if not name:
         raise DrainRefused("a drain needs a name (or id)")
     row = find(db, project_id, name)
     if row is not None:
+        _pin_repo(db, row)
         return row
     project = db.get(Project, project_id)
     if project is None:
@@ -205,7 +244,12 @@ def update_settings(db: Session, *, project_id: str, ref: str, settings: dict,
     if unknown:
         raise DrainRefused(f"unknown drain setting(s): {', '.join(unknown)}; a drain takes "
                            f"{', '.join(DRAIN_SETTINGS)}")
-    drain = ensure(db, project_id, ref, created_by=created_by)
+    try:
+        drain = ensure(db, project_id, ref, created_by=created_by)
+    except IntegrityError:
+        # Two first writes to one new name: the other's drain exists now, so update that one.
+        db.rollback()
+        drain = ensure(db, project_id, ref, created_by=created_by)
     if "max_workers" in settings:
         drain.max_workers = _positive_int("max_workers", settings["max_workers"])
     if "spend_cap" in settings:
@@ -274,22 +318,48 @@ def _require_buildable_prd(db: Session, prd: Prd) -> None:
                            f"{', '.join(gaps)}; run decompose_prd first")
 
 
+def _scope_row(db: Session, kind: str, target_id: str) -> DrainScope | None:
+    """The drain scope holding this PRD or line, in ANY drain — there is at most one."""
+    column = DrainScope.prd_id if kind == "prd" else DrainScope.line_id
+    return db.scalar(select(DrainScope).where(column == target_id))
+
+
 def add_to_drain(db: Session, *, project_id: str, drain_ref: str, scope_ref: str,
                  settings: dict | None = None, added_by: str | None = None,
                  allowed_project_ids: Iterable[str] | None = None) -> dict:
     """Put a PRD or line in a drain (creating the drain on first use), with its settings.
 
     Re-adding a scope already in THIS drain replaces its settings: the call is idempotent on
-    its natural key. `allowed_project_ids`, when given, is the caller's readable scope: a
-    scope outside it is refused as not found, never described.
+    its natural key. `allowed_project_ids`, when given, is the set of projects the caller may
+    WRITE: a scope outside it is refused as not found, never described. Write and not read,
+    because a scope in the drain is one its supervisor key mints seats for — a scope the key
+    can only read would sit in the record and be a 403 on every mint.
+
+    Two planners adding at once can both pass the checks below and meet at the schema: the
+    same PRD into two drains (UNIQUE on the scope), or the same new drain name twice (UNIQUE
+    on project + name). The loser's write is rolled back and the call runs once more, now
+    seeing the winner's row — so it joins the drain that exists, or is refused naming the
+    drain that holds the scope, the same answer it would have got a moment later. Never a
+    bare integrity error: that is a 500 that names nothing.
     """
+    kwargs = dict(project_id=project_id, drain_ref=drain_ref, scope_ref=scope_ref,
+                  settings=settings, added_by=added_by, allowed_project_ids=allowed_project_ids)
+    try:
+        return _add_to_drain(db, **kwargs)
+    except IntegrityError:
+        db.rollback()
+        return _add_to_drain(db, **kwargs)
+
+
+def _add_to_drain(db: Session, *, project_id: str, drain_ref: str, scope_ref: str,
+                  settings: dict | None, added_by: str | None,
+                  allowed_project_ids: Iterable[str] | None) -> dict:
     kind, target = _resolve_scope(db, scope_ref)
     if allowed_project_ids is not None and target.project_id not in set(allowed_project_ids):
         raise DrainNotFound(f"unknown scope {scope_ref!r}: not a PRD or line key")
     parsed = _scope_settings(settings)
     key = target.key
-    column = DrainScope.prd_id if kind == "prd" else DrainScope.line_id
-    existing = db.scalar(select(DrainScope).where(column == target.id))
+    existing = _scope_row(db, kind, target.id)
     drain = find(db, project_id, drain_ref)
     if existing is not None and (drain is None or existing.drain_id != drain.id):
         held = db.get(Drain, existing.drain_id)
@@ -298,13 +368,15 @@ def add_to_drain(db: Session, *, project_id: str, drain_ref: str, scope_ref: str
             f"drain only — remove_from_drain there first")
     if kind == "prd":
         _require_buildable_prd(db, target)
-    if drain is not None:
-        repo, name = drain.repo, drain.name
-    else:
-        project = db.get(Project, project_id)
-        repo, name = (project.repo_url if project is not None else None), drain_ref.strip()
+    # The repo the drain is, or is about to be, pinned to: its own, else its project's (a new
+    # drain, or one made before the project said — `_pin_repo`). Nothing is written until
+    # every check has passed, so a refused scope leaves no drain and no pin behind.
+    project = db.get(Project, project_id)
+    project_repo = (project.repo_url or None) if project is not None else None
+    repo = (drain.repo if drain is not None else None) or project_repo
+    name = drain.name if drain is not None else drain_ref.strip()
     _require_same_repo(db, project_id=project_id, name=name, repo=repo, target=target, ref=key)
-    drain = drain or ensure(db, project_id, drain_ref, created_by=added_by)
+    drain = ensure(db, project_id, drain_ref, created_by=added_by)
     if existing is None:
         existing = DrainScope(id=f"dsc_{uuid.uuid4().hex[:12]}", drain_id=drain.id,
                               added_by=added_by,

@@ -4385,7 +4385,9 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 return drains_svc.add_to_drain(
                     db, project_id=pid, drain_ref=args["drain"], scope_ref=args["scope"],
                     settings=args.get("settings"), added_by=args.get("agent_id") or key.name,
-                    allowed_project_ids=readable)
+                    # The projects this key may WRITE (`allowed`, for a mutating tool), not
+                    # the ones it may read: a scope in the drain is one this key mints for.
+                    allowed_project_ids=allowed)
             return drains_svc.remove_from_drain(db, project_id=pid, drain_ref=args["drain"],
                                                 scope_ref=args["scope"])
         except drains_svc.DrainNotFound as e:
