@@ -131,3 +131,14 @@ def test_p122_cluster_lease_clause_goes_to_outposts():
     by, _unassigned = prd_svc.assign_acceptance(_P122_BODY, _titles(bodies), bodies)
     assert _LEASE in by.get("Outposts", []), by
     assert _LEASE not in by.get("Merge and review", []), by
+
+
+def test_a_plural_and_its_singular_stem_alike():
+    """The merge clause says "merges" where the heading says "Merge"; the lease clause
+    says "lease" where Outposts says "leases". A plural that does not stem to its singular
+    is a word the clause and its section never share."""
+    for plural, singular in (("merges", "merge"), ("leases", "lease"), ("cases", "case"),
+                             ("refuses", "refuse"), ("sizes", "size"), ("hosts", "host"),
+                             ("expresses", "express"), ("boxes", "box"),
+                             ("branches", "branch"), ("pushes", "push")):
+        assert prd_svc._stem(plural) == prd_svc._stem(singular) == singular, plural

@@ -5516,7 +5516,10 @@ def _subject_ratio(title: str, text: str) -> float:
     return sum(1 for w in words if _word_in(w, text)) / len(words)
 
 
-_SIBILANT_ENDINGS = ("s", "x", "z", "ch", "sh")
+#: The endings "-es" is added to whole: "expresses", "boxes", "matches", "pushes". A lone
+#: "s" or a "z" before it is far more often a word that ends in "e" — "leases", "cases",
+#: "refuses", "sizes" — so those lose only the "s".
+_ES_PLURAL_ENDINGS = ("ss", "x", "ch", "sh")
 
 
 def _stem(word: str) -> str:
@@ -5528,13 +5531,14 @@ def _stem(word: str) -> str:
     can express it", the acceptance clause says "no primitive expresses", and without this
     the layering clause ties D1 and lands nowhere (GRPH-1905).
 
-    "-es" comes off only after a sibilant, where it is the plural ending (GRPH-2401).
-    Taken off everywhere, "merges" became "merg" and "leases" "leas", which no "merge" or
-    "lease" in a section or a heading ever matched.
+    "-es" comes off only where it is the ending that was added (GRPH-2401). Taken off
+    everywhere, "merges" became "merg" and "leases" "leas", which no "merge" or "lease" in
+    a section or a heading ever matched. A word that ends in "ss" keeps both: "express"
+    lost one and met "expresses" only as "expres" against "express".
     """
-    if word.endswith("es") and len(word) > 4 and word[:-2].endswith(_SIBILANT_ENDINGS):
+    if word.endswith("es") and len(word) > 4 and word[:-2].endswith(_ES_PLURAL_ENDINGS):
         return word[:-2]
-    if word.endswith("s") and len(word) > 3:
+    if word.endswith("s") and not word.endswith("ss") and len(word) > 3:
         return word[:-1]
     return word
 
@@ -6378,8 +6382,9 @@ _PATH_STOP = frozenset({"test", "tests", "init", "spec", "index", "main", "util"
 def _name_word(word: str) -> str:
     """A plural file-name word made singular: `rules` → `rule`, `toggles` → `toggle`.
 
-    Not `_stem`, which drops `es` and so reads `rules` as `rul`: the registry `rules.py`
-    then shared no word with `test_done_predicates_rule.py` and fell out of the candidates.
+    Not `_stem`, which until GRPH-2401 dropped every `es` and so read `rules` as `rul`: the
+    registry `rules.py` then shared no word with `test_done_predicates_rule.py` and fell
+    out of the candidates.
     """
     return word[:-1] if word.endswith("s") and not word.endswith("ss") and len(word) > 3 else word
 
