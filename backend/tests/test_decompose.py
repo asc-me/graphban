@@ -11,15 +11,20 @@ import threading
 import time
 
 from app.db import SessionLocal
+from app.embeddings import cosine_similarity, get_embedder
 from app.services import code_graph
 from app.services import decompose as decompose_svc
 from app.services import prds as prd_svc
 from tests.prd_approve import approve_id
 
-#: Seconds the fixture decompose below must finish in. Measured on an M-series laptop
-#: against SQLite with the stub embedder: 4-5 s here, 60+ s before GRPH-2377 at the
-#: same graph size. Wide enough for a loaded CI runner, well under the 45 s inline wait.
-BUDGET_SECONDS = 20.0
+#: The fixture decompose's time budget, in units of `_reference_unit` measured in the
+#: same run — not in seconds (GRPH-2403). A 20 s wall-clock budget bounced unrelated
+#: changes as red CI: the same tree took 5-8 s on a laptop and 22-28 s on a shared
+#: runner. One unit is one plain node load plus a Python cosine pass over every node —
+#: the work one SQLite `search_code` call does — so a slow runner slows the unit and the
+#: decompose alike. Measured locally: the decompose costs ~20 units (18 searches plus the
+#: one graph read); 60+ s before GRPH-2377 at this graph size was ~250 units.
+BUDGET_UNITS = 40.0
 
 _SECTIONS = ["Import runs", "Rescan drift", "The skill", "Reports"]
 _PIECES = [4, 4, 3, 3]  # 14 bold pieces over 4 implementable sections
@@ -64,6 +69,25 @@ def _seed_graph(project_id: str, files: int = 1500, symbols: int = 4) -> int:
     return len(nodes)
 
 
+def _reference_unit(db, project_id: str, runs: int = 3) -> float:
+    """Seconds this runner takes for one search's worth of work, median of `runs`.
+
+    Deliberately not a call to `search_code`: a sleep added to search would inflate the
+    unit with the decompose and cancel out. It loads the nodes and scores each against
+    a query vector, which is what one SQLite search costs."""
+    qvec = get_embedder().embed("reference " * 200)
+    samples = []
+    for _ in range(runs):
+        db.expire_all()
+        started = time.perf_counter()
+        scored = sorted((cosine_similarity(qvec, n.embedding)
+                         for n in code_graph.list_nodes(db, project_id)
+                         if n.embedding is not None), reverse=True)[:12]
+        samples.append(time.perf_counter() - started)
+        assert scored
+    return sorted(samples)[len(samples) // 2]
+
+
 def _prd(client, auth, body: str | None = None) -> dict:
     return client.post("/api/prds", json={"title": "Wide", "body": body or _body(),
                                           "project_id": "core"}, headers=auth).json()
@@ -71,18 +95,24 @@ def _prd(client, auth, body: str | None = None) -> dict:
 
 def test_a_four_section_fourteen_piece_decompose_finishes_inside_its_budget(
         client, auth, monkeypatch, caplog):
-    """THE CALL. The fixture decompose answers under `BUDGET_SECONDS`, and the graph is
-    read once per decompose rather than once per section and piece."""
+    """THE CALL. The fixture decompose answers inside `BUDGET_UNITS` reference units
+    measured on this runner, searches once per section and once per piece, and reads the
+    graph once per decompose rather than once per section and piece."""
     prd = _prd(client, auth)
     assert _seed_graph("core") >= 7000
-    edge_reads = []
+    edge_reads, searches = [], []
     real_list_edges = code_graph.list_edges
     monkeypatch.setattr(code_graph, "list_edges",
                         lambda *a, **k: edge_reads.append(1) or real_list_edges(*a, **k))
+    real_search = code_graph.search_code
+    monkeypatch.setattr(code_graph, "search_code",
+                        lambda *a, **k: searches.append(1) or real_search(*a, **k))
 
     db = SessionLocal()
     try:
+        unit = _reference_unit(db, "core")
         row = prd_svc.get_prd(db, prd["id"])
+        db.expire_all()
         started = time.perf_counter()
         with caplog.at_level(logging.INFO, logger="graphban.prds"):
             out = prd_svc.decompose(db, row)
@@ -92,8 +122,14 @@ def test_a_four_section_fourteen_piece_decompose_finishes_inside_its_budget(
 
     assert {p["section"] for p in out["proposals"]} == set(_SECTIONS)
     assert sum(len(p["sub_items"]) for p in out["proposals"]) == 14
-    assert elapsed < BUDGET_SECONDS, (
-        f"decompose took {elapsed:.1f}s, budget {BUDGET_SECONDS}s; phases: {out['timings']}")
+    # Structural, so runner speed cannot move it: one search per section and per piece.
+    assert len(searches) <= len(_SECTIONS) + sum(_PIECES), (
+        f"{len(searches)} code searches for {len(_SECTIONS)} sections and "
+        f"{sum(_PIECES)} pieces")
+    budget = BUDGET_UNITS * unit
+    assert elapsed < budget, (
+        f"decompose took {elapsed:.1f}s = {elapsed / unit:.1f} units of {unit:.3f}s; "
+        f"budget {BUDGET_UNITS} units = {budget:.1f}s; phases: {out['timings']}")
     # One graph read for 4 sections and 14 pieces: 18 reads was the bug.
     assert len(edge_reads) == 1
 
