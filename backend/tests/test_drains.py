@@ -431,6 +431,61 @@ def test_remove_from_drain_takes_the_scope_out_and_the_drain_stays(
     _ok(_add(client, key, planner, "other", a))
 
 
+def test_an_absent_scope_reads_the_same_whether_or_not_such_a_key_exists(
+        client, auth, db, proj, key, planner):
+    """`remove_from_drain` resolves any PRD or line key in the deployment, so "unknown scope"
+    for one and "not in this drain" for another would tell a caller which keys exist in
+    projects it cannot read. One sentence, in the words the caller typed. Sabotage: let
+    `_resolve_scope`'s own not-found through and the two messages differ."""
+    _ok(_add(client, key, planner, "main", _prd(client, auth, db, proj, "alpha")))
+    foreign = _prd(client, auth, db, _other_project(client, auth, db, None), "foreign")
+
+    def gone(scope):
+        err = _err(_mcp(client, key, "remove_from_drain",
+                        {"agent_id": planner, "drain": "main", "scope": scope}))
+        assert err["code"] == "not_found", err
+        return err["message"]
+
+    assert gone(foreign) == gone("NOPE-P999").replace("NOPE-P999", foreign)
+    assert foreign in gone(foreign) and "'main'" in gone(foreign)
+
+
+def test_a_key_limited_to_one_prd_adds_and_removes_only_that_prd(
+        client, auth, db, proj, key, planner):
+    """A PRD-limited key (GRPH-1973) writes only its own PRD. A drain's supervisor mints seats
+    for every scope in the record, so adding ANOTHER PRD or a line is that key starting work
+    outside its PRD by another key's hand, and removing one stops it. Sabotage: drop either
+    tool from `authz.PRD_KEY_PRD_ARGS` and its refusal here goes green."""
+    mine = _prd(client, auth, db, proj, "mine")
+    theirs = _prd(client, auth, db, proj, "theirs")
+    line = _ok(_mcp(client, key, "create_line", {"agent_id": planner}))["id"]
+    _ok(_add(client, key, planner, "main", theirs))
+
+    minted = client.post("/api/api-keys", json={"name": "one prd", "prd_id": mine,
+                                                "tool_tiers": ["fleet"]}, headers=auth)
+    assert minted.status_code == 201, minted.text
+    limited = minted.json()["plaintext"]
+    code = client.post("/api/fleet/seats", json={"project_id": proj, "roles": ["planner"],
+                                                 "wave": "w"}, headers=auth).json()["seats"][0]["code"]
+    bound = _ok(_mcp(client, limited, "register_agent",
+                     {"label": "bound planner", "enrolment_code": code}))
+    assert bound["active_role"] == "planner", bound
+
+    for tool, scope in (("add_to_drain", theirs), ("add_to_drain", line),
+                        ("remove_from_drain", theirs)):
+        err = _err(_mcp(client, limited, tool,
+                        {"agent_id": bound["agent_id"], "drain": "main", "scope": scope}))
+        assert err.get("rule_id") == "keys.prd_limited", (tool, scope, err)
+    assert assert_scopes(db) == [keys_svc.resolve_prd(db, theirs)]
+
+    # The control: its own PRD goes in, and comes out.
+    got = _ok(_add(client, limited, bound["agent_id"], "main", mine))
+    assert [s["scope"] for s in got["scopes"]] == [theirs, mine]
+    got = _ok(_mcp(client, limited, "remove_from_drain",
+                   {"agent_id": bound["agent_id"], "drain": "main", "scope": mine}))
+    assert [s["scope"] for s in got["scopes"]] == [theirs]
+
+
 # ---- one supervisor key -----------------------------------------------------------------------
 
 def test_every_seat_of_a_multi_scope_drain_is_minted_and_recorded_under_one_key(

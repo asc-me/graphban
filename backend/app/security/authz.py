@@ -286,6 +286,9 @@ PRD_KEY_ITEM_WRITES: dict[str, tuple[str, ...]] = {
     "delegate": ("id",),
     "mint_enrolment": ("item",),
     "create_item": ("blocks", "found_during"),
+    # GRPH-2394: these name no item, only a PRD or line (PRD_KEY_PRD_ARGS below).
+    "add_to_drain": (),
+    "remove_from_drain": (),
 }
 # Writes that NAME a PRD — an item's home, a seat's claim scope — and the arg naming it. An
 # item created with no `prd_id`, or a seat minted with no `scope`, is not bound to the key's
@@ -295,6 +298,11 @@ PRD_KEY_PRD_ARGS: dict[str, str] = {
     "create_item": "prd_id",
     "delegate": "scope",
     "mint_enrolment": "scope",
+    # GRPH-2394: a drain's supervisor mints seats for every scope in its record, so putting
+    # another PRD (or a line) in a drain is a write outside this key's PRD by another key's
+    # hand. Taking one out stops that PRD's work, which is the same reach.
+    "add_to_drain": "scope",
+    "remove_from_drain": "scope",
 }
 
 

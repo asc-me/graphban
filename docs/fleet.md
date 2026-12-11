@@ -151,7 +151,8 @@ its next write once the project sets it; a pinned repo never moves.
 `prd_coverage` reports with gaps or `shaped: false`, a PRD or line already in another drain,
 and a scope from another project whose `repo_url` differs or was never set. A scope in a
 project the calling key cannot write is `not_found`, because the drain's one key mints the
-seats for every scope in the record.
+seats for every scope in the record. A key limited to one PRD adds and removes that PRD
+only.
 
 Per-scope `settings` are `priority`, `tiers` (lane to tier), `allow` (for example `psql`) and
 `max_seats`. The drain's own caps (`max_workers`, `spend_cap` in tokens per rolling 24h,

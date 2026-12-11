@@ -18,7 +18,8 @@ What `add_to_drain` refuses, and says why:
 - a PRD or line in a project the caller cannot WRITE, as not found: the drain's one supervisor
   key mints the seats for every scope in the record.
 
-Only a planner may add or remove a scope; that gate is `fleet.TOOL_ROLES`, at call time.
+Only a planner may add or remove a scope; that gate is `fleet.TOOL_ROLES`, at call time. A key
+limited to one PRD adds and removes that PRD only (`authz.PRD_KEY_PRD_ARGS`).
 """
 from __future__ import annotations
 
@@ -396,12 +397,20 @@ def remove_from_drain(db: Session, *, project_id: str, drain_ref: str, scope_ref
     """Take a scope out of a drain. The drain stays, even with no scopes: an empty drain
     idles, it does not end (PRD "Completion and notices")."""
     drain = get(db, project_id, drain_ref)
-    kind, target = _resolve_scope(db, scope_ref)
+    # One answer for "no such PRD or line" and "not in this drain", in the caller's own words:
+    # a different sentence for a key that resolves would say which keys exist in projects the
+    # caller cannot read. Nothing bounds the scope by project here on purpose — a scope whose
+    # project the key has since lost stays removable from the caller's own drain.
+    absent = DrainNotFound(f"{(scope_ref or '').strip()!r} is not in drain {drain.name!r}")
+    try:
+        kind, target = _resolve_scope(db, scope_ref)
+    except DrainNotFound:
+        raise absent from None
     column = DrainScope.prd_id if kind == "prd" else DrainScope.line_id
     row = db.scalar(select(DrainScope).where(DrainScope.drain_id == drain.id,
                                              column == target.id))
     if row is None:
-        raise DrainNotFound(f"{target.key} is not in drain {drain.name!r}")
+        raise absent
     drain.scopes.remove(row)
     db.commit()
     db.refresh(drain)
