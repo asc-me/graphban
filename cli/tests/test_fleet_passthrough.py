@@ -1,0 +1,87 @@
+"""GRPH-2038 — `gban fleet` adds `--server`/`--project` only to commands that take them.
+
+A real (fake) gbfleet binary records the argv it was run with, so what is asserted is what a
+supervisor would actually receive.
+"""
+from __future__ import annotations
+
+import json
+import stat
+import subprocess
+import sys
+
+import pytest
+
+from gban import config
+from gban.cli import main
+
+URL = "http://box.example:8080"
+PROJECT = "agentledger"
+
+
+@pytest.fixture()
+def fake(tmp_path, monkeypatch):
+    record = tmp_path / "argv.json"
+    binary = tmp_path / "gbfleet"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"open({str(record)!r}, 'w').write(json.dumps(sys.argv[1:]))\n")
+    binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path / "home"))
+    monkeypatch.setenv(config.URL_ENV, URL)
+    monkeypatch.setenv(config.PROJECT_ENV, PROJECT)
+    monkeypatch.setenv("GBAN_ADAPTER", "claude")
+    monkeypatch.delenv("GBFLEET_API_KEY", raising=False)
+    monkeypatch.setattr("gban.cli.doctor_mod.find_supervisor", lambda: str(binary))
+    monkeypatch.setattr("gban.cli.doctor_mod.resolve_supervisor_key", lambda project: "k")
+    real_run = subprocess.run
+
+    def run_via_interpreter(argv, **kw):
+        # Windows cannot exec a shebang script, so the fake is run by the interpreter
+        # everywhere; the argv after the binary is still exactly what gban built.
+        if argv[0] != str(binary):  # a helper's own probe (git), not the supervisor
+            return real_run(argv, **kw)
+        return real_run([sys.executable, *argv], **kw)
+    monkeypatch.setattr("gban.cli.subprocess.run", run_via_interpreter)
+
+    def run(*words: str) -> list[str]:
+        assert main(["fleet", *words]) == 0
+        return json.loads(record.read_text())
+    return run
+
+
+@pytest.mark.parametrize("words", [
+    ("service", "status", "--name", "X"),
+    ("service", "uninstall", "--name", "X"),
+    ("ps",),
+    ("drain", "remove", "X"),
+])
+def test_a_command_without_the_flags_gets_exactly_its_own_arguments(fake, words):
+    assert fake(*words) == list(words)
+
+
+def test_until_still_gets_both(fake):
+    argv = fake("until", "--prd", "P1")
+    assert argv[0] == "until"
+    assert argv[argv.index("--server") + 1] == URL
+    assert argv[argv.index("--project") + 1] == PROJECT
+
+
+def test_service_install_puts_them_after_the_double_dash(fake):
+    argv = fake("service", "install", "--name", "X", "--", "--prd", "P1")
+    cut = argv.index("--")
+    assert argv[:cut] == ["service", "install", "--name", "X"]
+    after = argv[cut + 1:]
+    assert after[after.index("--server") + 1] == URL
+    assert after[after.index("--project") + 1] == PROJECT
+
+
+def test_service_install_with_no_until_args_is_the_bare_reload_form(fake):
+    # The reload `service status` prints: no `--`, no flags, or gbfleet reads a fresh install.
+    assert fake("service", "install", "--name", "X") == ["service", "install", "--name", "X"]
+
+
+def test_a_two_word_command_that_takes_them_still_gets_both(fake):
+    argv = fake("drain", "create", "--prd", "P1")
+    assert "--server" in argv and "--project" in argv

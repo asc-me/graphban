@@ -1,6 +1,8 @@
 import * as React from "react";
+import { useSearchParams } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
+import { DismissButton } from "@/components/ui/dismiss-button";
 
 /** The four start-up prompts → skills (GRPH-P67 D10; `Quick Start.dc.html`, Finish). */
 export const STARTUP_PROMPTS: { label: string; skills: string[] }[] = [
@@ -38,6 +40,23 @@ export function StartupPromptRows() {
   );
 }
 
+/**
+ * Help ▸ Getting started (GRPH-2342) opens Home with this set: an established project's Home
+ * shows its onboarding cards again — setup status, start-up prompts, "Put agents on the
+ * backlog" — for that visit. Nothing is stored; established stays established.
+ */
+export const GETTING_STARTED_PARAM = "getting-started";
+
+export function useGettingStartedRequested(): boolean {
+  const [params] = useSearchParams();
+  return params.get(GETTING_STARTED_PARAM) === "1";
+}
+
+/** True when the established project's Home leaves onboarding out (GRPH-2342). */
+export function graduated(establishedAt: string | null | undefined, gettingStarted: boolean): boolean {
+  return !!establishedAt && !gettingStarted;
+}
+
 const DISMISS_KEY = "graphban.startup-prompts-dismissed";
 
 /** Per-browser, like the other dashboard preferences: dismissing is not a server fact. */
@@ -72,9 +91,7 @@ export function StartupPromptsWidget() {
         <h2 id="startup-prompts-h" className="flex-1 text-lead font-semibold">
           Start-up prompts
         </h2>
-        <Button variant="ghost" size="sm" type="button" aria-label="Dismiss start-up prompts" onClick={dismiss}>
-          Dismiss
-        </Button>
+        <DismissButton label="Dismiss start-up prompts" onClick={dismiss} />
       </div>
       <StartupPromptRows />
     </section>

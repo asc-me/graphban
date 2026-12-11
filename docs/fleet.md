@@ -13,7 +13,7 @@ It has two tabs: **Fleet management** and **Harness config**.
   read "not enrolled", "branch orphaned" or "holding nothing".
 - **Provision a wave**: mint one seat per agent. A seat grants a role for one session and expires;
   paste it into the agent's prompt, not its MCP config. A wave is one round of work: its name
-  becomes the branch prefix. **End wave** revokes every seat and releases every lease it
+  becomes the branch prefix. **End wave** (inside the Wave tab, behind a confirmation) revokes every seat and releases every lease it
   issued, is irreversible, and names which wave. A seat is not an API key: the key is minted on
   Settings → API keys. A wave key minted here is swept by End wave; a key you made yourself is never swept.
 - **Review queue**: items waiting for a second pair of eyes, with who built each.
@@ -58,6 +58,30 @@ has no line filter, so the run filters the clusters to the line's items itself.
   `unready` is not empty the run finishes `ok: false`, `reason: "unready"`, exit 0.
 - Run the line drain in its own clone. There is one supervisor lock per checkout, unchanged,
   so do not start `--line` on a checkout a `--prd` drain holds.
+
+### Reusing an installed service's key (`--credential`)
+
+`gbfleet service install` normally reads `$GBFLEET_API_KEY` and writes it to an owner-only
+`~/.config/gbfleet/<name>.env` that the unit loads. A PRD drain that runs on the same key as
+the line drain does not need its own copy:
+
+```
+gbfleet service install --name GRPH-P1 --credential drain -- --repo /srv/graphban ...
+```
+
+- The unit (launchd, systemd and Task Scheduler alike) loads `drain.env`. No `GRPH-P1.env` is
+  written, the shell's `$GBFLEET_API_KEY` is not needed, and the unit records which service it
+  borrowed from (`# gbfleet-credential:` on systemd and Task Scheduler,
+  `GBFLEET_SERVICE_CREDENTIAL` in the plist).
+- `--credential` naming a service with no env file is refused with the missing path, and
+  nothing is written. With neither `$GBFLEET_API_KEY` nor `--credential`, install refuses and
+  names `--credential` as the fix.
+- **Uninstall rule:** `service uninstall` deletes the env file only when the unit wrote it
+  itself. Uninstalling a borrower removes its unit (and Task Scheduler runner) and leaves the
+  borrowed file, so removing a PRD drain cannot break the line drain. Uninstalling the lender
+  still deletes its own file, and every borrower then fails at startup until reinstalled.
+- `service status` prints a `key:` line naming the file the unit loads and whose it is,
+  never the key itself.
 
 ### Opening a held-back branch's PR by hand
 
@@ -113,6 +137,30 @@ prints it under the service line:
 
 "stalled (held)" is a drain stall. The existing `stalled (...)` service line is the
 `loop_silent` check (a supervisor that stopped writing) and keeps its own wording.
+
+### The drain record (GRPH-P122)
+
+A drain is also a ledger record: one per repo, covering any number of PRDs and lines. A
+planner puts a scope in it with `add_to_drain(drain, scope, settings?)` and takes one out with
+`remove_from_drain(drain, scope)`; `fleet_status` carries the project's drains under `drains`.
+The first `add_to_drain` to a name creates the drain and pins the project's `repo_url`. A
+drain made before the project had one reads `repo: null`, `repo_known: false`, and pins it on
+its next write once the project sets it; a pinned repo never moves.
+
+`add_to_drain` refuses, and names why: a PRD that is not approved (or is closed), one
+`prd_coverage` reports with gaps or `shaped: false`, a PRD or line already in another drain,
+and a scope from another project whose `repo_url` differs or was never set. A scope in a
+project the calling key cannot write is `not_found`, because the drain's one key mints the
+seats for every scope in the record. A key limited to one PRD adds and removes that PRD
+only.
+
+Per-scope `settings` are `priority`, `tiers` (lane to tier), `allow` (for example `psql`) and
+`max_seats`. The drain's own caps (`max_workers`, `spend_cap` in tokens per rolling 24h,
+`merge`, `tiers`, `allows`) are a person's, set with `PUT /api/fleet/drains/{drain}`.
+
+One supervisor key mints and records every seat of the drain: a planner on the project key
+`gban setup` mints a seat scoped to each scope in the record, and that same key's seat check
+and receipts pass for all of them.
 
 ## Harness config
 
@@ -186,6 +234,36 @@ spawns nothing. A task whose estimate exceeds a `fleet_policy.caps` value (`per_
 (`repo suite has 0 tasks; run gbfleet bench harvest or use --suite template`); `--suite all`
 reports an empty suite as 0 tasks and never skips it.
 
+### The bench request (`Benchmark harnesses`)
+
+A person with write access presses **Benchmark harnesses** on the Harness performance page. That
+records one bench request on the box (`queued`); a project has at most one open request. The box
+runs nothing. A `gbfleet until --line` drain takes it, and only a line drain: a `--prd` drain
+never claims one.
+
+**When a line drain takes it.** On a poll cycle where the line is idle: nothing ready to build,
+nothing in review, no live child and no refused delegation. Maintenance work always goes first,
+so a line that is never idle leaves the request `queued`. The claim is a lease, heartbeated while
+the drain works. A second drain that loses the atomic claim gets 409 and carries on with its own
+cycle. A drain that stops mid-run lets the lease lapse; the request returns to `queued`, the next
+idle line drain takes it, and the pairs already settled are kept and only the rest run. A pair
+already on the request that this drain's tier map no longer names (the map was edited, or the
+first drain ran on another machine) is settled as `skipped` with the reason `no longer in this
+drain's tier map`, so the request can still finish. The drain sleeps its poll interval after a
+bench tick, as after any other.
+
+**What it runs.** Each `(harness, model)` cell of the project's tier map, cheap and frontier
+alike, one pair at a time. A pair whose harness `gbfleet doctor` does not report available on the
+drain's machine is recorded as `skipped` with doctor's reason. Every other pair runs
+`gbfleet bench run --suite all --adapter <harness>:<model>` exactly as a person would, so
+`fleet_policy.caps` still skips an over-cap task with the cap named.
+
+**What it records.** On the request: the pair being run (`running`), each finished pair's
+baseline id (`done`) or failure (`failed`; no baseline is posted, so the grid row keeps what it
+had), and each skip with its reason. The request is `done` once every pair is settled, however
+many failed, and `failed` only when the drain could not start at all (the tier map names no
+pair). `gbfleet` does not change how a baseline is scored or shown.
+
 ## Reading an empty result
 
 "No ready work to partition" means nothing is ready, not that everything is done. "Nothing
@@ -204,3 +282,5 @@ runs and the notice still reaches the server.
 The command is run directly, not through a shell: split like a shell command line on Linux
 and macOS, and handed to CreateProcess as is on Windows. For
 pipes or redirects, ask for the shell yourself: `--on-notify "sh -c 'jq .outcome >> ~/drains.log'"`.
+
+Fleet shows only what is running: live agents, and running drains in the Wave tab, each linking to its report on the Runs page. Counts read "online now" and "seen this week"; there is no lifetime agent total.

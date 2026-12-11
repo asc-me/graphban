@@ -116,6 +116,11 @@ def test_the_mcp_tool_surface_is_an_explicit_allowlist(client):
         # and gets told its role — it cannot choose one its credential does not permit, and
         # the role ceiling lives on the key a human minted. `fleet_status` is a read.
         "register_agent", "fleet_status",
+        # GRPH-2394 (P122). QUALITY, not authority: a planner-only (`fleet.TOOL_ROLES`) write
+        # of which approved, decomposed PRDs a drain covers. It grants nothing — seats are
+        # still minted against the key's ceiling — and the drain's caps are a person's, set
+        # through REST/JWT only.
+        "add_to_drain", "remove_from_drain",
         # D3. `sign_off` is the one that looks like an authority gate and is not: it moves an
         # item to `done`, but ONLY for an agent that did not build it, and the ban is keyed on
         # authorship rather than role so a promotion cannot launder it.
@@ -134,6 +139,9 @@ def test_the_mcp_tool_surface_is_an_explicit_allowlist(client):
         "list_entitlements", "set_entitlement",
         # PRD-62 S3 (GRPH-1249). QUALITY: appends an event to the key's own org ledger.
         "report_entitlement_event", "report_utilization",
+        # GRPH-P117 (GRPH-2314). QUALITY: a read of the project's own savings rollup, the
+        # figures `GET /api/harness/savings` already serves to the same key.
+        "tier_savings",
         # PRD-P63 S2a (GRPH-1262). A read. Setting a toggle is deliberately NOT here: D10
         # keeps that a person's REST request, so no agent can switch off a rule reviewing it.
         "get_rule_toggles",

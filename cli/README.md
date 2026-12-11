@@ -94,6 +94,65 @@ role the key does not permit is the server's refusal, printed in the server's ow
 widening a ceiling means minting a different credential, and keeping those two acts apart is
 the point of having a ceiling. It lands on the agent's next poll.
 
+## Installing a server on this computer
+
+```bash
+gban server install              # latest release, this computer only
+gban server install --lan        # also reachable from your local network
+gban server install --version 2026.12.8 --web-port 9080 --api-port 9000 --https-port 9443
+```
+
+One command from `gban` to a running local Graphban (GRPH-P110). It builds a compose box
+exactly like ubuntu-srv, so Settings → This box → Updates works on it. Docker with the Compose
+plugin, `git` and GitHub are prerequisites; without any of them the command stops before
+cloning anything (there is no offline install). macOS and Linux only. It:
+
+1. checks Docker, Compose, `git`, GitHub, and that all three ports are free — web
+   (`WEB_PORT`, default 8080, `--web-port`), API (`API_PORT`, 8000, `--api-port`) and the web
+   container's HTTPS port (`WEB_HTTPS_PORT`, 8443, `--https-port`);
+2. resolves the release (the latest, or `--version`) and reads the tag's commit from the
+   GitHub API;
+3. clones `https://github.com/asc-me/graphban.git` at that tag into
+   `~/.graphban/server/src` (`$GBAN_SERVER_HOME` moves the whole tree) and checks HEAD is the
+   tag's commit — a mismatch removes the clone and installs nothing;
+4. deploys with that clone's `scripts/deploy.sh --local` into `~/.graphban/server/compose`
+   (ubuntu-srv's `~/agentledger`; the clone is its `~/graphban-src`);
+5. writes `compose/.env` at mode 600: generated `JWT_SECRET`, `SECRET_ENCRYPTION_KEY` and
+   `POSTGRES_PASSWORD` (never printed), `WEB_PORT` / `API_PORT` / `WEB_HTTPS_PORT` (ports live
+   only here),
+   `GRAPHBAN_APPLY_DIR`, and `COMPOSE_FILE` / `COMPOSE_PROJECT_NAME` so the helper's own
+   deploys build the same stack. It is **never rewritten**: a re-run only appends a missing
+   generated secret or port. `gban` hands it to Compose with `--env-file`;
+6. publishes the web, HTTPS and API ports on `127.0.0.1` (all interfaces only with `--lan`; the
+   database port is not published) through `~/.graphban/server/gban-compose.yml`, and waits
+   for `/health`;
+7. installs the compose update helper (`scripts/graphban_compose_host.py`) as a systemd user
+   unit on Linux or a launchd LaunchAgent on macOS, on an owner-only socket in
+   `~/.graphban/server/apply`;
+8. prints the sign-up URL and tries to open a browser (no browser, e.g. over SSH, is normal),
+   then waits up to 15 minutes for the pairing code it prints to be approved;
+9. runs `gban setup` and the harness bridge step against the new server, and prints the
+   version, directories, bind address and ports, update-helper state and each harness.
+
+Running it again is safe: an existing install is started (repair), not re-cloned, upgraded
+or re-keyed. Upgrades go through Settings → This box → Updates.
+
+```bash
+gban server status               # containers, health, version, directories, bind:port, helper, bridge
+gban server stop                 # stop the stack; data and env file untouched
+gban server start                # re-adds a missing WEB_PORT/API_PORT/WEB_HTTPS_PORT, re-checks all three, starts
+gban server uninstall            # removes the stack, the update helper and the bridge service
+gban server uninstall --delete-data   # …and the database volume and env file (asks first)
+```
+
+`status` reads the three ports from the env file only and prints each with its bind address
+(`127.0.0.1:8080`, or `0.0.0.0:8080` after `--lan`). `install` and `start` check every port on
+every run and treat a port held by this
+install's own containers as free; anything else holding it is "Port taken", naming the holder.
+`uninstall` keeps the data volume **and** the env file (the database password lives there),
+so a later `gban server install` reuses both and says so; `--delete-data` asks first
+(`--yes` answers for a script) and then removes them too.
+
 ## Enabling delegation on a project
 
 ```bash
@@ -237,6 +296,21 @@ Runs the installed deterministic scanners at a commit and records each result wi
 - Each row is independent: no rollback when a later scanner fails.
 - `--dry-run` prints component, scanner and whether it is installed, and records nothing.
 - Prints `scans: N recorded, M tool_missing, K incomplete at <sha>`. Exit is non-zero only when the step itself fails (fetch, worktree, server).
+
+## `gban clean`
+
+```bash
+gban clean                 # dry run: lists, changes nothing
+gban clean --apply [--base origin/main] [--repo DIR] [--backup-dir DIR]
+```
+
+Prunes local branches and worktrees whose work is already on the remote (PRD GRPH-P120). Reads git, `gh pr list --state all` and gbfleet's live-children ledger; never deletes a remote branch and never a branch with no remote copy.
+
+- **Dry run by default.** Lists every candidate with the reason it is safe, every kept branch and worktree with its reason, local-only branches with age and last commit (`git branch -D` stays yours), and the totals. It does not fetch, so `git for-each-ref` and `git worktree list` read the same afterwards.
+- **Branches:** removable when an ancestor of the remote base (`origin/HEAD`, else `origin/main`; `--base` overrides), or when its merged pull request's head equals or contains the local tip. Kept when checked out, with an open PR, commits beyond the merged PR, a PR closed unmerged, or no PR. If `gh` fails, only ancestor-merged branches are candidates and the output names the failure.
+- **Worktrees:** removable when clean and detached on the base, or on a removable branch (which is then deleted too). Kept when dirty, locked, under a scratchpad root (built-in agent patterns plus `clean.scratchpad_roots` in `~/.graphban/gban.json`), or named by gbfleet's ledger as a live child's worktree; an unreadable ledger keeps every worktree. An invalid `clean.scratchpad_roots` glob stops the command before anything is read or removed.
+- **`--apply` backs up first.** The name and commit of every branch it will delete are written to `<git dir>/gban-clean/backup-<time>.txt` (or `--backup-dir`) and fsynced before the first removal; if that fails, nothing is removed and the exit is 1. The path is printed with the restore command, `git branch <name> <sha>`. A removed worktree comes back with `git worktree add <path> <branch>` after its branch is restored.
+- Worktrees go through `git worktree remove` (never `--force`), each re-judged just before removal. Branches are deleted with `git update-ref -d <ref> <sha>`, so a branch that moved since the scan is kept, not deleted.
 
 ## `gban login` wants a real terminal
 

@@ -1,12 +1,16 @@
 import * as React from "react";
 
+import { BoxNotice } from "@/features/home/BoxHealth";
+
 import { Button } from "@/components/ui/button";
-import { MachineState } from "@/features/settings/MachinesPanel";
+import { DismissButton } from "@/components/ui/dismiss-button";
+import { MachineState, STALE_DAYS, isStaleAt } from "@/features/settings/MachinesPanel";
 import { useProjectSetup, useSecureAddress } from "@/lib/queries";
 import { relTime } from "@/lib/relTime";
 import type { SetupMachineReport, SetupStep } from "@/lib/types";
 import { settingsPath } from "@/lib/routes";
 import { countFrom, deriveMarks, storedAddress, storedWhere } from "@/features/onboarding/quickStartProgress";
+import { graduated, useGettingStartedRequested } from "@/features/onboarding/StartupPrompts";
 import { Link } from "react-router-dom";
 import { copyText } from "@/lib/clipboard";
 
@@ -40,6 +44,7 @@ export function SetupStatusCard({ projectId }: { projectId: string }) {
   // the counter without a reload; slowly once both are ✓ (a failed read must still surface);
   // not at all once the card is dismissed.
   const [unprovenSeen, setUnprovenSeen] = React.useState(true);
+  const gettingStarted = useGettingStartedRequested();
   const [dismissed, setDismissed] = React.useState(() => {
     try {
       return localStorage.getItem(dismissKey(projectId)) === "1";
@@ -57,12 +62,35 @@ export function SetupStatusCard({ projectId }: { projectId: string }) {
   if (!dismissed && setup.isError) {
     const why = setup.error instanceof Error ? setup.error.message : String(setup.error);
     return (
-      <section data-testid="setup-status-card" data-state="unknown" className="mb-4 rounded-lg border border-line p-4">
+      <BoxNotice id="agent-connection"><section data-testid="setup-status-card" data-state="unknown" className="mb-4 rounded-lg border border-line p-4">
         <p className="text-[13px] font-semibold text-muted">? Setup status unknown — could not read setup ({why})</p>
-      </section>
+      </section></BoxNotice>
     );
   }
   if (dismissed || !step) return null;
+
+  // An established project (GRPH-2342) has left onboarding: a proven connection says nothing,
+  // and a lapse — a stale or failing machine, a key that stopped calling — is one Box health
+  // line rather than the setup card coming back. Help ▸ Getting started shows the full card.
+  if (graduated(setup.data?.established_at, gettingStarted)) {
+    const report = step.proof === "machine_report"
+      ? step.machines?.find((m) => m.machine === step.machine && m.state === "clean") : undefined;
+    const current = step.status === "done"
+      && (step.proof !== "machine_report" || (!!report && Number.isFinite(Date.parse(report.at)) && !isStaleAt(report.at)));
+    if (current) return null;
+    return (
+      <BoxNotice id="agent-connection"><section data-testid="setup-status-card" data-state="lapsed" className="mb-4 rounded-lg border border-line p-4">
+        <p className="text-[13px] font-semibold text-muted">
+          Agent connection lapsed — {step.status === "done" && report
+            ? <>last clean report from {step.machine ?? "a machine"} was {relTime(report.at)}, older than {STALE_DAYS} days.</>
+            : step.detail || "not proven now."}{" "}
+          Run <code>gban doctor</code> to report again.
+        </p>
+        <CommandBlock command="gban doctor" />
+        <Link className="mt-2 inline-block text-[12px] text-muted underline" to={settingsPath("account/machines")}>Machines</Link>
+      </section></BoxNotice>
+    );
+  }
 
   const dismiss = () => {
     try {
@@ -80,15 +108,39 @@ export function SetupStatusCard({ projectId }: { projectId: string }) {
   );
 
   if (step.status === "done") {
+    const dismissRow = (
+      <div className="mt-3"><DismissButton onClick={dismiss} /></div>
+    );
+    if (step.proof === "machine_report") {
+      // A clean report is proof only while it is recent (GRPH-2150): an old one is history, so the
+      // banner names the last clean report and its age instead of saying "verified".
+      const name = step.machine ?? "a machine";
+      const report = step.machines?.find((m) => m.machine === step.machine && m.state === "clean");
+      const at = report && Number.isFinite(Date.parse(report.at)) ? report.at : null;
+      if (!at || isStaleAt(at)) {
+        const age = at ? relTime(at) : null;
+        return (
+          <BoxNotice id="agent-connection"><section data-testid="setup-status-card" data-state={at ? "stale" : "unknown"} className="mb-4 rounded-lg border border-line p-4">
+            <p className="text-[13px] font-semibold text-muted">
+              {at
+                ? <>Last clean report: {name}, {age} — older than {STALE_DAYS} days, so not current.</>
+                : <>Last clean report: {name}, time unknown — not current proof.</>}{" "}
+              Run <code>gban doctor</code> to report again.
+            </p>
+            <CommandBlock command="gban doctor" />
+            {jobBlock}
+            {dismissRow}
+          </section></BoxNotice>
+        );
+      }
+    }
     const how = step.proof === "machine_report" ? `${step.machine ?? "a machine"} reported clean` : "first call seen";
     return (
-      <section data-testid="setup-status-card" data-state="verified" className="mb-4 rounded-lg border border-line p-4">
+      <BoxNotice id="agent-connection"><section data-testid="setup-status-card" data-state="verified" className="mb-4 rounded-lg border border-line p-4">
         <p className="text-[13px] font-semibold text-accent">✓ Agent connection verified — {how}</p>
         {jobBlock}
-        {jobBlock ? (
-          <div className="mt-3"><Button variant="ghost" size="sm" onClick={dismiss}>Dismiss</Button></div>
-        ) : null}
-      </section>
+        {dismissRow}
+      </section></BoxNotice>
     );
   }
 
@@ -103,7 +155,7 @@ export function SetupStatusCard({ projectId }: { projectId: string }) {
            failing: step.reported.failing, at: step.reported.at }]
       : [];
   return (
-    <section data-testid="setup-status-card" data-state="unproven" className="mb-4 rounded-lg border border-line p-4">
+    <BoxNotice id="agent-connection"><section data-testid="setup-status-card" data-state="unproven" className="mb-4 rounded-lg border border-line p-4">
       <h2 className="text-[13px] font-semibold">Setup status — Connect your agent{jobBlock ? " · First job" : ""}</h2>
       {rows.length ? (
         <ul className="mt-2 space-y-2">
@@ -128,10 +180,10 @@ export function SetupStatusCard({ projectId }: { projectId: string }) {
       <div className="mt-3 flex items-center gap-2">
         <Button variant="outline" size="sm" onClick={requestConnectStep}>Verify with a key instead</Button>
         <Link className="text-[12px] text-muted underline" to={settingsPath("account/machines")}>Machines</Link>
-        <Button variant="ghost" size="sm" onClick={dismiss}>Dismiss</Button>
+        <DismissButton onClick={dismiss} />
         <span className="text-[12px] text-muted">Hides this card. Settings → Machines keeps the list.</span>
       </div>
-    </section>
+    </section></BoxNotice>
   );
 }
 
@@ -180,7 +232,8 @@ function MachineReportRow({ row }: { row: SetupMachineReport }) {
         <p className={`text-[13px] ${tone}`}>
           {row.machine}: last report {when} had {what}
         </p>
-        <MachineState machine={{ state: row.state, fail_count: row.fails, unknowns: row.unknowns }} />
+        <MachineState machine={{ state: row.state, fail_count: row.fails, unknowns: row.unknowns }}
+          staleSince={isStaleAt(row.at) ? row.at : null} />
       </div>
       <CommandBlock command="gban doctor" />
       {row.failing.length ? (
@@ -221,7 +274,7 @@ export function SecureAddressNote() {
   };
   const untrusted = !trusted;
   return (
-    <section data-testid="secure-address-note" data-state={untrusted ? "untrusted" : "trusted"}
+    <BoxNotice id="https-trust"><section data-testid="secure-address-note" data-state={untrusted ? "untrusted" : "trusted"}
       className="mb-4 flex items-center gap-2 rounded-lg border border-line p-3 text-[13px] text-fg-2">
       <p className="flex-1">
         {untrusted ? (
@@ -232,7 +285,7 @@ export function SecureAddressNote() {
         {" · "}
         <Link className="underline" to={settingsPath("deployment/https")}>HTTPS settings</Link>
       </p>
-      <Button variant="ghost" size="sm" onClick={dismiss}>Dismiss</Button>
-    </section>
+      <DismissButton onClick={dismiss} />
+    </section></BoxNotice>
   );
 }

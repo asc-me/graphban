@@ -15,6 +15,7 @@ match what we built" has to survive being questioned, on the record.
 import pytest
 
 from app.services import prds as prd_svc
+from tests.prd_approve import ensure_acceptance
 
 
 @pytest.fixture()
@@ -46,6 +47,7 @@ def _grill_to_approval(db, prd):
     prd_svc.record_grill_turns(db, prd.id, prior + [
         {"role": "agent", "text": f"Q{round_no}?"},
         {"role": "user", "text": f"A substantive answer for round {round_no}."}])
+    ensure_acceptance(db, prd)
     for name in prd_svc.DIMENSIONS:
         prd_svc.set_dimension(db, prd.id, name, "resolved")
     return prd_svc.sync_status(db, prd)

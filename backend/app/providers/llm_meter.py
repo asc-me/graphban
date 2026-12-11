@@ -79,6 +79,10 @@ _sink_var: contextvars.ContextVar[dict | None] = contextvars.ContextVar("llm_usa
 #: through unmetered (see the one-span invariant in the module docstring).
 _inside_var: contextvars.ContextVar[bool] = contextvars.ContextVar("llm_inside", default=False)
 
+#: False inside `spans_unpersisted()`: spans are still timed and logged, but no row is
+#: written. For a caller that holds the database's write lock while it makes the calls.
+_persist_var: contextvars.ContextVar[bool] = contextvars.ContextVar("llm_persist", default=True)
+
 
 # The sink keys that are TOKEN COUNTS. `tokens_source` is decided by whether any of
 # these arrived, so a non-token measurement landing in the same sink must not be mistaken
@@ -120,6 +124,26 @@ def llm_context(*, feature: str = "", project_id: str = ""):
     finally:
         for var, tok in reversed(tokens):
             var.reset(tok)
+
+
+@contextmanager
+def spans_unpersisted():
+    """Log every span made inside this block, but write no `llm_call_spans` row.
+
+    For a caller that holds the write lock while it makes LLM calls — the seed embeds its
+    memory shards after flushing, inside its own open transaction. On SQLite the span's
+    second connection cannot write until that transaction ends, so each write waited out
+    its busy timeout and then failed anyway: five embeds, ~1.5s each (a 250ms
+    `busy_timeout` measured 1.52s to give up on this machine's sqlite 3.50.4), ~7.5s of
+    a nested test run's 8s (GRPH-2393). Skipping the write loses nothing the wait kept.
+
+    SYNCHRONOUS SCOPES ONLY, for the same reason as `llm_context`.
+    """
+    tok = _persist_var.set(False)
+    try:
+        yield
+    finally:
+        _persist_var.reset(tok)
 
 
 def tag(obj: Any, *, feature: str = "", project_id: str = "") -> None:
@@ -173,10 +197,17 @@ PRICES: list[tuple[tuple[str, ...], float, float]] = [
 #: zero — unlike "unpriced", which is an unknown.
 LOCAL_PROVIDERS = frozenset({"stub", "ollama"})
 
+#: Providers paid for by a person's own flat subscription (GRPH-P106: the host's harness
+#: bridge running Claude Code or the Grok CLI). No API spend, so cost is a real 0.0. But
+#: unlike LOCAL_PROVIDERS their tokens are not provably zero: what the harness reports is
+#: recorded, and when it reports nothing the row is `unreported` with NULL tokens, never
+#: zeros and never a character-count estimate.
+SUBSCRIPTION_PROVIDERS = frozenset({"local_harness"})
+
 
 def estimate_cost(provider: str, model: str, input_tokens: int | None,
                   output_tokens: int | None) -> float | None:
-    if provider in LOCAL_PROVIDERS:
+    if provider in LOCAL_PROVIDERS or provider in SUBSCRIPTION_PROVIDERS:
         return 0.0
     if not model:
         return None
@@ -253,6 +284,9 @@ def _emit(meta: dict, kind: str, sink: dict, started: float, *,
         # provably zero-cost; stamping an estimate on a zero row is noise.
         input_tokens = output_tokens = None
         source = "none"
+    elif meta["provider"] in SUBSCRIPTION_PROVIDERS:
+        input_tokens = output_tokens = None
+        source = "unreported"
     else:
         input_tokens = _est_tokens(in_text)
         output_tokens = _est_tokens(out_text)
@@ -291,6 +325,8 @@ def _emit(meta: dict, kind: str, sink: dict, started: float, *,
                     extra={"llm": {k: v for k, v in row.items() if v is not None}})
     except Exception:  # noqa: BLE001 — logging must not break the feature either  # nosec B110
         pass
+    if not _persist_var.get():
+        return  # spans_unpersisted(): logged above, no row, no lock wait
     try:
         from sqlalchemy import text
 

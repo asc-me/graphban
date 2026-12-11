@@ -4,6 +4,7 @@ P92's shape: one `## Acceptance` list, D-labelled sections, paths named as reads
 an oversized section with no `###` heading, and a later section that mentions an
 earlier label. The dry run used to return nothing fileable.
 """
+import pathlib
 from types import SimpleNamespace
 
 from app.services import prds as prd_svc
@@ -548,8 +549,10 @@ Acceptance:
 - A `response_needed` row still links to Triage as before (`web/src/__tests__/alerts.test.tsx`).
 - `pnpm typecheck` and the web tests pass."""
 
-# The caller's list, as one decompose got it: thirteen paths across three trees, in an
-# order that interleaves them so "in the order given" is a real assertion.
+# The caller's list, as one decompose got it: thirteen paths across backend, web and
+# docs, in an order that interleaves them so "in the order given" is a real assertion.
+# docs/ is not an area of its own (GRPH-2111), so the fleet path is the third tree that
+# makes the section oversized and the split offered; no piece names it.
 _P99_GIVEN = [
     "backend/app/routers/fleet.py",
     "web/src/components/shell/AlertsBell.tsx",
@@ -564,6 +567,7 @@ _P99_GIVEN = [
     "docs/mcp.md",
     "web/src/lib/api.ts",
     "backend/tests/test_alerts.py",
+    "fleet/gbfleet/until.py",
 ]
 # What each piece's own text names, in `_P99_GIVEN` order.
 _P99_SERVER = [
@@ -585,6 +589,7 @@ _P99_UNPLACED = [
     "docs/mcp.md",
     "web/src/lib/api.ts",
     "backend/tests/test_alerts.py",
+    "fleet/gbfleet/until.py",
 ]
 
 
@@ -701,31 +706,35 @@ def test_a_piece_key_gives_one_piece_its_own_paths(client, auth):
         "docs/mcp.md",
         "web/src/lib/api.ts",
         "backend/tests/test_alerts.py",
+        "fleet/gbfleet/until.py",
     ]
 
 
-def test_a_piece_no_given_path_names_says_where_they_went(client, auth):
-    """A piece left with nothing is blocked for the reason that is true.
+def test_a_piece_no_given_path_names_inherits_the_given_list(client, auth):
+    """A piece whose text names none of the given paths inherits the section's list.
 
-    "the code graph proposed none" is a different absence from "the caller gave paths
-    and this piece named none of them", and only the second one is actionable from the
-    reply: it names `unassigned_touchpoints` and the key that places them.
+    GRPH-1910 left such a piece empty and blocked; GRPH-2123 found that made passing
+    touchpoints worse than passing none (the inferred list IS inherited, GRPH-1906), and
+    a piece with no touchpoints cannot open a PR. The piece that names paths still gets
+    only those, so the distribution is untouched where the text decides.
     """
+    given = ["backend/app/routers/fleet.py", "docs/api-reference.md",
+             "web/src/lib/api.ts", "fleet/gbfleet/until.py"]
     s3 = _p99_section(client, auth, {
         # Three trees, so the section is oversized and the split is offered; only the
         # Bell piece names none of them.
-        _P99_S3_HEADING: ["backend/app/routers/fleet.py", "docs/api-reference.md",
-                          "web/src/lib/api.ts"],
+        _P99_S3_HEADING: given,
     })
     by = {s["heading"]: s for s in s3["sub_items"]}
-    assert by["Bell"]["touchpoints"] == []
-    assert by["Bell"]["blocker"]
-    assert "none of the paths given for this section is named by this piece" in by["Bell"]["blocker"]
-    assert "unassigned_touchpoints" in by["Bell"]["blocker"]
-    # The piece that did name a path is not blocked, so the message is not blanket prose.
+    assert by["Bell"]["touchpoints"] == given
+    assert by["Bell"]["touchpoints_inherited"] is True
+    assert "no touchpoints" not in by["Bell"]["blocker"]
     assert by["Server"]["blocker"] == ""
+    assert by["Server"]["touchpoints_inherited"] is False
     assert by["Server"]["touchpoints"] == [
         "backend/app/routers/fleet.py", "docs/api-reference.md"]
+    # Every given path is on an item now.
+    assert s3["unassigned_touchpoints"] == []
 
 
 def test_unassigned_touchpoints_is_null_when_nothing_was_distributed(client, auth):
@@ -1288,9 +1297,14 @@ def test_p92_d2_places_each_section_clause_on_one_piece(client, auth, monkeypatc
     assert len(_starting(subs[target]["clauses"], _D2_FIXTURE_REPO)) == 1
     assert len(_starting(subs["Guidance plus gap"]["clauses"], _D2_LAYERING)) == 1
     assert not _starting(placed, _D2_SELF_MERGE)
-    assert len(_starting(d2["unplaced_clauses"], _D2_SELF_MERGE)) == 1
+    # Placed on no named piece, so it is the remainder's — and, being on an offered
+    # piece, it is not also listed as unplaced (GRPH-2123).
+    rem = [s for s in subs.values() if s.get("remainder")]
+    assert len(rem) == 1
+    assert len(_starting(rem[0]["clauses"], _D2_SELF_MERGE)) == 1
+    assert d2["unplaced_clauses"] == []
     # Every one of the section's clauses is accounted for exactly once.
-    assert sorted(placed + d2["unplaced_clauses"]) == sorted(d2["acceptance"])
+    assert sorted(placed + rem[0]["clauses"]) == sorted(d2["acceptance"])
 
     # The two decision bullets, and the bucket that resolved no path and got no clause,
     # are constraints on the others: not offered, carried in every piece's text.
@@ -1500,6 +1514,120 @@ def test_a_command_with_no_module_is_a_create_beside_its_siblings():
         ("cli/src/gban/scan.py", False)]
 
     assert prd_svc._resolve_named_things(nodes, "Run `docker compose up`.") == []
+
+
+def test_a_registered_command_is_never_a_create():
+    """GRPH-2182: P111's D2 names `gban stack map --dry-run`, which `cli.py` registers and
+    `stackmap.py` implements. No `stack.py` exists and none should be proposed.
+
+    The control is the GRPH-1957 case in the same graph: `gban rules import`, which nothing
+    registers, is still a create beside its siblings.
+    """
+    nodes = [
+        _ns("cli/src/gban/cli.py", name="cli.py", summary="The `gban` acts."),
+        _ns("cli/src/gban/cli.py::cmd_stack", kind="symbol", name="cmd_stack"),
+        _ns("cli/src/gban/cli.py::cmd_code", kind="symbol", name="cmd_code"),
+        _ns("cli/src/gban/stackmap.py", name="stackmap.py",
+            summary="Builds and posts the app topology for `gban stack map`."),
+        _ns("cli/src/gban/codemap.py", name="codemap.py", summary="Walks the repo."),
+        _ns("cli/src/gban/scan.py", name="scan.py", summary="`gban scan`."),
+    ]
+    out = prd_svc._resolve_named_things(nodes, "Run `gban stack map --dry-run`.")
+    assert [(path, create) for _o, path, _e, create in out] == [
+        ("cli/src/gban/stackmap.py", False)], out
+    assert not out[0][2].startswith("create:")
+
+    # Only the handler says `gban code` is registered: the dispatcher, not a new `code.py`.
+    out = prd_svc._resolve_named_things(nodes, "Then `gban code map` refreshes it.")
+    assert [(path, create) for _o, path, _e, create in out] == [
+        ("cli/src/gban/cli.py", False)], out
+    assert "cmd_code" in out[0][2]
+
+    creates: dict[str, str] = {}
+    out = prd_svc._resolve_named_things(nodes, "Run `gban rules import --prose`.",
+                                        creates=creates)
+    assert [(path, create) for _o, path, _e, create in out] == [
+        ("cli/src/gban/rules.py", True)], out
+    assert creates == {"cli/src/gban/rules.py": "gban rules"}
+
+    # A summary that names `gban stackmap` or `gban stack-foo` does not register `gban stack`.
+    near = [_ns("cli/src/gban/cli.py", name="cli.py", summary="The `gban` acts."),
+            _ns("cli/src/gban/other.py", summary="Like `gban stack-foo` and gban stackmap.")]
+    out = prd_svc._resolve_named_things(near, "Run `gban stack map`.")
+    assert [(path, create) for _o, path, _e, create in out] == [
+        ("cli/src/gban/stack.py", True)], out
+
+
+#: `cli/src/gban/cli.py` as the live graph holds it on 2026.12.9 (GRPH-2259): one file
+#: node, named by module, whose summary names the handler — and no `cmd_fleet` symbol node,
+#: no "gban fleet" phrase anywhere, and no `fleet.py`.
+_LIVE_GBAN_CLI = [
+    _ns("cli/src/gban/cli.py", name="gban.cli",
+        summary="gban verbs. cmd_fleet and cmd_doctor both resolve the supervisor key "
+                "through doctor.resolve_supervisor_key and launch gbfleet via "
+                "child_environment so a doctor PASS predicts the next fleet command."),
+    _ns("cli/src/gban/doctor.py", name="gban.doctor", summary="Checks the machine."),
+    _ns("cli/src/gban/stackmap.py", name="gban.stackmap", summary="Builds the topology."),
+    _ns("cli/src/gban/scan.py", name="gban.scan", summary="Runs the scanners."),
+    _ns("cli/tests/test_fleet_until.py", name="test_fleet_until",
+        summary="cmd_fleet passes until's args through."),
+]
+
+
+def test_a_handler_named_in_the_files_entry_registers_its_command():
+    """GRPH-2259: P114's Decisions named `gban fleet` and decompose proposed creating
+    `cli/src/gban/fleet.py`, though `cli.py` defines `cmd_fleet`. The live graph has no
+    symbol node for it, only the file's entry naming the handler — which GRPH-2182's
+    check did not read.
+
+    The test that names it too is not where the work goes. The control: `gban rules`,
+    whose handler nothing names, is still a create.
+    """
+    out = prd_svc._resolve_named_things(_LIVE_GBAN_CLI, "Add `gban fleet status`.")
+    assert [(path, create) for _o, path, _e, create in out] == [
+        ("cli/src/gban/cli.py", False)], out
+    assert "already registers" in out[0][2] and "cmd_fleet" in out[0][2]
+
+    creates: dict[str, str] = {}
+    out = prd_svc._resolve_named_things(_LIVE_GBAN_CLI, "Run `gban rules import`.",
+                                        creates=creates)
+    assert [(path, create) for _o, path, _e, create in out] == [
+        ("cli/src/gban/rules.py", True)], out
+
+
+_P114_SHAPE = """\
+# Fleet status
+
+## Problem
+Nobody can see the fleet.
+
+## Goal
+One command shows it.
+
+## Decisions
+`gban fleet status` prints every agent.
+
+## Scope
+In: the CLI command. Out: the web view.
+
+## Acceptance
+- `gban fleet status` prints every agent
+"""
+
+
+def test_p114_proposes_no_scope_task_and_no_fleet_module(client, auth, monkeypatch):
+    """GRPH-2259 end to end: the dry run on P114's shape proposes Decisions only, as an
+    edit of `cli.py`, and lists nothing in `no_acceptance`."""
+    _quiet_semantic(monkeypatch)
+    prd = client.post("/api/prds", json={"title": "P114 shape", "body": _P114_SHAPE},
+                      headers=auth).json()
+    _describe(_project_of(prd["id"]), [dict(vars(n)) for n in _LIVE_GBAN_CLI])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    assert [p["section"] for p in dry["proposals"]] == ["Decisions"], dry["proposals"]
+    assert dry["no_acceptance"] == []
+    touch = dry["proposals"][0]["touchpoints"]
+    assert "cli/src/gban/fleet.py" not in touch, dry["proposals"][0]
+    assert "cli/src/gban/cli.py" in touch, dry["proposals"][0]
 
 
 def test_a_named_page_resolves_to_where_the_graph_puts_it():
@@ -2613,13 +2741,18 @@ def test_p104r_rerun_files_s2_with_only_its_own_clauses(client, auth, monkeypatc
     db = SessionLocal()
     out = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), create=True)
     assert out["unassigned_clauses"] == []
-    s2 = next(it for it in (items_svc.get_item(db, i) for i in out["created"])
-              if it.prd_section == _P104_S2_T)
-    acceptance = s2.description.split("## Acceptance", 1)[1].split("\n\n", 1)[0]
-    lines = [ln for ln in acceptance.splitlines() if ln.startswith("- ")]
+    # S2 is oversized (3 clauses) and offers two pieces, so it is filed as those pieces
+    # (GRPH-2329). Together they carry S2's three clauses and nothing of S1's.
+    s2_items = [it for it in (items_svc.get_item(db, i) for i in out["created"])
+                if it.prd_section == _P104_S2_T]
+    assert len(s2_items) == 2
+    lines = []
+    for s2 in s2_items:
+        acceptance = s2.description.split("## Acceptance", 1)[1].split("\n\n", 1)[0]
+        lines += [ln for ln in acceptance.splitlines() if ln.startswith("- ")]
     assert len(lines) == 3, lines
-    assert lines[0].startswith("- **S2:**") and lines[1].startswith("- **S2:**")
-    assert lines[2].startswith(f"- {_SAB_SENDER}")
+    assert sum(ln.startswith("- **S2:**") for ln in lines) == 2
+    assert sum(ln.startswith(f"- {_SAB_SENDER}") for ln in lines) == 1
     db.close()
 
 
@@ -2837,3 +2970,664 @@ def test_anaphoric_openings_route_as_their_antecedent_and_others_as_themselves()
     # A first clause has nothing to refer back to and routes as itself.
     lone = prd_svc.acceptance_routes("## Acceptance\n- The same for the Grok CLI.\n")
     assert lone[0][2] == "The same for the Grok CLI."
+
+
+# GRPH-2034: the real GRPH-P106 v1.2 (body_hash 8cf94283927532db), verbatim. "the bridge" is
+# this PRD's ordinary noun for a component, and "Scope and decisions" is a D1–D7 list that
+# echoes every clause.
+_P106_REAL = """\
+## Problem
+
+Graphban's built-in AI (grill grading and classification, digests, lesson extraction, memory adjudication, the in-app assistant) runs only through `build_chat` / `build_extractor` (`backend/app/providers/__init__.py`): stub, Ollama, Anthropic, or an OpenAI-compatible endpoint. A developer running Graphban on their laptop who already has Claude Code or the Grok CLI installed and signed in must still supply an API key or run Ollama, or every AI feature falls back to the stub.
+
+Half the plumbing exists. `gban setup` / `gban doctor` already detect `claude`, `grok` and `codex` on PATH (`cli/src/gban/machine.py` `_harnesses`) and post them to the server as the machine report (`machines.harnesses`). Nothing reads that list to offer an AI provider. And the server runs inside a Docker container, so it cannot run a binary installed on the host.
+
+## Goal
+
+On a laptop install where a supported harness is installed and signed in, Graphban offers that harness as an AI provider with no API key and no Ollama, and the built-in AI features work through it.
+
+## Scope and decisions
+
+- **D1 — Laptop-local only.** The feature is for a Graphban server and a harness on the same machine. A shared machine (a team box such as ubuntu-srv) is assumed to have no local harness, so it never offers this provider. The harness's subscription is used only by the person whose laptop it is, which keeps this ordinary individual use of their own CLI.
+- **D2 — A host-side bridge, not exec from the container.** `gban harness serve` runs on the host and exposes the harness to the server. The server never gets a host shell.
+- **D3 — The bridge speaks the protocol the server already has.** It serves an OpenAI-compatible chat endpoint, so the server needs one new credential kind, not a new adapter protocol.
+- **D4 — One-shot, no tools.** Each request runs the harness once in print mode (for example `claude -p --output-format json`) with tools disabled and no repo access. The harness answers text; it does not act.
+- **D5 — Detected, then offered, never switched on silently.** A detected harness appears as an option in AI settings. A person chooses it. Detection alone changes no project's provider.
+- **D6 — Supported harnesses in v1: Claude Code and the Grok CLI only.** Codex is out of v1: it stays detected and reported in the machine report, but is never offered as a provider (decided in the grill).
+- **D7 — The in-app assistant is not offered the harness in v1.** A cold harness call takes seconds, which makes streaming chat feel broken, so the assistant role keeps whatever provider it has today and the harness is not a choice for it. The harness serves the non-streaming roles: grading, classification, digests, extraction and memory adjudication (decided in the grill).
+
+## Detection
+
+The machine report already carries `harnesses` (`cli/src/gban/machine.py` sends it; `backend/app/routers/machines.py` receives it). Extend it to say, per harness, whether it is installed, its version, and whether it can answer (a cheap probe through the bridge, not just `which`). The server shows a harness as available only when a reporting machine is the same host as the server and its bridge answers the probe. "Installed but not signed in" is reported as that, not as available.
+
+Sign-in state is known only from a probe through a running bridge. When the bridge is down, the state shown (in AI settings and in the wizard) is "bridge not running", with the command that starts it, never a remembered "not signed in" from an earlier probe. The person's next action is always the one the current state names: start the bridge first, then sign in if the probe then says so.
+
+The probe result is cached for about 60 seconds, for display only. A real request never waits on a probe; the request itself is the check. Grading and digests run in the background, so a slow or cold harness call adds no new waiting state to the UI.
+
+## Bridge
+
+`gban harness serve` lives in `cli/src/gban/harness.py`. It has three parts.
+
+**Service and binding.** It installs as a background service the same way as the code map service (launchd / systemd). It binds to loopback and the Docker host gateway only, never a public interface: on Docker Desktop (macOS, Windows) `host.docker.internal` already reaches the host's loopback, so the bridge binds loopback only; on Linux it binds loopback plus the Docker bridge address, which is host-only. It never binds `0.0.0.0` or a LAN or Wi-Fi interface, and refuses to start if configured to. It listens on a fixed default port chosen not to clash with the ports `docker-compose.yml` publishes, overridable by config; if the port is already taken (a stale instance or another process), it exits with an error naming the port and the process holding it, and never moves to another port on its own. It re-resolves the Docker host gateway address each time it starts, and runs under a service that restarts it when it cannot bind, so a Docker restart or an interface change (common on Linux) recovers without a person.
+
+**Token and doctor.** It requires a per-bridge token, minted at install and handed to the server as the credential's key; a request without it is refused before any harness runs. A port a person forwards to the internet by hand is still guarded by that token. `gban doctor` (`cli/src/gban/doctor.py`) checks the bridge through a token-authenticated health call on its port, not by process presence alone, so another process on the port reads as "port taken by something else", not as a running bridge; and it warns when the bridge is reachable from outside the machine.
+
+**Request handling.** Each harness has its own small adapter behind one interface: build the argv, parse the output, classify the error. The system prompt goes through the harness's own system-prompt flag where it has one, else it is prepended to the prompt; binary discovery reuses gbfleet's existing adapters. The bridge runs one request at a time per harness, with a per-request timeout of 120 seconds by default (configurable); the server's call timeout for this provider sits above it, so the bridge's typed timeout error is the one a person sees. It returns a provider error (not an empty answer) on timeout, a non-zero exit, a sign-in prompt, or a usage limit. It is stateless: each request is a fresh one-shot harness run (D4); no session, conversation or context window is carried from one request to the next, and the server sends the full message list every time. It maps the OpenAI-compatible request (system + messages, JSON-mode hint) to the harness's print-mode prompt, and its JSON output back to a chat completion, including token usage when the harness reports it. Usage is for the metering display only (no billing, since it is a local subscription); when the harness does not report usage, the completion's `usage` is absent and the meter records the call as unreported, never zeros and never a character-count estimate.
+
+## Server provider
+
+A new credential kind `local_harness`: its `base_url` is the bridge via `host.docker.internal`, its model is the harness (Claude Code or the Grok CLI), and its key is the bridge token. `build_chat` and `build_extractor` in `backend/app/providers/__init__.py` construct it, and it resolves through the existing credential and `chat_roles` paths in `backend/app/services/platform.py`, so a person can point some roles (grading, digests, extraction) at the harness and leave others on another provider. The assistant role is never offered it (D7). Usage is metered as a local subscription, not API spend (`backend/app/providers/llm_meter.py`).
+
+## Settings UI
+
+The AI settings page lists detected harnesses with their state (available / not signed in / bridge not running) and an action to use one. When the bridge is not running, it names the command that starts it.
+
+**Setup wizard (rebaseline, scope-change).** The new-project wizard's Model step (`web/src/features/onboarding/NewProjectWizard.tsx`, today Offline · stub / Local · Ollama / Cloud · Claude API key) gains one choice per detected harness, for example "Local · Claude Code" and "Local · Grok". It reads the same detection the settings page reads:
+- an available harness is a selectable choice, and choosing it stores a `local_harness` credential through the same credential writer the Ollama and Claude choices use;
+- an installed harness that is not signed in, or whose bridge is not running, is shown but not selectable, with the reason and the command that fixes it;
+- when no harness is detected (any shared machine, per D1), the step shows no harness choice at all, and the existing three choices are unchanged;
+- the wizard never preselects a harness (D5): the default choice stays what it is today.
+
+## Failure modes
+
+- The bridge stops, has not started yet, or the laptop sleeps: calls fail as unreachable and the role falls back the way any unreachable credential does. They never return a silent stub answer. The bridge never resolves `host.docker.internal` itself (the server container does), so starting the server before the bridge needs no retry logic in the bridge: calls are unreachable until it is up, and the next call after that succeeds.
+- A usage limit is hit: reported as a usage limit, distinct from a broken bridge.
+- **Error classification (decided in the grill).** Each supported harness has its own error classifier in the bridge, pinned by fixtures captured from that CLI's real output (exit code, stderr, JSON error fields). It reuses gbfleet's existing usage-limit detection (VendorLimit) rather than a second copy. The classes are: usage limit, not signed in, timeout, and harness error. Anything the classifier does not recognise is a generic harness error. It is never guessed to be a usage limit.
+- **Not signed in is only what a fixture proves.** "Not signed in" is reported only when the output matches a captured sign-in fixture for that harness. A harness that hangs is a timeout. A generic 401/403 or network error the fixtures do not match is a harness error. The bridge never infers "not signed in" from a hang or an unrecognised error.
+- **Output that is not a text answer (decided in the grill).** Harness output the bridge cannot map to a text completion (missing content, non-string content, a tool-call shape despite D4) is a harness error. The bridge never coerces it into something that looks like an answer. Output with a text answer is a success even when other fields are missing: `usage` is then absent (see Bridge), and `finish_reason` is set by the bridge, since every call is one-shot.
+- **Busy bridge (decided in the grill).** The bridge holds a short queue per harness (about 4 requests). A request beyond that is refused with a 503 busy reply. The server treats busy as a retryable, temporary unavailability, the same as other providers' transient errors; it does not fall back to the stub on busy.
+- **An exposed port (decided in the grill).** The bridge adds no separate rate limit. A request without the token is refused before any harness runs, and the per-harness queue already bounds authenticated load. `gban doctor` warns about external reachability.
+- Latency: a cold harness call takes seconds. That is acceptable for grading, digests and extraction; the streaming assistant does not use the harness in v1 (D7).
+
+## Out of scope
+
+- A server on another machine using a laptop's harness (the box would depend on a laptop that sleeps).
+- Sharing one person's harness across an org, or storing any harness credentials or session tokens. The bridge uses the harness's own sign-in; Graphban never reads or stores it.
+- Embeddings: harnesses do not provide them. Embedding stays on its current provider.
+- Using the harness for fleet builds (gbfleet already does that).
+
+## Acceptance
+
+- On a laptop with Claude Code signed in, after `gban setup` and `gban harness serve`, AI settings lists Claude Code as available, and choosing it makes a grill answer get graded with `graded: true` and no API key or Ollama configured.
+- On a laptop with the Grok CLI signed in, AI settings lists the Grok CLI as available, and choosing it makes a grill answer get graded with `graded: true`.
+- With the bridge stopped, grading reports the provider as unreachable rather than a stub verdict.
+- A harness installed but not signed in shows as not signed in and cannot be chosen.
+- A server whose reporting machines are not its own host offers no harness provider.
+- The bridge refuses a request without its token and does not listen on a non-loopback, non-gateway interface.
+- With another process holding the bridge's port, the bridge exits naming the port and that process, and `gban doctor` reports the port as taken by something else, not as a running bridge.
+- A grading call through the bridge returns the harness's text as the completion, with usage when the harness reports it and no usage field when it does not.
+- Captured usage-limit output from each harness is reported as a usage limit; output no fixture recognises (including a hang, a generic 401, or output with no text answer) is reported as a timeout or harness error, never as a usage limit or not signed in.
+- With a harness's queue full, a further request gets a 503 busy reply, and the server retries it rather than returning a stub answer.
+- On a laptop with Claude Code available, the setup wizard's Model step offers "Local · Claude Code"; finishing the wizard with it creates a project whose grill grading runs through the harness.
+- With the bridge stopped, the wizard choice is visible, not selectable, and names `gban harness serve`.
+- On a server with no detected harness, the wizard's Model step shows exactly the three choices it shows today, with the same default.
+"""
+_P106_REAL_TITLES = ["Scope and decisions", "Detection", "Bridge", "Server provider",
+                     "Settings UI", "Failure modes"]
+_P106_WIZARD = ("With the bridge stopped, the wizard choice is visible, not selectable, "
+                "and names `gban harness serve`.")
+_P106_GROK = ("On a laptop with the Grok CLI signed in, AI settings lists the Grok CLI as "
+              "available, and choosing it makes a grill answer get graded with `graded: true`.")
+
+
+def _p106_routes():
+    bodies = prd_svc.section_bodies(_P106_REAL)
+    combined, _level, _pieces, unassigned, unfiled = prd_svc.claim_subheading_clauses(
+        _P106_REAL, _P106_REAL_TITLES, bodies)
+    assert unassigned == [] and unfiled == []
+    return {c: t for t, cs in combined.items() for c in cs}
+
+
+def test_p106_a_title_named_only_in_the_precondition_does_not_claim_the_clause():
+    owner = _p106_routes()
+    assert owner[_P106_WIZARD] == "Settings UI"
+    bodies = prd_svc.section_bodies(_P106_REAL)
+    assert prd_svc._clause_section(_P106_WIZARD, "", _P106_REAL_TITLES, bodies) == "Settings UI"
+    # Without prose to weigh, the named title is still the only evidence.
+    assert prd_svc._clause_section(_P106_WIZARD, "", _P106_REAL_TITLES) == "Bridge"
+
+
+def test_p106_a_clause_that_tests_the_bridge_still_routes_to_the_bridge():
+    owner = _p106_routes()
+    refuses = next(c for c in owner if c.startswith("The bridge refuses a request"))
+    holding = next(c for c in owner if c.startswith("With another process holding"))
+    through = next(c for c in owner if c.startswith("A grading call through the bridge"))
+    assert owner[refuses] == owner[holding] == owner[through] == "Bridge"
+
+
+def test_p106_a_decisions_list_does_not_win_a_clause_on_prose_overlap():
+    owner = _p106_routes()
+    claude = next(c for c in owner if c.startswith("On a laptop with Claude Code signed in"))
+    assert owner[_P106_GROK] == owner[claude] == "Settings UI"
+    assert "Scope and decisions" not in owner.values()
+    bodies = prd_svc.section_bodies(_P106_REAL)
+    assert prd_svc._is_decisions_list(bodies["Scope and decisions"])
+    assert not prd_svc._is_decisions_list(bodies["Settings UI"])
+    # A decisions list still owns a clause no built section covers.
+    small = prd_svc.section_bodies(
+        "## Scope and decisions\n- **D6 — Codex is out of v1.** It stays detected.\n\n"
+        "## Settings UI\nThe AI settings page lists harnesses.\n")
+    assert prd_svc._body_cover("Codex stays detected and is out of v1.",
+                               ["Scope and decisions", "Settings UI"], small) == (
+        "Scope and decisions")
+
+
+def test_p106_settings_ui_splits_into_its_lead_and_the_setup_wizard(client, auth):
+    ui = _settings_ui(client, auth, _P106_REAL)
+    assert ui["split_refused"] == ""
+    by = {s["heading"]: s["acceptance"] for s in ui["sub_items"]}
+    assert set(by) == {"lead", "Setup wizard (rebaseline, scope-change)"}
+    assert _P106_GROK in by["lead"]
+    assert _P106_WIZARD in by["Setup wizard (rebaseline, scope-change)"]
+
+
+# GRPH-2035: inside one section, piece placement weighed incidental words over the subject.
+# The Setup wizard piece is longer and names "Claude Code" as an example choice, so the
+# Claude Code twin of the Grok clause went to it while the Grok one went to the lead.
+_P106_CLAUDE = ("On a laptop with Claude Code signed in, after `gban setup` and `gban harness "
+                "serve`, AI settings lists Claude Code as available, and choosing it makes a "
+                "grill answer get graded with `graded: true` and no API key or Ollama "
+                "configured.")
+_P106_WIZARD_PIECE = "Setup wizard (rebaseline, scope-change)"
+
+
+def test_p106_twin_settings_clauses_land_on_the_lead_not_the_wizard(client, auth):
+    ui = _settings_ui(client, auth, _P106_REAL)
+    by = {s["heading"]: s["acceptance"] for s in ui["sub_items"]}
+    assert _P106_CLAUDE in by["lead"] and _P106_GROK in by["lead"]
+    wizard = by[_P106_WIZARD_PIECE]
+    assert _P106_CLAUDE not in wizard and _P106_GROK not in wizard
+    assert _P106_WIZARD in wizard
+    assert any(c.startswith("On a laptop with Claude Code available, the setup wizard")
+               for c in wizard)
+    assert any(c.startswith("On a server with no detected harness") for c in wizard)
+
+
+def test_place_level_clauses_prefers_the_piece_stating_the_subject():
+    pieces = [
+        ("lead", "The AI settings page lists detected harnesses and an action to use one."),
+        ("Setup wizard", "The wizard's Model step gains one choice per detected harness, "
+                         "for example Local Claude Code. An available harness signed in is "
+                         "selectable, and choosing it stores a credential the settings "
+                         "page reads."),
+    ]
+    claude = "With Claude Code signed in, AI settings lists Claude Code as available."
+    grok = "With the Grok CLI signed in, AI settings lists the Grok CLI as available."
+    wizard = "With no harness detected, the wizard's Model step offers no harness choice."
+    placed = prd_svc.place_level_clauses([claude, grok, wizard], pieces)
+    assert placed == {"lead": [claude, grok], "Setup wizard": [wizard]}
+    # The subject decides only between pieces the text already places the clause in:
+    # a clause no piece's prose covers stays unplaced.
+    stray = "AI settings exports the monthly billing report as a CSV download."
+    assert prd_svc.place_level_clauses([stray], pieces) == {"": [stray]}
+
+
+# ── GRPH-2105: the section that states the behaviour owns its clause ────────────────────
+
+_P109_LICENSE = "License acceptance"
+_P109_REGISTRATION = "Registration"
+_P109_BODIES = {
+    _P109_LICENSE: (
+        "- The sign-up form and the invite-accept form gain a required checkbox, \"I agree "
+        "to the license terms\". The server refuses the request (422) when it isn't "
+        "ticked.\n"
+        "- `users` gains `license_version_accepted` and `license_accepted_at`.\n"
+        "- After sign-in, an account whose accepted version isn't the current one is sent "
+        "to an accept screen. Accepting records the version and time. Declining signs "
+        "out.\n"),
+    _P109_REGISTRATION: (
+        "- On account creation (D2's covered paths), the box writes a registration row to a "
+        "local outbox: name, email, created-at date, deployment identifier, the "
+        "`product_updates` opt-in, and the license version accepted. A background sender "
+        "posts each pending row to the intake over HTTPS and marks it sent on a 2xx.\n"
+        "- The deployment identifier is the box's existing instance identity, minted once "
+        "if absent. It is not derived from hostname or IP.\n"
+        "- **Accounts that weren't registered at sign-up (owner decision).** Existing "
+        "accounts and the `start.sh` / `graphban init` operator account are registered "
+        "when they accept the license at their next interactive sign-in (D3). Demo seed "
+        "accounts are sample data and are never registered.\n"
+        "- **No opt-out for operators (owner decision).** Registration is always sent. "
+        "There is no setting to disable it. An offline or air-gapped box keeps its rows "
+        "pending (shown in Settings) rather than dropping them.\n"
+        "- The sign-up form tells the person, under the checkboxes, that their name and "
+        "email are sent to register this installation. The registration is never hidden.\n"),
+}
+_P109_ACCEPT_SCREEN = (
+    "An existing account with no accepted version, or an older one, signs in and lands on "
+    "the accept screen. Every other app route redirects there until it accepts, and "
+    "declining signs out.")
+
+
+def test_p109_the_accept_screen_clause_goes_to_the_section_that_states_it():
+    """Registration shares more of the clause's words; License acceptance says it."""
+    titles = [_P109_LICENSE, _P109_REGISTRATION]
+    # The shape of the bug: Registration's whole-body word cover is the higher one.
+    want = prd_svc._content_words(_P109_ACCEPT_SCREEN)
+    cover = {t: len(want & set(prd_svc._content_tokens(f"{t}\n{_P109_BODIES[t]}",
+                                                       prose_only=True)))
+             for t in titles}
+    assert cover[_P109_REGISTRATION] >= cover[_P109_LICENSE], cover
+    assert prd_svc._clause_section(_P109_ACCEPT_SCREEN, "", titles, _P109_BODIES) \
+        == _P109_LICENSE
+    assert prd_svc.clause_sections(_P109_ACCEPT_SCREEN, "", titles, _P109_BODIES) \
+        == [_P109_LICENSE]
+
+
+def test_a_section_with_no_touchpoints_names_what_the_graph_did_not_place(client, auth,
+                                                                         monkeypatch):
+    _quiet_semantic(monkeypatch)
+    body = (f"# P109\n\n## {_P109_LICENSE}\n{_P109_BODIES[_P109_LICENSE]}\n"
+            "## Acceptance\n- sign-up without the license box ticked is refused with 422\n")
+    prd = client.post("/api/prds", json={"title": "P109", "body": body}, headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    lic = {p["section"]: p for p in dry["proposals"]}[_P109_LICENSE]
+    assert lic["touchpoints"] == []
+    nouns = lic["unresolved_nouns"]
+    assert nouns, lic
+    assert "sign-up form" in nouns and "users" in nouns, nouns
+    assert "sign-up form" in lic["blocker"]
+
+
+def test_unresolved_nouns_is_empty_when_the_section_has_touchpoints(client, auth,
+                                                                   monkeypatch):
+    _quiet_semantic(monkeypatch)
+    body = ("# X\n\n## Widgets\nChange `backend/app/services/widgets.py` so the users table "
+            "keeps widgets.\n\n## Acceptance\n- widgets are kept\n")
+    prd = client.post("/api/prds", json={"title": "X", "body": body}, headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    widgets = {p["section"]: p for p in dry["proposals"]}["Widgets"]
+    assert widgets["touchpoints"] == ["backend/app/services/widgets.py"]
+    assert widgets["unresolved_nouns"] == []
+
+
+def test_unresolved_nouns_reads_names_and_noun_phrases():
+    nouns = prd_svc.unresolved_nouns(
+        "The sign-up form gains a box; the users table gains `license_accepted_at`. "
+        "Existing accounts and the `start.sh` operator account are registered.")
+    assert nouns[:1] == ["license_accepted_at"]
+    assert "sign-up form" in nouns and "users table" in nouns
+    assert "start.sh" not in nouns
+
+
+_LICENSE_HEADING = "License acceptance"
+_LICENSE_BODY = """\
+A user accepts the licence before the first run. The server stores when they accepted, and the web settings page shows it.
+
+Acceptance:
+- Accepting the licence records the time on the user.
+- The settings page shows the accepted time."""
+
+
+def _license_section(client, auth, touchpoints: list[str]) -> dict:
+    """The GRPH-P109 shape: two clauses, a small body, and the caller's paths."""
+    from app.db import SessionLocal
+
+    body = f"# Licence\n\n## {_LICENSE_HEADING}\n{_LICENSE_BODY}\n"
+    prd = client.post("/api/prds", json={"title": "Licence", "body": body},
+                      headers=auth).json()
+    db = SessionLocal()
+    try:
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]),
+                                touchpoints={_LICENSE_HEADING: touchpoints})
+    finally:
+        db.close()
+    return next(p for p in out["proposals"] if p["section"] == _LICENSE_HEADING)
+
+
+def _areas(proposal: dict) -> dict:
+    return next(s for s in proposal["size"] if s["signal"] == "touchpoint_areas")
+
+
+def test_docs_travel_with_the_code_and_are_not_a_third_area(client, auth):
+    """backend + web + the docs CI requires for them is two areas, not oversized (GRPH-2111)."""
+    section = _license_section(client, auth, [
+        "backend/app/routers/users.py", "web/src/pages/Settings.tsx",
+        "docs/api-reference.md", "docs/data-model.md",
+    ])
+    assert _areas(section)["value"] == 2
+    assert section["oversized"] is False
+    assert section["oversized_reason"] == ""
+    assert "oversized section refused" not in (section["blocker"] or "")
+
+
+def test_a_third_code_tree_is_still_oversized(client, auth):
+    section = _license_section(client, auth, [
+        "backend/app/routers/users.py", "web/src/pages/Settings.tsx",
+        "fleet/gbfleet/cli.py",
+    ])
+    assert _areas(section)["value"] == 3
+    assert _areas(section)["exceeded"] is True
+    # No piece to split on, so it comes back refused and blocked for the area count.
+    assert "touchpoint_areas 3 > 2" in section["split_refused"]
+    assert "oversized section refused" in section["blocker"]
+
+
+def test_a_docs_only_section_counts_one_area():
+    assert prd_svc.size_areas(["docs/api-reference.md", "docs/data-model.md"]) == {"docs"}
+    size = prd_svc.measure_size("small", ["one"], ["docs/api-reference.md", "docs/mcp.md"])
+    assert next(s for s in size["size"] if s["signal"] == "touchpoint_areas")["value"] == 1
+    assert size["oversized"] is False
+    # A root markdown file is documentation too, and alone it is still one area.
+    assert prd_svc.size_areas(["README.md", "docs/mcp.md"]) == {"docs"}
+    assert prd_svc.size_areas(["README.md", "backend/app/x.py"]) == {"backend"}
+
+
+# GRPH-2268. The real GRPH-P114 v1.1 body: `## Decisions` holds four `###` pieces, each
+# with a `Files:` line and an inline `Acceptance:` list, and the PRD keeps a nine-clause
+# `## Acceptance` that restates them. The split doubled every piece's acceptance, routed
+# the three-sabotage clause whole to the setup-grant piece, and ignored every `Files:` line.
+_P114 = (pathlib.Path(__file__).parent / "fixtures" / "prd_p114.md").read_text()
+_P114_FLEET = "gban fleet names its key source and rewrites a drain key on reload"
+_P114_GRANT = "gban setup grants Claude Code `gban fleet`"
+_P114_ROTATION = "gban setup lists drains left on an old key and flags a differing env key"
+_P114_SKILLS = "Skills and docs run drains through gban fleet"
+_P114_SABOTAGE = (
+    "Sabotage: drop the tracked-file check and the refusal test fails. Print the key in the "
+    "source line and the no-secret test fails. Put back a bare `gbfleet until` in "
+    "graphban-wave and the skills grep fails.")
+
+
+def _p114_decisions(client, auth, monkeypatch):
+    # What the box's code graph inferred for these pieces and no piece names.
+    monkeypatch.setattr(prd_svc, "propose_touchpoints", lambda *_a, **_k: [
+        {"path": "scripts", "evidence": "inferred"},
+        {"path": "fleet/src/gbfleet/until.py", "evidence": "inferred"}])
+    prd = client.post("/api/prds", json={"title": "P114", "body": _P114}, headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return dry, {p["section"]: p for p in dry["proposals"]}["Decisions"]
+
+
+def _inline(heading: str) -> list[str]:
+    piece = dict(prd_svc.split_pieces(prd_svc.section_groups(
+        prd_svc.section_bodies(_P114)["Decisions"]))[1])[heading]
+    from app.services.fleet import parse_acceptance
+    return parse_acceptance(piece)[0]
+
+
+def test_p114_each_piece_carries_exactly_its_inline_clauses(client, auth, monkeypatch):
+    dry, decisions = _p114_decisions(client, auth, monkeypatch)
+    assert decisions["split_refused"] == ""
+    by = {s["heading"]: s for s in decisions["sub_items"]}
+    assert set(by) == {_P114_FLEET, _P114_GRANT, _P114_ROTATION, _P114_SKILLS}
+    for heading, sub in by.items():
+        assert sub["acceptance"] == _inline(heading), heading
+        assert len(sub["acceptance"]) == 2
+    assert _P114_SABOTAGE in decisions["acceptance"]
+    assert dry["unassigned_clauses"] == []
+
+
+def test_p114_the_three_sabotage_clause_is_not_routed_whole(client, auth, monkeypatch):
+    _dry, decisions = _p114_decisions(client, auth, monkeypatch)
+    by = {s["heading"]: s for s in decisions["sub_items"]}
+    for sub in by.values():
+        assert _P114_SABOTAGE not in sub["acceptance"]
+        assert _P114_SABOTAGE not in sub["description"]
+    # Each of its sabotages is on the piece that can reach it.
+    assert any("drop the tracked-file check" in c for c in by[_P114_GRANT]["acceptance"])
+    assert any("print the key in the source line" in c for c in by[_P114_FLEET]["acceptance"])
+    assert any("bare `gbfleet until`" in c for c in by[_P114_SKILLS]["acceptance"])
+
+
+def test_p114_a_pieces_files_line_is_its_touchpoints(client, auth, monkeypatch):
+    _dry, decisions = _p114_decisions(client, auth, monkeypatch)
+    by = {s["heading"]: s for s in decisions["sub_items"]}
+    assert by[_P114_SKILLS]["touchpoints"] == [
+        "cli/src/gban/skills/", ".claude/skills/", ".agents/skills/",
+        "docs/fleet-adapters.md", "cli/tests/test_skills_no_sourcing.py"]
+    assert by[_P114_GRANT]["touchpoints"] == [
+        "cli/src/gban/setup.py", "cli/tests/test_setup_permissions.py"]
+    assert by[_P114_FLEET]["touchpoints"] == [
+        "cli/src/gban/cli.py", "cli/src/gban/doctor.py", "fleet/src/gbfleet/service.py",
+        "cli/tests/test_fleet_command.py"]
+    for sub in by.values():
+        assert "scripts" not in sub["touchpoints"]
+        assert "fleet/src/gbfleet/until.py" not in sub["touchpoints"]
+        assert sub["touchpoints_inherited"] is False
+
+
+def test_a_callers_piece_key_still_wins_over_the_files_line(client, auth, monkeypatch):
+    monkeypatch.setattr(prd_svc, "propose_touchpoints", lambda *_a, **_k: [])
+    from app.db import SessionLocal
+
+    prd = client.post("/api/prds", json={"title": "P114", "body": _P114}, headers=auth).json()
+    db = SessionLocal()
+    try:
+        dry = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), touchpoints={
+            f"Decisions — {_P114_SKILLS}": ["docs/"]})
+    finally:
+        db.close()
+    decisions = {p["section"]: p for p in dry["proposals"]}["Decisions"]
+    by = {s["heading"]: s for s in decisions["sub_items"]}
+    assert by[_P114_SKILLS]["touchpoints"] == ["docs/"]
+
+
+def test_piece_files_reads_paths_and_drops_the_prose_after_them():
+    text = ("Prose.\n\nFiles: cli/src/gban/cli.py (cmd_fleet), fleet/src/gbfleet/service.py "
+            "only if the reload rewrite needs it, `.claude/skills/`, README.md.\n"
+            "```\nFiles: not/this.py\n```\n**Files:** docs/x.md; the rest of it")
+    assert prd_svc.piece_files(text) == [
+        "cli/src/gban/cli.py", "fleet/src/gbfleet/service.py", ".claude/skills/",
+        "README.md", "docs/x.md"]
+    assert prd_svc.piece_files("No files line here.") == []
+
+
+def test_a_partly_restated_clause_sends_its_new_sentence_to_its_piece_or_unassigns_it():
+    pieces = [("Bell", "The bell rings when a job fails and shows a red badge."),
+              ("Server", "The server stores each alert row with its job id.")]
+    inline = [("Bell", "The bell rings when a job fails."),
+              ("Server", "The server stores each alert row.")]
+    whole, split, dupes, lost = prd_svc.route_level_by_inline([
+        "The bell rings when a job fails. The server stores each alert row.",
+        "The bell rings when a job fails. It shows a red badge on the bell.",
+        "The server stores each alert row. Zebras quack loudly.",
+        "Nothing here is restated anywhere at all.",
+    ], pieces, inline)
+    assert dupes == ["The bell rings when a job fails. The server stores each alert row."]
+    assert split == {"Bell": ["It shows a red badge on the bell."],
+                     "Server": ["Zebras quack loudly."]}
+    assert whole == ["Nothing here is restated anywhere at all."]
+    assert lost == []
+    # A new first sentence that places on no piece has nothing to follow: unassigned.
+    _w, _s, _d, lost = prd_svc.route_level_by_inline(
+        ["Zebras quack loudly. The bell rings when a job fails."], pieces, inline)
+    assert lost == ["Zebras quack loudly. The bell rings when a job fails."]
+
+
+# GRPH-2305. P117's "Savings measure": three clauses, no piece, so decompose refused it and
+# filed it blocked. The blocker asks for pieces; once the section has them, the blocked item
+# is the refusal, not coverage, and a rerun splits the section and supersedes it.
+_RESPLIT_BEFORE = """\
+# Savings
+
+## Savings measure
+The savings figures are computed once and read two ways.
+
+## Report
+The report reads the figures the Savings measure computes.
+
+## Acceptance
+### Savings measure
+- REST returns the hour figure
+- REST returns the token figure
+- The MCP read returns both figures
+### Report
+- The report shows the figures
+"""
+
+_RESPLIT_PIECES = """\
+The savings figures are computed once and read two ways.
+
+**REST figures.** REST returns the hour figure and REST returns the token figure.
+
+**MCP read.** The MCP read returns both figures.
+"""
+
+_RESPLIT_TPS = {"Savings measure": ["backend/app/savings.py"],
+                "Report": ["backend/app/report.py"]}
+
+
+def _refused_then_reshaped(client, auth):
+    """File the refused section, then give it pieces. Returns (db, prd id, blocked item)."""
+    from app.db import SessionLocal
+    from app.models import Item
+    from sqlalchemy import select
+    from tests.prd_approve import approve_id
+
+    prd = client.post("/api/prds", json={"title": "Savings", "body": _RESPLIT_BEFORE},
+                      headers=auth).json()
+    approve_id(prd["id"])
+    db = SessionLocal()
+    first = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), create=True,
+                              touchpoints=_RESPLIT_TPS)
+    by = {p["section"]: p for p in first["proposals"]}
+    assert "oversized section refused" in by["Savings measure"]["blocker"]
+    rows = {r.prd_section: r for r in db.scalars(select(Item).where(Item.prd_id == prd["id"]))}
+    blocked = rows["Savings measure"]
+    assert blocked.status == "blocked"
+    # Report depends on the refused item: that is the hold the fix has to move.
+    from app.models import Link
+    assert db.scalars(select(Link).where(
+        Link.a == rows["Report"].id, Link.b == blocked.id, Link.type == "dependency")).first()
+    # Unchanged, the section is still covered: a rerun files nothing a second time.
+    again = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), touchpoints=_RESPLIT_TPS)
+    assert again["proposals"] == []
+    # The section gains pieces (the rebaseline the blocker asked for).
+    stored = prd_svc.get_prd(db, prd["id"])
+    stored.body = _RESPLIT_BEFORE.replace(
+        "The savings figures are computed once and read two ways.\n", _RESPLIT_PIECES, 1)
+    db.commit()
+    return db, prd["id"], blocked, rows["Report"]
+
+
+def _assert_resplit(db, prd_id, blocked, report, out):
+    from app.models import Item, Link
+    from sqlalchemy import select
+
+    filed = [db.get(Item, i) for i in out["created"]]
+    pieces = [r for r in filed if r.prd_section == "Savings measure"]
+    titles = {r.title for r in pieces}
+    assert "Implement: Savings measure — REST figures" in titles
+    assert "Implement: Savings measure — MCP read" in titles
+    db.refresh(blocked)
+    assert blocked.status == "done"
+    assert blocked.resolution["kind"] == "superseded"
+    for piece in pieces:
+        assert piece.key in blocked.resolution["reason"]
+    [entry] = out["superseded"]
+    assert entry["superseded"] == blocked.key and entry["resolved"] is True
+    assert sorted(entry["pieces"]) == sorted(r.key for r in pieces)
+    # The dependency moved: Report now waits on every piece, and not on the closed item.
+    for piece in pieces:
+        assert db.scalars(select(Link).where(
+            Link.a == report.id, Link.b == piece.id, Link.type == "dependency")).first()
+    assert db.scalars(select(Link).where(
+        (Link.a == blocked.id) | (Link.b == blocked.id))).first() is None
+    # Nothing left to offer: the pieces cover the section now.
+    rerun = prd_svc.decompose(db, prd_svc.get_prd(db, prd_id), touchpoints=_RESPLIT_TPS)
+    assert rerun["proposals"] == []
+
+
+def test_a_refused_section_that_gains_pieces_is_split_and_supersedes_its_item(client, auth):
+    """GRPH-2305. Counting the refused-blocked item as coverage again fails here: the dry
+    run proposes nothing and create files nothing."""
+    db, prd_id, blocked, report = _refused_then_reshaped(client, auth)
+    try:
+        dry = prd_svc.decompose(db, prd_svc.get_prd(db, prd_id), touchpoints=_RESPLIT_TPS)
+        [savings] = dry["proposals"]
+        assert savings["section"] == "Savings measure"
+        assert savings["supersedes"] == [blocked.key]
+        assert {s["heading"] for s in savings["sub_items"]} >= {"REST figures", "MCP read"}
+        assert dry["superseded"] == []
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd_id), create=True,
+                                touchpoints=_RESPLIT_TPS)
+        _assert_resplit(db, prd_id, blocked, report, out)
+    finally:
+        db.close()
+
+
+def test_splits_on_a_reshaped_refused_section_files_the_named_pieces(client, auth):
+    db, prd_id, blocked, report = _refused_then_reshaped(client, auth)
+    try:
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd_id), create=True,
+                                touchpoints=_RESPLIT_TPS,
+                                splits={"Savings measure": ["REST figures", "MCP read"]})
+        _assert_resplit(db, prd_id, blocked, report, out)
+    finally:
+        db.close()
+
+
+def test_a_section_with_other_work_is_not_reoffered_for_a_refused_item(client, auth):
+    """Any standing item that is not a refusal keeps the section covered."""
+    from app.services import items as items_svc
+
+    db, prd_id, blocked, _report = _refused_then_reshaped(client, auth)
+    try:
+        prd = prd_svc.get_prd(db, prd_id)
+        items_svc.create_item(db, title="by hand", description="x", project_id=prd.project_id,
+                              status="backlog", prd_id=prd.id, prd_section="Savings measure")
+        dry = prd_svc.decompose(db, prd, touchpoints=_RESPLIT_TPS)
+        assert dry["proposals"] == []
+        db.refresh(blocked)
+        assert blocked.status == "blocked"
+    finally:
+        db.close()
+
+
+# GRPH-2380. GRPH-P121 writes each section as bold pieces followed by one `Touches:` line
+# for the whole section. The line landed in the last piece's text alone, so Gate rows,
+# Observe mode and Attention rows were filed without `work_summary.py`, and the child
+# building one stopped for an undeclared file.
+_TOUCHES_SECTION = (
+    "# Spec\n\n## Summary v2\n"
+    "**Gate rows.** Counted per rule. Tested in `backend/tests/test_work_summary.py`.\n\n"
+    "**Line rows.** Counted per week. Tested in `backend/tests/test_work_summary.py`.\n\n"
+    "**v2 push.** Sent on the route. Tested in `backend/tests/test_box_push.py`.\n\n"
+    "Touches: `backend/app/services/work_summary.py`, `backend/app/services/box_push.py`, "
+    "`backend/alembic/versions/*`, `backend/tests/test_work_summary.py`, "
+    "`backend/tests/test_box_push.py`.\n\n"
+    "## Acceptance\n"
+    "### Gate rows\n- gate rows count a refusal once\n"
+    "### Line rows\n- line rows count fixes created\n"
+    "### v2 push\n- v2 push sends the v2 rows\n"
+)
+_TOUCHES = [
+    "backend/app/services/work_summary.py", "backend/app/services/box_push.py",
+    "backend/alembic/versions/*", "backend/tests/test_work_summary.py",
+    "backend/tests/test_box_push.py",
+]
+
+
+def test_section_touches_reads_every_path_on_the_line():
+    text = ("Prose naming `x.py`.\n\n**Touches:** `a/b.py`, c/d/, `e/*`; f.md (docs).\n"
+            "```\nTouches: not/this.py\n```\n")
+    assert prd_svc.section_touches(text) == ["a/b.py", "c/d/", "e/*", "f.md"]
+    assert prd_svc.section_touches("No such line.") == []
+
+
+def test_every_split_piece_carries_the_whole_touches_line(client, auth):
+    prd = client.post("/api/prds", json={"title": "Touches", "body": _TOUCHES_SECTION},
+                      headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    wide = {p["section"]: p for p in dry["proposals"]}["Summary v2"]
+    assert [s["heading"] for s in wide["sub_items"]] == ["Gate rows", "Line rows", "v2 push"]
+    for sub in wide["sub_items"]:
+        missing = [t for t in _TOUCHES if t not in sub["touchpoints"]]
+        assert not missing, f"{sub['heading']} dropped {missing}"
+
+    # Filed, every item still carries the line (and may carry more).
+    from app.db import SessionLocal
+    from app.models import Item
+
+    db = SessionLocal()
+    try:
+        prd_row = prd_svc.get_prd(db, prd["id"])
+        prd_row.status = "approved"
+        db.commit()
+        out = prd_svc.decompose(db, prd_row, create=True)
+        made = db.query(Item).filter(Item.id.in_(out["created"])).all()
+        assert len(made) == 3
+        for item in made:
+            missing = [t for t in _TOUCHES if t not in (item.touchpoints or [])]
+            assert not missing, f"{item.title} dropped {missing}"
+    finally:
+        db.close()

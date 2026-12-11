@@ -124,7 +124,7 @@ wheels = [
 
 [[package]]
 name = "graphban-cli"
-version = "0.8.23"
+version = "0.8.37"
 source = { editable = "." }
 
 [package.optional-dependencies]

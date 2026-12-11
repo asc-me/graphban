@@ -359,8 +359,17 @@ def retag_project(db: Session, project_id: str, new_tag: str) -> Project:
 #                       `groupOutposts` does it, unspecified hosts as one bucket.
 #   live_agents         Live — those rows not offline: seen inside the presence TTL on a
 #                       credential that is not revoked (`fleet.list_agents`' rule, in SQL).
-def shell_counts(db: Session, project_id: str | None) -> dict:
-    """The integers the shell draws, without the collections it used to draw them from."""
+def shell_counts(db: Session, project_id: str | None, *,
+                 include: tuple[str, ...] | frozenset[str] = ()) -> dict:
+    """The integers the shell draws, without the collections it used to draw them from.
+
+    `include` names the measures in `ON_REQUEST_FIELDS`: defined here like every other, but
+    priced like a page render rather than a COUNT, so they are computed only for a caller that
+    asks. The plain read stays one statement per figure whatever the project holds (GRPH-431).
+    Home and the sidebar ask for `triage_waiting` (GRPH-2143, GRPH-2352), which is held
+    between changes so the shell's per-route read stays bounded with it included.
+    A field not asked for is absent, never 0 or null — null means a source failed.
+    """
     from app.services import memory as mem_svc
     from app.services import requests as req_svc
 
@@ -371,6 +380,7 @@ def shell_counts(db: Session, project_id: str | None) -> dict:
             "items": 0, "items_in_progress": 0, "requests": 0, "review": 0,
             "triage_new": 0, "lessons_published": 0,
             **{k: 0 for k in BADGE_FIELDS},
+            **{k: 0 for k in MEASURE_FIELDS},
         }
 
     def _count(model, **where) -> int:
@@ -386,16 +396,53 @@ def shell_counts(db: Session, project_id: str | None) -> dict:
     auto = mem_svc.auto_triaged_shards(db, project_id=project_id)
     review = len(candidates) + sum(1 for s in auto if s.scoring_source in ("trusted", "agent"))
 
+    from app.models import MemoryShard
+    from app.services import triage as triage_svc
+
+    in_progress = _count(Item, status="in_progress")
+    badges = badge_counts(db, project_id)
+    on_request: dict = {}
+    if "triage_waiting" in include:
+        # The Triage page's own `all` count. Home and the sidebar's Triage badge ask for it,
+        # and the sidebar reads on every route (GRPH-2352), so the blocker and collision part
+        # — the page's reads, which grow with the item count — is held per project while
+        # nothing it is computed from changes, for at most the polling interval. A hit is two
+        # statements whatever the project holds.
+        on_request["triage_waiting"] = triage_svc.held_waiting_count(db, project_id)
     return {
         "items": _count(Item),
-        "items_in_progress": _count(Item, status="in_progress"),
+        "items_in_progress": in_progress,
         "requests": _count(Request),
         "review": review,
         "triage_new": req_svc.untriaged_count(db, project_id),
         "lessons_published": mem_svc.count_published_lessons(db, project_id),
-        **badge_counts(db, project_id),
+        **badges,
+        # The canonical measures (GRPH-2143). Every surface that shows one of these reads it
+        # here, so two pages cannot disagree about it; a surface showing a scoped variant
+        # names the scope in its label.
+        "agents_online": badges["live_agents"],
+        **on_request,
+        "blocked": _count(Item, status="blocked"),
+        "in_progress": in_progress,
+        # The Memory page's "Needs a decision" queue, row for row (GRPH-2209):
+        # `memory.score_candidates` scores every live candidate that has an embedding, one row
+        # each, and `queue_counts["needs_decision"]` is that length. `review` above also folds
+        # in recent auto-actions (AL-287), a population no Memory queue shows, so a badge
+        # reading it said 230 above a page saying 227.
+        "memory_to_review": sum(1 for s in candidates if s.embedding is not None),
+        # Every shard not rejected — the set Usage's per-project "shards" counts (GRPH-2209).
+        "shards": db.scalar(select(func.count()).select_from(MemoryShard).where(
+            MemoryShard.project_id == project_id, MemoryShard.status != "rejected")) or 0,
     }
 
+
+#: The canonical measures GRPH-2143 defines once for every surface that shows them.
+MEASURE_FIELDS = ("agents_online", "triage_waiting", "blocked", "in_progress",
+                  "memory_to_review", "shards")
+
+#: Measures computed only when a caller names them in `include` (the read's `?include=`):
+#: each costs a page render, not a COUNT, and the shell fetches this read on every route.
+ON_REQUEST_FIELDS = frozenset({"triage_waiting"})
 
 #: The fields GRPH-1132 added for the sidebar badges, in the order the nav draws them.
 BADGE_FIELDS = ("items_open", "requests_untriaged", "code_nodes", "mcp_tools",

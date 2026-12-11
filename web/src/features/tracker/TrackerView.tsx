@@ -34,7 +34,7 @@ import {
 import type { Item, Status } from "@/lib/types";
 
 import { ItemDetailPanel } from "./ItemDetailPanel";
-import { ItemRow } from "./ItemRow";
+import { ItemListHeader, ItemRow } from "./ItemRow";
 import { fixBlockMaps, lineNeeds, type LineInfo } from "./LineBadges";
 import { NewItemDialog } from "./NewItemDialog";
 import { OwnerCloseDialog } from "./OwnerCloseDialog";
@@ -50,13 +50,16 @@ function isHumanWait(item: Item): boolean {
   return (item.tags || []).some((t) => WAIT_TAGS.has(String(t).toLowerCase()));
 }
 
-function hasValidAttestation(item: Item): boolean {
-  return Boolean(item.has_attestation);
+/** The server's word that an independent reviewer signed it off — read, never derived from evidence. */
+function isSignedOff(item: Item): boolean {
+  return Boolean(item.reviewed_by);
 }
 
-/** `done` that would 409 must not be PATCHed; route through owner-close (GRPH-1030). */
+/** `done` that would 409 must not be PATCHed; route through owner-close (GRPH-1030). A CI
+ *  attestation is not a review: with `review.sign_off_before_done` on, only a sign-off lets the
+ *  PATCH through, so an attested-but-unreviewed item goes to owner-close too (GRPH-2312). */
 function canPatchDone(item: Item): boolean {
-  return isHumanWait(item) || hasValidAttestation(item);
+  return isHumanWait(item) || isSignedOff(item);
 }
 
 /** Planner-facing statuses: live work, not backlog/next/done. */
@@ -399,31 +402,34 @@ export function TrackerView() {
               />
             )
           ) : (
-            visible.map((item) => {
-              const globalIndex = ordered.findIndex((i) => i.id === item.id);
-              return (
-                <ItemRow
-                  key={item.id}
-                  item={item}
-                  selected={item.id === selectedId}
-                  onSelect={() => setSelectedId(item.id)}
-                  onStatus={(s) => setStatus(item, s)}
-                  onMoveUp={() => moveItem(item.id, -1)}
-                  onMoveDown={() => moveItem(item.id, 1)}
-                  canMoveUp={globalIndex > 0}
-                  canMoveDown={globalIndex >= 0 && globalIndex < ordered.length - 1}
-                  lineInfo={lineInfoOf(item)}
-                  dragging={dragId === item.id}
-                  dragOver={overId === item.id && dragId !== item.id}
-                  dragHandlers={{
-                    onDragStart: () => setDragId(item.id),
-                    onDragEnter: () => setOverId(item.id),
-                    onDragOver: (e) => e.preventDefault(),
-                    onDragEnd: onDrop,
-                  }}
-                />
-              );
-            })
+            <>
+              <ItemListHeader />
+              {visible.map((item) => {
+                const globalIndex = ordered.findIndex((i) => i.id === item.id);
+                return (
+                  <ItemRow
+                    key={item.id}
+                    item={item}
+                    selected={item.id === selectedId}
+                    onSelect={() => setSelectedId(item.id)}
+                    onStatus={(s) => setStatus(item, s)}
+                    onMoveUp={() => moveItem(item.id, -1)}
+                    onMoveDown={() => moveItem(item.id, 1)}
+                    canMoveUp={globalIndex > 0}
+                    canMoveDown={globalIndex >= 0 && globalIndex < ordered.length - 1}
+                    lineInfo={lineInfoOf(item)}
+                    dragging={dragId === item.id}
+                    dragOver={overId === item.id && dragId !== item.id}
+                    dragHandlers={{
+                      onDragStart: () => setDragId(item.id),
+                      onDragEnter: () => setOverId(item.id),
+                      onDragOver: (e) => e.preventDefault(),
+                      onDragEnd: onDrop,
+                    }}
+                  />
+                );
+              })}
+            </>
           )}
         </div>
       )}

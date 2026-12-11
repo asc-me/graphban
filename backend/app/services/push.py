@@ -144,6 +144,16 @@ def _payload(db: Session, alert: Alert) -> str:
         first = (alert.body or "").strip().splitlines()[0] if (alert.body or "").strip() else ""
         return json.dumps({"title": alert.title, "body": first, "project": alert.project_id,
                            "url": _prd_url(db, alert.project_id, alert.prd_id), "alert": alert.id})
+    # GRPH-2289 / GRPH-2290 / GRPH-2292: a watcher's spend cap, refused start or start/finish
+    # notice names no wait or PRD
+    if alert.kind in ("watcher_cap", "watcher_refused", "watcher_notice"):
+        first = (alert.body or "").strip().splitlines()[0] if (alert.body or "").strip() else ""
+        return json.dumps({"title": alert.title, "body": first, "project": alert.project_id,
+                           "url": "/fleet", "alert": alert.id})
+    if alert.kind == "drain_stuck":  # GRPH-2286: a stuck drain with no PRD names no wait
+        first = (alert.body or "").strip().splitlines()[0] if (alert.body or "").strip() else ""
+        return json.dumps({"title": alert.title, "body": first, "project": alert.project_id,
+                           "url": "/triage", "alert": alert.id})
     wait = db.get(Item, alert.item_id)
     ticket = None
     if wait is not None:

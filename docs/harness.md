@@ -33,6 +33,7 @@ per-attempt and per-period token caps) can be set or removed.
 If the catalog was not served, that is not an empty matrix. A grey cell is unmeasured, not bad.
 "Never measured" ranks below available. A burn-down with no reported spend shows "nothing to
 forecast", and spawns with no spend report mean the real figure is lower than shown.
+Until `gban` reports a harness on this server's computer, the setup Model steps (New project, Quick start) show "No locally installed harness detected" with `gban harness install` then `gban harness serve`; a failed check reads "Couldn't check for a locally installed harness" instead.
 
 ## Related
 

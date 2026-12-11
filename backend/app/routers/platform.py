@@ -43,6 +43,8 @@ router = APIRouter(prefix="/platform", tags=["platform"])
 
 class ContributionIn(BaseModel):
     rows: list[dict] = []
+    #: GRPH-2304: the weekly tier-routing savings rollup, `SAVINGS_CONTRIBUTION_KEYS` only.
+    savings: list[dict] = []
     opted_out: bool = False
     snapshot_version_seen: str = ""
 
@@ -54,7 +56,8 @@ def accept_contributions(body: ContributionIn, db: Session = Depends(get_db),
 
     Authenticated by the deployment-sync credential. The payload is the D11 field set
     and nothing else; a unique model string is stored as `other` until three instances
-    report it.
+    report it. `savings` carries the box's weekly tier-routing savings rollup (GRPH-2304):
+    raw sums per group, exactly the savings field set, replaced whole on each accept.
     """
     if "sync" not in (key.scopes or []):
         raise HTTPException(403, "a sync credential is required")
@@ -62,7 +65,7 @@ def accept_contributions(body: ContributionIn, db: Session = Depends(get_db),
         out = harness_svc.accept_contributions(
             db, instance_id=key.id, rows=list(body.rows or []),
             snapshot_version_seen=body.snapshot_version_seen,
-            opted_out=body.opted_out)
+            opted_out=body.opted_out, savings_rows=list(body.savings or []))
     except harness_svc.AttemptRefused as e:
         raise HTTPException(e.status, str(e))
     db.commit()
@@ -71,7 +74,8 @@ def accept_contributions(body: ContributionIn, db: Session = Depends(get_db),
 
 @router.get("/snapshot")
 def platform_snapshot(db: Session = Depends(get_db), key=Depends(get_agent_key)):
-    """The published capability prior. `n` as a band, no identifier (D12)."""
+    """The published capability prior. `n` as a band, no identifier (D12). `savings` is the
+    cross-install tier-routing savings figure, served only when D13's floors hold (GRPH-2304)."""
     if "sync" not in (key.scopes or []) and "read" not in (key.scopes or []):
         raise HTTPException(403, "a sync or read credential is required")
     return harness_svc.served_snapshot(db)
@@ -215,6 +219,26 @@ def list_credentials(project_id: str = "core", db: Session = Depends(get_db),
         db, platform_svc.scope_for(db, project_id))}
 
 
+@router.get("/credentials/scope-default")
+def scope_default(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """The caller's own scope default chat credential, for a picker that runs before a
+    project exists (GRPH-2119): `{"default": {id, kind, label, model, state} | null}`.
+
+    The scope is never named by the caller (see `list_credentials`). Self-hosted it is the
+    deployment; hosted it is the one org the caller belongs to — the org a new project of
+    theirs lands in. A caller in no org, or in several (who must name one at create time),
+    gets null: there is no single default to show.
+    """
+    if not settings.hosted_mode:
+        scope = ""
+    else:
+        orgs = authz.org_ids_for_user(db, user.id)
+        if len(orgs) != 1:
+            return {"default": None}
+        scope = orgs[0]
+    return {"default": platform_svc.scope_default_credential(db, scope)}
+
+
 class CredentialIn(BaseModel):
     kind: str
     label: str = ""
@@ -283,7 +307,7 @@ def create_credential(body: CredentialIn, project_id: str = "core",
     try:
         cred = platform_svc.create_credential(
             db, scope, kind=body.kind, label=body.label, base_url=body.base_url,
-            api_key=body.api_key, model=body.model)
+            api_key=body.api_key, model=body.model, user=user)
     except ValueError as e:
         # 422, not 500: the provider answered and said no. GRPH-485's rule, unchanged.
         raise HTTPException(422, str(e)) from None
@@ -447,7 +471,41 @@ def get_decider_roles(project_id: str = "core", db: Session = Depends(get_db),
     """Each decider job's pointers (project / org / platform) and what it resolves to."""
     authz.require_readable(db, user.id, project_id)
     return {"project_id": project_id,
-            "roles": platform_svc.decider_roles_view(db, project_id)}
+            "roles": platform_svc.decider_roles_view(db, project_id),
+            "scorers": {"delegation.tier": platform_svc.tier_scorers_view(db)},
+            "tier_cheap_models": platform_svc.tier_cheap_models(db, project_id)}
+
+
+class TierScorerUseIn(BaseModel):
+    name: str
+
+
+@router.put("/credentials/decider-roles/tier-scorer")
+def use_tier_scorer(body: TierScorerUseIn, project_id: str = "core",
+                    db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Point the project's delegation.tier role at a stored scorer whose gate passed (GRPH-2306):
+    the tier_scorer credential is created if missing, and the pointer's numbers come from the
+    scorer's stored `s0`."""
+    _scope(db, user, project_id)
+    try:
+        project = platform_svc.use_tier_scorer(db, project_id, body.name)
+    except LookupError:
+        raise HTTPException(404, "no such scorer or project") from None
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+    return {"project_id": project_id, "decider_roles": project.decider_roles or {}}
+
+
+@router.delete("/credentials/decider-roles/tier-scorer")
+def clear_tier_scorer(project_id: str = "core", db: Session = Depends(get_db),
+                      user: User = Depends(get_current_user)):
+    """Turn the project's delegation.tier pointer off (GRPH-2306)."""
+    _scope(db, user, project_id)
+    try:
+        project = platform_svc.clear_tier_scorer(db, project_id)
+    except LookupError:
+        raise HTTPException(404, "no such project") from None
+    return {"project_id": project_id, "decider_roles": project.decider_roles or {}}
 
 
 @router.put("/credentials/decider-roles")
@@ -691,8 +749,10 @@ def _with_destination(db: Session, user: User, payload: dict) -> dict:
     editable false while the box is linked, even when this passes true."""
     from app.services import code_sync
 
-    payload["destination"] = sync_storage_svc.destination_fact(
-        db, editable=code_sync.is_box_admin(db, user))
+    box_admin = code_sync.is_box_admin(db, user)
+    payload["destination"] = sync_storage_svc.destination_fact(db, editable=box_admin)
+    # The publication panel's four facts (GRPH-1765), beside the folder facts above.
+    payload["publication"] = sync_storage_svc.publication_fact(db, box_admin=box_admin)
     return payload
 
 

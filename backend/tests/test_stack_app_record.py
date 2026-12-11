@@ -323,7 +323,7 @@ def test_no_key_is_401(client):
 
 
 def test_a_non_member_key_cannot_write_403(client, auth):
-    reg = client.post("/api/auth/register", json={
+    reg = client.post("/api/auth/register", json={"accept_license": True,
         "name": "Sam Rivers", "email": "sam-topology@example.com", "handle": "samtopo",
         "password": "pw123456",
     })
@@ -488,7 +488,24 @@ def test_alembic_stays_single_head_with_0140_in_the_chain():
     # on 0146 (GRPH-1137, decision waits) on 0145 (GRPH-1134, item done_at)
     # on 0144 (GRPH-1133, per-user UI preferences) on 0143
     # (GRPH-1127, scan finding grain); linear through 0140.
-    assert script.get_heads() == ["0241"]
+    assert script.get_heads() == ["0264"]
+    assert script.get_revision("0264").down_revision == "0263"  # GRPH-2394, drains
+    assert script.get_revision("0263").down_revision == "0262"  # GRPH-2377, decompose_jobs
+    assert script.get_revision("0262").down_revision == "0261"  # GRPH-2368, custom rule risk mark
+    assert script.get_revision("0261").down_revision == "0260"  # GRPH-2369, bounce kind
+    assert script.get_revision("0260").down_revision == "0259"  # GRPH-2342, project established_at
+    assert script.get_revision("0259").down_revision == "0258"  # GRPH-2304, savings contribution
+    assert script.get_revision("0257").down_revision == "0256"  # GRPH-2291, PRD watcher merge choice
+    assert script.get_revision("0256").down_revision == "0255"  # GRPH-2287, PRD watcher opt-in
+    assert script.get_revision("0255").down_revision == "0254"  # GRPH-2279, harness model inventory
+    assert script.get_revision("0254").down_revision == "0253"  # GRPH-1764, publish rule pull
+    assert script.get_revision("0253").down_revision == "0252"  # GRPH-1765, publish last result
+    assert script.get_revision("0252").down_revision == "0251"  # GRPH-2256, suite task quick
+    assert script.get_revision("0250").down_revision == "0249"  # GRPH-2214, runs
+    assert script.get_revision("0249").down_revision == "0248"  # GRPH-2184, grill round
+    assert script.get_revision("0248").down_revision == "0247"  # GRPH-2171, app topology coverage
+    assert script.get_revision("0246").down_revision == "0245"  # GRPH-2107, license acceptance
+    assert script.get_revision("0243").down_revision == "0242"  # GRPH-2084, machine bridge token
     assert script.get_revision("0241").down_revision == "0240"  # GRPH-2016, tier basis
     assert script.get_revision("0240").down_revision == "0239"  # GRPH-2022, decider answers
     assert script.get_revision("0237").down_revision == "0236"  # GRPH-1990, PRD link suggestions
@@ -619,3 +636,80 @@ def test_record_boxes_are_the_app_plane_even_on_the_external_host(client, auth, 
     planes = {n["id"]: n["plane"] for n in _get(client, auth)["nodes"]}
     assert planes["app:backend"] == planes["infra:db"] == planes["ext:stripe"] == "app"
     assert planes["api"] == planes["db"] == "graphban"
+
+
+# ---- coverage (GRPH-2171) ----------------------------------------------------------------------
+
+_COVERAGE = {
+    "files_read": ["compose.yml", "web/package.json"],
+    "produced_nothing": ["web/package.json"],
+    "unread": [{"path": "infra/main.tf", "reason": "Terraform: not parsed"}],
+    "commented_template_keys_skipped": 2,
+    "sources_scanned": 40,
+    "raw_http_calls_mapped": 1,
+}
+
+
+def test_a_post_with_coverage_stores_it_and_get_returns_it(client, auth, monkeypatch):
+    _head(monkeypatch, SHA)
+    key = _key(client, auth)
+    r = _post(client, key, _body(coverage=_COVERAGE))
+    assert r.status_code == 200, r.text
+    assert r.json()["coverage"] == _COVERAGE
+    assert _get(client, auth)["app"]["coverage"] == _COVERAGE
+    # A later post with no coverage is "not reported", never the old coverage or "complete".
+    r = _post(client, key, _body(mapped_sha=SHA2))
+    assert r.status_code == 200, r.text
+    assert r.json()["coverage"] is None
+    assert _get(client, auth)["app"]["coverage"] is None
+
+
+@pytest.mark.parametrize("coverage, path", [
+    ("all of it", "coverage"),
+    ({**_COVERAGE, "extra": 1}, "coverage.extra"),
+    ({**_COVERAGE, "files_read": "compose.yml"}, "coverage.files_read"),
+    ({**_COVERAGE, "unread": [{"path": "x.tf"}, "y.tf"]}, "coverage.unread[1]"),
+    ({**_COVERAGE, "unread": [{"path": "a.tf", "reason": "r", "why": "?"}]},
+     "coverage.unread[0].why"),
+    ({**_COVERAGE, "sources_scanned": -1}, "coverage.sources_scanned"),
+    ({**_COVERAGE, "sources_scanned": True}, "coverage.sources_scanned"),
+    ({**_COVERAGE, "unread": [{"path": "https://x.example/a", "reason": "r"}]},
+     "coverage.unread[0].path"),
+])
+def test_a_malformed_coverage_is_422_and_writes_nothing(client, auth, monkeypatch, coverage, path):
+    _head(monkeypatch, SHA)
+    key = _key(client, auth)
+    assert _post(client, key, _body(coverage=_COVERAGE)).status_code == 200
+    r = _post(client, key, _body(mapped_sha=SHA2, coverage=coverage))
+    assert r.status_code == 422, r.text
+    assert path in [e["path"] for e in r.json()["detail"]]
+    app = _get(client, auth)["app"]
+    assert app["mapped_sha"] == SHA
+    assert app["coverage"] == _COVERAGE
+
+
+def test_the_coverage_migration_adds_and_drops_the_column():
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import create_engine, inspect, text
+
+    path = _BACKEND / "alembic" / "versions" / "0248_app_topology_coverage.py"
+    spec = importlib.util.spec_from_file_location("m0248", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE app_topologies (project_id VARCHAR PRIMARY KEY)"))
+
+    def run(fn):
+        with engine.begin() as conn:
+            with Operations.context(MigrationContext.configure(conn)):
+                fn()
+
+    def columns():
+        return {c["name"] for c in inspect(engine).get_columns("app_topologies")}
+
+    run(mod.upgrade)
+    assert "coverage" in columns()
+    run(mod.downgrade)
+    assert "coverage" not in columns()

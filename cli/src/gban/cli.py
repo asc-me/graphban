@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from gban import codemap, codemap_service, config, doctor as doctor_mod, machine as machine_mod, playbooks, rules as rules_mod, scan as scan_mod, setup as setup_mod, stackmap, swamp as swamp_mod
+from gban import clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, harness as harness_mod, machine as machine_mod, playbooks, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
 from gban.client import (EXIT_NO_SESSION, EXIT_NO_SUPERVISOR, EXIT_REFUSED, EXIT_UNREACHABLE,
                        Client, NoSession,
                        Refused, Unreachable, authenticated, login, pair_poll,
@@ -84,6 +84,9 @@ def _parser() -> argparse.ArgumentParser:
              "lookup")
     setup_cmd.add_argument("--no-install", action="store_true",
                            help="do not install the supervisor")
+    setup_cmd.add_argument("--no-permissions", action="store_true",
+                           help="do not grant Claude Code `gban fleet` in "
+                                ".claude/settings.local.json")
     setup_cmd.add_argument("--no-report", action="store_true",
                            help="do not send the result to the server (Settings → Machines)")
 
@@ -160,6 +163,59 @@ def _parser() -> argparse.ArgumentParser:
             sp.add_argument("--nightly-at", default=None, metavar="HH:MM",
                             help="local time of the full reconcile (default 03:00)")
 
+    srv = sub.add_parser(
+        "server", help="install and manage a Graphban server on this computer",
+        description=("`install` checks Docker, git and GitHub, clones the release tag and "
+                     "verifies it against the tag's commit, deploys it with that clone's "
+                     "`deploy.sh --local` into a compose directory like ubuntu-srv's, generates "
+                     "the deployment secrets (never printed), publishes the ports on 127.0.0.1, "
+                     "installs the compose update helper, opens the web app for your first "
+                     "account, then runs `gban setup` and the harness bridge step. Running it "
+                     "again repairs or reports; it never upgrades, resets data or rewrites the "
+                     "env file."))
+    srv_do = srv.add_subparsers(dest="server_act", required=True)
+    srv_install = srv_do.add_parser("install", help="install, start and sign in a local server")
+    srv_install.add_argument("--version", default="", dest="release",
+                             help="a published release (default: the latest)")
+    srv_install.add_argument("--lan", action="store_true",
+                             help="listen on all interfaces, reachable from your local network "
+                                  "(default: this computer only)")
+    srv_install.add_argument("--web-port", type=int, default=server_mod.DEFAULT_WEB_PORT)
+    srv_install.add_argument("--api-port", type=int, default=server_mod.DEFAULT_API_PORT)
+    srv_install.add_argument("--https-port", type=int, default=server_mod.DEFAULT_HTTPS_PORT,
+                             help="the web container's HTTPS port (WEB_HTTPS_PORT)")
+    srv_do.add_parser("status", help="containers, health, version, directories, bind address "
+                                     "and ports (from the env file), update helper, bridge")
+    srv_do.add_parser("stop", help="stop the stack (data and env file untouched)")
+    srv_do.add_parser("start", help="start the stack; re-checks the env file's ports first")
+    srv_un = srv_do.add_parser(
+        "uninstall", help="remove the stack, the update helper and the bridge service; keeps "
+                          "the data volume and the env file unless --delete-data")
+    srv_un.add_argument("--delete-data", action="store_true",
+                        help="also delete the database volume, the env file and the install "
+                             "directory (asks first)")
+    srv_un.add_argument("--yes", action="store_true",
+                        help="answer yes to the --delete-data question (for scripts)")
+
+    hcmd = sub.add_parser(
+        "harness", help="the host-side bridge that lets the server use a local harness",
+        description=("`serve` runs the bridge; `install` makes it a user-level service "
+                     "(launchd / systemd) that restarts it when it cannot bind. It binds "
+                     "loopback, plus the Docker bridge address on Linux — never 0.0.0.0, a "
+                     "LAN or a Wi-Fi interface — and every request needs the bridge token."))
+    hdo = hcmd.add_subparsers(dest="harness_act", required=True)
+    for name, text in (("serve", "run the bridge in the foreground (what the service runs)"),
+                       ("install", "mint the token, write and load the service"),
+                       ("uninstall", "stop and remove the service (the token stays)"),
+                       ("status", "is the service installed, and is the bridge answering")):
+        hp = hdo.add_parser(name, help=text)
+        if name in ("serve", "install"):
+            hp.add_argument("--port", type=int, default=None,
+                            help=f"port (default: the stored one, else {harness_mod.DEFAULT_PORT})")
+            hp.add_argument("--host", action="append", default=None, metavar="ADDR",
+                            help="address to bind, repeatable; loopback or the Docker gateway "
+                                 "only (default: loopback, plus the Docker gateway on Linux)")
+
     scan_cmd = sub.add_parser(
         "scan", help="run the installed code-health scanners at a sha and record them",
         description=("Runs pip-audit, bandit, pnpm audit, vulture, knip and radon in a temporary "
@@ -173,6 +229,22 @@ def _parser() -> argparse.ArgumentParser:
                           help="print the plan (component, scanner, installed?) and record nothing")
     scan_cmd.add_argument("--timeout", type=int, default=scan_mod.DEFAULT_TIMEOUT,
                           help="seconds per scanner (default 600)")
+
+    clean_cmd = sub.add_parser(
+        "clean", help="prune local branches and worktrees whose work is already on the remote",
+        description=("A dry run by default: lists each branch and worktree that is safe to "
+                     "remove, with the reason, every kept one with its reason, and the totals. "
+                     "--apply first writes a backup of every branch it will delete (name and "
+                     "commit), then removes them. Local-only branches are listed, never deleted; "
+                     "remote branches are never touched."))
+    clean_cmd.add_argument("--apply", action="store_true",
+                           help="remove the candidates (after writing the backup)")
+    clean_cmd.add_argument("--repo", default=None,
+                           help="repository to clean (default: the git checkout of the current directory)")
+    clean_cmd.add_argument("--base", default=None,
+                           help="remote base branch (default: origin/HEAD, else origin/main)")
+    clean_cmd.add_argument("--backup-dir", default=None,
+                           help="where --apply writes the backup (default: <git dir>/gban-clean)")
 
     fleet = sub.add_parser(
         "fleet", help="hand off to gbfleet (the supervisor)",
@@ -479,7 +551,13 @@ def cmd_setup(args) -> int:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     lines, code, made = setup_mod.run(client, url, project, Path.cwd(), scope=args.scope,
-                                      install=not args.no_install)
+                                      install=not args.no_install,
+                                      permissions=not args.no_permissions)
+    # The bridge before the report, so the report carries its token (GRPH-2125).
+    bridge = setup_mod.harness_step(url, install=not args.no_install)
+    lines += bridge
+    if any(l["status"] == doctor_mod.FAIL for l in bridge):
+        code = 1
     if not args.no_report:
         lines += machine_mod.send(url, project, lines)
     human = [doctor_mod.render(lines)]
@@ -510,11 +588,16 @@ def _setup_auto(args, url: str, client) -> int:
         print(f"{PROG}: matched no repository here. `{PROG} setup --project <id>` from inside "
               f"one names it directly.", file=sys.stderr)
         return EXIT_REFUSED
-    lines, worst, done = list(notes), 0, {}
+    # Once per machine, not per project, and before the reports so they carry its token.
+    bridge = setup_mod.harness_step(url, install=not args.no_install)
+    lines, worst, done = list(notes) + bridge, 0, {}
+    if any(l["status"] == doctor_mod.FAIL for l in bridge):
+        worst = 1
     for pid, repo in sorted(found.items()):
         lines.append(doctor_mod._line("match", doctor_mod.PASS, pid, str(repo)))
         got, code, made = setup_mod.run(client, url, pid, repo, scope=args.scope,
-                                        install=not args.no_install)
+                                        install=not args.no_install,
+                                        permissions=not args.no_permissions)
         lines += [{**l, "name": f"{pid}: {l['name']}"} for l in got]
         if not args.no_report:
             lines += [{**l, "name": f"{pid}: {l['name']}"} for l in machine_mod.send(url, pid, got)]
@@ -655,34 +738,29 @@ def _code_map_since(args, start: Path, url: str, key: str, project: str) -> int:
     try:
         ref, target = codemap.default_target(start)
         call = codemap.mcp_caller(Client(url, api_key=key), project)
-        current = call("get_code_map", {"limit": 0})
-        existing = {n["path"]: n for n in current.get("nodes", [])}
-        pinned, why = codemap.pinned_revision(current)
-        if pinned == target:
+        # Reads the pin, not the map, and posts only what changed (GRPH-2177).
+        result = codemap.refresh_since(start, call, target, dry_run=args.dry_run)
+        if result["status"] == "current":
             print(f"{PROG}: current at {target}")
             return 0
-        reason = codemap.fallback_reason(start, pinned, why, target)
-        if reason:
-            print(f"{PROG}: {reason}; falling back to a full scan of {ref} {target}")
-            built = codemap.build(start, target)
-            planned = codemap.plan(built, existing)
+        planned = result["planned"]
+        if result["status"] == "full":
+            built = result["built"]
+            print(f"{PROG}: {result['reason']}; fell back to a full scan of {ref} {target}")
             print(f"{PROG}: target {target}: {built['tracked']} tracked, {len(planned['nodes'])} to describe, "
                   f"{len(planned['gone'])} gone, {len(planned['edges'])} edges")
-            if args.dry_run:
-                print(f"{PROG}: dry run, nothing written")
-                return 0
-            done = codemap.apply(call, built, planned)
         else:
-            planned = codemap.plan_since(start, pinned, target, existing)
             c = planned["counts"]
-            print(f"{PROG}: target {target} (since {pinned[:12]}): {c['added']} added, "
+            moved = (f"{planned['restamped']} re-stamped" if not planned.get("advance_from")
+                     else "the rest advanced in one call")
+            print(f"{PROG}: target {target} (since {result['pinned'][:12]}): {c['added']} added, "
                   f"{c['modified']} modified, {c['renamed']} renamed, {c['deleted']} deleted, "
-                  f"{planned['skipped']} skipped (binary), {planned['restamped']} re-stamped, "
-                  f"{len(planned['gone'])} gone, {len(planned['edges'])} edges")
-            if args.dry_run:
-                print(f"{PROG}: dry run, nothing written")
-                return 0
-            done = codemap.apply(call, {"revision": target}, planned)
+                  f"{planned['skipped']} skipped (binary), {len(planned['too_large'])} too large, "
+                  f"{moved}, {len(planned['gone'])} gone, {len(planned['edges'])} edges")
+        if args.dry_run:
+            print(f"{PROG}: dry run, nothing written")
+            return 0
+        done = result["done"]
     except codemap.MapError as exc:
         print(f"{PROG}: code map --since failed: {exc}", file=sys.stderr)
         return EXIT_REFUSED
@@ -709,9 +787,15 @@ def cmd_scan(args) -> int:
         return EXIT_REFUSED
     try:
         call = codemap.mcp_caller(Client(url, api_key=key), project)
-        counts = scan_mod.run_scan(start, args.sha, call, dry_run=args.dry_run, timeout=args.timeout)
+        counts = scan_mod.run_scan(start, args.sha, call, dry_run=args.dry_run, timeout=args.timeout,
+                                   project_named=bool(args.project))
     except codemap.MapError as exc:
         print(f"{PROG}: scan failed: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    if "empty_reason" in counts:
+        print(f"{PROG}: scan planned nothing at {counts['sha']}: "
+              f"{scan_mod.empty_reason_words(counts['empty_reason'])}",
+              file=sys.stderr)
         return EXIT_REFUSED
     if counts.get("dry_run"):
         print(f"{PROG}: dry run, nothing recorded at {counts['sha']}")
@@ -781,12 +865,19 @@ def cmd_stack(args) -> int:
             else:
                 print(f"     {reason}", file=sys.stderr)
         return EXIT_REFUSED
-    sys.stdout.write(text)
     receipt = receipt if isinstance(receipt, dict) else {}
+    if receipt.get("coverage_posted") is False:
+        # Stdout is what the server took, and an older server took it without coverage.
+        text = stackmap.canonical({k: v for k, v in record.items() if k != "coverage"})
+    sys.stdout.write(text)
     sha = str(receipt.get("mapped_sha") or record.get("mapped_sha") or "")[:7]
     said = [f"{k} {receipt[k]}" for k in ("mapped_at", "posted_by") if receipt.get(k)]
     print(f"{PROG}: posted {receipt.get('project_id') or project} app map at {sha} to {url}"
           + (f" ({', '.join(said)})" if said else ""), file=sys.stderr)
+    if receipt.get("coverage_posted") is False:
+        print(f"{PROG}: this server does not store coverage yet; the coverage above was "
+              f"not posted, so the Stack view cannot tell this map is partial",
+              file=sys.stderr)
     return 0
 
 
@@ -844,8 +935,14 @@ def cmd_fleet(args) -> int:
         if rest is None:
             return EXIT_REFUSED
     argv = [binary, *rest]
+    takes = _takes_server_flags(rest)
+    reload_form = takes == "after--" and "--" not in argv
+    if reload_form:
+        # No until args: this is the reload form (`service install --name X`). Adding `--`
+        # and the server flags would make it a fresh install that refuses for `--repo`.
+        takes = ""
     url = config.resolve(args.server, config.URL_ENV, "url")
-    if url and "--server" not in argv:
+    if takes and url and "--server" not in argv:
         argv += ["--server", url]
     named = _named_project(args, rest)
     project = named or config.resolve(args.project, config.PROJECT_ENV, "project")
@@ -858,7 +955,7 @@ def cmd_fleet(args) -> int:
             print(f"{PROG}: using project {here!r} (this directory), not {project!r} "
                   f"(the login default). Pass --project to choose.", file=sys.stderr)
             project = here
-    if project and "--project" not in argv:
+    if takes and project and "--project" not in argv:
         argv += ["--project", project]
     # Its exit code, unchanged. `gban` adds nothing and explains nothing: the supervisor's
     # message is the one its own tests pin.
@@ -867,8 +964,33 @@ def cmd_fleet(args) -> int:
     # to, so the doctor certified a local half this command could not reproduce. The key
     # is resolved the same way too: env, then the setup-minted agent key, never the login
     # session — a doctor PASS that does not predict `gban fleet` is the original lie.
-    return subprocess.run(argv, env=doctor_mod.child_environment(
-        doctor_mod.resolve_supervisor_key(project))).returncode
+    key = doctor_mod.resolve_supervisor_key(project)
+    source, fingerprint = doctor_mod.supervisor_key_source(project, key)
+    if source:
+        print(f"{PROG}: key from {source} (fingerprint {fingerprint})", file=sys.stderr)
+    return subprocess.run(argv, env=doctor_mod.child_environment(key)).returncode
+
+
+# The gbfleet commands that take `--server` and `--project` (GRPH-2038). argparse refuses a
+# flag a command does not declare, so appending them to `service status` or `ps` broke the
+# command outright. A command missing here that needs them says so itself (`required`), and
+# the caller can pass them by hand; a flag it never takes cannot be passed at all.
+_SERVER_FLAG_COMMANDS = frozenset({
+    ("up",), ("doctor",), ("surface",), ("mcp",), ("until",),
+    ("drain", "create"), ("bench", "compare"), ("bench", "adopt"), ("bench", "run"),
+    ("harness", "grid"), ("prd-coverage",), ("fleet-status",), ("decompose",),
+})
+
+
+def _takes_server_flags(rest: list[str]) -> str:
+    """"yes" when the gbfleet command in `rest` takes the flags, "after--" when they belong
+    to the `until` args after its `--` (`service install`), "" when it takes neither."""
+    words = [a for a in rest[:2] if not a.startswith("-")]
+    if tuple(words[:2]) == ("service", "install"):
+        return "after--"
+    if tuple(words[:1]) in _SERVER_FLAG_COMMANDS or tuple(words[:2]) in _SERVER_FLAG_COMMANDS:
+        return "yes"
+    return ""
 
 
 def _named_project(args, rest: list[str]) -> str:
@@ -1035,6 +1157,119 @@ def cmd_rules(args) -> int:
     return EXIT_REFUSED if rules_mod.failed(run) else 0
 
 
+def cmd_harness(args) -> int:
+    """`harness serve|install|uninstall|status` (GRPH-P106 Bridge). Needs no session: the
+    bridge's credential is its own token."""
+    h = harness_mod
+    try:
+        if args.harness_act == "serve":
+            return h.serve(port=args.port, hosts=args.host)
+        if args.harness_act == "install":
+            unit, warnings = h.install(port=args.port, hosts=args.host)
+            for warning in warnings:
+                print(f"{PROG}: warning: {warning}", file=sys.stderr)
+            print(f"{PROG}: installed {unit}; bridge on port {h.stored_port()}, token in "
+                  f"{h.state_path()}")
+            return 0
+        if args.harness_act == "uninstall":
+            removed = h.uninstall()
+            print(f"{PROG}: removed {', '.join(removed) if removed else 'nothing (not installed)'}")
+            return 0
+        print(f"{PROG}: service {'installed' if h.installed() else 'not installed'}")
+        for line in doctor_mod.bridge_lines():
+            print(f"{line['status']}  {line['name']}: {line['detail']}")
+        return 0
+    except h.Refused as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+
+
+def _confirm_delete(args) -> bool:
+    if args.yes:
+        return True
+    if not sys.stdin.isatty():
+        print(f"{PROG}: --delete-data deletes the database; pass --yes to confirm without a "
+              "terminal", file=sys.stderr)
+        return False
+    print(f"{PROG}: --delete-data deletes the database volume {server_mod.VOLUME}, the env file "
+          f"(its password) and {server_mod.root()}. This cannot be undone.", file=sys.stderr)
+    try:
+        answer = input("     type `delete` to confirm: ")
+    except EOFError:
+        return False
+    return answer.strip() == "delete"
+
+
+def cmd_server_lifecycle(args) -> int:
+    """`server status / stop / start / uninstall` (GRPH-2126)."""
+    say = (lambda text: print(f"{PROG}: {text}", file=sys.stderr))
+    act = args.server_act
+    try:
+        if act == "status":
+            st = server_mod.status()
+            _out(st, server_mod.render_status(st), args.as_json)
+            return 0 if st["healthy"] else 1
+        if act == "stop":
+            server_mod.stop()
+            _out({"stopped": True}, f"{PROG}: stopped (data and env file untouched)", args.as_json)
+            return 0
+        if act == "start":
+            got = server_mod.start(say=say)
+            _out({"started": True, **got}, f"{PROG}: running at {got['url']} "
+                 f"(web {got['web']}, HTTPS {got['https']}, API {got['api']})", args.as_json)
+            return 0
+        got = server_mod.uninstall(delete_data=args.delete_data,
+                                   confirm=lambda: _confirm_delete(args))
+    except server_mod.Stop as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return exc.code
+    human = f"{PROG}: removed the stack" + "".join(f"\n     removed {r}" for r in got["removed"])
+    if got["data_kept"]:
+        human += (f"\n     kept the data volume {got['volume']} and the env file {got['env_file']}"
+                  " — `gban server install` reuses them; `gban server uninstall --delete-data` "
+                  "for a fresh start")
+    else:
+        human += "\n     deleted the data volume and the env file"
+    _out(got, human, args.as_json)
+    return 0
+
+
+def cmd_server(args) -> int:
+    """`server install` (GRPH-P110). Installs only on this computer; never a remote host."""
+    if args.server_act != "install":
+        return cmd_server_lifecycle(args)
+    opts = server_mod.Options(version=args.release, lan=args.lan, web_port=args.web_port,
+                              api_port=args.api_port, https_port=args.https_port)
+    say = (lambda text: print(f"{PROG}: {text}", file=sys.stderr))
+    try:
+        res = server_mod.install(opts, say=say)
+    except server_mod.Stop as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return exc.code
+    _out({"ok": res.code == 0, "version": res.version, "url": res.web_url, "root": res.root,
+          "bind": res.bind, "lan": opts.lan, "web_port": res.web_port,
+          "api_port": res.api_port, "https_port": res.https_port, "helper": res.helper, "lines": res.lines},
+         server_mod.summary(res, opts), args.as_json)
+    return res.code
+
+
+def cmd_clean(args) -> int:
+    """Prune merged local branches and finished worktrees (PRD GRPH-P120)."""
+    start = Path(args.repo).expanduser() if args.repo else Path.cwd()
+    try:
+        roots = clean_mod.configured_roots(config.settings())
+        data = clean_mod.run(start, apply=args.apply, base_ref=args.base, extra_roots=roots,
+                             backup_dir=Path(args.backup_dir).expanduser() if args.backup_dir else None)
+    except (clean_mod.CleanError, clean_worktrees.InvalidScratchpadRoot) as exc:
+        print(f"{PROG} clean: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    if args.as_json:
+        print(json.dumps(data, indent=2))
+    else:
+        print("\n".join(clean_mod.render(data)))
+    return 0
+
+
 def cmd_update(args) -> int:
     return 0  # the poll itself runs in main(), forced for this verb
 
@@ -1042,12 +1277,22 @@ def cmd_update(args) -> int:
 COMMANDS = {"update": cmd_update, "login": cmd_login, "logout": cmd_logout, "whoami": cmd_whoami,
             "doctor": cmd_doctor, "setup": cmd_setup, "fleet": cmd_fleet, "seats": cmd_seats,
             "agents": cmd_agents, "keys": cmd_keys, "swamp": cmd_swamp, "stack": cmd_stack, "code": cmd_code, "scan": cmd_scan,
-            "rules": cmd_rules}
+            "clean": cmd_clean, "rules": cmd_rules, "harness": cmd_harness, "server": cmd_server}
 
 
 def _poll(args) -> None:
     """The hourly poll every command rides. Never fails the command itself."""
-    if args.command == "logout":
+    if args.command in ("logout", "harness", "server"):
+        # `harness serve` runs under a service: it must not rewrite agent files on a start.
+        return
+    if args.command == "clean" and not args.apply:
+        return  # a dry run changes nothing, agent files included
+    if getattr(args, "dry_run", False):
+        # A dry run writes nothing (GRPH-2164): not the record, and not the agent files either.
+        return
+    if (args.command == "code" and getattr(args, "map_sub", None) == "service"
+            and getattr(args, "svc_act", None) == "run"):
+        # What the scheduled unit executes: an hourly service must not churn the checkout.
         return
     url = config.resolve(args.server, config.URL_ENV, "url")
     if not url:

@@ -10,7 +10,22 @@ what HEAD tracks and posts every non-binary file as a node, stamped `revision=HE
 - A node's `summary` is sent ONLY for a file the graph does not have, or has with an empty
   summary. A hand-written summary is never resent, and `describe_code` keeps an omitted
   `summary`/`name`, so a rerun leaves it byte for byte.
-- Edges: Python absolute imports mapped through the package roots, and relative TS/TSX imports.
+- Edges: Python absolute imports mapped through the package roots and relative imports through
+  the importing file's package; TS/JS relative imports, tsconfig/jsconfig `baseUrl` + `paths`
+  aliases (`extends` followed one level) and package.json `imports` `#` aliases (GRPH-2172).
+- Rust: `mod x;` declarations and `use crate/self/super::` paths resolve to files of the crate
+  (nearest Cargo.toml's src/); any other `use` is external (GRPH-2203).
+- An import that is neither a bare external package nor resolved is counted per file in
+  `unresolved` ({path: count}), so a consumer can see where the map is partial.
+- A file over MAX_BYTES (1 MB, the stack map's cap) is never read: it is recorded as a node
+  marked `too_large` (summary, unless one is hand-written) with `git-blob:<sha>` as its hash,
+  and none of its imports are parsed (GRPH-2177).
+- Go: imports under the module path in the nearest go.mod edge to every non-test .go file of the
+  package directory; other imports are external and never counted.
+- `--since` reads the pin, not the map: `POST /api/agent/code/map/pin` returns the pinned
+  revision and the nodes at the paths the diff touches; it posts the changed files, then moves
+  every unchanged node with one `describe_code(advance_from=<pin>)` (GRPH-2177). A server
+  without either falls back to `get_code_map limit:0` and a re-stamp of every node.
 - Batches never carry `prune`: it would mark every node outside the batch stale. Paths in the
   graph but gone at HEAD are retired in one final `describe_code` call with `stale: [...]`.
 """
@@ -25,6 +40,9 @@ import subprocess
 from pathlib import Path
 
 BATCH = 80
+MAX_BYTES = 1_000_000  # matches stackmap._MAX_BYTES
+PIN_TOOL = "code_map_pin"  # routed by `mcp_caller` to POST /api/agent/code/map/pin
+PIN_PATHS_MAX = 2000  # the server's cap on `paths` (code_graph.PIN_PATHS_MAX)
 SKIP_PREFIXES = ("dist-release/",)
 LOCKFILES = {
     "uv.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
@@ -38,10 +56,41 @@ BINARY_SUFFIXES = {
 _LANG = {".py": "python", ".ts": "ts", ".tsx": "ts", ".js": "js", ".jsx": "js",
          ".md": "markdown", ".json": "json", ".toml": "toml", ".yml": "yaml",
          ".yaml": "yaml", ".sh": "shell", ".css": "css", ".html": "html", ".sql": "sql"}
+_LANG.update({".go": "go"})
+_LANG.update({".mjs": "js", ".cjs": "js", ".mts": "ts", ".cts": "ts", ".rs": "rust"})
+_LANG.update({".rb": "ruby", ".cs": "csharp", ".php": "php"})
+_LANG.update({".java": "java", ".kt": "kotlin", ".kts": "kotlin"})
+# JVM sources: a package declaration, an import (Java `import static`, Kotlin `as` alias,
+# either's `.*`), and the top-level names a Kotlin file declares (GRPH-2204).
+_JVM_SUFFIXES = (".java", ".kt", ".kts")
+_JVM_PACKAGE = re.compile(r"^[ \t]*package[ \t]+([\w.`]+)", re.M)
+_JVM_IMPORT = re.compile(
+    r"^[ \t]*import[ \t]+(?:static[ \t]+)?(`?\w+`?(?:\.`?\w+`?)*(?:\.\*)?)", re.M)
+_KT_DECL = re.compile(
+    r"^(?:(?:public|internal|private|data|sealed|open|abstract|enum|annotation|inline|value|"
+    r"const|lateinit|tailrec|suspend|operator|infix|external|actual|expect)[ \t]+)*"
+    r"(?:class|interface|object|typealias|fun(?:[ \t]+<[^>]*>)?(?:[ \t]+[\w.<>?]+\.)?|val|var)"
+    r"[ \t]+`?(\w+)", re.M)
+_JVM_COMMENTS = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
+# Every quoted specifier of an import/export-from, side-effect import, dynamic import() or
+# require(). Bare package names are matched too: they are classified, not dropped (GRPH-2172).
 _TS_IMPORT = re.compile(
-    r"""(?:import|export)\s[^'"]*?from\s*['"](\.[^'"]*)['"]|import\s*['"](\.[^'"]*)['"]"""
-    r"""|import\(\s*['"](\.[^'"]*)['"]\s*\)""")
-_TS_SUFFIXES = (".ts", ".tsx", ".js", ".jsx")
+    r"""(?:import|export)\s[^'"]*?from\s*['"]([^'"\n]+)['"]|import\s*['"]([^'"\n]+)['"]"""
+    r"""|import\(\s*['"]([^'"\n]+)['"]\s*\)|\brequire\(\s*['"]([^'"\n]+)['"]\s*\)""")
+# Files whose imports are parsed as TS/JS.
+_TS_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+# Extensions tried, in order, when a specifier names a module without one.
+_TS_RESOLVE = (".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+# A `.js`-style specifier may name its TS source (`./x.js` -> `./x.ts`).
+_JS_TO_TS = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
+_TS_CONFIGS = ("tsconfig.json", "jsconfig.json")
+
+
+_GO_BLOCK = re.compile(r"\bimport\s*\(([^)]*)\)")
+_GO_SINGLE = re.compile(r"""^\s*import\s+(?:[\w.]+\s+)?["`]([^"`\n]+)["`]""", re.M)
+_GO_SPEC = re.compile(r"""^\s*(?:[\w.]+\s+)?["`]([^"`\n]+)["`]""", re.M)
+_GO_MODULE = re.compile(r"^\s*module\s+(?:\"([^\"]+)\"|(\S+))", re.M)
+_GO_COMMENTS = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 
 
 class MapError(Exception):
@@ -81,6 +130,30 @@ def skipped(path: str) -> bool:
     name = posixpath.basename(path)
     return (path.startswith(SKIP_PREFIXES) or name in LOCKFILES
             or posixpath.splitext(name)[1].lower() in BINARY_SUFFIXES)
+
+
+def blob_sizes(repo: Path, shas: list[str]) -> dict[str, int]:
+    """Blob size by sha, through one `git cat-file --batch-check`: nothing is read."""
+    if not shas:
+        return {}
+    unique = sorted(set(shas))
+    raw = _git(repo, "cat-file", "--batch-check=%(objectname) %(objectsize)",
+               stdin=("\n".join(unique) + "\n").encode()).decode()
+    out: dict[str, int] = {}
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            out[parts[0]] = int(parts[1])
+    return out
+
+
+def too_large_node(path: str, sha: str, size: int, keep_summary: bool) -> dict:
+    """A file over MAX_BYTES: recorded, never read, its imports not parsed (GRPH-2177)."""
+    node = {"path": path, "kind": "file", "lang": _LANG.get(posixpath.splitext(path)[1].lower(), ""),
+            "content_hash": f"git-blob:{sha}", "too_large": size}
+    if not keep_summary:
+        node["summary"] = f"too_large: {size} bytes, over the {MAX_BYTES} byte cap; imports not read"
+    return node
 
 
 def read_blobs(repo: Path, shas: list[str]) -> dict[str, bytes]:
@@ -150,6 +223,49 @@ def package_roots(paths: list[str]) -> dict[str, str]:
     return roots
 
 
+def jvm_index(texts: dict[str, str]) -> dict[str, str]:
+    """Fully qualified name -> file, from each tracked Java/Kotlin file's package declaration.
+    Java names a file's one public type after the file; Kotlin also declares top-level names."""
+    index: dict[str, str] = {}
+    for path in sorted(texts):
+        if not path.endswith(_JVM_SUFFIXES):
+            continue
+        text = _JVM_COMMENTS.sub("", texts[path])
+        m = _JVM_PACKAGE.search(text)
+        pkg = m.group(1).replace("`", "") if m else ""
+        names = {posixpath.splitext(posixpath.basename(path))[0]}
+        if not path.endswith(".java"):
+            names |= set(_KT_DECL.findall(text))
+        for name in names:
+            index.setdefault(f"{pkg}.{name}" if pkg else name, path)
+    return index
+
+
+def jvm_imports(path: str, text: str, index: dict[str, str]) -> tuple[set[str], int]:
+    """(import targets, unresolved count). An import outside the repo is neither."""
+    text = _JVM_COMMENTS.sub("", text)
+    found: set[str] = set()
+    for m in _JVM_IMPORT.finditer(text):
+        spec = m.group(1).replace("`", "")
+        if spec.endswith(".*"):
+            # A wildcard names a package: link the files whose names this file mentions
+            # after the import, not every file in the package.
+            pkg, body = spec[:-2], text[m.end():]
+            for fq, target in index.items():
+                name = fq.rpartition(".")[2]
+                if fq.rpartition(".")[0] == pkg and re.search(rf"\b{re.escape(name)}\b", body):
+                    found.add(target)
+            continue
+        parts = spec.split(".")
+        for end in range(len(parts), 0, -1):  # longest prefix: `a.b.Outer.Inner`, `a.b.C.member`
+            hit = index.get(".".join(parts[:end]))
+            if hit:
+                found.add(hit)
+                break
+    found.discard(path)
+    return found, 0
+
+
 def _py_target(module: str, roots: dict[str, str], known: set[str]) -> str | None:
     top, _, rest = module.partition(".")
     if top not in roots:
@@ -161,37 +277,631 @@ def _py_target(module: str, roots: dict[str, str], known: set[str]) -> str | Non
     return None
 
 
-def python_edges(path: str, text: str, roots: dict[str, str], known: set[str]) -> set[str]:
+def _py_module_file(base: str, known: set[str]) -> str | None:
+    for cand in (base + ".py", base + "/__init__.py"):
+        if cand in known:
+            return cand
+    return None
+
+
+def _py_relative(path: str, node: ast.ImportFrom, known: set[str]) -> tuple[set[str], bool]:
+    """(targets, resolved) of `from .mod import x` relative to the importing file's package."""
+    pkg = posixpath.dirname(path)
+    for _ in range(node.level - 1):
+        if not pkg:
+            return set(), False  # climbs above the repo root
+        pkg = posixpath.dirname(pkg)
+    base = posixpath.join(pkg, *node.module.split(".")) if node.module else pkg
+    found: set[str] = set()
+    if node.module:
+        mod = _py_module_file(base, known)
+        if mod:
+            found.add(mod)
+    for alias in node.names:
+        if alias.name == "*":
+            continue
+        sub = _py_module_file(posixpath.join(base, alias.name), known)
+        if sub:
+            found.add(sub)
+    if not node.module and not found:
+        init = _py_module_file(base, known) if base else ("__init__.py" if "__init__.py" in known else None)
+        if init:
+            found.add(init)  # `from . import name`: an attribute of the package's __init__
+    return found, bool(found)
+
+
+def python_imports(path: str, text: str, roots: dict[str, str], known: set[str]) -> tuple[set[str], int]:
+    """(import targets, count of unresolved imports). An absolute import whose top-level name
+    is not a package of this repo is external and never counted."""
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
-        return set()
+        return set(), 0
     found: set[str] = set()
+    unresolved = 0
     for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level > 0:
+            targets, ok = _py_relative(path, node, known)
+            found |= targets
+            unresolved += not ok
+            continue
+        heads: list[str] = []
         mods: list[str] = []
         if isinstance(node, ast.Import):
-            mods = [a.name for a in node.names]
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            heads = mods = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            heads = [node.module]
             mods = [node.module] + [f"{node.module}.{a.name}" for a in node.names]
         for mod in mods:
             target = _py_target(mod, roots, known)
-            if target and target != path:
+            if target:
                 found.add(target)
-    return found
+        for mod in heads:
+            if mod.partition(".")[0] in roots and not _py_target(mod, roots, known):
+                unresolved += 1
+    found.discard(path)
+    return found, unresolved
 
 
-def ts_edges(path: str, text: str, known: set[str]) -> set[str]:
+def python_edges(path: str, text: str, roots: dict[str, str], known: set[str]) -> set[str]:
+    return python_imports(path, text, roots, known)[0]
+
+
+def strip_jsonc(text: str) -> str:
+    """JSON with comments and trailing commas (tsconfig) -> JSON."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        else:
+            out.append(c)
+            i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def _load_json(text: str | None) -> dict:
+    if text is None:
+        return {}
+    try:
+        data = json.loads(strip_jsonc(text))
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _first_target(value) -> str | None:
+    """A package.json `imports` value: a string, or the first string under its conditions."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        for v in value:
+            t = _first_target(v)
+            if t:
+                return t
+    if isinstance(value, dict):
+        for key in ("types", "import", "module", "default", "require", "node", "browser"):
+            if key in value:
+                t = _first_target(value[key])
+                if t:
+                    return t
+        for v in value.values():
+            t = _first_target(v)
+            if t:
+                return t
+    return None
+
+
+def _match_star(pattern: str, spec: str) -> str | None:
+    """The `*` capture of `spec` against a one-star pattern, '' for an exact match, else None."""
+    if "*" not in pattern:
+        return "" if pattern == spec else None
+    pre, _, post = pattern.partition("*")
+    if spec.startswith(pre) and spec.endswith(post) and len(spec) >= len(pre) + len(post):
+        return spec[len(pre):len(spec) - len(post)]
+    return None
+
+
+class TsResolver:
+    """Resolves TS/JS import specifiers to tracked paths, through the nearest tsconfig.json or
+    jsconfig.json (`baseUrl`, `paths`, `extends` one level) and package.json `imports`."""
+
+    def __init__(self, known: set[str], configs: dict[str, str]) -> None:
+        self.known = known
+        self.configs = configs
+        self._ts: dict[str, dict | None] = {}
+        self._pkg: dict[str, dict | None] = {}
+
+    @staticmethod
+    def config_paths(paths) -> list[str]:
+        """The tracked files a resolver reads: every package.json and tsconfig*/jsconfig*.json
+        (a `tsconfig.base.json` is only ever reached through `extends`)."""
+        return sorted(p for p in paths if (b := posixpath.basename(p)) == "package.json"
+                      or (b.startswith(("tsconfig", "jsconfig")) and b.endswith(".json")))
+
+    def _nearest(self, path: str, names: tuple[str, ...], cache: dict, load) -> dict | None:
+        d = posixpath.dirname(path)
+        seen: list[str] = []
+        found = None
+        while True:
+            if d in cache:
+                found = cache[d]
+                break
+            seen.append(d)
+            for name in names:
+                cand = posixpath.join(d, name) if d else name
+                if cand in self.configs:
+                    found = load(cand)
+                    break
+            if found is not None or not d:
+                break
+            d = posixpath.dirname(d)
+        for s in seen:
+            cache[s] = found
+        return found
+
+    def _load_ts(self, cfg_path: str) -> dict:
+        data = _load_json(self.configs.get(cfg_path))
+        cfg_dir = posixpath.dirname(cfg_path)
+        opts = data.get("compilerOptions") if isinstance(data.get("compilerOptions"), dict) else {}
+        base_url, base_dir = opts.get("baseUrl"), cfg_dir
+        paths, paths_dir = opts.get("paths"), cfg_dir
+        ext = data.get("extends")
+        if isinstance(ext, str) and ext.startswith("."):
+            parent_path = posixpath.normpath(posixpath.join(cfg_dir, ext))
+            if parent_path not in self.configs and not parent_path.endswith(".json"):
+                parent_path += ".json"
+            parent = _load_json(self.configs.get(parent_path))
+            popts = parent.get("compilerOptions") if isinstance(parent.get("compilerOptions"), dict) else {}
+            parent_dir = posixpath.dirname(parent_path)
+            if base_url is None and isinstance(popts.get("baseUrl"), str):
+                base_url, base_dir = popts["baseUrl"], parent_dir
+            if paths is None and isinstance(popts.get("paths"), dict):
+                paths, paths_dir = popts["paths"], parent_dir
+        base = (posixpath.normpath(posixpath.join(base_dir, base_url))
+                if isinstance(base_url, str) else None)
+        if base == ".":
+            base = ""
+        # `paths` targets are relative to baseUrl when set, else to the config declaring them.
+        root = base if base is not None else paths_dir
+        return {"base": base, "root": root,
+                "paths": paths if isinstance(paths, dict) else {}}
+
+    def _load_pkg(self, pkg_path: str) -> dict:
+        data = _load_json(self.configs.get(pkg_path))
+        imports = data.get("imports")
+        return {"dir": posixpath.dirname(pkg_path),
+                "imports": imports if isinstance(imports, dict) else {}}
+
+    def file(self, base: str) -> str | None:
+        """The tracked file a module path names: as is, with an extension, or its index."""
+        base = posixpath.normpath(base)
+        if base.startswith("../") or base == ".." or base.startswith("/"):
+            return None
+        stem, ext = posixpath.splitext(base)
+        cands = [base]
+        cands += [stem + alt for alt in _JS_TO_TS.get(ext, ())]
+        cands += [base + s for s in _TS_RESOLVE]
+        cands += [posixpath.join(base, "index" + s) for s in _TS_RESOLVE]
+        for cand in cands:
+            if cand in self.known:
+                return cand
+        return None
+
+    def resolve(self, path: str, spec: str) -> tuple[str | None, bool]:
+        """(target, external). external is True only for a bare package specifier that no
+        alias of this repo claims; an unresolved non-external specifier is a gap in the map."""
+        spec = spec.split("?", 1)[0].split("#", 1)[0] if not spec.startswith("#") else spec
+        if not spec:
+            return None, False
+        if spec.startswith("."):
+            return self.file(posixpath.join(posixpath.dirname(path), spec)), False
+        if spec.startswith("/"):
+            return None, True  # absolute: a server root, not a repo path
+        if spec.startswith("#"):
+            pkg = self._nearest(path, ("package.json",), self._pkg, self._load_pkg)
+            if not pkg:
+                return None, False
+            for key, value in sorted(pkg["imports"].items(), key=lambda kv: -len(kv[0])):
+                star = _match_star(key, spec)
+                target = _first_target(value) if star is not None else None
+                if target:
+                    return self.file(posixpath.join(pkg["dir"], target.replace("*", star))), False
+            return None, False
+        cfg = self._nearest(path, _TS_CONFIGS, self._ts, self._load_ts)
+        if cfg:
+            best = None
+            for pattern, targets in cfg["paths"].items():
+                star = _match_star(pattern, spec)
+                if star is not None and (best is None or len(pattern.partition("*")[0]) > len(best[0].partition("*")[0])):
+                    best = (pattern, targets, star)
+            if best:
+                _, targets, star = best
+                for t in targets if isinstance(targets, list) else [targets]:
+                    if isinstance(t, str):
+                        hit = self.file(posixpath.join(cfg["root"], t.replace("*", star)))
+                        if hit:
+                            return hit, False
+                return None, False  # an alias of this repo that names no tracked file
+            if cfg["base"] is not None:
+                hit = self.file(posixpath.join(cfg["base"], spec))
+                if hit:
+                    return hit, False
+        return None, True
+
+
+def ts_imports(path: str, text: str, resolver: TsResolver) -> tuple[set[str], int]:
+    """(import targets, count of unresolved non-external specifiers)."""
     found: set[str] = set()
+    unresolved = 0
     for m in _TS_IMPORT.finditer(text):
         spec = next(g for g in m.groups() if g)
-        base = posixpath.normpath(posixpath.join(posixpath.dirname(path), spec))
-        cands = [base] + [base + s for s in _TS_SUFFIXES] + [
-            posixpath.join(base, "index" + s) for s in _TS_SUFFIXES]
-        for cand in cands:
-            if cand in known and cand != path:
+        target, external = resolver.resolve(path, spec)
+        if target:
+            if target != path:
+                found.add(target)
+        elif not external:
+            unresolved += 1
+    return found, unresolved
+
+
+def ts_edges(path: str, text: str, known: set[str], resolver: TsResolver | None = None) -> set[str]:
+    return ts_imports(path, text, resolver or TsResolver(known, {}))[0]
+
+
+def go_modules(texts: dict[str, str]) -> dict[str, str]:
+    """{directory of a go.mod: its module path}."""
+    mods: dict[str, str] = {}
+    for path, text in texts.items():
+        if posixpath.basename(path) == "go.mod":
+            m = _GO_MODULE.search(_GO_COMMENTS.sub("", text))
+            if m:
+                mods[posixpath.dirname(path)] = m.group(1) or m.group(2)
+    return mods
+
+
+def go_packages(known: set[str]) -> dict[str, frozenset[str]]:
+    """{package directory: its non-test .go files}. Built once per map so each import is a
+    dict lookup, not a scan of every known path."""
+    pkgs: dict[str, set[str]] = {}
+    for k in known:
+        if k.endswith(".go") and not k.endswith("_test.go"):
+            pkgs.setdefault(posixpath.dirname(k), set()).add(k)
+    return {d: frozenset(files) for d, files in pkgs.items()}
+
+
+def go_imports(path: str, text: str, mods: dict[str, str],
+               pkgs: dict[str, frozenset[str]]) -> tuple[set[str], int]:
+    """(import targets, unresolved count). An import resolves through the module path of the
+    nearest go.mod: it edges to every non-test .go file in the package directory (`pkgs`, from
+    `go_packages`). An import outside the module path is external and never counted; one
+    inside it that names no package directory here is counted unresolved."""
+    root = None
+    d = posixpath.dirname(path)
+    while True:
+        if d in mods:
+            root = d
+            break
+        if not d:
+            break
+        d = posixpath.dirname(d)
+    if root is None:
+        return set(), 0
+    body = _GO_COMMENTS.sub(" ", text)
+    specs = _GO_SINGLE.findall(body)
+    for block in _GO_BLOCK.findall(body):
+        specs.extend(_GO_SPEC.findall(block))
+    prefix = mods[root]
+    found: set[str] = set()
+    unresolved = 0
+    for spec in specs:
+        if spec != prefix and not spec.startswith(prefix + "/"):
+            continue
+        pkg = posixpath.normpath(posixpath.join(root, spec[len(prefix):].lstrip("/")))
+        pkg = "" if pkg == "." else pkg
+        files = pkgs.get(pkg)
+        if files:
+            found |= files
+        else:
+            unresolved += 1
+    found.discard(path)
+    return found, unresolved
+
+
+# --- Rust (GRPH-2203): `mod x;` declarations and `use crate/self/super::...` paths -----------
+
+_RS_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
+_RS_MOD = re.compile(r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+([A-Za-z_]\w*)[ \t]*;", re.M)
+_RS_USE = re.compile(r"(?:^|[;{}\n])[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?use[ \t]+([^;]+);")
+_RS_ROOTS = ("lib.rs", "main.rs", "mod.rs")
+
+
+def _rs_expand(tree: str) -> list[list[str]]:
+    """A `use` tree (`crate::a::{b, c::d}`) -> its flat paths, as segment lists."""
+    tree = "".join(tree.split())
+    depth, brace = 0, -1
+    for i, ch in enumerate(tree):
+        if ch == "{" and depth == 0:
+            brace = i
+        depth += (ch == "{") - (ch == "}")
+    if brace < 0:
+        return [[s for s in tree.split("::") if s]]
+    prefix = [s for s in tree[:brace].split("::") if s]
+    inner, parts, depth, cur = tree[brace + 1:tree.rindex("}")], [], 0, ""
+    for ch in inner:
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+            continue
+        depth += (ch == "{") - (ch == "}")
+        cur += ch
+    parts.append(cur)
+    out: list[list[str]] = []
+    for part in parts:
+        if part:
+            out += [prefix + p for p in _rs_expand(part)]
+    return out
+
+
+def _rs_module_dir(path: str) -> str:
+    d, name = posixpath.dirname(path), posixpath.basename(path)
+    return d if name in _RS_ROOTS else posixpath.join(d, name[:-3])
+
+
+def _rs_module_file(d: str, seg: str, known: set[str]) -> str | None:
+    base = posixpath.join(d, seg)
+    for cand in (base + ".rs", base + "/mod.rs"):
+        if cand in known:
+            return cand
+    return None
+
+
+def _rs_crate_src(path: str, known: set[str]) -> str | None:
+    d = posixpath.dirname(path)
+    while True:
+        if (posixpath.join(d, "Cargo.toml") if d else "Cargo.toml") in known:
+            return posixpath.join(d, "src")
+        if not d:
+            return None
+        d = posixpath.dirname(d)
+
+
+def _rs_dir_file(d: str, known: set[str]) -> str | None:
+    """The file that is the module whose directory is `d` (its mod.rs, crate root or `d`.rs)."""
+    for cand in (posixpath.join(d, n) for n in _RS_ROOTS):
+        if cand in known:
+            return cand
+    return d + ".rs" if d + ".rs" in known else None
+
+
+def rust_imports(path: str, text: str, known: set[str]) -> tuple[set[str], int]:
+    """(import targets, count of unresolved `mod x;` declarations). A `use` of anything but
+    crate/self/super (std, an external crate) is external: no edge, never counted."""
+    text = _RS_COMMENT.sub("", text)
+    found: set[str] = set()
+    unresolved = 0
+    here = _rs_module_dir(path)
+    for m in _RS_MOD.finditer(text):
+        # `mod x;` in a/mod.rs, lib.rs or main.rs lives beside it; in a/b.rs under a/b/.
+        hit = _rs_module_file(here, m.group(1), known)
+        if hit:
+            found.add(hit)
+        else:
+            unresolved += 1
+    src = _rs_crate_src(path, known)
+    for m in _RS_USE.finditer(text):
+        for segs in _rs_expand(m.group(1)):
+            if not segs or segs[0] not in ("crate", "self", "super"):
+                continue
+            head, rest = segs[0], segs[1:]
+            if head == "crate":
+                if src is None:
+                    continue
+                d, last = src, _rs_dir_file(src, known)
+            elif head == "self":
+                d, last = here, path
+            else:
+                d = here
+                while rest and rest[0] == "super":  # chained `super::super::`
+                    d, rest = posixpath.dirname(d), rest[1:]
+                d = posixpath.dirname(d) if head == "super" else d
+                last = _rs_dir_file(d, known)
+            for seg in rest:
+                hit = _rs_module_file(d, seg, known)
+                if not hit:
+                    break
+                last, d = hit, posixpath.join(d, seg)
+            if last:
+                found.add(last)
+    found.discard(path)
+    return found, unresolved
+
+
+_RB_REQ = re.compile(r"""^[ \t]*(require_relative|require)[ \t(]+(['"])([^'"\n]+)\2""", re.M)
+
+
+def ruby_imports(path: str, text: str, known: set[str]) -> tuple[set[str], int]:
+    """(import targets, unresolved `require_relative` count). `require_relative` resolves from
+    the file's directory; `require` resolves only against a `lib/` directory above the file
+    (a gem or stdlib name matches nothing: external, no edge, never counted)."""
+    found: set[str] = set()
+    unresolved = 0
+    for m in _RB_REQ.finditer(text):
+        kind, spec = m.group(1), m.group(3)
+        name = spec if spec.endswith(".rb") else spec + ".rb"
+        if kind == "require_relative":
+            cand = posixpath.normpath(posixpath.join(posixpath.dirname(path), name))
+            if cand in known:
                 found.add(cand)
+            else:
+                unresolved += 1
+            continue
+        d = posixpath.dirname(path)
+        while True:
+            if posixpath.basename(d) == "lib":
+                cand = posixpath.join(d, name)
+                if cand in known:
+                    found.add(cand)
+                    break
+            if not d:
                 break
-    return found
+            d = posixpath.dirname(d)
+    found.discard(path)
+    return found, unresolved
+
+
+# PHP: `use` of a class (plain, aliased, grouped) resolved through the PSR-4 map in every
+# composer.json; `require`/`include` of a `__DIR__ . '/x.php'` path resolves from the file.
+_PHP_COMMENTS = re.compile(r"/\*.*?\*/|(?<![:\w'\"])//[^\n]*|^[ \t]*#(?!\[)[^\n]*", re.S | re.M)
+_PHP_USE = re.compile(r"^[ \t]*use[ \t]+(?!function\b|const\b)([\w\\]+?)[ \t]*(\\\{[^}]*\}|(?:[ \t]+as[ \t]+\w+)?)[ \t]*;",
+                      re.M)
+_PHP_INC = re.compile(r"""\b(?:require|include)(?:_once)?[ \t(]*__DIR__[ \t]*\.[ \t]*(['"])([^'"\n]+)\1""")
+
+
+def php_psr4(texts: dict[str, str]) -> list[tuple[str, str]]:
+    """(namespace prefix, repo directory) for every PSR-4 entry in every composer.json,
+    longest prefix first."""
+    out: list[tuple[str, str]] = []
+    for path, text in texts.items():
+        if posixpath.basename(path) != "composer.json":
+            continue
+        base = posixpath.dirname(path)
+        data = _load_json(text)
+        for key in ("autoload", "autoload-dev"):
+            section = data.get(key)
+            psr = section.get("psr-4") if isinstance(section, dict) else None
+            if not isinstance(psr, dict):
+                continue
+            for prefix, dirs in psr.items():
+                for d in dirs if isinstance(dirs, list) else [dirs]:
+                    if isinstance(d, str):
+                        out.append((prefix.strip("\\"), posixpath.normpath(posixpath.join(base, d))))
+    return sorted(out, key=lambda e: (-len(e[0]), e[0], e[1]))
+
+
+def php_imports(path: str, text: str, psr4: list[tuple[str, str]],
+                known: set[str]) -> tuple[set[str], int]:
+    """(import targets, unresolved count). A class under an in-repo PSR-4 prefix whose file is
+    missing counts as unresolved; a vendor namespace matches no prefix: external, no edge."""
+    text = _PHP_COMMENTS.sub("", text)
+    names: list[str] = []
+    for m in _PHP_USE.finditer(text):
+        base, tail = m.group(1).strip("\\"), m.group(2)
+        if tail.startswith("\\{"):
+            names.extend(base + "\\" + part.strip().split()[0]
+                         for part in tail[2:-1].split(",") if part.strip())
+        else:
+            names.append(base)
+    found: set[str] = set()
+    unresolved = 0
+    for name in names:
+        matched = False
+        for prefix, d in psr4:
+            if name == prefix or name.startswith(prefix + "\\"):
+                matched = True
+                rel = name[len(prefix):].strip("\\").replace("\\", "/")
+                cand = posixpath.normpath(posixpath.join(d, rel + ".php"))
+                if cand in known:
+                    found.add(cand)
+                    break
+        else:
+            if matched:
+                unresolved += 1
+    for m in _PHP_INC.finditer(text):
+        cand = posixpath.normpath(posixpath.join(posixpath.dirname(path), m.group(2).lstrip("/")))
+        if cand in known:
+            found.add(cand)
+        else:
+            unresolved += 1
+    found.discard(path)
+    return found, unresolved
+
+
+_CS_COMMENTS = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
+_CS_NAMESPACE = re.compile(r"^[ \t]*namespace[ \t]+([\w.]+)", re.M)
+_CS_USING = re.compile(
+    r"^[ \t]*(?:global[ \t]+)?using[ \t]+(static[ \t]+)?(?:\w+[ \t]*=[ \t]*)?([\w.]+)[ \t]*;", re.M)
+_CS_ROOT_NS = re.compile(r"<RootNamespace>\s*([^<\s]+)\s*</RootNamespace>")
+_DOTNET_SUFFIXES = (".cs", ".csproj")
+
+
+def dotnet_index(texts: dict[str, str]) -> dict[str, set[str]]:
+    """Namespace -> the C# files declaring it. A file with no declaration takes the
+    `RootNamespace` of the nearest `.csproj` above it (default: the project file's name)."""
+    roots: dict[str, str] = {}
+    for path, text in texts.items():
+        if path.endswith(".csproj"):
+            m = _CS_ROOT_NS.search(text)
+            roots[posixpath.dirname(path)] = m.group(1) if m else posixpath.basename(path)[:-len(".csproj")]
+    index: dict[str, set[str]] = {}
+    for path in sorted(texts):
+        if not path.endswith(".cs"):
+            continue
+        names = set(_CS_NAMESPACE.findall(_CS_COMMENTS.sub("", texts[path])))
+        if not names:
+            d = posixpath.dirname(path)
+            while True:
+                if d in roots:
+                    names = {roots[d]}
+                    break
+                if not d:
+                    break
+                d = posixpath.dirname(d)
+        for ns in names:
+            index.setdefault(ns, set()).add(path)
+    return index
+
+
+def dotnet_imports(path: str, text: str, index: dict[str, set[str]]) -> tuple[set[str], int]:
+    """(import targets, unresolved count). A `using` of a namespace outside the repo is neither."""
+    found: set[str] = set()
+    for m in _CS_USING.finditer(_CS_COMMENTS.sub("", text)):
+        spec = m.group(2)
+        if spec in index:
+            found |= index[spec]
+        elif m.group(1):  # `using static Ns.Type;` names a type: link its namespace
+            found |= index.get(spec.rpartition(".")[0], set())
+    found.discard(path)
+    return found, 0
+
+
+def file_imports(path: str, text: str, roots: dict[str, str], known: set[str],
+                 resolver: TsResolver, go_mods: dict[str, str] | None = None,
+                 jvm: dict[str, str] | None = None,
+                 dotnet: dict[str, set[str]] | None = None,
+                 go_pkgs: dict[str, frozenset[str]] | None = None,
+                 psr4: list[tuple[str, str]] | None = None) -> tuple[set[str], int]:
+    """(import targets, unresolved count) for one file; ((), 0) for a file not parsed."""
+    suffix = posixpath.splitext(path)[1].lower()
+    if suffix == ".go":
+        return go_imports(path, text, go_mods or {},
+                          go_packages(known) if go_pkgs is None else go_pkgs)
+    if suffix == ".py":
+        return python_imports(path, text, roots, known)
+    if suffix == ".rs":
+        return rust_imports(path, text, known)
+    if suffix == ".rb":
+        return ruby_imports(path, text, known)
+    if suffix in _TS_SUFFIXES:
+        return ts_imports(path, text, resolver)
+    if suffix in _JVM_SUFFIXES:
+        return jvm_imports(path, text, jvm or {})
+    if suffix == ".php":
+        return php_imports(path, text, psr4 or [], known)
+    if suffix == ".cs":
+        return dotnet_imports(path, text, dotnet or {})
+    return set(), 0
 
 
 def build(repo: Path, rev: str = "HEAD") -> dict:
@@ -199,26 +909,40 @@ def build(repo: Path, rev: str = "HEAD") -> dict:
     rev = head(repo, rev)
     rows = tracked(repo, rev)
     wanted = [(p, s) for p, s in rows if not skipped(p)]
-    blobs = read_blobs(repo, [s for _, s in wanted])
+    sizes = blob_sizes(repo, [s for _, s in wanted])
+    large = {p: (s, sizes[s]) for p, s in wanted if sizes.get(s, 0) > MAX_BYTES}
+    small = [(p, s) for p, s in wanted if p not in large]
+    blobs = read_blobs(repo, [s for _, s in small])
     texts: dict[str, str] = {}
-    for path, sha in wanted:
+    for path, sha in small:
         text = decode(blobs[sha])
         if text is not None:
             texts[path] = text
-    known = set(texts)
+    known = set(texts) | set(large)
     roots = package_roots(sorted(known))
+    resolver = TsResolver(known, {p: texts[p] for p in TsResolver.config_paths(known)})
+    go_mods = go_modules(texts)
+    go_pkgs = go_packages(known)
+    jvm = jvm_index(texts)
+    dotnet = dotnet_index(texts)
+    psr4 = php_psr4(texts)
     edges: list[dict] = []
+    unresolved: dict[str, int] = {}
     for path, text in sorted(texts.items()):
-        suffix = posixpath.splitext(path)[1].lower()
-        if suffix == ".py":
-            dsts, kind = python_edges(path, text, roots, known), "imports"
-        elif suffix in _TS_SUFFIXES:
-            dsts, kind = ts_edges(path, text, known), "imports"
-        else:
-            continue
-        edges.extend({"src": path, "dst": d, "type": kind} for d in sorted(dsts))
+        dsts, missed = file_imports(path, text, roots, known, resolver, go_mods, jvm, dotnet,
+                                     go_pkgs, psr4)
+        if missed:
+            unresolved[path] = missed
+        edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
     return {"revision": rev, "tracked": len(rows), "paths": [p for p, _ in rows],
-            "texts": texts, "edges": edges}
+            "texts": texts, "large": large, "edges": edges, "unresolved": unresolved}
+
+
+def hand_summary(old: dict | None) -> bool:
+    """Whether a stored node has a summary to keep. The `too_large` marker is the mapper's own,
+    so a file that shrinks under the cap gets a real one (GRPH-2177)."""
+    text = ((old or {}).get("summary") or "").strip()
+    return bool(text) and not text.startswith("too_large:")
 
 
 def node_for(path: str, text: str, keep_summary: bool) -> dict:
@@ -253,18 +977,24 @@ def plan(built: dict, existing: dict[str, dict]) -> dict:
     nodes, kept, new = [], 0, 0
     for path in sorted(texts):
         old = existing.get(path)
-        has_summary = bool(old and (old.get("summary") or "").strip())
+        has_summary = hand_summary(old)
         if old:
             kept += has_summary
         else:
             new += 1
         nodes.append(node_for(path, texts[path], keep_summary=has_summary))
+    large = built.get("large", {})
+    for path, (sha, size) in sorted(large.items()):
+        old = existing.get(path)
+        has_summary = hand_summary(old)
+        new += not old
+        nodes.append(too_large_node(path, sha, size, keep_summary=has_summary))
     # A tracked path the mapper skips (lockfile, binary, SKIP_PREFIXES) is never described, so a
     # full run would leave it at its old revision. Restamp a fresh one at the target, keeping its
     # kind/lang/content_hash, as `plan_since` does. A gone path or retired node is never restamped.
     tracked_set = set(built["paths"])
     for path, old in sorted(existing.items()):
-        if (path in texts or path not in tracked_set or "::" in path
+        if (path in texts or path in large or path not in tracked_set or "::" in path
                 or not old.get("fresh", True) or not (old.get("content_hash") or "")):
             continue
         nodes.append({"path": path, "kind": old.get("kind", "file"), "lang": old.get("lang", ""),
@@ -272,7 +1002,8 @@ def plan(built: dict, existing: dict[str, dict]) -> dict:
     alive = present_paths(built["paths"])
     gone = sorted(p for p, n in existing.items()
                   if "::" not in p and n.get("fresh", True) and p.rstrip("/") not in alive)
-    return {"nodes": nodes, "existing": len(existing), "new": new, "kept": kept, "gone": gone, "edges": built["edges"]}
+    return {"nodes": nodes, "existing": len(existing), "new": new, "kept": kept, "gone": gone,
+            "edges": built["edges"], "unresolved": dict(built.get("unresolved", {}))}
 
 
 def producer_marker() -> str:
@@ -302,7 +1033,33 @@ def apply(call, built: dict, planned: dict, batch: int = BATCH) -> dict:
     if planned["gone"]:
         reply = call("describe_code", {"stale": planned["gone"], "revision": rev, "producer": prod})
         marked = reply.get("marked_stale", len(planned["gone"]))
-    return {"nodes": len(nodes), "edges": len(edges), "marked_stale": marked}
+    out = {"nodes": len(nodes), "edges": len(edges), "marked_stale": marked}
+    if planned.get("advance_from"):
+        # Last, so the pin moves only once every change has landed (GRPH-2177).
+        reply = call("describe_code", {"advance_from": planned["advance_from"], "revision": rev,
+                                       "producer": prod})
+        if "advanced" in reply:
+            out["advanced"] = reply["advanced"]
+        else:
+            # A server that cannot advance ignored the argument: re-stamp every node instead.
+            posted = {n["path"] for n in nodes} | set(planned["gone"])
+            restamp = restamp_nodes(existing_map(call), posted)
+            for i in range(0, len(restamp), batch):
+                call("describe_code", {"nodes": restamp[i:i + batch], "revision": rev,
+                                       "producer": prod})
+            out["nodes"] += len(restamp)
+            out["restamped"] = len(restamp)
+    return out
+
+
+def restamp_nodes(existing: dict[str, dict], exclude: set[str]) -> list[dict]:
+    """Hash-only re-stamps of every live node not in `exclude`: fresh, hashed, not a `::`
+    symbol, so exactly the nodes `pinned_revision` judges (GRPH-2177)."""
+    return [{"path": p, "kind": n.get("kind", "file"), "lang": n.get("lang", ""),
+             "content_hash": n["content_hash"]}
+            for p, n in sorted(existing.items())
+            if p not in exclude and n.get("fresh", True) and (n.get("content_hash") or "")
+            and "::" not in p]
 
 
 def mcp_caller(client, project: str):
@@ -313,6 +1070,14 @@ def mcp_caller(client, project: str):
         counter[0] += 1
         if project:
             args = {**args, "project_id": project}
+        if tool == PIN_TOOL:
+            from gban.client import Refused
+            try:
+                return client.call("POST", "/api/agent/code/map/pin", args, timeout=timeout)
+            except Refused as exc:
+                if getattr(exc, "status", None) in (404, 405):
+                    return {}  # an older server: the caller falls back to get_code_map
+                raise MapError(f"{tool}: {exc}") from exc
         reply = client.call("POST", "/api/mcp", {
             "jsonrpc": "2.0", "id": counter[0], "method": "tools/call",
             "params": {"name": tool, "arguments": args}}, timeout=timeout)
@@ -410,16 +1175,55 @@ def name_status(repo: Path, pinned: str, target: str) -> list[tuple[str, str, st
     return rows
 
 
-def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict]) -> dict:
-    """The incremental plan: changed files re-described, deleted and renamed-from paths stale,
-    every other fresh node re-stamped (hash only) so the whole map ends pinned at `target`."""
+def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict],
+               restamp: bool = True, changes: list[tuple[str, str, str]] | None = None) -> dict:
+    """The incremental plan: changed files re-described, deleted and renamed-from paths stale.
+
+    `existing` needs only the nodes at the paths the diff touches. With `restamp` (an older
+    server, `existing` the whole map) every other live node is re-stamped (hash only) so the
+    map ends pinned at `target`; without it the plan carries `advance_from`, and `apply` moves
+    them all in one call (GRPH-2177)."""
     rows = tracked(repo, target)
     shas = dict(rows)
     known = {p for p, _ in rows if not skipped(p)}
     roots = package_roots(sorted(known))
-    changes = name_status(repo, pinned, target)
+    changes = name_status(repo, pinned, target) if changes is None else changes
     want = [p for st, p, _ in changes if st != "D" and p in shas and not skipped(p)]
-    blobs = read_blobs(repo, [shas[p] for p in want])
+    cfgs = TsResolver.config_paths(known)
+    gomods = sorted(p for p in known if posixpath.basename(p) == "go.mod")
+    sizes = blob_sizes(repo, [shas[p] for p in want] + [shas[p] for p in cfgs + gomods])
+    large = {p for p in want if sizes.get(shas[p], 0) > MAX_BYTES}
+    blobs = read_blobs(repo, [shas[p] for p in want if p not in large]
+                       + [shas[p] for p in cfgs + gomods if sizes.get(shas[p], 0) <= MAX_BYTES])
+    go_mods = go_modules({p: t for p in gomods if shas[p] in blobs
+                          and (t := decode(blobs[shas[p]])) is not None})
+    go_pkgs = go_packages(known)
+    resolver = TsResolver(known, {p: t for p in cfgs if shas[p] in blobs
+                                  and (t := decode(blobs[shas[p]])) is not None})
+    jvm: dict[str, str] = {}
+    if any(p.endswith(_JVM_SUFFIXES) for p in want):  # the index needs every JVM file's package
+        jvm_paths = [p for p in sorted(known) if p.endswith(_JVM_SUFFIXES)]
+        jvm_shas = [shas[p] for p in jvm_paths]
+        jvm_big = blob_sizes(repo, jvm_shas)
+        jvm_blobs = read_blobs(repo, [h for h in jvm_shas if jvm_big.get(h, 0) <= MAX_BYTES])
+        jvm = jvm_index({p: t for p in jvm_paths if shas[p] in jvm_blobs
+                         and (t := decode(jvm_blobs[shas[p]])) is not None})
+    dotnet: dict[str, set[str]] = {}
+    if any(p.endswith(".cs") for p in want):  # the index needs every namespace declaration
+        cs_paths = [p for p in sorted(known) if p.endswith(_DOTNET_SUFFIXES)]
+        cs_shas = [shas[p] for p in cs_paths]
+        cs_big = blob_sizes(repo, cs_shas)
+        cs_blobs = read_blobs(repo, [h for h in cs_shas if cs_big.get(h, 0) <= MAX_BYTES])
+        dotnet = dotnet_index({p: t for p in cs_paths if shas[p] in cs_blobs
+                               and (t := decode(cs_blobs[shas[p]])) is not None})
+    psr4: list[tuple[str, str]] = []
+    if any(p.endswith(".php") for p in want):  # the PSR-4 map lives in every composer.json
+        cj = [p for p in sorted(known) if posixpath.basename(p) == "composer.json"]
+        cj_big = blob_sizes(repo, [shas[p] for p in cj])
+        cj_blobs = read_blobs(repo, [shas[p] for p in cj if cj_big.get(shas[p], 0) <= MAX_BYTES])
+        psr4 = php_psr4({p: t for p in cj if shas[p] in cj_blobs
+                         and (t := decode(cj_blobs[shas[p]])) is not None})
+    unresolved: dict[str, int] = {}
     nodes: dict[str, dict] = {}
     edges: list[dict] = []
     gone: list[str] = []
@@ -432,34 +1236,107 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict]) 
                 gone.append(path)
             continue
         counts["renamed" if old_path else "added" if st == "A" else "modified"] += 1
-        text = decode(blobs[shas[path]]) if shas.get(path) in blobs else None
         if old_path and old_path in existing:
             gone.append(old_path)
-        if text is None:
-            n_skipped += 1
-            continue
         old = existing.get(path)
         src = existing.get(old_path) if old_path else None
-        node = node_for(path, text, keep_summary=bool(old and (old.get("summary") or "").strip()))
+        if path in large:
+            node = too_large_node(path, shas[path], sizes[shas[path]], keep_summary=hand_summary(old))
+            text = None
+        else:
+            text = decode(blobs[shas[path]]) if shas.get(path) in blobs else None
+            if text is None:
+                n_skipped += 1
+                continue
+            node = node_for(path, text, keep_summary=hand_summary(old))
         if src and not old:
-            if (src.get("summary") or "").strip():
+            if hand_summary(src):
                 node["summary"] = src["summary"]
             if src.get("name"):
                 node["name"] = src["name"]
         nodes[path] = node
-        suffix = posixpath.splitext(path)[1].lower()
-        if suffix == ".py":
-            dsts = python_edges(path, text, roots, known)
-        elif suffix in _TS_SUFFIXES:
-            dsts = ts_edges(path, text, known)
-        else:
-            dsts = set()
+        if text is None:
+            continue  # too large: its imports are not read
+        dsts, missed = file_imports(path, text, roots, known, resolver, go_mods, jvm, dotnet,
+                                     go_pkgs, psr4)
+        if missed:
+            unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
     gone_set = set(gone)
-    restamp = [{"path": p, "kind": n.get("kind", "file"), "lang": n.get("lang", ""),
-                "content_hash": n.get("content_hash", "")}
-               for p, n in sorted(existing.items())
-               if p not in nodes and p not in gone_set and n.get("fresh", True)]
-    return {"nodes": restamp + [nodes[p] for p in sorted(nodes)], "edges": edges,
-            "gone": sorted(gone_set), "changed": len(nodes), "restamped": len(restamp),
-            "skipped": n_skipped, "counts": counts, "revision": target}
+    stamps = restamp_nodes(existing, set(nodes) | gone_set) if restamp else []
+    out = {"nodes": stamps + [nodes[p] for p in sorted(nodes)], "edges": edges,
+           "gone": sorted(gone_set), "changed": len(nodes), "restamped": len(stamps),
+           "skipped": n_skipped, "too_large": sorted(large), "counts": counts,
+           "revision": target, "unresolved": unresolved}
+    if not restamp:
+        out["advance_from"] = pinned
+    return out
+
+
+def read_pin(call, paths: list[str] | None = None) -> dict | None:
+    """The pin reply (revision, revisions, live_nodes, nodes at `paths`), or None from a
+    server without `/api/agent/code/map/pin` (GRPH-2177)."""
+    reply = call(PIN_TOOL, {"paths": list(paths)} if paths else {})
+    return reply if isinstance(reply, dict) and "live_nodes" in reply else None
+
+
+def pin_revision(pin: dict) -> tuple[str | None, str]:
+    """`pinned_revision` for a pin reply: the server already judged the live nodes only."""
+    if pin.get("revision"):
+        return pin["revision"], ""
+    if not pin.get("live_nodes"):
+        return None, "the map is empty"
+    distinct = int((pin.get("revisions") or {}).get("distinct") or 0)
+    if distinct > 1:
+        return None, f"the map is mixed ({distinct} revisions)"
+    return None, "the map has no pinned revision"
+
+
+def refresh_since(repo: Path, call, target: str, *, full: bool = False, repair: str = "",
+                  dry_run: bool = False, progress: dict | None = None) -> dict:
+    """Bring the map to `target` at the cost of the change, not the repo (GRPH-2177).
+
+    Reads the pin; at `target` it returns `status: current` having read nothing else and posted
+    nothing. Otherwise it diffs from the pin, reads only the nodes the diff touches, posts those
+    and moves the rest with one advance. `full` (the nightly reconcile), an unusable pin, or
+    `repair` (a reason the map is not trusted even though pinned at `target`) take the full
+    path: build at `target`, read the whole map, post every file. `progress["total"]` is set to
+    the node count before anything is posted."""
+    progress = {} if progress is None else progress
+    pin = read_pin(call)
+    existing: dict[str, dict] | None = None
+    if pin is None:
+        current = call("get_code_map", {"limit": 0})
+        existing = {n["path"]: n for n in current.get("nodes", [])}
+        pinned, why = pinned_revision(current)
+    else:
+        pinned, why = pin_revision(pin)
+    out: dict = {"pinned": pinned, "target": target}
+    if not full and pinned == target and not repair:
+        return {**out, "status": "current"}
+    reason = "" if full else (repair if pinned == target else
+                              fallback_reason(repo, pinned, why, target))
+    if full or reason:
+        existing = existing_map(call) if existing is None else existing
+        built = build(repo, target)
+        planned = plan(built, existing)
+        out.update(status="full", reason=reason, built=built, planned=planned)
+    else:
+        changes = name_status(repo, pinned, target)
+        restamp = existing is not None
+        if existing is None:
+            touched = sorted({p for _, p, _ in changes} | {o for _, _, o in changes if o})
+            if len(touched) > PIN_PATHS_MAX:
+                existing, restamp = existing_map(call), False
+            elif touched:
+                sub = read_pin(call, touched) or {}
+                existing = {n["path"]: n for n in sub.get("nodes", [])}
+            else:
+                existing = {}
+        planned = plan_since(repo, pinned, target, existing, restamp=restamp, changes=changes)
+        built = {"revision": target}
+        out.update(status="since", planned=planned, built=built)
+    progress["total"] = len(planned["nodes"])
+    if not dry_run:
+        out["done"] = apply(call, built, planned)
+    return out

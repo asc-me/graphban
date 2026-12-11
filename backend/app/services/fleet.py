@@ -17,7 +17,7 @@ import time
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import and_, case, exists, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.orm import Session, object_session
 
 from app.models import Agent, AreaReservation, Enrolment, Item, Project
@@ -66,12 +66,20 @@ _CANONICAL_VENDOR = {
 }
 
 
+#: agy's packaged model ids (GRPH-2295). agy 1.5.25 lists only
+#: `gemini-4-hydrogen-{low,medium,high,xhigh}` and the matrix names two of them,
+#: so a child that declares the model id as its vendor is Google. Only this
+#: family is folded: `gemini-` alone has not been seen as a vendor string.
+_GOOGLE_MODEL_PREFIXES = ("gemini-4-hydrogen-",)
+
+
 def canonical_vendor(vendor: str) -> str:
     """The company spelling of `vendor`, or `vendor` itself when it is not an alias.
 
     Adapter names fold onto the company the matrix already records (`claude` is
     `anthropic`, `grok` is `xai`, and the rest of `_CANONICAL_VENDOR`). A grok
-    model id used as a vendor (`grok-4.7`) is xAI too. An empty string and
+    model id used as a vendor (`grok-4.7`) is xAI too, and an agy model id
+    (`gemini-4-hydrogen-high`) is Google (GRPH-2295). An empty string and
     `undeclared` stay as they are: two unknowns are not one vendor, and a missing
     field must not become a company. Any other spelling is returned unchanged —
     this is not a guess about vendors the ledger has not seen twice.
@@ -83,6 +91,8 @@ def canonical_vendor(vendor: str) -> str:
         return vendor
     if key.startswith("grok-"):
         return "xai"
+    if key.startswith(_GOOGLE_MODEL_PREFIXES):
+        return "google"
     return _CANONICAL_VENDOR.get(key, vendor)
 
 
@@ -870,7 +880,7 @@ def list_agents(db: Session, project_id: str | None = None, *,
         stmt = stmt.where(Agent.project_id == project_id)
     # `where`, `limit` and `offset` narrow WHICH agents are built (GRPH-1253): the REST roster
     # and Live ask for the few they show and count the rest in SQL (`roster_counts`). Left
-    # out, this is the whole roster, which is what MCP `fleet_status` keeps returning.
+    # out, this is the whole roster; MCP `fleet_status` passes `listed_clause` (GRPH-2319).
     if where is not None:
         stmt = stmt.where(where)
     stmt = stmt.order_by(Agent.project_id, Agent.number)
@@ -1026,14 +1036,36 @@ def roster_clauses(db: Session, *, now: datetime,
                  or_(Agent.last_seen_at.is_(None), Agent.last_seen_at < ttl_cut))
     offline = (or_(and_(Agent.api_key_id.isnot(None), Agent.api_key_id.in_(dead)), stale)
                if dead else stale)
-    held = or_(exists().where(Item.claimed_by == Agent.id),
-               exists().where(Item.review_claimed_by == Agent.id))
+    # Uncorrelated IN, not a correlated EXISTS (GRPH-2152). `items.claimed_by` has no index,
+    # so the EXISTS scanned the item table once per agent: 52,113 agents x 2,017 items made
+    # this predicate ~2.7 s of each roster query. The subquery runs once. `IS NOT NULL` keeps
+    # it NULL-safe: `x IN (…, NULL)` is NULL rather than false when x is absent.
+    held = or_(Agent.id.in_(select(Item.claimed_by).where(Item.claimed_by.isnot(None))),
+               Agent.id.in_(select(Item.review_claimed_by)
+                            .where(Item.review_claimed_by.isnot(None))))
     orphaned = and_(Agent.branch.isnot(None), Agent.branch != "")
     quiet_cut = now - timedelta(seconds=recent)
     collapsed = and_(offline, ~held, Agent.dismissed_at.is_(None),
                      or_(orphaned, Agent.last_seen_at.is_(None),
                          Agent.last_seen_at < quiet_cut))
     return {"offline": offline, "held": held, "orphaned": orphaned, "collapsed": collapsed}
+
+
+def listed_clause(db: Session, *, now: datetime,
+                  lease_seconds: int = DEFAULT_LEASE_SECONDS,
+                  recent_seconds: int | None = None):
+    """Which agents MCP `fleet_status` builds in full (GRPH-2319): not offline, or holding a
+    lease or review claim, or seen within `recent_seconds`. Everything else is only counted."""
+    c = roster_clauses(db, now=now, lease_seconds=lease_seconds, recent_seconds=recent_seconds)
+    recent = ROSTER_RECENT_SECONDS if recent_seconds is None else recent_seconds
+    return or_(~c["offline"], c["held"],
+               Agent.last_seen_at >= now - timedelta(seconds=recent))
+
+
+def present_clause(db: Session, *, now: datetime, lease_seconds: int = DEFAULT_LEASE_SECONDS):
+    """Agents `list_agents` could call anything but offline (GRPH-2319) — the SQL twin of its
+    state rule, so a caller that drops offline rows never builds them first."""
+    return ~roster_clauses(db, now=now, lease_seconds=lease_seconds)["offline"]
 
 
 def roster_counts(db: Session, project_id: str | None, *, now: datetime,
@@ -1210,7 +1242,8 @@ def fleet_status(db: Session, project_id: str | None = None, *,
                  lease_seconds: int = DEFAULT_LEASE_SECONDS,
                  minted_by: str | None = None,
                  caller_user_id: str | None = None,
-                 collapsed: bool = False) -> dict:
+                 collapsed: bool = False,
+                 roster_only: bool = False) -> dict:
     """The roster plus the clock every member must obey.
 
     The intervals travel WITH the roster on purpose: an agent that does not know the
@@ -1234,8 +1267,15 @@ def fleet_status(db: Session, project_id: str | None = None, *,
     `collapsed` (GRPH-1253) is the REST view: it returns what `collapse_roster` would make of
     the full roster, but loads only the agents that stay in it and counts the rest in SQL.
     MCP never sets it, so its output is unchanged.
+
+    `roster_only` (GRPH-2301) is the `view=roster` read: the same roster without `measured`,
+    `routing_guidance` or `probe_suggestions`. Those are the whole measured matrix — about
+    371KB of a 382KB reply on a project with 53,792 agent rows — and building it on every
+    worker-sizing poll timed drains out (`roster_unreadable`). The keys are ABSENT, not
+    empty: an empty `measured` would read as "nothing measured", which is a different claim
+    from "not asked for". Every other view still computes them.
     """
-    from app.services import delegation as delegation_svc
+    from app.services import drains as drains_svc
     from app.services import fleet_matrix
     from app.services import fleet_profiles
     from app.services import projects as projects_svc
@@ -1244,6 +1284,13 @@ def fleet_status(db: Session, project_id: str | None = None, *,
     # supervisor sees the freed rows on the same tick it detects the absence. Idempotent —
     # a second call on the same tick finds nothing to release.
     requeue_offline_items(db, project_id=project_id, lease_seconds=lease_seconds)
+    # GRPH-2253: the project is read ONCE and held for the whole call. `item.key` in the
+    # roster, `measured` and `policy_of` each reach for it, and the Session's identity map
+    # holds rows weakly — so whether each of those was a fresh SELECT or a map hit depended on
+    # whether some other object happened to keep the row alive at that moment. The roster's
+    # statement count moved by one between otherwise identical calls (23 vs 22 on CI).
+    # Loaded after the requeue, whose release commits and would expire it.
+    routing_project = db.get(Project, project_id) if project_id else None
     if collapsed:
         now = datetime.now(timezone.utc)
         counts = roster_counts(db, project_id, now=now, lease_seconds=lease_seconds)
@@ -1252,24 +1299,28 @@ def fleet_status(db: Session, project_id: str | None = None, *,
                                  "collapsed"])
         by_role, online, total = counts["by_role"], counts["online"], counts["total"]
     else:
-        agents = list_agents(db, project_id, lease_seconds=lease_seconds)
-        live = [a for a in agents if a["state"] != "offline"]
+        # GRPH-2319: the MCP roster used to build EVERY agent in the project and keep them all —
+        # 53,939 rows on the box, 8.5 s and 431 KB per call for 5 agents worth reading. It now
+        # builds only the agents a supervisor can act on: present ones (and quarantined), any
+        # agent holding a lease or a review claim whatever its presence — the dead holder is
+        # the row a human most needs — and offline agents seen inside ROSTER_RECENT_SECONDS,
+        # so a child that just finished is still matched to its row. The rest are counted in
+        # SQL, so `total` and `online` still cover the whole table.
+        #
         # Counted BY ROLE, not just totalled. "4 agents online" is the same number whether it
         # is a balanced fleet or four workers with nobody to review them, and those need
         # opposite actions — the second is a review queue about to back up. `all-in-one` is
         # reported beside the roles rather than folded into one of them, because an
         # unspecialised agent is the DEFAULT posture and showing it as a worker would
         # misdescribe the commonest deployment. Pre-merge "reviewer" agents resolve to
-        # "worker" on read (S3 D-b).
-        by_role = {r: sum(1 for a in live
-                           if _resolve_stored_role(a["active_role"]) == r) for r in ROLES}
-        by_role[ALL_IN_ONE] = sum(1 for a in live if a["active_role"] == ALL_IN_ONE)
-        online, total = len(live), len(agents)
+        # "worker" on read (S3 D-b) — `roster_counts` applies the same rule.
+        now = datetime.now(timezone.utc)
+        counts = roster_counts(db, project_id, now=now, lease_seconds=lease_seconds)
+        agents = list_agents(db, project_id, lease_seconds=lease_seconds, now=now,
+                             where=listed_clause(db, now=now, lease_seconds=lease_seconds))
+        by_role, online, total = counts["by_role"], counts["online"], counts["total"]
     seats = list_enrolments(db, project_id, minted_by=minted_by) if minted_by else None
-    measured = delegation_svc.measured(db, project_id)
-    routing_project = db.get(Project, project_id) if project_id else None
-    routing_tag = (getattr(routing_project, "tag", None) or getattr(routing_project, "name", None)
-                   or project_id or "all projects")
+    matrix = {} if roster_only else _measured_block(db, project_id, routing_project)
     return {
         "agents": agents,
         **({"collapsed": counts["collapsed"]} if collapsed else {}),
@@ -1282,20 +1333,7 @@ def fleet_status(db: Session, project_id: str | None = None, *,
         "presence_ttl_seconds": presence_ttl_seconds(lease_seconds),
         "heartbeat_interval_seconds": heartbeat_interval_seconds(lease_seconds),
         **fleet_profiles.attach(db, {}, user_id=caller_user_id, project_id=project_id),
-        # PRD-41 D5: per vendor × model × capability, with `n`, `bands` and a `layer`.
-        # The supervisor's matrix scores measured axes only past its own sample floor;
-        # this side states counts. `probe_suggestions` is a list, empty when nothing is
-        # new — an absence is not a clean "no probes needed" if we never looked, so the
-        # key is always present.
-        "measured": measured,
-        # The routing table gbfleet is served, graded on the server (PREFER / OK / AVOID /
-        # PROBE) from the same `measured` cells above. The Harness page's Guidance tab shows
-        # this exact string; it does not grade anything itself.
-        "routing_guidance": harness_svc.routing_guidance_text(
-            harness_svc._routing_from_measured(measured, floor=harness_svc.FLOOR),
-            project_tag=routing_tag, window_days=harness_svc.WINDOW_DAYS,
-            floor=harness_svc.FLOOR, generated_at=_routing_stamp()),
-        "probe_suggestions": delegation_svc.probe_suggestions(db, project_id),
+        **matrix,
         # GRPH-950: unstarted work that a blocker keeps out of every claim path — above all
         # the dependents `gbfleet until` holds while their dependency's PR is unmerged
         # ("waiting on #397 to merge"). The roster showed who is working; it could not show
@@ -1320,6 +1358,38 @@ def fleet_status(db: Session, project_id: str | None = None, *,
         # installed, and nothing here infers `main`.
         "release_ref": projects_svc.release_ref_view(db, project_id),
         **_line_unready(db, project_id),
+        # GRPH-2394 (P122 "Drain record"): this project's drain records, read on the call the
+        # supervisor already makes each cycle, so a scope `add_to_drain` wrote lands with no
+        # restart. Always present: `[]` means this project has no drain, not "not looked at".
+        "drains": drains_svc.list_drains(db, project_id),
+    }
+
+
+def _measured_block(db: Session, project_id: str | None, routing_project) -> dict:
+    """`measured`, `routing_guidance` and `probe_suggestions` for `fleet_status` (GRPH-2301).
+
+    The expensive half of the roster, split out so `view=roster` can skip it whole.
+    """
+    from app.services import delegation as delegation_svc
+
+    measured = delegation_svc.measured(db, project_id)
+    routing_tag = (getattr(routing_project, "tag", None) or getattr(routing_project, "name", None)
+                   or project_id or "all projects")
+    return {
+        # PRD-41 D5: per vendor × model × capability, with `n`, `bands` and a `layer`.
+        # The supervisor's matrix scores measured axes only past its own sample floor;
+        # this side states counts. `probe_suggestions` is a list, empty when nothing is
+        # new — an absence is not a clean "no probes needed" if we never looked, so the
+        # key is always present on every view that computes it (all but `roster`).
+        "measured": measured,
+        # The routing table gbfleet is served, graded on the server (PREFER / OK / AVOID /
+        # PROBE) from the same `measured` cells above. The Harness page's Guidance tab shows
+        # this exact string; it does not grade anything itself.
+        "routing_guidance": harness_svc.routing_guidance_text(
+            harness_svc._routing_from_measured(measured, floor=harness_svc.FLOOR),
+            project_tag=routing_tag, window_days=harness_svc.WINDOW_DAYS,
+            floor=harness_svc.FLOOR, generated_at=_routing_stamp()),
+        "probe_suggestions": delegation_svc.probe_suggestions(db, project_id),
     }
 
 
@@ -1555,6 +1625,10 @@ TOOL_ROLES: dict[str, tuple[str, ...]] = {
     # `claim_next` two entries up, so a planner has NO AUTHORED WORK TO LAUNDER. If this ever
     # gains a second role, that argument evaporates silently; a test asserts it does not.
     "mint_enrolment": ("planner",),
+    # GRPH-2394 (P122 "Drain record"): only a planner adds a scope to a drain or removes one.
+    # Adding one is what makes a supervisor mint seats for it, so it sits with minting.
+    "add_to_drain": ("planner",),
+    "remove_from_drain": ("planner",),
     # GRPH-1856. A planner opens a bench run: it mints seats on a scratch project, as it does
     # for a wave. A worker has no seats to mint.
     "bench": ("planner",),
@@ -1646,6 +1720,8 @@ OPEN_TOOLS: dict[str, str] = {
         "scan_status", "scans_due",
         # PRD-62 S2: the entitlement registry read; the write is planner-gated above.
         "list_entitlements",
+        # GRPH-P117: the tier routing savings rollup.
+        "tier_savings",
         # PRD-P63 S2a: the toggles read; there is no MCP write (D10).
         "get_rule_toggles", "unscoped_fixes",
         # P75 S1: any role may answer a peer's decision wait; the filer is refused in-service.
@@ -2361,7 +2437,10 @@ def could_review(db: Session, *, item: Item, exclude_agent_id: str,
     Anything offline, quarantined, dismissed or on an expired seat cannot act at all, so
     counting it would let a dead agent hold a gate open.
     """
-    for row in list_agents(db, item.project_id, lease_seconds=lease_seconds):
+    # Only agents that can be present are built (GRPH-2319): the whole roster was 54k rows.
+    now = datetime.now(timezone.utc)
+    for row in list_agents(db, item.project_id, lease_seconds=lease_seconds, now=now,
+                           where=present_clause(db, now=now, lease_seconds=lease_seconds)):
         if row["id"] == exclude_agent_id or row["state"] in ("offline", "quarantined"):
             continue
         cand = db.get(Agent, row["id"])
@@ -4164,6 +4243,7 @@ def reopen_on_red(db: Session, item: Item, arrived: list,
     item.bounce_pinned_until = (datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
                                 if author else None)
     item.bounce_reason = reason
+    item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
     item.evidence = items_svc.append_evidence(item.evidence, [{
         "kind": "note", "detail": reason,
         "url": run if str(run).startswith("http") else ""}])
@@ -4259,6 +4339,7 @@ def _apply_ci_green_return(item: Item, passing: dict, *, copy_receipt: bool) -> 
     }])
     item.status = "review"
     item.bounce_reason = ""
+    item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
     item.bounce_pinned_to = None
     item.bounce_pinned_until = None
     item.review_claimed_by = None
@@ -4393,6 +4474,7 @@ def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str
     item.bounce_pinned_until = (datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
                                 if author else None)
     item.bounce_reason = reason
+    item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
     item.evidence = items_svc.append_evidence(item.evidence, [{
         "kind": "note", "detail": reason, "url": run if run.startswith("http") else ""}])
     delegation_svc.on_outcome(db, item, "bounced")
@@ -4403,6 +4485,18 @@ def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str
 #: so any hold they had on the item ends there (GRPH-1283).
 SIGN_OFF_RULES = (SABOTAGE_REQUIRED_RULE, GAP_BLOCKS_RULE, DISTINCT_VENDOR_RULE,
                   HUMAN_CLAUSE_RULE)
+#: What each of those rules raises when it refuses a sign-off, in the same order. `sign_off`
+#: hangs the work mark its rules read on the one raised (GRPH-2370).
+SIGN_OFF_RULE_REFUSALS = (SabotageRequired, GapUnlinked, ReviewerPropertyRequired,
+                          HumanClauseBlocked)
+
+
+def refused_work(exc: BaseException) -> dict:
+    """`{"work": mark}` for a refusal's `meta` when the gate that raised `exc` marked the work
+    it turned away, else `{}` (GRPH-2370). `observations.on_refusal` stores it on the refusal
+    so the gate rows judge it against a pass marked on the same basis."""
+    work = getattr(exc, "work", None)
+    return {"work": dict(work)} if isinstance(work, dict) and work else {}
 
 
 def _predicate(name: str, *, compared: bool, detail: str, waived: dict) -> dict:
@@ -4512,6 +4606,11 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     item = db.get(Item, item_id)
     if item is None:
         raise ValueError(f"item not found: {item_id}")
+    from app.services import observations as observations_svc
+    # GRPH-2370. The work as the reviewer found it, before this call writes its own receipts:
+    # what the review gate row compares against the work at an earlier bounce. What the
+    # reviewer adds here is evidence about the review, not a change to the work.
+    work_before = observations_svc.work_mark(item)
     # BEFORE the authorship gates, because "this was never submitted" is the more fundamental
     # refusal: reporting a self-review on an item still in progress would send the caller
     # looking for a second agent when the actual answer is that the work is not finished.
@@ -4587,6 +4686,14 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     # through the shared helper is what makes "the record only grows" a property of the field
     # rather than a habit each writer has to remember.
     merged = items_svc.append_evidence(item.evidence, evidence or [])
+    # GRPH-2370. The work as this sign-off's RULES read it: the stored record plus the receipts
+    # this call brings (a sabotage the rule asked for is a change to what it refused). The
+    # review pass keeps `work_before`: the reviewer's receipts are not a change to the work.
+    # ONE mark for both outcomes of this call: a rule that refuses it carries this mark out on
+    # its exception (below), and a pass stores it on the holds it closes. Marking the refusal
+    # from the stored record instead made every refusal read as a catch, because the passing
+    # call's own receipts were then the difference.
+    rule_work = observations_svc.work_mark(item, evidence=merged)
     if needs_adversarial_evidence(item) and not items_svc.has_effective_sabotage(merged):
         vacuous = items_svc.vacuous_sabotages(merged)
         raise MissingAdversarialEvidence(
@@ -4596,10 +4703,14 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
             + (f" — {len(vacuous)} recorded sabotage(s) broke NOTHING, which means the test "
                "cannot fail rather than that the claim is guarded" if vacuous else "")
         )
-    require_reviewer_sabotage(db, item, fresh)
-    require_gap_followups(db, item, merged)
-    require_reviewer_property(db, item, agent_id)
-    require_no_human_clause(db, item, agent_id)
+    try:
+        require_reviewer_sabotage(db, item, fresh)
+        require_gap_followups(db, item, merged)
+        require_reviewer_property(db, item, agent_id)
+        require_no_human_clause(db, item, agent_id)
+    except SIGN_OFF_RULE_REFUSALS as e:
+        e.work = rule_work  # the boundary puts it in the refusal's meta (`refused_work`)
+        raise
     # THE ACCEPTANCE COVERAGE GATE (GRPH-884). Each acceptance clause in the item's `## Tests`
     # section must have a named test in the evidence. A sabotage receipt does NOT substitute —
     # that is the defect this closes: sabotage can only mutate code some test already reaches,
@@ -4961,10 +5072,22 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     # GRPH-1972. Same reason: a stall whose last open build item this was clears here too.
     from app.services.alerts import clear_settled_stall
     clear_settled_stall(db, item.prd_id)
-    from app.services import observations as observations_svc
+    remember_gate_work(db, item.id, work_before)
     observations_svc.on_sign_off(db, item, fresh)
-    observations_svc.on_rules_passed(db, item, SIGN_OFF_RULES)
+    observations_svc.on_rules_passed(db, item, SIGN_OFF_RULES, work=rule_work)
     return item
+
+
+def remember_gate_work(db: Session, item_id: str, work: dict) -> None:
+    """Hold an item's work mark for the audit row of this call (GRPH-2370). The MCP dispatcher
+    writes the `sign_off` / `bounce` event after the service returns, and `gate_work` hands
+    it the mark the service took; the session is the call's, so nothing outlives it."""
+    db.info.setdefault("gate_work", {})[item_id] = dict(work)
+
+
+def gate_work(db: Session, item_id: str) -> dict | None:
+    """The work mark `remember_gate_work` held for this item in this call, taken once."""
+    return (db.info.get("gate_work") or {}).pop(item_id, None)
 
 
 #: The `detail` prefix of the receipt the gbfleet Merger writes when a squash lands
@@ -5099,8 +5222,13 @@ def tier_is_below(declared: str | None, needs: str | None) -> bool:
 
 
 def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
-           lease_seconds: int = DEFAULT_LEASE_SECONDS, needs_tier: str | None = None) -> Item:
+           lease_seconds: int = DEFAULT_LEASE_SECONDS, needs_tier: str | None = None,
+           kind: str | None = None) -> Item:
     """Send an item back to `next`, pinned to its AUTHOR for one lease period (D-f).
+
+    `kind` is the reviewer's recorded reason kind (GRPH-2369): `defect` or `record`, read
+    back through `rules.bounce_risk_class`. Optional; absent is stored as NULL, which the
+    review gate rows leave out rather than guess. Any other value is refused.
 
     The author still has the worktree, the branch and the context; handing half-finished work
     to a cold agent throws away exactly what cluster assignment exists to preserve.
@@ -5130,6 +5258,13 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
         needs_tier = needs_tier.strip()
         if needs_tier not in TIERS:
             raise ValueError(f"needs_tier must be one of {list(TIERS)}")
+    from app.services.rules import BOUNCE_KINDS
+    if kind is not None:
+        # Checked before anything moves: a refused kind leaves the item where it was. A blank
+        # is not a kind the reviewer chose, so it is refused rather than stored as unknown.
+        if not isinstance(kind, str) or kind.strip() not in BOUNCE_KINDS:
+            raise ValueError(f"kind must be one of {list(BOUNCE_KINDS)}")
+        kind = kind.strip()
     release_reservations(db, item_id=item.id)
     author = None if needs_tier else item.built_by
     item.status = "next"
@@ -5149,6 +5284,17 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     # KEPT, not just demanded (GRPH-378). Requiring a reason and dropping it left the author
     # exactly where a reasonless bounce would — the rejection arrives, the fix does not.
     item.bounce_reason = (f"{NEEDS_TIER_PREFIX}{needs_tier}: " if needs_tier else "") + reason.strip()
+    # Rewritten on every bounce, like the reason: a bounce without a kind must not inherit the
+    # last one's class. Every other writer of `bounce_reason` (a red CI return, the behind and
+    # undeclared holds, the green return) sets it to None for the same reason: CI and the
+    # supervisor are not a reviewer, and a kind left over from an earlier review would read
+    # back as their return's class.
+    item.bounce_kind = kind
+    if not unmerged:
+        # GRPH-2370: the work the reviewer turned away, for the gate rows' catch and friction.
+        # A bounce writes no receipt and moves no commit, so the item as it stands is that work.
+        from app.services import observations as observations_svc
+        remember_gate_work(db, item.id, observations_svc.work_mark(item))
     from app.services import delegation as delegation_svc
     from app.services import harness as harness_svc
     if not unmerged:
@@ -6328,6 +6474,11 @@ def issue_enrolment(db: Session, *, project_id: str, role: str, wave: str | None
         bound_only=bool(bound_only),
         expires_at=datetime.now(timezone.utc) + timedelta(minutes=ENROLMENT_TTL_MINUTES),
     )
+    from app.services import runs as runs_svc
+
+    row.run_id = runs_svc.open_for_seat(
+        db, project_id=project_id, wave=wave, minted_by=minted_by, issued_by=issued_by,
+        prd_id=prd_id, line_id=line_id).id
     db.add(row)
     db.commit()
     db.refresh(row)
@@ -6367,10 +6518,79 @@ def mint_enrolment_as(db: Session, *, minter_id: str, project_id: str, role: str
         raise authz.Forbidden(
             f"this credential is eligible for {', '.join(allowed)}; cannot mint a {role!r} seat",
             hint="mint a credential for that role in the Fleet view first")
+    refuse_second_unstick(db, project_id, wave)
     return issue_enrolment(db, project_id=project_id, role=role, wave=wave, minted_by=minter_id,
                            item_id=item_id, delegation_id=delegation_id, prd_id=prd_id,
                            line_id=line_id,
                            review_only=review_only, bound_only=bound_only)
+
+
+UNSTICK_WAVE_PREFIX = "unstick:"
+
+
+class UnstickAttemptRecorded(ValueError):
+    """A second unstick seat for a drain and reason: the one attempt is spent."""
+
+
+def unstick_wave(drain: str, reason: str) -> str:
+    """The `wave` label an unstick seat carries: the stuck drain and the stuck reason.
+
+    The server is the standing watcher's memory (GRPH-P115 D1). A seat already records its
+    wave, so the pair is stored there and no column is needed. The stuck alert for the same
+    pair carries the same string (`alerts.STUCK_KIND`)."""
+    return f"{UNSTICK_WAVE_PREFIX}{drain}:{reason}"
+
+
+def unstick_attempt(db: Session, project_id: str, drain: str, reason: str) -> dict | None:
+    """The seat recorded for this drain and reason that counts as an attempt, or None.
+
+    A seat that expired unredeemed was never an attempt (the child never registered), so a
+    watcher that crashed before the child came up spawns again. Revoked seats do not count
+    either. Newest first, so the answer is the latest attempt."""
+    return _unstick_attempt_for_wave(db, project_id, unstick_wave(drain, reason))
+
+
+def _unstick_attempt_for_wave(db: Session, project_id: str, wave: str) -> dict | None:
+    for seat in list_enrolments(db, project_id, wave=wave):
+        if seat["state"] in ("unused", "consumed"):
+            return seat
+    return None
+
+
+def refuse_second_unstick(db: Session, project_id: str, wave: str | None) -> None:
+    """Every mint of an `unstick:` wave goes through here, whichever door it came in by:
+    one attempt per stuck drain and reason is a server rule, not the watcher's promise."""
+    if not wave or not wave.startswith(UNSTICK_WAVE_PREFIX):
+        return
+    seat = _unstick_attempt_for_wave(db, project_id, wave)
+    if seat is not None:
+        raise UnstickAttemptRecorded(
+            f"an unstick attempt is already recorded for {wave[len(UNSTICK_WAVE_PREFIX):]} "
+            f"(seat {seat['id']}, {seat['state']}); one attempt per stuck reason")
+
+
+def unstick_state(db: Session, project_id: str, drain: str, reason: str) -> dict:
+    """What the server remembers for one stuck drain and reason: the attempt seat's state
+    (`unused`, `consumed`, or None) and whether its Response Needed is open."""
+    from app.services import alerts as alerts_svc
+
+    seat = unstick_attempt(db, project_id, drain, reason)
+    return {"drain": drain, "reason": reason, "seat": seat["state"] if seat else None,
+            "seat_id": seat["id"] if seat else None,
+            "alert_open": alerts_svc.stuck_alert_open(db, project_id,
+                                                      unstick_wave(drain, reason))}
+
+
+def mint_unstick_seat(db: Session, *, minter_id: str, project_id: str, api_key,
+                      drain: str, reason: str) -> tuple[Enrolment, str] | None:
+    """Mint the one unstick seat for a drain and reason, or None when an attempt is recorded.
+
+    One attempt per stuck reason: the second call returns None rather than a second seat."""
+    try:
+        return mint_enrolment_as(db, minter_id=minter_id, project_id=project_id, role="worker",
+                                 api_key=api_key, wave=unstick_wave(drain, reason))
+    except UnstickAttemptRecorded:
+        return None
 
 
 def reissue_enrolment(db: Session, *, enrolment_id: str) -> tuple[Enrolment, str]:
@@ -6518,10 +6738,14 @@ def list_credentials(db: Session, project_id: str | None = None) -> list[dict]:
     if project_id:
         stmt = stmt.where(ApiKey.project_id == project_id)
     rows = list(db.scalars(stmt.order_by(ApiKey.created_at.desc())).all())
+    # Counted in SQL, per listed key (GRPH-2152): this built every Agent row in the instance
+    # (52,113 on the box) to count how many name each of a handful of keys.
     agents_by_key: dict[str, int] = {}
-    for a in db.scalars(select(Agent)).all():
-        if a.api_key_id:
-            agents_by_key[a.api_key_id] = agents_by_key.get(a.api_key_id, 0) + 1
+    for batch in _batches([r.id for r in rows]):
+        for kid, n in db.execute(select(Agent.api_key_id, func.count())
+                                 .where(Agent.api_key_id.in_(batch))
+                                 .group_by(Agent.api_key_id)).all():
+            agents_by_key[kid] = n
     return [{
         "id": r.id,
         "name": r.name,
@@ -6837,6 +7061,21 @@ def _live_reviewer_tools(db: Session, agents: list[Agent],
     return out
 
 
+def _present_agents(db: Session, project_id: str | None) -> list[Agent]:
+    """The agents `presence_state` could call present, read with a SQL bound (GRPH-2152).
+
+    A superset of what `_live_reviewer_tools` keeps: it is cut at the presence TTL measured
+    from a clock read BEFORE the one `presence_state` reads, so nothing it would keep is left
+    out, and it still applies its own test to every row. Offline agents — almost all of a
+    long-lived project's rows — are never built.
+    """
+    cut = datetime.now(timezone.utc) - timedelta(seconds=presence_ttl_seconds())
+    stmt = select(Agent).where(Agent.last_seen_at >= cut)
+    if project_id:
+        stmt = stmt.where(Agent.project_id == project_id)
+    return list(db.scalars(stmt.order_by(Agent.project_id, Agent.number)).all())
+
+
 def review_queue(db: Session, project_id: str | None = None) -> list[dict]:
     """Items awaiting review, each carrying WHO BUILT IT.
 
@@ -6848,9 +7087,15 @@ def review_queue(db: Session, project_id: str | None = None) -> list[dict]:
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
     rows = list(db.scalars(stmt.order_by(Item.sort_order, Item.number)).all())
-    agents = list(db.scalars(select(Agent)).all())
-    labels = {a.id: (a.label or a.id) for a in agents}
-    holders = {a.id: a for a in agents}
+    # Only the agents a row names, plus the live candidates `_live_reviewer_tools` reads
+    # (GRPH-2152). This used to build every Agent in the instance — 52,113 on the box — for a
+    # queue of a few rows, which is most of why the Fleet page took ~15 s to paint.
+    named = {i for it in rows for i in (it.built_by, it.review_claimed_by) if i}
+    holders: dict[str, Agent] = {}
+    for batch in _batches(sorted(named)):
+        for a in db.scalars(select(Agent).where(Agent.id.in_(batch))).all():
+            holders[a.id] = a
+    labels = {a.id: (a.label or a.id) for a in holders.values()}
     live_tools: dict[str | None, list[frozenset[str]]] = {}
     out = []
     for it in rows:
@@ -6867,7 +7112,8 @@ def review_queue(db: Session, project_id: str | None = None) -> list[dict]:
         # an ordinary item.
         needs = acceptance_needs(it.description or "")
         if it.project_id not in live_tools:
-            live_tools[it.project_id] = _live_reviewer_tools(db, agents, it.project_id)
+            live_tools[it.project_id] = _live_reviewer_tools(
+                db, _present_agents(db, it.project_id), it.project_id)
         out.append({
             "id": it.id, "key": it.key, "title": it.title, "branch": it.branch,
             "built_by": it.built_by,
@@ -6961,7 +7207,11 @@ def propose_allocation(db: Session, project_id: str | None = None, *,
     """
     from app.services import collision as collision_svc
 
-    roster = [a for a in list_agents(db, project_id, lease_seconds=lease_seconds)
+    # Offline agents are cut in SQL, not built and then dropped (GRPH-2319).
+    now = datetime.now(timezone.utc)
+    roster = [a for a in list_agents(db, project_id, lease_seconds=lease_seconds, now=now,
+                                     where=present_clause(db, now=now,
+                                                          lease_seconds=lease_seconds))
               if a["state"] not in ("offline", "quarantined")]
     reserved = {_normalise_area(r.area) for r in active_reservations(db, project_id)}
     free_clusters = [
@@ -7586,6 +7836,7 @@ def _send_back_behind(db: Session, item: Item, *, branch: str, reason: str) -> N
     item.review_claimed_at = None
     item.branch = branch or item.branch
     item.bounce_reason = reason
+    item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
 
 
 #: The directive kind `_hold_undeclared` queues on the builder (GRPH-1591).
@@ -7618,6 +7869,7 @@ def _hold_undeclared(db: Session, item: Item, *, branch: str, reason: str) -> No
         item.claimed_at = datetime.now(timezone.utc)
     item.branch = branch or item.branch
     item.bounce_reason = reason
+    item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
     who = item.claimed_by or item.built_by
     agent = db.get(Agent, who) if who else None
     if agent is None:

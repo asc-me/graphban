@@ -24,6 +24,7 @@ only one of them means stop.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -39,6 +40,7 @@ from . import adapters
 from .adapters import explain_exit
 from .client import (Graphban, NotPermitted, ObservationRefused, ProtocolError,
                      ServerUnreachable, ToolFailed)
+from . import drain_outcome as outcome_mod
 from . import headroom as headroom_mod
 from gbagent.config import SetupFailed, prepare
 from .headroom import Headroom
@@ -52,7 +54,7 @@ from . import touchpoints as tp_mod
 from .observe import NEVER_REGISTERED, ChildRecord
 from .seat import Seat, instruction_for
 from .spawn import (
-    REGISTRATION_WINDOW, Child, Launch, LaunchFailed, Reason, VendorLimit,
+    REGISTRATION_WINDOW, Child, Launch, LaunchFailed, NeverRegistered, Reason, VendorLimit,
     await_registration, build_holdings, review_holdings,
     spawn, stop,
 )
@@ -263,6 +265,14 @@ class Wave:
     #: ("<item>: <Class>: <message>"). Empty means no spawn raised — a missing
     #: list would read the same way, which is how a killed process used to look.
     spawn_failed: list[str] = field(default_factory=list)
+    #: GRPH-2234. Set by `_start` when the slot search found every `gb/<wave>-N` under the
+    #: cap taken: `{wave, local, remote, detail}`. Empty means it never ran out.
+    slots_exhausted: dict = field(default_factory=dict)
+    #: GRPH-2234. The last `worktree.Pruned` a drain's branch prune returned, or None
+    #: when none has run. `kept_unique` on a stall is read from it.
+    last_prune: object = None
+    #: GRPH-2234. The slot stall is said once per process.
+    slot_stall_said: bool = False
     #: Observation writes (base, lease, PR, salvage) the server refused or never answered
     #: (GRPH-1346). Also in `failures`, one line each, but a count is what the summary can
     #: key `ok` on: a wave whose every record was dropped must not read as clean.
@@ -409,6 +419,10 @@ class Wave:
     vendor_out: dict[str, str] = field(default_factory=dict)
     #: GRPH-1372. `VendorLimit`s seen per adapter this wave; the second one ends the walk.
     vendor_limits: dict[str, int] = field(default_factory=dict)
+    #: GRPH-2118. Consecutive never-registered exits per adapter, and the adapters this run
+    #: called dead after `ADAPTER_DEAD_AFTER` of them. `until` stops spawning a dead adapter
+    #: and falls back to another configured one; reported in the terminal JSON.
+    adapters: outcome_mod.AdapterHealth = field(default_factory=outcome_mod.AdapterHealth)
     #: GRPH-1372. Adapters a child was started on, and adapters tried that never started
     #: one, in order. Both always reported, so "the wave continued" names who it continued on.
     vendors_launched: list[str] = field(default_factory=list)
@@ -1375,8 +1389,22 @@ def _live_child_owns(path: Path, children: Sequence[Child]) -> bool:
     return False
 
 
+def _item_unheld(row: dict | None) -> bool:
+    """True when the item's row says nobody can be building it (GRPH-2066).
+
+    No claimant and not `in_progress`. A row this supervisor could not read is not
+    unheld: unknown is not settled.
+    """
+    if not row:
+        return False
+    if str(row.get("claimed_by") or "").strip():
+        return False
+    return str(row.get("status") or "") != "in_progress"
+
+
 def _reclaim_idle_worktree(
     repo: Path, branch: str, holder: Path, children: Sequence[Child],
+    *, unheld: bool = False,
 ) -> bool:
     """Remove `holder` when this drain may take the branch back (GRPH-1785).
 
@@ -1390,6 +1418,14 @@ def _reclaim_idle_worktree(
     the branch tip deletes no commit: they stay on `branch`, which the resume
     then checks out. Requiring a pushed tip refused a holder whose commit was
     local only, on every cycle, for as long as the drain ran.
+
+    GRPH-2066. A seat file and nothing else, when the item is `unheld`. A child
+    that an earlier `until` left running when it exited is not adopted by the next
+    run (only a takeover adopts), so nothing reaps its tree when it finishes: git
+    calls it clean, its HEAD is the pushed tip, and its gitignored seat file kept
+    `is_dirty` true on every cycle. With nobody holding the item, no child can be
+    building in it, so the seat file is removed as `reap` would and the checkout
+    goes with it. Any change git sees still keeps the tree.
     """
     try:
         if holder.resolve() == Path(repo).resolve():
@@ -1398,15 +1434,105 @@ def _reclaim_idle_worktree(
         return False
     if _live_child_owns(holder, children):
         return False
-    if wt_mod.is_dirty(holder):
+    if wt_mod.porcelain(holder):
+        return False
+    seats = wt_mod.seats_present(holder)
+    if seats and not unheld:
         return False
     if not wt_mod.holds_branch_tip(repo, branch, holder):
         return False
     try:
+        for rel in seats:
+            (Path(holder) / rel).unlink(missing_ok=True)
+        if wt_mod.is_dirty(holder):
+            return False
         wt_mod.remove_worktree(repo, holder)
-    except wt_mod.GitError:
+    except (OSError, wt_mod.GitError):
         return False
     return True
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except OSError:
+        return wt_mod.worktree_key(a) == wt_mod.worktree_key(b)
+
+
+def _shown_paths(lines: Sequence[str], limit: int = 5) -> str:
+    shown = ", ".join(lines[:limit])
+    if len(lines) > limit:
+        shown += f", and {len(lines) - limit} more"
+    return shown
+
+
+def _free_resume_path(
+    repo: Path, path: Path, branch: str, children: Sequence[Child],
+) -> str:
+    """Make `path` usable for `git worktree add <path> <branch>`, or say why not (GRPH-2048).
+
+    "" when the path is free: absent, an empty directory, or a leftover `-resume`
+    checkout of `branch` from an earlier resume that is clean, has no live child,
+    and whose HEAD is the branch tip — that one is removed (never forced, the ref
+    stays) so the resume re-adds it. Anything else is left where it is and the
+    reason names the path and what is in it: a dirty tree, another branch, a
+    running child, or a directory that is not a worktree of this clone. `git
+    worktree add` on any of those fails "already exists" on every cycle.
+    """
+    path = Path(path)
+    if not path.exists():
+        return ""
+    try:
+        want = path.resolve()
+    except OSError:
+        want = path
+    if want not in wt_mod.registered_worktrees(repo):
+        try:
+            entries = sorted(p.name for p in path.iterdir())
+        except OSError as exc:
+            return f"{path} already exists and cannot be read ({exc}); not resuming {branch}"
+        if not entries:
+            return ""
+        return (
+            f"{path} already exists and is not a worktree of this clone "
+            f"(holds {_shown_paths(entries)}); not resuming {branch}"
+        )
+    on = wt_mod._git(path, "symbolic-ref", "--short", "-q", "HEAD", check=False).strip()
+    if on != branch:
+        if not on:
+            head = wt_mod._git(path, "rev-parse", "--short", "HEAD", check=False).strip()
+            on = f"a detached HEAD at {head or 'an unreadable commit'}"
+        return f"{path} is a leftover worktree on {on}, not {branch}; not resuming {branch}"
+    if _live_child_owns(path, children):
+        return f"{path} is in use by a running child; not resuming {branch} there"
+    changes = wt_mod.porcelain(path) + [f"seat file {s}" for s in wt_mod.seats_present(path)]
+    if changes:
+        return (
+            f"{path} is a leftover worktree of {branch} with uncommitted changes "
+            f"({_shown_paths([c.strip() for c in changes])}); not resuming {branch}"
+        )
+    if not wt_mod.holds_branch_tip(repo, branch, path):
+        return (
+            f"{path} is a leftover worktree of {branch} whose HEAD is not the branch tip; "
+            f"not resuming {branch}"
+        )
+    try:
+        wt_mod.remove_worktree(repo, path)
+    except wt_mod.GitError as exc:
+        return f"{path}: could not remove the leftover worktree of {branch} ({exc})"
+    return ""
+
+
+def _resume_miss_once(wave: Wave, detail: str, **fields) -> None:
+    """Record a resume miss, and emit it, only the first time this wave sees it (GRPH-2048).
+
+    The drain retries the same resume every cycle. The same leftover path repeated
+    hundreds of times reads as noise; once, with its reason, is what an owner acts on.
+    """
+    if detail in wave.resume_misses:
+        return
+    wave.resume_misses.append(detail)
+    observe.emit("resume_miss", detail=detail, **fields)
 
 
 def _worktree_in_resume_error(detail: str) -> str:
@@ -1457,6 +1583,9 @@ def _start(
     planned = len(seats)
     taken = set(occupied or ())
     slot_n = 1
+    # GRPH-2234. Which names the slot search found taken, and where, for the stall line.
+    local_taken: set[str] = set()
+    remote_taken: set[str] = set()
     resumes = list(wt_mod.choose_resume(wt_mod.orphans(repo), items or {}))
 
     for index, seat in enumerate(seats):
@@ -1498,7 +1627,7 @@ def _start(
                 agent_slot = f"{wave_name}-{slot}"
                 holder = wt_mod.worktree_holding(repo, bounced)
                 if holder is not None and _reclaim_idle_worktree(
-                    repo, bounced, holder, started,
+                    repo, bounced, holder, started, unheld=_item_unheld(row),
                 ):
                     observe.emit(
                         "resume_reclaimed",
@@ -1559,16 +1688,37 @@ def _start(
                 if orphan is not None:
                     slot = orphan.branch.rsplit("-", 1)[-1] or slot
                     agent_slot = f"{wave_name}-{slot}"
+                    target = workspace / f"{wave_name}-{slot}-resume"
+                    # GRPH-2048. An earlier resume's checkout at this path, or
+                    # elsewhere, holds the branch. A clean idle one is taken back;
+                    # anything else is said once, with what is in it.
+                    holder = wt_mod.worktree_holding(repo, orphan.branch)
+                    why = ""
+                    held_here = holder is not None and _same_path(holder, target)
+                    if holder is not None and not held_here:
+                        if _reclaim_idle_worktree(repo, orphan.branch, holder, started):
+                            observe.emit(
+                                "resume_reclaimed", item=seat.item or "",
+                                branch=orphan.branch, worktree=str(holder),
+                            )
+                        else:
+                            why = f"{orphan.branch}: already used by worktree at {holder}"
+                    if not why:
+                        why = _free_resume_path(repo, target, orphan.branch, started)
+                        if not why and held_here:
+                            observe.emit(
+                                "resume_reclaimed", item=seat.item or "",
+                                branch=orphan.branch, worktree=str(target),
+                            )
                     try:
-                        tree = wt_mod.resume(
-                            repo, workspace / f"{wave_name}-{slot}-resume", orphan,
-                        )
+                        if why:
+                            raise wt_mod.ResumeFailed(why)
+                        tree = wt_mod.resume(repo, target, orphan)
                         wave.resumed.append(orphan.branch)
                         taken.add(orphan.branch)
                     except wt_mod.ResumeFailed as exc:
                         # Do not abort. Spawn from HEAD; leave the leftover ref listed.
-                        wave.resume_misses.append(str(exc))
-                        observe.emit("resume_miss", detail=str(exc), branch=orphan.branch)
+                        _resume_miss_once(wave, str(exc), branch=orphan.branch)
             while tree is None:
                 slot = str(slot_n)
                 slot_n += 1
@@ -1576,10 +1726,9 @@ def _start(
                 branch = wt_mod.branch_name(wave_name, slot)
                 if branch in taken or wt_mod.branch_exists(repo, branch):
                     taken.add(branch)
+                    local_taken.add(branch)
                     if slot_n > 1000:
-                        raise wt_mod.BranchExists(
-                            f"no free gb/{wave_name}-* slot under 1000"
-                        )
+                        raise _slots_exhausted(wave_name, local_taken, remote_taken)
                     continue
                 try:
                     tree = _tree_for(repo, workspace, wave_name, slot, base=base)
@@ -1587,13 +1736,14 @@ def _start(
                     taken.add(branch)
                     if isinstance(exc, wt_mod.RemoteBranchTaken):
                         wave.remote_taken.append(str(exc))
+                        remote_taken.add(branch)
+                    else:
+                        local_taken.add(branch)
                     # The pre-check above caps a local collision at 1000. A remote
                     # that already has the name raises here instead, and an uncapped
                     # continue would spin for as long as every name is taken.
                     if slot_n > 1000:
-                        raise wt_mod.BranchExists(
-                            f"no free gb/{wave_name}-* slot under 1000"
-                        )
+                        raise _slots_exhausted(wave_name, local_taken, remote_taken)
                     continue
                 break
             def remember(child: Child) -> None:
@@ -1653,6 +1803,8 @@ def _start(
                 _report_event(wave, ledger, seat, "spawn_failed", text)
                 raise LaunchFailed(text) from exc
             _report_event(wave, ledger, seat, "registered")
+            if started:
+                wave.adapters.registered(started[-1].adapter)
         except ResumeBlocked as blocked:
             wave.resume_blocked.append({
                 "item": blocked.item,
@@ -1663,6 +1815,13 @@ def _start(
             continue
         except (LaunchFailed, wt_mod.GitError, wt_mod.BranchExists, SetupFailed) as exc:
             wave.failures.append(f"{agent_slot}: {exc}")
+            if isinstance(exc, wt_mod.SlotsExhausted):
+                wave.slots_exhausted = {
+                    "wave": wave_name, "local": exc.local, "remote": exc.remote,
+                    "detail": str(exc),
+                }
+            if isinstance(exc, NeverRegistered):
+                _count_unregistered(wave, exc)
             vendor_limit = isinstance(exc, VendorLimit)
             if tree is not None and tree.path.exists() and not any(
                 c.worktree == tree.path for c in started
@@ -1693,6 +1852,23 @@ def _start(
             break
 
     return started
+
+
+def _slots_exhausted(wave_name: str, local: set[str], remote: set[str]) -> wt_mod.SlotsExhausted:
+    """The slot search reached the cap (GRPH-2234), with where the names went."""
+    return wt_mod.SlotsExhausted(
+        f"no free gb/{wave_name}-* slot under 1000 "
+        f"(local {len(local)}, remote {len(remote)})",
+        local=len(local), remote=len(remote),
+    )
+
+
+def _count_unregistered(wave: Wave, exc: NeverRegistered) -> None:
+    """One child of `exc.adapter` never registered; the third in a row marks it dead (GRPH-2118)."""
+    dead = wave.adapters.unregistered(exc.adapter, exc.said)
+    if dead:
+        observe.emit("adapter_dead", adapter=exc.adapter, detail=dead,
+                     streak=wave.adapters.streak.get(exc.adapter, 0))
 
 
 def _instruction_file(tree: Worktree, seat: Seat, wave_name: str,
@@ -4002,6 +4178,9 @@ class Merger:
     #: merge so the GRPH-798 hold clears on the next tick without a restart.
     remote: str = ""
     base: str = ""
+    #: False: only items put in `watching` by the caller are asked (GRPH-2359, the review-ready
+    #: watcher), never every done item in scope.
+    discover: bool = True
     #: Set once the client turned out not to hold a tool this needs. Reported once and the
     #: merger stops asking, rather than a refusal per tick for the length of the wave.
     disabled_because: str = ""
@@ -4037,7 +4216,8 @@ class Merger:
         if not self.enabled or self.disabled_because:
             return False
         # GRPH-880: discover candidates from the attestation, not from observing departures.
-        self._discover_candidates(wave)
+        if self.discover:
+            self._discover_candidates(wave)
         merged_any = False
         release: str | None = None
         for item_id in list(self.watching):
@@ -4339,6 +4519,12 @@ class Merger:
                 # with the reason, as `_leave_done` does, and stop watching it.
                 self._block(wave, item_id, got.reason, exc)
                 return
+            if isinstance(exc, NotPermitted):
+                # GRPH-2359. Refused by this process's own allowlist: no later tick holds a
+                # tool this one lacked, so the item would sit in `watching` for ever, done with
+                # its PR open. Block it with the reason, which says so on the ledger.
+                self._block(wave, item_id, got.reason, exc)
+                return
             wave.failures.append(f"{item_id}: {got.reason} (could not bounce: {exc})")
             return
         # GRPH-1577. `bounce` stores `bounce_reason` and sets `next`. That field is not
@@ -4365,6 +4551,10 @@ class Merger:
         except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
             wave.failures.append(
                 f"{item_id}: {reason} (could not bounce: {refused}; could not block: {exc})")
+            if isinstance(exc, NotPermitted) and isinstance(refused, NotPermitted):
+                # GRPH-2359: neither write is in this client's allowlist, so no tick can
+                # change the outcome. Reported above; stop asking.
+                self.watching.pop(item_id, None)
             return
         self.watching.pop(item_id, None)
         wave.failures.append(f"{item_id}: {reason} (bounce refused, blocked instead: {refused})")
@@ -4500,7 +4690,11 @@ class Merger:
             return
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(self._verified), encoding="utf-8")
+            # GRPH-2320: replace, not rewrite. The service kills `until` on a timer, and a
+            # half-written file reads as no receipts at all — every one said again.
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(json.dumps(self._verified), encoding="utf-8")
+            os.replace(tmp, path)
         except OSError:
             return
 
@@ -4518,7 +4712,8 @@ class Merger:
         observe.emit("merge_disabled", detail=why)
 
 
-def substitution(asked: str | None, answered: str | None) -> tuple[str, str] | None:
+def substitution(asked: str | None, answered: str | None,
+                 adapter: str = "") -> tuple[str, str] | None:
     """`(asked, answered)` when a child ran a model nobody chose, else None (GRPH-982).
 
     THREE INPUTS THAT ARE NOT SUBSTITUTIONS, and keeping them out is the whole care here:
@@ -4533,9 +4728,15 @@ def substitution(asked: str | None, answered: str | None) -> tuple[str, str] | N
     through unchecked by at least one vendor and an unknown name is replaced by the configured
     default with no warning anywhere, so this is the only place a wave can learn it ran
     something the operator did not pick.
+
+    `adapter`, when given, lets a vendor say an alias came back under its wire name
+    (GRPH-2308: `claude --model sonnet` answers as `claude-sonnet-5-5`). That is the same
+    model under a longer spelling, not a substitution.
     """
     asked, answered = str(asked or ""), str(answered or "")
     if not asked or not answered or asked == answered:
+        return None
+    if adapter and adapters.same_model(adapter, asked, answered):
         return None
     return asked, answered
 
@@ -4584,7 +4785,7 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
             # nobody chose and report the one they typed. Recorded only when both are known
             # and they DIFFER: "we could not read the stream" is not a substitution, and
             # flagging it as one would manufacture a finding out of an absence.
-            swap = substitution(child.model, facts.get("model"))
+            swap = substitution(child.model, facts.get("model"), child.adapter)
             if swap is not None:
                 wave.substituted[child.branch] = swap
         if not child.seat_id:
@@ -4950,6 +5151,49 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
             seat_mod.remove(child.seat_path)
 
         _record_reaped(wave, child, reaped)
+
+
+def reap_stragglers(wave: Wave, supervisor: Graphban, client: Graphban | None, *,
+                    base_branch: str = "") -> list[Child]:
+    """Reap every child this wave spawned that has exited and was never reaped (GRPH-2261).
+
+    The drain reaps the children it sees `finished` at the top of a pass and then reads
+    `live` a few lines later. A child that exits between those two reads is neither: it is
+    not running, so the pass treats the board as quiet, and it was not finished when the
+    reap ran. A `review-unsigned` exit taken on that read left the child's pushed commit
+    with no PR (GBC-414 on `gb/gbc-l1-5`). Walking `wave.spawned` rather than the drain's
+    own `children` list covers a child however it left that list.
+    """
+    gone = [c for c in wave.spawned if not c.reaped and not c.running]
+    if gone:
+        _report_exits(gone, supervisor, wave, ledger=client)
+        _reap_all(wave, gone, client=client, base_branch=base_branch)
+    return gone
+
+
+def unreaped(wave: Wave) -> dict[str, str]:
+    """Branch -> why, for each child this wave spawned that was never reaped (GRPH-2261).
+
+    A pass whose `spawned` exceeds what it reaped must say so. A child still running at
+    exit (one that holds an item is left to its lease) and a child that exited with no
+    reap are both named; a reap that raised is already a failure line and is not repeated.
+    """
+    out: dict[str, str] = {}
+    for child in wave.spawned:
+        if child.reaped:
+            continue
+        key = child.branch or str(child.worktree)
+        if child.running:
+            why = f"still running (pid {child.pid}) when this run exited"
+        else:
+            code = getattr(child.process, "returncode", None)
+            if code is None:
+                code = child.process.poll()
+            why = f"exited (code {code}) and was never reaped; its branch was not proposed"
+        if key in out:
+            why = f"{out[key]}; {why}"
+        out[key] = why
+    return out
 
 
 def build_outcome(tree: Worktree, reaped: Reaped) -> tuple[str, str]:

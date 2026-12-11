@@ -47,7 +47,7 @@ def test_open_mode_allows_self_serve(client, monkeypatch):
     from app.config import settings
 
     monkeypatch.setattr(settings, "signup_mode", "open")
-    assert client.post("/api/auth/register", json={
+    assert client.post("/api/auth/register", json={"accept_license": True,
         "name": "Free Agent", "handle": "freeagent", "email": "free@example.com",
         "password": "sup3rsecret",
     }).status_code == 201
@@ -57,7 +57,7 @@ def test_invite_only_blocks_uninvited(client, monkeypatch):
     from app.config import settings
 
     monkeypatch.setattr(settings, "signup_mode", "invite_only")
-    r = client.post("/api/auth/register", json={
+    r = client.post("/api/auth/register", json={"accept_license": True,
         "name": "No One", "handle": "noone", "email": "noone@example.com",
         "password": "sup3rsecret",
     })
@@ -72,7 +72,7 @@ def test_closed_mode_blocks_even_invite_holders(client, operator, monkeypatch):
     client.post("/api/admin/invites", json={"email": "new@example.com"}, headers=operator)
     token = _token_from_outbox()
     monkeypatch.setattr(settings, "signup_mode", "closed")
-    r = client.post("/api/auth/register", json={
+    r = client.post("/api/auth/register", json={"accept_license": True,
         "name": "New Co", "handle": "newco", "email": "new@example.com",
         "password": "sup3rsecret", "invite_token": token,
     })
@@ -135,7 +135,7 @@ def test_platform_invite_onboards_a_new_tenant(client, operator, monkeypatch):
     assert prev["kind"] == "platform" and prev["org_name"] == ""
 
     # Register past the invite-only gate, then found an org.
-    assert client.post("/api/auth/register", json={
+    assert client.post("/api/auth/register", json={"accept_license": True,
         "name": "Fou Nder", "handle": "founder", "email": "founder@example.com",
         "password": "sup3rsecret", "invite_token": token,
     }).status_code == 201
@@ -153,7 +153,7 @@ def test_platform_invite_plan_preset_applies_to_founded_org(client, operator, mo
     client.post("/api/admin/invites", json={"email": "partner@example.com", "plan": "team"},
                 headers=operator)
     token = _token_from_outbox()
-    client.post("/api/auth/register", json={
+    client.post("/api/auth/register", json={"accept_license": True,
         "name": "Design Partner", "handle": "partner", "email": "partner@example.com",
         "password": "sup3rsecret", "invite_token": token,
     })
@@ -189,7 +189,7 @@ def test_existing_user_cannot_redeem_platform_invite_via_accept(client, operator
 def test_platform_invite_email_must_match_on_register(client, operator):
     client.post("/api/admin/invites", json={"email": "a@example.com"}, headers=operator)
     token = _token_from_outbox()
-    r = client.post("/api/auth/register", json={
+    r = client.post("/api/auth/register", json={"accept_license": True,
         "name": "Imp Oster", "handle": "imposter", "email": "b@example.com",
         "password": "sup3rsecret", "invite_token": token,
     })
@@ -214,7 +214,7 @@ def test_platform_invite_revoke_kills_the_link(client, operator, monkeypatch):
     token = _token_from_outbox()
     assert client.delete(f"/api/admin/invites/{inv['id']}", headers=operator).status_code == 204
     assert client.get(f"/api/invites/{token}/preview").status_code == 404
-    assert client.post("/api/auth/register", json={
+    assert client.post("/api/auth/register", json={"accept_license": True,
         "name": "Too Late", "handle": "toolate", "email": "gone@example.com",
         "password": "sup3rsecret", "invite_token": token,
     }).status_code == 404

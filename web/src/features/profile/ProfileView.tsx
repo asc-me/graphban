@@ -290,6 +290,23 @@ function ProfileForm({ user }: { user: User }) {
               </div>
             </Card>
 
+            <Card title="Product updates">
+              <label className="flex items-start gap-2 text-[12px] text-fg-2">
+                <input
+                  type="checkbox"
+                  checked={draft.productUpdates}
+                  onChange={(e) => set({ productUpdates: e.target.checked })}
+                  className="mt-0.5 h-3.5 w-3.5 accent-accent"
+                />
+                <span>
+                  Email me Graphban product updates from Ascme Labs
+                  <span className="mt-0.5 block text-muted">
+                    Turning this off removes you from the list. Your registration stays.
+                  </span>
+                </span>
+              </label>
+            </Card>
+
             <Card title="Account">
               {hosted ? (
                 <>

@@ -1,0 +1,144 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { ProjectProvider } from "@/features/ProjectContext";
+import type { PrdCoverage, PrdCoverageSection } from "@/lib/types";
+
+/** GRPH-2140, found on a closed PRD in the 2026-12-04 walk:
+ *  1. "Linked · 0 items" while Coverage listed the PRD's done items — an item carrying the
+ *     PRD's `prd_id` was not counted as linked.
+ *  2. "2/8 sections covered" where the six uncovered sections were framing.
+ *  3. A closed PRD's source and AI edit actions still looked editable. */
+
+vi.mock("@/features/assistant/AssistantPanel", () => ({ AssistantPanel: () => <div>assistant panel</div> }));
+vi.mock("@/features/prds/GrillPanel", () => ({ GrillPanel: () => <div>grill panel</div> }));
+vi.mock("@/features/prds/ApprovalEval", () => ({ ApprovalEval: () => <div>approval eval</div> }));
+
+const mocks = vi.hoisted(() => ({
+  prd: vi.fn(),
+  prdCoverage: vi.fn(),
+  items: vi.fn(),
+}));
+
+vi.mock("@/lib/api", () => ({
+  setActiveProjectId: vi.fn(),
+  api: {
+    projects: vi.fn(async () => [{ id: "core", name: "Core", tag: "GRPH" }]),
+    platform: vi.fn(async () => ({ effective_chat_provider: "anthropic" })),
+    prd: mocks.prd,
+    prdVersions: vi.fn(async () => []),
+    grillState: vi.fn(async () => null),
+    intentDiff: vi.fn(async () => null),
+    prdRequests: vi.fn(async () => []),
+    prdCoverage: mocks.prdCoverage,
+    items: mocks.items,
+  },
+}));
+
+vi.mock("@/lib/publicApi", () => ({ publicApi: { uploadAttachment: vi.fn() } }));
+
+const { PrdEditorView } = await import("@/features/prds/PrdEditorView");
+
+function section(name: string, implementable: boolean, itemIds: string[] = []): PrdCoverageSection {
+  return {
+    section: name, implementable, item_count: itemIds.length, done: itemIds.length, resolved: 0,
+    by_status: itemIds.length ? { done: itemIds.length } : {}, gap: implementable && itemIds.length === 0,
+    empty: false, high_fidelity: 0, open_high_fidelity: 0, item_ids: itemIds,
+  };
+}
+
+function coverage(): PrdCoverage {
+  const sections = [
+    section("Problem", false), section("Goals", false), section("Non-goals", false),
+    section("S1", true, ["GRPH-1978"]), section("S2", true, ["GRPH-1979"]),
+    section("Wire source of truth", false), section("Failure modes", false), section("Open questions", false),
+  ];
+  return {
+    prd_id: "GRPH-P103", title: "Closed one", status: "closed", sections,
+    section_count: 8, implementable_sections: 2, sections_with_tasks: 2, gaps: [],
+    shaped: true, empty_sections: [], total_items: 2, done_items: 2, resolved_items: 0, percent_done: 100,
+    open_high_fidelity: 0,
+  };
+}
+
+async function show(status: string) {
+  mocks.prd.mockResolvedValue({
+    id: "GRPH-P103", title: "Closed one", status, version: "v1.0",
+    linked: [], updated_at: "2026-12-01", project_id: "core",
+    body: "## S1\n\nBuild it.", created_at: "2026-11-01",
+  });
+  // Two items carrying the PRD's prd_id and one that does not; none linked explicitly.
+  mocks.items.mockResolvedValue([
+    { id: "GRPH-1978", title: "Build S1", status: "done", prd_id: "GRPH-P103" },
+    { id: "GRPH-1979", title: "Build S2", status: "done", prd_id: "GRPH-P103" },
+    { id: "GRPH-5", title: "Elsewhere", status: "next", prd_id: "GRPH-P9" },
+  ]);
+  mocks.prdCoverage.mockResolvedValue(coverage());
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={["/prds/GRPH-P103"]}>
+        <ProjectProvider>
+          <Routes>
+            <Route path="/prds/:id" element={<PrdEditorView />} />
+          </Routes>
+        </ProjectProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await screen.findByTestId("prd-editor-tabs");
+}
+
+async function openTab(name: string) {
+  await userEvent.setup().click(within(screen.getByTestId("prd-editor-tabs")).getByRole("button", { name }));
+}
+
+beforeEach(() => {
+  Object.values(mocks).forEach((m) => m.mockReset());
+});
+
+describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
+  it("counts and lists items carrying the PRD's prd_id as linked", async () => {
+    await show("approved");
+    expect(await screen.findByText(/Linked · 2 items/)).toBeInTheDocument();
+    await openTab("Linked");
+    const list = screen.getByTestId("prd-linked-items");
+    expect(list).toHaveTextContent("Linked items · 2");
+    expect(within(list).getByText("Build S1")).toBeInTheDocument();
+    expect(within(list).getByText("Build S2")).toBeInTheDocument();
+    expect(within(list).queryByText("Elsewhere")).toBeNull();
+  });
+
+  it("counts demanding sections only and names the framing it left out", async () => {
+    await show("approved");
+    await openTab("Coverage");
+    expect(await screen.findByText(/2\/2 sections covered/)).toBeInTheDocument();
+    expect(screen.queryByText(/2\/8 sections covered/)).toBeNull();
+    expect(screen.getByTestId("coverage-framing-note")).toHaveTextContent("6 framing sections left out");
+  });
+
+  it("renders a closed PRD read-only with the AI edit actions and save disabled", async () => {
+    await show("closed");
+    expect(screen.getByTestId("prd-source")).toHaveAttribute("readonly");
+    for (const name of ["Expand", "Generate risks", "Summarize"]) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+    }
+    // GRPH-2210: Grill was left lit on a closed PRD, which the server refuses to grill.
+    const grill = screen.getByTestId("prd-grill");
+    expect(grill).toBeDisabled();
+    expect(grill).toHaveAttribute("title", "A closed PRD takes no edits");
+    const save = screen.getByTestId("prd-save");
+    expect(save).toBeDisabled();
+    expect(save).not.toHaveTextContent("Saved");
+  });
+
+  it("leaves an open PRD editable", async () => {
+    await show("draft");
+    expect(screen.getByTestId("prd-source")).not.toHaveAttribute("readonly");
+    expect(screen.getByRole("button", { name: "Expand" })).toBeEnabled();
+    expect(screen.getByTestId("prd-grill")).toBeEnabled();
+  });
+});

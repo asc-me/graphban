@@ -30,6 +30,13 @@ services:
 
   api:
     restart: unless-stopped
+    # `host.docker.internal` on Linux too (Docker Desktop defines it already): the Docker
+    # bridge address, host-only. The harness bridge (`gban harness serve`) binds loopback
+    # plus that address and nothing else, so this is the only way the API reaches it; the
+    # Ollama default below relies on the same name. The bridge's port (18765) is never
+    # published here — it is the host's, not the stack's.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     build:
       context: ./backend
       args:

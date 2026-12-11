@@ -62,6 +62,13 @@ class LibraryRule:
     #: UNMEASURED with this reason and is never half-enforced.
     unmeasured_reason: str = ""
 
+    @property
+    def risk(self) -> str | None:
+        """The rule's risk mark (GRPH-2367), read from the library's one source of truth —
+        `rules.risk_of` — never from the template; None for an id the library does not mark."""
+        from app.services import rules  # rules imports this module lazily too
+        return rules.risk_of(self.id)
+
 
 #: rule id -> its declaration. The platform default layer.
 LIBRARY: dict[str, LibraryRule] = {}
@@ -110,16 +117,16 @@ EXCLUSIVE_AREAS_RULE = "plan.exclusive_areas"
 EXCLUSIVE_AREAS_DEFAULT: tuple[str, ...] = ("backend/alembic/versions",)
 
 #: GRPH-1424: generated files the supervisor's undeclared-file hold ignores. Only the
-#: supervisor honours it (level `checked`); the default is the built-in list it always had.
+#: supervisor honours it (level `checked`). GRPH-2086: the platform default is EMPTY — the list
+#: this used to be named Graphban's own files, and every project inherited it as its value.
+#: Graphban's own project carries that list as a project row (migration 0244).
 GENERATED_FILES_RULE = "build.generated_files"
-GENERATED_FILES_DEFAULT: list[str] = [
-    ".agents/skills/", ".claude/agents/", ".claude/skills/", ".codex/agents/",
-    ".cursor/agents/", ".cursor/plugins/graphban/", ".cursor/rules/graphban.mdc",
-    "AGENTS.md", "backend/tests/shard_weights.json",
-]
-#: GRPH-1971: library rules whose platform-default params are this repository's own paths
+GENERATED_FILES_DEFAULT: list[str] = []
+#: GRPH-1971: library rules whose pack-template params are this repository's own paths
 #: (`alembic/versions/`, `.agents/skills/`, ...). On another project such a default is not the
 #: project's value, so a rules import compares against nothing (`repo_path_default`).
+#: GRPH-2086: nor is it the project's effective value — `_default_params` blanks each of these
+#: rules' params (a list to `[]`, a string to `""`), whatever the installed pack ships.
 ENGINE_EVIDENCE_RULE = "build.engine_evidence"
 REPO_PATH_DEFAULT_RULES = frozenset({GENERATED_FILES_RULE, ENGINE_EVIDENCE_RULE})
 
@@ -184,6 +191,11 @@ def _default_params(rule: LibraryRule) -> dict:
     its template declares none, so the param is known and typed."""
     if rule.id == MEMORY_WRITE_MODE_RULE:
         return {"mode": MEMORY_WRITE_MODE_DEFAULT, **rule.default_params}
+    if rule.id in REPO_PATH_DEFAULT_RULES:
+        # GRPH-2086: the template's keys and types (so `_check_params` still knows them), none
+        # of its values — those name Graphban's own repository, not the project's.
+        return {k: (type(v)() if isinstance(v, (str, list, dict)) else v)
+                for k, v in rule.default_params.items()}
     return rule.default_params
 
 
@@ -433,7 +445,7 @@ def exclusive_paths(db: Session, project_id: str | None) -> tuple[str, ...]:
 
 
 def generated_files(db: Session, project_id: str | None) -> list[str]:
-    """The project's generated-file paths; today's list when unset or the rule is absent."""
+    """The project's generated-file paths: what the project (or its org) set, else none."""
     if GENERATED_FILES_RULE not in LIBRARY:
         return list(GENERATED_FILES_DEFAULT)
     paths = resolve(db, GENERATED_FILES_RULE, project_id)["params"]["value"].get("paths")
@@ -850,7 +862,7 @@ def org_view(db: Session, org_id: str) -> dict:
             "on": {"value": row.on if own_on else rule.default_on,
                    "source": "org" if own_on else "platform default"},
             "params": {"value": copy.deepcopy(row.params) if own_params
-                       else copy.deepcopy(rule.default_params),
+                       else copy.deepcopy(_default_params(rule)),
                        "source": "org" if own_params else "platform default"},
             "locked": bool(row is not None and row.locked),
             "projects": [{"project_id": pid, "on": per_project[pid][rule.id]["on"],

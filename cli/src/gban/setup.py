@@ -18,7 +18,10 @@ one parent harness. Claude Code reads `~/.claude.json`'s per-project `mcpServers
 preference to a repository's `.mcp.json`. Grok reads `~/.grok/config.toml`'s `mcp_servers`
 (TOML, snake_case — `mcpServers` parses and loads nothing, GRPH-575). Writing only Claude's
 file while a Grok session holds a different key reports success and leaves `delegate`
-unadvertised, which the agent reads as the tool not existing (GRPH-825). So setup writes
+unadvertised, which the agent reads as the tool not existing (GRPH-825). Codex reads
+`$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), also `mcp_servers`, but an HTTP
+server's headers are an `http_headers` inline table there, not Grok's `headers` subtable
+(GRPH-2323). So setup writes
 every file that would actually be read, and verifies a key from those files — not only the
 Claude one.
 
@@ -27,18 +30,24 @@ a write: a PASS report with no supervisor server is a lie.
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
+import plistlib
 import re
+import shlex
+import ipaddress
 import shutil
+import socket
 import subprocess
 import time
 import tomllib
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
-from gban import config, doctor as doctor_mod, gitignore
+from gban import config, doctor as doctor_mod, gitignore, harness as harness_mod, machine as machine_mod
 from gban.client import Client, Refused, Unreachable
 from gban.doctor import FAIL, PASS, UNKNOWN, _line
 
@@ -85,6 +94,29 @@ def grok_home() -> Path:
     Grok itself has no such env; the default path is what it actually reads.
     """
     return Path(os.environ.get("GROK_CONFIG_PATH") or (Path.home() / ".grok" / "config.toml"))
+
+
+def codex_home() -> Path:
+    """Codex's user MCP file. `CODEX_HOME` is Codex's own override, so it is also the seam."""
+    root = os.environ.get("CODEX_HOME")
+    return (Path(root) if root else Path.home() / ".codex") / "config.toml"
+
+
+def codex_installed() -> bool:
+    """The same test `machine._harnesses` uses to say Codex is on this machine."""
+    return shutil.which("codex") is not None
+
+
+def codex_dest_path() -> Path | None:
+    """Codex's user file when Codex is installed and that file already exists, else None.
+
+    Not created: a machine that has never run Codex is not given a harness (GRPH-2323), the
+    same rule as Grok's file.
+    """
+    if not codex_installed():
+        return None
+    path = codex_home()
+    return path if path.exists() else None
 
 
 def grok_workspace(repo: Path, grok_config: Path | None = None) -> Path:
@@ -177,7 +209,8 @@ def target(repo: Path, scope: str, home: Path | None = None) -> tuple[str, Path,
     return "user", user, ""
 
 
-def destinations(repo: Path, scope: str, home: Path, grok: Path) -> tuple[list[Dest], list[dict]]:
+def destinations(repo: Path, scope: str, home: Path, grok: Path,
+                 codex: Path | None = None) -> tuple[list[Dest], list[dict]]:
     """Every parent-harness file that would actually be read, plus findings about the ones
     that will not.
 
@@ -185,7 +218,12 @@ def destinations(repo: Path, scope: str, home: Path, grok: Path) -> tuple[list[D
     user file is a destination only when it already exists: creating `~/.grok/config.toml` for
     a machine that has never run Grok would be inventing a harness. `--scope project` also
     writes `repo/.grok/config.toml` unless git tracks it, the same refusal as `.mcp.json`.
+
+    Codex's user file (`codex`, default `codex_dest_path()`) follows Grok's rule: written only
+    when Codex is installed and the file already exists, and never under `--scope project`.
     """
+    if codex is None:
+        codex = codex_dest_path()
     lines: list[dict] = []
     dests: list[Dest] = []
 
@@ -201,12 +239,14 @@ def destinations(repo: Path, scope: str, home: Path, grok: Path) -> tuple[list[D
 
     if grok.exists() and scope != "project":
         dests.append(Dest("grok", "user", grok, "toml"))
+    if codex is not None and codex.exists() and scope != "project":
+        dests.append(Dest("codex", "user", codex, "toml"))
 
     if scope == "project":
         # GRPH-1661. `--scope project` writes beside the repo and nothing else. Grok's user
         # file has ONE `mcp_servers` table for every repository, so writing it here repointed
         # the operator's main repo at this one — and `--auto` did it once per sibling.
-        untouched = [str(p) for p in (home, grok) if p.exists()
+        untouched = [str(p) for p in (home, grok, codex) if p is not None and p.exists()
                      and not any(d.path == p for d in dests)]
         if untouched:
             lines.append(_line("config", PASS, "user config",
@@ -331,7 +371,35 @@ def _render_grok_server(name: str, spec: dict) -> str:
     return "\n".join(lines)
 
 
-def write_grok_toml(path: Path, servers: dict) -> None:
+def _render_codex_server(name: str, spec: dict) -> str:
+    """Codex 0.174's shape: an HTTP server's headers are `http_headers`, an inline table.
+
+    `codex mcp add --bearer-token-env-var` would keep the key out of the file, but Claude and
+    Grok carry it in the file, and so does this — measured to load with `codex mcp list`.
+    """
+    table = f"mcp_servers.{name}"
+    lines = [f"[{table}]"]
+    if spec.get("url"):
+        lines.append(f"url = {_toml_string(str(spec['url']))}")
+        headers = spec.get("headers") or {}
+        if headers:
+            inner = ", ".join(f"{_toml_string(str(h))} = {_toml_string(str(v))}"
+                              for h, v in headers.items())
+            lines.append(f"http_headers = {{ {inner} }}")
+        return "\n".join(lines)
+    if spec.get("command"):
+        lines.append(f"command = {_toml_string(str(spec['command']))}")
+    args = spec.get("args") or []
+    if args:
+        lines.append("args = [" + ", ".join(_toml_string(str(a)) for a in args) + "]")
+    env = spec.get("env") or {}
+    if env:
+        inner = ", ".join(f"{k} = {_toml_string(str(v))}" for k, v in env.items())
+        lines.append(f"env = {{ {inner} }}")
+    return "\n".join(lines)
+
+
+def write_grok_toml(path: Path, servers: dict, render=_render_grok_server) -> None:
     """Merge our two servers into Grok's user/project config without rewriting the rest.
 
     The file holds UI, hooks, sandbox, and other people's servers. `json.dumps` of a parsed
@@ -343,7 +411,7 @@ def write_grok_toml(path: Path, servers: dict) -> None:
     except OSError:
         text = ""
     text = _drop_grok_servers(text, set(servers)).rstrip()
-    blocks = [_render_grok_server(name, spec) for name, spec in servers.items()]
+    blocks = [render(name, spec) for name, spec in servers.items()]
     body = ("\n\n".join(blocks) + "\n") if not text else (text + "\n\n" + "\n\n".join(blocks) + "\n")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(body, encoding="utf-8")
@@ -407,6 +475,9 @@ def backup(path: Path, now: float | None = None) -> Path:
 
 
 def write_dest(dest: Dest, repo: Path, servers: dict) -> None:
+    if dest.harness == "codex":
+        write_grok_toml(dest.path, servers, render=_render_codex_server)
+        return
     if dest.dialect == "toml":
         write_grok_toml(dest.path, servers)
         return
@@ -421,7 +492,10 @@ def _key_from_servers(servers: dict) -> str:
     reads; a lookup that only knows the ledger header would miss a dest that has the
     supervisor entry and not the ledger one.
     """
-    header = str(((servers.get(LEDGER_SERVER) or {}).get("headers") or {}).get("X-API-Key") or "")
+    ledger = servers.get(LEDGER_SERVER) or {}
+    # `http_headers` is Codex's spelling of the same table (GRPH-2323).
+    headers = ledger.get("headers") or ledger.get("http_headers") or {}
+    header = str(headers.get("X-API-Key") or "") if isinstance(headers, dict) else ""
     if header:
         return header
     env = (servers.get(FLEET_SERVER) or {}).get("env") or {}
@@ -678,7 +752,7 @@ def effective_lines(url: str, project: str, repo: Path, home: Path | None = None
 
 def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "user",
         install: bool = True, home: Path | None = None,
-        grok: Path | None = None) -> tuple[list[dict], int, dict]:
+        grok: Path | None = None, permissions: bool = True) -> tuple[list[dict], int, dict]:
     """Enable delegation, and report what is now true rather than what was attempted."""
     lines: list[dict] = []
     if not is_repo(repo):
@@ -818,9 +892,247 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
     lines += effective_lines(url, project, repo, home or claude_home())
     lines += skill(repo)
     lines += supervisor(install)
+    lines += env_key_lines(key)
+    lines += stale_drain_lines(key, project)
+    if permissions:
+        lines += grant_fleet(repo)
     worst = max((doctor_mod.SEVERITY[l["status"]] for l in lines), default=0)
     extra = {"reused": True} if reused else {"minted": minted_id}
     return lines, (1 if worst == doctor_mod.SEVERITY[FAIL] else 0), extra
+
+
+def env_key_lines(stored: str) -> list[dict]:
+    """D7: a set `$GBFLEET_API_KEY` whose fingerprint differs from the stored key is UNKNOWN.
+
+    Names both fingerprints, never a key. An empty value is unset, as `gban fleet` reads it.
+    """
+    env = os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV, "").strip()
+    if not env or env == stored:
+        return []
+    return [_line("config", UNKNOWN, "env key",
+                  f"${doctor_mod.SUPERVISOR_KEY_ENV} is {fingerprint(env)} but the stored key "
+                  f"is {fingerprint(stored)}; `gban fleet` does not override a key you set")]
+
+
+#: The record gbfleet writes into a unit that borrows another service's env file (GRPH-2293):
+#: a comment in systemd / schtasks units, an environment variable in a launchd plist. It names
+#: a SERVICE, never a key. Mirrored here because the CLI does not import gbfleet.
+_CREDENTIAL_COMMENT = "gbfleet-credential:"
+_CREDENTIAL_ENV = "GBFLEET_SERVICE_CREDENTIAL"
+
+
+def _installed_drains() -> dict[str, Path]:
+    """Drains installed here and their unit files, from what gbfleet writes (no gbfleet import)."""
+    home = Path.home()
+    found: dict[str, Path] = {}
+    patterns = [
+        (home / "Library" / "LaunchAgents", "dev.graphban.fleet.", ".plist"),
+        (home / ".config" / "systemd" / "user", "gbfleet-", ".service"),
+        (home / ".config" / "gbfleet" / "tasks", "gbfleet-", ".xml"),
+    ]
+    for directory, prefix, suffix in patterns:
+        if not directory.is_dir():
+            continue
+        for path in directory.glob(f"{prefix}*{suffix}"):
+            name = path.name[len(prefix):-len(suffix)]
+            if name:
+                found.setdefault(name, path)
+    return dict(sorted(found.items()))
+
+
+def _borrowed_credential(unit: Path) -> str:
+    """The service whose env file this unit loads (`--credential`), or "" when it owns its own.
+
+    Read from the unit on disk, as gbfleet's `borrowed_credential` does.
+    """
+    try:
+        raw = unit.read_bytes()
+        if unit.suffix == ".plist":
+            job = plistlib.loads(raw)
+            return str((job.get("EnvironmentVariables") or {}).get(_CREDENTIAL_ENV, "")).strip()
+        text = raw.decode("utf-16", "replace") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") \
+            else raw.decode("utf-8", "replace")
+        for line in text.splitlines():
+            if _CREDENTIAL_COMMENT in line:
+                words = line.split(_CREDENTIAL_COMMENT, 1)[1].split("-->")[0].split()
+                return words[0] if words else ""
+    except (OSError, ValueError):
+        return ""
+    return ""
+
+
+def _env_file_key(path: Path) -> str:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    for raw in text.splitlines():
+        name, sep, value = raw.partition("=")
+        if sep and name.strip() == doctor_mod.SUPERVISOR_KEY_ENV:
+            return value.strip().strip("'\"")
+    return ""
+
+
+def _drain_project(name: str, unit: Path) -> str:
+    """The `--project` an installed drain's `until` runs with, read back from its unit; "" if none.
+
+    Mirrors gbfleet's `until_args_of` (no gbfleet import): the launchd plist's `sh -c` line
+    after `exec `, the systemd `ExecStart=`, or the schtasks cmd runner beside the env file.
+    """
+    try:
+        argv: list[str] = []
+        if unit.suffix == ".plist":
+            program = plistlib.loads(unit.read_bytes()).get("ProgramArguments") or []
+            line = str(program[-1]) if program else ""
+            if "exec " in line:
+                argv = shlex.split(line.split("exec ", 1)[1])
+        elif unit.suffix == ".xml":
+            runner = Path.home() / ".config" / "gbfleet" / f"{name}.cmd"
+            for line in runner.read_text(encoding="utf-8", errors="replace").splitlines():
+                if " until " in line and not line.lstrip().lower().startswith("rem"):
+                    argv = [part.strip('"') for part in shlex.split(line, posix=False)]
+        else:
+            # Lenient, as `_borrowed_credential`: a unit's comment (the borrowed-credential
+            # note carries an em dash) must not hide the ExecStart line on a non-UTF-8 write.
+            for line in unit.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("ExecStart="):
+                    argv = shlex.split(line[len("ExecStart="):])
+    except (OSError, ValueError, IndexError, plistlib.InvalidFileException):
+        return ""
+    for i, arg in enumerate(argv):
+        if arg == "--project" and i + 1 < len(argv):
+            return argv[i + 1]
+        if arg.startswith("--project="):
+            return arg.split("=", 1)[1]
+    return ""
+
+
+def stale_drain_lines(stored: str, project: str) -> list[dict]:
+    """D6: one UNKNOWN `stale drain` line per installed drain whose key differs, else one PASS.
+
+    Only drains whose `until` names `project` (GRPH-2316): a drain for another project runs on
+    that project's key, so it always differs from this one, and its suggested reload would
+    rewrite its key file with this project's key. A drain naming no `--project` cannot be
+    placed and is left out rather than guessed at.
+
+    The key compared is the one in the env file the unit actually loads: a unit installed with
+    `--credential X` loads `X.env` and has no file of its own, and its reload is X's (a reload
+    of the borrower writes no key). A missing or unreadable env file is stale too: a reload
+    rewrites the file.
+    """
+    config_dir = Path.home() / ".config" / "gbfleet"
+    out: list[dict] = []
+    for name, unit in _installed_drains().items():
+        if not project or _drain_project(name, unit) != project:
+            continue
+        lender = _borrowed_credential(unit)
+        if lender and (any(c in lender for c in "/\\") or lender.startswith(".")):
+            lender = ""  # not a service name gbfleet would have written; read the unit's own
+        owner = lender or name
+        have = _env_file_key(config_dir / f"{owner}.env")
+        if have and have == stored:
+            continue
+        via = f" (borrows {lender}.env)" if lender else ""
+        out.append(_line("local", UNKNOWN, "stale drain",
+                         f"{name}{via} runs on {fingerprint(have) if have else '(no key file)'}, "
+                         f"stored key is {fingerprint(stored)}; running drains keep their key "
+                         f"until reloaded: `gban fleet service install --name {owner}`"))
+    if not out:
+        out.append(_line("local", PASS, "stale drain", f"no installed drain for {project} is on an old key"))
+    return out
+
+
+FLEET_GRANT = "Bash(gban fleet:*)"
+SETTINGS_REL = ".claude/settings.local.json"
+
+
+def _denies_fleet(entry) -> bool:
+    """Does this `permissions.deny` string match `gban fleet`? Only the Bash(...) shape."""
+    if not isinstance(entry, str) or not (entry.startswith("Bash(") and entry.endswith(")")):
+        return False
+    inner = entry[5:-1]
+    if inner.endswith(":*"):
+        inner = inner[:-2] + " *"
+    return fnmatch.fnmatchcase("gban fleet", inner) or fnmatch.fnmatchcase("gban fleet x", inner)
+
+
+def grant_fleet(repo: Path) -> list[dict]:
+    """Allow Claude Code to run `gban fleet` here (PRD D3, D8, D9, D11).
+
+    Merges one string into `permissions.allow` of the repo's `.claude/settings.local.json`.
+    Every refusal is a FAIL with no write; a matching deny entry is UNKNOWN.
+    """
+    path = repo / SETTINGS_REL
+    name = "permission"
+    try:
+        root = repo.resolve()
+        resolved = path.resolve()
+        resolved.relative_to(root)
+    except ValueError:
+        return [_line("config", FAIL, name, f"{path} resolves outside the repository "
+                      f"({resolved}); not writing it")]
+    except OSError as exc:
+        return [_line("config", FAIL, name, f"cannot resolve {path}: {exc}")]
+    usable = gitignore.usable(repo)
+    if usable and gitignore.tracked(repo, SETTINGS_REL):
+        return [_line("config", FAIL, name,
+                      f"git tracks {SETTINGS_REL}; not writing the grant there. Untrack it "
+                      f"with `git rm --cached {SETTINGS_REL}` and re-run")]
+    data: dict = {}
+    existed = path.is_file()
+    if existed:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return [_line("config", FAIL, name, f"{path} is not valid JSON ({exc}); not writing")]
+        if not isinstance(data, dict):
+            return [_line("config", FAIL, name, f"{path} is not a JSON object; not writing")]
+    perms = data.get("permissions")
+    if perms is not None and not isinstance(perms, dict):
+        return [_line("config", FAIL, name, f"`permissions` in {path} is not an object; "
+                      "not writing")]
+    allow = (perms or {}).get("allow")
+    if allow is not None and not isinstance(allow, list):
+        return [_line("config", FAIL, name, f"`permissions.allow` in {path} is not a list; "
+                      "not writing")]
+    deny = (perms or {}).get("deny")
+    denied = [d for d in deny if _denies_fleet(d)] if isinstance(deny, list) else []
+    if allow is not None and FLEET_GRANT in allow:
+        changed = False
+    else:
+        changed = True
+        perms = {} if perms is None else perms
+        data["permissions"] = perms
+        perms["allow"] = [*(allow or []), FLEET_GRANT]
+    try:
+        if changed:
+            if existed:
+                backup(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        return [_line("config", FAIL, name, f"could not write {path}: {exc}")]
+    out: list[dict] = []
+    if usable and not gitignore.ignored(repo, SETTINGS_REL):
+        try:
+            gi = repo / ".gitignore"
+            old = gi.read_text(encoding="utf-8") if gi.exists() else ""
+            gi.write_text((old.rstrip("\n") + "\n" if old else "") + SETTINGS_REL + "\n",
+                          encoding="utf-8")
+        except OSError as exc:
+            return [_line("config", FAIL, name, f"wrote {path} but could not gitignore it: {exc}")]
+        if not gitignore.ignored(repo, SETTINGS_REL):
+            return [_line("config", FAIL, name, f"wrote {path} but git would still not ignore it")]
+    if denied:
+        out.append(_line("config", UNKNOWN, name,
+                         f"{path} denies {denied[0]!r}; Claude Code will keep blocking "
+                         "`gban fleet` until you remove that entry"))
+    else:
+        verb = "granted" if changed else "already granted"
+        out.append(_line("config", PASS, name,
+                         f"{FLEET_GRANT} {verb} in {path}; restart the Claude Code session "
+                         "to pick it up"))
+    return out
 
 
 def supervisor(install: bool) -> list[dict]:
@@ -845,6 +1157,118 @@ def supervisor(install: bool) -> list[dict]:
     return [_line("local", UNKNOWN, "supervisor",
                   f"{why}. Delegation records fine without it; the supervisor is what runs "
                   "the child on this machine")]
+
+
+# ---- the harness bridge (GRPH-2125) ------------------------------------------------------------
+#
+# Part of setup, not a command somebody must remember: when the server is on this computer and
+# a harness CLI is here, setup installs the bridge service, waits for it to answer its health
+# call, and asks it which harness can answer. The machine report the caller sends next carries
+# the bridge token (GRPH-2084), so the server's `/machines/harnesses` offers the harness before
+# anybody opens the wizard. A missing CLI, or one not signed in, is a line in the summary with
+# the command that fixes it — never a failed setup. Only the server's own host may use the
+# bridge (P106 D1), so a server elsewhere gets nothing installed here.
+
+_LOCAL_NAMES = frozenset({"localhost", "host.docker.internal"})
+
+
+def _local_addresses() -> set[str]:
+    found = set(harness_mod.external_addresses())
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            found.add(info[4][0])
+    except OSError:
+        pass
+    return found
+
+
+def server_is_local(url: str, resolve=socket.getaddrinfo, local=_local_addresses) -> bool:
+    """Whether `url` names a server on this computer: loopback, `localhost`, this machine's
+    own name, or a name that resolves only to one of this machine's addresses."""
+    host = (urllib.parse.urlsplit(url or "").hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host in _LOCAL_NAMES or host.endswith(".localhost"):
+        return True
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return True
+    except ValueError:
+        pass
+    if host == socket.gethostname().lower().rstrip("."):
+        return True
+    try:
+        addrs = {info[4][0] for info in resolve(host, None)}
+    except (OSError, UnicodeError):
+        return False
+    if not addrs:
+        return False
+    mine = local()
+    for addr in addrs:
+        try:
+            if ipaddress.ip_address(addr).is_loopback:
+                continue
+        except ValueError:
+            return False
+        if addr not in mine:
+            return False
+    return True
+
+
+def harness_step(url: str, install: bool = True, *, local: bool | None = None,
+                 which=None, installer=None, healthy=None, prober=None) -> list[dict]:
+    """Install, start and check the harness bridge when the server is on this computer.
+
+    Returns summary lines. Nothing here is a FAIL except a bridge port held by something else
+    or a bridge holding another token: no harness, a harness not signed in, and a service
+    manager that refused the unit leave setup succeeding and say what to do next."""
+    if not (server_is_local(url) if local is None else local):
+        return []
+    found = [name for name, binary, offered in machine_mod.HARNESSES if offered and (which or shutil.which)(binary)]
+    if not found:
+        return [_line("local", UNKNOWN, "harness", f"{harness_mod.NO_HARNESS} — {harness_mod.ADD_LATER}")]
+    names = ", ".join(found)
+    if not install:
+        return [_line("local", UNKNOWN, "harness bridge",
+                      f"found {names}; not installing the bridge because --no-install was given "
+                      "— `gban harness install` when you want the server to offer it")]
+    try:
+        unit, warnings = (installer or harness_mod.install)()
+    except harness_mod.Refused as exc:
+        return [_line("local", UNKNOWN, "harness bridge",
+                      f"found {names} but could not install the bridge service: {exc} — "
+                      "`gban harness serve` runs it by hand")]
+    lines = [_line("local", UNKNOWN, "harness bridge", w) for w in warnings]
+    port, token = harness_mod.stored_port(), harness_mod.stored_token()
+    state = (healthy or harness_mod.wait_healthy)(port, token)
+    if state == harness_mod.TAKEN:
+        return lines + [_line("local", FAIL, "harness bridge",
+                              f"port {port} is taken by something else: "
+                              f"{harness_mod.port_holder(port)} — not the bridge")]
+    if state == harness_mod.BAD_TOKEN:
+        return lines + [_line("local", FAIL, "harness bridge",
+                              f"a bridge on port {port} refused this machine's stored token — "
+                              "`gban harness uninstall`, stop the other bridge, then setup again")]
+    if state != harness_mod.RUNNING:
+        return lines + [_line("local", UNKNOWN, "harness bridge",
+                              f"installed {unit} but nothing answers on port {port} yet — see "
+                              f"{harness_mod.log_paths()[1]}")]
+    lines.append(_line("local", PASS, "harness bridge",
+                       f"installed {unit}; running on port {port}, token accepted"))
+    probe = prober or machine_mod.probe
+    for name in found:
+        got = probe(name)
+        if got["state"] == "available":
+            lines.append(_line("local", PASS, f"harness {name}",
+                               "signed in; the server offers it once this machine reports"))
+        elif got["state"] == "not_signed_in":
+            lines.append(_line("local", UNKNOWN, f"harness {name}",
+                               f"installed but not signed in — {harness_mod.SIGN_IN[name]}, "
+                               "then `gban doctor` to report it"))
+        else:
+            lines.append(_line("local", UNKNOWN, f"harness {name}",
+                               f"the bridge could not ask it: {got.get('detail') or got['state']}"))
+    return lines
 
 
 # ---- the skills -------------------------------------------------------------------------------

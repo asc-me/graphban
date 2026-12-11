@@ -154,6 +154,10 @@ async def lifespan(app: FastAPI):
         from app.providers import llm_meter
 
         llm_meter.purge_expired()
+        from app.services import runs as runs_svc
+
+        with SessionLocal() as _rdb:
+            runs_svc.purge_expired(_rdb)
     except Exception:  # noqa: BLE001
         logger.warning("llm span retention pass failed; spans keep accumulating until "
                        "the next boot", exc_info=True)
@@ -309,11 +313,27 @@ async def lifespan(app: FastAPI):
         logger.info("ci pull loop started")
         ci_pull_task = asyncio.create_task(_ci_pull_loop())
 
+    # Registration sender (GRPH-2108): leader-only, `0` stops it (the suite drives
+    # `registration.send_due`). There is no setting that turns registration itself off —
+    # a stopped loop leaves rows pending, never drops them.
+    registration_task = None
+    if is_leader and settings.registration_send_seconds > 0:
+        registration_task = asyncio.create_task(_registration_send_loop())
+    # Registration forwarder (GRPH-2115): INTAKE deployment only — it starts only where the
+    # sheet and Resend credentials are set (never on a box), leader-only, `0` stops it.
+    forward_task = None
+    if is_leader and settings.registration_forward_seconds > 0:
+        from app.services import registration_intake
+
+        if registration_intake.forwarder_configured():
+            forward_task = asyncio.create_task(_registration_forward_loop())
+
     try:
         yield
     finally:
         for task in (retry_task, export_task, judge_task, update_task, grant_task, sweep_task,
-                     tls_task, flush_task, proposal_task, ci_pull_task):
+                     tls_task, flush_task, proposal_task, ci_pull_task, registration_task,
+                     forward_task):
             if task is not None:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -459,6 +479,52 @@ def _ci_pull_pass() -> None:
         ci_pull.run_once(db)
     finally:
         db.close()
+
+
+def _registration_send_pass() -> None:
+    """One registration outbox drain, session included (GRPH-2108)."""
+    from app.services import registration
+
+    db = SessionLocal()
+    try:
+        registration.send_due(db)
+    finally:
+        db.close()
+
+
+async def _registration_send_loop() -> None:
+    """Post due registration rows to the intake. Same properties as `_ci_pull_loop`."""
+    while True:
+        try:
+            await asyncio.to_thread(_registration_send_pass)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — silence here is the failure
+            logger.warning("registration send pass failed", exc_info=True)
+        await asyncio.sleep(settings.registration_send_seconds)
+
+
+def _registration_forward_pass() -> None:
+    """One intake → sheet/audience forward, session included (GRPH-2115)."""
+    from app.services import registration_intake
+
+    db = SessionLocal()
+    try:
+        registration_intake.forward_due(db)
+    finally:
+        db.close()
+
+
+async def _registration_forward_loop() -> None:
+    """Forward accepted intake rows. Same properties as `_registration_send_loop`."""
+    while True:
+        try:
+            await asyncio.to_thread(_registration_forward_pass)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — silence here is the failure
+            logger.warning("registration forward pass failed", exc_info=True)
+        await asyncio.sleep(settings.registration_forward_seconds)
 
 
 async def _ci_pull_loop() -> None:
@@ -748,6 +814,8 @@ from app.routers import setup as setup_routes  # noqa: E402
 app.include_router(setup_routes.router, prefix=API)
 from app.routers import machines as machines_routes  # noqa: E402
 app.include_router(machines_routes.router, prefix=API)
+from app.routers import runs as runs_routes  # noqa: E402
+app.include_router(runs_routes.router, prefix=API)
 from app.routers import me_alerts as me_alerts_routes  # noqa: E402
 app.include_router(me_alerts_routes.router, prefix=API)
 from app.routers import https as https_routes  # noqa: E402
@@ -796,6 +864,7 @@ app.include_router(tracker_links.router, prefix=API)
 # Operator plane (AL-91): hosted + platform-admin gated at the router level; every
 # route 404s for tenants, so the surface is invisible outside the operator allowlist.
 app.include_router(admin.router, prefix=API)
+app.include_router(admin.box_router, prefix=API)
 # PRD-43 D8: Host-header routing for public surfaces ({org}.graphban.dev/{path}/{surface}).
 # Mounted at root level (no prefix), BEFORE the SPA catch-all. Only activates when
 # hosted_mode is on and the Host header matches a known org subdomain.

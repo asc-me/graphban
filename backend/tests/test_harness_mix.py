@@ -5,7 +5,7 @@ what the brief hands the supervisor. n=0 is a present empty histogram, not an ab
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 import pytest
 
@@ -101,7 +101,7 @@ def test_mix_must_be_an_object():
 
 
 def test_mix_counts_last_window_matrix_only_and_unreported_is_not_zero_share(db, proj):
-    T0 = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+    T0 = dsvc._now() - timedelta(days=10)  # GRPH-2069: relative to the clock, never a calendar date
     for i, (source, harness) in enumerate([
         ("matrix", "claude"),
         ("matrix", "claude"),

@@ -11,6 +11,8 @@ def test_dashboard(client, auth):
     assert d["requests_total"] == 5
     assert d["mcp_calls"] > 0  # seeded starting counts
     assert len(d["recent_items"]) <= 6
+    # GRPH-2145: each row carries when it moved, so Home can print a relative time.
+    assert d["recent_items"] and all(r["updated_at"] for r in d["recent_items"])
 
 
 def test_roadmap_phases_and_progress(client, auth):
@@ -57,3 +59,27 @@ def test_mcp_call_increments_counter(client, auth):
     assert after["search_items"] == before["search_items"] + 1
     # the JSON-RPC call itself still returns a valid result
     _ = json
+
+
+def test_dashboard_recent_items_name_the_actor(client, auth):
+    """GRPH-2343: a Recent activity row says WHO moved the item — the newest audit event on
+    it, the agent behind a shared key winning over the key's label."""
+    from app.db import SessionLocal
+    from app.services import events as events_svc
+
+    d = client.get("/api/dashboard?project_id=core", headers=auth).json()
+    top = d["recent_items"][0]
+    assert "actor" in top
+    s = SessionLocal()
+    try:
+        events_svc.record(s, actor_type="apikey", actor_label="old-key", surface="mcp",
+                          action="update_item", target_type="item", target_id=top["id"],
+                          project_id="core")
+        events_svc.record(s, actor_type="apikey", actor_label="shared-key", surface="mcp",
+                          action="update_item", target_type="item", target_id=top["id"],
+                          project_id="core", meta={"agent_id": "agent-7"})
+    finally:
+        s.close()
+    d = client.get("/api/dashboard?project_id=core", headers=auth).json()
+    row = next(r for r in d["recent_items"] if r["id"] == top["id"])
+    assert row["actor"] == "agent-7"

@@ -1,13 +1,14 @@
 import { expect, test, type Page } from "@playwright/test";
 
 import { COMPILE } from "./compile-wait";
+import { LAYOUT_ORIGIN } from "./ports";
 
 /**
  * GRPH-1701: the Maintenance filter on the real tracker page, in a real browser (harness:
  * `e2e/tracker-maintenance/`). Each state is asserted, then captured to the test's output dir;
  * the copies committed for the PR are in `docs/design/grph-1701/`.
  */
-const HARNESS = "http://127.0.0.1:5198/e2e/tracker-maintenance/";
+const HARNESS = `${LAYOUT_ORIGIN}/e2e/tracker-maintenance/`;
 
 // The first navigation pays for the Vite compile (GRPH-1812). The cap has to outlast COMPILE.
 test.describe.configure({ timeout: 180_000 });
@@ -69,7 +70,7 @@ test("unscoped: a small list, one action per row (GRPH-1744)", async ({ page }) 
   await page.getByTestId("unscoped-count").click();
   const pop = page.getByRole("dialog", { name: "Unscoped fixes" });
   await expect(pop).toBeVisible();
-  await expect(pop.getByText("Fixes with no PRD and no line. They are not in the Maintenance filter.")).toBeVisible();
+  await expect(pop.getByText("Open fixes with no PRD and no line. They are not in the Maintenance filter.")).toBeVisible();
   await expect(pop.getByRole("button", { name: "Put on the maintenance line" })).toHaveCount(2);
   await shot(page, "6-unscoped-popover");
 });

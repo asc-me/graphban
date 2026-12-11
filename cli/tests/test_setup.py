@@ -548,6 +548,102 @@ def test_setup_does_not_invent_a_grok_config_when_grok_has_never_run(
     assert not no_grok_config.exists()
 
 
+# ---- Codex (GRPH-2323) -------------------------------------------------------------------------
+
+@pytest.fixture
+def codex_config(isolated_codex_home, monkeypatch):
+    """Codex on PATH. The file itself is left to each test: absent is a case."""
+    monkeypatch.setattr(setup_mod, "codex_installed", lambda: True)
+    return isolated_codex_home
+
+
+def test_setup_writes_codex_http_headers_when_codex_and_its_file_exist(
+        tmp_path, wired, codex_config):
+    """Codex 0.174 loads `url` plus an `http_headers` inline table; Grok's `headers` subtable
+    is not its shape. Every other table in the file stays."""
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    codex_config.write_text(
+        '# mine\nmodel = "gpt-5"\n\n[mcp_servers.node_repl]\ncommand = "node"\n'
+        'args = ["repl"]\n\n[projects."/x"]\ntrust_level = "trusted"\n')
+
+    lines, code, _ = _run(Server(), repo, home, wired=wired)
+
+    assert code == 0, lines
+    text = codex_config.read_text()
+    assert "# mine" in text
+    parsed = tomllib.loads(text)
+    assert parsed["model"] == "gpt-5"
+    assert parsed["projects"]["/x"]["trust_level"] == "trusted"
+    assert parsed["mcp_servers"]["node_repl"] == {"command": "node", "args": ["repl"]}
+    gb = parsed["mcp_servers"]["graphban"]
+    assert set(gb) == {"url", "http_headers"}, gb
+    assert gb["url"] == URL + "/api/mcp"
+    assert gb["http_headers"]["X-API-Key"].startswith("gb_sk_")
+    fleet = parsed["mcp_servers"]["gbfleet"]
+    assert fleet["command"] == "gbfleet" and "--workspace" not in fleet["args"]
+    assert fleet["env"][doctor_mod.SUPERVISOR_KEY_ENV] == gb["http_headers"]["X-API-Key"]
+    assert any(l["name"] == "written" and str(codex_config) in l["detail"] for l in lines)
+    claude = json.loads(home.read_text())["projects"][str(repo.resolve())]["mcpServers"]
+    assert claude["graphban"]["headers"]["X-API-Key"] == gb["http_headers"]["X-API-Key"]
+    # A second run reads the Codex key back and replaces our tables, never duplicates them.
+    server = Server(issued={gb["http_headers"]["X-API-Key"]})
+    _, code, made = _run(server, repo, home, wired=wired)
+    assert code == 0 and made.get("reused") is True and server.minted == []
+    assert codex_config.read_text().count("[mcp_servers.graphban]") == 1
+
+
+def test_the_codex_key_is_read_from_http_headers(tmp_path, codex_config):
+    codex_config.write_text('[mcp_servers.graphban]\nurl = "u"\n'
+                            'http_headers = { "X-API-Key" = "gb_sk_codex" }\n')
+    dest = setup_mod.Dest("codex", "user", codex_config, "toml")
+    assert setup_mod.dest_key(dest, tmp_path) == "gb_sk_codex"
+
+
+def test_setup_does_not_create_a_codex_config(tmp_path, wired, codex_config):
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    lines, code, _ = _run(Server(), repo, home, wired=wired)
+    assert code == 0, lines
+    assert not codex_config.exists()
+    assert not any(l["name"] == "codex mcp" for l in doctor_mod.harness_entries(repo))
+
+
+def test_codex_not_on_path_leaves_its_file_alone(tmp_path, wired, isolated_codex_home,
+                                                monkeypatch):
+    monkeypatch.setattr(setup_mod, "codex_installed", lambda: False)
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    isolated_codex_home.write_text('model = "gpt-5"\n')
+    _run(Server(), repo, home, wired=wired)
+    assert isolated_codex_home.read_text() == 'model = "gpt-5"\n'
+    assert not any(l["name"] == "codex mcp" for l in doctor_mod.harness_entries(repo))
+
+
+def test_project_scope_does_not_write_the_user_codex_config(tmp_path, wired, codex_config):
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    codex_config.write_text('model = "gpt-5"\n')
+    lines, _, _ = _run(Server(), repo, home, scope="project", wired=wired)
+    assert codex_config.read_text() == 'model = "gpt-5"\n'
+    said = [l for l in lines if l["name"] == "user config"]
+    assert said and str(codex_config) in said[0]["detail"]
+
+
+def test_doctor_fails_a_codex_config_without_the_graphban_entry(tmp_path, codex_config):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    codex_config.write_text('[mcp_servers.node_repl]\ncommand = "node"\n')
+    got = [l for l in doctor_mod.harness_entries(repo) if l["name"] == "codex mcp"]
+    assert len(got) == 1 and got[0]["status"] == doctor_mod.FAIL
+    assert str(codex_config) in got[0]["detail"]
+
+    codex_config.write_text('[mcp_servers.graphban]\nurl = "u"\n'
+                            'http_headers = { "X-API-Key" = "gb_sk_x" }\n')
+    got = [l for l in doctor_mod.harness_entries(repo) if l["name"] == "codex mcp"]
+    assert [l["status"] for l in got] == [doctor_mod.PASS]
+
+
 def test_a_git_tracked_grok_project_file_is_refused(tmp_path, wired, monkeypatch):
     repo, home = tmp_path / "repo", tmp_path / ".claude.json"
     repo.mkdir()
@@ -850,7 +946,7 @@ def test_graphban_wave_drains_one_prd_and_does_not_file_tasks():
     assert "--prd" in body
     assert "--merge" in body
     assert "--dry-run" in body
-    assert "gbfleet service install" in body
+    assert "gban fleet service install" in body
     assert "graphban-prd" in body
     assert "graphban-answer" in body
     assert "Do not attach a spawn watcher" in body

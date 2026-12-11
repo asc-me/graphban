@@ -39,6 +39,58 @@ def telemetry_ack(request):
 ROOMY = 64 * 1024**3
 
 
+class SchedulerRefused(AssertionError):
+    """A test reached a real service-manager mutation it did not stub (GRPH-2334)."""
+
+
+#: `launchctl` / `systemctl --user` verbs that change what the developer's own service
+#: manager runs. Reads (`list`, `is-active`, `show`) are left alone.
+_SCHEDULER_MUTATIONS = {
+    "launchctl": {"bootout", "bootstrap"},
+    "systemctl": {"disable", "enable"},
+}
+
+
+def _scheduler_mutation(cmd) -> bool:
+    if not cmd:
+        return False
+    tool = os.path.basename(str(cmd[0]))
+    verbs = _SCHEDULER_MUTATIONS.get(tool)
+    if not verbs:
+        return False
+    args = [str(a) for a in cmd[1:]]
+    if tool == "systemctl" and "--user" not in args:
+        return False
+    return any(a in verbs for a in args)
+
+
+@pytest.fixture(autouse=True)
+def no_booting_out_the_real_service(monkeypatch):
+    """`service._run` refuses a real `launchctl bootout|bootstrap` or a
+    `systemctl --user disable|enable` that the test did not stub (GRPH-2334).
+
+    A fleet child that ran this suite with `GBFLEET_SERVICE_NAME=drain` inherited from the
+    service that spawned it booted the developer's real drain out of launchd. A test that
+    wants to see those commands stubs `service._run` itself, which replaces this guard;
+    one that forgot now fails with `SchedulerRefused` instead of touching the machine.
+    """
+    from gbfleet import service
+
+    real = service._run
+
+    def guarded(cmd, timeout: float = 20.0):
+        if _scheduler_mutation(cmd):
+            raise SchedulerRefused(
+                "test reached a real service-manager mutation it did not stub: "
+                + " ".join(str(c) for c in cmd))
+        return real(cmd, timeout)
+
+    monkeypatch.setattr(service, "_run", guarded)
+    # And no test reads the service name of whatever ran pytest.
+    monkeypatch.delenv("GBFLEET_SERVICE_NAME", raising=False)
+    monkeypatch.delenv("GBFLEET_SERVICE_EVERY", raising=False)
+
+
 @pytest.fixture(autouse=True)
 def roomy_machine(request, monkeypatch):
     """Pin `hostos.available_memory` unless a test asks for the real one.

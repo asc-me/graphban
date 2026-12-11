@@ -205,6 +205,18 @@ class Recovered:
         return iter((self.children, self.occupied, self.notes))
 
 
+def has_records(repo: Path | str, state: Path | str | None = None) -> bool:
+    """True when this repository's roster names a child, or cannot be read (GRPH-2068).
+
+    What decides whether a supervisor that took the lock WITHOUT a takeover still has to
+    `recover`: a cleanly-exited run leaves its item-holding children running and recorded.
+    An unreadable file counts, because it is a full roster we cannot read (P30 D7), and the
+    caller's next `persist()` would otherwise overwrite it with an empty one.
+    """
+    loaded = load(children_path(repo, state))
+    return isinstance(loaded, UnadoptableFile) or bool(loaded)
+
+
 def recover(
     repo: Path,
     workspace: Path,

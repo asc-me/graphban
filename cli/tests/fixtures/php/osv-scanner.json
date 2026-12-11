@@ -1,0 +1,7 @@
+{"results": [{"source": {"path": "composer.lock", "type": "lockfile"}, "packages": [
+ {"package": {"name": "monolog/monolog", "version": "2.0.0", "ecosystem": "Packagist"},
+  "vulnerabilities": [{"id": "GHSA-fake-0000-php1", "aliases": ["CVE-2099-0001"],
+    "summary": "Header injection in monolog",
+    "database_specific": {"severity": "MODERATE"},
+    "affected": [{"package": {"name": "monolog/monolog", "ecosystem": "Packagist"},
+      "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.0.1"}]}]}]}]}]}]}

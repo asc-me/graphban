@@ -2,21 +2,31 @@ import { BookMarked, ExternalLink, Info, ThumbsDown, ThumbsUp, X } from "lucide-
 import * as React from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
-import { cn } from "@/lib/cn";
 import { useInputModality } from "@/lib/input-modality";
 
 import { TOUR_NEEDS_PROJECT, requestGuide, requestTour } from "@/features/tour/replay";
+import { GETTING_STARTED_PARAM } from "@/features/onboarding/StartupPrompts";
+import { projectPath, tagFromPath } from "@/lib/routes";
 import { GLOBAL_SHORTCUTS, docFor } from "./content";
+import { DOCS_TRIGGER } from "./trigger";
 
 const OPEN_EVENT = "graphban:open-docs";
 
-/** Help's guides, in order (GRPH-1512, GRPH-1546); Setup steps is the way back into the quick start once it is finished. */
+/** Help's guides, in order (GRPH-1512, GRPH-1546); Setup steps is the way back into the quick start once it is finished.
+ *  Getting started (GRPH-2342) opens Home with the onboarding cards an established project hides. */
 const GUIDES = [
   { kind: "concepts", label: "Concepts" },
   { kind: "tour", label: "Take the tour" },
   { kind: "prompts", label: "Start-up prompts" },
   { kind: "sections", label: "Setup steps" },
+  { kind: "getting-started", label: "Getting started" },
 ] as const;
+
+/** Home with its onboarding cards shown: hosted `/p/TAG`, self-host `/home`. */
+function gettingStartedHref(pathname: string): string {
+  const tag = tagFromPath(pathname);
+  return `${tag ? projectPath(tag) : "/home"}?${GETTING_STARTED_PARAM}=1`;
+}
 
 // A surface whose pinned controls sit under the floating trigger hides it while it is open —
 // the rules dock's Save row (GRPH-1729). A count, so two holders never un-hide each other.
@@ -58,7 +68,6 @@ export function DocsReader({ agentOpen = false, hasProject = true }: { agentOpen
   const [thanks, setThanks] = React.useState(false);
   const { pathname } = useLocation();
   const heldHidden = React.useSyncExternalStore(subscribeTriggerHolds, triggerHidden, triggerHidden);
-  const plannerRoute = /\/(home|tracker|prds|memory|requests)(\/|$)/.test(pathname);
   const navigate = useNavigate();
   const doc = docFor(pathname);
   const liveModality = useInputModality();
@@ -132,17 +141,20 @@ export function DocsReader({ agentOpen = false, hasProject = true }: { agentOpen
     <>
       {/* Floating trigger — hover lift only on fine pointers. Hidden while the agent rail
           is open so the last shard card stays readable (GRPH-923), and while a surface holds it
-          hidden — the rules dock's Save row sits right under it (GRPH-1729). */}
+          hidden — the rules dock's Save row sits right under it (GRPH-1729), the item drawer
+          (GRPH-2138). It stacks below every dialog overlay (z-50), never above one, and sits in
+          the same corner on every page: the shell reserves that corner below the content. */}
       {!agentOpen && !heldHidden && (
       <button
         onClick={() => openDocs("pointer")}
         title="Docs for this page"
         aria-label="Open docs for this page"
-        className={cn(
-          "gb-pressable fixed right-6 z-[55] flex h-[50px] w-[50px] items-center justify-center rounded-full [@media(hover:hover)_and_(pointer:fine)]:transition-transform [@media(hover:hover)_and_(pointer:fine)]:hover:-translate-y-0.5",
-          plannerRoute ? "bottom-24" : "bottom-6",
-        )}
+        className="gb-pressable fixed z-40 flex items-center justify-center rounded-full [@media(hover:hover)_and_(pointer:fine)]:transition-transform [@media(hover:hover)_and_(pointer:fine)]:hover:-translate-y-0.5"
         style={{
+          right: DOCS_TRIGGER.inset,
+          bottom: DOCS_TRIGGER.inset,
+          width: DOCS_TRIGGER.size,
+          height: DOCS_TRIGGER.size,
           background: "linear-gradient(150deg,#c6f24e,#8fd12e)",
           border: "1px solid rgba(198,242,78,.4)",
           boxShadow: "0 8px 24px rgba(198,242,78,.22)",
@@ -200,16 +212,17 @@ export function DocsReader({ agentOpen = false, hasProject = true }: { agentOpen
                 <div className="mb-2 font-mono text-[9px] tracking-[0.6px] text-faint-2">GUIDES</div>
                 <div className="flex flex-col gap-1.5">
                   {GUIDES.map((g) => {
-                    const disabled = g.kind === "tour" && !hasProject;
+                    const disabled = (g.kind === "tour" || g.kind === "getting-started") && !hasProject;
                     return (
                       <button
                         key={g.kind}
                         type="button"
                         disabled={disabled}
-                        title={disabled ? TOUR_NEEDS_PROJECT : undefined}
+                        title={disabled ? (g.kind === "tour" ? TOUR_NEEDS_PROJECT : "Create a project first — Getting started opens its Home.") : undefined}
                         onClick={() => {
                           closeDocs("pointer");
                           if (g.kind === "tour") requestTour();
+                          else if (g.kind === "getting-started") navigate(gettingStartedHref(pathname));
                           else requestGuide(g.kind);
                         }}
                         className="flex h-[32px] items-center justify-between rounded-lg border border-control bg-surface px-3 text-left text-body text-fg-2 transition-colors hover:border-control-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:border-control disabled:hover:text-fg-2"

@@ -34,6 +34,54 @@ EV = m.Evidence(item="GRPH-1", date="2026-09-01", outcome="signed_off")
 
 # ---- the committed matrix (criteria 1, 2) ------------------------------------------------------
 
+def test_the_shipped_agy_rows_name_the_hydrogen_models_agy_still_lists():
+    """GRPH-2295. agy 1.5.25 lists only gemini-4-hydrogen-{low,medium,high,xhigh}; the retired
+    `gemini-3.8-flash-high` and `claude-opus-4-6-thinking` held the cheap and frontier rows.
+    Both rows move onto hydrogen on the same tier and stay unverified.
+
+    Sabotage: put either retired name back in matrix.toml and this fails.
+    """
+    mat = m.load()
+    agy = {(r.tier, r.model): r for r in mat.rows if r.harness == "agy"}
+    assert set(agy) == {("cheap", "gemini-4-hydrogen-high"), ("frontier", "gemini-4-hydrogen-xhigh")}
+    for row in agy.values():
+        assert row.vendor == "google" and row.status == "unverified"
+    assert agy[("cheap", "gemini-4-hydrogen-high")].cost_class == "cheap"
+    assert agy[("frontier", "gemini-4-hydrogen-xhigh")].cost_class == "frontier"
+    retired = {"gemini-3.8-flash-high", "claude-opus-4-6-thinking"}
+    assert not retired & {r.model for r in mat.rows}
+    assert not any(name in mat.path.read_text() for name in retired)
+
+
+
+def test_the_shipped_matrix_carries_unverified_s_rows_and_grok_47_on_frontier():
+    """GRPH-2340. Tier `s` has packaged rows for claude:fable@high and grok:grok-4.7@high, both
+    unverified, and the frontier grok row names grok-4.7, not the retired grok-4.5. The bench
+    plans every one of them as a pair, as it plans cheap and frontier cells.
+
+    Sabotage: drop either S row, or put grok-4.5 back on the frontier row, and this fails.
+    """
+    from gbfleet.bench.request import pairs_of
+
+    mat = m.load()
+    s = {(r.harness, r.model): r for r in mat.rows if r.tier == "s"}
+    # GRPH-2341 added codex:gpt-6.2-sol@high (Sol) beside them.
+    assert set(s) == {("claude", "fable"), ("grok", "grok-4.7"), ("codex", "gpt-6.2-sol")}
+    for row in s.values():
+        assert row.effort == "high" and row.status == "unverified"
+    assert s[("claude", "fable")].vendor == "anthropic" and s[("grok", "grok-4.7")].vendor == "xai"
+    frontier_grok = {r.model for r in mat.rows if r.harness == "grok" and r.tier == "frontier"}
+    assert frontier_grok == {"grok-4.7"}
+    assert "grok-4.5" not in {r.model for r in mat.rows}
+    # The S cells resolve, and carry their effort to the winner.
+    res = mat.resolve(tier="s", lane="any", installed=ALL_INSTALLED)
+    assert res.winner is not None and res.winner.tier == "s" and res.winner.effort == "high"
+    # The bench benches them like any other pair.
+    pairs = pairs_of(mat)
+    assert ("claude", "fable") in pairs and ("grok", "grok-4.7") in pairs
+    assert ("codex", "gpt-6.2-sol") in pairs
+
+
 def test_the_shipped_matrix_loads_and_every_verified_row_names_its_evidence():
     mat = m.load()
     assert mat.path.name == "matrix.toml"
@@ -44,11 +92,13 @@ def test_the_shipped_matrix_loads_and_every_verified_row_names_its_evidence():
 
 
 def test_every_adapter_file_without_a_registration_has_a_row_saying_so():
-    """Criterion 2: codex.py exists and is not in ADAPTERS; the matrix must say so rather than
-    let the absence read as 'no such harness'."""
+    """Criterion 2: an adapter file that is not in ADAPTERS must have a matrix row saying so
+    rather than let the absence read as 'no such harness'. codex was that file until
+    GRPH-2324 registered it, so today there is none, and the row has to say so too."""
     mat = m.load()
     orphans = m.unregistered_adapter_files()
-    assert "codex" in orphans
+    assert "codex" not in orphans and "codex" in ADAPTERS
+    assert not [r for r in mat.rows if r.harness == "codex" and r.status == "unregistered"]
     for name in orphans:
         assert name not in ADAPTERS
         assert any(r.harness == name and r.status == "unregistered" for r in mat.rows), name
@@ -71,6 +121,53 @@ def test_an_unregistered_row_for_a_registered_harness_is_refused_at_load(tmp_pat
                  'tier="cheap"\nstatus="unregistered"\norder=1\ncost_class="local"\nlocal=true\nevidence=[]\n')
     with pytest.raises(m.MatrixError):
         m.load(p)
+
+
+# ---- effort on a tier cell (GRPH-2338) ---------------------------------------------------------
+
+def test_a_tier_cell_parses_its_effort_and_an_unsupported_one_refuses_naming_the_cell():
+    """`--tier s=claude:fable@high` carries `high` to the lane; a model with colons keeps
+    them; `@bogus` and an effort on an adapter with none both refuse at parse — startup —
+    naming the cell, the adapter and (where it has them) its valid levels."""
+    tiers = TierTable.parse(["s=claude:fable@high", "frontier=claude:opus"])
+    assert tiers.lanes["s"].adapter == "claude" and tiers.lanes["s"].model == "fable"
+    assert tiers.lanes["s"].effort == "high"
+    assert tiers.lanes["frontier"].effort == ""
+    assert tiers.describe()["s"] == {"adapter": "claude", "model": "fable", "effort": "high"}
+    assert m.parse_cell("gbagent:qwen3.6:35b-a3b@low") == m.Cell("gbagent", "qwen3.6:35b-a3b", "low")
+    assert tiers.lanes["s"].launch_kwargs()["tuning"].effort == "high"
+    assert tiers.lanes["frontier"].launch_kwargs() == {}
+
+    with pytest.raises(ValueError, match=r"--tier s=claude:fable@bogus.*'claude'.*low, medium, high"):
+        TierTable.parse(["s=claude:fable@bogus"])
+    with pytest.raises(ValueError, match=r"--tier cheap=cursor-agent:x@high.*no effort setting"):
+        TierTable.parse(["cheap=cursor-agent:x@high"])
+    with pytest.raises(ValueError, match="adapter"):
+        TierTable.parse(["s=claude:fable@"])
+
+
+def _effort_row(tmp_path: Path, effort: str) -> Path:
+    p = tmp_path / "m.toml"
+    p.write_text('[[rows]]\nharness="claude"\nmodel="fable"\nvendor="anthropic"\nlane="any"\n'
+                 f'tier="s"\nstatus="unverified"\norder=1\ncost_class="frontier"\neffort="{effort}"\n')
+    return p
+
+
+def test_a_matrix_rows_effort_loads_rides_the_resolution_and_the_attempt_record(tmp_path: Path):
+    """A row's `effort` is checked as a `--tier` cell is, and the declaration the child
+    registers with — its attempt record — carries the effort that ran."""
+    mat = m.load(_effort_row(tmp_path, "max"))
+    assert mat.rows[0].effort == "max"
+    res = mat.resolve(tier="s", lane="any", installed=ALL_INSTALLED)
+    assert res.winner is mat.rows[0]
+    assert res.explain()["winner"]["effort"] == "max"
+    assert m.declaration("claude", "fable", "s", mat, effort=res.winner.effort) == {
+        "vendor": "anthropic", "model": "fable", "tier": "s", "effort": "max"}
+    assert "effort" not in m.declaration("claude", "fable", "s", mat)
+    assert m.explicit_resolution("claude", "fable", matrix=mat)["winner"]["effort"] == "max"
+
+    with pytest.raises(m.MatrixError, match=r"row 1: .*'claude'.*'bogus'"):
+        m.load(_effort_row(tmp_path, "bogus"))
 
 
 # ---- resolution order (criteria 5, 7, 8) ---------------------------------------------------------
@@ -259,12 +356,14 @@ def test_doctor_lists_every_row_and_what_each_tier_resolves_to(git_repo: Path):
     report = doctor.run(repo=git_repo, out=io.StringIO())
     names = {f.name for f in report.findings}
     assert "matrix" in names
-    assert "matrix codex" in names and "matrix gbagent:qwen3.6:35b-a3b-coding-mtp-det" in names
+    assert "matrix codex:gpt-6.2-sol" in names and "matrix gbagent:qwen3.6:35b-a3b-coding-mtp-det" in names
     for tier in m.TIERS:
         assert f"resolve {tier}" in names
     by = {f.name: f for f in report.findings}
-    assert by["matrix codex"].status == "UNKNOWN"
-    assert "unregistered" in by["matrix codex"].detail
+    # Registered since GRPH-2324: whether it PASSes depends on the binary being installed here,
+    # but it is never reported as having no adapter.
+    assert "unregistered" not in by["matrix codex:gpt-6.2-sol"].detail
+    assert "no adapter registered" not in by["matrix codex:gpt-6.2-sol"].detail
 
 
 def test_doctor_names_the_row_that_breaks_a_custom_matrix(git_repo: Path, tmp_path: Path):
@@ -985,6 +1084,10 @@ def test_a_grok_declaration_carries_one_vendor_spelling():
     assert canonical_vendor("gbagent") == "gbagent"
     assert canonical_vendor("acme-labs") == "acme-labs"
     assert canonical_vendor("claude-opus-4-6-thinking") == "claude-opus-4-6-thinking"
+    # GRPH-2295: agy's packaged hydrogen model ids are Google, as the backend folds them.
+    # Sabotage: drop the `gemini-4-hydrogen-` fold and these stay themselves.
+    assert canonical_vendor("gemini-4-hydrogen-high") == "google"
+    assert canonical_vendor("gemini-4-hydrogen-xhigh") == "google"
     assert m.vendor_of("claude", _matrix()) == "anthropic", \
         "no row: the harness name is still Anthropic"
     assert m.declaration("grok", "grok-4.7", "frontier")["vendor"] == "xai"

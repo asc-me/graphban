@@ -115,6 +115,9 @@ def test_rest_call_returns_available_not_a_green_check(client, auth, monkeypatch
         svc, "fetch_latest",
         lambda: {"tag": "2026.10.1", "url": "https://example/2026.10.1"},
     )
+    # The running tag's notes and contract are fetched too; neither may reach GitHub (GRPH-2387).
+    monkeypatch.setattr(svc, "fetch_tag", lambda tag: None)
+    monkeypatch.setattr(svc, "fetch_contract_api", lambda tag: None)
     monkeypatch.setattr(
         svc, "running",
         lambda: {"version": "2026.09.1", "git_sha": "d596e57"},
@@ -479,6 +482,7 @@ def test_THE_CALL_rest_notes_unknown_is_not_empty(client, auth, monkeypatch):
         lambda: {"tag": "2026.10.1", "url": "https://example/x", "notes_body": "latest notes"},
     )
     monkeypatch.setattr(svc, "fetch_tag", lambda tag: None)
+    monkeypatch.setattr(svc, "fetch_contract_api", lambda tag: None)  # no GitHub (GRPH-2387)
     monkeypatch.setattr(
         svc, "running",
         lambda: {"version": "2026.09.1", "git_sha": "d596e57"},
@@ -545,11 +549,11 @@ def test_stalled_name_lookup_is_bounded_by_the_deadline(monkeypatch):
     path must still come back as unknown inside CHECK_DEADLINE."""
     monkeypatch.setattr(svc, "CHECK_DEADLINE", 0.3)
     release = _threading.Event()
-    real = _socket.getaddrinfo
 
-    def slow_dns(*a, **k):
+    def slow_dns(host, *a, **k):
+        # Stall, then fail as an absent resolver would — never a real lookup (GRPH-2387).
         release.wait(5)
-        return real(*a, **k)
+        raise _socket.gaierror(_socket.EAI_NONAME, f"{host}: stalled lookup (test)")
 
     monkeypatch.setattr(_socket, "getaddrinfo", slow_dns)
     monkeypatch.setattr(svc, "fetch_tag", lambda tag: None)
@@ -589,21 +593,29 @@ def test_slow_running_notes_do_not_hold_up_state(monkeypatch):
 
 
 def test_latest_and_running_fetches_run_concurrently(monkeypatch):
-    """Two 0.2 s fetches finish in about 0.2 s, not 0.4 s."""
+    """The two fetches overlap: each one, once started, sees the other start
+    before it returns. A serial `check` never lets the first see the second, so
+    it fails every time; a slow host only delays both, it never fails this."""
+    started = {"latest": _threading.Event(), "running": _threading.Event()}
+    saw_other = {}
+
+    def meet(me, other):
+        started[me].set()
+        # Bounded well inside CHECK_DEADLINE so a serial run still returns.
+        saw_other[me] = started[other].wait(2.0)
+
     def latest():
-        _time.sleep(0.2)
+        meet("latest", "running")
         return {"tag": "2026.11.1", "url": "u"}
 
     def notes(tag):
-        _time.sleep(0.2)
+        meet("running", "latest")
         return {"tag": tag, "url": "", "asset": "", "notes_body": "old"}
 
-    t0 = _time.monotonic()
     got = svc.check(fetch=latest, fetch_running=notes,
                     run={"version": "2026.10.27", "git_sha": "x"}, hosted=False)
-    took = _time.monotonic() - t0
+    assert saw_other == {"latest": True, "running": True}, saw_other
     assert got["notes"]["running"]["state"] == "present"
-    assert took < 0.35, took
 
 
 @pytest.mark.parametrize("code", [403, 429])

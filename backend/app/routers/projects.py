@@ -290,14 +290,33 @@ def unarchive_project(project_id: str, db: Session = Depends(get_db),
 
 
 @router.get("/{project_id}/counts")
-def project_counts(project_id: str, db: Session = Depends(get_db),
+def project_counts(project_id: str, include: str | None = None,
+                   db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
     """The badge numbers the app shell renders — a few integers instead of the four full
     collections it used to fetch on every route (GRPH-431). `triage_new` and
     `lessons_published` are the Project Home Jump-to populations (GRPH-1064); the rest of
-    the sidebar's badges ride along as `projects.BADGE_FIELDS` (GRPH-1132)."""
+    the sidebar's badges ride along as `projects.BADGE_FIELDS` (GRPH-1132).
+
+    `projects.MEASURE_FIELDS` (GRPH-2143) are the measures more than one surface shows —
+    `agents_online`, `triage_waiting`, `blocked`, `in_progress`, `memory_to_review`,
+    `shards`, plus `code_nodes` — each defined here once, so Home, the sidebar and the page a
+    number links to read the same integer. `triage_waiting` is null when a triage source
+    failed: unread, not zero. `memory_to_review` is the Memory page's "Needs a decision"
+    count and `shards` excludes rejected shards, as Usage's per-project figure does
+    (GRPH-2209).
+
+    `triage_waiting` costs the Triage page's blocker and collision reads, so it is returned
+    only for `?include=triage_waiting`. Home and the sidebar's Triage badge ask (GRPH-2352);
+    that part is held per project between changes, so the shell's per-route read stays
+    bounded. An unknown name in `include` is a 422, not silently nothing."""
     authz.require_readable(db, user.id, project_id)
-    return projects_svc.shell_counts(db, project_id)
+    wanted = frozenset(n.strip() for n in (include or "").split(",") if n.strip())
+    unknown = wanted - projects_svc.ON_REQUEST_FIELDS
+    if unknown:
+        raise HTTPException(422, f"unknown include: {', '.join(sorted(unknown))}; "
+                                 f"known: {', '.join(sorted(projects_svc.ON_REQUEST_FIELDS))}")
+    return projects_svc.shell_counts(db, project_id, include=wanted)
 
 
 class SetupConfirmIn(BaseModel):
@@ -311,9 +330,20 @@ class SetupConfirmIn(BaseModel):
 @router.get("/{project_id}/setup")
 def project_setup(project_id: str, db: Session = Depends(get_db),
                   user: User = Depends(get_current_user)):
-    """The quick-start checklist (steps ⓪–④) plus the caller's UI progress. Ticks are server state."""
+    """The quick-start checklist (steps ⓪–④) plus the caller's UI progress. Ticks are server state.
+    `established_at` (GRPH-2342) is set once, the first time the established thresholds hold."""
     authz.require_readable(db, user.id, project_id)
     return {**setup_svc.checklist(db, project_id, user.id), "onboarding": user.onboarding}
+
+
+@router.get("/{project_id}/waiting-on-you")
+def project_waiting_on_you(project_id: str, db: Session = Depends(get_db),
+                           user: User = Depends(get_current_user)):
+    """Home's "Waiting on you" entries the counts read does not carry (GRPH-2342):
+    `review_unsigned` and `stalled_drains` ({count, drains, watcher}). `count` and `drains` are
+    null when the stuck watcher is not reporting — unknown, not zero."""
+    authz.require_readable(db, user.id, project_id)
+    return setup_svc.waiting_on_you(db, project_id)
 
 
 @router.post("/{project_id}/setup/confirm")

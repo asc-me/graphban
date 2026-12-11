@@ -3,6 +3,7 @@ import { Outlet, useLocation } from "react-router-dom";
 
 import { ProjectProvider, useProjectCtx } from "@/features/ProjectContext";
 import { DocsReader } from "@/features/docs/DocsReader";
+import { DOCS_TRIGGER_CLEARANCE } from "@/features/docs/trigger";
 import { CreateFirstOrg } from "@/features/onboarding/CreateFirstOrg";
 import { CreateFirstProject } from "@/features/onboarding/CreateFirstProject";
 import { QuickStartDialog, useQuickStart, type QsGuide } from "@/features/onboarding/QuickStartDialog";
@@ -281,13 +282,21 @@ function FrameBody({ hosted }: { hosted: boolean }) {
           setupChip={setupChip}
         />
         <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
-        <div className="flex min-h-0 flex-1">
+        {/* The closed agent rail is translated off the right edge. This row clips it, so a
+            hidden rail adds no horizontal scroll to the page (GRPH-2155). */}
+        <div className="flex min-h-0 flex-1 overflow-hidden" data-testid="frame-row">
           <LeftNav hosted={hosted} />
           <main id="main-content" className="relative flex min-w-0 flex-1 flex-col">
             {/* The project bar belongs to the project plane. On the org plane there is no
                 active project in play, and showing one implies the page is scoped to it. */}
             {hosted && active && !onOrgPlane && <ProjectBar />}
-            <div className="min-h-0 flex-1 overflow-auto">
+            {/* The floating docs trigger owns the bottom-right corner (GRPH-2138): reserve it
+                below the content so nothing interactive scrolls to rest underneath it. */}
+            <div
+              data-testid="main-scroll"
+              className="min-h-0 flex-1 overflow-auto"
+              style={{ paddingBottom: DOCS_TRIGGER_CLEARANCE }}
+            >
               {notFound ? <ProjectNotFound /> : <Outlet />}
             </div>
           </main>

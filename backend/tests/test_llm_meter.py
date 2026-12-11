@@ -12,10 +12,9 @@ and a mock that agrees with the adapter's own assumptions proves nothing.
 from __future__ import annotations
 
 import json
-import threading
 import uuid
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import httpx
 import pytest
@@ -25,6 +24,7 @@ from app.db import SessionLocal
 from app.models import LlmCallSpan
 from app.providers import llm_meter
 from app import providers
+from tests.stubserver import StubServer
 
 
 def _tok() -> str:
@@ -90,8 +90,9 @@ def _serve(script: list):
         def log_message(self, *_args):
             pass
 
-    httpd = HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    # StubServer, not HTTPServer: every test here ends with `httpd.server_close()`, which on a
+    # plain HTTPServer leaves the serve loop spinning on the closed socket (GRPH-2333).
+    httpd = StubServer(("127.0.0.1", 0), Handler).start()
     return httpd, Handler
 
 
@@ -460,6 +461,36 @@ def test_every_span_is_mirrored_to_a_structured_log_line(client):
     assert payload["cost_usd"] == 0.0  # stub spend is a real zero, present, not omitted
     assert "http_status" not in payload  # None is filtered out, not serialized as null-noise
 
+
+
+def test_spans_unpersisted_logs_the_span_and_writes_no_row(client):
+    """GRPH-2393: the seed template is built inside `spans_unpersisted()`, because the seed
+    holds its write transaction while it embeds. Inside the block the span is logged and no
+    row is written; outside it the next call writes again. Sabotage: drop the early return
+    in `_emit` and the first assertion fails."""
+    import logging
+
+    records: list[logging.LogRecord] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    lg = logging.getLogger("graphban.llm")
+    handler = Capture(level=logging.INFO)
+    lg.addHandler(handler)
+    tok = _tok()
+    chat = providers.build_chat("stub", project_id=tok)
+    try:
+        with llm_meter.spans_unpersisted():
+            chat.chat(system="s", context="c", question="q")
+    finally:
+        lg.removeHandler(handler)
+    assert _spans(project=tok) == []
+    assert [r for r in records if getattr(r, "llm", None)], "the span was not logged"
+
+    chat.chat(system="s", context="c", question="q")
+    assert len(_spans(project=tok)) == 1
 
 # ---------------------------------------------------------------------- retention
 

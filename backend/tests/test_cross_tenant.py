@@ -365,7 +365,7 @@ def test_hosted_e2e_loop(client, monkeypatch):
     # invite → emailed token → new user registers past the closed gate → joins org
     client.post(f"/api/orgs/{org}/invites", json={"email": "bob@example.com", "role": "member"}, headers=alex)
     token = outbox[0].text.rsplit("/invite/", 1)[1].split()[0]
-    assert client.post("/api/auth/register", json={
+    assert client.post("/api/auth/register", json={"accept_license": True,
         "name": "Bob", "handle": "bob", "email": "bob@example.com",
         "password": "sup3rsecret", "invite_token": token,
     }).status_code == 201

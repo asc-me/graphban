@@ -507,6 +507,9 @@ def foreign_ledger(monkeypatch):
     monkeypatch.setenv("GRAPHBAN_URL", "https://example.invalid")
     monkeypatch.setenv("GRAPHBAN_GATE_KEY", "gb_sk_x")
     monkeypatch.setattr(attest_ci, "call_tool", call_tool)
+    # `items_on_branch` asks the server too, and would resolve example.invalid for real
+    # (GRPH-2387). It is the unreachable server: nothing recorded on the branch.
+    monkeypatch.setattr(attest_ci, "_search_items", lambda *a, **k: [])
     return calls, foreign
 
 

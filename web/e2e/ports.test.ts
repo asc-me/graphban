@@ -1,0 +1,74 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { DEFAULT_BENCH_PORT, portFrom, viteCommand } from "./ports";
+
+/** vitest runs from `web/`, which is also playwright's cwd for the server commands. */
+const WEB = process.cwd();
+
+/**
+ * GRPH-2179: the playwright web servers must start in the `/bin/sh` playwright spawns,
+ * which has no pnpm on PATH on the self-hosted runners, and on a per-job port because
+ * those runners share a host.
+ */
+describe("playwright web servers", () => {
+  afterEach(() => {
+    delete process.env.BENCH_PORT;
+    delete process.env.LAYOUT_PORT;
+  });
+
+  it("start without a bare pnpm and follow the configured ports", async () => {
+    process.env.BENCH_PORT = "6123";
+    process.env.LAYOUT_PORT = "6124";
+    vi.resetModules();
+    const { default: config } = await import("../playwright.config");
+    const servers = Array.isArray(config.webServer) ? config.webServer : [config.webServer!];
+    expect(servers).toHaveLength(2);
+    for (const server of servers) {
+      expect(server.command).not.toMatch(/\bpnpm\b/);
+      expect(server.command).not.toMatch(/\bnpx\b/);
+      expect(server.command).toMatch(/^node node_modules\/vite\/bin\/vite\.js /);
+    }
+    expect(servers.map((s) => s.url)).toEqual(["http://127.0.0.1:6123", "http://127.0.0.1:6124"]);
+    expect(servers[0].command).toContain("--port 6123 --strictPort");
+    expect(servers[1].command).toContain("--port 6124 --strictPort");
+    expect(config.use?.baseURL).toBe("http://127.0.0.1:6123");
+  });
+
+  it("the vite binary the commands name is installed", () => {
+    const bin = resolve(WEB, "node_modules/vite/bin/vite.js");
+    expect(readFileSync(bin, "utf8")).toMatch(/^#!/);
+  });
+
+  it("no layout test hard-codes the layout port", () => {
+    for (const name of [
+      "item-detail-layout",
+      "harness-grid-layout",
+      "fix-dialog-states",
+      "triage-bug-line",
+      "tracker-maintenance",
+      "rules-found-bug",
+    ]) {
+      const src = readFileSync(resolve(WEB, "e2e", `${name}.play.ts`), "utf8");
+      expect(src, name).not.toMatch(/127\.0\.0\.1:51\d\d/);
+    }
+  });
+});
+
+describe("portFrom", () => {
+  it("falls back when unset and rejects junk", () => {
+    expect(portFrom(undefined, DEFAULT_BENCH_PORT, "BENCH_PORT")).toBe(5199);
+    expect(portFrom("", DEFAULT_BENCH_PORT, "BENCH_PORT")).toBe(5199);
+    expect(portFrom("40001", DEFAULT_BENCH_PORT, "BENCH_PORT")).toBe(40001);
+    expect(() => portFrom("abc", 1, "BENCH_PORT")).toThrow(/not a TCP port/);
+    expect(() => portFrom("70000", 1, "BENCH_PORT")).toThrow(/not a TCP port/);
+  });
+
+  it("viteCommand names the config and port", () => {
+    expect(viteCommand("e2e/x.ts", 7)).toBe(
+      "node node_modules/vite/bin/vite.js --config e2e/x.ts --host 127.0.0.1 --port 7 --strictPort",
+    );
+  });
+});

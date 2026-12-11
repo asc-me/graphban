@@ -38,6 +38,10 @@ Usage::
     # JSON output for piping:
     cd backend && python ../scripts/decider_calibrate.py --json
 
+    # Fit a tier scorer (no endpoint needed):
+    cd backend && python ../scripts/decider_calibrate.py --job tier --fit \\
+        --shard-ids-file tier-holdout.json --cheap-model claude:sonnet
+
     # Review-pass `contradicts` calibration (needs conflict-labelled shards):
     cd backend && python ../scripts/decider_calibrate.py --review-pass --json
 """
@@ -914,6 +918,7 @@ class JobRow:
     questions: dict  # exactly the request's `questions`, serialised as the decider client does
     label: object
     when: object = None  # tier only: the attempt's derived_at (naive UTC)
+    history: list | None = None  # grill only: the transcript the verdicts were graded from
 
 
 def _wire_questions(questions: list) -> dict:
@@ -1031,8 +1036,54 @@ def _load_grill_rows(db, *, project_id: str | None = None) -> list[JobRow]:
             state=prds_svc._grill_decider_state(prd, answers),
             questions=_wire_questions(prds_svc._grill_decider_questions(len(answers))),
             label={"outcomes": outcomes, "answers": cited},
+            history=history,
         ))
     return rows
+
+
+def _regrade_grill(db, rows: list[JobRow]) -> dict:
+    """D6: re-grade each corpus PRD with the current chat grader on the transcript cut at the
+    stored verdicts, and score it against the stored verdicts exactly as a head is scored.
+    Nothing is written: the PRD and its grill are only read, and the session is rolled back.
+    A PRD the grader returns no verdict for is listed in `not_regraded` and is out of both
+    sides of the comparison."""
+    from app.models import Prd
+    from app.services import prds as prds_svc
+
+    labels: dict[str, dict] = {}
+    not_regraded: list[str] = []
+    outcome_ok: list[bool] = []
+    cite_ok: list[bool] = []
+    for row in rows:
+        prd = db.get(Prd, row.key)
+        verdicts = None
+        if prd is not None:
+            try:
+                verdicts = prds_svc._classify_dimensions(db, prd, row.history or [])
+            except Exception as e:  # noqa: BLE001 — an unusable grader is counted, not hidden
+                logger.warning("grill re-grade failed on %s: %s", row.key, e)
+        if not verdicts:
+            not_regraded.append(row.key)
+            continue
+        outcomes, cited = {}, {}
+        for name in prds_svc.DIMENSIONS:
+            v = verdicts.get(name) or {}
+            oc = v.get("outcome") if v.get("outcome") in _OUTCOMES else "unanswered"
+            outcomes[name] = oc
+            cited[name] = v.get("answered_by") if oc != "unanswered" else None
+            l_out = row.label["outcomes"][name]
+            l_ans = row.label["answers"][name]
+            ok_out = oc == l_out
+            outcome_ok.append(ok_out)
+            if l_out != "unanswered" and l_ans is not None:
+                cite_ok.append(ok_out and cited[name] == l_ans)
+        labels[row.key] = {"outcomes": outcomes, "answers": cited}
+    db.rollback()  # the re-grade reads; whatever a grader left pending is not kept
+    return {
+        "keys": set(labels), "not_regraded": not_regraded,
+        "outcome_agreement": round(sum(outcome_ok) / len(outcome_ok), 4) if outcome_ok else None,
+        "citation_agreement": round(sum(cite_ok) / len(cite_ok), 4) if cite_ok else None,
+    }
 
 
 def _parse_grill_answers(data: dict, n_answers: int) -> dict:
@@ -1081,8 +1132,11 @@ def _post_job(endpoint: str, body: dict, client: httpx.Client, api_key: str) -> 
 
 
 def _run_grill_head(endpoint: str, head: str, rows: list[JobRow], client: httpx.Client,
-                    *, api_key: str = "") -> JobReport:
+                    *, api_key: str = "", regrade: dict | None = None) -> JobReport:
     rep = JobReport(job="grill", head=head)
+    if regrade is not None:
+        # Both sides are compared over the PRDs the chat grader could re-grade.
+        rows = [r for r in rows if r.key in regrade["keys"]]
     latencies: list[float] = []
     correct: list[bool] = []       # outcome AND (when a citation applies) the citation
     confs: list[float] = []
@@ -1119,7 +1173,15 @@ def _run_grill_head(endpoint: str, head: str, rows: list[JobRow], client: httpx.
         "outcome_agreement": round(sum(outcome_ok) / len(outcome_ok), 4) if outcome_ok else None,
         "citation_agreement": round(sum(cite_ok) / len(cite_ok), 4) if cite_ok else None,
     }
-    thr = _floor_at_agreement(correct, confs, _GRILL_AGREEMENT_MIN)
+    bar_out = bar_cite = _GRILL_AGREEMENT_MIN
+    if regrade is not None:
+        rep.metrics["regrade_outcome_agreement"] = regrade["outcome_agreement"]
+        rep.metrics["regrade_citation_agreement"] = regrade["citation_agreement"]
+        rep.metrics["regrade_rows"] = len(regrade["keys"])
+        rep.metrics["not_regraded"] = len(regrade["not_regraded"])
+        bar_out = regrade["outcome_agreement"] if regrade["outcome_agreement"] is not None else 1.0
+        bar_cite = regrade["citation_agreement"] if regrade["citation_agreement"] is not None else 1.0
+    thr = _floor_at_agreement(correct, confs, min(bar_out, bar_cite))
     rep.accept_threshold = thr
     rep.reject_threshold = None  # a choice answer has no "reject" side: below accept it abstains
     if thr is not None:
@@ -1130,10 +1192,13 @@ def _run_grill_head(endpoint: str, head: str, rows: list[JobRow], client: httpx.
     why = rep.fail_reasons
     if n_items < _GRILL_MIN_ROWS:
         why.append(f"only {n_items} dimension verdicts (< {_GRILL_MIN_ROWS})")
-    if rep.metrics["outcome_agreement"] is None or rep.metrics["outcome_agreement"] < _GRILL_AGREEMENT_MIN:
-        why.append(f"outcome agreement below {_GRILL_AGREEMENT_MIN}")
-    if rep.metrics["citation_agreement"] is not None and rep.metrics["citation_agreement"] < _GRILL_AGREEMENT_MIN:
-        why.append(f"citation agreement below {_GRILL_AGREEMENT_MIN}")
+    got_out, got_cite = rep.metrics["outcome_agreement"], rep.metrics["citation_agreement"]
+    if got_out is None or got_out < bar_out:
+        why.append(f"outcome agreement {got_out} below the re-grade's {bar_out}"
+                   if regrade is not None else f"outcome agreement below {_GRILL_AGREEMENT_MIN}")
+    if got_cite is not None and got_cite < bar_cite:
+        why.append(f"citation agreement {got_cite} below the re-grade's {bar_cite}"
+                   if regrade is not None else f"citation agreement below {_GRILL_AGREEMENT_MIN}")
     if thr is None:
         why.append("no confidence floor reaches the agreement bar")
     if rep.latency_p95_ms >= _GRILL_P95_MAX_MS:
@@ -1180,9 +1245,16 @@ def _tier_label_eligible(source: str | None, tier_requested: str | None) -> bool
     return (source or "") != "decider"
 
 
-def _load_tier_rows(db, *, project_id: str | None = None) -> list[tuple[JobRow, dict]]:
+def _load_tier_rows(db, *, project_id: str | None = None,
+                    scorer: bool = False) -> list[tuple[JobRow, dict]]:
     """First-attempt cheap rows with a finished outcome, labelled signed_off vs the rest.
-    Returns `(row, meta)` so the report can split a held-out month and sum wall clock."""
+    Returns `(row, meta)` so the report can split a held-out month and sum wall clock.
+
+    `scorer=True` builds the tier scorer's state (GRPH-P107 D3): the head state plus kind,
+    fidelity, tags, PRD and line membership, project, and the cheap model recorded on the
+    attempt's own telemetry row — never the tier map's current entry. The cheap model is keyed
+    `adapter_launched:model`, the way the tier map keys a cell (`harness:effective_model`) and
+    so the way serving sends it (GRPH-2085); a row with no `adapter_launched` carries none."""
     from sqlalchemy import select
     from app.models import AttemptTelemetry, Item
 
@@ -1201,8 +1273,16 @@ def _load_tier_rows(db, *, project_id: str | None = None) -> list[tuple[JobRow, 
         item = db.get(Item, t.item_id)
         if item is None:
             continue
+        state = _tier_state(item, db, lane=t.lane)
+        if scorer:
+            state.update({
+                "kind": item.kind or "", "fidelity": item.fidelity or "",
+                "tags": list(item.tags or []), "prd": bool(item.prd_id),
+                "line": bool(item.line_id), "project": item.project_id or "",
+                "cheap_model": _fit_cheap_model(t),
+            })
         out.append((
-            JobRow(key=t.id, state=_tier_state(item, db, lane=t.lane),
+            JobRow(key=t.id, state=state,
                    questions=questions, label=(t.outcome == "signed_off"),
                    when=_naive_utc(t.derived_at)),
             {"when": _naive_utc(t.derived_at), "wall_s": t.wall_seconds or 0},
@@ -1210,14 +1290,51 @@ def _load_tier_rows(db, *, project_id: str | None = None) -> list[tuple[JobRow, 
     return out
 
 
-def _cheap_adapter_model(db, project_id: str | None) -> str | None:
-    """The fleet tier map's `cheap` adapter:model the run was measured against (D4)."""
+def _fit_cheap_model(t) -> str:
+    """A telemetry row's cheap model as the tier map keys a cell: `adapter:model`. The vendor
+    is not the key — serving sends `harness:effective_model` (`delegation._cheap_models`), so a
+    `vendor:model` feature would never fire. No launched adapter, no key."""
+    adapter = (t.adapter_launched or "").strip()
+    model = (t.model or "").strip()
+    return f"{adapter}:{model}" if adapter and model else ""
+
+
+def _cheap_adapter_models(db, project_id: str | None) -> list[str]:
+    """Every `cheap` adapter:model cell of the fleet tier map, in the map's order."""
     from app.services import fleet_matrix
 
+    out: list[str] = []
     for cell in fleet_matrix.payload(db, project_id).get("cells", []):
         if cell.get("tier") == "cheap" and cell.get("effective_model"):
-            return f"{cell['harness']}:{cell['effective_model']}"
-    return None
+            key = f"{cell['harness']}:{cell['effective_model']}"
+            if key not in out:
+                out.append(key)
+    return out
+
+
+def _cheap_adapter_model(db, project_id: str | None) -> str | None:
+    """The fleet tier map's `cheap` adapter:model the run was measured against (D4)."""
+    cells = _cheap_adapter_models(db, project_id)
+    return cells[0] if cells else None
+
+
+def _fit_cheap_pin(db, project_id: str | None, requested: str | None) -> tuple[str | None, str | None]:
+    """The cheap adapter:model a fitted scorer is pinned to, or `(None, refusal)`.
+
+    `--cheap-model` wins. Without it, a tier map with exactly one cheap cell pins that cell;
+    with several the fit refuses and names them, because the scorer scores every item as if
+    that one model builds it and must be the model the drain's `--tier cheap=` launches."""
+    if requested:
+        adapter, sep, model = requested.strip().partition(":")
+        if not sep or not adapter or not model:
+            return None, f"--cheap-model must be adapter:model, got {requested!r}"
+        return requested.strip(), None
+    cells = _cheap_adapter_models(db, project_id)
+    if len(cells) > 1:
+        return None, ("the tier map holds more than one cheap cell (" + ", ".join(cells)
+                      + "); pass --cheap-model <adapter:model> naming the one the drain's "
+                      "--tier cheap= launches")
+    return (cells[0] if cells else None), None
 
 
 def _run_tier_head(endpoint: str, head: str, rows: list[tuple[JobRow, dict]],
@@ -1240,7 +1357,13 @@ def _run_tier_head(endpoint: str, head: str, rows: list[tuple[JobRow, dict]],
         scored.append((float(p), bool(row.label), meta))
     rep.n_rows = len(scored)
     rep.latency_p50_ms, rep.latency_p95_ms = _latency_stats(latencies)
+    return _measure_tier(rep, scored, cheap_adapter_model)
 
+
+def _measure_tier(rep: JobReport, scored: list[tuple[float, bool, dict]],
+                  cheap_adapter_model: str | None) -> JobReport:
+    """P105 D6's tier measure over `(score, label, meta)` triples, shared by a head run and a
+    scorer fit."""
     # Held-out month: the newest 30 days are measured, the rest set the thresholds. With no
     # dated split possible the whole corpus does both, and the report says so.
     dated = [s for s in scored if s[2]["when"] is not None]
@@ -1286,6 +1409,142 @@ def _run_tier_head(endpoint: str, head: str, rows: list[tuple[JobRow, dict]],
     return rep
 
 
+# -- tier scorer fit (GRPH-P107 S2, D4) -----------------------------------------------------
+
+_SCORER_L2 = 1.0
+_SCORER_ITERS = 100
+
+
+def _fit_logistic(X, y, l2: float = _SCORER_L2):
+    """L2-regularised logistic regression on standardised columns, by Newton steps. The
+    intercept is not penalised. No random seed anywhere, so the same corpus gives the same
+    numbers. Returns `(coefficients, intercept)` over the columns of `X`."""
+    import numpy as np
+
+    n, d = X.shape
+    A = np.hstack([X, np.ones((n, 1))])
+    w = np.zeros(d + 1)
+    reg = np.eye(d + 1) * l2
+    reg[d, d] = 0.0
+    for _ in range(_SCORER_ITERS):
+        z = np.clip(A @ w, -30, 30)
+        p = 1.0 / (1.0 + np.exp(-z))
+        grad = A.T @ (p - y) + reg @ w
+        hess = (A * (p * (1 - p))[:, None]).T @ A + reg + np.eye(d + 1) * 1e-9
+        step = np.linalg.solve(hess, grad)
+        w = w - step
+        if float(np.max(np.abs(step))) < 1e-8:
+            break
+    return w[:d], float(w[d])
+
+
+def _fit_scorer(rows: list[JobRow], *, l2: float = _SCORER_L2) -> dict:
+    """Fit a scorer over labelled rows, in the stored shape `providers.tier_scorer.score`
+    reads. A feature with no variance in the fit set carries no signal and is left out."""
+    import numpy as np
+    from app.providers import tier_scorer
+
+    feats = [tier_scorer.features(r.state) for r in rows]
+    names = sorted({k for f in feats for k in f})
+    X = np.array([[f.get(k, 0.0) for k in names] for f in feats], dtype=float)
+    y = np.array([1.0 if r.label else 0.0 for r in rows])
+    means = X.mean(axis=0)
+    scales = X.std(axis=0)
+    keep = [i for i in range(len(names)) if scales[i] > 1e-12]
+    names = [names[i] for i in keep]
+    Z = (X[:, keep] - means[keep]) / scales[keep]
+    coefs, intercept = _fit_logistic(Z, y, l2)
+    return {
+        "feature_names": names,
+        "means": {k: float(means[i]) for k, i in zip(names, keep)},
+        "scales": {k: float(scales[i]) for k, i in zip(names, keep)},
+        "coefficients": {k: float(c) for k, c in zip(names, coefs)},
+        "intercept": float(intercept),
+    }
+
+
+def _fit_tier(db, *, ids: set[str], ids_hash: str, project_id: str | None = None,
+              cheap_adapter_model: str | None = None, store: bool = True):
+    """D4: fit on every labelled first attempt outside the frozen holdout (a first delegation
+    the decider routed to `frontier` is never a label — `_tier_label_eligible`), measure on
+    the holdout with P105 D6's tier measure, and store the scorer with its result. Returns
+    `(report, scorer_name, scorer_dict)`. Never points a role at the scorer."""
+    from datetime import datetime, timezone
+    from app.models import TierScorer
+    from app.providers import tier_scorer
+
+    pairs = _load_tier_rows(db, project_id=project_id, scorer=True)
+    fit_rows = [r for r, _ in pairs if r.key not in ids]
+    held = [(r, m) for r, m in pairs if r.key in ids]
+    rep = JobReport(job="tier", head="(unfitted)", cheap_adapter_model=cheap_adapter_model)
+    if len({bool(r.label) for r in fit_rows}) < 2:
+        rep.fail_reasons.append(f"{len(fit_rows)} fit rows do not hold both outcomes")
+        return rep, None, None
+    scorer = _fit_scorer(fit_rows)
+    day = datetime.now(timezone.utc).strftime("%Y%m%d")
+    name = tier_scorer.scorer_name(scorer["coefficients"], scorer["intercept"], day)
+    rep.head = name
+    scored = [(tier_scorer.score(scorer, r.state), bool(r.label), m) for r, m in held]
+    rep.n_rows = len(scored)
+    _measure_tier(rep, scored, cheap_adapter_model)
+    when = [m["when"] for _, m in pairs if m["when"] is not None]
+    scorer["name"] = name
+    scorer["corpus"] = {
+        "n_fit": len(fit_rows), "n_holdout": len(held), "holdout_ids_hash": ids_hash,
+        "date_from": min(when).isoformat() if when else None,
+        "date_to": max(when).isoformat() if when else None,
+    }
+    scorer["s0"] = _job_report_dict(rep)
+    if store:
+        db.merge(TierScorer(
+            name=name, job=tier_scorer.JOB, feature_names=scorer["feature_names"],
+            means=scorer["means"], scales=scorer["scales"],
+            coefficients=scorer["coefficients"], intercept=scorer["intercept"],
+            cheap_model=cheap_adapter_model or "", corpus=scorer["corpus"], s0=scorer["s0"]))
+        db.commit()
+    return rep, name, scorer
+
+
+def _run_fit(args) -> int:
+    """`--job tier --fit`: print the scorer name, held-out-month AUC, thresholds and abstain
+    band, and store the scorer."""
+    import hashlib
+
+    if not args.shard_ids_file:
+        print("--fit needs --shard-ids-file: the frozen tier holdout the fit must stay out of.")
+        return 2
+    ids = _load_id_set(args.shard_ids_file)
+    ids_hash = hashlib.sha256(Path(args.shard_ids_file).read_bytes()).hexdigest()[:16]
+    db = _get_session()
+    try:
+        cheap, refusal = _fit_cheap_pin(db, getattr(args, "project", None),
+                                        getattr(args, "cheap_model", None))
+        if refusal:
+            print(f"Not fitted, nothing stored: {refusal}")
+            return 2
+        rep, name, scorer = _fit_tier(db, ids=ids, ids_hash=ids_hash, project_id=args.project,
+                                      cheap_adapter_model=cheap)
+    finally:
+        db.close()
+    if name is None:
+        print(f"Not fitted: {'; '.join(rep.fail_reasons)}")
+        return 1
+    top = sorted(scorer["coefficients"].items(), key=lambda kv: -abs(kv[1]))[:5]
+    if args.json:
+        print(json.dumps({"scorer": name, "stored": True, "pass": rep.passed,
+                          "auc": rep.metrics.get("auc"),
+                          "accept_threshold": rep.accept_threshold,
+                          "reject_threshold": rep.reject_threshold,
+                          "abstain_band": [rep.abstain_low, rep.abstain_high],
+                          "corpus": scorer["corpus"], "top_coefficients": dict(top),
+                          "fail_reasons": rep.fail_reasons}, indent=2))
+    else:
+        print(f"Scorer: {name}\nStored in tier_scorers (not wired to any role).\n")
+        print(_format_job_report(rep))
+        print("\nLargest coefficients: " + ", ".join(f"{k}={v:+.3f}" for k, v in top))
+    return 0
+
+
 # -- shared output --------------------------------------------------------------------------
 
 def _export_line(row: JobRow) -> dict:
@@ -1298,10 +1557,14 @@ def _export_line(row: JobRow) -> dict:
 
 
 def _write_export(path: str, rows: list[JobRow]) -> int:
-    """One line per labelled row — see `_export_line`."""
+    """One line per labelled row — see `_export_line`.
+
+    Never `sort_keys`: the System One server serialises `state` in the order its keys arrive
+    and truncates from the end at the head's `max_len`, so a head must be taught on the key
+    order the job's request builder produces, not an alphabetical one (GRPH-2046)."""
     with open(path, "w", encoding="utf-8") as fh:
         for row in rows:
-            fh.write(json.dumps(_export_line(row), sort_keys=True) + "\n")
+            fh.write(json.dumps(_export_line(row)) + "\n")
     return len(rows)
 
 
@@ -1347,7 +1610,7 @@ def _run_job(args, heads: list[str], client: httpx.Client) -> int:
         else:
             tier_rows = _load_tier_rows(db, project_id=args.project)
             plain = [r for r, _ in tier_rows]
-            cheap = _cheap_adapter_model(db, args.project)
+            cheap = getattr(args, "cheap_model", None) or _cheap_adapter_model(db, args.project)
     finally:
         db.close()
     if getattr(args, "shard_ids_file", None):
@@ -1375,11 +1638,20 @@ def _run_job(args, heads: list[str], client: httpx.Client) -> int:
     if args.export:
         n = _write_export(args.export, plain)
         logger.info("exported %d labelled %s rows to %s", n, args.job, args.export)
+    regrade = None
+    if args.job == "grill":
+        db = _get_session()
+        try:
+            regrade = _regrade_grill(db, rows)
+        finally:
+            db.close()
+        logger.info("grill re-grade: %d PRDs re-graded, %d not", len(regrade["keys"]),
+                    len(regrade["not_regraded"]))
     reports = []
     for head in heads:
         if args.job == "grill":
             reports.append(_run_grill_head(args.endpoint.rstrip("/"), head, rows, client,
-                                           api_key=args.api_key))
+                                           api_key=args.api_key, regrade=regrade))
         else:
             reports.append(_run_tier_head(args.endpoint.rstrip("/"), head, tier_rows, client,
                                           api_key=args.api_key, cheap_adapter_model=cheap))
@@ -1438,7 +1710,23 @@ def main() -> None:
         help="With --job grill|tier, also write the job's labelled corpus as JSON Lines, one "
              "{key, state, questions, label} per row (tier adds `when`), `state` and "
              "`questions` being exactly what the job's request sends.")
+    parser.add_argument(
+        "--fit", action="store_true",
+        help="With --job tier, fit a tier scorer (GRPH-P107 D4) on every labelled first attempt "
+             "outside --shard-ids-file, measure it on that holdout and store it. Needs no "
+             "endpoint and does not point any role at the scorer.")
+    parser.add_argument(
+        "--cheap-model", default=None, metavar="ADAPTER:MODEL",
+        help="With --job tier, the cheap adapter:model (a tier map cell, e.g. claude:sonnet) "
+             "the scorer is pinned to and measured against. It must be the model the drain's "
+             "--tier cheap= launches. --fit refuses without it when the tier map holds more "
+             "than one cheap cell.")
     args = parser.parse_args()
+    if args.fit:
+        if args.job != "tier":
+            parser.error("--fit needs --job tier")
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+        sys.exit(_run_fit(args))
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 

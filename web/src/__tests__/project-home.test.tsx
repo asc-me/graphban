@@ -5,7 +5,8 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
-import { ProjectHome } from "@/features/projecthome/ProjectHome";
+import { BoxHealth } from "@/features/home/BoxHealth";
+import { DrainWatcherNotice, ProjectHome } from "@/features/projecthome/ProjectHome";
 import { consoleHref, orgPath } from "@/lib/routes";
 import type { Project } from "@/lib/types";
 
@@ -69,6 +70,7 @@ const dash = {
 
 const counts = {
   items: 4, items_in_progress: 1, requests: 1, review: 2, triage_new: 1, lessons_published: 3, live_agents: 0,
+  triage_waiting: 5,
 };
 
 const zeroDash = {
@@ -81,6 +83,7 @@ const zeroDash = {
 
 const zeroCounts = {
   items: 0, items_in_progress: 0, requests: 0, review: 0, triage_new: 0, lessons_published: 0, live_agents: 0,
+  triage_waiting: 0,
 };
 
 vi.mock("@/lib/api", () => ({
@@ -99,8 +102,29 @@ vi.mock("@/lib/api", () => ({
       clusters: [], seats: [], waves: [],
     })),
     orgGalaxy: vi.fn(async () => galaxy()),
+    projectSetup: vi.fn(async () => setup(null)),
+    waitingOnYou: vi.fn(async () => waitingOnYou()),
   },
 }));
+
+/** GET /setup: only `established_at` matters to Home (GRPH-2342). */
+function setup(established_at: string | null) {
+  return { project_id: "prj_core", offline: false, steps: [], onboarding: null, established_at };
+}
+
+function waitingOnYou(over: { review_unsigned?: number; drains?: unknown[] | null; reporting?: boolean } = {}) {
+  const reporting = over.reporting ?? true;
+  const drains = reporting ? (over.drains ?? []) : null;
+  return {
+    project_id: "prj_core",
+    review_unsigned: over.review_unsigned ?? 3,
+    stalled_drains: {
+      count: drains === null ? null : drains.length,
+      drains,
+      watcher: { reporting, reported_at: reporting ? new Date().toISOString() : null, every: reporting ? 300 : null },
+    },
+  };
+}
 
 function renderHome(path = "/p/CORE", route = "/p/:tag") {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -140,6 +164,52 @@ describe("Project home", () => {
     vi.mocked(api.prds).mockResolvedValue([] as never);
     vi.mocked(api.fleet).mockResolvedValue(fleet as never);
     vi.mocked(api.orgGalaxy).mockResolvedValue(galaxy() as never);
+    vi.mocked(api.projectSetup).mockResolvedValue(setup(null) as never);
+    vi.mocked(api.waitingOnYou).mockResolvedValue(waitingOnYou() as never);
+  });
+
+  it("GRPH-2145: a Recent activity key never wraps mid-key, and the row says what and when", async () => {
+    const { api } = await import("@/lib/api");
+    const twoHoursAgo = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+    vi.mocked(api.dashboard).mockResolvedValue({
+      ...dash,
+      recent_items: [
+        { id: "GRPH-2135", title: "Ship the home", status: "review", date: "Oct 22", updated_at: twoHoursAgo, actor: "agent-7" },
+      ],
+    } as never);
+    renderHome();
+    const key = await screen.findByText("GRPH-2135");
+    expect(key).toHaveAttribute("data-testid", "activity-key");
+    expect(key).toHaveClass("whitespace-nowrap");
+    const row = key.closest("a")!;
+    expect(within(row).getByTestId("activity-when")).toHaveTextContent("2h ago");
+    // The event is named, not only coloured.
+    expect(within(row).getByText("moved to Review")).toBeInTheDocument();
+    // Actor and item title are on the row; the legend names every dot colour in use.
+    expect(within(row).getByTestId("activity-actor")).toHaveTextContent("agent-7");
+    expect(within(row).getByText("Ship the home")).toBeInTheDocument();
+    expect(within(screen.getByTestId("activity-legend")).getByText("Review")).toBeInTheDocument();
+  });
+
+  it("GRPH-2343: the legend names every dot colour in use, and an unattributed row says so", async () => {
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.dashboard).mockResolvedValue({
+      ...dash,
+      recent_items: [
+        { id: "GRPH-1", title: "One", status: "done", date: "Oct 22", actor: "alex" },
+        { id: "GRPH-2", title: "Two", status: "blocked", date: "Oct 22", actor: null },
+      ],
+    } as never);
+    renderHome();
+    const legend = await screen.findByTestId("activity-legend");
+    expect(within(legend).getAllByRole("listitem").map((li) => li.textContent)).toEqual(
+      expect.arrayContaining(["Done", "Blocked"]),
+    );
+    expect(within(legend).getAllByRole("listitem")).toHaveLength(2);
+    const two = screen.getByText("GRPH-2").closest("a")!;
+    // No placeholder person: the server did not know who, and the row says that.
+    expect(within(two).getByTestId("activity-actor")).toHaveTextContent("unattributed");
+    expect(within(screen.getByText("GRPH-1").closest("a")!).getByTestId("activity-actor")).toHaveTextContent("alex");
   });
 
   it("routes into the surfaces that already exist", async () => {
@@ -147,7 +217,7 @@ describe("Project home", () => {
     renderHome();
     expect(await screen.findByRole("link", { name: /Tracker/ }))
       .toHaveAttribute("href", "/p/CORE/tracker");
-    expect(screen.getByRole("link", { name: /PRDs/ })).toHaveAttribute("href", "/p/CORE/prds");
+    expect(screen.getByRole("link", { name: /^Specs/ })).toHaveAttribute("href", "/p/CORE/prds");
     expect(screen.getByRole("link", { name: /Triage/ })).toHaveAttribute("href", "/p/CORE/triage");
   });
 
@@ -214,7 +284,7 @@ describe("Project home", () => {
 
   it("groups jump tiles into Work and Agents and memory (PRD-47 S17)", async () => {
     renderHome();
-    await screen.findByText("1 in flight");
+    await screen.findByText("1 in progress");
     const jump = screen.getByRole("region", { name: "Jump to" });
     expect(within(jump).getByRole("heading", { name: "Work" })).toBeInTheDocument();
     expect(within(jump).getByRole("heading", { name: "Agents and memory" })).toBeInTheDocument();
@@ -226,16 +296,16 @@ describe("Project home", () => {
     renderHome();
 
     // The region is on the page during the skeleton too, with no metas yet.
-    await screen.findByText("1 in flight");
+    await screen.findByText("1 in progress");
     const jump = screen.getByRole("region", { name: "Jump to" });
     const link = (name: RegExp) => within(jump).getByRole("link", { name });
 
     expect(link(/Tracker/)).toHaveAttribute("href", "/p/CORE/tracker");
-    expect(link(/Tracker/)).toHaveTextContent("1 in flight");
+    expect(link(/Tracker/)).toHaveTextContent("1 in progress");
     expect(link(/Triage/)).toHaveAttribute("href", "/p/CORE/triage");
-    expect(link(/Triage/)).toHaveTextContent("1 new");
-    expect(link(/PRDs/)).toHaveAttribute("href", "/p/CORE/prds");
-    expect(link(/PRDs/)).toHaveTextContent("1 docs");
+    expect(link(/Triage/)).toHaveTextContent("5 waiting");
+    expect(link(/^Specs/)).toHaveAttribute("href", "/p/CORE/prds");
+    expect(link(/^Specs/)).toHaveTextContent("1 docs");
     expect(link(/Code graph/)).toHaveAttribute("href", "/p/CORE/code");
     expect(link(/Code graph/)).toHaveTextContent("40 nodes");
     expect(link(/^Memory/)).toHaveAttribute("href", "/p/CORE/memory");
@@ -245,25 +315,25 @@ describe("Project home", () => {
     expect(link(/Fleet/)).toHaveAttribute("href", "/p/CORE/fleet");
     expect(link(/Fleet/)).toHaveTextContent("0 online");
     expect(link(/^Live/)).toHaveAttribute("href", "/p/CORE/live");
-    expect(link(/^Live/)).toHaveTextContent("0 on now");
+    expect(link(/^Live/)).toHaveTextContent("0 online");
   });
 
   it("colours Jump-to labels fg, a live count accent and a zero count muted", async () => {
     renderHome();
-    await screen.findByText("1 in flight");
+    await screen.findByText("1 in progress");
     const jump = screen.getByRole("region", { name: "Jump to" });
     const link = (name: RegExp) => within(jump).getByRole("link", { name });
 
     expect(within(link(/Tracker/)).getByText("Tracker")).toHaveClass("text-fg");
     expect(within(link(/Tracker/)).getByText("Tracker")).not.toHaveClass("text-accent");
-    expect(within(link(/Tracker/)).getByText("1 in flight")).toHaveClass("text-accent");
+    expect(within(link(/Tracker/)).getByText("1 in progress")).toHaveClass("text-accent");
     expect(within(link(/Fleet/)).getByText("0 online")).toHaveClass("text-muted");
     expect(within(link(/Fleet/)).getByText("0 online")).not.toHaveClass("text-accent");
   });
 
   it("draws each requests bar inside a track element", async () => {
     renderHome();
-    await screen.findByText("1 in flight");
+    await screen.findByText("1 in progress");
     const tracks = screen.getAllByTestId("request-track");
     expect(tracks).toHaveLength(4);
     for (const track of tracks) {
@@ -289,7 +359,7 @@ describe("Project home", () => {
     // The tiles are static links, so navigation is not held hostage to the numbers.
     expect(screen.getByRole("link", { name: /Tracker/ })).toBeInTheDocument();
     // Metas stay off the tiles until every count has answered.
-    expect(screen.getByRole("link", { name: /Tracker/ })).not.toHaveTextContent("in flight");
+    expect(screen.getByRole("link", { name: /Tracker/ })).not.toHaveTextContent("in progress");
   });
 
   it("offers a retry when a count could not be read, and withholds the no-code-graph claim", async () => {
@@ -447,5 +517,132 @@ describe("Project home", () => {
     // The failed refresh must not replace the last read with — or with the first-load error.
     expect(screen.getByText("Items", { selector: "span" }).parentElement).toHaveTextContent("4");
     expect(screen.queryByText(/A count showing — was not read/i)).not.toBeInTheDocument();
+  });
+
+  describe("GRPH-2342: Home graduates out of onboarding", () => {
+    const ESTABLISHED = "2026-11-01T10:00:00+00:00";
+
+    it("a project never established keeps the onboarding cards and has no Waiting on you row", async () => {
+      renderHome();
+      expect(await screen.findByText("Put agents on the backlog")).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Start-up prompts" })).toBeInTheDocument();
+      expect(screen.queryByTestId("waiting-on-you")).not.toBeInTheDocument();
+    });
+
+    it("an established project leads with Waiting on you and drops every onboarding card", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockResolvedValue(setup(ESTABLISHED) as never);
+      vi.mocked(api.counts).mockResolvedValue({ ...counts, memory_to_review: 0 } as never);
+      vi.mocked(api.waitingOnYou).mockResolvedValue(waitingOnYou({
+        drains: [{ drain: "gb-p7", reasons: ["stuck"], prd_id: null, since: null }],
+      }) as never);
+      renderHome();
+      const row = await screen.findByTestId("waiting-on-you");
+      // First: the row comes before the stat grid.
+      const stat = screen.getByText("Items", { selector: "span" });
+      expect(row.compareDocumentPosition(stat) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(screen.queryByText("Put agents on the backlog")).not.toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Start-up prompts" })).not.toBeInTheDocument();
+
+      // Each count is the one its page reads, and links there. A zero is drawn as 0.
+      const entry = (id: string) => screen.getByTestId(`waiting-${id}`);
+      await waitFor(() => expect(screen.getByTestId("waiting-review-value")).toHaveTextContent("3"));
+      expect(screen.getByTestId("waiting-triage-value")).toHaveTextContent("5");
+      expect(screen.getByTestId("waiting-stalled-value")).toHaveTextContent("1");
+      expect(screen.getByTestId("waiting-memory-value")).toHaveTextContent("0");
+      expect(within(entry("triage")).getByRole("link")).toHaveAttribute("href", "/p/CORE/triage");
+      expect(within(entry("review")).getByRole("link")).toHaveAttribute("href", "/p/CORE/tracker");
+      expect(within(entry("stalled")).getByRole("link")).toHaveAttribute("href", "/p/CORE/runs");
+      expect(within(entry("memory")).getByRole("link")).toHaveAttribute("href", "/p/CORE/memory");
+    });
+
+    it("the stalled-drains count and the list it expands to are the same read", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockResolvedValue(setup(ESTABLISHED) as never);
+      vi.mocked(api.waitingOnYou).mockResolvedValue(waitingOnYou({
+        drains: [
+          { drain: "GRPH-P9", reasons: ["idle"], prd_id: null, since: null },
+          { drain: "gb-p7", reasons: ["review-unclaimed", "stuck"], prd_id: null, since: null },
+        ],
+      }) as never);
+      renderHome();
+      await waitFor(() => expect(screen.getByTestId("waiting-stalled-value")).toHaveTextContent("2"));
+      await userEvent.click(screen.getByRole("button", { name: "Show drains" }));
+      const list = screen.getByTestId("stalled-drains");
+      expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+      expect(list).toHaveTextContent("gb-p7");
+      expect(list).toHaveTextContent("stuck: review-unclaimed, stuck");
+    });
+
+    it("zero stalled drains is 0 while the watcher reports, and unknown when it does not", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockResolvedValue(setup(ESTABLISHED) as never);
+      const view = renderHome();
+      await waitFor(() => expect(screen.getByTestId("waiting-stalled-value")).toHaveTextContent(/^0$/));
+      view.unmount();
+
+      vi.mocked(api.waitingOnYou).mockResolvedValue(waitingOnYou({ reporting: false }) as never);
+      renderHome();
+      await waitFor(() => expect(screen.getByTestId("waiting-stalled-value"))
+        .toHaveTextContent("unknown, watcher not reporting"));
+      expect(screen.queryByRole("button", { name: "Show drains" })).not.toBeInTheDocument();
+    });
+
+    it("an unread Waiting on you entry is —, never 0", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockResolvedValue(setup(ESTABLISHED) as never);
+      vi.mocked(api.waitingOnYou).mockRejectedValue(new Error("down"));
+      renderHome();
+      await screen.findByTestId("waiting-on-you");
+      await waitFor(() => expect(screen.getByTestId("waiting-review-value")).toHaveTextContent("—"));
+      expect(screen.getByTestId("waiting-stalled-value")).toHaveTextContent("—");
+    });
+
+    it("stays graduated after a lapse: established_at alone decides, not today's counts", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockResolvedValue(setup(ESTABLISHED) as never);
+      vi.mocked(api.counts).mockResolvedValue({ ...counts, items: 1 } as never);
+      renderHome();
+      expect(await screen.findByTestId("waiting-on-you")).toBeInTheDocument();
+      expect(screen.queryByText("Put agents on the backlog")).not.toBeInTheDocument();
+    });
+
+    it("a failed setup read is the onboarding Home, never the graduated one", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockRejectedValue(new Error("down"));
+      renderHome();
+      expect(await screen.findByText("Put agents on the backlog")).toBeInTheDocument();
+      expect(screen.queryByTestId("waiting-on-you")).not.toBeInTheDocument();
+    });
+
+    it("a silent stuck watcher carries a Box health line; a reporting one does not", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockResolvedValue(setup(ESTABLISHED) as never);
+      vi.mocked(api.waitingOnYou).mockResolvedValue(waitingOnYou({ reporting: false }) as never);
+      const box = () => render(
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <MemoryRouter><BoxHealth defaultOpen><DrainWatcherNotice projectId="prj_core" /></BoxHealth></MemoryRouter>
+        </QueryClientProvider>,
+      );
+      const view = box();
+      expect(await screen.findByTestId("drain-watcher-notice")).toHaveTextContent("Drain watcher not reporting");
+      expect(screen.getByTestId("box-health").getAttribute("data-count")).toBe("1");
+      view.unmount();
+
+      vi.mocked(api.waitingOnYou).mockClear().mockResolvedValue(waitingOnYou() as never);
+      box();
+      await waitFor(() => expect(api.waitingOnYou).toHaveBeenCalledTimes(1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(screen.queryByTestId("drain-watcher-notice")).not.toBeInTheDocument();
+    });
+
+    it("Help ▸ Getting started brings the onboarding cards back on an established project", async () => {
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.projectSetup).mockResolvedValue(setup(ESTABLISHED) as never);
+      renderHome("/p/CORE?getting-started=1");
+      expect(await screen.findByText("Put agents on the backlog")).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Start-up prompts" })).toBeInTheDocument();
+      expect(screen.queryByTestId("waiting-on-you")).not.toBeInTheDocument();
+    });
   });
 });

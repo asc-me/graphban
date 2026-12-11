@@ -20,6 +20,7 @@ new and expect the PRD to stay in `review`.
 import pytest
 
 from app.services import prds as prd_svc
+from tests.prd_approve import ensure_acceptance
 
 BODY = (
     "# Spec\n\n"
@@ -48,6 +49,7 @@ def _answer(db, prd, text="A substantive answer about scope, failures and contra
 
 
 def _resolve_all(db, prd):
+    ensure_acceptance(db, prd)
     for name in prd_svc.DIMENSIONS:
         prd_svc.set_dimension(db, prd.id, name, "resolved")
     prd_svc.sync_status(db, prd)

@@ -14,6 +14,8 @@ from gbfleet.bench.suite import Check, Task
 from gbfleet.client import ObservationRefused
 from gbfleet.spawn import LaunchFailed
 
+from conftest import make_stub_binary  # noqa: E402
+
 PYTEST = f"{shlex.quote(sys.executable)} -m pytest -q -p no:cacheprovider"
 OLD_TEST = "def test_old():\n    assert True\n"
 NEW_OLD = "import mod\n\n\ndef test_old():\n    assert mod.ok()\n"
@@ -922,3 +924,178 @@ def test_sabotage_a_branch_left_behind_refuses_the_same_name(repo, tmp_path, mon
     _real_cut_run(repo, tmp_path, "same")
     p2, _ = _real_cut_run(repo, tmp_path, "same")
     assert [r.outcome for r in p2["results"]] == ["harness_error"]
+
+
+# --- per-task posts carry the suite's planned count (GRPH-2250) ----------------------------
+
+def test_a_plan_with_planned_posts_it_and_a_whole_run_does_not(repo):
+    plan = R.build_plan([task(repo, "t1"), task(repo, "t2")], adapter="fake:m", model="m",
+                        suite_id="s", suite_version="1")
+    whole = FakeServer(["t1", "t2"], fail_open=True)
+    R.run_plan(plan, repo=repo, client=whole, open_scratch=lambda run: None, start=None,
+               cut=None, limits=SimpleNamespace(child_wall_clock=60.0))
+    assert "planned" not in whole.posted
+    plan.planned = 31
+    plan.tasks = plan.tasks[:1]
+    one = FakeServer(["t1"], fail_open=True)
+    R.run_plan(plan, repo=repo, client=one, open_scratch=lambda run: None, start=None,
+               cut=None, limits=SimpleNamespace(child_wall_clock=60.0))
+    assert one.posted["planned"] == 31
+    assert [o["task_id"] for o in one.posted["outcomes"]] == ["t1"]
+
+
+def test_bench_run_task_posts_the_suites_task_count_as_planned(tmp_path, monkeypatch):
+    """The drain runs `bench run --task X` once per task. Posting no `planned` made each a
+    one-task "full" baseline; the suite's count makes them one partial row (GRPH-2250 bounce)."""
+    from gbfleet import supervisor as sup
+    from gbfleet.bench import suite as suite_mod
+
+    full = R.template_suite()
+    two = tuple(t for t in full.tasks if t.id in ("build-slugify", "build-clamp"))
+    monkeypatch.setattr(R, "template_suite", lambda: suite_mod.Suite(full.id, full.version, two))
+    source = KeyedServer(["build-clamp"])
+
+    def tree_for(*a, **k):
+        raise RuntimeError("stop here")
+
+    monkeypatch.setenv(cli.API_KEY_ENV, "k")
+    monkeypatch.setattr(cli, "Graphban", lambda server, key, project_id=None, **kw:
+                        source if project_id == "p" else SimpleNamespace(api_key=key))
+    monkeypatch.setattr(cli, "read_preferences",
+                        lambda c: (None, SimpleNamespace(caps={}), "", {}, {}, None))
+    monkeypatch.setattr(cli, "resolve", lambda name, **k: SimpleNamespace(
+        adapter=object(), binary="/bin/claude", version="2.1.37"))
+    monkeypatch.setattr(cli, "checked_tuning", lambda adapter, tuning: None)
+    monkeypatch.setattr(sup, "_tree_for", tree_for)
+    plain = tmp_path / "not-a-repo"
+    plain.mkdir()
+    assert run_cli("--suite", "template", "--task", "build-clamp", "--adapter", "claude:sonnet",
+                   "--repo", str(plain), "--workspace", str(tmp_path / "ws")) == 1
+    assert source.posted["planned"] == 2
+    assert [o["task_id"] for o in source.posted["outcomes"]] == ["build-clamp"]
+
+
+# --- a quick request's per-task run plans and posts the quick sample (GRPH-2251) -----------
+
+def _cli_against(source, tmp_path, monkeypatch):
+    from gbfleet import supervisor as sup
+
+    def tree_for(*a, **k):
+        raise RuntimeError("stop here")
+
+    monkeypatch.setenv(cli.API_KEY_ENV, "k")
+    monkeypatch.setattr(cli, "Graphban", lambda server, key, project_id=None, **kw:
+                        source if project_id == "p" else SimpleNamespace(api_key=key))
+    monkeypatch.setattr(cli, "read_preferences",
+                        lambda c: (None, SimpleNamespace(caps={}), "", {}, {}, None))
+    monkeypatch.setattr(cli, "resolve", lambda name, **k: SimpleNamespace(
+        adapter=object(), binary="/bin/claude", version="2.1.37"))
+    monkeypatch.setattr(cli, "checked_tuning", lambda adapter, tuning: None)
+    monkeypatch.setattr(sup, "_tree_for", tree_for)
+    plain = tmp_path / "not-a-repo"
+    plain.mkdir()
+    return plain
+
+
+def test_bench_run_quick_task_posts_the_quick_samples_size_and_quick(tmp_path, monkeypatch):
+    """Without --quick the per-task post counts the full suite as planned and never says
+    quick: the grid showed "3 of 31 tasks" partial for ever (GRPH-2251 bounce)."""
+    quick_ids = [t.id for t in R.template_suite().tasks if t.quick]
+    assert 1 <= len(quick_ids) <= 7
+    source = KeyedServer([quick_ids[0]])
+    plain = _cli_against(source, tmp_path, monkeypatch)
+    assert run_cli("--suite", "template", "--quick", "--task", quick_ids[0],
+                   "--adapter", "claude:sonnet", "--repo", str(plain),
+                   "--workspace", str(tmp_path / "ws")) == 1
+    assert source.posted["planned"] == len(quick_ids)
+    assert source.posted["quick"] is True
+    assert [o["task_id"] for o in source.posted["outcomes"]] == [quick_ids[0]]
+
+
+def test_bench_run_quick_refuses_a_task_outside_the_quick_sample(tmp_path, monkeypatch, capsys):
+    other = next(t.id for t in R.template_suite().tasks if not t.quick)
+    plain = _cli_against(KeyedServer([other]), tmp_path, monkeypatch)
+    assert run_cli("--suite", "template", "--quick", "--task", other, "--adapter", "claude:sonnet",
+                   "--repo", str(plain), "--workspace", str(tmp_path / "ws")) == 2
+    assert f"no task {other}" in capsys.readouterr().err
+
+
+def test_a_full_plan_never_posts_quick(repo):
+    plan = R.build_plan([task(repo, "t1")], adapter="fake:m", model="m",
+                        suite_id="s", suite_version="1")
+    full = FakeServer(["t1"], fail_open=True)
+    R.run_plan(plan, repo=repo, client=full, open_scratch=lambda run: None, start=None,
+               cut=None, limits=SimpleNamespace(child_wall_clock=60.0))
+    assert "quick" not in full.posted
+
+
+def test_turns_and_window_reach_the_adapter_as_its_tuning(repo, monkeypatch, capsys):
+    """GRPH-2265: gbagent refuses to guess --turns/--window, so `bench run` must pass them on."""
+    from gbfleet.adapters import AdapterError, Tuning
+
+    asked: list = []
+
+    def factory(*a, **k):
+        asked.append(a)
+        raise AdapterError("stop here")
+
+    patch_cli(monkeypatch, [row(repo)], [])
+    monkeypatch.setattr(cli, "make_adapter_factory", factory)
+    assert run_cli("--suite", "repo", "--adapter", "gbagent:qwen3-coder:30b",
+                   "--turns", "40", "--window", "65536") == 2
+    assert asked and asked[0][3] == Tuning(turns="40", window="65536")
+    assert "stop here" in capsys.readouterr().err
+
+
+# --- GRPH-2276: a version label longer than the server's 32 characters ----------------------
+
+GROK_VERSION = "grok 1.0.100 (a43f92cc35ed) [stable]"
+
+
+class CappedServer(FakeServer):
+    """Refuses a binary_version over 32 characters, as `/api/bench/*` does (FIELD_MAX)."""
+
+    def _check(self, route, body):
+        if len(body.get("binary_version") or "") > 32:
+            raise ObservationRefused(
+                f"{route}: HTTP 422: {{\"detail\":\"binary_version must be at most 32 characters\"}}")
+
+    def open_bench_run(self, body):
+        self._check("/api/bench/runs", body)
+        return super().open_bench_run(body)
+
+    def post_bench_result(self, body):
+        self._check("/api/bench/results", body)
+        return super().post_bench_result(body)
+
+
+def test_fit_version_keeps_short_labels_and_shortens_long_ones_to_the_release():
+    from gbfleet.adapters import fit_version
+
+    assert fit_version("2.1.3 (Claude Code)") == "2.1.3 (Claude Code)"
+    assert fit_version(GROK_VERSION) == "grok 1.0.100 (a43f92cc35ed)"
+    assert fit_version("x" * 40 + " 9.8.7") == "9.8.7"
+    assert fit_version("y" * 40) == "y" * 32
+    assert fit_version(GROK_VERSION) == fit_version(fit_version(GROK_VERSION))
+
+
+def test_a_version_over_32_characters_posts_and_every_post_carries_the_same_label(
+        repo, tmp_path):
+    # A `.cmd` on Windows: a `#!/bin/sh` stub is WinError 193 there (GRPH-588).
+    binary = make_stub_binary(tmp_path / "grok", GROK_VERSION)
+    factory = cli.make_adapter_factory("grok", str(binary))
+    version = factory.binary_version
+    assert len(version) <= 32 and "1.0.100" in version
+
+    server = CappedServer(["t1"])
+    posted, _ = drive(repo, tmp_path, [task(repo)], server, solve, binary_version=version)
+    assert [o["outcome"] for o in server.posted["outcomes"]] == ["check_green"]
+    # The run's open, its results and the attempts the supervisor stamps (the factory's
+    # version) name one label, so the grid keys line up.
+    assert server.opened["binary_version"] == server.posted["binary_version"] == version
+
+
+def test_the_raw_version_is_fitted_by_the_run_itself(repo, tmp_path):
+    server = CappedServer(["t1"])
+    drive(repo, tmp_path, [task(repo)], server, solve, binary_version=GROK_VERSION)
+    assert server.posted["binary_version"] == "grok 1.0.100 (a43f92cc35ed)"

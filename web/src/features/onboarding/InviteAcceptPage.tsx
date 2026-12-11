@@ -7,7 +7,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { OrgHandleField } from "@/features/profile/OrgHandleField";
 import { handleClash, type HandleClash } from "@/features/profile/orgHandle";
+import { LicenseCheckbox } from "@/features/auth/AcceptLicensePage";
 import { useAuth } from "@/features/auth/AuthContext";
+import { messageFor, ProductUpdatesCheckbox, RegistrationNotice } from "@/features/auth/LoginPage";
 import { api } from "@/lib/api";
 import { keys } from "@/lib/queries";
 import type { InvitePreview, Org } from "@/lib/types";
@@ -221,6 +223,8 @@ function SignedOutFlow({
   const [name, setName] = React.useState("");
   const [handle, setHandle] = React.useState("");
   const [password, setPassword] = React.useState("");
+  const [acceptLicense, setAcceptLicense] = React.useState(false);
+  const [productUpdates, setProductUpdates] = React.useState(false);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
 
@@ -231,7 +235,7 @@ function SignedOutFlow({
     try {
       if (mode === "signup") {
         // Registering with the token both creates the account and joins the org.
-        await register(name.trim(), email, handle.trim(), password, token);
+        await register(name.trim(), email, handle.trim(), password, acceptLicense, token, productUpdates);
       } else {
         // Existing account: sign in, then redeem the invite.
         await login(email, password);
@@ -240,11 +244,7 @@ function SignedOutFlow({
       await qc.invalidateQueries({ queryKey: keys.orgs });
       navigate("/", { replace: true });
     } catch (err) {
-      setError(
-        err && typeof err === "object" && "message" in err && typeof err.message === "string"
-          ? err.message
-          : "Something went wrong. Please try again.",
-      );
+      setError(messageFor(err, "Something went wrong. Please try again."));
       setBusy(false);
     }
   }
@@ -280,7 +280,19 @@ function SignedOutFlow({
         />
       </Field>
 
-      {error && <p className="mb-4 text-[12px] text-st-blocked">{error}</p>}
+      {mode === "signup" && (
+        <>
+          <LicenseCheckbox id="invite-accept-license" checked={acceptLicense} onChange={setAcceptLicense} />
+          <ProductUpdatesCheckbox id="invite-accept-product-updates" checked={productUpdates} onChange={setProductUpdates} />
+          <RegistrationNotice />
+        </>
+      )}
+
+      {error && (
+        <p className="mb-4 text-[12px] text-st-blocked" role="alert">
+          {error}
+        </p>
+      )}
 
       <Button type="submit" className="w-full" disabled={busy}>
         {busy

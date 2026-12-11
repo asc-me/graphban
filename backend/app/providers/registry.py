@@ -130,15 +130,42 @@ PROVIDERS: list[dict] = [
      "serves": "decide", "embeds": False,
      "base_url": "https://api.typesafe.ai", "chat_model": "jev-1.13.0",
      "embed_model": "", "auth": True},
+    # GRPH-P107 D1. A stored logistic regression, evaluated in-process. It serves only the
+    # `delegation.tier` job; `platform` refuses it on every other decider role. The
+    # credential's model slot (or the role pointer's `head`) names the scorer.
+    {"id": "tier_scorer", "label": "Tier scorer (in-process)", "kind": "tier_scorer",
+     "serves": "decide", "embeds": False,
+     "base_url": "", "chat_model": "", "embed_model": "", "auth": False},
 ]
 
 _BY_ID = {p["id"]: p for p in PROVIDERS}
-IDS = set(_BY_ID)
 OPENAI_COMPAT = {p["id"] for p in PROVIDERS if p["kind"] == "openai"}
+
+# GRPH-P106 Server provider. A host-side harness bridge (`gban harness serve`) answering for
+# Claude Code or the Grok CLI. Deliberately NOT in `PROVIDERS`: that list is the static
+# catalog every server shows, and a harness is offered only when a machine on the server's
+# own host reports its bridge available (`services.machines.harness_offer`, D1/D5). A shared
+# box therefore never lists it. It is a credential kind all the same, so it resolves through
+# the ordinary credential and `chat_roles` paths.
+LOCAL_HARNESS = "local_harness"
+#: The model of a `local_harness` credential names the harness (D6: Codex is not offered).
+HARNESS_MODELS = {"claude": "Claude Code", "grok": "Grok CLI"}
+_LOCAL_HARNESS_ENTRY = {
+    "id": LOCAL_HARNESS, "label": "Local harness", "kind": LOCAL_HARNESS, "serves": "chat",
+    "embeds": False, "base_url": "http://host.docker.internal:18765/v1", "chat_model": "",
+    "models": list(HARNESS_MODELS), "embed_model": "", "auth": True,
+}
+IDS = set(_BY_ID) | {LOCAL_HARNESS}
 
 
 def get(pid: str) -> dict | None:
+    if pid == LOCAL_HARNESS:
+        return _LOCAL_HARNESS_ENTRY
     return _BY_ID.get(pid)
+
+
+def is_local_harness(pid: str) -> bool:
+    return pid == LOCAL_HARNESS
 
 
 def is_openai_compat(pid: str) -> bool:
@@ -146,7 +173,7 @@ def is_openai_compat(pid: str) -> bool:
 
 
 def kind(pid: str) -> str:
-    p = _BY_ID.get(pid)
+    p = get(pid)
     return p["kind"] if p else "stub"
 
 
@@ -155,7 +182,7 @@ def serves(pid: str) -> str:
 
     Falls back to deriving from `embeds` for entries that predate the `serves` field.
     """
-    p = _BY_ID.get(pid)
+    p = get(pid)
     if not p:
         return "chat"
     s = p.get("serves", "")

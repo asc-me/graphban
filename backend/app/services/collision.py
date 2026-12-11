@@ -15,6 +15,7 @@ glob/dir-aware match as code-locality clustering (`clustering.shared_touchpoints
 """
 from __future__ import annotations
 
+import bisect
 import logging
 
 from sqlalchemy.orm import Session
@@ -152,6 +153,92 @@ def _areas_for(db: Session, items: list[Item],
     return areas, predicted
 
 
+def _candidate_partners(ids: list[str], keys: dict[str, tuple[str, ...]],
+                        hards: tuple[str, ...] | list[str] | None):
+    """`i -> ascending j > i` that MAY relate to item `i`; every other pair provably does not
+    (GRPH-2212).
+
+    The partition asked the pair test of every item pair: 1.4M pairs at 1,700 open items, ~5 s
+    of the Triage read even with the per-area-set memo, because a project with varied
+    touchpoints has as many distinct area sets as items. Most pairs cannot match, and which
+    can is decidable from an index over the touchpoints, by `clustering.why_match`'s own rules:
+
+    - two glob-free touchpoints relate only when equal (after `strip`), or when they share a
+      parent directory and are not both named files — no other branch of `why_match` can fire
+      without a `*` or `?`;
+    - an area set holding any glob is compared with every other set, as before;
+    - with `hards`, two sets that each have an area under one exclusive prefix
+      (`fleet.shared_exclusive_prefixes`) are candidates.
+
+    The caller still asks the pair test of each candidate, in the same order as the full
+    double loop, so the clusters and the merges that explain them are unchanged — only pairs
+    whose answer was always "no" are skipped."""
+    from app.services import fleet as fleet_svc
+
+    # The exclusive-prefix rule runs only when the caller passed `hards` (see `pair_reasons`).
+    hard = fleet_svc._hard_paths(hards) if hards is not None else ()
+    by_key: dict[tuple[str, ...], list[int]] = {}
+    for n, i in enumerate(ids):
+        by_key.setdefault(keys[i], []).append(n)
+    exact: dict[str, set] = {}
+    files_in: dict[str, set] = {}
+    others_in: dict[str, set] = {}
+    under: dict[str, set] = {}
+    wild: set = set()
+    sig: dict[tuple[str, ...], tuple[list[str], list[tuple[str, bool]], list[str]]] = {}
+    for k in by_key:
+        plain: list[str] = []
+        dirs: list[tuple[str, bool]] = []
+        for raw in k:
+            x = (raw or "").strip()
+            if not x:
+                continue
+            if clustering._has_glob(x):
+                wild.add(k)
+                continue
+            plain.append(x)
+            if "/" in x:
+                dirs.append((x.rsplit("/", 1)[0], clustering.is_file(x)))
+        prefixes = [h for h in hard if any(fleet_svc._under_prefix(x, h) for x in k)]
+        sig[k] = (plain, dirs, prefixes)
+        for x in plain:
+            exact.setdefault(x, set()).add(k)
+        for d, is_file in dirs:
+            (files_in if is_file else others_in).setdefault(d, set()).add(k)
+        for h in prefixes:
+            under.setdefault(h, set()).add(k)
+
+    partners: dict[tuple[str, ...], list[int] | None] = {}
+
+    def of_key(k: tuple[str, ...]) -> list[int] | None:
+        """Positions of every item whose set may relate to `k`; None for "all of them"."""
+        if k in partners:
+            return partners[k]
+        if k in wild:
+            partners[k] = None
+            return None
+        plain, dirs, prefixes = sig[k]
+        near: set = set(wild)
+        for x in plain:
+            near |= exact.get(x, set())
+        for d, is_file in dirs:
+            near |= others_in.get(d, set())
+            if not is_file:
+                near |= files_in.get(d, set())
+        for h in prefixes:
+            near |= under.get(h, set())
+        partners[k] = sorted(n for kk in near for n in by_key[kk])
+        return partners[k]
+
+    def candidates(i: int):
+        near = of_key(keys[ids[i]])
+        if near is None:
+            return range(i + 1, len(ids))
+        return near[bisect.bisect_right(near, i):]
+
+    return candidates
+
+
 def _partition(ids: list[str], areas: dict[str, list[str]],
                predicted: dict[str, bool],
                hards: tuple[str, ...] | list[str] | None = None) -> list[dict]:
@@ -179,20 +266,36 @@ def _partition(ids: list[str], areas: dict[str, list[str]],
     # which is a defensible clustering heuristic and a costly reservation rule — and until
     # now there was no way to tell which of the two you were looking at.
     merges: list[dict] = []
+    # The pair test reads nothing but the two area lists, so it is asked once per distinct
+    # (areas, areas) pair and not once per item pair (GRPH-2152). A project's open items share
+    # a few hundred touchpoint sets between them; at 1,200 open items the per-pair form was
+    # ~640k `why_match` calls and most of the Fleet and Triage reads' time.
+    from app.services import fleet as fleet_svc
+    keys = {i: tuple(areas[i] or ()) for i in ids}
+    memo: dict[tuple[tuple[str, ...], tuple[str, ...]], list[dict]] = {}
+
+    def pair_reasons(a: str, b: str) -> list[dict]:
+        k = (keys[a], keys[b])
+        hit = memo.get(k)
+        if hit is None:
+            hit = _reasons(areas[a], areas[b])
+            if not hit and hards is not None:
+                # GRPH-1742: distinct files under one exclusive prefix still collide.
+                hit = [{"a": p, "b": p, "rule": "exclusive-area"}
+                       for p in fleet_svc.shared_exclusive_prefixes(areas[a], areas[b], hards)]
+            memo[k] = hit
+        return [dict(r) for r in hit]
+
+    candidates = _candidate_partners(ids, keys, hards)
     for i in range(len(ids)):
-        for j in range(i + 1, len(ids)):
+        for j in candidates(i):
             a, b = ids[i], ids[j]
             if find(a) == find(b):
                 # Already together, by transitivity. NOT recorded: the merge that put them
                 # there is already in the list, and adding this pair would suggest a second
                 # independent reason where there is one.
                 continue
-            reasons = _reasons(areas[a], areas[b])
-            if not reasons and hards is not None:
-                # GRPH-1742: distinct files under one exclusive prefix still collide.
-                from app.services import fleet as fleet_svc
-                reasons = [{"a": p, "b": p, "rule": "exclusive-area"}
-                           for p in fleet_svc.shared_exclusive_prefixes(areas[a], areas[b], hards)]
+            reasons = pair_reasons(a, b)
             if not reasons:
                 continue
             merges.append({"items": sorted((a, b)), "on": reasons})
@@ -201,6 +304,11 @@ def _partition(ids: list[str], areas: dict[str, list[str]],
     groups: dict[str, list[str]] = {}
     for i in ids:
         groups.setdefault(find(i), []).append(i)
+    # A merge joined two items into one root, so it belongs to exactly that root's cluster; in
+    # merge order, as the per-cluster scan of every merge this replaces listed them.
+    because: dict[str, list[dict]] = {}
+    for m in merges:
+        because.setdefault(find(m["items"][0]), []).append(m)
 
     clusters = [
         {
@@ -209,9 +317,9 @@ def _partition(ids: list[str], areas: dict[str, list[str]],
             "collides": len(members) > 1,
             "predicted": any(predicted.get(m, False) for m in members),
             # Empty for a single-item cluster, which merged with nothing.
-            "because": [m for m in merges if set(m["items"]) <= set(members)],
+            "because": because.get(root, []),
         }
-        for members in groups.values()
+        for root, members in groups.items()
     ]
     clusters.sort(key=lambda c: (-len(c["items"]), c["items"][0]))
     return clusters

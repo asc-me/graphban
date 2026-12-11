@@ -36,7 +36,14 @@ PROBE_EXTRA: dict[str, dict] = {
     # The batch toggle write refuses a missing reason and an empty list before it looks at the
     # project, so the schema's bare minimum (no reason, no entries) never reaches the org check.
     # The outcome is validated in the handler, not declared as an enum in the schema.
-    "POST /api/fleet/drain-notices": {"outcome": "stalled"},
+    # GRPH-2289: `prd` is optional now (a watcher's `cap` notice names none), so the probe asks
+    # the cap write, the one that names the project directly: another org's bell.
+    "POST /api/fleet/drain-notices": {"outcome": "cap", "watcher": "watch-probe-",
+                                      "condition": "cap:1", "text": "probe"},
+    "POST /api/fleet/model-inventory": {"asked_at": "2026-12-07T10:00:00Z"},
+    # GRPH-2286: the action is validated in the handler; `alert` is the write a stranger
+    # must not reach (a Response Needed in another org's bell).
+    "POST /api/fleet/unstick": {"action": "alert"},
     "PUT /api/rules/toggles": {"reason": "cross-tenant probe",
                                "toggles": [{"rule_id": "probe.rule", "on": True}]},
 }

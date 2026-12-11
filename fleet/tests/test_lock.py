@@ -21,13 +21,15 @@ from gbfleet.lock import Holder, RepoLocked, hold
 from gbfleet.state import NotARepository, lock_path, repo_key, repo_root, state_root
 from gbfleet.hostos import is_owner_only, user_tag
 
-HOLD_SCRIPT = """
-import sys, time
-from gbfleet.lock import hold
-with hold(sys.argv[1], sys.argv[2]) as acquired:
-    print(acquired.holder.pid, flush=True)
-    time.sleep(120)
-"""
+#: One line, and it names gbfleet first (GRPH-2180). The idle-reclaim tests
+#: stop this holder only once its command line is confirmed as gbfleet, and a
+#: multi-line `-c` script put `import sys, time` on the line a line-oriented
+#: lookup (`wmic /value`) keeps, so the holder could not be confirmed.
+HOLD_SCRIPT = (
+    "from gbfleet.lock import hold; import sys, time; "
+    "held = hold(sys.argv[1], sys.argv[2]); acquired = held.__enter__(); "
+    "print(acquired.holder.pid, flush=True); time.sleep(120)"
+)
 
 
 def _spawn_holder(repo: Path, state: Path) -> subprocess.Popen:
@@ -814,6 +816,83 @@ def test_windows_falls_back_to_wmic_when_powershell_cannot_answer(monkeypatch):
     monkeypatch.setattr(hostos, "WINDOWS", True)
     monkeypatch.setattr(hostos.subprocess, "run", fake_run)
     assert hostos.process_command(4242) == "gbfleet mcp"
+
+
+def test_the_test_holder_names_gbfleet_on_the_first_line_of_its_command():
+    """GRPH-2180: the holder the idle-reclaim tests stop has to be confirmable
+    as gbfleet by any lookup, including one that reads a single line.
+    """
+    assert "\n" not in HOLD_SCRIPT
+    assert HOLD_SCRIPT.startswith("from gbfleet")
+
+
+def test_windows_asks_again_when_the_first_lookup_answers_nothing(monkeypatch):
+    """GRPH-2180: on a loaded Windows runner the CIM query answered empty once,
+    `wmic` is gone, and the lookup answered None for a live gbfleet holder, so
+    the idle reclaim left it running. One empty answer is not the answer.
+
+    Sabotage: set `WINDOWS_COMMAND_LOOKUP_ROUNDS` to 1; this answers None.
+    """
+    from gbfleet import hostos
+
+    asks = {"powershell": 0}
+
+    def fake_run(argv, **kwargs):
+        if argv[0] == "wmic":
+            raise FileNotFoundError("wmic")
+        asks["powershell"] += 1
+        if asks["powershell"] == 1:
+            return subprocess.CompletedProcess(argv, 0, stdout="\r\n", stderr="")
+        return subprocess.CompletedProcess(
+            argv, 0, stdout="python -c from gbfleet.lock import hold\r\n", stderr="")
+
+    monkeypatch.setattr(hostos, "WINDOWS", True)
+    monkeypatch.setattr(hostos, "WINDOWS_COMMAND_LOOKUP_PAUSE", 0)
+    monkeypatch.setattr(hostos.subprocess, "run", fake_run)
+    assert "gbfleet" in (hostos.process_command(4242) or "")
+    assert asks["powershell"] == 2
+
+
+def test_windows_still_answers_none_when_every_ask_is_empty(monkeypatch):
+    """Asking again is bounded, and "could not look" stays None, so the
+    caller still refuses to stop a process it could not confirm.
+    """
+    from gbfleet import hostos
+
+    calls: list[str] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv[0])
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(hostos, "WINDOWS", True)
+    monkeypatch.setattr(hostos, "WINDOWS_COMMAND_LOOKUP_PAUSE", 0)
+    monkeypatch.setattr(hostos.subprocess, "run", fake_run)
+    assert hostos.process_command(4242) is None
+    assert len(calls) == 2 * hostos.WINDOWS_COMMAND_LOOKUP_ROUNDS
+
+
+def test_wmic_keeps_every_line_of_a_multi_line_command(monkeypatch):
+    """`wmic /value` prints a `python -c` script's newlines as they are; the
+    value is all of it, not the `CommandLine=` line alone (GRPH-2180).
+    """
+    from gbfleet import hostos
+
+    def fake_run(argv, **kwargs):
+        if argv[0] == "powershell":
+            raise FileNotFoundError("powershell")
+        return subprocess.CompletedProcess(
+            argv, 0,
+            stdout="\r\n\r\nCommandLine=python -c \"\r\nimport sys\r\n"
+                   "from gbfleet.lock import hold\r\n\"\r\n\r\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(hostos, "WINDOWS", True)
+    monkeypatch.setattr(hostos.subprocess, "run", fake_run)
+    command = hostos.process_command(4242) or ""
+    assert command.startswith("python -c")
+    assert "gbfleet" in command
 
 
 def test_a_closed_lock_file_is_said_even_when_the_command_cannot_be_read(

@@ -1,4 +1,5 @@
-import { StartupPromptsWidget } from "@/features/onboarding/StartupPrompts";
+import { BoxNotice } from "@/features/home/BoxHealth";
+import { StartupPromptsWidget, graduated, useGettingStartedRequested } from "@/features/onboarding/StartupPrompts";
 import {
   Activity,
   BarChart3,
@@ -9,7 +10,6 @@ import {
   Network,
   Radar,
   Users,
-  X,
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { useState } from "react";
@@ -22,6 +22,7 @@ import {
   PlannerError,
 } from "@/components/planner/PlannerStates";
 import { ProjectTile } from "@/components/ProjectTile";
+import { DismissButton } from "@/components/ui/dismiss-button";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { STATUS_META, STATUS_ORDER, TYPE_META } from "@/lib/meta";
 import {
@@ -30,9 +31,15 @@ import {
   useDashboard,
   useGalaxy,
   useOrgs,
+  useProjectSetup,
+  useWaitingOnYou,
 } from "@/lib/queries";
 import { consoleHref, orgPath, projectPath, tagFromPath } from "@/lib/routes";
-import type { DashboardData, GalaxyEdge, RequestType, ShellCounts } from "@/lib/types";
+import type { CountsInclude, DashboardData, GalaxyEdge, ProjectSetup, RequestType, ShellCounts, WaitingOnYou } from "@/lib/types";
+import { formatCount } from "@/lib/format";
+import { HOME_COLUMN } from "@/lib/layout";
+import { cn } from "@/lib/cn";
+import { relTime } from "@/lib/relTime";
 
 /**
  * Project home for both deployments (GRPH-1067).
@@ -43,10 +50,15 @@ import type { DashboardData, GalaxyEdge, RequestType, ShellCounts } from "@/lib/
  * attention" focal number on purpose — that reversal of GRPH-925 was decided
  * 2026-10-22, and it is the layout, not a regression.
  *
- * Counts come from `useDashboard` and `useCounts`, plus the code-map `node_count` and
- * the fleet `online` integer. None of them is a list `.length` (GRPH-431). A read that
- * has not answered is `—`, never `0`.
+ * Every measure another surface also shows — agents online, triage waiting, blocked, in
+ * progress, memory to review, shards, code nodes — comes from the counts read first
+ * (GRPH-2143), the same integer the sidebar and the page it links to read. The dashboard
+ * and the code map are fallbacks for a server that predates a field. None of them is a list
+ * `.length` (GRPH-431). A read that has not answered is `—`, never `0`.
  */
+
+/** The on-request measures Home shows (see `useCounts`). Module-level so the key is stable. */
+const HOME_COUNTS: readonly CountsInclude[] = ["triage_waiting"];
 
 const AGENT_INFO_DISMISSED_KEY = "al.dashboard.agentLoopInfoDismissed";
 
@@ -90,15 +102,24 @@ export function ProjectHome() {
     hosted && active?.tag ? projectPath(active.tag, sub) : `/${sub.replace(/^\/+/, "")}`;
 
   const dashQ = useDashboard(projectId) as Read<DashboardData>;
-  const countsQ = useCounts(projectId) as Read<ShellCounts>;
+  // `triage_waiting` (GRPH-2143): the same read and cache entry as the sidebar's Triage badge
+  // (GRPH-2352), so the tile and the badge are one payload.
+  const countsQ = useCounts(projectId, HOME_COUNTS) as Read<ShellCounts>;
   const mapQ = useCodeMap(projectId) as Read<{ node_count?: number }>;
   const orgsQ = useOrgs(hosted);
   const galaxyQ = useGalaxy(hosted ? orgsQ.data?.[0]?.id : undefined);
+  // Established (GRPH-2342): the server stamps it once and never clears it. A failed read is
+  // today's onboarding Home, never the graduated one.
+  const setupQ = useProjectSetup(projectId) as Read<ProjectSetup>;
+  const gettingStarted = useGettingStartedRequested();
+  const grad = graduated(setupQ.data?.established_at, gettingStarted);
+  const waitQ = useWaitingOnYou(projectId, grad) as Read<WaitingOnYou>;
 
   if (!active) return null;
 
   const reads = [dashQ, countsQ, mapQ];
-  const settling = reads.some(waiting);
+  // Waiting on the setup read keeps an established Home from flashing its onboarding cards.
+  const settling = reads.some(waiting) || waiting(setupQ);
   const failed = reads.filter(missed);
   // A failed refresh after a good read. The numbers below are that read, not a new one.
   const stale = reads.some(lastGood);
@@ -108,25 +129,27 @@ export function ProjectHome() {
   const countsOk = counts !== undefined;
   const mapOk = mapQ.data !== undefined;
 
-  // Dashboard wins the figure. The shell count is the fallback when that field was
-  // not in a successful payload, and it is also its own measurement: a dashboard 0
-  // must not hide a non-zero shell count inside the empty-project check.
+  // The counts read defines each shared measure once (GRPH-2143); it wins the figure.
+  // The dashboard is the fallback when that field was not in a successful payload, and it
+  // is also its own measurement: a 0 on one must not hide a non-zero on the other inside
+  // the empty-project check.
   const dashItems = num(dashOk, dash?.items_total);
   const countItems = num(countsOk, counts?.items);
-  const items = firstNum(dashItems, countItems);
+  const items = firstNum(countItems, dashItems);
   const dashInFlight = num(dashOk, dash?.in_progress_count);
-  const countInFlight = num(countsOk, counts?.items_in_progress);
-  const inFlight = firstNum(dashInFlight, countInFlight);
-  const blocked = num(dashOk, dash?.blocked_count);
-  const shards = num(dashOk, dash?.shard_count);
-  const nodes = num(mapOk, mapQ.data?.node_count);
-  // The server's one "live" definition, the same field the sidebar badge reads.
-  const online = num(countsOk, counts?.live_agents);
+  const countInFlight = firstNum(num(countsOk, counts?.in_progress), num(countsOk, counts?.items_in_progress));
+  const inFlight = firstNum(countInFlight, dashInFlight);
+  const blocked = firstNum(num(countsOk, counts?.blocked), num(dashOk, dash?.blocked_count));
+  const shards = firstNum(num(countsOk, counts?.shards), num(dashOk, dash?.shard_count));
+  const nodes = firstNum(num(countsOk, counts?.code_nodes), num(mapOk, mapQ.data?.node_count));
+  // The server's one "online" definition, the same field the Fleet and Live badges read.
+  const online = firstNum(num(countsOk, counts?.agents_online), num(countsOk, counts?.live_agents));
   const requests = num(dashOk, dash?.requests_total);
   const prds = num(dashOk, dash?.prd_count);
-  const triageNew = num(countsOk, counts?.triage_new);
+  // What the Triage page counts as waiting — not the "new requests" subset of it.
+  const triageWaiting = num(countsOk, counts?.triage_waiting);
   const lessons = num(countsOk, counts?.lessons_published);
-  const review = num(countsOk, counts?.review);
+  const review = firstNum(num(countsOk, counts?.memory_to_review), num(countsOk, counts?.review));
 
   // Page-wide empty only when every read answered and every one of them is zero.
   // A hole in that set is "not measured", which must not wear the empty project's clothes.
@@ -134,7 +157,7 @@ export function ProjectHome() {
   // call anywhere would hide an empty project. It is not a measurement of this one.
   const measured = [
     dashItems, countItems, dashInFlight, countInFlight,
-    blocked, shards, nodes, online, requests, prds, triageNew, lessons, review,
+    blocked, shards, nodes, online, requests, prds, triageWaiting, lessons, review,
   ];
   const fresh =
     measured.every((n) => n === 0);
@@ -144,7 +167,7 @@ export function ProjectHome() {
   };
 
   return (
-    <div className="max-w-[1180px] px-6 pb-16 pt-6">
+    <div className={cn(HOME_COLUMN, "pb-16 pt-6")} data-home-column="">
       <div className="flex flex-wrap items-center gap-2.5">
         <ProjectTile project={active} size={32} />
         <h1 className="text-[19px] font-semibold tracking-[-0.3px]">{active.name}</h1>
@@ -169,9 +192,9 @@ export function ProjectHome() {
         </div>
       ) : fresh ? (
         <>
-          <AgentLoopInfo to={to} />
+          {!grad && <AgentLoopInfo to={to} />}
 
-          <StartupPromptsWidget />
+          {!grad && <StartupPromptsWidget />}
           <PlannerEmpty
             title="Nothing to summarise yet"
             description="Every count that was read came back zero. That is an empty project, not a measured one — file the first item and the counts start."
@@ -179,6 +202,15 @@ export function ProjectHome() {
         </>
       ) : (
         <>
+          {grad && (
+            <WaitingOnYouRow
+              to={to}
+              triage={triageWaiting}
+              memory={review}
+              waitingOn={waitQ}
+            />
+          )}
+
           <StatGrid
             items={items}
             inFlight={inFlight}
@@ -195,11 +227,11 @@ export function ProjectHome() {
             />
           )}
 
-          {mapOk && nodes === 0 && <NoGraphYet tag={active.tag} hosted={hosted} />}
+          {nodes === 0 && <NoGraphYet tag={active.tag} hosted={hosted} />}
 
-          <StartupPromptsWidget />
+          {!grad && <StartupPromptsWidget />}
 
-          <AgentLoopInfo to={to} />
+          {!grad && <AgentLoopInfo to={to} />}
 
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1.4fr_1fr]">
             <div className="space-y-6">
@@ -242,7 +274,7 @@ export function ProjectHome() {
           <JumpTo
             to={to}
             inFlight={inFlight}
-            triageNew={triageNew}
+            triageWaiting={triageWaiting}
             prds={prds}
             nodes={nodes}
             review={review}
@@ -266,6 +298,107 @@ export function ProjectHome() {
   );
 }
 
+/** What a "Waiting on you" entry shows when its watcher is silent (GRPH-2342): never a 0. */
+export const WATCHER_SILENT = "unknown, watcher not reporting";
+
+/**
+ * "Waiting on you" (GRPH-2342): what needs a person, first on an established Home. Each entry
+ * is the integer its page reads and links there; a zero is drawn as 0, an unread one as —.
+ * Stalled drains are the open stuck notices, one per drain, and the list it expands to is the
+ * same read as the count, so the two cannot disagree.
+ */
+function WaitingOnYouRow({
+  to, triage, memory, waitingOn,
+}: {
+  to: (sub: string) => string;
+  triage: number | null;
+  memory: number | null;
+  waitingOn: Read<WaitingOnYou>;
+}) {
+  const [open, setOpen] = useState(false);
+  const data = waitingOn.data;
+  const review = num(data !== undefined, data?.review_unsigned);
+  const stalled = data?.stalled_drains;
+  const silent = stalled !== undefined && stalled.count === null;
+  const drains = stalled?.drains ?? [];
+  const stalledCount = silent ? null : num(stalled !== undefined, stalled?.count);
+  const entries: { id: string; label: string; value: number | null; href: string; text?: string }[] = [
+    { id: "triage", label: "Waiting in Triage", value: triage, href: to("triage") },
+    { id: "review", label: "Review unsigned", value: review, href: to("tracker") },
+    { id: "stalled", label: "Stalled drains", value: stalledCount, href: to("runs"),
+      text: silent ? WATCHER_SILENT : undefined },
+    { id: "memory", label: "Memory to decide", value: memory, href: to("memory") },
+  ];
+  return (
+    <section data-testid="waiting-on-you" aria-labelledby="waiting-on-you-h" className="mt-4">
+      <h2 id="waiting-on-you-h" className="mb-2 text-[13.5px] font-semibold tracking-[-0.2px]">Waiting on you</h2>
+      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[13px] border border-line bg-line lg:grid-cols-4">
+        {entries.map((e) => (
+          <div key={e.id} data-testid={`waiting-${e.id}`} className="bg-surface px-3.5 py-3">
+            <Link to={e.href} className="block font-mono text-[10px] uppercase tracking-[0.07em] text-faint-2 transition-colors hover:text-fg">
+              {e.label} →
+            </Link>
+            {e.text ? (
+              <div data-testid={`waiting-${e.id}-value`} className="mt-2 text-body text-st-review">{e.text}</div>
+            ) : (
+              <div data-testid={`waiting-${e.id}-value`}>
+                <Figure value={e.value} tone={e.value ? "text-st-review" : undefined} />
+              </div>
+            )}
+            {e.id === "stalled" && !silent && drains.length > 0 && (
+              <button
+                type="button"
+                aria-expanded={open}
+                onClick={() => setOpen((v) => !v)}
+                className="mt-1.5 text-small text-muted underline transition-colors hover:text-fg"
+              >
+                {open ? "Hide drains" : "Show drains"}
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
+      {open && !silent && drains.length > 0 && (
+        <ul data-testid="stalled-drains" className="mt-2 divide-y divide-line-2 rounded-[11px] border border-line bg-surface px-3 text-body">
+          {drains.map((d) => (
+            <li key={d.drain} className="flex flex-wrap items-baseline gap-x-2 py-1.5">
+              <span className="font-mono text-small text-fg">{d.drain}</span>
+              <span className="text-small text-muted">stuck: {d.reasons.join(", ") || "no reason given"}</span>
+              {d.since && <span className="ml-auto font-mono text-[10px] text-faint-2">{relTime(d.since)}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/**
+ * The Box health line for a silent stuck watcher (GRPH-2342). Rendered inside <BoxHealth>;
+ * only an established Home shows the stalled-drains entry, so only it carries this line.
+ */
+export function DrainWatcherNotice({ projectId }: { projectId: string }) {
+  const setupQ = useProjectSetup(projectId);
+  const gettingStarted = useGettingStartedRequested();
+  const grad = graduated(setupQ.data?.established_at, gettingStarted);
+  const waitQ = useWaitingOnYou(projectId, grad);
+  const watcher = waitQ.data?.stalled_drains.watcher;
+  if (!grad || !watcher || watcher.reporting) return null;
+  return (
+    <BoxNotice id="drain-watcher">
+      <section data-testid="drain-watcher-notice" className="mb-4 rounded-lg border border-line p-4">
+        <p className="text-[13px] font-semibold text-muted">
+          Drain watcher not reporting —{" "}
+          {watcher.reported_at
+            ? <>last report {relTime(watcher.reported_at)}, past its {watcher.every ?? "?"}s interval.</>
+            : <>no stuck watcher has reported for this project.</>}{" "}
+          Stalled drains are unknown until it reports: <code>gbfleet until --on stuck</code>.
+        </p>
+      </section>
+    </BoxNotice>
+  );
+}
+
 function toneFor(kind: "flight" | "blocked" | "live", value: number | null): string | undefined {
   if (value === null || value <= 0) return undefined;
   if (kind === "flight") return "text-accent";
@@ -280,7 +413,7 @@ function Figure({ value, tone }: { value: number | null; tone?: string }) {
       className={`mt-2 text-[22px] font-semibold leading-none tracking-tight ${unknown ? "text-faint" : (tone ?? "text-fg")}`}
       title={unknown ? "Not read — the request failed" : undefined}
     >
-      {unknown ? "—" : value.toLocaleString()}
+      {unknown ? "—" : formatCount(value)}
     </div>
   );
 }
@@ -297,11 +430,11 @@ function StatGrid({
 }) {
   const cells: { label: string; value: number | null; tone?: string }[] = [
     { label: "Items", value: items },
-    { label: "In flight", value: inFlight, tone: toneFor("flight", inFlight) },
+    { label: "In progress", value: inFlight, tone: toneFor("flight", inFlight) },
     { label: "Blocked", value: blocked, tone: toneFor("blocked", blocked) },
     { label: "Memory shards", value: shards },
     { label: "Graph nodes", value: nodes },
-    { label: "Agents live", value: online, tone: toneFor("live", online) },
+    { label: "Agents online", value: online, tone: toneFor("live", online) },
   ];
   return (
     <div className="mt-4 grid grid-cols-2 gap-px overflow-hidden rounded-[13px] border border-line bg-line sm:grid-cols-3 lg:grid-cols-6">
@@ -347,7 +480,9 @@ function ActivityList({
   items: DashboardData["recent_items"];
   href: string;
 }) {
+  const used = STATUS_ORDER.filter((s) => items.some((it) => it.status === s));
   return (
+    <div>
     <div className="divide-y divide-line-2">
       {items.map((it) => (
         <Link
@@ -356,14 +491,34 @@ function ActivityList({
           className="flex items-center gap-2.5 px-1 py-2 transition-colors first:pt-0 last:pb-0 hover:bg-surface-2"
         >
           <span
+            aria-hidden
             className="h-1.5 w-1.5 flex-none rounded-full"
             style={{ background: STATUS_META[it.status].color }}
           />
-          <span className="w-[46px] flex-none font-mono text-[10px] text-faint">{it.id}</span>
+          {/* GRPH-2145: a key never breaks mid-key ("GRPH-" / "2135"); the column fits GRPH-A00000. */}
+          <span data-testid="activity-key" className="min-w-[78px] flex-none whitespace-nowrap font-mono text-[10px] text-faint">
+            {it.id}
+          </span>
+          {/* WHO moved it (GRPH-2343): the server's newest audit event, else the builder. An
+              unattributed row says so — it does not invent somebody. */}
+          <span data-testid="activity-actor" className={`flex-none whitespace-nowrap text-small ${it.actor ? "text-fg-2" : "italic text-faint"}`}>{it.actor || "unattributed"}</span>
+          {/* The event: the verb names the status the item moved to — the dot alone said nothing. */}
+          <span className="flex-none whitespace-nowrap text-small text-muted">moved to {STATUS_META[it.status].label}</span>
           <span className="min-w-0 flex-1 truncate text-body text-fg-2">{it.title}</span>
-          <span className="flex-none font-mono text-[10px] text-faint-2">{it.date}</span>
+          <span data-testid="activity-when" className="flex-none whitespace-nowrap font-mono text-[10px] text-faint-2">
+            {relTime(it.updated_at) ?? it.date}
+          </span>
         </Link>
       ))}
+    </div>
+    <ul data-testid="activity-legend" aria-label="Dot colour legend" className="mt-3 flex flex-wrap gap-x-3 gap-y-1 border-t border-line-2 pt-2 text-small text-muted">
+      {used.map((s) => (
+        <li key={s} className="flex items-center gap-1.5">
+          <span aria-hidden className="h-1.5 w-1.5 rounded-full" style={{ background: STATUS_META[s].color }} />
+          {STATUS_META[s].label}
+        </li>
+      ))}
+    </ul>
     </div>
   );
 }
@@ -459,7 +614,7 @@ type JumpProps = {
   to: (sub: string) => string;
   pending?: boolean;
   inFlight?: number | null;
-  triageNew?: number | null;
+  triageWaiting?: number | null;
   prds?: number | null;
   nodes?: number | null;
   review?: number | null;
@@ -471,9 +626,9 @@ function isLive(value: number | null | undefined): boolean {
   return typeof value === "number" && value > 0;
 }
 
-function metaText(value: number | null | undefined, phrase: (n: number) => string): ReactNode {
+function metaText(value: number | null | undefined, phrase: (n: string) => string): ReactNode {
   if (value === null || value === undefined) return "—";
-  return phrase(value);
+  return phrase(formatCount(value));
 }
 
 type JumpTile = { sub: string; label: string; icon: ReactNode; meta: ReactNode; live: boolean };
@@ -482,12 +637,12 @@ const WORK_SURFACES = ["tracker", "triage", "prds", "code"] as const;
 const AGENTS_SURFACES = ["memory", "lessons", "fleet", "live"] as const;
 
 function JumpTo({
-  to, pending, inFlight, triageNew, prds, nodes, review, lessons, online,
+  to, pending, inFlight, triageWaiting, prds, nodes, review, lessons, online,
 }: JumpProps) {
   const bySub = new Map<string, JumpTile>([
-    ["tracker", { sub: "tracker", icon: <ListChecks size={14} />, label: "Tracker", meta: metaText(inFlight ?? null, (n) => `${n} in flight`), live: isLive(inFlight) }],
-    ["triage", { sub: "triage", icon: <Radar size={14} />, label: "Triage", meta: metaText(triageNew ?? null, (n) => `${n} new`), live: isLive(triageNew) }],
-    ["prds", { sub: "prds", icon: <BarChart3 size={14} />, label: "PRDs", meta: metaText(prds ?? null, (n) => `${n} docs`), live: isLive(prds) }],
+    ["tracker", { sub: "tracker", icon: <ListChecks size={14} />, label: "Tracker", meta: metaText(inFlight ?? null, (n) => `${n} in progress`), live: isLive(inFlight) }],
+    ["triage", { sub: "triage", icon: <Radar size={14} />, label: "Triage", meta: metaText(triageWaiting ?? null, (n) => `${n} waiting`), live: isLive(triageWaiting) }],
+    ["prds", { sub: "prds", icon: <BarChart3 size={14} />, label: "Specs", meta: metaText(prds ?? null, (n) => `${n} docs`), live: isLive(prds) }],
     ["code", {
       sub: "code",
       icon: <Network size={14} />,
@@ -502,7 +657,7 @@ function JumpTo({
   ]);
   // One server integer. Filtering `agents` here would be a list length (GRPH-431).
   bySub.set("fleet", { sub: "fleet", icon: <Users size={14} />, label: "Fleet", meta: metaText(online ?? null, (n) => `${n} online`), live: isLive(online) });
-  bySub.set("live", { sub: "live", icon: <Activity size={14} />, label: "Live", meta: metaText(online ?? null, (n) => `${n} on now`), live: isLive(online) });
+  bySub.set("live", { sub: "live", icon: <Activity size={14} />, label: "Live", meta: metaText(online ?? null, (n) => `${n} online`), live: isLive(online) });
 
   const groups: { heading: string; hint: string; subs: readonly string[] }[] = [
     {
@@ -577,23 +732,12 @@ function AgentLoopInfo({ to }: { to: (sub: string) => string }) {
   if (dismissed) return null;
   const tools = to("mcp-tools");
   return (
-    <div className="relative mb-6 mt-4 rounded-[14px] border border-purple/30 bg-purple/10 p-4">
-      <button
-        type="button"
-        aria-label="Dismiss"
-        className="absolute right-3 top-3 text-faint transition-colors hover:text-fg-2"
-        onClick={() => {
-          localStorage.setItem(AGENT_INFO_DISMISSED_KEY, "1");
-          setDismissed(true);
-        }}
-      >
-        <X size={14} />
-      </button>
+    <div className="mb-6 mt-4 rounded-[14px] border border-purple/30 bg-purple/10 p-4">
       <div className="flex items-start gap-3">
         <span className="mt-0.5 flex-none text-purple">
           <Bot size={16} />
         </span>
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <div className="text-[13px] font-semibold text-fg">Put agents on the backlog</div>
           <p className="mt-1 text-body leading-relaxed text-muted">
             Any MCP-connected agent can work the tracker as a queue:{" "}
@@ -611,6 +755,12 @@ function AgentLoopInfo({ to }: { to: (sub: string) => string }) {
             </Link>
           </div>
         </div>
+        <DismissButton
+          onClick={() => {
+            localStorage.setItem(AGENT_INFO_DISMISSED_KEY, "1");
+            setDismissed(true);
+          }}
+        />
       </div>
     </div>
   );

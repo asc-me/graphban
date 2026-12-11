@@ -131,6 +131,21 @@ class LaunchFailed(RuntimeError):
     """
 
 
+class NeverRegistered(LaunchFailed):
+    """The child exited, or was killed at its window, without calling `register_agent`.
+
+    GRPH-2118. A subclass so every `except LaunchFailed` keeps working. It carries the
+    adapter and the last line the child printed, so a drain can count consecutive ones per
+    adapter and name a vendor that refuses every call (a 403 on the model) as a dead adapter
+    instead of logging the same `never_registered` forever.
+    """
+
+    def __init__(self, message: str, adapter: str = "", said: str = "") -> None:
+        super().__init__(message)
+        self.adapter = adapter
+        self.said = said
+
+
 class VendorLimit(LaunchFailed):
     """The VENDOR ACCOUNT is out of quota — not a broken adapter (GRPH-829).
 
@@ -228,10 +243,19 @@ class Launch:
     debug_path: Path | None = None
 
 
+#: Variables no child inherits, whatever its launch says (GRPH-2334). A supervisor run by
+#: `gbfleet service` carries its own service name in these; a child that inherited them
+#: would make every `gbfleet` command and fleet test it runs believe it IS that service,
+#: and `until`'s quiet path, `service install` and `service uninstall` each answer that by
+#: running `launchctl bootout` on the real job. A child is never the service.
+SERVICE_ONLY_ENV = ("GBFLEET_SERVICE_NAME", "GBFLEET_SERVICE_EVERY")
+
+
 def inherited_environment(launch: Launch, base: dict[str, str] | None = None) -> dict[str, str]:
-    """The child's environment before the shim: this process's, minus `env_unset`, plus `env`."""
+    """The child's environment before the shim: this process's, minus `env_unset` and the
+    service's own variables (`SERVICE_ONLY_ENV`), plus `env`."""
     base = dict(os.environ) if base is None else base
-    drop = set(launch.env_unset)
+    drop = {*launch.env_unset, *SERVICE_ONLY_ENV}
     return {**{k: v for k, v in base.items() if k not in drop}, **launch.env}
 
 
@@ -473,6 +497,44 @@ VENDOR_QUOTA = "vendor_quota"
 VENDOR_AUTH = "vendor_auth"
 
 
+def _vendor_said(record: dict) -> str:
+    """The words inside a claude/grok result record: `result`, else its error text."""
+    said = record.get("result")
+    if isinstance(said, str) and said.strip():
+        return said.strip()
+    errors = record.get("errors")
+    if isinstance(errors, list):
+        joined = "; ".join(str(e).strip() for e in errors if str(e).strip())
+        if joined:
+            return joined
+    error = record.get("error")
+    if isinstance(error, str) and error.strip():
+        return error.strip()
+    if isinstance(error, dict) and isinstance(error.get("message"), str):
+        return error["message"].strip()
+    return ""
+
+
+def readable_stdout(stdout: str) -> str:
+    """Stdout with a `--output-format json` result record replaced by the words in it.
+
+    GRPH-2308 launches claude and grok with `--output-format json`, so a child that exits
+    before registering prints its refusal INSIDE a JSON record: claude's on one long line
+    whose `result` comes late in key order (a 240-char cut kept only timings), grok's
+    pretty-printed so its last line is `}`. The diagnostics below read lines, so the record
+    is swapped for its `result` (or error) text; any line printed beside it is kept.
+    """
+    from .adapters import result_record_span  # lazy: adapters import this module
+
+    found = result_record_span(stdout)
+    if found is None:
+        return stdout or ""
+    record, first, last = found
+    lines = (stdout or "").splitlines()
+    said = _vendor_said(record)
+    return "\n".join([*lines[:first], *lines[last + 1:], *([said] if said else [])])
+
+
 def unregistered_exit_reason(stdout: str, stderr: str) -> tuple[str, str]:
     """`(reason, line)` for a child that exited before `register_agent` (GRPH-1040).
 
@@ -480,12 +542,28 @@ def unregistered_exit_reason(stdout: str, stderr: str) -> tuple[str, str]:
     own line that decided it, or "". Quota outranks auth: an exhausted plan is the clock an
     operator waits on, and a login prompt printed beside it is not the cause.
     """
+    stdout = readable_stdout(stdout)
     for reason, marks in ((VENDOR_QUOTA, _VENDOR_QUOTA_MARKS), (VENDOR_AUTH, _VENDOR_AUTH_MARKS)):
         for stream in (stdout or "", stderr or ""):
             for line in stream.splitlines():
                 if any(mark in line for mark in marks):
                     return reason, line.strip()
     return Reason.NEVER_REGISTERED.value, ""
+
+
+def last_output_line(stdout: str, stderr: str) -> str:
+    """The last non-blank line the child printed: stdout first, then stderr (GRPH-2118).
+
+    Stdout first because the measured refusals (`[API Error: 403 ...]`, GRPH-829's 67
+    bytes) were printed there, while a vendor CLI's stderr is often runtime noise. A crash
+    with nothing on stdout still names its traceback's last line from stderr. A JSON
+    result record on stdout is read for its words, not its last line (GRPH-2308).
+    """
+    for stream in (readable_stdout(stdout), stderr or ""):
+        for line in reversed(stream.splitlines()):
+            if line.strip():
+                return line.strip()
+    return ""
 
 
 #: A row the server still lists, and that cannot be a child that just started (GRPH-1088).
@@ -652,9 +730,13 @@ def await_registration(
             # GRPH-1040. Said on the log as its own class, so a seat whose child the vendor
             # refused reads as the vendor's doing — the seat was never redeemed and is still
             # good for a replacement child inside its expiry.
-            why, line = unregistered_exit_reason(child.stdout_text(), child.tail(_STDERR, 200))
+            out, err = child.stdout_text(), child.tail(_STDERR, 200)
+            why, line = unregistered_exit_reason(out, err)
+            # GRPH-2118. No marker matched is not "said nothing": the last line it printed is
+            # what an operator needs (a 403 on the model read as an empty `said` for 105 children).
+            last = line or last_output_line(out, err)
             observe.emit("child_exit_unregistered", adapter=child.adapter, pid=child.pid,
-                         exit_code=code, reason=why, said=line[:240],
+                         exit_code=code, reason=why, said=last[:240],
                          seat_redeemable=True)
             if not said and why == VENDOR_QUOTA:
                 said = line
@@ -664,13 +746,14 @@ def await_registration(
                     f"child can start until it resets. It said: {said}",
                     adapter=child.adapter, said=said,
                 )
-            raise LaunchFailed(
+            raise NeverRegistered(
                 f"adapter {child.adapter!r}: child exited {code} before registering.\n"
                 # Both streams named, and both PRINTED. An empty stderr used to be rendered as
                 # an empty tail with no hint that the other stream existed, which is how a
                 # message sitting in stdout.log stayed unread through a whole wave.
                 f"stderr tail:\n{child.tail()}\n"
-                f"stdout tail:\n{child.tail(_STDOUT)}"
+                f"stdout tail:\n{child.tail(_STDOUT)}",
+                adapter=child.adapter, said=last[:240],
             )
 
         if (agent := matched()) is not None:
@@ -678,12 +761,14 @@ def await_registration(
 
         if time.monotonic() >= deadline:
             stop(child, Reason.NEVER_REGISTERED)
-            raise LaunchFailed(
+            raise NeverRegistered(
                 f"adapter {child.adapter!r}: still not registered after {window:.0f}s "
                 f"(pid {child.pid}). Killed. A child that runs without registering is "
                 "the silent drop — it burns money and produces nothing while the roster "
                 f"just shows one agent fewer.\nstderr tail:\n{child.tail()}\n"
-                f"stdout tail:\n{child.tail(_STDOUT)}"
+                f"stdout tail:\n{child.tail(_STDOUT)}",
+                adapter=child.adapter,
+                said=last_output_line(child.stdout_text(), child.tail(_STDERR, 200))[:240],
             )
         sleep(poll)
 

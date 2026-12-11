@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { LeftNav, SIDEBAR_STORAGE_KEY } from "@/components/shell/LeftNav";
 import { ProjectProvider } from "@/features/ProjectContext";
@@ -27,7 +27,10 @@ const project = {
 // Every badge field distinct from the legacy ones, so a page wired to the wrong field fails.
 const COUNTS: ShellCounts = {
   items: 900, items_in_progress: 901, requests: 902, review: 7, triage_new: 903, lessons_published: 904,
-  items_open: 10, requests_untriaged: 6, code_nodes: 2184, mcp_tools: 24, fleet_agents: 3, outposts: 2, live_agents: 5,
+  items_open: 10, requests_untriaged: 6, code_nodes: 2184, mcp_tools: 24, fleet_agents: 3, outposts: 2, live_agents: 905,
+  // The canonical measures (GRPH-2143): Fleet and Live read `agents_online`, Memory reads
+  // `memory_to_review`. The legacy fields above are decoys for a page wired to them.
+  agents_online: 5, memory_to_review: 7, triage_waiting: 11, blocked: 2, in_progress: 3, shards: 40,
 };
 
 vi.mock("@/lib/api", () => ({
@@ -35,6 +38,7 @@ vi.mock("@/lib/api", () => ({
   api: {
     projects: vi.fn(async () => [project]),
     counts: vi.fn(),
+    waitingOnYou: vi.fn(),
     orgs: vi.fn(async () => [{ id: "org1", name: "Acme", plan: "pro", role: "owner" }]),
     adminWhoami: vi.fn(async () => ({ is_platform_admin: false })),
     syncStatus: vi.fn(async () => ({
@@ -44,6 +48,15 @@ vi.mock("@/lib/api", () => ({
 }));
 
 const counts = vi.mocked(api.counts);
+const waitingOnYou = vi.mocked(api.waitingOnYou);
+
+/** GRPH-2342's read: 4 items in review, distinct from every `/counts` field above. */
+function waiting(review_unsigned = 4) {
+  return {
+    project_id: "core", review_unsigned,
+    stalled_drains: { count: 0, drains: [], watcher: { reporting: true, reported_at: null, every: 60 } },
+  };
+}
 
 function wrap(ui: ReactNode, path: string) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -64,7 +77,6 @@ const layer = (name: "rail" | "expanded") => document.querySelector<HTMLElement>
 const row = (label: string) => within(layer("expanded")).getByRole("link", { name: new RegExp(`^${label}`) });
 /** Every badge in the expanded layer, folded up or out. */
 const badges = () => layer("expanded").querySelectorAll("[data-badge]");
-const openBadges = () => layer("expanded").querySelectorAll('[data-inline="open"] [data-badge]');
 
 /**
  * The row label is in the first paint. The badge is a later commit: the project
@@ -100,37 +112,30 @@ async function fold(user: ReturnType<typeof userEvent.setup>, section: string) {
 afterEach(() => {
   localStorage.clear();
   counts.mockReset();
+  waitingOnYou.mockReset();
+  waitingOnYou.mockResolvedValue(waiting());
+});
+
+beforeEach(() => {
+  waitingOnYou.mockResolvedValue(waiting());
 });
 
 describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
-  it("shows each page's mapped field inline", async () => {
+  it("shows Triage and review-unsigned numbers and no number on Requests or Specs", async () => {
     counts.mockResolvedValue(COUNTS);
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
-    // The badge, not the row: the row's text is the label until the count commits.
-    expect(await shownBadge("Tracker")).toHaveTextContent(/^10$/);
-    expect(await shownBadge("Requests")).toHaveTextContent(/^6$/);
-    expect(row("Triage")).not.toHaveTextContent(/\d/);
-    expect(row("Specs")).not.toHaveTextContent(/\d/);
-    expect(row("Triage").querySelector("[data-badge]")).toBeNull();
-    expect(row("Specs").querySelector("[data-badge]")).toBeNull();
+    expect(await shownBadge("Triage")).toHaveTextContent(/^11$/);
+    expect(await shownBadge("Tracker")).toHaveTextContent(/^4$/);
+    for (const l of ["Requests", "Specs"]) expect(row(l).querySelector("[data-badge]")).toBeNull();
   });
 
-  it("shows Build counts in its folded-out rows and Live green with the live suffix", async () => {
+  it("shows no number on Build rows", async () => {
     const user = userEvent.setup();
     counts.mockResolvedValue(COUNTS);
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
-    expect(await shownBadge("Tracker")).toHaveTextContent(/^10$/);
-
+    await shownBadge("Triage");
     const build = await fold(user, "Build");
-    expect(within(build).getByRole("link", { name: /Code graph/ })).toHaveTextContent("2,184");
-    expect(within(build).getByRole("link", { name: /MCP Tools/ })).toHaveTextContent("24");
-    expect(within(build).getByRole("link", { name: /Fleet/ })).toHaveTextContent("3");
-    expect(within(build).getByRole("link", { name: /Outposts/ })).toHaveTextContent("2");
-
-    const observe = await fold(user, "Observe");
-    const live = within(observe).getByText("5 live");
-    expect(live.className).toContain("text-st-done");
-    expect(within(observe).getByRole("link", { name: /Memory/ })).toHaveTextContent("7");
+    expect(build.querySelectorAll("[data-badge]")).toHaveLength(0);
   });
 
   it("shows counts on the collapsed rail's flyout rows", async () => {
@@ -141,11 +146,10 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
     await waitFor(() => expect(counts).toHaveBeenCalled(), COUNTS_LANDED);
     await user.click(within(layer("rail")).getByRole("button", { name: "Build" }));
     const build = await screen.findByRole("dialog", { name: "Build" }, COUNTS_LANDED);
-    await waitFor(() => expect(within(build).getByRole("link", { name: /Code graph/ })).toHaveTextContent("2,184"), COUNTS_LANDED);
-    expect(within(build).getByRole("link", { name: /MCP Tools/ })).toHaveTextContent("24");
+    expect(within(build).getByRole("link", { name: /Fleet/ })).not.toHaveTextContent(/\d/);
   });
 
-  it("puts the count in the rail tooltip", async () => {
+  it("puts the Live dot in the rail tooltip", async () => {
     localStorage.setItem(SIDEBAR_STORAGE_KEY, "1");
     counts.mockResolvedValue(COUNTS);
     wrap(<LeftNav hosted />, "/p/CORE/live");
@@ -154,40 +158,112 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
     await waitFor(() => {
       fireEvent.mouseEnter(live);
       expect(tip).toHaveTextContent("OBSERVE");
-      expect(tip).toHaveTextContent("5 live");
+      expect(tip).toHaveTextContent("•");
     }, COUNTS_LANDED);
-    expect(within(tip).getByText("5 live").className).toContain("text-st-done");
   });
 
   it("renders no badge while the counts are loading", async () => {
     counts.mockReturnValue(new Promise<ShellCounts>(() => {}));
+    waitingOnYou.mockReturnValue(new Promise(() => {}));
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
     await waitFor(() => expect(counts).toHaveBeenCalled(), COUNTS_LANDED);
     expect(badges()).toHaveLength(0);
-    expect(row("Tracker")).not.toHaveTextContent("0");
   });
 
   it("renders no badge, and no 0 stand-in, after a failed read", async () => {
     const user = userEvent.setup();
     counts.mockRejectedValue(new Error("500"));
+    waitingOnYou.mockRejectedValue(new Error("500"));
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
     await waitFor(() => expect(counts).toHaveBeenCalled(), COUNTS_LANDED);
-    // Let the rejection settle before asserting the absence.
+    await waitFor(() => expect(waitingOnYou).toHaveBeenCalled(), COUNTS_LANDED);
     await new Promise((r) => setTimeout(r, 0));
     expect(badges()).toHaveLength(0);
-    expect(row("Tracker")).not.toHaveTextContent("0");
     const observe = await fold(user, "Observe");
     expect(observe).not.toHaveTextContent(/\d/);
   });
 
-  it("renders a real zero as 0 when the read succeeded", async () => {
+  it("renders a real zero as 0 when the read succeeded; Live shows no dot at zero", async () => {
     const user = userEvent.setup();
-    counts.mockResolvedValue({ ...COUNTS, items_open: 0, review: 0, live_agents: 0 });
+    counts.mockResolvedValue({ ...COUNTS, triage_waiting: 0, memory_to_review: 0, agents_online: 0 });
+    waitingOnYou.mockResolvedValue(waiting(0));
     wrap(<LeftNav hosted />, "/p/CORE/tracker");
-    await waitFor(() => expect(openBadges()).toHaveLength(2), COUNTS_LANDED);
-    expect(row("Tracker")).toHaveTextContent("0");
+    expect(await shownBadge("Triage")).toHaveTextContent(/^0$/);
+    expect(await shownBadge("Tracker")).toHaveTextContent(/^0$/);
     const observe = await fold(user, "Observe");
-    expect(within(observe).getByText("0 live")).toBeInTheDocument();
     expect(within(observe).getByRole("link", { name: /Memory/ })).toHaveTextContent("0");
+    expect(within(observe).getByRole("link", { name: /Live/ }).querySelector("[data-badge]")).toBeNull();
+  });
+});
+
+describe("GRPH-2326 badges ask for action", { timeout: 20_000 }, () => {
+  it("allow-lists only Triage, Memory and review-unsigned for numbers; every other entry has none", async () => {
+    const { SECTIONS, NUMERIC_BADGE_PAGES } = await import("@/components/shell/LeftNav");
+    const pages = SECTIONS.flatMap((s) => s.pages).filter((p) => p.count);
+    const numeric = pages.map((p) => p.view).sort();
+    expect(numeric).toEqual([...NUMERIC_BADGE_PAGES].sort());
+    expect(numeric).toEqual(["memory", "tracker", "triage"]);
+    // The three measures, one each: Tracker's number is review-unsigned and nothing else.
+    expect(Object.fromEntries(pages.map((p) => [p.view, p.count]))).toEqual({
+      triage: "triage_waiting", tracker: "review_unsigned", memory: "memory_to_review",
+    });
+  });
+
+  it("shows no review-unsigned number when that read fails, while the other badges still show", async () => {
+    counts.mockResolvedValue(COUNTS);
+    waitingOnYou.mockRejectedValue(new Error("500"));
+    wrap(<LeftNav hosted />, "/p/CORE/tracker");
+    await shownBadge("Triage");
+    await waitFor(() => expect(waitingOnYou).toHaveBeenCalled(), COUNTS_LANDED);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(row("Tracker").querySelector("[data-badge]")).toBeNull();
+  });
+
+  it("names the measure in each tooltip and shows Live as a dot without a number", async () => {
+    const user = userEvent.setup();
+    counts.mockResolvedValue(COUNTS);
+    wrap(<LeftNav hosted />, "/p/CORE/tracker");
+    const triage = await shownBadge("Triage");
+    expect(triage).toHaveTextContent(/^11$/);
+    // The Triage page's own "waiting" number (GRPH-2352), not `triage_new` (903 here).
+    expect(triage.getAttribute("title")).toBe("11 items waiting in Triage");
+    const tracker = await shownBadge("Tracker");
+    expect(tracker).toHaveTextContent(/^4$/);
+    expect(tracker.getAttribute("title")).toBe("4 items in Review waiting for a sign-off");
+    expect(row("Requests").querySelector("[data-badge]")).toBeNull();
+    const observe = await fold(user, "Observe");
+    expect(within(observe).getByRole("link", { name: /Memory/ }).querySelector("[data-badge]")!.getAttribute("title")).toBe("7 memories to decide in Memory");
+    const live = within(observe).getByRole("link", { name: /Live/ }).querySelector("[data-badge]")!;
+    expect(live).toHaveTextContent(/^•$/);
+    expect(live).not.toHaveTextContent(/\d/);
+    expect(live.className).not.toContain("text-st-done");
+  });
+});
+
+describe("GRPH-2352 the Triage badge is the Triage page's waiting number", { timeout: 20_000 }, () => {
+  it("counts blockers and collisions waiting when no request is untriaged", async () => {
+    // The walk: the badge read 0 ("0 untriaged requests") above a Triage page saying 112
+    // waiting — 104 blockers, 3 collisions, no new requests. Revert the badge to `triage_new`
+    // and this reads 0.
+    counts.mockResolvedValue({ ...COUNTS, triage_new: 0, requests_untriaged: 0, triage_waiting: 112 });
+    wrap(<LeftNav hosted />, "/p/CORE/tracker");
+    const triage = await shownBadge("Triage");
+    expect(triage).toHaveTextContent(/^112$/);
+    expect(triage.getAttribute("title")).toBe("112 items waiting in Triage");
+    expect(triage.getAttribute("aria-label")).toBe("112 items waiting in Triage");
+    expect(counts.mock.calls.some(([, include]) => (include ?? []).includes("triage_waiting"))).toBe(true);
+  });
+
+  it("says item, not items, for one", async () => {
+    counts.mockResolvedValue({ ...COUNTS, triage_new: 0, triage_waiting: 1 });
+    wrap(<LeftNav hosted />, "/p/CORE/tracker");
+    expect((await shownBadge("Triage")).getAttribute("title")).toBe("1 item waiting in Triage");
+  });
+
+  it("draws no Triage number when a triage source failed (null), never a 0", async () => {
+    counts.mockResolvedValue({ ...COUNTS, triage_new: 0, triage_waiting: null });
+    wrap(<LeftNav hosted />, "/p/CORE/tracker");
+    await shownBadge("Tracker");
+    expect(row("Triage").querySelector("[data-badge]")).toBeNull();
   });
 });

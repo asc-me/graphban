@@ -1,5 +1,5 @@
 import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight } from "@/lib/types";
-import type { Machine, InstancePosture, Credential, CredentialIn, DeciderRoleView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ShellCounts } from "@/lib/types";
+import type { Machine, HarnessOffer, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
  * localStorage so a reload can silently re-auth. On a 401 the client attempts one
@@ -15,6 +15,8 @@ import type {
   TriageRow,
   AlertsFeed,
   PushStatus,
+  WatcherOptIn,
+  WatcherRow,
   TriageFeed,
   DrainNote,
   AdminInvite,
@@ -111,6 +113,7 @@ import type {
   ProjectSummary,
   RequestComment,
   RequestItem,
+  RoadmapLanes,
   RoadmapPhase,
   ApplyRecommendationResult,
   CandidateJudge,
@@ -139,6 +142,18 @@ import type {
   ProfilePatch,
   HandleCheck,
 } from "./types";
+
+/** `services/registration.py:status` — what Settings → This box → Registration shows. */
+export type RegistrationStatus = {
+  pending: number;
+  sent: number;
+  failed_count: number;
+  /** The newest error on a row still pending; "" when nothing pending has failed an attempt. */
+  last_error: string;
+  last_error_attempts: number;
+  next_attempt_at: string | null;
+  failed: { id: number; event: string; date: string; reason: string }[];
+};
 
 const REFRESH_KEY = "al_refresh";
 
@@ -347,13 +362,25 @@ export const api = {
     email: string,
     handle: string,
     password: string,
+    acceptLicense: boolean,
     inviteToken?: string,
+    productUpdates = false,
   ): Promise<User> {
     const data = await request<{ access_token: string; refresh_token: string }>(
       "/auth/register",
       {
         method: "POST",
-        body: JSON.stringify({ name, email, handle, password, invite_token: inviteToken ?? null }),
+        body: JSON.stringify({
+          name,
+          email,
+          handle,
+          password,
+          invite_token: inviteToken ?? null,
+          // The server refuses a sign-up without it (422, GRPH-2107); the box is not the gate.
+          accept_license: acceptLicense,
+          // Ascme Labs product-update emails (GRPH-2109): an unchecked box unless ticked.
+          product_updates: productUpdates,
+        }),
       },
       false,
     );
@@ -471,6 +498,15 @@ export const api = {
     const q = new URLSearchParams({ project_id: projectId, limit: String(limit) });
     return request<LiveFeed>(`/live/feed?${q.toString()}`);
   },
+  runs: (projectId: string, f: RunsFilter = {}) => {
+    const q = new URLSearchParams({ project_id: projectId });
+    if (f.outcome) q.set("outcome", f.outcome);
+    if (f.scope) q.set("scope", f.scope);
+    if (f.machine) q.set("machine", f.machine);
+    return request<RunsReport>(`/runs?${q.toString()}`);
+  },
+  runDetail: (projectId: string, runId: string) =>
+    request<RunDetail>(`/runs/${encodeURIComponent(runId)}?project_id=${encodeURIComponent(projectId)}`),
   live: (projectId: string, user?: string | null) => {
     const q = new URLSearchParams({ project_id: projectId });
     if (user) q.set("user", user);
@@ -508,6 +544,8 @@ export const api = {
     request<{ keys_revoked: number; leases_released: number; reservations_released: number }>(
       "/fleet/end-wave", { method: "POST", body: JSON.stringify({ project_id: projectId, wave }) }),
   me: () => request<User>("/auth/me"),
+  /** Agree to the license version that ships now (GRPH-2107). Returns the updated user. */
+  acceptLicense: () => request<User>("/auth/me/license", { method: "POST" }),
   /** Every pending PRD-link request and open pair thread in the org (GRPH-P104 S5). */
   linkOversight: (orgId: string) =>
     request<LinkOversight>(`/orgs/${encodeURIComponent(orgId)}/link-oversight`),
@@ -524,6 +562,15 @@ export const api = {
   declineLinkSuggestion: (id: string, message: number, reason: string) =>
     request<unknown>(`/prd-links/${encodeURIComponent(id)}/messages/${message}/decline`,
       { method: "POST", body: JSON.stringify({ reason }) }),
+  /** GRPH-2307: the project's watchers by wave tag, each with its latest notice and pause. */
+  watchers: (projectId: string) =>
+    request<{ project_id: string; watchers: WatcherRow[] }>(`/fleet/watchers?project_id=${encodeURIComponent(projectId)}`),
+  /** A person pauses or resumes a watcher from the box UI (P115 D3). */
+  setWatcherPause: (projectId: string, watcher: string, paused: boolean) =>
+    request<{ project_id: string; watcher: string; paused: boolean }>("/fleet/watchers/pause", {
+      method: "PUT",
+      body: JSON.stringify({ project_id: projectId, watcher, paused }),
+    }),
   /** The signed-in user's open alerts and unread count (GRPH-1527). */
   myAlerts: () => request<AlertsFeed>("/me/alerts"),
   pushStatus: () => request<PushStatusWithOrigins>("/me/push"),
@@ -595,6 +642,8 @@ export const api = {
   // The quick-start checklist (GRPH-1360). Every step mark the dialog draws comes from here.
   projectSetup: (projectId: string) =>
     request<ProjectSetup>(`/projects/${encodeURIComponent(projectId)}/setup`),
+  waitingOnYou: (projectId: string) =>
+    request<WaitingOnYou>(`/projects/${encodeURIComponent(projectId)}/waiting-on-you`),
   // Admin-only; a 403 means "not yours to see", so callers treat an error as hidden.
   instancePosture: () => request<InstancePosture>("/setup/instance"),
   // The only human decisions setup stores: workspace confirm, stay offline, step ⓪'s answer.
@@ -604,6 +653,14 @@ export const api = {
       body: JSON.stringify(body),
     }),
   machines: () => request<Machine[]>("/machines"),
+  /** GRPH-P106 Detection: what AI settings may offer — per harness, its best same-host state. */
+  machineHarnesses: () => request<HarnessOffer[]>("/machines/harnesses"),
+  /** GRPH-2084: point a project's chat at a harness through the bridge token the server holds.
+   *  422 when the harness is not available or no token is held. */
+  useHarness: (projectId: string, name: string) =>
+    request<{ project_id: string; credential_id: string; state: string }>(
+      `/machines/harnesses/${encodeURIComponent(name)}/use?project_id=${encodeURIComponent(projectId)}`,
+      { method: "POST" }),
   removeMachine: (id: string) =>
     request<void>(`/machines/${encodeURIComponent(id)}`, { method: "DELETE" }),
   tagCheck: (tag: string) =>
@@ -704,6 +761,9 @@ export const api = {
       clearTimeout(timer);
     }
   },
+  /** Registration delivery for Settings → This box (GRPH-2110). Self-host only; hosted
+   *  operators read the same summary at `/admin/registration`. */
+  registrationStatus: () => request<RegistrationStatus>("/settings/registration"),
   // Log export is the deployment's, so none of these takes a project id (PRD-47 S15). One
   // collector, one exporter, one queue for the box — see `LogExportConfig` in types.ts.
   logExport: () => request<LogExportView>("/settings/log-export"),
@@ -828,7 +888,13 @@ export const api = {
   item: (id: string) => request<ItemDetail>(`/items/${encodeURIComponent(id)}`),
   // The shell's badge numbers. It used to fetch four whole collections to call `.length` on
   // them — 2.1 MB on every route to draw three badges and a stat (GRPH-431).
-  counts: (projectId: string) => request<ShellCounts>(`/projects/${projectId}/counts`),
+  // `include` names measures the server computes only on request (GRPH-2143:
+  // `triage_waiting`), so only a view that shows one asks — Home and the sidebar's Triage
+  // badge, which the server answers from a held count between changes (GRPH-2352).
+  counts: (projectId: string, include: readonly CountsInclude[] = []) =>
+    request<ShellCounts>(
+      `/projects/${projectId}/counts${include.length ? `?include=${include.join(",")}` : ""}`,
+    ),
   line: (projectId: string) => request<MaintenanceLine | null>(`/projects/${encodeURIComponent(projectId)}/line`),
   unscopedFixes: (projectId: string) =>
     request<UnscopedFixes>(`/projects/${encodeURIComponent(projectId)}/line/unscoped_fixes`),
@@ -924,6 +990,20 @@ export const api = {
     if (opts.versions) q.set("versions", opts.versions);
     return request<HarnessReport>(`/harness?${q.toString()}`);
   },
+  /** GRPH-P117: what tier routing saved over the window, per scorer head, against the holdout. */
+  harnessSavings: (projectId: string, opts: { windowDays?: number } = {}) => {
+    const q = new URLSearchParams({ project_id: projectId });
+    if (opts.windowDays) q.set("window_days", String(opts.windowDays));
+    return request<import("@/lib/types").HarnessSavings>(`/harness/savings?${q.toString()}`);
+  },
+  /** GRPH-P108: the open bench request, else the latest, else null. */
+  benchRequest: (projectId: string) =>
+    request<{ request: import("@/lib/types").BenchRequest | null }>(
+      `/bench/requests?project_id=${encodeURIComponent(projectId)}`),
+  /** GRPH-P108: ask for a benchmark; returns the open request if one exists. */
+  createBenchRequest: (projectId: string, mode: "quick" | "full" = "quick") =>
+    request<import("@/lib/types").BenchRequest>(
+      `/bench/requests?project_id=${encodeURIComponent(projectId)}&mode=${mode}`, { method: "POST" }),
   harnessGuidance: (projectId: string, opts: { windowDays?: number } = {}) => {
     const q = new URLSearchParams({ project_id: projectId });
     if (opts.windowDays) q.set("window_days", String(opts.windowDays));
@@ -1126,6 +1206,12 @@ export const api = {
   prds: (projectId?: string) =>
     request<PrdSummary[]>(`/prds${projectId ? `?project_id=${projectId}` : ""}`),
   prd: (id: string) => request<Prd>(`/prds/${id}`),
+  /** GRPH-2307: the PRD's watcher opt-in, and whether this person may switch it. */
+  prdWatcherOptIn: (id: string) =>
+    request<WatcherOptIn>(`/prds/${encodeURIComponent(id)}/watcher-opt-in`),
+  /** A person's opt-in (P115 D2). Opting out clears merge on the server; `merge` left out is unchanged. */
+  setPrdWatcherOptIn: (id: string, body: { opt_in: boolean; merge?: boolean }) =>
+    request<Prd>(`/prds/${encodeURIComponent(id)}/watcher-opt-in`, { method: "PUT", body: JSON.stringify(body) }),
   prdCoverage: (id: string) => request<PrdCoverage>(`/prds/${id}/coverage`),
   // GRPH-80: mechanical completeness + coverage gaps. Does not call the chat model.
   prdEvaluate: (id: string) => request<PrdEval>(`/prds/${id}/evaluate`),
@@ -1325,6 +1411,9 @@ export const api = {
     request<DashboardData>(`/dashboard${projectId ? `?project_id=${projectId}` : ""}`),
   roadmap: (projectId?: string) =>
     request<RoadmapPhase[]>(`/roadmap${projectId ? `?project_id=${projectId}` : ""}`),
+  /** The PRD lane board (GRPH-2345): every PRD in Now, Next, Later or Shipped. */
+  roadmapLanes: (projectId?: string) =>
+    request<RoadmapLanes>(`/roadmap?view=lanes${projectId ? `&project_id=${projectId}` : ""}`),
   links: (projectId?: string) =>
     request<GraphLink[]>(`/links${projectId ? `?project_id=${projectId}` : ""}`),
   mcpTools: () => request<{ live: number; tools: McpToolInfo[] }>("/mcp/tools"),
@@ -1390,6 +1479,12 @@ export const api = {
   ruleGuidance: (projectId: string, status = "adopted") =>
     request<import("@/lib/types").RuleGuidance[]>(
       `/projects/${encodeURIComponent(projectId)}/rules/guidance?status=${encodeURIComponent(status)}`,
+    ),
+  /** A person adopts or dismisses open guidance (GRPH-2137). The server takes no body. */
+  decideRuleGuidance: (projectId: string, guidanceId: number, decision: "adopt" | "dismiss") =>
+    request<import("@/lib/types").RuleGuidance>(
+      `/projects/${encodeURIComponent(projectId)}/rules/guidance/${guidanceId}/${decision}`,
+      { method: "POST" },
     ),
   customRules: (projectId: string) =>
     request<import("@/lib/types").CustomRule[]>(`/projects/${encodeURIComponent(projectId)}/rules/custom`),
@@ -1489,9 +1584,24 @@ export const api = {
   // the view that replaced the per-project provider table.
   credentials: (projectId: string) =>
     request<{ credentials: Credential[] }>(`/platform/credentials${projectQuery(projectId)}`),
+  /** The caller's own scope default (GRPH-2119) — no project needed, and no scope can be named. */
+  scopeDefaultCredential: () =>
+    request<{ default: ScopeDefaultCredential | null }>("/platform/credentials/scope-default"),
   deciderRoles: (projectId: string) =>
-    request<{ project_id: string; roles: DeciderRoleView[] }>(
+    request<{ project_id: string; roles: DeciderRoleView[]; scorers?: Record<string, TierScorerView[]>;
+              tier_cheap_models?: string[] }>(
       `/platform/credentials/decider-roles${projectQuery(projectId)}`),
+  /** Point delegation.tier at a stored scorer whose gate passed; its numbers come from `s0`
+   *  server-side (GRPH-2306). */
+  pointTierScorer: (projectId: string, name: string) =>
+    request<{ project_id: string; decider_roles: Record<string, unknown> }>(
+      `/platform/credentials/decider-roles/tier-scorer${projectQuery(projectId)}`, {
+        method: "PUT", body: JSON.stringify({ name }),
+      }),
+  /** Turn the project's delegation.tier pointer off (GRPH-2306). */
+  clearTierScorer: (projectId: string) =>
+    request<{ project_id: string; decider_roles: Record<string, unknown> }>(
+      `/platform/credentials/decider-roles/tier-scorer${projectQuery(projectId)}`, { method: "DELETE" }),
   createCredential: (projectId: string, body: CredentialIn) =>
     request<{ id: string; state: string }>(`/platform/credentials${projectQuery(projectId)}`, {
       method: "POST", body: JSON.stringify(body),
@@ -1551,6 +1661,12 @@ export const api = {
   // owns it while the box is linked; this save is the unlinked local path and branch.
   saveDestination: (body: { path: string; branch: string }) =>
     request<PublishDestination>("/sync/destination", { method: "PUT", body: JSON.stringify(body) }),
+  // Turn git publishing on or off for this deployment (GRPH-1762). Box admin only; on runs one push.
+  setPublishing: (enabled: boolean) =>
+    request<PublishingAnswer>("/platform/sync-storage/publishing", {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
+    }),
 
   // Local↔cloud sync link (AL-141). Status/link/unlink are instance-wide; push/purge/
   // export/import are per-project (the credential is resolved server-side).
@@ -1950,8 +2066,12 @@ export interface PublishDestination {
   url: string;
   path: string;
   branch: string;
-  /** Null: there is no previous path. A path here is shown and is not the next publish target. */
-  previous: { path: string } | null;
+  /** Null: nothing was replaced. A value here is shown muted and is not the next publish target.
+   * `url` is set when the replaced destination was the org's (an unlink or a changed URL). */
+  previous: { path: string; url?: string; branch?: string } | null;
+  /** The first empty field by its name (`url`, `path`, `branch`), null when both are set.
+   * Absent on an older box: not reported. */
+  missing?: "url" | "path" | "branch" | null;
   editable: boolean;
   publishing: boolean;
   /** `state` null: this box has not pulled. That is not `unknown`. */
@@ -1971,7 +2091,36 @@ export interface SyncStorageStatus {
   run?: SyncReport | null;
   /** Omitted when this response did not carry a destination. That is "not reported", not unconfigured. */
   destination?: PublishDestination;
+  /** The publication panel's facts (GRPH-1765). Omitted: not reported, which is not off. */
+  publication?: PublicationFact;
 }
+
+/** The last publish result word (GRPH-P90). `not_run` until a push has finished. */
+export type PublishResult =
+  | "not_run"
+  | "nothing_earned"
+  | "already_published"
+  | "published"
+  | "remote_changed"
+  | "version_differs"
+  | "no_credential"
+  | "rejected"
+  | "rules_unknown"
+  | "render_failed"
+  | "unknown";
+
+/** The four publish facts. The credential path is present only for a box admin on the box. */
+export interface PublicationFact {
+  destination: PublishDestination;
+  publishing: { on: boolean; changed_by: "box_admin"; can_change: boolean; linked: boolean };
+  credential: { set: boolean; mode: "file" | "git" | null; path?: string };
+  last: { result: PublishResult; reason: string; at: string | null };
+  /** Null: this box has never published. A failure does not clear it. */
+  last_published: { commit: string; remote: string; branch: string; at: string | null } | null;
+}
+
+/** The answer to turning publishing on or off: the destination plus the push it ran, if any. */
+export type PublishingAnswer = PublishDestination & { push: { result: string; reason?: string } | null };
 
 /** One hash conflict from a sync report: facts only, neither body. */
 export interface ConflictDetail {

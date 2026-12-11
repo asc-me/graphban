@@ -479,3 +479,133 @@ def test_a_family_rollup_is_labelled_and_a_thin_leaf_is_grey_beside_it(
     assert leaf["kind"] == "leaf" and leaf["key"]["capability"] == "B5"
     assert leaf["label"] != "family rollup"
     assert leaf["below_floor"] is True and leaf["finished"] == 4
+
+
+# ---- GRPH-2088: one vendor is one group on the grid -----------------------------------------
+
+def _group(report, vendor):
+    hits = [g for g in report["vendor_groups"] if g["vendor"] == vendor]
+    assert len(hits) == 1, (vendor, [g["vendor"] for g in report["vendor_groups"]])
+    return hits[0]
+
+
+def test_grok_and_xai_spellings_render_as_one_xai_group_with_one_model_row(
+        client, key, db, proj, auth):
+    """Sabotage: drop the `canonical_vendor` fold in `display_vendor` and `grok` is its own
+    group beside `xai`. The stored rollup keeps both raw spellings."""
+    planner = _agent(client, key, "planner")
+    grok = _attempt(client, key, db, planner, "g1", vendor="xai", model="grok-4.7")
+    grok.vendor = "grok"
+    db.commit()
+    _attempt(client, key, db, planner, "x1", vendor="xai", model="grok-4.7")
+    qwen = _attempt(client, key, db, planner, "q1", vendor="alibaba", model="qwen-code")
+    qwen.vendor = "qwen"
+    db.commit()
+    _attempt(client, key, db, planner, "a1", vendor="alibaba", model="qwen-code")
+
+    report = _report(client, auth, proj)
+    vendors = [g["vendor"] for g in report["vendor_groups"]]
+    assert "grok" not in vendors and "qwen" not in vendors
+    xai = _group(report, "xai")
+    assert [r["model"] for r in xai["rows"]] == ["grok-4.7"]
+    assert xai["rows"][0]["runs"] == 2
+    assert xai["rows"][0]["members"] == [{"vendor": "grok", "model": "grok-4.7"},
+                                         {"vendor": "xai", "model": "grok-4.7"}]
+    alibaba = _group(report, "alibaba")
+    assert [r["model"] for r in alibaba["rows"]] == ["qwen-code"]
+    assert alibaba["rows"][0]["runs"] == 2
+    # Every cell carries the group it is shown under; its stored key is the raw spelling.
+    grok_cells = [c for c in report["cells"] if c["key"]["vendor"] == "grok"]
+    assert grok_cells and all(c["group"] == {"vendor": "xai", "model": "grok-4.7"}
+                              for c in grok_cells)
+    assert sorted({r.vendor for r in db.scalars(select(HarnessRollup)).all()}) == [
+        "alibaba", "grok", "qwen", "xai"]
+
+
+def test_a_vendor_without_a_model_is_a_row_inside_that_vendor_group(
+        client, key, db, proj, auth):
+    """A model-less attempt is `model not reported` under its vendor, never a peer vendor row.
+    An empty vendor stays apart from every company."""
+    planner = _agent(client, key, "planner")
+    _attempt(client, key, db, planner, "m1", vendor="xai", model="grok-4.7")
+    bare = _attempt(client, key, db, planner, "m2", vendor="xai", model="grok-4.7")
+    bare.model = ""
+    db.commit()
+    nothing = _attempt(client, key, db, planner, "m3", vendor="xai", model="grok-4.7")
+    nothing.vendor, nothing.model = "", ""
+    db.commit()
+
+    report = _report(client, auth, proj)
+    xai = _group(report, "xai")
+    assert [(r["model"], r["label"], r["model_reported"]) for r in xai["rows"]] == [
+        ("grok-4.7", "grok-4.7", True), ("", "model not reported", False)]
+    assert xai["runs"] == 2
+    assert [g["vendor"] for g in report["vendor_groups"]] == ["xai", ""]
+
+
+def test_display_vendor_keeps_unknowns_apart():
+    assert hsvc.display_vendor("grok") == "xai"
+    assert hsvc.display_vendor("qwen-code") == "alibaba"
+    assert hsvc.display_vendor("qwen") == "alibaba"
+    assert hsvc.display_vendor("claude") == "anthropic"
+    assert hsvc.display_vendor("undeclared") == "undeclared"
+    assert hsvc.display_vendor("") == ""
+
+
+# ---- GRPH-2095: Verdict quality folds the vendor spellings the grid folds ---------------------
+
+def test_review_cells_fold_the_vendor_spellings_and_name_a_model_less_reviewer(
+        client, auth, proj, db):
+    """Sabotage: bucket `review_cells` on the raw `reviewer_vendor` and `grok` and `xai`
+    come back as two rows for one reviewer, and this fails."""
+    from app.models import HarnessReviewCheck
+
+    reviewers = [("grok", "grok-4.7"), ("xai", "grok-4.7"), ("xai", ""), ("xai", None),
+                 ("undeclared", "grok-4.7"), ("", "grok-4.7"), (None, "")]
+    for i, (vendor, model) in enumerate(reviewers):
+        db.add(HarnessReviewCheck(
+            id=f"hrc_fold_{i}", project_id=proj, delegation_id=f"d_fold_{i}",
+            reviewer_agent_id="r", reviewer_vendor=vendor, reviewer_model=model,
+            verdict="signed_off", kind="confirmed", capabilities=["A1"], size_band="S"))
+    db.commit()
+
+    rows = {(c["group"]["vendor"], c["group"]["model"]): c
+            for c in _report(client, auth, proj)["review_cells"]}
+    assert sorted(rows) == [("", ""), ("", "grok-4.7"), ("undeclared", "grok-4.7"),
+                            ("xai", ""), ("xai", "grok-4.7")]
+
+    pair = rows[("xai", "grok-4.7")]
+    assert pair["checked"] == 2
+    assert pair["key"]["vendor"] == "xai"
+    assert pair["members"] == [{"vendor": "grok", "model": "grok-4.7"},
+                               {"vendor": "xai", "model": "grok-4.7"}]
+    assert pair["model_reported"] is True
+
+    bare = rows[("xai", "")]
+    assert bare["checked"] == 2 and bare["model_reported"] is False
+    # `undeclared` and an empty vendor stay apart from every vendor.
+    assert rows[("undeclared", "grok-4.7")]["checked"] == 1
+    assert rows[("", "grok-4.7")]["checked"] == 1
+    assert not any(c["key"]["vendor"] == "grok"
+                   for c in _report(client, auth, proj)["review_cells"])
+
+
+def test_the_report_names_a_google_row_removed_by_the_agy_listing(client, key, db, proj, auth):
+    """GRPH-2282. Through `harness.report`: a child declared `google` ran a model that the
+    newest `agy` listing no longer offers, so the page's read names it removed; an unknown
+    listing for another harness hides nothing.
+    """
+    planner = _agent(client, key, "planner")
+    _attempt(client, key, db, planner, "agy-old", vendor="google", model="gemini-3.8-flash-high")
+    _attempt(client, key, db, planner, "cl", vendor="anthropic", model="opus")
+    r = client.post("/api/fleet/model-inventory", headers={"X-API-Key": key}, json={
+        "project_id": proj, "machine": "m1", "harness": "agy", "binary_version": "1.0",
+        "asked_at": "2026-12-07T10:00:00Z", "models": ["gemini-4-hydrogen-high"]})
+    assert r.status_code == 200, r.text
+    r = client.post("/api/fleet/model-inventory", headers={"X-API-Key": key}, json={
+        "project_id": proj, "machine": "m1", "harness": "claude", "binary_version": "1.0",
+        "asked_at": "2026-12-07T10:00:00Z"})
+    assert r.status_code == 200, r.text
+    removed = _report(client, auth, proj)["removed_models"]
+    assert [(m["vendor"], m["model"]) for m in removed] == [("google", "gemini-3.8-flash-high")]
+    assert removed[0]["listed_at"].startswith("2026-12-07T10:00:00")

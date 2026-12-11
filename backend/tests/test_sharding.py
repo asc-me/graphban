@@ -64,3 +64,23 @@ def test_every_test_file_has_a_weight():
     with no weight means the weights are due a refresh from a timed run."""
     missing = [f for f in _FILES if f not in sharding.load_weights()]
     assert len(missing) <= 25, f"{len(missing)} files have no shard weight; refresh shard_weights.json"
+
+
+def test_sqlite_overlays_its_own_outliers(monkeypatch):
+    """GRPH-1968: one file is ~60x heavier on SQLite than its Postgres weight, which left SQLite
+    shard 1/3 twice as long as the others. The overlay applies on SQLite only, so the Postgres
+    split is untouched. Sabotage: drop the `update` in `load_weights` and the SQLite figure is
+    the Postgres one again."""
+    import json as _json
+
+    sqlite_only = _json.loads((Path(sharding.__file__).with_name("shard_weights_sqlite.json"))
+                              .read_text())
+    assert sqlite_only, "the overlay is empty — nothing here is engine-specific any more"
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:p@h/db")
+    pg = sharding.load_weights()
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./.pytest.db")
+    lite = sharding.load_weights()
+    for f, w in sqlite_only.items():
+        assert lite[f] == w and pg.get(f) != w
+    assert {k: v for k, v in lite.items() if k not in sqlite_only} == \
+        {k: v for k, v in pg.items() if k not in sqlite_only}

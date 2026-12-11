@@ -63,7 +63,25 @@ def test_alembic_head_is_the_proposal_migration():
     cfg.set_main_option("script_location", str(backend / "alembic"))
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0241"]
+    assert script.get_heads() == ["0264"]
+    assert script.get_revision("0264").down_revision == "0263"  # GRPH-2394, drains
+    assert script.get_revision("0263").down_revision == "0262"  # GRPH-2377, decompose_jobs
+    assert script.get_revision("0262").down_revision == "0261"  # GRPH-2368, custom rule risk mark
+    assert script.get_revision("0261").down_revision == "0260"  # GRPH-2369, bounce kind
+    assert script.get_revision("0260").down_revision == "0259"  # GRPH-2342, project established_at
+    assert script.get_revision("0259").down_revision == "0258"  # GRPH-2304, savings contribution
+    assert script.get_revision("0257").down_revision == "0256"  # GRPH-2291, PRD watcher merge choice
+    assert script.get_revision("0256").down_revision == "0255"  # GRPH-2287, PRD watcher opt-in
+    assert script.get_revision("0255").down_revision == "0254"  # GRPH-2279, harness model inventory
+    assert script.get_revision("0254").down_revision == "0253"  # GRPH-1764, publish rule pull
+    assert script.get_revision("0253").down_revision == "0252"  # GRPH-1765, publish last result
+    assert script.get_revision("0252").down_revision == "0251"  # GRPH-2256, suite task quick
+    assert script.get_revision("0250").down_revision == "0249"  # GRPH-2214, runs
+    assert script.get_revision("0249").down_revision == "0248"  # GRPH-2184, grill round
+    assert script.get_revision("0248").down_revision == "0247"  # GRPH-2171, app topology coverage
+    assert script.get_revision("0246").down_revision == "0245"  # GRPH-2107, license acceptance
+    assert script.get_revision("0245").down_revision == "0244"  # GRPH-2089, bench requests
+    assert script.get_revision("0243").down_revision == "0242"  # GRPH-2084, machine bridge token
     assert script.get_revision("0241").down_revision == "0240"  # GRPH-2016, tier basis
     assert script.get_revision("0240").down_revision == "0239"  # GRPH-2022, decider answers
     assert script.get_revision("0237").down_revision == "0236"  # GRPH-1990, PRD link suggestions

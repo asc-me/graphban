@@ -2,6 +2,7 @@ import { Link } from "react-router-dom";
 
 import { cn } from "@/lib/cn";
 import type { LiveBoard } from "@/lib/types";
+import { formatCount } from "@/lib/format";
 
 function Chip({
   to, active, label, count,
@@ -18,7 +19,7 @@ function Chip({
       )}
     >
       {label}
-      <span className="font-mono text-[10px] text-faint">{count}</span>
+      <span className="font-mono text-[10px] text-faint">{formatCount(count)}</span>
     </Link>
   );
 }

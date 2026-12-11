@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronsLeft, ChevronsRight, X } from "lucide-react";
 
 import { cn } from "@/lib/cn";
-import type { HarnessBaseline, HarnessCell, HarnessCost, HarnessReport, HarnessRoutingRow, HarnessSampling } from "@/lib/types";
+import type { HarnessBaseline, HarnessBaselineIncomplete, HarnessCell, HarnessCost, HarnessReport, HarnessRoutingRow, HarnessSampling, HarnessUnavailable } from "@/lib/types";
 import { TIER, accentMap, modelFamily, modelVendor, pairKey, pct, tierOf } from "@/features/harness/look";
 
 const EFFORTS = ["All", "S", "M", "L"] as const;
@@ -38,11 +38,26 @@ interface Column {
 }
 
 const SEP = "\u0000";
-const rowKeyOf = (c: HarnessCell) => `${c.key.vendor}${SEP}${c.key.model}`;
+/** The label of a row whose vendor reported no model (GRPH-2088). */
+export const MODEL_NOT_REPORTED = "model not reported";
+/**
+ * The vendor group and model a cell is shown under. The server folds the vendor spellings
+ * (`grok` is `xai`, `qwen` is `alibaba`) onto `group`; the stored `key` keeps the raw spelling.
+ * A payload that predates the field is shown as its key.
+ */
+export const groupOf = (c: HarnessCell) => c.group ?? { vendor: c.key.vendor, model: c.key.model };
+const rowKeyOf = (c: HarnessCell) => {
+  const g = groupOf(c);
+  return `${g.vendor}${SEP}${g.model}`;
+};
 const isUnattributed = (r: { vendor: string; model: string }) => !r.vendor && !r.model;
-/** "vendor:model", the vendor alone when there is no model, "Unattributed" when neither. */
+/** "vendor:model", "vendor · model not reported" with no model, "Unattributed" when neither. */
 export const rowName = (r: { vendor: string; model: string }) =>
-  isUnattributed(r) ? "Unattributed" : r.model ? (r.vendor ? `${r.vendor}:${r.model}` : r.model) : r.vendor;
+  isUnattributed(r)
+    ? "Unattributed"
+    : r.model
+      ? (r.vendor ? `${r.vendor}:${r.model}` : r.model)
+      : `${r.vendor} · ${MODEL_NOT_REPORTED}`;
 const UNATTRIBUTED_HINT = "Finished attempts whose agent declared no vendor or model.";
 
 /** Column widths from the design: a family summary is wider than one function. */
@@ -78,7 +93,9 @@ function aggregate(cells: HarnessCell[], floor: number, leafTicks: Agg["leafTick
  * one: take the newest version present in the set (by the server's `versions_seen` order) and
  * that version's own baseline. An older version's baseline is never shown in its place.
  */
-export function baselineOf(cells: HarnessCell[]): { version: string; baseline: HarnessBaseline | null } | null {
+export function baselineOf(
+  cells: HarnessCell[],
+): { version: string; baseline: HarnessBaseline | null; incomplete: HarnessBaselineIncomplete | null } | null {
   if (cells.length === 0) return null;
   const present = new Set(cells.map((c) => c.key.binary_version));
   const order = cells.find((c) => c.versions_seen?.length)?.versions_seen ?? [];
@@ -86,14 +103,34 @@ export function baselineOf(cells: HarnessCell[]): { version: string; baseline: H
   const current = cells.find((c) => c.is_current_version)?.key.binary_version;
   const version = current ?? ranked[ranked.length - 1] ?? cells[0].key.binary_version;
   const baseline = cells.find((c) => c.key.binary_version === version && c.baseline)?.baseline ?? null;
-  return { version, baseline };
+  const incomplete = baseline
+    ? null
+    : (cells.find((c) => c.key.binary_version === version && c.baseline_incomplete)?.baseline_incomplete ?? null);
+  return { version, baseline, incomplete };
 }
 
-export const baselineText = (b: HarnessBaseline | null, version?: string): string => {
+/** `<suite_id> v<version>` (GRPH-2258): the box stores `suite_version` as `<suite id>@<version>`;
+ * that prefix is dropped and one `v` added, never `vv`. Mirrors fleet's `compare.suite_label`. */
+export const suiteLabel = (suiteId: string, suiteVersion: string): string =>
+  `${suiteId} v${String(suiteVersion)
+    .split("+")
+    .map((part) => {
+      const ver = part.includes("@") ? part.slice(part.indexOf("@") + 1) : part;
+      return /^[vV]\d/.test(ver) ? ver.slice(1) : ver;
+    })
+    .join("+")}`;
+
+export const baselineText = (
+  b: HarnessBaseline | null,
+  version?: string,
+  incomplete?: HarnessBaselineIncomplete | null,
+): string => {
   const at = version ? ` @ ${version}` : "";
-  return b
-    ? `${b.rate === null ? "—" : pct(b.rate)} n ${b.n}${b.excluded ? ` · ${b.excluded} excluded` : ""} · ${b.suite_id} v${b.suite_version}${at}`
-    : `no baseline${at}`;
+  if (b) {
+    return `${b.rate === null ? "—" : pct(b.rate)} n ${b.n}${b.excluded ? ` · ${b.excluded} excluded` : ""} · ${suiteLabel(b.suite_id, b.suite_version)}${at}`;
+  }
+  // A partial or quick result is labelled beside the empty cell, never in place of a baseline.
+  return incomplete ? `no full baseline yet · ${incomplete.label}${at}` : `no baseline${at}`;
 };
 
 function BaselineLine({ cells, family }: { cells: HarnessCell[]; family: boolean }) {
@@ -125,7 +162,7 @@ function BaselineLine({ cells, family }: { cells: HarnessCell[]; family: boolean
           : ""
       }`}
     >
-      {baselineText(baseline, picked?.version)}
+      {baselineText(baseline, picked?.version, picked?.incomplete)}
     </span>
   );
 }
@@ -154,6 +191,7 @@ export function PerformanceGrid({
   const [openFilter, setOpenFilter] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [hideUnder, setHideUnder] = useState(false);
+  const [showRemoved, setShowRemoved] = useState(false);
   const [selected, setSelected] = useState<{ row: string; col: string } | null>(null);
 
   const catalog = data.capability_set;
@@ -165,10 +203,11 @@ export function PerformanceGrid({
     for (const c of data.cells) {
       const rk = rowKeyOf(c);
       if (!rowMap.has(rk)) {
+        const g = groupOf(c);
         rowMap.set(rk, {
-          key: rk, vendor: c.key.vendor, model: c.key.model, runs: 0,
-          maker: isUnattributed(c.key) ? "Unattributed" : modelVendor(c.key.vendor, c.key.model),
-          family: isUnattributed(c.key) ? "Unattributed" : modelFamily(c.key.vendor, c.key.model),
+          key: rk, vendor: g.vendor, model: g.model, runs: 0,
+          maker: isUnattributed(g) ? "Unattributed" : modelVendor(g.vendor, g.model),
+          family: isUnattributed(g) ? "Unattributed" : modelFamily(g.vendor, g.model),
         });
       }
     }
@@ -243,15 +282,30 @@ export function PerformanceGrid({
     for (const c of loose) columns.push({ id: c, kind: "leaf", family: "" });
     if ([...grid.keys()].some((k) => k.endsWith(`${SEP}other`))) columns.push({ id: "other", kind: "leaf", family: "" });
 
-    const allRows = [...rowMap.values()].sort((a, b) => Number(isUnattributed(a)) - Number(isUnattributed(b)));
+    // Unattributed last; otherwise one vendor's rows sit together under its group header, in
+    // the order the payload served them, with its model-not-reported row after its models.
+    const vendorOrder = [...new Set([...rowMap.values()].map((r) => r.vendor))];
+    const allRows = [...rowMap.values()].sort(
+      (a, b) =>
+        Number(isUnattributed(a)) - Number(isUnattributed(b)) ||
+        vendorOrder.indexOf(a.vendor) - vendorOrder.indexOf(b.vendor) ||
+        Number(!a.model) - Number(!b.model),
+    );
     return { rows: allRows, columns, grid };
   }, [data.cells, catalog, data.floor, effort]);
 
   const accents = useMemo(() => accentMap(rows.map((r) => pairKey(r.vendor, r.model))), [rows]);
   const visibleCols = columns.filter((c) => c.kind === "family" || !c.family || expanded.has(c.family));
 
+  const removedAt = useMemo(
+    () => new Map((data.removed_models ?? []).map((m) => [`${m.vendor}${SEP}${m.model}`, m.listed_at])),
+    [data.removed_models],
+  );
+  const removedOf = (r: Row) => removedAt.get(`${r.vendor}${SEP}${r.model}`);
+  const removedCount = rows.filter((r) => removedOf(r)).length;
   const shownRows = rows.filter(
     (r) =>
+      (showRemoved || !removedOf(r)) &&
       (!makers.length || makers.includes(r.maker)) &&
       (!harnesses.length || harnesses.includes(r.vendor || "Unattributed")) &&
       (!families.length || families.includes(r.family)),
@@ -328,22 +382,6 @@ export function PerformanceGrid({
           </div>
         ))}
       </div>
-      {(data.unavailable ?? []).map((row) => (
-        <div
-          key={`${row.vendor}:${row.model}:${row.capability}:${row.reason}`}
-          data-testid="harness-unavailable"
-          className="rounded-[10px] border border-dashed border-line px-3 py-[9px] text-[12px] text-faint"
-        >
-          <span className="font-mono text-fg-2">{row.vendor}{row.model ? `:${row.model}` : ""}</span>
-          {" · "}
-          <span className="font-mono">{row.capability}</span>
-          {" · "}
-          <span data-testid="harness-unavailable-reason" className="font-mono">{row.label || row.reason}</span>
-          {" — "}greyed because it is {row.reason}, not because it is unmeasured. Control:{" "}
-          <span className="font-mono">{row.control}</span>
-          {row.drops ? ` · dropped ${row.drops} times` : ""}
-        </div>
-      ))}
 
       {openFilter && <div className="fixed inset-0 z-20" onClick={() => setOpenFilter(null)} aria-hidden />}
       <div className="flex flex-wrap items-center gap-2.5" data-testid="harness-grid-toolbar">
@@ -414,6 +452,17 @@ export function PerformanceGrid({
             </button>
           )}
         </div>
+        {removedCount > 0 && (
+          <button
+            type="button"
+            data-testid="harness-show-removed"
+            aria-pressed={showRemoved}
+            onClick={() => setShowRemoved((v) => !v)}
+            className="px-1.5 py-1 text-small text-faint hover:text-fg"
+          >
+            {showRemoved ? "Hide" : "Show"} {removedCount} removed {removedCount === 1 ? "model" : "models"}
+          </button>
+        )}
         <span className="h-[18px] w-px bg-line-2" aria-hidden />
         <span className="font-mono text-meta tracking-[0.6px] text-faint" id="harness-effort-label">EFFORT</span>
         <div role="group" aria-labelledby="harness-effort-label" className="flex rounded-[8px] border border-line-2 bg-surface-2 p-0.5">
@@ -501,11 +550,27 @@ export function PerformanceGrid({
             })}
           </div>
 
-          {visibleRows.map((row) => {
+          {visibleRows.map((row, i) => {
             const accent = accents.get(pairKey(row.vendor, row.model));
+            // A vendor group: one header, its models (and its model-not-reported row) beneath.
+            const grouped = !!row.vendor;
+            const opensGroup = grouped && (i === 0 || visibleRows[i - 1].vendor !== row.vendor);
+            const groupRuns = visibleRows.filter((r) => r.vendor === row.vendor).reduce((n, r) => n + r.runs, 0);
             return (
+              <Fragment key={row.key}>
+              {opensGroup && (
+                <div
+                  role="row"
+                  data-testid="harness-grid-group"
+                  data-vendor={row.vendor}
+                  className="flex items-baseline gap-2 border-b border-line-2/60 bg-surface-2/40 px-3.5 py-1.5"
+                >
+                  <span role="rowheader" className="font-mono text-[12px] font-medium text-fg">{row.vendor}</span>
+                  <span className="font-mono text-meta text-faint">{groupRuns} runs</span>
+                </div>
+              )}
               <div
-                key={row.key}
+                data-vendor={row.vendor}
                 role="row"
                 data-testid="harness-grid-row"
                 className="grid border-b border-line-2/60 transition-[grid-template-columns] duration-300 last:border-b-0"
@@ -515,17 +580,27 @@ export function PerformanceGrid({
                   {isUnattributed(row) ? (
                     <div className="font-mono text-[12px] text-muted" title={UNATTRIBUTED_HINT}>Unattributed</div>
                   ) : (
-                    <>
-                      <div className="flex items-center gap-[7px]">
-                        <span className="size-[7px] flex-none rounded-[2px]" style={{ background: accent }} data-testid="harness-row-accent" />
-                        <span className="truncate font-mono text-[12px] text-fg">{row.vendor || row.model}</span>
-                      </div>
-                      {row.model && row.vendor && (
-                        <div className="truncate pl-3.5 font-mono text-[10.5px] text-muted" title={row.model}>{row.model}</div>
+                    <div className="flex items-center gap-[7px]">
+                      <span className="size-[7px] flex-none rounded-[2px]" style={{ background: accent }} data-testid="harness-row-accent" />
+                      {row.model ? (
+                        <span className="truncate font-mono text-[12px] text-fg" title={row.model}>{row.model}</span>
+                      ) : (
+                        <span
+                          className="truncate font-mono text-[12px] italic text-muted"
+                          data-testid="harness-row-model-not-reported"
+                          title={`Attempts that named ${row.vendor} and no model.`}
+                        >
+                          {MODEL_NOT_REPORTED}
+                        </span>
                       )}
-                    </>
+                    </div>
                   )}
                   <div className="pl-3.5 font-mono text-meta text-faint">{row.runs} runs</div>
+                  {removedOf(row) && (
+                    <div className="pl-3.5 font-mono text-meta text-faint" data-testid="harness-row-removed">
+                      removed by its harness · listing of {removedOf(row)!.slice(0, 10)}
+                    </div>
+                  )}
                 </div>
                 {visibleCols.map((col) => {
                   const a = cellAt(row, col);
@@ -612,6 +687,7 @@ export function PerformanceGrid({
                   );
                 })}
               </div>
+              </Fragment>
             );
           })}
           {visibleRows.length === 0 && (
@@ -621,6 +697,8 @@ export function PerformanceGrid({
           )}
         </div>
       </div>
+
+      <UnavailableNotices rows={data.unavailable ?? []} />
 
       {selected && sel && selRow && selCol && (
         <CellPanel
@@ -933,4 +1011,70 @@ function toldLines({
     }
     return `Not the pick for ${band}: gbfleet is told ${r.verdict} ${r.pick} (${r.evidence}).`;
   });
+}
+
+/** One notice per model and reason, not one per capability cell (GRPH-2153). */
+export interface UnavailableGroup {
+  vendor: string;
+  model: string;
+  reason: string;
+  label: string;
+  control: string;
+  capabilities: string[];
+  drops: number;
+}
+
+export function groupUnavailable(rows: HarnessUnavailable[]): UnavailableGroup[] {
+  const groups = new Map<string, UnavailableGroup>();
+  for (const r of rows) {
+    const key = [r.vendor, r.model, r.reason, r.label, r.control].join("\u0000");
+    const g = groups.get(key);
+    if (g) {
+      if (!g.capabilities.includes(r.capability)) g.capabilities.push(r.capability);
+      g.drops += r.drops || 0;
+    } else {
+      groups.set(key, {
+        vendor: r.vendor, model: r.model, reason: r.reason, label: r.label, control: r.control,
+        capabilities: [r.capability], drops: r.drops || 0,
+      });
+    }
+  }
+  return [...groups.values()];
+}
+
+/** Below the grid: the table the tab is named for comes first. */
+function UnavailableNotices({ rows }: { rows: HarnessUnavailable[] }) {
+  const groups = groupUnavailable(rows);
+  if (!groups.length) return null;
+  return (
+    <div data-testid="harness-unavailable-list" className="flex flex-col gap-1.5">
+      {groups.map((g) => {
+        const n = g.capabilities.length;
+        return (
+          <details
+            key={`${g.vendor}:${g.model}:${g.reason}:${g.label}:${g.control}`}
+            data-testid="harness-unavailable"
+            data-cells={n}
+            className="rounded-[10px] border border-dashed border-line px-3 py-[9px] text-[12px] text-faint"
+          >
+            <summary className="cursor-pointer">
+              <span className="font-mono text-fg-2">{g.vendor}{g.model ? `:${g.model}` : ""}</span>
+              {" — "}
+              <span data-testid="harness-unavailable-reason" className="font-mono">{g.label || g.reason}</span>
+              {" "}
+              <span data-testid="harness-unavailable-count">
+                (affects {n} cell{n === 1 ? "" : "s"}{g.drops ? `, dropped ${g.drops} times` : ""})
+              </span>
+              {" · "}
+              <span className="font-mono">{g.control}</span>
+            </summary>
+            <div className="mt-1.5 leading-[1.55]">
+              Greyed because it is {g.reason}, not because it is unmeasured. Cells:{" "}
+              <span data-testid="harness-unavailable-cells" className="font-mono">{g.capabilities.join(", ")}</span>
+            </div>
+          </details>
+        );
+      })}
+    </div>
+  );
 }

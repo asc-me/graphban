@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session
@@ -13,7 +14,16 @@ from app.security.authz import Forbidden
 from app.services import events as events_svc
 from app.services import keys
 
-LINK_TYPES = ["dependency", "code", "semantic", "tag", "found_during"]
+LINK_TYPES = ["dependency", "code", "semantic", "tag", "found_during", "fixes"]
+DEPENDENCY_CYCLE_RULE = "plan.dependency_links_are_acyclic"
+
+#: GRPH-P121 "Fixes link". `a` fixes `b`: the link runs FROM the fix TO the item it repairs.
+#: It is set explicitly — by `link_items` or by the call that files the fix — and never
+#: inferred from a commit message, PR body or free text. A fix without one counts nowhere.
+FIXES = "fixes"
+#: How long after an item's first sign-off (or a fix being done) a later fix still counts
+#: against it. Measured by the later fix's `created_at`, not by when the link was added.
+FIXES_WINDOW = timedelta(days=30)
 
 
 def create_link(
@@ -22,11 +32,123 @@ def create_link(
 ) -> Link:
     if type_ not in LINK_TYPES:
         raise ValueError(f"invalid link type: {type_}")
+    if type_ == FIXES and a == b:
+        raise ValueError("a fixes link joins a fix to a different item; an item cannot fix itself")
+    if type_ == "dependency":
+        # GRPH-2114. Two dependency links pointing at each other (GRPH-2107 <-> GRPH-2108)
+        # leave neither item ever ready, and the drain stalls until a person finds the edge.
+        path = dependency_path(db, b, a)
+        if path is not None:
+            raise Refused(
+                409,
+                f"{cycle_message(db, path, a, b)}. Nothing was written.",
+                rule_id=DEPENDENCY_CYCLE_RULE,
+                hint="remove the reversed dependency with unlink_items if it is the wrong one",
+            )
     link = Link(project_id=project_id, a=a, b=b, type=type_, reason=reason, confidence=confidence)
     db.add(link)
     db.commit()
     db.refresh(link)
     return link
+
+
+def _aware(when: datetime) -> datetime:
+    return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+
+
+def _in_window(filed: datetime | None, anchor: datetime) -> bool:
+    """Filed strictly after `anchor` and no more than `FIXES_WINDOW` after it. A fix filed
+    before the anchor is not a fix after it; one filed on day 31 is outside the window."""
+    if filed is None:
+        return False
+    filed, anchor = _aware(filed), _aware(anchor)
+    return anchor < filed <= anchor + FIXES_WINDOW
+
+
+def fixes_against(db: Session, targets) -> dict[str, list[tuple[str, datetime]]]:
+    """For each target item id, the fixes linked to it by a DIRECT `fixes` link, as
+    (fix id, fix created_at). No transitive closure: a fix of a fix is the first fix's, never
+    the original target's. A link removed and added again is one fix (the pair is deduped)."""
+    targets = list(targets)
+    out: dict[str, list[tuple[str, datetime]]] = {t: [] for t in targets}
+    if not targets:
+        return out
+    seen: set[tuple[str, str]] = set()
+    rows = db.execute(
+        select(Link.b, Link.a, Item.created_at).join(Item, Item.id == Link.a)
+        .where(Link.type == FIXES, Link.b.in_(targets))).all()
+    for target, fix, created in rows:
+        if (target, fix) in seen:
+            continue
+        seen.add((target, fix))
+        out[target].append((fix, created))
+    return out
+
+
+def fixes_after_signoff(db: Session, first_signoffs: dict[str, datetime]) -> dict[str, int]:
+    """How many fixes were filed against each signed-off item within `FIXES_WINDOW` of its
+    FIRST sign-off. The caller supplies that first sign-off per item; a later sign-off does
+    not move it. Only direct `fixes` links count."""
+    linked = fixes_against(db, first_signoffs)
+    return {item: sum(1 for _, filed in linked[item] if _in_window(filed, at))
+            for item, at in first_signoffs.items()}
+
+
+def fixes_refixed(db: Session, done_fixes: dict[str, datetime]) -> set[str]:
+    """The fixes in `done_fixes` (fix id -> its done time) that needed another fix: a later
+    fix, filed after the original was done and no more than `FIXES_WINDOW` after it, links
+    `fixes` to the original itself or to an item the original fixes. Each link in a chain is
+    judged on its own window; the original fix is what is counted, never the later one."""
+    if not done_fixes:
+        return set()
+    # What each original fixes, so a later fix of the same target counts too.
+    targets: dict[str, set[str]] = {f: set() for f in done_fixes}
+    for fix, target in db.execute(select(Link.a, Link.b).where(
+            Link.type == FIXES, Link.a.in_(list(done_fixes)))).all():
+        targets[fix].add(target)
+    linked = fixes_against(db, set(done_fixes) | {t for ts in targets.values() for t in ts})
+    out: set[str] = set()
+    for orig, done in done_fixes.items():
+        later = linked[orig] + [row for t in targets[orig] for row in linked[t]]
+        if any(fix != orig and _in_window(filed, done) for fix, filed in later):
+            out.add(orig)
+    return out
+
+
+def dependency_path(db: Session, start: str, target: str) -> list[str] | None:
+    """The chain of dependency links from `start` to `target`, both ends included, or None
+    when `target` is not reachable. Breadth-first, so the path returned is a shortest one."""
+    if start == target:
+        return [start]
+    parent: dict[str, str] = {start: start}
+    frontier = [start]
+    while frontier:
+        rows = db.execute(select(Link.a, Link.b).where(
+            Link.type == "dependency", Link.a.in_(frontier))).all()
+        frontier = []
+        for src, dst in rows:
+            if dst in parent:
+                continue
+            parent[dst] = src
+            if dst == target:
+                path = [dst]
+                while path[-1] != start:
+                    path.append(parent[path[-1]])
+                return list(reversed(path))
+            frontier.append(dst)
+    return None
+
+
+def _label(db: Session, item_id: str) -> str:
+    item = db.get(Item, item_id)
+    return item.key if item is not None else item_id
+
+
+def cycle_message(db: Session, path: list[str], a: str, b: str) -> str:
+    """'B → … → A already exists; a dependency A → B would form a cycle', by display key."""
+    chain = " → ".join(_label(db, i) for i in path)
+    return (f"{chain} already exists; a dependency {_label(db, a)} → {_label(db, b)} "
+            "would form a cycle")
 
 
 def delete_link(
@@ -51,9 +173,72 @@ def list_links(db: Session, project_id: str | None = None) -> list[Link]:
     the row's project, which is where they were always written."""
     stmt = select(Link)
     if project_id:
-        mine = select(Item.id).where(Item.project_id == project_id)
-        stmt = stmt.where(or_(Link.project_id == project_id, Link.a.in_(mine), Link.b.in_(mine)))
+        stmt = stmt.where(_touching(project_id))
     return list(db.scalars(stmt.order_by(Link.id)).all())
+
+
+def _touching(project_id: str):
+    mine = select(Item.id).where(Item.project_id == project_id)
+    return or_(Link.project_id == project_id, Link.a.in_(mine), Link.b.in_(mine))
+
+
+def list_links_rendered(db: Session, project_id: str | None, readable: list[str]) -> list[dict]:
+    """`list_links` as the Links page renders it: each endpoint under its project's current
+    tag, or `items.HIDDEN_REF` outside the viewer's `readable` scope, and `b_status` — the far
+    endpoint's status when it is an item the viewer can read (GRPH-1063).
+
+    Batched (GRPH-2212). It rendered each endpoint with `items.render_ref`, a `db.get` per
+    endpoint plus a lazy load of its project, and a third read for `b_status`: 5,004
+    statements for 1,000 links, 15.8 s on the box. The endpoints are now read in two
+    statements — the items and the requests the listed links name, each with its project —
+    and held in a dict, so the identity map (weak) cannot drop one between uses."""
+    from sqlalchemy.orm import selectinload
+
+    from app.models import Request
+    from app.services import items as items_svc
+
+    rows = list_links(db, project_id)
+    if not rows:
+        return []
+    ends = select(Link.a).union(select(Link.b))
+    if project_id:
+        ends = select(Link.a).where(_touching(project_id)).union(
+            select(Link.b).where(_touching(project_id)))
+    ends = ends.subquery()
+    items = {i.id: i for i in db.scalars(
+        select(Item).options(selectinload(Item.project)).where(Item.id.in_(select(ends.c[0]))))}
+    reqs_by_id = {r.id: r for r in db.scalars(
+        select(Request).options(selectinload(Request.project))
+        .where(Request.id.in_(select(ends.c[0]))))}
+    readable_set = set(readable)
+    rendered: dict[str, str] = {}
+
+    def ref(stored_id: str) -> str:
+        """`items.render_ref`, from the rows read above — same order (item, then request),
+        same hidden and PRD-link rules."""
+        if stored_id in rendered:
+            return rendered[stored_id]
+        row = items.get(stored_id) or reqs_by_id.get(stored_id)
+        if row is None:
+            out = stored_id
+        elif row.project_id in readable_set:
+            out = row.key
+        elif stored_id in items and prd_link_visible(db, row, readable):
+            out = row.key  # GRPH-1993: an accepted PRD link grants id/title/status
+        else:
+            out = items_svc.HIDDEN_REF
+        rendered[stored_id] = out
+        return out
+
+    def status(stored_id: str) -> str | None:
+        item = items.get(stored_id)
+        return item.status if item is not None and item.project_id in readable_set else None
+
+    return [
+        {"id": l.id, "a": ref(l.a), "b": ref(l.b), "type": l.type,
+         "confidence": l.confidence, "reason": l.reason, "b_status": status(l.b)}
+        for l in rows
+    ]
 
 
 def link_endpoints(

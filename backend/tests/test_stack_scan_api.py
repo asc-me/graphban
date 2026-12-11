@@ -134,7 +134,7 @@ def test_no_key_is_401(client):
 
 def test_a_non_member_key_cannot_write_403(client, auth):
     # A second user, not a member of `core`, holds a valid key but no write there.
-    reg = client.post("/api/auth/register", json={
+    reg = client.post("/api/auth/register", json={"accept_license": True,
         "name": "Sam Rivers", "email": "sam@example.com", "handle": "sam",
         "password": "pw123456",
     })

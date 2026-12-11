@@ -134,7 +134,7 @@ def test_invite_emails_and_registration_joins_org(client, hosted, monkeypatch):
     token = sent.text.rsplit("/invite/", 1)[1].split()[0]
 
     # Registration is closed, but the invite is authorization enough.
-    assert client.post("/api/auth/register", json={
+    assert client.post("/api/auth/register", json={"accept_license": True,
         "name": "New Bie", "handle": "newbie", "email": "newbie@example.com",
         "password": "sup3rsecret", "invite_token": token,
     }).status_code == 201
@@ -149,7 +149,7 @@ def test_registration_still_closed_without_invite(client, hosted, monkeypatch):
     from app.config import settings
 
     monkeypatch.setattr(settings, "signup_mode", "invite_only")
-    r = client.post("/api/auth/register", json={
+    r = client.post("/api/auth/register", json={"accept_license": True,
         "name": "No One", "handle": "noone", "email": "noone@example.com", "password": "sup3rsecret",
     })
     assert r.status_code == 403
@@ -163,7 +163,7 @@ def test_register_invite_email_must_match(client, hosted):
     client.post(f"/api/orgs/{org['id']}/invites", json={"email": "a@example.com"}, headers=alex)
     token = outbox[0].text.rsplit("/invite/", 1)[1].split()[0]
     # Registering a mismatched email with someone else's token is refused.
-    r = client.post("/api/auth/register", json={
+    r = client.post("/api/auth/register", json={"accept_license": True,
         "name": "Imp Oster", "handle": "imposter", "email": "b@example.com",
         "password": "sup3rsecret", "invite_token": token,
     })

@@ -5354,7 +5354,9 @@
      "graded_model": null,
      "harness": "qwen-code",
      "measured": null,
-     "models": [],
+     "models": [
+      "qwen3.8-max"
+     ],
      "overridden": false,
      "override": null,
      "packaged_model": "",
@@ -5374,6 +5376,32 @@
      "tier": "cheap"
     },
     {
+     "effective_model": "gemini-4-hydrogen-high",
+     "graded_model": null,
+     "harness": "agy",
+     "measured": null,
+     "models": [
+      "gemini-4-hydrogen-high"
+     ],
+     "overridden": false,
+     "override": null,
+     "packaged_model": "gemini-4-hydrogen-high",
+     "tier": "cheap"
+    },
+    {
+     "effective_model": "deepseek-flash",
+     "graded_model": null,
+     "harness": "dsh",
+     "measured": null,
+     "models": [
+      "deepseek-flash"
+     ],
+     "overridden": false,
+     "override": null,
+     "packaged_model": "deepseek-flash",
+     "tier": "cheap"
+    },
+    {
      "effective_model": "opus",
      "graded_model": null,
      "harness": "claude",
@@ -5387,28 +5415,69 @@
      "tier": "frontier"
     },
     {
-     "effective_model": "grok-4.5",
+     "effective_model": "grok-4.7",
      "graded_model": null,
      "harness": "grok",
      "measured": null,
      "models": [
-      "grok-4.5"
+      "grok-4.7"
      ],
      "overridden": false,
      "override": null,
-     "packaged_model": "grok-4.5",
+     "packaged_model": "grok-4.7",
      "tier": "frontier"
     },
     {
-     "effective_model": "",
+     "effective_model": "gemini-4-hydrogen-xhigh",
+     "graded_model": null,
+     "harness": "agy",
+     "measured": null,
+     "models": [
+      "gemini-4-hydrogen-xhigh"
+     ],
+     "overridden": false,
+     "override": null,
+     "packaged_model": "gemini-4-hydrogen-xhigh",
+     "tier": "frontier"
+    },
+    {
+     "effective_model": "fable",
+     "graded_model": null,
+     "harness": "claude",
+     "measured": null,
+     "models": [
+      "fable"
+     ],
+     "overridden": false,
+     "override": null,
+     "packaged_model": "fable",
+     "tier": "s"
+    },
+    {
+     "effective_model": "grok-4.7",
+     "graded_model": null,
+     "harness": "grok",
+     "measured": null,
+     "models": [
+      "grok-4.7"
+     ],
+     "overridden": false,
+     "override": null,
+     "packaged_model": "grok-4.7",
+     "tier": "s"
+    },
+    {
+     "effective_model": "gpt-6.2-sol",
      "graded_model": null,
      "harness": "codex",
      "measured": null,
-     "models": [],
+     "models": [
+      "gpt-6.2-sol"
+     ],
      "overridden": false,
      "override": null,
-     "packaged_model": "",
-     "tier": "frontier"
+     "packaged_model": "gpt-6.2-sol",
+     "tier": "s"
     }
    ],
    "overridden": false,
@@ -5455,6 +5524,16 @@
     },
     {
      "cost_class": "cheap",
+     "harness": "qwen-code",
+     "lane": "any",
+     "local": false,
+     "model": "qwen3.8-max",
+     "status": "unverified",
+     "tier": "cheap",
+     "vendor": "alibaba"
+    },
+    {
+     "cost_class": "cheap",
      "harness": "cursor-agent",
      "lane": "any",
      "local": false,
@@ -5462,6 +5541,26 @@
      "status": "unverified",
      "tier": "cheap",
      "vendor": "cursor"
+    },
+    {
+     "cost_class": "cheap",
+     "harness": "agy",
+     "lane": "any",
+     "local": false,
+     "model": "gemini-4-hydrogen-high",
+     "status": "unverified",
+     "tier": "cheap",
+     "vendor": "google"
+    },
+    {
+     "cost_class": "cheap",
+     "harness": "dsh",
+     "lane": "any",
+     "local": false,
+     "model": "deepseek-flash",
+     "status": "unverified",
+     "tier": "cheap",
+     "vendor": "deepseek"
     },
     {
      "cost_class": "frontier",
@@ -5478,9 +5577,39 @@
      "harness": "grok",
      "lane": "any",
      "local": false,
-     "model": "grok-4.5",
+     "model": "grok-4.7",
      "status": "unverified",
      "tier": "frontier",
+     "vendor": "xai"
+    },
+    {
+     "cost_class": "frontier",
+     "harness": "agy",
+     "lane": "any",
+     "local": false,
+     "model": "gemini-4-hydrogen-xhigh",
+     "status": "unverified",
+     "tier": "frontier",
+     "vendor": "google"
+    },
+    {
+     "cost_class": "frontier",
+     "harness": "claude",
+     "lane": "any",
+     "local": false,
+     "model": "fable",
+     "status": "unverified",
+     "tier": "s",
+     "vendor": "anthropic"
+    },
+    {
+     "cost_class": "frontier",
+     "harness": "grok",
+     "lane": "any",
+     "local": false,
+     "model": "grok-4.7",
+     "status": "unverified",
+     "tier": "s",
      "vendor": "xai"
     },
     {
@@ -5488,9 +5617,9 @@
      "harness": "codex",
      "lane": "any",
      "local": false,
-     "model": "",
-     "status": "unregistered",
-     "tier": "frontier",
+     "model": "gpt-6.2-sol",
+     "status": "unverified",
+     "tier": "s",
      "vendor": "openai"
     }
    ]

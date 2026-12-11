@@ -134,6 +134,7 @@ _FILTERS = {
     "collision_clusters",
     "fleet_status", "get_code_map", "graph_query", "search_code", "scan_status",
     "scans_due", "prd_acceptance", "learning_loop", "search_docs", "list_threads",
+    "tier_savings",
 }
 # One subject, named by a required id. A dropped extra cannot widen a page.
 _IDENTITY = {
@@ -155,6 +156,8 @@ _WRITES = {
     "review_recommendation", "set_entitlement", "sign_off", "submit_verdict",
     "unlink_code", "unlink_items", "update_item", "update_prd",
     "request_prd_link", "decide_prd_link", "post_comment", "file_suggested_item",
+    # GRPH-2394: unknown `settings` keys are refused in the service, by name.
+    "add_to_drain", "remove_from_drain",
 }
 
 

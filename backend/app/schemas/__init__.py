@@ -16,6 +16,7 @@ from app.services import tool_tiers as tool_tiers_svc
 from app.services import items as items_svc
 from app.services import preferences as prefs_svc
 from app.services import projects as projects_svc
+from app.security.emails import check_new_account_email
 
 
 class ORMModel(BaseModel):
@@ -66,6 +67,18 @@ class RegisterIn(BaseModel):
     # Hosted onboarding (AL-74b): a valid org-invite token lets a user sign up even
     # when open self-serve registration is closed, and auto-joins them to the org.
     invite_token: str | None = None
+    # "I agree to the license terms" (GRPH-2107). Defaults to False so an omitted box is
+    # refused by the router with a field-level 422, never a silent account.
+    accept_license: bool = False
+    # Ascme Labs product-update emails (GRPH-2109): an unchecked box on sign-up and invite
+    # sign-up. True queues `updates_opt_in` after the registration; False queues nothing.
+    product_updates: bool = False
+
+    # A new account email must be able to receive mail (GRPH-2102). Input schemas only:
+    # LoginIn and every *Out keep plain EmailStr so an existing account still signs in.
+    # `before` so it runs ahead of EmailStr: email-validator refuses .test/.invalid/
+    # .localhost with a message that does not name the domain, and this one does.
+    _email_receivable = field_validator("email", mode="before")(check_new_account_email)
 
     @field_validator("password")
     @classmethod
@@ -100,6 +113,14 @@ class UserOut(ORMModel):
 class MeOut(UserOut):
     """`GET /auth/me`: the profile plus a summary of the caller's API keys (GRPH-1788)."""
     api_keys: dict = {"count": 0, "projects": []}
+    # License acceptance (GRPH-2107): what this account agreed to, when, and what ships now.
+    # `license_current: false` sends the web app to the accept screen.
+    license_version_accepted: str | None = None
+    license_accepted_at: datetime | None = None
+    license_version_current: str = ""
+    license_current: bool = False
+    # Product-update emails opt-in as it stands now (GRPH-2109); changed via PATCH /auth/me.
+    product_updates: bool = False
 
 
 class ProfileIn(BaseModel):
@@ -112,6 +133,9 @@ class ProfileIn(BaseModel):
     avatar: str | None = None
     avatar2: str | None = None
     avatar_pattern: str | None = None
+    # Opt in/out of Ascme Labs product-update emails (GRPH-2109). A change queues
+    # `updates_opt_in` / `updates_opt_out` through the registration outbox.
+    product_updates: bool | None = None
 
 
 # ---- Per-user UI preferences (PRD-60 D1 / GRPH-1133) ----
@@ -366,6 +390,9 @@ class InviteCreate(BaseModel):
     email: EmailStr
     role: str = "member"  # admin | member (owner is never invitable)
 
+    # The invitee will register with this address, so it is a new account email too.
+    _email_receivable = field_validator("email", mode="before")(check_new_account_email)
+
 
 class InviteOut(ORMModel):
     id: str
@@ -397,6 +424,8 @@ class MyInviteOut(BaseModel):
 class PlatformInviteCreate(BaseModel):
     email: EmailStr
     plan: str | None = None  # optional preset, e.g. seed a design partner onto `team`
+
+    _email_receivable = field_validator("email", mode="before")(check_new_account_email)
 
 
 # ---- Additional-org requests (hosted-only, AL-92) ----
@@ -767,6 +796,10 @@ class ItemOut(ORMModel):
     evidence: list[dict] = []
     assignee: str = ""
     claimed_by: str | None = None
+    #: Who signed it off (GRPH-2312); null until an independent `sign_off`, and cleared again
+    #: by a bounce. The board routes `done` on an item without one through owner-close, since
+    #: a PATCH would 409 on `review.sign_off_before_done` — a CI attestation is not a review.
+    reviewed_by: str | None = None
     # Why a reviewer sent it back (GRPH-378). A human opening a bounced item asks the same
     # question its author does, and the board had no answer either.
     bounce_reason: str = ""
@@ -1327,6 +1360,8 @@ class SyncStatusOut(BaseModel):
     last_floors: dict | None = None
     last_redacted_models: int | None = None
     last_snapshot_at: str | None = None
+    #: GRPH-2304: the savings rollup rows the last contribution carried, as sent.
+    last_savings_rows: list[dict] | None = None
     # GRPH-1517: the deployment link. Never the token, never the legacy key.
     linked_email: str = ""
     signed_in: bool = False
@@ -1584,6 +1619,13 @@ class PrdOut(ORMModel):
     created_at: datetime
     updated_at: datetime
     closed_at: datetime | None = None
+    watcher_opt_in: bool = False
+    watcher_merge: bool = False
+
+
+class WatcherOptInIn(BaseModel):
+    opt_in: bool
+    merge: bool | None = None
 
 
 class PrdSummary(ORMModel):
@@ -2079,6 +2121,8 @@ class CustomRuleWrite(BaseModel):
     reason: str = ""
     params: dict = {}
     claims: str | None = None
+    #: GRPH-2368: `high` or `standard`; omitted is `standard`.
+    risk: str | None = None
 
 
 class RuleProposalWrite(BaseModel):
@@ -2114,6 +2158,13 @@ class RuleProposalOut(BaseModel):
     loosens: bool
     status: str
     folded: bool = False
+    # GRPH-2083: what a card reads. Set on the project and org reads; null elsewhere.
+    stage: str | None = None
+    label: str | None = None
+    current: dict | None = None
+    proposed: dict | None = None
+    change: str | None = None
+    effect: str | None = None
     created_at: datetime
     decided_by: str | None = None
     decided_reason: str | None = None
@@ -2188,6 +2239,8 @@ class CustomRuleOut(BaseModel):
     locked: bool = False
     override: bool = False
     unmeasured_reason: str | None = None
+    #: GRPH-2368: the rule's risk mark, `high` or `standard`.
+    risk: str = "standard"
 
 
 class PublishToOrgWrite(BaseModel):

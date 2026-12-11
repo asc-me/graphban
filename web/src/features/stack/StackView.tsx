@@ -21,12 +21,16 @@ import {
   PLACEHOLDER_KIND,
   prepareStackMap,
   SERVICES_NOT_MAPPED,
+  stackInitialCamera,
+  stackMapBounds,
   type Box,
   type EdgeRoute,
   type StackLayoutOptions,
 } from "@/lib/stack/layout";
 import {
   LABEL_ZOOM,
+  MAX_ZOOM,
+  MIN_ZOOM,
   useGraphViewport,
   zoomAbout,
 } from "@/lib/graph/useGraphViewport";
@@ -235,8 +239,7 @@ function liveMeta(l: StackLiveness) {
  * never-scanned-or-stale.
  */
 export function StackView() {
-  const { activeId, active } = useProjectCtx();
-  const scope = active?.tag || active?.name || activeId;
+  const { activeId } = useProjectCtx();
   const q = useStack(activeId);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   // Design default: overlay on. Absence of scans still reads as NOT SCANNED, not clean.
@@ -274,7 +277,7 @@ export function StackView() {
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="stack-view">
       <PlaceHeader
-        viewName={`Stack ${scope}`}
+        viewName="Stack"
         purpose="Derived architecture of what runs, where, and what each piece depends on — deployables and externals, not modules."
         action={
           <div className="flex items-center gap-2 print:hidden">
@@ -394,6 +397,21 @@ export function StackView() {
   );
 }
 
+/** The release the running bundle was built as, stamped in by vite.config.ts. */
+const WEB_VERSION: string | null =
+  ((import.meta.env.VITE_WEB_VERSION as string | undefined) ?? "").trim() || null;
+
+/**
+ * The header's web field: the bundle's own version, with the served sha when the API could
+ * read one. "unknown" only when neither is known — the bundle running this page always knows
+ * its version, so "web unknown" beside a known api release was a false absence (GRPH-2154).
+ */
+export function webIdentity(bundleSha: string | null | undefined, version: string | null): string {
+  const sha = bundleSha && bundleSha !== "unknown" ? bundleSha : null;
+  if (version && sha) return `${version} · ${sha}`;
+  return version || sha || "unknown";
+}
+
 function IdentityStrip({ data }: { data: StackTopology }) {
   const id = data.identity;
   return (
@@ -402,7 +420,7 @@ function IdentityStrip({ data }: { data: StackTopology }) {
       data-testid="stack-identity"
     >
       <span>api {id.api_version} · {id.api_git_sha || "sha?"}</span>
-      <span>web {id.web_bundle_sha || "unknown"}</span>
+      <span>web {webIdentity(id.web_bundle_sha, WEB_VERSION)}</span>
       <span>schema {id.schema_revision || "unknown"}</span>
       <span>db {id.db_engine || "unknown"}</span>
       <span>MCP {id.mcp_tools} tools</span>
@@ -543,12 +561,57 @@ function StackCanvas({
     return m;
   }, [data.hosts]);
 
-  // Fit the whole map when the topology (and therefore the layout) changes.
+  // The canvas's real size: the viewBox is letterboxed into it (`meet`), so a camera fitted
+  // to the viewBox alone fills only the middle band of a wide canvas (GRPH-2154).
+  const canvasRef = React.useRef<HTMLDivElement | null>(null);
+  const [canvasSize, setCanvasSize] = React.useState({ w: 0, h: 0 });
+  React.useLayoutEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const measure = () => {
+      const r = el.getBoundingClientRect();
+      setCanvasSize((s) => (s.w === r.width && s.h === r.height ? s : { w: r.width, h: r.height }));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const sizeRef = React.useRef(canvasSize);
+  sizeRef.current = canvasSize;
+  const sized = canvasSize.w > 0 && canvasSize.h > 0;
+  const bounds = React.useMemo(() => stackMapBounds(layout), [layout]);
+  const cameraFor = React.useCallback(
+    (whole: boolean) =>
+      stackInitialCamera(
+        bounds,
+        W,
+        H,
+        sizeRef.current.w,
+        sizeRef.current.h,
+        { min: MIN_ZOOM, max: MAX_ZOOM },
+        { whole },
+      ),
+    [bounds, W, H],
+  );
+
+  // Open on the map fitted to the canvas width when the topology (and therefore the layout)
+  // changes, and once more when the canvas is first measured. Unmeasured (jsdom), fall back
+  // to the whole-map fit.
   const fitRef = React.useRef(view.fitTo);
   fitRef.current = view.fitTo;
+  const setViewport = view.setViewport;
   React.useEffect(() => {
-    if (layout.fitPoints.length) fitRef.current(layout.fitPoints);
-  }, [layout]);
+    const cam = cameraFor(false);
+    if (cam) setViewport(cam);
+    else if (layout.fitPoints.length) fitRef.current(layout.fitPoints);
+  }, [layout, sized, cameraFor, setViewport]);
+  const fitWhole = () => {
+    const cam = cameraFor(true);
+    if (cam) view.setViewport(cam);
+    else view.fitTo(layout.fitPoints);
+  };
 
   // Print the whole map at a readable fit (acceptance: whole map, current theme).
   React.useEffect(() => {
@@ -563,7 +626,11 @@ function StackCanvas({
     view.setViewport((v) => zoomAbout(v, 1 / v.k, W / 2, H / 2));
 
   return (
-    <div className="relative min-h-0 flex-1 overflow-hidden" data-testid="stack-canvas">
+    <div
+      ref={canvasRef}
+      className="relative min-h-0 flex-1 overflow-hidden"
+      data-testid="stack-canvas"
+    >
       <svg
         ref={view.svgRef}
         viewBox={`0 0 ${W} ${H}`}
@@ -802,7 +869,7 @@ function StackCanvas({
         lod={lod}
         onIn={() => zoomBy(1.2)}
         onOut={() => zoomBy(1 / 1.2)}
-        onFit={() => view.fitTo(layout.fitPoints)}
+        onFit={fitWhole}
         onOneToOne={oneToOne}
       />
       <CanvasLegend nodes={data.nodes} overlayOn={overlayOn} />

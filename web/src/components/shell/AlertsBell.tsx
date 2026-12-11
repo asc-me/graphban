@@ -97,12 +97,28 @@ function BrowserPush() {
   );
 }
 
-function impactLabel(a: AlertRow): string {
+/** A standing watcher's notice (GRPH-2307): its own label, never an unknown impact. */
+const WATCHER_LABEL: Record<string, string> = {
+  watcher_cap: "Watcher cap",
+  watcher_refused: "Watcher refused",
+  watcher_notice: "Watcher",
+};
+
+export function impactLabel(a: AlertRow): string {
+  if (a.impact === "watcher") return WATCHER_LABEL[a.kind] ?? "Watcher";
   if (a.kind === "drain_drained") return "Drained";
   if (a.kind === "drain_stalled") return "Stalled";
   if (a.impact === "drain_waiting") return "Drain waiting";
   if (a.impact === "blocks" && a.ticket) return `Blocks ${a.ticket}`;
   return "Question";
+}
+
+/** Pill tone per alert: a finished drain is not a failure, so it does not wear the blocked red (GRPH-2151). */
+export function impactTone(a: AlertRow): string {
+  if (a.kind === "drain_drained") return "border-st-done/40 bg-st-done/[0.08] text-st-done";
+  // A watcher's start/idle/stuck notice is information; its cap and refusal keep the red.
+  if (a.kind === "watcher_notice") return "border-line-2 bg-surface-2 text-muted";
+  return "border-st-blocked/40 bg-st-blocked/[0.08] text-st-blocked";
 }
 
 /**
@@ -131,9 +147,19 @@ export function AlertsBell() {
   const hrefOf = (a: AlertRow) => {
     const tag = tagOf(a);
     // A drain notice opens its PRD page, not a Triage row (P99).
+    if ((a.kind === "drain_drained" || a.kind === "drain_stalled") && a.run_id) {
+      return hosted && tag ? projectPath(tag, `runs/${encodeURIComponent(a.run_id)}`) : `/runs/${encodeURIComponent(a.run_id)}`;
+    }
+    // No run to open (an alert written before runs existed): the Runs list for its PRD.
+    if ((a.kind === "drain_drained" || a.kind === "drain_stalled") && a.prd_id) {
+      const q = `?scope=${encodeURIComponent(`prd:${a.prd_id}`)}`;
+      return hosted && tag ? projectPath(tag, `runs${q}`) : `/runs${q}`;
+    }
     if ((a.kind === "drain_drained" || a.kind === "drain_stalled") && a.prd) {
       return hosted && tag ? projectPath(tag, `prds/${a.prd}`) : `/prds/${a.prd}`;
     }
+    // A watcher's notice has no wait and no PRD: it opens the Fleet page, where it is paused (GRPH-2307).
+    if (a.impact === "watcher") return hosted && tag ? projectPath(tag, "fleet") : "/fleet";
     const base = hosted && tag ? projectPath(tag, "triage") : "/triage";
     return `${base}?item=${encodeURIComponent(a.ticket ?? a.wait ?? "")}`;
   };
@@ -152,6 +178,17 @@ export function AlertsBell() {
     place();
     window.addEventListener("resize", place);
     return () => window.removeEventListener("resize", place);
+  }, [open]);
+  // Escape closes the panel and returns focus to the bell (GRPH-2151).
+  React.useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setOpen(false);
+      btnRef.current?.focus();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
   }, [open]);
   const failed = q.isError && !q.data;
   const unread = q.data?.unread ?? 0;
@@ -205,7 +242,7 @@ export function AlertsBell() {
               <div className="flex items-center gap-1.5">
                 <span
                   data-testid="alert-impact"
-                  className="flex-none rounded-md border border-st-blocked/40 bg-st-blocked/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-st-blocked"
+                  className={`flex-none rounded-md border px-1.5 py-0.5 font-mono text-[10px] ${impactTone(a)}`}
                 >
                   {impactLabel(a)}
                 </span>

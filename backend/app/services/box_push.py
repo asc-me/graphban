@@ -11,6 +11,14 @@ active agents — integers only) and `publishing` (the project's `publish_to_org
 Both are new fields, and a console that predates them refuses unknown fields, so they are
 sent only when the console advertises `box_push_counts` on its `/api/config`. A console
 that says nothing, or cannot be read, gets the push without them.
+
+GRPH-2262: the same push may carry one `publication` record for this deployment (the
+destination it served, whether publishing is on, the last commit, the last result). It is
+sent only when the console advertises `box_push_publication`. It never carries the
+credential path or the credential bytes. An older console gets the push without it.
+
+GRPH-P121: the weekly work summary (`push_work_summary`) rides the same sync, right after
+the box push, and only once that push's receipt lists `work_summary`. See its docstring.
 """
 from __future__ import annotations
 
@@ -18,9 +26,12 @@ import hashlib
 import json
 import logging
 import re
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from datetime import datetime, timedelta, timezone
@@ -39,6 +50,9 @@ _REASON_CODE = re.compile(r"^[a-z][a-z_]{0,47}$")
 _STATES = ("on", "off", "advisory")
 #: The feature a console advertises when it accepts `counts` and `publishing` (GBC-170).
 COUNTS_FEATURE = "box_push_counts"
+#: The feature a console advertises when it accepts the deployment `publication` record
+#: (GRPH-2262). Same probe as the counts: an older console refuses unknown fields.
+PUBLICATION_FEATURE = "box_push_publication"
 _ITEM_STATUSES = ("backlog", "next", "in_progress", "review", "done", "blocked")
 _PROBE_TIMEOUT = 10.0
 
@@ -54,6 +68,25 @@ _box_build_seen = False
 #: linked engineer's own entry `self: true`. Same seen-capabilities state as `box_build`.
 SELF_CAPABILITY = "assignable_self"
 _assignable_self_seen = False
+#: GRPH-P121 / GBC-P25 S7: the receipt capability that lets the box send the weekly work
+#: summary. Same seen-capabilities state as `box_build`.
+WORK_SUMMARY_CAPABILITY = "work_summary"
+_work_summary_seen = False
+#: GRPH-P121 S-v2: the capability that adds the gate, line, attention and delivery rows. It is
+#: additive: a console that lists it gets the summary whether or not it lists `work_summary`.
+WORK_SUMMARY_V2_CAPABILITY = "work_summary_v2"
+_work_summary_v2_seen = False
+#: Projects whose first work summary (up to 52 weeks) the console has taken in full. Every
+#: later push in this process sends the 9-week window. A restart backfills again, which the
+#: console's last-write-wins makes harmless.
+_summary_backfilled: set[str] = set()
+#: One work-summary push at a time in this worker process (GRPH-2365). Two sync requests
+#: handled by the same worker queue here. Workers do not share it: `_one_summary_push`
+#: adds the Postgres lock that holds across them.
+_summary_lock = threading.Lock()
+#: Postgres advisory-lock key for the work-summary push: one push at a time across every
+#: API worker of this box. Fixed and distinct from `leader._BOOT_KEY` and `_LEADER_KEY`.
+_SUMMARY_PUSH_KEY = 0x4752_4248_0003
 #: Start of the current run of failed project pushes; None while nothing is failing.
 _failing_since: datetime | None = None
 _SHA = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -65,9 +98,13 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 def reset_refusal() -> None:
     """Tests start from a box that has not just been refused."""
     global _refused_key, _box_build_seen, _assignable_self_seen, _failing_since
+    global _work_summary_seen, _work_summary_v2_seen
     _refused_key = None
     _box_build_seen = False
     _assignable_self_seen = False
+    _work_summary_seen = False
+    _work_summary_v2_seen = False
+    _summary_backfilled.clear()
     _failing_since = None
 
 
@@ -208,20 +245,31 @@ def _advertises(data: object, feature: str) -> bool:
     return False
 
 
-def console_accepts_counts(cloud_url: str) -> bool:
-    """Has the console advertised `box_push_counts`? Read from its public `/api/config`.
+def _read_console_config(cloud_url: str) -> dict | None:
+    """The console's public `/api/config`, or None when it cannot be read as a 200 JSON object.
 
-    Anything short of a 200 that names the feature is False: an older console, an error,
-    a body that is not JSON. Sending the new fields to a console that refuses unknown fields
-    would lose the whole push, so the default is the old shape.
+    None is the old shape: an older console, an error, a body that is not a JSON object.
+    One read per push, so a second gated field does not probe twice.
     """
     try:
         resp = httpx.get(f"{cloud_url.rstrip('/')}/api/config", timeout=_PROBE_TIMEOUT)
         if getattr(resp, "status_code", None) != 200:
-            return False
-        return _advertises(resp.json(), COUNTS_FEATURE)
+            return None
+        data = resp.json()
     except Exception:  # noqa: BLE001 — a probe failure means the old shape, never no push
-        return False
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def console_accepts_counts(cloud_url: str) -> bool:
+    """Has the console advertised `box_push_counts`?
+
+    Anything short of a 200 that names the feature is False. Sending the new fields to a
+    console that refuses unknown fields would lose the whole push, so the default is the
+    old shape.
+    """
+    data = _read_console_config(cloud_url)
+    return data is not None and _advertises(data, COUNTS_FEATURE)
 
 
 def _aware(dt: datetime | None) -> datetime | None:
@@ -267,7 +315,8 @@ def _publishing(project: Project) -> dict:
             "item_digests": bool(project.publish_item_digests)}
 
 
-def build_box_push(db: Session, *, with_counts: bool = False, with_build: bool = False) -> dict | None:
+def build_box_push(db: Session, *, with_counts: bool = False, with_build: bool = False,
+                   with_publication: bool = False) -> dict | None:
     """The console's `box_push` record, or None when this box has no projects.
 
     A project name that is shared by two projects on the box is left out and
@@ -275,6 +324,9 @@ def build_box_push(db: Session, *, with_counts: bool = False, with_build: bool =
 
     `with_counts` adds `counts` and `publishing` to each project (GRPH-1675). Only a console
     that advertised `box_push_counts` is sent them.
+
+    `with_publication` adds one deployment `publication` record (GRPH-2262). Only a console
+    that advertised `box_push_publication` is sent it.
     """
     rows = list(db.scalars(select(Project).order_by(Project.name, Project.id)))
     seen: dict[str, str] = {}
@@ -315,6 +367,11 @@ def build_box_push(db: Session, *, with_counts: bool = False, with_build: bool =
     if with_build:
         out["build"] = _build()
         out["failing"] = _failing(db)
+    if with_publication:
+        # Per deployment, not per project: the console shows one row for this box.
+        from app.services import sync_storage
+
+        out["publication"] = sync_storage.publication_report(db)
     return out
 
 
@@ -330,8 +387,13 @@ def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
         return {"pushed": False, "reason": "no projects"}
     if not _box_build_seen:
         _failing(db)  # keep the run's start before the gate opens; nothing is sent
-    body = build_box_push(db, with_counts=console_accepts_counts(cloud_url),
-                          with_build=_box_build_seen)
+    config = _read_console_config(cloud_url)
+    body = build_box_push(
+        db,
+        with_counts=config is not None and _advertises(config, COUNTS_FEATURE),
+        with_build=_box_build_seen,
+        with_publication=config is not None and _advertises(config, PUBLICATION_FEATURE),
+    )
     if body is None:
         return {"pushed": False, "reason": "no projects"}
     key = payload_key(body)
@@ -359,8 +421,9 @@ def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
 
 
 def _read_receipt(resp: object) -> None:
-    """Note whether the receipt's `capabilities` names `box_build` and `assignable_self`."""
-    global _box_build_seen, _assignable_self_seen
+    """Note whether the receipt's `capabilities` names `box_build`, `assignable_self` and
+    `work_summary`."""
+    global _box_build_seen, _assignable_self_seen, _work_summary_seen, _work_summary_v2_seen
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001 — a receipt we cannot read grants nothing
@@ -369,11 +432,129 @@ def _read_receipt(resp: object) -> None:
     listed = isinstance(caps, (list, tuple))
     _box_build_seen = listed and BUILD_CAPABILITY in caps
     _assignable_self_seen = listed and SELF_CAPABILITY in caps
+    _work_summary_seen = listed and WORK_SUMMARY_CAPABILITY in caps
+    _work_summary_v2_seen = listed and WORK_SUMMARY_V2_CAPABILITY in caps
 
 
 def assignable_self_seen() -> bool:
     """Has the latest box-push receipt listed `assignable_self`? Until it has, no `self`."""
     return _assignable_self_seen
+
+
+def work_summary_seen() -> bool:
+    """Has the latest box-push receipt listed `work_summary`? Until it has, no summary."""
+    return _work_summary_seen or _work_summary_v2_seen
+
+
+def work_summary_v2_seen() -> bool:
+    """Has the latest box-push receipt listed `work_summary_v2`? Until it has, no v2 rows."""
+    return _work_summary_v2_seen
+
+
+def push_work_summary(db: Session, *, now: datetime | None = None) -> dict | None:
+    """Send each mapped project's weekly work summary (GRPH-P121). None when nothing is sent
+    because the box switch is off or the console has advertised neither `work_summary` nor
+    `work_summary_v2` (which adds the v2 rows to every v1 one).
+
+    It runs in the sync, after the box push whose receipt it reads, and sends one request at
+    a time, each answered before the next is sent: the console takes one week of one project
+    per request (`X-Cloud-Project` names it) and the newest request it receives is always
+    built from the newest rows, so the body carries no timestamp or sequence. A project's
+    first summary covers up to 52 weeks; every later one the current week and the 8 before
+    it. A refusal or an error stops that project for this sync and leaves it to the next,
+    which recomputes its rows rather than resending these. The deployment credential is the
+    only auth the route takes; a box without one sends nothing.
+
+    Two syncs never push at once, whichever API workers handle them: the second waits for
+    the first to finish and only then reads the box (GRPH-2365, `_one_summary_push`), so
+    "latest push wins" on the console is enough.
+    """
+    from app.config import settings
+
+    if not settings.work_summary_push:
+        return None
+    if not (_work_summary_seen or _work_summary_v2_seen):
+        return None
+    with _one_summary_push(db):
+        return _push_work_summary_locked(db, now=now)
+
+
+@contextmanager
+def _one_summary_push(db: Session) -> Iterator[None]:
+    """Hold this box's one work-summary push slot for the length of the block (GRPH-2365).
+
+    The thread lock queues the sync requests of one worker process. On Postgres the box runs
+    several workers (`WEB_CONCURRENCY`) and any of them may take a sync, so a session-level
+    advisory lock queues them all. It is held on its own connection, not the caller's, so
+    the commits and rollbacks of the push never touch it, and it is session-level so that
+    no transaction stays open while the console answers. Postgres frees it when that
+    connection ends, so a worker killed mid-push never blocks the next sync. SQLite is
+    always one process (`serve.effective_workers`): the thread lock is the whole guarantee.
+    """
+    with _summary_lock:
+        bind = db.get_bind()
+        if bind.dialect.name != "postgresql":
+            yield
+            return
+        with bind.engine.connect() as conn:
+            conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": _SUMMARY_PUSH_KEY})
+            conn.commit()
+            try:
+                yield
+            finally:
+                try:
+                    conn.execute(text("SELECT pg_advisory_unlock(:k)"),
+                                 {"k": _SUMMARY_PUSH_KEY})
+                    conn.commit()
+                except Exception:  # noqa: BLE001 — the push is over; only the unlock failed
+                    # Returned to the pool, this session would keep the lock and block
+                    # every later push. Closing it is what makes Postgres let go.
+                    logger.exception(
+                        "work summary push lock was not released; closing its connection")
+                    conn.invalidate()
+
+
+def _push_work_summary_locked(db: Session, *, now: datetime | None) -> dict:
+    # Every row below is read after `_one_summary_push` is held: a push that waited sends
+    # what the box holds now, never what it held when it started waiting.
+    from app.services import code_sync, link_device, work_summary
+
+    try:
+        base, auth = code_sync._console_auth(db)
+    except code_sync.NotLinked:
+        return {"sent": [], "skipped": "no deployment credential"}
+    now = now or datetime.now(timezone.utc)
+    url = f"{base.rstrip('/')}/api/sync/work-summary"
+    out: dict = {"sent": [], "errors": []}
+    for row in sorted(link_device.mappings(db).values(), key=lambda m: m.local_project_id):
+        if not row.cloud_project_id:
+            continue
+        project_id = row.local_project_id
+        weeks = (work_summary.RECENT_WEEKS if project_id in _summary_backfilled
+                 else work_summary.FIRST_WEEKS)
+        headers = {**auth, "X-Cloud-Project": row.cloud_project_id}
+        sent = 0
+        try:
+            for body in work_summary.weekly_bodies(
+                    db, project_id, now=now, weeks=weeks, v2=_work_summary_v2_seen):
+                resp = httpx.post(url, json=body, headers=headers, timeout=_TIMEOUT)
+                if resp.status_code == 422:
+                    try:
+                        detail = resp.json()
+                    except ValueError:
+                        detail = None
+                    logger.warning("console refused the work summary for %s week %s: %s",
+                                   project_id, body["week"], detail)
+                    raise RuntimeError(f"refused week {body['week']}: {detail}")
+                resp.raise_for_status()
+                sent += 1
+        except Exception as e:  # noqa: BLE001 — the next sync recomputes and sends again
+            db.rollback()
+            out["errors"].append({"project_id": project_id, "error": f"{type(e).__name__}: {e}"})
+            continue
+        _summary_backfilled.add(project_id)
+        out["sent"].append({"project_id": project_id, "weeks": sent})
+    return out
 
 
 def publish_enabled(db: Session, project_id: str, flag: str) -> bool:

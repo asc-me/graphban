@@ -28,7 +28,7 @@ vi.mock("@/lib/api", () => ({
   api: {
     projects: vi.fn(async () => [project]),
     counts: vi.fn(async () => ({
-      items: 41, items_in_progress: 3, requests: 7, review: 5, triage_new: 4, lessons_published: 6,
+      items: 41, items_in_progress: 3, requests: 7, review: 5, triage_waiting: 4, lessons_published: 6,
       items_open: 41, requests_untriaged: 7, code_nodes: 2184, mcp_tools: 24, fleet_agents: 3, outposts: 2, live_agents: 2,
     })),
     orgs: vi.fn(async () => [{ id: "org1", name: "Acme", plan: "pro", role: "owner" }]),
@@ -82,7 +82,7 @@ describe("GRPH-1142 grouping", () => {
     expect(SECTIONS.map((s) => [s.label, s.pages.map((p) => p.label)])).toEqual([
       ["Plan", ["Triage", "Tracker", "Requests", "Specs", "Roadmap"]],
       ["Build", ["Links", "Code graph", "Stack", "Rules", "MCP Tools", "Fleet", "Outposts"]],
-      ["Observe", ["Memory", "Lessons", "Activity", "Live", "Harness"]],
+      ["Observe", ["Memory", "Lessons", "Activity", "Live", "Runs", "Harness"]],
     ]);
     const harness = SECTIONS[2].pages.find((p) => p.view === "harness");
     expect(harness?.desc).toBe("Which agent can review which change");
@@ -203,7 +203,7 @@ describe("GRPH-1142 rail flyout", () => {
     expect(fly).toHaveTextContent("PLAN");
     expect(fly).toHaveTextContent("CORE");
     expect(within(fly).getByRole("link", { name: /Tracker/ })).toHaveTextContent("One linear stream of work");
-    expect(await within(fly).findByText("41")).toBeInTheDocument();
+    expect(await within(fly).findByText("4")).toBeInTheDocument(); // Triage (GRPH-2326)
     expect(fly).toHaveTextContent("esc to close");
     expect(screen.getByTestId("here")).toHaveTextContent("/p/CORE/code");
   });
@@ -215,8 +215,8 @@ describe("GRPH-1142 rail flyout", () => {
     const icon = rail().getByRole("button", { name: "Observe" });
     await user.click(icon);
     const fly = await screen.findByRole("dialog", { name: "Observe" });
-    expect(within(fly).getAllByRole("link").map((l) => l.textContent?.match(/^(Memory|Lessons|Activity|Live|Harness)/)?.[1]))
-      .toEqual(["Memory", "Lessons", "Activity", "Live", "Harness"]);
+    expect(within(fly).getAllByRole("link").map((l) => l.textContent?.match(/^(Memory|Lessons|Activity|Live|Runs|Harness)/)?.[1]))
+      .toEqual(["Memory", "Lessons", "Activity", "Live", "Runs", "Harness"]);
     expect(within(fly).getByRole("link", { name: /Live/ })).toHaveTextContent("Who is on the project right now");
     expect(screen.getByTestId("here")).toHaveTextContent("/tracker");
   });

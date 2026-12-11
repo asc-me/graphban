@@ -56,8 +56,25 @@ def parse(value: str | None) -> tuple[int, int] | None:
     return k, n
 
 
+#: Per-file weights that differ on SQLite by enough to unbalance its shards (GRPH-1968),
+#: laid over `shard_weights.json` when the run's DATABASE_URL is SQLite. Only outliers belong
+#: here: `tests/test_roster_bind_parameters.py` builds a roster past SQLite's 32,766-parameter
+#: limit and measured 58.78s for one call on SQLite (`-n 4`, darwin, 2026-11-30) against its
+#: 0.98 in the Postgres table — enough on its own to make SQLite shard 1/3 take 112-140s while
+#: 2/3 and 3/3 took 60-64s. Every SQLite shard reads the same URL scheme, so every shard still
+#: computes the same partition.
+_SQLITE_WEIGHTS = Path(__file__).with_name("shard_weights_sqlite.json")
+
+
+def _is_sqlite() -> bool:
+    return os.environ.get("DATABASE_URL", "sqlite").startswith("sqlite")
+
+
 def load_weights() -> dict[str, float]:
-    return json.loads(_WEIGHTS.read_text())
+    weights = json.loads(_WEIGHTS.read_text())
+    if _is_sqlite():
+        weights.update(json.loads(_SQLITE_WEIGHTS.read_text()))
+    return weights
 
 
 def partition(files: list[str], n: int, weights: dict[str, float]) -> list[list[str]]:

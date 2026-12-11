@@ -51,7 +51,7 @@ def task_from_row(row: dict) -> Task:
         capabilities=tuple(row.get("capabilities") or ()), size_band=str(row.get("size_band") or ""),
         check=Check(str(check["command"]), tuple(check.get("tests") or ())) if check else None,
         reference=str(row.get("reference") or ""), expect=str(row.get("expect") or ""),
-        ref=str(row.get("ref") or ""),
+        ref=str(row.get("ref") or ""), quick=row.get("quick") is True,
     )
 
 
@@ -90,6 +90,13 @@ class Plan:
     skipped: list[Skipped] = field(default_factory=list)
     #: Per source suite: how many tasks it contributed. `all` reports an empty one as 0.
     counts: dict[str, int] = field(default_factory=dict)
+    #: Tasks the whole run plans when this invocation runs only some of them (`--task`): posted
+    #: as `planned`, so per-task posts accumulate into one baseline that stays partial until
+    #: the last planned task reports (GRPH-2250). None for a run that posts every task at once.
+    planned: int | None = None
+    #: The run plans the suite's fixed quick sample (`--quick`): posted as `quick`, so the box
+    #: labels the baseline quick and never lets it stand in for a full one (GRPH-P113).
+    quick: bool = False
 
     @property
     def estimated_tokens(self) -> int:
@@ -541,7 +548,11 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
             except Exception as e:  # noqa: BLE001 - cleanup never changes a scored outcome
                 print(f"bench: could not remove {tree}: {e}", file=sys.stderr)
 
-    body = {"vendor": plan.adapter.split(":")[0], "model": plan.model, "binary_version": binary_version,
+    from ..adapters import fit_version
+
+    # The server stores at most 32 characters; a longer label refused the whole run (GRPH-2276).
+    body = {"vendor": plan.adapter.split(":")[0], "model": plan.model,
+            "binary_version": fit_version(binary_version),
             "suite_id": plan.suite_id, "suite_version": plan.suite_version,
             "tasks": [{"id": p.task.id, "title": p.task.title, "description": p.task.description,
                        "touchpoints": list(p.task.touchpoints),
@@ -607,6 +618,10 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
                          for r in results]}
     if run_id:
         post["run_id"] = run_id
+    if plan.planned is not None:
+        post["planned"] = plan.planned
+    if plan.quick:
+        post["quick"] = True
     if not results:
         return {"outcomes": [], "results": []}
     posted = client.post_bench_result(post)

@@ -49,7 +49,6 @@ class FakeCoord:
         self.item_id = "GRPH-999"
         self.agent_id = "GRPH-A9"
         self._lock = threading.Lock()
-
     def cadence(self) -> dict:
         self.cadence_calls += 1
         return {"heartbeat_interval_seconds": self._interval} if self._interval else {}
@@ -60,6 +59,35 @@ class FakeCoord:
         if self._beat_raises is not None:
             raise self._beat_raises
         return {"id": self.item_id}
+
+
+def _until(hb: Heartbeat, coord: FakeCoord, *, beats: int) -> None:
+    """Block until `beats` beats have been attempted, or the beat thread has exited.
+
+    An ORDERING, not a duration (GRPH-2062). These tests used to `time.sleep(0.1)` against a
+    0.02s cadence and then assert on what the beat thread had done — a wall-clock budget, and
+    under a loaded full-suite run the thread had not been scheduled for a single beat inside
+    it, so `gone` read empty for a cause that had never been tried. Waiting for the beat
+    count instead means "a failure happened" is a precondition the assertion runs after.
+
+    Why this is enough for the handler too: a beat's `except` runs in the thread before the
+    next beat starts, so `beats` attempts imply the first `beats - 1` were handled, and a
+    thread that exited has handled all of them. The caller's `stop()` joins the thread, which
+    orders the last handler's writes before its assertions. The deadline is only so a broken
+    heartbeat fails rather than hangs; nothing passes by reaching it.
+    """
+    deadline = time.monotonic() + 30
+    while coord.beats < beats and hb._thread is not None and hb._thread.is_alive():
+        assert time.monotonic() < deadline, f"{coord.beats} of {beats} beats in 30s"
+        time.sleep(0.005)
+
+
+def _after_failed_beats(hb: Heartbeat, coord: FakeCoord) -> None:
+    """Start, let two beats be attempted (or the thread give up after one), stop and join."""
+    hb.start()
+    _until(hb, coord, beats=2)
+    hb.stop(timeout=30)
+    assert hb._thread is not None and not hb._thread.is_alive(), "the thread was not joined"
 
 
 @pytest.fixture()
@@ -152,9 +180,7 @@ def test_a_transient_failure_does_not_declare_the_claim_gone(wt, failure):
     this fixes."""
     coord = FakeCoord(interval=0.02, beat_raises=failure)
     hb = Heartbeat(coord)
-    hb.start()
-    time.sleep(0.1)
-    hb.stop()
+    _after_failed_beats(hb, coord)
 
     assert hb.gone == "", f"a transient failure was treated as a lost claim: {hb.gone}"
     assert hb.misses > 0, "the failure was not recorded at all"
@@ -172,9 +198,7 @@ def test_a_failure_that_means_the_claim_is_gone_is_recorded_as_gone(wt, failure,
     means the child is building for nobody."""
     coord = FakeCoord(interval=0.02, beat_raises=failure)
     hb = Heartbeat(coord)
-    hb.start()
-    time.sleep(0.1)
-    hb.stop()
+    _after_failed_beats(hb, coord)
 
     assert hb.gone, f"{why}: not recorded as gone"
 
@@ -185,12 +209,15 @@ def test_a_gone_claim_stops_the_thread_rather_than_beating_forever(wt):
     coord = FakeCoord(interval=0.02, beat_raises=ProtocolError("HTTP 401"))
     hb = Heartbeat(coord)
     hb.start()
-    time.sleep(0.15)
-    settled = coord.beats
-    time.sleep(0.15)
-
-    assert coord.beats == settled, "the thread kept beating after the claim was gone"
-    hb.stop()
+    try:
+        # Waits for MORE beats than a gone claim may take, without calling stop(): only a
+        # thread that stopped itself returns before the count is reached.
+        _until(hb, coord, beats=5)
+        assert hb._thread is not None and not hb._thread.is_alive(), (
+            f"the thread kept beating after the claim was gone ({coord.beats} beats)")
+        assert coord.beats == 1, f"{coord.beats} beats after the first said the claim was gone"
+    finally:
+        hb.stop()
 
 
 # ---- lifecycle ---------------------------------------------------------------------------

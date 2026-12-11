@@ -3,6 +3,7 @@ from typing import Literal
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -14,6 +15,8 @@ from app.schemas import (MeOut, ProfileIn, LoginIn, PasswordChangeIn, PasswordRe
                          PasswordResetRequestIn, PreferencesIn, PreferencesOut,
                          RefreshIn, RegisterIn, TokenOut, UserOut)
 from app.security.deps import get_current_user
+from app.security import license as license_svc
+from app.services import registration as registration_svc
 from app.security.jwt import create_access_token, create_refresh_token, decode_token
 from app.security.net import client_ip
 from app.security.passwords import hash_password, verify_password
@@ -61,6 +64,11 @@ def register(body: RegisterIn, db: Session = Depends(get_db)):
     # `closed` admits nobody, invite or not — the kill switch.
     if settings.signup_mode == "closed":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "registration is closed")
+    # The license box is enforced here, not only in the form (GRPH-2107): sign-up and the
+    # invite-accept sign-up both come through this route.
+    if not body.accept_license:
+        raise _refuse("accept_license", "license_required",
+                      message="You must agree to the license terms to create an account.")
     invite = None
     if body.invite_token:
         invite = orgs_svc._validate_pending(orgs_svc.invite_by_token(db, body.invite_token))
@@ -84,7 +92,13 @@ def register(body: RegisterIn, db: Session = Depends(get_db)):
         initials=initials,
         password_hash=hash_password(body.password),
     )
+    license_svc.record_acceptance(user)
     db.add(user)
+    db.flush()
+    # Registered with Ascme Labs in the same transaction (GRPH-2108): the row is queued
+    # here and sent in the background, so sign-up never waits on the intake.
+    # The product-updates box (GRPH-2109) rides the same rows: ticked adds `updates_opt_in`.
+    registration_svc.enqueue_registration(db, user, product_updates=body.product_updates)
     db.commit()
     if invite is not None:
         if invite.kind == "platform":
@@ -237,7 +251,35 @@ def _me_out(db: Session, user: User) -> MeOut:
     return MeOut(id=user.id, name=user.name, handle=user.handle, email=user.email,
                  avatar=user.avatar, avatar2=user.avatar2,
                  avatar_pattern=user.avatar_pattern, initials=user.initials,
-                 api_keys=_api_key_summary(db, user))
+                 api_keys=_api_key_summary(db, user),
+                 license_version_accepted=user.license_version_accepted,
+                 license_accepted_at=user.license_accepted_at,
+                 license_version_current=license_svc.CURRENT_VERSION,
+                 license_current=license_svc.is_current(user),
+                 product_updates=registration_svc.product_updates(db, user))
+
+
+@router.get("/license", response_class=PlainTextResponse)
+def license_text():
+    """The shipped license text the sign-up checkbox links to (GRPH-2107). Public: it is
+    read before an account exists. `X-License-Version` names the version agreeing records."""
+    return PlainTextResponse(license_svc.license_text(),
+                             headers={"X-License-Version": license_svc.CURRENT_VERSION})
+
+
+@router.post("/me/license", response_model=MeOut)
+def accept_license(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Agree to the current license (GRPH-2107): records the version and the time.
+    Declining has no route — the web app signs the person out. Agents never call this:
+    acceptance is a person's act, so it takes a session token, not an API key."""
+    license_svc.record_acceptance(user)
+    # An account never registered at sign-up (it predates registration, or the server made
+    # it: the start.sh / graphban init operator) is registered on this, its first interactive
+    # acceptance (GRPH-2108). A no-op for an account already registered.
+    registration_svc.enqueue_registration(db, user)
+    db.commit()
+    db.refresh(user)
+    return _me_out(db, user)
 
 
 @router.get("/me", response_model=MeOut)
@@ -309,6 +351,8 @@ def update_me(body: ProfileIn, user: User = Depends(get_current_user),
                 code, org = problem
                 extra = {"org": org} if code == "handle_taken" and org else {}
                 raise _refuse("handle", code, **extra)
+    if "product_updates" in changed and changed["product_updates"] is None:
+        raise _refuse("product_updates", "product_updates_invalid")
     for f in ("avatar", "avatar_pattern"):
         if f in changed and changed[f] is None:
             raise _refuse(f, f"{f}_invalid")
@@ -333,6 +377,15 @@ def update_me(body: ProfileIn, user: User = Depends(get_current_user),
                     OrgMembership.user_id == user.id, OrgMembership.handle == old_handle)):
                 m.handle = new_handle
         user.handle = new_handle
+    if "product_updates" in changed:
+        # Opting in adds the contact to the Resend audience, opting out removes it — sent
+        # through the registration outbox, after the profile fields above (GRPH-2109).
+        try:
+            registration_svc.set_product_updates(db, user, changed["product_updates"])
+        except ValueError as exc:
+            db.rollback()
+            code = "license_required" if str(exc) == "license_required" else "product_updates_unavailable"
+            raise _refuse("product_updates", code) from None
     db.commit()
     db.refresh(user)
     return _me_out(db, user)

@@ -19,6 +19,7 @@ until something puts a bound on it (`spawn.await_registration` is the other half
     claude        2.1.233 (Claude Code)          semver
     cursor-agent  2026.04.17-787b533             CalVer plus a git hash
     grok          grok 1.0.5 (5115b46bc909) [stable]
+    codex         codex-cli 0.174.0
 
 So there is no single semver comparison to make. What works for all three is the first
 run of dotted numbers, compared as a tuple of ints: `2.1.233` -> (2, 1, 233) and
@@ -58,7 +59,17 @@ class AdapterUnavailable(AdapterError):
 
 
 class VersionUnsupported(AdapterError):
-    pass
+    """The binary's version is outside the adapter's range — or could not be read at all.
+
+    `parsed` is what `parse_version` made of the version line: empty when the line held no
+    dotted number. The two cases share this exception (both refuse to spawn), but only an
+    empty `parsed` means the vendor's version FORMAT changed; a non-empty one is an install
+    outside the range, a fact about the machine rather than the code (GRPH-2350).
+    """
+
+    def __init__(self, message: str, *, parsed: tuple[int, ...] = ()):
+        super().__init__(message)
+        self.parsed = parsed
 
 
 class TuningUnsupported(AdapterError):
@@ -96,6 +107,31 @@ def parse_version(text: str) -> tuple[int, ...]:
     if not match:
         return ()
     return tuple(int(part) for part in match.group(1).split("."))
+
+
+#: The longest `binary_version` the server stores (`FIELD_MAX` in backend/app/services/bench.py).
+VERSION_MAX = 32
+
+
+def fit_version(text: str, limit: int = VERSION_MAX) -> str:
+    """`text` as a label the server will store: at most `limit` characters, still naming the release.
+
+    A label that already fits is returned untouched, so existing grid keys do not move. A longer
+    one (`grok 1.0.100 (a43f92cc35ed) [stable]`, GRPH-2276) loses whole trailing words until it
+    fits; when even the leading words do not, the dotted release number stands alone. The same
+    input always gives the same output, so every post from one run carries one label.
+    """
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    words = text.split()
+    while len(words) > 1 and len(" ".join(words)) > limit:
+        words.pop()
+    kept = " ".join(words)
+    if len(kept) <= limit and parse_version(kept) == parse_version(text):
+        return kept
+    match = _NUMERIC.search(text)
+    return (match.group(1) if match else text)[:limit]
 
 
 def _fmt(version: tuple[int, ...]) -> str:
@@ -216,6 +252,14 @@ class Adapter:
         """Vendor flags for the knobs this adapter declares. Empty unless overridden."""
         return []
 
+    def same_model(self, asked: str, answered: str) -> bool:
+        """Is `answered` (from the vendor's result record) the model `asked` named?
+
+        Equality by default. Overridden only where an alias was measured to come back under
+        its wire name (claude, grok); see `adapters.same_model`.
+        """
+        return asked == answered
+
     def stream_touched(self, text: str) -> list[str]:
         """Paths this vendor's stdout says the run wrote. Default: the stream is silent.
 
@@ -265,6 +309,20 @@ class Adapter:
         apart. Default: nothing is required.
         """
         return None
+
+    #: True when `check_catalog` asks the binary, so drain startup resolves this adapter's
+    #: cells (`startup_refusal`) rather than only checking their syntax (GRPH-2341).
+    reads_catalog: ClassVar[bool] = False
+
+    def check_catalog(self, binary: Path, model: str, tuning: "Tuning | None" = None) -> str:
+        """The effort a cell will run at, or an `AdapterError` refusing it (GRPH-2341).
+
+        Asked by `resolve` at every spawn, after the model listing. Default: nothing more to
+        check, and the effort is whatever the cell named. `codex` overrides it to read its
+        model catalog fresh and refuse a model or effort the catalog and the API do not both
+        accept.
+        """
+        return (tuning or Tuning()).effort
 
     def account_limit(self, stdout: str, stderr: str) -> str:
         """What this vendor said about the ACCOUNT when the child died, or "" (GRPH-829).
@@ -374,9 +432,9 @@ def reports_tokens(adapter: str) -> bool:
     declaration, so the two cannot drift: adding the reader is what makes a vendor reportable,
     and a flag saying otherwise would be a second source for one fact.
 
-    Today only `gbagent` answers true, and that is a statement about the vendors rather than
-    about this package — a vendor is added to `result_facts` after its record has been
-    measured, never on the strength of documentation.
+    Which vendors answer true is a statement about the vendors rather than about this
+    package — a vendor is added to `result_facts` after its record has been measured, never
+    on the strength of documentation. `docs/fleet-adapters.md` lists them.
     """
     impl = ADAPTERS.get(adapter)
     return impl is not None and getattr(impl, "result_facts", None) is not None
@@ -398,6 +456,129 @@ def result_facts(adapter: str, stdout: str) -> dict:
         return reader(stdout) or {}
     except Exception:  # noqa: BLE001 — a vendor's malformed record is not this process's crash
         return {}
+
+
+def result_record(stdout: str) -> dict | None:
+    """The `{"type": "result", ...}` object a `--output-format json` run prints at exit.
+
+    Claude Code and grok print the same shape (GRPH-2308) with different layout: claude puts
+    the whole object on ONE line, grok pretty-prints it over many. Anything else on stdout
+    (a session-limit line printed before the record) is skipped rather than fatal; a stream
+    with no complete record — a child killed mid-write, or one that never reached the
+    model — is None.
+    """
+    found = result_record_span(stdout)
+    return found[0] if found else None
+
+
+def result_record_span(stdout: str) -> tuple[dict, int, int] | None:
+    """`(record, first, last)`: the result record and the stdout line range it spans.
+
+    Scanned from the end, since the record that counts is the one printed at exit. Two
+    layouts are recognised, and only those two: a record on ONE line (claude) and a record
+    pretty-printed from a line that is exactly `{` (grok), whose object is decoded forward
+    with `raw_decode` from that line. `first`/`last` index `stdout.splitlines()`,
+    inclusive, so a caller can read the lines printed beside the record (the
+    never-registered diagnostics).
+
+    LINEAR in the stream, and that is a requirement, not a nicety: `spawn.readable_stdout`
+    calls this on EVERY adapter's stdout when a child exits unregistered, and a stream-json
+    vendor (qwen-code, agy, gbagent) prints thousands of `{...}` lines with no result
+    record among them. Each line is parsed once on its own; a multi-line decode starts only
+    at a bare `{` line, which nested pretty-printed objects never are (they are indented).
+    """
+    import json as _json
+
+    text = stdout or ""
+    lines = text.splitlines()
+    if not text.strip():
+        return None
+    decoder = _json.JSONDecoder()
+    offsets: list[int] | None = None
+    for first in reversed(range(len(lines))):
+        line = lines[first]
+        if not line.startswith("{"):
+            continue
+        if line.rstrip() == "{":
+            if offsets is None:
+                offsets, pos = [], 0
+                body = "\n".join(lines)
+                for each in lines:
+                    offsets.append(pos)
+                    pos += len(each) + 1
+            try:
+                record, end = decoder.raw_decode(body, offsets[first])
+            except ValueError:
+                continue
+            last = body.count("\n", offsets[first], end)
+            if isinstance(record, dict) and record.get("type") == "result":
+                return record, first, first + last
+            continue
+        if not line.rstrip().endswith("}"):
+            continue
+        try:
+            record = _json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("type") == "result":
+            return record, first, first
+    return None
+
+
+def usage_facts(record: dict | None) -> dict:
+    """`tokens_in`, `tokens_out`, `turns_used` and `model` from a claude/grok result record.
+
+    `tokens_in` is EVERY input token the run sent, cached or not: `input_tokens` +
+    `cache_creation_input_tokens` + `cache_read_input_tokens`. Both vendors count the three
+    apart — measured, claude's 1-word answer was `input_tokens: 2` beside 35,999 cache-write
+    tokens, and grok's `total_tokens` equals input + cache_read + output. Reporting
+    `input_tokens` alone would make a cap over a claude child read 2 while it spent 36,005.
+
+    `model` is the one that ANSWERED: the `modelUsage` key that produced the most output.
+    A run can call more than one (a cheap model for a side task), and the one that wrote
+    the answer is the one the attempt is about.
+
+    No `usage`, or a non-numeric count, is `{}` — never zeros. "Not reported" and "used
+    nothing" are different facts, and the ledger renders the first as NULL.
+    """
+    if not isinstance(record, dict):
+        return {}
+    usage = record.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    tin, tout = usage.get("input_tokens"), usage.get("output_tokens")
+    if not isinstance(tin, int) or not isinstance(tout, int):
+        return {}
+    cached = sum(v for k in ("cache_creation_input_tokens", "cache_read_input_tokens")
+                 if isinstance(v := usage.get(k), int))
+    out: dict = {"tokens_in": tin + cached, "tokens_out": tout}
+    if isinstance(record.get("num_turns"), int):
+        out["turns_used"] = record["num_turns"]
+    models = record.get("modelUsage")
+    if isinstance(models, dict) and models:
+        def produced(item):
+            stats = item[1] if isinstance(item[1], dict) else {}
+            n = stats.get("outputTokens")
+            return n if isinstance(n, int) else -1
+        name, stats = max(models.items(), key=produced)
+        canonical = stats.get("canonicalModel") if isinstance(stats, dict) else None
+        out["model"] = str(canonical or name)
+    return out
+
+
+def same_model(adapter: str, asked: str | None, answered: str | None) -> bool:
+    """Does the model that answered satisfy the one that was asked for? (GRPH-2308)
+
+    Equality for every vendor except where the CLI is measured to resolve a short name to a
+    longer wire name: `claude --model sonnet` answers as `claude-sonnet-5-5`, and grok's
+    `grok-4.7` answers as `grok-4.7-build`. Without this every claude child asked for an
+    alias would be reported as a substitution — a finding manufactured from a spelling.
+    """
+    impl = ADAPTERS.get(adapter)
+    asked, answered = str(asked or ""), str(answered or "")
+    if impl is not None:
+        return impl.same_model(asked, answered)
+    return asked == answered
 
 
 def explain_exit(adapter: str, code: int | None) -> str | None:
@@ -466,7 +647,8 @@ def resolve(
     if not adapter.support.permits(version):
         raise VersionUnsupported(
             f"adapter {name!r}: {found} reports {reported!r} (parsed {_fmt(version)}), "
-            f"and this adapter supports {adapter.support.describe()}. Refusing to spawn."
+            f"and this adapter supports {adapter.support.describe()}. Refusing to spawn.",
+            parsed=version,
         )
 
     asked = (tuning or Tuning()).named()
@@ -479,52 +661,117 @@ def resolve(
         )
 
     if model:
-        known = adapter.known_models(found)
-        # `known` is None when the vendor cannot be asked, and that is NOT the same as an
-        # empty set — see `known_models`. Only a non-empty listing can refuse anything.
-        if known and model not in known:
-            raise ModelUnsupported(
-                f"adapter {name!r}: {found} does not list a model named {model!r}. "
-                f"It offers: {', '.join(sorted(known))}. Refusing to spawn, because a "
-                "model the vendor rejects costs a registration window and reads as a "
-                "broken adapter rather than as a typo."
-            )
+        check_model(name, adapter, found, model)
+    # GRPH-2341: read fresh at every spawn, never cached, so a catalog that dropped an effort
+    # since drain startup refuses here instead of starting a child that fails its first turn.
+    adapter.check_catalog(found, model, tuning)
 
-    return Resolved(adapter=adapter, binary=found, version=reported)
+    # Fitted once here, so the attempts the supervisor stamps and the bench posts agree (GRPH-2276).
+    return Resolved(adapter=adapter, binary=found, version=fit_version(reported))
+
+
+def check_model(name: str, adapter: "Adapter", found: Path, model: str) -> None:
+    """Refuse `model` when `found` lists its models and does not list this one.
+
+    The one place the "does not list a model named" refusal is made: `resolve` calls it before
+    a spawn, and the bench plan calls it through `model_refusal` to skip a pair that could never
+    run (GRPH-2278), so the two cannot disagree.
+    """
+    known = adapter.known_models(found)
+    # `known` is None when the vendor cannot be asked, and that is NOT the same as an
+    # empty set — see `known_models`. Only a non-empty listing can refuse anything.
+    if known and model not in known:
+        raise ModelUnsupported(
+            f"adapter {name!r}: {found} does not list a model named {model!r}. "
+            f"It offers: {', '.join(sorted(known))}. Refusing to spawn, because a "
+            "model the vendor rejects costs a registration window and reads as a "
+            "broken adapter rather than as a typo."
+        )
+
+
+def startup_refusal(name: str, model: str, effort: str,
+                    binary: str | Path | None = None) -> str | None:
+    """Why a cell on an adapter that reads its catalog cannot run, checked at drain startup.
+
+    None for an adapter that does not read one (`reads_catalog`), whose cells keep the
+    syntax-only check. For one that does, the cell is resolved exactly as a spawn resolves it,
+    so startup and spawn refuse on the same grounds (GRPH-2341).
+    """
+    adapter = ADAPTERS.get(name)
+    if adapter is None or not adapter.reads_catalog:
+        return None
+    try:
+        resolve(name, binary=binary, model=model, tuning=Tuning(effort=effort))
+    except AdapterError as exc:
+        return str(exc)
+    return None
+
+
+def model_refusal(name: str, model: str) -> str | None:
+    """`check_model`'s refusal for `model` on the named adapter's binary, else None.
+
+    None too when the adapter is unknown, its binary is not on PATH, or its listing could not
+    be run: those are other checks' reasons (doctor's), and a model that could not be looked up
+    is not refused on that ground.
+    """
+    adapter = ADAPTERS.get(name)
+    where = shutil.which(adapter.binary) if adapter is not None and model else None
+    if where is None:
+        return None
+    try:
+        check_model(name, adapter, Path(where), model)
+    except ModelUnsupported as exc:
+        return str(exc)
+    except AdapterError:
+        return None
+    return None
+
+
+def model_listing(harness: str) -> tuple[str, frozenset[str] | None] | None:
+    """(binary version, what the harness lists) for the box's inventory (GRPH-2279).
+
+    The listing is None when the harness cannot be asked and an empty set when it was asked and
+    listed nothing; the two are never merged. None overall when the harness cannot be resolved
+    here, which is the doctor's business and reports nothing.
+    """
+    try:
+        found = resolve(harness)
+    except AdapterError:
+        return None
+    try:
+        listing = found.adapter.known_models(found.binary)
+    except Exception:  # noqa: BLE001 - a harness that fails when asked is one that cannot be asked
+        listing = None
+    return found.version, listing
 
 
 from .agy import Agy  # noqa: E402
 from .claude import ClaudeCode  # noqa: E402
+from .codex import Codex  # noqa: E402
 from .cursor import CursorAgent  # noqa: E402
 from .dsh import Dsh  # noqa: E402
 from .gbagent import GbAgent  # noqa: E402
 from .grok import Grok  # noqa: E402
 from .qwen_code import QwenCode  # noqa: E402
 
-#: Only vendors whose flags and version strings were read off a real binary. `codex` is
-#: absent on purpose — see `adapters/codex.py`. A fabricated adapter fails as a child
-#: that starts and never registers, which costs a registration window and blames the
-#: vendor for the supervisor's mistake.
+#: Only vendors whose flags and version strings were read off a real binary. A fabricated
+#: adapter fails as a child that starts and never registers, which costs a registration
+#: window and blames the vendor for the supervisor's mistake. `codex` joined once its binary
+#: was run (GRPH-2324); until then it was refused by name.
 #: `gbagent` is the first-party one (PRD-24 D8). It is in this list on the same terms as
 #: the rest and gets no special handling anywhere in `resolve` — G4 says deleting it must
 #: change nothing about how the fleet is arbitrated.
 ADAPTERS: dict[str, Adapter] = {
     a.name: a for a in (
-        Agy(), ClaudeCode(), CursorAgent(), Dsh(), GbAgent(), Grok(), QwenCode(),
+        Agy(), ClaudeCode(), Codex(), CursorAgent(), Dsh(), GbAgent(), Grok(), QwenCode(),
     )
 }
 
 
 def _company_by_alias() -> dict[str, str]:
-    """Adapter name and company spelling → the company spelling each adapter declares.
-
-    Codex is absent from `ADAPTERS` on purpose (see `adapters/codex.py`) and the
-    matrix still records its company, so a declared `codex` has to fold too.
-    """
-    from .codex import Codex
-
+    """Adapter name and company spelling → the company spelling each adapter declares."""
     aliases: dict[str, str] = {}
-    for adapter in (*ADAPTERS.values(), Codex):
+    for adapter in ADAPTERS.values():
         company = getattr(adapter, "vendor", None)
         if not isinstance(company, str) or not company.strip():
             continue
@@ -537,6 +784,13 @@ def _company_by_alias() -> dict[str, str]:
 _COMPANY_BY_ALIAS = _company_by_alias()
 
 
+#: agy's packaged model ids (GRPH-2295). agy 1.5.25 lists only
+#: `gemini-4-hydrogen-{low,medium,high,xhigh}` and the matrix names two of them,
+#: so a child that declares the model id as its vendor is Google. Only this
+#: family is folded: `gemini-` alone has not been seen as a vendor string.
+_GOOGLE_MODEL_PREFIXES = ("gemini-4-hydrogen-",)
+
+
 def canonical_vendor(name: str) -> str:
     """One spelling per company (GRPH-1090; the grok half was GRPH-1120).
 
@@ -546,7 +800,8 @@ def canonical_vendor(name: str) -> str:
     spelling is kept because that is what the matrix and measured cells are
     already keyed by. Anything else is returned as given — a vendor this
     function has not seen as an adapter name or its company is not a guess.
-    A model id is not an alias except the grok prefix, which was measured.
+    A model id is not an alias except the grok prefix, which was measured,
+    and agy's `gemini-4-hydrogen-` family the matrix names (GRPH-2295).
 
     The backend holds the same map in `app.services.fleet.canonical_vendor`
     and cannot import this package (PRD-22 D-e). Registration there stores
@@ -560,6 +815,8 @@ def canonical_vendor(name: str) -> str:
         return name
     if key.startswith("grok-"):
         return _COMPANY_BY_ALIAS.get("grok", "xai")
+    if key.startswith(_GOOGLE_MODEL_PREFIXES):
+        return _COMPANY_BY_ALIAS.get("agy", "google")
     company = _COMPANY_BY_ALIAS.get(key)
     return company if company is not None else name
 
@@ -587,5 +844,6 @@ def checked_tuning(adapter: "str | Adapter | None", tuning: "Tuning") -> "Tuning
 __all__ = [
     "ADAPTERS", "Adapter", "AdapterError", "AdapterUnavailable", "Resolved", "Support",
     "UnknownAdapter", "VersionUnsupported", "canonical_vendor", "checked_tuning",
-    "default_exit_meaning", "explain_exit", "parse_version", "reports_tokens", "resolve",
+    "default_exit_meaning", "explain_exit", "fit_version", "parse_version", "reports_tokens", "resolve",
+    "result_record", "result_record_span", "same_model", "usage_facts",
 ]

@@ -25,6 +25,14 @@ ENFORCER_KINDS = (
 TRUTHS = ("db", "code", "repo_file", "derived")
 SCOPES = ("project", "org", "platform")
 CHANNELS = ("context", "skill", "doc")
+#: GRPH-2367 / GRPH-P121 "Risk mark on rules": the risk class a refusal under a rule carries.
+#: `high` — the work itself was wrong or unproven (red suite, unmet acceptance point, a test
+#: that cannot fail, conflict with the base, change outside declared files, broken migration,
+#: secret in a commit, unreviewed work). `standard` — the record was incomplete (missing
+#: evidence, PR link or attestation line, naming or format) or the rule governs process or
+#: permission rather than the work. The mark here is the single source of truth; the console
+#: never derives or overrides it.
+RISKS = ("high", "standard")
 GITOPS_ALL_MODELS = gitops.GITOPS_MODELS
 
 REPO_URL = "https://github.com/asc-me/graphban"
@@ -55,6 +63,13 @@ class Rule:
     models: tuple[str, ...] = GITOPS_ALL_MODELS
     gitops_field: str | None = None
     extra: dict = field(default_factory=dict)
+    #: One of `RISKS`. Keyword-only and with no default: a rule declared without its mark does
+    #: not construct, so no library rule can ship unmarked (GRPH-2367).
+    risk: str = field(kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.risk not in RISKS:
+            raise ValueError(f"rule {self.id!r} has risk {self.risk!r}; expected one of {RISKS}")
 
 
 def _src(path: str, symbol: str = "") -> Enforcer:
@@ -66,223 +81,334 @@ _GITOPS_CONTEXT = Enforcer("context", "get_context.gitops")
 _GITOPS_RULES = (
     Rule("gitops.base_branch", "merge", "Base branch",
          "Which branch work is cut from and merged back to.",
-         "advisory", _GITOPS_CONTEXT, "db", channel="context", gitops_field="base_branch"),
+         "advisory", _GITOPS_CONTEXT, "db", channel="context", gitops_field="base_branch",
+         risk="standard"),
     Rule("gitops.no_push_to_base", "merge", "No push to base",
          "Agents open a pull request instead of pushing to the base branch.",
          "advisory", _GITOPS_CONTEXT, "db", channel="context", gitops_field="no_push_to_base",
-         models=("prs_to_base", "prs_to_integration")),
+         models=("prs_to_base", "prs_to_integration"), risk="high"),
     Rule("gitops.branch_name_pattern", "build", "Branch naming",
          "Branches follow the project's naming pattern.",
          "advisory", _GITOPS_CONTEXT, "db", channel="context",
-         gitops_field="branch_name_pattern"),
+         gitops_field="branch_name_pattern", risk="standard"),
     Rule("gitops.pr_title_pattern", "merge", "PR title pattern",
          "Pull request titles follow the project's pattern.",
          "advisory", _GITOPS_CONTEXT, "db", channel="context", gitops_field="pr_title_pattern",
-         models=("prs_to_base", "prs_to_integration")),
+         models=("prs_to_base", "prs_to_integration"), risk="standard"),
     Rule("gitops.reviewer_bar", "review", "Reviewer bar",
          "What counts as a review: a Graphban sign-off, a forge approval, or both.",
-         "advisory", _GITOPS_CONTEXT, "db", channel="context", gitops_field="reviewer_bar"),
+         "advisory", _GITOPS_CONTEXT, "db", channel="context", gitops_field="reviewer_bar",
+         risk="standard"),
     Rule("gitops.model", "merge", "Gitops model",
          "The branching model the project runs (which of the gitops presets).",
-         "advisory", _GITOPS_CONTEXT, "db", channel="context", gitops_field="model"),
+         "advisory", _GITOPS_CONTEXT, "db", channel="context", gitops_field="model",
+         risk="standard"),
     Rule("release.version_from", "release", "Version source",
          "Where the release version comes from (tag, semver or calver).",
-         "advisory", _GITOPS_CONTEXT, "db", channel="context", gitops_field="version_from"),
+         "advisory", _GITOPS_CONTEXT, "db", channel="context", gitops_field="version_from",
+         risk="standard"),
     Rule("release.release_defined_in", "release", "Release process location",
          "The single path or URL where the project's release process is written.",
          "advisory", _GITOPS_CONTEXT, "db", channel="context",
-         gitops_field="release_defined_in"),
+         gitops_field="release_defined_in", risk="standard"),
     Rule("gitops.merge_method", "merge", "Merge method",
          "How the supervisor merges a PR: squash (default), merge or rebase.",
-         "advisory", _GITOPS_CONTEXT, "db", channel="context", gitops_field="merge_method"),
+         "advisory", _GITOPS_CONTEXT, "db", channel="context", gitops_field="merge_method",
+         risk="standard"),
 )
 
 RULES: tuple[Rule, ...] = _GITOPS_RULES + (
     Rule("gate.approval_earned_by_grill", "spec", "Approval is earned by the grill",
          "A PRD becomes approved by finishing its grill, never by setting the field.",
-         "enforced", _src("app/services/prds.py", "ApprovalNotEarned"), "code"),
+         "enforced", _src("app/services/prds.py", "ApprovalNotEarned"), "code", risk="standard"),
     Rule("gate.approved_body_is_baseline", "spec", "An approved body is its baseline",
          "An approved PRD's body is not edited in place; a change goes through "
          "request_rebaseline and is frozen when its grill completes.",
-         "enforced", _src("app/services/prds.py", "PrdApproved"), "code"),
+         "enforced", _src("app/services/prds.py", "PrdApproved"), "code", risk="standard"),
     Rule("gate.decompose_requires_approval", "plan", "Decompose needs approval",
          "Tasks are filed from a PRD only once it has earned approval.",
-         "enforced", _src("app/services/prds.py", "DecomposeRequiresApproval"), "code"),
+         "enforced", _src("app/services/prds.py", "DecomposeRequiresApproval"), "code",
+         risk="standard"),
     Rule("spec.remote_is_read_only", "plan", "Another deployment's spec is read-only",
          "A spec whose home is another deployment is shown here but cannot be decomposed; "
          "the refusal names its home box.",
-         "enforced", _src("app/services/spec_pull.py", "RemoteSpecRefused"), "code"),
+         "enforced", _src("app/services/spec_pull.py", "RemoteSpecRefused"), "code",
+         risk="standard"),
     Rule("gitops.observe_answer_required", "build", "Observe before the plan",
          "A gitops plan's Observe step needs a named answer before it, or the plan, can move on.",
-         "enforced", _src("app/services/gitops.py", "refuse_observe_progress"), "code"),
+         "enforced", _src("app/services/gitops.py", "refuse_observe_progress"), "code",
+         risk="standard"),
     Rule("gitops.checklist_needs_evidence", "build", "Checklist children need evidence",
          "A gitops checklist child cannot reach review or done without evidence.",
-         "enforced", _src("app/services/gitops.py", "refuse_already_progress"), "code"),
+         "enforced", _src("app/services/gitops.py", "refuse_already_progress"), "code",
+         risk="standard"),
     Rule("gitops.owned_by_org", "build", "Gitops owned by the org",
          "On a linked instance the git process is set by the org admin; project edits are refused.",
-         "enforced", _src("app/services/gitops.py", "Refused"), "code", scope="org"),
+         "enforced", _src("app/services/gitops.py", "Refused"), "code", scope="org",
+         risk="standard"),
     Rule("sync.link_needs_box_admin", "build", "Linking the box needs a box admin",
          "Linking, re-pointing or unlinking this deployment's cloud org is done by the box's "
          "operator or an owner/admin of one of their projects, not by any member.",
-         "enforced", _src("app/routers/sync.py", "refuse_unless_box_admin"), "code", scope="org"),
+         "enforced", _src("app/routers/sync.py", "refuse_unless_box_admin"), "code", scope="org",
+         risk="standard"),
     Rule("sync.destination_owned_by_org", "build", "The org owns a linked box's destination",
          "On a linked deployment the publish URL and branch are set by the org admin; a local "
          "path and branch saved on the box are refused and the stored pair is left as it is.",
-         "enforced", _src("app/routers/sync.py", "put_box_destination"), "code", scope="org"),
+         "enforced", _src("app/routers/sync.py", "put_box_destination"), "code", scope="org",
+         risk="standard"),
     Rule("sync.publishing_needs_box_admin", "build", "Publishing needs a box admin",
          "Turning this deployment's git publishing on or off, and setting its credential, is "
          "done by an admin of the box. An org admin and a non-admin on the box see the switch "
          "and cannot change it; the org never turns publishing on for a machine.",
          "enforced", _src("app/routers/platform.py", "_refuse_unless_box_admin"), "code",
-         scope="org"),
+         scope="org", risk="standard"),
     Rule("sync.publish_to_org_needs_admin", "build", "Publish to org needs a project admin",
          "Turning a project's publish-to-org switches (specs, item digests) off or on is done by "
          "its owner or an admin, not by any member.",
-         "enforced", _src("app/routers/projects.py", "set_publish_to_org"), "code"),
+         "enforced", _src("app/routers/projects.py", "set_publish_to_org"), "code",
+         risk="standard"),
+    Rule("prd.watcher_opt_in_owner_or_admin", "build",
+         "A PRD's watcher opt-in is set by its owner or a project admin",
+         "Opting a PRD in to (or out of) standing watchers is done by a signed-in person who "
+         "owns the PRD or administers its project; any other member is refused, and an agent "
+         "API key cannot reach the endpoint.",
+         "enforced", _src("app/routers/prds.py", "set_watcher_opt_in"), "code", risk="standard"),
     Rule("project.archive_person_only", "build", "Archiving a project is a person's act",
          "Archiving or unarchiving a project is done by a signed-in person; an agent API key is "
          "refused with a 403 that names this rule.",
-         "enforced", _src("app/routers/projects.py", "get_person"), "code"),
+         "enforced", _src("app/routers/projects.py", "get_person"), "code", risk="standard"),
     Rule("project.archive_needs_admin", "build", "Archiving a project needs a project admin",
          "Archiving or unarchiving a project is done by its owner or an admin, not by any member.",
-         "enforced", _src("app/routers/projects.py", "_require_archive_admin"), "code"),
+         "enforced", _src("app/routers/projects.py", "_require_archive_admin"), "code",
+         risk="standard"),
     Rule("project.archived_refuses_writes", "build", "An archived project refuses work writes",
          "Claiming, delegating, creating or updating an item in an archived project is refused, "
          "and its custom and adopted rules stop holding and recording. Its history stays "
          "readable.",
-         "enforced", _src("app/services/projects.py", "refuse_if_archived"), "code"),
+         "enforced", _src("app/services/projects.py", "refuse_if_archived"), "code",
+         risk="standard"),
     Rule("setup.posture_needs_instance_admin", "build", "The instance posture needs an instance admin",
          "Whether this box's secrets and signup are safe to expose is read only by its operator "
          "(hosted) or an owner of one of its projects (self-host); anyone else learns nothing.",
-         "enforced", _src("app/routers/setup.py", "instance_posture"), "code", scope="org"),
+         "enforced", _src("app/routers/setup.py", "instance_posture"), "code", scope="org",
+         risk="standard"),
     Rule("keys.rotate_only_where_it_replaces", "build", "A key is rotated only where rotating replaces it",
          "Rotate refuses a revoked key, a link key (relink instead), a fleet-wave key (End wave) "
          "and a key a gban command minted and stored (rerun that command).",
-         "enforced", _src("app/routers/apikeys.py", "rotate_key"), "code"),
+         "enforced", _src("app/routers/apikeys.py", "rotate_key"), "code", risk="standard"),
     Rule("keys.prd_limited", "build", "A key limited to one PRD claims only that PRD's work",
          "A key minted with prd_id is pinned to the PRD's project, its agents claim and review "
          "only that PRD's items, it writes (update_item, bounce, sign_off, release_item, "
          "link_items, heartbeat) only that PRD's items and never moves an item to another "
          "PRD, and it may not act as an agent registered on another key.",
-         "enforced", _src("app/security/authz.py", "require_prd_key_caller"), "code"),
+         "enforced", _src("app/security/authz.py", "require_prd_key_caller"), "code",
+         risk="standard"),
     Rule("prd_links.one_org", "plan", "A PRD link joins two PRDs of one organization",
          "A link request to a PRD in another organization, one the caller cannot read, or one "
          "that does not exist gets one indistinguishable refusal (GRPH-P104 S1).",
-         "enforced", _src("app/services/links.py", "_refuse_prd"), "code", scope="org"),
+         "enforced", _src("app/services/links.py", "_refuse_prd"), "code", scope="org",
+         risk="standard"),
     Rule("prd_links.write_access", "plan", "A PRD link is requested and decided with write access",
          "A link is requested from a PRD the caller can write, decided by someone who can write "
          "the receiving project, and unlinked by someone who can write either side.",
-         "enforced", _src("app/services/links.py", "Refused"), "code"),
+         "enforced", _src("app/services/links.py", "Refused"), "code", risk="standard"),
     Rule("prd_links.person_decides", "plan", "A person decides a PRD link by default",
          "Accepting or declining an incoming PRD link is a person's act unless the organization "
          "lets a receiving agent; unlinking is always a person's (needs_person). The first decision wins; a later one is "
          "refused already_decided.",
-         "enforced", _src("app/services/links.py", "_needs_person"), "code", scope="org"),
+         "enforced", _src("app/services/links.py", "_needs_person"), "code", scope="org",
+         risk="standard"),
     Rule("reach.deploy_not_delegable", "plan", "Deploy-reach work is not delegated",
          "An item declared reach=deploy acts on a running system and is never delegated.",
-         "enforced", _src("app/services/delegation.py", "Refused"), "code"),
+         "enforced", _src("app/services/delegation.py", "Refused"), "code", risk="high"),
     Rule("reach.acknowledge_signals", "plan", "Reach signals need an acknowledgement",
          "Work whose text suggests a running system needs acknowledge_reach=true to delegate.",
-         "enforced", _src("app/services/delegation.py", "Refused"), "code"),
+         "enforced", _src("app/services/delegation.py", "Refused"), "code", risk="high"),
     Rule("close.resolution_points_at_the_work", "review", "A duplicate points at finished work",
          "An item closed as a duplicate or superseded skips the attestation only because it "
          "names the work that replaced it: a duplicate's target must be done, in the same "
          "project, and the agent holding the item cannot close it this way.",
-         "enforced", _src("app/services/items.py", "ResolutionRefused"), "code"),
+         "enforced", _src("app/services/items.py", "ResolutionRefused"), "code", risk="standard"),
     Rule("review.not_own_work", "review", "Not your own work",
          "The agent that built an item cannot sign it off.",
-         "enforced", _src("app/services/fleet.py", "SelfReview"), "code"),
+         "enforced", _src("app/services/fleet.py", "SelfReview"), "code", risk="high"),
     Rule("decision.filer_cannot_answer", "build", "The asker does not answer its own question",
          "The agent that filed a decision wait cannot answer it; another agent or a person does.",
-         "enforced", _src("app/services/waits.py", "OwnWaitRefused"), "code"),
+         "enforced", _src("app/services/waits.py", "OwnWaitRefused"), "code", risk="standard"),
     Rule("review.adversarial_evidence", "review", "Sign-off needs adversarial evidence",
          "Work above the effort threshold is signed off only with a sabotage receipt.",
-         "enforced", _src("app/services/fleet.py", "MissingAdversarialEvidence"), "code"),
+         "enforced", _src("app/services/fleet.py", "MissingAdversarialEvidence"), "code",
+         risk="high"),
     Rule("review.attest_the_head", "review", "Attest the head, not the base",
          "A sign-off names the commit reviewed, never the commit the branch was cut from.",
-         "enforced", _src("app/services/fleet.py", "AttestedTheBase"), "code"),
+         "enforced", _src("app/services/fleet.py", "AttestedTheBase"), "code", risk="high"),
     Rule("review.predicates_compared", "review", "Predicates must have run",
          "A check that could not run is not a pass; it needs a comparison or a recorded waiver.",
-         "enforced", _src("app/services/fleet.py", "UncomparedPredicate"), "code"),
+         "enforced", _src("app/services/fleet.py", "UncomparedPredicate"), "code", risk="high"),
     Rule("review.clause_capability", "review", "Reviewer holds the clause's capability",
          "An acceptance clause needing a tool or a human is signed off only by a reviewer "
          "who declared it.",
-         "enforced", _src("app/services/fleet.py", "ClauseCapability"), "code"),
+         "enforced", _src("app/services/fleet.py", "ClauseCapability"), "code", risk="high"),
     Rule("review.acceptance_covered", "review", "Every acceptance clause is tested",
          "Sign-off names a test for each clause under ## Acceptance.",
-         "enforced", _src("app/services/fleet.py", "MissingAcceptanceCoverage"), "code"),
+         "enforced", _src("app/services/fleet.py", "MissingAcceptanceCoverage"), "code",
+         risk="high"),
     Rule("review.dependencies_done", "review", "Open dependencies are not signed off",
          "Sign-off refuses an item while a dependency link points at work that is not done. "
          "A planner can waive it on the record with a reason.",
-         "enforced", _src("app/services/fleet.py", "DependenciesOpen"), "code"),
+         "enforced", _src("app/services/fleet.py", "DependenciesOpen"), "code", risk="high"),
     Rule("memory.independent_adjudication", "learn", "Agents do not publish their own memory",
          "An agent may discard its candidate shard; only an independent judge publishes one.",
-         "advisory", _src("app/services/memory.py", "agent_publish"), "code", channel="doc"),
+         "advisory", _src("app/services/memory.py", "agent_publish"), "code", channel="doc",
+         risk="standard"),
     Rule("memory.write_mode", "learn", "Memory write mode",
          "Whether a candidate shard waits for review, is published on a judge's score, or is "
          "published with no assessment at all (trusted). A person sets it, with a reason.",
-         "advisory", _src("app/services/memory.py"), "db", channel="doc"),
+         "advisory", _src("app/services/memory.py"), "db", channel="doc", risk="standard"),
     Rule("memory.write_access", "learn", "Changing memory needs write access",
          "Retiring, restoring or applying recommendations to a shard needs write access to its "
          "project, or to at least one project when the shard has none.",
-         "enforced", _src("app/routers/memory.py", "refuse_memory_write"), "code"),
+         "enforced", _src("app/routers/memory.py", "refuse_memory_write"), "code", risk="standard"),
     Rule("memory.retire_window", "learn", "Retire and restore follow the shard's state",
          "Only a published shard can be retired or kept, and a retired shard can be restored for "
          "14 days; after that the retirement is final.",
-         "enforced", _src("app/services/memory.py", "RetireRefused"), "code"),
+         "enforced", _src("app/services/memory.py", "RetireRefused"), "code", risk="standard"),
     Rule("review.role_gated_tools", "review", "Role-gated tools",
          "MCP tools outside an agent's role are refused.",
-         "enforced", _src("app/services/fleet.py", "check_tool_role"), "code"),
+         "enforced", _src("app/services/fleet.py", "check_tool_role"), "code", risk="standard"),
     Rule("review.reviewer_diversity", "review", "Reviewer diversity",
          "Review should come from a different vendor than the builder.",
-         "advisory", _src("app/services/fleet.py"), "code", channel="doc"),
+         "advisory", _src("app/services/fleet.py"), "code", channel="doc", risk="standard"),
     Rule("merge.ci_green", "merge", "Merged work passed CI",
          "CI attests suite_green on each item's branch; this reads the latest attestation on a "
          "merged item.",
-         "checked", Enforcer("ci_job", ".github/workflows/ci.yml"), "derived"),
+         "checked", Enforcer("ci_job", ".github/workflows/ci.yml"), "derived", risk="high"),
     Rule("forge.branch_protection", "merge", "Forge branch protection",
          "The forge refuses direct pushes to the base branch.",
-         "external", Enforcer("forge", "branch protection"), "derived"),
+         "external", Enforcer("forge", "branch protection"), "derived", risk="high"),
     Rule("forge.required_checks", "merge", "Forge required checks",
          "Which checks the forge requires before a pull request can merge.",
-         "external", Enforcer("forge", "required status checks"), "derived"),
+         "external", Enforcer("forge", "required status checks"), "derived", risk="high"),
     Rule("plan.budget_cap", "plan", "Budget cap",
          "The gbfleet supervisor stops a worker that exceeds its budget.",
-         "external", Enforcer("supervisor", "gbfleet budget cap"), "db", scope="org"),
+         "external", Enforcer("supervisor", "gbfleet budget cap"), "db", scope="org",
+         risk="standard"),
     Rule("rules.person_adopts", "learn", "A person adopts a rule",
          "Only a person's request turns a library rule on or off or changes its params; "
          "agents and the recommendation engine only suggest.",
-         "enforced", _src("app/services/rule_toggles.py", "Refused"), "code"),
+         "enforced", _src("app/services/rule_toggles.py", "Refused"), "code", risk="standard"),
     Rule("rules.org_lock_holds", "learn", "An org lock holds",
          "A project cannot override a library rule its org has locked.",
-         "enforced", _src("app/services/rule_toggles.py", "Refused"), "code", scope="org"),
+         "enforced", _src("app/services/rule_toggles.py", "Refused"), "code", scope="org",
+         risk="standard"),
     Rule("rules.toggle_needs_admin", "learn", "Toggles need a project admin",
          "A project's library rule toggles are set by its owner or an admin.",
-         "enforced", _src("app/services/rule_toggles.py", "Refused"), "code"),
+         "enforced", _src("app/services/rule_toggles.py", "Refused"), "code", risk="standard"),
     Rule("rules.proposal_cited", "learn", "A rule proposal is cited and checkable",
          "A rule proposal needs a citation that resolves (an item, observation or lesson of the "
          "project, a file present at the cited commit, or a url), a valid draft and a "
          "computable direction; a citation that could not be checked is a refusal.",
-         "enforced", _src("app/services/rule_proposals.py", "Refused"), "code"),
+         "enforced", _src("app/services/rule_proposals.py", "Refused"), "code", risk="standard"),
     Rule("line.one_per_project", "plan", "One maintenance line per project",
          "A project has at most one maintenance line; a second create_line is refused and "
          "names the existing line.",
-         "enforced", _src("app/services/lines.py", "Refused"), "code"),
+         "enforced", _src("app/services/lines.py", "Refused"), "code", risk="standard"),
     Rule("org.only_owner_cannot_leave", "build", "The only owner cannot leave",
          "A member may leave an organization, but its only owner is refused until somebody "
          "else is made an owner.",
-         "enforced", _src("app/services/orgs.py", "leave_org"), "code", scope="org"),
+         "enforced", _src("app/services/orgs.py", "leave_org"), "code", scope="org",
+         risk="standard"),
     Rule("build.blocker_names_what_it_waits_on", "build", "A blocker names what it waits on",
          "A blocker written through update_item names an item key, a person or a decision, a "
          "typed wait or a blocking-fix filing; a note naming none of these is refused, so no "
          "blocker can gate a drain after what it waited on has landed.",
-         "enforced", _src("app/services/items.py", "refuse_unnamed_blocker"), "code"),
+         "enforced", _src("app/services/items.py", "refuse_unnamed_blocker"), "code",
+         risk="standard"),
+    Rule("plan.dependency_links_are_acyclic", "plan", "Dependency links form no cycle",
+         "A dependency link a → b is refused when b already depends on a, directly or through "
+         "other dependency links; two items waiting on each other never become ready. A "
+         "blocker naming such an item is skipped with a note on the item instead.",
+         "enforced", _src("app/services/links.py", "create_link"), "code", risk="standard"),
     Rule("agents.operating_loop", "build", "Operating loop",
          "Agents follow the operating loop and invariants in AGENTS.md.",
-         "advisory", Enforcer("doc", "AGENTS.md"), "repo_file", channel="doc"),
+         "advisory", Enforcer("doc", "AGENTS.md"), "repo_file", channel="doc", risk="standard"),
 )
 
 RULES_BY_ID = {r.id: r for r in RULES}
+
+
+def risk_of(rule_id: str) -> str | None:
+    """The risk mark of a library rule — static (`RULES`) or pack (`LIBRARY_RISK`) — or None
+    for an id the library does not mark (an org's own rule is GRPH-2368's). None is unmarked,
+    never a guess at `standard`."""
+    rule = RULES_BY_ID.get(rule_id)
+    return rule.risk if rule is not None else LIBRARY_RISK.get(rule_id)
+
+
+#: The two levels a gate row is keyed by (GRPH-P121 "Gate rows").
+GATE_LEVELS = ("observe", "enforce")
+
+
+def levels_in_force(db: Session, project_id: str | None) -> dict[str, str]:
+    """Rule id -> its level (one of `GATE_LEVELS`) for every rule that applies to the project
+    right now (GRPH-2386). A sign-off keeps this beside its audit row, so the work summary's
+    gate rows can count the item in the row of each rule, at the level the rule had at that
+    moment, without rebuilding toggle history.
+
+    - A static rule with a server refusal path (`enforced`) has no switch: it is in force for
+      every project, at `enforce`. A static rule that is advisory, checked or external gates
+      nothing and has no level, so it is not listed — never drawn as enforcing.
+    - A library rule or an org's own rule that is on is `observe` while it observes and
+      `enforce` once active. One that is off, or that no longer loads against its primitive
+      (unmeasured), is not listed.
+    """
+    from app.services import rule_toggles
+
+    out = {r.id: "enforce" for r in RULES
+           if r.enforcement == "enforced" and r.id not in rule_toggles.LIBRARY}
+    for t in rule_toggles.effective(db, project_id):
+        lib = rule_toggles.LIBRARY.get(t["rule_id"])
+        if t.get("unmeasured_reason") or (lib is not None and lib.unmeasured_reason):
+            continue
+        if t.get("state") == "observing":
+            out[t["rule_id"]] = "observe"
+        elif t["on"]["value"]:
+            out[t["rule_id"]] = "enforce"
+    return out
+
+
+#: A review bounce's KIND, as the reviewer records it, and the risk class (one of `RISKS`) it
+#: reads back as (GRPH-2369). For a review bounce the reviewer's recorded kind decides the
+#: class — nothing derives it from the reason text (`harness.bounce_category` is a keyword
+#: guess).
+BOUNCE_KIND_RISK = {"defect": "high", "record": "standard"}
+BOUNCE_KINDS = tuple(BOUNCE_KIND_RISK)
+
+
+def bounce_risk_class(kind: str | None) -> str | None:
+    """The risk class a bounce's recorded kind reads back as, or None when it names none.
+
+    None is not a class. A bounce without a kind is left out of the review gate rows, so an
+    unrecorded class is never guessed; a kind outside `BOUNCE_KINDS` is refused at the bounce
+    and reads back as None here too.
+    """
+    return BOUNCE_KIND_RISK.get(kind) if isinstance(kind, str) else None
+
+
+def review_gate_bounces(kinds) -> dict[str, int]:
+    """Review bounces counted per risk class — the review gate rows' bounce input.
+
+    Takes each bounce's recorded kind. A bounce whose kind is missing (or unreadable) adds to
+    no class: it appears in no review gate row, rather than in a guessed one. A class with no
+    bounce is absent, not 0, because the caller decides which rows it sends.
+    """
+    out: dict[str, int] = {}
+    for kind in kinds:
+        risk = bounce_risk_class(kind)
+        if risk is not None:
+            out[risk] = out.get(risk, 0) + 1
+    return out
+
 
 #: Library rules (the signed pack's, `rule_toggles.LIBRARY`) whose primitive's refusal cites the
 #: rule id from code. They are drawn from the pack, not from `RULES` — a static entry here would
@@ -290,6 +416,31 @@ RULES_BY_ID = {r.id: r for r in RULES}
 LIBRARY_BOUND_RULE_IDS = frozenset({"review.sabotage_required", "review.gap_blocks_sign_off",
                                     "review.distinct_vendor", "build.engine_evidence",
                                     "accept.human_clause_blocks", "build.found_bug"})
+
+#: GRPH-2367: the risk mark of each library rule the signed pack carries (`rule_toggles.LIBRARY`).
+#: The pack's templates hold no mark, and their ids are fixed in code (each gate checks
+#: `RULE in LIBRARY`), so the mark is declared here, beside the static rules', and read through
+#: `risk_of`. A pack rule absent from this table has no mark, and a test fails on it.
+LIBRARY_RISK: dict[str, str] = {
+    # high: the work itself was wrong or unproven.
+    "review.sabotage_required": "high",       # a test that cannot fail
+    "review.gap_blocks_sign_off": "high",     # an acceptance point not met
+    "accept.human_clause_blocks": "high",     # an acceptance point nobody could check
+    "build.engine_evidence": "high",          # the suite not shown green on every engine
+    "merge.reopen_on_red": "high",            # a red suite after merge
+    "merge.done_predicates": "high",          # done without the predicates (suite_green, ...)
+    "review.sign_off_before_done": "high",    # done without review
+    "build.undeclared_files": "high",         # a change outside declared files
+    "plan.exclusive_areas": "high",           # colliding migrations: two heads, broken upgrade
+    # standard: the record was incomplete, or the rule shapes process.
+    "review.evidence_attached": "standard",   # missing evidence
+    "review.distinct_vendor": "standard",
+    "review.staff_every_row": "standard",
+    "build.found_bug": "standard",
+    "build.test_scope": "standard",
+    "build.generated_files": "standard",
+    "plan.path_classes": "standard",
+}
 
 #: Package data written by the build of what ships — `graphban_pack.py` runs
 #: `scripts/refusal_ratchet.py publish`, which writes nothing for a failing tree (GRPH-1185).

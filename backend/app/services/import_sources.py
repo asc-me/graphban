@@ -386,6 +386,15 @@ def _engine_against_current(f: dict, cur: dict) -> dict | None:
         "citations": f["proposal"]["citations"]}
 
 
+def _generated_covers(entry: str, path: str) -> bool:
+    """Whether an adopted `build.generated_files` entry covers `path`: the same matching the
+    supervisor's undeclared-file hold uses (`gbfleet.supervisor.is_generated`) — an exact path,
+    a prefix ending `/`, or a glob."""
+    if path == entry or (entry.endswith("/") and path.startswith(entry)):
+        return True
+    return any(c in entry for c in "*?[") and fnmatch.fnmatchcase(path, entry)
+
+
 def _against_current(findings: list[dict], current: dict[str, dict]) -> list[dict]:
     """A proposal replaces a list param whole, so it carries the adopted entries plus the new
     ones. One that adds nothing to what is adopted is not a difference and is dropped."""
@@ -400,7 +409,9 @@ def _against_current(findings: list[dict], current: dict[str, dict]) -> list[dic
         elif cur is not None and p["rule_id"] in LIST_RULES:
             key = "paths" if "paths" in p["params"] else "predicates"
             have = list(cur.get(key) or [])
-            new = [x for x in p["params"][key] if x not in have]
+            covered = _generated_covers if p["rule_id"] == "build.generated_files" \
+                else (lambda entry, path: entry == path)
+            new = [x for x in p["params"][key] if not any(covered(h, x) for h in have)]
             if not new:
                 continue
             f = {**f, "proposal": {**p, "params": {key: have + new}}}

@@ -2,14 +2,15 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
 import { api, type OwnerCloseBody } from "./api";
-import { httpsAddress, probeTrust } from "@/lib/https";
-import type { MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
+import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
+import type { CountsInclude, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
 
 export const keys = {
   me: ["me"] as const,
   onboarding: ["onboarding"] as const,
   setup: (projectId: string) => ["setup", projectId] as const,
+  waitingOnYou: (projectId: string) => ["waiting-on-you", projectId] as const,
   config: ["config"] as const,
   projects: ["projects"] as const,
   projectSummaries: ["projects", "summaries"] as const,
@@ -25,7 +26,10 @@ export const keys = {
   harnessGuidance: (projectId: string, windowDays?: number) =>
     ["harness-guidance", projectId, windowDays ?? null] as const,
   harnessCapacity: (projectId: string) => ["harness-capacity", projectId] as const,
+  harnessSavings: (projectId: string, windowDays?: number) =>
+    ["harness-savings", projectId, windowDays ?? null] as const,
   harnessLadder: (projectId: string) => ["harness-ladder", projectId] as const,
+  benchRequest: (projectId: string) => ["bench-request", projectId] as const,
   harnessCards: (projectId: string) => ["harness-cards", projectId] as const,
   lessons: (projectId: string, filters?: LessonFilters) =>
     ["lessons", projectId, filters ?? {}] as const,
@@ -37,6 +41,8 @@ export const keys = {
   apiKeys: ["api-keys"] as const,
   prds: ["prds"] as const,
   prd: (id: string) => ["prd", id] as const,
+  prdWatcherOptIn: (id: string) => ["prd-watcher-opt-in", id] as const,
+  watchers: (projectId: string) => ["watchers", projectId] as const,
   prdVersions: (id: string) => ["prd-versions", id] as const,
   specPrd: (projectId: string, id: string) => ["spec-prd", projectId, id] as const,
   specPreamble: (projectId: string) => ["spec-preamble", projectId] as const,
@@ -59,6 +65,7 @@ export const keys = {
   rulePackAvailable: ["rule-pack-available"] as const,
   /** No project id: log export is one config for the whole box (PRD-47 S15). */
   logExport: ["log-export"] as const,
+  registrationStatus: ["registration-status"] as const,
   orgGitops: (orgId: string) => ["org-gitops", orgId] as const,
 };
 
@@ -118,6 +125,15 @@ export function useProjectSetup(projectId: string, pollMs?: number) {
   });
 }
 
+/** Home's "Waiting on you" row once the project is established (GRPH-2342). */
+export function useWaitingOnYou(projectId: string, enabled = true) {
+  return useQuery({
+    queryKey: keys.waitingOnYou(projectId),
+    queryFn: () => api.waitingOnYou(projectId),
+    enabled: !!projectId && enabled,
+  });
+}
+
 /** Step ①'s safety check. Retries off: a 403 is an answer, and the check simply hides. */
 export function useInstancePosture(enabled = true) {
   return useQuery({ queryKey: ["setup-instance"], queryFn: () => api.instancePosture(), enabled, retry: false });
@@ -126,6 +142,23 @@ export function useInstancePosture(enabled = true) {
 /** Settings → Machines and the dashboard Setup status card (GRPH-1442). */
 export function useMachines() {
   return useQuery({ queryKey: ["machines"], queryFn: () => api.machines() });
+}
+
+/** The local harnesses this server may offer — AI settings and the new-project wizard's Model
+ *  step (GRPH-P106). Keyed under `machines` so a machine removal refreshes it too; `enabled`
+ *  lets the wizard read it only while open. */
+export function useHarnessOffer(enabled = true) {
+  return useQuery({ queryKey: ["machines", "harnesses"], queryFn: () => api.machineHarnesses(), enabled });
+}
+
+/** The caller's scope default chat credential (GRPH-2119), read by the wizard and Quick start
+ *  Model steps before a project exists. Under `credentials` so a credential write refreshes it. */
+export function useScopeDefaultCredential(enabled = true) {
+  return useQuery({
+    queryKey: ["credentials", "scope-default"],
+    queryFn: () => api.scopeDefaultCredential(),
+    enabled,
+  });
 }
 
 export function useRemoveMachine() {
@@ -507,6 +540,41 @@ export function usePrd(id: string) {
   return useQuery({ queryKey: keys.prd(id), queryFn: () => api.prd(id), enabled: !!id });
 }
 
+/** GRPH-2307: the PRD's watcher opt-in and merge choice, and whether this person may switch them. */
+export function usePrdWatcherOptIn(id: string) {
+  return useQuery({ queryKey: keys.prdWatcherOptIn(id), queryFn: () => api.prdWatcherOptIn(id), enabled: !!id });
+}
+
+export function useSetPrdWatcherOptIn(id: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { opt_in: boolean; merge?: boolean }) => api.setPrdWatcherOptIn(id, body),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.prdWatcherOptIn(id) });
+      void qc.invalidateQueries({ queryKey: keys.prd(id) });
+    },
+  });
+}
+
+/** GRPH-2307: the project's watchers by wave tag, for the Fleet page's Pause/Resume. */
+export function useWatchers(projectId: string) {
+  return useQuery({
+    queryKey: keys.watchers(projectId),
+    queryFn: () => api.watchers(projectId),
+    enabled: !!projectId,
+    refetchInterval: 30_000,
+  });
+}
+
+export function useSetWatcherPause(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ watcher, paused }: { watcher: string; paused: boolean }) =>
+      api.setWatcherPause(projectId, watcher, paused),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.watchers(projectId) }),
+  });
+}
+
 /** Hashes and design set for the Spec reader's header (GRPH-1319). */
 export function useSpecPrd(projectId: string, id: string) {
   return useQuery({
@@ -574,8 +642,32 @@ export function useDashboard(projectId?: string) {
   return useQuery({ queryKey: ["dashboard", projectId], queryFn: () => api.dashboard(projectId), enabled: !!projectId });
 }
 
+/**
+ * The roadmap's two reads — PRD lanes and the legacy hand-entered milestones (GRPH-2347).
+ * The lanes are placed on read from PRD state, so the board stays current by refetching:
+ * on window focus and every minute. No push channel and no cross-page invalidation — Home
+ * and Roadmap may disagree for one interval, and each is right as of its own last read.
+ */
+export const roadmapTiming = { pollMs: 60_000 };
+
+export function useRoadmapLanes(projectId?: string) {
+  return useQuery({
+    queryKey: ["roadmap", "lanes", projectId],
+    queryFn: () => api.roadmapLanes(projectId),
+    enabled: !!projectId,
+    refetchOnWindowFocus: true,
+    refetchInterval: roadmapTiming.pollMs,
+  });
+}
+
 export function useRoadmap(projectId?: string) {
-  return useQuery({ queryKey: ["roadmap", projectId], queryFn: () => api.roadmap(projectId), enabled: !!projectId });
+  return useQuery({
+    queryKey: ["roadmap", projectId],
+    queryFn: () => api.roadmap(projectId),
+    enabled: !!projectId,
+    refetchOnWindowFocus: true,
+    refetchInterval: roadmapTiming.pollMs,
+  });
 }
 
 export function useLinks(projectId?: string) {
@@ -660,6 +752,19 @@ export function useDeciderRoles(projectId: string) {
   });
 }
 
+/** Switch a stored tier scorer on for delegation.tier, or off (`name: null`) — GRPH-2306. */
+export function useSetTierScorer(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (name: string | null) =>
+      name ? api.pointTierScorer(projectId, name) : api.clearTierScorer(projectId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["decider-roles", projectId] });
+      qc.invalidateQueries({ queryKey: ["credentials", projectId] });
+    },
+  });
+}
+
 /** Re-index progress, PER TABLE. Polls only while a run is in flight. */
 export function useReindexStatus(projectId: string) {
   return useQuery({
@@ -698,6 +803,18 @@ export function useSaveDestination(_projectId: string) {
   return useMutation({
     mutationFn: (body: { path: string; branch: string }) => api.saveDestination(body),
     onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["sync-storage"] });
+    },
+  });
+}
+
+/** Turn publishing on or off (GRPH-1762). A deployment fact, so every project's read refreshes.
+ * It never writes a document body. */
+export function useSetPublishing() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (enabled: boolean) => api.setPublishing(enabled),
+    onSettled: () => {
       qc.invalidateQueries({ queryKey: ["sync-storage"] });
     },
   });
@@ -870,12 +987,25 @@ export function useRuleObservations(projectId: string, ruleId: string, enabled =
   });
 }
 
-export function useRuleGuidance(projectId: string) {
+/** A project's guidance by status: `adopted` (the default) for the notes under a stage, `open`
+ * for the proposals a person still has to adopt or dismiss (GRPH-2137). */
+export function useRuleGuidance(projectId: string, status: "adopted" | "open" = "adopted") {
   return useQuery({
-    queryKey: ["rule-guidance", projectId],
-    queryFn: () => api.ruleGuidance(projectId),
+    queryKey: ["rule-guidance", projectId, status],
+    queryFn: () => api.ruleGuidance(projectId, status),
     enabled: !!projectId,
     retry: false,
+  });
+}
+
+/** A person adopts or dismisses one open guidance row (`rules.person_adopts`). */
+export function useDecideRuleGuidance(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { id: number; decision: "adopt" | "dismiss" }) => api.decideRuleGuidance(projectId, v.id, v.decision),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["rule-guidance", projectId] });
+    },
   });
 }
 
@@ -1252,6 +1382,18 @@ export function useUsage(rangeDays = 30) {
   });
 }
 
+/** Registration outbox delivery for this box (GRPH-2110). Never cached past a render: a stale
+ *  "0 pending" after the intake went down is the state this panel exists to show. */
+export function useRegistrationStatus() {
+  return useQuery({
+    queryKey: keys.registrationStatus,
+    queryFn: () => api.registrationStatus(),
+    staleTime: 0,
+    retry: false,
+    refetchInterval: 60_000,
+  });
+}
+
 /** Deployment-wide, so there is no project id in the key (PRD-47 S15). */
 export function useLogExport() {
   return useQuery({
@@ -1365,6 +1507,15 @@ export function useMe() {
   return useQuery({ queryKey: keys.me, queryFn: api.me });
 }
 
+/** Agree to the current license (GRPH-2107). The caller hands the returned user to AuthContext. */
+export function useAcceptLicense() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.acceptLicense(),
+    onSuccess: (u) => qc.setQueryData(keys.me, u),
+  });
+}
+
 export function useProjects() {
   return useQuery({ queryKey: keys.projects, queryFn: () => api.projects() });
 }
@@ -1452,7 +1603,7 @@ export function useMaintenanceLine(projectId?: string) {
   return useQuery({ queryKey: ["line", projectId], queryFn: () => api.line(projectId!), enabled: !!projectId });
 }
 
-/** Fixes with no PRD and no line (GRPH-1686). An error stays an error: it is never read as 0. */
+/** Open fixes with no PRD and no line (GRPH-1686); a done fix is not listed (GRPH-2071). An error stays an error: it is never read as 0. */
 export function useUnscopedFixes(projectId?: string) {
   return useQuery({
     queryKey: ["line", projectId, "unscoped"],
@@ -1529,11 +1680,18 @@ export function useShards(projectId?: string, limit?: number) {
  * `useCandidateShards` and `useShards` purely to read `.length` off them, so every route paid
  * for the whole project: 765 KB of items, 740 KB of shards, 621 KB of candidates (GRPH-431).
  * Anything that needs the rows themselves still fetches them — this is only for counting.
+ *
+ * `include` asks for a measure the server computes only on request (`triage_waiting`, the
+ * Triage page's own count, GRPH-2143). Home and the sidebar's Triage badge pass it; the server
+ * holds its blocker and collision part between changes, so the shell's read stays bounded
+ * (GRPH-2352).
  */
-export function useCounts(projectId?: string) {
+export function useCounts(projectId?: string, include: readonly CountsInclude[] = []) {
   return useQuery({
-    queryKey: keys.counts(projectId),
-    queryFn: () => api.counts(projectId!),
+    // A prefix of `keys.counts(projectId)`, so invalidating the shell's counts refreshes these too.
+    queryKey: include.length ? [...keys.counts(projectId), ...include] : keys.counts(projectId),
+    // The shell's read passes no `include` at all, so its call is the plain one.
+    queryFn: () => (include.length ? api.counts(projectId!, include) : api.counts(projectId!)),
     enabled: !!projectId,
   });
 }
@@ -1726,6 +1884,16 @@ export function useHarnessGuidance(projectId?: string, opts: { windowDays?: numb
   });
 }
 
+/** GRPH-P117: the savings measure for the chosen window. A below-floor row is still served
+ *  with its n — the panel greys it; it is never a saving. */
+export function useHarnessSavings(projectId?: string, opts: { windowDays?: number } = {}) {
+  return useQuery({
+    queryKey: keys.harnessSavings(projectId ?? "", opts.windowDays),
+    queryFn: () => api.harnessSavings(projectId!, { windowDays: opts.windowDays }),
+    enabled: !!projectId,
+  });
+}
+
 /** PRD-62 S5: per-entitlement headroom and the org utilization rollup. A 402 (org off a
  *  capacity plan) is an error the Capacity tab shows the server's message for, so it does not retry. */
 export function useHarnessCapacity(projectId?: string) {
@@ -1787,6 +1955,30 @@ export function useSaveHarnessLadder(projectId?: string) {
 }
 
 /** PRD-38 D7: the drafted recommendations, and the mark that quiets one until its numbers move. */
+/** The open bench request, else the latest; polls while one is open. */
+export function useBenchRequest(projectId?: string) {
+  return useQuery({
+    queryKey: keys.benchRequest(projectId ?? ""),
+    queryFn: () => api.benchRequest(projectId!),
+    enabled: !!projectId,
+    retry: false,
+    refetchInterval: (q) => {
+      const st = q.state.data?.request?.status;
+      return st === "queued" || st === "running" ? 5000 : false;
+    },
+  });
+}
+
+export function useCreateBenchRequest(projectId?: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (mode: "quick" | "full" = "quick") => api.createBenchRequest(projectId!, mode),
+    onSuccess: (request) => {
+      qc.setQueryData(keys.benchRequest(projectId ?? ""), { request });
+    },
+  });
+}
+
 export function useHarnessCards(projectId?: string) {
   return useQuery({
     queryKey: keys.harnessCards(projectId ?? ""),
@@ -2073,6 +2265,16 @@ export function useLive(projectId?: string, user?: string | null) {
   });
 }
 
+/** The Runs report (GRPH-2215). Polled slowly: a run changes at drain cadence, not per call. */
+export function useRuns(projectId: string | undefined, filter: RunsFilter = {}) {
+  return useQuery({
+    queryKey: ["runs", projectId, filter.outcome ?? "", filter.scope ?? "", filter.machine ?? ""],
+    queryFn: () => api.runs(projectId!, filter),
+    refetchInterval: 60_000,
+    enabled: !!projectId,
+  });
+}
+
 /**
  * One agent's feed (PRD-34 D6). Fetched only while the row is expanded, on the BOARD's clock —
  * the board learned `heartbeat_interval_seconds` from the server, and a second cadence for
@@ -2186,13 +2388,17 @@ export function useHttpsCertificate() {
 /**
  * Where the secure address of this box is, seen from this page (P83 D6). `onHttp`: the page is
  * open over plain http. `address`: the https:// address, only when the box says HTTPS is ready
- * (never guessed from a failed read). `trusted` is "unknown" until a probe from this browser succeeds.
+ * (never guessed from a failed read), on the port the box reports (WEB_HTTPS_PORT, GRPH-2098) —
+ * 8443 only when it reports none. `trusted` is "unknown" until a probe of that same address from
+ * this browser succeeds.
  */
 export function useSecureAddress(probe = false) {
   const status = useHttpsStatus();
   const onHttp = typeof window !== "undefined" && window.location.protocol === "http:";
   const available = !!status.data?.ready && status.data.names.length > 0;
-  const address = available ? httpsAddress(window.location) : null;
+  const address = available
+    ? httpsAddress(window.location, reportedHttpsPort(status.data))
+    : null;
   const trust = useQuery({
     queryKey: ["https-trust", address],
     queryFn: () => probeTrust(address as string),
@@ -2221,5 +2427,14 @@ export function useLinkAct() {
       qc.invalidateQueries({ queryKey: ["link-oversight"] });
       qc.invalidateQueries({ queryKey: ["my-alerts"] });
     },
+  });
+}
+
+/** One run's detail (GRPH-2216). Left-behind checks run on each read, so no long cache. */
+export function useRunDetail(projectId: string | undefined, runId: string | undefined) {
+  return useQuery({
+    queryKey: ["run", projectId, runId],
+    queryFn: () => api.runDetail(projectId!, runId!),
+    enabled: !!projectId && !!runId,
   });
 }

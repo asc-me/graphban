@@ -418,6 +418,37 @@ describe("the design's 300px aside", () => {
     expect(web).toHaveAttribute("aria-pressed", "true");
   });
 
+  it("never cuts an area chip at the panel edge: the row wraps and folds the rest behind +N more (GRPH-2154)", async () => {
+    // The row was one nowrap line scrolling under a hidden scrollbar, so with many areas
+    // the last chip was cut mid-label at the panel edge and nothing said more sat past it.
+    const files = (dir: string) => Array.from({ length: 10 }, (_, i) => node(`${dir}/f${i}.py`));
+    const dirs = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india"];
+    mapBox.current = {
+      nodes: dirs.flatMap(files),
+      edges: [],
+      node_count: dirs.length * 10,
+      edge_count: 0,
+      outbound: [],
+    };
+    const { AREA_CHIP_LIMIT } = await import("@/features/code/CodeGraphView");
+    const user = await mount();
+
+    const chips = within(canvas()).getByRole("group", { name: "Areas" });
+    expect(chips.className).toMatch(/\bflex-wrap\b/);
+    expect(chips.className).not.toMatch(/flex-nowrap|overflow-x-auto/);
+    const areaChips = () =>
+      within(chips).getAllByRole("button").filter((b) => b.hasAttribute("aria-pressed"));
+    expect(areaChips()).toHaveLength(AREA_CHIP_LIMIT);
+    const more = within(chips).getByRole("button", { name: `+${dirs.length - AREA_CHIP_LIMIT} more` });
+    expect(more).toHaveAttribute("aria-expanded", "false");
+
+    await user.click(more);
+    expect(areaChips()).toHaveLength(dirs.length);
+    for (const d of dirs) expect(within(chips).getByRole("button", { name: d })).toBeInTheDocument();
+    await user.click(within(chips).getByRole("button", { name: "Show fewer" }));
+    expect(areaChips()).toHaveLength(AREA_CHIP_LIMIT);
+  });
+
   it("shows the hover card with the node's summary, as the design does", async () => {
     // Build.dc.html's tip is two lines: the node, then what an agent said it is. The canvas
     // tip carried the name only.

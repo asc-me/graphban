@@ -27,7 +27,9 @@ The supervisor authenticates with an ordinary API key; the seats are what it giv
 children. Its own reach is deliberately narrow — `fleet_status` and `propose_allocation`,
 nothing that claims work — so a supervisor cannot quietly become a worker. One flag widens
 it, by name: `--merge` (GRPH-846) adds the reads and the single receipt write the supervisor
-needs to finish a signed-off item's merge, and without the flag the client is what it was.
+needs to finish a signed-off item's merge, and without the flag the client is what it was. Under
+`until --on review-ready --merge` (GRPH-2359) the watcher's merger also holds `bounce`, so a
+signed-off item whose head moved goes back to its author instead of staying done.
 
 **`gh` is the one binary the supervisor runs that is not a vendor.** It opens the draft PR for
 a reaped branch (GRPH-804) and, under `--merge`, marks it ready and enables squash auto-merge —
@@ -40,7 +42,7 @@ Neither travels on argv. The key comes from the environment and the seats from a
 because argv is world-readable.
 
 A service drain whose PRD is closed, or that has had no open items for several cycles,
-says so in `gbfleet service status` (`PRD closed; not restarting`, or `no open items
+says so in `gban fleet service status` (`PRD closed; not restarting`, or `no open items
 for N cycles; not restarting`) and unloads its unit so the machine supervisor does not
 start it again. A PRD that still has blocked items keeps its schedule. A one-off
 `until` reports the same reasons and does not unload anything. An idle cycle asks only
@@ -61,15 +63,16 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.45` | **exactly `0.18.45`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.68` | **exactly `0.18.68`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
 | `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
 | `agy` | `1.3.5` | 1.3 – 2.0 | workspace `.agents/mcp_config.json`; entry must be `serverUrl` (not `url` / `httpUrl`) | stdin — do **not** pass `--print`, it swallows the next argv token as the prompt | **yes** — `.agents/mcp_config.json` |
 | `dsh` | `0.2.0-rc.2` | 0.2 – 0.3 | `--patch <path>` Cordis YAML overlay (`@deepseek-ai/dsh-mcp-client`, `transport: streamable-http`, `url` + `headers`); `DSH_PERMISSION_MODE=danger-full-access` | stdin | **no** — private temp file |
-| `codex` | — | — | — | — | **not implemented** |
+| `codex` | `codex-cli 0.174.0` (`--version`; the `exec` banner says `OpenAI Codex v0.174.0`) | 0.174 – 1.0 | no file: `-c mcp_servers.<name>.url=...` and `-c mcp_servers.<name>.env_http_headers={ X-API-Key = "<VAR>" }`, the value in the child's environment; `--ignore-user-config --disable apps` | stdin — `codex exec ... -` (there is no `--prompt-file`) | **no** — a credential-free record in a private temp file; codex reads nothing from it |
 
-Every row above was read off a binary that was actually run on macOS, except `codex`.
+Every row above was read off a binary that was actually run on macOS. `codex` was the last,
+registered by GRPH-2324 once the binary was on the machine; see [`codex`](#codex--measured-on-01740-2026-12-08-grph-2324).
 `gbagent` is the one first-party row — see below for why its version column looks different
 from the rest.
 
@@ -85,8 +88,8 @@ refined by tokens-to-sign-off, or the profile's `budget_tokens` curve when a tar
 Policy `caps` filter before any score, and a vendor that reports no tokens is dropped with
 `tokens not reported`. The spawn reply, the log, `until`'s report and the launch post carry
 the stage record (what each step dropped, and the winner's four axes with their sources).
-`codex` is a `status = "unregistered"` row so the file's existence never reads as support;
-`gbfleet doctor` prints every row against this machine, per-capability status, layer labels,
+`codex` was a `status = "unregistered"` row until its adapter was registered (GRPH-2324);
+it is `unverified` now, with no model named. `gbfleet doctor` prints every row against this machine, per-capability status, layer labels,
 the platform snapshot date beside the local grid (PRD-41 D12), and what each tier would
 resolve to under the operator's profile. See `fleet/README.md`.
 
@@ -98,6 +101,26 @@ cannot add one — so a resolution is still explainable against the row that pro
 a wave's routing therefore means reading the override: the wheel version no longer determines
 it, and two boxes on the same release can route differently by design. `gbfleet doctor`'s
 `tier map` finding says which map the resolutions beside it were drawn under.
+
+## The S cells (GRPH-P118, GRPH-2340)
+
+Tier `s` sits above `frontier`: work reaches it by
+escalation after a frontier attempt bounced, blocked or lost its lease, or because the planner
+marked the item S-class. A row may carry an `effort`, checked against the adapter at load the
+same way a `--tier s=<adapter:model@effort>` cell is (GRPH-2338). The packaged S rows:
+
+| harness | model | effort | status | order |
+| --- | --- | --- | --- | --- |
+| `claude` | `fable` | `high` | unverified | 1 |
+| `grok` | `grok-4.7` | `high` | unverified | 2 |
+| `codex` | `gpt-6.2-sol` | `high` | unverified | 3 |
+
+None has been proved by a built item, so all say `unverified`. The codex row (GRPH-2341) is
+Sol through ChatGPT's `codex` CLI; it was a frontier row with no model before. The bench benches them
+like the cheap and frontier pairs (`gbfleet.bench.request.TIERS` includes `s`). The frontier
+grok row names `grok-4.7` too, the model `grok models` now defaults to; it named `grok-4.5`
+before. A machine with no S cell, neither a `--tier s=` cell nor a tier-`s` row it can run,
+runs S delegations as frontier and says so.
 
 ## Naming a model (GRPH-483)
 
@@ -115,7 +138,8 @@ Omit it and the argv is byte-identical to before this existed.
 | `grok` | `-m <MODEL>` (also `--model`) | **yes.** `grok models` enumerated `grok-4.6` (default) and `grok-4.5` on the machine this was written on |
 | `gbagent` | `--model <model>` | **when an endpoint is configured.** `gbagent models` asks it what it serves; with no `GBAGENT_BASE_URL` there is nothing to ask and the model passes through |
 | `qwen-code` | `-m <model>` | **no.** No listing flag, and worse than unchecked: `-m bogus-model-name` ran the configured default (`qwen3.7-plus`) with no warning anywhere (measured 2026-09-05 on 0.23.0). A named model for this vendor is a claim the binary will not enforce |
-| `agy` | `--model <model>` | **yes.** `agy --output-format json models` enumerated `gemini-3.8-flash-high`, `gemini-3.8-flash-medium`, `gemini-3.8-flash-low`, `claude-sonnet-4-6`, `claude-opus-4-6-thinking`, `gpt-oss-120b-medium` on the machine this was written on. A name the listing does not contain is refused at `resolve`, because the binary itself refuses it before a turn |
+| `agy` | `--model <model>` | **yes.** `agy --output-format json models` enumerated `gemini-3.8-flash-high`, `gemini-3.8-flash-medium`, `gemini-3.8-flash-low`, `claude-sonnet-4-6`, `claude-opus-4-6-thinking`, `gpt-oss-120b-medium` on the machine this was written on; agy 1.5.25 lists only `gemini-4-hydrogen-{low,medium,high,xhigh}`, so the packaged rows name `gemini-4-hydrogen-high` (cheap) and `gemini-4-hydrogen-xhigh` (frontier) (GRPH-2295). A name the listing does not contain is refused at `resolve`, because the binary itself refuses it before a turn |
+| `codex` | `-m <model>` | **yes.** `codex debug models` prints the catalog as JSON and every `slug` in it counts, hidden ones included. An unknown `-m` gets through startup and then fails the turn (`model is not supported`, exit 1), so it is refused at `resolve` |
 | `dsh` | no `--model` flag; the adapter writes `agent-default-model` into the `--patch` overlay (`provider: deepseek-account`, named model or `deepseek-flash`) | **no.** `--model` is `unknown option`; `dsh models` boots a profile named `models`. A named model is passed through UNCHECKED |
 
 **Checked and unchecked must not read the same.** A validated model and one nobody could
@@ -172,13 +196,14 @@ for cheap reasoning and pay for expensive: the setting evaporates, the bill does
 
 | vendor | knob | validated? |
 | --- | --- | --- |
-| `claude` | `--fallback-model <a,b>` | no — no listing flag exists to check a name against |
+| `claude` | `--fallback-model <a,b>`; `--effort <low\|medium\|high\|xhigh\|max>` (GRPH-2338) | fallback: no — no listing flag exists to check a name against; effort: **yes**, checked before spawn |
 | `grok` | `--reasoning-effort <effort>` (alias `--effort`) | no — see below |
 | `cursor-agent` | none | n/a; either knob is refused |
 | `gbagent` | `--turns <n>` and `--window <tokens>` | n/a — neither is a name to validate, and neither has a default anywhere |
 | `qwen-code` | `--turns <n>` (spelled `--max-session-turns` on the binary) | n/a — a count, not a name |
 | `agy` | `--effort <low\|medium\|high\|xhigh\|max>` | **yes** — `--help` enumerates the set, and `--effort bogus` names it in the error |
 | `dsh` | none | n/a; either knob is refused |
+| `codex` | `-c model_reasoning_effort="<level>"` (a config value; `codex exec --help` has no effort flag) | **yes, against two lists** — see [`codex`](#codex--measured-on-01740-2026-12-08-grph-2324) |
 
 **Both exist because a spawned child is unattended.** An overloaded model on an interactive
 session is a wait; on a child it is a dead registration window — the process starts, cannot
@@ -189,7 +214,7 @@ reports the *adapter* as broken. `--fallback-model` turns that into a slower chi
 rather than assumed: `--help` says only *"Reasoning effort for reasoning models"* and
 enumerates nothing, and `grok --reasoning-effort bogus-value models` is accepted without
 complaint. So the accepted set is not discoverable from the binary, and declaring one here
-would be exactly the fabrication `codex.py` refuses to make. It passes through unchecked and
+would be exactly the fabrication the old `codex.py` placeholder refused to make. It passes through unchecked and
 this table says so.
 
 ## `gbagent` — the first-party adapter (PRD-24 D8)
@@ -336,6 +361,60 @@ drain to. See [Running a fleet on Windows](fleet-remote.md) for the full sequenc
 has spawned a `qwen-code` child on Windows and signed off an item; the adapter's host
 support is verified (GRPH-576) but the end-to-end walk on that platform has not been run.
 
+## Which adapters report tokens (GRPH-2308)
+
+A spend cap (`gbfleet until --budget`, a standing watcher's `--cap`) is refused for an adapter
+that reports no token usage, because a cap that can never be reached only looks like protection.
+An adapter reports tokens exactly when it has a `result_facts` reader — the list is derived from
+the code, not declared beside it — and a reader is added only after a real record was measured.
+
+| adapter | reports tokens | read from |
+|---|---|---|
+| `agy` | yes | `--output-format json` |
+| `claude` | **yes** (GRPH-2308) | `--output-format json`: one line at exit |
+| `dsh` | yes | its result record |
+| `gbagent` | yes | its `{"gbagent": ...}` line |
+| `grok` | **yes** (GRPH-2308) | `--output-format json`: one pretty-printed object at exit |
+| `qwen-code` | yes (GRPH-982) | `-o json` stream |
+| `cursor-agent` | no | — |
+| `codex` | **yes** (GRPH-2341) | `--json`: every `turn.completed` carries `usage`. `tokens_in` is `input_tokens` (`cached_input_tokens` is a subset of it) and `tokens_out` is `output_tokens` (`reasoning_output_tokens` is a subset of it), summed over the turns. No model is named in the stream |
+
+Measured 2026-12-07. `claude 2.1.339`, `claude --print --output-format json --model sonnet`:
+
+```json
+{"type":"result","subtype":"success","num_turns":1,
+ "usage":{"input_tokens":2,"cache_creation_input_tokens":35999,"cache_read_input_tokens":0,"output_tokens":4, ...},
+ "modelUsage":{"claude-sonnet-5-5":{"inputTokens":2,"outputTokens":4,"canonicalModel":"claude-sonnet-5-5", ...}}, ...}
+```
+
+`grok 1.0.100`, `grok --prompt-file p.txt --output-format json`:
+
+```json
+{"type":"result","subtype":"success","num_turns":1,
+ "usage":{"input_tokens":18660,"cache_read_input_tokens":6656,"cache_creation_input_tokens":0,
+          "output_tokens":32,"total_tokens":25348, ...},
+ "modelUsage":{"grok-4.7-build":{"inputTokens":18660,"outputTokens":32, ...}}, ...}
+```
+
+The full records are the test fixtures `fleet/tests/fixtures/{claude,grok}_result.json`.
+
+- **`tokens_in` counts cached input too:** `input_tokens + cache_creation_input_tokens +
+  cache_read_input_tokens`. Both vendors keep the three separate. Counting `input_tokens` alone
+  would put claude's one-word answer at 2 input tokens when it actually sent 36,001. grok's
+  own `total_tokens` equals this `tokens_in` plus output.
+- **`model` is the model that answered**, meaning the `modelUsage` entry with the most
+  output. Both CLIs report a short name under its full model name: `--model sonnet` comes
+  back as `claude-sonnet-5-5`, and grok's default `grok-4.7` comes back as `grok-4.7-build`.
+  These are not counted as a substitution: each adapter's `same_model` decides what counts as
+  the same model. `opus` answered by `claude-sonnet-5-5` still is a substitution.
+- **No record means `{}`, never zeros.** That covers a truncated record, empty stdout, and
+  grok's record from a run whose prompt never reached the model (grok's headless guide says
+  the spend fields are present only "when the prompt reached the model").
+- Children now launch with `--output-format json`, so claude's session-limit message
+  arrives as the record's `result` string. `account_limit` reads it from there and quotes it
+  as the vendor wrote it. grok's `--output-format` flag was measured on 1.0.100 only; the
+  table above still says `1.0.25` for every other grok fact.
+
 ## Versions do not share a scheme
 
 Measured, not assumed. `claude` is semver, `cursor-agent` is **CalVer with a git hash**,
@@ -365,8 +444,8 @@ The roster answers "who is out there" and "what is stuck with them". It now also
 adapter is asked to send it.
 
 That is the whole design constraint. We own `gbagent`'s loop and can make it report
-anything; we own none of `claude`, `cursor-agent` or `grok`, and `codex` is not
-implemented. A reported phase would be populated for one adapter out of four, and a blank
+anything; we own none of `claude`, `cursor-agent`, `grok` or `codex`. A reported phase would be
+populated for one adapter out of five, and a blank
 column reads as an idle agent — the failure would look like the fleet working.
 
 So the server derives it in `holding_phase()` from signals every vendor already writes
@@ -704,7 +783,7 @@ drain registered from this clone on the same credential, because `retire_wave` r
 the seats its caller minted and a drain registers a new planner every cycle. If a worktree
 cannot be reaped, the clone and workspace are left in place and the exit code is 1.
 
-`gbfleet until --teardown-on-done` is not offered. A drain cannot tear itself down while it
+`gban fleet until --teardown-on-done` is not offered. A drain cannot tear itself down while it
 runs: it holds the repository lock, and the service is mid-run.
 
 ## Debug output: what each vendor can be asked for
@@ -720,11 +799,12 @@ not assumed, and the answers differ enough that the gaps matter more than the co
 | `cursor-agent` | **none** | output sampling only |
 | `gbagent` | **none** | output sampling only |
 | `dsh` | **none** | output sampling only |
+| `codex` | **none** in `codex exec --help` | output sampling only |
 
 `cursor-agent` has `--output-format stream-json` and `--stream-partial-output`, which
 give structured progress rather than a debug log. That is a different feature reached a
 different way, and quietly substituting it **as debug** would be the fabrication
-`codex.py` refuses to make. Launch does pass `--output-format stream-json` for
+the old `codex.py` placeholder refused to make. Launch does pass `--output-format stream-json` for
 touchpoint capture (GRPH-215): write-tool paths are parsed in
 `adapters/cursor_stream.py` and unioned onto the git-diff measurement. That is not a
 debug log, and the debug gap above stays announced. `gbagent` is ours and has no flag either; it already has a per-turn trace
@@ -757,20 +837,44 @@ are buffered, so output arrives in bursts with real gaps between them. `--quiet-
 sets when it is *reported* (default 300s), and `Limits.disowned_after` remains the only
 thing that stops a child on silence, at 1800s and for the server-side signal only.
 
-## One thing that is not solved
+## `codex` — measured on 0.174.0, 2026-12-08 (GRPH-2324)
 
-**`codex` is declared and deliberately not implemented.** It was not installed on the
-machine this was written on, so its version string, its flags and its config mechanism
-would all have been invented. A fabricated adapter fails in exactly the way S2 exists to
-prevent: a child that starts, does not understand its arguments, and never registers —
-burning a registration window and blaming the vendor for the supervisor's mistake.
-`resolve("codex")` raises and lists the vendors that do work. Finishing it is four
-declarations and a version string, for somebody with the binary in front of them.
+Until GRPH-2324 this section was "one thing that is not solved". `codex` was declared and
+refused by name because nobody had the binary, and a fabricated adapter fails as a child that
+never registers. The binary is now installed, and every
+fact below was read from it. The MCP facts were checked live with `codex exec` against a stub
+MCP server on `127.0.0.1` that logged each request's headers and method.
+
+| question | answer on 0.174.0 |
+|---|---|
+| version string `resolve` parses | `codex --version` → `codex-cli 0.174.0`. The `exec` banner says `OpenAI Codex v0.174.0`; that is not what `resolve` runs |
+| headless entry | `codex exec`. `--json` prints one event per line |
+| prompt | stdin. argv ends in `-` ("if not provided as an argument (or if `-` is used), instructions are read from stdin"). There is no `--prompt-file`, and the enrolment code never touches argv |
+| approvals | `--dangerously-bypass-approvals-and-sandbox` and `-c approval_policy="never"` (GRPH-2341). Without them `exec` turns down every approval request. It also drops codex's own sandbox, whose `workspace-write` mode would block writes to the worktree's `.git`, which lives outside the worktree |
+| worktree | `--cd <worktree>` |
+| MCP shape | `-c mcp_servers.graphban.url="<server>/api/mcp"` plus `-c mcp_servers.graphban.env_http_headers={ X-API-Key = "GBFLEET_CODEX_HDR_<n>_0" }`, with the key in that variable in the child's environment. The stub received `X-API-Key` on `initialize`, `notifications/initialized` and `tools/list`, and the model listed the stub's tool as `mcp__graphban__<tool>`. `bearer_token_env_var` works too (measured: `Authorization: Bearer <value>`). The adapter uses the header every other vendor sends |
+| shared servers (GRPH-816) | http: `url` plus `env_http_headers`. stdio: `command`, `args`, and `env_vars = [...]` naming variables codex passes through from its own environment (measured: the stdio server saw the value). No header value or stdio `env` value goes on argv. A key with no `-c` spelling, or a server name that would need quoting in a dotted path, is refused |
+| seat inside the worktree? | **No.** Codex reads its seat from argv and the environment. The supervisor still writes `Launch.config` to a private temp file outside the worktree, holding the servers' URLs, commands and the NAMES of the variables, but no credential |
+| operator's `~/.codex/config.toml` | **Unchanged.** Its SHA-1 was the same before and after each live run. `--trust` is never passed: `--help` says it saves trust "for this project and future chats" and "persists even with `--ephemeral`", in the operator's config. A per-child `CODEX_HOME` was ruled out because `auth.json` lives there too |
+| what else is in the child | `--ignore-user-config --disable apps`. Measured: by default the child also loads the operator's servers and the ChatGPT account's `codex_apps` connectors, whose tools include site deploys and setting environment variables on a hosted site. With `--ignore-user-config` alone it loads graphban and `codex_apps`. With both flags it loads graphban only. Auth still works: `--help` says it "still uses `CODEX_HOME`", and the run answered. The catch: the operator's model and provider settings are not read either, so name a model with `-m` |
+| session history | `--ephemeral`, so a child's session is not written into the operator's `~/.codex` history |
+| a failed MCP server | **does not fail the run.** Against a stub that answered 500, codex logged `MCP server unavailable server_name="graphban"` on stderr, answered the prompt and exited 0. `registration_latency` catches it, as it does for grok |
+| model | `-m <slug>`, checked against `codex debug models` |
+| effort (GRPH-2341) | `-c model_reasoning_effort="<level>"`. `codex debug models` lists each model's `supported_reasoning_levels` and `default_reasoning_level`; the API's own 400 (`invalid_enum_value`) lists `none, minimal, low, medium, high, xhigh, max`. An effort runs only when it is in **both**, so `ultra` (in the catalog for gpt-6.2-sol, not in the API list) is refused until a run proves it. A cell that names no effort runs at the catalog default, checked the same way; the launch then passes no effort and codex uses that default |
+| catalog check (GRPH-2341) | read fresh, never cached: at drain startup (`matrix.check_cells` resolves every `--tier` codex cell) and at every spawn (`resolve` → `Codex.check_catalog`). A cell naming a model or an effort is refused before spawn when its model is not listed, its effort is not in both lists, or the catalog read fails, times out (20 s) or cannot be parsed. No retry and no fallback guess. A named effort the catalog has since dropped is refused, never run at the default |
+| account limit (GRPH-2341) | `You've hit your usage limit...` (every variant in the 0.174.0 binary begins so), found in a `--json` `error`/`turn.failed` event or as a plain line on either stream, and quoted back with its reset or upgrade clause. Reported like every other adapter's limit: a vendor refusal before the child registers |
+| tokens | read from `turn.completed`; see [Which adapters report tokens](#which-adapters-report-tokens-grph-2308) |
+| debug log | no flag in `codex exec --help` |
+
+The matrix row is `gpt-6.2-sol` at `high` on tier `s`, `unverified` (GRPH-2341). A headless
+`codex exec --json -m gpt-6.2-sol -c model_reasoning_effort="high" -c approval_policy="never"`
+run on a ChatGPT account wrote a file, exited 0 in 7 s and ended with `turn.completed` carrying
+`usage`, but no codex child has built an item in a wave, so nothing is attested.
 
 ## Headless means weakened permission prompts
 
 `claude` gets `--dangerously-skip-permissions`; `cursor-agent` gets `--force`,
-`--approve-mcps` and `--trust`. There is nobody to answer a prompt in a headless run.
+`--approve-mcps` and `--trust`; `codex` gets `--dangerously-bypass-approvals-and-sandbox`. There is nobody to answer a prompt in a headless run.
 
 **`grok` gets nothing, and that is correct rather than an oversight.** This section used
 to name two vendors and say nothing about the third, which reads as "grok needs

@@ -15,6 +15,7 @@ import pytest
 from app.services import items as items_svc
 from app.services import prds as prd_svc
 from tests import attest
+from tests.prd_approve import ensure_acceptance
 
 BODY = (
     "# Spec\n\n"
@@ -23,6 +24,8 @@ BODY = (
     "## Judging\n\nClassify each completed item against the goal.\n\n"
     "## Close report\n\nDelivered vs original intent.\n"
 )
+# A grill completes only on a body with an acceptance list (GRPH-2219).
+BODY += "\n## Acceptance\n\n- Baseline: built as the section says.\n- Judging: built as the section says.\n- Close report: built as the section says.\n"
 
 
 @pytest.fixture()
@@ -38,6 +41,7 @@ def db(client):
 
 def _approve(db, prd):
     prd_svc.record_grill_turns(db, prd.id, [{"role": "user", "text": "An answer."}])
+    ensure_acceptance(db, prd)
     for name in prd_svc.DIMENSIONS:
         prd_svc.set_dimension(db, prd.id, name, "resolved")
     prd_svc.sync_status(db, prd)

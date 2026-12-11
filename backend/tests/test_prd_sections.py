@@ -32,6 +32,8 @@ Record every widget change.
 
 - Users do the thing.
 """
+# A grill completes only on a body with an acceptance list (GRPH-2219).
+BODY += "\n## Acceptance\n\n- Widget API: built as the section says.\n- Auditing: built as the section says.\n"
 
 
 @pytest.mark.parametrize("title", [
@@ -122,7 +124,7 @@ def test_coverage_does_not_report_prose_as_gaps(client, auth):
     prd_id = _make_prd(client, auth)
     cov = client.get(f"/api/prds/{prd_id}/coverage", headers=auth).json()
     assert set(cov["gaps"]) == {"Widget API", "Auditing"}
-    assert cov["section_count"] == 6          # every heading, for continuity
+    assert cov["section_count"] == 7          # every heading, the acceptance list included
     assert cov["implementable_sections"] == 2  # the buildable denominator
     prose = next(s for s in cov["sections"] if s["section"] == "Problem")
     assert prose["implementable"] is False and prose["gap"] is False

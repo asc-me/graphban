@@ -524,6 +524,7 @@ def derive(db: Session, row: Delegation) -> AttemptTelemetry | None:
     # within it was resolved). Never a null over a value: the merge rule's spirit.
     if getattr(row, "tier_basis", None):
         telemetry.tier_source = row.tier_basis
+        telemetry.tier_head = getattr(row, "tier_head", None)
     telemetry.task_class = task_class(item, db)
     telemetry.size_band = size_band(item)
     telemetry.attempt_no = _attempt_no(db, row)
@@ -666,6 +667,109 @@ def target_for(db: Session, *, enrolment_code: str | None = None,
         row = db.get(Delegation, delegation_id)
         return Target("delegation", row.project_id, delegation=row) if row is not None else None
     return None
+
+
+#: The tag a `--on stuck` watcher stamps on its children (`gbfleet.watcher.wave_tag("stuck")`).
+STUCK_WATCHER_TAG = "watch-stuck-"
+
+
+def _like(prefix: str) -> str:
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def watcher_wave_filter(wave_prefix: str):
+    """The SQL test that a seat's wave belongs to the watcher whose tag is `wave_prefix`.
+
+    A plain prefix match, plus one alias (GRPH-2309): an unstick seat's wave is
+    `unstick:<drain>:<reason>` (`fleet.unstick_wave`), because the server keeps the one-attempt
+    rule and the stuck alert on that string. Those seats are the `--on stuck` watcher's
+    children, so its tag reads them too: `unstick:X` counts as `watch-stuck-X`. A prefix
+    shorter than the tag (`watch-`) reads every unstick seat; a longer one reads the unstick
+    seats whose rest matches.
+    """
+    from app.services.fleet import UNSTICK_WAVE_PREFIX
+
+    test = Enrolment.wave.like(_like(wave_prefix), escape="\\")
+    if STUCK_WATCHER_TAG.startswith(wave_prefix):
+        return test | Enrolment.wave.like(_like(UNSTICK_WAVE_PREFIX), escape="\\")
+    if wave_prefix.startswith(STUCK_WATCHER_TAG):
+        rest = wave_prefix[len(STUCK_WATCHER_TAG):]
+        return test | Enrolment.wave.like(_like(UNSTICK_WAVE_PREFIX + rest), escape="\\")
+    return test
+
+
+def watcher_started_since(db: Session, api_key, since: datetime, wave_prefix: str) -> bool:
+    """Whether ONE standing watcher made a start after `since` (GRPH-2289): a seat whose wave
+    starts with `wave_prefix`, created after `since`, minted by an agent on `api_key` — the same
+    ownership test `watcher_attempts` applies. A start is a seat because the watcher mints one
+    for every child it starts, and a child that is still running has no attempt record yet.
+    """
+    from app.services.fleet import _key_supervises_seat, _minter_keys
+
+    prefix = (wave_prefix or "").strip()
+    if not prefix:
+        return False
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    stmt = select(Enrolment).where(Enrolment.created_at > since,
+                                   watcher_wave_filter(prefix),
+                                   Enrolment.minted_by.is_not(None))
+    key_project = getattr(api_key, "project_id", None)
+    if key_project:
+        stmt = stmt.where(Enrolment.project_id == key_project)
+    seats = list(db.scalars(stmt).all())
+    minters = _minter_keys(db, seats)
+    return any(_key_supervises_seat(api_key, seat, minters) for seat in seats)
+
+
+def watcher_attempts(db: Session, api_key, since: datetime, wave_prefix: str) -> list[dict]:
+    """Finished attempts of children ONE standing watcher started, reported at or after `since`
+    (GRPH-2288, the spend cap's 24-hour window).
+
+    A child is the watcher's when both hold: its seat's wave starts with `wave_prefix`, the tag
+    the watcher stamps on every seat it causes to be minted (for the stuck watcher, also an
+    `unstick:` seat: `watcher_wave_filter`), and the agent that minted the seat
+    authenticated with `api_key` (the `_key_supervises_seat` test). The prefix keeps a person's
+    own `until --prd` drain and a second watcher on the same credential out of this window; the
+    key test keeps another credential from reading it. A child still running has no exit
+    report and is not returned: it counts once it exits. NULL tokens are "not reported", never
+    zero, and the caller treats them as a block.
+
+    The time, prefix and project filters run in SQL, so a start check reads only the window.
+    """
+    from app.services.fleet import _key_supervises_seat, _minter_keys
+
+    prefix = (wave_prefix or "").strip()
+    if not prefix:
+        return []
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    by_seat = (Enrolment.id == AttemptTelemetry.enrolment_id) | (
+        (AttemptTelemetry.enrolment_id.is_(None))
+        & (Enrolment.delegation_id == AttemptTelemetry.delegation_id))
+    stmt = (select(AttemptTelemetry, Enrolment).join(Enrolment, by_seat)
+            .where(AttemptTelemetry.reported_at.is_not(None),
+                   AttemptTelemetry.reported_at >= since,
+                   watcher_wave_filter(prefix),
+                   Enrolment.minted_by.is_not(None)))
+    key_project = getattr(api_key, "project_id", None)
+    if key_project:
+        stmt = stmt.where(AttemptTelemetry.project_id == key_project)
+    pairs = list(db.execute(stmt).all())
+    minters = _minter_keys(db, [seat for _row, seat in pairs])
+    out: list[dict] = []
+    seen: set[str] = set()
+    for row, seat in pairs:
+        if row.id in seen or not _key_supervises_seat(api_key, seat, minters):
+            continue
+        seen.add(row.id)
+        reported = row.reported_at
+        if reported.tzinfo is None:
+            reported = reported.replace(tzinfo=timezone.utc)
+        out.append({"id": row.id, "item_id": row.item_id, "tokens_in": row.tokens_in,
+                    "tokens_out": row.tokens_out, "reported_at": reported.isoformat()})
+    out.sort(key=lambda r: r["reported_at"])
+    return out
 
 
 def record_launch(db: Session, *, target: Target, winner: str | None,
@@ -1155,6 +1259,10 @@ def report(db: Session, project_id: str, *, window_days: int | None = None,
     out["scope"] = "project"
     from app.services import bench as bench_svc
     bench_svc.attach_baselines(db, project_id, out["cells"], versions=versions)
+    # A baseline-only row is appended after `_shape`; group it with the rest.
+    out["vendor_groups"] = _vendor_groups(out["cells"])
+    from app.services import harness_models
+    out["removed_models"] = harness_models.removed_models(db, project_id, out["cells"])
     out["capability_set"] = capability_catalog()
     out["coverage"] = _coverage(db, [project_id], cutoff)
     out["review_cells"] = review_cells(db, [project_id])
@@ -1165,6 +1273,438 @@ def report(db: Session, project_id: str, *, window_days: int | None = None,
     if overlay:
         attach_platform(db, out)
     return out
+
+
+# ---- tier routing savings (GRPH-P117 "Savings measure") --------------------------------------
+
+#: Attempts per group before a savings figure may be read as a saving (GRPH-P117 owner
+#: decision). Matches `PLATFORM_MIN_N`; with a 10% holdout that is ~200 first delegations.
+SAVINGS_FLOOR = 20
+
+SAVINGS_GROUPS = ("decider", "holdout")
+
+
+def _per(total: int, reported: int, signed: int) -> float | None:
+    """A per-sign-off figure, or None when nothing reported it or nothing signed off. A
+    numerator nobody reported is not a zero, and a cost over no sign-offs is not a cost."""
+    if not reported or not signed:
+        return None
+    return round(total / signed, 1)
+
+
+def _savings_group(firsts: list[AttemptTelemetry], by_item: dict[str, list]) -> dict:
+    """One group's figures. `n` and `sign_off_rate` are over the ROUTED attempt (the item's
+    first, which carries `tier_source`); the per-sign-off costs follow the item through every
+    later attempt, so a bounce's wall clock and tokens land in the numerator (PRD-41 D16)."""
+    n = len(firsts)
+    signed_first = sum(1 for r in firsts if r.outcome == "signed_off")
+    wall = tokens = wall_reported = tokens_reported = signed_items = 0
+    bands = {"S": 0, "M": 0, "L": 0}
+    for first in firsts:
+        bands[first.size_band if first.size_band in bands else "M"] += 1
+        rows = by_item.get(first.item_id) or [first]
+        if any(r.outcome == "signed_off" for r in rows):
+            signed_items += 1
+        for r in rows:
+            if r.wall_seconds is not None:
+                wall += int(r.wall_seconds)
+                wall_reported += 1
+            if r.tokens_in is not None or r.tokens_out is not None:
+                tokens += int(r.tokens_in or 0) + int(r.tokens_out or 0)
+                tokens_reported += 1
+    return {
+        "n": n,
+        "signed_off": signed_first,
+        "sign_off_rate": round(signed_first / n, 3) if n else None,
+        "signed_off_items": signed_items,
+        "wall_seconds_per_sign_off": _per(wall, wall_reported, signed_items),
+        "tokens_per_sign_off": _per(tokens, tokens_reported, signed_items),
+        "wall_reported": wall_reported,
+        "tokens_reported": tokens_reported,
+        "size_bands": bands,
+        "below_floor": n < SAVINGS_FLOOR,
+    }
+
+
+def _savings_calibration(db: Session, project_id: str) -> dict | None:
+    """The scorer's own calibration figures, shown beside the measured ones (never instead
+    of them). None when no tier scorer is resolved for the project."""
+    from app.models import TierScorer
+    from app.services import platform as platform_svc
+    from app.services.delegation import TIER_JOB
+
+    try:
+        resolved = platform_svc.resolve_decider(db, project_id, TIER_JOB)
+    except Exception:  # noqa: BLE001 — a decider lookup must not fail a read
+        return None
+    head = getattr(resolved, "model", None) if resolved is not None else None
+    if not head:
+        return None
+    scorer = db.get(TierScorer, head)
+    return {"head": head, "s0": dict(scorer.s0 or {}) if scorer is not None else None}
+
+
+def savings(db: Session, project_id: str, *, window_days: int | None = None) -> dict:
+    """What tier routing saved over the window, measured against the holdout (GRPH-P117).
+
+    Routed attempts (`tier_source = decider`) against held-out ones (`tier_source = holdout`),
+    same project, same window (by the routed attempt's finish). There is no fallback baseline:
+    below `SAVINGS_FLOOR` in either group, every figure is still returned with its n and
+    `below_floor: true`, and no reader may present it as a saving.
+
+    `avoided` and `forgone` are ESTIMATES from the holdout's rates, the measure the scorer's
+    calibration used: frontier-routed items x the holdout's cheap failure rate, and the same
+    count x its cheap sign-off rate. `saved_per_sign_off` is holdout minus routed, so a
+    positive number is what routing saved per signed-off item.
+    """
+    window = WINDOW_DAYS if window_days is None else window_days
+    since = _now() - timedelta(days=window)
+    firsts = [r for r in db.scalars(select(AttemptTelemetry).where(
+        AttemptTelemetry.project_id == project_id,
+        AttemptTelemetry.tier_source.in_(SAVINGS_GROUPS),
+        AttemptTelemetry.derived_at.is_not(None))).all()
+        if _aware(r.derived_at) >= since]
+    item_ids = {r.item_id for r in firsts if r.item_id}
+    by_item: dict[str, list] = {}
+    if item_ids:
+        for r in db.scalars(select(AttemptTelemetry).where(
+                AttemptTelemetry.item_id.in_(item_ids),
+                AttemptTelemetry.derived_at.is_not(None))).all():
+            by_item.setdefault(r.item_id, []).append(r)
+    heads = sorted({r.tier_head or "" for r in firsts})
+    scorers = [_savings_scorer(h, [r for r in firsts if (r.tier_head or "") == h], by_item)
+               for h in heads]
+    from app.services import work_summary as work_summary_svc
+
+    return {
+        "project_id": project_id,
+        "window_days": window,
+        "floor": SAVINGS_FLOOR,
+        # The console's routing saving (GBC-449), computed here from the very rows the work
+        # summary pushes for this window, so box and console state the same number.
+        "routing_saving": routing_saving(
+            [_routing_row(r) for r in work_summary_svc.attempt_rows(db, project_id, since=since)]),
+        # One row per scorer head; a refit is a new head, so a window spanning one shows two
+        # rows. There is no pooled total: figures from different scorers are not summed.
+        "per_scorer": True,
+        "scorers": scorers,
+        "estimate": True,
+        "calibration": _savings_calibration(db, project_id),
+    }
+
+
+# ---- routing saving, shared with the console (GRPH-P121, GBC-449) ------------------------------
+#
+# The console computes the routing saving from the weekly attempt rows the box pushes
+# (`work_summary.attempt_rows`). `routing_saving` is the same computation on the box, checked
+# against a copy of the console's fixture `server/src/fixtures/routing-saving.json`
+# (`backend/tests/fixtures/routing-saving.json`), so both sides state the same number.
+#
+# A cell is a `tier_requested`. Its holdout group is the rows whose `tier_source` is
+# `holdout`; its routed group is every other row. saving = (holdout per sign-off - routed per
+# sign-off) x routed sign-offs, for tokens (in + out) and wall seconds. Money is not computed
+# here: the box keeps no list-price table (PRD-41 D19), so prices are the console's alone.
+
+#: Sign-offs each group needs before a cell has a saving (the console's HOLDOUT_FLOOR).
+ROUTING_SAVING_FLOOR = 20
+_HOLDOUT_SOURCE = "holdout"
+
+
+def _first(row: dict, *keys: str):
+    """The first of `keys` the row carries (the console's name, then the older one)."""
+    for k in keys:
+        if k in row:
+            return row[k]
+    return None
+
+
+def _routing_row(row: dict) -> dict:
+    """A work-summary attempt row in the console's field names. An omitted sum is None."""
+    return {
+        "tier_requested": row.get("tier_requested") or "",
+        "tier_source": row.get("tier_source") or "",
+        "model": row.get("model") or "",
+        "signed_off": row.get("signed_off"),
+        "attempts_finished": row.get("attempts_finished"),
+        "tokens_in": row.get("tokens_in"),
+        "tokens_out": row.get("tokens_out"),
+        "tokens_attempts": _first(row, "tokens_attempts", "tokens_reported"),
+        "wall_seconds": row.get("wall_seconds"),
+        "wall_attempts": _first(row, "wall_attempts", "wall_seconds_reported"),
+    }
+
+
+def _row_tokens(r: dict) -> int | None:
+    a, b = r.get("tokens_in"), r.get("tokens_out")
+    return None if a is None and b is None else (a or 0) + (b or 0)
+
+
+def _fully_reported(value, measured, finished) -> bool:
+    """The row reported the measure for every attempt it finished. Unknown is not complete."""
+    return value is not None and measured is not None and finished is not None \
+        and measured >= finished
+
+
+def _must_cover(finished) -> bool:
+    """Finished attempts that must be covered: a positive count, or an unknown one."""
+    return finished is None or finished > 0
+
+
+_ROUTING_MEASURES = {
+    "tokens": (_row_tokens, lambda r: r.get("tokens_attempts")),
+    "seconds": (lambda r: r.get("wall_seconds"), lambda r: r.get("wall_attempts")),
+}
+
+
+def _group_measure(rows: list[dict], measure: str) -> dict:
+    value_of, measured_of = _ROUTING_MEASURES[measure]
+    total = reported = 0
+    any_value = False
+    all_covered = True
+    for r in rows:
+        v = value_of(r)
+        if v is not None:
+            any_value = True
+        if _fully_reported(v, measured_of(r), r.get("attempts_finished")):
+            total += v
+            reported += r.get("signed_off") or 0
+        elif _must_cover(r.get("attempts_finished")):
+            all_covered = False
+    return {"total": total if any_value else None, "reported": reported,
+            "any": any_value, "all_covered": all_covered}
+
+
+def _cell_saving(routed: list[dict], holdout: list[dict], rs: int, hs: int,
+                 measure: str) -> tuple[float | None, str | None, dict]:
+    r = _group_measure(routed, measure)
+    h = _group_measure(holdout, measure)
+    reporting = {"routed_signed_off_reported": r["reported"],
+                 "holdout_signed_off_reported": h["reported"]}
+    if not r["any"] or not h["any"]:
+        return None, "not_reported", reporting
+    if not r["all_covered"] or not h["all_covered"] or r["reported"] < rs or h["reported"] < hs:
+        return None, "partially_reported", reporting
+    return (h["total"] / hs - r["total"] / rs) * rs, None, reporting
+
+
+def routing_saving(rows: list[dict], *, floor: int = ROUTING_SAVING_FLOOR) -> dict:
+    """The routing saving over console-shaped attempt rows, as the console states it.
+
+    Below the floor a cell is left out with its own reason and counts, never merged with
+    another cell's. A measure a group did not fully report is null with `partially_reported`
+    (or `not_reported`), never a rate that reads the missing row as 0.
+    """
+    by_tier: dict[str, dict[str, list[dict]]] = {}
+    for r in rows:
+        g = by_tier.setdefault(r.get("tier_requested") or "", {"routed": [], "holdout": []})
+        g["holdout" if r.get("tier_source") == _HOLDOUT_SOURCE else "routed"].append(r)
+
+    cells: list[dict] = []
+    left_out: list[dict] = []
+    any_sign_off = False
+    for tier in sorted(by_tier):
+        g = by_tier[tier]
+        rs = sum(r.get("signed_off") or 0 for r in g["routed"])
+        hs = sum(r.get("signed_off") or 0 for r in g["holdout"])
+        if rs > 0 or hs > 0 or g["holdout"]:
+            any_sign_off = True
+        if rs < floor or hs < floor:
+            left_out.append({"tier_requested": tier,
+                             "reason": "holdout_too_small" if g["holdout"] else "no_holdout",
+                             "routed_signed_off": rs, "holdout_signed_off": hs})
+            continue
+        cell = {"tier_requested": tier, "routed_signed_off": rs, "holdout_signed_off": hs}
+        for measure in ("tokens", "seconds"):
+            saving, reason, reporting = _cell_saving(g["routed"], g["holdout"], rs, hs, measure)
+            cell[f"saving_{measure}"] = saving
+            cell[f"{measure}_reporting"] = reporting
+            if reason:
+                cell[f"{measure}_reason"] = reason
+        cells.append(cell)
+
+    if not cells:
+        reasons = {c["reason"] for c in left_out}
+        reason = ("nothing_reported" if not any_sign_off
+                  else next(iter(reasons)) if len(reasons) == 1 else "mixed")
+        out = {"status": "unavailable", "reason": reason, "cells": left_out, "floor": floor}
+        if len(left_out) == 1:
+            out["routed_signed_off"] = left_out[0]["routed_signed_off"]
+            out["holdout_signed_off"] = left_out[0]["holdout_signed_off"]
+        return out
+
+    def _total(key: str):
+        seen = [c[key] for c in cells if c[key] is not None]
+        return sum(seen) if seen else None
+
+    return {
+        "status": "available",
+        "tokens": _total("saving_tokens"),
+        "seconds": _total("saving_seconds"),
+        "cells": cells,
+        "partial": bool(left_out),
+        "cells_left_out": {
+            "count": len(left_out),
+            "no_holdout": sum(1 for c in left_out if c["reason"] == "no_holdout"),
+            "holdout_too_small": sum(1 for c in left_out if c["reason"] == "holdout_too_small"),
+            "cells": left_out,
+        },
+        "tokens_partial": any(c["saving_tokens"] is None for c in cells),
+        "seconds_partial": any(c["saving_seconds"] is None for c in cells),
+        "floor": floor,
+    }
+
+
+def _savings_scorer(head: str, firsts: list, by_item: dict[str, list]) -> dict:
+    """One scorer head's figures (head "" = attempts recorded before heads were kept)."""
+    groups = {g: _savings_group([r for r in firsts if r.tier_source == g], by_item)
+              for g in SAVINGS_GROUPS}
+    routed, holdout = groups["decider"], groups["holdout"]
+    frontier_routed = sum(1 for r in firsts
+                          if r.tier_source == "decider" and r.tier_requested == "frontier")
+    if holdout["n"]:
+        fail_rate = (holdout["n"] - holdout["signed_off"]) / holdout["n"]
+        avoided = round(frontier_routed * fail_rate, 1)
+        forgone = round(frontier_routed * holdout["signed_off"] / holdout["n"], 1)
+    else:
+        avoided = forgone = None
+
+    def _diff(key: str):
+        a, b = holdout[key], routed[key]
+        return None if a is None or b is None else round(a - b, 1)
+
+    return {
+        "head": head or None,
+        "below_floor": routed["below_floor"] or holdout["below_floor"],
+        "routed": routed,
+        "holdout": holdout,
+        "frontier_routed": frontier_routed,
+        "cheap_failures_avoided": avoided,
+        "cheap_sign_offs_forgone": forgone,
+        "saved_per_sign_off": {
+            "wall_seconds": _diff("wall_seconds_per_sign_off"),
+            "tokens": _diff("tokens_per_sign_off"),
+        },
+    }
+
+
+# ---- cross-install savings contribution (GRPH-2304, GRPH-P117) --------------------------------
+
+#: The weekly savings rollup's field set: the week, the scorer as a hash of its name, the
+#: cheap/frontier model pair, and per group (routed = `decider`, holdout) the raw sums. Never
+#: a computed saving, an item, a path, a project or the scorer's name.
+SAVINGS_CONTRIBUTION_KEYS = frozenset({
+    "week", "scorer_hash",
+    "cheap_model", "cheap_binary_version", "frontier_model", "frontier_binary_version",
+    "routed_n", "routed_signed_off", "routed_wall_seconds", "routed_tokens",
+    "holdout_n", "holdout_signed_off", "holdout_wall_seconds", "holdout_tokens",
+})
+#: What identifies one savings row: the week, the scorer and the model pair. A box's rows
+#: are unique on it, and the hosted accept refuses a body that repeats one.
+SAVINGS_ROW_KEY = ("week", "scorer_hash", "cheap_model", "cheap_binary_version",
+                   "frontier_model", "frontier_binary_version")
+_SAVINGS_PREFIX = {"decider": "routed", "holdout": "holdout"}
+_TIERS = ("cheap", "frontier")
+
+
+def scorer_hash(name: str) -> str:
+    """sha256 of the scorer name. The name pins the coefficients (docs/tier-scorer.md), so a
+    refit is a new hash; the holdout share is not part of the scorer and does not move it."""
+    import hashlib
+
+    return hashlib.sha256(name.encode()).hexdigest()
+
+
+def _model_key(row: AttemptTelemetry) -> tuple[str, str]:
+    """The `adapter:model` string and binary version a tier ran on, as the tier map keys a
+    cell (docs/tier-scorer.md); the vendor stands in when no adapter was recorded."""
+    adapter = row.adapter_launched or row.vendor or ""
+    return f"{adapter}:{row.model or ''}", row.binary_version or ""
+
+
+def savings_contribution_rows(db: Session, *, project_ids: list[str] | None = None,
+                              window_days: int | None = None) -> list[dict]:
+    """The weekly savings rollup a box contributes (GRPH-2304), `SAVINGS_CONTRIBUTION_KEYS`
+    only. Every project on the box unless `project_ids` narrows it.
+
+    One row per week (of the routed attempt's finish), scorer head and cheap/frontier model
+    pair. The pair is the `adapter:model` string plus binary version each tier ran on, and a
+    change to either starts a new row (PRD-41 D13's rule for capability cells): attempts are
+    walked in finish order and the first one whose tier ran on a different model than the
+    current row's opens the next row, carrying the other tier's model over. So a cheap model
+    swapped mid-week splits that week in two.
+
+    Per group the sums are the on-box figures' inputs: `n` first attempts, `signed_off` items
+    that reached sign-off on any attempt, and wall seconds and tokens summed over every
+    attempt on those items (bounces included, PRD-41 D16; an unreported figure adds 0).
+    Attempts recorded before scorer heads were kept (`tier_head` null) carry no scorer and
+    are not contributed.
+    """
+    window = WINDOW_DAYS if window_days is None else window_days
+    since = _now() - timedelta(days=window)
+    query = select(AttemptTelemetry).where(
+        AttemptTelemetry.tier_source.in_(SAVINGS_GROUPS),
+        AttemptTelemetry.tier_head.is_not(None),
+        AttemptTelemetry.derived_at.is_not(None))
+    if project_ids is not None:
+        if not project_ids:
+            return []
+        query = query.where(AttemptTelemetry.project_id.in_(project_ids))
+    firsts = [r for r in db.scalars(query).all()
+              if r.tier_head and _aware(r.derived_at) >= since
+              and (r.tier_requested or r.tier_declared) in _TIERS]
+    item_ids = {r.item_id for r in firsts if r.item_id}
+    by_item: dict[str, list] = {}
+    if item_ids:
+        for r in db.scalars(select(AttemptTelemetry).where(
+                AttemptTelemetry.item_id.in_(item_ids),
+                AttemptTelemetry.derived_at.is_not(None))).all():
+            by_item.setdefault(r.item_id, []).append(r)
+
+    firsts.sort(key=lambda r: (_aware(r.derived_at), r.id))
+    current: dict[tuple, dict] = {}  # (week, head) -> the open row's tier -> model key
+    rows: list[dict] = []
+    open_row: dict[tuple, dict] = {}
+    for r in firsts:
+        week, head = week_of(r.derived_at), r.tier_head
+        tier = r.tier_requested if r.tier_requested in _TIERS else r.tier_declared
+        model = _model_key(r)
+        pair = current.setdefault((week, head), {})
+        row = open_row.get((week, head))
+        if row is None or (pair.get(tier) is not None and pair[tier] != model):
+            row = {"week": week, "scorer_hash": scorer_hash(head),
+                   **{f"{p}_{k}": 0 for p in _SAVINGS_PREFIX.values()
+                      for k in ("n", "signed_off", "wall_seconds", "tokens")}}
+            rows.append(row)
+            open_row[(week, head)] = row
+        pair[tier] = model
+        attempts = by_item.get(r.item_id) or [r]
+        prefix = _SAVINGS_PREFIX[r.tier_source]
+        row[f"{prefix}_n"] += 1
+        if any(a.outcome == "signed_off" for a in attempts):
+            row[f"{prefix}_signed_off"] += 1
+        row[f"{prefix}_wall_seconds"] += sum(int(a.wall_seconds or 0) for a in attempts)
+        row[f"{prefix}_tokens"] += sum(int(a.tokens_in or 0) + int(a.tokens_out or 0)
+                                       for a in attempts)
+        # The row's pair is whatever it ran on; a tier not yet seen in it stays "" until one
+        # of its attempts lands, and is then filled in rather than opening a new row.
+        row["_pair"] = dict(pair)
+    # A walk that returns to an earlier pair (A, B, A) opens a row whose key repeats an
+    # earlier one; fold it back in, so the rows are unique on SAVINGS_ROW_KEY as the hosted
+    # accept requires.
+    folded: dict[tuple, dict] = {}
+    for row in rows:
+        pair = row.pop("_pair")
+        cheap = pair.get("cheap") or ("", "")
+        frontier = pair.get("frontier") or ("", "")
+        row.update(cheap_model=cheap[0], cheap_binary_version=cheap[1],
+                   frontier_model=frontier[0], frontier_binary_version=frontier[1])
+        key = tuple(row[k] for k in SAVINGS_ROW_KEY)
+        if key in folded:
+            for k in SAVINGS_CONTRIBUTION_KEYS - set(SAVINGS_ROW_KEY):
+                folded[key][k] += row[k]
+        else:
+            folded[key] = row
+    return list(folded.values())
 
 
 def _coverage(db: Session, project_ids: list[str], cutoff: str) -> dict:
@@ -1268,6 +1808,7 @@ def _shape(rows: list, *, window: int, versions: str, per_project: bool = False,
             _apply_fact(leaf, fact)
         leaves.append(leaf)
     out = _as_grid(leaves)
+    groups = _vendor_groups(out)
     return {
         "window_days": window,
         "versions": versions,
@@ -1280,7 +1821,71 @@ def _shape(rows: list, *, window: int, versions: str, per_project: bool = False,
         # whose every cell is thin is the ordinary state of a small instance, and the page has
         # to be able to say so instead of looking empty.
         "below_floor_count": sum(1 for c in out if c["below_floor"]),
+        # GRPH-2088: the grid's rows, one vendor group per company with its models beneath.
+        "vendor_groups": groups,
     }
+
+
+#: Display-only spellings `fleet.canonical_vendor` does not fold. `qwen` is the brand a child
+#: reports for Alibaba's models; it is folded where the grid groups rows and nowhere else, so a
+#: gate comparison never learns a company from it.
+_DISPLAY_VENDOR = {"qwen": "alibaba"}
+
+#: The row label for attempts whose vendor reported no model.
+MODEL_NOT_REPORTED = "model not reported"
+
+
+def display_vendor(vendor: str) -> str:
+    """The vendor group a cell is shown under (GRPH-2088).
+
+    `fleet.canonical_vendor` folds the adapter and brand spellings (`grok` → `xai`, `qwen-code`
+    → `alibaba`). An empty vendor and `undeclared` stay as they are, apart from every company.
+    The stored rollup key is untouched: guidance cards join on the raw spelling (GRPH-1090).
+    """
+    from app.services import fleet as fleet_svc
+
+    folded = fleet_svc.canonical_vendor(vendor or "")
+    if not isinstance(folded, str):
+        return ""
+    return _DISPLAY_VENDOR.get(folded.strip().lower(), folded)
+
+
+def _group_of(cell: dict) -> dict:
+    return {"vendor": display_vendor(cell["key"]["vendor"]), "model": cell["key"]["model"] or ""}
+
+
+def _vendor_groups(cells: list[dict]) -> list[dict]:
+    """Stamp each served cell with its display `group` and list the grid's vendor groups.
+
+    One group per display vendor; beneath it one row per model, and one row labelled
+    `model not reported` for the attempts that named a vendor and no model. The raw
+    vendor:model pairs a row folds are kept as its `members`, so nothing is hidden.
+    """
+    groups: dict[str, dict[str, dict]] = {}
+    for cell in cells:
+        group = _group_of(cell)
+        cell["group"] = group
+        for leaf in cell.get("leaves") or []:
+            leaf["group"] = dict(group)
+        row = groups.setdefault(group["vendor"], {}).setdefault(group["model"], {
+            "model": group["model"],
+            "label": group["model"] or (MODEL_NOT_REPORTED if group["vendor"] else "unattributed"),
+            "model_reported": bool(group["model"]),
+            "runs": 0,
+            "members": [],
+        })
+        member = {"vendor": cell["key"]["vendor"], "model": cell["key"]["model"]}
+        if member not in row["members"]:
+            row["members"].append(member)
+        counted = cell.get("leaves") or [cell]
+        row["runs"] += sum(c["finished"] for c in counted)
+    out = []
+    for vendor in sorted(groups, key=lambda v: (not v, v.lower())):
+        rows = sorted(groups[vendor].values(), key=lambda r: (not r["model"], r["model"].lower()))
+        for row in rows:
+            row["members"].sort(key=lambda m: (m["vendor"], m["model"]))
+        out.append({"vendor": vendor, "runs": sum(r["runs"] for r in rows), "rows": rows})
+    return out
 
 
 def _sum_sampling(members: list[dict]) -> dict:
@@ -1963,7 +2568,8 @@ def _record_sighting(db: Session, instance_id: str, vendor: str, model: str,
 
 def accept_contributions(db: Session, instance_id: str, rows: list[dict], *,
                          snapshot_version_seen: str = "",
-                         opted_out: bool = False) -> dict:
+                         opted_out: bool = False,
+                         savings_rows: list[dict] | None = None) -> dict:
     """Hosted accept of a self-hosted instance's rollups (D11, criterion 12, 29).
 
     The payload is the D11 key set and nothing else. A model string seen from fewer
@@ -1972,10 +2578,21 @@ def accept_contributions(db: Session, instance_id: str, rows: list[dict], *,
     """
     from app.models import PlatformContribution, PlatformContributionCell
 
-    if opted_out or not rows:
+    savings_rows = list(savings_rows or [])
+    # Validated before anything is replaced: a refused body leaves the last accept standing.
+    for raw in savings_rows:
+        if not isinstance(raw, dict) or set(raw) != SAVINGS_CONTRIBUTION_KEYS:
+            raise AttemptRefused(
+                "savings rows must be exactly the savings rollup field set", status=422)
+    keys = [tuple(str(raw[k] or "") for k in SAVINGS_ROW_KEY) for raw in savings_rows]
+    if len(set(keys)) != len(keys):
+        raise AttemptRefused(
+            "savings rows must be unique on week, scorer and model pair", status=422)
+    if opted_out or (not rows and not savings_rows):
         for old in db.scalars(select(PlatformContributionCell).where(
                 PlatformContributionCell.instance_id == instance_id)).all():
             db.delete(old)
+        _replace_savings_cells(db, instance_id, [])
         db.add(PlatformContribution(
             id=f"pc_{uuid.uuid4().hex[:12]}", instance_id=instance_id,
             received_at=_now(), row_count=0, snapshot_version_seen=snapshot_version_seen,
@@ -2020,6 +2637,7 @@ def accept_contributions(db: Session, instance_id: str, rows: list[dict], *,
             probe=int(raw.get("probe") or 0), received_at=now))
         stored += 1
     db.flush()
+    _replace_savings_cells(db, instance_id, savings_rows)
     written = platform_roll(db)
     snap = publish_snapshot(db)
     floors = snapshot_floors(db)
@@ -2030,7 +2648,133 @@ def accept_contributions(db: Session, instance_id: str, rows: list[dict], *,
     db.flush()
     return {"accepted": stored, "redacted_models": redacted, "opted_out": False,
             "platform_cells": written, "snapshot_at": snap.get("snapshot_at"),
-            "floors": floors}
+            "floors": floors, "savings_accepted": len(savings_rows)}
+
+
+def _replace_savings_cells(db: Session, instance_id: str, rows: list[dict]) -> None:
+    """A box's savings rows, replaced whole by each accept (none on an opt-out)."""
+    from app.models import PlatformSavingsCell
+
+    for old in db.scalars(select(PlatformSavingsCell).where(
+            PlatformSavingsCell.instance_id == instance_id)).all():
+        db.delete(old)
+    db.flush()
+    now = _now()
+    for raw in rows:
+        db.merge(PlatformSavingsCell(
+            instance_id=instance_id, received_at=now,
+            **{k: (str(raw[k] or "") if k in _SAVINGS_TEXT_KEYS else max(int(raw[k] or 0), 0))
+               for k in SAVINGS_CONTRIBUTION_KEYS}))
+    db.flush()
+
+
+_SAVINGS_TEXT_KEYS = frozenset({"week", "scorer_hash", "cheap_model", "cheap_binary_version",
+                                "frontier_model", "frontier_binary_version"})
+
+
+def savings_aggregate(db: Session) -> dict:
+    """The published cross-install savings figure (GRPH-2304), or why there is none.
+
+    Contributors are each opted-in self-hosted box (one independent contributor per box,
+    like the capability rollups) and, on the hosted service, each opted-in org. There is no
+    cross-box dedup: two boxes run by one company are two contributors, and the payload says
+    so. PRD-38 D13's floors are evaluated per week: a week enters the figure only with at
+    least three contributors that have `n >= PLATFORM_MIN_ORG_N` of their own that week,
+    week `n >= PLATFORM_MIN_N`, and no contributor above `PLATFORM_MAX_ORG_SHARE` of it
+    (exactly 60% passes). The figure pools the weeks that pass; the rest are withheld and
+    counted. `n` is first attempts, both groups together, and leaves as a band.
+    """
+    from app.models import Organization, PlatformSavingsCell, Project
+
+    per: dict[str, list[dict]] = {}
+    for cell in db.scalars(select(PlatformSavingsCell)).all():
+        per.setdefault(f"instance:{cell.instance_id}", []).append(
+            {k: getattr(cell, k) for k in SAVINGS_CONTRIBUTION_KEYS})
+    for org in db.scalars(select(Organization).where(
+            Organization.telemetry_share.is_(True))).all():
+        projects = [p.id for p in db.scalars(select(Project).where(
+            Project.org_id == org.id)).all()]
+        rows = savings_contribution_rows(db, project_ids=projects)
+        if rows:
+            per.setdefault(f"org:{org.id}", []).extend(rows)
+
+    def _n(rows: list[dict]) -> int:
+        return sum(int(r["routed_n"]) + int(r["holdout_n"]) for r in rows)
+
+    floors = {"min_contributors": PLATFORM_MIN_ORGS, "min_n": PLATFORM_MIN_N,
+              "max_contributor_share": PLATFORM_MAX_ORG_SHARE,
+              "min_contributor_n": PLATFORM_MIN_ORG_N, "per": "week"}
+    dedup = ("each contributing box is one contributor; no cross-box dedup is attempted, "
+             "so two boxes run by one organisation count twice")
+
+    # The floors are evaluated per week (GRPH-2304): a contributor counts toward the three
+    # only with n >= PLATFORM_MIN_ORG_N of its own THAT week, and one with no attempts that
+    # week does not count. Only weeks that clear all three floors enter the figure.
+    by_week: dict[str, dict[str, list[dict]]] = {}
+    for c, crow in per.items():
+        for r in crow:
+            by_week.setdefault(str(r["week"]), {}).setdefault(c, []).append(r)
+    passing: dict[str, dict[str, list[dict]]] = {}
+    reasons: list[str] = []
+    for week, contribs in sorted(by_week.items()):
+        per_n = {c: _n(rs) for c, rs in contribs.items()}
+        wn = sum(per_n.values())
+        counting_w = [c for c, v in per_n.items() if v >= PLATFORM_MIN_ORG_N]
+        top = max(per_n.values(), default=0)
+        if len(counting_w) < PLATFORM_MIN_ORGS:
+            reasons.append("fewer than three contributors with enough attempts of their own")
+        elif wn < PLATFORM_MIN_N:
+            reasons.append(f"fewer than {PLATFORM_MIN_N} attempts behind it")
+        elif wn and top / wn > PLATFORM_MAX_ORG_SHARE:
+            reasons.append("one contributor holds most of the attempts, so a figure would "
+                           "be about them")
+        else:
+            passing[week] = contribs
+    if not passing:
+        reason = (reasons[-1] if reasons else
+                  "fewer than three contributors with enough attempts of their own")
+        return {"figure": None, "reason": f"no week clears the floors: {reason}",
+                "floors": floors, "dedup": dedup}
+    counting = sorted({c for contribs in passing.values() for c, rs in contribs.items()
+                       if _n(rs) >= PLATFORM_MIN_ORG_N})
+    n = sum(_n(rs) for contribs in passing.values() for rs in contribs.values())
+    rows = [r for contribs in passing.values() for rs in contribs.values() for r in rs]
+    groups = {}
+    for prefix in _SAVINGS_PREFIX.values():
+        gn = sum(int(r[f"{prefix}_n"]) for r in rows)
+        signed = sum(int(r[f"{prefix}_signed_off"]) for r in rows)
+        wall = sum(int(r[f"{prefix}_wall_seconds"]) for r in rows)
+        tokens = sum(int(r[f"{prefix}_tokens"]) for r in rows)
+        groups[prefix] = {
+            "n": _band_n(gn),
+            "sign_off_rate": round(signed / gn, 2) if gn else None,
+            "wall_seconds_per_sign_off": round(wall / signed, 1) if signed else None,
+            "tokens_per_sign_off": round(tokens / signed, 1) if signed else None,
+        }
+
+    def _diff(key: str):
+        a, b = groups["holdout"][key], groups["routed"][key]
+        return None if a is None or b is None else round(a - b, 1)
+
+    weeks = sorted(passing)
+    return {
+        "figure": {
+            "contributors": len(counting),
+            "n": _band_n(n),
+            "weeks": [weeks[0], weeks[-1]] if weeks else [],
+            "weeks_published": len(weeks),
+            "weeks_withheld": len(by_week) - len(weeks),
+            "scorers": len({r["scorer_hash"] for r in rows}),
+            "routed": groups["routed"],
+            "holdout": groups["holdout"],
+            # Holdout minus routed: positive is what routing saved per signed-off item.
+            "saved_per_sign_off": {"wall_seconds": _diff("wall_seconds_per_sign_off"),
+                                   "tokens": _diff("tokens_per_sign_off")},
+        },
+        "reason": "",
+        "floors": floors,
+        "dedup": dedup,
+    }
 
 
 def snapshot_floors(db: Session) -> dict:
@@ -2080,11 +2824,13 @@ def publish_snapshot(db: Session) -> dict:
     if existing is None:
         existing = CapabilitySnapshot(snapshot_at=stamp)
         db.add(existing)
-    existing.payload = {"snapshot_at": stamp, "cells": cells}
+    savings_out = savings_aggregate(db)
+    existing.payload = {"snapshot_at": stamp, "cells": cells, "savings": savings_out}
     existing.cell_count = len(cells)
     existing.published_at = _now()
     db.flush()
-    return {"snapshot_at": stamp, "cells": cells, "cell_count": len(cells)}
+    return {"snapshot_at": stamp, "cells": cells, "cell_count": len(cells),
+            "savings": savings_out}
 
 
 def latest_snapshot_at(db: Session) -> str | None:
@@ -2110,7 +2856,8 @@ def served_snapshot(db: Session) -> dict:
     payload = snap.payload if isinstance(snap.payload, dict) else {}
     return {"snapshot_at": snap.snapshot_at,
             "cells": list(payload.get("cells") or []),
-            "cell_count": snap.cell_count}
+            "cell_count": snap.cell_count,
+            "savings": payload.get("savings") or savings_aggregate(db)}
 
 
 def replace_priors(db: Session, snapshot: dict) -> int:
@@ -2157,7 +2904,10 @@ def post_contributions(db: Session, *, opted_out: bool = False) -> dict:
         return {"posted": False, "reason": "no sync credential"}
     url, key = creds
     rows = [] if opted_out or not share else contribution_rows_for_instance(db)
-    body = {"rows": rows, "opted_out": bool(opted_out or not share),
+    # GRPH-2304: the weekly savings rollup rides the same opt-in; nothing when it is off.
+    savings_rows = [] if opted_out or not share else savings_contribution_rows(db)
+    body = {"rows": rows, "savings": savings_rows,
+            "opted_out": bool(opted_out or not share),
             "snapshot_version_seen": latest_snapshot_at(db) or ""}
     try:
         resp = httpx.post(
@@ -2176,6 +2926,7 @@ def post_contributions(db: Session, *, opted_out: bool = False) -> dict:
     link.last_floors = payload.get("floors")
     link.last_redacted_models = payload.get("redacted_models")
     link.last_snapshot_at = payload.get("snapshot_at")
+    link.last_savings_rows = savings_rows
     db.flush()
     return {"posted": True, **payload}
 
@@ -2220,6 +2971,7 @@ def instance_share(db: Session) -> dict:
         "last_floors": (link.last_floors if link is not None else None),
         "last_redacted_models": (link.last_redacted_models if link is not None else None),
         "last_snapshot_at": (link.last_snapshot_at if link is not None else None),
+        "last_savings_rows": (link.last_savings_rows if link is not None else None),
     }
 
 
@@ -2497,14 +3249,21 @@ def review_cells(db: Session, project_ids: list[str]) -> list[dict]:
     buckets: dict[tuple, dict] = {}
     for check in checks:
         caps = [c for c in (check.capabilities or []) if c in CAPABILITY_LEAVES] or [FAMILY_OTHER]
+        raw = {"vendor": check.reviewer_vendor or "", "model": check.reviewer_model or ""}
         for cap in caps:
-            key = (check.reviewer_vendor or "", check.reviewer_model or "", cap,
-                   check.size_band or "")
+            # GRPH-2095: one row per DISPLAY pair, as the grid and the curve show it — `grok`
+            # and `xai` reviewing with one model are one reviewer. These cells are computed from
+            # the checks on every read and stored nowhere, so folding the bucket rewrites no
+            # rollup key; the raw spellings a row folds are served as its `members`.
+            key = (display_vendor(raw["vendor"]), raw["model"], cap, check.size_band or "")
             cell = buckets.setdefault(key, {
                 "checked": 0, "bounced": 0, "signed_off": 0,
                 "false_bounce": 0, "bounce_confirmed": 0, "unclassified": 0,
                 "miss": 0, "miss_unconfirmed": 0, "signoff_confirmed": 0,
+                "members": [],
             })
+            if raw not in cell["members"]:
+                cell["members"].append(raw)
             cell["checked"] += 1
             if check.verdict == "bounced":
                 cell["bounced"] += 1
@@ -2539,6 +3298,11 @@ def review_cells(db: Session, project_ids: list[str]) -> list[dict]:
             "label": "by touchpoint overlap",
             "key": {"vendor": vendor, "model": model, "binary_version": "",
                     "capability": cap, "size_band": band},
+            # The pair the row is labelled with; an empty model under a vendor is a
+            # `model not reported` row, never a bare vendor (GRPH-2088's grid shape).
+            "group": {"vendor": vendor, "model": model},
+            "model_reported": bool(model),
+            "members": sorted(cell["members"], key=lambda m: (m["vendor"], m["model"])),
             "checked": n,
             "below_floor": below,
             "f1": {"rate": f1, "n": precision_den, "false_bounce": cell["false_bounce"],

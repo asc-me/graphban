@@ -11,9 +11,12 @@ substitute the PRD warns about.
 import pytest
 
 from app.services import prds as prd_svc
+from tests.prd_approve import ensure_acceptance
 
 BODY = ("# Spec\n\n## Scope\n\nOut of scope: hosted mode.\n\n"
         "## Failures\n\nRetry once, then surface.\n\n## Contracts\n\nJSON-RPC over POST.\n")
+# A grill completes only on a body with an acceptance list (GRPH-2219).
+BODY += "\n## Acceptance\n\n- Scope: built as the section says.\n- Failures: built as the section says.\n- Contracts: built as the section says.\n"
 
 
 @pytest.fixture()
@@ -37,6 +40,7 @@ def pending(db):
     prior = prd_svc.grill_history(db, prd.id, since=window)
     prd_svc.record_grill_turns(db, prd.id, prior + [
         {"role": "user", "text": f"An answer, round {len(prd_svc.baseline_chain(db, prd.id))}."}])
+    ensure_acceptance(db, prd)
     for name in prd_svc.DIMENSIONS:
         prd_svc.set_dimension(db, prd.id, name, "resolved")
     prd_svc.sync_status(db, prd)
@@ -119,6 +123,7 @@ def test_no_pending_rebaseline_means_nothing_is_being_approved(db, pending):
     # A rebaseline is graded only on answers given after it was requested (GRPH-322), so
     # the new interrogation has to actually be answered before it can complete.
     prd_svc.record_grill_turns(db, pending.id, [{"role": "user", "text": "Answered again."}])
+    ensure_acceptance(db, pending)
     for name in prd_svc.DIMENSIONS:
         prd_svc.set_dimension(db, pending.id, name, "resolved")
     prd_svc.sync_status(db, pending)  # completes the grill, clearing the pending request
