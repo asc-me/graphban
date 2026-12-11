@@ -750,6 +750,18 @@ jobs:
           # GRPH-1968: a job killed by its timeout-minutes has no FAILED line; its conclusion
           # and its cancelled step are how the receipt names it a timeout.
           gh run view "$RUN_ID" --json jobs > jobs.json 2>/dev/null || echo '{}' > jobs.json
+          # GRPH-2388: a killed job's step is `cancelled`, not failed, so --log-failed may not
+          # carry it. Read each killed job's own log for the stack-dump watchdog's
+          # `=== pid N running: <nodeid>` lines; the receipt quotes the node ids (no stacks),
+          # so a fleet seat that cannot read a job log still learns which test was running.
+          : > watchdog.log
+          for job in $(jq -r '.jobs[]? | select(.conclusion == "cancelled"
+                or .conclusion == "timed_out"
+                or (.conclusion == "failure" and any(.steps[]?; .conclusion == "cancelled")))
+                | .databaseId' jobs.json 2>/dev/null); do
+            gh run view --job "$job" --log 2>/dev/null \
+              | grep -E '=== pid [0-9]+ running: |stackdump at [0-9]+s:' >> watchdog.log || :
+          done
           python3 scripts/attest_ci.py --mode failed \
             --commit "$HEAD_SHA" \
             --base "$BASE_SHA" \
@@ -758,6 +770,7 @@ jobs:
             --needs-json "$NEEDS_JSON" \
             --log-file failed.log \
             --jobs-file jobs.json \
+            --watchdog-log watchdog.log \
             --title "$PR_TITLE" \
             --body "$PR_BODY"
       - name: Attest the items this green run vouches for

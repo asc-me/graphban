@@ -307,3 +307,84 @@ def test_a_started_marker_alone_does_not_open_the_gate(db, monkeypatch):
     with pytest.raises(items_svc.MissingAttestation) as exc:
         items_svc.update_item(db, item.id, status="done", head_commit=HEAD)
     assert "nothing has attested it" in str(exc.value)
+
+
+# ---- the watchdog's "running" lines reach the receipt (GRPH-2388) -----------------------
+
+_SHARD = "Backend tests (SQLite) (2/3)"
+_STEP = "pytest (this shard)"
+# What `gh run view --job <id> --log | grep ...` leaves: tab-prefixed, two dumps.
+_WATCHDOG_LOG = "".join(f"{_SHARD}\t{_STEP}\t2026-11-30T13:18:0{i}.0Z {line}\n" for i, line in
+                        enumerate([
+    "##[group]stackdump at 540s: running test and every thread's stack, per pytest process",
+    "=== pid 4101 running: backend/tests/test_fleet.py::test_wave_drains[postgres]",
+    "=== pid 4102 running: ?",
+    "##[group]stackdump at 690s: running test and every thread's stack, per pytest process",
+    "=== pid 4101 running: backend/tests/test_fleet.py::test_wave_drains[postgres]",
+    "=== pid 4102 running: backend/tests/test_items.py::test_claim",
+]))
+
+
+def test_the_receipt_names_the_tests_the_watchdog_saw_running():
+    """Sabotage: make `watchdog_running` return {} and the node ids vanish from the receipt —
+    the seat is back to "killed by its timeout" with no test to look at."""
+    killed = attest_ci.killed_jobs(json.dumps(_KILLED), _TIMEOUT_LOG, _WATCHDOG_LOG)
+    [entry] = killed
+    assert entry.endswith(
+        " — running when the stack-dump watchdog fired: "
+        "backend/tests/test_fleet.py::test_wave_drains[postgres], "
+        "backend/tests/test_items.py::test_claim")
+    detail = attest_ci.failed_attestation(commit=HEAD, branch="gb/x", jobs=["backend-sqlite"],
+                                          tests=[], killed=killed)["predicates"][0]["detail"]
+    assert "backend/tests/test_fleet.py::test_wave_drains[postgres]" in detail
+    assert "backend/tests/test_items.py::test_claim" in detail
+    assert "Thread 0x" not in detail and "?" not in detail
+
+
+def test_a_killed_job_the_watchdog_never_fired_in_says_so():
+    killed = attest_ci.killed_jobs(json.dumps(_KILLED), _TIMEOUT_LOG, "")
+    assert killed[0].endswith(" — the stack-dump watchdog did not fire (no `=== pid N "
+                              "running:` line in its log)")
+    other = f"Backend tests (SQLite) (3/3)\t{_STEP}\t2026-11-30T13:18:00Z === pid 9 running: a::b\n"
+    assert "did not fire" in attest_ci.killed_jobs(json.dumps(_KILLED), "", other)[0]
+
+
+def test_a_watchdog_that_fired_between_tests_is_not_called_silent():
+    log = f"{_SHARD}\t{_STEP}\tT ##[group]stackdump at 540s: x\n{_SHARD}\t{_STEP}\tT === pid 1 running: ?\n"
+    assert attest_ci.killed_jobs(json.dumps(_KILLED), "", log)[0].endswith(
+        " — the stack-dump watchdog fired with no test running")
+
+
+def test_an_unprefixed_watchdog_block_is_read_as_the_killed_jobs_own():
+    """The script's raw output, pasted without gh's `job\\tstep\\t` prefix."""
+    block = ("::group::stackdump at 540s: running test and every thread's stack\n"
+             "=== pid 77 running: backend/tests/test_a.py::test_b\n"
+             "Thread 0x0001 (most recent call first):\n  File \"x.py\", line 1 in f\n"
+             "::endgroup::\n")
+    assert attest_ci.watchdog_running(block) == {"": ["backend/tests/test_a.py::test_b"]}
+    assert attest_ci.killed_jobs(json.dumps(_KILLED), "", block)[0].endswith(
+        "fired: backend/tests/test_a.py::test_b")
+
+
+def test_mode_failed_carries_the_watchdog_node_ids_to_the_ledger(monkeypatch, tmp_path):
+    sent = []
+    monkeypatch.setattr(attest_ci, "_call", lambda url, key, args, **kw: sent.append(args))
+    monkeypatch.setenv("GRAPHBAN_URL", "http://gb.invalid")
+    monkeypatch.setenv("GRAPHBAN_GATE_KEY", "k")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    jobs = tmp_path / "jobs.json"
+    jobs.write_text(json.dumps(_KILLED))
+    wd = tmp_path / "watchdog.log"
+    wd.write_text(_WATCHDOG_LOG)
+    assert attest_ci.main(["--commit", HEAD, "--branch", "gb/x", "--mode", "failed",
+                           "--jobs-file", str(jobs), "--watchdog-log", str(wd),
+                           "--text", "GRPH-1 fix"]) == 0
+    detail = sent[0]["evidence"][0]["predicates"][0]["detail"]
+    assert "test_fleet.py::test_wave_drains[postgres]" in detail
+
+
+def test_the_failure_step_reads_the_killed_jobs_logs_for_the_watchdog():
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["ci"]["steps"]
+    run = next(s for s in steps if "--mode failed" in (s.get("run") or ""))["run"]
+    assert "gh run view --job" in run and "running: " in run
+    assert "--watchdog-log watchdog.log" in run
