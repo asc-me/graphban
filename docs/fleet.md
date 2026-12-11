@@ -138,6 +138,30 @@ prints it under the service line:
 "stalled (held)" is a drain stall. The existing `stalled (...)` service line is the
 `loop_silent` check (a supervisor that stopped writing) and keeps its own wording.
 
+### The drain record (GRPH-P122)
+
+A drain is also a ledger record: one per repo, covering any number of PRDs and lines. A
+planner puts a scope in it with `add_to_drain(drain, scope, settings?)` and takes one out with
+`remove_from_drain(drain, scope)`; `fleet_status` carries the project's drains under `drains`.
+The first `add_to_drain` to a name creates the drain and pins the project's `repo_url`. A
+drain made before the project had one reads `repo: null`, `repo_known: false`, and pins it on
+its next write once the project sets it; a pinned repo never moves.
+
+`add_to_drain` refuses, and names why: a PRD that is not approved (or is closed), one
+`prd_coverage` reports with gaps or `shaped: false`, a PRD or line already in another drain,
+and a scope from another project whose `repo_url` differs or was never set. A scope in a
+project the calling key cannot write is `not_found`, because the drain's one key mints the
+seats for every scope in the record. A key limited to one PRD adds and removes that PRD
+only.
+
+Per-scope `settings` are `priority`, `tiers` (lane to tier), `allow` (for example `psql`) and
+`max_seats`. The drain's own caps (`max_workers`, `spend_cap` in tokens per rolling 24h,
+`merge`, `tiers`, `allows`) are a person's, set with `PUT /api/fleet/drains/{drain}`.
+
+One supervisor key mints and records every seat of the drain: a planner on the project key
+`gban setup` mints a seat scoped to each scope in the record, and that same key's seat check
+and receipts pass for all of them.
+
 ## Harness config
 
 - **Tier map**: harness × tier, editable for this deployment. An override is stored beside the

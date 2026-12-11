@@ -427,7 +427,9 @@ CORE_TOKENS = 9845  # GRPH-2372: +5, `fixes` in the link_items type enum; was 98
 # fleet 1881 -> 2023 (GRPH-2314, P117): `tier_savings`, the savings rollup a planner quotes.
 # The whole bill is this tier; CORE_TOKENS does not move. MEASURED_TOKENS 19006 -> 19148.
 # fleet 2023 -> 2024 (GRPH-2337, P118): `delegate` and `bounce.needs_tier` gain the `s` tier.
-TIER_TOKENS = {"prd": 3864, "codegraph": 1811, "fleet": 2024, "misc": 1606}
+# fleet 2024 -> 2302 (GRPH-2394, P122): `add_to_drain` and `remove_from_drain`, planner-only.
+# The whole bill is this tier; CORE_TOKENS does not move. MEASURED_TOKENS 19153 -> 19431.
+TIER_TOKENS = {"prd": 3864, "codegraph": 1811, "fleet": 2302, "misc": 1606}
 # misc 1585 -> 1606 (GRPH-1952, P92 D4): `propose_rule` takes `import_run`.
 # misc 1577 -> 1586 (GRPH-1780, P91 S8): `propose_rule` names the guidance draft.
 # misc 1463 -> 1577 (GRPH-1775, P91 S3): `propose_rule`. The whole bill is this tier.

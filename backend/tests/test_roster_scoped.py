@@ -199,6 +199,10 @@ def _payloads(client, auth, db, proj):
     fleet = get("/api/fleet")
     drop = ("matrix", "mix", "measured", "probe_suggestions", "tier_map", "credentials",
             "release_ref", "waves", "profile", "policy", "routing_guidance")
+    # GRPH-2394 added the project's drain records after this snapshot. Checked rather than
+    # dropped: the key is always present, and this fixture has no drain (test_drains.py
+    # covers its shape).
+    assert fleet.pop("drains") == []
     fleet = {k: v for k, v in fleet.items() if k not in drop}
     return _norm({
         "fleet": fleet,

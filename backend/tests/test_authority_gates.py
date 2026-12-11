@@ -116,6 +116,11 @@ def test_the_mcp_tool_surface_is_an_explicit_allowlist(client):
         # and gets told its role — it cannot choose one its credential does not permit, and
         # the role ceiling lives on the key a human minted. `fleet_status` is a read.
         "register_agent", "fleet_status",
+        # GRPH-2394 (P122). QUALITY, not authority: a planner-only (`fleet.TOOL_ROLES`) write
+        # of which approved, decomposed PRDs a drain covers. It grants nothing — seats are
+        # still minted against the key's ceiling — and the drain's caps are a person's, set
+        # through REST/JWT only.
+        "add_to_drain", "remove_from_drain",
         # D3. `sign_off` is the one that looks like an authority gate and is not: it moves an
         # item to `done`, but ONLY for an agent that did not build it, and the ban is keyed on
         # authorship rather than role so a promotion cannot launder it.
