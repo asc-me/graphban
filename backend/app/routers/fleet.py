@@ -425,6 +425,39 @@ def write_policy(body: PolicyIn, db: Session = Depends(get_db),
     return {"project_id": body.project_id, "policy": policy}
 
 
+# ---- GRPH-2394: the drain record ---------------------------------------------------------------
+#
+# A person reads the project's drains and sets a drain's own caps here. Adding or removing a
+# SCOPE is `add_to_drain` / `remove_from_drain` over MCP, planner-only — the refusals
+# (unapproved PRD, gaps, another drain, another repo) live in `services/drains.py` either way.
+
+@router.get("/drains")
+def list_drains(project_id: str, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user)):
+    authz.require_readable(db, user.id, project_id)
+    from app.services import drains as drains_svc
+    return {"project_id": project_id, "drains": drains_svc.list_drains(db, project_id)}
+
+
+@router.put("/drains/{drain}")
+def write_drain(drain: str, body: dict, project_id: str, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user)):
+    """Create-or-update a drain's own settings: `max_workers`, `spend_cap` (tokens per
+    rolling 24h), `merge`, `tiers`, `allows`. Only the fields sent change; an unknown field is
+    a 422 naming it, never dropped."""
+    authz.require_writable(db, user.id, project_id)
+    from app.services import drains as drains_svc
+    try:
+        out = drains_svc.update_settings(db, project_id=project_id, ref=drain, settings=body,
+                                         created_by=user.id)
+    except drains_svc.DrainRefused as e:
+        raise HTTPException(422, str(e))
+    events_svc.record_user(db, user, action="set_drain", target_type="drain",
+                           target_id=out["id"], project_id=project_id,
+                           meta={"settings": body})
+    return out
+
+
 # ---- GRPH-1003: the tier map -----------------------------------------------------------------
 #
 # Which model each harness runs when. The design draws this as an editable panel and what

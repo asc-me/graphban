@@ -5254,3 +5254,8 @@ class RegistrationIntake(Base):
     license_version: Mapped[str] = mapped_column(String, default="")
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     forwarded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+# The drain record (GRPH-2394) lives in its own module; re-exported here so `create_all` and
+# every `from app.models import ...` see it like any other table.
+from app.models.drain import Drain, DrainScope  # noqa: E402,F401

@@ -203,4 +203,8 @@ def test_the_saving_is_real_and_measured(client, auth, proj):
     # `propose_rule` — the link directive reaches the PRD's owner and every agent holding an item
     # on it, planner included, and each must be able to answer. Measured on this tree: planner
     # 7.29%, worker 11.5%. The floor moves 7.5% -> 7% for those five and no further.
-    assert len(planner) < len(full) * 0.93, "a planner key should still save >7%"
+    # GRPH-2394 (P122): `add_to_drain` and `remove_from_drain` are GATED, as the line above
+    # asks, and gated to the planner — the role that adds a scope to a drain is the one that
+    # mints its seats. So the planner pays for them and the worker does not. Measured on this
+    # tree: planner 6.90%, worker 12.4%. The floor moves 7% -> 6.5% for those two and no further.
+    assert len(planner) < len(full) * 0.935, "a planner key should still save >6.5%"

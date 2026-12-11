@@ -24,7 +24,7 @@ from app.services import tool_tiers
 #
 # Raising CEILING is a decision, not a fix. The history below is a series of raises that the
 # docstring itself argues should have been trims.
-CEILING = 19160
+CEILING = 19445
 # 13592 -> 13595 (GRPH-146). `get_code_map` gained `limit`/`offset` so a bounded read is
 # possible at all, and that two-property addition did NOT fit: it cost ~73 tokens against 8 of
 # headroom. It was paid for inside the manifest rather than by raising the ceiling — four
@@ -268,7 +268,12 @@ CEILING = 19160
 # same +1 (TIER_TOKENS["fleet"] 2023 -> 2024). CEILING does not move. Headroom 11.
 # 19149 -> 19153 (GRPH-2372, P121): `link_items.type` names `fixes`. CEILING does not move.
 # Headroom 7.
-MEASURED_TOKENS = 19153  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# 19153 -> 19431, and CEILING 19160 -> 19445 with it (GRPH-2394, P122 "Drain record"): two
+# tools, `add_to_drain` and `remove_from_drain`, which the PRD names as the MCP surface. Both
+# on the opt-in `fleet` tier and planner-only (TIER_TOKENS["fleet"] 2024 -> 2302), so CORE_TOKENS
+# does not move. One-line descriptions, three and two properties, a one-field outputSchema;
+# the refusal list stays in the description because it is what a planner branches on. Headroom 14.
+MEASURED_TOKENS = 19431  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming

@@ -116,7 +116,7 @@ agent carries ~5,100 fewer tokens on every turn.
 | *(core)* | Everything on the path of doing one piece of work: finding, claiming, updating and releasing items, reviewing, memory, all code-graph **reads**, and reading a PRD |
 | `prd` | **Authoring** a spec — `create_prd`, `create_line`, `update_prd`, `grill_prd`, `answer_grill`, `decompose_prd`, `close_prd`, `request_rebaseline`, `submit_verdict` |
 | `codegraph` | **Writing** the code graph — `describe_code`, `link_code`, `unlink_code`, `record_scan`, `scan_status`, `scans_due` |
-| `fleet` | **Running** a fleet — `propose_allocation`, `assign_role`, `mint_enrolment`, `retire_wave`, `delegate`, `bench`, `list_entitlements`, `set_entitlement`, `report_entitlement_event`, `report_utilization`, `tier_savings`. Being *in* a fleet needs none of it |
+| `fleet` | **Running** a fleet — `propose_allocation`, `assign_role`, `mint_enrolment`, `retire_wave`, `delegate`, `bench`, `list_entitlements`, `set_entitlement`, `report_entitlement_event`, `report_utilization`, `tier_savings`, `add_to_drain`, `remove_from_drain`. Being *in* a fleet needs none of it |
 | `misc` | `extract_lessons`, `generate_digest`, `report_graphban_issue`, `learning_loop`, `create_project`, `publish_memory`, `reject_memory`, `get_rule_toggles`, `propose_rule` |
 
 Two things to know, because getting either wrong is expensive:
@@ -134,7 +134,7 @@ Settings → API keys. `fleet.mint` gives a planner credential the `fleet` tier 
 operator can restore the pre-tiering manifest for a whole deployment with
 `MCP_DEFAULT_TOOL_TIERS=prd,codegraph,fleet,misc` — see [configuration.md](configuration.md).
 
-## The 88 tools
+## The 90 tools
 
 The manifest you receive is gated twice. **By scope** (AL-78): a key without `write` is not
 shipped the mutating tools it would only be refused on. **By role** (PRD-17 D-b): a key whose
@@ -172,7 +172,7 @@ them as `outstanding_questions`. Only a key that can write the PRD's project lea
 The one-shot editor command (`POST /api/prds/{id}/ai` with `command=grill`) stays on the
 body-only prompt, which has no transcript and cannot know when to stop.
 
-**Every tool argues its role gate** (GRPH-516). 30 of the 88 tools are role-gated; the other
+**Every tool argues its role gate** (GRPH-516). 32 of the 90 tools are role-gated; the other
 57 are callable by every role. That was a *default* rather than a decision — `TOOLS` has had a
 completeness guard forcing each new tool to be classified as a quality gate or an authority
 one, and `TOOL_ROLES` had no equivalent, so forty tools arrived at "open to everyone" without
@@ -351,6 +351,8 @@ enforcement point — a manifest can only fail to mention a tool, while the gate
 | `mint_enrolment` | `agent_id`, `role`, `wave`, `review_only`, `bound_only` + `item` (fleet tier) | PLANNER ONLY. Mint a seat for an agent you are spawning, bounded by your credential — the code is returned once and grants that role for one session. `review_only` mints a seat KIND rather than a role: the child still holds `worker` and still reviews, but `claim_next` / `claim_item` / `claim_cluster` refuse it, so a supervisor run with `--max-workers 0` cannot build through its reviewer children (GRPH-988). `bound_only` with `item` mints a seat bound to that item which, once the item leaves `in_progress`, is refused `claim_review`, `claim_next`, `claim_item`, `claim_cluster` and `next_cluster` (GRPH-1089). The two flags together are refused. Areas already held refuse the mint and write nothing. The reply always includes `bound_only` |
 | `bench` | `action` (`open_run` \| `post_result` \| `get_suite` \| `adopt_tasks` \| `remove_tasks`), `body`, `project_id` | PLANNER ONLY (GRPH-1856, P98 §4/§6), `fleet` tier. `open_run` takes `body` `{vendor, model, binary_version?, suite_id, suite_version, tasks: [{id, title?, description?, touchpoints?}]}`, creates a scratch project and one bound worker seat per task there, and returns `{id, project_id, seats[{task_id, item_id, delegation_id, enrolment_code}]}`; the source project gets no item and no agent. `post_result` takes `{vendor, model, binary_version?, suite_id, suite_version, outcomes[{task_id, outcome, capabilities?, tokens?, wall_seconds?}], run_id?}` and stores one baseline record. A missing vendor, model, suite id or suite version is refused 422 naming the field. Never written to `AttemptTelemetry`, never read into a natural or probe rate. The repo suite (GRPH-1857, P98 §3): `get_suite` returns `{version, tasks[]}`; `adopt_tasks` takes `{expected_version, tasks[]}` and `remove_tasks` `{expected_version, task_ids[]}`, each bumping the version by one and returning the new suite. A stale `expected_version` fails with code `stale_version`, naming the current version |
 | `retire_wave` | `agent_id`, `wave` | PLANNER ONLY. Revoke the seats YOU minted and release what agents on them hold, in one step — it does NOT stop processes, and `agents_still_running` names the ones still building against dead seats |
+| `add_to_drain` | `drain`, `scope`, `settings`, `project_id` | PLANNER ONLY, fleet tier (GRPH-2394, P122 Drain record). Put a PRD or line in a drain — the per-repo record `gbfleet until --drain` reads each cycle — creating the drain (by name) on first use with the project's `repo_url` pinned. `settings`: `priority`, `tiers` (lane → `cheap`/`frontier`/`s`), `allow` (e.g. `psql`), `max_seats`; an unknown setting is refused by name. Refused, with the reason named: a PRD not approved or closed; `prd_coverage` gaps or `shaped: false`; a PRD or line already in another drain (also a UNIQUE in the schema); a scope from another project whose `repo_url` differs or was never set. Re-adding a scope to the same drain replaces its settings. Returns the drain record |
+| `remove_from_drain` | `drain`, `scope`, `project_id` | PLANNER ONLY, fleet tier. Take a PRD or line out of a drain; the drain stays, an empty drain idles. `not_found` when the scope is not in it. `fleet_status` carries every drain of the project under `drains` (always present; `[]` is no drain) |
 | `collision_clusters` | `project_id`, `status` | Partition ready work into clusters that provably share no touch-areas; `predicted` marks lower-confidence grouping |
 | `claim_cluster` | `agent_id`, `max_items`, `lease_seconds`, `wait_seconds` | Claim a whole non-colliding cluster and reserve its areas, checked against in-flight work. `max_items` is lowered to the project's `cluster_ceiling` for the cluster's lane (web: 1 by default); a bound seat is refused while its item is open (GRPH-948), and a `bound_only` seat is refused once its item has left `in_progress` (GRPH-1089) |
 | `claim_review` | `agent_id`, `project_id`, `wait_seconds` | Lease an item in review you did **not** build, and are independent of — not your own call tree, and not the same credential on the same host. The lease lapses on the clock **and when its holder stops heartbeating** (GRPH-991), the way a build lease does, so a reviewer that died frees the item instead of stranding it. A `bound_only` seat whose item has left `in_progress` is refused with a conflict that names the binding, which is not an empty queue (GRPH-1089); a bound seat without the flag may still review. An acceptance clause may declare a capability (`[needs: gh]` or `{needs: gh}`, or `human-only`); the item is offered only to a reviewer who declared it on `capabilities.tools` / `capabilities.allows` (or `capabilities.human` for `human-only`). A fleet child is refused `gh` by the worktree shim, so the queue marks an item no live reviewer can check as `needs_human` instead of handing it around (GRPH-1055). Every reply carries `withheld`: each in-review item not handed to you, as `{item, title, rule, reason}`. Rules: `own_work`, `delegated_by_you`, `held_by_reviewer`, `not_independent`, `publish_pending` (a supervisor launched the attempt and has not reported its branch published; released by the publish report, a passed `suite_green` on the item's branch, or the item leaving review), `nothing_to_read`, `outside_seat_scope`, `missing_capability`. Items you passed in `skip` are left out. When nothing is claimed and anything but your own work was withheld, `reason` names those items too, rather than reading as an empty queue (GRPH-1652) |
@@ -663,7 +665,8 @@ Exempt, and why:
   `propose_rule`, `publish_memory`, `put_canvas`, `put_document`, `put_preamble`,
   `put_set_constraints`, `record_scan`, `register_agent`, `reject_memory`, `release_item`,
   `report_entitlement_event`, `report_graphban_issue`, `report_utilization`,
-  `request_rebaseline`, `resolve_finding`, `retire_wave`, `review_recommendation`,
+  `request_rebaseline`, `resolve_finding`, `retire_wave`, `add_to_drain`,
+  `remove_from_drain`, `review_recommendation`,
   `set_entitlement`, `sign_off`, `submit_verdict`, `unlink_code`, `unlink_items`,
   `update_item`, `update_prd`, `request_prd_link`, `decide_prd_link`, `post_comment`,
   `file_suggested_item`. An unknown field is not a filter of a page the caller then
