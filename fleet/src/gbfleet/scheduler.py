@@ -1,0 +1,239 @@
+"""The parallel scheduler of a multi-scope drain (GRPH-2396, P122 "Parallel scheduler").
+
+Each cycle the drain fills seats with ready work across ALL its scopes:
+
+- **Work units are the server's collision clusters, computed across the whole project.** One
+  unscoped `collision_clusters` call, not one per scope: `prd_id` filters the pool BEFORE the
+  partition, so two PRDs editing one file each read as a free cluster of their own and two
+  seats would build that file at once. Partitioned project-wide they are one cluster, and one
+  cluster is one seat. Members outside the drain's scopes are then dropped from each cluster.
+  What is left of one cluster still collides with nothing left of another (the partition is a
+  transitive closure), so restricting afterwards only ever serializes MORE, never less.
+- **Seat count = min(ready non-colliding clusters, host capacity, drain `max_workers`,
+  per-scope ceilings).** Every free seat goes to ready work, whichever scope it belongs to.
+- **Order when clusters outnumber seats:** a line fix that unblocks other work first (the shape
+  a red-CI repair takes), then each scope's explicit priority (lower number first; a scope with
+  none after every numbered one), then the oldest ready item. The server annotates the first
+  and last of those on every cluster (`blocking_line_fix`, `oldest_ready`); priority is the
+  drain record's.
+
+**A drain's own seat on a file holds that file for the drain.** The server lets a SOFT overlap
+through (GRPH-1389: a plain source file git can merge is claimable, and said, so two separate
+drains do not block each other). Inside one drain that is exactly the acceptance's failure:
+seat 1 claims PRD A's item, it leaves the pool, and PRD B's item on the same file is a free
+cluster again. A cluster whose `soft_overlap` names one of this drain's live seats is
+therefore held here. When the caller cannot say which agents are its seats, every soft overlap
+holds — "not known to be ours" is not "known to be someone else's".
+
+Pure apart from `owners` and `cycle`, which read the ledger: the decision itself is a function
+of what the server said, so it is tested without a server.
+"""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Iterable
+
+#: The statuses a cluster member can be in (the server's pool: claimable plus review).
+CLUSTER_STATUSES = ("next", "backlog", "in_progress", "review")
+
+#: What `held_by` says for a cluster this drain holds because one of its own seats is on it.
+OWN_SEAT = "drain-seat"
+
+
+@dataclass(frozen=True)
+class Scope:
+    """One scope of a drain record: a PRD or a line, with its scheduling settings."""
+
+    key: str
+    kind: str = "prd"
+    priority: int | None = None
+    max_seats: int | None = None
+
+    @classmethod
+    def from_record(cls, row: dict) -> "Scope":
+        """A scope as `fleet_status.drains[].scopes[]` returns it (GRPH-2394)."""
+        priority = row.get("priority")
+        ceiling = row.get("max_seats")
+        return cls(
+            key=str(row.get("scope") or ""),
+            kind="line" if row.get("kind") == "line" else "prd",
+            priority=priority if isinstance(priority, int) and not isinstance(priority, bool)
+            else None,
+            max_seats=ceiling if isinstance(ceiling, int) and not isinstance(ceiling, bool)
+            else None,
+        )
+
+    def rank(self) -> tuple[int, int]:
+        """Lower sorts first. No priority sorts after every number (the record's rule)."""
+        return (0, self.priority) if self.priority is not None else (1, 0)
+
+
+@dataclass
+class Plan:
+    """What one cycle decided: the clusters that get a seat, in order, and what bound it.
+
+    `bound` names the limit that stopped the walk — `work` when every free cluster got a seat,
+    else `max_workers`, `host` or `ceiling`. `capped` lists the scopes whose ceiling turned a
+    ready cluster away this cycle, so an idle scope says why."""
+
+    chosen: list[dict] = field(default_factory=list)
+    free: int = 0
+    slots: int = 0
+    bound: str = "work"
+    capped: list[str] = field(default_factory=list)
+
+
+def owners(planner, scopes: Iterable[Scope]) -> dict[str, list[str]]:
+    """Item key -> the drain's scope keys it belongs to. One sweep for every scope.
+
+    A sweep per STATUS, not per scope, so the cost does not grow with the drain. An item on a
+    PRD and a line in the same drain belongs to both."""
+    prds = {s.key for s in scopes if s.kind == "prd"}
+    lines = {s.key for s in scopes if s.kind == "line"}
+    out: dict[str, list[str]] = {}
+    if not prds and not lines:
+        return out
+    for status in CLUSTER_STATUSES:
+        got = planner.call("search_items", status=status, fields="full", limit=10_000)
+        for row in (got or {}).get("results") or []:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            mine = []
+            if row.get("prd_id") in prds:
+                mine.append(str(row["prd_id"]))
+            if row.get("line_id") in lines:
+                mine.append(str(row["line_id"]))
+            if mine:
+                out[str(row["id"])] = mine
+    return out
+
+
+def scoped(clusters: Iterable[dict], scopes: Iterable[Scope],
+           owner: dict[str, list[str]]) -> list[dict]:
+    """The project-wide clusters restricted to the drain's members, each tagged with the
+    scopes it serves (`scopes`, best priority first). A cluster with no member in the drain
+    is dropped; a held cluster stays held, so the drain can still say who holds it."""
+    by_key = {s.key: s for s in scopes}
+    out: list[dict] = []
+    for cluster in clusters:
+        if not isinstance(cluster, dict):
+            continue
+        members = [i for i in cluster.get("items") or [] if isinstance(i, str) and i in owner]
+        if not members:
+            continue
+        serving = sorted({k for i in members for k in owner[i] if k in by_key},
+                         key=lambda k: (by_key[k].rank(), k))
+        out.append({**cluster, "items": members, "scopes": serving})
+    return out
+
+
+def hold_own_seats(clusters: list[dict], ours: set[str] | None) -> list[dict]:
+    """Hold a cluster one of this drain's live seats already overlaps (module docstring).
+
+    `ours is None` means the caller cannot say which agents are its seats: every soft overlap
+    then holds."""
+    out = []
+    for cluster in clusters:
+        soft = [o for o in cluster.get("soft_overlap") or [] if isinstance(o, dict)]
+        mine = [o for o in soft if ours is None or o.get("by") in ours]
+        if not mine or cluster.get("held_by"):
+            out.append(cluster)
+            continue
+        out.append({
+            **cluster,
+            "held_by": [OWN_SEAT],
+            "held_because": list(cluster.get("held_because") or []) + [
+                {"area": o.get("area"), "reserved": o.get("reserved"), "by": o.get("by"),
+                 "rule": f"this drain's seat {o.get('by')} holds {o.get('reserved')}"}
+                for o in mine
+            ],
+        })
+    return out
+
+
+def rank(cluster: dict, by_key: dict[str, Scope]) -> tuple:
+    """Blocking line fix, then the best scope priority, then the oldest ready item.
+
+    A cluster with no `oldest_ready` (nothing ready, or a server that does not annotate)
+    sorts last within its priority: an unknown age is not the oldest."""
+    priorities = [by_key[k].rank() for k in cluster.get("scopes") or [] if k in by_key]
+    best = min(priorities) if priorities else (2, 0)
+    age = cluster.get("oldest_ready")
+    return (not bool(cluster.get("blocking_line_fix")), best,
+            (0, str(age)) if age else (1, ""))
+
+
+def order(clusters: list[dict], scopes: Iterable[Scope]) -> list[dict]:
+    """Stable, so the server's own order breaks a full tie."""
+    by_key = {s.key: s for s in scopes}
+    return sorted(clusters, key=lambda c: rank(c, by_key))
+
+
+def cycle(planner, scopes: list[Scope], *, ours: set[str] | None = None, **kw) -> dict:
+    """The drain's divvy for one cycle: whole-project clusters, restricted, held, ordered."""
+    return arrange(planner, planner.call("collision_clusters", **kw) or {}, scopes, ours=ours)
+
+
+def arrange(planner, got: dict, scopes: list[Scope], *, ours: set[str] | None = None) -> dict:
+    """`cycle` on a divvy already read (the caller may have lifted stale holds first).
+
+    `got` MUST be the unscoped reply: a reply filtered to one PRD was partitioned without the
+    other scopes' items, and no restriction afterwards can put the collision back."""
+    got = got if isinstance(got, dict) else {}
+    owner = owners(planner, scopes)
+    clusters = hold_own_seats(scoped(got.get("clusters") or [], scopes, owner), ours)
+    clusters = order(clusters, scopes)
+    return {**got, "clusters": clusters, "total": len(clusters)}
+
+
+def live_by_scope(held: Iterable[Iterable[str]], owner: dict[str, list[str]]) -> Counter:
+    """Seats per scope from what each live seat holds: one count per seat per scope.
+
+    A seat holding items of two scopes counts against both ceilings — it is a seat on each."""
+    out: Counter = Counter()
+    for items in held:
+        for key in {k for i in items for k in owner.get(i, [])}:
+            out[key] += 1
+    return out
+
+
+def plan(clusters: list[dict], scopes: Iterable[Scope], *, live_n: int, max_workers: int,
+         capacity: int | None, live_scopes: Counter | dict | None = None) -> Plan:
+    """Which of these ORDERED clusters get a seat this cycle.
+
+    min(free clusters, host capacity, `max_workers` minus live seats, per-scope ceilings).
+    `capacity` is the host's count of MORE seats (`headroom.host_capacity`); None means the
+    host could not measure and does not bind. A cluster serving two scopes takes its seat
+    under the first of them (best priority) whose ceiling has room; a cluster none of whose
+    scopes has room is passed over and the next one is offered — a ceiling stops that scope,
+    not the drain."""
+    by_key = {s.key: s for s in scopes}
+    used = Counter(live_scopes or {})
+    free = [c for c in clusters if isinstance(c, dict) and not c.get("held_by")]
+    slots = max(0, max_workers - live_n)
+    room = slots if capacity is None else min(slots, max(0, capacity))
+    out = Plan(free=len(free), slots=slots)
+    for cluster in free:
+        if len(out.chosen) >= room:
+            break
+        under = None
+        for key in cluster.get("scopes") or []:
+            scope = by_key.get(key)
+            if scope is None:
+                continue
+            if scope.max_seats is not None and used[key] >= scope.max_seats:
+                if key not in out.capped:
+                    out.capped.append(key)
+                continue
+            under = key
+            break
+        if under is None:
+            continue
+        used[under] += 1
+        out.chosen.append({**cluster, "seat_scope": under})
+    if len(out.chosen) >= room and len(out.chosen) < len(free):
+        out.bound = "max_workers" if room == slots else "host"
+    elif len(out.chosen) < len(free):
+        out.bound = "ceiling"
+    return out

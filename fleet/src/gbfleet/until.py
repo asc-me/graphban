@@ -52,6 +52,7 @@ from .spawn import LaunchFailed, VendorLimit
 from . import entitlements as ent_mod
 from .adapters import AdapterError
 from .headroom import Headroom
+from . import scheduler as sched
 from .supervisor import (
     _declared_into, unreaped as unreaped_of,
     DEFAULT_MAX_WORKERS, LaunchFactory, Limits, Merger, ResumeBlocked, Wave, WaveBase,
@@ -3229,7 +3230,9 @@ def _scope(prd: str | None, line: str | None = None) -> dict:
     return {"prd_id": prd} if prd else {}
 
 
-def _clusters(planner: Graphban, prd: str | None, line: str | None = None, **kw) -> dict:
+def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
+              scopes: "list[sched.Scope] | None" = None, ours: set[str] | None = None,
+              **kw) -> dict:
     """`collision_clusters` for this wave's scope (GRPH-797, GRPH-1697).
 
     A `--line` wave cannot ask the server to filter: `collision_clusters` takes `prd_id` and
@@ -3237,7 +3240,15 @@ def _clusters(planner: Graphban, prd: str | None, line: str | None = None, **kw)
     project's clusters. The line filter is applied here instead, to each cluster's members,
     from the items' own `line_id`. A cluster left with no members is dropped. A `--prd` or
     unscoped wave sends exactly what it sent before.
+
+    GRPH-2396. A multi-scope drain passes `scopes` (and `ours`, its live seats' agent ids):
+    the divvy is read ONCE, unscoped, so the partition spans the whole project, then
+    restricted to the drain's scopes, held where its own seats already are, and put in the
+    drain's order (`scheduler`). `prd` and `line` are ignored then — the scopes are the filter.
     """
+    if scopes is not None:
+        got = _lift_stale_review_holds(planner, planner.call("collision_clusters", **kw))
+        return sched.arrange(planner, got, scopes, ours=ours)
     got = _lift_stale_review_holds(planner, planner.call("collision_clusters", **_scope(prd), **kw))
     if not line:
         return got
@@ -4389,8 +4400,16 @@ def _delegate_next(
     skip: set[str] | None = None,
     in_base: dict[str, str] | None = None,
     acknowledge_reach: set[str] | None = None,
+    scopes: "list[sched.Scope] | None" = None,
+    ours: set[str] | None = None,
+    live_scopes: dict | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Write the delegation for the seed of the next free cluster, before its seat is minted.
+
+    GRPH-2396. With `scopes` (a multi-scope drain) the clusters are the drain's, in the
+    drain's order (blocking line fix, scope priority, oldest ready), with any whose scopes
+    are all at their ceiling left out; the seat is bound to the scope the cluster was seated
+    under, not to a wave-wide `prd`/`line`.
 
     PRD-35 D12. Returns the item id, or None when there was nothing to delegate — a seat
     spawned without an item makes no `delegate` call, and that absence is the honest
@@ -4403,10 +4422,20 @@ def _delegate_next(
     `expired` on Live rather than being papered over here.
     """
     try:
-        clusters = _clusters(planner, prd, line)
+        clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         observe.emit("delegate_skipped", detail=f"collision_clusters: {exc}")
         return None, None, None
+    scope_kind: dict[str, str] = {}
+    if scopes is not None:
+        # Ceilings and order only: how MANY seats is `_wanted_workers`' answer, and this call
+        # delegates one. Every free cluster whose scope has room stays a candidate, so a seed
+        # refused below falls through to the next one in the drain's order.
+        free, _held = _free_and_blocked(clusters)
+        seated = sched.plan(free, scopes, live_n=0, max_workers=len(free), capacity=None,
+                            live_scopes=live_scopes)
+        clusters = {**clusters, "clusters": seated.chosen}
+        scope_kind = {s.key: s.kind for s in scopes}
     # GRPH-1753. Cooled items failed this pass. They are not delegated: the next
     # pass retries them. Hiding them here is what lets the rest of the pass spawn.
     aside = skip or set()
@@ -4545,7 +4574,8 @@ def _delegate_next(
                              detail=f"{row['id']}'s commit is not in this clone; not checked")
             clean.append(candidate)
         # Server order, so a later stable sort keeps first-ready-by-id within one status.
-        prepared.append({"clean": list(clean), "details_for": details_for})
+        prepared.append({"clean": list(clean), "details_for": details_for,
+                         "seat_scope": str(cluster.get("seat_scope") or "")})
     old_first: str | None = None
     old_details: dict | None = None
     for row in prepared:
@@ -4563,7 +4593,10 @@ def _delegate_next(
         key=lambda row: (
             _ready_rank(row["details_for"][row["ranked"][0]]) if row["ranked"] else 2
         ),
-    )
+    ) if scopes is None else [row for row in prepared if row["ranked"]]
+    # GRPH-2396: a drain's clusters are already in the drain's order (line fix, priority,
+    # age), and re-sorting by the seed's status would let a `next` seed of a low-priority
+    # scope jump a high-priority one. Within a cluster the `next`-first rank still holds.
     for row in ordered:
         details_for = row["details_for"]
         for candidate in row["ranked"]:
@@ -4587,10 +4620,15 @@ def _delegate_next(
             # GRPH-1311. `acknowledge_reach=true` is recorded on the delegation the same
             # way the MCP argument is. Only the items named on `--acknowledge-reach` get
             # it; every other call stays the call it was, with the argument absent.
+            bind = (prd, line)
+            if scopes is not None:
+                # The seat is bound to the scope this cluster was seated under (GRPH-2396).
+                under = row["seat_scope"]
+                bind = (None, under) if scope_kind.get(under) == "line" else (under, None)
             delegate_args: dict = dict(
                 id=candidate, lane=lane, tier=want, agent_id=agent_id,
                 note=note, seat=True, wave=wave_name,
-                **_delegate_scope(prd, line),
+                **_delegate_scope(*bind),
             )
             if acknowledge_reach and candidate in acknowledge_reach:
                 delegate_args["acknowledge_reach"] = True
@@ -4913,8 +4951,15 @@ def _roster_read_failed(exc: BaseException) -> bool:
 def _wanted_workers(
     planner: Graphban, supervisor: Graphban, *, live_n: int, max_workers: int,
     prd: str | None = None, line: str | None = None,
+    scopes: "list[sched.Scope] | None" = None, ours: set[str] | None = None,
+    capacity: int | None = None, live_scopes: dict | None = None,
 ) -> int:
-    """How many more workers to start: free clusters, bounded by the slots live children leave."""
+    """How many more workers to start: free clusters, bounded by the slots live children leave.
+
+    With `scopes` (a multi-scope drain, GRPH-2396) the count is `scheduler.plan`'s: free
+    clusters across the drain's scopes, bounded by `max_workers` minus live seats, by the
+    host's `capacity` (`headroom.host_capacity`; None does not bind) and by each scope's
+    ceiling given the seats it already holds (`live_scopes`)."""
     # READY WORK BOUNDS EVERYTHING. `propose_allocation` describes the roster, not the
     # backlog: with zero free clusters it still maps every idle registered agent as a worker
     # "pulling from the review queue", and a child this loop spawned ten seconds ago is still
@@ -4923,7 +4968,7 @@ def _wanted_workers(
     # 63 registrations against a project with nothing left to do — and `--max-children`
     # never bound. Review work is not this function's job: the unheld-review branch in the
     # loop spawns for that, once, and counts its own failures.
-    clusters = _clusters(planner, prd, line)
+    clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours)
     # FREE clusters, not all of them (GRPH-803). An item's lease and its areas are different
     # holds: `claimable` excludes an item somebody claimed and says nothing about one whose
     # files are reserved by an agent working something else. Counting every cluster spawned a
@@ -4974,7 +5019,33 @@ def _wanted_workers(
     # timed the poll out at 45s and exited drains `roster_unreadable`. An older server reads
     # an unknown view as `lean`, so this is no worse there.
     supervisor.call("fleet_status", view="roster")
+    if scopes is not None:
+        seated = sched.plan(free, scopes, live_n=live_n, max_workers=max_workers,
+                            capacity=capacity, live_scopes=live_scopes)
+        if seated.bound != "work" or seated.capped:
+            key = f"{seated.bound}:{len(seated.chosen)}/{seated.free}:{','.join(seated.capped)}"
+            if _drain_bound.changed(key):
+                observe.emit("drain_bound", detail=_bound_sentence(seated, capacity))
+        else:
+            _drain_bound.clear()
+        return len(seated.chosen)
     return max(0, min(max_workers - live_n, total))
+
+
+#: The cap that bound a multi-scope drain's seat count, reported once per change (GRPH-817).
+_drain_bound = _Repeats()
+
+
+def _bound_sentence(seated: "sched.Plan", capacity: int | None) -> str:
+    """Why a drain with free clusters is not seating all of them (GRPH-2396)."""
+    head = f"{len(seated.chosen)} of {seated.free} free cluster(s) seated"
+    why = {"max_workers": f"max_workers leaves {seated.slots} slot(s)",
+           "host": f"host capacity is {capacity}",
+           "ceiling": "every remaining cluster's scope is at its ceiling"}.get(seated.bound, "")
+    parts = [head + (f": {why}" if why else "")]
+    if seated.capped:
+        parts.append("at ceiling: " + ", ".join(seated.capped))
+    return "; ".join(parts)
 
 
 def _take_seat(
