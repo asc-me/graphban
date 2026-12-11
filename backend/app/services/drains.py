@@ -475,6 +475,8 @@ def merger_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str 
 
     `held` is whether `agent_id` holds the lease after this call; `holder` names who does
     when it is somebody else, so the host that is refused can say who merges instead.
+    `released` is true only when this call gave the lease back, never for a release asked by
+    a host that did not hold it.
     """
     now = now or datetime.now(timezone.utc)
     if drain_ref.strip():
@@ -500,7 +502,7 @@ def merger_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str 
                            Drain.merger_expires_at <= now))
                 .values(merger_agent_id=agent_id,
                         merger_expires_at=now + timedelta(seconds=merger_lease_seconds())))
-    db.execute(stmt.execution_options(synchronize_session=False))
+    landed = db.execute(stmt.execution_options(synchronize_session=False)).rowcount == 1
     db.commit()
     db.refresh(drain)
     state = merger_payload(drain, now=now)
@@ -508,4 +510,6 @@ def merger_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str 
     return {"drain": drain.name, "drain_id": drain.id, "held": held,
             "holder": None if held else state["agent_id"] if state["live"] else None,
             "expires_at": state["expires_at"] if state["live"] else None,
-            "released": bool(release)}
+            # Whether THIS call gave the lease back. A release from a host that did not hold
+            # it wrote nothing, and answers false: the lease is still its holder's.
+            "released": bool(release) and landed}

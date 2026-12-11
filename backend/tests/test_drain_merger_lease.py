@@ -78,8 +78,12 @@ def test_a_dead_holder_lapses_and_another_host_takes_merging_over(
 
 def test_a_release_hands_the_lease_over_at_once(db, proj, planner, host_b, drain):
     assert _lease(db, proj, planner, now=T0)["held"] is True
-    # Only the holder's release clears it.
-    assert _lease(db, proj, host_b, now=T0, release=True)["held"] is False
+    # Only the holder's release clears it. A host that does not hold the lease is told its
+    # release gave nothing back and who still merges, never `released: true`. Sabotage:
+    # answer `released` from the request instead of the write and this assertion fails.
+    not_mine = _lease(db, proj, host_b, now=T0, release=True)
+    assert not_mine["held"] is False and not_mine["released"] is False
+    assert not_mine["holder"] == planner
     assert _lease(db, proj, host_b, now=T0)["held"] is False
     gone = _lease(db, proj, planner, now=T0, release=True)
     assert gone["held"] is False and gone["holder"] is None and gone["released"] is True
@@ -129,6 +133,19 @@ def test_the_route_elects_through_the_key(client, auth, proj, key, planner, host
                     headers=hdr)
     assert b.status_code == 200, b.text
     assert b.json()["held"] is False and b.json()["holder"] == planner
+
+    # `release` reaches the service through the route: the holder gives the lease back and
+    # the other host holds it on its next ask. Sabotage: drop `release=body.release` from the
+    # route and the release renews instead, so `released` is false and host B stays refused.
+    gone = client.post("/api/fleet/merger-lease",
+                       json={"project_id": proj, "agent_id": planner, "drain": "main",
+                             "release": True}, headers=hdr)
+    assert gone.status_code == 200, gone.text
+    assert gone.json()["released"] is True and gone.json()["held"] is False
+    took = client.post("/api/fleet/merger-lease",
+                       json={"project_id": proj, "agent_id": host_b, "drain": "main"},
+                       headers=hdr)
+    assert took.json()["held"] is True
 
     unnamed = client.post("/api/fleet/merger-lease",
                           json={"project_id": proj, "agent_id": planner}, headers=hdr)
