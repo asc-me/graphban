@@ -16,6 +16,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+from gban import adopt
+
 # Same three states as `gban.doctor`, inlined so this module cannot import doctor
 # (doctor calls `check`, and a cycle here would make `gban doctor` fail to import).
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
@@ -37,6 +39,7 @@ PATTERNS = (
     ".swamp/",
     "graphban-swamp/",
     ".graphban/playbooks.json",
+    adopt.IGNORE,
 )
 
 #: What we ASK git about. A glob is not a path; these are the files that would be
@@ -134,7 +137,9 @@ def ensure(repo: Path) -> list[dict]:
                       "credential paths are gitignored")]
     path = repo / ".gitignore"
     try:
+        adopt.touch(path)
         existing = path.read_text(encoding="utf-8") if path.exists() else ""
+        adopt.note_gitignore(needed)
         block = "\n".join([HEADER, *needed]) + "\n"
         text = block if not existing else existing.rstrip("\n") + "\n\n" + block
         path.write_text(text, encoding="utf-8")
