@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from statistics import median
 
 import pytest
 
@@ -26,8 +27,11 @@ def test_a_file_with_no_weight_still_lands_somewhere():
 
 
 def test_the_split_is_balanced_by_measured_weight():
+    """Loads count an unweighted file at the median, as `partition` packs it (GRPH-2405).
+    Counting it at 0 made this check blind to exactly the files that drift the split."""
     w = sharding.load_weights()
-    loads = [sum(w.get(f, 0) for f in s) for s in sharding.partition(_FILES, 3, w)]
+    default = median(w.values())
+    loads = [sum(w.get(f, default) for f in s) for s in sharding.partition(_FILES, 3, w)]
     assert max(loads) <= 1.15 * (sum(loads) / 3), loads
 
 
