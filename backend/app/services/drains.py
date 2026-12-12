@@ -744,8 +744,6 @@ def _lease_items(db: Session, refs: Iterable[str], allowed: set[str]) -> list[tu
     """`[(item id, key)]`, de-duplicated and in id order (so two hosts asking for overlapping
     clusters write their rows in the same order). An item that is not one this caller may
     write is refused by name, the same as one that does not exist."""
-    from app.models import Item
-
     out: dict[str, str] = {}
     for ref in refs or ():
         ref = str(ref or "").strip()
@@ -867,7 +865,6 @@ def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
     the person clearing the blocker frees the cluster with nothing left behind. Refused, with
     nothing written, while any of the items is leased live: that host is still building.
     """
-    from app.models import Item
     from app.services import items as items_svc
 
     now = now or datetime.now(timezone.utc)
