@@ -94,6 +94,10 @@ jobs:
               # or a new skill must fail it until backend/scripts/gban_skills.json is regenerated.
               - 'cli/pyproject.toml'
               - 'cli/src/gban/skills/**'
+              # test_fleet_blocker_contract scans every gbfleet module for blocker writes
+              # and runs the server's real rule on them. A fleet-only PR that adds a writer
+              # skipped it and turned main red on the next backend PR.
+              - 'fleet/src/gbfleet/*.py'
             frontend:
               - 'web/**'
               - '.github/workflows/ci.yml'

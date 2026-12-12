@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
@@ -348,8 +349,10 @@ def _judge(drain: str, prd: str, items: list[dict], build: list[dict],
     acts = [r for r in build if person_act(r)]
     if acts:
         candidates.append((REASON_PERSON, acts))
+    # GRPH-2423. A hold that waits on CI is not an unclaimed review; an old head's hold is
+    # not this head's, so that row is one.
     reviews = [r for r in build if r.get("status") == "review" and not _held(r)
-               and not str(r.get("review_needs_person") or "").strip()]
+               and review_hold(r)[0] in ("", "stale")]
     if reviews:
         candidates.append((REASON_REVIEW, reviews))
     orphans = [r for r in build if r.get("status") == "in_progress"
@@ -402,9 +405,154 @@ def person_wait(row: dict) -> str:
     return ""
 
 
+#: A NOT YET note as the server writes it (`items.record_handback` + `fleet.not_yet_suffix`):
+#: `NOT YET (<reviewer>): <reason> [on head <sha>, revision <r>, acceptance <a>]`.
+_NOT_YET_NOTE = re.compile(
+    r"^NOT YET \(([^)]+)\): (.*) \[on head (\S+), revision [0-9a-f]+, acceptance [0-9a-f]+\]$",
+    re.S)
+#: The head a server-side `review_skipped` hold names (`fleet.review_needs_person`).
+_HOLD_HEAD = re.compile(r"said NOT YET on head (\S+) ")
+#: How many reviewers asking for a change on one head hold it for a person (the server's
+#: `NOT_YET_LIMIT`, GRPH-1830).
+NOT_YET_LIMIT = 2
+#: A NOT YET that names a CI wait: the PR cooldown, or no `suite_green` yet (GRPH-2423).
+_CI_WAIT = re.compile(
+    r"cooldown|suite_green|\bCI\b[^.]{0,40}\b(not|no|yet|pending|running|attest)", re.I)
+#: ...unless it also asks for the work to change. A red run is a change too: CI said no.
+_ASKS_CHANGE = re.compile(
+    r"\b(fix|fixes|fixing|missing|broken|bug|wrong|fail(s|ed|ing|ure)?|red|regress\w*|"
+    r"does not (meet|satisfy|pin|cover)|not met|uncovered|add (a|an|the)|remove)\b", re.I)
+
+
+def ci_wait_only(reason: str) -> bool:
+    """Whether a NOT YET's reason waited only on CI, and asked for no change (GRPH-2423).
+
+    "Sign-off refused only by PR CI cooldown (no suite_green yet)" is CI not having answered;
+    the work passed review. Counting it toward the two-reviewer hold parked GRPH-2410 for a
+    person minutes before its `suite_green` landed.
+    """
+    text = str(reason or "")
+    return bool(_CI_WAIT.search(text)) and not _ASKS_CHANGE.search(text)
+
+
+def _suite_verdict(e: dict) -> bool | None:
+    """True when this attestation passes `suite_green`, False when it fails it, else None.
+
+    The server's `fleet._suite_green_flag`: a failing predicate wins over a passing one on
+    the same receipt, and `passed` must be a real bool. A run-start marker carries only
+    `ci_in_progress`, so it is None: a run that began is not a verdict.
+    """
+    if not isinstance(e, dict) or e.get("kind") != "attestation":
+        return None
+    flag: bool | None = None
+    for p in e.get("predicates") or []:
+        if not isinstance(p, dict) or p.get("name") != "suite_green":
+            continue
+        if p.get("passed") is False:
+            return False
+        if p.get("passed") is True:
+            flag = True
+    return flag
+
+
+def _same_commit(a: object, b: object) -> bool:
+    """Two revisions naming one commit, allowing abbreviation (the server's `same_commit`):
+    a prefix either way, with a 7-character floor below which only equality counts."""
+    x, y = str(a or "").strip().lower(), str(b or "").strip().lower()
+    if len(x) < 7 or len(y) < 7:
+        return bool(x) and x == y
+    return x.startswith(y) or y.startswith(x)
+
+
+def _covers(e: dict, head: str) -> bool:
+    """Whether an attestation's commit or range includes `head` (`fleet._suite_green_releases`)."""
+    return any(_same_commit(c, head) for c in [e.get("commit"), *(e.get("range") or [])])
+
+
+def current_head(row: dict) -> str:
+    """The row's head as it reads now: `head_commit`, else the newest attestation commit
+    that is not a sign-off. "" when the row names none."""
+    head = str(row.get("head_commit") or "").strip().lower()
+    if head:
+        return head
+    for e in reversed(row.get("evidence") or []):
+        if (isinstance(e, dict) and e.get("kind") == "attestation"
+                and e.get("adapter") != "fleet.sign_off" and str(e.get("commit") or "").strip()):
+            return str(e["commit"]).strip().lower()
+    return ""
+
+
+def review_hold(row: dict) -> tuple[str, str]:
+    """(kind, reason) for the server's `review_needs_person` on this row (GRPH-1830, GRPH-2423).
+
+    kind is one of:
+    - "" — no hold;
+    - "person" — only a person moves it: a blocker, or `NOT_YET_LIMIT` reviewers asked for a
+      change on the head the hold names;
+    - "ci" — the NOT YETs on that head, all but at most one, only waited on CI, and CI has
+      not answered on that head. It waits on CI, not a person: once `suite_green` lands on
+      the head the server releases it and it gets a reviewer again;
+    - "stale" — the hold names a head the row has moved past. It is not reported as the
+      new head's hold.
+
+    A hold this cannot read (an older wording, no NOT YET notes naming the head) stays a
+    person's: the server's word is not overruled on a guess.
+
+    Nor is it once CI has answered. The server releases a hold when a passing `suite_green`
+    covering the head is recorded after the NOT YETs (GRPH-1959), so a hold that stands on a
+    head with a passing one means the reviewers saw green and still said NOT YET: whatever
+    their notes mention, nothing CI does next clears it. A failing one recorded after the
+    notes is CI's answer too, and it was no. Both are a person's; "ci" would name a wait
+    that never ends.
+    """
+    why = str(row.get("review_needs_person") or "").strip()
+    if not why:
+        return "", ""
+    if str(row.get("blocker") or "").strip():
+        return "person", why
+    m = _HOLD_HEAD.search(why)
+    if not m:
+        return "person", why
+    held = m.group(1).strip().lower()
+    now = current_head(row)
+    if now and not (now.startswith(held) or held.startswith(now)):
+        return "stale", why
+    head = now or held
+    latest: dict[str, str] = {}
+    green = red_since = False
+    for e in row.get("evidence") or []:
+        if not isinstance(e, dict):
+            continue
+        verdict = _suite_verdict(e) if _covers(e, head) else None
+        if verdict is True:
+            green, red_since = True, False
+        elif verdict is False:
+            red_since = True
+        note = _NOT_YET_NOTE.match(str(e.get("detail") or ""))
+        if note and note.group(3).strip().lower().startswith(held):
+            latest.pop(note.group(1), None)
+            latest[note.group(1)] = note.group(2)
+            red_since = False  # this reviewer wrote knowing of that red run
+    if not latest:
+        return "person", why
+    asking = [r for r, text in latest.items() if not ci_wait_only(text)]
+    if len(asking) >= NOT_YET_LIMIT:
+        return "person", why
+    if green or red_since:
+        return "person", why
+    return "ci", why
+
+
+def needs_person(row: dict) -> str:
+    """The server's `review_needs_person` when it really is a person's hold, else ""
+    (GRPH-2423): a CI-wait hold and an old head's hold are not."""
+    kind, why = review_hold(row)
+    return why if kind == "person" else ""
+
+
 def person_act(row: dict) -> str:
     """`"<item>: <the act>"` when only a person can move this row, else ""."""
-    why = str(row.get("review_needs_person") or "").strip()
+    why = needs_person(row)
     if row.get("status") == "review" and why:
         return f"{row['id']}: {why[:200]}"
     reach = str(row.get("reach") or "repo")
@@ -1367,9 +1515,14 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
         iid = row["id"]
         if _held(row):
             log(f"watcher: {iid} skipped: a reviewer holds it")
-        elif str(row.get("review_needs_person") or "").strip():
-            log(f"watcher: {iid} skipped: waiting on a person: "
-                f"{str(row['review_needs_person']).strip()[:200]}")
+        elif review_hold(row)[0]:
+            kind, why = review_hold(row)
+            # GRPH-2423. The server withholds every held row from `claim_review`, so none gets
+            # a seat; only a person's hold is logged as waiting on one.
+            waiting = {"ci": "waiting on CI (its NOT YETs only waited on suite_green)",
+                       "stale": "its hold names an old head; waiting on the server to release it",
+                       }.get(kind, "waiting on a person")
+            log(f"watcher: {iid} skipped: {waiting}: {why[:200]}")
         elif drain_running(directory, f"review-{iid}"):
             log(f"watcher: {iid} skipped: this watcher's reviewer is already running")
         elif (left := launch_failed_recently(directory, iid)):
