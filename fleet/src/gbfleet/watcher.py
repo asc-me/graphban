@@ -435,6 +435,40 @@ def ci_wait_only(reason: str) -> bool:
     return bool(_CI_WAIT.search(text)) and not _ASKS_CHANGE.search(text)
 
 
+def _suite_verdict(e: dict) -> bool | None:
+    """True when this attestation passes `suite_green`, False when it fails it, else None.
+
+    The server's `fleet._suite_green_flag`: a failing predicate wins over a passing one on
+    the same receipt, and `passed` must be a real bool. A run-start marker carries only
+    `ci_in_progress`, so it is None: a run that began is not a verdict.
+    """
+    if not isinstance(e, dict) or e.get("kind") != "attestation":
+        return None
+    flag: bool | None = None
+    for p in e.get("predicates") or []:
+        if not isinstance(p, dict) or p.get("name") != "suite_green":
+            continue
+        if p.get("passed") is False:
+            return False
+        if p.get("passed") is True:
+            flag = True
+    return flag
+
+
+def _same_commit(a: object, b: object) -> bool:
+    """Two revisions naming one commit, allowing abbreviation (the server's `same_commit`):
+    a prefix either way, with a 7-character floor below which only equality counts."""
+    x, y = str(a or "").strip().lower(), str(b or "").strip().lower()
+    if len(x) < 7 or len(y) < 7:
+        return bool(x) and x == y
+    return x.startswith(y) or y.startswith(x)
+
+
+def _covers(e: dict, head: str) -> bool:
+    """Whether an attestation's commit or range includes `head` (`fleet._suite_green_releases`)."""
+    return any(_same_commit(c, head) for c in [e.get("commit"), *(e.get("range") or [])])
+
+
 def current_head(row: dict) -> str:
     """The row's head as it reads now: `head_commit`, else the newest attestation commit
     that is not a sign-off. "" when the row names none."""
@@ -455,14 +489,21 @@ def review_hold(row: dict) -> tuple[str, str]:
     - "" — no hold;
     - "person" — only a person moves it: a blocker, or `NOT_YET_LIMIT` reviewers asked for a
       change on the head the hold names;
-    - "ci" — the NOT YETs on that head, all but at most one, only waited on CI. It waits on
-      CI, not a person: once `suite_green` lands on the head the server releases it and it
-      gets a reviewer again;
+    - "ci" — the NOT YETs on that head, all but at most one, only waited on CI, and CI has
+      not answered on that head. It waits on CI, not a person: once `suite_green` lands on
+      the head the server releases it and it gets a reviewer again;
     - "stale" — the hold names a head the row has moved past. It is not reported as the
       new head's hold.
 
     A hold this cannot read (an older wording, no NOT YET notes naming the head) stays a
     person's: the server's word is not overruled on a guess.
+
+    Nor is it once CI has answered. The server releases a hold when a passing `suite_green`
+    covering the head is recorded after the NOT YETs (GRPH-1959), so a hold that stands on a
+    head with a passing one means the reviewers saw green and still said NOT YET: whatever
+    their notes mention, nothing CI does next clears it. A failing one recorded after the
+    notes is CI's answer too, and it was no. Both are a person's; "ci" would name a wait
+    that never ends.
     """
     why = str(row.get("review_needs_person") or "").strip()
     if not why:
@@ -476,18 +517,28 @@ def review_hold(row: dict) -> tuple[str, str]:
     now = current_head(row)
     if now and not (now.startswith(held) or held.startswith(now)):
         return "stale", why
+    head = now or held
     latest: dict[str, str] = {}
+    green = red_since = False
     for e in row.get("evidence") or []:
         if not isinstance(e, dict):
             continue
+        verdict = _suite_verdict(e) if _covers(e, head) else None
+        if verdict is True:
+            green, red_since = True, False
+        elif verdict is False:
+            red_since = True
         note = _NOT_YET_NOTE.match(str(e.get("detail") or ""))
         if note and note.group(3).strip().lower().startswith(held):
             latest.pop(note.group(1), None)
             latest[note.group(1)] = note.group(2)
+            red_since = False  # this reviewer wrote knowing of that red run
     if not latest:
         return "person", why
     asking = [r for r, text in latest.items() if not ci_wait_only(text)]
     if len(asking) >= NOT_YET_LIMIT:
+        return "person", why
+    if green or red_since:
         return "person", why
     return "ci", why
 

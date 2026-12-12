@@ -102,6 +102,81 @@ def test_a_head_read_from_ci_when_no_head_commit_is_reported():
     assert watcher.review_hold(row)[0] == "stale"
 
 
+# -- CI has answered: the hold is not a CI wait whatever the notes mention -----------------
+
+#: Change asks that mention CI and use none of `_ASKS_CHANGE`'s words (the GRPH-2423 bounce).
+GREEN_ASKS = (
+    "suite_green is attested; acceptance clause 2 is not implemented in until.py",
+    "CI is green (suite_green) but the stall notice path has no test",
+    "suite_green passed, yet the new head still reports the old hold in status",
+)
+
+
+def _suite(passed: bool = True, commit: str = OLD, **extra) -> dict:
+    return {"kind": "attestation", "adapter": "github-actions", "commit": commit,
+            "predicates": [{"name": "suite_green", "passed": passed}], **extra}
+
+
+def _started(commit: str = OLD) -> dict:
+    return {"kind": "attestation", "adapter": "github-actions", "commit": commit,
+            "predicates": [{"name": "ci_in_progress", "passed": True}]}
+
+
+def _green_then(*reasons: str) -> dict:
+    """NOT YETs recorded AFTER a passing suite_green on the head: the server keeps the hold."""
+    row = _row(*reasons)
+    row["evidence"].insert(0, _suite())
+    return row
+
+
+def test_change_asks_that_mention_suite_green_on_a_green_head_hold_for_a_person():
+    """Sabotage: drop the `green or red_since` check in `review_hold`. Each pair reads `ci`:
+    a hold "until suite_green lands" on a head that is already green, which nothing clears."""
+    for first in GREEN_ASKS:
+        for second in GREEN_ASKS:
+            row = _green_then(first, second)
+            assert watcher.review_hold(row)[0] == "person", (first, second)
+            assert review_needs_person(row) == row["review_needs_person"]
+            assert not review_held_for_ci(row)
+            assert watcher.person_act(row).startswith("GRPH-2410: review_skipped")
+
+
+def test_ci_wait_notes_on_a_green_head_are_a_persons_too():
+    """The reviewers wrote after the green, so no later green releases it server-side."""
+    assert watcher.review_hold(_green_then(CI_WAIT, CI_WAIT))[0] == "person"
+
+
+def test_a_green_that_covers_the_head_by_its_range_counts():
+    row = _row(*GREEN_ASKS[:2])
+    row["evidence"].insert(0, _suite(commit=NEW, range=[NEW, OLD]))
+    assert watcher.review_hold(row)[0] == "person"
+
+
+def test_a_green_on_another_commit_or_a_run_that_only_started_is_no_answer():
+    row = _row(CI_WAIT, CI_WAIT)
+    row["evidence"][:0] = [_suite(commit=NEW), _started()]
+    row["evidence"].append(_started())
+    assert watcher.review_hold(row)[0] == "ci"
+
+
+def test_a_red_run_after_the_ci_wait_notes_is_cis_answer():
+    """CI said no on the held head: waiting on it releases nothing."""
+    row = _row(CI_WAIT, CI_WAIT)
+    row["evidence"].append(_suite(passed=False))
+    assert watcher.review_hold(row)[0] == "person"
+    mixed = _row(CI_WAIT, CI_WAIT)
+    mixed["evidence"].append({"kind": "attestation", "commit": OLD, "predicates": [
+        {"name": "suite_green", "passed": True}, {"name": "suite_green", "passed": False}]})
+    assert watcher.review_hold(mixed)[0] == "person"  # a failing predicate wins the receipt
+
+
+def test_a_red_run_the_reviewers_already_knew_of_leaves_a_ci_wait():
+    """Red, then two reviewers waiting on the rerun: CI has not answered since."""
+    row = _row(CI_WAIT, CI_WAIT)
+    row["evidence"].insert(0, _suite(passed=False))
+    assert watcher.review_hold(row)[0] == "ci"
+
+
 # -- the stuck watcher (`gbfleet service status`, the stall notice) ------------------------
 
 def _judged(row: dict) -> dict:
@@ -112,6 +187,12 @@ def test_the_stuck_watcher_reports_two_change_asks_as_a_persons():
     row = _judged(_row(CHANGE, CHANGE))
     assert row["reason"] == watcher.REASON_PERSON
     assert "GRPH-2410" in row["person_act"] and OLD[:12] in row["person_act"]
+
+
+def test_the_stuck_watcher_reports_a_hold_on_a_green_head_as_a_persons():
+    row = _judged(_green_then(*GREEN_ASKS[:2]))
+    assert row["reason"] == watcher.REASON_PERSON
+    assert "GRPH-2410" in row["person_act"]
 
 
 def test_the_stuck_watcher_does_not_report_a_ci_wait_hold_as_a_persons():
@@ -154,6 +235,19 @@ def test_a_ci_wait_hold_does_not_end_the_drain_needing_a_person(
     assert result.reason == "idle-with-waits"
     assert not any(w.startswith("review-needs-person") for w in result.wave.review_waits)
     assert any("GRPH-2410: review_waits_on_ci" in w and OLD[:12] in w for w in result.waits)
+
+
+def test_a_hold_on_a_green_head_ends_the_drain_needing_a_person(
+    git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """Sabotage: drop the `green or red_since` check in `review_hold`. The drain ends
+    `idle-with-waits` on a CI wait that cannot end, and no person is told."""
+    held = _green_then(*GREEN_ASKS[:2])
+    result, roles = _go(git_repo, tmp_path, scripts, state, [held])
+    assert roles == []  # withheld from claim_review: no seat for it
+    assert result.reason == "review-needs-person"
+    assert needs_person_line(held) in result.wave.review_waits
+    assert not any("review_waits_on_ci" in w for w in result.waits)
 
 
 def test_once_suite_green_releases_it_the_row_gets_a_reviewer(
