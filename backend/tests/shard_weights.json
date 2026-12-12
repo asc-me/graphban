@@ -402,6 +402,7 @@
 "tests/test_product_updates_optin.py": 4.95,
 "tests/test_profile_api.py": 4.4,
 "tests/test_project_archive.py": 4.48,
+"tests/test_project_delete.py": 2.6,
 "tests/test_project_fill.py": 5.39,
 "tests/test_project_summaries.py": 2.08,
 "tests/test_project_sync_api.py": 2.33,

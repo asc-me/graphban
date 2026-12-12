@@ -265,7 +265,7 @@ def get_person(
     bearer = authorization.split(" ", 1)[1] if authorization and \
         authorization.lower().startswith("bearer ") else ""
     if x_api_key or (bearer and is_api_key(bearer)):
-        raise Refused(403, "archiving or unarchiving a project is a person's act: an agent "
+        raise Refused(403, "archiving, unarchiving or deleting a project is a person's act: an agent "
                       "API key cannot do it", rule_id="project.archive_person_only",
                       hint="a project owner or admin does it from Settings")
     return get_current_user(request=request, authorization=authorization, db=db)
@@ -276,6 +276,14 @@ def _require_archive_admin(db: Session, user: User, project_id: str) -> Project:
     if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
         raise Refused(403, "archiving or unarchiving a project requires its owner or an admin",
                       rule_id="project.archive_needs_admin")
+    return _load_project(db, project_id)
+
+
+def _require_delete_admin(db: Session, user: User, project_id: str) -> Project:
+    authz.require_writable(db, user.id, project_id)  # 404 for another tenant's project
+    if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
+        raise Refused(403, "deleting a project requires its owner or an admin",
+                      rule_id="project.delete_needs_admin")
     return _load_project(db, project_id)
 
 
@@ -309,6 +317,23 @@ def unarchive_project(project_id: str, db: Session = Depends(get_db),
         events_svc.record_user(db, user, action="unarchive_project", target_type="project",
                                target_id=project_id, project_id=project_id, meta={})
     return project
+
+
+@router.delete("/{project_id}")
+def delete_project(project_id: str, db: Session = Depends(get_db),
+                   user: User = Depends(get_person)):
+    """Delete a project and everything scoped to it (GRPH-2421): a person's act, for the
+    project's owner or an admin. Not reversible, unlike archive. The event is recorded on no
+    project, since the project it is about is gone.
+
+    `cloud_project_id` is null for a project that was never mapped to a linked console. When it
+    is set, the console still holds its copy: the delete is local and does not reach it."""
+    project = _require_delete_admin(db, user, project_id)
+    info = projects_svc.delete_project(db, project)
+    events_svc.record_user(db, user, action="delete_project", target_type="project",
+                           target_id=info["id"], project_id=None, meta=info)
+    return {"deleted": True, "id": info["id"], "tag": info["tag"],
+            "cloud_project_id": info["cloud_project_id"]}
 
 
 @router.get("/{project_id}/counts")
