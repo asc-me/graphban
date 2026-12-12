@@ -744,18 +744,34 @@ def _uninstall_service(name: str, unit: str) -> list[str]:
     raise ValueError(f"no uninstaller for {name!r}")
 
 
-def undo(m: Manifest, *, revoke=None, uninstall=_uninstall_service, export=None) -> dict:
+def _rmtree(folder: Path) -> None:
+    """Remove the manifest folder. Its byte copies keep the mode of the files they copied, and
+    a read-only one (a Windows read-only attribute) refuses deletion until it is made writable."""
+    def retry(fn, path, exc):
+        os.chmod(path, 0o700)
+        fn(path)
+    shutil.rmtree(folder, onexc=retry)
+
+
+def undo(m: Manifest, *, revoke=None, uninstall=_uninstall_service, export=None,
+         delete=None) -> dict:
     """Reverse one adopt. Every step is attempted; a step that fails is recorded under
-    `failed` and the manifest is not marked undone, so the undo can be run again — everything
-    already back reads as back and is skipped.
+    `failed` and the manifest folder stays, so the undo can be run again — everything already
+    back reads as back and is skipped.
+
+    The manifest folder is removed last, and only when every step succeeded (GRPH-2418): it
+    holds the only copy of what the repo looked like before, so a partial undo keeps it and
+    names it under `manifest_kept`.
 
     `revoke(key_id)` revokes the adopt's credential on the server; `export()` writes the
-    project's rules into the agent instructions and returns the path. Both are passed in so
-    this module never imports a server client.
+    project's rules into the agent instructions and returns the path; `delete()` deletes the
+    server project, and runs only once everything else is back. All are passed in so this
+    module never imports a server client.
     """
     result: dict = {"manifest": str(m.path), "restored": [], "deleted": [], "left": [],
                     "entries_restored": [], "entries_removed": [], "gitignore_removed": [],
-                    "services_removed": [], "credential": None, "exported": None, "failed": []}
+                    "services_removed": [], "credential": None, "exported": None, "failed": [],
+                    "project_deleted": False, "manifest_removed": False, "manifest_kept": None}
 
     def step(name, fn):
         try:
@@ -786,10 +802,27 @@ def undo(m: Manifest, *, revoke=None, uninstall=_uninstall_service, export=None)
     elif cred.get("id"):
         result["credential"] = {"id": cred["id"], "revoked": False,
                                 "note": "reused, not minted by this adopt; kept"}
-    if not result["failed"]:
+    if delete is not None and not result["failed"]:
+        def do_delete():
+            delete()
+            result["project_deleted"] = True
+        step("delete project", do_delete)
+    if result["failed"]:
+        result["manifest_kept"] = str(m.dir)
+        return result
+
+    def remove_manifest():
+        # Marked undone first: a folder that cannot be fully removed must not read as an
+        # adopt still to undo (every step already ran), only as a folder to delete by hand.
         m.data["undone_at"] = _iso()
         m.data["undo"] = {k: result[k] for k in ("left", "credential", "exported")}
         m.save()
+        _rmtree(m.dir)
+        _remove_empty_parents(m.dir, m.repo)
+        result["manifest_removed"] = True
+    step("manifest folder", remove_manifest)
+    if not result["manifest_removed"]:
+        result["manifest_kept"] = str(m.dir)
     return result
 
 

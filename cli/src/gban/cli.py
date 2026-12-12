@@ -793,14 +793,15 @@ def cmd_adopt_undo(args, repo: Path) -> int:
         got = client.call("GET", f"/api/rules?project_id={project}")
         return adopt_mod.write_export(repo, adopt_mod.render_rules(project, got.get("rules") or []))
 
-    result = adopt_mod.undo(manifest, revoke=revoke, export=export if args.export else None)
-    result["project"] = {"id": project, "server": url, "deleted": False}
-    if delete and not result["failed"]:
-        try:
-            client.call("DELETE", f"/api/projects/{project}")
-            result["project"]["deleted"] = True
-        except Refused as exc:
-            result["failed"].append({"step": "delete project", "error": str(exc)})
+    def delete_project():
+        client.call("DELETE", f"/api/projects/{project}")
+
+    # The project is deleted inside the undo, before the manifest folder goes: the folder is
+    # removed last, only when every step — this one too — succeeded (GRPH-2418).
+    result = adopt_mod.undo(manifest, revoke=revoke, export=export if args.export else None,
+                            delete=delete_project if delete else None)
+    result["project"] = {"id": project, "server": url,
+                         "deleted": result.pop("project_deleted")}
     ok = not result["failed"]
     human = [f"{PROG}: undid the adopt of {repo} ({manifest.path})" if ok else
              f"{PROG}: undo of {repo} did not finish ({manifest.path})"]
@@ -824,7 +825,16 @@ def cmd_adopt_undo(args, repo: Path) -> int:
     human.append(f"     project {project} on {url} "
                  + ("deleted" if result["project"]["deleted"] else
                     "kept, with its rules and history"))
-    if not ok:
+    if result["manifest_removed"]:
+        human.append(f"     manifest folder removed ({manifest.dir})")
+    elif any(f["step"] == "manifest folder" for f in result["failed"]):
+        # Every other step finished and the manifest is marked undone; only the folder is left.
+        human.append(f"     the undo is complete, but its manifest folder {manifest.dir} could "
+                     "not be removed; delete it by hand")
+    else:
+        # What remains: the failed steps above, and the manifest that records the rest.
+        human.append(f"     manifest kept: {result['manifest_kept']} — it still records "
+                     "everything not yet put back")
         human.append(f"     run `{PROG} adopt --undo` again once the failure is fixed")
     _out({"ok": ok, **result}, "\n".join(human), args.as_json)
     return 0 if ok else 1
