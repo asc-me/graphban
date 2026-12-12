@@ -1652,8 +1652,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "file_finding",
         "description": (
-            "File a canvas finding. Every kind but spec_gap adds a correction; spec_gap cites "
-            "a PRD heading."
+            "Canvas finding. spec_gap cites a PRD heading; other kinds add a correction."
         ),
         "inputSchema": {
             "type": "object",
@@ -1667,6 +1666,8 @@ TOOLS: list[dict[str, Any]] = [
                 "winner": {"type": "string", "enum": ["shipped_decision", "prd", "design"]},
                 "member": {"type": "string"},
                 "canvas_check": {"type": "object"},
+                "cites_file": {"type": "string"},
+                "cites_symbol": {"type": "string"},
             },
             "required": ["design_set_id", "screen", "kind", "text"],
         },
@@ -4961,7 +4962,9 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 canvas_hash=str(args.get("canvas_hash") or ""),
                 winner=str(args.get("winner") or ""), actor=actor,
                 member=str(args.get("member") or ""),
-                canvas_check=args.get("canvas_check"))
+                canvas_check=args.get("canvas_check"),
+                cites_file=str(args.get("cites_file") or ""),
+                cites_symbol=str(args.get("cites_symbol") or ""))
         return design_sets_svc.resolve_finding(
             db, pid, str(args["finding_id"]), str(args["status"]),
             str(args.get("reason") or ""), actor=actor)
