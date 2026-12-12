@@ -68,12 +68,20 @@ class Drain(Base):
     merger_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
     merger_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
                                                                nullable=True)
+    # GRPH-2411 ("Outposts"): how long a host's cluster lease lasts without renewal. NULL is
+    # the agent presence timeout (150s by default); a drain whose hosts sit on slow links may
+    # set a longer window here.
+    lease_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow,
                                                  onupdate=_utcnow)
 
     scopes: Mapped[list["DrainScope"]] = relationship(
         back_populates="drain", cascade="all, delete-orphan", order_by="DrainScope.added_at")
+    leases: Mapped[list["DrainLease"]] = relationship(
+        cascade="all, delete-orphan", order_by="DrainLease.granted_at")
+    hosts: Mapped[list["DrainHost"]] = relationship(
+        cascade="all, delete-orphan", order_by="DrainHost.host")
 
 
 class DrainScope(Base):
@@ -102,3 +110,55 @@ class DrainScope(Base):
     added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     drain: Mapped[Drain] = relationship(back_populates="scopes")
+
+
+class DrainLease(Base):
+    """One item of a cluster a host leased from its drain (GRPH-2411, P122 "Outposts").
+
+    A host asks for a whole cluster; the server writes one row per item, and `item_id` is
+    UNIQUE, so no item is ever leased to two hosts at once — the schema is the arbiter, not a
+    read-then-write. A row whose `expires_at` has passed is lapsed: another host may take it,
+    after checking that `branch` did not move past `head` (the last commit the holder
+    reported), or it is held for a person instead of being built twice.
+    """
+
+    __tablename__ = "drain_leases"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    drain_id: Mapped[str] = mapped_column(ForeignKey("drains.id", ondelete="CASCADE"),
+                                          index=True)
+    item_id: Mapped[str] = mapped_column(String, unique=True)
+    # The key as the host named it, so the record reads without a join per row.
+    item_key: Mapped[str] = mapped_column(String)
+    # The supervisor (planner) agent that holds it, and the machine it runs on.
+    agent_id: Mapped[str] = mapped_column(String, index=True)
+    host: Mapped[str] = mapped_column(String, default="")
+    # The seat's branch and the last commit the holder reported on it; NULL until a seat runs.
+    branch: Mapped[str | None] = mapped_column(String, nullable=True)
+    head: Mapped[str | None] = mapped_column(String, nullable=True)
+    granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class DrainHost(Base):
+    """What one host attached to a drain declared on its latest cycle (GRPH-2411).
+
+    One row per (drain, host): a host that restarts registers a new supervisor agent and
+    overwrites its own row. `seen_at` older than the drain's lease window is a host that has
+    stopped declaring, and is reported as not live, never dropped silently.
+    """
+
+    __tablename__ = "drain_hosts"
+    __table_args__ = (UniqueConstraint("drain_id", "host", name="uq_drain_host"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    drain_id: Mapped[str] = mapped_column(ForeignKey("drains.id", ondelete="CASCADE"),
+                                          index=True)
+    host: Mapped[str] = mapped_column(String)
+    agent_id: Mapped[str] = mapped_column(String)
+    # How many MORE seats the host offered this cycle; NULL is "could not measure".
+    capacity: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    adapters: Mapped[list] = mapped_column(JSON, default=list)
+    # Seats (live children) the host runs for this drain now.
+    seats: Mapped[int] = mapped_column(Integer, default=0)
+    seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

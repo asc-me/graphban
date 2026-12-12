@@ -152,6 +152,28 @@ def hold_own_seats(clusters: list[dict], ours: set[str] | None) -> list[dict]:
     return out
 
 
+def hold_leased(clusters: list[dict], leased: dict[str, dict] | None) -> list[dict]:
+    """Hold a cluster another host attached to this drain has leased (GRPH-2411, "Outposts").
+
+    `leased` is item -> `{"host", "free_in"}` for every item another host holds live, read
+    from the drain record this cycle. Such a cluster is not this host's to seat, so it is held
+    and counted as nobody's free work here. The server's grant is still the arbiter: a lease
+    taken since the read is refused at `cluster_lease`, never seated twice."""
+    if not leased:
+        return clusters
+    out = []
+    for cluster in clusters:
+        hits = [leased[i] for i in cluster.get("items") or [] if i in leased]
+        if not hits or cluster.get("held_by"):
+            out.append(cluster)
+            continue
+        hosts = sorted({str(h.get("host") or "another host") for h in hits})
+        waits = [h["free_in"] for h in hits if isinstance(h.get("free_in"), int)]
+        out.append({**cluster, "held_by": [f"host {h}" for h in hosts],
+                    **({"free_in": min(waits)} if waits else {})})
+    return out
+
+
 def rank(cluster: dict, by_key: dict[str, Scope]) -> tuple:
     """Blocking line fix, then the best scope priority, then the oldest ready item.
 
@@ -170,12 +192,15 @@ def order(clusters: list[dict], scopes: Iterable[Scope]) -> list[dict]:
     return sorted(clusters, key=lambda c: rank(c, by_key))
 
 
-def cycle(planner, scopes: list[Scope], *, ours: set[str] | None = None, **kw) -> dict:
+def cycle(planner, scopes: list[Scope], *, ours: set[str] | None = None,
+          leased: dict[str, dict] | None = None, **kw) -> dict:
     """The drain's divvy for one cycle: whole-project clusters, restricted, held, ordered."""
-    return arrange(planner, planner.call("collision_clusters", **kw) or {}, scopes, ours=ours)
+    return arrange(planner, planner.call("collision_clusters", **kw) or {}, scopes, ours=ours,
+                   leased=leased)
 
 
-def arrange(planner, got: dict, scopes: list[Scope], *, ours: set[str] | None = None) -> dict:
+def arrange(planner, got: dict, scopes: list[Scope], *, ours: set[str] | None = None,
+            leased: dict[str, dict] | None = None) -> dict:
     """`cycle` on a divvy already read (the caller may have lifted stale holds first).
 
     `got` MUST be the unscoped reply: a reply filtered to one PRD was partitioned without the
@@ -183,6 +208,7 @@ def arrange(planner, got: dict, scopes: list[Scope], *, ours: set[str] | None = 
     got = got if isinstance(got, dict) else {}
     owner = owners(planner, scopes)
     clusters = hold_own_seats(scoped(got.get("clusters") or [], scopes, owner), ours)
+    clusters = hold_leased(clusters, leased)
     clusters = order(clusters, scopes)
     return {**got, "clusters": clusters, "total": len(clusters)}
 

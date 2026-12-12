@@ -46,6 +46,7 @@ from .seat import Seat
 from .tiers import TierTable
 from . import matrix as matrix_mod
 from .spawn import Child, Reason, build_holdings, stop
+from . import heartbeat as heartbeat_mod
 from .heartbeat import lapsed_under_live
 from . import spend as spend_mod
 from . import touchpoints as tp_mod
@@ -755,6 +756,9 @@ class DrainView:
     error: str = ""
     #: How many reads succeeded. A test (and the log) can tell "read every cycle" from "once".
     reads: int = 0
+    #: GRPH-2411. Every cluster lease on the record at the last good read, this host's and the
+    #: other attached hosts' (`drains[].leases`).
+    leases: list = field(default_factory=list)
 
     def refresh(self, planner: Graphban) -> bool:
         """Read the record once. True when the scopes are not what the last read named.
@@ -777,6 +781,7 @@ class DrainView:
                  if isinstance(row, dict) and row.get("scope")]
         changed = fresh != self.scopes
         self.scopes = fresh
+        self.leases = [r for r in record.get("leases") or [] if isinstance(r, dict)]
         return changed
 
     def keys(self, kind: str) -> set[str]:
@@ -1619,11 +1624,31 @@ def _loop(
         seats = Counter(seated_under[item] for item, child in owners.items()
                         if item in seated_under and any(child is c for c in live_now))
         cap = _drain_capacity(room, len(live_now), wave, adapter, tiers, matrix)
+        leased = host_leases.foreign(drain.leases) if host_leases is not None else None
         return {"scopes": list(drain.scopes), "ours": ours, "live_scopes": seats,
-                "capacity": cap.seats}
+                "capacity": cap.seats, "leased": leased}
+
+    def _keep_host(live_now: list) -> None:
+        """GRPH-2411. Declare this host on its drain and renew what its live seats build."""
+        if host_leases is None:
+            return
+        cap = _drain_capacity(room, len(live_now), wave, adapter, tiers, matrix)
+        host_leases.keep(live_now, owners, capacity=cap.seats,
+                         adapters=cap.adapters or (adapter,))
 
     if drain is not None:
         merger.scopes = (drain.keys("prd"), drain.keys("line"))
+    # GRPH-2411 (P122 "Outposts"). A `--drain` run is one of possibly several hosts attached to
+    # its record: it leases each cluster from the server before it seats it, and declares its
+    # capacity, adapters and seats every cycle, renewing the leases its live seats still build.
+    host_leases = (heartbeat_mod.DrainLeases(
+        planner, drain=drain.ref, agent_id=agent_id,
+        host=str(registration_capabilities(None).get("host") or ""),
+        tip=heartbeat_mod.remote_tip(repo))
+        # A stand-in client with no REST surface (the in-process test fakes) has nothing to
+        # lease from; every real `Graphban` has the method, so a real drain never skips it.
+        if drain is not None and callable(getattr(planner, "post_cluster_lease", None))
+        else None)
     # Items the GRPH-798 check HELD, with the finished dependencies they wait on. A merge
     # changes the answer, so these are lifted out of `delegated` when one lands.
     held: dict[str, list[str]] = {}
@@ -2086,6 +2111,7 @@ def _loop(
             # GRPH-1648. The route refused this key outright mid-wave; every child spawned
             # from here would run unrecorded. The CapError path waits for the live ones.
             raise CapError("receipts", wave.receipts_blocked)
+        _keep_host(live)
         try:
             need = _wanted_workers(planner, supervisor, live_n=len(live),
                                    max_workers=limits.max_workers, prd=prd, line=line,
@@ -2162,6 +2188,7 @@ def _loop(
                                               live=live, owners=owners, skip=cooled,
                                               in_base=wave.in_base,
                                               acknowledge_reach=acknowledge_reach,
+                                              leases=host_leases,
                                               **{k: v for k, v in _drain_args(live).items()
                                                  if k != "capacity"})
             # GRPH-2395. The scope this seed was seated under: `(prd, line)` of its seat,
@@ -3615,7 +3642,7 @@ def _scope(prd: str | None, line: str | None = None) -> dict:
 
 def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
               scopes: "list[sched.Scope] | None" = None, ours: set[str] | None = None,
-              **kw) -> dict:
+              leased: dict | None = None, **kw) -> dict:
     """`collision_clusters` for this wave's scope (GRPH-797, GRPH-1697).
 
     A `--line` wave cannot ask the server to filter: `collision_clusters` takes `prd_id` and
@@ -3631,7 +3658,7 @@ def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
     """
     if scopes is not None:
         got = _lift_stale_review_holds(planner, planner.call("collision_clusters", **kw))
-        return sched.arrange(planner, got, scopes, ours=ours)
+        return sched.arrange(planner, got, scopes, ours=ours, leased=leased)
     got = _lift_stale_review_holds(planner, planner.call("collision_clusters", **_scope(prd), **kw))
     if not line:
         return got
@@ -4786,6 +4813,8 @@ def _delegate_next(
     scopes: "list[sched.Scope] | None" = None,
     ours: set[str] | None = None,
     live_scopes: dict | None = None,
+    leased: dict | None = None,
+    leases: "heartbeat_mod.DrainLeases | None" = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Write the delegation for the seed of the next free cluster, before its seat is minted.
 
@@ -4805,7 +4834,7 @@ def _delegate_next(
     `expired` on Live rather than being papered over here.
     """
     try:
-        clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours)
+        clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, leased=leased)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         observe.emit("delegate_skipped", detail=f"collision_clusters: {exc}")
         return None, None, None
@@ -4958,7 +4987,8 @@ def _delegate_next(
             clean.append(candidate)
         # Server order, so a later stable sort keeps first-ready-by-id within one status.
         prepared.append({"clean": list(clean), "details_for": details_for,
-                         "seat_scope": str(cluster.get("seat_scope") or "")})
+                         "seat_scope": str(cluster.get("seat_scope") or ""),
+                         "items": list(items)})
     old_first: str | None = None
     old_details: dict | None = None
     for row in prepared:
@@ -4983,6 +5013,12 @@ def _delegate_next(
     for row in ordered:
         details_for = row["details_for"]
         for candidate in row["ranked"]:
+            # GRPH-2411. Several hosts serve one drain: the cluster is leased from the server
+            # before it is seated, and the server grants it to one host only. Refused (another
+            # host holds it, or a lapsed one is held for a person) or unread, this cluster is
+            # not seated here; the next one in the drain's order is offered.
+            if leases is not None and not leases.acquire(candidate, row["items"]):
+                break
             details = details_for[candidate]
             brief = details.get("brief") if isinstance(details.get("brief"), dict) else {}
             lane = str(((brief.get("lane") or {}).get("value")) or "backend")
@@ -5340,6 +5376,7 @@ def _wanted_workers(
     prd: str | None = None, line: str | None = None,
     scopes: "list[sched.Scope] | None" = None, ours: set[str] | None = None,
     capacity: int | None = None, live_scopes: dict | None = None,
+    leased: dict | None = None,
 ) -> int:
     """How many more workers to start: free clusters, bounded by the slots live children leave.
 
@@ -5355,7 +5392,7 @@ def _wanted_workers(
     # 63 registrations against a project with nothing left to do — and `--max-children`
     # never bound. Review work is not this function's job: the unheld-review branch in the
     # loop spawns for that, once, and counts its own failures.
-    clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours)
+    clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, leased=leased)
     # FREE clusters, not all of them (GRPH-803). An item's lease and its areas are different
     # holds: `claimable` excludes an item somebody claimed and says nothing about one whose
     # files are reserved by an agent working something else. Counting every cluster spawned a

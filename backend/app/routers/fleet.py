@@ -505,6 +505,92 @@ def post_merger_lease(body: MergerLeaseIn, db: Session = Depends(get_db),
         raise HTTPException(404, str(exc)) from exc
 
 
+class ClusterLeaseIn(BaseModel):
+    """One host's ask for a cluster of its drain (GRPH-2411, P122 "Outposts").
+
+    `items` is the whole cluster: granted whole or refused whole. `takeover` takes items whose
+    holder's lease lapsed with a branch, after the caller checked that branch did not move;
+    `hold` (with `reason`) holds them for a person because it did; `release` gives them back."""
+
+    project_id: str | None = None
+    agent_id: str
+    drain: str
+    items: list[str]
+    host: str = ""
+    takeover: bool = False
+    release: bool = False
+    hold: bool = False
+    reason: str = ""
+
+
+@router.post("/cluster-lease")
+def post_cluster_lease(body: ClusterLeaseIn, db: Session = Depends(get_db),
+                       key: ApiKey = Depends(get_agent_key)):
+    """Grant a cluster to one host only, or hold a lapsed one for a person.
+
+    Authenticated by the key, like `/merger-lease`: the supervisor's coordination with the
+    other hosts on its drain, not an agent's act (PRD-22 §4). A project this key cannot write
+    is 404; an agent that is not on this key is a 422.
+    """
+    from app.services import drains as drains_svc
+
+    pid = _watcher_project(db, key, body.project_id)
+    try:
+        agent = fleet_svc.minter_for(db, body.agent_id or "", key)
+    except fleet_svc.NotYourAgent as exc:
+        raise HTTPException(422, str(exc)) from exc
+    allowed = authz.key_writable_ids(db, key)
+    try:
+        if body.hold:
+            return drains_svc.hold_lapsed(db, project_id=pid, agent_id=agent,
+                                          drain_ref=body.drain, items=body.items,
+                                          reason=body.reason, allowed_project_ids=allowed)
+        return drains_svc.cluster_lease(db, project_id=pid, agent_id=agent,
+                                        drain_ref=body.drain, items=body.items,
+                                        host=body.host, takeover=body.takeover,
+                                        release=body.release, allowed_project_ids=allowed)
+    except drains_svc.DrainRefused as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except drains_svc.DrainNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+class DrainHostIn(BaseModel):
+    """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and the
+    leased items it still builds (`{"item", "branch", "head"}`); every other lease of this
+    agent on the drain is given back."""
+
+    project_id: str | None = None
+    agent_id: str
+    drain: str
+    host: str
+    capacity: int | None = None
+    adapters: list[str] = []
+    seats: int = 0
+    keep: list[dict] = []
+
+
+@router.post("/drain-host")
+def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
+                    key: ApiKey = Depends(get_agent_key)):
+    """Declare this host on its drain and renew the cluster leases it still builds."""
+    from app.services import drains as drains_svc
+
+    pid = _watcher_project(db, key, body.project_id)
+    try:
+        agent = fleet_svc.minter_for(db, body.agent_id or "", key)
+    except fleet_svc.NotYourAgent as exc:
+        raise HTTPException(422, str(exc)) from exc
+    try:
+        return drains_svc.declare_host(db, project_id=pid, agent_id=agent, drain_ref=body.drain,
+                                       host=body.host, capacity=body.capacity,
+                                       adapters=body.adapters, seats=body.seats, keep=body.keep)
+    except drains_svc.DrainRefused as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except drains_svc.DrainNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
 # ---- GRPH-1003: the tier map -----------------------------------------------------------------
 #
 # Which model each harness runs when. The design draws this as an editable panel and what
