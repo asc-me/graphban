@@ -272,13 +272,100 @@ def test_view_reports_service_stuck_idle_review_and_person_acts():
     assert all(p["project_id"] == "agentledger" for p in client.posts)
 
 
-def test_view_skips_a_prd_with_nothing_unfinished_and_a_running_drain_is_live():
+def test_view_skips_a_prd_with_nothing_unfinished_and_a_running_drain_is_not_live():
+    """GRPH-2425: a drain service merely running, with no child or lease on any item, is not
+    a live child: `until` restarts every cycle whatever it holds."""
     client = FakeClient([{"id": "W", "prd_id": "GRPH-P1", "status": "backlog",
                           "tags": ["walk"]},
                          {"id": "I", "prd_id": "GRPH-P2", "status": "next", "tags": []}])
     rows = _view(client, {"a": _st(), "b": _st(running=True)},
                  {"a": ["--prd", "GRPH-P1"], "b": ["--prd", "GRPH-P2"]}).stuck()
-    assert [(r["drain"], r["live"]) for r in rows] == [("b", True)]
+    assert [(r["drain"], r["live"]) for r in rows] == [("b", False)]
+
+
+# ---- GRPH-2425: the waiting reasons are judged per stuck item ----------------------------------
+
+_CI = [{"kind": "attestation", "commit": "abc",
+        "predicates": [{"name": "ci_in_progress", "passed": True}]}]
+
+
+def _p1(*items):
+    return [{"prd_id": "GRPH-P1", "tags": [], **i} for i in items]
+
+
+def _one(items, agents=(), running=True):
+    client = FakeClient(_p1(*items), agents)
+    rows = _view(client, {"d": _st(running=running)}, {"d": ["--prd", "GRPH-P1"]}).stuck()
+    assert len(rows) == 1
+    return rows[0]
+
+
+def test_a_held_item_is_stuck_while_another_item_has_ci_running_and_is_alerted(tmp_path):
+    """The overnight P122 case: one item held for a person, another with CI in progress. The
+    held one is stuck; the other item's CI does not wave it off."""
+    row = _one([{"id": "H", "status": "review", "review_needs_person": "review_skipped"},
+                {"id": "C", "status": "review", "evidence": _CI}])
+    assert row["reason"] == "needs-person" and "H:" in row["person_act"]
+    assert "C:" not in row["person_act"]
+    assert not row["ci_running"] and not row["live"]
+    logs: list[str] = []
+    view = FakeView(row)
+    for _ in range(watcher.IDLE_CYCLES):
+        watcher.cycle_stuck(view, directory=tmp_path, start=lambda *a: None, log=logs.append)
+    assert any("needs a person: H: review_skipped" in x for x in logs), logs
+    assert view.alerts and view.alerts[0][:2] == ("d", "needs-person")
+
+
+def test_an_orphaned_in_progress_item_spawns_an_unstick_while_others_move(tmp_path):
+    """In progress, no claimer, no live child: stuck, even with another item's CI running and
+    another item held by a live child, and with the drain service running."""
+    row = _one([{"id": "O", "status": "in_progress"},
+                {"id": "C", "status": "review", "evidence": _CI},
+                {"id": "L", "status": "in_progress", "claimed_by": "GRPH-A9"}],
+               agents=[{"id": "A9", "state": "live", "holdings": [{"id": "L"}]}])
+    assert row["reason"] == "idle" and row["detail"] == "O"
+    assert not row["ci_running"] and not row["live"]
+    started: list[tuple] = []
+    logs: list[str] = []
+    for _ in range(watcher.IDLE_CYCLES):
+        _cycle(FakeView(row), tmp_path, started, logs)
+    assert [s[:2] for s in started] == [("d", "idle")], logs
+
+
+def test_an_unclaimed_review_is_stuck_while_another_item_has_ci_running():
+    row = _one([{"id": "R", "status": "review"},
+                {"id": "C", "status": "in_progress", "claimed_by": "GRPH-A9",
+                 "evidence": _CI}])
+    assert row["reason"] == "review-unclaimed" and row["detail"] == "R"
+    assert not row["ci_running"] and not row["live"]
+
+
+def test_items_waiting_on_their_own_ci_or_child_are_still_not_stuck(tmp_path):
+    """A drain whose every stuck-looking item waits on its own CI or its own child is still
+    not stuck, as before."""
+    row = _one([{"id": "H", "status": "review", "review_needs_person": "x", "evidence": _CI},
+                {"id": "R", "status": "review", "evidence": _CI},
+                {"id": "O", "status": "in_progress"},
+                {"id": "N", "status": "next"}],
+               agents=[{"id": "A9", "state": "live", "holdings": [{"id": "O"}]}])
+    assert row["reason"] == "needs-person" and row["ci_running"]
+    logs: list[str] = []
+    started: list[tuple] = []
+    _cycle(FakeView(row), tmp_path, started, logs)
+    assert not started and any("not stuck: a CI run is in progress" in x for x in logs)
+
+    # A drain judged whole: queued items behind one with a live child are waiting.
+    row = _one([{"id": "L", "status": "in_progress", "claimed_by": "GRPH-A9"},
+                {"id": "N", "status": "next"}],
+               agents=[{"id": "A9", "state": "live", "holdings": [{"id": "L"}]}])
+    assert row["reason"] == "idle" and row["live"]
+
+
+def test_a_held_item_waiting_on_its_own_ci_lets_another_held_item_through():
+    row = _one([{"id": "H1", "status": "review", "review_needs_person": "x", "evidence": _CI},
+                {"id": "H2", "status": "review", "review_needs_person": "y"}])
+    assert row["reason"] == "needs-person" and row["person_act"] == "H2: y"
+    assert not row["ci_running"]
 
 
 def test_view_reads_only_loaded_drains_on_its_own_server_and_project(tmp_path):

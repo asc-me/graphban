@@ -292,23 +292,7 @@ class ServiceStuckView:
                 continue
             if held is None:
                 held = self._held_live()
-            row: dict = {"drain": name, "prd": prd,
-                         "live": bool(getattr(st, "running", False))
-                         or any(str(r["id"]) in held for r in items),
-                         "ci_running": any(ci_in_progress(r) for r in build),
-                         "open_decision": any(person_wait(r) for r in items)}
-            acts = [a for a in (person_act(r) for r in build) if a]
-            reviews = [r for r in build if r.get("status") == "review" and not _held(r)
-                       and review_hold(r)[0] in ("", "stale")]
-            if acts:
-                row.update(reason=REASON_PERSON, person_act="; ".join(acts[:5]))
-            elif reviews:
-                row.update(reason=REASON_REVIEW,
-                           detail=", ".join(str(r["id"]) for r in reviews[:10]))
-            else:
-                row.update(reason=REASON_IDLE,
-                           detail=", ".join(str(r["id"]) for r in build[:10]))
-            rows.append(row)
+            rows.append(_judge(name, prd, items, build, held))
         for row in rows:
             row.update(self._state(row["drain"], row["reason"]))
         return rows
@@ -338,6 +322,67 @@ class ServiceStuckView:
             raise ToolFailed("unstick", "error", "no enrolment_code returned")
         self.seat_ids[str(code)] = str(got.get("seat_id") or "")
         return str(code)
+
+
+def _judge(drain: str, prd: str, items: list[dict], build: list[dict],
+           held: set[str]) -> dict:
+    """The row for one PRD drain, its waiting reasons judged per stuck item (GRPH-2425).
+
+    An item held for a person, an unclaimed review, or an item `in_progress` with no claimer
+    is stuck on its own: CI on another item, a live child on another item, or the drain
+    service merely running does not wave it off. Only its OWN CI run or its OWN live child or
+    lease does. The reasons are tried in order (person act, unclaimed review, orphan); the
+    first with an item not waiting on itself names the row. When every such item is waiting
+    on itself, the row is still reported (its alert and seat stay addressable) with the
+    waiting flags set, so the cycle logs "not stuck".
+
+    With none of those, the drain is judged whole (`idle`): it is waiting while ANY build
+    item has CI running or a live child or lease, since its other items are plausibly
+    queued behind that one, or while a person wait is open. The drain service running is
+    not a live child (it restarts every cycle whatever it holds)."""
+    ci = ci_in_progress
+
+    def live(r: dict) -> bool:
+        return str(r["id"]) in held
+
+    candidates: list[tuple[str, list[dict]]] = []
+    acts = [r for r in build if person_act(r)]
+    if acts:
+        candidates.append((REASON_PERSON, acts))
+    # GRPH-2423. A hold that waits on CI is not an unclaimed review; an old head's hold is
+    # not this head's, so that row is one.
+    reviews = [r for r in build if r.get("status") == "review" and not _held(r)
+               and review_hold(r)[0] in ("", "stale")]
+    if reviews:
+        candidates.append((REASON_REVIEW, reviews))
+    orphans = [r for r in build if r.get("status") == "in_progress"
+               and not str(r.get("claimed_by") or "").strip()]
+    if orphans:
+        candidates.append((REASON_IDLE, orphans))
+
+    def row_for(reason: str, subject: list[dict], *, waiting: bool) -> dict:
+        row: dict = {"drain": drain, "prd": prd, "reason": reason,
+                     "live": waiting and any(live(r) for r in subject),
+                     "ci_running": waiting and any(ci(r) for r in subject),
+                     "open_decision": False}
+        if reason == REASON_PERSON:
+            row["person_act"] = "; ".join(person_act(r) for r in subject[:5])
+        else:
+            row["detail"] = ", ".join(str(r["id"]) for r in subject[:10])
+        return row
+
+    for reason, subject in candidates:
+        stuck = [r for r in subject if not ci(r) and not live(r)]
+        if stuck:
+            return row_for(reason, stuck, waiting=False)
+    if candidates:
+        reason, subject = candidates[0]
+        return row_for(reason, subject, waiting=True)
+    return {"drain": drain, "prd": prd, "reason": REASON_IDLE,
+            "live": any(live(r) for r in items),
+            "ci_running": any(ci(r) for r in build),
+            "open_decision": any(person_wait(r) for r in items),
+            "detail": ", ".join(str(r["id"]) for r in build[:10])}
 
 
 def _norm_server(url: object) -> str:
@@ -1082,9 +1127,11 @@ def cycle_stuck(view: StuckView, *, directory: Path,
                 gate: Callable[[], str] = lambda: "") -> list[str]:
     """One poll for `--on stuck`: at most one unstick child per drain and reason, ever.
 
-    Stuck is not waiting: a drain with a CI run in progress, a live child or lease, or an open
-    person wait is skipped, and the log says which. Any reason but `stuck` must hold for two
-    cycles in a row (a marker file counts them, so a restart costs one cycle).
+    Stuck is not waiting: a row whose stuck items are waiting on their own CI run or their own
+    live child or lease, or a whole-drain idle row with an open person wait, is skipped, and
+    the log says which (the view judges this per item, GRPH-2425). Any reason but `stuck`
+    must hold for two cycles in a row (a marker file counts them, so a restart costs one
+    cycle).
 
     The server decides the attempt (`seat`): `consumed` means the child registered, so the one
     attempt is spent and a reason still present posts Response Needed, once; `unused` means a
