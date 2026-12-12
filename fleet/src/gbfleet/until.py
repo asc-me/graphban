@@ -1655,7 +1655,12 @@ def _loop(
         # GRPH-2400. This cycle's spend verdict, from the same read as the scopes: a scope
         # at its own ceiling is not seated, and after a failed read nothing is.
         return {"scopes": list(drain.scopes), "ours": ours, "live_scopes": seats,
-                "capacity": cap.seats, "spend": drain.spend.verdict()}
+                "capacity": cap.seats, "owner": cycle_owner,
+                "spend": drain.spend.verdict()}
+
+    #: GRPH-2410. The scheduler's owner map for THIS cycle, made fresh after each record read:
+    #: the seat count, its re-read before a mint and the delegation share one sweep.
+    cycle_owner: sched.CycleOwners | None = None
 
     if drain is not None:
         merger.scopes = (drain.keys("prd"), drain.keys("line"))
@@ -1920,6 +1925,9 @@ def _loop(
             if changed:
                 observe.emit("drain", detail=drain.sentence())
             merger.scopes = (drain.keys("prd"), drain.keys("line"))
+            # GRPH-2410. Never carried from the last cycle: a moved item or an added scope
+            # is read afresh here, once.
+            cycle_owner = sched.CycleOwners(drain.scopes)
         # GRPH-2234. Before anything this cycle can spawn, so the slot search counts
         # only branches that are still live.
         _prune_wave_slots(wave, repo, wave_name, base, prune_state)
@@ -3668,7 +3676,7 @@ def _scope(prd: str | None, line: str | None = None) -> dict:
 
 def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
               scopes: "list[sched.Scope] | None" = None, ours: set[str] | None = None,
-              **kw) -> dict:
+              owner: "sched.CycleOwners | None" = None, **kw) -> dict:
     """`collision_clusters` for this wave's scope (GRPH-797, GRPH-1697).
 
     A `--line` wave cannot ask the server to filter: `collision_clusters` takes `prd_id` and
@@ -3681,10 +3689,11 @@ def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
     the divvy is read ONCE, unscoped, so the partition spans the whole project, then
     restricted to the drain's scopes, held where its own seats already are, and put in the
     drain's order (`scheduler`). `prd` and `line` are ignored then — the scopes are the filter.
+    `owner` is the cycle's owner map (GRPH-2410): every call in one cycle shares its one read.
     """
     if scopes is not None:
         got = _lift_stale_review_holds(planner, planner.call("collision_clusters", **kw))
-        return sched.arrange(planner, got, scopes, ours=ours)
+        return sched.arrange(planner, got, scopes, ours=ours, owner=owner)
     got = _lift_stale_review_holds(planner, planner.call("collision_clusters", **_scope(prd), **kw))
     if not line:
         return got
@@ -4839,6 +4848,7 @@ def _delegate_next(
     scopes: "list[sched.Scope] | None" = None,
     ours: set[str] | None = None,
     live_scopes: dict | None = None,
+    owner: "sched.CycleOwners | None" = None,
     spend: dict | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Write the delegation for the seed of the next free cluster, before its seat is minted.
@@ -4866,7 +4876,7 @@ def _delegate_next(
         if not scopes:
             return None, None, None
     try:
-        clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours)
+        clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, owner=owner)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         observe.emit("delegate_skipped", detail=f"collision_clusters: {exc}")
         return None, None, None
@@ -5401,6 +5411,7 @@ def _wanted_workers(
     prd: str | None = None, line: str | None = None,
     scopes: "list[sched.Scope] | None" = None, ours: set[str] | None = None,
     capacity: int | None = None, live_scopes: dict | None = None,
+    owner: "sched.CycleOwners | None" = None,
     spend: dict | None = None,
 ) -> int:
     """How many more workers to start: free clusters, bounded by the slots live children leave.
@@ -5425,7 +5436,7 @@ def _wanted_workers(
         scopes = _spend_gate(scopes, spend)
         if not scopes:
             return 0
-    clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours)
+    clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, owner=owner)
     # FREE clusters, not all of them (GRPH-803). An item's lease and its areas are different
     # holds: `claimable` excludes an item somebody claimed and says nothing about one whose
     # files are reserved by an agent working something else. Counting every cluster spawned a
