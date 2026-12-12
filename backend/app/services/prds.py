@@ -2676,7 +2676,8 @@ def classify_work(db: Session, item: Item, *, force: bool = False) -> "WorkClass
     self-flags. The ambiguous middle is recorded with `needs_review` and deferred to
     sign-off, which is AL-227's memory triage shape — the same problem, one domain over.
     """
-    if not item.prd_id or not item.delivered:  # a resolved item did no work (GRPH-1671)
+    # A resolved item did no work (GRPH-1671); a framing close built nothing to judge.
+    if not item.prd_id or not item.delivered or item.resolution:
         return None
     prd = db.get(Prd, item.prd_id)
     base = baseline_of(db, item.prd_id) if prd is not None else None
@@ -4716,7 +4717,8 @@ def unlinked_work(db: Session, prd: Prd, items: list) -> dict:
 def _is_resolved(it) -> bool:
     """Closed as a duplicate or superseded: `done` on the board, delivered nothing
     (GRPH-1671), and so covers nothing of its section (GRPH-2017)."""
-    return it.status == "done" and bool(it.resolution)
+    # A framing close (GRPH-2433) is `delivered`: its dependencies built the section.
+    return it.status == "done" and not it.delivered
 
 
 def _norm_clause(text: str) -> str:
@@ -4846,7 +4848,7 @@ def coverage(db: Session, prd: Prd) -> dict:
             # close_prd already count it that way. `by_status` keeps the raw board status;
             # `resolved` names the closures so the two numbers reconcile.
             "done": sum(1 for it in its if it.delivered),
-            "resolved": sum(1 for it in its if it.status == "done" and it.resolution),
+            "resolved": sum(1 for it in its if _is_resolved(it)),
             # The items that still stand for the section's work (GRPH-2017): a closure
             # (duplicate/superseded) built nothing and covers nothing, so a section whose
             # only item was resolved is a gap again and decompose offers it again.
@@ -4879,7 +4881,7 @@ def coverage(db: Session, prd: Prd) -> dict:
     # Closed as duplicate/superseded (GRPH-1672): out of `done_items`, and out of the
     # `percent_done` denominator too — a closure is not work left to do, so counting it
     # there would hold the PRD below 100% forever.
-    resolved = sum(1 for it in items if it.status == "done" and it.resolution)
+    resolved = sum(1 for it in items if _is_resolved(it))
     work = total - resolved
     buildable = [p for p in per if p["implementable"]]
     return {
@@ -7701,6 +7703,24 @@ def measure_size(body: str, clauses: list[str], touchpoints: list[str]) -> dict:
     return {"oversized": bool(exceeded), "size": signals, "oversized_reason": reason}
 
 
+def section_clauses(prd: Prd, section: str) -> list[str] | None:
+    """The acceptance clauses of `prd` that map to `section` today (GRPH-2433).
+
+    The same mapping decompose files by: the `## Acceptance` list routed onto headings,
+    plus any `Acceptance:` list the section carries itself. Empty is the framing-close
+    precondition — a section some clause maps to is work, and closes by sign-off. None
+    when the PRD has no such heading: nobody could look, which is not "no clauses".
+    """
+    from app.services.fleet import parse_acceptance
+
+    bodies = section_bodies(prd.body)
+    owners = [t for t in bodies if _section_key(t) not in _ACCEPTANCE_SECTION_KEYS]
+    if section not in bodies:
+        return None
+    combined, *_rest = claim_subheading_clauses(prd.body or "", [section], bodies, owners)
+    return [*combined.get(section, []), *parse_acceptance(bodies.get(section, ""))[0]]
+
+
 def claim_subheading_clauses(
     body: str, titles: list[str], section_texts: dict[str, str],
     universe: list[str] | None = None,
@@ -9096,6 +9116,31 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                   for s in wanted}
     clauseless = {s for s, (cl, body, _d) in filed_text.items()
                   if not cl and not parse_acceptance(body)[0]}
+    # GRPH-2433. A clause-less section linked to a section that does carry clauses (a
+    # `## Decisions` naming the sections that build them, or one they cite) is framing
+    # for that work, not work of its own. Filed, it was born blocked, no acceptance could
+    # be added to an approved PRD, and only a person could close it. Its text goes in
+    # every item's framing context instead, as Problem and Goals do.
+    # A section that already has standing items is a follow-up (GRPH-2036), not framing.
+    carried = sorted(
+        (s for s in clauseless
+         if not by_name[s]["covering_count"]
+         and any((e["section"] == s and e["depends_on"] not in clauseless)
+                or (e["depends_on"] == s and e["section"] not in clauseless)
+                for e in edges)),
+        key=wanted.index)
+    if carried:
+        wanted = [s for s in wanted if s not in carried]
+        links_skipped = [*links_skipped, *(
+            {**e, "reason": f'"{e["depends_on"] if e["depends_on"] in carried else e["section"]}" '
+                            "has no acceptance clause; it is carried as framing in every "
+                            "item, not filed"}
+            for e in edges if e["section"] in carried or e["depends_on"] in carried)]
+        edges = [e for e in edges
+                 if e["section"] not in carried and e["depends_on"] not in carried]
+        blocks = [f"### {s}\n\n{bodies.get(s, '').strip()}" for s in carried
+                  if bodies.get(s, "").strip()]
+        context = "\n\n".join([c for c in (context, *blocks) if c])
     links_skipped = [*links_skipped, *(
         {**e, "reason": f'"{e["depends_on"]}" has no acceptance clause, so it can never be '
                         "signed off; a section waiting on it would never drain"}
@@ -9720,6 +9765,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     return {"prd_id": prd.key, "proposals": proposals, "created": created,
             "unassigned_clauses": unassigned, "unfiled_section_clauses": unfiled_clauses,
             "no_acceptance": no_acceptance, "unowned_creates": unowned_creates,
+            # GRPH-2433: clause-less sections carried as framing rather than filed.
+            "framing_carried": carried,
             "no_touchpoints": no_touchpoints, "ui_items": ui_items,
             "ui_skipped": ui_skipped, "ui_without_design": ui_without_design,
             "split_remainders": split_remainders, "unfiled_pieces": unfiled_pieces,

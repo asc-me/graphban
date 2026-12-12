@@ -2251,7 +2251,7 @@ def set_reach(db: Session, item: Item, value: str) -> Item:
 
 
 #: How an item can be closed without delivering anything (GRPH-1671).
-RESOLUTION_KINDS = ("duplicate", "superseded", "moved")
+RESOLUTION_KINDS = ("duplicate", "superseded", "moved", "framing")
 #: The rule a refused resolution cites (services/rules.py).
 RESOLUTION_RULE = "close.resolution_points_at_the_work"
 
@@ -2261,7 +2261,9 @@ class ResolutionRefused(ValueError):
 
     `reason` is a stable code the boundary carries into the refusal: `already_done`,
     `bad_kind`, `target_missing`, `target_self`, `target_other_project`,
-    `target_not_done`, `reason_required`, `claim_holder`, `typed_wait`."""
+    `target_not_done`, `reason_required`, `claim_holder`, `typed_wait`, and for a framing
+    close (GRPH-2433) `not_framing`, `clause_mapped`, `has_code`, `no_dependencies`,
+    `dependency_not_done`."""
 
     def __init__(self, reason: str, message: str):
         super().__init__(message)
@@ -2319,6 +2321,8 @@ def resolve_item(db: Session, item_id: str, *, kind: str, of: str = "", reason: 
             f"{'build' if actor_agent == item.claimed_by else 'review'} claim; the agent "
             "working an item cannot close it as a duplicate or superseded. Release it, and "
             "let a planner or the project owner close it")
+    if kind == "framing":
+        return _close_framing(db, item, reason=reason, actor=actor, defer=defer)
     if kind == "moved":
         if item.claimed_by or item.review_claimed_by:
             raise ResolutionRefused(
@@ -2379,6 +2383,85 @@ def resolve_item(db: Session, item_id: str, *, kind: str, of: str = "", reason: 
         "at": utcnow().isoformat(),
     }
     return _close_resolved(db, item, resolution, defer)
+
+
+def _close_framing(db: Session, item: Item, *, reason: str, actor: str, defer) -> Item | None:
+    """Close a framing item once the work it frames is done (GRPH-2433).
+
+    Decompose filed a clause-less section (a `## Decisions` naming the sections that build
+    it) as its own item. No acceptance maps to it, so sign-off refuses it, and an approved
+    PRD cannot gain clauses: owner-close, a person's act, was the only exit. This is a
+    planner's narrower one, open only when every condition holds — each refusal names the
+    one that failed:
+
+    - its PRD section exists and no acceptance clause maps to it (`clause_mapped`);
+    - it carries no code: no PR, branch or head commit (`has_code`);
+    - it depends on at least one item, and every one is delivered (`dependency_not_done`).
+
+    The resolution names the covering items and the closer, and is never a sign-off or an
+    owner-close receipt. Unlike a duplicate, the item counts as `delivered`
+    (`Item.delivered`): its section was built by the items it names.
+    """
+    from app.services import prds as prds_svc
+    from app.services.fleet import parse_acceptance
+
+    prd = db.get(Prd, item.prd_id) if item.prd_id else None
+    section = (item.prd_section or "").strip()
+    if prd is None or not section:
+        raise ResolutionRefused(
+            "not_framing", f"{item.key} is not on a PRD section, so it frames nothing; "
+                           "a framing close is for an item decompose filed for a section")
+    clauses = prds_svc.section_clauses(prd, section)
+    if clauses is None:
+        raise ResolutionRefused(
+            "not_framing", f"{prd.key} has no section {section!r} any more, so whether a "
+                           "clause maps to it cannot be read")
+    clauses = [*clauses, *parse_acceptance(item.description or "")[0]]
+    if clauses:
+        raise ResolutionRefused(
+            "clause_mapped", f"an acceptance clause maps to {item.key}'s section "
+                             f"{section!r} ({clauses[0]!r}), so it is work and closes by "
+                             "sign-off, not as framing")
+    code = [f"{name} {value}" for name, value in (
+        ("PR", item.pr), ("branch", item.branch), ("commit", item.head_commit))
+        if (value or "").strip()]
+    if code:
+        raise ResolutionRefused(
+            "has_code", f"{item.key} carries code ({', '.join(code)}); a framing item builds "
+                        "nothing, so review it and sign it off instead")
+    dep_ids = list(dict.fromkeys(db.scalars(select(Link.b).where(
+        Link.type == "dependency", Link.a == item.id)).all()))
+    deps = [d for d in (db.get(Item, i) for i in dep_ids) if d is not None]
+    if not deps:
+        raise ResolutionRefused(
+            "no_dependencies", f"{item.key} depends on no item, so nothing is named as "
+                               "building what it frames; link the items that do first")
+    open_deps = [d for d in deps if not _delivered(d)]
+    if open_deps:
+        raise ResolutionRefused(
+            "dependency_not_done",
+            f"{item.key} frames work not yet delivered: "
+            f"{', '.join(_wait_label(d) + ' is ' + d.status for d in open_deps)}")
+    covering = sorted((d.key for d in deps), key=lambda k: (len(k), k))
+    resolution = {
+        "kind": "framing",
+        "of": "",
+        "covers": covering,
+        "reason": (reason or "").strip()
+        or f"framing for {section!r}; its work was delivered by {', '.join(covering)}",
+        "by": actor,
+        "at": utcnow().isoformat(),
+    }
+    out = _close_resolved(db, item, resolution, defer)
+    if out is not None:
+        out.evidence = append_evidence(out.evidence, [{
+            "kind": "note",
+            "detail": f"framing close by {actor}: no acceptance clause maps to {section!r}; "
+                      f"covered by {', '.join(covering)}",
+        }])
+        db.commit()
+        db.refresh(out)
+    return out
 
 
 def _close_resolved(db: Session, item: Item, resolution: dict, defer) -> Item | None:
@@ -4386,12 +4469,12 @@ def flag_dependency_deadlocks(db: Session, item: Item) -> list[dict]:
 def _delivered(dep: Item) -> bool:
     """`done` with no resolution: a closure (superseded, duplicate) is stored `done`
     but delivered nothing, so it satisfies no blocker (GRPH-2021, as GRPH-2017)."""
-    return dep.status == "done" and not dep.resolution
+    return dep.delivered
 
 
 def _wait_label(dep: Item) -> str:
     """How an unmet dependency is named in a refusal: a closure says what it was."""
-    if dep.status == "done" and dep.resolution:
+    if dep.status == "done" and not dep.delivered:
         kind = (dep.resolution or {}).get("kind") or "resolved"
         return (f"{dep.key} (closed {kind} without delivering: re-point the blocker "
                 "at the replacement work)")

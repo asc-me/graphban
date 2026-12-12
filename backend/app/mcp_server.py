@@ -2489,7 +2489,8 @@ _FLEET_ONLY_ARGS = {
             "type": "object",
             "description": "Planner: close as done with no attestation. {kind: duplicate|"
                            "superseded, of: item (or PRD), reason}. A duplicate's item must "
-                           "be done.",
+                           "be done. kind=framing (no `of`): a clause-less section item with "
+                           "no code whose dependencies are all done.",
         },
     },
     # GRPH-1061. A tests scan's counts. Fleet-only for the reason every entry here is: the
@@ -2781,7 +2782,8 @@ def _validate_args(name: str, args: dict[str, Any]) -> None:
 
 
 def _resolve_item_call(db, args, key, allowed, defer) -> dict:
-    """`update_item(resolution=...)`: close as a duplicate or superseded (GRPH-1671).
+    """`update_item(resolution=...)`: close as a duplicate or superseded (GRPH-1671), or as
+    framing once the work it frames is done (GRPH-2433).
 
     Planner-only, checked here because the service is principal-free (as `owner_close` is on
     the REST side). Nothing else may ride on the call: a resolution is the whole write, so a
@@ -2797,8 +2799,8 @@ def _resolve_item_call(db, args, key, allowed, defer) -> dict:
             f"not with {', '.join(others) or 'status=' + str(args.get('status'))}")
     if not _caller_is_planner(db, key, args.get("agent_id")):
         raise errors.Refused(
-            403, "closing an item as a duplicate or superseded skips the completion gate, so "
-                 "only a planner (or the project owner, in the web app) may do it",
+            403, "closing an item as a duplicate, superseded or framing skips the completion "
+                 "gate, so only a planner (or the project owner, in the web app) may do it",
             rule_id=items_svc.RESOLUTION_RULE, target=("item", str(args["id"])))
     agent = args.get("agent_id")
     try:

@@ -136,7 +136,9 @@ def test_p106_shape_bridge_owns_the_harness_create_and_nothing_waits_on_scope(
         db.close()
     dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
     by = {p["section"]: p for p in dry["proposals"]}
-    assert _SCOPE in dry["no_acceptance"]
+    # GRPH-2433: carried as framing, not filed blocked.
+    assert _SCOPE not in by and dry["framing_carried"] == [_SCOPE]
+    assert "D2 — A host-side bridge" in by["Bridge"]["description"]
     # Bridge names the heading outright; the edge is reported skipped, not written.
     skipped = [e for e in dry["links_skipped"] if e.get("depends_on") == _SCOPE]
     assert ("Bridge", _SCOPE) in {(e["section"], e["depends_on"]) for e in skipped}
@@ -145,9 +147,6 @@ def test_p106_shape_bridge_owns_the_harness_create_and_nothing_waits_on_scope(
         assert _SCOPE not in [d["section"] for d in proposal["depends_on"]], section
     bridge = {e["path"]: e for e in by["Bridge"]["touchpoint_evidence"]}
     assert bridge[_HARNESS]["create"] is True
-    scope = {e["path"]: e for e in by[_SCOPE]["touchpoint_evidence"]}
-    assert scope[_HARNESS]["create"] is False
-    assert scope[_HARNESS]["created_by"] == "Bridge"
     assert "Bridge" in [d["section"] for d in by["Settings UI"]["depends_on"]]
 
 
@@ -282,12 +281,12 @@ def test_a_clauseless_section_stating_the_path_still_never_owns_the_create(
         db.close()
     dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
     by = {p["section"]: p for p in dry["proposals"]}
-    assert _SCOPE in dry["no_acceptance"]
+    # GRPH-2433: a clause-less decisions list the other sections build is carried as
+    # framing, never filed, so it cannot own the create either.
+    assert _SCOPE not in by and dry["framing_carried"] == [_SCOPE]
     owners = [s for s, p in by.items()
               for e in p["touchpoint_evidence"] if e["path"] == _HARNESS and e.get("create")]
     assert owners == ["Bridge"]
-    scope = {e["path"]: e for e in by[_SCOPE]["touchpoint_evidence"]}
-    assert scope[_HARNESS]["create"] is False
     for section, proposal in by.items():
         assert _SCOPE not in [d["section"] for d in proposal["depends_on"]], section
     assert "Bridge" in [d["section"] for d in by["Settings UI"]["depends_on"]]
