@@ -35,11 +35,13 @@ def _t0() -> datetime:
 
 MEASURED_MAX = 8
 FINISHED_BY_MODEL_MAX = 3
-FLEET_STATUS_MAX = 22
+#: 23 since GRPH-2427: `deadlocks` reads the review items' dependency pairs in one statement.
+FLEET_STATUS_MAX = 23
 FLEET_STATUS_REAL_MAX = 28
 #: 67 since GRPH-2152: `review_queue` reads the agents its rows name and the present ones in
-#: two bounded statements, where it used to build the whole Agent table in one.
-FLEET_ROUTE_MAX = 67
+#: two bounded statements, where it used to build the whole Agent table in one. 68 since
+#: GRPH-2427 (`deadlocks`, one statement).
+FLEET_ROUTE_MAX = 68
 ITEM_SELECTS_MAX = 8
 LINK_SELECTS_MAX = 2
 SNAPSHOT = Path(__file__).parent / "snapshots" / "grph1243.json"
@@ -415,6 +417,8 @@ def _snapshot(client, auth, db, seeded):
     # GRPH-2394 added the project's drain records after the snapshot; the fixture has none.
     # Their shape is covered in test_drains.py.
     assert status.pop("drains") == []
+    # GRPH-2427: dependency deadlocks, added after the snapshot; the fixture has none.
+    assert status.pop("deadlocks") == []
     return _normalise({
         "measured": dsvc.measured(db, proj, window_days=10_000),
         "finished_by_model": {f"{v}/{m}": c for (v, m), c in sorted(
@@ -494,6 +498,8 @@ def test_real_path_outputs_match_the_pre_batching_snapshot(client, auth, db, see
         assert got[part].pop("routing_guidance").startswith("# gbfleet routing guidance")
         # GRPH-2394: the drain records, added after this snapshot; the fixture has none.
         assert got[part].pop("drains") == []
+        # GRPH-2427: dependency deadlocks, added after this snapshot; the fixture has none.
+        assert got[part].pop("deadlocks") == []
     # GRPH-2280 added `availability` to each tier map cell after this snapshot; it is read from
     # the harness inventory, not the batched paths, and is covered in test_harness_models.py.
     for cell in got["route"]["matrix"]["cells"]:

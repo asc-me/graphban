@@ -203,6 +203,9 @@ def _payloads(client, auth, db, proj):
     # dropped: the key is always present, and this fixture has no drain (test_drains.py
     # covers its shape).
     assert fleet.pop("drains") == []
+    # GRPH-2427 added dependency deadlocks after this snapshot, always present; the fixture
+    # links nothing (test_link_dependency_deadlock.py covers its shape).
+    assert fleet.pop("deadlocks") == []
     fleet = {k: v for k, v in fleet.items() if k not in drop}
     return _norm({
         "fleet": fleet,

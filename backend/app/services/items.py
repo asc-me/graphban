@@ -2925,6 +2925,9 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         if prd is None or not item.prd_section:
             raise ValueError("ack_section_drift needs an item linked to a PRD section")
         item.prd_section_ack = prd_svc.section_fingerprint(prd.body or "", item.prd_section)
+    if item.status != prev_status:
+        # GRPH-2427: the link checks again whenever either end moves.
+        flag_dependency_deadlocks(db, item)
     db.commit()
     db.refresh(item)
 
@@ -4164,6 +4167,180 @@ def record_blocker_dependencies(db: Session, item: Item) -> list[str]:
             existing.reason = BLOCKER_DEP_REASON
         linked.append(other.id)
     return linked
+
+
+# ---- dependencies that can never clear (GRPH-2427) ---------------------------------------
+# GBC-405 sat in `review` linked as blocked by GBC-485, a fix found during its own review that
+# edits a file existing only on GBC-405's branch. Neither could move, nothing flagged it, and
+# it held for seven hours. A cycle of explicit links is refused by `links.create_link`; these
+# are the IMPLICIT reverse edges — the blocker cannot start until the blocked item lands — so
+# a dependency across one is a cycle in all but the stored rows.
+
+#: A blocker in one of these states with no holder is work nobody is able to take.
+_UNTAKEABLE = ("backlog", "blocked")
+_GLOB_CHARS = set("*?[")
+
+
+def _branch_only_paths(db: Session, dependent: Item, blocker: Item) -> tuple[list[str], bool]:
+    """The literal paths the blocker touches that only the dependent's unlanded work creates:
+    named in both items' touchpoints and absent from the project's code map, which describes
+    the base. Returns `(paths, verifiable)`; with no code map at all nothing can say which
+    files exist on the base, so `verifiable` is False rather than the list reading empty."""
+    from app.models import CodeNode
+
+    if dependent.status == "done":
+        return [], True
+    shared = sorted({p for p in (blocker.touchpoints or []) if isinstance(p, str)
+                     and not (_GLOB_CHARS & set(p))} & set(dependent.touchpoints or []))
+    projects = {dependent.project_id, blocker.project_id}
+    if not db.scalar(select(CodeNode.id).where(CodeNode.project_id.in_(projects)).limit(1)):
+        return [], False
+    if not shared:
+        return [], True
+    known = set(db.scalars(select(CodeNode.path).where(
+        CodeNode.project_id.in_(projects), CodeNode.path.in_(shared))))
+    return [p for p in shared if p not in known], True
+
+
+def _cannot_start_reasons(db: Session, dependent: Item, blocker: Item) -> tuple[list[str], list[str]]:
+    """Why `blocker` cannot start before `dependent` lands, and what could not be checked."""
+    reasons: list[str] = []
+    unverified: list[str] = []
+    origin = db.scalar(select(Link.b).where(Link.a == blocker.id, Link.type == "found_during"))
+    if origin == dependent.id:
+        reasons.append(f"{blocker.key} was filed found_during {dependent.key}, so its work "
+                       f"builds on {dependent.key}'s unlanded branch")
+    paths, verifiable = _branch_only_paths(db, dependent, blocker)
+    if paths:
+        reasons.append(f"{blocker.key} touches {', '.join(paths)}, which exist only on "
+                       f"{dependent.key}'s branch (not in the code map of the base)")
+    elif not verifiable:
+        unverified.append("branch_only_touchpoints: the project has no code map, so which "
+                          "files exist on the base could not be checked")
+    return reasons, unverified
+
+
+def unclearable_dependency(db: Session, dependent: Item, blocker: Item) -> tuple[list[str], list[str]]:
+    """Why a new dependency `dependent` → `blocker` could never clear, and what was not
+    checked (GRPH-2427). Empty reasons means the link is sound as far as was looked."""
+    reasons, unverified = _cannot_start_reasons(db, dependent, blocker)
+    if dependent.status in ("review", "done") and not _delivered(blocker):
+        reasons.insert(0, f"{dependent.key} is already `{dependent.status}`: its work is "
+                          f"built, and {blocker.key} would hold it there until it is done")
+    return reasons, unverified
+
+
+def refuse_unclearable_dependency(db: Session, dependent: Item, blocker: Item) -> list[str]:
+    """Refuse `link_items(type="dependency")` for a link that can never clear. Returns the
+    checks that could not run, so the caller can say so instead of reading as clean."""
+    from app.services.links import DEPENDENCY_CYCLE_RULE
+
+    reasons, unverified = unclearable_dependency(db, dependent, blocker)
+    if reasons:
+        raise Refused(
+            409,
+            f"a dependency {dependent.key} → {blocker.key} can never clear: "
+            + "; ".join(reasons) + ". Nothing was written.",
+            rule_id=DEPENDENCY_CYCLE_RULE,
+            hint=(f"leave {blocker.key} unlinked (or link it the other way, {blocker.key} → "
+                  f"{dependent.key}) and build it after {dependent.key} lands"),
+        )
+    return unverified
+
+
+def _loaded_deadlock_pairs(db: Session, loaded: list[Item],
+                           prd_id: str) -> list[tuple[Item, Item]]:
+    """The review-item/open-blocker pairs with an end on `prd_id`, drawn from an item list
+    the caller already holds plus one read of the links between them — no second read of
+    `items` on the call that renders a PRD page (test_prd_denominator). An end the list does
+    not carry is an item of another project; only then is it read, by id."""
+    by_id = {i.id: i for i in loaded}
+    ends = []
+    if dependents := [i.id for i in loaded if i.prd_id == prd_id and i.status == "review"]:
+        ends.append(Link.a.in_(dependents))
+    if blockers := [i.id for i in loaded if i.prd_id == prd_id and i.status != "done"]:
+        ends.append(Link.b.in_(blockers))
+    if not ends:
+        return []
+    rows = {(a, b) for a, b in db.execute(
+        select(Link.a, Link.b).where(Link.type == "dependency", or_(*ends))).all()}
+    if missing := {x for pair in rows for x in pair} - set(by_id):
+        by_id.update((i.id, i) for i in db.scalars(select(Item).where(Item.id.in_(missing))))
+    pairs = []
+    for a, b in sorted(rows):
+        dep, blk = by_id.get(a), by_id.get(b)
+        if dep is not None and blk is not None and dep.status == "review" \
+                and blk.status != "done":
+            pairs.append((dep, blk))
+    return pairs
+
+
+def dependency_deadlocks(db: Session, *, project_id: str | None = None,
+                         prd_id: str | None = None, item_id: str | None = None,
+                         loaded: list[Item] | None = None) -> list[dict]:
+    """Items in `review` held by a dependency that cannot clear (GRPH-2427), naming both.
+
+    A pair is a deadlock when the blocker is not done and either sits `backlog`/`blocked`
+    with nobody holding it, or cannot start before the reviewed item lands (found during it,
+    or touching files only its branch creates). Scoped to a project, a PRD (either end on
+    it) or one item (either end). Always a list: empty means it looked and found none.
+
+    `loaded`, with `prd_id`, is the PRD's project's items as the caller already read them:
+    the pairs are then drawn from that list, so coverage pays one link read and no second
+    read of `items`."""
+    from sqlalchemy.orm import aliased
+
+    if loaded is not None and prd_id:
+        pairs = _loaded_deadlock_pairs(db, loaded, prd_id)
+    else:
+        dep, blk = aliased(Item), aliased(Item)
+        stmt = (select(dep, blk)
+                .join(Link, (Link.a == dep.id) & (Link.type == "dependency"))
+                .join(blk, blk.id == Link.b)
+                .where(dep.status == "review")
+                .where(blk.status != "done"))
+        if project_id:
+            stmt = stmt.where(or_(dep.project_id == project_id, blk.project_id == project_id))
+        if prd_id:
+            stmt = stmt.where(or_(dep.prd_id == prd_id, blk.prd_id == prd_id))
+        if item_id:
+            stmt = stmt.where(or_(dep.id == item_id, blk.id == item_id))
+        pairs = [tuple(row) for row in db.execute(stmt.order_by(dep.id, blk.id)).all()]
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for a, b in pairs:
+        if (a.id, b.id) in seen:
+            continue
+        seen.add((a.id, b.id))
+        reasons: list[str] = []
+        if b.status in _UNTAKEABLE and not b.claimed_by:
+            reasons.append(f"{b.key} is `{b.status}` and nobody holds it")
+        reasons += _cannot_start_reasons(db, a, b)[0]
+        if reasons:
+            out.append({
+                "dependent": a.key, "dependent_status": a.status,
+                "blocker": b.key, "blocker_status": b.status, "reasons": reasons,
+                "detail": (f"deadlock: {a.key} (review) waits on {b.key} ({b.status}) — "
+                           + "; ".join(reasons)),
+            })
+    return out
+
+
+def flag_dependency_deadlocks(db: Session, item: Item) -> list[dict]:
+    """Re-run the deadlock check for every dependency touching `item` after its status
+    changed (GRPH-2427): a link that was sound when written is caught when it stops being
+    sound. Each deadlock is noted once on the item in review, so it is on the record the
+    reviewer and planner already read. Does not commit."""
+    found = dependency_deadlocks(db, item_id=item.id)
+    for d in found:
+        target = item if item.key == d["dependent"] else db.get(
+            Item, keys.resolve_item(db, d["dependent"]) or d["dependent"])
+        if target is None:
+            continue
+        if not any((e or {}).get("detail") == d["detail"] for e in (target.evidence or [])):
+            target.evidence = append_evidence(target.evidence, [
+                {"kind": "note", "detail": d["detail"]}])
+    return found
 
 
 def _delivered(dep: Item) -> bool:

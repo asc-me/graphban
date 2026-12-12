@@ -1345,6 +1345,9 @@ def fleet_status(db: Session, project_id: str | None = None, *,
         # styles/queue.css" is the sentence an operator watching an idle wave needed and
         # could not read anywhere. Always present: empty means nothing is in review.
         "review_holds": review_holds(db, project_id),
+        # GRPH-2427: items in review held by a dependency that cannot clear, both named.
+        # Always present: empty means it looked and found none.
+        "deadlocks": items_svc.dependency_deadlocks(db, project_id=project_id),
         # GRPH-1003: this deployment's tier map — which model each harness runs for a tier.
         # It rides here because the supervisor reads it at wave start on the call it already
         # makes, and because a wave's routing must be READ rather than inferred from the wheel
