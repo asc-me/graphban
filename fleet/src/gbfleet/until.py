@@ -253,6 +253,11 @@ class Report:
     #: scope over a rolling 24 hours, the cap that binds, `reached`, `over_by`), plus `stopped`,
     #: the sentence for whatever stopped minting ("" when nothing did). None on a one-scope run.
     drain_spend: dict | None = None
+    #: GRPH-2428. `{count, stalled, reason, stopped}`: passes in a row that spawned children
+    #: and moved nothing, whether that reached the limit (with the reason), and the items
+    #: the drain no longer spawns for. None when the run ended before a pass could be
+    #: counted (a config refusal, a server error).
+    no_progress: dict | None = None
 
     def as_json(self) -> dict:
         payload = {
@@ -383,6 +388,9 @@ class Report:
         held = self.wave.in_base if self.wave else {}
         payload["held_in_base"] = len(held)
         payload["in_base"] = dict(held)
+        # GRPH-2428. Only when a pass was counted: absent means this run counted none.
+        if self.no_progress is not None:
+            payload["no_progress"] = dict(self.no_progress)
         if self.detail:
             payload["detail"] = self.detail
         return payload
@@ -639,7 +647,14 @@ def run(
                     f"{fruitless} pass(es) in a row spawned children that claimed nothing; "
                     f"waiting {delay:.0f}s before this one"))
                 sleep(delay)
-            progress: dict = {"claimed": False}
+            # GRPH-2428. The backstop for any cause: passes that spawn children and move
+            # nothing are counted, and at the limit their items are stopped and a person is
+            # told once. A stop a person has lifted is read here, before anything is seated.
+            stall_path = no_progress_path(repo, state, scope=drain or line or prd or "")
+            stall = _recheck_no_progress_stop(planner, no_progress_record(stall_path),
+                                              stall_path)
+            progress: dict = {"claimed": False, "items": {},
+                              "stopped": outcome_mod.stopped_items(stall)}
             try:
               result = _loop(
                 wave, children, occupied, persist,
@@ -684,6 +699,10 @@ def run(
                 # a successor through the children file).
                 waited = _drain_live(wave, children, persist, planner, supervisor,
                                      limits, poll, sleep, debug, chosen_base.ref)
+                if exc.reason == "cap":
+                    # GRPH-2428. A pass that spent every child slot is a pass like any other.
+                    _count_pass(planner, wave, stall_path, stall, progress,
+                                prd=None if line else prd, on_notice=on_notice)
                 if waited:
                     raise CapError(exc.reason,
                                    f"{exc} [waited for {waited} live child(ren) to finish "
@@ -692,6 +711,12 @@ def run(
             result.wave = wave
             record_pass(passes_path, spawned=len(wave.spawned),
                         claimed=bool(progress.get("claimed")))
+            stall = _count_pass(planner, wave, stall_path, stall, progress,
+                                prd=None if line else prd, on_notice=on_notice)
+            result.no_progress = {
+                "count": int(stall.get("count") or 0), "stalled": bool(stall.get("stall")),
+                "reason": str((stall.get("stall") or {}).get("reason") or ""),
+                "stopped": sorted(stall.get("stopped") or {})}
             if wave.observations_refused:
                 result.ok = False
             minted = result.minted
@@ -1754,6 +1779,11 @@ def _loop(
     # a fruitless pass. Written here, read by `run` once the loop returns.
     progress = progress if progress is not None else {}
     progress.setdefault("claimed", False)
+    # GRPH-2428. `stopped`: items the no-progress backstop stopped, each with its wait line;
+    # they get no seed and no reviewer. `items`: what this pass spawned a child for, with the
+    # status the loop saw then ("" when it did not read one). `run` counts the pass from it.
+    stopped: dict[str, str] = progress.setdefault("stopped", {})
+    spawned_for: dict[str, str] = progress.setdefault("items", {})
     # GRPH-1919: items an exited child left `in_progress`, until they are settled.
     exited: dict[str, dict] = {}
     # GRPH-842. One gate for the whole run, not one per spawn: a child spawned seconds ago
@@ -2199,7 +2229,8 @@ def _loop(
                 watchdog_mod.current.retry("review_rows(reap)", exc)
                 rows_for_reap = []
             unheld_at_reap = [r for r in rows_for_reap
-                              if not review_held(r) and not review_needs_person(r)]
+                              if not review_held(r) and not review_needs_person(r)
+                              and str(r.get("id")) not in stopped]
             for child in finished:
                 if child.agent_id is None and wave.adapters.is_dead(child.adapter):
                     # GRPH-2118. Its adapter is dead, not the review: the streak that killed
@@ -2279,6 +2310,10 @@ def _loop(
             # exit holding nothing. It waits on a person and starts no review child.
             needs_person = [r for r in rows if review_needs_person(r)]
             rows = [r for r in rows if not review_needs_person(r)]
+            # GRPH-2428. A row the no-progress backstop stopped waits on a person too. Its
+            # blocker says so on the server; this holds when that write did not land.
+            stopped_rows = [r for r in rows if str(r["id"]) in stopped]
+            rows = [r for r in rows if str(r["id"]) not in stopped]
             # GRPH-2426. A row `claim_review` withholds from every reviewer for a stated
             # reason (an unfinished dependency) gets no reviewer until that reason changes.
             # It waits, named with the reason, and is not unsigned work a reviewer can move.
@@ -2296,16 +2331,22 @@ def _loop(
                 if running:
                     ci_pending[str(r["id"])] = running
                     ci_stuck.remove(r)
-            reviews = [str(r["id"]) for r in rows + ci_stuck] + sorted(withheld)
+            reviews = ([str(r["id"]) for r in rows + ci_stuck] + sorted(withheld)
+                       + [str(r["id"]) for r in stopped_rows])
             outside = [str(r["id"]) for r in rows_outside]
             waits = _wait_ids(planner)
             for wait_line in (gone_waits + [needs_person_line(r) for r in needs_person]
                               + [withheld_line(rid, why)
-                                 for rid, why in sorted(withheld.items())]):
+                                 for rid, why in sorted(withheld.items())]
+                              + [stopped[str(r["id"])] for r in stopped_rows]):
                 if wait_line not in waits:
                     waits.append(wait_line)
                 if wait_line not in wave.review_waits:
                     wave.review_waits.append(wait_line)
+            for wait_line in stopped.values():
+                # A stopped build item is a wait as well: the exit is not a bare `idle`.
+                if wait_line not in waits:
+                    waits.append(wait_line)
             builder_ci_pending = False
             try:
                 misblocked = _builder_ci_misblocked_rows(
@@ -2447,7 +2488,8 @@ def _loop(
             seed, code, want = _delegate_next(planner, agent_id, wave_name, delegated,
                                               request, prd, repo, base, line=line, held=held,
                                               merger=merger, bound_out=flags,
-                                              live=live, owners=owners, skip=cooled,
+                                              live=live, owners=owners,
+                                              skip=cooled | set(stopped),
                                               in_base=wave.in_base,
                                               acknowledge_reach=acknowledge_reach,
                                               leases=host_leases,
@@ -2475,7 +2517,7 @@ def _loop(
                 if s_notice and not s_fallback_said:
                     s_fallback_said = True
                     observe.emit("s_tier_fallback", item=seed, detail=s_notice)
-            if (seed is None and (cooled or flags.get("refused"))
+            if (seed is None and (cooled or flags.get("refused") or stopped)
                     and not flags.get("pinned_until")
                     and any(not review_held(r) for r in rows)
                     and not _review_busy(live, review_spawned)):
@@ -2606,6 +2648,7 @@ def _loop(
                     seat = replace(seat, declare=matrix_mod.declaration(
                         chosen[0], chosen[1], want or None, matrix, effort=_effort_of(chosen)))
                 _cap_children(wave, limits, item=seed)
+                spawned_for.setdefault(seed, "")
                 if failover(seat, seed, want, factory, chosen) in ("failed", "unstaffed"):
                     continue
                 fail_rounds = 0
@@ -2676,6 +2719,7 @@ def _loop(
                     seat = replace(seat, declare=matrix_mod.declaration(
                         chosen[0], chosen[1], want or None, matrix, effort=_effort_of(chosen)))
                 _cap_children(wave, limits, item=seed)
+                spawned_for.setdefault(seed, "")
                 if failover(seat, seed, want, factory, chosen) in ("failed", "unstaffed"):
                     continue
                 fail_rounds = 0
@@ -2806,6 +2850,8 @@ def _loop(
             waiting_ids = tuple(str(r.get("id")) for r in pr_waiting if r.get("id"))
             if waiting_ids:
                 seat = replace(seat, review_skip=waiting_ids)
+            for row in unheld_review:
+                spawned_for.setdefault(str(row["id"]), "review")
             failover(seat, "", "", review_factory, review_chosen)
             if len(children) > kids:
                 review_spawned.append(children[-1])
@@ -2903,13 +2949,16 @@ def _loop(
                                  review=reviews, waits=waits, outside=outside)
                 report.detail = "; ".join(ci_stuck_detail(r) for r in ci_stuck)
                 return report
-            if needs_person and not rows:
+            if (needs_person or stopped_rows) and not rows:
                 # GRPH-1830. Not `review-unsigned`: no reviewer can sign these, and a restart
                 # that spawns reviewers for them is how GRPH-1825 was handed out 52 times.
+                # GRPH-2428. A row stopped for no progress is the same wait on a person.
                 wave.reason = "review-needs-person"
                 report = _leave("review-needs-person", 0, review=reviews, waits=waits,
                                 outside=outside)
-                report.detail = "; ".join(needs_person_line(r) for r in needs_person)
+                report.detail = "; ".join(
+                    [needs_person_line(r) for r in needs_person]
+                    + [stopped[str(r["id"])] for r in stopped_rows])
                 return report
             # GRPH-1356: a row still in review is unsigned work, held or not. A hold with no
             # live child of ours is a reviewer that may have exited between polls; after the
@@ -7132,6 +7181,10 @@ def is_builder_ci_blocker(blocker: str) -> bool:
     text = str(blocker or "").strip()
     if not text or deps.is_hold(text):
         return False
+    if outcome_mod.is_no_progress_blocker(text):
+        # GRPH-2428. The stop quotes what the children were told, and that may name CI. It
+        # waits on a person; it is not a builder mistaking a missing local CI for a wait.
+        return False
     return bool(_BUILDER_CI_BLOCKER.search(text))
 
 
@@ -7390,6 +7443,281 @@ def record_pass(path: Path, *, spawned: int, claimed: bool) -> int:
     except OSError:
         pass
     return count
+
+
+# ---- GRPH-2428: a drain that makes no progress stops and tells a person ----
+#
+# `drain_outcome.note_pass` is the counter; this is where a pass is measured and a stall is
+# acted on. The record persists between `until` processes, one per repository and scope,
+# because a service starts a new process for every pass.
+
+def no_progress_path(repo: Path | str, state: Path | str | None = None, *,
+                     scope: str = "") -> Path:
+    """Where the no-progress record for this repository and scope persists."""
+    tag = re.sub(r"[^A-Za-z0-9_.-]", "_", str(scope or "")) or "all"
+    if state:
+        return Path(state) / f"no-progress.{tag}.json"
+    return state_root() / f"{repo_key(repo_root(repo))}.no-progress.{tag}.json"
+
+
+def no_progress_record(path: Path) -> dict:
+    """The persisted record; `{}` for a missing or unreadable one."""
+    try:
+        got = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _save_no_progress(path: Path, record: dict) -> None:
+    """Persist the record and mirror its stall for `gbfleet service status`. Best effort: a
+    record that cannot be written costs the backstop, never the run."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(record))
+    except OSError as exc:
+        observe.emit("no_progress_unrecorded", detail=str(exc))
+    drain = service_drain()
+    if drain is None:
+        return
+    from . import service as service_mod
+
+    if record.get("stall"):
+        service_mod.record_no_progress(drain["service"], dict(record["stall"]))
+    else:
+        service_mod.clear_no_progress(drain["service"])
+
+
+def _details(planner: Graphban, item: str) -> dict | None:
+    """One item's row, or None when it could not be read. Unread is not "unchanged"."""
+    try:
+        got = planner.call("get_item_details", id=item)
+    except (ToolFailed, NotPermitted, ServerUnreachable):
+        return None
+    return got if isinstance(got, dict) and got.get("status") else None
+
+
+def _write_no_progress_blocker(planner: Graphban, item: str, entry: dict) -> None:
+    """Write the stop onto the item, and mark `entry` when it landed.
+
+    Only over an empty blocker or this backstop's own: a blocker somebody else wrote is
+    theirs, and it already keeps the item out of reach.
+    """
+    current = str(entry.get("blocker") or "")
+    if current and not outcome_mod.is_no_progress_blocker(current):
+        observe.emit("no_progress_stop_unrecorded", item=item,
+                     detail=f"{item} carries its own blocker; left as written")
+        return
+    text = outcome_mod.no_progress_blocker(entry)
+    try:
+        got = planner.call("update_item", id=item, blocker=text)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        # The stop still holds in this drain (the record names the item); the next pass
+        # tries the write again.
+        observe.emit("no_progress_stop_unrecorded", item=item, detail=str(exc))
+        return
+    entry["marked"] = True
+    entry["blocker"] = text
+    if isinstance(got, dict) and got.get("status"):
+        # A blocker on a `next` item makes it `blocked`: the stop's own doing, not progress.
+        entry["status"] = str(got["status"])
+
+
+def _stop_no_progress_items(planner: Graphban, stall: dict,
+                            already: dict | None = None) -> dict[str, dict]:
+    """Stop spawning for each item of a stall, and say why on each.
+
+    Returns `{item: {marked, status, blocker, reason}}`: `marked` is whether the blocker
+    landed on the server, where every claim path refuses it. An item that finished meanwhile
+    is left out; one whose row could not be read is stopped here and written on a later
+    pass. `already`: items stopped by an earlier stall, which keep the reason they have.
+    """
+    stopped: dict[str, dict] = {}
+    for item in stall.get("items") or []:
+        if item in (already or {}):
+            continue
+        row = _details(planner, item)
+        if row is not None and str(row.get("status")) == "done":
+            continue
+        entry = {"marked": False, "status": str((row or {}).get("status") or ""),
+                 "blocker": str((row or {}).get("blocker") or ""),
+                 "reason": str(stall.get("reason") or "")}
+        if row is not None:
+            _write_no_progress_blocker(planner, item, entry)
+        stopped[item] = entry
+    return stopped
+
+
+def _recheck_no_progress_stop(planner: Graphban, record: dict, path: Path) -> dict:
+    """Read each stopped item once at the start of a pass; lift what a person let go.
+
+    An item is stopped until a person clears the blocker this backstop wrote, or the item
+    is done. Where that blocker never landed (the write was refused, or the server did not
+    answer) the stop is held here until the item's status or blocker changes, and the write
+    is tried again. A row that cannot be read stays stopped. A person lifting any stop has
+    answered the stall: it is over and the count starts again from zero.
+    """
+    if not record.get("stopped"):
+        return record
+    kept: dict[str, dict] = {}
+    lifted: list[str] = []
+    for item, entry in record["stopped"].items():
+        entry = dict(entry) if isinstance(entry, dict) else {}
+        row = _details(planner, item)
+        if row is None:
+            kept[item] = entry
+            continue
+        status, blocker = str(row.get("status")), str(row.get("blocker") or "")
+        if status == "done":
+            lifted.append(item)
+        elif entry.get("marked"):
+            if outcome_mod.is_no_progress_blocker(blocker):
+                kept[item] = entry
+            else:
+                lifted.append(item)
+        elif (status != str(entry.get("status") or status)
+              or blocker != str(entry.get("blocker") or "")):
+            lifted.append(item)
+        else:
+            _write_no_progress_blocker(planner, item, entry)
+            kept[item] = entry
+    new = {**record, "stopped": kept}
+    if lifted:
+        new = {"count": 0, "stopped": kept}
+        observe.emit("no_progress_cleared", items=lifted, detail=(
+            f"{', '.join(lifted)}: no longer stopped (its blocker was cleared, or it "
+            "finished); the drain spawns for it again and the count starts from zero"))
+    if not kept:
+        new.pop("stopped", None)
+    if new != record:
+        _save_no_progress(path, new)
+    return new
+
+
+def _pass_refusals(wave: Wave, rows: dict[str, dict]) -> list[str]:
+    """What the server told this pass's children, as far as the supervisor can read it.
+
+    A child's own conversation is not read. These are the refusals the ledger and the wave
+    recorded: why `claim_review` withholds a row, the newest refusal at `done`, a seat or
+    delegation the server refused, a spawn that failed, and the review waits.
+    """
+    said: list[str] = []
+
+    def add(text: str) -> None:
+        text = " ".join(str(text or "").split())
+        if text and text not in said:
+            said.append(text)
+
+    for item, row in sorted(rows.items()):
+        for why in (review_refusal(row), review_needs_person(row), _latest_refusal(row)):
+            if why:
+                add(f"{item}: {why}")
+    for refused in wave.delegate_refused:
+        add(f"{refused.get('item')}: {refused.get('reason')}")
+    for line in list(wave.review_waits) + list(wave.spawn_failed):
+        if not outcome_mod.is_stop_line(line):     # this backstop's own wait line
+            add(line)
+    return said
+
+
+def _count_pass(planner: Graphban, wave: Wave, path: Path, record: dict, progress: dict, *,
+                prd: str | None = None,
+                on_notice: Callable[[dict], None] | None = None) -> dict:
+    """Count the pass that just ended into the no-progress record. Returns the new record.
+
+    Progress is a branch with a changed file, a completed merge, a build claim, or a changed
+    status on an item the pass spawned a child for (a sign-off is one). A pass with none of
+    those adds one; any of them resets the count. On the pass that reaches the limit each of
+    its items gets the reason as a blocker, and one notice goes to the person.
+
+    A build claim counts as a status change (`next` to `in_progress`) even when the child
+    then releases the item: stopping a drain that is working costs more than one more pass.
+    """
+    seen: dict = progress.get("items") or {}
+    items = sorted(i for i in seen if i)
+    commits = sum(1 for files in wave.touched.values() if files)
+    merges = sum(1 for got in wave.merged.values() if getattr(got, "ok", False))
+    claims = sum(1 for c in wave.spawned if getattr(c, "ever_held", None))
+    # The rows are read only when nothing else settles it: a pass that committed, merged
+    # or claimed is progress whatever they say, and one that spawned nothing is not counted.
+    rows = {}
+    if wave.spawned and not (commits or merges or claims):
+        rows = {item: row for item in items if (row := _details(planner, item)) is not None}
+    known = record.get("statuses") or {}
+    spent = spend_mod.totals(wave.spend, len(wave.spawned))
+    facts = outcome_mod.PassFacts(
+        spawned=len(wave.spawned),
+        commits=commits, merges=merges, build_claims=claims,
+        before={i: str(seen.get(i) or known.get(i) or "") for i in items},
+        after={i: str(row.get("status")) for i, row in rows.items()},
+        items=tuple(items),
+        refusals=tuple(_pass_refusals(wave, rows)),
+        tokens=int(spent.get("tokens") or 0),
+        unreported=int(spent.get("unreported") or 0))
+    new, event = outcome_mod.note_pass(record, facts)
+    if event == "stalled":
+        stall = new["stall"]
+        stall["stalled_at"] = datetime.now(timezone.utc).isoformat()
+        newly = _stop_no_progress_items(planner, stall, new.get("stopped"))
+        new["stopped"] = {**(new.get("stopped") or {}), **newly}
+        observe.emit("no_progress_stalled", detail=stall["reason"], items=sorted(newly))
+        notify_no_progress(planner, stall, prd, items=sorted(newly), on_notice=on_notice)
+    elif event == "counted":
+        observe.emit("no_progress", detail=(
+            f"{new['count']} pass(es) in a row made no progress (no commit, sign-off, merge "
+            f"or status change); the drain stops spawning for "
+            f"{', '.join(new.get('items') or [])} at {outcome_mod.NO_PROGRESS_AFTER}"))
+    elif event == "progress" and (record.get("count") or record.get("stall")):
+        observe.emit("no_progress_reset", detail=(
+            f"progress ({', '.join(outcome_mod.progress_of(facts))}) after "
+            f"{int((record.get('stall') or record).get('count') or 0)} pass(es) without any"))
+    if new != record:
+        _save_no_progress(path, new)
+    return new
+
+
+def notify_no_progress(planner: Graphban, stall: dict, prd: str | None, *,
+                       items: list[str] | None = None,
+                       on_notice: Callable[[dict], None] | None = None) -> dict | None:
+    """The one notice for a drain that stalled on no progress (GRPH-2428).
+
+    The channel a wait reaches a person by: a `stalled` drain notice — posted to the server
+    when the run has a PRD, recorded for `gbfleet service status`, and handed to the
+    `--on-notify` hook. Each stopped item is one open row carrying the reason, which quotes
+    what the children were told; `no_progress` carries the count and the spend of those
+    passes. Sent once: `note_pass` answers `stalled` only on the pass that reaches the limit.
+    """
+    reason = str(stall.get("reason") or "")
+    open_items = [{"item": item, "reason": reason}
+                  for item in (items or sorted(stall.get("items") or []))]
+    if prd:
+        try:
+            got = planner.post_drain_notice(prd=prd, outcome=outcome_mod.STALLED,
+                                            open_items=open_items)
+        except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
+            # The person is still told through the hook and the service record below.
+            observe.emit("drain_notice_failed", detail=str(exc))
+        else:
+            if not got.get("changed"):
+                # Another host of this drain already said exactly this.
+                return None
+    notice = {"prd": prd or None, "outcome": outcome_mod.STALLED, "open": open_items,
+              "reason": reason,
+              "no_progress": {"count": int(stall.get("count") or 0),
+                              "spend": dict(stall.get("spend") or {}),
+                              "refusals": list(stall.get("refusals") or [])},
+              "sent_at": datetime.now(timezone.utc).isoformat()}
+    drain = service_drain(prd)
+    if drain is not None:
+        from . import service as service_mod
+
+        service_mod.record_notice(drain["service"], notice)
+    if on_notice is not None:
+        try:
+            on_notice(notice)
+        except Exception as exc:  # noqa: BLE001 - a hook never stops the drain
+            observe.emit("drain_notice_hook_failed", detail=str(exc))
+    return notice
 
 
 def _review_rows(planner: Graphban) -> list[dict]:
