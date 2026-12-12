@@ -762,3 +762,46 @@ def set_watcher_opt_in_on_approval(db: Session, project: Project, on: bool, *, a
                            target_id=project.id, project_id=project.id,
                            meta={"value": bool(on), "by": actor.id})
     return True
+
+
+# ---- delete (GRPH-2421) ----------------------------------------------------------------------
+
+def _purge_rows(db: Session, table, condition, seen: set) -> None:
+    """Delete the rows of `table` matching `condition`, children first.
+
+    Every table with a foreign key into `table` is emptied of the rows that point at the doomed
+    ones: a nullable column is set to NULL (the row is not this project's to lose), a required
+    one takes the row with it. `seen` stops a cycle of foreign keys from recursing forever."""
+    from sqlalchemy import delete, update
+    for child in table.metadata.sorted_tables:
+        for fk in child.foreign_keys:
+            if fk.column.table is not table or (child.name, fk.parent.name, table.name) in seen:
+                continue
+            seen.add((child.name, fk.parent.name, table.name))
+            pk_col = fk.column
+            keys = select(pk_col).where(condition)
+            if fk.parent.nullable and not fk.parent.primary_key:
+                db.execute(update(child).where(fk.parent.in_(keys)).values({fk.parent.name: None}))
+            else:
+                _purge_rows(db, child, fk.parent.in_(keys), seen)
+    db.execute(delete(table).where(condition))
+
+
+def delete_project(db: Session, project: Project) -> dict:
+    """Remove a project and everything scoped to it (GRPH-2421). The caller checks who may.
+
+    Returns the identity of what was removed, so the caller can record the event on nothing
+    that is about to vanish. One commit: a refusal midway leaves the project whole."""
+    from sqlalchemy import delete
+    info = {"id": project.id, "tag": project.tag, "name": project.name}
+    pid = project.id
+    table = Project.__table__
+    seen: set = set()
+    try:
+        _purge_rows(db, table, table.c.id == pid, seen)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    db.expire_all()
+    return info
