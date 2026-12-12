@@ -1610,11 +1610,57 @@ def test_quickstart_commands_parse_with_the_cli_parser():
     for template in gban_cmds:
         argv = shlex.split(template.format(server="https://gb.example.com", project="core"))
         ns = _parser().parse_args(argv[1:])  # SystemExit(2) here is the bug this guards
-        assert ns.command in {"login", "setup"}
+        assert ns.command in {"login", "setup", "adopt"}
         if "{server}" in template:
             assert ns.server == "https://gb.example.com"
         if "{project}" in template:
             assert ns.project == "core"
+
+
+def _quickstart_steps(commands) -> list[str]:
+    """Each command reduced to its step: `install`, `login`, or `adopt`/`setup` plus flags."""
+    import shlex
+
+    from gban.cli import _parser
+
+    steps = []
+    for template in commands:
+        if template.startswith("uv "):
+            steps.append("install")
+            continue
+        ns = _parser().parse_args(shlex.split(
+            template.format(server="https://gb.example.com", project="core"))[1:])
+        if ns.command == "adopt":
+            steps.append("adopt" + (" --apply" if ns.apply else "") + (" --undo" if ns.undo else ""))
+        else:
+            steps.append(ns.command)
+    return steps
+
+
+def test_quickstart_commands_follow_the_documented_trial_order():
+    """GRPH-2422: the dialog shows the trial path the docs lead with — install, reach the
+    server, `gban adopt` (the plan), `--apply`, `--undo` — and keeps `setup --project` only as
+    the no-repo fallback after it. The docs lead with `gban server install` then `gban adopt`."""
+    from gban.setup import QUICKSTART_COMMANDS
+
+    assert _quickstart_steps(QUICKSTART_COMMANDS) == [
+        "install", "login", "login", "adopt", "adopt --apply", "adopt --undo", "setup"]
+    root = Path(__file__).resolve().parents[2]
+    for doc in ("README.md", "docs/getting-started.md"):
+        text = (root / doc).read_text(encoding="utf-8")
+        at = [text.find(s) for s in ("uv tool install graphban-cli", "gban server install",
+                                      "gban adopt", "gban adopt --apply", "gban adopt --undo")]
+        assert -1 not in at and at == sorted(at), f"{doc}: trial out of order {at}"
+        assert at[1] < text.find("docker compose up"), f"{doc}: compose leads the trial"
+
+
+def test_the_old_setup_first_quickstart_fails_the_order_check():
+    """Sabotage for the test above: the pre-GRPH-2422 list (setup, no adopt) must not pass."""
+    old = ("uv tool install graphban-cli && uv tool install graphban-fleet",
+           "gban --server {server} login", "gban --server {server} login --pair",
+           "gban setup", "gban --project {project} setup")
+    assert _quickstart_steps(old) != [
+        "install", "login", "login", "adopt", "adopt --apply", "adopt --undo", "setup"]
 
 
 def _uv_tool_install_packages(command: str) -> list[list[str]]:

@@ -162,7 +162,7 @@ def test_behind_touching_one_of_its_files_is_merged_up_and_proposed(tmp_path, op
     assert wave.proposed["gb/w-1"].url
     assert "gb/w-1" not in wave.unproposed
     assert {"item_id": "GRPH-1", "kind": "merged_trunk", "branch": "gb/w-1",
-            "reason": note} in ledger.posted
+            "reason": note, "commit": tip} in ledger.posted, "the merge commit is the new head"
 
     out = io.StringIO()
     report(wave, out=out)

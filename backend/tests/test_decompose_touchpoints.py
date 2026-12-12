@@ -246,3 +246,153 @@ def test_no_dependency_is_inferred_between_sections_naming_one_package():
         creates: dict[str, str] = {}
         prd_svc._resolve_named_things(nodes, text, creates=creates)
         assert creates == {}
+
+
+# ── GRPH-2424: a root-level file the section backticks is a touchpoint ────────────────
+
+_P123_TRIAL = (
+    "Trial path in the docs\n"
+    "README.md and docs/getting-started.md lead with the two-command trial: install "
+    "`gban`, then run `gban trial`. The longer self-host path moves below it.\n\n"
+    "Touches: `README.md`, `docs/getting-started.md`, `docs/self-host.md`, "
+    "`docs/cli-reference.md`, `cli/src/graphban/trial.py`, `cli/tests/test_trial.py`, "
+    "`web/src/features/onboarding/TrialCard.tsx`, `backend/app/routers/trial.py`\n"
+)
+
+
+def _p123_graph_nodes():
+    # A graph that described code only: no node for README.md, and a nested README too.
+    return [
+        SimpleNamespace(path="cli/src/graphban/trial.py", kind="file", name="trial.py",
+                        summary="the gban trial command"),
+        SimpleNamespace(path="backend/app/routers/trial.py", kind="file", name="trial.py",
+                        summary="trial routes"),
+        SimpleNamespace(path="web/README.md", kind="doc", name="README.md",
+                        summary="the web app readme"),
+    ]
+
+
+def test_a_root_file_in_the_touches_line_is_proposed(client, auth, monkeypatch):
+    """P123's "Trial path in the docs" lost `README.md`; the seven paths with a `/` stayed."""
+    from app.db import SessionLocal
+    from app.services import code_graph
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    body = (f"# P123\n\n## {_P123_TRIAL}\n## Acceptance\n"
+            "- README.md and getting-started.md lead with the two-command trial\n")
+    prd = client.post("/api/prds", json={"title": "P123", "body": body}, headers=auth).json()
+    db = SessionLocal()
+    pid = db.get(prd_svc.Prd, prd["id"]).project_id
+    code_graph.describe_code(db, project_id=pid, nodes=[
+        {"path": n.path, "kind": n.kind, "name": n.name, "summary": n.summary}
+        for n in _p123_graph_nodes()])
+    db.close()
+
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    trial = {p["section"]: p for p in dry["proposals"]}["Trial path in the docs"]
+    assert "README.md" in trial["touchpoints"], trial["touchpoints"]
+    assert "web/README.md" not in trial["touchpoints"], trial["touchpoints"]
+    evidence = {e["path"]: e["evidence"] for e in trial["touchpoint_evidence"]}
+    assert evidence["README.md"].startswith("path `README.md` named in the section"), evidence
+
+
+def test_a_root_file_a_change_sentence_names_is_named():
+    """Without a `Touches:` line: a change verb in its sentence, and no graph node."""
+    assert prd_svc._named_root_files(
+        "Docs\nUpdate `README.md` so it leads with the trial.", []) == ["README.md"]
+    # GRPH-2105 stands: a root file named in passing is not one the section changes.
+    assert prd_svc._named_root_files(_P109_REGISTRATION, _p109_graph_nodes()) == []
+    # A bare name the graph holds only deeper is that file's name, not a root file.
+    nested = [SimpleNamespace(path="backend/app/services/memory.py", kind="file",
+                              name="memory.py", summary="memory")]
+    assert prd_svc._named_root_files("Memory\nChange `memory.py` to decide.", nested) == []
+
+
+def test_a_dotted_identifier_in_a_change_sentence_is_not_a_root_file():
+    """The bounce: `token not in deeper` took any dotted token in a change sentence."""
+    prose = ("Sign-off status\nChange `item.status` to done when a reviewer signs off. "
+             "Update `v1.2`, `e.g`, `foo.py`, `response.json` and `self.cfg` too.")
+    assert prd_svc._named_root_files(prose, []) == []
+    # A doc, config or script extension is a file with no graph node to say so.
+    assert prd_svc._named_root_files(
+        "Pins\nUpdate `pyproject.toml` and fix `docker-compose.yml`.", []) == [
+            "pyproject.toml", "docker-compose.yml"]
+    # Another extension is a root file only where the graph holds one at the root.
+    root = [SimpleNamespace(path="package.json", kind="file", name="package.json",
+                            summary="workspace manifest")]
+    assert prd_svc._named_root_files("Scripts\nUpdate `package.json`.", root) == [
+        "package.json"]
+    assert prd_svc._named_root_files("Scripts\nUpdate `package.json`.", []) == []
+    # A bare name whose full path the section also writes is that path's file.
+    assert prd_svc._named_root_files(
+        "Docs\nUpdate `docs/getting-started.md`. Then `getting-started.md` gains a "
+        "section.", []) == []
+
+
+def test_the_touches_line_takes_a_root_file_of_any_extension():
+    """The line lists paths, so it is read more loosely than prose; a version is no file."""
+    assert prd_svc._named_root_files(
+        "Build\nTouches: `README.md`, `web/package.json`, `package.json`, `v1.2`\n",
+        []) == ["README.md", "package.json"]
+
+
+def test_decompose_does_not_propose_an_attribute_or_a_version(client, auth, monkeypatch):
+    """The reviewer's repro at b0c088a5e: `item.status` came back as a touchpoint."""
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    body = ("# Sign-off\n\n## Sign-off status\n"
+            "Change `item.status` to done when a reviewer signs off, in "
+            "`backend/app/services/items.py`. Update `README.md` for `v1.2`.\n\n"
+            "## Acceptance\n- a signed-off item reads done\n")
+    prd = client.post("/api/prds", json={"title": "Sign-off", "body": body},
+                      headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    status = {p["section"]: p for p in dry["proposals"]}["Sign-off status"]
+    assert "item.status" not in status["touchpoints"], status["touchpoints"]
+    assert "v1.2" not in status["touchpoints"], status["touchpoints"]
+    assert "backend/app/services/items.py" in status["touchpoints"], status["touchpoints"]
+    assert "README.md" in status["touchpoints"], status["touchpoints"]
+
+
+# A root doc backticked where no change verb shares its sentence: the section says where
+# something is written down, and changes nothing there.
+_NO_CHANGE_VERB = (
+    "Background on the trial is in `README.md`.",
+    "Operators read `README.md` today.",
+)
+
+
+def test_a_root_doc_in_a_sentence_with_no_change_verb_is_not_named():
+    """The second bounce: dropping the `_CHANGE_CUE` check left every test green."""
+    root = [SimpleNamespace(path="README.md", kind="doc", name="README.md",
+                            summary="the repository readme")]
+    for sentence in _NO_CHANGE_VERB:
+        # With no graph node, and with one at the root: the extension or the node says it
+        # is a file, and only a change verb in its sentence says the section changes it.
+        assert prd_svc._named_root_files(f"## Why\n{sentence}", []) == [], sentence
+        assert prd_svc._named_root_files(f"## Why\n{sentence}", root) == [], sentence
+    # The verb must be in the token's own sentence: one in the next sentence is about
+    # another file.
+    assert prd_svc._named_root_files(
+        "Why\nBackground on the trial is in `README.md`. Update `pyproject.toml` to pin "
+        "the CLI.", []) == ["pyproject.toml"]
+    # The same doc with a change verb in its sentence is named, so the cases above are
+    # empty for the missing verb and for no other reason.
+    assert prd_svc._named_root_files(
+        "Why\nRewrite `README.md` so operators read the trial first.", []) == ["README.md"]
+
+
+def test_decompose_does_not_propose_a_root_doc_no_change_verb_names(client, auth,
+                                                                   monkeypatch):
+    """Through the caller: a dry decompose proposes the changed file and not the doc."""
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    body = ("# Trial\n\n## Why the trial\n"
+            f"{' '.join(_NO_CHANGE_VERB)} "
+            "Update `cli/src/graphban/trial.py` to print the next step.\n\n"
+            "## Acceptance\n- the trial prints its next step\n")
+    prd = client.post("/api/prds", json={"title": "Trial", "body": body},
+                      headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    why = {p["section"]: p for p in dry["proposals"]}["Why the trial"]
+    assert "cli/src/graphban/trial.py" in why["touchpoints"], why["touchpoints"]
+    assert "README.md" not in why["touchpoints"], why["touchpoints"]
+    assert "README.md" not in {e["path"] for e in why["touchpoint_evidence"]}, why
