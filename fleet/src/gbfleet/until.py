@@ -1763,6 +1763,9 @@ def _loop(
     # answer again. Without this, a bounced item back in `next` was never offered by the
     # running loop — it read idle, and only a restart (a fresh, empty set) re-delegated it.
     owners: dict[str, object] = {}
+    # GRPH-2430: the text each refused item had when the server refused it. A refused item
+    # is re-read every pass and offered again once that text has changed.
+    refused_text: dict[str, str] = {}
     tiers = tiers or TierTable()
     minted = minted_start
     mint_deadline = time.monotonic() + mint_budget
@@ -2514,6 +2517,7 @@ def _loop(
                                               in_base=wave.in_base,
                                               acknowledge_reach=acknowledge_reach,
                                               leases=host_leases,
+                                              refused_text=refused_text,
                                               **{k: v for k, v in _drain_args(live).items()
                                                  if k != "capacity"})
             # GRPH-2395. The scope this seed was seated under: `(prd, line)` of its seat,
@@ -5188,6 +5192,7 @@ def _delegate_next(
     spend: dict | None = None,
     leased: dict | None = None,
     leases: "heartbeat_mod.DrainLeases | None" = None,
+    refused_text: dict[str, str] | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Write the delegation for the seed of the next free cluster, before its seat is minted.
 
@@ -5208,6 +5213,12 @@ def _delegate_next(
 
     GRPH-2400. `spend` is this cycle's `spend.DrainSpend.verdict()`: a scope it stops is not a
     candidate, and with the shared cap reached nothing is delegated at all.
+
+    GRPH-2430. `refused_text` is `{item: _refusal_print(details)}` for the items the server
+    refused on an earlier pass. A refused item stays in `delegated` so the loop does not
+    spin on it, but it is re-read on every pass: once its text no longer matches what was
+    refused (the planner edited out the reach signal), it is offered again with the text
+    just read. Refused again, the row names the current refusal, not the cached one.
     """
     if scopes is not None and spend is not None:
         scopes = _spend_gate(scopes, spend)
@@ -5264,7 +5275,11 @@ def _delegate_next(
         details_for: dict[str, dict] = {}
         occupiers: dict[str, list[str]] = {}
         for item_id in items:
-            if item_id in delegated or item_id in aside:
+            if item_id in aside:
+                continue
+            recheck = (item_id in delegated and refused_text is not None
+                       and item_id in refused_text)
+            if item_id in delegated and not recheck:
                 continue
             try:
                 got = planner.call("get_item_details", id=item_id) or {}
@@ -5273,6 +5288,16 @@ def _delegate_next(
                 continue
             if not isinstance(got, dict):
                 continue
+            if recheck:
+                # GRPH-2430. Same text as the refusal: the server will say the same thing,
+                # so it is not asked again. Changed text: offered again, as read now.
+                if _refusal_print(got) == refused_text.get(item_id):
+                    continue
+                delegated.discard(item_id)
+                refused_text.pop(item_id, None)
+                observe.emit("delegate_reread", item=item_id,
+                             detail=f"{item_id}: text changed since its delegation was "
+                                    "refused; offered again")
             details_for[item_id] = got
             status = str(got.get("status") or "")
             if status == "review":
@@ -5468,6 +5493,10 @@ def _delegate_next(
                             lines.append(pin_line)
                     continue
                 observe.emit("bound_seat_refused", item=candidate, detail=str(exc))
+                if refused_text is not None:
+                    # GRPH-2430. What was refused, so a later pass can tell an edit.
+                    refused_text[candidate] = _refusal_print(details)
+                _record_refusal_on_item(planner, candidate, details, str(exc), agent_id)
                 # GRPH-1336. Marked delegated so the loop does not spin on it — which also
                 # means the run can end `idle` with this item still ready. Handed back so
                 # the summary names it: idle must not read as "nothing to do" when a ready
@@ -5499,6 +5528,46 @@ def _delegate_next(
             return seed, code, want
     # No cluster was delegable
     return None, None, None
+
+
+def _refusal_print(details: dict) -> str:
+    """What a delegation refusal was judged on: the item's text and its reach reading.
+
+    GRPH-2430. Evidence, status and tags are left out: a note the drain writes on the item
+    must not read as the edit that clears the refusal.
+    """
+    brief = details.get("brief") if isinstance(details.get("brief"), dict) else {}
+    reach = brief.get("reach") if isinstance(brief.get("reach"), dict) else {}
+    return json.dumps(
+        [str(details.get("title") or ""), str(details.get("description") or ""),
+         reach.get("value"), reach.get("signals") or []],
+        sort_keys=True, default=str,
+    )
+
+
+def _record_refusal_on_item(planner: Graphban, item: str, details: dict, message: str,
+                            agent_id: str | None) -> None:
+    """A note on the item naming the refusal, once per distinct refusal (GRPH-2430).
+
+    The drain goes on with other work, so the item is where a person finds why it sat
+    ready. An identical note already on the item is not written again; a failed write is
+    reported and does not stop the drain.
+    """
+    clip = " ".join(message.split())
+    if len(clip) > 300:
+        clip = clip[:299] + "…"
+    detail = (f"gbfleet: delegation refused, the drain went on with other work: {clip} — "
+              "edit the item (it is re-read every pass) or pass --acknowledge-reach")
+    for row in details.get("evidence") or []:
+        if isinstance(row, dict) and str(row.get("detail") or "") == detail:
+            return
+    args: dict = {"id": item, "evidence": [{"kind": "note", "detail": detail}]}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("refusal_note_failed", item=item, detail=str(exc))
 
 
 _PINNED_UNTIL_RE = re.compile(r"pinned_until=([^;)\s]+)")
