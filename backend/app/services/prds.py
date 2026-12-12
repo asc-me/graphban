@@ -7120,8 +7120,14 @@ def _named_repo_paths(text: str, roots: set[str], inner: set[str] = frozenset())
     return out
 
 
-#: A root-level file name: `README.md`, `start.sh`, `pyproject.toml` (GRPH-2424).
-_ROOT_FILE_NAME = re.compile(r"^[\w][\w.-]*\.[A-Za-z0-9]{1,8}$")
+#: A root-level file name: `README.md`, `start.sh`, `pyproject.toml` (GRPH-2424). The
+#: extension starts with a letter, so a version (`v1.2`) is not a file.
+_ROOT_FILE_NAME = re.compile(r"^\w[\w.-]*\.[A-Za-z][A-Za-z0-9]{0,7}$")
+#: Extensions that make a bare backticked name a file on their own: docs, config and
+#: scripts. An extension an attribute or a method also carries (`response.json`,
+#: `self.cfg`, `db.lock`, `foo.py`) is not here: in prose such a token is as likely an
+#: identifier as a file, and only the graph's root node or a `Touches:` line can say which.
+_ROOT_FILE_EXT = frozenset({"md", "mdx", "rst", "txt", "toml", "yaml", "yml", "ini", "sh"})
 
 
 def _named_root_files(raw: str, all_nodes) -> list[str]:
@@ -7129,32 +7135,49 @@ def _named_root_files(raw: str, all_nodes) -> list[str]:
 
     `_named_repo_paths` takes only tokens with a `/`, so `README.md` in GRPH-P123's
     "Trial path in the docs" `Touches:` line was proposed by nothing when the graph had no
-    fresh node for it. A backticked root file counts when the section's `Touches:` line
-    lists it, or when a change verb sits in its sentence and the mention is not a passing
-    one ("the `start.sh` operator account", GRPH-2105). A bare name the graph holds only
-    below the root (`memory.py` at `backend/app/services/memory.py`) is that file's name,
-    not a root file, unless its stem is upper case the way root docs are (`AGENTS.md`).
+    fresh node for it. Two places name one:
+
+    - The `Touches:` line, which lists paths and nothing else, so any file name in it
+      counts.
+    - A sentence with a change verb, where the mention is not a passing one ("the
+      `start.sh` operator account", GRPH-2105). Prose also backticks attributes, versions
+      and abbreviations (`item.status`, `v1.2`, `e.g`), so here the token must be a file
+      the graph holds at the root, or carry a doc, config or script extension
+      (`_ROOT_FILE_EXT`).
+
+    In both, a bare name the graph places below the root (`memory.py` at
+    `backend/app/services/memory.py`) is that file's name, not a root file, unless its
+    stem is upper case the way root docs are (`AGENTS.md`). So is a bare name in prose
+    whose full path the section also writes.
     """
     files = {_node_file(n) for n in all_nodes if _node_file(n)}
     at_root = {f for f in files if "/" not in f}
+    body = _FENCED_BLOCK.sub(" ", raw or "")
+    spans = [(m, m.group(1).strip()) for m in _BACKTICK_SPAN.finditer(body)]
     deeper = {f.rsplit("/", 1)[-1] for f in files if "/" in f}
+    # In prose, a bare name beside its own full path is that path's file (GRPH-2024). A
+    # `Touches:` line lists paths, so `package.json` beside `web/package.json` is a second
+    # file there.
+    in_section = {t.rsplit("/", 1)[-1] for _m, t in spans if "/" in t}
 
-    def root_file(token: str) -> bool:
-        if not _ROOT_FILE_NAME.match(token) or not _PATH_FILE_NAME.match(token):
+    def root_file(token: str, prose: bool) -> bool:
+        if not _ROOT_FILE_NAME.match(token):
             return False
         if token in at_root:
             return True
-        stem = token.split(".", 1)[0]
-        return token not in deeper or (stem.isupper() and any(c.isalpha() for c in stem))
+        stem, ext = token.split(".", 1)[0], token.rsplit(".", 1)[-1].lower()
+        if prose and ext not in _ROOT_FILE_EXT:
+            return False
+        below = token in deeper or (prose and token in in_section)
+        return not below or (stem.isupper() and any(c.isalpha() for c in stem))
 
     out: list[str] = []
     for token in section_touches(raw):
-        if "/" not in token and "*" not in token and root_file(token) and token not in out:
+        if "/" not in token and "*" not in token and token not in out \
+                and root_file(token, prose=False):
             out.append(token)
-    body = _FENCED_BLOCK.sub(" ", raw or "")
-    for span in _BACKTICK_SPAN.finditer(body):
-        token = span.group(1).strip()
-        if token in out or not root_file(token):
+    for span, token in spans:
+        if token in out or not root_file(token, prose=True):
             continue
         ends = [m.end() for m in _PHRASE_SENTENCE_END.finditer(body, 0, span.start())]
         nxt = _PHRASE_SENTENCE_END.search(body, span.end())

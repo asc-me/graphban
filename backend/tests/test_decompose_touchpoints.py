@@ -306,3 +306,48 @@ def test_a_root_file_a_change_sentence_names_is_named():
     nested = [SimpleNamespace(path="backend/app/services/memory.py", kind="file",
                               name="memory.py", summary="memory")]
     assert prd_svc._named_root_files("Memory\nChange `memory.py` to decide.", nested) == []
+
+
+def test_a_dotted_identifier_in_a_change_sentence_is_not_a_root_file():
+    """The bounce: `token not in deeper` took any dotted token in a change sentence."""
+    prose = ("Sign-off status\nChange `item.status` to done when a reviewer signs off. "
+             "Update `v1.2`, `e.g`, `foo.py`, `response.json` and `self.cfg` too.")
+    assert prd_svc._named_root_files(prose, []) == []
+    # A doc, config or script extension is a file with no graph node to say so.
+    assert prd_svc._named_root_files(
+        "Pins\nUpdate `pyproject.toml` and fix `docker-compose.yml`.", []) == [
+            "pyproject.toml", "docker-compose.yml"]
+    # Another extension is a root file only where the graph holds one at the root.
+    root = [SimpleNamespace(path="package.json", kind="file", name="package.json",
+                            summary="workspace manifest")]
+    assert prd_svc._named_root_files("Scripts\nUpdate `package.json`.", root) == [
+        "package.json"]
+    assert prd_svc._named_root_files("Scripts\nUpdate `package.json`.", []) == []
+    # A bare name whose full path the section also writes is that path's file.
+    assert prd_svc._named_root_files(
+        "Docs\nUpdate `docs/getting-started.md`. Then `getting-started.md` gains a "
+        "section.", []) == []
+
+
+def test_the_touches_line_takes_a_root_file_of_any_extension():
+    """The line lists paths, so it is read more loosely than prose; a version is no file."""
+    assert prd_svc._named_root_files(
+        "Build\nTouches: `README.md`, `web/package.json`, `package.json`, `v1.2`\n",
+        []) == ["README.md", "package.json"]
+
+
+def test_decompose_does_not_propose_an_attribute_or_a_version(client, auth, monkeypatch):
+    """The reviewer's repro at b0c088a5e: `item.status` came back as a touchpoint."""
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    body = ("# Sign-off\n\n## Sign-off status\n"
+            "Change `item.status` to done when a reviewer signs off, in "
+            "`backend/app/services/items.py`. Update `README.md` for `v1.2`.\n\n"
+            "## Acceptance\n- a signed-off item reads done\n")
+    prd = client.post("/api/prds", json={"title": "Sign-off", "body": body},
+                      headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    status = {p["section"]: p for p in dry["proposals"]}["Sign-off status"]
+    assert "item.status" not in status["touchpoints"], status["touchpoints"]
+    assert "v1.2" not in status["touchpoints"], status["touchpoints"]
+    assert "backend/app/services/items.py" in status["touchpoints"], status["touchpoints"]
+    assert "README.md" in status["touchpoints"], status["touchpoints"]
