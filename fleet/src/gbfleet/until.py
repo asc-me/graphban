@@ -1964,7 +1964,7 @@ def _loop(
                 watchdog_mod.current.retry("review_rows(reap)", exc)
                 rows_for_reap = []
             unheld_at_reap = [r for r in rows_for_reap
-                              if not review_held(r) and not review_needs_person(r)]
+                              if not review_held(r) and not review_hold_withheld(r)]
             for child in finished:
                 if child.agent_id is None and wave.adapters.is_dead(child.adapter):
                     # GRPH-2118. Its adapter is dead, not the review: the streak that killed
@@ -2040,7 +2040,17 @@ def _loop(
             # server withholds it from `claim_review`, so a reviewer spawned for it can only
             # exit holding nothing. It waits on a person and starts no review child.
             needs_person = [r for r in rows if review_needs_person(r)]
-            rows = [r for r in rows if not review_needs_person(r)]
+            # GRPH-2423. NOT YETs that only waited on CI hold the row too, but for CI: it
+            # starts no reviewer, is not reported as a person's, and gets one again when
+            # `suite_green` lands on its head and the server releases it.
+            ci_held = [r for r in rows if review_held_for_ci(r)]
+            rows = [r for r in rows if not review_hold_withheld(r)]
+            # A person's hold names a head; a line left from an earlier head, or from a hold
+            # since released, is not reported as this one's.
+            held_now = {needs_person_line(r) for r in needs_person}
+            wave.review_waits[:] = [w for w in wave.review_waits
+                                    if not w.startswith(outcome_mod.NEEDS_PERSON)
+                                    or w in held_now]
             # GRPH-1409: a row whose newest refusal is a post-cooldown `pr_ci_not_green` cannot
             # be cleared by another reviewer, so it is taken out of what can spawn one.
             ci_stuck = [r for r in rows if ci_unattestable(r)]
@@ -2069,6 +2079,17 @@ def _loop(
                 raise ConfigError(f"cannot list builder CI blockers: {exc}") from exc
             waits, builder_ci_pending, _ = _apply_builder_ci_blockers(
                 planner, misblocked, repo, waits, builder_ci_logged, agent_id=agent_id)
+            # Listed as a wait, not as `ci_pending`: nothing here watches that CI run, so the
+            # drain still ends `idle-with-waits` and the next cycle reads the released row.
+            ci_held_now = {ci_held_line(r) for r in ci_held}
+            wave.review_waits[:] = [w for w in wave.review_waits
+                                    if CI_HELD_MARK not in w or w in ci_held_now]
+            for wait_line in sorted(ci_held_now):
+                if wait_line not in waits:
+                    waits.append(wait_line)
+                if wait_line not in wave.review_waits:
+                    wave.review_waits.append(wait_line)
+                    observe.emit("review_waits_on_ci", detail=wait_line)
             for rid, running in ci_pending.items():
                 wait_line = f"{rid}: review_waits_on_ci ({running})"
                 if wait_line not in waits:
@@ -6969,8 +6990,37 @@ def review_needs_person(row: dict) -> str:
     `review_needs_person` on the row: a blocker is set, or two reviewers said NOT YET on the
     same head and acceptance. `claim_review` withholds it, so spawning a reviewer for it is a
     seat that can only exit. An older server sends nothing, and the row reads as reviewable.
+
+    GRPH-2423: only a person's hold. NOT YETs that only waited on CI (`review_waits_on_ci`,
+    see `review_held_for_ci`) and a hold naming a head the row has moved past are not.
     """
-    return str(row.get("review_needs_person") or "").strip()
+    return watcher_mod.needs_person(row)
+
+
+def review_held_for_ci(row: dict) -> bool:
+    """Whether the server holds this row only on NOT YETs that waited on CI (GRPH-2423).
+
+    It is still withheld from `claim_review`, so it starts no reviewer; but it waits on CI,
+    not a person, and the server releases it when `suite_green` lands on its head.
+    """
+    return watcher_mod.review_hold(row)[0] == "ci"
+
+
+#: What a CI-wait hold's wait line carries (GRPH-2423), so a released one can be dropped.
+CI_HELD_MARK = "its NOT YETs only waited on CI"
+
+
+def ci_held_line(row: dict) -> str:
+    """The wait line for a row held only on CI-wait NOT YETs, naming the head (GRPH-2423)."""
+    head = watcher_mod.current_head(row)[:12] or "its head"
+    return (f"{row.get('id')}: review_waits_on_ci ({CI_HELD_MARK}; withheld from review "
+            f"until suite_green lands on {head})")
+
+
+def review_hold_withheld(row: dict) -> bool:
+    """Whether the server's `review_needs_person` withholds this row from `claim_review`
+    right now, whoever it waits on (GRPH-1830). An old head's hold is not counted."""
+    return watcher_mod.review_hold(row)[0] in ("person", "ci")
 
 
 def needs_person_line(row: dict) -> str:
