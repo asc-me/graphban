@@ -34,10 +34,15 @@ not against an older one. Across the three passes no file over 0.5s varied by mo
 Appending today's measurements to these is mixing scales again, so when the split actually
 drifts, re-measure the whole file in one pass instead of appending to it.
 
-One file landed on main after that refresh and is put on its scale, not appended raw:
-`tests/test_drain_merger_lease.py` measured 4.46/5.40/5.58s (median 5.40) in three serial
-Postgres passes of a 35-file session, where the 34 other files summed to 0.71x their
-committed weights, so it is committed at 5.40/0.71 = 7.57.
+Two files landed on main after that refresh and are put on its scale, not appended raw. Each
+was measured in three serial Postgres passes of a 35-file session (itself plus the same 34
+other files), and its median divided by what those 34 summed to against their committed
+weights:
+
+- `tests/test_drain_merger_lease.py`: 4.46/5.40/5.58s (median 5.40), the 34 at 0.71x, so
+  5.40/0.71 = 7.57.
+- `tests/test_drain_spend.py`: 2.47/2.34/1.92s (median 2.34), the 34 at 0.703x, so
+  2.34/0.703 = 3.33. Main carried it at 0.3, appended to the older table.
 """
 from __future__ import annotations
 

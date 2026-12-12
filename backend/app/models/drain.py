@@ -98,6 +98,10 @@ class DrainScope(Base):
     allows: Mapped[list] = mapped_column(JSON, default=list)
     # Per-scope seat ceiling; NULL = only the drain's caps apply.
     max_seats: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Per-scope hard spend ceiling, tokens over a rolling 24h (GRPH-2400); NULL = only the
+    # drain's shared cap and the deployment/org limits apply. It only ever stops this scope
+    # earlier: the shared cap stops every scope, under its own ceiling or not.
+    spend_cap: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     added_by: Mapped[str | None] = mapped_column(String, nullable=True)
     added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
