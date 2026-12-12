@@ -54,16 +54,27 @@ def _aware(dt):
     return dt if dt is None or dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
-def _drain_text(prd_key: str, outcome: str, open_items: list[dict]) -> tuple[str, str]:
+def _drain_text(prd_key: str, outcome: str, open_items: list[dict],
+                drain: str = "") -> tuple[str, str]:
     if outcome == "drained":
+        if drain:
+            # GRPH-2399. One scope of a multi-scope drain: it left, the drain did not stop.
+            return (f"{prd_key} drained",
+                    f"{prd_key} finished in drain '{drain}': nothing is left to build, so it "
+                    "left the drain. The drain keeps running for its other scopes.")
         return f"{prd_key} drained", f"The drain for {prd_key} finished: nothing is left to build."
     lines = [f"{o['item']}: {o['reason']}" if o.get("reason") else str(o["item"]) for o in open_items]
+    if drain:
+        lines.insert(0, f"In drain '{drain}':")
     return f"{prd_key} stalled", "\n".join(lines)
 
 
 def post_drain_notice(db: Session, project_id: str, prd: Prd, outcome: str,
-                      open_items: list[dict] | None = None) -> dict:
+                      open_items: list[dict] | None = None, *, drain: str = "") -> dict:
     """Turn a drain notice into the PRD's live alert (GRPH-1913, P99 D6/D7). Commits.
+
+    `drain` (GRPH-2399) names the multi-scope drain the PRD is a scope of: its `drained`
+    notice says the PRD left that drain and the drain runs on, and a stall says which drain.
 
     One live alert per (PRD, recipient). `working` clears it. The same outcome with the same
     text changes nothing; the same outcome with new text updates the row in place; a changed
@@ -84,7 +95,7 @@ def post_drain_notice(db: Session, project_id: str, prd: Prd, outcome: str,
     kind = DRAIN_KINDS[outcome]
     project = db.get(Project, prd.project_id)
     title, body = _drain_text(tagging.render(project.tag, "prd", prd.number), outcome,
-                              open_items or [])
+                              open_items or [], drain)
     users = list(dict.fromkeys(question_recipients(
         db, SimpleNamespace(project_id=prd.project_id, prd_id=prd.id))["users"]))
     by_user: dict[str, list[Alert]] = {}

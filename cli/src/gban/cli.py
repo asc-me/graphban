@@ -673,7 +673,11 @@ def cmd_adopt(args) -> int:
     except setup_mod.Unresolved as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
-    planned = adopt_mod.plan(repo, args.scope)
+    try:  # the pack's paths, to name each one that holds the repo's own file (GRPH-2414)
+        pack = client.call("GET", "/api/playbooks")
+    except (Unreachable, Refused, NoSession):
+        pack = None
+    planned = adopt_mod.plan(repo, args.scope, pack=pack)
     if not args.apply:
         human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
                  "     repo files snapshotted before any change:"]
@@ -681,6 +685,15 @@ def cmd_adopt(args) -> int:
         human.append("     home-config entries added or replaced:")
         human += [f"       {e['config']}: {'.'.join(e['key'])} ({e['action']})"
                   for e in planned["home_entries"]]
+        human.append("     the repo's own agent and quality config (the rules import reads it):")
+        human += [f"       {d['path']}" + ("" if d["head"] else "  (working tree only: "
+                                                                  "commit it to be cited)")
+                  for d in planned["detected"]] or ["       none found"]
+        human.append("     pack paths left as they are:")
+        human += [f"       {k['path']}  kept: yours — leaves off {k['leaves_off']}"
+                  for k in planned["kept"]] or (
+            ["       none"] if planned["pack_read"] else
+            ["       unknown: the server's pack could not be read"])
         human.append(f"     `{PROG} adopt --apply` makes the changes")
         _out({"ok": True, "applied": False, "project": project, "plan": planned},
              "\n".join(human), args.as_json)

@@ -32,8 +32,13 @@ class Server:
         self.rules = [{"id": "R1", "title": "Two agents per change",
                        "summary": "A builder never\n  signs off its own work.",
                        "enforcement": "observe"}]
+        self.pack = None  # `/api/playbooks`; None answers 404, as a server with no pack does
 
     def call(self, method, path, body=None):
+        if path == "/api/playbooks":
+            if self.pack is None:
+                raise Refused(404, "no pack", "")
+            return self.pack
         if path == "/api/api-keys" and method == "POST":
             self.minted.append(body)
             fresh = f"gb_sk_new{len(self.minted)}"
@@ -516,3 +521,104 @@ def test_a_toml_table_comes_back_in_place_byte_for_byte(tmp_path):
     adopt._undo_toml(cfg, [rec], [add])
 
     assert cfg.read_text() == original
+
+
+# ---- GRPH-2414: what the repo already has ---------------------------------------------------
+
+def _commit(repo: Path, files: dict[str, str]) -> None:
+    for rel, text in files.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        # Bytes: `kept` compares the file's sha256 with the pack's and the receipt's, and
+        # `write_text` on Windows writes `\r\n` for `\n`, which is a different file.
+        (repo / rel).write_bytes(text.encode("utf-8"))
+    _git(repo, "add", "-f", *files)
+    _git(repo, "-c", "user.email=t@e.invalid", "-c", "user.name=T", "commit", "-qm", "config")
+
+
+OWN_HOOKS = '{"version": 1, "hooks": {"afterFileEdit": [{"command": "./mine.sh"}]}}\n'
+PACK_AGENT = "---\nname: gb-worker\n---\nwork\n"
+
+
+def test_a_pack_path_holding_the_repos_own_file_is_kept_with_what_it_leaves_off(world, capsys):
+    repo = world["repo"]
+    _commit(repo, {".cursor/hooks.json": OWN_HOOKS, ".claude/agents/gb-worker.md": PACK_AGENT,
+                   ".cursor/rules/graphban.mdc": "---\nalwaysApply: true\n---\nmine\n"})
+    world["server"].pack = {"git_sha": "abc", "files": [
+        {"kind": "hook", "path": ".cursor/hooks.json", "body": '{"hooks": {}}\n'},
+        {"kind": "hook", "path": ".cursor/hooks/gb_claim_manifest.py", "body": "print()\n"},
+        {"kind": "loop", "path": ".claude/agents/gb-worker.md", "body": PACK_AGENT},
+        {"kind": "loop", "path": ".cursor/rules/graphban.mdc", "body": "pack rule\n"}]}
+    before = _tree(repo, world["home"])
+
+    assert _adopt() == 0
+
+    plan = json.loads(capsys.readouterr().out)["plan"]
+    assert plan["pack_read"] is True
+    assert plan["kept"] == [
+        {"path": ".cursor/hooks.json", "kept": "yours",
+         "leaves_off": "Cursor's Graphban hooks (claim manifest, session start, stop, edit "
+                       "tracking) are not registered"},
+        {"path": ".cursor/rules/graphban.mdc", "kept": "yours",
+         "leaves_off": "the Graphban Cursor rule `graphban`"}]
+    # The same bytes as the pack (adopted as is) and a path not on disk are not "yours".
+    assert _tree(repo, world["home"]) == before
+
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    out = capsys.readouterr().out
+    assert ".cursor/hooks.json  kept: yours — leaves off Cursor's Graphban hooks" in out
+
+
+def test_a_file_graphban_wrote_is_not_kept_as_yours(world):
+    repo = world["repo"]
+    _commit(repo, {".cursor/hooks.json": OWN_HOOKS})
+    receipt = repo / ".graphban" / "playbooks.json"
+    receipt.parent.mkdir()
+    receipt.write_text(json.dumps({"files": {".cursor/hooks.json": _sha(OWN_HOOKS.encode())}}))
+    pack = {"git_sha": "abc", "files": [
+        {"kind": "hook", "path": ".cursor/hooks.json", "body": "{}\n"}]}
+    assert adopt.plan(repo, pack=pack)["kept"] == []
+    receipt.unlink()
+    assert [k["path"] for k in adopt.plan(repo, pack=pack)["kept"]] == [".cursor/hooks.json"]
+    # An unreadable pack claims nothing about its paths.
+    p = adopt.plan(repo, pack={"files": [{"kind": "hook", "path": "../x", "body": ""}]})
+    assert p["kept"] == [] and p["pack_read"] is False
+
+
+def test_a_server_with_no_pack_says_kept_is_unknown(world, capsys):
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    assert "unknown: the server's pack could not be read" in capsys.readouterr().out
+
+
+def test_detect_reads_config_at_head_and_in_the_working_tree(world):
+    repo = world["repo"]
+    _commit(repo, {".pre-commit-config.yaml": "repos: []\n", ".husky/pre-push": "npm test\n",
+                   ".claude/settings.json": "{}\n", ".codex/agents/reviewer.toml": "",
+                   ".github/pull_request_template.md": "## Summary\n"})
+    (repo / ".cursor" / "rules").mkdir(parents=True)
+    (repo / ".cursor" / "rules" / "draft.mdc").write_text("---\nglobs: *.ts\n---\n")
+    (repo / ".husky" / "pre-push").unlink()
+    (repo / "README.md").write_text("not config\n")
+
+    got = {d["path"]: (d["head"], d["working_tree"]) for d in adopt.detect(repo)}
+
+    assert got == {".pre-commit-config.yaml": (True, True), ".husky/pre-push": (True, False),
+                   ".claude/settings.json": (True, True), ".codex/agents/reviewer.toml": (True, True),
+                   ".github/pull_request_template.md": (True, True),
+                   ".cursor/rules/draft.mdc": (False, True)}
+
+
+def test_rules_import_ships_the_config_for_the_servers_parsers(world):
+    from gban import rules
+    repo = world["repo"]
+    _commit(repo, {".claude/settings.json": '{"permissions": {"deny": ["Read(.env)"]}}\n',
+                   ".cursor/rules/ts.mdc": "---\nglobs: *.ts\n---\nbody\n",
+                   "lefthook.yml": "pre-commit:\n  commands: {}\n",
+                   "commitlint.config.js": "module.exports = {extends: ['x']}\n",
+                   ".claude/agents/reviewer.md": "secret prompt\n",
+                   ".husky/_/husky.sh": "internal\n"})
+    files = rules.import_body(repo)["files"]
+    assert files[".claude/settings.json"].startswith('{"permissions"')
+    assert files[".cursor/rules/ts.mdc"].endswith("body\n")
+    assert "lefthook.yml" in files and "commitlint.config.js" in files
+    assert files[".claude/agents/reviewer.md"] == ""  # listed by name, its text not sent
+    assert ".husky/_/husky.sh" not in files

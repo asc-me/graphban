@@ -776,7 +776,9 @@ def test_removing_a_prd_unit_releases_its_record_with_the_unit_s_own_key_and_ser
     assert (made["base_url"], made["api_key"], made["project_id"]) == (
         "http://gb.invalid", KEY, "proj")
     assert made["allowed"] == until.RECORD_RELEASE_TOOLS
-    assert "remove_from_drain" not in until.PLANNER_TOOLS  # the running loop cannot remove
+    # GRPH-2399: a running `--drain` loop removes a FINISHED scope from its own record, so the
+    # planner allowlist carries the call; the release client is still the narrower set.
+    assert until.RECORD_RELEASE_TOOLS < until.PLANNER_TOOLS
 
 
 def test_removing_a_line_unit_releases_the_line(monkeypatch, tmp_path):
