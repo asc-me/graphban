@@ -351,3 +351,48 @@ def test_decompose_does_not_propose_an_attribute_or_a_version(client, auth, monk
     assert "v1.2" not in status["touchpoints"], status["touchpoints"]
     assert "backend/app/services/items.py" in status["touchpoints"], status["touchpoints"]
     assert "README.md" in status["touchpoints"], status["touchpoints"]
+
+
+# A root doc backticked where no change verb shares its sentence: the section says where
+# something is written down, and changes nothing there.
+_NO_CHANGE_VERB = (
+    "Background on the trial is in `README.md`.",
+    "Operators read `README.md` today.",
+)
+
+
+def test_a_root_doc_in_a_sentence_with_no_change_verb_is_not_named():
+    """The second bounce: dropping the `_CHANGE_CUE` check left every test green."""
+    root = [SimpleNamespace(path="README.md", kind="doc", name="README.md",
+                            summary="the repository readme")]
+    for sentence in _NO_CHANGE_VERB:
+        # With no graph node, and with one at the root: the extension or the node says it
+        # is a file, and only a change verb in its sentence says the section changes it.
+        assert prd_svc._named_root_files(f"## Why\n{sentence}", []) == [], sentence
+        assert prd_svc._named_root_files(f"## Why\n{sentence}", root) == [], sentence
+    # The verb must be in the token's own sentence: one in the next sentence is about
+    # another file.
+    assert prd_svc._named_root_files(
+        "Why\nBackground on the trial is in `README.md`. Update `pyproject.toml` to pin "
+        "the CLI.", []) == ["pyproject.toml"]
+    # The same doc with a change verb in its sentence is named, so the cases above are
+    # empty for the missing verb and for no other reason.
+    assert prd_svc._named_root_files(
+        "Why\nRewrite `README.md` so operators read the trial first.", []) == ["README.md"]
+
+
+def test_decompose_does_not_propose_a_root_doc_no_change_verb_names(client, auth,
+                                                                   monkeypatch):
+    """Through the caller: a dry decompose proposes the changed file and not the doc."""
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    body = ("# Trial\n\n## Why the trial\n"
+            f"{' '.join(_NO_CHANGE_VERB)} "
+            "Update `cli/src/graphban/trial.py` to print the next step.\n\n"
+            "## Acceptance\n- the trial prints its next step\n")
+    prd = client.post("/api/prds", json={"title": "Trial", "body": body},
+                      headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    why = {p["section"]: p for p in dry["proposals"]}["Why the trial"]
+    assert "cli/src/graphban/trial.py" in why["touchpoints"], why["touchpoints"]
+    assert "README.md" not in why["touchpoints"], why["touchpoints"]
+    assert "README.md" not in {e["path"] for e in why["touchpoint_evidence"]}, why
