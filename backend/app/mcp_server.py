@@ -3839,13 +3839,18 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                                           readable=readable, writable=allowed)
         # Stored by RESOLVED id in the source's project — a cross-project edge belongs to the
         # item it constrains, not to whichever project the key happened to default to.
+        type_ = args.get("type", "dependency")
+        # GRPH-2427: a dependency whose blocker cannot start before `a` lands is refused,
+        # like a cycle. What could not be checked is said, not left to read as clean.
+        unverified = (items_svc.refuse_unclearable_dependency(db, ia, ib)
+                      if type_ == "dependency" else [])
         link = links_svc.create_link(
-            db, a=ia.id, b=ib.id, type_=args.get("type", "dependency"),
+            db, a=ia.id, b=ib.id, type_=type_,
             reason=args.get("reason", ""), project_id=ia.project_id,
         )
         _idempotent_remember(db, args, "link_items", link.id)
         return {"id": link.id, "a": _ref_key(db, link.a), "b": _ref_key(db, link.b),
-                "type": link.type}
+                "type": link.type, **({"unverified": unverified} if unverified else {})}
     if name == "unlink_items":
         # The same rule as link_items (GRPH-1063), so a key can't probe or mutate links that
         # touch items outside its scope. Both endpoints are pinned, so the pair needs no
