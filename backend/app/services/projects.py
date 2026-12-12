@@ -802,15 +802,89 @@ def _purge_rows(db: Session, table, condition, path: frozenset = frozenset()) ->
     db.execute(delete(table).where(condition))
 
 
+# Where a project's id is held in a plain column, with no foreign key for _purge_rows to follow
+# from `projects`. These rows are the project's own and go with it. A project id is a slug of
+# the name, so a project re-created under the same name gets the same id and would otherwise
+# find them waiting: the old project's baseline chunks as its own search hits, a code-sync
+# manifest saying its graph is already pushed, a cloud mapping it never made.
+_UNLINKED_PROJECT_REFS = (
+    ("alerts", "project_id"),
+    ("code_sync_state", "project_id"),
+    ("document_chunks", "project_id"),
+    ("prd_link_messages", "project_id"),
+    ("remote_spec", "project_id"),
+    ("sync_manifest", "project_id"),
+    ("sync_outbox", "project_id"),
+    ("sync_project", "local_project_id"),
+    ("sync_proposal", "project_id"),
+    ("watcher_reports", "project_id"),
+)
+
+# Columns that name a project and that delete leaves alone, each with why. Together with
+# _UNLINKED_PROJECT_REFS and _SCRUBBED_PROJECT_REFS this accounts for every such column that
+# has no foreign key: test_project_delete fails on one that is on none of the three.
+_KEPT_PROJECT_REFS = {
+    ("llm_call_spans", "project_id"):
+        "cost history outlives the project it was billed to (GRPH-225, the model says so)",
+    ("spec_publish", "project_id"):
+        "the row is what the next sync reads to withdraw the published spec from the console, "
+        "and that sync drops it (GRPH-1676); deleting it here would leave the copy published",
+    ("spec_publish", "project_name"): "the name that withdrawal sends; goes with the row above",
+    ("remote_spec", "project_name"): "a name, on a row removed by its project_id",
+    ("sync_project", "cloud_project_id"):
+        "the console's id for the project, not this box's; the row goes by local_project_id",
+    ("sync_project", "cloud_project_tag"): "the console's tag, on the same row",
+}
+
+# JSON columns keyed by project id: _purge_unlinked removes the key and the row stays (it is a
+# person's machine, not the project's).
+_SCRUBBED_PROJECT_REFS = frozenset({("machines", "projects")})
+
+
+def _purge_unlinked(db: Session, project_id: str) -> None:
+    """Remove what holds the project's id without a foreign key. Runs before the walk from
+    `projects`, while the project's PRDs can still be listed."""
+    from sqlalchemy import delete
+    from app.models import DecomposeJob, Machine, Prd, RecommendationMark, SyncState
+
+    tables = Project.__table__.metadata.tables
+    for name, column in _UNLINKED_PROJECT_REFS:
+        _purge_rows(db, tables[name], tables[name].c[column] == project_id)
+    # A recommendation card a person marked on this project: the id sits in `scope_id`.
+    db.execute(delete(RecommendationMark).where(RecommendationMark.scope == "project",
+                                                RecommendationMark.scope_id == project_id))
+    # Keyed by PRD id, with no foreign key to the PRD: the folder-sync snapshot and a
+    # decompose call that may still be running.
+    prd_ids = select(Prd.id).where(Prd.project_id == project_id)
+    db.execute(delete(SyncState).where(SyncState.prd_id.in_(prd_ids)))
+    db.execute(delete(DecomposeJob).where(DecomposeJob.prd_id.in_(prd_ids)))
+    # machines.projects (_SCRUBBED_PROJECT_REFS): the latest doctor report per project id.
+    for machine in db.scalars(select(Machine)):
+        if project_id in (machine.projects or {}):
+            # Reassigned: a mutated JSON dict is not change-tracked.
+            machine.projects = {k: v for k, v in machine.projects.items() if k != project_id}
+    db.flush()
+
+
 def delete_project(db: Session, project: Project) -> dict:
     """Remove a project and everything scoped to it (GRPH-2421). The caller checks who may.
 
     Returns the identity of what was removed, so the caller can record the event on nothing
-    that is about to vanish. One commit: a refusal midway leaves the project whole."""
-    info = {"id": project.id, "tag": project.tag, "name": project.name}
+    that is about to vanish. One commit: a refusal midway leaves the project whole.
+
+    Not reached, on purpose: what _KEPT_PROJECT_REFS names; stored bytes, which are
+    content-addressed and may be another project's too; and the copy a linked console holds
+    (`cloud_project_id` in the reply says there is one), because a delete that waited on
+    another machine could not be one commit. Purge that first, from the sync settings."""
+    from app.models import SyncProject
+
+    mapping = db.get(SyncProject, project.id)
+    info = {"id": project.id, "tag": project.tag, "name": project.name,
+            "cloud_project_id": (mapping.cloud_project_id or None) if mapping else None}
     pid = project.id
     table = Project.__table__
     try:
+        _purge_unlinked(db, pid)
         _purge_rows(db, table, table.c.id == pid)
         db.commit()
     except Exception:

@@ -193,5 +193,189 @@ def test_the_delete_is_recorded_as_an_event(client, auth, walk):
 def test_the_reply_is_what_gban_adopt_undo_reads(client, auth, walk):
     """`gban adopt --undo --delete-project` reports `project.deleted` from this reply."""
     r = client.delete(f"/api/projects/{walk['pid']}", headers=auth)
-    assert r.json() == {"deleted": True, "id": walk["pid"], "tag": r.json()["tag"]}
+    assert r.json() == {"deleted": True, "id": walk["pid"], "tag": r.json()["tag"],
+                        "cloud_project_id": None}
     assert r.json()["tag"]
+
+
+# ---- what holds the project's id WITHOUT a foreign key (the bounce on 0f9347ce) --------------
+
+def _names_a_project(col) -> bool:
+    """A column that can hold a project's id or name: 'project' in its name and a text or JSON
+    type. Counts (`platform_rule_rollups.projects_on`) are not that."""
+    from sqlalchemy import JSON, String, Text
+
+    return "project" in col.name.lower() and isinstance(col.type, (String, Text, JSON))
+
+
+def _unlinked_columns():
+    from app.models import Project
+
+    table = Project.__table__
+    return {(t.name, c.name) for t in table.metadata.sorted_tables for c in t.columns
+            if _names_a_project(c) and t is not table
+            and not any(fk.column.table is table for fk in c.foreign_keys)}
+
+
+def test_every_column_naming_a_project_is_purged_or_kept_by_name():
+    """A table that gains a project-id column with no foreign key is not reached by the walk
+    from `projects`. It must be listed as purged, or kept with a reason, before this passes."""
+    from app.services import projects as svc
+
+    purged = set(svc._UNLINKED_PROJECT_REFS)
+    kept = set(svc._KEPT_PROJECT_REFS)
+    scrubbed = set(svc._SCRUBBED_PROJECT_REFS)
+    found = _unlinked_columns()
+    unaccounted = found - purged - kept - scrubbed
+    assert not unaccounted, (
+        f"{sorted(unaccounted)} can hold a project id with no foreign key into projects: "
+        "delete_project neither removes it nor names it as kept")
+    assert not (purged & kept) and not (purged & scrubbed) and not (kept & scrubbed)
+    stale = (purged | kept | scrubbed) - found
+    assert not stale, f"{sorted(stale)} is listed but is no longer such a column"
+    assert all(reason.strip() for reason in svc._KEPT_PROJECT_REFS.values())
+
+
+def _row_for(table, column, project_id):
+    """A row of `table` whose `column` is `project_id`, every other required column filled."""
+    import datetime as dt
+
+    from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text
+
+    values = {}
+    for c in table.columns:
+        if c.name == column:
+            values[c.name] = project_id
+        elif c.foreign_keys:
+            continue  # set by the caller
+        elif c.primary_key and isinstance(c.type, String):
+            values[c.name] = f"pk-{project_id}"
+        elif c.primary_key or c.nullable or c.default is not None or c.server_default is not None:
+            continue
+        elif isinstance(c.type, (String, Text)):
+            values[c.name] = "x"
+        elif isinstance(c.type, DateTime):
+            values[c.name] = dt.datetime.now(dt.timezone.utc)
+        elif isinstance(c.type, Boolean):
+            values[c.name] = False
+        elif isinstance(c.type, Integer):
+            values[c.name] = 1
+        elif isinstance(c.type, JSON):
+            values[c.name] = {}
+    return values
+
+
+def _count(db, table, column, project_id):
+    from sqlalchemy import func, select
+
+    return db.scalar(select(func.count()).select_from(table).where(table.c[column] == project_id))
+
+
+def test_rows_holding_the_project_id_without_a_foreign_key_are_deleted(client, auth, walk):
+    """One row per unlinked table for the doomed project and one for another id: the first is
+    gone, the second is not (the purge is by project, not by table)."""
+    from app.models import PrdLink, Project
+    from app.services import projects as svc
+
+    tables = Project.__table__.metadata.tables
+    other = "not-the-doomed-project"
+    db = _db()
+    try:
+        # prd_link_messages needs a link to hang on; one between two of core's PRDs, so the
+        # walk from the doomed project does not reach the message by the link.
+        db.add(PrdLink(id="plk_probe", prd_a_id="X-P1", prd_b_id="X-P2",
+                       project_a_id="core", project_b_id="core"))
+        db.flush()
+        parents = {"alerts": {"user_id": "u1"}, "prd_link_messages": {"link_id": "plk_probe"}}
+        for name, column in svc._UNLINKED_PROJECT_REFS + tuple(svc._KEPT_PROJECT_REFS):
+            if not column.endswith("project_id"):
+                continue  # names and the console's tag ride on a row inserted by its id column
+            if (name, column) == ("sync_project", "cloud_project_id"):
+                continue
+            for pid in (walk["pid"], other):
+                db.execute(tables[name].insert().values(
+                    **_row_for(tables[name], column, pid), **parents.get(name, {})))
+        db.commit()
+        for name, column in svc._UNLINKED_PROJECT_REFS:
+            assert _count(db, tables[name], column, walk["pid"]) == 1, name
+    finally:
+        db.close()
+
+    assert client.delete(f"/api/projects/{walk['pid']}", headers=auth).status_code == 200
+
+    db = _db()
+    try:
+        for name, column in svc._UNLINKED_PROJECT_REFS:
+            assert _count(db, tables[name], column, walk["pid"]) == 0, \
+                f"{name}.{column} still holds the deleted project"
+            assert _count(db, tables[name], column, other) == 1, \
+                f"{name}: the delete took another project's row"
+        # Kept on purpose, by name: the spend, and the withdrawal the next sync owes the console.
+        for name in ("llm_call_spans", "spec_publish"):
+            assert _count(db, tables[name], "project_id", walk["pid"]) == 1, name
+    finally:
+        db.close()
+
+
+def test_a_project_recreated_under_the_same_name_finds_nothing_of_the_old_one(client, auth, walk):
+    """The id is a slug of the name, so adopt, undo --delete-project, adopt again gets the same
+    id. What the first project left must not be waiting for the second."""
+    from sqlalchemy import select
+
+    from app.models import (CodeSyncState, DocumentChunk, Machine, Prd, RecommendationMark,
+                            SyncProject, SyncState, User, WatcherReport)
+    from app.services import documents, harness, machines
+
+    pid = walk["pid"]
+    r = client.post("/api/prds", json={"title": "Spec", "project_id": pid,
+                                       "body": "## Goal\n\nsecret baseline\n"}, headers=auth)
+    assert r.status_code == 201, r.text
+    prd_id = r.json()["id"]
+    db = _db()
+    try:
+        # A PRD baseline chunk cites (prd_id, version) and has no document row, by design.
+        db.add(DocumentChunk(project_id=pid, kind="prd", prd_id=prd_id, heading="Goal",
+                             text="secret baseline", version="v1.0", content_hash="h",
+                             extractor_version="1", governing=True))
+        db.add(WatcherReport(project_id=pid, watcher="GRPH-stuck", event="cycle",
+                             every_seconds=60))
+        db.add(CodeSyncState(project_id=pid, manifest={"a.py": "hash"}))
+        db.add(SyncProject(local_project_id=pid, cloud_project_id="cloud-doomed"))
+        db.add(SyncState(prd_id=prd_id, file_name="spec.md", last_hash="h"))
+        db.commit()
+        harness.mark_card(db, user_id="u1", scope="project", scope_id=pid, card_key="card",
+                          evidence_hash="e", action="dismiss")
+        harness.mark_card(db, user_id="u1", scope="project", scope_id="core", card_key="card",
+                          evidence_hash="e", action="dismiss")
+        machines.report(db, db.get(User, "u1"), machine_id="m-1", project=pid, lines=[])
+        machines.report(db, db.get(User, "u1"), machine_id="m-1", project="core", lines=[])
+        db.commit()
+        assert documents.search_docs(db, pid, "secret baseline")["results"]
+    finally:
+        db.close()
+
+    r = client.delete(f"/api/projects/{pid}", headers=auth)
+    assert r.status_code == 200, r.text
+    # The console's copy is not reached by a local delete; the reply says there is one.
+    assert r.json()["cloud_project_id"] == "cloud-doomed"
+
+    r = client.post("/api/projects", json={"name": "Doomed"}, headers=auth)
+    assert r.status_code == 201, r.text
+    assert r.json()["id"] == pid
+
+    db = _db()
+    try:
+        found = documents.search_docs(db, pid, "secret baseline", include_drafts=True)
+        assert found["results"] == []
+        assert not list(db.scalars(select(DocumentChunk.id).where(DocumentChunk.project_id == pid)))
+        assert db.get(WatcherReport, (pid, "GRPH-stuck")) is None
+        assert db.get(CodeSyncState, pid) is None  # else: "your code graph is already pushed"
+        assert db.get(SyncProject, pid) is None  # else: mapped to a cloud project it never chose
+        assert db.get(SyncState, prd_id) is None
+        assert not list(db.scalars(select(Prd.id).where(Prd.project_id == pid)))
+        marks = {m.scope_id for m in db.scalars(select(RecommendationMark))}
+        assert pid not in marks and "core" in marks
+        machine = db.scalar(select(Machine).where(Machine.machine_id == "m-1"))
+        assert pid not in machine.projects and "core" in machine.projects
+    finally:
+        db.close()

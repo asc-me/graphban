@@ -324,12 +324,16 @@ def delete_project(project_id: str, db: Session = Depends(get_db),
                    user: User = Depends(get_person)):
     """Delete a project and everything scoped to it (GRPH-2421): a person's act, for the
     project's owner or an admin. Not reversible, unlike archive. The event is recorded on no
-    project, since the project it is about is gone."""
+    project, since the project it is about is gone.
+
+    `cloud_project_id` is null for a project that was never mapped to a linked console. When it
+    is set, the console still holds its copy: the delete is local and does not reach it."""
     project = _require_delete_admin(db, user, project_id)
     info = projects_svc.delete_project(db, project)
     events_svc.record_user(db, user, action="delete_project", target_type="project",
                            target_id=info["id"], project_id=None, meta=info)
-    return {"deleted": True, "id": info["id"], "tag": info["tag"]}
+    return {"deleted": True, "id": info["id"], "tag": info["tag"],
+            "cloud_project_id": info["cloud_project_id"]}
 
 
 @router.get("/{project_id}/counts")

@@ -181,12 +181,17 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "enforced", _src("app/routers/projects.py", "set_watcher_opt_in_on_approval"), "code",
          risk="standard"),
     Rule("project.archive_person_only", "build", "Archiving a project is a person's act",
-         "Archiving or unarchiving a project is done by a signed-in person; an agent API key is "
-         "refused with a 403 that names this rule.",
+         "Archiving, unarchiving or deleting a project is done by a signed-in person; an agent "
+         "API key is refused with a 403 that names this rule.",
          "enforced", _src("app/routers/projects.py", "get_person"), "code", risk="standard"),
     Rule("project.archive_needs_admin", "build", "Archiving a project needs a project admin",
          "Archiving or unarchiving a project is done by its owner or an admin, not by any member.",
          "enforced", _src("app/routers/projects.py", "_require_archive_admin"), "code",
+         risk="standard"),
+    Rule("project.delete_needs_admin", "build", "Deleting a project needs a project admin",
+         "Deleting a project is done by its owner or an admin, not by any member. An agent API "
+         "key is refused before that, under project.archive_person_only.",
+         "enforced", _src("app/routers/projects.py", "_require_delete_admin"), "code",
          risk="standard"),
     Rule("project.archived_refuses_writes", "build", "An archived project refuses work writes",
          "Claiming, delegating, creating or updating an item in an archived project is refused, "
