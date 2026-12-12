@@ -268,7 +268,9 @@ def test_without_apply_nothing_is_written(world, capsys):
 def _commit(repo: Path, files: dict[str, str]) -> None:
     for rel, text in files.items():
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
-        (repo / rel).write_text(text, encoding="utf-8")
+        # Bytes: `kept` compares the file's sha256 with the pack's and the receipt's, and
+        # `write_text` on Windows writes `\r\n` for `\n`, which is a different file.
+        (repo / rel).write_bytes(text.encode("utf-8"))
     _git(repo, "add", "-f", *files)
     _git(repo, "-c", "user.email=t@e.invalid", "-c", "user.name=T", "commit", "-qm", "config")
 
