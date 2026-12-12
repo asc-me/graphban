@@ -4248,31 +4248,67 @@ def refuse_unclearable_dependency(db: Session, dependent: Item, blocker: Item) -
     return unverified
 
 
+def _loaded_deadlock_pairs(db: Session, loaded: list[Item],
+                           prd_id: str) -> list[tuple[Item, Item]]:
+    """The review-item/open-blocker pairs with an end on `prd_id`, drawn from an item list
+    the caller already holds plus one read of the links between them — no second read of
+    `items` on the call that renders a PRD page (test_prd_denominator). An end the list does
+    not carry is an item of another project; only then is it read, by id."""
+    by_id = {i.id: i for i in loaded}
+    ends = []
+    if dependents := [i.id for i in loaded if i.prd_id == prd_id and i.status == "review"]:
+        ends.append(Link.a.in_(dependents))
+    if blockers := [i.id for i in loaded if i.prd_id == prd_id and i.status != "done"]:
+        ends.append(Link.b.in_(blockers))
+    if not ends:
+        return []
+    rows = {(a, b) for a, b in db.execute(
+        select(Link.a, Link.b).where(Link.type == "dependency", or_(*ends))).all()}
+    if missing := {x for pair in rows for x in pair} - set(by_id):
+        by_id.update((i.id, i) for i in db.scalars(select(Item).where(Item.id.in_(missing))))
+    pairs = []
+    for a, b in sorted(rows):
+        dep, blk = by_id.get(a), by_id.get(b)
+        if dep is not None and blk is not None and dep.status == "review" \
+                and blk.status != "done":
+            pairs.append((dep, blk))
+    return pairs
+
+
 def dependency_deadlocks(db: Session, *, project_id: str | None = None,
-                         prd_id: str | None = None, item_id: str | None = None) -> list[dict]:
+                         prd_id: str | None = None, item_id: str | None = None,
+                         loaded: list[Item] | None = None) -> list[dict]:
     """Items in `review` held by a dependency that cannot clear (GRPH-2427), naming both.
 
     A pair is a deadlock when the blocker is not done and either sits `backlog`/`blocked`
     with nobody holding it, or cannot start before the reviewed item lands (found during it,
     or touching files only its branch creates). Scoped to a project, a PRD (either end on
-    it) or one item (either end). Always a list: empty means it looked and found none."""
+    it) or one item (either end). Always a list: empty means it looked and found none.
+
+    `loaded`, with `prd_id`, is the PRD's project's items as the caller already read them:
+    the pairs are then drawn from that list, so coverage pays one link read and no second
+    read of `items`."""
     from sqlalchemy.orm import aliased
 
-    dep, blk = aliased(Item), aliased(Item)
-    stmt = (select(dep, blk)
-            .join(Link, (Link.a == dep.id) & (Link.type == "dependency"))
-            .join(blk, blk.id == Link.b)
-            .where(dep.status == "review")
-            .where(blk.status != "done"))
-    if project_id:
-        stmt = stmt.where(or_(dep.project_id == project_id, blk.project_id == project_id))
-    if prd_id:
-        stmt = stmt.where(or_(dep.prd_id == prd_id, blk.prd_id == prd_id))
-    if item_id:
-        stmt = stmt.where(or_(dep.id == item_id, blk.id == item_id))
+    if loaded is not None and prd_id:
+        pairs = _loaded_deadlock_pairs(db, loaded, prd_id)
+    else:
+        dep, blk = aliased(Item), aliased(Item)
+        stmt = (select(dep, blk)
+                .join(Link, (Link.a == dep.id) & (Link.type == "dependency"))
+                .join(blk, blk.id == Link.b)
+                .where(dep.status == "review")
+                .where(blk.status != "done"))
+        if project_id:
+            stmt = stmt.where(or_(dep.project_id == project_id, blk.project_id == project_id))
+        if prd_id:
+            stmt = stmt.where(or_(dep.prd_id == prd_id, blk.prd_id == prd_id))
+        if item_id:
+            stmt = stmt.where(or_(dep.id == item_id, blk.id == item_id))
+        pairs = [tuple(row) for row in db.execute(stmt.order_by(dep.id, blk.id)).all()]
     out: list[dict] = []
     seen: set[tuple[str, str]] = set()
-    for a, b in db.execute(stmt.order_by(dep.id, blk.id)).all():
+    for a, b in pairs:
         if (a.id, b.id) in seen:
             continue
         seen.add((a.id, b.id))

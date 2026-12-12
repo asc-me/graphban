@@ -173,3 +173,85 @@ def test_no_deadlock_when_the_blocker_is_held(client, auth, db):
     _set(db, fix["id"], status="in_progress", claimed_by="someone")
     roster = _mcp(client, key, "fleet_status", {"project_id": page["project_id"]})
     assert roster["deadlocks"] == []
+
+
+# ---- coverage draws its deadlocks from the items it already loaded -----------------------
+# The first build read `items` a second time on prd_coverage, which test_prd_denominator
+# forbids on the call that renders a PRD page. These hold the loaded path to the same answer
+# as the joined read fleet_status uses.
+
+def _items_reads(db, fn):
+    from sqlalchemy import event
+
+    from app.db import engine
+    seen: list[str] = []
+    hook = lambda c, cur, stmt, *a: seen.append(stmt)  # noqa: E731
+    event.listen(engine, "before_cursor_execute", hook)
+    try:
+        out = fn()
+    finally:
+        event.remove(engine, "before_cursor_execute", hook)
+    return out, [q for q in seen if "FROM items" in q]
+
+
+def _link(db, a, b):
+    """A dependency row written directly: `link_items` would refuse one onto a review item."""
+    from app.services import keys
+    ia = db.get(Item, keys.resolve_item(db, a) or a)
+    ib = db.get(Item, keys.resolve_item(db, b) or b)
+    db.add(Link(project_id=ia.project_id, a=ia.id, b=ib.id, type="dependency", reason=""))
+    db.commit()
+
+
+def test_coverage_reports_deadlocks_at_either_end_without_a_second_read_of_items(
+        client, auth, db):
+    from app.models import Prd
+    from app.services import items as items_svc
+    from app.services import keys
+    from app.services import prds as prd_svc
+
+    key = _key(client, auth)
+    prd = _mcp(client, key, "create_prd", {"title": "Settings"})
+    prd_id = keys.resolve_prd(db, prd["id"])
+    on_prd_review = _item(client, key, "settings page")["id"]
+    loose_fix = _item(client, key, "settings follow-up")["id"]
+    loose_review = _item(client, key, "another page")["id"]
+    on_prd_blocker = _item(client, key, "shared client")["id"]
+    bystander_a = _item(client, key, "unrelated page")["id"]
+    bystander_b = _item(client, key, "unrelated fix")["id"]
+    _link(db, on_prd_review, loose_fix)       # the dependent is on the PRD
+    _link(db, loose_review, on_prd_blocker)   # only the blocker is on the PRD
+    _link(db, bystander_a, bystander_b)       # neither end is: not this PRD's deadlock
+    _set(db, on_prd_review, status="review", prd_id=prd_id)
+    _set(db, on_prd_blocker, status="blocked", prd_id=prd_id)
+    for k in (loose_review, bystander_a):
+        _set(db, k, status="review")
+
+    row = db.get(Prd, prd_id)
+    db.expire_all()
+    cov, reads = _items_reads(db, lambda: prd_svc.coverage(db, row))
+    assert len(reads) <= 1, f"{len(reads)} reads of items: {reads}"
+    assert sorted((d["dependent"], d["blocker"]) for d in cov["deadlocks"]) == sorted([
+        (on_prd_review, loose_fix), (loose_review, on_prd_blocker)])
+    # The same rows the joined read gives, in the same order.
+    assert cov["deadlocks"] == items_svc.dependency_deadlocks(db, prd_id=prd_id)
+
+
+def test_coverage_names_a_blocker_in_another_project(client, auth, db):
+    from app.models import Prd
+    from app.services import keys
+    from app.services import prds as prd_svc
+
+    key = _key(client, auth)
+    prd = _mcp(client, key, "create_prd", {"title": "Settings"})
+    prd_id = keys.resolve_prd(db, prd["id"])
+    page = _item(client, key, "settings page")["id"]
+    other = client.post("/api/projects", json={"name": "Elsewhere"}, headers=auth).json()["id"]
+    far = client.post("/api/items", json={"title": "far fix", "project_id": other},
+                      headers=auth).json()
+    _link(db, page, far["id"])
+    _set(db, page, status="review", prd_id=prd_id)
+
+    cov = prd_svc.coverage(db, db.get(Prd, prd_id))
+    assert [(d["dependent"], d["blocker"]) for d in cov["deadlocks"]] == [
+        (page, db.get(Item, far["id"]).key)]

@@ -4896,8 +4896,9 @@ def coverage(db: Session, prd: Prd) -> dict:
         "unlinked": unlinked_work(db, prd, all_items),
         "sections": per,
         # GRPH-2427: an item of this PRD in review held by a dependency that cannot clear
-        # (either end on the PRD), naming both. Empty means it looked and found none.
-        "deadlocks": items_svc.dependency_deadlocks(db, prd_id=prd.id),
+        # (either end on the PRD), naming both. Empty means it looked and found none. Drawn
+        # from the list loaded above: one link read, no second read of `items`.
+        "deadlocks": items_svc.dependency_deadlocks(db, prd_id=prd.id, loaded=all_items),
         # Items pointing at a section this PRD no longer has (GRPH-360). They are NOT in
         # `sections` above, which iterates the PRD's own headings — so a rename silently
         # dropped them out of coverage entirely, and the item went on holding rules from a
