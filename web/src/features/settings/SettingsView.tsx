@@ -18,6 +18,7 @@ import { ApiKeysPanel } from "@/features/settings/ApiKeysPanel";
 import { CloudOrgLinkPanel } from "@/features/settings/CloudOrgLinkPanel";
 import { SyncLinkPanel } from "@/features/settings/SyncLinkPanel";
 import { PublishToOrgPanel } from "@/features/settings/PublishToOrgPanel";
+import { WatcherOptInOnApprovalPanel } from "@/features/settings/WatcherOptInOnApprovalPanel";
 import { ProjectArchivePanel } from "@/features/settings/ProjectArchivePanel";
 import { CloudTag } from "@/components/shell/CloudTag";
 import { useProjectCtx } from "@/features/ProjectContext";
@@ -761,6 +762,7 @@ function ProjectPanel() {
       <RetagRow />
       <div className="mb-3"><CloudTag projectId={active.id} /></div>
       <PublishToOrgPanel />
+      <WatcherOptInOnApprovalPanel />
       <ProjectArchivePanel />
       <div className="mb-4"><Label>Description</Label><Textarea rows={2} value={form.description ?? ""} onChange={(e) => setForm((f) => ({ ...f, description: e.target.value }))} /></div>
       {theme && (

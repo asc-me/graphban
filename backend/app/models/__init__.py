@@ -201,6 +201,13 @@ class Project(Base):
     # machine, more than 20 items, an independent sign-off. Set once and never cleared, so a
     # later lapse does not bring the onboarding Home back. NULL = never established.
     established_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # PRDs approved from now on start opted in to the standing watcher (GRPH-2406). Off by
+    # default; a project owner/admin turns it on from the box UI. It acts only at the moment a
+    # PRD reaches `approved`, so turning it on or off changes no PRD that already exists, and
+    # it never grants `watcher_merge` — merge stays each PRD's person choice.
+    watcher_opt_in_on_approval: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
 
     @property
     def publish_to_org(self) -> dict:
@@ -1597,6 +1604,11 @@ class Prd(Base):
     watcher_merge: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
+    # Who set `watcher_opt_in` last (GRPH-2406): NULL never set, `person` switched on the PRD's
+    # page, `project_setting` turned on at approval by the project's
+    # `watcher_opt_in_on_approval`. A person's choice is never overridden by the setting, so
+    # an explicit opt-out survives a rebaseline's re-approval.
+    watcher_opt_in_source: Mapped[str | None] = mapped_column(String, nullable=True)
     # Where the CURRENT interrogation starts in the transcript (GRPH-322). A rebaseline is
     # a new statement of intent and has to earn approval on its own answers; without this
     # the previous grill's answers grade it, and "we edited the spec to match what we

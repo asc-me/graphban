@@ -535,6 +535,7 @@
 "tests/test_verdict_provenance.py": 1.57,
 "tests/test_verdict_validity.py": 1.3,
 "tests/test_wait_autolink.py": 0.36,
+"tests/test_watcher_opt_in_on_approval.py": 1.2,
 "tests/test_wave_scope.py": 0.75,
 "tests/test_wire_name_compat.py": 1.36,
 "tests/test_worker_databases.py": 1.15,

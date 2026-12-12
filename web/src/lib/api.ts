@@ -1728,6 +1728,12 @@ export const api = {
     request<Project>(`/projects/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   setPublishToOrg: (id: string, body: { specs?: boolean; item_digests?: boolean }) =>
     request<Project>(`/projects/${id}/publish-to-org`, { method: "PUT", body: JSON.stringify(body) }),
+  /** GRPH-2406: new approvals start opted in to the standing watcher. Owner or admin; changes no existing PRD. */
+  setWatcherOptInOnApproval: (id: string, on: boolean) =>
+    request<Project>(`/projects/${encodeURIComponent(id)}/watcher-opt-in-on-approval`, {
+      method: "PUT",
+      body: JSON.stringify({ on }),
+    }),
   members: (id: string) => request<Member[]>(`/projects/${id}/members`),
 
   chat: (message: string, projectId?: string) =>
