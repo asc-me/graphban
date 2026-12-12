@@ -53,7 +53,6 @@ from . import entitlements as ent_mod
 from .adapters import AdapterError
 from .headroom import Headroom
 from . import scheduler as sched
-from . import spend as spend_mod
 from .supervisor import (
     _declared_into, unreaped as unreaped_of,
     DEFAULT_MAX_WORKERS, LaunchFactory, Limits, Merger, ResumeBlocked, Wave, WaveBase,
