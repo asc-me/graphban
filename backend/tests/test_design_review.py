@@ -571,8 +571,58 @@ def test_correction_citing_changed_code_is_stale_not_a_rule(db, pid, world, be):
     text = _prompt_text(db, _compile(db, pid, sid)[0]["document_id"])
     assert f"stale C{c.id} cites routing.py::warn: Quote A" in text
     assert f"[C{c.id}]" not in text
+    # A stale correction is not in the prompt as a rule, so its finding cannot be `applied`;
+    # it stays open for a person, who withdraws it with a reason or re-files it.
+    with pytest.raises(errors.Validation, match="latest compiled prompt"):
+        ds_svc.resolve_finding(db, pid, f["id"], "applied")
+    with pytest.raises(errors.Validation, match="needs a reason"):
+        ds_svc.resolve_finding(db, pid, f["id"], "withdrawn")
     db.delete(node)
     db.commit()
     gone = _prompt_text(db, _compile(db, pid, sid)[0]["document_id"])
     assert f"stale C{c.id}" in gone and f"[C{c.id}]" not in gone
     assert db.get(DesignCorrection, c.id).status == "open"
+
+
+def test_mcp_file_finding_carries_the_code_citation(client, auth, db, pid, world, tmp_path,
+                                                    monkeypatch):
+    """GRPH-2407: `cites_file` + `cites_symbol` reach the service through the MCP tool, and the
+    tool's refusal of half a citation is an error the caller sees."""
+    import base64
+
+    from app.config import settings
+    from app.models import CodeNode
+    from tests.test_documents import _mcp
+
+    monkeypatch.setattr(settings, "sync_dir", str(tmp_path))
+    _, sid = world
+    db.add(CodeNode(id="cn_mcp", project_id=pid, path="routing.py::warn", kind="symbol",
+                    name="warn", content_hash="h1"))
+    db.commit()
+
+    def key(name):
+        k = client.post("/api/api-keys", json={"name": name}, headers=auth).json()["plaintext"]
+        return {"X-API-Key": k}
+
+    compiler, relay = key("compilerkey"), key("relaykey")  # the compiler cannot file on its own
+    n = iter(range(1, 100))
+
+    def call(h, name, args):
+        return _mcp(client, h, name, {"project_id": pid, **args}, next(n)).json()
+
+    ph = call(compiler, "compile_prompts", {"design_set_id": sid})["result"][
+        "structuredContent"]["prompts"][0]["prompt_hash"]
+    canvas = call(relay, "put_canvas", {
+        "design_set_id": sid, "screen": "home", "mime": "text/html", "prompt_hash": ph,
+        "bytes_b64": base64.b64encode(b"<html>mcp</html>").decode()})["result"][
+            "structuredContent"]["content_hash"]
+    finding = {"design_set_id": sid, "screen": "home", "kind": "prompt_defect",
+               "text": "Header is purple", "canvas_hash": canvas}
+    half = call(relay, "file_finding", {**finding, "cites_file": "routing.py"})
+    assert "go together" in str(half) and ("error" in half or half["result"].get("isError"))
+    body = call(relay, "file_finding",
+                {**finding, "cites_file": "routing.py", "cites_symbol": "warn"})
+    assert "error" not in body and not body["result"].get("isError"), body
+    db.expire_all()
+    c = db.get(DesignCorrection, body["result"]["structuredContent"]["correction_id"])
+    assert (c.cited_path, c.cited_hash) == ("routing.py::warn", "h1")
