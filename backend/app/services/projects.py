@@ -766,24 +766,39 @@ def set_watcher_opt_in_on_approval(db: Session, project: Project, on: bool, *, a
 
 # ---- delete (GRPH-2421) ----------------------------------------------------------------------
 
-def _purge_rows(db: Session, table, condition, seen: set) -> None:
+# Foreign keys into `projects` that point at ANOTHER project's row from a row that is not the
+# doomed project's to lose. Only these are set to NULL on delete; every other column into
+# `projects` scopes its row to the project, so the row goes with it. NULL is never the answer
+# for a scoping column: on api_keys, memory_shards, custom_rules, rule_toggles, fleet_profiles
+# and events NULL reads as "global", so nulling one would widen what the row reaches.
+_CROSS_PROJECT_REFS = frozenset({("memory_shards", "attributed_project_id")})
+
+
+def _purge_rows(db: Session, table, condition, path: frozenset = frozenset()) -> None:
     """Delete the rows of `table` matching `condition`, children first.
 
-    Every table with a foreign key into `table` is emptied of the rows that point at the doomed
-    ones: a nullable column is set to NULL (the row is not this project's to lose), a required
-    one takes the row with it. `seen` stops a cycle of foreign keys from recursing forever."""
+    A direct foreign key into `projects` takes its row with it unless it is listed in
+    _CROSS_PROJECT_REFS. Below that, a nullable foreign key into a doomed row is set to NULL
+    (the referencing row is not this project's to lose) and a required one takes the row with it.
+    `path` holds the edges on the way down, so a cycle of foreign keys stops instead of
+    recursing forever; it is per path, not global, so an edge reached again under a different
+    condition is still emptied."""
     from sqlalchemy import delete, update
+    is_projects = table.name == Project.__table__.name
     for child in table.metadata.sorted_tables:
         for fk in child.foreign_keys:
-            if fk.column.table is not table or (child.name, fk.parent.name, table.name) in seen:
+            edge = (child.name, fk.parent.name, table.name)
+            if fk.column.table is not table or edge in path:
                 continue
-            seen.add((child.name, fk.parent.name, table.name))
-            pk_col = fk.column
-            keys = select(pk_col).where(condition)
-            if fk.parent.nullable and not fk.parent.primary_key:
+            keys = select(fk.column).where(condition)
+            if is_projects:
+                nullable = (child.name, fk.parent.name) in _CROSS_PROJECT_REFS
+            else:
+                nullable = fk.parent.nullable and not fk.parent.primary_key
+            if nullable:
                 db.execute(update(child).where(fk.parent.in_(keys)).values({fk.parent.name: None}))
             else:
-                _purge_rows(db, child, fk.parent.in_(keys), seen)
+                _purge_rows(db, child, fk.parent.in_(keys), path | {edge})
     db.execute(delete(table).where(condition))
 
 
@@ -792,13 +807,11 @@ def delete_project(db: Session, project: Project) -> dict:
 
     Returns the identity of what was removed, so the caller can record the event on nothing
     that is about to vanish. One commit: a refusal midway leaves the project whole."""
-    from sqlalchemy import delete
     info = {"id": project.id, "tag": project.tag, "name": project.name}
     pid = project.id
     table = Project.__table__
-    seen: set = set()
     try:
-        _purge_rows(db, table, table.c.id == pid, seen)
+        _purge_rows(db, table, table.c.id == pid)
         db.commit()
     except Exception:
         db.rollback()
