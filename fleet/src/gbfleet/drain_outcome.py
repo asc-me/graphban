@@ -195,6 +195,34 @@ def classify(reason: str, items: list[OpenItem], *, spawned: int = 0,
     return Outcome(WORKING)
 
 
+def scope_state(items: list[OpenItem], *, seated: bool = False, closed: bool = False,
+                dependency_holds: list[dict] | None = None,
+                review_waits: list[str] | None = None,
+                delegate_refused: list[dict] | None = None) -> Outcome:
+    """One scope of a multi-scope drain, read while the drain keeps running (GRPH-2399).
+
+    `classify` reads a whole run's exit; a drain does not exit when one scope runs dry, so
+    this asks the question of the scope alone. `drained` (the scope may leave the drain): the
+    PRD is closed, or every build item is done. `working`: a seat of this drain is on it
+    (`seated`), or an open item is held by anyone (a live lease), ready to seat, or in review
+    (unsigned work, which the drain staffs). Anything else is `stalled`, each open item
+    named with why it is not moving — the same reasons a single-PRD notice carries.
+    """
+    open_items = _build_open(items)
+    if closed or not open_items:
+        return Outcome(DRAINED)
+    refused = {str(r.get("item")) for r in delegate_refused or []}
+    held = {str(r.get("item")) for r in dependency_holds or []}
+    if seated or any(i.live or i.status == "review"
+                     or (i.ready and i.id not in refused and i.id not in held)
+                     for i in open_items):
+        return Outcome(WORKING)
+    return Outcome(STALLED, {
+        i.id: _reason_for(i, [], dependency_holds or [], review_waits or [],
+                          delegate_refused or [])
+        for i in open_items})
+
+
 #: GRPH-2118. Consecutive children of one adapter that exit without registering before the
 #: drain calls that adapter dead for the run. One is a flake; three in a row is a vendor that
 #: refuses every call (a 403 on the model), and every further spawn burns a seat to say so.

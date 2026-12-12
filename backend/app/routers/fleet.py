@@ -757,6 +757,8 @@ class DrainNoticeIn(BaseModel):
     project_id: str | None = None
     #: For `stalled`: the open items and what holds each.
     open_items: list[DrainOpenItem] = []
+    #: GRPH-2399. The multi-scope drain this PRD is a scope of, when a `--drain` run posts.
+    drain: str | None = None
     #: For `cap` (GRPH-2289): the watcher's wave tag, the condition it posts once per, and
     #: the sentence to show.
     watcher: str | None = None
@@ -798,7 +800,8 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
             or (body.project_id is not None and prd.project_id != body.project_id):
         raise HTTPException(404, "no such PRD")
     out = alerts_svc.post_drain_notice(db, prd.project_id, prd, body.outcome,
-                                       [o.model_dump() for o in body.open_items])
+                                       [o.model_dump() for o in body.open_items],
+                                       drain=(body.drain or "").strip()[:200])
     # After the commit; best-effort, so a push failure never fails the notice.
     try:
         push_svc.send_for_alerts(db, out["push"])

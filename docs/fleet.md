@@ -192,12 +192,23 @@ The JSON summary carries `drain`, `scopes` (the last good read: `scope`, `kind`,
 install`. `--dry-run` with `--drain` is not supported yet; dry-run each scope with `--prd` or
 `--line`.
 
-Not changed for a drain yet, each its own item: a scope leaving the drain when it completes,
-and its notice (GRPH-2399; until then a drain run ends as an unscoped run does, `idle`
-included, and a service restarts it on its interval, which reads the record again); the
-shared spend cap (GRPH-2400; `--budget` is the whole run's). A drain run also has none of
-what is specific to one PRD or one line: the `stuck` exit and the quiet-PRD stop of a `--prd`
-run, and the `unready` list and bench request of a `--line` run.
+A finished scope leaves the drain on its own (GRPH-2399). While the run goes on — once a
+minute, and again whenever the run stops — it asks each PRD scope what `--prd` asks of its
+run: nothing ready, nothing unsigned, no live lease. A scope whose build items are all done,
+or whose PRD is closed, is taken out of the record with `remove_from_drain` and a `drained`
+notice (`POST /api/fleet/drain-notices` with `drain`) says it left that drain and that the
+drain keeps running for its other scopes. A scope still landing a merge stays until it
+lands. A scope whose open items nobody can move posts `stalled`, item by item, naming the
+drain, and stays in the record; `working` clears that alert once it moves. An empty item
+listing is a read that said nothing, never "done". A line never leaves and posts nothing, as
+a `--line` run never unloads. The summary carries `scopes_left`. A drain is never unloaded:
+with no scopes it ends each run `idle`, exit 0, and its service starts it again on its
+interval, which reads the record again, until a planner adds a scope.
+
+Not changed for a drain yet: the shared spend cap (GRPH-2400; `--budget` is the whole
+run's). A drain run also has none of what is specific to one PRD or one line as a run exit:
+the `stuck` exit and the quiet-PRD stop of a `--prd` run, and the `unready` list and bench
+request of a `--line` run.
 
 A drain has one merger, whichever hosts serve it (GRPH-2398). A `--drain` run's Merger asks
 `POST /api/fleet/merger-lease` by the record's name before every merge, and a `--prd` /

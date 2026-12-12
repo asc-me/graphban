@@ -121,6 +121,9 @@ PLANNER_TOOLS: frozenset[str] = frozenset({
     # GRPH-2395: `--prd` / `--line` create or reuse their one-scope drain record. The server
     # gates it to planners and bounds a PRD-limited key to its own PRD.
     "add_to_drain",
+    # GRPH-2399: a `--drain` run takes a finished PRD scope out of its own record, the way a
+    # single-PRD service unloads its unit. Planner-gated on the server, like `add_to_drain`.
+    "remove_from_drain",
 })
 
 #: The library rule that widens review staffing past `--prd` (GRPH-1273). Level `checked`:
@@ -232,6 +235,9 @@ class Report:
     drain: str | None = None
     scopes: list[dict] | None = None
     drain_reads: int | None = None
+    #: GRPH-2399. A `--drain` run only: the scopes this run found finished and took out of the
+    #: record, in order. Each also got a `drained` notice naming the drain.
+    scopes_left: list[str] | None = None
 
     def as_json(self) -> dict:
         payload = {
@@ -262,7 +268,8 @@ class Report:
             **({"stuck": list(self.stuck)} if self.stuck is not None else {}),
             # GRPH-2395. Only on a `--drain` run: the record, and the scopes it named last.
             **({"drain": self.drain, "scopes": list(self.scopes or []),
-                "drain_reads": self.drain_reads or 0}
+                "drain_reads": self.drain_reads or 0,
+                "scopes_left": list(self.scopes_left or [])}
                if self.drain is not None else {}),
             # GRPH-834. Always present, including when nothing was measured: an absent key
             # reads as "this build has no spend reporting", and a zeroed block with
@@ -454,6 +461,7 @@ def run(
             report.scopes = [{"scope": s.key, "kind": s.kind, "priority": s.priority,
                               "max_seats": s.max_seats} for s in view.scopes]
             report.drain_reads = view.reads
+            report.scopes_left = list(view.watch.left)
         return report
 
     from . import observe
@@ -709,10 +717,12 @@ def run(
 # the drain runs is in the next cycle's read — no restart, no reinstall, no new key — and a
 # scope removed is not seated again (a seat already building it runs to its own end).
 #
-# What this item does NOT change for a drain: a scope's completion and notices (GRPH-2399)
-# and the shared spend cap (GRPH-2400). Until those land a drain run ends the way an unscoped
-# run does (`idle`, `review-unsigned`, ...), and a service restarts it on its interval; that
-# start reads the record again. Merger election and review coverage are GRPH-2398's and are
+# A scope's completion and notices are GRPH-2399's (`drain_scope_pass` below): a finished PRD
+# scope leaves the record on its own and a notice says so, while the run goes on for the
+# rest. The shared spend cap is GRPH-2400's. A drain run still ends the way an unscoped run
+# does (`idle`, `review-unsigned`, ...) once nothing is left to do this run, and a service
+# restarts it on its interval; that start reads the record again. A drain is never unloaded:
+# with no scopes it idles until `add_to_drain`. Merger election and review coverage are GRPH-2398's and are
 # wired: the run's Merger names the record (`Merger.drain`), and the planner registers with
 # `scope: {"drain": <record>}` (`run_scope`), which the review watcher reads the scopes from.
 
@@ -755,6 +765,8 @@ class DrainView:
     error: str = ""
     #: How many reads succeeded. A test (and the log) can tell "read every cycle" from "once".
     reads: int = 0
+    #: GRPH-2399. This run's scope checks: what it posted, and which scopes it took out.
+    watch: "ScopeWatch" = field(default_factory=lambda: ScopeWatch())
 
     def refresh(self, planner: Graphban) -> bool:
         """Read the record once. True when the scopes are not what the last read named.
@@ -813,6 +825,135 @@ class DrainView:
         if row.get("line_id"):
             return None, str(row["line_id"])
         return str(row["prd_id"]), None
+
+
+# ---- GRPH-2399: a scope's completion and notices (PRD GRPH-P122 "Completion and notices") ----
+#
+# A single-PRD drain ends when its PRD has nothing left: it posts `drained` and its service
+# unloads. A drain of many scopes must not end for one of them. So, while it runs, the drain
+# asks of each PRD scope the question `--prd` asks of its run: nothing ready, nothing unsigned
+# and no live lease. A scope whose build items are all done (or whose PRD is closed) leaves the
+# record (`remove_from_drain`) and a `drained` notice names the drain it left; the run goes on
+# for the others. A scope with open items nobody can move posts `stalled`, item by item, and
+# stays: it is not finished, and dropping it would lose it silently once it is unblocked.
+#
+# A line never leaves. A maintenance line is never "finished", and a `--line` run today posts
+# no notice and never unloads; a line in a drain behaves the same. The drain is never
+# unloaded either: a record with no scopes idles (`idle`, exit 0, restarted by its service)
+# until a planner adds one.
+
+#: How often a running drain re-asks each scope (seconds). A check reads the scope's items,
+#: so it is not done every poll; an exit always checks (`force`).
+SCOPE_CHECK_SECONDS = 60.0
+
+
+@dataclass
+class ScopeWatch:
+    """What one `--drain` run remembers of its scope checks (GRPH-2399).
+
+    `posted` is the last outcome posted per scope this run: `working` is posted only when the
+    state changed to it (it clears a stall alert), a stall every check (the server answers
+    `changed: false` for the same text). `left` names the scopes this run took out of the
+    record, in order. Nothing here outlives the run: the server holds the last notice.
+    """
+
+    every: float = SCOPE_CHECK_SECONDS
+    last_check: float | None = None
+    posted: dict[str, str] = field(default_factory=dict)
+    left: list[str] = field(default_factory=list)
+
+    def due(self, now: float) -> bool:
+        return self.last_check is None or now - self.last_check >= self.every
+
+
+def _scope_notice(planner: Graphban, drain: "DrainView", key: str,
+                  found: "outcome_mod.Outcome", *,
+                  on_notice: Callable[[dict], None] | None = None) -> dict | None:
+    """Post one scope's outcome, naming the drain. The notice when the server took it as new."""
+    open_items = [{"item": i, "reason": why} for i, why in sorted(found.reasons.items())]
+    name = drain.name or drain.ref
+    try:
+        got = planner.post_drain_notice(prd=key, outcome=found.state, open_items=open_items,
+                                        drain=name)
+    except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
+        observe.emit("drain_notice_failed", detail=f"{key}: {exc}")
+        return None
+    if not got.get("changed") or found.state == outcome_mod.WORKING:
+        return None
+    notice = {"prd": key, "drain": name, "outcome": found.state, "open": open_items,
+              "sent_at": datetime.now(timezone.utc).isoformat()}
+    if on_notice is not None:
+        try:
+            on_notice(notice)
+        except Exception as exc:  # noqa: BLE001 - a hook never stops the drain
+            observe.emit("drain_notice_hook_failed", detail=str(exc))
+    return notice
+
+
+def drain_scope_pass(planner: Graphban, drain: "DrainView", wave: Wave, watch: ScopeWatch, *,
+                     seated: set[str] | frozenset[str] = frozenset(),
+                     merging: set[str] | frozenset[str] = frozenset(),
+                     on_notice: Callable[[dict], None] | None = None,
+                     now: float | None = None, force: bool = False) -> list[str]:
+    """Ask each PRD scope of the record whether it is finished (GRPH-2399). Returns the scopes
+    that left the drain on this pass.
+
+    `seated`: scope keys a live seat of this run is on. `merging`: item ids this run's Merger
+    is still landing — a scope with one of them stays until it lands, or the Merger, which
+    merges only the record's scopes, would never land it. A scope that cannot be read this
+    pass is left as it is: unknown is not finished.
+    """
+    clock = time.monotonic() if now is None else now
+    if not force and not watch.due(clock):
+        return []
+    watch.last_check = clock
+    name = drain.name or drain.ref
+    left: list[str] = []
+    for scope in list(drain.scopes):
+        if scope.kind != "prd":
+            continue
+        key = scope.key
+        holds: list[dict] = []
+        try:
+            items = _prd_open_items(planner, key, holds)
+        except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
+            observe.emit("drain_scope_unread", detail=f"{key}: {exc}")
+            continue
+        if not items:
+            # A scope joins a drain only with tasks (`add_to_drain` refuses gaps), so a listing
+            # with no rows at all is a read that said nothing, not a PRD with everything done.
+            observe.emit("drain_scope_unread", detail=f"{key}: its item listing was empty")
+            continue
+        found = outcome_mod.scope_state(
+            items, seated=key in seated, closed=_prd_status(planner, key) == "closed",
+            dependency_holds=holds, review_waits=list(wave.review_waits),
+            delegate_refused=list(wave.delegate_refused))
+        if found.state == outcome_mod.DRAINED:
+            landing = sorted(merging & {i.id for i in items})
+            if landing:
+                observe.emit("drain_scope_merging",
+                             detail=f"{key}: finished, stays until {', '.join(landing)} merge")
+                continue
+            try:
+                planner.call("remove_from_drain", drain=name, scope=key)
+            except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
+                # Not said as gone: the notice waits for the scope to actually leave.
+                observe.emit("drain_scope_leave_failed", detail=f"{key}: {exc}")
+                continue
+            drain.scopes = [s for s in drain.scopes if s.key != key]
+            watch.left.append(key)
+            left.append(key)
+            observe.emit("drain_scope_left",
+                         detail=f"{key} finished and left drain {name!r}; "
+                                f"{drain.sentence()}")
+            _scope_notice(planner, drain, key, found, on_notice=on_notice)
+            watch.posted[key] = found.state
+            continue
+        if found.state == outcome_mod.WORKING and watch.posted.get(key) == found.state:
+            continue
+        _scope_notice(planner, drain, key, found, on_notice=on_notice)
+        watch.posted[key] = found.state
+    return left
 
 
 def _drain_capacity(room: Headroom, running: int, wave: Wave, adapter: str,
@@ -896,8 +1037,8 @@ def ensure_scope_record(planner: Graphban, *, prd: str | None = None, line: str 
 
 
 #: What removing a `--prd` / `--line` unit may call to release its one-scope record
-#: (GRPH-2395). Not `PLANNER_TOOLS`: the running loop never removes a scope, and its allowlist
-#: is not widened for a call only an uninstall makes.
+#: (GRPH-2395). A narrower client than `PLANNER_TOOLS`: an uninstall needs no minting. (The
+#: running `--drain` loop also removes a scope — a finished one, GRPH-2399.)
 RECORD_RELEASE_TOOLS: frozenset[str] = frozenset({
     "fleet_status", "get_prd", "get_context", "remove_from_drain",
 })
@@ -1582,6 +1723,11 @@ def _loop(
                 wave, (adapter, ""), launch_factory, adapter=adapter, tiers=tiers,
                 launch_for=launch_for, launch_factory=launch_factory) is None:
             reason = outcome_mod.ADAPTER_DEAD
+        if drain is not None and reason != "config":
+            # GRPH-2399. A run that stops still asks every scope, so a scope that finished
+            # during this run leaves the record now, not one service restart later. Not on
+            # `config`: that is a record that is gone or cannot be served.
+            _scope_pass(force=True)
         return _finish(wave, reason, code, minted, planner, prd=prd, line=line,
                        on_notice=on_notice, **kw)
     # GRPH-846, GRPH-880. Built whether or not `merge` was asked for, and inert when it was not:
@@ -1621,6 +1767,20 @@ def _loop(
         cap = _drain_capacity(room, len(live_now), wave, adapter, tiers, matrix)
         return {"scopes": list(drain.scopes), "ours": ours, "live_scopes": seats,
                 "capacity": cap.seats}
+
+    def _scope_pass(*, force: bool = False) -> list[str]:
+        """GRPH-2399. Each PRD scope asked whether it is finished; the finished ones leave."""
+        if drain is None or drain.error:
+            return []
+        live_now = [c for c in children if c.running]
+        seated = {seated_under[item] for item, child in owners.items()
+                  if item in seated_under and any(child is c for c in live_now)}
+        merging = set(getattr(merger, "watching", {}) or {}) if merger.enabled else set()
+        left = drain_scope_pass(planner, drain, wave, drain.watch, seated=seated,
+                                merging=merging, on_notice=on_notice, force=force)
+        if left:
+            merger.scopes = (drain.keys("prd"), drain.keys("line"))
+        return left
 
     if drain is not None:
         merger.scopes = (drain.keys("prd"), drain.keys("line"))
@@ -1973,6 +2133,9 @@ def _loop(
             raise CapError(
                 "server_unreachable",
                 f"the drain record {drain.ref!r} could not be read: {drain.error}")
+        if drain is not None:
+            # GRPH-2399. A finished scope leaves while the run goes on for the others.
+            _scope_pass()
         try:
             # GRPH-1188: with `--prd`, only this PRD's review rows can trigger a spawn or fail
             # the run. The reviewer seat minted below is PRD-scoped and cannot claim any other
