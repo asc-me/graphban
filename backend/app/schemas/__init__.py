@@ -629,6 +629,8 @@ class ProjectOut(ORMModel):
     release_ref: str | None = None
     repo_url: str | None = None
     publish_to_org: dict = {"specs": True, "item_digests": True}
+    # GRPH-2406: PRDs approved from now on start opted in to the standing watcher.
+    watcher_opt_in_on_approval: bool = False
     # GRPH-1955: null is live. Set, the project is archived and refuses work writes.
     archived_at: datetime | None = None
     archived_reason: str = ""
@@ -1621,6 +1623,8 @@ class PrdOut(ORMModel):
     closed_at: datetime | None = None
     watcher_opt_in: bool = False
     watcher_merge: bool = False
+    # GRPH-2406: who set the opt-in last — null, `person`, or `project_setting`.
+    watcher_opt_in_source: str | None = None
 
 
 class WatcherOptInIn(BaseModel):
@@ -2241,6 +2245,12 @@ class CustomRuleOut(BaseModel):
     unmeasured_reason: str | None = None
     #: GRPH-2368: the rule's risk mark, `high` or `standard`.
     risk: str = "standard"
+
+
+class WatcherOptInOnApprovalWrite(BaseModel):
+    """GRPH-2406: the project setting that opts PRDs in to the standing watcher at approval."""
+    model_config = {"extra": "forbid"}
+    on: bool
 
 
 class PublishToOrgWrite(BaseModel):

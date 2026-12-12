@@ -136,6 +136,31 @@ class WatcherOptInRefused(PermissionError):
     pass
 
 
+# `Prd.watcher_opt_in_source` (GRPH-2406): who set the opt-in last.
+WATCHER_SOURCE_PERSON = "person"
+WATCHER_SOURCE_PROJECT = "project_setting"
+
+
+def apply_watcher_opt_in_on_approval(db: Session, prd: Prd) -> bool:
+    """At the moment a PRD reaches `approved`, opt it in to the standing watcher when its
+    project's `watcher_opt_in_on_approval` is on (GRPH-2406). Returns True when it changed.
+
+    Never touches a PRD whose opt-in a person set by hand — their opt-out survives a
+    rebaseline's re-approval — and never turns on `watcher_merge`. Called only from the
+    approval transition, so the setting changes no PRD that is already approved or closed.
+    Does not commit."""
+    from app.models import Project
+
+    if prd.watcher_opt_in_source == WATCHER_SOURCE_PERSON or prd.watcher_opt_in:
+        return False
+    project = db.get(Project, prd.project_id)
+    if project is None or not project.watcher_opt_in_on_approval:
+        return False
+    prd.watcher_opt_in = True
+    prd.watcher_opt_in_source = WATCHER_SOURCE_PROJECT
+    return True
+
+
 def watcher_opt_in_refusal(db: Session, prd: Prd, user_id: str) -> str | None:
     """Why this person may not set the PRD's watcher opt-in, or None when they may.
 
@@ -156,11 +181,16 @@ def set_watcher_opt_in(db: Session, prd: Prd, *, user_id: str, opt_in: bool,
 
     A person's act: the caller is a user id, never an agent key. Only the PRD's owner (the
     creating user) or an owner/admin of the PRD's project may set it; any other person is
-    refused. There is no project-wide or label opt-in — each PRD is an explicit choice."""
+    refused. The one project-wide input is `Project.watcher_opt_in_on_approval` (GRPH-2406),
+    which opts a PRD in only as it is approved; a choice made here is recorded as the person's
+    and that setting never overrides it."""
     refusal = watcher_opt_in_refusal(db, prd, user_id)
     if refusal is not None:
         raise WatcherOptInRefused(refusal)
     prd.watcher_opt_in = bool(opt_in)
+    # Recorded so the project's opt-in-on-approval setting never overrides a person's choice,
+    # an opt-out included, when a rebaseline is re-approved (GRPH-2406).
+    prd.watcher_opt_in_source = WATCHER_SOURCE_PERSON
     # Merge is the person's separate choice inside the opt-in. Left unset it is unchanged;
     # opting out clears it, so a later opt-in never inherits a stale merge grant.
     if not opt_in:
@@ -3927,12 +3957,19 @@ def sync_status(db: Session, prd: Prd) -> Prd:
             target = "review"
     if target != prd.status:
         prd.status = target
+        opted_in = target == "approved" and apply_watcher_opt_in_on_approval(db, prd)
         db.commit()
         db.refresh(prd)
         # Approval is the moment the spec was agreed, so the baseline freezes HERE
         # rather than waiting for anyone to remember (AL-239, and what AL-302 described).
         if target == "approved":
             freeze_baseline(db, prd)
+            if opted_in:
+                events_svc.record(
+                    db, actor_type="system", actor_label="project_setting", surface="system",
+                    action="watcher_opt_in", target_type="prd", target_id=prd.id,
+                    project_id=prd.project_id,
+                    meta={"opt_in": True, "source": WATCHER_SOURCE_PROJECT})
             # Publishing is already on or it isn't. A failed push leaves this approval.
             from app.services import sync_storage
             sync_storage.publish_if_on(db)

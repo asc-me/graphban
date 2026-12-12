@@ -272,7 +272,7 @@ def get_watcher_opt_in(prd_id: str, db: Session = Depends(get_db),
     prd = _require_readable_prd(db, user, prd_id)
     refusal = prd_svc.watcher_opt_in_refusal(db, prd, user.id)
     return {"prd": prd.key, "opt_in": bool(prd.watcher_opt_in), "merge": bool(prd.watcher_merge),
-            "can_set": refusal is None, "reason": refusal}
+            "source": prd.watcher_opt_in_source, "can_set": refusal is None, "reason": refusal}
 
 
 @router.put("/{prd_id}/watcher-opt-in", response_model=PrdOut)
