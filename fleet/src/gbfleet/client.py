@@ -88,6 +88,9 @@ WATCHER_REPORT_PATH = "/api/fleet/watchers/report"
 #: A drain's merger lease (GRPH-2398): a Merger asks before it lands a PR, so only one host
 #: merges a drain's PRs at a time. One conditional write on the server decides.
 MERGER_LEASE_PATH = "/api/fleet/merger-lease"
+# GRPH-2411 (P122 "Outposts"): a host leases a cluster of its drain, and declares itself on it.
+CLUSTER_LEASE_PATH = "/api/fleet/cluster-lease"
+DRAIN_HOST_PATH = "/api/fleet/drain-host"
 TIER_MAP_PATH = "/api/fleet/tier-map"
 WATCHER_ATTEMPTS_PATH = "/api/fleet/watcher-attempts"
 # GRPH-1346: the start-up probe of that route. It must be a body the route VALIDATES, or
@@ -100,7 +103,8 @@ OBSERVATION_PROBE = {"item_id": OBSERVATION_PROBE_ITEM, "kind": "cut_from"}
 BENCH_REQUESTS_PATH = "/api/bench/requests"
 ALLOWED_PATHS: frozenset[str] = frozenset(
     {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, MODEL_INVENTORY_PATH,
-     UNSTICK_PATH, WATCHER_REPORT_PATH, MERGER_LEASE_PATH, SUITE_ADOPT_PATH,
+     UNSTICK_PATH, WATCHER_REPORT_PATH, MERGER_LEASE_PATH, CLUSTER_LEASE_PATH,
+     DRAIN_HOST_PATH, SUITE_ADOPT_PATH,
      BENCH_RUNS_PATH, BENCH_RESULTS_PATH, BENCH_SEAT_PATH,
      BENCH_REQUESTS_PATH + "/claim", BENCH_REQUESTS_PATH + "/claim-task"})
 
@@ -596,6 +600,35 @@ class Graphban:
         got = self._post(MERGER_LEASE_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{MERGER_LEASE_PATH}: empty reply")
+        return got
+
+    def post_cluster_lease(self, *, agent_id: str, drain: str, items: list[str],
+                           host: str = "", takeover: bool = False, release: bool = False,
+                           hold: bool = False, reason: str = "",
+                           timeout: float = 10.0) -> dict:
+        """Lease a cluster of this host's drain whole, take a lapsed one, hold one for a
+        person, or give one back (GRPH-2411). `granted` in the reply is whether this host may
+        seat it. Raises ObservationRefused when it did not land — an unread lease is not held."""
+        payload = {"agent_id": agent_id, "drain": drain, "items": list(items), "host": host,
+                   "takeover": takeover, "release": release, "hold": hold, "reason": reason,
+                   "project_id": self.project_id or None}
+        got = self._post(CLUSTER_LEASE_PATH, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{CLUSTER_LEASE_PATH}: empty reply")
+        return got
+
+    def post_drain_host(self, *, agent_id: str, drain: str, host: str,
+                        capacity: int | None, adapters: list[str], seats: int,
+                        keep: list[dict], timeout: float = 10.0) -> dict:
+        """One host's cycle on its drain (GRPH-2411): its capacity, adapters and seats, and
+        the leased items it still builds; every other lease it holds there is given back.
+        Raises ObservationRefused when it did not land."""
+        payload = {"agent_id": agent_id, "drain": drain, "host": host, "capacity": capacity,
+                   "adapters": list(adapters), "seats": seats, "keep": list(keep),
+                   "project_id": self.project_id or None}
+        got = self._post(DRAIN_HOST_PATH, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{DRAIN_HOST_PATH}: empty reply")
         return got
 
     def post_watcher_report(self, *, watcher: str, event: str, every: int,

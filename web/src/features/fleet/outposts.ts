@@ -1,4 +1,4 @@
-import type { FleetAgent } from "@/lib/types";
+import type { FleetAgent, FleetDrain } from "@/lib/types";
 
 export interface OutpostAgent {
   id: string;
@@ -15,12 +15,52 @@ export interface OutpostAgent {
   via: string;
 }
 
+/** One drain a host serves, as the host last declared it (GRPH-2411). */
+export interface OutpostDrain {
+  drain: string;
+  /** Seats the host holds for this drain now. */
+  seats: number;
+  capacity: number | null;
+  adapters: string[];
+  live: boolean;
+}
+
 export interface Outpost {
   host: string;
   specified: boolean;
   online: number;
   os: string;
   agents: OutpostAgent[];
+  /** The drains this host serves, from each drain record's `hosts` (GRPH-2411). */
+  drains: OutpostDrain[];
+}
+
+/** host -> the drains it serves. A host that stopped declaring stays, marked not live. */
+export function drainsByHost(drains: FleetDrain[] | undefined): Map<string, OutpostDrain[]> {
+  const out = new Map<string, OutpostDrain[]>();
+  for (const drain of drains ?? []) {
+    for (const h of drain.hosts ?? []) {
+      const host = (h.host || "").trim();
+      if (!host) continue;
+      const rows = out.get(host) ?? [];
+      rows.push({
+        drain: drain.name,
+        seats: h.seats ?? 0,
+        capacity: h.capacity ?? null,
+        adapters: h.adapters ?? [],
+        live: !!h.live,
+      });
+      out.set(host, rows);
+    }
+  }
+  for (const rows of out.values()) rows.sort((a, b) => a.drain.localeCompare(b.drain));
+  return out;
+}
+
+/** "2 seats now", or what a stopped host last held. */
+export function drainSeats(row: OutpostDrain): string {
+  const seats = `${row.seats} seat${row.seats === 1 ? "" : "s"}`;
+  return row.live ? `${seats} now` : `not declaring; last held ${seats}`;
 }
 
 /** Host-level OS: the values agents declared, never localhost-by-default. */
@@ -103,20 +143,30 @@ export function outpostAgent(agent: FleetAgent): OutpostAgent {
  * Live agents first inside a host; unspecified hosts sort last. An empty list means
  * nobody has registered — that is not "zero outposts found and that is fine".
  */
-export function groupOutposts(agents: FleetAgent[]): Outpost[] {
+export function groupOutposts(agents: FleetAgent[], drains?: FleetDrain[]): Outpost[] {
   const buckets = new Map<string, Outpost>();
+  const served = drainsByHost(drains);
   for (const agent of agents) {
     if (agent.dismissed) continue;
     const host = outpostHost(agent);
     const key = host || "unspecified";
     let bucket = buckets.get(key);
     if (!bucket) {
-      bucket = { host: key, specified: host !== "", online: 0, os: "", agents: [] };
+      bucket = { host: key, specified: host !== "", online: 0, os: "", agents: [], drains: [] };
       buckets.set(key, bucket);
     }
     const row = outpostAgent(agent);
     bucket.agents.push(row);
     if (row.state !== "offline") bucket.online += 1;
+  }
+  // A host serving a drain is an outpost even when none of its agents is on the roster now.
+  for (const [host, rows] of served) {
+    let bucket = buckets.get(host);
+    if (!bucket) {
+      bucket = { host, specified: true, online: 0, os: "", agents: [], drains: [] };
+      buckets.set(host, bucket);
+    }
+    bucket.drains = rows;
   }
   const list = [...buckets.values()];
   for (const bucket of list) {

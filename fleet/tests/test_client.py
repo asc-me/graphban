@@ -196,6 +196,9 @@ def test_the_model_door_cannot_reach_graphban():
 #: `--on stuck` watcher's seat and Response Needed per drain and reason.
 #: `post_merger_lease` (GRPH-2398) POSTs the fixed MERGER_LEASE_PATH through the checked `_post`:
 #: a Merger asks for its drain's one merger lease before it lands a PR.
+#: `post_cluster_lease` / `post_drain_host` (GRPH-2411) POST the fixed CLUSTER_LEASE_PATH and
+#: DRAIN_HOST_PATH through the checked `_post`: a host leases a cluster of its drain, and
+#: declares its capacity and the leases it still builds every cycle.
 #: `post_watcher_report` (GRPH-2342) POSTs the fixed WATCHER_REPORT_PATH through the checked
 #: `_post`: one watcher cycle, so a silent watcher reads as not reporting, not as zero.
 #: `read_bench_request` (GRPH-2263) is a GET of the fixed BENCH_REQUESTS_PATH, no path
@@ -211,7 +214,7 @@ def test_the_model_door_cannot_reach_graphban():
 NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "list_tools", "post_attempt", "post_surface", "post_observation", "get_grid",
                  "get_suite", "adopt_suite", "open_bench_run", "post_bench_result",
                  "list_bench_results", "bench_task_seat", "post_drain_notice", "post_model_inventory",
-                 "post_unstick", "post_watcher_report", "post_merger_lease", "claim_bench_request", "bench_request_heartbeat",
+                 "post_unstick", "post_watcher_report", "post_merger_lease", "post_cluster_lease", "post_drain_host", "claim_bench_request", "bench_request_heartbeat",
                  "bench_request_progress", "claim_bench_task", "bench_task_heartbeat",
                  "bench_task_outcome", "read_bench_request"}
 
@@ -250,6 +253,7 @@ def test_the_exemptions_from_the_allowlist_are_pinned():
                               "post_bench_result", "list_bench_results", "bench_task_seat",
                               "post_drain_notice", "post_model_inventory", "post_unstick",
                               "post_watcher_report", "post_merger_lease",
+                              "post_cluster_lease", "post_drain_host",
                               "claim_bench_request",
                               "bench_request_heartbeat", "bench_request_progress",
                               "claim_bench_task", "bench_task_heartbeat", "bench_task_outcome",
@@ -271,6 +275,7 @@ def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():
         "/api/bench/suite/adopt", "/api/bench/runs", "/api/bench/results",
         "/api/bench/seat", "/api/fleet/drain-notices", "/api/fleet/model-inventory",
         "/api/fleet/unstick", "/api/fleet/watchers/report", "/api/fleet/merger-lease",
+        "/api/fleet/cluster-lease", "/api/fleet/drain-host",
             "/api/bench/requests/claim",
             "/api/bench/requests/claim-task",
     }

@@ -130,6 +130,38 @@ class Board:
         self.planner_reads = 0
         #: Fail the planner's `fleet_status` from this read on (1-based). None: never.
         self.fail_from: int | None = None
+        #: GRPH-2411. The server's cluster leases: item -> the agent holding it, and every
+        #: `/api/fleet/cluster-lease` and `/api/fleet/drain-host` body this run posted.
+        self.leases: dict[str, str] = {}
+        self.lease_posts: list[dict] = []
+        self.host_posts: list[dict] = []
+
+    def lease(self, body: dict) -> dict:
+        """`cluster_lease` as the server answers it, for one drain: whole or nothing."""
+        self.lease_posts.append(body)
+        items, agent = list(body.get("items") or []), body.get("agent_id")
+        if body.get("release"):
+            gone = [i for i in items if self.leases.get(i) == agent]
+            for i in gone:
+                del self.leases[i]
+            return {"granted": False, "released": len(gone), "items": items}
+        held = [{"item": i, "agent_id": self.leases[i], "host": "other"} for i in items
+                if self.leases.get(i) not in (None, agent)]
+        if held:
+            return {"granted": False, "held_by": held, "lapsed": [], "items": items}
+        self.leases.update({i: agent for i in items})
+        return {"granted": True, "held_by": [], "lapsed": [], "items": items}
+
+    def declare(self, body: dict) -> dict:
+        """`declare_host`: renew what is kept, give back this agent's other leases."""
+        self.host_posts.append(body)
+        agent = body.get("agent_id")
+        kept = {r["item"] for r in body.get("keep") or []}
+        released = [i for i, a in self.leases.items() if a == agent and i not in kept]
+        for i in released:
+            del self.leases[i]
+        return {"lease_seconds": 150, "renewed": sorted(kept), "released": released,
+                "lost": []}
 
     def clusters(self) -> list[dict]:
         return [{"items": [i], "claimable": [i]} for i in self.items if i not in self.taken]
@@ -150,6 +182,10 @@ def _drain_clients(workspace: Path, board: Board, **kw):
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/api/fleet/observations":
                 return inner(request)
+            if request.url.path == "/api/fleet/cluster-lease":
+                return httpx.Response(200, json=board.lease(json.loads(request.content)))
+            if request.url.path == "/api/fleet/drain-host":
+                return httpx.Response(200, json=board.declare(json.loads(request.content)))
             try:
                 body = json.loads(request.content)
             except ValueError:
