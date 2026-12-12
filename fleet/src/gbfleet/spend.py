@@ -286,6 +286,22 @@ class DrainSpend:
             return
         self.failed = error or "the drain record carried no spend block"
 
+    def summary(self) -> dict:
+        """What a run's report carries: the last block read (which scope used what, the cap
+        that binds, by how much it is over) plus `stopped`, why nothing is minted ("" when
+        minting is open) and `unread`, why the latest read gave no block ("" when it did)."""
+        block = self.last or {}
+        got = self.verdict()
+        return {
+            "window_hours": block.get("window_hours"), "unit": block.get("unit"),
+            "spent": block.get("spent"), "cap": block.get("cap"),
+            "cap_from": block.get("cap_from"), "reached": bool(block.get("reached")),
+            "over_by": int(block.get("over_by") or 0),
+            "by_scope": [dict(r) for r in block.get("by_scope") or [] if isinstance(r, dict)],
+            "stopped": got["stop_all"], "stopped_scopes": dict(got["stopped"]),
+            "unread": self.failed,
+        }
+
     def verdict(self) -> dict:
         got = drain_verdict(self.last)
         if self.failed:

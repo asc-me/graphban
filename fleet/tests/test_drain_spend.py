@@ -8,7 +8,11 @@ it which scopes may mint a new seat. What these tests pin:
   and reports spend per scope;
 - a scope's own ceiling stops only that scope;
 - a failed read keeps the last value read and mints nothing new until a read succeeds;
-- running seats are never counted down: the gate only decides NEW seats.
+- running seats are never counted down: the gate only decides NEW seats;
+- the `--drain` loop (GRPH-2395) reads the block with the record every cycle and obeys it:
+  a drain at its shared cap exits `spend_cap` having minted nothing more, with spend per
+  scope in the summary; a scope at its own ceiling is seated and reviewed no more while the
+  others run on; a server whose record has no block is refused, never read as "no limit".
 """
 from __future__ import annotations
 
@@ -18,6 +22,7 @@ from pathlib import Path
 from gbfleet import spend, until
 from gbfleet.scheduler import Scope
 from tests.test_drain_scheduler import _detail, _Server
+from tests.test_until_drain_record import Board, Ledger, _go, _scope
 
 A, B = "GRPH-P1", "GRPH-P2"
 SCOPES = [Scope(A, "prd"), Scope(B, "prd")]
@@ -127,3 +132,158 @@ def test_no_cap_stated_is_reported_as_such():
     line = spend.report_line(_block(5, 7))
     assert line.endswith("12, no cap stated")
     assert spend.allowed(SCOPES, None) == SCOPES, "no verdict passed: the drain is ungated"
+
+
+# ---- the `--drain` loop obeys the block it reads with the record ----------------------------
+
+def _board(block, *, items=None):
+    ledger = Ledger([_scope(A), _scope(B)])
+    ledger.spend["main"] = block
+    return ledger, Board(ledger, {"GRPH-1": {"prd_id": A}, "GRPH-2": {"prd_id": B}}
+                         if items is None else items)
+
+
+def test_a_drain_at_its_shared_cap_mints_nothing_and_reports_spend_per_scope(
+        git_repo, tmp_path, scripts, state):
+    """The acceptance, through `run(drain=...)`. Both scopes have a ready item and neither has
+    a ceiling of its own; the record says the shared cap is reached. Nothing is delegated,
+    nothing is minted, and the exit is the cap's own, never `idle`.
+
+    Sabotage: drop both `_spend_cap_reached` calls and the `spend` key from `_drain_args`;
+    GRPH-1 and GRPH-2 are delegated and the run ends `idle`.
+    """
+    _ledger, board = _board(_block(700, 400, cap=1000, cap_from="org"))
+    delegations: list[dict] = []
+    mints: list[dict] = []
+    result = _go(git_repo, tmp_path, scripts, state, board, delegations=delegations,
+                 minted_args=mints, max_workers=2)
+    out = result.as_json()
+    assert (out["ok"], out["reason"], out["exit"]) == (False, "spend_cap", 1), out
+    assert delegations == [] and mints == [] and out["spawned"] == 0 and out["minted"] == 0
+    assert "drain spend cap 1000" in out["detail"] and "the org limit binds" in out["detail"]
+    assert f"{A} 700" in out["detail"] and f"{B} 400" in out["detail"]
+    got = out["drain_spend"]
+    assert (got["spent"], got["cap"], got["cap_from"], got["reached"], got["over_by"]) == (
+        1100, 1000, "org", True, 100)
+    assert {r["scope"]: r["tokens"] for r in got["by_scope"]} == {A: 700, B: 400}
+    assert got["stopped"] and got["unread"] == ""
+
+
+def test_the_cap_reached_mid_run_lets_the_running_seat_finish_and_mints_no_other(
+        git_repo, tmp_path, scripts, state):
+    """One seat is minted under the cap; its spend takes the drain to the cap. The next
+    cycle's read stops every scope: B, under any ceiling of its own, is never seated, and the
+    run waits for the running seat before it exits.
+
+    Sabotage: drop the `_spend_cap_reached(drain)` call in `_loop` and pass no `spend` to the
+    scheduler; GRPH-2 is delegated after GRPH-1.
+    """
+    ledger, board = _board(_block(100, 0, cap=1000))
+    board.on_delegate = lambda args: ledger.spend.update(main=_block(1000, 0, cap=1000))
+    delegations: list[dict] = []
+    result = _go(git_repo, tmp_path, scripts, state, board, delegations=delegations)
+    out = result.as_json()
+    assert [d["id"] for d in delegations] == ["GRPH-1"]
+    assert (out["reason"], out["exit"], out["spawned"]) == ("spend_cap", 1, 1), out
+    assert out["drain_spend"]["reached"] is True
+
+
+def test_a_drain_under_its_cap_runs_as_before_and_still_reports_spend_per_scope(
+        git_repo, tmp_path, scripts, state):
+    _ledger, board = _board(_block(100, 50, cap=1000))
+    delegations: list[dict] = []
+    result = _go(git_repo, tmp_path, scripts, state, board, delegations=delegations,
+                 max_workers=2)
+    out = result.as_json()
+    assert sorted(d["id"] for d in delegations) == ["GRPH-1", "GRPH-2"]
+    assert out["reason"] == "idle" and out["drain_spend"]["stopped"] == ""
+    assert {r["scope"]: r["tokens"] for r in out["drain_spend"]["by_scope"]} == {A: 100, B: 50}
+
+
+def test_a_scope_at_its_own_ceiling_is_not_seated_while_the_other_scope_runs_on(
+        git_repo, tmp_path, scripts, state):
+    """B's ceiling is reached, the shared cap is not: A's item is seated, B's never is, and
+    the exit names the ceiling instead of reading `idle` over B's ready work.
+
+    Sabotage: drop `"spend"` from `_drain_args`; GRPH-2 is delegated too.
+    """
+    _ledger, board = _board(_block(10, 120, cap=1000, ceiling_b=100))
+    delegations: list[dict] = []
+    result = _go(git_repo, tmp_path, scripts, state, board, delegations=delegations,
+                 max_workers=2)
+    out = result.as_json()
+    assert [(d["id"], d.get("scope")) for d in delegations] == [("GRPH-1", A)]
+    assert out["reason"] == "idle-with-waits", out
+    assert any(f"{B}'s own spend ceiling 100" in w for w in out["waits"]), out["waits"]
+    assert set(out["drain_spend"]["stopped_scopes"]) == {B}
+    assert out["drain_spend"]["stopped"] == ""
+
+
+def test_a_scope_at_its_own_ceiling_gets_no_reviewer_seat_either(
+        git_repo, tmp_path, scripts, state):
+    """A reviewer's seat is a seat. B's review row waits for the window; nothing is minted
+    for it, and the row is still named as unsigned.
+
+    Sabotage: drop the `_ceilinged` filter on `unheld_review`; a review-only seat scoped to B
+    is minted.
+    """
+    review = [{"id": "GRPH-5", "status": "review", "claimed_by": "GRPH-A1",
+               "review_claimed_by": "", "prd_id": B}]
+    _ledger, board = _board(_block(10, 120, cap=1000, ceiling_b=100), items={})
+    mints: list[dict] = []
+    result = _go(git_repo, tmp_path, scripts, state, board, review=review, minted_args=mints)
+    out = result.as_json()
+    assert mints == [] and out["spawned"] == 0, out
+    assert out["reason"] == "review-unsigned" and out["review"] == ["GRPH-5"]
+    assert any(f"{B}'s own spend ceiling" in w for w in out["waits"])
+
+
+def test_a_record_with_no_spend_block_is_refused_before_anything_is_minted(
+        git_repo, tmp_path, scripts, state):
+    """A server that computes no block states no limits; that is not "no limit".
+
+    Sabotage: let `DrainView.refresh` accept the record; both items are delegated uncapped.
+    """
+    _ledger, board = _board(None)
+    delegations: list[dict] = []
+    result = _go(git_repo, tmp_path, scripts, state, board, delegations=delegations)
+    out = result.as_json()
+    assert (out["ok"], out["reason"], out["exit"]) == (False, "config", 2), out
+    assert "`spend` block" in out["detail"] and delegations == []
+
+
+def test_a_failed_record_read_is_a_failed_spend_read():
+    """One call reads both. The view keeps the last block for the report and its verdict
+    stops every scope until a read succeeds."""
+    ledger = Ledger([_scope(A), _scope(B)])
+    ledger.spend["main"] = _block(100, 50, cap=1000)
+    view = until.DrainView(ref="main")
+    view.refresh(ledger)
+    assert view.spend.verdict()["stop_all"] == ""
+    ledger.fail_reads = "connection refused"
+    view.refresh(ledger)
+    got = view.spend.verdict()
+    assert "connection refused" in got["stop_all"] and view.spend.last["spent"] == 150
+    assert spend.allowed(view.scopes, got) == []
+    assert view.spend.summary()["unread"] == "connection refused"
+    ledger.fail_reads = None
+    view.refresh(ledger)
+    assert view.spend.verdict()["stop_all"] == ""
+
+
+def test_the_exit_says_by_how_much_the_drain_ended_over_its_cap():
+    """Running seats finish after the cap is reached and their spend counts. The exit reads
+    the record once more and reports the overshoot; a read that fails says the figure is
+    unread and keeps the sentence from the last good read."""
+    ledger = Ledger([_scope(A), _scope(B)])
+    ledger.spend["main"] = _block(1000, 0, cap=1000)
+    view = until.DrainView(ref="main")
+    view.refresh(ledger)
+    first = "reached at the cap [waited for 1 live child(ren) to finish]"
+    ledger.spend["main"] = _block(1000, 180, cap=1000)
+    said = until._spend_cap_final(view, ledger, first)
+    assert "180 over" in said and f"{B} 180" in said and "[waited for 1 live" in said
+    assert view.spend.summary()["over_by"] == 180
+    ledger.fail_reads = "timed out"
+    said = until._spend_cap_final(view, ledger, first)
+    assert said.startswith(first) and "could not be read: timed out" in said
