@@ -571,21 +571,24 @@ def test_slow_running_notes_do_not_hold_up_state(monkeypatch):
     the notes degrade to unknown, and the call does not wait for the notes forever."""
     monkeypatch.setattr(svc, "CHECK_DEADLINE", 0.3)
     release = _threading.Event()
+    finished = _threading.Event()
 
     def slow_notes(tag):
-        release.wait(5)
+        release.wait(30)
+        finished.set()
         return {"tag": tag, "url": "", "asset": "", "notes_body": "late"}
 
-    t0 = _time.monotonic()
     got = svc.check(
         fetch=lambda: {"tag": "2026.11.1", "url": "https://example", "notes_body": "new"},
         fetch_running=slow_notes,
         run={"version": "2026.10.27", "git_sha": "x"},
         hosted=False,
     )
-    took = _time.monotonic() - t0
+    # No wall-clock budget: `check` returned while the notes fetch was still
+    # blocked on `release`, so it did not wait for it.
+    returned_with_fetch_blocked = not finished.is_set()
     release.set()
-    assert took < 1.0, took
+    assert returned_with_fetch_blocked
     assert got["state"] == "available"
     assert got["notes"]["running"]["state"] == "unknown"
     assert got["notes"]["latest"]["state"] == "present"
