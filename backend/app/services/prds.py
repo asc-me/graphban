@@ -8743,7 +8743,8 @@ def _resplittable_sections(db: Session, prd: Prd, cov: dict,
     the refused item was held for good. Only when EVERY standing item on the section is
     refused-blocked: a section with any other work is left alone. Only when the section
     now has two or more pieces: a section still without them would only be refused again,
-    and filing a second blocked item for it helps nobody.
+    and filing a second blocked item for it helps nobody — unless it is now offered whole
+    (`_offered_whole_now`, GRPH-2420).
     """
     out: dict[str, list[Item]] = {}
     for p in cov["sections"]:
@@ -8754,10 +8755,29 @@ def _resplittable_sections(db: Session, prd: Prd, cov: dict,
             if it.key in p["item_ids"] and not _is_resolved(it)]
         if not rows or not all(_is_refused_oversized(it) for it in rows):
             continue
-        _preamble, real = section_pieces(bodies.get(p["section"], "").strip())
-        if len(real) >= 2:
+        body = bodies.get(p["section"], "").strip()
+        _preamble, real = section_pieces(body)
+        if len(real) >= 2 or all(_offered_whole_now(it, body) for it in rows):
             out[p["section"]] = sorted(rows, key=lambda r: r.number or 0)
     return out
+
+
+def _offered_whole_now(it, body: str) -> bool:
+    """A refused item whose section the proposal now offers whole (GRPH-2420).
+
+    Refused for its area count alone, carrying one acceptance clause, on a body under the
+    size limit: the rule that offers one-clause sections whole files it unblocked, so the
+    refusal is no longer coverage. Read off the item as filed — its blocker names the first
+    signal that exceeded, and the clauses are its own `## Acceptance`, ahead of the framing
+    snapshot (`_compose_task`).
+    """
+    from app.services.fleet import parse_acceptance
+
+    reason = (it.blocker or "").split(_REFUSED_OVERSIZED, 1)[-1].strip()
+    if not reason.startswith("touchpoint_areas ") or len(body) > OVERSIZED_BODY_CHARS:
+        return False
+    own = (it.description or "").split("\n\n---\n\n## Context from ", 1)[0]
+    return len(parse_acceptance(own)[0]) == 1
 
 
 def _supersede_refused(db: Session, prd: Prd, section: str, old: list[Item],
@@ -9328,6 +9348,16 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         # instead, and do not advertise an oversized flag the caller cannot act on.
         # `size` still shows the signal that exceeded. Empty `split_refused` means we
         # looked: the section was not oversized, or it split.
+        # GRPH-2420. One acceptance clause and nothing oversized but the area count: a
+        # split partitions nothing whatever pieces the body has, so the section is offered
+        # whole, as the several-paragraph case already is (GRPH-1938, GRPH-2404). A wall of
+        # text over the body limit is still refused (GRPH-1900): its size is the problem.
+        exceeded = {s["signal"] for s in size["size"] if s["exceeded"]}
+        if (size["oversized"] and not sub_items and not no_partition
+                and len(clauses) == 1 and exceeded == {"touchpoint_areas"}):
+            no_partition = (
+                f"{size['oversized_reason']}; one acceptance clause, so a split partitions "
+                "nothing and the section is offered whole")
         split_refused = no_partition
         if size["oversized"] and not sub_items and not no_partition:
             # Only one piece and no lead to split it from. Saying "no bold piece" when
