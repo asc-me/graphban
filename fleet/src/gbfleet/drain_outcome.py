@@ -273,3 +273,156 @@ def dead_adapter_reason(adapter: str, said: str, count: int = ADAPTER_DEAD_AFTER
     if said:
         return f"{adapter}: {said}"
     return f"{adapter}: {count} children in a row exited without registering and printed nothing"
+
+
+# ---- GRPH-2428: a drain that makes no progress stops and tells a person ----
+#
+# Seen on drain GBC-P24: about 80 passes in a row with the same summary (`review-unsigned`,
+# `spawned: 3`, every child `touched: []`) at about $0.45 a pass, while the service reported
+# `running`. GRPH-2426 fixed that cause and backs off fruitless passes; this is the backstop
+# for any cause. A pass that spawned children and moved nothing counts one; any movement
+# resets the count. At `NO_PROGRESS_AFTER` the drain stops spawning for the items involved,
+# writes why on each of them and raises one notice.
+
+#: Consecutive no-progress passes before the drain stops spawning for their items.
+NO_PROGRESS_AFTER = 3
+#: Marks a blocker this backstop wrote, so a person's own blocker is never overwritten and a
+#: cleared blocker is read as "a person let it go again".
+NO_PROGRESS_MARK = "[gbfleet:no-progress]"
+#: The most refusal lines a record keeps.
+_REFUSALS_KEPT = 10
+
+
+@dataclass(frozen=True)
+class PassFacts:
+    """What one `until` pass did, as the counter needs it. Built by `until`; pure here."""
+
+    spawned: int = 0
+    #: Branches this pass measured with at least one changed file.
+    commits: int = 0
+    #: Merges this pass completed.
+    merges: int = 0
+    #: Children that claimed a build item: that claim moved the item to `in_progress`.
+    build_claims: int = 0
+    #: `{item: status}` read before the pass and after it. A status read that failed is
+    #: absent from `after`, and then the pass is `unknown`, never "no change". An item with
+    #: no `before` (first seen this pass) is compared with nothing.
+    before: dict = field(default_factory=dict)
+    after: dict = field(default_factory=dict)
+    #: Items the pass was about: the rows its children were spawned for or held.
+    items: tuple = ()
+    #: What the server told the children (or the supervisor) when it refused them.
+    refusals: tuple = ()
+    tokens: int = 0
+    unreported: int = 0
+
+
+def progress_of(facts: PassFacts) -> list[str]:
+    """The kinds of progress the pass made: `commit`, `merge`, `status`. Empty is none."""
+    kinds = []
+    if facts.commits:
+        kinds.append("commit")
+    if facts.merges:
+        kinds.append("merge")
+    if facts.build_claims or any(
+            status and item in facts.after and facts.after[item] != status
+            for item, status in facts.before.items()):
+        # A sign-off is a status change (review -> done), so it is counted here.
+        kinds.append("status")
+    return kinds
+
+
+def _unread(facts: PassFacts) -> bool:
+    """A status the pass could not read afterwards: unknown, which is not "unchanged"."""
+    return any(item not in facts.after for item in (*facts.items, *facts.before))
+
+
+def no_progress_reason(stall: dict) -> str:
+    """One sentence for the notice, the item blocker and `service status`."""
+    n = int(stall.get("count") or 0)
+    spend = stall.get("spend") or {}
+    said = "; ".join(stall.get("refusals") or []) or "nothing the supervisor could read"
+    unreported = int(spend.get("unreported") or 0)
+    cost = f"{int(spend.get('tokens') or 0)} tokens over {int(spend.get('children') or 0)} " \
+           "children" + (f" ({unreported} did not report)" if unreported else "")
+    return (f"no progress for {n} passes in a row (no commit, sign-off, merge or status "
+            f"change); spent {cost}; the children were told: {_short_blocker(said)}")
+
+
+def note_pass(record: dict | None, facts: PassFacts, *,
+              after: int = NO_PROGRESS_AFTER) -> tuple[dict, str]:
+    """Count one pass into `record`. Returns `(new record, event)`.
+
+    `event` is `progress` (count reset, and a stall is over), `counted`, `stalled` (this
+    pass reached `after`: stop its items and notify, once) or `unchanged` (spawned nothing,
+    spawned for no item it can name, or a status could not be read — none is evidence of no
+    progress).
+
+    The record: `count`, `items`, `refusals`, `spend` and `statuses` are the running count.
+    `stall` is the stall in force (`count`, `items`, `refusals`, `spend`, `reason`): set by
+    the pass that reaches `after`, dropped by progress. The count starts again from zero
+    after a stall, so further passes that go nowhere on OTHER items stall again and stop
+    those too. `stopped` (the items the drain no longer spawns for) is `until`'s to write
+    and lift; it is carried through untouched, and progress elsewhere does not lift it.
+    """
+    old = dict(record or {})
+    stopped = {"stopped": old["stopped"]} if old.get("stopped") else {}
+    if progress_of(facts):
+        return {"count": 0, **stopped}, "progress"
+    if not facts.spawned or not facts.items or _unread(facts):
+        return old, "unchanged"
+    count = int(old.get("count") or 0) + 1
+    items = list(old.get("items") or [])
+    items += [i for i in facts.items if i not in items]
+    refusals = list(old.get("refusals") or [])
+    refusals += [r for r in facts.refusals if r and r not in refusals]
+    refusals = refusals[-_REFUSALS_KEPT:]
+    spend = dict(old.get("spend") or {})
+    spend = {"tokens": int(spend.get("tokens") or 0) + int(facts.tokens or 0),
+             "children": int(spend.get("children") or 0) + int(facts.spawned or 0),
+             "unreported": int(spend.get("unreported") or 0) + int(facts.unreported or 0)}
+    statuses = {**(old.get("statuses") or {}), **facts.after}
+    if count < after:
+        new = {"count": count, "items": items, "refusals": refusals, "spend": spend,
+               "statuses": statuses, **stopped}
+        if old.get("stall"):
+            new["stall"] = old["stall"]
+        return new, "counted"
+    stall = {"count": count, "items": items, "refusals": refusals, "spend": spend}
+    stall["reason"] = no_progress_reason(stall)
+    return {"count": 0, "statuses": statuses, "stall": stall, **stopped}, "stalled"
+
+
+def no_progress_blocker(stall: dict) -> str:
+    """The blocker written on each stopped item. A person clears it to let the drain retry.
+
+    It says "a person": the server refuses a blocker that names nothing it waits on
+    (`build.blocker_names_what_it_waits_on`), and a blocker naming a person is never turned
+    into a dependency on the item keys the quoted refusals happen to mention.
+    """
+    return (f"gbfleet stopped spawning for this item and it now waits on a person: "
+            f"{stall.get('reason') or ''}. Clear this blocker (and move the item back to "
+            f"next if it reads blocked) to let the drain try again. {NO_PROGRESS_MARK}")
+
+
+def is_no_progress_blocker(blocker: str) -> bool:
+    """Whether this backstop wrote the blocker."""
+    return NO_PROGRESS_MARK in str(blocker or "")
+
+
+#: What a stopped item's wait line says after its id.
+_STOP_LINE = ": stopped: "
+
+
+def stopped_items(record: dict | None) -> dict[str, str]:
+    """`{item: wait line}` for the items the record keeps the drain from spawning for."""
+    out: dict[str, str] = {}
+    for item, entry in sorted(((record or {}).get("stopped") or {}).items()):
+        why = entry.get("reason") if isinstance(entry, dict) else ""
+        out[str(item)] = f"{item}{_STOP_LINE}{_short_blocker(why or 'no progress')}"
+    return out
+
+
+def is_stop_line(line: str) -> bool:
+    """Whether `line` is a `stopped_items` wait line: the stop itself, not a refusal."""
+    return _STOP_LINE in str(line or "")
