@@ -140,7 +140,7 @@ function Recommendation({ rec }: { rec: ImportRecommendation }) {
           ))}
         </div>
       )}
-      <span className="text-[11px] text-muted">{rec.trial}</span>
+      <span className="text-small text-muted">{rec.trial}</span>
     </section>
   );
 }
