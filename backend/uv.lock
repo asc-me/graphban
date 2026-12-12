@@ -770,7 +770,7 @@ wheels = [
 
 [[package]]
 name = "graphban-api"
-version = "2026.12.36"
+version = "2026.12.37"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },
