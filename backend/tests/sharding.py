@@ -24,12 +24,25 @@ three passes. Two ways to get a number that looks measured and is not:
   a 35-file session. CI runs ~173 files per shard in one `-n auto` process, so the
   in-session figure is the CI-faithful one.
 
-The committed numbers are not one scale. Against a 2026-11-24 refresh they run 0.56x-8.31x
-(`tests/test_prd_coverage.py` 0.93 committed vs 7.73 measured; the three lowest ratios are
-weights hand-committed during recent CI-red rebuilds, measured run-alone and so sitting
-above the in-session scale). That costs balance, never correctness. But appending today's
-measurements to the older ones is mixing scales, so when the split actually drifts,
-re-measure the whole file in one pass instead of appending to it.
+The committed numbers are one scale as of 2026-12-11 (GRPH-2405): every file was re-measured
+in one refresh, replacing the older mixed-scale table (which ran 0.56x-8.31x against a
+2026-11-24 measurement). Three full-suite passes (all 619 files, 10011 tests, each ~51 min),
+each a serial `pytest tests` in its own Postgres 16 container, run side by side on an
+18-core host; the committed figure is the per-file median of the three. The whole table sums
+to ~3070s, so it is about 3.3x the old one: compare a new file's weight against this table,
+not against an older one. Across the three passes no file over 0.5s varied by more than 2.9x.
+Appending today's measurements to these is mixing scales again, so when the split actually
+drifts, re-measure the whole file in one pass instead of appending to it.
+
+Two files landed on main after that refresh and are put on its scale, not appended raw. Each
+was measured in three serial Postgres passes of a 35-file session (itself plus the same 34
+other files), and its median divided by what those 34 summed to against their committed
+weights:
+
+- `tests/test_drain_merger_lease.py`: 4.46/5.40/5.58s (median 5.40), the 34 at 0.71x, so
+  5.40/0.71 = 7.57.
+- `tests/test_drain_spend.py`: 2.47/2.34/1.92s (median 2.34), the 34 at 0.703x, so
+  2.34/0.703 = 3.33. Main carried it at 0.3, appended to the older table.
 """
 from __future__ import annotations
 
