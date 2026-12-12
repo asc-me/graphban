@@ -4189,6 +4189,12 @@ class Merger:
     #: Set once the client turned out not to hold a tool this needs. Reported once and the
     #: merger stops asking, rather than a refusal per tick for the length of the wave.
     disabled_because: str = ""
+    #: GRPH-2398 (P122 "Merge and review"): the drain this Merger lands PRs for, when it was
+    #: started on one. With no drain named, a `prd_id` / `line_id` scope finds its drain on the
+    #: server. Either way only the host holding the drain's merger lease merges this tick.
+    drain: str = ""
+    #: The last thing said about the lease, so a refused host logs a change, not every tick.
+    lease_said: str = ""
     #: Item ids already discovered as candidates, so we do not re-scan them every tick.
     _seen: set[str] = field(default_factory=set, repr=False)
     #: JSON of item id → merge receipt. A fresh process loads it so a merge already
@@ -4236,6 +4242,12 @@ class Merger:
                 release = self._release()
                 if release is None:
                     break
+            # GRPH-2398: asked before EVERY merge, not once a tick — that is the renewal, and
+            # a host whose lease lapsed mid-tick stops at the next PR instead of racing the
+            # host that took over. Refused or unread: nothing merges and nothing is stamped,
+            # so the item is still due the moment this host holds the lease.
+            if not self._hold_merge_lease():
+                break
             self.asked_at[item_id] = stamp
             got = self._attempt(wave, item_id, release)
             if got is None:
@@ -4348,6 +4360,49 @@ class Merger:
             item=item_id, selector=selector or propose_mod.pr_selector(item) or "",
             skipped=True, checked=("merge-receipt",),
             reason=f"already merged and recorded ({receipt})")
+
+    def _hold_merge_lease(self) -> bool:
+        """May this host merge now? True only when it holds its drain's merger lease, or when
+        there is no drain to share: an unscoped Merger, or a scope the server says is in no
+        drain (then nothing elects a merger, and it merges as it did before drains).
+
+        Fails CLOSED: a lease that could not be asked is not one this host holds, because two
+        hosts that both read "could not ask" as "mine" are the race the lease exists to stop.
+        """
+        scope = self.prd_id or self.line_id
+        if not (self.drain or scope):
+            return True
+        ask = getattr(self.client, "post_merger_lease", None)
+        if ask is None:
+            # A stand-in client with no REST surface (the in-process test fakes). Every real
+            # `Graphban` has the method, so this is never how a drain skips the lease.
+            return True
+        if not self.agent_id:
+            self._say_lease("merge waits: no registered agent to hold the drain's merger lease as")
+            return False
+        try:
+            got = ask(agent_id=self.agent_id, drain=self.drain, scope="" if self.drain else scope)
+        except ObservationRefused as exc:
+            self._say_lease(f"merge waits: the drain's merger lease could not be asked: {exc}")
+            return False
+        # A drain in a sibling project is elected on and not named (`in_drain`, `drain: null`):
+        # the same lease, said without the name this key may not read.
+        drain = got.get("drain")
+        named = f"drain {drain}" if drain else "its scope's drain (another project's)"
+        if got.get("held"):
+            self._say_lease(f"merging for {named}" if drain or got.get("in_drain") else "")
+            return True
+        self._say_lease(f"merge waits: {named} is merged by "
+                        f"{got.get('holder') or 'another host'} (lease until "
+                        f"{got.get('expires_at') or 'unknown'})")
+        return False
+
+    def _say_lease(self, text: str) -> None:
+        if text == self.lease_said:
+            return
+        self.lease_said = text
+        if text:
+            observe.emit("merge_lease", drain=self.drain, detail=text)
 
     def _release(self) -> str | None:
         """The project's release ref ("" when unset), or None when it could not be read."""

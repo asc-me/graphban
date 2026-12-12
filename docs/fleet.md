@@ -195,10 +195,22 @@ install`. `--dry-run` with `--drain` is not supported yet; dry-run each scope wi
 Not changed for a drain yet, each its own item: a scope leaving the drain when it completes,
 and its notice (GRPH-2399; until then a drain run ends as an unscoped run does, `idle`
 included, and a service restarts it on its interval, which reads the record again); the
-shared spend cap (GRPH-2400; `--budget` is the whole run's); the merger lease and the review
-watcher reading the record (GRPH-2398). A drain run also has none of what is specific to one
-PRD or one line: the `stuck` exit and the quiet-PRD stop of a `--prd` run, and the `unready`
-list and bench request of a `--line` run.
+shared spend cap (GRPH-2400; `--budget` is the whole run's). A drain run also has none of
+what is specific to one PRD or one line: the `stuck` exit and the quiet-PRD stop of a `--prd`
+run, and the `unready` list and bench request of a `--line` run.
+
+A drain has one merger, whichever hosts serve it (GRPH-2398). A `--drain` run's Merger asks
+`POST /api/fleet/merger-lease` by the record's name before every merge, and a `--prd` /
+`--line` run asks by its scope, which the server resolves to the drain holding it, in
+whichever project that drain lives. Only the host holding the lease merges; a host that is
+refused, or that could not ask, merges nothing and keeps the item due. The lease lapses on
+the presence timeout, so another attached host takes merging over when the merging host
+dies. `gbfleet up --merge` and the review-ready watcher's `--merge` name no PRD, line or
+drain and ask for no lease.
+
+Review coverage comes from the record too: a `--drain` planner registers with
+`capabilities.scope = {"drain": <record>}` and no list of PRDs, and the review-ready watcher
+reads that record's scopes from `fleet_status.drains` every cycle.
 
 Host capacity is the memory gate's count plus adapter availability: the run's own `--adapter`
 (resolved at start, `--binary` included) unless this run called it dead or out of quota, and
