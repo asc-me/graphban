@@ -1398,15 +1398,8 @@ def _until(args) -> int:
             planner, prd=args.prd or None, line=args.line if not args.prd else None,
             name=os.environ.get(until_mod._SERVICE_NAME_ENV, ""))
         print(f"gbfleet until: {note}", file=sys.stderr)
-    runner = run_until
-    if args.drain:
-        def runner(*a, **kw):  # noqa: E306 — same call, the record's scopes instead of one
-            kw.pop("prd", None)
-            kw.pop("line", None)
-            return until_mod.run_drain(*a, drain=args.drain, run_one=run_until,
-                                       on_scope=emit_until, **kw)
     try:
-        result = runner(
+        result = run_until(
             Path(args.repo),
             factory,
             planner,
@@ -1441,6 +1434,8 @@ def _until(args) -> int:
             stall_after=args.stall_after,
             acknowledge_reach=acknowledge,
             on_notice=service_mod.hook_for(args.on_notify),
+            # GRPH-2395. The record names the scopes; `run` reads it every cycle.
+            **({"drain": args.drain} if args.drain else {}),
         )
     except RepoLocked as exc:
         print(f"gbfleet until: {exc}", file=sys.stderr)
@@ -1733,6 +1728,12 @@ def _service(args) -> int:
         return _clear_spend(args.name, args.attempt)
 
     if act == "uninstall":
+        # GRPH-2395. A `--prd` / `--line` unit's one-scope drain record is released with the
+        # unit (best effort, one line), so its scope can join another drain afterwards.
+        from . import drain as drain_mod
+        found = service_mod.host()
+        if found.kind:
+            drain_mod.release_record(args.name, found.kind)
         try:
             removed = service_mod.uninstall(args.name)
         except service_mod.Refused as exc:

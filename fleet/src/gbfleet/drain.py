@@ -1366,6 +1366,9 @@ def remove(name: str, *, out: TextIO | None = None, err: TextIO | None = None) -
         lookup = resolve_key_id(ledger, name, key, kind)
     key = ""
 
+    # GRPH-2395. Before the unit and env file go: the drain's own one-scope record is
+    # released, so the PRD can be added to another drain with one `add_to_drain`.
+    release_record(name, kind, out=out)
     failed = manual = False
     try:
         removed = service.uninstall(name, kind=kind)
@@ -1423,6 +1426,60 @@ def remove(name: str, *, out: TextIO | None = None, err: TextIO | None = None) -
     if failed:
         return 1
     return EXIT_MANUAL_REVOKE if manual else 0
+
+
+def _record_ledger(**kw) -> object:
+    """The client `release_record` asks with. Its own function so a test (and the suite's
+    conftest) can stand in for the server: removing a unit must never need a real one."""
+    return client_mod.Graphban(**kw)
+
+
+def release_record(name: str, kind: str, *, out: TextIO | None = None,
+                   connect: Callable[..., object] | None = None) -> str:
+    """Release the one-scope drain record of the `--prd` / `--line` unit `name` (GRPH-2395).
+
+    Call BEFORE the unit and its env file are removed: the scope and the server come from
+    the unit, and the key from the env file it loads. A unit with neither flag (a `--drain`
+    unit, a watcher, an unscoped drain) made no record and is left alone, as is one whose
+    key cannot be read. Prints and returns one `drain record:` line, or "" when there was
+    nothing to do. Never raises: a record that cannot be released must not stop a removal.
+    """
+    try:
+        args = service.until_args_of(name, kind) or []
+        prd = service.value_of(args, "--prd")
+        has_line = "--line" in args or any(a.startswith("--line=") for a in args)
+        if service.value_of(args, "--drain") or "--on" in args or not (prd or has_line):
+            return ""
+        line = ""
+        if not prd:
+            line = service.value_of(args, "--line") or ""
+            if line.startswith("--"):  # bare `--line`: the next token is another flag
+                line = ""
+        owner = service.borrowed_credential(name, kind) or name
+        key = _read_key(service.env_path_for(owner))
+        if not key:
+            said = (f"drain record: NOT released: no {service.API_KEY_ENV} for {name!r} to ask "
+                    f"with. Before `add_to_drain` on another drain, call "
+                    f"remove_from_drain({name!r}, <its scope>)")
+        else:
+            from . import until as until_mod
+
+            make = connect or _record_ledger
+            ledger = make(
+                base_url=service.value_of(args, "--server") or client_mod.gban_url(),
+                api_key=key, allowed=until_mod.RECORD_RELEASE_TOOLS,
+                project_id=service.value_of(args, "--project") or "", timeout=10.0)
+            try:
+                said = "drain record: " + until_mod.release_scope_record(
+                    ledger, prd=prd or None, line=None if prd else line, name=name)
+            finally:
+                close = getattr(ledger, "close", None)
+                if close is not None:
+                    close()
+    except Exception as exc:  # noqa: BLE001 — see the docstring
+        said = f"drain record: NOT released ({exc})"
+    print(said, file=out or sys.stdout)
+    return said
 
 
 def _env_plan(name: str, kind: str, env: Path) -> service.Plan:

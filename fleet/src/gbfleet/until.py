@@ -26,6 +26,7 @@ import subprocess
 import fnmatch
 import json
 import time
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,6 +53,7 @@ from .spawn import LaunchFailed, VendorLimit
 from . import entitlements as ent_mod
 from .adapters import AdapterError
 from .headroom import Headroom
+from . import headroom as headroom_mod
 from . import scheduler as sched
 from .supervisor import (
     _declared_into, unreaped as unreaped_of,
@@ -223,10 +225,12 @@ class Report:
     wave: Wave | None = None
     #: GRPH-1962. `[{item, reason}]` on a `stuck` exit; None on every other.
     stuck: list[dict] | None = None
-    #: GRPH-2395. A `--drain` run only: the drain record's name, and one row per scope run
-    #: (`{scope, kind, pass, reason, exit, spawned, minted}`). None on a one-scope run.
+    #: GRPH-2395. A `--drain` run only: the drain record's name, and the scopes its LAST
+    #: good read named (`{scope, kind, priority, max_seats}`, the record's order). None on a
+    #: one-scope run. `drain_reads` is how many times the record was read: once per cycle.
     drain: str | None = None
     scopes: list[dict] | None = None
+    drain_reads: int | None = None
 
     def as_json(self) -> dict:
         payload = {
@@ -255,8 +259,9 @@ class Report:
             **({"unready": list(self.unready)} if self.unready is not None else {}),
             # GRPH-1962. Only on a `stuck` exit: each unfinished PRD item and why.
             **({"stuck": list(self.stuck)} if self.stuck is not None else {}),
-            # GRPH-2395. Only on a `--drain` run: what the record named and how each scope ended.
-            **({"drain": self.drain, "scopes": list(self.scopes or [])}
+            # GRPH-2395. Only on a `--drain` run: the record, and the scopes it named last.
+            **({"drain": self.drain, "scopes": list(self.scopes or []),
+                "drain_reads": self.drain_reads or 0}
                if self.drain is not None else {}),
             # GRPH-834. Always present, including when nothing was measured: an absent key
             # reads as "this build has no spend reporting", and a zeroed block with
@@ -406,8 +411,13 @@ def run(
     clock: Callable[[], float] = time.monotonic,
     acknowledge_reach: set[str] | None = None,
     on_notice: Callable[[dict], None] | None = None,
+    drain: str | None = None,
 ) -> Report:
     """Hold the repo lock and run until idle, a cap, or a config refusal.
+
+    `drain` (GRPH-2395) names a drain RECORD (its id or name) instead of a scope: the loop
+    reads it at the start of every cycle and seats ready work across every scope it names
+    (`DrainView`, `scheduler`). Exclusive with `prd`, `line` and pre-minted `seats`.
 
     `merge` (GRPH-846, default OFF) makes the loop finish the merge of each item it sees
     reach `done` — see `supervisor.Merger` for the preconditions, every one of them checked.
@@ -434,6 +444,16 @@ def run(
     pool = list(seats or [])
     minted = 0
     wave = Wave()
+    view = DrainView(ref=drain) if drain else None
+
+    def _stamp(report: Report) -> Report:
+        """A `--drain` run's report names the record and what it last read (GRPH-2395)."""
+        if view is not None:
+            report.drain = view.name or view.ref
+            report.scopes = [{"scope": s.key, "kind": s.kind, "priority": s.priority,
+                              "max_seats": s.max_seats} for s in view.scopes]
+            report.drain_reads = view.reads
+        return report
 
     from . import observe
     observe.configure(state)
@@ -451,6 +471,14 @@ def run(
             check_budget_can_be_enforced(adapter, budget)
         if prd and line is not None:
             raise ConfigError("--prd and --line cannot be combined: one run drains one scope")
+        if view is not None and (prd or line is not None):
+            # GRPH-2395. The record is the scope; a flag beside it would be a second answer.
+            raise ConfigError("--drain takes its scopes from the drain record; it cannot be "
+                              "combined with --prd or --line")
+        if view is not None and pool:
+            raise ConfigError("--drain cannot be combined with pre-minted seats: a seat from "
+                              "--seats carries no scope, so its child could claim past every "
+                              "scope in the record")
         if line is not None and pool:
             raise ConfigError("--line cannot be combined with pre-minted seats: a seat from "
                               "--seats carries no line, so those children could claim past it")
@@ -492,6 +520,15 @@ def run(
             # GRPH-1697. From `get_context.maintenance_line`, never `get_prd`.
             line = resolve_line(planner, line)
             observe.emit("line", detail=line)
+        if view is not None:
+            # GRPH-2395. The first read, before the lock: a drain this project does not have
+            # is a config refusal (raised inside), and a record that cannot be read is said
+            # as that. Neither is a drain with no scopes, which would exit `idle`.
+            view.refresh(planner)
+            if view.error:
+                raise CapError("server_error",
+                               f"the drain record {view.ref!r} could not be read: {view.error}")
+            observe.emit("drain", detail=view.sentence())
         # GRPH-1012. Resolved ONCE for the wave, before anything is cut from it or
         # published against it: the operator's `--base`, else the project's MEASURED
         # gitops base, else the remote's default ref — fetched, and never this checkout's
@@ -582,6 +619,7 @@ def run(
                 acknowledge_reach=acknowledge_reach,
                 verified_merges=verified_merges_path(repo, state),
                 on_notice=on_notice,
+                drain=view,
               )
             except ToolFailed as exc:
                 # GRPH-1669. A roster read (`fleet_status`) answered with a tool error.
@@ -610,15 +648,15 @@ def run(
                 result.ok = False
             minted = result.minted
             persist()
-            return result
+            return _stamp(result)
     except ConfigError as exc:
         wave.reason = "config"
-        return Report(ok=False, reason="config", exit=2, detail=str(exc), wave=wave,
-                      minted=minted, spawned=len(wave.spawned))
+        return _stamp(Report(ok=False, reason="config", exit=2, detail=str(exc), wave=wave,
+                      minted=minted, spawned=len(wave.spawned)))
     except wt_mod.BaseBranchNotFound as exc:
         wave.reason = "config"
-        return Report(ok=False, reason="config", exit=2, detail=str(exc), wave=wave,
-                      minted=minted, spawned=len(wave.spawned))
+        return _stamp(Report(ok=False, reason="config", exit=2, detail=str(exc), wave=wave,
+                      minted=minted, spawned=len(wave.spawned)))
     except VendorLimit as exc:
         # GRPH-829. Its own reason, because "cap" is what this wave reported before and it is
         # the wrong instruction: `cap` says the operator's own `--max-children` was reached and
@@ -626,64 +664,53 @@ def run(
         # that helps is the clock. The wave ended on the wrong reason AND burned three of six
         # child slots getting there.
         wave.reason = "vendor_limit"
-        return Report(ok=False, reason="vendor_limit", exit=1, detail=str(exc), wave=wave,
-                      minted=minted, spawned=len(wave.spawned))
+        return _stamp(Report(ok=False, reason="vendor_limit", exit=1, detail=str(exc), wave=wave,
+                      minted=minted, spawned=len(wave.spawned)))
     except CapError as exc:
         wave.reason = exc.reason
         if exc.reason == "capacity":
             _report_capacity_utilization(planner, wave)
-        return Report(ok=False, reason=exc.reason, exit=1, detail=str(exc), wave=wave,
-                      minted=minted, spawned=len(wave.spawned))
+        return _stamp(Report(ok=False, reason=exc.reason, exit=1, detail=str(exc), wave=wave,
+                      minted=minted, spawned=len(wave.spawned)))
     except ToolFailed as exc:
         # GRPH-1669. One FAILED line naming the tool and the server's message, not a
         # traceback. Recorded here too for an error raised before the loop had children.
         record_server_error(wave, exc)
         wave.reason = "server_error"
-        return Report(ok=False, reason="server_error", exit=1, detail=str(exc), wave=wave,
-                      minted=minted, spawned=len(wave.spawned))
+        return _stamp(Report(ok=False, reason="server_error", exit=1, detail=str(exc), wave=wave,
+                      minted=minted, spawned=len(wave.spawned)))
     except watchdog_mod.Stalled as exc:
         # GRPH-1577. A stall while a signed-off merge is still outstanding is not a
         # drained queue. Name the items; `idle` is how the open PR was left behind.
         if wave.merge_pending:
             lines = list(wave.merge_pending)
             wave.reason = "merge-pending"
-            return Report(ok=False, reason="merge-pending", exit=0,
+            return _stamp(Report(ok=False, reason="merge-pending", exit=0,
                           detail="; ".join(lines), wave=wave,
-                          minted=minted, spawned=len(wave.spawned), waits=lines)
+                          minted=minted, spawned=len(wave.spawned), waits=lines))
         # GRPH-1324. A stall while a dead author's pin is the only ready work is an
         # exit, and an exit must name the pin. `idle` would read as a drained queue.
         reason, pin_lines = _named_pin_exit("stall", [], list(wave.pin_waits))
         wave.reason = reason
-        return Report(ok=False, reason=reason, exit=1, detail=str(exc), wave=wave,
-                      minted=minted, spawned=len(wave.spawned), waits=pin_lines)
+        return _stamp(Report(ok=False, reason=reason, exit=1, detail=str(exc), wave=wave,
+                      minted=minted, spawned=len(wave.spawned), waits=pin_lines))
     finally:
         silence.stop()
 
 
 # ---- GRPH-2395: the drain record drives the run (PRD GRPH-P122 "Service reads the record") ----
 #
-# `until --drain <id>` holds no scope of its own. At the start of every cycle it reads the
-# record (`fleet_status.drains`) and runs each scope the record names, in priority order, with
-# the same planner and supervisor clients — one key mints and records every seat of every
-# scope. A scope added with `add_to_drain` while the drain runs is in the next cycle's read; no
-# restart, no reinstall, no new key. A scope removed is simply not run again.
+# `until --drain <id>` holds no scope of its own. At the start of every cycle of the loop it
+# reads the record (`fleet_status.drains`) and hands the scopes it names to the parallel
+# scheduler (`scheduler`, GRPH-2396): one wave, one planner and one supervisor client, so one
+# key mints and records every seat of every scope. A scope added with `add_to_drain` while
+# the drain runs is in the next cycle's read — no restart, no reinstall, no new key — and a
+# scope removed is not seated again (a seat already building it runs to its own end).
 #
-# One cycle is one pass over the record's scopes; each scope is the one-scope `run` this module
-# has always had, so a scope's seats, review staffing, holds and notices are exactly a `--prd`
-# (or `--line`) drain's. Filling seats ACROSS scopes in one pass is the Parallel scheduler's
-# (GRPH-2396); the shared spend cap is Spend's (GRPH-2400).
-
-#: How a one-scope run can end and still leave the drain running its other scopes. Anything
-#: else — a cap, capacity, a vendor limit, a dead adapter, a server error, a stall — is about
-#: the host or the key, not the scope, and stops the drain with that scope's report.
-DRAIN_SCOPE_LOCAL = frozenset({
-    "idle", "idle-with-waits", "review-unsigned", "review-needs-person", "unready",
-    "merge-pending", "config", outcome_mod.STUCK, outcome_mod.DRAINED,
-})
-
-
-def _scope_local(reason: str) -> bool:
-    return reason in DRAIN_SCOPE_LOCAL or reason.startswith(outcome_mod.NEEDS_PERSON)
+# What this item does NOT change for a drain: a scope's completion and notices (GRPH-2399),
+# the shared spend cap (GRPH-2400), merger election and the review watcher (GRPH-2398). Until
+# those land a drain run ends the way an unscoped run does (`idle`, `review-unsigned`, ...),
+# and a service restarts it on its interval; that start reads the record again.
 
 
 def read_drain(planner: Graphban, ref: str) -> dict:
@@ -708,133 +735,194 @@ def read_drain(planner: Graphban, ref: str) -> dict:
         "with add_to_drain(drain, scope)")
 
 
-def drain_scopes(record: dict) -> list[dict]:
-    """The record's scopes in the order a cycle runs them: explicit `priority` ascending, a
-    scope with none after every number, and ties in the order they were added (the record's
-    own order). Rows with no scope key are dropped."""
-    rows = [s for s in record.get("scopes") or []
-            if isinstance(s, dict) and s.get("scope") and s.get("kind") in ("prd", "line")]
-    indexed = list(enumerate(rows))
-    indexed.sort(key=lambda p: (p[1].get("priority") is None,
-                                p[1].get("priority") if isinstance(p[1].get("priority"), int)
-                                else 0, p[0]))
-    return [s for _, s in indexed]
+@dataclass
+class DrainView:
+    """The drain record as one run holds it, re-read at the start of every cycle (GRPH-2395).
+
+    `scopes` is the last GOOD read, in the record's own order (the order added; the scheduler
+    applies priority). `error` says why the latest read failed, and is empty when it did not:
+    the loop seats nothing new on a record it could not read, and never reads the failure as
+    "no scopes" — the old scopes still say which live work and review rows are this drain's.
+    """
+
+    ref: str
+    name: str = ""
+    scopes: "list[sched.Scope]" = field(default_factory=list)
+    error: str = ""
+    #: How many reads succeeded. A test (and the log) can tell "read every cycle" from "once".
+    reads: int = 0
+
+    def refresh(self, planner: Graphban) -> bool:
+        """Read the record once. True when the scopes are not what the last read named.
+
+        A drain that is gone, or a server with no drain record, raises ConfigError: that is
+        not an outage, and waiting will not bring it back. An unreachable server or a tool
+        error is kept in `error`, with the scopes left as they were.
+        """
+        try:
+            record = read_drain(planner, self.ref)
+        except (ToolFailed, ServerUnreachable) as exc:
+            self.error = str(exc) or type(exc).__name__
+            return False
+        except NotPermitted as exc:
+            raise ConfigError(f"this key cannot read the drain record: {exc}") from exc
+        self.error = ""
+        self.reads += 1
+        self.name = str(record.get("name") or self.ref)
+        fresh = [sched.Scope.from_record(row) for row in record.get("scopes") or []
+                 if isinstance(row, dict) and row.get("scope")]
+        changed = fresh != self.scopes
+        self.scopes = fresh
+        return changed
+
+    def keys(self, kind: str) -> set[str]:
+        return {s.key for s in self.scopes if s.kind == kind}
+
+    def sentence(self) -> str:
+        named = ", ".join(s.key for s in self.scopes) or "no scopes"
+        return f"drain {self.name or self.ref!r}: {named}"
+
+    def owns(self, row: dict) -> bool:
+        """Is this item row one of the drain's? The rule `_split_by_prd` applies to one scope,
+        over every scope: a row on a line belongs to that line (so only a line in the record
+        makes it ours), and any other row belongs to its PRD."""
+        if row.get("line_id"):
+            return row.get("line_id") in self.keys("line")
+        return bool(row.get("prd_id")) and row.get("prd_id") in self.keys("prd")
+
+    def split(self, rows: list[dict]) -> tuple[list[dict], list[dict]]:
+        """(this drain's review rows, everyone else's)."""
+        return ([r for r in rows if self.owns(r)], [r for r in rows if not self.owns(r)])
+
+    def widen(self, beyond: list[dict]) -> list[dict]:
+        """What `review.staff_every_row` adds (GRPH-1273): other PRDs' rows, as for a `--prd`
+        run. Never a row on a line, never a row with neither scope."""
+        if not self.keys("prd"):
+            return []
+        return [r for r in beyond if r.get("prd_id") and not r.get("line_id")]
+
+    def bind(self, row: dict) -> tuple[str | None, str | None]:
+        """`(prd, line)` a seat for this row is scoped to: its line when it has one, else its
+        PRD. One of the two is always None; both are None for a row the drain does not own."""
+        if not self.owns(row):
+            return None, None
+        if row.get("line_id"):
+            return None, str(row["line_id"])
+        return str(row["prd_id"]), None
+
+
+def _drain_capacity(room: Headroom, running: int, wave: Wave, adapter: str,
+                    tiers: TierTable, matrix) -> "headroom_mod.Capacity":
+    """How many MORE seats this host offers a drain this cycle (GRPH-2396's `capacity`).
+
+    The memory gate's count, and adapter availability over every adapter this run could
+    launch: the `--adapter`, the `--tier` lanes and the matrix's harnesses. One that is
+    installed and not out of quota is enough; none is 0 seats, with the reason.
+
+    A run whose `adapter` is not a registered one launches through a factory its caller
+    handed in, which this module cannot look up on PATH. Calling that "no usable adapter"
+    would idle a drain that can in fact launch, so only memory is counted there; the
+    per-spawn checks (a dead adapter, a vendor limit) still stand.
+    """
+    from .adapters import ADAPTERS
+
+    if adapter not in ADAPTERS:
+        seats = headroom_mod.room_for(room, running)
+        why = ("memory not measurable on this host; gate did not bind" if seats is None
+               else "" if seats else "no room for another child")
+        return headroom_mod.Capacity(seats, why)
+    names = [adapter, *(lane.adapter for lane in tiers.lanes.values()),
+             *(row.harness for row in (matrix.rows if matrix is not None else ()))]
+    spent = set(wave.vendor_out) | set(wave.adapters.dead)
+    return headroom_mod.host_capacity(room, running, names, out_of_quota=spent)
 
 
 def ensure_scope_record(planner: Graphban, *, prd: str | None = None, line: str | None = None,
                         name: str = "") -> str:
     """Create or reuse the one-scope drain record of a `--prd` / `--line` run (GRPH-2395).
 
-    Reuse when any drain of the project already holds the scope; otherwise `add_to_drain`
-    under `name` (the service name, else the scope's key). Best effort, ALWAYS: an existing
+    The record is named `name` (the service name), else the scope's own key. Reuse when a
+    drain already holds the scope; otherwise `add_to_drain`. Best effort, ALWAYS: an existing
     install keeps working unchanged, so a refusal (unapproved PRD, coverage gaps, an older
     server, a key that may not plan) or any failure to ask is returned as a sentence for the
     log, and the run goes on draining its one scope exactly as before. Returns that sentence.
+
+    A scope held by a drain that is NOT this run's own record is said as what it is: the
+    scope was moved into a shared drain and this unit is the old one. The server keeps a
+    scope in one drain only, so the move was `remove_from_drain` here and `add_to_drain`
+    there; what is left is to uninstall this unit, and the sentence says so. The run still
+    drains its scope — refusing would stop an install whose record merely has another name.
     """
     try:
         key = resolve_prd(planner, prd) if prd else resolve_line(planner, line or "")
+        own = (name or key).strip()
         try:
             got = planner.call("fleet_status")
         except Exception:  # noqa: BLE001 — reuse is an optimisation; add_to_drain still answers
             got = {}
-        for row in (got or {}).get("drains") or [] if isinstance(got, dict) else []:
+        for row in ((got or {}).get("drains") or []) if isinstance(got, dict) else []:
             for scope in (row or {}).get("scopes") or []:
-                if isinstance(scope, dict) and scope.get("scope") == key:
-                    return (f"{key} is in drain {row.get('name')!r}; this run still drains "
-                            "it alone until its unit is removed")
-        drain = (name or key).strip()
-        planner.call("add_to_drain", drain=drain, scope=key)
-        return f"{key} recorded as drain {drain!r}"
+                if not (isinstance(scope, dict) and scope.get("scope") == key):
+                    continue
+                held = str(row.get("name") or row.get("id") or "")
+                if held == own:
+                    return f"{key} is recorded as drain {held!r}"
+                return (f"{key} is in drain {held!r}, not this run's own record ({own!r}). "
+                        f"If `until --drain {held}` runs it, two supervisors now drain {key}: "
+                        "uninstall this unit. This run still drains it")
+        planner.call("add_to_drain", drain=own, scope=key)
+        return f"{key} recorded as drain {own!r}"
     except Exception as exc:  # noqa: BLE001 — a record that cannot be written changes nothing
         return f"no drain record for this run ({exc}); it drains its one scope as before"
 
 
-def run_drain(
-    repo: Path,
-    launch_factory: LaunchFactory,
-    planner: Graphban,
-    supervisor: Graphban,
-    *,
-    drain: str,
-    run_one: Callable[..., Report] | None = None,
-    on_scope: Callable[[Report], None] | None = None,
-    max_cycles: int | None = None,
-    **kw,
-) -> Report:
-    """Run every scope the drain record names, re-reading the record each cycle (GRPH-2395).
+#: What removing a `--prd` / `--line` unit may call to release its one-scope record
+#: (GRPH-2395). Not `PLANNER_TOOLS`: the running loop never removes a scope, and its allowlist
+#: is not widened for a call only an uninstall makes.
+RECORD_RELEASE_TOOLS: frozenset[str] = frozenset({
+    "fleet_status", "get_prd", "get_context", "remove_from_drain",
+})
 
-    A cycle reads the record, then runs each scope with `run_one` (`run`, one scope at a time,
-    with the SAME `planner` and `supervisor`: one key for every seat). The drain keeps cycling
-    while a cycle started work, and exits once a whole cycle spawned nothing — a service
-    restarts it on its interval, and that start reads the record again too. A scope that
-    ends on a scope-local reason (`DRAIN_SCOPE_LOCAL`) leaves the drain running the rest; any
-    other ending stops the drain with that scope's reason and exit. `RepoLocked` raises.
 
-    `on_scope` sees each scope's own report as it ends (the CLI prints it). The returned
-    report carries `drain` and one `scopes` row per scope run, and its `wave` is None: each
-    scope's wave was already reported through `on_scope`.
+def release_scope_record(planner: Graphban, *, prd: str | None = None, line: str | None = None,
+                         name: str = "") -> str:
+    """Take a removed `--prd` / `--line` unit's scope out of ITS OWN one-scope record.
+
+    The other half of `ensure_scope_record` (GRPH-2395): the record a unit made for itself
+    would outlive the unit and keep `add_to_drain` on any other drain refused, since a scope
+    is in one drain only. So removing the unit releases it, and moving a single-PRD service
+    into a shared drain is "remove the old unit, then one `add_to_drain`".
+
+    Only the record named `name` (the service, else the scope's key), and only this unit's
+    scope: a scope a planner already moved into another drain is left there, and a shared
+    drain that happens to share a name with a `--drain` unit is never touched (its unit has
+    no `--prd` and no `--line`, so this is not called for it). Best effort: the sentence
+    returned says what happened, and when the release did not happen it names the call
+    that does it by hand.
     """
-    run_one = run_one or run
-    for flag in ("prd", "line"):
-        if kw.get(flag):
-            raise ValueError(f"run_drain takes its scopes from the record, not {flag}=")
-    kw.pop("prd", None)
-    kw.pop("line", None)
-    rows: list[dict] = []
-    spawned = minted = 0
-    cycle = 0
-
-    def _done(ok: bool, reason: str, code: int, detail: str = "",
-              last: Report | None = None) -> Report:
-        return Report(ok=ok, reason=reason, exit=code, spawned=spawned, minted=minted,
-                      detail=detail, drain=drain, scopes=rows,
-                      waits=list(last.waits) if last else [],
-                      review=list(last.review) if last else [])
-
-    while True:
-        try:
-            record = read_drain(planner, drain)
-        except ConfigError as exc:
-            return _done(False, "config", 2, str(exc))
-        except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
-            return _done(False, "server_error", 1, f"the drain record could not be read: {exc}")
-        scopes = drain_scopes(record)
-        observe.emit("drain", detail=(
-            f"drain {record.get('name')!r} cycle {cycle + 1}: "
-            + (", ".join(str(s["scope"]) for s in scopes) or "no scopes")))
-        if not scopes:
-            return _done(True, "idle", 0, f"drain {record.get('name')!r} has no scopes")
-        cycle_spawned = 0
-        ended: list[Report] = []
-        for scope in scopes:
-            kind, key = scope["kind"], str(scope["scope"])
-            report = run_one(repo, launch_factory, planner, supervisor,
-                             prd=key if kind == "prd" else None,
-                             line=key if kind == "line" else None, **kw)
-            if on_scope is not None:
-                on_scope(report)
-            spawned += report.spawned
-            minted += report.minted
-            cycle_spawned += report.spawned
-            rows.append({"scope": key, "kind": kind, "cycle": cycle + 1,
-                         "reason": report.reason, "exit": report.exit,
-                         "spawned": report.spawned, "minted": report.minted})
-            if not _scope_local(report.reason):
-                return _done(report.ok, report.reason, report.exit,
-                             f"{key}: {report.detail}" if report.detail else key, report)
-            ended.append(report)
-        cycle += 1
-        if cycle_spawned == 0 or (max_cycles is not None and cycle >= max_cycles):
-            failed = [r for r in ended if r.exit != 0]
-            if failed and all(r.reason == "config" for r in ended):
-                # Every scope refused: the record names nothing this key can run.
-                return _done(False, "config", 2,
-                             "; ".join(f"{row['scope']}: {r.detail}" for row, r in
-                                       zip(rows[-len(ended):], ended)))
-            worst = next((r for r in ended if r.exit != 0 and r.reason != "config"), None)
-            if worst is not None:
-                return _done(worst.ok, worst.reason, worst.exit, worst.detail, worst)
-            return _done(True, "idle", 0, f"cycle {cycle} started nothing", ended[-1])
+    own = name
+    try:
+        key = resolve_prd(planner, prd) if prd else resolve_line(planner, line or "")
+        own = (name or key).strip()
+        got = planner.call("fleet_status")
+        drains = (got or {}).get("drains") if isinstance(got, dict) else None
+        if drains is None:
+            return "this server keeps no drain records; nothing to release"
+        for row in drains:
+            for scope in (row or {}).get("scopes") or []:
+                if not (isinstance(scope, dict) and scope.get("scope") == key):
+                    continue
+                held = str(row.get("name") or row.get("id") or "")
+                if held != own:
+                    return f"{key} is in drain {held!r}, not this unit's record; left there"
+                planner.call("remove_from_drain", drain=own, scope=key)
+                return (f"{key} released from drain {own!r}; `add_to_drain` can now put it "
+                        "in another drain")
+        return f"{key} is in no drain; nothing to release"
+    except Exception as exc:  # noqa: BLE001 — an uninstall is never stopped by its record
+        scope = prd or line or "the scope"
+        return (f"NOT released ({exc}). Before `add_to_drain` on another drain, call "
+                f"remove_from_drain({own or '<this unit>'!r}, {scope!r})")
 
 
 def _drain_live(wave, children, persist, planner, supervisor, limits, poll, sleep, debug,
@@ -1379,6 +1467,7 @@ def _loop(
     acknowledge_reach: set[str] | None = None,
     verified_merges: Path | None = None,
     on_notice: Callable[[dict], None] | None = None,
+    drain: "DrainView | None" = None,
 ) -> Report:
     from .mcp import _runner_up, read_preferences
     profile, policy, pref_note, measured, cap_measured, tier_map = read_preferences(supervisor)
@@ -1474,6 +1563,33 @@ def _loop(
     merger = Merger(repo, planner, enabled=bool(merge), remote=remote, base=base,
                     prd_id=prd or "", line_id=line or "", agent_id=agent_id,
                     verified_path=verified_merges)
+    # GRPH-2395. A `--drain` run has no `prd` and no `line`: which rows are this run's is the
+    # record's answer, re-read every cycle. A one-scope run asks exactly what it asked before.
+    #: item -> the scope key its seat was minted under, for the per-scope ceilings.
+    seated_under: dict[str, str] = {}
+
+    def _split(found: list[dict]) -> tuple[list[dict], list[dict]]:
+        return drain.split(found) if drain is not None else _split_by_prd(found, prd, line)
+
+    def _widened(beyond: list[dict]) -> list[dict]:
+        return drain.widen(beyond) if drain is not None else _widen(beyond, prd, line)
+
+    def _drain_args(live_now: list) -> dict:
+        """What the scheduler needs from this cycle (GRPH-2396); empty for a one-scope run."""
+        if drain is None:
+            return {}
+        # A live child whose agent id is not known yet may already hold files: until it is
+        # known, every soft overlap holds (`ours=None`), never "that seat is somebody else's".
+        ids = {str(c.agent_id) for c in live_now if c.agent_id}
+        ours = ids if all(c.agent_id for c in live_now) else None
+        seats = Counter(seated_under[item] for item, child in owners.items()
+                        if item in seated_under and any(child is c for c in live_now))
+        cap = _drain_capacity(room, len(live_now), wave, adapter, tiers, matrix)
+        return {"scopes": list(drain.scopes), "ours": ours, "live_scopes": seats,
+                "capacity": cap.seats}
+
+    if drain is not None:
+        merger.scopes = (drain.keys("prd"), drain.keys("line"))
     # Items the GRPH-798 check HELD, with the finished dependencies they wait on. A merge
     # changes the answer, so these are lifted out of `delegated` when one lands.
     held: dict[str, list[str]] = {}
@@ -1719,6 +1835,22 @@ def _loop(
         # GRPH-1786. A pass that is still running is not a silence, even when it has
         # nothing new to log. A pass blocked inside the next call never reaches here.
         observe.touch_loop()
+        if drain is not None:
+            # GRPH-2395. The record is read at the START of every cycle, before anything is
+            # reaped, classified or seated against it: a scope a planner added since the
+            # last cycle is seated in this one, and a removed scope is seated no more.
+            try:
+                changed = drain.refresh(planner)
+            except ConfigError as exc:
+                # The drain was deleted, or the server stopped serving the record. Not an
+                # outage: stop, saying so, with the children handled as on any exit.
+                wave.reason = "config"
+                gone = _leave("config", 2)
+                gone.ok, gone.reason, gone.exit, gone.detail = False, "config", 2, str(exc)
+                return gone
+            if changed:
+                observe.emit("drain", detail=drain.sentence())
+            merger.scopes = (drain.keys("prd"), drain.keys("line"))
         # GRPH-2234. Before anything this cycle can spawn, so the slot search counts
         # only branches that are still live.
         _prune_wave_slots(wave, repo, wave_name, base, prune_state)
@@ -1749,9 +1881,9 @@ def _loop(
             # S6 (PRD-39 D-i): re-keyed off the fact it measures — a child exited
             # and there are still unheld review rows. Not off a role.
             try:
-                rows_for_reap, beyond = _split_by_prd(_review_rows(planner), prd, line)
+                rows_for_reap, beyond = _split(_review_rows(planner))
                 if _staff_every_row(planner):
-                    rows_for_reap = rows_for_reap + _widen(beyond, prd, line)
+                    rows_for_reap = rows_for_reap + _widened(beyond)
             except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
                 watchdog_mod.current.retry("review_rows(reap)", exc)
                 rows_for_reap = []
@@ -1795,17 +1927,29 @@ def _loop(
         # branch below still treats any live process as "not empty": a missed read
         # must not look like a clear backlog.
         busy = _idle_blocked(supervisor, live)
+        if drain is not None and drain.error:
+            # GRPH-2395. This cycle's read of the record failed. Nothing new is seated on
+            # scopes nobody confirmed, and an unread record is not an empty one: with work
+            # in flight the loop waits and reads again; with none it exits saying what it
+            # could not read, never `idle`.
+            wd.retry("drain record", ServerUnreachable(drain.error))
+            if live or busy:
+                sleep(poll)
+                continue
+            raise CapError(
+                "server_unreachable",
+                f"the drain record {drain.ref!r} could not be read: {drain.error}")
         try:
             # GRPH-1188: with `--prd`, only this PRD's review rows can trigger a spawn or fail
             # the run. The reviewer seat minted below is PRD-scoped and cannot claim any other
             # row, so a project-wide trigger spawned children that could only exit, and ended
             # the run `review-unsigned` over an item it was never able to review.
             staff_all = _staff_every_row(planner)
-            rows, rows_outside = _split_by_prd(_review_rows(planner), prd, line)
+            rows, rows_outside = _split(_review_rows(planner))
             if staff_all:
                 # GRPH-1273, narrowed by GRPH-1697: other PRDs' rows are this run's to staff;
                 # line rows and rows with neither scope never are, and a line run never widens.
-                extra = _widen(rows_outside, prd, line)
+                extra = _widened(rows_outside)
                 rows = rows + extra
                 rows_outside = [r for r in rows_outside if r not in extra]
                 staff_all = staff_all and not line
@@ -1843,7 +1987,8 @@ def _loop(
                     wave.review_waits.append(wait_line)
             builder_ci_pending = False
             try:
-                misblocked = _builder_ci_misblocked_rows(planner, prd, line)
+                misblocked = _builder_ci_misblocked_rows(
+                    planner, prd, line, inside=drain.owns if drain is not None else None)
             except ToolFailed as exc:
                 raise ConfigError(f"cannot list builder CI blockers: {exc}") from exc
             waits, builder_ci_pending, _ = _apply_builder_ci_blockers(
@@ -1909,7 +2054,8 @@ def _loop(
             raise CapError("receipts", wave.receipts_blocked)
         try:
             need = _wanted_workers(planner, supervisor, live_n=len(live),
-                                   max_workers=limits.max_workers, prd=prd, line=line)
+                                   max_workers=limits.max_workers, prd=prd, line=line,
+                                   **_drain_args(live))
         except (ServerUnreachable, ToolFailed) as exc:
             # D-i: no new spawns while unreachable. Live children run to their lease.
             # GRPH-1813: with nobody live this is not the spawn cap. A fleet_status
@@ -1951,7 +2097,8 @@ def _loop(
             # Re-read before minting into a cluster that just filled (allocation race).
             try:
                 need = _wanted_workers(planner, supervisor, live_n=len(live),
-                                       max_workers=limits.max_workers, prd=prd, line=line)
+                                       max_workers=limits.max_workers, prd=prd, line=line,
+                                       **_drain_args(live))
             except ServerUnreachable as exc:
                 wd.retry("wanted_workers(recheck)", exc)
                 sleep(poll)
@@ -1980,7 +2127,15 @@ def _loop(
                                               merger=merger, bound_out=flags,
                                               live=live, owners=owners, skip=cooled,
                                               in_base=wave.in_base,
-                                              acknowledge_reach=acknowledge_reach)
+                                              acknowledge_reach=acknowledge_reach,
+                                              **{k: v for k, v in _drain_args(live).items()
+                                                 if k != "capacity"})
+            # GRPH-2395. The scope this seed was seated under: `(prd, line)` of its seat,
+            # and the key the scope's ceiling counts it against. The wave's own on a
+            # one-scope run.
+            seat_prd, seat_line = flags.get("bind") or (prd, line)
+            if drain is not None and seed is not None:
+                seated_under[seed] = str(seat_line or seat_prd or "")
             for refused_item, why in flags.get("refused", ()):
                 _note_refused(wave, refused_item, why)
                 _remember_refused(wave, refused_item, why, "bound_seat_refused")
@@ -2138,7 +2293,7 @@ def _loop(
                 seat, minted_one = _take_seat(
                     pool, planner, agent_id, wave_name, server, api_key,
                     mint_left=mint_left, mint_deadline=mint_deadline, sleep=sleep,
-                    role="worker", prd=prd, line=line,
+                    role="worker", prd=seat_prd, line=seat_line,
                 )
                 if minted_one:
                     minted += 1
@@ -2272,10 +2427,17 @@ def _loop(
                 return _name_ci_stuck(
                     _leave("review-unsigned", 1, review=reviews, waits=waits,
                            outside=outside), ci_stuck)
+            review_prd, review_line = prd, line
+            if drain is not None:
+                # GRPH-2395. A drain's reviewer is scoped to the scope of the row that asked
+                # for it, so the seat can review that PRD's (or line's) rows and nothing past
+                # the record. The next scope's rows get the next reviewer.
+                review_prd, review_line = drain.bind(unheld_review[0])
             seat, minted_one = _take_seat(
                 pool, planner, agent_id, wave_name, server, api_key,
                 mint_left=mint_left, mint_deadline=mint_deadline, sleep=sleep,
-                role="worker", prd=None if staff_all else prd, review_only=True, line=line,
+                role="worker", prd=None if staff_all else review_prd, review_only=True,
+                line=review_line,
             )
             if minted_one:
                 minted += 1
@@ -4812,6 +4974,10 @@ def _delegate_next(
                 # The seat is bound to the scope this cluster was seated under (GRPH-2396).
                 under = row["seat_scope"]
                 bind = (None, under) if scope_kind.get(under) == "line" else (under, None)
+            if bound_out is not None:
+                # GRPH-2395. Handed back so a seat the loop mints itself (a server that
+                # answered the delegation with no bound seat) carries the SAME scope.
+                bound_out["bind"] = bind
             delegate_args: dict = dict(
                 id=candidate, lane=lane, tier=want, agent_id=agent_id,
                 note=note, seat=True, wave=wave_name,
@@ -6513,6 +6679,7 @@ def is_builder_ci_blocker(blocker: str) -> bool:
 
 def _builder_ci_misblocked_rows(
     planner: Graphban, prd: str | None, line: str | None,
+    *, inside: Callable[[dict], bool] | None = None,
 ) -> list[dict]:
     """Items a builder blocked mistaking missing local CI for a human wait (GRPH-1708).
 
@@ -6521,8 +6688,10 @@ def _builder_ci_misblocked_rows(
     its blocker text is about CI / Postgres / gh / suite_green — not a dependency hold, not a
     decision. Anything else is left exactly as the wait read found it.
     """
-    if not prd and not line:
+    if not prd and not line and inside is None:
         return []
+    # GRPH-2395: a `--drain` run names its rows with `inside` (the record's scopes).
+    in_scope = inside if inside is not None else (lambda r: _in_wave_scope(r, prd, line))
     out: list[dict] = []
     seen: set[str] = set()
     for status in _BUILDER_CI_STATUSES:
@@ -6538,7 +6707,7 @@ def _builder_ci_misblocked_rows(
             item_id = str(row.get("id") or "")
             if not item_id or item_id in seen:
                 continue
-            if not _in_wave_scope(row, prd, line):
+            if not in_scope(row):
                 continue
             if _has_wait_tag(row):
                 continue

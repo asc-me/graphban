@@ -166,37 +166,67 @@ and receipts pass for all of them.
 
 `gbfleet until --drain <name-or-id>` (or `gbfleet service install --drain <name> -- ...`) runs
 the scopes the record names. It reads the record from `fleet_status` at the start of every
-cycle, so a scope added with `add_to_drain` runs on the next cycle and a removed scope does
-not run again, with no restart, no reinstall and no new key. The one process holds one
-planner and one supervisor client, and every scope's seats are minted and recorded through
-them.
+cycle of its loop, so a scope added with `add_to_drain` is seated on the next cycle and a
+removed scope is seated no more, with no restart, no reinstall and no new key. A seat already
+building a removed scope's item runs to its own end. The one process holds one planner and
+one supervisor client, and every scope's seats are minted and recorded through them.
 
-A cycle runs each scope in turn, by `priority` (ascending, a scope with no priority after
-every number, ties in the order added). Each scope runs exactly as a `--prd` or `--line`
-drain does: its seats, review staffing, holds and notices are unchanged. The drain cycles
-while a cycle started work, and exits once a whole cycle spawned nothing; a service restarts
-it on its interval, and that start reads the record again.
+Each cycle the scopes go to the parallel scheduler (GRPH-2396): one unscoped
+`collision_clusters` read partitions the whole project, the clusters are restricted to the
+record's scopes and ordered (a blocking line fix, then scope `priority`, then the oldest ready
+item), and seats = min(free clusters, host capacity, `--max-workers` minus live seats,
+per-scope `max_seats`). A PRD scope's seat is scoped to that PRD; a line scope's seat is
+bound to its item (`bound_only`). A review row of a scope in the record gets a review-only
+seat scoped to that row's PRD or line, and a row of any other scope is reported in
+`review_outside_prd`. With `--merge`, only items of the record's scopes are merged, and an
+empty record merges nothing.
 
-A scope that ends on its own terms (`idle`, `idle-with-waits`, `review-unsigned`,
-`review-needs-person`, `unready`, `stuck`, `merge-pending`, or `config` for a scope this key
-cannot run) leaves the drain running the rest. Any other ending (a cap, capacity, a vendor
-limit, a dead adapter, a server error, a stall) is about the host or the key and stops the
-drain with that scope's reason. A drain with no scopes exits `idle`. The JSON summary carries
-`drain` and one `scopes` row per scope run (`scope`, `kind`, `cycle`, `reason`, `exit`,
-`spawned`, `minted`).
+A read of the record that fails mid-run keeps the last scopes it read: with work in flight
+the loop waits and reads again, seating nothing new; with none it exits
+`server_unreachable`, never `idle`. A record that cannot be read at start exits
+`server_error`. A drain the project does not have, or one deleted mid-run, exits `config`.
+The JSON summary carries `drain`, `scopes` (the last good read: `scope`, `kind`, `priority`,
+`max_seats`) and `drain_reads`.
 
 `--drain` is refused beside `--prd`, `--line` or `--seats`, by `until` and by `service
 install`. `--dry-run` with `--drain` is not supported yet; dry-run each scope with `--prd` or
-`--line`. Filling seats across scopes in one pass is the Parallel scheduler's (GRPH-2396), and
-the shared spend cap is Spend's (GRPH-2400); until those land, `--max-workers` and `--budget`
-apply to each scope's run.
+`--line`.
+
+Not changed for a drain yet, each its own item: a scope leaving the drain when it completes,
+and its notice (GRPH-2399; until then a drain run ends as an unscoped run does, `idle`
+included, and a service restarts it on its interval, which reads the record again); the
+shared spend cap (GRPH-2400; `--budget` is the whole run's); the merger lease and the review
+watcher reading the record (GRPH-2398).
 
 `--prd X` and `--line L` keep working unchanged. At start each creates or reuses a one-scope
-record: when a drain already holds the scope it is reused, otherwise `add_to_drain` puts it in
-a drain named after the service (or the scope's key for a one-off run). This is best effort:
-a refusal (an unapproved PRD, coverage gaps, an older server) is one log line, and the run
-drains its one scope as before. To move a single-PRD service into a shared drain, call
-`add_to_drain` for its PRD and uninstall the old unit.
+record named after the service (or the scope's key for a one-off run): its own record is
+reused, otherwise `add_to_drain` makes it. This is best effort: a refusal (an unapproved PRD,
+coverage gaps, an older server) is one log line, and the run drains its one scope as before.
+
+**Moving a single-PRD service into a shared drain** is removing the old unit, then one
+`add_to_drain`:
+
+1. `gbfleet service uninstall --name <old unit>` (or `gbfleet drain remove <name>` for a drain
+   made by `drain create`). Removing a `--prd` or `--line` unit releases the one-scope record
+   it made for itself: with the unit's own key, before the key file is deleted, it calls
+   `remove_from_drain(<its drain>, X)` and prints one `drain record:` line saying so.
+2. `add_to_drain(<shared drain>, X)`. The shared drain's next cycle seats X's ready items.
+
+In that order: a scope can be in one drain only, so while the old unit's record holds X,
+`add_to_drain` is refused (`already in drain '<service>'; ... remove_from_drain there
+first`), and a unit left installed records its scope again at every start.
+
+The release is best effort and never stops a removal. When it could not be asked (no key in
+the env file, the server unreachable) the line says `NOT released` and names the call to make
+by hand before step 2: `remove_from_drain(<the old unit's drain>, X)`; the drain is named
+after the service, and `fleet_status.drains` lists it. A scope a planner already moved into
+another drain is left there, and a `--drain` unit's removal never touches the record it runs.
+The record of a one-off `until --prd X` (no service) is named after X and is released by
+hand the same way.
+
+An old unit that is still installed after its scope moved does not take the scope back and
+does not stop: its log says the scope is in another drain, that two supervisors now drain it,
+and to uninstall the unit.
 
 ## Harness config
 
