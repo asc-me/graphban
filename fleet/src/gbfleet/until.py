@@ -137,6 +137,16 @@ MINT_BUDGET_S = 30.0
 #: until stops trying. Re-keyed off the fact it measures (a child exited and the
 #: review rows are still unheld) rather than off a role that no longer exists.
 REVIEWER_FAILS = 3
+#: GRPH-2426. After a reviewer exits holding nothing, the next reviewer waits this long,
+#: doubled for each further failure in the run (capped below). Respawning at the poll
+#: interval is how one unreleasable row was handed to three reviewers a pass for hours.
+REVIEW_RETRY_BACKOFF_S = 30.0
+REVIEW_RETRY_BACKOFF_MAX_S = 300.0
+#: GRPH-2426. A pass that spawned children and none of them ever claimed anything delays
+#: the next pass's start: this long after the first such pass, doubled for each one in a
+#: row, capped. A pass where any child claims anything resets the count.
+FRUITLESS_BACKOFF_S = 60.0
+FRUITLESS_BACKOFF_MAX_S = 600.0
 #: GRPH-1401 bounce. Seconds a registered child that has never held anything still
 #: counts as busy. Registration is not a claim: a reviewer spends several LLM turns on
 #: search_items and claim_review before the roster shows its claim, and `empty_ticks`
@@ -609,6 +619,18 @@ def run(
             problems = seats_unrecordable(supervisor, pool)
             if problems:
                 raise ConfigError(seats_refusal(problems))
+            # GRPH-2426. A run of passes whose children never claimed anything waits
+            # before starting again, longer each time, instead of repeating at the
+            # service's interval. Any claim resets it.
+            passes_path = fruitless_path(repo, state)
+            fruitless = fruitless_passes(passes_path)
+            if fruitless:
+                delay = fruitless_backoff(fruitless)
+                observe.emit("fruitless_backoff", detail=(
+                    f"{fruitless} pass(es) in a row spawned children that claimed nothing; "
+                    f"waiting {delay:.0f}s before this one"))
+                sleep(delay)
+            progress: dict = {"claimed": False}
             try:
               result = _loop(
                 wave, children, occupied, persist,
@@ -634,6 +656,7 @@ def run(
                 verified_merges=verified_merges_path(repo, state),
                 on_notice=on_notice,
                 drain=view,
+                progress=progress,
               )
             except ToolFailed as exc:
                 # GRPH-1669. A roster read (`fleet_status`) answered with a tool error.
@@ -658,6 +681,8 @@ def run(
                                    "and be reaped before exiting]") from exc
                 raise
             result.wave = wave
+            record_pass(passes_path, spawned=len(wave.spawned),
+                        claimed=bool(progress.get("claimed")))
             if wave.observations_refused:
                 result.ok = False
             minted = result.minted
@@ -1530,6 +1555,7 @@ def _loop(
     verified_merges: Path | None = None,
     on_notice: Callable[[dict], None] | None = None,
     drain: "DrainView | None" = None,
+    progress: dict | None = None,
 ) -> Report:
     from .mcp import _runner_up, read_preferences
     profile, policy, pref_note, measured, cap_measured, tier_map = read_preferences(supervisor)
@@ -1575,6 +1601,12 @@ def _loop(
     builder_ci_logged: set[tuple[str, str, str]] = set()  # GRPH-1708
     gone_seen: dict = {}  # GRPH-1010: review branches found gone, and when a head was seen
     review_spawned: list = []  # GRPH-1374: children this loop spawned for review rows
+    # GRPH-2426. Review rows the server withholds from every reviewer, by id: (reason, read at).
+    review_refused: dict[str, tuple[str, float]] = {}
+    # GRPH-2426. Whether any child of this run ever claimed anything: the caller's record of
+    # a fruitless pass. Written here, read by `run` once the loop returns.
+    progress = progress if progress is not None else {}
+    progress.setdefault("claimed", False)
     # GRPH-1919: items an exited child left `in_progress`, until they are settled.
     exited: dict[str, dict] = {}
     # GRPH-842. One gate for the whole run, not one per spawn: a child spawned seconds ago
@@ -1960,6 +1992,9 @@ def _loop(
             # CapError path waits for the running seats, whose spend still counts. (A failed
             # read is `drain.error`'s branch below: it waits and reads again.)
             _spend_cap_reached(drain)
+        if not progress["claimed"] and any(
+                _has_claimed(c) or getattr(c, "ever_held", None) for c in children):
+            progress["claimed"] = True
         finished = [c for c in children if not c.running]
         if finished:
             # S6 (PRD-39 D-i): re-keyed off the fact it measures — a child exited
@@ -2049,6 +2084,11 @@ def _loop(
             # exit holding nothing. It waits on a person and starts no review child.
             needs_person = [r for r in rows if review_needs_person(r)]
             rows = [r for r in rows if not review_needs_person(r)]
+            # GRPH-2426. A row `claim_review` withholds from every reviewer for a stated
+            # reason (an unfinished dependency) gets no reviewer until that reason changes.
+            # It waits, named with the reason, and is not unsigned work a reviewer can move.
+            withheld = _review_refused_rows(planner, rows, review_refused)
+            rows = [r for r in rows if str(r["id"]) not in withheld]
             # GRPH-1409: a row whose newest refusal is a post-cooldown `pr_ci_not_green` cannot
             # be cleared by another reviewer, so it is taken out of what can spawn one.
             ci_stuck = [r for r in rows if ci_unattestable(r)]
@@ -2061,10 +2101,12 @@ def _loop(
                 if running:
                     ci_pending[str(r["id"])] = running
                     ci_stuck.remove(r)
-            reviews = [str(r["id"]) for r in rows + ci_stuck]
+            reviews = [str(r["id"]) for r in rows + ci_stuck] + sorted(withheld)
             outside = [str(r["id"]) for r in rows_outside]
             waits = _wait_ids(planner)
-            for wait_line in gone_waits + [needs_person_line(r) for r in needs_person]:
+            for wait_line in (gone_waits + [needs_person_line(r) for r in needs_person]
+                              + [withheld_line(rid, why)
+                                 for rid, why in sorted(withheld.items())]):
                 if wait_line not in waits:
                     waits.append(wait_line)
                 if wait_line not in wave.review_waits:
@@ -2522,6 +2564,14 @@ def _loop(
                 return _name_ci_stuck(
                     _leave("review-unsigned", 1, review=reviews, waits=waits,
                            outside=outside), ci_stuck)
+            if review_fails:
+                # GRPH-2426. The last reviewer exited holding nothing: the next one waits,
+                # longer each time, instead of starting at the poll interval.
+                backoff = review_retry_backoff(review_fails)
+                observe.emit("review_retry_backoff", detail=(
+                    f"{review_fails} reviewer(s) exited holding nothing; next reviewer in "
+                    f"{backoff:.0f}s"))
+                sleep(backoff)
             review_prd, review_line = prd, line
             if drain is not None:
                 # GRPH-2395. A drain's reviewer is scoped to the scope of the row that asked
@@ -3714,6 +3764,11 @@ HOLD_GONE = "gone"
 #: stay occupied, but nobody is working it: the wait is for a reviewer the review branch
 #: staffs, not contention on another agent.
 HOLD_UNSTAFFED = "unstaffed"
+#: A review hold whose item the server withholds from EVERY reviewer for a stated reason (an
+#: unfinished dependency, GRPH-2426). No reviewer can move it until that reason changes, so
+#: its occupation is lifted for builders: on GBC-P24 the held row's dependency was itself
+#: work its hold kept from being built.
+HOLD_WITHHELD = "withheld"
 
 #: Reported once per change, not every poll (the GRPH-817 rule).
 _stale_holds = _Repeats()
@@ -3742,6 +3797,9 @@ def _stale_review_hold(planner: Graphban, hold: dict) -> tuple[str, str]:
     status = str(row.get("status"))
     if status != "review":
         return HOLD_GONE, f"{item} is {status}, no longer in review"
+    why = review_refusal(row)
+    if why:
+        return HOLD_WITHHELD, f"{item} is withheld from every reviewer ({why})"
     if not review_held(row):
         return HOLD_UNSTAFFED, f"{item} is in review with no live reviewer and no review claim"
     return "", ""
@@ -3783,14 +3841,24 @@ def _lift_stale_review_holds(planner: Graphban, got):
             continue
         notes.extend(w for _, w in read)
         changed = True
-        if kinds != {HOLD_GONE}:
+        if not kinds <= {HOLD_GONE, HOLD_WITHHELD}:
             out.append({**cluster, "review_unstaffed": True})
             continue
-        items = list(cluster.get("items") or [])
-        for h in reviews:
-            for key in [h.get("by"), *(h.get("held") or [])]:
-                if key and str(key) not in items:
+        # GRPH-2426. A WITHHELD holder is still in review: it is not build work, so it leaves
+        # `items` and only the siblings its hold stripped come back.
+        withheld_ids = {str(h.get("by")) for h, (k, _) in zip(reviews, read)
+                        if k == HOLD_WITHHELD}
+        items = [i for i in cluster.get("items") or [] if str(i) not in withheld_ids]
+        for h, (kind, _) in zip(reviews, read):
+            keys = [*(h.get("held") or [])]
+            if kind == HOLD_GONE:
+                keys.insert(0, h.get("by"))
+            for key in keys:
+                if key and str(key) not in items and str(key) not in withheld_ids:
                     items.append(str(key))
+        if not items:
+            # Only the withheld row was in it: nothing to build, and nothing held.
+            continue
         freed = {k: v for k, v in cluster.items() if k not in ("held_by", "free_in")}
         freed["items"] = items
         freed["held_because"] = [h for h in cluster.get("held_because") or []
@@ -6987,6 +7055,131 @@ def review_needs_person(row: dict) -> str:
 def needs_person_line(row: dict) -> str:
     """The wait line for a row waiting on a person: `review-needs-person: <item>: <reason>`."""
     return f"review-needs-person: {row.get('id')}: {review_needs_person(row)[:400]}"
+
+
+#: `claim_review`'s rule name for a row whose dependency is not done (`WITHHELD_DEPENDENCY`).
+REVIEW_REFUSED_DEPENDENCY = "dependencies_open"
+
+
+def review_refusal(details: dict) -> str:
+    """Why `claim_review` withholds this in-review row from EVERY reviewer, or "" (GRPH-2426).
+
+    Read from the row's own `get_item_details`: `brief.blocked_by` is the server's
+    unfinished-dependency read, the same one `claim_review` withholds on
+    (`dependencies_open`). On GBC-P24 the drain never asked: GBC-405 depended on GBC-485
+    (`backlog`), every reviewer was answered `claimed=false`, and each pass spent all three
+    slots on reviewers for it while nine ready items waited. A row somebody is reviewing,
+    a row not in review, or a row that does not say, reads as reviewable.
+    """
+    if not isinstance(details, dict) or str(details.get("status") or "") != "review":
+        return ""
+    if review_held(details):
+        return ""
+    brief = details.get("brief") if isinstance(details.get("brief"), dict) else {}
+    deps = [str(d).strip() for d in brief.get("blocked_by") or [] if str(d or "").strip()]
+    if deps:
+        return (f"{REVIEW_REFUSED_DEPENDENCY}: depends on {', '.join(deps)}, which "
+                f"{'is' if len(deps) == 1 else 'are'} not done")
+    return ""
+
+
+def withheld_line(item: str, why: str) -> str:
+    """The wait line for a review row the server withholds: `<item>: review withheld (...)`.
+
+    Starts with the id, so `drain_outcome` names it as that item's reason in a notice."""
+    return f"{item}: review withheld by the server ({why[:400]})"
+
+
+#: Reported once per change of reason, not every poll (the GRPH-817 rule).
+_refusals_said = _Repeats()
+
+
+def _review_refused_rows(planner: Graphban, rows: list[dict],
+                         memo: dict[str, tuple[str, float]],
+                         *, now: Callable[[], float] = time.monotonic) -> dict[str, str]:
+    """`{id: reason}` for the review rows `claim_review` withholds from every reviewer.
+
+    Each row is read once, then again every HOLD_RECHECK_SECONDS: the reason is recorded
+    with when it was read, and a recorded row gets no reviewer until a re-read finds the
+    reason gone or changed. A row somebody holds is not read. A read that fails keeps the
+    last answer; with none, the row is reviewable, as it was before this check.
+    """
+    out: dict[str, str] = {}
+    t = now()
+    present = set()
+    for row in rows:
+        rid = str(row.get("id") or "")
+        if not rid or review_held(row):
+            continue
+        present.add(rid)
+        known = memo.get(rid)
+        if known is not None and t - known[1] < HOLD_RECHECK_SECONDS:
+            why = known[0]
+        else:
+            try:
+                details = planner.call("get_item_details", id=rid)
+            except (ToolFailed, NotPermitted, ServerUnreachable):
+                details = None
+            if isinstance(details, dict):
+                why = review_refusal(details)
+                memo[rid] = (why, t)
+            else:
+                why = known[0] if known is not None else ""
+        if why:
+            out[rid] = why
+    for gone in [k for k in memo if k not in present]:
+        memo.pop(gone, None)
+    key = "; ".join(f"{k}={v}" for k, v in sorted(out.items()))
+    if out and _refusals_said.changed(key):
+        observe.emit("review_withheld", detail="no reviewer for: " + "; ".join(
+            f"{k} ({v})" for k, v in sorted(out.items())))
+    elif not out:
+        _refusals_said.clear()
+    return out
+
+
+def review_retry_backoff(fails: int) -> float:
+    """Seconds before the next reviewer after `fails` reviewers exited holding nothing."""
+    if fails <= 0:
+        return 0.0
+    return min(REVIEW_RETRY_BACKOFF_S * 2 ** (fails - 1), REVIEW_RETRY_BACKOFF_MAX_S)
+
+
+def fruitless_path(repo: Path | str, state: Path | str | None = None) -> Path:
+    """Where the count of fruitless passes in a row persists between `until` processes."""
+    if state:
+        return Path(state) / "fruitless-passes.json"
+    return state_root() / f"{repo_key(repo_root(repo))}.fruitless-passes.json"
+
+
+def fruitless_passes(path: Path) -> int:
+    """The recorded count; 0 for a missing or unreadable record."""
+    try:
+        got = json.loads(path.read_text())
+        return max(0, int(got.get("count") or 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0
+
+
+def fruitless_backoff(count: int) -> float:
+    """Seconds the next pass waits after `count` fruitless passes in a row (GRPH-2426)."""
+    if count <= 0:
+        return 0.0
+    return min(FRUITLESS_BACKOFF_S * 2 ** (count - 1), FRUITLESS_BACKOFF_MAX_S)
+
+
+def record_pass(path: Path, *, spawned: int, claimed: bool) -> int:
+    """Count this pass: fruitless when it spawned children and none ever claimed anything.
+
+    Any claim, or a pass that spawned nothing, resets the count. Best effort: a record that
+    cannot be written costs the backoff, never the run. Returns the new count."""
+    count = fruitless_passes(path) + 1 if spawned and not claimed else 0
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"count": count}))
+    except OSError:
+        pass
+    return count
 
 
 def _review_rows(planner: Graphban) -> list[dict]:

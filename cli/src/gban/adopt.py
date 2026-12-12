@@ -228,12 +228,127 @@ class Manifest:
 
 # ---- what adopt will touch ----------------------------------------------------------------------
 
+# ---- what the repo already has (GRPH-2414) ----------------------------------------------------
+#
+# The parsers that turn this config into cited findings run on the server, over the files
+# `gban rules import` ships at HEAD (`rules.structured_files`). Here adopt lists what it found,
+# at HEAD and in the working tree, and compares the pack's paths with what is on disk.
+
+#: The Graphban behaviour a pack path carries, so a path left as the repo's own names what the
+#: adopt leaves off. Checked in order; the first match wins.
+_BEHAVIOUR = (
+    (".cursor/hooks.json", ("Cursor's Graphban hooks (claim manifest, session start, stop, "
+                            "edit tracking) are not registered")),
+    (".cursor/hooks/gb_claim_manifest.py", "Cursor's claim hook"),
+    (".cursor/hooks/gb_session_start.py", "Cursor's session-start hook"),
+    (".cursor/hooks/gb_stop.py", "Cursor's stop hook"),
+    (".cursor/hooks/gb_after_file_edit.py", "Cursor's edit-tracking hook"),
+    (".grok/hooks/graphban-claim-manifest.json", "Grok's claim hook"),
+    (".cursor/rules/*.mdc", "the Graphban Cursor rule `{name}`"),
+    (".cursor/agents/*", "the Graphban `{name}` agent in Cursor"),
+    (".claude/agents/*", "the Graphban `{name}` agent in Claude Code"),
+    (".codex/agents/*", "the Graphban `{name}` agent in Codex"),
+    (".cursor/plugins/graphban/skills/*/SKILL.md", "the Cursor plugin skill `{skill}`"),
+    (".claude/skills/*/SKILL.md", "the `{skill}` skill in Claude Code"),
+    (".grok/skills/*/SKILL.md", "the `{skill}` skill in Grok"),
+    (".agents/skills/*/SKILL.md", "the `{skill}` skill in Codex and other agents"),
+)
+
+#: The repo's own agent and quality config adopt looks for (kept in step with
+#: `rules.is_config` / `rules.is_agent_file`, which decide what the server parses).
+_CONFIG_DIRS = (".cursor/rules", ".husky", ".claude/agents", ".cursor/agents", ".codex/agents")
+
+
+def leaves_off(rel: str) -> str:
+    """The Graphban behaviour that is off while `rel` holds the repo's own file."""
+    import fnmatch
+    parts = rel.split("/")
+    for pat, what in _BEHAVIOUR:
+        if fnmatch.fnmatchcase(rel, pat) and len(pat.split("/")) == len(parts):
+            name = parts[-1].rsplit(".", 1)[0]
+            skill = parts[-2] if len(parts) > 1 else name
+            return what.format(name=name, skill=skill)
+    return f"the Graphban copy of {rel}"
+
+
+def pack_files(pack: object) -> dict[str, bytes] | None:
+    """`/api/playbooks` as checkout path -> bytes, validated as `playbooks.poll` validates it;
+    None for a pack that could not be read (nothing is then claimed about the pack's paths)."""
+    from gban import playbooks
+    files = pack.get("files") if isinstance(pack, dict) else None
+    if not isinstance(files, list):
+        return None
+    out: dict[str, bytes] = {}
+    for entry in files:
+        if not isinstance(entry, dict) or not isinstance(entry.get("body"), str):
+            return None
+        for rel in playbooks.targets(entry):
+            if not playbooks.allowed(entry.get("kind"), rel) or ".." in str(rel).split("/"):
+                return None
+            out[rel] = entry["body"].encode("utf-8")
+    return out
+
+
+def kept(repo: Path, pack: dict[str, bytes]) -> list[dict]:
+    """Pack paths that hold the repo's own file: on disk, not the pack's bytes, and not a file
+    Graphban wrote (the receipt's hash). `playbooks.apply` leaves each in place, so the plan
+    names it `kept: yours` with what that leaves off."""
+    from gban import playbooks
+    owned = playbooks._read(repo).get("files") or {}
+    out = []
+    for rel, data in sorted(pack.items()):
+        dest = repo / rel
+        if dest.is_dir() or (dest.is_file() and _sha(dest.read_bytes()) not in (
+                _sha(data), owned.get(rel))):
+            out.append({"path": rel, "kept": "yours", "leaves_off": leaves_off(rel)})
+    return out
+
+
+def _is_file_exact(repo: Path, rel: str) -> bool:
+    """`rel` is a file under that exact name: on a case-insensitive disk `is_file()` also says
+    yes to `PULL_REQUEST_TEMPLATE.md` for `pull_request_template.md`."""
+    here = repo
+    for part in rel.split("/"):
+        try:
+            if part not in os.listdir(here):
+                return False
+        except OSError:
+            return False
+        here = here / part
+    return here.is_file()
+
+
+def detect(repo: Path) -> list[dict]:
+    """The repo's own agent and quality config at HEAD and in the working tree:
+    `[{path, head, working_tree}]`. A path only in the working tree is not cited by the
+    import (its findings cite the commit) until it is committed."""
+    from gban import rules
+
+    def want(p: str) -> bool:
+        return rules.is_config(p) or rules.is_agent_file(p)
+
+    try:
+        commit = rules.head_commit(repo)
+        head = {p for p in rules._git(repo, "ls-tree", "-r", "--name-only", "-z",
+                                      commit).split("\0") if p and want(p)}
+    except rules.Unreadable:
+        head = set()
+    disk = {p for p in rules.CONFIG_FILES if _is_file_exact(repo, p)}
+    for d in _CONFIG_DIRS:
+        if (repo / d).is_dir():
+            disk |= {f"{d}/{c.name}" for c in (repo / d).iterdir()
+                     if c.is_file() and want(f"{d}/{c.name}")}
+    return [{"path": p, "head": p in head, "working_tree": p in disk}
+            for p in sorted(head | disk)]
+
+
 def plan(repo: Path, scope: str = "user", home: Path | None = None,
-         grok: Path | None = None) -> dict:
+         grok: Path | None = None, pack: object = None) -> dict:
     """Every repo file and home entry the adopt expects to write, read without changing anything.
 
     A file found only during apply (a pack file the server sends) is snapshotted when it is
-    reached, through `touch`, before it is written.
+    reached, through `touch`, before it is written. `pack` is the server's `/api/playbooks`
+    answer: each of its paths that holds the repo's own file is listed in `kept`.
     """
     from gban import gitignore, playbooks, setup as setup_mod
 
@@ -259,8 +374,12 @@ def plan(repo: Path, scope: str = "user", home: Path | None = None,
     for f in files:
         if f not in seen:
             seen.append(f)
+    files_of_pack = pack_files(pack) if pack is not None else None
     return {"files": seen, "home_entries": entries,
-            "gitignore_lines": gitignore.missing(repo) if gitignore.usable(repo) else []}
+            "gitignore_lines": gitignore.missing(repo) if gitignore.usable(repo) else [],
+            "detected": detect(repo),
+            "kept": kept(repo, files_of_pack) if files_of_pack is not None else [],
+            "pack_read": files_of_pack is not None}
 
 
 def begin(repo: Path, url: str, project: str, planned: dict,
