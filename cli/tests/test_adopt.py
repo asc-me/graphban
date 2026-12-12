@@ -331,9 +331,117 @@ def test_undo_returns_every_repo_file_and_home_config_byte_identical(world, caps
     # The project, its rules and history stay on the server.
     assert server.projects == {"core"} and server.deleted == []
     assert out["project"] == {"id": "core", "server": URL, "deleted": False}
-    # Undone: the repo can be adopted again, and a second undo has nothing to do.
+    # Undone: the manifest folder is removed last, so the repo is byte-identical with nothing
+    # filtered out; it can be adopted again, and a second undo has nothing to do.
+    assert _tree(repo, home) == before
+    assert out["manifest_removed"] is True and out["manifest_kept"] is None
+    assert not (repo / ".graphban").exists()
     assert adopt.current(repo) is None
     assert _undo() != 0
+
+
+# ---- the manifest folder is removed last (GRPH-2418) --------------------------------------------
+#
+# The failure these exist for: the manifest holds the only copy of what the repo looked like
+# before. Removing it after a step that failed would leave an undo that cannot be finished.
+
+def test_a_partial_undo_keeps_the_manifest_and_a_second_run_completes_it(world, capsys,
+                                                                         monkeypatch):
+    repo, home, server = world["repo"], world["home"], world["server"]
+    before = _tree(repo, home)
+    assert _adopt("--apply") == 0
+    [path] = adopt.manifests(repo)
+    capsys.readouterr()
+    uninstalled = world["uninstalled"]
+    flaky = {"fail": True}
+
+    def uninstall(*a, **k):
+        if flaky["fail"]:
+            raise RuntimeError("launchctl is busy")
+        uninstalled.append(str(UNIT))
+        return [str(UNIT)]
+    monkeypatch.setattr(harness_mod, "uninstall", uninstall)
+
+    assert _undo() == 1
+
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False
+    assert [f["step"] for f in out["failed"]] == ["service harness bridge"]
+    assert out["manifest_removed"] is False and out["manifest_kept"] == str(path.parent)
+    # The manifest stays, not marked undone, with the byte copies of what was there before.
+    assert path.is_file() and adopt.current(repo) == path
+    assert json.loads(path.read_text(encoding="utf-8"))["undone_at"] is None
+    # Everything else is already back, and the credential revoked.
+    assert _bare(_tree(repo, home)) == before
+    assert server.revoked == ["key_1"] and uninstalled == []
+
+    flaky["fail"] = False
+    assert _undo() == 0
+
+    out = json.loads(capsys.readouterr().out)
+    assert out["failed"] == [] and out["left"] == []
+    assert out["services_removed"] == [{"name": "harness bridge", "removed": [str(UNIT)]}]
+    assert out["manifest_removed"] is True
+    assert _tree(repo, home) == before
+    assert adopt.current(repo) is None
+
+
+def test_a_partial_undo_prints_what_remains_and_how_to_finish(world, capsys, monkeypatch):
+    assert _adopt("--apply") == 0
+    [path] = adopt.manifests(world["repo"])
+    capsys.readouterr()
+    monkeypatch.setattr(harness_mod, "uninstall",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("busy")))
+
+    assert cli_mod.main(["--server", URL, "adopt", "--undo"]) == 1
+
+    out = capsys.readouterr().out
+    assert "did not finish" in out and "FAILED service harness bridge" in out
+    assert f"manifest kept: {path.parent}" in out and "adopt --undo` again" in out
+
+
+def test_a_failed_project_delete_keeps_the_manifest(world, capsys, monkeypatch):
+    repo, server = world["repo"], world["server"]
+    assert _adopt("--apply") == 0
+    [path] = adopt.manifests(repo)
+    capsys.readouterr()
+    real = server.call
+
+    def call(method, path_, body=None):
+        if method == "DELETE" and path_.startswith("/api/projects/"):
+            raise Refused(503, "server busy", "")
+        return real(method, path_, body)
+    monkeypatch.setattr(server, "call", call)
+
+    assert _undo("--delete-project", "--yes") == 1
+
+    out = json.loads(capsys.readouterr().out)
+    assert [f["step"] for f in out["failed"]] == ["delete project"]
+    assert out["project"]["deleted"] is False and path.is_file()
+
+    monkeypatch.setattr(server, "call", real)
+    assert _undo("--delete-project", "--yes") == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["project"]["deleted"] is True and out["manifest_removed"] is True
+    assert server.deleted == ["core"] and not path.parent.exists()
+
+
+def test_a_manifest_folder_that_cannot_be_removed_is_named_and_not_undone_twice(
+        world, capsys, monkeypatch):
+    repo = world["repo"]
+    assert _adopt("--apply") == 0
+    [path] = adopt.manifests(repo)
+    capsys.readouterr()
+    monkeypatch.setattr(adopt, "_rmtree", lambda folder: (_ for _ in ()).throw(
+        PermissionError("in use")))
+
+    assert _undo() == 1
+
+    out = json.loads(capsys.readouterr().out)
+    assert [f["step"] for f in out["failed"]] == ["manifest folder"]
+    assert out["manifest_kept"] == str(path.parent)
+    # Every step ran, so the manifest reads as undone: a rerun does not reverse it again.
+    assert adopt.current(repo) is None
 
 
 def test_a_file_changed_after_the_adopt_is_left_and_named_with_both_hashes(world, capsys):
