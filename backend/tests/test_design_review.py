@@ -511,3 +511,68 @@ def test_zip_canvas_bounds_entries_and_decompressed_size(db, pid, world, be):
     many = _zip({f"f{i}.html": "x" for i in range(ds_svc.ZIP_MAX_MEMBERS + 1)})
     with pytest.raises(errors.Validation, match="files; at most"):
         ds_svc.put_canvas(db, pid, sid, "home", many, "application/zip", h, backend=be)
+
+
+def _prompt_text(db, doc_id):
+    return "\n".join(c.text for c in db.get(Document, doc_id).chunks)
+
+
+def test_file_finding_code_citation_refusals(db, pid, world, be):
+    """GRPH-2407: one half of a citation, a citation on a spec_gap, and a node that is missing
+    or has no content_hash are each refused, and none stores a correction."""
+    from app.models import CodeNode
+
+    _, sid = world
+    _, canvas = _ready(db, pid, sid, be)
+    filer = "agent:GRPH-A3"
+    with pytest.raises(errors.Validation, match="go together"):
+        ds_svc.file_finding(db, pid, sid, "home", "prompt_defect", "Q", canvas, actor=filer,
+                            cites_file="routing.py")
+    with pytest.raises(errors.Validation, match="go together"):
+        ds_svc.file_finding(db, pid, sid, "home", "prompt_defect", "Q", canvas, actor=filer,
+                            cites_symbol="warn")
+    with pytest.raises(errors.Validation, match="spec_gap has no correction"):
+        ds_svc.file_finding(db, pid, sid, "home", "spec_gap", "Spacing is silent on mobile",
+                            actor=filer, cites_file="routing.py", cites_symbol="warn")
+    with pytest.raises(errors.Validation, match="no described code node"):
+        ds_svc.file_finding(db, pid, sid, "home", "prompt_defect", "Q", canvas, actor=filer,
+                            cites_file="routing.py", cites_symbol="warn")
+    db.add(CodeNode(id="cn_nohash", project_id=pid, path="routing.py::warn", kind="symbol",
+                    name="warn", content_hash=""))
+    db.commit()
+    with pytest.raises(errors.Validation, match="no described code node"):
+        ds_svc.file_finding(db, pid, sid, "home", "prompt_defect", "Q", canvas, actor=filer,
+                            cites_file="routing.py", cites_symbol="warn")
+    assert list(db.scalars(select(DesignCorrection))) == []
+
+
+def test_correction_citing_changed_code_is_stale_not_a_rule(db, pid, world, be):
+    """GRPH-2407 (landing GRPH-1308): the citation stores the node's path and content_hash; an
+    unchanged node compiles the correction as a rule, a changed or vanished one as stale."""
+    from app.models import CodeNode
+
+    _, sid = world
+    _, canvas = _ready(db, pid, sid, be)
+    node = CodeNode(id="cn_t1", project_id=pid, path="routing.py::warn", kind="symbol",
+                    name="warn", content_hash="h1")
+    db.add(node)
+    db.commit()
+    f = ds_svc.file_finding(db, pid, sid, "home", "prompt_defect", "Quote A", canvas,
+                            actor="agent:GRPH-A3", cites_file="routing.py", cites_symbol="warn")
+    c = db.get(DesignCorrection, f["correction_id"])
+    assert (c.cited_path, c.cited_hash) == ("routing.py::warn", "h1")
+    first = _prompt_text(db, f["recompiled"]["document_id"])
+    assert f"[C{c.id}] Quote A" in first and "stale C" not in first
+    # Unchanged node: recompiling keeps it a rule.
+    again = _prompt_text(db, _compile(db, pid, sid)[0]["document_id"])
+    assert f"[C{c.id}] Quote A" in again and "stale C" not in again
+    node.content_hash = "h2"
+    db.commit()
+    text = _prompt_text(db, _compile(db, pid, sid)[0]["document_id"])
+    assert f"stale C{c.id} cites routing.py::warn: Quote A" in text
+    assert f"[C{c.id}]" not in text
+    db.delete(node)
+    db.commit()
+    gone = _prompt_text(db, _compile(db, pid, sid)[0]["document_id"])
+    assert f"stale C{c.id}" in gone and f"[C{c.id}]" not in gone
+    assert db.get(DesignCorrection, c.id).status == "open"
