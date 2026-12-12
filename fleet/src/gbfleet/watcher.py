@@ -1066,7 +1066,11 @@ class ReviewView(Protocol):
     def drain_scopes(self) -> set[str]:
         """The PRD keys a live `until` is working right now, plus `"line"` when a live
         `until --line` is draining the maintenance line. A drain whose planner went absent
-        within `drain_grace` still counts: it is between a service's runs (GRPH-2378)."""
+        within `drain_grace` still counts: it is between a service's runs (GRPH-2378).
+
+        A planner that serves a drain RECORD (GRPH-2398) covers the scopes that record holds
+        now. `UNREAD_DRAIN` is in the set when such a record could not be read: every item
+        on a PRD or a line may then be the drain's."""
 
 
 #: Roster states that are not a live process (the backend's `_ABSENT`).
@@ -1074,6 +1078,18 @@ _ABSENT = ("offline", "quarantined")
 
 #: The scope entry for "a line drain is running". A project has one maintenance line.
 LINE_SCOPE = "line"
+
+#: GRPH-2398 (P122 "Merge and review"). The key, in a planner's recorded `scope`, that names
+#: the drain RECORD it serves: `capabilities.scope == {"drain": "<name or id>"}`. The planner
+#: declares the record and nothing else; the scopes are read from the record
+#: (`fleet_status.drains`) every cycle, so a PRD `add_to_drain` wrote a minute ago is covered
+#: with no second list for the planner to keep in step.
+DRAIN_RECORD = "drain"
+
+#: The scope entry for "a live planner serves a drain record this watcher could not read"
+#: (a server whose `fleet_status` carries no `drains`). The record's scopes are unknown, so
+#: every item on a PRD or a line may be one of them. Never a PRD key: those are never `*`.
+UNREAD_DRAIN = "*"
 
 
 class ReviewServerView:
@@ -1084,15 +1100,24 @@ class ReviewServerView:
     drops the offline agents a builder usually is by the time its item is in review.
     """
 
-    def __init__(self, client: Graphban, *, now: Callable[[], float] = time.time) -> None:
+    def __init__(self, client: Graphban, *, now: Callable[[], float] = time.time,
+                 log: Callable[[str], None] = print) -> None:
         self.client = client
         self._now = now
+        self._log = log
         self._roster: list[dict] | None = None
+        #: `fleet_status.drains` from the same read as the roster: the project's drain
+        #: records. None when the reply carried no such list, which is "not read", and is
+        #: kept apart from `[]`, the server's "this project has no drain" (GRPH-2394).
+        self._drains: list[dict] | None = None
 
     def _agents(self) -> list[dict]:
         if self._roster is None:
             got = self.client.call("fleet_status", view="full")
             self._roster = [a for a in (got.get("agents") or []) if isinstance(a, dict)]
+            drains = got.get("drains")
+            self._drains = [d for d in drains if isinstance(d, dict)] \
+                if isinstance(drains, list) else None
         return self._roster
 
     def reviews(self) -> list[dict]:
@@ -1130,7 +1155,41 @@ class ReviewServerView:
                     scopes.add(str(record["prd"]))
                 if record.get("line"):
                     scopes.add(LINE_SCOPE)
+                served = record.get(DRAIN_RECORD)
+                if isinstance(served, str) and served.strip():
+                    scopes |= self._record_scopes(served.strip(), agent)
         return scopes
+
+    def _record_scopes(self, ref: str, agent: dict) -> set[str]:
+        """The scopes drain record `ref` holds now, for the live planner that serves it.
+
+        Read from `fleet_status.drains`, the record itself, so there is no list of scopes on
+        the planner to fall out of step with it (GRPH-2398). Three answers, kept apart:
+
+        - the record was read: its PRD keys, and `LINE_SCOPE` for a line. A record with no
+          scopes covers nothing — the drain idles, and its planner starts no reviewer;
+        - the drain records were read and `ref` is not one: there is no such drain in this
+          project, so the planner has nothing to work and covers nothing. Said, not silent;
+        - the drain records were NOT read: `UNREAD_DRAIN`. Reading that as "covers nothing"
+          would start reviewers that race the drain's own on every scope it holds.
+        """
+        who = agent.get("key") or agent.get("id") or "a planner"
+        if self._drains is None:
+            self._log(f"watcher: {who} serves drain {ref}, and this server's fleet_status "
+                      "returned no drain records, so that drain's scopes are unknown")
+            return {UNREAD_DRAIN}
+        for drain in self._drains:
+            if ref not in (drain.get("name"), drain.get("id")):
+                continue
+            out: set[str] = set()
+            for scope in drain.get("scopes") or []:
+                if not isinstance(scope, dict) or not scope.get("scope"):
+                    continue
+                out.add(LINE_SCOPE if scope.get("kind") == "line" else str(scope["scope"]))
+            return out
+        self._log(f"watcher: {who} serves drain {ref}, and this project has no drain record "
+                  "of that name, so it covers no scope")
+        return set()
 
 
 #: Seconds past a drain's restart interval that its planner still covers its scope
@@ -1271,6 +1330,12 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
         elif (left := launch_failed_recently(directory, iid)):
             log(f"watcher: {iid} skipped: its last reviewer failed to launch; next try in "
                 f"{left:.0f}s")
+        elif (row.get("prd_id") or row.get("line_id")) and UNREAD_DRAIN in scopes:
+            # GRPH-2398. A live drain's record could not be read, so whether this PRD or
+            # line is one of its scopes is unknown. Unknown is not "uncovered".
+            log(f"watcher: {iid} skipped: a live drain's record could not be read, so "
+                f"{row.get('prd_id') or row.get('line_id')} may be one of its scopes")
+            unsafe.append((row, "a live drain's scopes could not be read"))
         elif row.get("prd_id") and row["prd_id"] in scopes:
             log(f"watcher: {iid} skipped: PRD {row['prd_id']} has a live drain, which starts "
                 "its own reviewers")
