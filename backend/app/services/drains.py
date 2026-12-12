@@ -453,41 +453,66 @@ def merger_payload(drain: Drain, *, now: datetime | None = None) -> dict:
             "live": live}
 
 
-def drain_for_scope(db: Session, scope_ref: str) -> Drain | None:
-    """The drain holding this PRD or line, or None when it is in no drain (or is no scope)."""
+def _lease_drain_for_scope(db: Session, scope_ref: str,
+                           allowed: set[str]) -> tuple[Drain | None, str]:
+    """`(drain, key)` for a Merger that names its scope: the drain holding that PRD or line
+    in ANY project, or None when it is in no drain at all.
+
+    A drain accepts a PRD from another project on the same repo, so a `--prd` Merger on that
+    PRD asks as its own project and its drain lives in a sibling one. That drain is still the
+    one whose merger is elected: filtering it by the caller's project told every such host
+    "no drain, merge as before" and nothing was elected between them (the GRPH-2398 bounce).
+
+    Standing is the scope's project or the drain's being one the caller may write. A scope
+    with neither reads exactly as a key that names nothing, so the answer never says which
+    keys exist in projects the caller cannot write — and never says "merge as before" about
+    a scope that may well be in a drain.
+    """
+    ref = (scope_ref or "").strip()
+    if not ref:
+        raise DrainRefused("name the drain, or the scope the merger runs on")
+    unknown = DrainNotFound(f"unknown scope {ref!r}: not a PRD or line key")
     try:
-        kind, target = _resolve_scope(db, scope_ref)
+        kind, target = _resolve_scope(db, ref)
     except DrainNotFound:
-        return None
+        raise unknown from None
     row = _scope_row(db, kind, target.id)
-    return db.get(Drain, row.drain_id) if row is not None else None
+    drain = db.get(Drain, row.drain_id) if row is not None else None
+    if target.project_id not in allowed and (drain is None or drain.project_id not in allowed):
+        raise unknown
+    return drain, target.key
 
 
 def merger_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str = "",
                  scope_ref: str = "", release: bool = False,
-                 now: datetime | None = None) -> dict:
+                 now: datetime | None = None,
+                 allowed_project_ids: Iterable[str] | None = None) -> dict:
     """Take, renew or give back a drain's merger lease for `agent_id`.
 
-    The drain is named directly (`drain_ref`), or found through a scope it holds
-    (`scope_ref` — a `--prd`/`--line` Merger knows its scope, not its drain). A scope in no
-    drain answers `drain: null, held: true`: there is no drain-wide merger to elect, so the
-    Merger merges as it did before drains existed.
+    The drain is named directly (`drain_ref`, a drain of `project_id`), or found through a
+    scope it holds (`scope_ref` — a `--prd`/`--line` Merger knows its scope, not its drain).
+    A scope's drain is elected on whichever project holds it. Only a scope in NO drain
+    answers `in_drain: false, drain: null, held: true`: there is no drain-wide merger to
+    elect, so the Merger merges as it did before drains existed. A scope that is no PRD or
+    line the caller may write (`allowed_project_ids`, default `project_id` alone) raises
+    DrainNotFound, which a Merger reads as a lease it does not hold.
 
     `held` is whether `agent_id` holds the lease after this call; `holder` names who does
     when it is somebody else, so the host that is refused can say who merges instead.
     `released` is true only when this call gave the lease back, never for a release asked by
-    a host that did not hold it.
+    a host that did not hold it. A drain in a project the caller may not write is elected on
+    but not described: `drain`, `drain_id` and `holder` are null, and `reason` says why.
     """
     now = now or datetime.now(timezone.utc)
+    allowed = {project_id, *(allowed_project_ids or ())}
     if drain_ref.strip():
         drain = get(db, project_id, drain_ref)
     else:
-        drain = drain_for_scope(db, scope_ref)
-        if drain is not None and drain.project_id != project_id:
-            drain = None
+        drain, key = _lease_drain_for_scope(db, scope_ref, allowed)
         if drain is None:
-            return {"drain": None, "held": True, "holder": None, "expires_at": None,
-                    "reason": f"{(scope_ref or '').strip()!r} is in no drain of this project"}
+            return {"drain": None, "drain_id": None, "in_drain": False, "held": True,
+                    "holder": None, "expires_at": None, "released": False,
+                    "reason": f"{key} is in no drain"}
     if release:
         stmt = (update(Drain).where(Drain.id == drain.id, Drain.merger_agent_id == agent_id)
                 .values(merger_agent_id=None, merger_expires_at=None))
@@ -507,9 +532,16 @@ def merger_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str 
     db.refresh(drain)
     state = merger_payload(drain, now=now)
     held = state["live"] and drain.merger_agent_id == agent_id
-    return {"drain": drain.name, "drain_id": drain.id, "held": held,
-            "holder": None if held else state["agent_id"] if state["live"] else None,
-            "expires_at": state["expires_at"] if state["live"] else None,
-            # Whether THIS call gave the lease back. A release from a host that did not hold
-            # it wrote nothing, and answers false: the lease is still its holder's.
-            "released": bool(release) and landed}
+    # Whether THIS call gave the lease back. A release from a host that did not hold it wrote
+    # nothing, and answers false: the lease is still its holder's.
+    out = {"in_drain": True, "held": held,
+           "expires_at": state["expires_at"] if state["live"] else None,
+           "released": bool(release) and landed}
+    if drain.project_id not in allowed:
+        # Elected, not described: the drain is a sibling project's, which this caller may not
+        # read. It learns what it must — whether it merges — and nothing about that project.
+        return {**out, "drain": None, "drain_id": None, "holder": None,
+                "reason": "this scope is in a drain of another project; that drain's one "
+                          "merger is elected across every project it serves"}
+    return {**out, "drain": drain.name, "drain_id": drain.id,
+            "holder": None if held else state["agent_id"] if state["live"] else None}

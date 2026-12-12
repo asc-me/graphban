@@ -55,6 +55,7 @@ from .adapters import AdapterError
 from .headroom import Headroom
 from . import headroom as headroom_mod
 from . import scheduler as sched
+from . import watcher as watcher_mod
 from .supervisor import (
     _declared_into, unreaped as unreaped_of,
     DEFAULT_MAX_WORKERS, LaunchFactory, Limits, Merger, ResumeBlocked, Wave, WaveBase,
@@ -586,7 +587,8 @@ def run(
                 wave.records = list(ent_mod.load() if records is None else records)
             except (ent_mod.EntitlementError, ValueError) as exc:
                 raise ConfigError(f"the entitlement registry could not be read: {exc}") from exc
-            identity = _identify(planner, repo, adapter, wave, prd, line)
+            identity = _identify(planner, repo, adapter, wave, prd, line,
+                                 drain_record=view.ref if view is not None else None)
             wave.planner_agent_id = str(identity.get("agent_id") or identity.get("id") or "")
             _refresh_entitlement_registry(planner, wave)
             _preflight_observations(supervisor)
@@ -707,10 +709,12 @@ def run(
 # the drain runs is in the next cycle's read — no restart, no reinstall, no new key — and a
 # scope removed is not seated again (a seat already building it runs to its own end).
 #
-# What this item does NOT change for a drain: a scope's completion and notices (GRPH-2399),
-# the shared spend cap (GRPH-2400), merger election and the review watcher (GRPH-2398). Until
-# those land a drain run ends the way an unscoped run does (`idle`, `review-unsigned`, ...),
-# and a service restarts it on its interval; that start reads the record again.
+# What this item does NOT change for a drain: a scope's completion and notices (GRPH-2399)
+# and the shared spend cap (GRPH-2400). Until those land a drain run ends the way an unscoped
+# run does (`idle`, `review-unsigned`, ...), and a service restarts it on its interval; that
+# start reads the record again. Merger election and review coverage are GRPH-2398's and are
+# wired: the run's Merger names the record (`Merger.drain`), and the planner registers with
+# `scope: {"drain": <record>}` (`run_scope`), which the review watcher reads the scopes from.
 
 
 def read_drain(planner: Graphban, ref: str) -> dict:
@@ -1021,22 +1025,32 @@ def registration_capabilities(drain: dict | None, host: str | None = None,
     return caps
 
 
-def run_scope(prd: str | None = None, line: str | None = None) -> dict | None:
-    """`{"prd": key}` or `{"line": key}` for `registration_capabilities` (GRPH-2284).
+def run_scope(prd: str | None = None, line: str | None = None,
+              drain: str | None = None) -> dict | None:
+    """`{"prd": key}` or `{"line": key}` for `registration_capabilities` (GRPH-2284), or
+    `{"drain": record}` for a `--drain` run (GRPH-2398).
 
     `--line` with no value drains the project's one maintenance line, whose key this process
     does not know; it declares `"*"`, which a reader takes as "the line".
+
+    A `--drain` run declares the drain RECORD it serves (its id or name) and no scope list:
+    the review watcher reads the record's scopes from `fleet_status.drains` every cycle
+    (`watcher.DRAIN_RECORD`), so a PRD added a minute ago is covered with nothing here to
+    keep in step. Declaring nothing would leave every scope of the drain uncovered, and the
+    watcher would start reviewers that race the drain's own.
     """
     if prd:
         return {"prd": prd}
     if line is not None:
         return {"line": line or "*"}
+    if drain:
+        return {watcher_mod.DRAIN_RECORD: drain}
     return None
 
 
 def _identify(planner: Graphban, repo: Path, adapter: str = "",
               wave: Wave | None = None, prd: str | None = None,
-              line: str | None = None) -> dict:
+              line: str | None = None, drain_record: str | None = None) -> dict:
     """Register this process. A key that cannot mint is refused here, not after a wave.
 
     When the wave names entitlements the supervisor declares them too (GRPH-1258): the
@@ -1048,7 +1062,7 @@ def _identify(planner: Graphban, repo: Path, adapter: str = "",
     ids = sorted({i for v in (wave.entitlements if wave else {}).values() for i in v})
     # GRPH-1649: a service says so, with its interval, on the registration the server keeps.
     drain = service_drain(prd)
-    caps = registration_capabilities(drain, scope=run_scope(prd, line))
+    caps = registration_capabilities(drain, scope=run_scope(prd, line, drain_record))
     extra = {"capabilities": caps} if caps else {}
     try:
         try:
@@ -1575,9 +1589,14 @@ def _loop(
     # branch on it — the branch is inside, where a test can see it stay closed. `prd_id`
     # scopes candidates: an item outside this PRD is not merged unless a GRPH-798 hold
     # names it.
+    # GRPH-2398. A `--drain` run names its drain record, so every host serving that record
+    # asks for the same merger lease and only the one holding it lands a PR. (A `--prd` /
+    # `--line` run names no drain: the server finds its scope's drain.) Without this a
+    # `--drain` Merger has neither a drain nor a scope and would merge with nothing elected.
     merger = Merger(repo, planner, enabled=bool(merge), remote=remote, base=base,
                     prd_id=prd or "", line_id=line or "", agent_id=agent_id,
-                    verified_path=verified_merges)
+                    verified_path=verified_merges,
+                    drain=drain.ref if drain is not None else "")
     # GRPH-2395. A `--drain` run has no `prd` and no `line`: which rows are this run's is the
     # record's answer, re-read every cycle. A one-scope run asks exactly what it asked before.
     #: item -> the scope key its seat was minted under, for the per-scope ceilings.

@@ -4385,11 +4385,14 @@ class Merger:
         except ObservationRefused as exc:
             self._say_lease(f"merge waits: the drain's merger lease could not be asked: {exc}")
             return False
+        # A drain in a sibling project is elected on and not named (`in_drain`, `drain: null`):
+        # the same lease, said without the name this key may not read.
+        drain = got.get("drain")
+        named = f"drain {drain}" if drain else "its scope's drain (another project's)"
         if got.get("held"):
-            drain = got.get("drain")
-            self._say_lease(f"merging for drain {drain}" if drain else "")
+            self._say_lease(f"merging for {named}" if drain or got.get("in_drain") else "")
             return True
-        self._say_lease(f"merge waits: drain {got.get('drain')} is merged by "
+        self._say_lease(f"merge waits: {named} is merged by "
                         f"{got.get('holder') or 'another host'} (lease until "
                         f"{got.get('expires_at') or 'unknown'})")
         return False

@@ -493,9 +493,14 @@ def post_merger_lease(body: MergerLeaseIn, db: Session = Depends(get_db),
     except fleet_svc.NotYourAgent as exc:
         raise HTTPException(422, str(exc)) from exc
     try:
+        # Every project the key may write is its standing for a scope: a drain holds PRDs of
+        # sibling projects on one repo, and the scope's drain is elected whichever holds it.
         return drains_svc.merger_lease(db, project_id=pid, agent_id=agent,
                                        drain_ref=body.drain or "", scope_ref=body.scope or "",
-                                       release=body.release)
+                                       release=body.release,
+                                       allowed_project_ids=authz.key_writable_ids(db, key))
+    except drains_svc.DrainRefused as exc:
+        raise HTTPException(422, str(exc)) from exc
     except drains_svc.DrainNotFound as exc:
         raise HTTPException(404, str(exc)) from exc
 
