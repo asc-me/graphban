@@ -276,9 +276,10 @@ def test_p122_rerun_leaves_nothing_blocked_on_no_piece(client, auth, monkeypatch
 
     P122's `## Acceptance` routes one clause to Outposts, so its three paragraphs hold one
     clause between them: the split partitions nothing and the section is offered whole,
-    unblocked (GRPH-1938). What this pins is the exit: nothing stays blocked on a refusal
-    the frozen body could never answer. `test_a_refused_paragraph_section_is_resplit_...`
-    pins the split itself, on the same shape with a clause per paragraph.
+    unblocked (GRPH-1938; the author chose this over clause-less pieces, GRPH-2404). What
+    this pins is the exit: one item, not blocked, and nothing left on a refusal the frozen
+    body could never answer. `test_a_refused_paragraph_section_is_resplit_...` pins the
+    split itself, on the same shape with a clause per paragraph.
     """
     _no_embedder(monkeypatch)
     prd_id = _post(client, auth, "P122", _P122_BODY, approve=True)
@@ -287,10 +288,13 @@ def test_p122_rerun_leaves_nothing_blocked_on_no_piece(client, auth, monkeypatch
     [p] = [p for p in dry["proposals"] if p["section"] == "Outposts"]
     assert p["supersedes"] == [refused.key]
     assert _NO_PIECE not in p["split_refused"] and _OLD_NO_PIECE not in p["blocker"]
+    assert p["blocked"] is False and not p["sub_items"], (p["blocker"], p["sub_items"])
     out = _decompose(prd_id, create=True, touchpoints=_P122_TPS)
     assert [e["superseded"] for e in out["superseded"]] == [refused.key]
     rows = _rows(prd_id, "Outposts")
-    assert any(r.key != refused.key for r in rows)
+    [whole] = [r for r in rows if r.key != refused.key]
+    assert whole.status != "blocked" and not whole.blocker, (whole.status, whole.blocker)
+    assert whole.title == "Implement: Outposts", whole.title
     assert not [r for r in rows if r.status == "blocked"
                 and "oversized section refused" in (r.blocker or "")]
 
