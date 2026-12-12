@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -26,7 +27,11 @@ class Server:
     """Mints a key and answers `get_context` for the keys it issued, as test_setup's does."""
 
     def __init__(self):
-        self.minted, self.issued = [], set()
+        self.minted, self.issued, self.by_id = [], set(), {}
+        self.revoked, self.deleted, self.projects = [], [], {"core"}
+        self.rules = [{"id": "R1", "title": "Two agents per change",
+                       "summary": "A builder never\n  signs off its own work.",
+                       "enforcement": "observe"}]
         self.pack = None  # `/api/playbooks`; None answers 404, as a server with no pack does
 
     def call(self, method, path, body=None):
@@ -34,11 +39,23 @@ class Server:
             if self.pack is None:
                 raise Refused(404, "no pack", "")
             return self.pack
-        if path == "/api/api-keys":
+        if path == "/api/api-keys" and method == "POST":
             self.minted.append(body)
             fresh = f"gb_sk_new{len(self.minted)}"
             self.issued.add(fresh)
+            self.by_id[f"key_{len(self.minted)}"] = fresh
             return {"id": f"key_{len(self.minted)}", "plaintext": fresh}
+        if method == "DELETE" and path.startswith("/api/api-keys/"):
+            kid = path.rsplit("/", 1)[1]
+            self.revoked.append(kid)
+            self.issued.discard(self.by_id.get(kid))
+            return {}
+        if method == "DELETE" and path.startswith("/api/projects/"):
+            self.deleted.append(path.rsplit("/", 1)[1])
+            self.projects.discard(path.rsplit("/", 1)[1])
+            return {}
+        if method == "GET" and path.startswith("/api/rules?project_id="):
+            return {"version": "x", "rules": self.rules}
         raise AssertionError(f"unexpected {method} {path}")
 
 
@@ -94,7 +111,7 @@ def world(tmp_path, monkeypatch):
     claude = home / ".claude.json"
     claude.write_text(json.dumps({"projects": {OTHER: {"mcpServers": {
         "graphban": {"type": "http", "url": "http://x/api/mcp",
-                     "headers": {"X-API-Key": "gb_sk_other"}}}}}}, indent=2) + "\n",
+                     "headers": {"X-API-Key": "gb_sk_other"}}}}}}, indent=2, sort_keys=True) + "\n",
         encoding="utf-8")
     grok = home / ".grok" / "config.toml"
     grok.parent.mkdir()
@@ -113,12 +130,16 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(doctor_mod, "install_supervisor", lambda: (False, "uv is not here"))
     # A bridge installed by the adopt, on a server that counts as local.
     monkeypatch.setattr(harness_mod, "installed", lambda *a, **k: False)
+    uninstalled = []
+    monkeypatch.setattr(harness_mod, "uninstall",
+                        lambda *a, **k: uninstalled.append(str(UNIT)) or [str(UNIT)])
     real_step = setup_mod.harness_step
     monkeypatch.setattr(setup_mod, "harness_step", lambda url, install=True: real_step(
         url, install, local=True, which=lambda b: "/bin/" + b if b == "claude" else None,
         installer=lambda: (UNIT, []), healthy=lambda port, token: harness_mod.RUNNING,
         prober=lambda name: {"state": "available"}))
-    return {"repo": repo, "home": home, "claude": claude, "grok": grok, "server": server}
+    return {"repo": repo, "home": home, "claude": claude, "grok": grok, "server": server,
+            "uninstalled": uninstalled}
 
 
 def _adopt(*extra: str) -> int:
@@ -261,6 +282,306 @@ def test_without_apply_nothing_is_written(world, capsys):
     assert ".claude/settings.local.json" in out["plan"]["files"]
     assert _tree(world["repo"], world["home"]) == before
     assert world["server"].minted == []
+
+
+# ---- undo (GRPH-2417) ---------------------------------------------------------------------------
+#
+# The failure these exist for: a trial nobody can back out of is a trial nobody risks. Undo must
+# put back exactly what was there, and must never overwrite what somebody changed since — a file
+# edited after the adopt, or a home entry another repo's adopt has taken over.
+
+def _undo(*extra: str) -> int:
+    return cli_mod.main(["--json", "--server", URL, "adopt", "--undo", *extra])
+
+
+def _bare(tree: dict[str, bytes]) -> dict[str, bytes]:
+    """The tree without the manifest folder, which part 2 (GRPH-2418) removes.
+
+    Matched on the path's parts, not on a `/`-joined string: `_tree` keys are `str(Path)`,
+    which is `\\`-separated on Windows, where a `/` pattern filtered nothing and every
+    byte-identical comparison failed on the manifest folder (the red Windows job on daa902f2).
+    """
+    return {p: b for p, b in tree.items() if not _in_manifest_folder(p)}
+
+
+def _in_manifest_folder(path: str) -> bool:
+    parts, root = Path(path).parts, adopt.ROOT.parts
+    return any(parts[i:i + len(root)] == root for i in range(len(parts)))
+
+
+def test_undo_returns_every_repo_file_and_home_config_byte_identical(world, capsys):
+    repo, home, server = world["repo"], world["home"], world["server"]
+    before = _tree(repo, home)
+    assert _adopt("--apply") == 0
+    capsys.readouterr()
+    assert _bare(_tree(repo, home)) != before
+
+    code = _undo()
+
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    assert _bare(_tree(repo, home)) == before
+    assert out["left"] == [] and out["failed"] == []
+    assert ".gitignore" in out["restored"] and ".graphban/playbooks.json" in out["deleted"]
+    # The adopt's service is gone; its credential is revoked and authenticates no one.
+    assert world["uninstalled"] == [str(UNIT)]
+    assert server.revoked == ["key_1"] and "gb_sk_new1" not in server.issued
+    with pytest.raises(Refused):
+        setup_mod.Client(URL, api_key="gb_sk_new1").call("POST", "/api/mcp", {})
+    # The project, its rules and history stay on the server.
+    assert server.projects == {"core"} and server.deleted == []
+    assert out["project"] == {"id": "core", "server": URL, "deleted": False}
+    # Undone: the repo can be adopted again, and a second undo has nothing to do.
+    assert adopt.current(repo) is None
+    assert _undo() != 0
+
+
+def test_a_file_changed_after_the_adopt_is_left_and_named_with_both_hashes(world, capsys):
+    repo = world["repo"]
+    before = _tree(repo, world["home"])
+    assert _adopt("--apply") == 0
+    capsys.readouterr()
+    [path] = adopt.manifests(repo)
+    written = {f["path"]: f for f in json.loads(path.read_text(encoding="utf-8"))["files"]}
+    settings = repo / ".claude" / "settings.local.json"
+    settings.write_text('{"mine": true}\n', encoding="utf-8")
+    slug = setup_mod.shipped_slugs()[0]
+    skill = repo / ".claude" / "skills" / slug / "SKILL.md"
+    skill.write_text("my own notes\n", encoding="utf-8")
+    gi = repo / ".gitignore"
+    gi.write_text(gi.read_text(encoding="utf-8") + "dist/\n", encoding="utf-8")
+
+    assert _undo() == 0
+
+    out = json.loads(capsys.readouterr().out)
+    left = {l["path"]: l for l in out["left"]}
+    for target, rel in ((settings, ".claude/settings.local.json"),
+                        (skill, f".claude/skills/{slug}/SKILL.md")):
+        assert left[rel]["sha256_written"] == written[rel]["sha256_after"]
+        assert left[rel]["sha256_now"] == _sha(target.read_bytes())
+        assert left[rel]["sha256_now"] != left[rel]["sha256_written"]
+    assert settings.read_text(encoding="utf-8") == '{"mine": true}\n'
+    assert skill.read_text(encoding="utf-8") == "my own notes\n"
+    # .gitignore loses only the adopt's lines; the person's own line stays.
+    assert gi.read_text(encoding="utf-8") == "node_modules/\ndist/\n"
+    assert adopt.IGNORE in out["gitignore_removed"]
+    # Everything not touched since is back.
+    now = _bare(_tree(repo, world["home"]))
+    changed = {str(settings), str(skill), str(gi)}
+    assert {p: b for p, b in now.items() if p not in changed} == \
+        {p: b for p, b in before.items() if p not in changed}
+
+
+def test_a_step_failing_mid_apply_stops_names_it_and_undo_puts_it_back(world, capsys,
+                                                                       monkeypatch):
+    repo, home = world["repo"], world["home"]
+    before = _tree(repo, home)
+
+    def broken(repo):
+        raise RuntimeError("the skills folder vanished")
+    # `skill` runs after the home entries, the credential and .gitignore are written.
+    monkeypatch.setattr(setup_mod, "skill", broken)
+
+    code = _adopt("--apply")
+
+    err = capsys.readouterr().err
+    assert code != 0
+    assert "stopped at step `setup`" in err and "--undo" in err
+    [path] = adopt.manifests(repo)
+    m = json.loads(path.read_text(encoding="utf-8"))
+    assert m["state"] == "stopped" and m["stopped_at"]["step"] == "setup"
+    assert _bare(_tree(repo, home)) != before
+    assert world["uninstalled"] == []
+
+    assert _undo() == 0
+
+    out = json.loads(capsys.readouterr().out)
+    assert out["left"] == [], out["left"]
+    assert _bare(_tree(repo, home)) == before
+    assert world["server"].revoked == ["key_1"]
+    assert world["uninstalled"] == [], "undo removed a service the adopt never installed"
+
+
+def test_a_service_that_was_there_before_stays(world, capsys, monkeypatch):
+    monkeypatch.setattr(harness_mod, "installed", lambda *a, **k: True)
+    assert _adopt("--apply") == 0
+    [path] = adopt.manifests(world["repo"])
+    assert json.loads(path.read_text(encoding="utf-8"))["services"] == []
+
+    assert _undo() == 0
+    assert world["uninstalled"] == []
+
+
+def test_delete_project_only_after_confirmation(world, capsys, monkeypatch):
+    repo, server = world["repo"], world["server"]
+    assert _adopt("--apply") == 0
+    capsys.readouterr()
+    adopted = _tree(repo, world["home"])
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+
+    assert _undo("--delete-project") != 0
+    assert "--yes" in capsys.readouterr().err
+    assert server.deleted == [] and server.revoked == []
+    assert _tree(repo, world["home"]) == adopted, "an unconfirmed undo changed something"
+
+    assert _undo("--delete-project", "--yes") == 0
+    out = json.loads(capsys.readouterr().out)
+    assert server.deleted == ["core"] and out["project"]["deleted"] is True
+
+
+def test_delete_project_takes_the_typed_name_at_a_terminal(world, capsys, monkeypatch):
+    server = world["server"]
+    assert _adopt("--apply") == 0
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "nope")
+    assert _undo("--delete-project") != 0
+    assert server.deleted == []
+    monkeypatch.setattr("builtins.input", lambda prompt="": "core")
+    assert _undo("--delete-project") == 0
+    assert server.deleted == ["core"]
+
+
+def test_export_writes_the_rules_into_the_marked_section_of_the_right_file(world, capsys):
+    repo = world["repo"]
+    (repo / "CLAUDE.md").write_text("# House rules\n\nBe kind.\n", encoding="utf-8")
+    assert _adopt("--apply") == 0
+    capsys.readouterr()
+
+    assert _undo("--export") == 0
+
+    out = json.loads(capsys.readouterr().out)
+    claude_md = repo / "CLAUDE.md"
+    assert Path(out["exported"]).samefile(claude_md)
+    assert not (repo / "AGENTS.md").exists()
+    text = claude_md.read_text(encoding="utf-8")
+    assert text.startswith("# House rules\n\nBe kind.\n\n" + adopt.EXPORT_START)
+    section = text.split(adopt.EXPORT_START, 1)[1].split(adopt.EXPORT_END, 1)[0]
+    assert "**Two agents per change** — A builder never signs off its own work. (observe)" \
+        in section
+
+
+def test_export_prefers_agents_md_and_else_creates_it(tmp_path):
+    repo = tmp_path
+    section = adopt.render_rules("core", [])
+    assert adopt.write_export(repo, section) == repo / "AGENTS.md"
+    (repo / "CLAUDE.md").write_text("x\n", encoding="utf-8")
+    again = adopt.write_export(repo, adopt.render_rules("core", [{"title": "T"}]))
+    assert again == repo / "AGENTS.md"
+    text = again.read_text(encoding="utf-8")
+    assert text.count(adopt.EXPORT_START) == 1 and "**T**" in text  # replaced, not appended
+    assert (repo / "CLAUDE.md").read_text(encoding="utf-8") == "x\n"
+
+
+def test_without_export_no_instructions_file_changes(world, capsys):
+    repo = world["repo"]
+    (repo / "CLAUDE.md").write_text("# House rules\n", encoding="utf-8")
+    assert _adopt("--apply") == 0
+    assert _undo() == 0
+    assert (repo / "CLAUDE.md").read_text(encoding="utf-8") == "# House rules\n"
+    assert not (repo / "AGENTS.md").exists()
+
+
+def test_undo_order_never_matters_a_shared_entry_another_adopt_changed_is_left(
+        world, capsys, monkeypatch, tmp_path):
+    repo_a, claude, grok = world["repo"], world["claude"], world["grok"]
+    assert _adopt("--apply") == 0
+    repo_b = tmp_path / "repo-b"
+    repo_b.mkdir()
+    _git(repo_b, "init", "-q")
+    _git(repo_b, "-c", "user.email=t@e.invalid", "-c", "user.name=T",
+         "commit", "--allow-empty", "-qm", "init")
+    monkeypatch.chdir(repo_b)
+    assert _adopt("--apply") == 0
+    after_b = grok.read_text(encoding="utf-8")
+    b_entries = json.loads(claude.read_text(encoding="utf-8"))["projects"][str(repo_b.resolve())]
+    capsys.readouterr()
+
+    monkeypatch.chdir(repo_a)
+    assert _undo() == 0
+
+    out = json.loads(capsys.readouterr().out)
+    left = {l["entry"] for l in out["left"] if l["what"] == "entry"}
+    # gbfleet in Grok's file is one table for every repo; repo B now holds it, so it stays.
+    assert f"{grok}: mcp_servers.gbfleet" in left
+    assert "--repo" in after_b and str(repo_b) in tomllib.loads(grok.read_text(encoding="utf-8"))[
+        "mcp_servers"]["gbfleet"]["args"]
+    # Entries only repo A wrote are gone; repo B's and the other repo's are as they were.
+    projects = json.loads(claude.read_text(encoding="utf-8"))["projects"]
+    assert str(repo_a.resolve()) not in projects
+    assert projects[str(repo_b.resolve())] == b_entries
+    assert projects[OTHER]["mcpServers"]["graphban"]["headers"]["X-API-Key"] == "gb_sk_other"
+
+
+def test_a_toml_table_comes_back_in_place_byte_for_byte(tmp_path):
+    """Grok's file holds other tables around ours; the replaced one returns where it was."""
+    cfg = tmp_path / ".grok" / "config.toml"
+    cfg.parent.mkdir()
+    original = ('# my grok\n[ui]\ntheme = "dark"\n\n[mcp_servers.gbfleet]\ncommand = "x"\n'
+                'args = ["a", "[b]"]\n\n[mcp_servers.gbfleet.env]\nK = "v"\n\n'
+                '[mcp_servers.other]\ncommand = "y"\n')
+    cfg.write_text(original, encoding="utf-8")
+    old, _ = adopt.read_entry(cfg, ["mcp_servers", "gbfleet"])
+    rec = {"key": ["mcp_servers", "gbfleet"], "old": old,
+           **adopt._capture(cfg, ["mcp_servers", "gbfleet"])}
+    add = {"key": ["mcp_servers", "graphban"], **adopt._capture(cfg, ["mcp_servers", "graphban"])}
+    setup_mod.write_grok_toml(cfg, {"graphban": {"url": "http://u"},
+                                    "gbfleet": {"command": "gbfleet", "args": ["mcp"]}})
+    assert cfg.read_text(encoding="utf-8") != original
+
+    adopt._undo_toml(cfg, [rec], [add])
+
+    assert cfg.read_text(encoding="utf-8") == original
+
+
+# Line endings. Undo reads a config as text, which folds `\r\n` to `\n`, and writing it back
+# with the platform's ending is not "byte-identical": it turns an LF file into CRLF on Windows
+# and a CRLF file into LF everywhere else. Both endings run on every platform, written as
+# bytes so the fixture's own platform does not pick one.
+
+def _with_newline(path: Path, newline: bytes) -> None:
+    path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", newline))
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_undo_returns_home_configs_with_the_line_endings_they_had(world, capsys, newline):
+    repo, home = world["repo"], world["home"]
+    for path in (world["claude"], world["grok"], repo / ".gitignore"):
+        _with_newline(path, newline)
+    before = _tree(repo, home)
+    assert _adopt("--apply") == 0
+
+    assert _undo() == 0
+
+    after = _bare(_tree(repo, home))
+    for path in (world["claude"], world["grok"]):
+        assert after[str(path)] == before[str(path)], path.name
+    assert after == before
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_a_gitignore_changed_after_the_adopt_keeps_its_line_endings(world, capsys, newline):
+    gi = world["repo"] / ".gitignore"
+    _with_newline(gi, newline)
+    assert _adopt("--apply") == 0
+    gi.write_bytes(gi.read_bytes() + b"dist/" + newline)
+
+    assert _undo() == 0
+
+    assert gi.read_bytes() == b"node_modules/" + newline + b"dist/" + newline
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_export_keeps_the_instructions_files_line_endings(tmp_path, newline):
+    md = tmp_path / "AGENTS.md"
+    md.write_bytes(b"# House rules" + newline + newline + b"Be kind." + newline)
+
+    adopt.write_export(tmp_path, adopt.render_rules("core", [{"title": "T"}]))
+
+    data = md.read_bytes()
+    assert data.startswith(b"# House rules" + newline + newline + b"Be kind." + newline)
+    assert adopt.EXPORT_END.encode() + newline in data
+    # One ending throughout: every `\n` is part of a `\r\n` in a CRLF file, none is in an LF one.
+    assert data.count(b"\r\n") == (data.count(b"\n") if newline == b"\r\n" else 0)
 
 
 # ---- GRPH-2414: what the repo already has ---------------------------------------------------
