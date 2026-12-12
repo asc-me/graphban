@@ -1441,11 +1441,58 @@ def notice_lines(notice: dict | None) -> list[str]:
         return [f"  last notice: drained, sent {when}"]
     if outcome == "stalled":
         lines = [f"  last notice: stalled (held), sent {when}"]
+        stuck = notice.get("no_progress")
+        if isinstance(stuck, dict):
+            # GRPH-2428. The stall was the drain going nowhere: the passes and what they cost.
+            spend = stuck.get("spend") if isinstance(stuck.get("spend"), dict) else {}
+            lines.append(
+                f"    no progress for {stuck.get('count')} passes; spent "
+                f"{spend.get('tokens', 0)} tokens over {spend.get('children', 0)} children")
         for row in notice.get("open") or []:
             if isinstance(row, dict):
                 lines.append(f"    {row.get('item')}: {row.get('reason')}")
         return lines
     return [f"  last notice: {outcome}, sent {when}"]
+
+
+# ---- GRPH-2428: a drain that stopped for no progress reads `stalled`, not `running` ----
+#
+# Its own file, not the last notice: every later cycle may post another notice (`stuck`,
+# `working` for another item) and overwrite that one, while the stall is still in force.
+# `until` writes this when the count reaches its limit and removes it on the first pass
+# that makes progress, or once a person clears a stopped item.
+
+def no_progress_state_path(name: str) -> Path:
+    """Where a service drain keeps the no-progress stall in force."""
+    return CONFIG_DIR / "no-progress" / f"{name}.json"
+
+
+def record_no_progress(name: str, stall: dict) -> None:
+    """Remember the stall (`count`, `reason`, `items`, `spend`, `refusals`). A write that
+    fails is dropped; the notice and the item blockers already say it."""
+    path = no_progress_state_path(name)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(stall), encoding="utf-8")
+    except OSError:
+        return
+
+
+def clear_no_progress(name: str) -> None:
+    """The drain moved again, or a person let its items go."""
+    try:
+        no_progress_state_path(name).unlink()
+    except OSError:
+        return
+
+
+def last_no_progress(name: str) -> dict | None:
+    """The stall in force, or None when there is none or it cannot be read."""
+    try:
+        loaded = json.loads(no_progress_state_path(name).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return loaded if isinstance(loaded, dict) and loaded.get("count") else None
 
 
 def reset_quiet_cycle(name: str) -> None:
@@ -1599,6 +1646,18 @@ class Status:
     env_path: Path | None = None
     #: The service whose file that is, when the unit borrowed it with `--credential`.
     credential: str = ""
+    #: The no-progress stall in force (GRPH-2428): `{count, reason, items, spend, ...}`, or
+    #: None. The drain spawned children for several passes and nothing moved, so it stopped
+    #: spawning for those items and told a person. Read before `running`: the process is
+    #: restarted every interval, and on GBC-P24 it read `running` for seven hours.
+    no_progress: dict | None = None
+
+    @property
+    def no_progress_phrase(self) -> str:
+        """`no progress for 3 passes in a row (...); spent ...; the children were told: ...`"""
+        stall = self.no_progress or {}
+        return str(stall.get("reason") or
+                   f"no progress for {stall.get('count')} passes in a row")
 
     @property
     def idle(self) -> bool:
@@ -1612,6 +1671,9 @@ class Status:
         """
         if self.not_loaded:
             return False
+        if self.no_progress:
+            # GRPH-2428. Stopped and waiting on a person is not the pause between cycles.
+            return False
         return self._exited_clean and self.run_reason not in _NOT_A_DRAINED_EXIT
 
     @property
@@ -1620,13 +1682,17 @@ class Status:
 
     @property
     def unsettled(self) -> bool:
-        """Exited 0 but NOT idle: `unready`, `merge-pending`, or no readable reason.
+        """Exited 0 but NOT idle: `unready`, `merge-pending`, no readable reason, or a
+        no-progress stall in force (GRPH-2428).
 
         Not a crash either — the drain ran and exited cleanly — so install and doctor must not
         report it as dead; they print `line()` instead. ``merge-pending`` (GRPH-1818) is a
         signed-off pull request still open, the same shape as ``unready`` (GRPH-1698): exit 0,
         queue not drained.
         """
+        if self._exited_clean and self.no_progress:
+            # GRPH-2428. Exited 0 and stopped for no progress: not idle, and not a crash.
+            return True
         return self._exited_clean and self.run_reason in _UNSETTLED_EXIT
 
     def line(self) -> str:
@@ -1647,6 +1713,11 @@ class Status:
             )
         if self.running is None:
             return f"{self.name}: installed at {self.unit_path}, running unknown — {self.detail}"
+        if self.no_progress and (self.running or self.last_exit in (None, 0, 1)):
+            # GRPH-2428. Before `running` and before `idle`. Exit 0 and 1 are a drain's own
+            # outcomes; any other exit is a start-up refusal or a crash, and that is said.
+            return (f"{self.name}: stalled: {self.no_progress_phrase} "
+                    f"({where}, {self.unit_path})")
         if self.running:
             if self.stalled:
                 return f"{self.name}: stalled ({where}, {self.unit_path})"
@@ -1723,7 +1794,7 @@ def status(name: str = DEFAULT_NAME, *, kind: str = "") -> Status:
                   run_reason=run_reason, unready=unready, stall=stall,
                   stalled=stalled, log_state=log_state, not_loaded=not_loaded,
                   notice=last_notice(name), env_path=env_path_for(borrowed or name),
-                  credential=borrowed)
+                  credential=borrowed, no_progress=last_no_progress(name))
 
 
 def _path_in(unit: Path, kind: str) -> str:
