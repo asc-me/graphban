@@ -40,7 +40,7 @@ import {
 const srv = vi.hoisted(() => ({
   hosted: false,
   onboarding: null as Onboarding | null,
-  projects: [] as { id: string; tag: string; name: string; accent: string }[],
+  projects: [] as { id: string; tag: string; name: string; accent: string; repo_url?: string }[],
   statuses: {} as Record<number, string>,
   details: {} as Record<number, string>,
   reasons: {} as Record<number, string>,
@@ -498,6 +498,25 @@ describe("③ Connect your agent", () => {
     await screen.findByRole("heading", { name: "Give it a first job" });
     expect(railItem("connect").dataset.status).toBe("pending");
     expect(within(railItem("connect")).queryByText("✓")).not.toBeInTheDocument();
+  });
+
+  it("a project with a repo shows the trial order: install, login, adopt, --apply, --undo (GRPH-2422)", async () => {
+    atConnect();
+    srv.projects = [{ ...CORE, repo_url: "https://github.com/acme/app.git" }];
+    const user = userEvent.setup();
+    await open(user);
+    // Exact text per element, so `gban adopt --apply` cannot stand in for `gban adopt`.
+    const els = [
+      "uv tool install graphban-cli && uv tool install graphban-fleet",
+      /^gban --server \S+ login$/,
+      "cd ~/code/app && gban adopt",
+      "gban adopt --apply",
+      "gban adopt --undo",
+    ].map((m) => screen.getByText(m));
+    for (let i = 1; i < els.length; i++) {
+      expect(els[i - 1].compareDocumentPosition(els[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+    expect(screen.queryByText(/gban --project core setup/)).not.toBeInTheDocument();
   });
 
   it("step ④ names the agent chosen at ③, not a generic 'your agent'", async () => {

@@ -1,6 +1,39 @@
 # Getting started
 
-## Run it (Docker — one command)
+## Try it on a repo (two commands)
+
+Two tools, then two commands: one puts a server on this computer, one moves a repo onto it.
+
+```bash
+uv tool install graphban-cli && uv tool install graphban-fleet
+gban server install          # Docker on this computer; opens the web app for your first account
+cd ~/code/your-repo
+gban adopt                   # the plan: every file, home-config entry and service it would touch
+gban adopt --apply           # make those changes, snapshotted first in one manifest
+```
+
+`gban server install` needs Docker, git and access to GitHub; it publishes the ports on
+127.0.0.1 only. Create your first project in the web app it opens, then run the adopt
+from the repo's checkout. Run `server install` from outside the repo, so every change the
+repo gets goes through the adopt's manifest.
+
+`gban adopt` writes nothing until `--apply`. The apply records each repo file it writes,
+each `.gitignore` line, each `~/.claude.json` / `~/.grok/config.toml` / `~/.codex/config.toml`
+entry, each service and the credential it mints in `.graphban/adopt/<UTC time>/manifest.json`.
+
+To back out:
+
+```bash
+gban adopt --undo            # restores the repo and home config from the manifest; the server project is kept
+gban server uninstall        # stops and removes the server; the database is kept unless --delete-data
+```
+
+A file you changed since the adopt is left alone and named. `--undo --delete-project` also
+deletes the server project, after a confirmation. To run Graphban another way — Docker
+Compose from a clone, a native service, or a deployment — see [Run it from a clone](#run-it-from-a-clone-docker-compose) below and
+[Native install](native-install.md).
+
+## Run it from a clone (Docker Compose)
 
 ```bash
 cp .env.example .env      # optional; defaults work with zero external services

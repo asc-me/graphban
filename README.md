@@ -7,8 +7,8 @@ An agent-native dev tool: a skinny **linear tracker** + persistent **agent memor
 native **MCP tools** so agents read and write project context through the *same code
 path* as the web app.
 
-**Local-Docker-first.** The whole product runs offline with `docker compose up` — no
-API keys, no external services required. Cloud/local LLM providers and integrations are
+**Local-Docker-first.** The whole product runs offline on your own computer — no
+API keys, no external services required. Start with the two-command trial below. Cloud/local LLM providers and integrations are
 opt-in. The hosted multi-tenant service is a separate deployment
 ([docs/deploy-railway.md](docs/deploy-railway.md)).
 
@@ -18,6 +18,38 @@ opt-in. The hosted multi-tenant service is a separate deployment
 > guides, architecture, API reference, and the phase-by-phase implementation plan.
 > Coding agents (and contributors) start at [`AGENTS.md`](AGENTS.md) — operating loop,
 > invariants, and per-task-class checklists.
+
+## Try it on a repo
+
+Two tools, then two commands: one puts a server on this computer, one moves a repo onto it.
+
+```bash
+uv tool install graphban-cli && uv tool install graphban-fleet
+gban server install          # Docker on this computer; opens the web app for your first account
+cd ~/code/your-repo
+gban adopt                   # the plan: every file, home-config entry and service it would touch
+gban adopt --apply           # make those changes, snapshotted first in one manifest
+```
+
+`gban server install` needs Docker, git and access to GitHub; it publishes the ports on
+127.0.0.1 only. Create your first project in the web app it opens, then run the adopt
+from the repo's checkout. Run `server install` from outside the repo, so every change the
+repo gets goes through the adopt's manifest.
+
+`gban adopt` writes nothing until `--apply`. The apply records each repo file it writes,
+each `.gitignore` line, each `~/.claude.json` / `~/.grok/config.toml` / `~/.codex/config.toml`
+entry, each service and the credential it mints in `.graphban/adopt/<UTC time>/manifest.json`.
+
+To back out:
+
+```bash
+gban adopt --undo            # restores the repo and home config from the manifest; the server project is kept
+gban server uninstall        # stops and removes the server; the database is kept unless --delete-data
+```
+
+A file you changed since the adopt is left alone and named. `--undo --delete-project` also
+deletes the server project, after a confirmation. To run Graphban another way — Docker
+Compose from a clone, a native service, or a deployment — see the options below.
 
 ## What's built
 
@@ -43,7 +75,8 @@ Activity, Live, Memory, Lessons, PRDs, Feedback Kit, and Settings. Per-feature g
 
 ## Install options
 
-Four ways to run it. Compose is the default; the others are not replacements for it.
+Beyond the trial above (`gban server install`, which deploys the released stack with Docker),
+four ways to run it. Compose is the default of these; the others are not replacements for it.
 
 | | Use when | Starts |
 | --- | --- | --- |
