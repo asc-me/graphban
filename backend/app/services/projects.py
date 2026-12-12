@@ -742,3 +742,23 @@ def set_publish_to_org(db: Session, project: Project, flags: dict[str, bool], *,
                                target_id=project.id, project_id=project.id,
                                meta={"flag": name, "value": value, "by": actor.id})
     return changed
+
+
+def set_watcher_opt_in_on_approval(db: Session, project: Project, on: bool, *, actor) -> bool:
+    """Turn the project's "new approvals start opted in to the standing watcher" setting on or
+    off (GRPH-2406); returns whether it changed. Owner/admin is the caller's check (the REST
+    route).
+
+    Changes no PRD: it is read only when a PRD reaches `approved`
+    (`prds.apply_watcher_opt_in_on_approval`), so a PRD approved before it was turned on stays
+    as it is, and turning it off leaves every opted-in PRD opted in."""
+    from app.services import events as events_svc
+
+    if bool(project.watcher_opt_in_on_approval) == bool(on):
+        return False
+    project.watcher_opt_in_on_approval = bool(on)
+    db.commit()
+    events_svc.record_user(db, actor, action="watcher_opt_in_on_approval", target_type="project",
+                           target_id=project.id, project_id=project.id,
+                           meta={"value": bool(on), "by": actor.id})
+    return True

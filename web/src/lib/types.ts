@@ -104,6 +104,8 @@ export interface Project {
   repo_url?: string | null;
   /** What a linked box publishes to the org for this project (GRPH-1674); both default on. */
   publish_to_org?: { specs: boolean; item_digests: boolean };
+  /** GRPH-2406: PRDs approved from now on start opted in to the standing watcher. Default off. */
+  watcher_opt_in_on_approval?: boolean;
   /** Set when the project is archived (GRPH-1955): out of the default lists, refusing work writes. Null is live. */
   archived_at?: string | null;
   archived_reason?: string;
@@ -2034,13 +2036,20 @@ export interface Prd extends PrdSummary {
   /** GRPH-P115 D2: opted in to standing watchers, and the merge choice inside that opt-in. */
   watcher_opt_in?: boolean;
   watcher_merge?: boolean;
+  /** GRPH-2406: who set the opt-in last; null when never set. */
+  watcher_opt_in_source?: WatcherOptInSource;
 }
+
+/** GRPH-2406: `person` switched on the PRD's page; `project_setting` turned on at approval. */
+export type WatcherOptInSource = "person" | "project_setting" | null;
 
 /** GRPH-2307: `GET /prds/{id}/watcher-opt-in` — the state, and whether THIS person may switch it. */
 export interface WatcherOptIn {
   prd: string;
   opt_in: boolean;
   merge: boolean;
+  /** GRPH-2406: who set the opt-in last. Older servers leave it out. */
+  source?: WatcherOptInSource;
   can_set: boolean;
   /** Why `can_set` is false (the PUT's refusal); null when it is true. */
   reason: string | null;

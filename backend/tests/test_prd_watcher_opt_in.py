@@ -135,7 +135,7 @@ def test_the_owner_reads_the_state_and_may_set_it(client, auth, prd_id):
                headers=auth)
     got = _read(client, auth, prd_id)
     assert got.status_code == 200, got.text
-    assert got.json() == {"prd": prd_id, "opt_in": True, "merge": False, "can_set": True,
+    assert got.json() == {"prd": prd_id, "opt_in": True, "merge": False, "source": "person", "can_set": True,
                           "reason": None}
 
 
