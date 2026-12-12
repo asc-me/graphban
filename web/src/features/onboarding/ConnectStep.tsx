@@ -35,7 +35,8 @@ export const GBAN_AGENTS: readonly string[] = gbanAgents.agents;
 
 /**
  * The gban route's commands, exported by the CLI package with `{server}` / `{project}` holes, in
- * order: install, login, login --pair, setup (from the checkout), setup --project (no repo).
+ * the trial order the docs lead with (GRPH-2422): install, login, login --pair, adopt (the plan,
+ * from the checkout), adopt --apply, adopt --undo, then setup --project (no repo: adopt needs one).
  * cli/tests parses each with gban's own argparse, so these cannot drift from the CLI's flags.
  */
 export function gbanCommands(server: string, projectId: string): string[] {
@@ -267,10 +268,21 @@ export function ConnectStep({
               <PairApproval />
             </div>
           </div>
-          <CopyBlock
-            text={dir ? `cd ~/code/${dir} && ${cmds[3]}` : cmds[4]}
-            label="Copy the setup command"
-          />
+          {dir ? (
+            <>
+              <p className="text-[12px] text-muted">
+                From the checkout, see what adopting the repo would change — nothing is written yet:
+              </p>
+              <CopyBlock text={`cd ~/code/${dir} && ${cmds[3]}`} label="Copy the adopt plan command" />
+              <p className="text-[12px] text-muted">Then make the changes, snapshotted first in one manifest:</p>
+              <CopyBlock text={cmds[4]} label="Copy the adopt apply command" />
+              <p className="text-[11.5px] text-faint">
+                To back out later, <span className="font-mono">{cmds[5]}</span> restores the repo from that manifest.
+              </p>
+            </>
+          ) : (
+            <CopyBlock text={cmds[6]} label="Copy the setup command" />
+          )}
           <p className="text-[12px] text-muted">
             …then restart your agent and ask it <em>"what's in my backlog?"</em>
           </p>

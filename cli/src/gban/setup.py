@@ -73,11 +73,19 @@ SETUP_AGENTS = ("claude", "grok")
 #: types its own copy; `cli/tests/test_setup.py` parses each with `gban.cli._parser()`, so a
 #: flag that moves (e.g. `--server` is a top-level option, not a `login` one) fails a test
 #: rather than a person's terminal.
+#:
+#: The order is the trial path README.md and docs/getting-started.md lead with (GRPH-P123):
+#: install, reach the server, `gban adopt` (the plan), `--apply`, and `--undo` to back out.
+#: The dialog is shown by a server that already runs, so its "reach the server" step is
+#: `login` to that server where the docs have `gban server install` for a new one. The last
+#: entry is the fallback for a project with no repo: adopt needs a checkout, setup does not.
 QUICKSTART_COMMANDS = (
     "uv tool install graphban-cli && uv tool install graphban-fleet",
     "gban --server {server} login",
     "gban --server {server} login --pair",
-    "gban setup",
+    "gban adopt",
+    "gban adopt --apply",
+    "gban adopt --undo",
     "gban --project {project} setup",
 )
 
