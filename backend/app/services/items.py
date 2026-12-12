@@ -1194,6 +1194,46 @@ def cut_from_commits(evidence) -> list[str]:
 COMMITTED_MARKER = "gbfleet: committed "
 
 
+#: How the observations route names the branch head a supervisor fact left behind
+#: (GRPH-2429). A `merged_trunk` merge commit and a `build_outcome: committed` reap both
+#: move the branch to a commit no lease beat may ever see: a child that merges main and
+#: moves to review inside one beat interval, or the supervisor's own merge before it
+#: proposes. Without this the commit CI attests and the reviewer reads is not a known head,
+#: and `sign_off` at it is refused. Written only by `fleet._observation_receipt`, read only
+#: by `recorded_heads`.
+HEAD_MARKER = "gbfleet: head is "
+
+
+def recorded_heads(evidence) -> list[str]:
+    """Every commit a supervisor note names as the branch head (GRPH-2429), in order."""
+    out: list[str] = []
+    for e in (evidence or []):
+        if not isinstance(e, dict):
+            continue
+        detail = str(e.get("detail") or "")
+        if HEAD_MARKER not in detail:
+            continue
+        m = _SHA.search(detail[detail.index(HEAD_MARKER) + len(HEAD_MARKER):])
+        if m:
+            out.append(m.group(1))
+    return out
+
+
+def committed_commits(evidence) -> list[str]:
+    """Every sha a `gbfleet: committed` note names, in order (GRPH-2429)."""
+    out: list[str] = []
+    for e in (evidence or []):
+        if not isinstance(e, dict):
+            continue
+        detail = str(e.get("detail") or "")
+        if COMMITTED_MARKER not in detail:
+            continue
+        m = _SHA.search(detail[detail.index(COMMITTED_MARKER) + len(COMMITTED_MARKER):])
+        if m:
+            out.append(m.group(1))
+    return out
+
+
 def committed_by(evidence, agent_id: str) -> bool:
     """Whether `agent_id` is the agent named on a supervisor commit note (GRPH-1116).
 
