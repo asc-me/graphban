@@ -425,10 +425,12 @@ def test_service_status_reads_stalled_instead_of_running_idle_or_unsettled():
     stall = {"count": 3, "reason": "no progress for 3 passes in a row (no commit, sign-off, "
                                    "merge or status change); spent 9 tokens over 9 children; "
                                    "the children were told: nothing the supervisor could read"}
-    common = dict(name="drain", kind="systemd", installed=True, unit_path=Path("/u"))
+    # The line prints the unit path as the host writes it: `\u` on Windows.
+    unit = Path("/u")
+    common = dict(name="drain", kind="systemd", installed=True, unit_path=unit)
     running = service.Status(**common, running=True, no_progress=stall)
-    assert running.line() == f"drain: stalled: {stall['reason']} (systemd, /u)"
-    assert service.Status(**common, running=True).line() == "drain: running (systemd, /u)"
+    assert running.line() == f"drain: stalled: {stall['reason']} (systemd, {unit})"
+    assert service.Status(**common, running=True).line() == f"drain: running (systemd, {unit})"
     # Between cycles it is not "idle between runs": exited 0, and not settled.
     between = service.Status(**common, running=False, last_exit=0,
                              run_reason="review-needs-person", no_progress=stall)
