@@ -3100,8 +3100,9 @@ def known_heads(item: Item, extra=None) -> list[str]:
 
     The adapter-observed head (`head_commit`), any commit an attestation other than a
     sign-off names (CI, `fleet.worktree`'s is a base and is excluded by `cut_from_commits`
-    being checked first), a PR receipt's commit, and the builder's `gbfleet: committed`
-    notes. `extra` is evidence arriving with the call (a CI receipt posted with the
+    being checked first), a PR receipt's commit, the builder's `gbfleet: committed`
+    notes, and the head a supervisor note names (`items.HEAD_MARKER`: a trunk merge or a
+    reaped build, GRPH-2429). `extra` is evidence arriving with the call (a CI receipt posted with the
     sign-off). Empty means nobody reported one, and the head check cannot run.
     """
     out: list[str] = []
@@ -3121,13 +3122,14 @@ def known_heads(item: Item, extra=None) -> list[str]:
             continue
         if e.get("kind") == "url" and e.get("commit"):
             add(e.get("commit"))
-        detail = str(e.get("detail") or "")
-        if items_svc.COMMITTED_MARKER in detail:
-            tail = detail[detail.index(items_svc.COMMITTED_MARKER)
-                          + len(items_svc.COMMITTED_MARKER):]
-            m = items_svc._SHA.search(tail)
-            if m:
-                add(m.group(1))
+    for sha in items_svc.committed_commits(evidence):
+        add(sha)
+    # GRPH-2429: the head a supervisor merge or reap left the branch at. A child that merges
+    # main into a conflicting branch and hands off inside one lease beat leaves no
+    # `committed` note for that commit; the reap's build outcome and the supervisor's own
+    # trunk merge are the records that name it.
+    for sha in items_svc.recorded_heads(evidence):
+        add(sha)
     return out
 
 
@@ -7732,7 +7734,19 @@ def _build_outcome_receipt(*, branch: str, commit: str | None, outcome: str | No
     why = (reason or "").strip()
     if why:
         detail += f" ({why})"
+    if named == "committed":
+        detail += _head_tail(commit)
     return {"kind": "note", "detail": f"{BUILD_OUTCOME_MARKER}{named} — {detail}"}
+
+
+def _head_tail(commit: str | None) -> str:
+    """`; gbfleet: head is <sha>` for a well-formed sha, else nothing (GRPH-2429).
+
+    Only a `committed` build and a trunk merge carry it. A stranded build's commit is a
+    salvage nobody proposes, and naming it a head would let a reviewer attest it.
+    """
+    sha = (commit or "").strip().lower()
+    return f"; {items_svc.HEAD_MARKER}{sha}" if _CUT_BASE.fullmatch(sha) else ""
 
 
 def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str | None,
@@ -7787,7 +7801,7 @@ def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str |
         why = (reason or "").strip()
         if not why:
             raise ObservationError(422, "merged_trunk names the ref and the sha merged")
-        return {"kind": "note", "detail": f"gbfleet: `{branch}`: {why}"}
+        return {"kind": "note", "detail": f"gbfleet: `{branch}`: {why}{_head_tail(commit)}"}
     if kind == "undeclared_warned":
         why = (reason or "").strip()
         if not why:
@@ -7927,8 +7941,8 @@ def _record_lease(db: Session, item: Item, *, branch: str, agent_id: str | None,
     strictly after `claimed_at` stays strictly after; a row that was not stays not.
     Both columns are set in one UPDATE so `onupdate` cannot reorder them.
 
-    A real commit — a sha that is not the recorded cut-from base — is written once.
-    Repeating it on every beat would fill the evidence the next reviewer reads. The
+    A real commit — a sha that is not the recorded cut-from base — is written once per
+    sha. Repeating it on every beat would fill the evidence the next reviewer reads. The
     note does not itself move `updated_at`: `committed_by` is what `release_item` reads,
     and moving the clock here would keep the author even with that check deleted.
 
@@ -7958,9 +7972,13 @@ def _record_lease(db: Session, item: Item, *, branch: str, agent_id: str | None,
     evidence = item.evidence
     sha = (commit or "").strip().lower()
     bases = items_svc.cut_from_commits(evidence)
+    # Once per sha, not once per agent (GRPH-2429): a child that commits again — a merge
+    # from main after a conflict send-back — has moved the head, and only a note naming
+    # the new sha makes it one `sign_off` will accept.
     if (_CUT_BASE.fullmatch(sha)
             and not any(items_svc.same_commit(sha, base) for base in bases)
-            and not items_svc.committed_by(evidence, who)):
+            and not any(items_svc.same_commit(sha, seen)
+                        for seen in items_svc.committed_commits(evidence))):
         evidence = items_svc.append_evidence(evidence, [{
             "kind": "note",
             "detail": f"{items_svc.COMMITTED_MARKER}{sha} on `{branch}` by {who}",
