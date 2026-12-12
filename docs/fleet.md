@@ -196,7 +196,14 @@ Not changed for a drain yet, each its own item: a scope leaving the drain when i
 and its notice (GRPH-2399; until then a drain run ends as an unscoped run does, `idle`
 included, and a service restarts it on its interval, which reads the record again); the
 shared spend cap (GRPH-2400; `--budget` is the whole run's); the merger lease and the review
-watcher reading the record (GRPH-2398).
+watcher reading the record (GRPH-2398). A drain run also has none of what is specific to one
+PRD or one line: the `stuck` exit and the quiet-PRD stop of a `--prd` run, and the `unready`
+list and bench request of a `--line` run.
+
+Host capacity is the memory gate's count plus adapter availability: the run's own `--adapter`
+(resolved at start, `--binary` included) unless this run called it dead or out of quota, and
+any `--tier` lane or matrix harness installed on PATH. With none usable the drain seats
+nothing and logs `drain_bound` with the reason.
 
 `--prd X` and `--line L` keep working unchanged. At start each creates or reuses a one-scope
 record named after the service (or the scope's key for a one-off run): its own record is

@@ -411,6 +411,47 @@ def test_a_drain_with_no_scopes_seats_nothing_and_idles(git_repo, tmp_path, scri
     assert (out["reason"], out["exit"], out["drain"], out["scopes"]) == ("idle", 0, "main", [])
 
 
+# ---- host capacity ----------------------------------------------------------------------------
+
+def _capacity(adapter, *, dead=(), lanes=(), on_path=(), monkeypatch):
+    import shutil
+
+    from gbfleet import headroom
+    from gbfleet.tiers import TierLane, TierTable
+
+    monkeypatch.setattr(shutil, "which", lambda b: f"/bin/{b}" if b in on_path else None)
+    wave = Wave()
+    for name in dead:
+        wave.adapters.dead[name] = "never registered"
+    tiers = TierTable(lanes={f"t{i}": TierLane(adapter=a, model="m", effort="")
+                             for i, a in enumerate(lanes)})
+    room = headroom.Headroom(1024**3, read=lambda: 8 * 1024**3)
+    return until._drain_capacity(room, 1, wave, adapter, tiers, None)
+
+
+def test_the_run_s_own_adapter_is_not_looked_up_on_path_again(monkeypatch):
+    """`until --binary /opt/x/claude`: the adapter was resolved at start and is nowhere on
+    PATH. The scheduler must not read that as "not installed" and seat nothing.
+
+    Sabotage: pass no `which=` to `host_capacity`; capacity is 0 and the drain idles.
+    """
+    cap = _capacity("claude", monkeypatch=monkeypatch)
+    assert cap.seats and cap.seats > 0 and cap.adapters == ("claude",)
+
+
+def test_a_dead_adapter_with_nothing_else_installed_offers_no_seats(monkeypatch):
+    cap = _capacity("claude", dead=["claude"], lanes=["codex"], monkeypatch=monkeypatch)
+    assert cap.seats == 0 and "no usable adapter" in cap.reason
+    live = _capacity("claude", dead=["claude"], lanes=["codex"], on_path=["codex"],
+                     monkeypatch=monkeypatch)
+    assert live.seats and live.adapters == ("codex",)
+
+
+def test_a_caller_s_own_launch_factory_is_counted_by_memory_only(monkeypatch):
+    cap = _capacity("fake", monkeypatch=monkeypatch)
+    assert cap.seats and cap.seats > 0 and cap.adapters == ()
+
+
 # ---- a record that cannot be read --------------------------------------------------------------
 
 def test_a_record_unreadable_at_start_is_a_server_error_not_idle(
@@ -577,6 +618,16 @@ def test_a_refused_record_is_a_note_and_never_stops_the_run():
             raise RuntimeError("no transport")
 
     assert "as before" in until.ensure_scope_record(Broken(), prd="P7")
+
+
+def test_a_prd_run_on_a_server_with_no_drain_record_asks_for_none():
+    """What a live deployment answered on 2026-12-11: `fleet_status` with no `drains` key at
+    all. The run writes no record there and says so; it is not read as "in no drain"."""
+    ledger = Ledger(name="")
+    ledger.no_record = True
+    note = until.ensure_scope_record(ledger, prd="P7", name="drain-p7")
+    assert ledger.tools("add_to_drain") == []
+    assert "keeps none yet" in note and "as before" in note
 
 
 # ---- migrating a single-PRD service into a shared drain ----------------------------------------

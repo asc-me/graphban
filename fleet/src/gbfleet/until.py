@@ -819,11 +819,18 @@ def _drain_capacity(room: Headroom, running: int, wave: Wave, adapter: str,
     launch: the `--adapter`, the `--tier` lanes and the matrix's harnesses. One that is
     installed and not out of quota is enough; none is 0 seats, with the reason.
 
+    The run's own `--adapter` is not looked up on PATH: it was resolved before the loop
+    started (that is where its launch factory came from), possibly from `--binary`, which
+    PATH knows nothing about. Asking PATH again would call a working adapter "not installed"
+    and idle the drain. It still offers nothing once this run has called it dead or its
+    vendor out of quota.
+
     A run whose `adapter` is not a registered one launches through a factory its caller
-    handed in, which this module cannot look up on PATH. Calling that "no usable adapter"
-    would idle a drain that can in fact launch, so only memory is counted there; the
-    per-spawn checks (a dead adapter, a vendor limit) still stand.
+    handed in, which this module cannot look up at all: only memory is counted there, and
+    the per-spawn checks (a dead adapter, a vendor limit) still stand.
     """
+    import shutil
+
     from .adapters import ADAPTERS
 
     if adapter not in ADAPTERS:
@@ -831,10 +838,13 @@ def _drain_capacity(room: Headroom, running: int, wave: Wave, adapter: str,
         why = ("memory not measurable on this host; gate did not bind" if seats is None
                else "" if seats else "no room for another child")
         return headroom_mod.Capacity(seats, why)
+    own = ADAPTERS[adapter].binary
     names = [adapter, *(lane.adapter for lane in tiers.lanes.values()),
              *(row.harness for row in (matrix.rows if matrix is not None else ()))]
     spent = set(wave.vendor_out) | set(wave.adapters.dead)
-    return headroom_mod.host_capacity(room, running, names, out_of_quota=spent)
+    return headroom_mod.host_capacity(
+        room, running, names, out_of_quota=spent,
+        which=lambda binary: binary if binary == own else shutil.which(binary))
 
 
 def ensure_scope_record(planner: Graphban, *, prd: str | None = None, line: str | None = None,
@@ -859,7 +869,12 @@ def ensure_scope_record(planner: Graphban, *, prd: str | None = None, line: str 
         try:
             got = planner.call("fleet_status")
         except Exception:  # noqa: BLE001 — reuse is an optimisation; add_to_drain still answers
-            got = {}
+            got = None
+        if isinstance(got, dict) and "drains" not in got:
+            # A server from before GRPH-2394 (seen on a live deployment, 2026-12-11): it has
+            # no record to write to, so nothing is asked of it.
+            return ("no drain record for this run (this server keeps none yet); it drains "
+                    "its one scope as before")
         for row in ((got or {}).get("drains") or []) if isinstance(got, dict) else []:
             for scope in (row or {}).get("scopes") or []:
                 if not (isinstance(scope, dict) and scope.get("scope") == key):
