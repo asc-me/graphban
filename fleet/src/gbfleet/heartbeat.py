@@ -194,3 +194,235 @@ def _note_lapsed_live(wave, child, item_id: str) -> None:
     pid = getattr(getattr(child, "process", None), "pid", None)
     lines.append(f"{item_id}: lease not extended for live child pid {pid} ({child.agent_id})")
     observe.emit("lease_lapsed_live_child", item=item_id, pid=pid, agent=child.agent_id)
+
+
+# ---- GRPH-2411 (P122 "Outposts"): this host's cluster leases on its drain ----------------------
+#
+# Several hosts serve one drain. Before this host seats a cluster it leases the cluster from the
+# server, which grants it to one host only (`acquire`). Every cycle it declares its capacity,
+# adapters and seats and renews the leases its live seats still build (`keep`); a lease whose
+# seat is gone is given back on that cycle. A host that stops lapses on the drain's window, and
+# another host may then take its work — after checking that the dead host's branch did not move
+# after the lease lapsed. If it moved, the cluster is held for a person instead of built twice.
+
+#: How often `keep` posts when nothing it holds changed, as a share of the lease window: three
+#: posts fit in one window, so one missed post never lapses a live seat's lease.
+KEEP_SHARE = 3
+
+
+def _worktree_head(child) -> str | None:
+    """HEAD of the seat's worktree, the base included: the value a host taking this lease after
+    a lapse compares the remote branch against. None when it cannot be read."""
+    worktree = getattr(child, "worktree", None)
+    if worktree is None:
+        return None
+    try:
+        head = wt_mod._git(worktree, "rev-parse", "HEAD").strip()
+    except Exception:  # noqa: BLE001 — unread is not a commit
+        return None
+    return head or None
+
+
+def remote_tip(repo):
+    """`(known, sha)` for a branch on this repo's remote: `sha` None when the branch is absent;
+    `known` False when the remote could not be asked (an unread tip is not an unmoved one)."""
+    def tip(branch: str) -> tuple[bool, str | None]:
+        got = wt_mod.remote_name(repo, branch)
+        if not got.known:
+            return False, None
+        return True, (got.sha if got.exists else None)
+    return tip
+
+
+class DrainLeases:
+    """This host's cluster leases on one drain record (GRPH-2411).
+
+    `held` maps the seed a cluster was seated under to the items leased with it. `client` is the
+    supervisor's Graphban client (`post_cluster_lease`, `post_drain_host`); `tip(branch)` is how
+    a moved branch is read (`remote_tip(repo)`), injectable so the decision is tested without git.
+    Every failure to reach the server fails CLOSED: a cluster whose lease was not granted is
+    never seated, and an unread remote tip never takes a lapsed lease.
+    """
+
+    def __init__(self, client, *, drain: str, agent_id: str, host: str, tip,
+                 clock=time.monotonic):
+        self.client = client
+        self.drain = drain
+        self.agent_id = agent_id
+        self.host = host
+        self.tip = tip
+        self.clock = clock
+        self.held: dict[str, list[str]] = {}
+        self.lease_seconds = 150
+        self._kept_at = 0.0
+        self._kept_key: tuple | None = None
+        self._said: dict[str, str] = {}
+
+    def _say(self, key: str, event: str, detail: str, **kw) -> None:
+        """Once per change per key: the loop polls every second (the GRPH-817 rule)."""
+        if self._said.get(key) == detail:
+            return
+        self._said[key] = detail
+        observe.emit(event, detail=detail, **kw)
+
+    def _ask(self, items: list[str], **kw) -> dict | None:
+        try:
+            got = self.client.post_cluster_lease(agent_id=self.agent_id, drain=self.drain,
+                                                 items=items, host=self.host, **kw)
+        except Exception as exc:  # noqa: BLE001 — unread is not granted
+            self._say("unread", "cluster_lease_unread",
+                      f"cluster lease on drain {self.drain!r} not read ({exc}); "
+                      "seating nothing until it answers")
+            return None
+        self._said.pop("unread", None)
+        return got if isinstance(got, dict) else None
+
+    def moved(self, branch: str, head: str | None) -> bool | None:
+        """Did the dead host's `branch` move past `head`, the last commit it reported? None
+        when the remote could not be read. A branch absent from the remote moved nowhere. A
+        branch present with no reported head cannot be compared, so it counts as moved: a
+        person looks at it rather than a second seat rebuilding what may be there."""
+        try:
+            known, sha = self.tip(branch)
+        except Exception:  # noqa: BLE001 — an unread tip is not an unmoved one
+            return None
+        if not known:
+            return None
+        if sha is None:
+            return False
+        if not head:
+            return True
+        return not _same_commit(sha, head)
+
+    def acquire(self, seed: str, items: list[str]) -> bool:
+        """Lease the cluster `items` (seated under `seed`) for this host. True when granted."""
+        items = sorted({i for i in items if i})
+        if not items:
+            return False
+        if seed in self.held and set(items) <= set(self.held[seed]):
+            return True
+        got = self._ask(items)
+        if got is None:
+            return False
+        if got.get("granted"):
+            self.held[seed] = items
+            return True
+        holders = sorted({str(h.get("host") or h.get("agent_id") or "?")
+                          for h in got.get("held_by") or [] if isinstance(h, dict)})
+        if holders:
+            self._say(f"held:{seed}", "cluster_leased_elsewhere",
+                      f"{seed}: its cluster is leased by host {', '.join(holders)}; "
+                      "not seated here", item=seed)
+            return False
+        lapsed = [x for x in got.get("lapsed") or [] if isinstance(x, dict)]
+        if not lapsed:
+            return False
+        branches = sorted({(str(x.get("branch") or ""), x.get("head") or None,
+                            str(x.get("host") or "another host"),
+                            str(x.get("lapsed_at") or "")) for x in lapsed})
+        for branch, head, host, lapsed_at in branches:
+            moved = self.moved(branch, head)
+            if moved is None:
+                self._say(f"lapsed:{seed}", "cluster_lapse_unchecked",
+                          f"{seed}: host {host}'s lease lapsed, and its branch {branch} could "
+                          "not be read on the remote; not taken until it can be", item=seed)
+                return False
+            if moved:
+                reason = (f"host {host}'s branch {branch} moved after its cluster lease lapsed "
+                          f"at {lapsed_at} (last reported {head or 'no commit'}); look at that "
+                          "branch before this work is built again")
+                held = self._ask(items, hold=True, reason=reason)
+                if held is not None and held.get("held"):
+                    observe.emit("cluster_held_for_person", item=seed,
+                                 detail=f"{seed}: held for a person: {reason}")
+                return False
+        took = self._ask(items, takeover=True)
+        if took is not None and took.get("granted"):
+            self.held[seed] = items
+            observe.emit("cluster_taken_over", item=seed,
+                         detail=f"{seed}: host {branches[0][2]}'s cluster lease lapsed and "
+                                "its branch did not move; this host builds it")
+            return True
+        return False
+
+    def foreign(self, leases) -> dict[str, dict]:
+        """Item -> `{"host", "free_in"}` for every live lease on the drain record that is not
+        this host's (what `scheduler.hold_leased` holds)."""
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc)
+        out: dict[str, dict] = {}
+        for row in leases or []:
+            if not (isinstance(row, dict) and row.get("live") and row.get("item")):
+                continue
+            if row.get("agent_id") == self.agent_id:
+                continue
+            free_in = None
+            try:
+                expires = datetime.fromisoformat(str(row.get("expires_at")))
+                if expires.tzinfo is None:
+                    expires = expires.replace(tzinfo=timezone.utc)
+                free_in = max(0, int((expires - now).total_seconds()))
+            except (TypeError, ValueError):
+                pass
+            out[str(row["item"])] = {"host": row.get("host") or "another host",
+                                     "free_in": free_in}
+        return out
+
+    def keep(self, live, owners: dict, *, capacity: int | None, adapters, force: bool = False,
+             now: float | None = None) -> dict | None:
+        """Declare this host and renew the leases its live seats still build.
+
+        A seed whose seat is no longer running is dropped here, so its cluster is given back on
+        this post. Posts when what it keeps changed, or a third of the lease window has passed.
+        Returns the server's reply, or None when nothing was posted or it did not land."""
+        moment = self.clock() if now is None else now
+        running = [c for c in live if getattr(c, "running", False)]
+        rows: list[dict] = []
+        dropped = False
+        for seed in list(self.held):
+            child = owners.get(seed)
+            if child is None or not getattr(child, "running", False):
+                # Given back on THIS post: a finished seat's cluster is free now, not after
+                # the window — so a drop always posts, whatever the throttle says.
+                self.held.pop(seed, None)
+                dropped = True
+                continue
+            head = _worktree_head(child)
+            for item in self.held[seed]:
+                row = {"item": item, "branch": getattr(child, "branch", None) or None}
+                if head:
+                    row["head"] = head
+                rows.append(row)
+        key = (tuple(sorted((r["item"], r.get("branch") or "", r.get("head") or "")
+                            for r in rows)), len(running), capacity)
+        interval = max(5.0, self.lease_seconds / KEEP_SHARE)
+        if (not force and not dropped and key == self._kept_key
+                and moment - self._kept_at < interval):
+            return None
+        names = sorted({str(a) for a in adapters or () if a})
+        try:
+            got = self.client.post_drain_host(agent_id=self.agent_id, drain=self.drain,
+                                              host=self.host, capacity=capacity,
+                                              adapters=names, seats=len(running), keep=rows)
+        except Exception as exc:  # noqa: BLE001 — a missed beat is not a dead host
+            self._say("keep", "drain_host_unread",
+                      f"drain {self.drain!r}: host declaration not recorded ({exc})")
+            return None
+        self._said.pop("keep", None)
+        self._kept_at = moment
+        self._kept_key = key
+        if isinstance(got, dict):
+            seconds = got.get("lease_seconds")
+            if isinstance(seconds, int) and seconds > 0:
+                self.lease_seconds = seconds
+            for item in got.get("lost") or []:
+                for seed, items in list(self.held.items()):
+                    if item in items:
+                        observe.emit("cluster_lease_lost", item=seed,
+                                     detail=f"{seed}: another host took {item} after this "
+                                            "host's lease on it lapsed")
+                        items.remove(item)
+                        if not items:
+                            self.held.pop(seed, None)
+        return got if isinstance(got, dict) else None

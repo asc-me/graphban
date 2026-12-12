@@ -2713,6 +2713,29 @@ export interface FleetPresence {
   total: number;
 }
 
+/** One host's latest declaration on a drain it serves (GRPH-2411, P122 "Outposts"). */
+export interface FleetDrainHost {
+  host: string;
+  agent_id: string;
+  /** More seats the host offered on its last cycle; `null` is "not measurable", never 0. */
+  capacity: number | null;
+  adapters: string[];
+  /** Seats (live children) the host runs for this drain now. */
+  seats: number;
+  leased_items: number;
+  seen_at: string | null;
+  /** False once the host has stopped declaring for longer than the drain's lease window. */
+  live: boolean;
+}
+
+/** A drain record as `GET /fleet` carries it — only the fields the Outposts page reads. */
+export interface FleetDrain {
+  id: string;
+  name: string;
+  lease_seconds?: number;
+  hosts?: FleetDrainHost[];
+}
+
 export interface FleetOverview {
   agents: FleetAgent[];
   /** Offline agents holding nothing, folded into an exact count (GRPH-1229). */
@@ -2729,6 +2752,9 @@ export interface FleetOverview {
   roles: string[];
   presence_ttl_seconds: number;
   heartbeat_interval_seconds: number;
+  /** The project's drain records (GRPH-2394); each names the hosts serving it (GRPH-2411).
+   *  Absent from a server that predates drains — not "no drains". */
+  drains?: FleetDrain[];
   review_queue: {
     id: string; key: string; title: string; branch: string;
     built_by: string | null; built_by_label: string | null; reviewed_by: string | null;

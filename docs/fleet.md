@@ -248,6 +248,18 @@ the presence timeout, so another attached host takes merging over when the mergi
 dies. `gbfleet up --merge` and the review-ready watcher's `--merge` name no PRD, line or
 drain and ask for no lease.
 
+Several hosts can serve one drain (GRPH-2411, "Outposts"): run `gbfleet until --drain <id>` on
+each machine that has `gbfleet` and the repo. Before a host seats a cluster it leases it with
+`POST /api/fleet/cluster-lease`; the server grants each cluster, whole, to one host only, and
+a refused or unanswered ask seats nothing. A cluster the record shows another host leasing
+(`drains[].leases`) is held, not counted as free work. Every cycle the host declares its
+capacity, adapters and seats and renews the leases its live seats build
+(`POST /api/fleet/drain-host`); a finished seat's lease is given back on that cycle. A host that
+stops renewing lapses after the presence timeout (150s), or the drain's `lease_seconds`. Another
+host then takes its work, after checking that the dead host's branch did not move past the last
+commit it reported; when it moved, the cluster's open items are blocked "held for a person"
+rather than built twice, and an unreadable remote takes nothing.
+
 Review coverage comes from the record too: a `--drain` planner registers with
 `capabilities.scope = {"drain": <record>}` and no list of PRDs, and the review-ready watcher
 reads that record's scopes from `fleet_status.drains` every cycle.

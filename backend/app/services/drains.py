@@ -27,14 +27,14 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app import tagging
 from app.config import settings as app_settings
 from app.models import AttemptTelemetry, Item, Line, Prd, Project
-from app.models.drain import Drain, DrainScope
+from app.models.drain import Drain, DrainHost, DrainLease, DrainScope
 from app.services import keys as keys_svc
 from app.services.delegation import LANES, TIERS
 
@@ -51,7 +51,7 @@ class DrainNotFound(LookupError):
 #: a setting the operator typed that silently stops applying reads as one that does.
 SCOPE_SETTINGS = ("priority", "tiers", "allow", "max_seats", "spend_cap")
 #: Drain-level settings the REST write accepts.
-DRAIN_SETTINGS = ("max_workers", "spend_cap", "merge", "tiers", "allows")
+DRAIN_SETTINGS = ("max_workers", "spend_cap", "merge", "tiers", "allows", "lease_seconds")
 
 
 # ---- reads -----------------------------------------------------------------------------------
@@ -229,6 +229,12 @@ def payload(db: Session, drain: Drain, keys: dict[str, str] | None = None, *,
         "scopes": [scope_payload(s, keys) for s in drain.scopes],
         "spend": spend_payload(drain, keys, limits, spend),
         "merger": merger_payload(drain),
+        # GRPH-2411 ("Outposts"): the window a host's cluster lease lasts without renewal,
+        # the hosts attached to the drain and the clusters they hold.
+        "lease_seconds": lease_seconds_for(drain),
+        "lease_seconds_set": drain.lease_seconds,
+        "hosts": hosts_payload(drain),
+        "leases": leases_payload(drain),
     }
 
 
@@ -239,7 +245,8 @@ def list_drains(db: Session, project_id: str | None) -> list[dict]:
     # their scopes, and the keys of the PRDs and lines those name — because this rides on every
     # `fleet_status` poll (test_drains pins that it does not grow with the scopes).
     rows = db.scalars(select(Drain).where(Drain.project_id == project_id)
-                      .options(selectinload(Drain.scopes))
+                      .options(selectinload(Drain.scopes), selectinload(Drain.leases),
+                               selectinload(Drain.hosts))
                       .order_by(Drain.created_at)).all()
     keys = _scope_keys(db, rows)
     if not rows:
@@ -373,6 +380,9 @@ def update_settings(db: Session, *, project_id: str, ref: str, settings: dict,
         drain.tiers = _tiers("tiers", settings["tiers"])
     if "allows" in settings:
         drain.allows = _allows("allows", settings["allows"])
+    if "lease_seconds" in settings:
+        # GRPH-2411: a drain may override the 150s presence window its cluster leases lapse on.
+        drain.lease_seconds = _positive_int("lease_seconds", settings["lease_seconds"])
     db.commit()
     db.refresh(drain)
     return payload(db, drain)
@@ -654,3 +664,307 @@ def merger_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str 
                           "merger is elected across every project it serves"}
     return {**out, "drain": drain.name, "drain_id": drain.id,
             "holder": None if held else state["agent_id"] if state["live"] else None}
+
+
+# ---- outposts: hosts and their cluster leases (GRPH-2411, PRD "Outposts") --------------------
+#
+# Several hosts serve one drain. Each declares its capacity, adapters and seats on every cycle
+# (`declare_host`, which also renews the leases it still builds) and leases a cluster before it
+# seats it (`cluster_lease`). The server grants each cluster to one host: one row per item, and
+# `drain_leases.item_id` is UNIQUE, so two hosts asking for overlapping clusters at once cannot
+# both be granted. A host that stops renewing lapses after the drain's window (the presence
+# timeout unless the drain overrides it). Another host may then take a lapsed item that had a
+# branch only after checking the branch did not move after the lease lapsed; if it moved, the
+# cluster is held for a person (`hold_lapsed`) instead of being built twice.
+
+
+def lease_seconds_for(drain: Drain) -> int:
+    """The drain's own window, else the agent presence timeout (150s by default)."""
+    if drain.lease_seconds:
+        return int(drain.lease_seconds)
+    return merger_lease_seconds()
+
+
+def _live(stamp: datetime | None, now: datetime) -> bool:
+    stamp = _aware(stamp)
+    return stamp is not None and stamp > now
+
+
+def hosts_payload(drain: Drain, *, now: datetime | None = None) -> list[dict]:
+    """Each host's latest declaration. `live: false` is a host whose declaration is older than
+    the lease window: it has stopped serving, and its leases lapse on the same clock."""
+    now = now or datetime.now(timezone.utc)
+    window = timedelta(seconds=lease_seconds_for(drain))
+    held: dict[str, int] = {}
+    for lease in drain.leases:
+        if _live(lease.expires_at, now):
+            held[lease.agent_id] = held.get(lease.agent_id, 0) + 1
+    out = []
+    for row in drain.hosts:
+        seen = _aware(row.seen_at)
+        out.append({
+            "host": row.host,
+            "agent_id": row.agent_id,
+            "capacity": row.capacity,
+            "adapters": list(row.adapters or []),
+            "seats": int(row.seats or 0),
+            "leased_items": held.get(row.agent_id, 0),
+            "seen_at": seen.isoformat() if seen else None,
+            "live": seen is not None and seen + window > now,
+        })
+    return out
+
+
+def leases_payload(drain: Drain, *, now: datetime | None = None) -> list[dict]:
+    """Every leased item: who holds it and whether the lease is still live. A lapsed row is
+    reported `live: false` until another host takes it or a person clears it."""
+    now = now or datetime.now(timezone.utc)
+    out = []
+    for lease in drain.leases:
+        expires = _aware(lease.expires_at)
+        out.append({
+            "item": lease.item_key,
+            "agent_id": lease.agent_id,
+            "host": lease.host,
+            "branch": lease.branch,
+            "head": lease.head,
+            "expires_at": expires.isoformat() if expires else None,
+            "live": _live(expires, now),
+        })
+    return out
+
+
+def _lease_drain(db: Session, project_id: str, drain_ref: str) -> Drain:
+    if not (drain_ref or "").strip():
+        raise DrainRefused("name the drain this host serves")
+    return get(db, project_id, drain_ref)
+
+
+def _lease_items(db: Session, refs: Iterable[str], allowed: set[str]) -> list[tuple[str, str]]:
+    """`[(item id, key)]`, de-duplicated and in id order (so two hosts asking for overlapping
+    clusters write their rows in the same order). An item that is not one this caller may
+    write is refused by name, the same as one that does not exist."""
+    out: dict[str, str] = {}
+    for ref in refs or ():
+        ref = str(ref or "").strip()
+        if not ref:
+            continue
+        item_id = keys_svc.resolve_item(db, ref) or ref
+        item = db.get(Item, item_id)
+        if item is None or item.project_id not in allowed:
+            raise DrainNotFound(f"no item {ref!r} this key may write")
+        out[item.id] = item.key
+    if not out:
+        raise DrainRefused("name the items of the cluster to lease")
+    return sorted(out.items())
+
+
+class _LeaseRaced(Exception):
+    """A conditional lease write found the row renewed or taken since it was read."""
+
+
+def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
+                  items: Iterable[str], host: str = "", takeover: bool = False,
+                  release: bool = False, now: datetime | None = None,
+                  allowed_project_ids: Iterable[str] | None = None) -> dict:
+    """Lease a whole cluster to this host, or refuse it whole.
+
+    Every item is granted, renewed (the caller already holds it) or taken (its lease lapsed and
+    nothing stands in the way), or NOTHING is written. `granted: false` says why: `held_by`
+    names items another host holds live; `lapsed` names items whose holder stopped renewing
+    while it had a branch. Those are taken only with `takeover=True`, which the caller sends
+    after checking that branch did not move past `head` since the lease lapsed — a lapsed item
+    with no branch had no seat building it, and is taken without asking. The conditional
+    writes and the UNIQUE item column decide a race: a second host asking at the same moment
+    finds the row taken and is refused, never told it holds it too.
+
+    `release=True` gives back whatever of these items this agent holds and nothing else.
+    """
+    now = now or datetime.now(timezone.utc)
+    allowed = {project_id, *(allowed_project_ids or ())}
+    drain = _lease_drain(db, project_id, drain_ref)
+    wanted = _lease_items(db, items, allowed)
+    ids = [item_id for item_id, _ in wanted]
+    if release:
+        gone = db.execute(
+            delete(DrainLease)
+            .where(DrainLease.item_id.in_(ids), DrainLease.agent_id == agent_id)
+            .execution_options(synchronize_session=False)).rowcount
+        db.commit()
+        return {"drain": drain.name, "drain_id": drain.id, "granted": False,
+                "released": int(gone or 0), "items": [k for _, k in wanted]}
+    expires = now + timedelta(seconds=lease_seconds_for(drain))
+    rows = {r.item_id: r for r in db.scalars(
+        select(DrainLease).where(DrainLease.item_id.in_(ids))).all()}
+    held_by: list[dict] = []
+    lapsed: list[dict] = []
+    for item_id, key in wanted:
+        row = rows.get(item_id)
+        if row is None:
+            continue
+        if row.agent_id == agent_id:
+            continue
+        if _live(row.expires_at, now):
+            held_by.append({"item": key, "host": row.host, "agent_id": row.agent_id,
+                            "expires_at": _aware(row.expires_at).isoformat()})
+        elif row.branch and not takeover:
+            lapsed.append({"item": key, "host": row.host, "agent_id": row.agent_id,
+                           "branch": row.branch, "head": row.head,
+                           "lapsed_at": _aware(row.expires_at).isoformat()})
+    refused = {"drain": drain.name, "drain_id": drain.id, "granted": False,
+               "held_by": held_by, "lapsed": lapsed, "items": [k for _, k in wanted],
+               "expires_at": None}
+    if held_by or lapsed:
+        return refused
+    try:
+        for item_id, key in wanted:
+            row = rows.get(item_id)
+            if row is None:
+                db.add(DrainLease(id=f"dls_{uuid.uuid4().hex[:12]}", drain_id=drain.id,
+                                  item_id=item_id, item_key=key, agent_id=agent_id,
+                                  host=host or "", granted_at=now, expires_at=expires))
+                db.flush()
+                continue
+            # The one write per item that grants: it lands only when the caller already holds
+            # it or the holder's lease lapsed. Rowcount 0 = somebody renewed or took it since
+            # the read above, and the whole cluster is refused.
+            mine = row.agent_id == agent_id
+            landed = db.execute(
+                update(DrainLease)
+                .where(DrainLease.id == row.id,
+                       or_(DrainLease.agent_id == agent_id, DrainLease.expires_at <= now))
+                .values(agent_id=agent_id, host=host or row.host, expires_at=expires,
+                        **({} if mine else {"branch": None, "head": None, "granted_at": now,
+                                            "drain_id": drain.id}))
+                .execution_options(synchronize_session=False)).rowcount
+            if landed != 1:
+                raise _LeaseRaced(item_id)
+    except (IntegrityError, _LeaseRaced):
+        db.rollback()
+        holders = db.scalars(select(DrainLease).where(DrainLease.item_id.in_(ids))).all()
+        refused["held_by"] = [{"item": r.item_key, "host": r.host, "agent_id": r.agent_id,
+                               "expires_at": _aware(r.expires_at).isoformat()}
+                              for r in holders if r.agent_id != agent_id]
+        return refused
+    db.commit()
+    return {"drain": drain.name, "drain_id": drain.id, "granted": True, "held_by": [],
+            "lapsed": [], "items": [k for _, k in wanted], "expires_at": expires.isoformat()}
+
+
+#: The statuses `hold_lapsed` blocks. An item already in review or done is not rebuilt anyway.
+HOLDABLE_STATUSES = ("backlog", "next", "in_progress")
+
+
+def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
+                items: Iterable[str], reason: str, now: datetime | None = None,
+                allowed_project_ids: Iterable[str] | None = None) -> dict:
+    """Hold a lapsed cluster for a person: a dead host's branch moved after its lease lapsed.
+
+    Its open items become `blocked` with `reason` as the blocker, so no host — this one or any
+    other — builds them until a person has looked at that branch; the lapsed lease rows go, so
+    the person clearing the blocker frees the cluster with nothing left behind. Refused, with
+    nothing written, while any of the items is leased live: that host is still building.
+    """
+    from app.services import items as items_svc
+
+    now = now or datetime.now(timezone.utc)
+    allowed = {project_id, *(allowed_project_ids or ())}
+    drain = _lease_drain(db, project_id, drain_ref)
+    wanted = _lease_items(db, items, allowed)
+    ids = [item_id for item_id, _ in wanted]
+    text = (reason or "").strip()
+    if not text:
+        raise DrainRefused("say why the cluster is held for a person")
+    live = [r for r in db.scalars(select(DrainLease).where(DrainLease.item_id.in_(ids))).all()
+            if _live(r.expires_at, now)]
+    if live:
+        return {"drain": drain.name, "held": False, "blocked": [],
+                "held_by": [{"item": r.item_key, "host": r.host, "agent_id": r.agent_id}
+                            for r in live]}
+    db.execute(delete(DrainLease).where(DrainLease.item_id.in_(ids))
+               .execution_options(synchronize_session=False))
+    db.commit()
+    blocked = []
+    for item_id, key in wanted:
+        item = db.get(Item, item_id)
+        if item is None or item.status not in HOLDABLE_STATUSES:
+            continue
+        items_svc.update_item(db, item_id, submitted_by=agent_id, status="blocked",
+                              blocker=f"held for a person: {text}")
+        blocked.append(key)
+    return {"drain": drain.name, "held": True, "blocked": blocked, "held_by": []}
+
+
+def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str, host: str,
+                 capacity: int | None = None, adapters: Iterable[str] = (), seats: int = 0,
+                 keep: Iterable[dict] = (), now: datetime | None = None) -> dict:
+    """One host's cycle on its drain: what it offers, and the leases it still builds.
+
+    Writes the host's row (capacity, adapters, seats, now). Renews every lease of this agent
+    named in `keep` (`{"item", "branch", "head"}` — the seat's branch and its last commit, which
+    a host taking the lease after a lapse compares against) and gives back every other lease
+    this agent holds on the drain: a cluster whose seat is gone is free again on this cycle,
+    not after a timeout. A kept item that is no longer this agent's (it lapsed and another host
+    took it) is answered in `lost`, so the host can say its seat now races nobody's lease.
+    """
+    now = now or datetime.now(timezone.utc)
+    drain = _lease_drain(db, project_id, drain_ref)
+    name = (host or "").strip()[:128]
+    if not name:
+        raise DrainRefused("declare the host this drain runs on")
+    if capacity is not None and (isinstance(capacity, bool) or not isinstance(capacity, int)
+                                 or capacity < 0):
+        raise DrainRefused("capacity must be a whole number of seats, or null")
+    if isinstance(seats, bool) or not isinstance(seats, int) or seats < 0:
+        raise DrainRefused("seats must be a whole number")
+    names = sorted({str(a).strip() for a in adapters or () if str(a or "").strip()})
+    row = db.scalar(select(DrainHost).where(DrainHost.drain_id == drain.id,
+                                            DrainHost.host == name))
+    if row is None:
+        row = DrainHost(id=f"dhs_{uuid.uuid4().hex[:12]}", drain_id=drain.id, host=name,
+                        agent_id=agent_id)
+        db.add(row)
+    row.agent_id = agent_id
+    row.capacity = capacity
+    row.adapters = names
+    row.seats = seats
+    row.seen_at = now
+    by_key: dict[str, dict] = {}
+    for entry in keep or ():
+        if isinstance(entry, dict) and str(entry.get("item") or "").strip():
+            by_key[str(entry["item"]).strip()] = entry
+    ids = {keys_svc.resolve_item(db, k) or k: k for k in by_key}
+    expires = now + timedelta(seconds=lease_seconds_for(drain))
+    renewed: list[str] = []
+    lost: list[str] = []
+    mine = {r.item_id: r for r in db.scalars(
+        select(DrainLease).where(DrainLease.agent_id == agent_id,
+                                 DrainLease.drain_id == drain.id)).all()}
+    for item_id, key in ids.items():
+        lease = mine.pop(item_id, None)
+        if lease is None:
+            lost.append(key)
+            continue
+        entry = by_key[key]
+        values: dict = {"expires_at": expires, "host": name}
+        if entry.get("branch"):
+            values["branch"] = str(entry["branch"])[:255]
+        if entry.get("head"):
+            values["head"] = str(entry["head"])[:64]
+        # Conditional on still holding it: a host that took this lease after it lapsed keeps
+        # it, and this renewal neither extends nor rewrites that host's lease.
+        landed = db.execute(
+            update(DrainLease).where(DrainLease.id == lease.id, DrainLease.agent_id == agent_id)
+            .values(**values).execution_options(synchronize_session=False)).rowcount
+        (renewed if landed == 1 else lost).append(lease.item_key)
+    released = sorted(lease.item_key for lease in mine.values())
+    if mine:
+        db.execute(delete(DrainLease)
+                   .where(DrainLease.id.in_([lease.id for lease in mine.values()]),
+                          DrainLease.agent_id == agent_id)
+                   .execution_options(synchronize_session=False))
+    db.commit()
+    return {"drain": drain.name, "drain_id": drain.id, "host": name,
+            "lease_seconds": lease_seconds_for(drain), "renewed": sorted(renewed),
+            "released": sorted(released), "lost": sorted(lost),
+            "expires_at": expires.isoformat()}

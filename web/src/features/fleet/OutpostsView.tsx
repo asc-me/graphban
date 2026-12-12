@@ -20,7 +20,7 @@ import {
   INSTALL_SUPERVISOR,
   type FleetAdapter,
 } from "./install";
-import { groupOutposts, hostHint, type Outpost } from "./outposts";
+import { drainSeats, groupOutposts, hostHint, type Outpost } from "./outposts";
 
 /**
  * Connected gban/gbfleet hosts and what they last declared (GRPH-866, PRD-47 S7).
@@ -43,7 +43,7 @@ export function OutpostsView() {
     ? projectPath(active.tag, "fleet?tab=harness")
     : "/fleet?tab=harness";
 
-  const outposts = groupOutposts(data?.agents ?? []);
+  const outposts = groupOutposts(data?.agents ?? [], data?.drains);
   const hasHosts = outposts.length > 0;
   const online = outposts.reduce((n, p) => n + p.online, 0);
   const total = outposts.reduce((n, p) => n + p.agents.length, 0);
@@ -220,6 +220,30 @@ function OutpostCard({ post, fleetHref }: { post: Outpost; fleetHref: string }) 
           {hint.fixTo === "setup" && hint.fixLabel && (
             <span className="text-accent">{hint.fixLabel}</span>
           )}
+        </div>
+      )}
+      {post.drains.length > 0 && (
+        // GRPH-2411: the drains this host serves and the seats it holds for each now.
+        <div className="flex flex-col border-b border-line" data-testid="outpost-drains">
+          {post.drains.map((row) => (
+            <div
+              key={row.drain}
+              data-testid="outpost-drain"
+              className={cn(
+                "flex flex-wrap items-center gap-x-3 gap-y-1 px-3.5 py-1.5 text-small",
+                !row.live && "opacity-60",
+              )}
+            >
+              <span className="text-muted">drain</span>
+              <span className="font-mono text-fg-2">{row.drain}</span>
+              <span className="font-mono text-meta text-muted">{drainSeats(row)}</span>
+              <span className="flex-1" />
+              <span className="truncate font-mono text-meta text-faint">
+                {row.capacity === null ? "capacity not measured" : `room for ${row.capacity} more`}
+                {row.adapters.length > 0 ? ` · ${row.adapters.join(", ")}` : ""}
+              </span>
+            </div>
+          ))}
         </div>
       )}
       <div className="flex flex-col">

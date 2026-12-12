@@ -488,8 +488,9 @@ def test_alembic_stays_single_head_with_0140_in_the_chain():
     # on 0146 (GRPH-1137, decision waits) on 0145 (GRPH-1134, item done_at)
     # on 0144 (GRPH-1133, per-user UI preferences) on 0143
     # (GRPH-1127, scan finding grain); linear through 0140.
-    assert script.get_heads() == ["0268"]
+    assert script.get_heads() == ["0269"]
     assert script.get_revision("0268").down_revision == "0267"  # GRPH-2400, drain scope spend cap
+    assert script.get_revision("0269").down_revision == "0268"  # GRPH-2411, drain host leases
     assert script.get_revision("0267").down_revision == "0266"  # GRPH-2398, merger lease
     assert script.get_revision("0266").down_revision == "0265"  # GRPH-2406, watcher opt-in on approval
     assert script.get_revision("0265").down_revision == "0264"  # GRPH-2407, correction cites
