@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 454 of the 454. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 455 of the 455. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
