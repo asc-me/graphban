@@ -4164,6 +4164,11 @@ class Merger:
     #: The maintenance line this wave is scoped to (if any). Same rule as `prd_id`: with no
     #: PRD, a `--line` run must not walk every done item in the project (GRPH-1719).
     line_id: str = ""
+    #: GRPH-2395. A `--drain` run's scopes, `(PRD keys, line keys)`, set by `until` from the
+    #: drain record at the start of every cycle. None on every other run. With it, only an
+    #: item of one of those scopes is a candidate — a drain does not land another PRD's PRs —
+    #: and an empty record merges nothing rather than everything.
+    scopes: "tuple[set[str], set[str]] | None" = None
     #: The planner this wave registered. `bounce` on a fleet credential refuses an
     #: unidentified caller, which is what left a conflicted `done` item unbounced.
     agent_id: str = ""
@@ -4310,6 +4315,12 @@ class Merger:
                     continue
             elif self.line_id:
                 if (str(row.get("line_id") or "") != self.line_id
+                        and item_id not in self.watching):
+                    continue
+            elif self.scopes is not None:
+                prds, lines = self.scopes
+                if (str(row.get("prd_id") or "") not in prds
+                        and str(row.get("line_id") or "") not in lines
                         and item_id not in self.watching):
                     continue
             # GRPH-1719: a merge this supervisor already recorded is read from the item, so

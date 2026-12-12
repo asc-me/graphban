@@ -7484,6 +7484,88 @@ def split_pieces(groups: list[tuple[str, str]]) -> tuple[str, list[tuple[str, st
     return preamble, real
 
 
+#: Words of a paragraph's opening that label it as a piece (GRPH-2402).
+_PARAGRAPH_LABEL_WORDS = 6
+
+
+def _paragraph_label(index: int, text: str) -> str:
+    """`part N: <first words>` — the heading a paragraph piece is offered and keyed under.
+
+    Numbered, so two paragraphs that open alike are still two keys, and stable across
+    runs of the same frozen body, so `splits` and the per-piece touchpoints override can
+    name it.
+    """
+    first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    first = _LIST_MARKER.sub("", first)
+    words = re.sub(r"[*_`]", "", first).split()[:_PARAGRAPH_LABEL_WORDS]
+    lead = " ".join(words).rstrip(".,;:")
+    return f"part {index}: {lead}" if lead else f"part {index}"
+
+
+def paragraph_pieces(text: str) -> list[tuple[str, str]]:
+    """`(heading, body)` pieces of a section that has no sub-heading or bold piece.
+
+    GRPH-2402. A section of an approved PRD is frozen: when it is oversized and written
+    as plain paragraphs (P122 "Outposts": attaching and leasing, the Outposts page, lease
+    lapse), the planner cannot add a heading to split on without a rebaseline. The
+    paragraphs are the split points the body already has. A paragraph that ends with `:`
+    and the list under it are one piece — the list says what the paragraph introduces —
+    and a list's items stay together. A `Touches:` line is no piece: it is every piece's
+    (GRPH-2380). Text inside a code fence stays with the paragraph it belongs to.
+
+    A section that lists its own `Acceptance:` inline is not split on paragraphs: that list
+    is the whole section's, and a paragraph cut would either hand it all to the one
+    paragraph it follows or copy it onto every piece (GRPH-1938). It stays refused, as it
+    was (`test_a_third_code_tree_is_still_oversized`).
+    """
+    if any(_INLINE_ACCEPTANCE.match(line) for line in (text or "").splitlines()):
+        return []
+    blocks: list[list[str]] = [[]]
+    in_fence = False
+    for line in (text or "").splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+        if not line.strip() and not in_fence:
+            if blocks[-1]:
+                blocks.append([])
+            continue
+        blocks[-1].append(line)
+    merged: list[list[str]] = []
+    for block in blocks:
+        if not block:
+            continue
+        first = block[0]
+        is_list = bool(_LIST_MARKER.match(first.strip()))
+        continues = first[:1].isspace()
+        if merged and (continues or (is_list and (
+                merged[-1][-1].rstrip().endswith(":")
+                or _LIST_MARKER.match(merged[-1][-1].strip())))):
+            merged[-1].extend(["", *block])
+            continue
+        merged.append(list(block))
+    paras = ["\n".join(b).strip() for b in merged]
+    paras = [p for p in paras
+             if p and not all(_TOUCHES_LINE.match(ln.strip()) for ln in p.splitlines()
+                              if ln.strip())]
+    return [(_paragraph_label(i, p), p) for i, p in enumerate(paras, 1)]
+
+
+def section_pieces(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """`(preamble, pieces)` an oversized section is split into.
+
+    The section's own sub-headings and bold pieces when it has any (`split_pieces`);
+    otherwise its paragraphs (`paragraph_pieces`, GRPH-2402), so a frozen section written
+    as prose still gets a proposed split instead of a refusal nothing can answer.
+    """
+    preamble, real = split_pieces(section_groups(text))
+    if real:
+        return preamble, real
+    paras = paragraph_pieces(text)
+    if len(paras) >= 2:
+        return "", paras
+    return preamble, real
+
+
 def measure_size(body: str, clauses: list[str], touchpoints: list[str]) -> dict:
     """The three size signals, each with the value that was measured.
 
@@ -8635,7 +8717,7 @@ def _resplittable_sections(db: Session, prd: Prd, cov: dict,
             if it.key in p["item_ids"] and not _is_resolved(it)]
         if not rows or not all(_is_refused_oversized(it) for it in rows):
             continue
-        _preamble, real = split_pieces(section_groups(bodies.get(p["section"], "").strip()))
+        _preamble, real = section_pieces(bodies.get(p["section"], "").strip())
         if len(real) >= 2:
             out[p["section"]] = sorted(rows, key=lambda r: r.number or 0)
     return out
@@ -8992,8 +9074,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                        f"{', '.join(unplaced_nouns)}").strip()
         clock = _lap("touchpoints", clock)
         size = measure_size(body, clauses, tps)
-        groups = section_groups(body)
-        preamble, real = split_pieces(groups)
+        preamble, real = section_pieces(body)
         sub_items: list[dict] = []
         # What each piece claimed of the caller's list, read before the UI filter strips
         # web/ off it, so a path the UI twin took is not also reported as unclaimed.
@@ -9221,7 +9302,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 )
             else:
                 split_refused = (
-                    f"{size['oversized_reason']}; no sub-heading or bold piece to split on"
+                    f"{size['oversized_reason']}; no sub-heading, bold piece or second "
+                    "paragraph to split on"
                 )
             blocker = (
                 f"{blocker}\noversized section refused: {split_refused}"

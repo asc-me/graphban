@@ -273,7 +273,11 @@ CEILING = 19445
 # on the opt-in `fleet` tier and planner-only (TIER_TOKENS["fleet"] 2024 -> 2302), so CORE_TOKENS
 # does not move. One-line descriptions, three and two properties, a one-field outputSchema;
 # the refusal list stays in the description because it is what a planner branches on. Headroom 14.
-MEASURED_TOKENS = 19431  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# 19431 -> 19444 (GRPH-2407, landing GRPH-1308): `file_finding` gains `cites_file` and
+# `cites_symbol` so a correction can cite code and go stale when it changes. On the opt-in `prd`
+# tier (TIER_TOKENS["prd"] 3864 -> 3876); CORE_TOKENS does not move. Paid in part by trimming
+# file_finding's own description; CEILING does not move. Headroom 1.
+MEASURED_TOKENS = 19444  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming
