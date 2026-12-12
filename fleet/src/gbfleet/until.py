@@ -7558,16 +7558,16 @@ def _write_no_progress_blocker(planner: Graphban, item: str, entry: dict) -> Non
         observe.emit("no_progress_stop_unrecorded", item=item,
                      detail=f"{item} carries its own blocker; left as written")
         return
-    text = outcome_mod.no_progress_blocker(entry)
+    stop_text = outcome_mod.no_progress_blocker(entry)
     try:
-        got = planner.call("update_item", id=item, blocker=text)
+        got = planner.call("update_item", id=item, blocker=stop_text)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         # The stop still holds in this drain (the record names the item); the next pass
         # tries the write again.
         observe.emit("no_progress_stop_unrecorded", item=item, detail=str(exc))
         return
     entry["marked"] = True
-    entry["blocker"] = text
+    entry["blocker"] = stop_text
     if isinstance(got, dict) and got.get("status"):
         # A blocker on a `next` item makes it `blocked`: the stop's own doing, not progress.
         entry["status"] = str(got["status"])
