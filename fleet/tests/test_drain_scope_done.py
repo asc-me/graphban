@@ -302,3 +302,33 @@ def test_a_drain_with_no_scopes_at_all_idles_and_asks_nothing(
     out = result.as_json()
     assert (out["reason"], out["exit"], out["scopes_left"]) == ("idle", 0, [])
     assert notices == []
+
+
+class _SharedCluster(Board):
+    """One cluster holding every item: P1's and P2's items share files."""
+
+    def clusters(self) -> list[dict]:
+        rows = [i for i in self.items if i not in self.taken]
+        return [{"items": rows, "claimable": rows}] if rows else []
+
+
+def test_a_scope_that_left_is_not_seated_in_the_cycle_it_left(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """P1's build work is done and only a planner's walk is still `next`, in one cluster with
+    P2's ready item. P1 leaves at the top of the cycle; the seat that cycle mints is for P2's
+    item — the cycle's owner map (GRPH-2410) is made again for the scopes that stayed.
+
+    Sabotage: keep the owner map built before the scope pass; GRPH-W, an item of the scope
+    that just left, is the cluster's first member and is delegated.
+    """
+    ledger = Ledger([_scope(P1), _scope(P2)])
+    board = _SharedCluster(ledger, {"GRPH-W": {"prd_id": P1}, "GRPH-2": {"prd_id": P2}})
+    items = {P1: [{"id": "GRPH-1", "status": "done", "prd_id": P1},
+                  {"id": "GRPH-W", "status": "next", "prd_id": P1, "tags": ["walk"]}],
+             P2: [{"id": "GRPH-2", "status": "next", "prd_id": P2}]}
+    notices: list[dict] = []
+    delegations: list[dict] = []
+    result = _run(git_repo, tmp_path, scripts, state, board, items, notices, monkeypatch,
+                  delegations=delegations)
+    assert result.as_json()["scopes_left"] == [P1]
+    assert [(d["id"], d.get("scope")) for d in delegations] == [("GRPH-2", P2)]

@@ -1811,6 +1811,7 @@ def _loop(
 
     def _scope_pass(*, force: bool = False) -> list[str]:
         """GRPH-2399. Each PRD scope asked whether it is finished; the finished ones leave."""
+        nonlocal cycle_owner
         if drain is None or drain.error:
             return []
         live_now = [c for c in children if c.running]
@@ -1821,6 +1822,11 @@ def _loop(
                                 merging=merging, on_notice=on_notice, force=force)
         if left:
             merger.scopes = (drain.keys("prd"), drain.keys("line"))
+            # The cycle's owner map (GRPH-2410) was made for the scopes the record had when
+            # this cycle read it. One that just left is seated no more, in this cycle too: a
+            # map still naming its items would hand one to `_delegate_next` as a member of
+            # a cluster it shares with a scope that stays.
+            cycle_owner = sched.CycleOwners(drain.scopes)
         return left
 
     if drain is not None:
