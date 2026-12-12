@@ -195,10 +195,11 @@ class Manifest:
                 e["written"] = True
                 self.save()
                 return
-        self.data["home_entries"].append({
-            "config": config_s, "key": key, "project": project,
-            "action": "replace" if existed else "add",
-            "old": old if existed else None, "written": True})
+        rec = {"config": config_s, "key": key, "project": project,
+               "action": "replace" if existed else "add",
+               "old": old if existed else None, "written": True}
+        rec.update(_capture(Path(config_s), key))
+        self.data["home_entries"].append(rec)
         self.save()
 
     def gitignore_lines(self, lines: list[str]) -> None:
@@ -216,14 +217,27 @@ class Manifest:
         self.data["credential"] = {"id": minted, "reused": bool(reused)}
         self.save()
 
-    def finish(self) -> None:
-        """Record each file's sha256 as written. A file the adopt left absent stays null."""
+    def settle(self, state: str, step: str | None = None, why: str = "") -> None:
+        """Record what the adopt wrote: each file's sha256 now, and a hash of each home entry
+        it wrote. Run after a complete apply AND after one that stopped partway, so undo can
+        tell a file this adopt wrote from one somebody changed since. A file the adopt left
+        absent stays null."""
         for f in self.data["files"]:
             target = self.repo / f["path"]
             f["sha256_after"] = _sha(target.read_bytes()) if target.is_file() else None
-        self.data["state"] = "applied"
-        self.data["applied_at"] = _iso()
+        for e in self.data["home_entries"]:
+            if e.get("written"):
+                value, present = read_entry(Path(e["config"]), e["key"])
+                e["written_sha"] = _vsha(value) if present else None
+        self.data["state"] = state
+        if step is not None:
+            self.data["stopped_at"] = {"step": step, "error": why}
+        if state == "applied":
+            self.data["applied_at"] = _iso()
         self.save()
+
+    def finish(self) -> None:
+        self.settle("applied")
 
 
 # ---- what adopt will touch ----------------------------------------------------------------------
@@ -285,7 +299,8 @@ def begin(repo: Path, url: str, project: str, planned: dict,
         folder = root / f"{stamp}-{n}"
     data = {"version": VERSION, "created_at": _iso(now), "state": "applying",
             "repo": str(repo), "server": url.rstrip("/"), "project": project,
-            "files": [], "home_entries": [dict(e) for e in planned.get("home_entries", [])],
+            "files": [], "home_entries": [{**e, **_capture(Path(e["config"]), e["key"])}
+                                          for e in planned.get("home_entries", [])],
             "gitignore_lines": [], "planned_gitignore_lines": list(
                 planned.get("gitignore_lines", [])),
             "services": [], "credential": None, "undone_at": None}
@@ -303,3 +318,362 @@ def begin(repo: Path, url: str, project: str, planned: dict,
         raise Refused(f"could not write the adopt manifest in {folder}: {exc}. "
                       "Nothing was changed") from exc
     return manifest
+
+
+# ---- home-config entries, read and put back ------------------------------------------------------
+#
+# A home config is shared with other repositories, so the manifest never copies one. What it keeps
+# per entry is the old value, a hash of the value this adopt wrote, and — for a TOML table — the
+# table's own text and where it sat, so undo puts back the bytes and not a re-rendering.
+
+#: The two tables `gban setup` replaces in a TOML config, every time, whichever it records.
+_OURS = ("graphban", "gbfleet")
+
+
+def _vsha(value: object) -> str:
+    return _sha(json.dumps(value, sort_keys=True, default=str).encode("utf-8"))
+
+
+def _is_toml(config: Path) -> bool:
+    return config.suffix == ".toml"
+
+
+def read_entry(config: Path, key: list[str]) -> tuple[object, bool]:
+    """`(value, present)` for one entry, read without writing."""
+    import tomllib
+    try:
+        text = config.read_text(encoding="utf-8")
+        blob = tomllib.loads(text) if _is_toml(config) else json.loads(text)
+    except (OSError, ValueError):
+        return None, False
+    node: object = blob
+    for part in key:
+        if not isinstance(node, dict) or part not in node:
+            return None, False
+        node = node[part]
+    return node, True
+
+
+def _toml_owner(line: str) -> str | None:
+    """For a table header line: the server name when it is one of ours, "" for any other
+    table, None for a line that is not a header."""
+    stripped = line.strip()
+    if not (stripped.startswith("[") and stripped.endswith("]")) or stripped.startswith("[["):
+        return None
+    parts = stripped[1:-1].strip().split(".")
+    if len(parts) >= 2 and parts[0] == "mcp_servers" and parts[1] in _OURS:
+        return parts[1]
+    return ""
+
+
+def _split_toml(text: str) -> list[tuple[str | None, str]]:
+    """Each line with the name of the server table it belongs to (None outside ours)."""
+    out, owner = [], None
+    for line in text.splitlines(keepends=True):
+        found = _toml_owner(line)
+        if found is not None:
+            owner = found or None
+        out.append((owner, line))
+    return out
+
+
+def _capture(config: Path, key: list[str]) -> dict:
+    """What undo needs to put a TOML table back byte for byte, read before it is written:
+    the table's text, its line index among the lines that are not ours, and the trailing
+    whitespace of the rest of the file. Empty for a JSON config."""
+    if not _is_toml(config) or len(key) != 2 or key[1] not in _OURS:
+        return {}
+    try:
+        text = config.read_text(encoding="utf-8")
+    except OSError:
+        return {"file_existed": False}
+    lines = _split_toml(text)
+    rest = "".join(line for owner, line in lines if owner is None)
+    raw, at, n = [], None, 0
+    for owner, line in lines:
+        if owner == key[1]:
+            if at is None:
+                at = n
+            raw.append(line)
+        elif owner is None:
+            n += 1
+    return {"file_existed": True, "raw": "".join(raw) if raw else None, "at": at,
+            "tail": rest[len(rest.rstrip()):]}
+
+
+def _undo_toml(config: Path, restore: list[dict], remove: list[dict]) -> None:
+    text = config.read_text(encoding="utf-8")
+    drop = {e["key"][1] for e in restore + remove}
+    lines = [(o, l) for o, l in _split_toml(text) if o not in drop]
+    body = "".join(l for _, l in lines)
+    if not any(o is not None for o, _ in lines):
+        # Nothing of ours is left at the end of the file: its old trailing whitespace returns.
+        tails = [e.get("tail") for e in restore + remove if e.get("tail") is not None]
+        body = body.rstrip() + (tails[0] if tails else ("\n" if body.strip() else ""))
+    out = body.splitlines(keepends=True)
+    offset = 0
+    for e in sorted((e for e in restore if e.get("raw")), key=lambda e: e.get("at") or 0):
+        block = e["raw"].splitlines(keepends=True)
+        at = min((e.get("at") or 0) + offset, len(out))
+        if at == len(out) and out and not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        out[at:at] = block
+        offset += len(block)
+    for e in restore:
+        if not e.get("raw"):  # recorded without its text: re-render the old value
+            from gban import setup as setup_mod
+            render = (setup_mod._render_codex_server if ".codex" in config.parts
+                      else setup_mod._render_grok_server)
+            joined = "".join(out).rstrip()
+            out = [(joined + "\n\n" if joined else "") + render(e["key"][1], e["old"]) + "\n"]
+    result = "".join(out)
+    if not result.strip() and all(e.get("file_existed") is False for e in restore + remove):
+        config.unlink()
+        return
+    config.write_text(result, encoding="utf-8")
+
+
+def _undo_json(config: Path, restore: list[dict], remove: list[dict]) -> None:
+    blob = json.loads(config.read_text(encoding="utf-8"))
+    for e in restore:
+        node = blob
+        for part in e["key"][:-1]:
+            node = node.setdefault(part, {})
+        node[e["key"][-1]] = e["old"]
+    for e in remove:
+        trail = [blob]
+        for part in e["key"][:-1]:
+            trail.append(trail[-1][part])
+        del trail[-1][e["key"][-1]]
+        # The containers this entry needed go with it once empty (`projects.<repo>` for one).
+        for depth in range(len(trail) - 1, 0, -1):
+            if trail[depth] == {}:
+                del trail[depth - 1][e["key"][depth - 1]]
+            else:
+                break
+    # The form `gban setup` writes the file in: undo adds no reformatting of its own.
+    config.write_text(json.dumps(blob, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+# ---- undo ---------------------------------------------------------------------------------------
+
+class NotAdopted(Exception):
+    """There is no adopt to undo here."""
+
+
+def load(repo: Path) -> Manifest:
+    """The newest adopt not yet undone. Raises NotAdopted, or ValueError for a manifest that
+    cannot be read (undo will not guess what an unreadable record changed)."""
+    repo = repo.resolve()
+    path = current(repo)
+    if path is None:
+        raise NotAdopted(f"{repo} has no adopt to undo (no manifest under {repo / ROOT})")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"the adopt manifest {path} cannot be read ({exc}); nothing was "
+                         "changed") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("files"), list):
+        raise ValueError(f"the adopt manifest {path} is not one this gban reads; nothing "
+                         "was changed")
+    return Manifest(repo, path.parent, data)
+
+
+def _left(result: dict, what: str, **fields) -> None:
+    result["left"].append({"what": what, **fields})
+
+
+def _remove_empty_parents(path: Path, repo: Path) -> None:
+    parent = path.parent
+    while parent != repo and repo in parent.parents:
+        try:
+            parent.rmdir()
+        except OSError:
+            return
+        parent = parent.parent
+
+
+def _undo_gitignore(m: Manifest, rec: dict, now: str | None, result: dict) -> bool:
+    """`.gitignore` changed since the adopt: it loses only the lines the adopt added."""
+    from gban.gitignore import HEADER
+    target = m.repo / rec["path"]
+    before = b""
+    if rec.get("copy"):
+        before = (m.dir / rec["copy"]).read_bytes()
+    kept_before = set(before.decode("utf-8", "replace").splitlines())
+    added = set(m.data.get("gitignore_lines") or []) | {HEADER}
+    text = target.read_text(encoding="utf-8")
+    keep: list[str] = []
+    dropped = 0
+    for line in text.splitlines():
+        if line in kept_before or line not in added:
+            keep.append(line)
+            continue
+        dropped += 1
+        if line == HEADER and keep and keep[-1] == "":
+            keep.pop()  # the blank line `gitignore.ensure` put before its block
+    if not dropped:
+        return False
+    body = "\n".join(keep).rstrip("\n")
+    target.write_text(body + "\n" if body else "", encoding="utf-8")
+    result["gitignore_removed"] = sorted(added - kept_before)
+    _left(result, "file", path=rec["path"], sha256_written=rec.get("sha256_after"),
+          sha256_now=now, note="changed after the adopt; only the lines it added were removed")
+    return True
+
+
+def _undo_files(m: Manifest, result: dict) -> None:
+    for rec in m.data["files"]:
+        target = m.repo / rec["path"]
+        now = _sha(target.read_bytes()) if target.is_file() else None
+        before, written = rec.get("sha256_before"), rec.get("sha256_after")
+        if now == before:
+            continue  # never written, or already back
+        if (written is not None and now == written) or (written is None and now is None):
+            if rec.get("existed"):
+                copy = m.dir / rec["copy"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(copy.read_bytes())
+                shutil.copymode(copy, target)
+                result["restored"].append(rec["path"])
+                if rec["path"] == ".gitignore":
+                    result["gitignore_removed"] = list(m.data.get("gitignore_lines") or [])
+            else:
+                target.unlink()
+                _remove_empty_parents(target, m.repo)
+                result["deleted"].append(rec["path"])
+            continue
+        if rec["path"] == ".gitignore" and target.is_file() and _undo_gitignore(
+                m, rec, now, result):
+            continue
+        _left(result, "file", path=rec["path"], sha256_before=before, sha256_written=written,
+              sha256_now=now, note="changed since the adopt wrote it; left as it is")
+
+
+def _undo_entries(m: Manifest, result: dict) -> None:
+    by_config: dict[str, tuple[list, list]] = {}
+    for e in m.data.get("home_entries") or []:
+        if not e.get("written"):
+            continue  # planned, never reached
+        config = Path(e["config"])
+        value, present = read_entry(config, e["key"])
+        now = _vsha(value) if present else None
+        old_sha = _vsha(e["old"]) if e.get("action") == "replace" else None
+        if now == old_sha:
+            continue  # already as it was before the adopt
+        written = e.get("written_sha", "?")
+        name = f"{e['config']}: {'.'.join(e['key'])}"
+        if present and now == written:
+            restore, remove = by_config.setdefault(e["config"], ([], []))
+            (restore if e.get("action") == "replace" else remove).append(e)
+            continue
+        _left(result, "entry", entry=name, sha256_written=e.get("written_sha"), sha256_now=now,
+              note="changed since this adopt wrote it (another adopt, or by hand); left as it is")
+    for config_s, (restore, remove) in by_config.items():
+        config = Path(config_s)
+        (_undo_toml if _is_toml(config) else _undo_json)(config, restore, remove)
+        result["entries_restored"] += [f"{config_s}: {'.'.join(e['key'])}" for e in restore]
+        result["entries_removed"] += [f"{config_s}: {'.'.join(e['key'])}" for e in remove]
+
+
+def _uninstall_service(name: str, unit: str) -> list[str]:
+    if name == "harness bridge":
+        from gban import harness
+        return harness.uninstall() or [unit]
+    if name == "code map service":
+        from gban import codemap_service
+        return codemap_service.uninstall(Path(unit).stem) or [unit]
+    raise ValueError(f"no uninstaller for {name!r}")
+
+
+def undo(m: Manifest, *, revoke=None, uninstall=_uninstall_service, export=None) -> dict:
+    """Reverse one adopt. Every step is attempted; a step that fails is recorded under
+    `failed` and the manifest is not marked undone, so the undo can be run again — everything
+    already back reads as back and is skipped.
+
+    `revoke(key_id)` revokes the adopt's credential on the server; `export()` writes the
+    project's rules into the agent instructions and returns the path. Both are passed in so
+    this module never imports a server client.
+    """
+    result: dict = {"manifest": str(m.path), "restored": [], "deleted": [], "left": [],
+                    "entries_restored": [], "entries_removed": [], "gitignore_removed": [],
+                    "services_removed": [], "credential": None, "exported": None, "failed": []}
+
+    def step(name, fn):
+        try:
+            fn()
+        except Exception as exc:  # one failed step does not stop the others
+            result["failed"].append({"step": name, "error": f"{type(exc).__name__}: {exc}"})
+
+    if export is not None:
+        def do_export():
+            result["exported"] = str(export())
+        step("export", do_export)
+    step("repo files", lambda: _undo_files(m, result))
+    step("home configs", lambda: _undo_entries(m, result))
+    for svc in m.data.get("services") or []:
+        def do_service(svc=svc):
+            result["services_removed"].append(
+                {"name": svc["name"], "removed": uninstall(svc["name"], svc["unit"])})
+        step(f"service {svc['name']}", do_service)
+    cred = m.data.get("credential") or {}
+    if cred.get("id") and not cred.get("reused"):
+        def do_revoke():
+            revoke(cred["id"])
+            result["credential"] = {"id": cred["id"], "revoked": True}
+        if revoke is None:
+            result["failed"].append({"step": "credential", "error": "no server to revoke on"})
+        else:
+            step("credential", do_revoke)
+    elif cred.get("id"):
+        result["credential"] = {"id": cred["id"], "revoked": False,
+                                "note": "reused, not minted by this adopt; kept"}
+    if not result["failed"]:
+        m.data["undone_at"] = _iso()
+        m.data["undo"] = {k: result[k] for k in ("left", "credential", "exported")}
+        m.save()
+    return result
+
+
+# ---- --export: the project's rules in plain words -----------------------------------------------
+
+EXPORT_START = "<!-- graphban:rules:start -->"
+EXPORT_END = "<!-- graphban:rules:end -->"
+
+
+def instructions_file(repo: Path) -> Path:
+    """AGENTS.md if present, else CLAUDE.md, else a new AGENTS.md."""
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        if (repo / name).is_file():
+            return repo / name
+    return repo / "AGENTS.md"
+
+
+def render_rules(project: str, rules: list[dict]) -> str:
+    lines = [EXPORT_START, f"## Rules kept from Graphban ({project})", "",
+             "Written by `gban adopt --undo --export` when this repo left Graphban. Nothing "
+             "enforces these any more; they are the rules the project ran under.", ""]
+    for r in rules:
+        title = str(r.get("title") or r.get("id") or "").strip()
+        summary = " ".join(str(r.get("summary") or "").split())
+        how = r.get("enforcement")
+        lines.append(f"- **{title}**" + (f" — {summary}" if summary else "")
+                     + (f" ({how})" if how else ""))
+    if not rules:
+        lines.append("- (the project had no rules)")
+    lines.append(EXPORT_END)
+    return "\n".join(lines) + "\n"
+
+
+def write_export(repo: Path, section: str) -> Path:
+    """Put `section` in the marked block of the instructions file, replacing an earlier one."""
+    path = instructions_file(repo)
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    if EXPORT_START in text and EXPORT_END in text.split(EXPORT_START, 1)[1]:
+        head, rest = text.split(EXPORT_START, 1)
+        tail = rest.split(EXPORT_END, 1)[1].lstrip("\n")
+        text = head + section + tail
+    else:
+        text = (text.rstrip("\n") + "\n\n" if text.strip() else "") + section
+    path.write_text(text, encoding="utf-8")
+    return path

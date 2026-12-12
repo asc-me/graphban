@@ -111,6 +111,22 @@ def _parser() -> argparse.ArgumentParser:
                                 ".claude/settings.local.json")
     adopt_cmd.add_argument("--no-report", action="store_true",
                            help="do not send the result to the server (Settings → Machines)")
+    adopt_cmd.add_argument("--undo", action="store_true",
+                           help="reverse the newest adopt from its manifest: restore or delete "
+                                "the repo files it wrote, take back its .gitignore lines and "
+                                "home-config entries, uninstall the services it installed and "
+                                "revoke the credential it minted. A file or entry changed since "
+                                "is left and named with both hashes. The server project, its "
+                                "rules and its history are kept")
+    adopt_cmd.add_argument("--delete-project", action="store_true",
+                           help="with --undo: also delete the server project, after a "
+                                "confirmation")
+    adopt_cmd.add_argument("--yes", action="store_true",
+                           help="with --delete-project: confirm without a prompt (for scripts)")
+    adopt_cmd.add_argument("--export", action="store_true",
+                           help="with --undo: first write the project's rules in plain words "
+                                "into a marked section of AGENTS.md (else CLAUDE.md, else a new "
+                                "AGENTS.md)")
 
     swamp_cmd = sub.add_parser(
         "swamp", help="wire this checkout to Swamp's Graphban adapter",
@@ -634,11 +650,16 @@ def _setup_auto(args, url: str, client) -> int:
 
 def cmd_adopt(args) -> int:
     """`gban setup` inside one manifest written before anything changes (GRPH-P123)."""
-    url = _server(args)
+    if (args.delete_project or args.export) and not args.undo:
+        print(f"{PROG}: --delete-project and --export go with --undo", file=sys.stderr)
+        return EXIT_REFUSED
     repo = playbooks.checkout(Path.cwd())
     if repo is None:
         print(f"{PROG}: not inside a git checkout; adopt moves a repository", file=sys.stderr)
         return EXIT_REFUSED
+    if args.undo:
+        return cmd_adopt_undo(args, repo)
+    url = _server(args)
     found = adopt_mod.current(repo)
     if found is not None:
         print(f"{PROG}: {repo} is already adopted; its manifest is {found}. "
@@ -669,17 +690,28 @@ def cmd_adopt(args) -> int:
     except adopt_mod.Refused as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
+    step = "gitignore"
     with adopt_mod.activate(manifest):
-        # The manifest folder is gitignored first, before a key or a copy of one can be added.
-        lines = gitignore_mod.ensure(repo)
-        got, code, made = setup_mod.run(client, url, project, repo, scope=args.scope,
-                                        install=not args.no_install,
-                                        permissions=not args.no_permissions)
-        lines += got
-        bridge = setup_mod.harness_step(url, install=not args.no_install)
-        lines += bridge
-        if any(l["status"] == doctor_mod.FAIL for l in bridge):
-            code = 1
+        try:
+            # The manifest folder is gitignored first, before a key or a copy of one is added.
+            lines = gitignore_mod.ensure(repo)
+            step = "setup"
+            got, code, made = setup_mod.run(client, url, project, repo, scope=args.scope,
+                                            install=not args.no_install,
+                                            permissions=not args.no_permissions)
+            lines += got
+            step = "harness bridge"
+            bridge = setup_mod.harness_step(url, install=not args.no_install)
+            lines += bridge
+            if any(l["status"] == doctor_mod.FAIL for l in bridge):
+                code = 1
+        except Exception as exc:
+            # Stop here, and record what was written so far: `--undo` reverses a partial
+            # apply the same way as a complete one.
+            manifest.settle("stopped", step=step, why=f"{type(exc).__name__}: {exc}")
+            print(f"{PROG}: adopt stopped at step `{step}`: {exc}. What it changed so far is "
+                  f"in {manifest.path}; `{PROG} adopt --undo` puts it back", file=sys.stderr)
+            return 1
         try:
             polled = playbooks.poll(url, repo, force=True, project=project)
         except Exception as exc:  # the pack is a refresh, not the adopt
@@ -700,6 +732,89 @@ def cmd_adopt(args) -> int:
     _out({"lines": lines, "ok": code == 0, "project": project, "manifest": str(manifest.path),
           **made}, "\n".join(human), args.as_json)
     return code
+
+
+def _confirm_project_delete(args, project: str, url: str) -> bool:
+    if args.yes:
+        return True
+    if not sys.stdin.isatty():
+        print(f"{PROG}: --delete-project deletes {project} on {url}; pass --yes to confirm "
+              "without a terminal", file=sys.stderr)
+        return False
+    print(f"{PROG}: --delete-project deletes the project {project} on {url}: its items, PRDs, "
+          "rules and history. This cannot be undone.", file=sys.stderr)
+    try:
+        answer = input(f"     type `{project}` to confirm: ")
+    except EOFError:
+        return False
+    return answer.strip() == project
+
+
+def cmd_adopt_undo(args, repo: Path) -> int:
+    """`gban adopt --undo`: reverse the newest adopt from its manifest (GRPH-P123)."""
+    try:
+        manifest = adopt_mod.load(repo)
+    except adopt_mod.NotAdopted as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    except ValueError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    url, project = manifest.data.get("server") or "", manifest.data.get("project") or ""
+    # The server the adopt ran against, not whatever --server says now: the credential and
+    # the project live there.
+    client = authenticated(url, act="adopt --undo")
+    delete = args.delete_project and _confirm_project_delete(args, project, url)
+    if args.delete_project and not delete:
+        print(f"{PROG}: not confirmed; nothing was changed", file=sys.stderr)
+        return EXIT_REFUSED
+
+    def revoke(key_id):
+        try:
+            client.call("DELETE", f"/api/api-keys/{key_id}")
+        except Refused as exc:
+            if exc.status != 404:
+                raise
+
+    def export():
+        got = client.call("GET", f"/api/rules?project_id={project}")
+        return adopt_mod.write_export(repo, adopt_mod.render_rules(project, got.get("rules") or []))
+
+    result = adopt_mod.undo(manifest, revoke=revoke, export=export if args.export else None)
+    result["project"] = {"id": project, "server": url, "deleted": False}
+    if delete and not result["failed"]:
+        try:
+            client.call("DELETE", f"/api/projects/{project}")
+            result["project"]["deleted"] = True
+        except Refused as exc:
+            result["failed"].append({"step": "delete project", "error": str(exc)})
+    ok = not result["failed"]
+    human = [f"{PROG}: undid the adopt of {repo} ({manifest.path})" if ok else
+             f"{PROG}: undo of {repo} did not finish ({manifest.path})"]
+    if result["exported"]:
+        human.append(f"     rules written to {result['exported']}")
+    for key, label in (("restored", "restored"), ("deleted", "deleted"),
+                       ("entries_restored", "entry restored"),
+                       ("entries_removed", "entry removed")):
+        human += [f"     {label}: {p}" for p in result[key]]
+    for svc in result["services_removed"]:
+        human.append(f"     uninstalled: {svc['name']}")
+    cred = result["credential"] or {}
+    if cred.get("revoked"):
+        human.append(f"     credential {cred['id']} revoked")
+    for left in result["left"]:
+        what = left.get("path") or left.get("entry")
+        human.append(f"     LEFT {what}: written {left.get('sha256_written')}, now "
+                     f"{left.get('sha256_now')} — {left['note']}")
+    for f in result["failed"]:
+        human.append(f"     FAILED {f['step']}: {f['error']}")
+    human.append(f"     project {project} on {url} "
+                 + ("deleted" if result["project"]["deleted"] else
+                    "kept, with its rules and history"))
+    if not ok:
+        human.append(f"     run `{PROG} adopt --undo` again once the failure is fixed")
+    _out({"ok": ok, **result}, "\n".join(human), args.as_json)
+    return 0 if ok else 1
 
 
 def cmd_swamp(args) -> int:
