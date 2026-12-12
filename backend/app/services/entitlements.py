@@ -266,3 +266,34 @@ def validate_declaration(db: Session, project_id: str | None, ids) -> list[str]:
         raise Validation(f"no such entitlement in this org: {', '.join(missing)}",
                          hint="list_entitlements names what the org has registered")
     return ids
+
+
+def org_spend_limit(db: Session, org_id: str | None) -> dict:
+    """The org's spend limit a drain defers to (GRPH-2400, P122 "Spend"), with its basis.
+
+    `{"limit": int | None, "basis": str}`, in tokens over a rolling 24 hours — the unit the PRD
+    gives the entitlement `token_budget`. The limit is the SUM of the budgets the org's
+    entitlements state: that is the most the org says it can spend across all of them.
+
+    An entitlement with no `token_budget` adds nothing to the sum rather than lifting the
+    limit. That makes the org limit a floor on what the org can really spend, never more than
+    it said: a spend cap that errs low stops minting early, one that errs high spends money
+    nobody agreed to. The basis names how many entitlements stated none, so a reader can see
+    which way it erred. An org with no budget stated anywhere has no limit (`None`), never 0.
+
+    Not plan-gated: reading what an org stated is not capacity routing, and a lapsed grant
+    must not quietly lift a limit the org set.
+    """
+    if not org_id:
+        return {"limit": None, "basis": "the project has no org"}
+    budgets = list(db.scalars(select(Entitlement.token_budget)
+                              .where(Entitlement.org_id == org_id)).all())
+    stated = [int(b) for b in budgets if b is not None]
+    if not stated:
+        said = "no entitlement states a token_budget" if budgets else "no entitlements"
+        return {"limit": None, "basis": f"{said}, so the org sets no limit"}
+    basis = f"sum of the token_budget of {len(stated)} entitlement(s)"
+    if len(stated) < len(budgets):
+        basis += (f"; {len(budgets) - len(stated)} state none and add nothing, so this is the "
+                  "least the org can spend, not the most")
+    return {"limit": sum(stated), "basis": basis}

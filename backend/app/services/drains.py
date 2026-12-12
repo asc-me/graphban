@@ -24,14 +24,16 @@ limited to one PRD adds and removes that PRD only (`authz.PRD_KEY_PRD_ARGS`).
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app import tagging
-from app.models import Line, Prd, Project
+from app.config import settings as app_settings
+from app.models import AttemptTelemetry, Item, Line, Prd, Project
 from app.models.drain import Drain, DrainScope
 from app.services import keys as keys_svc
 from app.services.delegation import LANES, TIERS
@@ -47,7 +49,7 @@ class DrainNotFound(LookupError):
 
 #: Per-scope settings `add_to_drain` accepts. Anything else is refused by name, never dropped:
 #: a setting the operator typed that silently stops applying reads as one that does.
-SCOPE_SETTINGS = ("priority", "tiers", "allow", "max_seats")
+SCOPE_SETTINGS = ("priority", "tiers", "allow", "max_seats", "spend_cap")
 #: Drain-level settings the REST write accepts.
 DRAIN_SETTINGS = ("max_workers", "spend_cap", "merge", "tiers", "allows")
 
@@ -102,16 +104,117 @@ def scope_payload(scope: DrainScope, keys: dict[str, str]) -> dict:
         "tiers": dict(scope.tiers or {}),
         "allow": list(scope.allows or []),
         "max_seats": scope.max_seats,
+        "spend_cap": scope.spend_cap,
         "added_by": scope.added_by,
         "added_at": scope.added_at.isoformat() if scope.added_at else None,
     }
 
 
-def payload(db: Session, drain: Drain, keys: dict[str, str] | None = None) -> dict:
+# ---- spend (GRPH-2400, P122 "Spend") ---------------------------------------------------------
+#
+# One shared cap per drain, an optional hard ceiling per scope, and the deployment and org limits
+# above both: the LOWEST of deployment, org and drain is the shared cap, compared against the
+# drain's whole spend; a scope's ceiling is compared against that scope's own spend and only
+# ever stops it earlier. Tokens over a rolling 24 hours, read from the attempt records of items
+# in each scope (`reported_at` in the window): a running seat has no record yet, so its spend
+# counts once it exits — which is why a drain can end slightly over its cap, and says by how
+# much. An attempt that reported no tokens is counted as `unreported`, never as zero.
+#
+# Served on the drain record itself, so the supervisor reads the limits in the same call that
+# reads its scopes (`fleet_status`), once per cycle.
+
+SPEND_WINDOW = timedelta(hours=24)
+
+
+def _spend_limits(db: Session, project_id: str) -> dict:
+    """The deployment's and the org's limits — the same for every drain in the project."""
+    from app.services import entitlements as entitlements_svc
+
+    project = db.get(Project, project_id)
+    org = entitlements_svc.org_spend_limit(db, project.org_id if project is not None else None)
+    deployment = app_settings.fleet_spend_cap
+    return {"deployment": deployment if isinstance(deployment, int) and deployment >= 0
+            else None,
+            "org": org["limit"], "org_basis": org["basis"]}
+
+
+def _scope_spend(db: Session, drains: Iterable[Drain],
+                 now: datetime | None = None) -> dict[str, dict]:
+    """`{stored scope id: {tokens, reported, unreported}}` over the window. One statement
+    whatever the number of scopes: this rides on every `fleet_status` poll."""
+    scopes = [s for d in drains for s in d.scopes]
+    prds = {s.prd_id for s in scopes if s.prd_id}
+    lines = {s.line_id for s in scopes if s.line_id}
+    out: dict[str, dict] = {}
+    if not prds and not lines:
+        return out
+    since = (now or datetime.now(timezone.utc)) - SPEND_WINDOW
+    in_scope = []
+    if prds:
+        in_scope.append(Item.prd_id.in_(prds))
+    if lines:
+        in_scope.append(Item.line_id.in_(lines))
+    rows = db.execute(
+        select(Item.prd_id, Item.line_id, AttemptTelemetry.tokens_in,
+               AttemptTelemetry.tokens_out)
+        .join(Item, Item.id == AttemptTelemetry.item_id)
+        .where(AttemptTelemetry.reported_at.is_not(None),
+               AttemptTelemetry.reported_at >= since, or_(*in_scope)))
+    for prd_id, line_id, tokens_in, tokens_out in rows:
+        for stored in {x for x in (prd_id if prd_id in prds else None,
+                                   line_id if line_id in lines else None) if x}:
+            row = out.setdefault(stored, {"tokens": 0, "reported": 0, "unreported": 0})
+            if tokens_in is None and tokens_out is None:
+                row["unreported"] += 1
+            else:
+                row["reported"] += 1
+                row["tokens"] += int(tokens_in or 0) + int(tokens_out or 0)
+    return out
+
+
+def spend_payload(drain: Drain, keys: dict[str, str], limits: dict,
+                  by_scope: dict[str, dict]) -> dict:
+    """What the drain spent, per scope, against which cap — the block the supervisor gates
+    its minting on (`gbfleet.spend.drain_verdict`) and an operator reads."""
+    zero = {"tokens": 0, "reported": 0, "unreported": 0}
+    named = {"deployment": limits.get("deployment"), "org": limits.get("org"),
+             "drain": drain.spend_cap}
+    stated = [(v, k) for k, v in named.items() if v is not None]
+    cap, cap_from = min(stated) if stated else (None, None)
+    rows = []
+    for scope in drain.scopes:
+        stored = scope.prd_id or scope.line_id or ""
+        got = by_scope.get(stored, zero)
+        ceiling = scope.spend_cap
+        rows.append({"scope": keys.get(stored, stored), **got, "ceiling": ceiling,
+                     "reached": ceiling is not None and got["tokens"] >= ceiling})
+    spent = sum(r["tokens"] for r in rows)
+    reached = cap is not None and spent >= cap
+    return {
+        "window_hours": int(SPEND_WINDOW.total_seconds() // 3600),
+        "unit": "tokens",
+        "spent": spent,
+        "reported": sum(r["reported"] for r in rows),
+        "unreported": sum(r["unreported"] for r in rows),
+        "limits": {**named, "org_basis": limits.get("org_basis", "")},
+        "cap": cap,
+        "cap_from": cap_from,
+        "reached": reached,
+        "over_by": max(0, spent - cap) if cap is not None else 0,
+        "by_scope": rows,
+    }
+
+
+def payload(db: Session, drain: Drain, keys: dict[str, str] | None = None, *,
+            limits: dict | None = None, spend: dict[str, dict] | None = None) -> dict:
     """The record as every surface returns it. `repo: null` is "the project never said",
     and is stated as `repo_known: false` so it cannot read as "no repo restriction"."""
     if keys is None:
         keys = _scope_keys(db, [drain])
+    if limits is None:
+        limits = _spend_limits(db, drain.project_id)
+    if spend is None:
+        spend = _scope_spend(db, [drain])
     return {
         "id": drain.id,
         "name": drain.name,
@@ -124,6 +227,7 @@ def payload(db: Session, drain: Drain, keys: dict[str, str] | None = None) -> di
         "tiers": dict(drain.tiers or {}),
         "allows": list(drain.allows or []),
         "scopes": [scope_payload(s, keys) for s in drain.scopes],
+        "spend": spend_payload(drain, keys, limits, spend),
     }
 
 
@@ -137,7 +241,11 @@ def list_drains(db: Session, project_id: str | None) -> list[dict]:
                       .options(selectinload(Drain.scopes))
                       .order_by(Drain.created_at)).all()
     keys = _scope_keys(db, rows)
-    return [payload(db, d, keys) for d in rows]
+    if not rows:
+        return []
+    limits = _spend_limits(db, project_id)
+    spend = _scope_spend(db, rows)
+    return [payload(db, d, keys, limits=limits, spend=spend) for d in rows]
 
 
 # ---- settings --------------------------------------------------------------------------------
@@ -191,6 +299,7 @@ def _scope_settings(settings: dict | None) -> dict:
         "tiers": _tiers("tiers", settings.get("tiers")),
         "allows": _allows("allow", settings.get("allow")),
         "max_seats": _positive_int("max_seats", settings.get("max_seats")),
+        "spend_cap": _positive_int("spend_cap", settings.get("spend_cap"), allow_zero=True),
     }
 
 
@@ -388,6 +497,7 @@ def _add_to_drain(db: Session, *, project_id: str, drain_ref: str, scope_ref: st
     existing.tiers = parsed["tiers"]
     existing.allows = parsed["allows"]
     existing.max_seats = parsed["max_seats"]
+    existing.spend_cap = parsed["spend_cap"]
     db.commit()
     db.refresh(drain)
     return payload(db, drain)

@@ -204,3 +204,104 @@ def gate(fetch: Callable[[datetime], list[dict]], cap: int, directory: Path, *,
             notice(text)
         return got["blocked"]
     return check
+
+
+# ---- a multi-scope drain's spend (GRPH-2400, P122 "Spend") -----------------------------------
+#
+# The server does the arithmetic: every drain record `fleet_status` returns carries a `spend`
+# block — tokens per scope over a rolling 24 hours, the shared cap (the lowest of the deployment's,
+# the org's and the drain's), and each scope's own ceiling (`services/drains.py:spend_payload`).
+# The supervisor reads it in the same call that reads the scopes, once per cycle, and only
+# DECIDES here: which scopes may mint a new seat. Running seats are never stopped — they finish,
+# and their spend counts when they exit.
+
+
+def drain_verdict(block: dict | None) -> dict:
+    """`{"stop_all": reason|"", "stopped": {scope: reason}, "report": str}` for one spend block.
+
+    `stop_all` is the shared cap: every scope stops, including scopes under their own ceiling.
+    `stopped` names the scopes whose own ceiling is reached — a ceiling only ever stops that
+    scope earlier. `report` is the per-scope line an operator reads either way.
+    """
+    block = block if isinstance(block, dict) else {}
+    rows = [r for r in block.get("by_scope") or [] if isinstance(r, dict)]
+    report = report_line(block)
+    stopped: dict[str, str] = {}
+    for row in rows:
+        ceiling = row.get("ceiling")
+        if row.get("reached") and ceiling is not None:
+            stopped[str(row.get("scope") or "")] = (
+                f"{row.get('scope')}'s own spend ceiling {ceiling} tokens per 24 hours reached "
+                f"({int(row.get('tokens') or 0)} spent); not minting for it")
+    stop_all = ""
+    if block.get("reached"):
+        cap, spent = block.get("cap"), int(block.get("spent") or 0)
+        over = int(block.get("over_by") or 0)
+        stop_all = (f"drain spend cap {cap} tokens per 24 hours reached ({spent} spent"
+                    + (f", {over} over: running seats finished past it" if over else "")
+                    + f"; the {block.get('cap_from') or 'drain'} limit binds). Not minting for "
+                    "any scope until spend leaves the window; running seats finish")
+    return {"stop_all": stop_all, "stopped": stopped, "report": report}
+
+
+def report_line(block: dict | None) -> str:
+    """Which scope used what: `GRPH-P1 1200 (2 reported), L-3 0 — 1200 of 5000 (org)`.
+
+    Unreported attempts are named beside the scope, never folded in as zero."""
+    block = block if isinstance(block, dict) else {}
+    parts = []
+    for row in block.get("by_scope") or []:
+        if not isinstance(row, dict):
+            continue
+        part = f"{row.get('scope')} {int(row.get('tokens') or 0)}"
+        if row.get("unreported"):
+            part += f" (+{row['unreported']} unreported)"
+        if row.get("ceiling") is not None:
+            part += f"/{row['ceiling']}"
+        parts.append(part)
+    cap = block.get("cap")
+    total = f"{int(block.get('spent') or 0)} of {cap} ({block.get('cap_from')})" if cap is not None \
+        else f"{int(block.get('spent') or 0)}, no cap stated"
+    return ", ".join(parts) + (" — " if parts else "") + total
+
+
+class DrainSpend:
+    """The last spend block the supervisor read, and whether the latest read worked.
+
+    "If that read fails, the drain keeps the last value it read and mints nothing new until a
+    read succeeds." So a failed read keeps `last` for the report and stops all minting; a
+    record with no `spend` block (a server that does not compute it) is a failed read too —
+    limits nobody read are not "no limit". Before the first good read nothing is minted.
+    """
+
+    def __init__(self) -> None:
+        self.last: dict | None = None
+        self.failed: str = "not read yet"
+
+    def read(self, record: dict | None, *, error: str = "") -> None:
+        """Feed this cycle's drain record (None plus `error` when the read itself failed)."""
+        block = record.get("spend") if isinstance(record, dict) else None
+        if not error and isinstance(block, dict):
+            self.last, self.failed = block, ""
+            return
+        self.failed = error or "the drain record carried no spend block"
+
+    def verdict(self) -> dict:
+        got = drain_verdict(self.last)
+        if self.failed:
+            got["stop_all"] = (f"drain spend limits could not be read ({self.failed}); keeping "
+                               "the last value read and minting nothing new until a read "
+                               "succeeds")
+        return got
+
+
+def allowed(scopes: list, verdict: dict | None) -> list:
+    """The scopes that may mint this cycle: none when the shared cap stops the drain, else
+    every scope whose own ceiling is not reached. `scopes` are `scheduler.Scope`s (or anything
+    with a `key`); order is kept."""
+    if not verdict:
+        return list(scopes)
+    if verdict.get("stop_all"):
+        return []
+    stopped = verdict.get("stopped") or {}
+    return [s for s in scopes if getattr(s, "key", s) not in stopped]

@@ -53,6 +53,7 @@ from . import entitlements as ent_mod
 from .adapters import AdapterError
 from .headroom import Headroom
 from . import scheduler as sched
+from . import spend as spend_mod
 from .supervisor import (
     _declared_into, unreaped as unreaped_of,
     DEFAULT_MAX_WORKERS, LaunchFactory, Limits, Merger, ResumeBlocked, Wave, WaveBase,
@@ -4403,6 +4404,7 @@ def _delegate_next(
     scopes: "list[sched.Scope] | None" = None,
     ours: set[str] | None = None,
     live_scopes: dict | None = None,
+    spend: dict | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Write the delegation for the seed of the next free cluster, before its seat is minted.
 
@@ -4420,7 +4422,14 @@ def _delegate_next(
     harness choosing to agree). A refused delegate — another planner's open one, a bounce
     pin — is reported and the spawn goes ahead; a delegation the child never claims reads
     `expired` on Live rather than being papered over here.
+
+    GRPH-2400. `spend` is this cycle's `spend.DrainSpend.verdict()`: a scope it stops is not a
+    candidate, and with the shared cap reached nothing is delegated at all.
     """
+    if scopes is not None and spend is not None:
+        scopes = _spend_gate(scopes, spend)
+        if not scopes:
+            return None, None, None
     try:
         clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
@@ -4953,8 +4962,13 @@ def _wanted_workers(
     prd: str | None = None, line: str | None = None,
     scopes: "list[sched.Scope] | None" = None, ours: set[str] | None = None,
     capacity: int | None = None, live_scopes: dict | None = None,
+    spend: dict | None = None,
 ) -> int:
     """How many more workers to start: free clusters, bounded by the slots live children leave.
+
+    GRPH-2400. With `scopes`, `spend` (this cycle's `spend.DrainSpend.verdict()`) drops every
+    scope a spend limit stops before anything is counted: the shared cap stops them all, a
+    scope's own ceiling stops that scope. Running seats are not counted down; they finish.
 
     With `scopes` (a multi-scope drain, GRPH-2396) the count is `scheduler.plan`'s: free
     clusters across the drain's scopes, bounded by `max_workers` minus live seats, by the
@@ -4968,6 +4982,10 @@ def _wanted_workers(
     # 63 registrations against a project with nothing left to do — and `--max-children`
     # never bound. Review work is not this function's job: the unheld-review branch in the
     # loop spawns for that, once, and counts its own failures.
+    if scopes is not None and spend is not None:
+        scopes = _spend_gate(scopes, spend)
+        if not scopes:
+            return 0
     clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours)
     # FREE clusters, not all of them (GRPH-803). An item's lease and its areas are different
     # holds: `claimable` excludes an item somebody claimed and says nothing about one whose
@@ -5034,6 +5052,25 @@ def _wanted_workers(
 
 #: The cap that bound a multi-scope drain's seat count, reported once per change (GRPH-817).
 _drain_bound = _Repeats()
+#: A spend limit stopping some or all of a drain's scopes, reported once per change.
+_drain_spend = _Repeats()
+
+
+def _spend_gate(scopes: "list[sched.Scope]", verdict: dict) -> "list[sched.Scope]":
+    """The scopes a spend verdict lets mint, saying once per change which stopped and why,
+    with the per-scope spend beside it (GRPH-2400, P122 "Spend")."""
+    kept = spend_mod.allowed(scopes, verdict)
+    stopped = verdict.get("stopped") or {}
+    reasons = [verdict["stop_all"]] if verdict.get("stop_all") else [
+        stopped[s.key] for s in scopes if s.key in stopped]
+    if reasons:
+        key = "|".join(reasons)
+        if _drain_spend.changed(key):
+            observe.emit("drain_spend",
+                         detail="; ".join(reasons) + f". Spend by scope: {verdict.get('report')}")
+    else:
+        _drain_spend.clear()
+    return kept
 
 
 def _bound_sentence(seated: "sched.Plan", capacity: int | None) -> str:

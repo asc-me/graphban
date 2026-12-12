@@ -154,9 +154,22 @@ project the calling key cannot write is `not_found`, because the drain's one key
 seats for every scope in the record. A key limited to one PRD adds and removes that PRD
 only.
 
-Per-scope `settings` are `priority`, `tiers` (lane to tier), `allow` (for example `psql`) and
-`max_seats`. The drain's own caps (`max_workers`, `spend_cap` in tokens per rolling 24h,
-`merge`, `tiers`, `allows`) are a person's, set with `PUT /api/fleet/drains/{drain}`.
+Per-scope `settings` are `priority`, `tiers` (lane to tier), `allow` (for example `psql`),
+`max_seats` and `spend_cap` (a hard ceiling for that scope alone). The drain's own caps
+(`max_workers`, `spend_cap` in tokens per rolling 24h, `merge`, `tiers`, `allows`) are a
+person's, set with `PUT /api/fleet/drains/{drain}`.
+
+**Spend** (GRPH-2400). Every drain record carries a `spend` block: tokens spent over the
+rolling 24 hours, per scope (`by_scope[]`, with `reported`/`unreported` attempt counts beside
+the tokens), and the cap that applies. The shared cap is the LOWEST of the deployment's
+(`FLEET_SPEND_CAP`), the org's (the sum of its entitlements' stated `token_budget`) and the
+drain's `spend_cap`; `cap_from` names which one bound. When the drain's spend reaches it, every
+scope stops minting new seats, including scopes under their own ceiling; a scope's own
+`spend_cap` only ever stops that scope earlier. Running seats finish and their spend still
+counts, so a drain can end slightly over: `over_by` says by how much, and nothing more is
+minted until enough spend leaves the window. The supervisor reads all of this in the same
+`fleet_status` call that reads the record; when that read fails it keeps the last value it read
+and mints nothing new until a read succeeds (`gbfleet.spend.DrainSpend`).
 
 One supervisor key mints and records every seat of the drain: a planner on the project key
 `gban setup` mints a seat scoped to each scope in the record, and that same key's seat check
