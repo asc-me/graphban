@@ -270,3 +270,135 @@ def test_rescan_does_not_reproposed_path_covered_by_adopted_glob():
     props = [f["proposal"] for f in body["findings"]
              if f.get("proposal", {}).get("rule_id") == "build.generated_files"]
     assert props and props[0]["params"] == {"paths": ["gen/**", "vendor/x.py"]}
+
+
+# ---- GRPH-2414: the repo's existing agent and quality config ---------------------------------
+
+CONFIG = {
+    ".claude/settings.json": """{
+  "permissions": {
+    "allow": ["Bash(npm test:*)"],
+    "deny": ["Bash(rm -rf:*)", "Read(.env)"]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {"matcher": "Bash", "hooks": [{"type": "command", "command": "scripts/guard.sh"}]}
+    ]
+  }
+}
+""",
+    ".cursor/rules/ts.mdc": "---\ndescription: TS style\nglobs: *.ts, src/**\n"
+                            "alwaysApply: false\n---\nUse strict types.\n",
+    ".cursor/rules/always.mdc": "---\nalwaysApply: true\n---\nBe brief.\n",
+    ".cursor/hooks.json": '{\n  "version": 1,\n  "hooks": {\n    "afterFileEdit": [\n'
+                          '      {"command": "./fmt.sh"}\n    ]\n  }\n}\n',
+    ".pre-commit-config.yaml": "repos:\n  - repo: https://github.com/astral-sh/ruff-pre-commit\n"
+                               "    rev: v0.6.0\n    hooks:\n      - id: ruff\n"
+                               "      - id: ruff-format\n",
+    ".husky/pre-push": "#!/usr/bin/env sh\n. \"$(dirname -- \"$0\")/_/husky.sh\"\n\nnpm test\n",
+    "lefthook.yml": "pre-commit:\n  commands:\n    lint:\n      run: npx eslint {staged_files}\n",
+    "commitlint.config.js":
+        "module.exports = {\n  extends: ['@commitlint/config-conventional'],\n"
+        "  rules: {\n    'type-enum': [2, 'always', ['feat', 'fix']],\n  },\n};\n",
+    ".github/pull_request_template.md": "## Summary\n\n## Testing\n- [ ] tests added\n",
+    ".codex/config.toml": 'approval_policy = "on-request"\n\n[mcp_servers.docs]\n'
+                          'command = "docs-mcp"\n',
+    ".claude/agents/reviewer.md": "",
+    ".cursor/agents/planner.md": "",
+}
+
+PARSED = {  # path -> (label, the cited lines)
+    ".claude/settings.json": [("Claude permissions: deny", "4-4"),
+                              ("Claude permissions: allow", "3-3"),
+                              ("Claude hook: PreToolUse", "7-8")],
+    ".cursor/rules/ts.mdc": [("Cursor rule", "3-4")],
+    ".cursor/rules/always.mdc": [("Cursor rule", "2-2")],
+    ".cursor/hooks.json": [("Cursor hook: afterFileEdit", "4-5")],
+    ".pre-commit-config.yaml": [("pre-commit hooks", "2-6")],
+    ".husky/pre-push": [("husky pre-push", "4-4")],
+    "lefthook.yml": [("lefthook pre-commit", "1-3")],
+    "commitlint.config.js": [("commit messages", "2-4")],
+    ".github/pull_request_template.md": [("PR template", "1-4")],
+    ".codex/config.toml": [("Codex config", "1-3")],
+    ".claude/agents/reviewer.md": [("Claude agents", "1-1")],
+    ".cursor/agents/planner.md": [("Cursor agents", "1-1")],
+}
+
+
+def _by_path(findings):
+    out: dict[str, list] = {}
+    for f in findings:
+        out.setdefault(f["source"]["path"], []).append(
+            (f["label"], f["citations"][0]["ref"]["lines"]))
+    return out
+
+
+def test_each_config_parser_yields_findings_cited_to_file_and_lines():
+    out = S.read_sources(CONFIG, commit="abc123", repo="o/r")
+    assert out["sources_unread"] == [] and out["clean"]
+    assert {s["path"] for s in out["sources_read"]} == set(CONFIG)
+    got = _by_path(out["findings"])
+    assert got == PARSED
+    for f in out["findings"]:
+        # The shape rules import files: external, cited at the run's commit with lines.
+        assert f["bucket"] == "external" and f["stage"] in ("Build", "Merge", "Review")
+        ref = f["citations"][0]["ref"]
+        assert ref["commit"] == "abc123" and ref["path"] == f["source"]["path"]
+        assert f["source"]["lines"] == ref["lines"]
+        assert f["source"]["url"].startswith(f"https://github.com/o/r/blob/abc123/{ref['path']}#L")
+        assert f["quote"] and f["text"]
+    text = {f["label"]: f["text"] for f in out["findings"]}
+    assert "Bash(rm -rf:*)" in text["Claude permissions: deny"]
+    assert "scripts/guard.sh" in text["Claude hook: PreToolUse"]
+    assert "ruff-format" in text["pre-commit hooks"]
+    assert "npm test" in text["husky pre-push"]
+    assert "@commitlint/config-conventional" in text["commit messages"]
+    assert "type-enum" in text["commit messages"]
+    rules = [f["text"] for f in out["findings"] if f["label"] == "Cursor rule"]
+    assert any("every request" in t for t in rules) and any("*.ts, src/**" in t for t in rules)
+
+
+UNREADABLE = {
+    ".claude/settings.json": ('{"permissions": ', "could not parse JSON"),
+    ".cursor/rules/x.mdc": ("---\nglobs: *.ts\nno close\n", "never closes"),
+    ".cursor/hooks.json": ('{"version": 1}', "no `hooks` object"),
+    ".pre-commit-config.yaml": ("repos: [", "could not parse"),
+    "lefthook.yml": ("colors: false\n", "names no git hook"),
+    "commitlint.config.js": ("module.exports = require('./shared');\n", "without running it"),
+    ".codex/config.toml": ("[mcp_servers\n", "could not parse TOML"),
+}
+
+
+def test_a_config_file_a_parser_cannot_read_is_unread_with_its_reason_never_empty():
+    out = S.read_sources({p: t for p, (t, _) in UNREADABLE.items()}, commit="abc")
+    reasons = {u["path"]: u["reason"] for u in out["sources_unread"]}
+    assert set(reasons) == set(UNREADABLE)
+    for p, (_, why) in UNREADABLE.items():
+        assert why in reasons[p], (p, reasons[p])
+    assert not out["clean"] and out["findings"] == []
+    # An unread file is never also counted as read.
+    assert not {s["path"] for s in out["sources_read"]} & set(UNREADABLE)
+
+
+def test_a_parser_that_returns_nothing_fails(monkeypatch):
+    """Sabotage: a config parser silenced to return nothing must not read as a clean pass."""
+    monkeypatch.setattr(S, "parse_pre_commit", lambda *a, **k: ([], []))
+    out = S.read_sources(CONFIG, commit="abc123")
+    assert _by_path(out["findings"]) != PARSED
+
+
+def test_config_findings_record_on_an_import_run_as_external(client):
+    """The CLI ships the files; the server's parsers read them and the run records each one."""
+    r = client.post("/api/auth/login", json={"email": "alex@ascme-labs.com", "password": "graphban"})
+    h = {"Authorization": f"Bearer {r.json()['access_token']}"}
+    pid = client.post("/api/projects", json={"name": "Adopted"}, headers=h).json()["id"]
+    files = {**CONFIG, ".cursor/hooks.json": "{not json"}
+    rep = client.post(f"/api/projects/{pid}/rules/import-runs",
+                      json={"commit": "abc123", "files": files}, headers=h)
+    assert rep.status_code == 201, rep.text
+    run = rep.json()
+    labels = {f["label"] for f in run["findings"] if f["bucket"] == "external"}
+    assert {"Claude hook: PreToolUse", "pre-commit hooks", "PR template"} <= labels
+    assert not any(f["refused"] for f in run["findings"])
+    assert any(u["path"] == ".cursor/hooks.json" for u in run["sources_unread"])
+    assert not run["clean"]
