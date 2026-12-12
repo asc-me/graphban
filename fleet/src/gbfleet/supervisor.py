@@ -2506,8 +2506,10 @@ def _merge_behind(wave: Wave, repo: Path, branch: str, base: str, items: list[st
             f"({behind} behind; shared files: {_shown(shared)})")
     wave.behind_clean[branch] = note
     for item_id in items:
+        # `commit` is the merge commit just pushed (GRPH-2429): the head CI will attest and
+        # the reviewer will read. Without it that head is known to nobody but git.
         _observe(wave, client, item_id, "trunk merge not recorded",
-                 kind="merged_trunk", branch=branch, reason=note)
+                 kind="merged_trunk", branch=branch, reason=note, commit=merged.sha or None)
 
 
 def _send_back_conflicted(wave: Wave, client: Graphban | None, items: list[str],
@@ -3467,8 +3469,9 @@ def _record_resume_merge(wave: Wave, client, item_id: str | None, tree: Worktree
         return
     if client is None or not item_id:
         return
+    head = _branch_head(tree.repo, tree.branch) if tree.merged_ref else ""
     _observe(wave, client, item_id, "resume merge not recorded",
-             kind="merged_trunk", branch=tree.branch, reason=note)
+             kind="merged_trunk", branch=tree.branch, reason=note, commit=head or None)
 
 
 def _record_cut_from(wave: Wave, client, item_id: str | None, branch: str, base: str) -> None:
