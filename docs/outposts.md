@@ -8,6 +8,18 @@ Hosts are grouped from each agent's declared host, or the label after `@`. Each 
 as the agent declared it at register/heartbeat: vendor, model, tier, OS if given, worktree and
 branch. "Unspecified" is a real group; it is not localhost.
 
+## Drains a host serves
+
+A host attached to a drain (`gbfleet until --drain <id>` on that machine, GRPH-2411) shows each
+drain it serves and how many seats it holds for it now, with the room it last offered and its
+adapters. These come from the drain record's `hosts`, which each host writes every cycle. A host
+that stopped declaring stays listed as "not declaring" with the seats it last held; its cluster
+leases lapse after the presence timeout (150s, or the drain's `lease_seconds`), and another
+attached host takes the work. Before it does, it checks whether the stopped host's branch moved
+after the lease lapsed; if it did, the cluster is held for a person (its items are blocked with
+the reason) instead of being built twice. A host serving a drain appears here even when none of
+its agents is on the roster at the moment.
+
 ## Main actions
 
 - **Set up a host**: the guide shows three tools for one machine: `gban` (the CLI; log in once,

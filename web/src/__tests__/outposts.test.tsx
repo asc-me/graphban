@@ -5,7 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import { OutpostsView } from "@/features/fleet/OutpostsView";
-import { groupOutposts, hostHint, outpostAgent, outpostHost } from "@/features/fleet/outposts";
+import { drainSeats, groupOutposts, hostHint, outpostAgent, outpostHost } from "@/features/fleet/outposts";
 import type { FleetAgent } from "@/lib/types";
 
 const fleet = vi.hoisted(() => ({ data: null as unknown, isLoading: false }));
@@ -42,6 +42,30 @@ describe("groupOutposts", () => {
 
   it("does not invent localhost when host is missing", () => {
     expect(outpostHost(agent({ label: "opus" }))).toBe("");
+  });
+
+  // GRPH-2411: each host shows the drains it serves and the seats it holds now.
+  it("puts each drain a host serves on that host, with its seats, even with no roster agent", () => {
+    const posts = groupOutposts(
+      [agent({ id: "1", key: "A1", capabilities: { host: "box-a" } })],
+      [
+        { id: "drn_1", name: "main", hosts: [
+          { host: "box-a", agent_id: "A1", capacity: 2, adapters: ["claude"], seats: 3,
+            leased_items: 4, seen_at: null, live: true },
+          { host: "box-b", agent_id: "B1", capacity: null, adapters: [], seats: 1,
+            leased_items: 1, seen_at: null, live: false },
+        ] },
+        { id: "drn_2", name: "docs", hosts: [
+          { host: "box-a", agent_id: "A1", capacity: 2, adapters: ["claude"], seats: 0,
+            leased_items: 0, seen_at: null, live: true },
+        ] },
+      ],
+    );
+    expect(posts.map((p) => p.host)).toEqual(["box-a", "box-b"]);
+    expect(posts[0].drains.map((d) => [d.drain, d.seats])).toEqual([["docs", 0], ["main", 3]]);
+    expect(posts[1].agents).toEqual([]);
+    expect(drainSeats(posts[0].drains[1])).toBe("3 seats now");
+    expect(drainSeats(posts[1].drains[0])).toBe("not declaring; last held 1 seat");
   });
 });
 
@@ -188,6 +212,29 @@ describe("OutpostsView", () => {
     expect(card).toHaveTextContent("darwin");
     expect(card).toHaveTextContent("feat/x");
     expect(card).toHaveTextContent("gbfleet");
+  });
+
+  // GRPH-2411: the page shows, for each host, the drains it serves and its seats now.
+  it("shows the drains a host serves and how many seats it holds now", () => {
+    fleet.data = {
+      agents: [agent({ capabilities: { host: "macbook" } })],
+      drains: [{ id: "drn_1", name: "main", hosts: [
+        { host: "macbook", agent_id: "A1", capacity: 2, adapters: ["claude", "codex"], seats: 3,
+          leased_items: 3, seen_at: null, live: true },
+      ] }],
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <OutpostsView />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const [row] = screen.getAllByTestId("outpost-drain");
+    expect(row).toHaveTextContent("main");
+    expect(row).toHaveTextContent("3 seats now");
+    expect(row).toHaveTextContent("room for 2 more");
+    expect(row).toHaveTextContent("claude, codex");
   });
 
   it("derives via from enrolment: a seat is gbfleet, a key is gban", () => {

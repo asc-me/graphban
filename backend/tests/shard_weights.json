@@ -154,6 +154,7 @@
 "tests/test_done_without_pr.py": 3.04,
 "tests/test_drain_alerts.py": 5.57,
 "tests/test_drain_clusters.py": 2.8,
+"tests/test_drain_leases.py": 1.3,
 "tests/test_drain_merger_lease.py": 7.57,
 "tests/test_drain_scope_notice.py": 1.24,
 "tests/test_drain_spend.py": 3.33,
