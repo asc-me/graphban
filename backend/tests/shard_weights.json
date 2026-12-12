@@ -594,5 +594,6 @@
 "tests/test_tier_scorer.py": 0.21,
 "tests/test_links.py": 0.29,
 "tests/test_drain_clusters.py": 0.8,
-"tests/test_drain_spend.py": 0.3
+"tests/test_drain_spend.py": 0.3,
+"tests/test_drain_scope_notice.py": 0.3
 }
