@@ -233,6 +233,10 @@ class Report:
     drain: str | None = None
     scopes: list[dict] | None = None
     drain_reads: int | None = None
+    #: GRPH-2400. A `--drain` run only: the record's `spend` block as last read (tokens per
+    #: scope over a rolling 24 hours, the cap that binds, `reached`, `over_by`), plus `stopped`,
+    #: the sentence for whatever stopped minting ("" when nothing did). None on a one-scope run.
+    drain_spend: dict | None = None
 
     def as_json(self) -> dict:
         payload = {
@@ -265,6 +269,10 @@ class Report:
             **({"drain": self.drain, "scopes": list(self.scopes or []),
                 "drain_reads": self.drain_reads or 0}
                if self.drain is not None else {}),
+            # GRPH-2400. Only on a `--drain` run: which scope used what, against which cap.
+            # Beside `spend` below, which is this RUN's own children; this is the drain's
+            # rolling 24 hours as the server counts it, across every host and restart.
+            **({"drain_spend": dict(self.drain_spend)} if self.drain_spend is not None else {}),
             # GRPH-834. Always present, including when nothing was measured: an absent key
             # reads as "this build has no spend reporting", and a zeroed block with
             # `reported: 0` reads as "nobody told us", which is the true statement.
@@ -455,6 +463,7 @@ def run(
             report.scopes = [{"scope": s.key, "kind": s.kind, "priority": s.priority,
                               "max_seats": s.max_seats} for s in view.scopes]
             report.drain_reads = view.reads
+            report.drain_spend = view.spend.summary()
         return report
 
     from . import observe
@@ -531,6 +540,9 @@ def run(
                 raise CapError("server_error",
                                f"the drain record {view.ref!r} could not be read: {view.error}")
             observe.emit("drain", detail=view.sentence())
+            # GRPH-2400. A drain already at its shared cap starts nothing: said here, before
+            # the lock, the base and the first mint, with which scope used what.
+            _spend_cap_reached(view)
         # GRPH-1012. Resolved ONCE for the wave, before anything is cut from it or
         # published against it: the operator's `--base`, else the project's MEASURED
         # gitops base, else the remote's default ref — fetched, and never this checkout's
@@ -673,7 +685,13 @@ def run(
         wave.reason = exc.reason
         if exc.reason == "capacity":
             _report_capacity_utilization(planner, wave)
-        return _stamp(Report(ok=False, reason=exc.reason, exit=1, detail=str(exc), wave=wave,
+        detail = str(exc)
+        if exc.reason == "spend_cap" and view is not None:
+            # GRPH-2400. Running seats finished after the cap was reached and their spend
+            # counts, so the drain can end over it. One more read, so the summary says by
+            # how much; a read that fails leaves the last value read, said as that.
+            detail = _spend_cap_final(view, planner, detail)
+        return _stamp(Report(ok=False, reason=exc.reason, exit=1, detail=detail, wave=wave,
                       minted=minted, spawned=len(wave.spawned)))
     except ToolFailed as exc:
         # GRPH-1669. One FAILED line naming the tool and the server's message, not a
@@ -710,10 +728,11 @@ def run(
 # the drain runs is in the next cycle's read — no restart, no reinstall, no new key — and a
 # scope removed is not seated again (a seat already building it runs to its own end).
 #
-# What this item does NOT change for a drain: a scope's completion and notices (GRPH-2399)
-# and the shared spend cap (GRPH-2400). Until those land a drain run ends the way an unscoped
-# run does (`idle`, `review-unsigned`, ...), and a service restarts it on its interval; that
-# start reads the record again. Merger election and review coverage are GRPH-2398's and are
+# What this item does NOT change for a drain: a scope's completion and notices (GRPH-2399).
+# Until that lands a drain run ends the way an unscoped run does (`idle`, `review-unsigned`,
+# ...), and a service restarts it on its interval; that start reads the record again. The
+# shared spend cap is read in the same call (GRPH-2400, `DrainView.spend`): a drain at its cap
+# ends `spend_cap`, and a scope at its own ceiling is seated no more. Merger election and review coverage are GRPH-2398's and are
 # wired: the run's Merger names the record (`Merger.drain`), and the planner registers with
 # `scope: {"drain": <record>}` (`run_scope`), which the review watcher reads the scopes from.
 
@@ -759,6 +778,10 @@ class DrainView:
     #: GRPH-2411. Every cluster lease on the record at the last good read, this host's and the
     #: other attached hosts' (`drains[].leases`).
     leases: list = field(default_factory=list)
+    #: GRPH-2400. The record's `spend` block, read in the same call as the scopes: the last
+    #: good value, and whether the latest read worked (`spend.DrainSpend`). A failed read
+    #: keeps the last value and stops minting until a read succeeds.
+    spend: "spend_mod.DrainSpend" = field(default_factory=lambda: spend_mod.DrainSpend())
 
     def refresh(self, planner: Graphban) -> bool:
         """Read the record once. True when the scopes are not what the last read named.
@@ -771,9 +794,19 @@ class DrainView:
             record = read_drain(planner, self.ref)
         except (ToolFailed, ServerUnreachable) as exc:
             self.error = str(exc) or type(exc).__name__
+            self.spend.read(None, error=self.error)
             return False
         except NotPermitted as exc:
             raise ConfigError(f"this key cannot read the drain record: {exc}") from exc
+        if not isinstance(record.get("spend"), dict):
+            # GRPH-2400. Limits nobody read are not "no limit", and waiting will not bring
+            # them: the server has to be the one that computes the block.
+            raise ConfigError(
+                f"the drain record {self.ref!r} carries no `spend` block: this server "
+                "predates drain spend (GRPH-2400), so the deployment, org and drain limits "
+                "cannot be read and --drain mints nothing; use --prd or --line, or upgrade "
+                "the server")
+        self.spend.read(record)
         self.error = ""
         self.reads += 1
         self.name = str(record.get("name") or self.ref)
@@ -1625,8 +1658,11 @@ def _loop(
                         if item in seated_under and any(child is c for c in live_now))
         cap = _drain_capacity(room, len(live_now), wave, adapter, tiers, matrix)
         leased = host_leases.foreign(drain.leases) if host_leases is not None else None
+        # GRPH-2400. This cycle's spend verdict, from the same read as the scopes: a scope
+        # at its own ceiling is not seated, and after a failed read nothing is.
         return {"scopes": list(drain.scopes), "ours": ours, "live_scopes": seats,
-                "capacity": cap.seats, "leased": leased}
+                "capacity": cap.seats, "owner": cycle_owner,
+                "spend": drain.spend.verdict(), "leased": leased}
 
     def _keep_host(live_now: list) -> None:
         """GRPH-2411. Declare this host on its drain and renew what its live seats build."""
@@ -1635,6 +1671,10 @@ def _loop(
         cap = _drain_capacity(room, len(live_now), wave, adapter, tiers, matrix)
         host_leases.keep(live_now, owners, capacity=cap.seats,
                          adapters=cap.adapters or (adapter,))
+
+    #: GRPH-2410. The scheduler's owner map for THIS cycle, made fresh after each record read:
+    #: the seat count, its re-read before a mint and the delegation share one sweep.
+    cycle_owner: sched.CycleOwners | None = None
 
     if drain is not None:
         merger.scopes = (drain.keys("prd"), drain.keys("line"))
@@ -1910,6 +1950,9 @@ def _loop(
             if changed:
                 observe.emit("drain", detail=drain.sentence())
             merger.scopes = (drain.keys("prd"), drain.keys("line"))
+            # GRPH-2410. Never carried from the last cycle: a moved item or an added scope
+            # is read afresh here, once.
+            cycle_owner = sched.CycleOwners(drain.scopes)
         # GRPH-2234. Before anything this cycle can spawn, so the slot search counts
         # only branches that are still live.
         _prune_wave_slots(wave, repo, wave_name, base, prune_state)
@@ -1935,6 +1978,13 @@ def _loop(
         if (crossed := spend_mod.over(wave.spend, budget)):
             observe.emit("budget", detail=crossed)
             raise CapError("budget", crossed)
+        if drain is not None and not drain.error:
+            # GRPH-2400. The shared cap, read at the top of this cycle with the record. Every
+            # scope stops, the ones under their own ceiling included, and a reviewer's seat is
+            # a seat: nothing more is minted. Like `--budget`, the drain FINISHES — the
+            # CapError path waits for the running seats, whose spend still counts. (A failed
+            # read is `drain.error`'s branch below: it waits and reads again.)
+            _spend_cap_reached(drain)
         finished = [c for c in children if not c.running]
         if finished:
             # S6 (PRD-39 D-i): re-keyed off the fact it measures — a child exited
@@ -2447,6 +2497,17 @@ def _loop(
         # GRPH-1392: CI is read only when this branch would spawn — one `gh pr view` per row,
         # not paid on a poll where `need` or a live review spawn decides nothing spawns.
         unheld_review = [r for r in rows if not review_held(r)]
+        if drain is not None:
+            # GRPH-2400. A scope at its own spend ceiling gets no new seat, and a reviewer's
+            # seat is one: its review rows wait for the window, named, and the other scopes'
+            # rows are staffed as before. The wait keeps an exit from reading `idle` while
+            # that scope's ready work is what the ceiling is holding.
+            ceilinged = _ceilinged(drain)
+            for why in ceilinged.values():
+                if why not in waits:
+                    waits.append(why)
+            unheld_review = [r for r in unheld_review
+                             if _scope_of(drain.bind(r)) not in ceilinged]
         ci_waiting: list[dict] = []
         pr_waiting: list[dict] = []
         # GRPH-1730: a pushed review row with no linked PR is opened here, before a
@@ -3642,6 +3703,7 @@ def _scope(prd: str | None, line: str | None = None) -> dict:
 
 def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
               scopes: "list[sched.Scope] | None" = None, ours: set[str] | None = None,
+              owner: "sched.CycleOwners | None" = None,
               leased: dict | None = None, **kw) -> dict:
     """`collision_clusters` for this wave's scope (GRPH-797, GRPH-1697).
 
@@ -3655,10 +3717,11 @@ def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
     the divvy is read ONCE, unscoped, so the partition spans the whole project, then
     restricted to the drain's scopes, held where its own seats already are, and put in the
     drain's order (`scheduler`). `prd` and `line` are ignored then — the scopes are the filter.
+    `owner` is the cycle's owner map (GRPH-2410): every call in one cycle shares its one read.
     """
     if scopes is not None:
         got = _lift_stale_review_holds(planner, planner.call("collision_clusters", **kw))
-        return sched.arrange(planner, got, scopes, ours=ours, leased=leased)
+        return sched.arrange(planner, got, scopes, ours=ours, owner=owner, leased=leased)
     got = _lift_stale_review_holds(planner, planner.call("collision_clusters", **_scope(prd), **kw))
     if not line:
         return got
@@ -4813,6 +4876,8 @@ def _delegate_next(
     scopes: "list[sched.Scope] | None" = None,
     ours: set[str] | None = None,
     live_scopes: dict | None = None,
+    owner: "sched.CycleOwners | None" = None,
+    spend: dict | None = None,
     leased: dict | None = None,
     leases: "heartbeat_mod.DrainLeases | None" = None,
 ) -> tuple[str | None, str | None, str | None]:
@@ -4832,9 +4897,17 @@ def _delegate_next(
     harness choosing to agree). A refused delegate — another planner's open one, a bounce
     pin — is reported and the spawn goes ahead; a delegation the child never claims reads
     `expired` on Live rather than being papered over here.
+
+    GRPH-2400. `spend` is this cycle's `spend.DrainSpend.verdict()`: a scope it stops is not a
+    candidate, and with the shared cap reached nothing is delegated at all.
     """
+    if scopes is not None and spend is not None:
+        scopes = _spend_gate(scopes, spend)
+        if not scopes:
+            return None, None, None
     try:
-        clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, leased=leased)
+        clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, owner=owner,
+                             leased=leased)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         observe.emit("delegate_skipped", detail=f"collision_clusters: {exc}")
         return None, None, None
@@ -5376,9 +5449,15 @@ def _wanted_workers(
     prd: str | None = None, line: str | None = None,
     scopes: "list[sched.Scope] | None" = None, ours: set[str] | None = None,
     capacity: int | None = None, live_scopes: dict | None = None,
+    owner: "sched.CycleOwners | None" = None,
+    spend: dict | None = None,
     leased: dict | None = None,
 ) -> int:
     """How many more workers to start: free clusters, bounded by the slots live children leave.
+
+    GRPH-2400. With `scopes`, `spend` (this cycle's `spend.DrainSpend.verdict()`) drops every
+    scope a spend limit stops before anything is counted: the shared cap stops them all, a
+    scope's own ceiling stops that scope. Running seats are not counted down; they finish.
 
     With `scopes` (a multi-scope drain, GRPH-2396) the count is `scheduler.plan`'s: free
     clusters across the drain's scopes, bounded by `max_workers` minus live seats, by the
@@ -5392,7 +5471,12 @@ def _wanted_workers(
     # 63 registrations against a project with nothing left to do — and `--max-children`
     # never bound. Review work is not this function's job: the unheld-review branch in the
     # loop spawns for that, once, and counts its own failures.
-    clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, leased=leased)
+    if scopes is not None and spend is not None:
+        scopes = _spend_gate(scopes, spend)
+        if not scopes:
+            return 0
+    clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, owner=owner,
+                         leased=leased)
     # FREE clusters, not all of them (GRPH-803). An item's lease and its areas are different
     # holds: `claimable` excludes an item somebody claimed and says nothing about one whose
     # files are reserved by an agent working something else. Counting every cluster spawned a
@@ -5458,6 +5542,71 @@ def _wanted_workers(
 
 #: The cap that bound a multi-scope drain's seat count, reported once per change (GRPH-817).
 _drain_bound = _Repeats()
+#: A spend limit stopping some or all of a drain's scopes, reported once per change.
+_drain_spend = _Repeats()
+
+
+def _spend_gate(scopes: "list[sched.Scope]", verdict: dict) -> "list[sched.Scope]":
+    """The scopes a spend verdict lets mint, saying once per change which stopped and why,
+    with the per-scope spend beside it (GRPH-2400, P122 "Spend")."""
+    kept = spend_mod.allowed(scopes, verdict)
+    stopped = verdict.get("stopped") or {}
+    reasons = [verdict["stop_all"]] if verdict.get("stop_all") else [
+        stopped[s.key] for s in scopes if s.key in stopped]
+    if reasons:
+        key = "|".join(reasons)
+        if _drain_spend.changed(key):
+            observe.emit("drain_spend",
+                         detail="; ".join(reasons) + f". Spend by scope: {verdict.get('report')}")
+    else:
+        _drain_spend.clear()
+    return kept
+
+
+def _ceilinged(view: "DrainView") -> dict[str, str]:
+    """`{scope key: why}` for the drain's scopes whose OWN spend ceiling is reached, in the
+    record's order. Empty after a failed read: that stops every scope and is said as itself."""
+    if view.spend.failed:
+        return {}
+    stopped = view.spend.verdict().get("stopped") or {}
+    return {s.key: stopped[s.key] for s in view.scopes if s.key in stopped}
+
+
+def _scope_of(bound: tuple[str | None, str | None]) -> str:
+    """The scope key of a `DrainView.bind` answer: the line when it has one, else the PRD."""
+    prd_id, line_id = bound
+    return str(line_id or prd_id or "")
+
+
+def _spend_cap_reached(view: "DrainView") -> None:
+    """Raise `CapError("spend_cap")` when the drain's shared cap is reached on a GOOD read.
+
+    The exit a machine keys on: ready work may be left, and the limit that stopped it is
+    named with which scope used what, never `idle`. A scope's own ceiling is not this — it
+    stops that scope in `_spend_gate` and the others run on.
+    """
+    verdict = view.spend.verdict()
+    if view.spend.failed or not verdict.get("stop_all"):
+        return
+    detail = f"{verdict['stop_all']}. Spend by scope: {verdict.get('report')}"
+    observe.emit("drain_spend", detail=detail)
+    raise CapError("spend_cap", detail)
+
+
+def _spend_cap_final(view: "DrainView", planner: Graphban, detail: str) -> str:
+    """The `spend_cap` exit's sentence after the running seats finished: read the record once
+    more, since their spend counts and the drain may have ended over its cap. A read that
+    fails keeps the sentence from the last good read and says the final figure is unread."""
+    try:
+        view.spend.read(read_drain(planner, view.ref))
+    except Exception as exc:  # the exit is already decided; a failed re-read must not mask it
+        return f"{detail} [spend after the running seats finished could not be read: {exc}]"
+    block = view.spend.last or {}
+    if view.spend.failed or not block.get("reached"):
+        return detail
+    waited = detail[detail.index(" [waited for"):] if " [waited for" in detail else ""
+    verdict = view.spend.verdict()
+    return f"{verdict['stop_all']}. Spend by scope: {verdict.get('report')}{waited}"
 
 
 def _bound_sentence(seated: "sched.Plan", capacity: int | None) -> str:

@@ -174,7 +174,8 @@ INVOCATIONS = {
 NOT_DRIVEN_HERE = {"login", "doctor", "fleet", "setup", "swamp", "stack", "code", "update",
                    "scan", "harness",  # harness: no server call — the bridge is host-local
                    "server",  # server: installs a stack; test_server_install.py drives it
-                   "clean"}  # clean: git and gh only, no server call — test_clean.py drives it
+                   "clean",  # clean: git and gh only, no server call — test_clean.py drives it
+                   "adopt"}  # adopt: setup inside a manifest — test_adopt.py drives it
 
 
 def _documented() -> list[re.Pattern]:

@@ -35,6 +35,11 @@ from tests.test_until import _clients, _error, _mcp
 P1, P2, LINE = "GRPH-P1", "GRPH-P2", "GRPH-L1"
 
 
+#: A drain's `spend` block with nothing spent and no cap stated (GRPH-2400).
+_NO_CAP = {"window_hours": 24, "unit": "tokens", "spent": 0, "reported": 0, "unreported": 0,
+           "cap": None, "cap_from": None, "reached": False, "over_by": 0, "by_scope": []}
+
+
 def _scope(key, kind="prd", priority=None, max_seats=None):
     return {"scope": key, "kind": kind, "priority": priority, "max_seats": max_seats}
 
@@ -54,6 +59,9 @@ class Ledger:
         self.refuse_add: str | None = None
         self.fail_reads: str | None = None
         self.no_record = False
+        #: GRPH-2400. Every record carries a `spend` block; this one states no cap. A test
+        #: sets `spend[name]` to a block of its own, or to None for a server that has none.
+        self.spend: dict[str, dict | None] = {}
 
     def add(self, drain: str, key: str, kind: str = "prd", **settings) -> None:
         for other, scopes in self.drains.items():
@@ -74,8 +82,14 @@ class Ledger:
                      if any(s["scope"] == key for s in rows)), None)
 
     def payload(self) -> list[dict]:
-        return [{"id": f"drn_{name}", "name": name, "scopes": json.loads(json.dumps(rows))}
-                for name, rows in self.drains.items()]
+        out = []
+        for name, rows in self.drains.items():
+            record = {"id": f"drn_{name}", "name": name, "scopes": json.loads(json.dumps(rows))}
+            block = self.spend.get(name, _NO_CAP)
+            if block is not None:
+                record["spend"] = json.loads(json.dumps(block))
+            out.append(record)
+        return out
 
     # The MCP surface a planner client offers, for the tests that need no HTTP.
     def call(self, tool, /, **kw):

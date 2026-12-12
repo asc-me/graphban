@@ -154,9 +154,35 @@ project the calling key cannot write is `not_found`, because the drain's one key
 seats for every scope in the record. A key limited to one PRD adds and removes that PRD
 only.
 
-Per-scope `settings` are `priority`, `tiers` (lane to tier), `allow` (for example `psql`) and
-`max_seats`. The drain's own caps (`max_workers`, `spend_cap` in tokens per rolling 24h,
-`merge`, `tiers`, `allows`) are a person's, set with `PUT /api/fleet/drains/{drain}`.
+Per-scope `settings` are `priority`, `tiers` (lane to tier), `allow` (for example `psql`),
+`max_seats` and `spend_cap` (a hard ceiling for that scope alone). The drain's own caps
+(`max_workers`, `spend_cap` in tokens per rolling 24h, `merge`, `tiers`, `allows`) are a
+person's, set with `PUT /api/fleet/drains/{drain}`.
+
+**Spend** (GRPH-2400). Every drain record carries a `spend` block: tokens spent over the
+rolling 24 hours, per scope (`by_scope[]`, with `reported`/`unreported` attempt counts beside
+the tokens), and the cap that applies. The shared cap is the LOWEST of the deployment's
+(`FLEET_SPEND_CAP`), the org's (the sum of its entitlements' stated `token_budget`) and the
+drain's `spend_cap`; `cap_from` names which one bound. When the drain's spend reaches it, every
+scope stops minting new seats, including scopes under their own ceiling; a scope's own
+`spend_cap` only ever stops that scope earlier. Running seats finish and their spend still
+counts, so a drain can end slightly over: `over_by` says by how much, and nothing more is
+minted until enough spend leaves the window. The supervisor reads all of this in the same
+`fleet_status` call that reads the record; when that read fails it keeps the last value it read
+and mints nothing new until a read succeeds (`gbfleet.spend.DrainSpend`).
+
+A `--drain` run obeys the block it read that cycle. At the shared cap it exits `spend_cap`
+(exit 1), before the lock when the drain starts at its cap: no seat is minted for any scope,
+builder or reviewer, the running seats are waited for, and the record is read once more so the
+sentence says by how much the drain ended over. A service restarts it on its interval, and that
+start reads the record again. A scope at its own ceiling gets no new builder or reviewer seat
+while the other scopes run on; its sentence is in the run's `waits`, so an exit over its ready
+work is `idle-with-waits` (or `review-unsigned` for its review rows), never a bare `idle`. The
+JSON summary carries `drain_spend`: `spent`, `cap`, `cap_from`, `reached`, `over_by`,
+`by_scope[]` (which scope used what), `stopped` (why nothing is minted, empty when minting is
+open), `stopped_scopes` and `unread` (why the latest read gave no block). A record with no
+`spend` block comes from a server that predates this: the run exits `config` and mints
+nothing, because limits nobody read are not "no limit".
 
 One supervisor key mints and records every seat of the drain: a planner on the project key
 `gban setup` mints a seat scoped to each scope in the record, and that same key's seat check
@@ -186,7 +212,7 @@ the loop waits and reads again, seating nothing new; with none it exits
 `server_unreachable`, never `idle`. A record that cannot be read at start exits
 `server_error`. A drain the project does not have, or one deleted mid-run, exits `config`.
 The JSON summary carries `drain`, `scopes` (the last good read: `scope`, `kind`, `priority`,
-`max_seats`) and `drain_reads`.
+`max_seats`), `drain_reads` and `drain_spend` (see Spend above).
 
 `--drain` is refused beside `--prd`, `--line` or `--seats`, by `until` and by `service
 install`. `--dry-run` with `--drain` is not supported yet; dry-run each scope with `--prd` or
@@ -194,8 +220,8 @@ install`. `--dry-run` with `--drain` is not supported yet; dry-run each scope wi
 
 Not changed for a drain yet, each its own item: a scope leaving the drain when it completes,
 and its notice (GRPH-2399; until then a drain run ends as an unscoped run does, `idle`
-included, and a service restarts it on its interval, which reads the record again); the
-shared spend cap (GRPH-2400; `--budget` is the whole run's). A drain run also has none of
+included, and a service restarts it on its interval, which reads the record again). `--budget`
+stays the whole run's own cap, beside the drain's shared spend cap. A drain run also has none of
 what is specific to one PRD or one line: the `stuck` exit and the quiet-PRD stop of a `--prd`
 run, and the `unready` list and bench request of a `--line` run.
 

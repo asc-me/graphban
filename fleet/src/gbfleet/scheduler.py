@@ -27,6 +27,12 @@ holds — "not known to be ours" is not "known to be someone else's".
 
 Pure apart from `owners` and `cycle`, which read the ledger: the decision itself is a function
 of what the server said, so it is tested without a server.
+
+**The owner map is read at most once per cycle (GRPH-2410).** `owners` is four full-row sweeps
+of every open item in the project. One `until` cycle asks for the divvy up to three times (the
+seat count, its re-read before a mint, the delegation), so the loop holds a `CycleOwners` for
+the cycle and every `arrange` in it uses that one read. It is made fresh each cycle and never
+outlives one: an item that changed PRD, or a scope added to the record, is seen next cycle.
 """
 from __future__ import annotations
 
@@ -107,6 +113,25 @@ def owners(planner, scopes: Iterable[Scope]) -> dict[str, list[str]]:
             if mine:
                 out[str(row["id"])] = mine
     return out
+
+
+class CycleOwners:
+    """`owners` for ONE cycle: read on first use, then the same map for the rest of the cycle.
+
+    A read that fails raises and caches nothing, so the caller fails the cycle exactly as an
+    uncached read would — no seat is ever placed on a stale or empty map. Never reuse one
+    across cycles: build a new one, with that cycle's scopes, at the top of each."""
+
+    def __init__(self, scopes: Iterable[Scope]):
+        self.scopes = list(scopes)
+        self.reads = 0
+        self._map: dict[str, list[str]] | None = None
+
+    def get(self, planner) -> dict[str, list[str]]:
+        if self._map is None:
+            self._map = owners(planner, self.scopes)
+            self.reads += 1
+        return self._map
 
 
 def scoped(clusters: Iterable[dict], scopes: Iterable[Scope],
@@ -200,14 +225,17 @@ def cycle(planner, scopes: list[Scope], *, ours: set[str] | None = None,
 
 
 def arrange(planner, got: dict, scopes: list[Scope], *, ours: set[str] | None = None,
+            owner: CycleOwners | None = None,
             leased: dict[str, dict] | None = None) -> dict:
     """`cycle` on a divvy already read (the caller may have lifted stale holds first).
 
     `got` MUST be the unscoped reply: a reply filtered to one PRD was partitioned without the
-    other scopes' items, and no restriction afterwards can put the collision back."""
+    other scopes' items, and no restriction afterwards can put the collision back.
+
+    `owner` is this cycle's owner map (GRPH-2410); without one the map is read here."""
     got = got if isinstance(got, dict) else {}
-    owner = owners(planner, scopes)
-    clusters = hold_own_seats(scoped(got.get("clusters") or [], scopes, owner), ours)
+    owner_map = owner.get(planner) if owner is not None else owners(planner, scopes)
+    clusters = hold_own_seats(scoped(got.get("clusters") or [], scopes, owner_map), ours)
     clusters = hold_leased(clusters, leased)
     clusters = order(clusters, scopes)
     return {**got, "clusters": clusters, "total": len(clusters)}

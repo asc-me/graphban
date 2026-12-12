@@ -14,7 +14,10 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
+import pytest
+
 from gbfleet import headroom, scheduler, until
+from gbfleet.client import ServerUnreachable
 from gbfleet.headroom import Headroom
 from gbfleet.scheduler import Scope
 
@@ -321,3 +324,116 @@ def test_the_first_child_is_never_gated_by_the_count_either():
     room = Headroom(CHILD, read=lambda: headroom.RESERVE)
     assert headroom.room_for(room, 0) == 1
     assert headroom.room_for(room, 1) == 0
+
+
+# ---- one owner read per cycle (GRPH-2410) -------------------------------------------------
+
+def test_a_cycle_s_owner_map_is_read_once_however_often_it_is_asked():
+    """The seat count, its re-read before a mint and the delegation share one sweep."""
+    server = _Server([{"items": ["A-1"]}], {"A-1": {"prd_id": A}})
+    owner = scheduler.CycleOwners(SCOPES)
+    for _ in range(3):
+        until._clusters(server, None, scopes=SCOPES, ours=set(), owner=owner)
+    sweeps = [kw for tool, kw in server.calls if tool == "search_items"]
+    assert len(sweeps) == len(scheduler.CLUSTER_STATUSES) and owner.reads == 1
+    assert [kw for tool, kw in server.calls if tool == "collision_clusters"] == [{}] * 3
+
+
+def test_without_a_cycle_map_each_arrange_reads_its_own():
+    """The scheduler's own contract is unchanged for a caller that holds no cycle map."""
+    server = _Server([{"items": ["A-1"]}], {"A-1": {"prd_id": A}})
+    for _ in range(2):
+        until._clusters(server, None, scopes=SCOPES, ours=set())
+    assert sum(1 for tool, _ in server.calls if tool == "search_items") == 2 * len(
+        scheduler.CLUSTER_STATUSES)
+
+
+def test_a_failed_owner_read_fails_the_cycle_and_is_not_kept():
+    """A failed sweep raises out of the seat count — no seat on a stale or empty map — and
+    caches nothing: the next ask reads again.
+
+    Sabotage: cache `{}` on failure (or swallow the error) and `_wanted_workers` returns 0
+    quietly, or the second read never happens."""
+    class Flaky(_Server):
+        fail = True
+
+        def call(self, tool, **kw):
+            if tool == "search_items" and self.fail:
+                self.calls.append((tool, kw))
+                raise ServerUnreachable("timed out", tool="search_items")
+            return super().call(tool, **kw)
+
+    server = Flaky([{"items": ["A-1"]}], {"A-1": {"prd_id": A}})
+    owner = scheduler.CycleOwners(SCOPES)
+    with pytest.raises(ServerUnreachable):
+        until._wanted_workers(server, server, live_n=0, max_workers=4, scopes=SCOPES,
+                              ours=set(), owner=owner)
+    assert owner.reads == 0
+    server.fail = False
+    assert until._wanted_workers(server, server, live_n=0, max_workers=4, scopes=SCOPES,
+                                 ours=set(), owner=owner) == 1
+    assert owner.reads == 1
+
+
+def _sweeping_board(scopes, items):
+    """A drain run's board that notes, per sweep and per delegation, which cycle it was in.
+
+    A cycle starts with the planner's read of the record (`planner_reads`), so the count at
+    the moment of a call names its cycle. Only the `next` sweep is counted: one per owner
+    read (the other statuses ride along with it)."""
+    from tests.test_until_drain_record import Board, Ledger, _scope
+
+    class Sweeping(Board):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.sweeps: Counter = Counter()
+            self.seated: dict[str, int] = {}
+
+        def rows(self, status):
+            if status == "next":
+                self.sweeps[self.planner_reads] += 1
+            return super().rows(status)
+
+    board = Sweeping(Ledger([_scope(k) for k in scopes]), items)
+    board.on_delegate = lambda args: board.seated.setdefault(str(args["id"]),
+                                                             board.planner_reads)
+    return board
+
+
+def test_one_drain_cycle_that_seats_an_item_sweeps_the_items_once(
+        git_repo, tmp_path, scripts, state):
+    """Acceptance 1. The cycle that seats GRPH-1 asked for the divvy three times (count,
+    re-read, delegation) and read the owner map once.
+
+    Sabotage: drop `"owner": cycle_owner` from `_drain_args` and this cycle sweeps 3 times."""
+    from tests.test_until_drain_record import _go
+
+    board = _sweeping_board([A], {"GRPH-1": {"prd_id": A}})
+    delegations: list[dict] = []
+    _go(git_repo, tmp_path, scripts, state, board, delegations=delegations)
+    assert [d["id"] for d in delegations] == ["GRPH-1"]
+    cycle = board.seated["GRPH-1"]
+    assert board.sweeps[cycle] == 1
+    assert all(n <= 1 for n in board.sweeps.values()), board.sweeps
+
+
+def test_an_item_moved_between_cycles_is_seated_under_its_new_scope(
+        git_repo, tmp_path, scripts, state):
+    """Acceptance 2. The map is never carried over: GRPH-2 moves from A to B while GRPH-1's
+    seat is minted, and its own seat (a later cycle) is scoped to B.
+
+    Sabotage: build the `CycleOwners` once before the loop and GRPH-2's seat says A."""
+    from tests.test_until_drain_record import _go
+
+    board = _sweeping_board([A, B], {"GRPH-1": {"prd_id": A}, "GRPH-2": {"prd_id": A}})
+
+    def move(args):
+        board.seated.setdefault(str(args["id"]), board.planner_reads)
+        if args["id"] == "GRPH-1":
+            board.items["GRPH-2"] = {"prd_id": B}
+
+    board.on_delegate = move
+    delegations: list[dict] = []
+    _go(git_repo, tmp_path, scripts, state, board, delegations=delegations)
+    assert [(d["id"], d.get("scope")) for d in delegations] == [("GRPH-1", A), ("GRPH-2", B)]
+    assert board.seated["GRPH-2"] > board.seated["GRPH-1"]

@@ -200,9 +200,23 @@ def _rows(prd_id, section):
 
 
 def _refused_first(monkeypatch, prd_id, tps):
-    """File the section the way it was filed before GRPH-2402: no paragraph pieces."""
+    """File the section the way it was filed before GRPH-2402: no paragraph pieces.
+
+    Nor GRPH-2420's offer-whole for one clause: a second signal read as exceeded keeps it
+    from firing, so the refusal is what lands, as it did on the box.
+    """
+    real_measure = prd_svc.measure_size
+
+    def _as_before(body, clauses, touchpoints):
+        size = real_measure(body, clauses, touchpoints)
+        for s in size["size"]:
+            if s["signal"] == "body_chars":
+                s["exceeded"] = True
+        return size
+
     with monkeypatch.context() as m:
         m.setattr(prd_svc, "paragraph_pieces", lambda text: [])
+        m.setattr(prd_svc, "measure_size", _as_before)
         first = _decompose(prd_id, create=True, touchpoints=tps)
     by = {p["section"]: p for p in first["proposals"]}
     assert "oversized section refused" in by["Outposts"]["blocker"]
@@ -300,10 +314,16 @@ def test_p122_rerun_leaves_nothing_blocked_on_no_piece(client, auth, monkeypatch
 
 
 def test_a_single_paragraph_section_is_still_refused_by_name(client, auth, monkeypatch):
-    """No second paragraph either: the refusal says so, and the item is blocked."""
+    """No second paragraph either: the refusal says so, and the item is blocked.
+
+    Two clauses on one paragraph: there is something to partition and nothing to cut it
+    on. One clause is offered whole instead (GRPH-2420,
+    `test_an_oversized_one_paragraph_one_clause_section_is_offered_whole`).
+    """
     _no_embedder(monkeypatch)
     body = ("# One\n\n## Outposts\n\nHosts attach, lease clusters, show on a page, and"
-            " their leases lapse.\n\n## Acceptance\n\n### Outposts\n- Hosts attach\n")
+            " their leases lapse.\n\n## Acceptance\n\n### Outposts\n- Hosts attach\n"
+            "- Leases lapse\n")
     prd_id = _post(client, auth, "One", body)
     [p] = [p for p in _decompose(prd_id, touchpoints=_HOSTS_TPS)["proposals"]
            if p["section"] == "Outposts"]

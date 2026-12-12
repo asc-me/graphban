@@ -3631,3 +3631,126 @@ def test_every_split_piece_carries_the_whole_touches_line(client, auth):
             assert not missing, f"{item.title} dropped {missing}"
     finally:
         db.close()
+
+
+# GRPH-2420. GRPH-P123's "Trial path in the docs": one paragraph and its `Touches:` line,
+# three areas, and the one `## Acceptance` clause routed to it. GRPH-2402's offer-whole
+# rule (GRPH-2404) covered several paragraphs holding one clause; this one paragraph was
+# still refused, and its frozen body could not answer the refusal.
+_TRIAL_HEADING = "Trial path in the docs"
+_TRIAL_TOUCHES = ["docs/trial.md", "fleet/src/gbfleet/cli.py",
+                  "backend/app/routers/projects.py", "web/src/pages/Trial.tsx"]
+_TRIAL_BODY = (
+    "# Trial\n\n"
+    f"## {_TRIAL_HEADING}\n\n"
+    "The docs walk a new operator from install to a first drained item, and the commands "
+    "they name are the ones the CLI and the server answer to.\n\n"
+    f"Touches: {', '.join(_TRIAL_TOUCHES)}\n\n"
+    "## Acceptance\n\n"
+    f"### {_TRIAL_HEADING}\n"
+    "- Docs: a new operator reaches a first drained item following the trial page alone\n"
+)
+_NO_PIECE = "no sub-heading, bold piece or second paragraph to split on"
+
+
+def _trial_prd(client, auth, monkeypatch):
+    from tests.prd_approve import approve_id
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = client.post("/api/prds", json={"title": "Trial", "body": _TRIAL_BODY},
+                      headers=auth).json()
+    approve_id(prd["id"])
+    return prd["id"]
+
+
+def _trial_decompose(prd_id, **kw):
+    from app.db import SessionLocal
+
+    kw.setdefault("touchpoints", {_TRIAL_HEADING: list(_TRIAL_TOUCHES)})
+    db = SessionLocal()
+    try:
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd_id), **kw)
+    finally:
+        db.close()
+    return out, next(p for p in out["proposals"] if p["section"] == _TRIAL_HEADING)
+
+
+def _trial_rows(prd_id):
+    from app.db import SessionLocal
+    from app.models import Item
+
+    db = SessionLocal()
+    try:
+        return [SimpleNamespace(key=r.key, status=r.status, blocker=r.blocker or "",
+                                touchpoints=list(r.touchpoints or []), title=r.title)
+                for r in db.query(Item).filter(Item.prd_id == prd_id,
+                                               Item.prd_section == _TRIAL_HEADING)]
+    finally:
+        db.close()
+
+
+def test_an_oversized_one_paragraph_one_clause_section_is_offered_whole(
+        client, auth, monkeypatch):
+    """Over the area limit, one paragraph, one clause: one unblocked item, not a refusal."""
+    prd_id = _trial_prd(client, auth, monkeypatch)
+    _out, p = _trial_decompose(prd_id)
+    areas = next(s for s in p["size"] if s["signal"] == "touchpoint_areas")
+    assert areas["exceeded"] is True, areas
+    assert p["acceptance"] == [
+        "Docs: a new operator reaches a first drained item following the trial page alone"]
+    assert _NO_PIECE not in p["split_refused"]
+    assert "offered whole" in p["split_refused"], p["split_refused"]
+    assert p["blocked"] is False, p["blocker"]
+    assert "oversized section refused" not in (p["blocker"] or "")
+    assert p["sub_items"] == []
+
+    out, _p = _trial_decompose(prd_id, create=True)
+    [row] = _trial_rows(prd_id)
+    assert row.status != "blocked" and not row.blocker, (row.status, row.blocker)
+    assert row.title == f"Implement: {_TRIAL_HEADING}"
+    missing = [t for t in _TRIAL_TOUCHES if t not in row.touchpoints]
+    assert not missing, missing
+
+
+def test_a_refused_one_paragraph_one_clause_section_is_superseded_on_rerun(
+        client, auth, monkeypatch):
+    """GRPH-2419's exit: the item filed blocked before the rule is superseded, unblocked."""
+    prd_id = _trial_prd(client, auth, monkeypatch)
+    real_measure = prd_svc.measure_size
+
+    def _as_before(body, clauses, touchpoints):
+        # Filed as it was before GRPH-2420: the same areas signal, and a second signal
+        # exceeded so the offer-whole rule does not fire and the refusal is what lands.
+        size = real_measure(body, clauses, touchpoints)
+        for s in size["size"]:
+            if s["signal"] == "body_chars":
+                s["exceeded"] = True
+        return size
+
+    with monkeypatch.context() as m:
+        m.setattr(prd_svc, "measure_size", _as_before)
+        _trial_decompose(prd_id, create=True)
+    [refused] = _trial_rows(prd_id)
+    assert refused.status == "blocked"
+    assert f"touchpoint_areas 3 > 2; {_NO_PIECE}" in refused.blocker, refused.blocker
+
+    out, p = _trial_decompose(prd_id, create=True)
+    assert p["supersedes"] == [refused.key]
+    assert [e["superseded"] for e in out["superseded"]] == [refused.key]
+    rows = _trial_rows(prd_id)
+    assert not [r for r in rows if r.status == "blocked" and _NO_PIECE in r.blocker]
+    [whole] = [r for r in rows if r.key != refused.key]
+    assert whole.status != "blocked" and not whole.blocker, (whole.status, whole.blocker)
+    assert not [t for t in _TRIAL_TOUCHES if t not in whole.touchpoints]
+
+
+def test_a_one_paragraph_wall_of_text_with_one_clause_is_still_refused(
+        client, auth, monkeypatch):
+    """The rule is the area count's: a body over the size limit stays refused (GRPH-1900)."""
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    body = _TRIAL_BODY.replace("they name are", "they name are " + "x" * 3001 + " and")
+    prd = client.post("/api/prds", json={"title": "Wall", "body": body},
+                      headers=auth).json()
+    _out, p = _trial_decompose(prd["id"])
+    assert p["split_refused"].endswith(_NO_PIECE), p["split_refused"]
+    assert p["blocked"] is True
