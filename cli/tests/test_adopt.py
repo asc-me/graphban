@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from gban import adopt, cli as cli_mod, config, doctor as doctor_mod, harness as harness_mod
-from gban import setup as setup_mod
+from gban import codemap_service, playbooks, setup as setup_mod
 from gban.client import Refused
 
 URL = "http://gb.invalid"
@@ -33,6 +33,20 @@ class Server:
                        "summary": "A builder never\n  signs off its own work.",
                        "enforcement": "observe"}]
         self.pack = None  # `/api/playbooks`; None answers 404, as a server with no pack does
+        self.writes = []  # every server-state change, in order (GRPH-2416)
+        self.recommendation = {
+            "run_id": 3, "commit": "abc123def4567", "level": {
+                "profile": "standard", "title": "Standard",
+                "held": [{"rule_id": "review.sabotage_required"}],
+                "missing": [{"rule_id": "merge.done_predicates"}], "keep_current": []},
+            "tightenings": [{"rule_id": "review.tests_broken", "kind": "library",
+                             "params": {"min_tests_failed": 1}}],
+            "kept_outside": [{"path": ".pre-commit-config.yaml", "lines": "1-4",
+                              "label": "ruff on commit", "bucket": "external"}]}
+        self.trial = {"level": "standard", "observing": ["merge.done_predicates",
+                                                         "review.sabotage_required"],
+                      "applied": ["merge.done_predicates", "review.sabotage_required"],
+                      "custom_rules": [], "left": []}
 
     def call(self, method, path, body=None):
         if path == "/api/playbooks":
@@ -56,6 +70,14 @@ class Server:
             return {}
         if method == "GET" and path.startswith("/api/rules?project_id="):
             return {"version": "x", "rules": self.rules}
+        if method == "GET" and path == "/api/projects/core/rules/recommendation":
+            return self.recommendation
+        if method == "POST" and path == "/api/projects/core/rules/import-runs/scan":
+            self.writes.append(("import", body))
+            return {"id": 9, "commit": body["commit"], "findings": [], "sources_unread": []}
+        if method == "POST" and path == "/api/projects/core/rules/adopt-trial":
+            self.writes.append(("adopt-trial", body))
+            return self.trial
         raise AssertionError(f"unexpected {method} {path}")
 
 
@@ -138,8 +160,20 @@ def world(tmp_path, monkeypatch):
         url, install, local=True, which=lambda b: "/bin/" + b if b == "claude" else None,
         installer=lambda: (UNIT, []), healthy=lambda port, token: harness_mod.RUNNING,
         prober=lambda name: {"state": "available"}))
+    # The code map service, on a launchd box, installed by the adopt; its uninstall recorded.
+    real_codemap = setup_mod.codemap_step
+    monkeypatch.setattr(setup_mod, "codemap_step", lambda url, project, repo, install=True:
+                        real_codemap(url, project, repo, install, kind="launchd",
+                                     installer=lambda plan, key: [],
+                                     present=lambda sid, kind: False))
+    codemap_removed = []
+    monkeypatch.setattr(codemap_service, "uninstall",
+                        lambda sid, kind="": codemap_removed.append(sid) or [sid])
+    # The pack: reached, nothing to write (a server with no pack, as Server answers).
+    monkeypatch.setattr(playbooks, "poll", lambda url, repo, **kw: {
+        "polled": True, "note": "no pack on this server"})
     return {"repo": repo, "home": home, "claude": claude, "grok": grok, "server": server,
-            "uninstalled": uninstalled}
+            "uninstalled": uninstalled, "codemap_removed": codemap_removed}
 
 
 def _adopt(*extra: str) -> int:
@@ -162,7 +196,11 @@ def test_apply_writes_one_manifest_listing_everything_with_both_hashes(world, ca
     m = json.loads(path.read_text())
     assert m["server"] == URL and m["project"] == "core" and m["state"] == "applied"
     assert m["credential"] == {"id": "key_1", "reused": False}
-    assert m["services"] == [{"name": "harness bridge", "unit": str(UNIT)}]
+    sid = codemap_service.service_id(repo)
+    assert m["services"] == [
+        {"name": "harness bridge", "unit": str(UNIT)},
+        {"name": "code map service",
+         "unit": str(codemap_service.unit_paths(sid, "launchd")[0])}]
 
     files = {f["path"]: f for f in m["files"]}
     # The files that existed: their before hash, a byte copy beside the manifest, the after hash.
@@ -325,6 +363,8 @@ def test_undo_returns_every_repo_file_and_home_config_byte_identical(world, caps
     assert ".gitignore" in out["restored"] and ".graphban/playbooks.json" in out["deleted"]
     # The adopt's service is gone; its credential is revoked and authenticates no one.
     assert world["uninstalled"] == [str(UNIT)]
+    # The code map service by its bare id, not the unit's label-prefixed stem.
+    assert world["codemap_removed"] == [codemap_service.service_id(world["repo"])]
     assert server.revoked == ["key_1"] and "gb_sk_new1" not in server.issued
     with pytest.raises(Refused):
         setup_mod.Client(URL, api_key="gb_sk_new1").call("POST", "/api/mcp", {})
@@ -380,7 +420,8 @@ def test_a_partial_undo_keeps_the_manifest_and_a_second_run_completes_it(world, 
 
     out = json.loads(capsys.readouterr().out)
     assert out["failed"] == [] and out["left"] == []
-    assert out["services_removed"] == [{"name": "harness bridge", "removed": [str(UNIT)]}]
+    # The code map service, removed on the first run, is asked again: a no-op once gone.
+    assert {"name": "harness bridge", "removed": [str(UNIT)]} in out["services_removed"]
     assert out["manifest_removed"] is True
     assert _tree(repo, home) == before
     assert adopt.current(repo) is None
@@ -514,7 +555,8 @@ def test_a_service_that_was_there_before_stays(world, capsys, monkeypatch):
     monkeypatch.setattr(harness_mod, "installed", lambda *a, **k: True)
     assert _adopt("--apply") == 0
     [path] = adopt.manifests(world["repo"])
-    assert json.loads(path.read_text(encoding="utf-8"))["services"] == []
+    assert [s["name"] for s in json.loads(path.read_text(encoding="utf-8"))["services"]] \
+        == ["code map service"]
 
     assert _undo() == 0
     assert world["uninstalled"] == []
@@ -791,3 +833,108 @@ def test_rules_import_ships_the_config_for_the_servers_parsers(world):
     assert "lefthook.yml" in files and "commitlint.config.js" in files
     assert files[".claude/agents/reviewer.md"] == ""  # listed by name, its text not sent
     assert ".husky/_/husky.sh" not in files
+
+
+# ---- GRPH-2416: the plan, and the apply in order ---------------------------------------------
+#
+# The failure these exist for: a trial that changes something it did not show first, or that
+# blocks somebody's work on day one. The plan must touch nothing — repo, home, services or
+# server — and name everything; the apply must end with every rule it applied observing.
+
+def test_the_plan_changes_nothing_anywhere_and_names_every_item(world, capsys):
+    repo, server = world["repo"], world["server"]
+    before = _tree(repo, world["home"])
+
+    assert _adopt() == 0
+
+    out = json.loads(capsys.readouterr().out)
+    plan = out["plan"]
+    assert _tree(repo, world["home"]) == before
+    assert server.minted == [] and server.writes == [], "the plan changed server state"
+    assert world["uninstalled"] == [] and not adopt.manifests(repo)
+    states = {f["path"]: f["state"] for f in plan["repo_files"]}
+    assert states[".gitignore"] == "edited" and states[".claude/settings.local.json"] == "edited"
+    assert states[".graphban/playbooks.json"] == "new"
+    assert {e["config"] for e in plan["home_entries"]} >= {str(world["claude"])}
+    assert [s["name"] for s in plan["services"]] == ["supervisor", "harness bridge",
+                                                     "code map service"]
+    assert plan["recommendation"]["level"]["profile"] == "standard"
+    assert any(".pre-commit-config.yaml:1-4: ruff on commit" in o for o in plan["outside"])
+    assert plan["steps"] == list(adopt.STEPS)
+
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    human = capsys.readouterr().out
+    for want in (".gitignore  (edited)", ".graphban/playbooks.json  (new)",
+                 "code map service: ", "level: Standard from import run 3",
+                 "review.sabotage_required (the repo holds it)",
+                 "merge.done_predicates (new to the repo)",
+                 "tightening: review.tests_broken", "all applied observing",
+                 "stays outside Graphban:", "uv tool uninstall graphban-fleet",
+                 "ruff on commit (external, stays where it is)",
+                 "manifest, gitignore, setup, playbook pack, services, rules import, level"):
+        assert want in human, want
+    assert _tree(repo, world["home"]) == before
+
+
+def test_apply_runs_the_steps_in_order_and_ends_with_every_rule_observing(world, capsys,
+                                                                          monkeypatch):
+    order = []
+    real_run, real_codemap = setup_mod.run, setup_mod.codemap_step
+    real_poll, real_call = playbooks.poll, world["server"].call
+    monkeypatch.setattr(setup_mod, "run", lambda *a, **k: order.append(
+        ("setup", k.get("supervise"))) or real_run(*a, **k))
+    monkeypatch.setattr(playbooks, "poll", lambda *a, **k: order.append(
+        ("playbook pack", None)) or real_poll(*a, **k))
+    monkeypatch.setattr(setup_mod, "codemap_step", lambda *a, **k: order.append(
+        ("services", None)) or real_codemap(*a, **k))
+    monkeypatch.setattr(world["server"], "call", lambda m, p, b=None: (
+        order.append((p.rsplit("/", 1)[-1], None)) if m == "POST" and "/rules/" in p else None)
+        or real_call(m, p, b))
+
+    assert _adopt("--apply") == 0
+
+    out = json.loads(capsys.readouterr().out)
+    assert order == [("setup", False), ("playbook pack", None), ("services", None),
+                     ("scan", None), ("adopt-trial", None)]
+    assert out["done"] == list(adopt.STEPS)
+    assert out["import_run"] == 9
+    assert world["server"].writes[1] == ("adopt-trial", {"run_id": 9})
+    assert out["rules"]["observing"] == out["rules"]["applied"]
+    rules_line = next(l for l in out["lines"] if l["name"] == "rules")
+    assert "2 rules observing" in rules_line["detail"]
+    assert "blocks a claim, a review or a merge" in rules_line["detail"]
+
+
+@pytest.mark.parametrize("step,break_it", [
+    ("playbook pack", lambda w, mp: mp.setattr(playbooks, "poll", lambda *a, **k: {
+        "polled": False, "failed": True, "note": "could not poll /health: refused"})),
+    ("rules import", lambda w, mp: mp.setattr(cli_mod.rules_mod, "import_body", lambda repo: (
+        _ for _ in ()).throw(cli_mod.rules_mod.Unreadable("git show failed")))),
+    ("level", lambda w, mp: setattr(w["server"], "trial", None) or mp.setattr(
+        w["server"], "call", (lambda real: lambda m, p, b=None: (_ for _ in ()).throw(
+            Refused(422, "a rule refused", "")) if p.endswith("/adopt-trial") else real(m, p, b))(
+            w["server"].call))),
+])
+def test_a_failing_step_stops_the_apply_names_it_and_says_undo(world, capsys, monkeypatch,
+                                                               step, break_it):
+    break_it(world, monkeypatch)
+
+    code = _adopt("--apply")
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert f"stopped at step `{step}`" in captured.err and "gban adopt --undo" in captured.err
+    out = json.loads(captured.out)
+    assert out["stopped_at"] == step and out["undo"] == "gban adopt --undo"
+    assert out["done"] == list(adopt.STEPS[:adopt.STEPS.index(step)])
+    [path] = adopt.manifests(world["repo"])
+    m = json.loads(path.read_text(encoding="utf-8"))
+    assert m["state"] == "stopped" and m["stopped_at"]["step"] == step
+    if step != "level":
+        assert not any(w[0] == "adopt-trial" for w in world["server"].writes)
+
+
+def test_no_install_installs_no_service(world, capsys, monkeypatch):
+    assert _adopt("--apply", "--no-install") == 0
+    [path] = adopt.manifests(world["repo"])
+    assert json.loads(path.read_text(encoding="utf-8"))["services"] == []

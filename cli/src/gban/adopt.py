@@ -356,13 +356,44 @@ def detect(repo: Path) -> list[dict]:
             for p in sorted(head | disk)]
 
 
+#: The order `gban adopt --apply` takes, each a step a failure stops at (GRPH-2416).
+STEPS = ("manifest", "gitignore", "setup", "playbook pack", "services", "rules import",
+         "level")
+
+#: What an adopt never moves, whatever the repo holds: named in the plan so nobody reads the
+#: absence of a line as "taken care of".
+_ALWAYS_OUTSIDE = (
+    "the supervisor tool once installed — an undo leaves it; "
+    "`uv tool uninstall graphban-fleet` removes it",
+    "the server project, its rules and its history — an undo keeps them; "
+    "`gban adopt --undo --delete-project` deletes the project",
+    "prose (CLAUDE.md, AGENTS.md, CONTRIBUTING, ADRs) — not read here; your own agent reads it "
+    "with /graphban-rules-import against the import run",
+)
+
+
+def outside(recommendation: dict | None) -> list[str]:
+    """What stays outside Graphban: the fixed list, then each finding the recommendation keeps
+    outside (enforced elsewhere, or guidance no primitive holds), with its file."""
+    out = list(_ALWAYS_OUTSIDE)
+    for k in (recommendation or {}).get("kept_outside") or []:
+        where = k.get("path") or k.get("url") or "?"
+        lines = f":{k['lines']}" if k.get("lines") else ""
+        out.append(f"{where}{lines}: {k.get('label') or k.get('text') or ''} "
+                   f"({k.get('bucket')}, stays where it is)".replace(":  (", ": ("))
+    return out
+
+
 def plan(repo: Path, scope: str = "user", home: Path | None = None,
-         grok: Path | None = None, pack: object = None) -> dict:
+         grok: Path | None = None, pack: object = None, services: list[dict] | None = None,
+         recommendation: dict | None = None) -> dict:
     """Every repo file and home entry the adopt expects to write, read without changing anything.
 
     A file found only during apply (a pack file the server sends) is snapshotted when it is
     reached, through `touch`, before it is written. `pack` is the server's `/api/playbooks`
-    answer: each of its paths that holds the repo's own file is listed in `kept`.
+    answer: each of its paths that holds the repo's own file is listed in `kept`. `services`
+    (`setup.services_plan`) and `recommendation` (the server's `/rules/recommendation`, read
+    only) are carried as given; `outside` is derived from the second.
     """
     from gban import gitignore, playbooks, setup as setup_mod
 
@@ -389,7 +420,14 @@ def plan(repo: Path, scope: str = "user", home: Path | None = None,
         if f not in seen:
             seen.append(f)
     files_of_pack = pack_files(pack) if pack is not None else None
-    return {"files": seen, "home_entries": entries,
+    return {"files": seen,
+            "repo_files": [{"path": f, "state": "edited" if (repo / f).is_file() else "new"}
+                           for f in seen],
+            "home_entries": entries,
+            "services": list(services or []),
+            "recommendation": recommendation,
+            "outside": outside(recommendation),
+            "steps": list(STEPS),
             "gitignore_lines": gitignore.missing(repo) if gitignore.usable(repo) else [],
             "detected": detect(repo),
             "kept": kept(repo, files_of_pack) if files_of_pack is not None else [],
@@ -740,7 +778,13 @@ def _uninstall_service(name: str, unit: str) -> list[str]:
         return harness.uninstall() or [unit]
     if name == "code map service":
         from gban import codemap_service
-        return codemap_service.uninstall(Path(unit).stem) or [unit]
+        # The unit's stem carries the label prefix (`dev.graphban.codemap.<id>`, or
+        # `gban-codemap-<id>` under systemd); `uninstall` takes the bare service id.
+        sid = Path(unit).stem
+        for prefix in (codemap_service.LABEL_PREFIX + ".", codemap_service.UNIT_PREFIX):
+            if sid.startswith(prefix):
+                sid = sid[len(prefix):]
+        return codemap_service.uninstall(sid) or [unit]
     raise ValueError(f"no uninstaller for {name!r}")
 
 

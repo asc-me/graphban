@@ -677,62 +677,94 @@ def cmd_adopt(args) -> int:
         pack = client.call("GET", "/api/playbooks")
     except (Unreachable, Refused, NoSession):
         pack = None
-    planned = adopt_mod.plan(repo, args.scope, pack=pack)
+    install = not args.no_install
     if not args.apply:
-        human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
-                 "     repo files snapshotted before any change:"]
-        human += [f"       {f}" for f in planned["files"]]
-        human.append("     home-config entries added or replaced:")
-        human += [f"       {e['config']}: {'.'.join(e['key'])} ({e['action']})"
-                  for e in planned["home_entries"]]
-        human.append("     the repo's own agent and quality config (the rules import reads it):")
-        human += [f"       {d['path']}" + ("" if d["head"] else "  (working tree only: "
-                                                                  "commit it to be cited)")
-                  for d in planned["detected"]] or ["       none found"]
-        human.append("     pack paths left as they are:")
-        human += [f"       {k['path']}  kept: yours — leaves off {k['leaves_off']}"
-                  for k in planned["kept"]] or (
-            ["       none"] if planned["pack_read"] else
-            ["       unknown: the server's pack could not be read"])
-        human.append(f"     `{PROG} adopt --apply` makes the changes")
+        # Read only, both of them: the plan changes no server state (GRPH-2416).
+        try:
+            recommendation = client.call("GET", f"/api/projects/{project}/rules/recommendation")
+        except (Unreachable, Refused, NoSession) as exc:
+            recommendation = {"level": None, "reason": f"could not read it: {exc}",
+                              "tightenings": [], "kept_outside": []}
+        planned = adopt_mod.plan(repo, args.scope, pack=pack,
+                                 services=setup_mod.services_plan(url, repo, install),
+                                 recommendation=recommendation)
         _out({"ok": True, "applied": False, "project": project, "plan": planned},
-             "\n".join(human), args.as_json)
+             "\n".join(_adopt_plan_lines(repo, project, url, planned)), args.as_json)
         return 0
+    planned = adopt_mod.plan(repo, args.scope, pack=pack)
     try:
         manifest = adopt_mod.begin(repo, url, project, planned)
     except adopt_mod.Refused as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
-    step = "gitignore"
+    step, code, made, done = "gitignore", 0, {}, ["manifest"]
+    run, trial = None, None
     with adopt_mod.activate(manifest):
         try:
             # The manifest folder is gitignored first, before a key or a copy of one is added.
             lines = gitignore_mod.ensure(repo)
-            step = "setup"
+            done.append(step)
+            step = "setup"  # the credential, the harness entries, the skills, the grant
             got, code, made = setup_mod.run(client, url, project, repo, scope=args.scope,
-                                            install=not args.no_install,
-                                            permissions=not args.no_permissions)
+                                            install=install, permissions=not args.no_permissions,
+                                            supervise=False)
             lines += got
-            step = "harness bridge"
-            bridge = setup_mod.harness_step(url, install=not args.no_install)
+            if code:
+                raise RuntimeError("; ".join(l["detail"] for l in got
+                                             if l["status"] == doctor_mod.FAIL) or "setup failed")
+            done.append(step)
+            step = "playbook pack"
+            polled = playbooks.poll(url, repo, force=True, project=project)
+            if polled.get("failed"):
+                raise RuntimeError(polled.get("note") or "the pack could not be read")
+            if polled.get("note"):
+                lines.append(doctor_mod._line("local", doctor_mod.PASS, "agent files",
+                                              polled["note"]))
+            done.append(step)
+            step = "services"
+            lines += setup_mod.supervisor(install)
+            bridge = setup_mod.harness_step(url, install=install)
             lines += bridge
             if any(l["status"] == doctor_mod.FAIL for l in bridge):
-                code = 1
+                raise RuntimeError("; ".join(l["detail"] for l in bridge
+                                             if l["status"] == doctor_mod.FAIL))
+            lines += setup_mod.codemap_step(url, project, repo, install)
+            done.append(step)
+            step = "rules import"
+            run = client.call("POST", f"/api/projects/{project}/rules/import-runs/scan",
+                              rules_mod.import_body(repo))
+            lines.append(doctor_mod._line(
+                "ledger", doctor_mod.UNKNOWN if rules_mod.failed(run) else doctor_mod.PASS,
+                "rules import", f"run {run.get('id')} at {str(run.get('commit'))[:12]}: "
+                f"{len(run.get('findings') or [])} findings"
+                + (" (not clean: a source went unread or a finding was refused)"
+                   if rules_mod.failed(run) else "")))
+            done.append(step)
+            step = "level"
+            trial = client.call("POST", f"/api/projects/{project}/rules/adopt-trial",
+                                {"run_id": run.get("id")})
+            lines.append(doctor_mod._line(
+                "ledger", doctor_mod.PASS, "rules",
+                (f"level {trial['level']} applied, " if trial.get("level") else
+                 f"no level ({trial.get('reason') or 'none recommended'}), ")
+                + f"{len(trial.get('observing') or [])} rules observing"
+                + (f", {len(trial.get('custom_rules') or [])} custom rules observing"
+                   if trial.get("custom_rules") else "")
+                + " — nothing the adopt applied blocks a claim, a review or a merge"))
+            done.append(step)
         except Exception as exc:
             # Stop here, and record what was written so far: `--undo` reverses a partial
             # apply the same way as a complete one.
             manifest.settle("stopped", step=step, why=f"{type(exc).__name__}: {exc}")
             print(f"{PROG}: adopt stopped at step `{step}`: {exc}. What it changed so far is "
-                  f"in {manifest.path}; `{PROG} adopt --undo` puts it back", file=sys.stderr)
+                  f"in {manifest.path}; run `{PROG} adopt --undo` to put it back",
+                  file=sys.stderr)
+            if args.as_json:
+                print(json.dumps({"ok": False, "applied": False, "project": project,
+                                  "stopped_at": step, "done": done,
+                                  "manifest": str(manifest.path),
+                                  "undo": f"{PROG} adopt --undo"}, indent=2, sort_keys=True))
             return 1
-        try:
-            polled = playbooks.poll(url, repo, force=True, project=project)
-        except Exception as exc:  # the pack is a refresh, not the adopt
-            polled = {"failed": True, "note": f"poll skipped: {exc}"}
-        if polled.get("note"):
-            lines.append(doctor_mod._line(
-                "local", doctor_mod.UNKNOWN if polled.get("failed") else doctor_mod.PASS,
-                "agent files", polled["note"]))
         manifest.finish()
     lines.append(doctor_mod._line("config", doctor_mod.PASS, "manifest", str(manifest.path)))
     if not args.no_report:
@@ -741,10 +773,53 @@ def cmd_adopt(args) -> int:
     if how != "named":
         human.insert(0, f"{PROG}: {project} — {how}")
     human.append(f"\n     adopted {repo} onto {project}. Everything changed is in "
-                 f"{manifest.path}")
-    _out({"lines": lines, "ok": code == 0, "project": project, "manifest": str(manifest.path),
-          **made}, "\n".join(human), args.as_json)
+                 f"{manifest.path}; `{PROG} adopt --undo` puts it back")
+    _out({"lines": lines, "ok": code == 0, "applied": True, "project": project,
+          "manifest": str(manifest.path), "done": done,
+          "import_run": (run or {}).get("id"), "rules": trial, **made},
+         "\n".join(human), args.as_json)
     return code
+
+
+def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict) -> list[str]:
+    """`gban adopt` without --apply: every item --apply would touch, and what stays outside."""
+    human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
+             "     repo files (snapshotted in the manifest before any change):"]
+    human += [f"       {f['path']}  ({f['state']})" for f in planned["repo_files"]]
+    human += [f"       .gitignore + {line}" for line in planned["gitignore_lines"]]
+    human.append("     home-config entries added or replaced:")
+    human += [f"       {e['config']}: {'.'.join(e['key'])} ({e['action']})"
+              for e in planned["home_entries"]] or ["       none"]
+    human.append("     services:")
+    human += [f"       {s['name']}: {s['action']} — {s['detail']}" for s in planned["services"]]
+    human.append("     the repo's own agent and quality config (the rules import reads it):")
+    human += [f"       {d['path']}" + ("" if d["head"] else "  (working tree only: "
+                                                              "commit it to be cited)")
+              for d in planned["detected"]] or ["       none found"]
+    human.append("     pack paths left as they are:")
+    human += [f"       {k['path']}  kept: yours — leaves off {k['leaves_off']}"
+              for k in planned["kept"]] or (
+        ["       none"] if planned["pack_read"] else
+        ["       unknown: the server's pack could not be read"])
+    rec = planned.get("recommendation") or {}
+    level = rec.get("level")
+    run = (f"from import run {rec['run_id']} at {str(rec.get('commit'))[:12]}"
+           if rec.get("run_id") else "")
+    human.append("     rules, all applied observing — nothing blocks a claim, a review or a "
+                 "merge (--apply runs a fresh import at HEAD first, and applies what it names):")
+    if level:
+        human.append(f"       level: {level.get('title') or level['profile']} {run}".rstrip())
+        human += [f"         {h['rule_id']} (the repo holds it)" for h in level.get("held") or []]
+        human += [f"         {m['rule_id']} (new to the repo)" for m in level.get("missing") or []]
+    else:
+        human.append(f"       level: none yet — {rec.get('reason') or 'no recommendation'}")
+    human += [f"       tightening: {t['rule_id']} {t.get('params') or ''}".rstrip()
+              for t in rec.get("tightenings") or []]
+    human.append("     stays outside Graphban:")
+    human += [f"       {o}" for o in planned["outside"]]
+    human.append(f"     `{PROG} adopt --apply` does it, in this order: "
+                 + ", ".join(planned["steps"]))
+    return human
 
 
 def _confirm_project_delete(args, project: str, url: str) -> bool:

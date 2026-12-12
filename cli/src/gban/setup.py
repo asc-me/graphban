@@ -794,8 +794,12 @@ def effective_lines(url: str, project: str, repo: Path, home: Path | None = None
 
 def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "user",
         install: bool = True, home: Path | None = None,
-        grok: Path | None = None, permissions: bool = True) -> tuple[list[dict], int, dict]:
-    """Enable delegation, and report what is now true rather than what was attempted."""
+        grok: Path | None = None, permissions: bool = True,
+        supervise: bool = True) -> tuple[list[dict], int, dict]:
+    """Enable delegation, and report what is now true rather than what was attempted.
+
+    `supervise=False` leaves the supervisor to the caller: `gban adopt --apply` installs it in
+    its own services step, after the skills and the playbook pack (GRPH-2416)."""
     lines: list[dict] = []
     if not is_repo(repo):
         # UNKNOWN rather than a refusal, because only HALF of this needs a repository. The
@@ -941,7 +945,8 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
     lines += verify(url, key, project)
     lines += effective_lines(url, project, repo, home or claude_home())
     lines += skill(repo)
-    lines += supervisor(install)
+    if supervise:
+        lines += supervisor(install)
     lines += env_key_lines(key)
     lines += stale_drain_lines(key, project)
     if permissions:
@@ -1333,6 +1338,85 @@ def harness_step(url: str, install: bool = True, *, local: bool | None = None,
             lines.append(_line("local", UNKNOWN, f"harness {name}",
                                f"the bridge could not ask it: {got.get('detail') or got['state']}"))
     return lines
+
+
+# ---- the code map service, and what adopt will install (GRPH-2416) ------------------------------
+
+CODEMAP_SERVICE = "code map service"
+
+
+def codemap_step(url: str, project: str, repo: Path, install: bool = True, *,
+                 kind: str | None = None, installer=None, present=None) -> list[dict]:
+    """Install the code map service for this repo, as `gban code map service install` does.
+
+    Like the supervisor and the bridge, a box that cannot take it (no launchd or systemd, no
+    key) is UNKNOWN with the reason, never a failed adopt. The unit is recorded in the adopt's
+    manifest BEFORE it is written, so a crash mid-install is still undone; one that was here
+    before the adopt is not recorded, and so not the adopt's to remove."""
+    from gban import codemap_service as svc
+    if not install:
+        return [_line("local", UNKNOWN, CODEMAP_SERVICE,
+                      "not installed, and --no-install was given — "
+                      "`gban code map service install` when you want one")]
+    try:
+        kind = kind or svc.host_kind()
+        top = svc.repo_toplevel(repo)
+        sid = svc.service_id(top)
+        if (present or svc.installed)(sid, kind):
+            return [_line("local", PASS, CODEMAP_SERVICE, "already installed for this repo")]
+        plan = svc.make_plan(repo, url=url, project=project, kind=kind)
+        key = doctor_mod.resolve_supervisor_key(project, repo)
+        adopt.note_service(CODEMAP_SERVICE, plan.units[0])
+        warnings = (installer or svc.install)(plan, key)
+    except svc.Refused as exc:
+        return [_line("local", UNKNOWN, CODEMAP_SERVICE,
+                      f"not installed: {exc} — `gban code map service install` when it can be")]
+    lines = [_line("local", UNKNOWN, CODEMAP_SERVICE, w) for w in warnings]
+    lines.append(_line("local", PASS, CODEMAP_SERVICE,
+                       f"installed {plan.units[0]} (hourly at :{plan.hourly:02d}, nightly at "
+                       f"{plan.nightly[0]:02d}:{plan.nightly[1]:02d})"))
+    return lines
+
+
+def services_plan(url: str, repo: Path, install: bool = True, *, local: bool | None = None,
+                  which=None, kind: str | None = None) -> list[dict]:
+    """What `gban adopt --apply` would do to each service, read without changing anything:
+    `[{name, action, detail}]`, `action` one of install | present | skipped | not here |
+    cannot. `present` is left by an undo, as is the supervisor tool once installed."""
+    from gban import codemap_service as svc
+    out = []
+    found = doctor_mod.find_supervisor()
+    out.append({"name": "supervisor", "action": "present" if found else
+                ("install" if install else "skipped"),
+                "detail": found or (f"`{doctor_mod.INSTALL_SUPERVISOR}`; an undo leaves the "
+                                    "tool (`uv tool uninstall graphban-fleet` removes it)")})
+    if not (server_is_local(url) if local is None else local):
+        out.append({"name": "harness bridge", "action": "not here",
+                    "detail": "the server is not on this computer"})
+    else:
+        harnesses = [n for n, binary, offered in machine_mod.HARNESSES
+                     if offered and (which or shutil.which)(binary)]
+        if not harnesses:
+            out.append({"name": "harness bridge", "action": "not here",
+                        "detail": harness_mod.NO_HARNESS})
+        else:
+            out.append({"name": "harness bridge",
+                        "action": "skipped" if not install else
+                        ("present" if _bridge_installed() else "install"),
+                        "detail": f"for {', '.join(harnesses)}"})
+    if not install:
+        out.append({"name": CODEMAP_SERVICE, "action": "skipped", "detail": "--no-install"})
+    else:
+        try:
+            k = kind or svc.host_kind()
+            sid = svc.service_id(svc.repo_toplevel(repo))
+            unit = svc.unit_paths(sid, k)[0]
+            out.append({"name": CODEMAP_SERVICE,
+                        "action": "present" if svc.installed(sid, k) else "install",
+                        "detail": str(unit)})
+        except svc.Refused as exc:
+            out.append({"name": CODEMAP_SERVICE, "action": "cannot", "detail": str(exc)})
+    return out
 
 
 # ---- the skills -------------------------------------------------------------------------------

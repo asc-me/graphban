@@ -438,6 +438,22 @@ def import_recommendation(project_id: str, run_id: int | None = None,
     return _adoption(rules_recommend.recommend_level, db, project_id, run_id)
 
 
+class AdoptTrial(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    #: The import run the level is read from; the latest when omitted.
+    run_id: int | None = None
+    reason: str = ""
+
+
+@router.post("/projects/{project_id}/rules/adopt-trial")
+def adopt_trial(project_id: str, body: AdoptTrial, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user)):
+    """`gban adopt --apply`'s last step (GRPH-2416): the recommended level and tightenings,
+    every rule observing — nothing the adopt applies blocks a claim, a review or a merge."""
+    return _adoption(rules_org.adopt_trial, db, user, project_id, run_id=body.run_id,
+                     reason=body.reason or None)
+
+
 @router.post("/projects/{project_id}/rules/import-runs/{run_id}/adopt")
 def adopt_import_run(project_id: str, run_id: int, body: ImportAdopt,
                      db: Session = Depends(get_db), principal=Depends(get_user_or_agent_key)):
