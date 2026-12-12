@@ -166,3 +166,171 @@ def test_dismiss_then_restore(client, auth, db):
     assert sid in _ids(_rec(client, auth))
     assert client.get(f"/api/rules/recommended/dismissed?project_id={PID}", headers=auth).json() == []
     assert client.delete(base, headers=auth).status_code == 404
+
+
+# ---- a level from the repo's own config (GRPH-2415) -------------------------------------------
+from app.services import rule_pack as P  # noqa: E402
+from app.services import rule_toggles as T  # noqa: E402
+from app.services import rules as R  # noqa: E402
+
+EFFORT = "review.sabotage_required"
+BROKEN = "review.tests_broken"
+DONE = T.DONE_PREDICATES_RULE
+CLAUDE = ".claude/settings.json"
+CURSOR = ".cursor/rules/review.mdc"
+
+
+@pytest.fixture()
+def pack(client, monkeypatch):
+    """Three library rules and the pack's three levels, loosest first."""
+    from app.services import rule_proposals as RP
+    monkeypatch.setattr(RP, "FILE_READER", lambda repo, path, commit: True)
+    monkeypatch.setattr(T, "LIBRARY", {})
+    for rid, params in ((EFFORT, {"min_effort": 0}), (BROKEN, {"min_tests_failed": 0}),
+                        (DONE, {"predicates": []})):
+        T.register(T.LibraryRule(id=rid, stage="review", title=rid, summary="s",
+                                 enforcement="enforced", enforcer=R.Enforcer("doc", "x"),
+                                 default_on=False, default_params=params))
+    monkeypatch.setattr(P, "CURRENT", P.Pack(
+        "t", "1.0.0", "1.0.0", "0.0.0",
+        {EFFORT: {"primitive": "sabotage_receipt"}, BROKEN: {"primitive": "sabotage_receipt"}},
+        {},
+        {"exploratory": {"id": "exploratory", "title": "Exploratory", "version": "1",
+                         "rules": {EFFORT: {"state": "on", "params": {"min_effort": 1}}}},
+         "standard": {"id": "standard", "title": "Standard", "version": "1",
+                      "rules": {EFFORT: {"state": "on", "params": {"min_effort": 3}},
+                                DONE: {"state": "on", "params": {"predicates": ["suite_green"]}}}},
+         "regulated": {"id": "regulated", "title": "Regulated", "version": "1",
+                       "rules": {EFFORT: {"state": "on", "params": {"min_effort": 5}},
+                                 DONE: {"state": "on", "params": {
+                                     "predicates": ["suite_green", "review_signed"]}},
+                                 BROKEN: {"state": "on", "params": {"min_tests_failed": 1}}}}},
+        []))
+
+
+def _finding(rule_id, params, path=CLAUDE, lines="3-4"):
+    return {"bucket": "proposed", "stage": "Review", "quote": f"{rule_id} {params}",
+            "source": {"path": path, "lines": lines},
+            "proposal": {"kind": "tighten", "rule_id": rule_id, "params": params,
+                         "citations": [{"kind": "file", "ref": {"path": path, "commit": "abc123",
+                                                                 "lines": lines}}]}}
+
+
+def _run(client, auth, findings, name="Repo"):
+    pid = client.post("/api/projects", json={"name": name}, headers=auth).json()["id"]
+    r = client.post(f"/api/projects/{pid}/rules/import-runs",
+                    json={"commit": "abc123", "findings": findings}, headers=auth)
+    assert r.status_code == 201, r.text
+    assert not any(f["refused"] for f in r.json()["findings"]), r.json()["findings"]
+    rec = client.get(f"/api/projects/{pid}/rules/recommendation", headers=auth)
+    assert rec.status_code == 200, rec.text
+    return pid, rec.json()
+
+
+@pytest.mark.parametrize("findings,level", [
+    ([_finding(EFFORT, {"min_effort": 1})], "exploratory"),
+    ([_finding(EFFORT, {"min_effort": 3}), _finding(DONE, {"predicates": ["suite_green"]})],
+     "standard"),
+    ([_finding(EFFORT, {"min_effort": 5}),
+      _finding(DONE, {"predicates": ["suite_green", "review_signed"]}),
+      _finding(BROKEN, {"min_tests_failed": 1})], "regulated"),
+])
+def test_a_repo_matching_a_profile_is_recommended_that_profile(client, auth, pack, findings, level):
+    _, rec = _run(client, auth, findings)
+    assert rec["level"]["profile"] == level
+    assert rec["level"]["profile"] in P.CURRENT.profiles
+    held = {h["rule_id"] for h in rec["level"]["held"]}
+    pins = {rid for rid, p in P.CURRENT.profiles[level]["rules"].items()}
+    assert held == pins and rec["level"]["missing"] == []
+    assert rec["tightenings"] == []
+
+
+def test_a_tie_goes_to_the_looser_profile_and_names_what_it_lacks(client, auth, pack):
+    # min_effort 3 holds exploratory's one pin and one of standard's two: 1 against 1.
+    _, rec = _run(client, auth, [_finding(EFFORT, {"min_effort": 3})])
+    scores = {s["profile"]: s["score"] for s in rec["scores"]}
+    assert scores == {"exploratory": 1, "standard": 1, "regulated": 0}
+    assert rec["level"]["profile"] == "exploratory"
+    std = next(s for s in rec["scores"] if s["profile"] == "standard")
+    assert [m["rule_id"] for m in std["missing"]] == [DONE]
+
+
+def test_a_value_tighter_than_the_level_is_a_tightening_with_its_file(client, auth, pack):
+    _, rec = _run(client, auth, [
+        _finding(EFFORT, {"min_effort": 3}), _finding(DONE, {"predicates": ["suite_green"]}),
+        _finding(BROKEN, {"min_tests_failed": 2}, path="lefthook.yml", lines="7-7")])
+    assert rec["level"]["profile"] == "standard"
+    [t] = rec["tightenings"]
+    assert (t["rule_id"], t["params"]["min_tests_failed"]) == (BROKEN, 2)
+    assert t["level_value"] is None  # the level leaves it off; turning it on tightens
+    assert [(c["path"], c["lines"]) for c in t["citations"]] == [("lefthook.yml", "7-7")]
+
+
+def test_a_recommendation_never_loosens_a_rule(client, auth, pack, db):
+    pid = client.post("/api/projects", json={"name": "Tight"}, headers=auth).json()["id"]
+    from tests.test_rule_toggles import _owner
+    T.set_project_toggles(db, pid, [{"rule_id": BROKEN, "on": True,
+                                     "params": {"min_tests_failed": 9}}],
+                          actor=_owner(db), reason="already strict")
+    r = client.post(f"/api/projects/{pid}/rules/import-runs", headers=auth, json={
+        "commit": "abc123", "findings": [_finding(BROKEN, {"min_tests_failed": 2})]})
+    assert r.status_code == 201, r.text
+    rec = client.get(f"/api/projects/{pid}/rules/recommendation", headers=auth).json()
+    assert rec["tightenings"] == []
+    # The repo's 2 holds regulated's pin of 1, but the project already holds 9: the level is
+    # named with that rule kept at its current value, never recommended down to 1.
+    assert rec["level"]["profile"] == "regulated"
+    assert rec["level"]["keep_current"] == [
+        {"rule_id": BROKEN, "pin": {"min_tests_failed": 1}, "current": {"min_tests_failed": 9}}]
+
+
+def test_sources_that_disagree_take_the_stricter_value_and_list_both_files(client, auth, pack):
+    _, rec = _run(client, auth, [
+        _finding(EFFORT, {"min_effort": 3}, path=CLAUDE, lines="5-6"),
+        _finding(EFFORT, {"min_effort": 5}, path=CURSOR, lines="2-3")])
+    [c] = rec["conflicts"]
+    assert c["rule_id"] == EFFORT and c["chosen"]["min_effort"] == 5
+    assert {(f["path"], f["lines"], f["params"]["min_effort"]) for f in c["findings"]} == {
+        (CLAUDE, "5-6", 3), (CURSOR, "2-3", 5)}
+    # The stricter value is what is scored: 5 holds every level's min_effort pin.
+    assert all(any(h["rule_id"] == EFFORT for h in s["held"]) for s in rec["scores"])
+    # Same order the other way round: the stricter wins whichever source came first.
+    _, rec = _run(client, auth, [_finding(EFFORT, {"min_effort": 5}, path=CURSOR),
+                                 _finding(EFFORT, {"min_effort": 3}, path=CLAUDE)], name="B")
+    assert rec["conflicts"][0]["chosen"]["min_effort"] == 5
+
+
+def test_external_and_guidance_findings_are_kept_outside_and_named(client, auth, pack):
+    _, rec = _run(client, auth, [
+        {"bucket": "external", "stage": "Merge", "quote": "main requires checks: ci",
+         "source": {"path": ".github/branch-protection", "lines": "1-1"},
+         "label": "required checks", "text": "GitHub blocks merge"},
+        {"bucket": "gap", "stage": "Review", "quote": "3 CODEOWNERS entries",
+         "source": {"path": "CODEOWNERS", "lines": "1-3"}, "label": "review ownership",
+         "text": "no primitive binds a reviewer to a path",
+         "citations": [{"kind": "file", "ref": {"path": "CODEOWNERS", "commit": "abc123",
+                                                 "lines": "1-3"}}]}])
+    assert {(k["bucket"], k["path"]) for k in rec["kept_outside"]} == {
+        ("external", ".github/branch-protection"), ("guidance", "CODEOWNERS")}
+    assert {d["bucket"] for d in rec["detected"]} == {"external", "guidance"}
+    # Nothing held: every level ties at 0 and the loosest is named.
+    assert rec["level"]["profile"] == "exploratory"
+
+
+def test_no_run_and_no_pack_name_no_level(client, auth, pack, monkeypatch):
+    pid = client.post("/api/projects", json={"name": "Empty"}, headers=auth).json()["id"]
+    rec = client.get(f"/api/projects/{pid}/rules/recommendation", headers=auth).json()
+    assert rec["level"] is None and rec["detected"] == [] and "no import run" in rec["reason"]
+    _, rec = _run(client, auth, [_finding(EFFORT, {"min_effort": 3})], name="NoPack")
+    monkeypatch.setattr(P, "CURRENT", None)
+    rec = client.get(f"/api/projects/{_}/rules/recommendation", headers=auth).json()
+    assert rec["level"] is None and rec["scores"] == [] and rec["pack_loaded"] is False
+
+
+def test_a_run_of_another_project_is_not_found(client, auth, pack):
+    pid, _rec = _run(client, auth, [_finding(EFFORT, {"min_effort": 1})])
+    other = client.post("/api/projects", json={"name": "Other"}, headers=auth).json()["id"]
+    run_id = _rec["run_id"]
+    r = client.get(f"/api/projects/{other}/rules/recommendation",
+                   params={"run_id": run_id}, headers=auth)
+    assert r.status_code == 404

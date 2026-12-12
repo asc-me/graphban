@@ -6,12 +6,15 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api } from "@/lib/api";
-import type { RuleFlowRule, RulesFlow } from "@/lib/types";
+import type { ImportRecommendation, RuleFlowRule, RulesFlow } from "@/lib/types";
 
 import { SetupWizard } from "./SetupWizard";
 
 vi.mock("@/lib/api", () => ({
-  api: { setRuleToggles: vi.fn(), ruleToggles: vi.fn(), me: vi.fn(), members: vi.fn(), pathCounts: vi.fn(), exclusiveAreasPreview: vi.fn() },
+  api: {
+    setRuleToggles: vi.fn(), ruleToggles: vi.fn(), me: vi.fn(), members: vi.fn(), pathCounts: vi.fn(), exclusiveAreasPreview: vi.fn(),
+    importRecommendation: vi.fn(),
+  },
 }));
 vi.mock("@/features/ProjectContext", () => ({
   useProjectCtx: () => ({ activeId: "core", active: { id: "core" }, projects: [], setActiveId: () => {} }),
@@ -51,7 +54,21 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(api.me).mockResolvedValue({ id: "u1" } as never);
   vi.mocked(api.members).mockResolvedValue([{ user: { id: "u1" }, role: "owner" }] as never);
+  vi.mocked(api.importRecommendation).mockResolvedValue(recommendation() as never);
 });
+
+/** An import run's recommendation; by default the run found nothing. */
+function recommendation(over: Partial<ImportRecommendation> = {}): ImportRecommendation {
+  return {
+    project_id: "core", run_id: 7, commit: "abc123", pack_loaded: true, pack_version: "1.0.0",
+    trial: "adopted rules start observing: a trial records, it never blocks",
+    level: null, reason: null, scores: [], tightenings: [], kept_outside: [], conflicts: [], detected: [],
+    ...over,
+  };
+}
+
+const CLAUDE = { finding_id: 1, path: ".claude/settings.json", lines: "5-6", url: null };
+const CURSOR = { finding_id: 2, path: ".cursor/rules/review.mdc", lines: "2-3", url: null };
 
 describe("SetupWizard", () => {
   it("Set my own on done predicates shows the deployment floor and saves it with an addition", async () => {
@@ -95,7 +112,51 @@ describe("SetupWizard", () => {
     expect(screen.getByTestId("rules-wizard-skipped")).toHaveTextContent(/Release: Skipped/);
     await userEvent.setup().click(screen.getByRole("button", { name: "2. Build" }));
     expect(screen.getByRole("button", { name: "Keep the default" })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByTestId("rules-wizard-detected")).toHaveTextContent("Nothing detected");
+    expect(await screen.findByText("Nothing detected")).toBeInTheDocument();
+  });
+
+  it("shows each detected finding on its rule with the file it cites, and the stricter of two sources", async () => {
+    vi.mocked(api.importRecommendation).mockResolvedValue(recommendation({
+      detected: [
+        { ...CLAUDE, bucket: "proposed", stage: "Merge", rule_id: "merge.gate", quote: "min_effort 3", label: null, refused: null },
+        { ...CURSOR, bucket: "proposed", stage: "Merge", rule_id: "merge.gate", quote: "min_effort 5", label: null, refused: null },
+        { finding_id: 3, path: "CODEOWNERS", lines: "1-3", bucket: "guidance", stage: "Review", rule_id: null, quote: "3 owners", label: "review ownership", refused: null },
+      ],
+      conflicts: [{
+        rule_id: "merge.gate", chosen: { min_effort: 5 }, note: "",
+        findings: [{ ...CLAUDE, params: { min_effort: 3 } }, { ...CURSOR, params: { min_effort: 5 } }],
+      }],
+      level: { profile: "standard", title: "Standard", score: 1, held: [{ rule_id: "merge.gate", pin: {}, value: {}, finding_ids: [1, 2] }], missing: [] },
+      kept_outside: [{ finding_id: 3, path: "CODEOWNERS", lines: "1-3", bucket: "guidance", stage: "Review", label: "review ownership", text: "" }],
+    }) as never);
+    const user = userEvent.setup();
+    view();
+    expect(await screen.findByTestId("rules-wizard-level")).toHaveTextContent("Closest level: Standard");
+    expect(screen.getByTestId("rules-wizard-kept-outside")).toHaveTextContent(/Guidance \(no primitive can express it\): review ownership\s*CODEOWNERS:1-3/);
+    await user.click(screen.getByRole("button", { name: "4. Merge" }));
+    const found = screen.getAllByTestId("rules-wizard-detected-finding").map((e) => e.textContent);
+    expect(found).toEqual(["min_effort 3.claude/settings.json:5-6", "min_effort 5.cursor/rules/review.mdc:2-3"]);
+    expect(screen.getByTestId("rules-wizard-detected-conflict")).toHaveTextContent(
+      "the stricter value (min_effort=5) is recommended: .claude/settings.json:5-6 says min_effort=3; .cursor/rules/review.mdc:2-3 says min_effort=5",
+    );
+    expect(screen.queryByText("Nothing detected")).not.toBeInTheDocument();
+    // A rule no finding names does not claim the run found nothing.
+    await user.click(screen.getByRole("button", { name: "2. Build" }));
+    expect(screen.getByTestId("rules-wizard-detected")).toHaveTextContent("No finding names this rule (3 found elsewhere in the run).");
+  });
+
+  it("does not say Nothing detected when there is no run or the read failed", async () => {
+    vi.mocked(api.importRecommendation).mockResolvedValue(recommendation({ run_id: null, commit: null }) as never);
+    const user = userEvent.setup();
+    const { unmount } = view();
+    await user.click(screen.getByRole("button", { name: "2. Build" }));
+    expect(await screen.findByText(/No import run yet/)).toBeInTheDocument();
+    expect(screen.queryByText("Nothing detected")).not.toBeInTheDocument();
+    unmount();
+    vi.mocked(api.importRecommendation).mockRejectedValue(new Error("boom"));
+    view();
+    await user.click(screen.getByRole("button", { name: "2. Build" }));
+    expect(await screen.findByText(/Detections could not be read/)).toBeInTheDocument();
   });
 
   it("keeps an answer across Back and Next", async () => {
