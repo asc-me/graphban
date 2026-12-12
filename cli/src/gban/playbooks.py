@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from gban import config
+from gban import adopt, config
 from gban.client import Client, NoSession, Refused, Unreachable, authenticated
 
 RECEIPT = Path(".graphban") / "playbooks.json"
@@ -63,6 +63,7 @@ def targets(entry: dict) -> list[str]:
 
 def _write(dest: Path, data: bytes) -> None:
     """Whole file or nothing: a `gbagent` child spawned mid-apply never reads half a body."""
+    adopt.touch(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".gban-tmp")
     tmp.write_bytes(data)
@@ -79,6 +80,7 @@ def _read(repo: Path) -> dict:
 
 def _save(repo: Path, receipt: dict) -> None:
     path = repo / RECEIPT
+    adopt.touch(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 

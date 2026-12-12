@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from gban import clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, harness as harness_mod, machine as machine_mod, playbooks, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
+from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, playbooks, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
 from gban.client import (EXIT_NO_SESSION, EXIT_NO_SUPERVISOR, EXIT_REFUSED, EXIT_UNREACHABLE,
                        Client, NoSession,
                        Refused, Unreachable, authenticated, login, pair_poll,
@@ -88,6 +88,28 @@ def _parser() -> argparse.ArgumentParser:
                            help="do not grant Claude Code `gban fleet` in "
                                 ".claude/settings.local.json")
     setup_cmd.add_argument("--no-report", action="store_true",
+                           help="do not send the result to the server (Settings → Machines)")
+
+    adopt_cmd = sub.add_parser(
+        "adopt", help="move this repo onto Graphban, with a manifest of everything it changes",
+        description=("Writes one manifest first — .graphban/adopt/<UTC time>/manifest.json, "
+                     "gitignored — snapshotting every repo file it will write (path, sha256, "
+                     "a copy of the bytes), every ~/.claude.json, ~/.grok/config.toml and "
+                     "~/.codex/config.toml entry it adds or replaces (with the old value), every "
+                     ".gitignore line, every service it installs and the credential it mints. "
+                     "Then runs `gban setup` inside it. A manifest that cannot be written stops "
+                     "the adopt before any change. Without --apply it only prints what it "
+                     "would touch."))
+    adopt_cmd.add_argument("--apply", action="store_true",
+                           help="make the changes; without it nothing is written")
+    adopt_cmd.add_argument("--scope", choices=["user", "project"], default="user",
+                           help="as `gban setup --scope`")
+    adopt_cmd.add_argument("--no-install", action="store_true",
+                           help="do not install the supervisor or the harness bridge")
+    adopt_cmd.add_argument("--no-permissions", action="store_true",
+                           help="do not grant Claude Code `gban fleet` in "
+                                ".claude/settings.local.json")
+    adopt_cmd.add_argument("--no-report", action="store_true",
                            help="do not send the result to the server (Settings → Machines)")
 
     swamp_cmd = sub.add_parser(
@@ -608,6 +630,76 @@ def _setup_auto(args, url: str, client) -> int:
              "`delegate`/`spawn` — so it reads the new config."]
     _out({"lines": lines, "ok": worst == 0, "projects": done}, "\n".join(human), args.as_json)
     return worst
+
+
+def cmd_adopt(args) -> int:
+    """`gban setup` inside one manifest written before anything changes (GRPH-P123)."""
+    url = _server(args)
+    repo = playbooks.checkout(Path.cwd())
+    if repo is None:
+        print(f"{PROG}: not inside a git checkout; adopt moves a repository", file=sys.stderr)
+        return EXIT_REFUSED
+    found = adopt_mod.current(repo)
+    if found is not None:
+        print(f"{PROG}: {repo} is already adopted; its manifest is {found}. "
+              f"Run `{PROG} adopt --undo` first", file=sys.stderr)
+        return EXIT_REFUSED
+    client = authenticated(url, act="adopt")
+    asked = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
+    try:
+        project, how = setup_mod.resolve_project(
+            client, repo, asked, config.settings().get("project", ""))
+    except setup_mod.Unresolved as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    planned = adopt_mod.plan(repo, args.scope)
+    if not args.apply:
+        human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
+                 "     repo files snapshotted before any change:"]
+        human += [f"       {f}" for f in planned["files"]]
+        human.append("     home-config entries added or replaced:")
+        human += [f"       {e['config']}: {'.'.join(e['key'])} ({e['action']})"
+                  for e in planned["home_entries"]]
+        human.append(f"     `{PROG} adopt --apply` makes the changes")
+        _out({"ok": True, "applied": False, "project": project, "plan": planned},
+             "\n".join(human), args.as_json)
+        return 0
+    try:
+        manifest = adopt_mod.begin(repo, url, project, planned)
+    except adopt_mod.Refused as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    with adopt_mod.activate(manifest):
+        # The manifest folder is gitignored first, before a key or a copy of one can be added.
+        lines = gitignore_mod.ensure(repo)
+        got, code, made = setup_mod.run(client, url, project, repo, scope=args.scope,
+                                        install=not args.no_install,
+                                        permissions=not args.no_permissions)
+        lines += got
+        bridge = setup_mod.harness_step(url, install=not args.no_install)
+        lines += bridge
+        if any(l["status"] == doctor_mod.FAIL for l in bridge):
+            code = 1
+        try:
+            polled = playbooks.poll(url, repo, force=True, project=project)
+        except Exception as exc:  # the pack is a refresh, not the adopt
+            polled = {"failed": True, "note": f"poll skipped: {exc}"}
+        if polled.get("note"):
+            lines.append(doctor_mod._line(
+                "local", doctor_mod.UNKNOWN if polled.get("failed") else doctor_mod.PASS,
+                "agent files", polled["note"]))
+        manifest.finish()
+    lines.append(doctor_mod._line("config", doctor_mod.PASS, "manifest", str(manifest.path)))
+    if not args.no_report:
+        lines += machine_mod.send(url, project, lines)
+    human = [doctor_mod.render(lines)]
+    if how != "named":
+        human.insert(0, f"{PROG}: {project} — {how}")
+    human.append(f"\n     adopted {repo} onto {project}. Everything changed is in "
+                 f"{manifest.path}")
+    _out({"lines": lines, "ok": code == 0, "project": project, "manifest": str(manifest.path),
+          **made}, "\n".join(human), args.as_json)
+    return code
 
 
 def cmd_swamp(args) -> int:
@@ -1275,13 +1367,17 @@ def cmd_update(args) -> int:
 
 
 COMMANDS = {"update": cmd_update, "login": cmd_login, "logout": cmd_logout, "whoami": cmd_whoami,
-            "doctor": cmd_doctor, "setup": cmd_setup, "fleet": cmd_fleet, "seats": cmd_seats,
+            "doctor": cmd_doctor, "setup": cmd_setup, "adopt": cmd_adopt, "fleet": cmd_fleet, "seats": cmd_seats,
             "agents": cmd_agents, "keys": cmd_keys, "swamp": cmd_swamp, "stack": cmd_stack, "code": cmd_code, "scan": cmd_scan,
             "clean": cmd_clean, "rules": cmd_rules, "harness": cmd_harness, "server": cmd_server}
 
 
 def _poll(args) -> None:
     """The hourly poll every command rides. Never fails the command itself."""
+    if args.command == "adopt":
+        # Adopt polls inside its manifest, after the snapshot; a poll here would write pack
+        # files before anything recorded them.
+        return
     if args.command in ("logout", "harness", "server"):
         # `harness serve` runs under a service: it must not rewrite agent files on a start.
         return

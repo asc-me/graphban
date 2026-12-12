@@ -1943,6 +1943,38 @@ def test_user_scope_rewriting_the_same_target_makes_no_backup(
     assert not [l for l in lines if l["name"] == "replaced"]
 
 
+def test_inside_an_adopt_setup_makes_no_bak_and_records_the_replaced_entry(
+        tmp_path, wired, no_grok_config):
+    """GRPH-2413: run inside `gban adopt`, setup writes into the adopt's manifest instead of
+    leaving `.bak-<stamp>` copies, and the replaced entry's old value is in that manifest."""
+    from gban import adopt
+
+    main, repo, home = tmp_path / "main", tmp_path / "other", tmp_path / ".claude.json"
+    main.mkdir()
+    _git_init(repo)
+    (repo / ".claude").mkdir()
+    (repo / setup_mod.SETTINGS_REL).write_text('{"permissions": {"allow": []}}\n')
+    _grok_pointing_at(no_grok_config, str(main), "agentledger")
+    manifest = adopt.begin(repo, URL, "core", adopt.plan(repo, "user", home, no_grok_config))
+
+    with adopt.activate(manifest):
+        lines, code, _ = _run(Server(), repo, home, scope="user", wired=wired)
+    manifest.finish()
+
+    assert code == 0, lines
+    assert not list(no_grok_config.parent.glob("config.toml.bak-*"))
+    assert not list(repo.rglob("*.bak-*")), "a .bak copy was left in the repo"
+    m = json.loads(manifest.path.read_text())
+    [old] = [e for e in m["home_entries"]
+             if e["config"] == str(no_grok_config) and e["key"] == ["mcp_servers", "gbfleet"]]
+    assert old["action"] == "replace" and str(main) in old["old"]["args"]
+    assert m["credential"] == {"id": "key_1", "reused": False}
+    settings = {f["path"]: f for f in m["files"]}[setup_mod.SETTINGS_REL]
+    assert settings["existed"] and settings["sha256_before"] != settings["sha256_after"]
+    [named] = [l for l in lines if l["name"] == "replaced"]
+    assert str(manifest.path) in named["detail"]
+
+
 def test_user_scope_backs_up_a_claude_entry_for_another_project(tmp_path, wired):
     """Claude's user file keys entries by repository, so the replacement it can make is the
     PROJECT this repository's supervisor points at."""

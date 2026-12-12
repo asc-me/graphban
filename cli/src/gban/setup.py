@@ -47,7 +47,7 @@ import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
-from gban import config, doctor as doctor_mod, gitignore, harness as harness_mod, machine as machine_mod
+from gban import adopt, config, doctor as doctor_mod, gitignore, harness as harness_mod, machine as machine_mod
 from gban.client import Client, Refused, Unreachable
 from gban.doctor import FAIL, PASS, UNKNOWN, _line
 
@@ -460,8 +460,42 @@ def existing_target(dest: Dest, repo: Path) -> tuple[str, str] | None:
     return _fleet_target(servers.get(FLEET_SERVER))
 
 
+def entry_value(dest: Dest, repo: Path, name: str) -> tuple[list[str], object, bool]:
+    """`(key, value, existed)` for one server entry in a harness file, read without writing.
+
+    `key` is the path to the entry inside the file: Claude's user file keys it by project
+    (`projects.<repo>.mcpServers.<name>`); a TOML `mcp_servers` table is one per file. This is
+    what an adopt records for a home config, instead of a copy of a file other repos share.
+    """
+    if dest.dialect == "toml":
+        key = ["mcp_servers", name]
+    elif dest.scope == "user":
+        key = ["projects", str(repo.resolve()), "mcpServers", name]
+    else:
+        key = ["mcpServers", name]
+    try:
+        text = dest.path.read_text(encoding="utf-8")
+        blob = tomllib.loads(text) if dest.dialect == "toml" else json.loads(text)
+    except (OSError, ValueError, tomllib.TOMLDecodeError):
+        return key, None, False
+    node: object = blob
+    for part in key:
+        if not isinstance(node, dict) or part not in node:
+            return key, None, False
+        node = node[part]
+    return key, node, True
+
+
 def backup(path: Path, now: float | None = None) -> Path:
-    """A timestamped copy beside `path`, owner-only: it holds the credential the file did."""
+    """A timestamped copy beside `path`, owner-only: it holds the credential the file did.
+
+    Inside an adopt no copy is made: the adopt manifest already holds the file (repo) or the
+    entry being replaced (home), and that manifest's path is returned in its place.
+    """
+    saved = adopt.saved_as()
+    if saved is not None:
+        adopt.touch(path)
+        return saved
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
     copy = path.with_name(f"{path.name}.bak-{stamp}")
     n = 1
@@ -869,6 +903,11 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
                                        f"failed ({exc})"))
                     continue
         try:
+            adopt.touch(dest.path)  # a repo file (project scope); a no-op for a home config
+            if dest.scope == "user":
+                for name in servers:
+                    k, old, existed = entry_value(dest, repo, name)
+                    adopt.note_entry(dest.path, k, str(repo.resolve()), old, existed)
             write_dest(dest, repo, servers)
         except OSError as exc:
             lines.append(_line("config", FAIL, dest.harness,
@@ -879,7 +918,9 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
             lines.append(_line("config", UNKNOWN, "replaced",
                                f"{dest.path} pointed {FLEET_SERVER} at repo {was_repo or '?'} "
                                f"project {was_project or '?'}; it now points at repo {repo} "
-                               f"project {project}. The old file is saved as {saved}"))
+                               f"project {project}. The old "
+                               f"{'entry is recorded in' if adopt.active() else 'file is saved as'}"
+                               f" {saved}"))
         extra = f" workspace {workspace}" if workspace else ""
         lines.append(_line("config", PASS, "written",
                            f"{LEDGER_SERVER} and {FLEET_SERVER} in {dest.path} "
@@ -888,6 +929,7 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
         paths = ", ".join(str(d.path) for d in dests)
         lines.append(_line("config", PASS, "credential",
                            f"already configured in {paths} and it works"))
+    adopt.note_credential(minted_id, reused)
     lines += verify(url, key, project)
     lines += effective_lines(url, project, repo, home or claude_home())
     lines += skill(repo)
@@ -1108,6 +1150,7 @@ def grant_fleet(repo: Path) -> list[dict]:
         if changed:
             if existed:
                 backup(path)
+            adopt.touch(path)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     except OSError as exc:
@@ -1116,7 +1159,9 @@ def grant_fleet(repo: Path) -> list[dict]:
     if usable and not gitignore.ignored(repo, SETTINGS_REL):
         try:
             gi = repo / ".gitignore"
+            adopt.touch(gi)
             old = gi.read_text(encoding="utf-8") if gi.exists() else ""
+            adopt.note_gitignore([SETTINGS_REL])
             gi.write_text((old.rstrip("\n") + "\n" if old else "") + SETTINGS_REL + "\n",
                           encoding="utf-8")
         except OSError as exc:
@@ -1215,6 +1260,13 @@ def server_is_local(url: str, resolve=socket.getaddrinfo, local=_local_addresses
     return True
 
 
+def _bridge_installed() -> bool:
+    try:
+        return harness_mod.installed()
+    except Exception:  # an unreadable service manager is "not known to be ours", not a crash
+        return False
+
+
 def harness_step(url: str, install: bool = True, *, local: bool | None = None,
                  which=None, installer=None, healthy=None, prober=None) -> list[dict]:
     """Install, start and check the harness bridge when the server is on this computer.
@@ -1232,12 +1284,16 @@ def harness_step(url: str, install: bool = True, *, local: bool | None = None,
         return [_line("local", UNKNOWN, "harness bridge",
                       f"found {names}; not installing the bridge because --no-install was given "
                       "— `gban harness install` when you want the server to offer it")]
+    was_installed = adopt.active() is not None and _bridge_installed()
     try:
         unit, warnings = (installer or harness_mod.install)()
     except harness_mod.Refused as exc:
         return [_line("local", UNKNOWN, "harness bridge",
                       f"found {names} but could not install the bridge service: {exc} — "
                       "`gban harness serve` runs it by hand")]
+    if not was_installed:
+        # A bridge that was here before the adopt is not the adopt's to remove on undo.
+        adopt.note_service("harness bridge", unit)
     lines = [_line("local", UNKNOWN, "harness bridge", w) for w in warnings]
     port, token = harness_mod.stored_port(), harness_mod.stored_token()
     state = (healthy or harness_mod.wait_healthy)(port, token)
@@ -1336,6 +1392,7 @@ def install_skill(repo: Path, slug: str = SKILL_SLUG) -> list[tuple[str, Path]]:
                 status = "differs"
             out.append((status, dest))
             continue
+        adopt.touch(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(body, encoding="utf-8")
         out.append(("written", dest))
