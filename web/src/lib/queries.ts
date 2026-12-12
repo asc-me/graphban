@@ -1093,6 +1093,16 @@ export function useImportRun(projectId: string, runId: number | null) {
   });
 }
 
+/** The level the latest import run implies, with each finding's file (GRPH-2415). */
+export function useImportRecommendation(projectId: string, runId?: number) {
+  return useQuery({
+    queryKey: ["import-runs", projectId, "recommendation", runId ?? "latest"],
+    queryFn: () => api.importRecommendation(projectId, runId),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
 export function useAdoptImportRun(projectId: string, runId: number) {
   const qc = useQueryClient();
   return useMutation({
