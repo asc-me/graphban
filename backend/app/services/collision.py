@@ -383,9 +383,37 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     # reservation check run on the unsplit cluster would hold the freed siblings anyway.
     clusters = _occupy_review_globs(clusters, pool, areas, predicted, hards)
     clusters = _with_reservations(db, clusters, project_id, lease_seconds=lease_seconds)
+    by_id = {it.id: it for it in pool}
+    clusters = _with_drain_order(clusters, by_id, ctx)
     if prd_id or line_id:
-        clusters = _scoped_order(clusters, {it.id: it for it in pool}, ctx,
-                                 (prd_id or "", line_id or ""))
+        clusters = _scoped_order(clusters, by_id, ctx, (prd_id or "", line_id or ""))
+    return clusters
+
+
+def _blocking_line_fix(item: Item, ctx) -> bool:
+    """A `kind=fix` on a maintenance line that unfinished work depends on (GRPH-2396).
+
+    This is the shape a red-CI repair takes: the fix is filed on the line with `blocks=` the
+    item CI holds, so it carries an open dependent. A drain ranks a cluster holding one ahead
+    of every scope's priority — the dependent cannot move until the fix lands."""
+    if item.kind != "fix" or not item.line_id:
+        return False
+    return any((d := ctx.item(i)) is not None and d.status != "done"
+               for i in ctx.dependents.get(item.id, []))
+
+
+def _with_drain_order(clusters: list[dict], by_id: dict[str, Item], ctx) -> list[dict]:
+    """The two facts a multi-scope drain orders clusters by and cannot read off the keys
+    (GRPH-2396, P122 "Parallel scheduler"): whether a member is a blocking line fix, and when
+    the oldest READY member was created. A review member is not ready work, so it does not
+    make a cluster old; a cluster with no ready member says `oldest_ready: null`, never a
+    made-up age. Annotation only — the order of the list is not changed here."""
+    for cluster in clusters:
+        members = [by_id[i] for i in cluster.get("items") or [] if i in by_id]
+        ready = [m for m in members if m.status != "review"]
+        ages = [m.created_at for m in ready if m.created_at is not None]
+        cluster["oldest_ready"] = _aware(min(ages)).isoformat() if ages else None
+        cluster["blocking_line_fix"] = any(_blocking_line_fix(m, ctx) for m in ready)
     return clusters
 
 
