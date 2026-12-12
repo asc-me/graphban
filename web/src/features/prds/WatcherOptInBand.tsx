@@ -7,7 +7,9 @@ import { usePrdWatcherOptIn, useSetPrdWatcherOptIn } from "@/lib/queries";
  * A PRD's standing-watcher opt-in and its merge choice (GRPH-2307, P115 D2). A watcher starts
  * only opted-in PRDs. The PRD's owner or a project admin switches them; anyone else sees the
  * state read-only with the server's reason. Opting out clears merge on the server, so the merge
- * box is off and disabled whenever opt-in is off.
+ * box is off and disabled whenever opt-in is off. When the opt-in came from the project's
+ * "new approvals start opted in" setting (GRPH-2406) the band says so; switching it here makes
+ * it the person's choice, which that setting never overrides.
  */
 export function WatcherOptInBand({ prdId }: { prdId: string }) {
   const q = usePrdWatcherOptIn(prdId);
@@ -49,6 +51,11 @@ export function WatcherOptInBand({ prdId }: { prdId: string }) {
         />
         Watcher may merge
       </label>
+      {state.opt_in && state.source === "project_setting" && (
+        <span data-testid="watcher-opt-in-source" className="text-faint">
+          Opted in at approval by the project setting.
+        </span>
+      )}
       {!state.can_set && state.reason && (
         <span data-testid="watcher-opt-in-reason" className="text-faint">
           Read-only: {state.reason}.

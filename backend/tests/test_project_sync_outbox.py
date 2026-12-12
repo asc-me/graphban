@@ -63,8 +63,11 @@ def test_alembic_head_is_the_proposal_migration():
     cfg.set_main_option("script_location", str(backend / "alembic"))
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0265"]
-    assert script.get_revision("0265").down_revision == "0264"  # GRPH-2400, drain scope spend cap
+    assert script.get_heads() == ["0268"]
+    assert script.get_revision("0268").down_revision == "0267"  # GRPH-2400, drain scope spend cap
+    assert script.get_revision("0267").down_revision == "0266"  # GRPH-2398, merger lease
+    assert script.get_revision("0266").down_revision == "0265"  # GRPH-2406, watcher opt-in on approval
+    assert script.get_revision("0265").down_revision == "0264"  # GRPH-2407, correction cites
     assert script.get_revision("0264").down_revision == "0263"  # GRPH-2394, drains
     assert script.get_revision("0263").down_revision == "0262"  # GRPH-2377, decompose_jobs
     assert script.get_revision("0262").down_revision == "0261"  # GRPH-2368, custom rule risk mark

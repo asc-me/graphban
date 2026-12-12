@@ -112,6 +112,21 @@ def roomy_machine(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_ledger_on_unit_removal(monkeypatch):
+    """Removing a `--prd` / `--line` unit asks the ledger to release its drain record
+    (GRPH-2395). No test reaches a real server for that: the ask is refused here, which is
+    the best-effort path every removal test already tolerates. A test of the release itself
+    passes `connect=` or patches `drain._record_ledger` again."""
+    from gbfleet import drain
+    from gbfleet.client import ServerUnreachable
+
+    def refused(**_kw):
+        raise ServerUnreachable("no ledger in tests", tool="fleet_status")
+
+    monkeypatch.setattr(drain, "_record_ledger", refused)
+
+
+@pytest.fixture(autouse=True)
 def no_reading_your_real_entitlements(tmp_path_factory, monkeypatch):
     """No wave in the suite may launch on the developer's own registered accounts (GRPH-1372).
 

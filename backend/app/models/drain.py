@@ -62,6 +62,12 @@ class Drain(Base):
     # Capabilities every seat of the drain may use, e.g. `["psql"]`.
     allows: Mapped[list] = mapped_column(JSON, default=list)
     created_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    # GRPH-2398 ("Merge and review"): the drain's one merger, elected by a server lease. The
+    # agent merging now and when its lease lapses; NULL agent = nobody holds it. Written only
+    # by `services/drains.py:merger_lease`'s conditional UPDATE, never read-then-written.
+    merger_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    merger_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
+                                                               nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow,
                                                  onupdate=_utcnow)

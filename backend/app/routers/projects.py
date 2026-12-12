@@ -13,7 +13,7 @@ from app.db import get_db
 from app.errors import Refused, Validation
 from app.models import Membership, Project, User
 from app.schemas import (
-    GitopsPatch, GitopsView, MemberOut, MemoryWriteModeWrite, ProjectArchiveIn, ProjectCreate, PublishToOrgWrite, ProjectOut, ProjectRetagIn,
+    GitopsPatch, GitopsView, MemberOut, MemoryWriteModeWrite, ProjectArchiveIn, ProjectCreate, PublishToOrgWrite, ProjectOut, ProjectRetagIn, WatcherOptInOnApprovalWrite,
     ProjectSummaryOut, ProjectUpdate, UserOut,
 )
 from app.security import authz
@@ -202,6 +202,28 @@ def set_publish_to_org(
         raise HTTPException(404, "project not found")
     flags = body.model_dump(exclude_none=True)
     projects_svc.set_publish_to_org(db, project, flags, actor=user)
+    db.refresh(project)
+    return project
+
+
+@router.put("/{project_id}/watcher-opt-in-on-approval", response_model=ProjectOut)
+def set_watcher_opt_in_on_approval(
+    project_id: str,
+    body: WatcherOptInOnApprovalWrite,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """"New approvals start opted in to the standing watcher" (GRPH-2406). A person's act:
+    `get_current_user` resolves a person's session only, so an agent credential cannot reach
+    this. Owner or admin; anyone else gets 403. Changes no PRD that already exists."""
+    authz.require_writable(db, user.id, project_id)
+    if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
+        raise Refused(403, "changing the watcher opt-in on approval requires the project owner "
+                           "or an admin", rule_id="project.watcher_opt_in_on_approval_needs_admin")
+    project = db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(404, "project not found")
+    projects_svc.set_watcher_opt_in_on_approval(db, project, body.on, actor=user)
     db.refresh(project)
     return project
 

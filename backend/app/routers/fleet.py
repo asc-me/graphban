@@ -458,6 +458,53 @@ def write_drain(drain: str, body: dict, project_id: str, db: Session = Depends(g
     return out
 
 
+class MergerLeaseIn(BaseModel):
+    """One Merger's ask for its drain's merger lease (GRPH-2398, P122 "Merge and review").
+
+    Names the drain, or the scope the Merger was started on (`--prd` / `--line`); `release`
+    gives the lease back. The answer's `held` is whether this agent may merge now."""
+
+    #: The drain's project; omitted, the key's own (a supervisor started without `--project`).
+    project_id: str | None = None
+    agent_id: str
+    drain: str | None = None
+    scope: str | None = None
+    release: bool = False
+
+
+@router.post("/merger-lease")
+def post_merger_lease(body: MergerLeaseIn, db: Session = Depends(get_db),
+                      key: ApiKey = Depends(get_agent_key)):
+    """Elect the drain's one merger: grant, renew or release, by one conditional write.
+
+    Authenticated by the key, like `/unstick`: it is the supervisor's coordination with the
+    other hosts on its drain, not an agent's act, so not an MCP tool (PRD-22 §4). A project
+    this key cannot write answers 404, the same as one that does not exist; an agent that is
+    not on this key is a 422, so one key cannot hold the lease in another key's name.
+    """
+    from app.services import drains as drains_svc
+
+    # The project first: a stranger is a 404 whatever else the body says or leaves out.
+    pid = _watcher_project(db, key, body.project_id)
+    if not (body.drain or "").strip() and not (body.scope or "").strip():
+        raise HTTPException(422, "name the drain, or the scope the merger runs on")
+    try:
+        agent = fleet_svc.minter_for(db, body.agent_id or "", key)
+    except fleet_svc.NotYourAgent as exc:
+        raise HTTPException(422, str(exc)) from exc
+    try:
+        # Every project the key may write is its standing for a scope: a drain holds PRDs of
+        # sibling projects on one repo, and the scope's drain is elected whichever holds it.
+        return drains_svc.merger_lease(db, project_id=pid, agent_id=agent,
+                                       drain_ref=body.drain or "", scope_ref=body.scope or "",
+                                       release=body.release,
+                                       allowed_project_ids=authz.key_writable_ids(db, key))
+    except drains_svc.DrainRefused as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except drains_svc.DrainNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
 # ---- GRPH-1003: the tier map -----------------------------------------------------------------
 #
 # Which model each harness runs when. The design draws this as an editable panel and what

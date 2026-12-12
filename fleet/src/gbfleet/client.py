@@ -85,6 +85,9 @@ UNSTICK_PATH = "/api/fleet/unstick"
 #: A standing watcher's cycle (GRPH-2342): its tag, event and `--every`, posted once per cycle so
 #: Home can say "watcher not reporting" instead of reading a silent watcher as zero stalled drains.
 WATCHER_REPORT_PATH = "/api/fleet/watchers/report"
+#: A drain's merger lease (GRPH-2398): a Merger asks before it lands a PR, so only one host
+#: merges a drain's PRs at a time. One conditional write on the server decides.
+MERGER_LEASE_PATH = "/api/fleet/merger-lease"
 TIER_MAP_PATH = "/api/fleet/tier-map"
 WATCHER_ATTEMPTS_PATH = "/api/fleet/watcher-attempts"
 # GRPH-1346: the start-up probe of that route. It must be a body the route VALIDATES, or
@@ -97,7 +100,7 @@ OBSERVATION_PROBE = {"item_id": OBSERVATION_PROBE_ITEM, "kind": "cut_from"}
 BENCH_REQUESTS_PATH = "/api/bench/requests"
 ALLOWED_PATHS: frozenset[str] = frozenset(
     {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, MODEL_INVENTORY_PATH,
-     UNSTICK_PATH, WATCHER_REPORT_PATH, SUITE_ADOPT_PATH,
+     UNSTICK_PATH, WATCHER_REPORT_PATH, MERGER_LEASE_PATH, SUITE_ADOPT_PATH,
      BENCH_RUNS_PATH, BENCH_RESULTS_PATH, BENCH_SEAT_PATH,
      BENCH_REQUESTS_PATH + "/claim", BENCH_REQUESTS_PATH + "/claim-task"})
 
@@ -581,6 +584,18 @@ class Graphban:
         got = self._post(UNSTICK_PATH, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{UNSTICK_PATH}: empty reply")
+        return got
+
+    def post_merger_lease(self, *, agent_id: str, drain: str = "", scope: str = "",
+                          release: bool = False, timeout: float = 10.0) -> dict:
+        """Take, renew or give back a drain's merger lease (GRPH-2398). Names the drain, or the
+        scope this Merger runs on. `held` in the reply is whether this agent may merge now.
+        Raises ObservationRefused when it did not land — and an unread lease is not a held one."""
+        payload = {"agent_id": agent_id, "drain": drain or None, "scope": scope or None,
+                   "release": release, "project_id": self.project_id or None}
+        got = self._post(MERGER_LEASE_PATH, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{MERGER_LEASE_PATH}: empty reply")
         return got
 
     def post_watcher_report(self, *, watcher: str, event: str, every: int,

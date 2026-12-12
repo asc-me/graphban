@@ -1476,6 +1476,15 @@ export function useSetPublishToOrg(projectId: string) {
   });
 }
 
+/** GRPH-2406: the project setting that opts PRDs in to the standing watcher as they are approved. */
+export function useSetWatcherOptInOnApproval(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (on: boolean) => api.setWatcherOptInOnApproval(projectId, on),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.projects }),
+  });
+}
+
 /** Every readable project, archived ones included and marked (GRPH-1955). */
 export function useProjectsIncludingArchived() {
   return useQuery({ queryKey: [...keys.projects, "include-archived"], queryFn: api.projectsIncludingArchived });
