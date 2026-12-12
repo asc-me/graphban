@@ -246,3 +246,63 @@ def test_no_dependency_is_inferred_between_sections_naming_one_package():
         creates: dict[str, str] = {}
         prd_svc._resolve_named_things(nodes, text, creates=creates)
         assert creates == {}
+
+
+# ── GRPH-2424: a root-level file the section backticks is a touchpoint ────────────────
+
+_P123_TRIAL = (
+    "Trial path in the docs\n"
+    "README.md and docs/getting-started.md lead with the two-command trial: install "
+    "`gban`, then run `gban trial`. The longer self-host path moves below it.\n\n"
+    "Touches: `README.md`, `docs/getting-started.md`, `docs/self-host.md`, "
+    "`docs/cli-reference.md`, `cli/src/graphban/trial.py`, `cli/tests/test_trial.py`, "
+    "`web/src/features/onboarding/TrialCard.tsx`, `backend/app/routers/trial.py`\n"
+)
+
+
+def _p123_graph_nodes():
+    # A graph that described code only: no node for README.md, and a nested README too.
+    return [
+        SimpleNamespace(path="cli/src/graphban/trial.py", kind="file", name="trial.py",
+                        summary="the gban trial command"),
+        SimpleNamespace(path="backend/app/routers/trial.py", kind="file", name="trial.py",
+                        summary="trial routes"),
+        SimpleNamespace(path="web/README.md", kind="doc", name="README.md",
+                        summary="the web app readme"),
+    ]
+
+
+def test_a_root_file_in_the_touches_line_is_proposed(client, auth, monkeypatch):
+    """P123's "Trial path in the docs" lost `README.md`; the seven paths with a `/` stayed."""
+    from app.db import SessionLocal
+    from app.services import code_graph
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    body = (f"# P123\n\n## {_P123_TRIAL}\n## Acceptance\n"
+            "- README.md and getting-started.md lead with the two-command trial\n")
+    prd = client.post("/api/prds", json={"title": "P123", "body": body}, headers=auth).json()
+    db = SessionLocal()
+    pid = db.get(prd_svc.Prd, prd["id"]).project_id
+    code_graph.describe_code(db, project_id=pid, nodes=[
+        {"path": n.path, "kind": n.kind, "name": n.name, "summary": n.summary}
+        for n in _p123_graph_nodes()])
+    db.close()
+
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    trial = {p["section"]: p for p in dry["proposals"]}["Trial path in the docs"]
+    assert "README.md" in trial["touchpoints"], trial["touchpoints"]
+    assert "web/README.md" not in trial["touchpoints"], trial["touchpoints"]
+    evidence = {e["path"]: e["evidence"] for e in trial["touchpoint_evidence"]}
+    assert evidence["README.md"].startswith("path `README.md` named in the section"), evidence
+
+
+def test_a_root_file_a_change_sentence_names_is_named():
+    """Without a `Touches:` line: a change verb in its sentence, and no graph node."""
+    assert prd_svc._named_root_files(
+        "Docs\nUpdate `README.md` so it leads with the trial.", []) == ["README.md"]
+    # GRPH-2105 stands: a root file named in passing is not one the section changes.
+    assert prd_svc._named_root_files(_P109_REGISTRATION, _p109_graph_nodes()) == []
+    # A bare name the graph holds only deeper is that file's name, not a root file.
+    nested = [SimpleNamespace(path="backend/app/services/memory.py", kind="file",
+                              name="memory.py", summary="memory")]
+    assert prd_svc._named_root_files("Memory\nChange `memory.py` to decide.", nested) == []

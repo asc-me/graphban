@@ -7120,6 +7120,50 @@ def _named_repo_paths(text: str, roots: set[str], inner: set[str] = frozenset())
     return out
 
 
+#: A root-level file name: `README.md`, `start.sh`, `pyproject.toml` (GRPH-2424).
+_ROOT_FILE_NAME = re.compile(r"^[\w][\w.-]*\.[A-Za-z0-9]{1,8}$")
+
+
+def _named_root_files(raw: str, all_nodes) -> list[str]:
+    """Root-level files the section backticks as files it changes, in order (GRPH-2424).
+
+    `_named_repo_paths` takes only tokens with a `/`, so `README.md` in GRPH-P123's
+    "Trial path in the docs" `Touches:` line was proposed by nothing when the graph had no
+    fresh node for it. A backticked root file counts when the section's `Touches:` line
+    lists it, or when a change verb sits in its sentence and the mention is not a passing
+    one ("the `start.sh` operator account", GRPH-2105). A bare name the graph holds only
+    below the root (`memory.py` at `backend/app/services/memory.py`) is that file's name,
+    not a root file, unless its stem is upper case the way root docs are (`AGENTS.md`).
+    """
+    files = {_node_file(n) for n in all_nodes if _node_file(n)}
+    at_root = {f for f in files if "/" not in f}
+    deeper = {f.rsplit("/", 1)[-1] for f in files if "/" in f}
+
+    def root_file(token: str) -> bool:
+        if not _ROOT_FILE_NAME.match(token) or not _PATH_FILE_NAME.match(token):
+            return False
+        if token in at_root:
+            return True
+        stem = token.split(".", 1)[0]
+        return token not in deeper or (stem.isupper() and any(c.isalpha() for c in stem))
+
+    out: list[str] = []
+    for token in section_touches(raw):
+        if "/" not in token and "*" not in token and root_file(token) and token not in out:
+            out.append(token)
+    body = _FENCED_BLOCK.sub(" ", raw or "")
+    for span in _BACKTICK_SPAN.finditer(body):
+        token = span.group(1).strip()
+        if token in out or not root_file(token):
+            continue
+        ends = [m.end() for m in _PHRASE_SENTENCE_END.finditer(body, 0, span.start())]
+        nxt = _PHRASE_SENTENCE_END.search(body, span.end())
+        sentence = body[ends[-1] if ends else 0:nxt.start() if nxt else len(body)]
+        if _CHANGE_CUE.search(sentence) and not _passing_mention(raw, token):
+            out.append(token)
+    return out
+
+
 def _names_as_former(raw: str, path: str) -> bool:
     """Whether every mention of `path` follows a former-location cue nearer than any verb."""
     low = raw.lower()
@@ -7291,7 +7335,8 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[
     # path the section says something used to live in stays out (GRPH-2012).
     known = {_node_file(n).rstrip("/"): _node_file(n) for n in all_nodes if _node_file(n)}
     outright: dict[str, str] = {}
-    for token in _named_repo_paths(raw, roots, _inner_dirs(all_nodes)):
+    for token in [*_named_repo_paths(raw, roots, _inner_dirs(all_nodes)),
+                  *_named_root_files(raw, all_nodes)]:
         path = known.get(token.rstrip("/"), token)
         if path in outright or _names_as_former(raw, token):
             continue
