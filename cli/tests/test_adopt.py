@@ -295,8 +295,18 @@ def _undo(*extra: str) -> int:
 
 
 def _bare(tree: dict[str, bytes]) -> dict[str, bytes]:
-    """The tree without the manifest folder, which part 2 (GRPH-2418) removes."""
-    return {p: b for p, b in tree.items() if "/.graphban/adopt/" not in p}
+    """The tree without the manifest folder, which part 2 (GRPH-2418) removes.
+
+    Matched on the path's parts, not on a `/`-joined string: `_tree` keys are `str(Path)`,
+    which is `\\`-separated on Windows, where a `/` pattern filtered nothing and every
+    byte-identical comparison failed on the manifest folder (the red Windows job on daa902f2).
+    """
+    return {p: b for p, b in tree.items() if not _in_manifest_folder(p)}
+
+
+def _in_manifest_folder(path: str) -> bool:
+    parts, root = Path(path).parts, adopt.ROOT.parts
+    return any(parts[i:i + len(root)] == root for i in range(len(parts)))
 
 
 def test_undo_returns_every_repo_file_and_home_config_byte_identical(world, capsys):
@@ -332,14 +342,14 @@ def test_a_file_changed_after_the_adopt_is_left_and_named_with_both_hashes(world
     assert _adopt("--apply") == 0
     capsys.readouterr()
     [path] = adopt.manifests(repo)
-    written = {f["path"]: f for f in json.loads(path.read_text())["files"]}
+    written = {f["path"]: f for f in json.loads(path.read_text(encoding="utf-8"))["files"]}
     settings = repo / ".claude" / "settings.local.json"
     settings.write_text('{"mine": true}\n', encoding="utf-8")
     slug = setup_mod.shipped_slugs()[0]
     skill = repo / ".claude" / "skills" / slug / "SKILL.md"
     skill.write_text("my own notes\n", encoding="utf-8")
     gi = repo / ".gitignore"
-    gi.write_text(gi.read_text() + "dist/\n", encoding="utf-8")
+    gi.write_text(gi.read_text(encoding="utf-8") + "dist/\n", encoding="utf-8")
 
     assert _undo() == 0
 
@@ -350,10 +360,10 @@ def test_a_file_changed_after_the_adopt_is_left_and_named_with_both_hashes(world
         assert left[rel]["sha256_written"] == written[rel]["sha256_after"]
         assert left[rel]["sha256_now"] == _sha(target.read_bytes())
         assert left[rel]["sha256_now"] != left[rel]["sha256_written"]
-    assert settings.read_text() == '{"mine": true}\n'
-    assert skill.read_text() == "my own notes\n"
+    assert settings.read_text(encoding="utf-8") == '{"mine": true}\n'
+    assert skill.read_text(encoding="utf-8") == "my own notes\n"
     # .gitignore loses only the adopt's lines; the person's own line stays.
-    assert gi.read_text() == "node_modules/\ndist/\n"
+    assert gi.read_text(encoding="utf-8") == "node_modules/\ndist/\n"
     assert adopt.IGNORE in out["gitignore_removed"]
     # Everything not touched since is back.
     now = _bare(_tree(repo, world["home"]))
@@ -378,7 +388,7 @@ def test_a_step_failing_mid_apply_stops_names_it_and_undo_puts_it_back(world, ca
     assert code != 0
     assert "stopped at step `setup`" in err and "--undo" in err
     [path] = adopt.manifests(repo)
-    m = json.loads(path.read_text())
+    m = json.loads(path.read_text(encoding="utf-8"))
     assert m["state"] == "stopped" and m["stopped_at"]["step"] == "setup"
     assert _bare(_tree(repo, home)) != before
     assert world["uninstalled"] == []
@@ -396,7 +406,7 @@ def test_a_service_that_was_there_before_stays(world, capsys, monkeypatch):
     monkeypatch.setattr(harness_mod, "installed", lambda *a, **k: True)
     assert _adopt("--apply") == 0
     [path] = adopt.manifests(world["repo"])
-    assert json.loads(path.read_text())["services"] == []
+    assert json.loads(path.read_text(encoding="utf-8"))["services"] == []
 
     assert _undo() == 0
     assert world["uninstalled"] == []
@@ -441,9 +451,9 @@ def test_export_writes_the_rules_into_the_marked_section_of_the_right_file(world
 
     out = json.loads(capsys.readouterr().out)
     claude_md = repo / "CLAUDE.md"
-    assert out["exported"] == str(claude_md)
+    assert Path(out["exported"]).samefile(claude_md)
     assert not (repo / "AGENTS.md").exists()
-    text = claude_md.read_text()
+    text = claude_md.read_text(encoding="utf-8")
     assert text.startswith("# House rules\n\nBe kind.\n\n" + adopt.EXPORT_START)
     section = text.split(adopt.EXPORT_START, 1)[1].split(adopt.EXPORT_END, 1)[0]
     assert "**Two agents per change** — A builder never signs off its own work. (observe)" \
@@ -457,9 +467,9 @@ def test_export_prefers_agents_md_and_else_creates_it(tmp_path):
     (repo / "CLAUDE.md").write_text("x\n", encoding="utf-8")
     again = adopt.write_export(repo, adopt.render_rules("core", [{"title": "T"}]))
     assert again == repo / "AGENTS.md"
-    text = again.read_text()
+    text = again.read_text(encoding="utf-8")
     assert text.count(adopt.EXPORT_START) == 1 and "**T**" in text  # replaced, not appended
-    assert (repo / "CLAUDE.md").read_text() == "x\n"
+    assert (repo / "CLAUDE.md").read_text(encoding="utf-8") == "x\n"
 
 
 def test_without_export_no_instructions_file_changes(world, capsys):
@@ -467,7 +477,7 @@ def test_without_export_no_instructions_file_changes(world, capsys):
     (repo / "CLAUDE.md").write_text("# House rules\n", encoding="utf-8")
     assert _adopt("--apply") == 0
     assert _undo() == 0
-    assert (repo / "CLAUDE.md").read_text() == "# House rules\n"
+    assert (repo / "CLAUDE.md").read_text(encoding="utf-8") == "# House rules\n"
     assert not (repo / "AGENTS.md").exists()
 
 
@@ -482,8 +492,8 @@ def test_undo_order_never_matters_a_shared_entry_another_adopt_changed_is_left(
          "commit", "--allow-empty", "-qm", "init")
     monkeypatch.chdir(repo_b)
     assert _adopt("--apply") == 0
-    after_b = grok.read_text()
-    b_entries = json.loads(claude.read_text())["projects"][str(repo_b.resolve())]
+    after_b = grok.read_text(encoding="utf-8")
+    b_entries = json.loads(claude.read_text(encoding="utf-8"))["projects"][str(repo_b.resolve())]
     capsys.readouterr()
 
     monkeypatch.chdir(repo_a)
@@ -493,10 +503,10 @@ def test_undo_order_never_matters_a_shared_entry_another_adopt_changed_is_left(
     left = {l["entry"] for l in out["left"] if l["what"] == "entry"}
     # gbfleet in Grok's file is one table for every repo; repo B now holds it, so it stays.
     assert f"{grok}: mcp_servers.gbfleet" in left
-    assert "--repo" in after_b and str(repo_b) in tomllib.loads(grok.read_text())[
+    assert "--repo" in after_b and str(repo_b) in tomllib.loads(grok.read_text(encoding="utf-8"))[
         "mcp_servers"]["gbfleet"]["args"]
     # Entries only repo A wrote are gone; repo B's and the other repo's are as they were.
-    projects = json.loads(claude.read_text())["projects"]
+    projects = json.loads(claude.read_text(encoding="utf-8"))["projects"]
     assert str(repo_a.resolve()) not in projects
     assert projects[str(repo_b.resolve())] == b_entries
     assert projects[OTHER]["mcpServers"]["graphban"]["headers"]["X-API-Key"] == "gb_sk_other"
@@ -516,11 +526,62 @@ def test_a_toml_table_comes_back_in_place_byte_for_byte(tmp_path):
     add = {"key": ["mcp_servers", "graphban"], **adopt._capture(cfg, ["mcp_servers", "graphban"])}
     setup_mod.write_grok_toml(cfg, {"graphban": {"url": "http://u"},
                                     "gbfleet": {"command": "gbfleet", "args": ["mcp"]}})
-    assert cfg.read_text() != original
+    assert cfg.read_text(encoding="utf-8") != original
 
     adopt._undo_toml(cfg, [rec], [add])
 
-    assert cfg.read_text() == original
+    assert cfg.read_text(encoding="utf-8") == original
+
+
+# Line endings. Undo reads a config as text, which folds `\r\n` to `\n`, and writing it back
+# with the platform's ending is not "byte-identical": it turns an LF file into CRLF on Windows
+# and a CRLF file into LF everywhere else. Both endings run on every platform, written as
+# bytes so the fixture's own platform does not pick one.
+
+def _with_newline(path: Path, newline: bytes) -> None:
+    path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", newline))
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_undo_returns_home_configs_with_the_line_endings_they_had(world, capsys, newline):
+    repo, home = world["repo"], world["home"]
+    for path in (world["claude"], world["grok"], repo / ".gitignore"):
+        _with_newline(path, newline)
+    before = _tree(repo, home)
+    assert _adopt("--apply") == 0
+
+    assert _undo() == 0
+
+    after = _bare(_tree(repo, home))
+    for path in (world["claude"], world["grok"]):
+        assert after[str(path)] == before[str(path)], path.name
+    assert after == before
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_a_gitignore_changed_after_the_adopt_keeps_its_line_endings(world, capsys, newline):
+    gi = world["repo"] / ".gitignore"
+    _with_newline(gi, newline)
+    assert _adopt("--apply") == 0
+    gi.write_bytes(gi.read_bytes() + b"dist/" + newline)
+
+    assert _undo() == 0
+
+    assert gi.read_bytes() == b"node_modules/" + newline + b"dist/" + newline
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_export_keeps_the_instructions_files_line_endings(tmp_path, newline):
+    md = tmp_path / "AGENTS.md"
+    md.write_bytes(b"# House rules" + newline + newline + b"Be kind." + newline)
+
+    adopt.write_export(tmp_path, adopt.render_rules("core", [{"title": "T"}]))
+
+    data = md.read_bytes()
+    assert data.startswith(b"# House rules" + newline + newline + b"Be kind." + newline)
+    assert adopt.EXPORT_END.encode() + newline in data
+    # One ending throughout: every `\n` is part of a `\r\n` in a CRLF file, none is in an LF one.
+    assert data.count(b"\r\n") == (data.count(b"\n") if newline == b"\r\n" else 0)
 
 
 # ---- GRPH-2414: what the repo already has ---------------------------------------------------

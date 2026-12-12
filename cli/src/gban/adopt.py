@@ -198,7 +198,7 @@ class Manifest:
         rec = {"config": config_s, "key": key, "project": project,
                "action": "replace" if existed else "add",
                "old": old if existed else None, "written": True}
-        rec.update(_capture(Path(config_s), key))
+        rec.update(_before(Path(config_s), key))
         self.data["home_entries"].append(rec)
         self.save()
 
@@ -418,7 +418,7 @@ def begin(repo: Path, url: str, project: str, planned: dict,
         folder = root / f"{stamp}-{n}"
     data = {"version": VERSION, "created_at": _iso(now), "state": "applying",
             "repo": str(repo), "server": url.rstrip("/"), "project": project,
-            "files": [], "home_entries": [{**e, **_capture(Path(e["config"]), e["key"])}
+            "files": [], "home_entries": [{**e, **_before(Path(e["config"]), e["key"])}
                                           for e in planned.get("home_entries", [])],
             "gitignore_lines": [], "planned_gitignore_lines": list(
                 planned.get("gitignore_lines", [])),
@@ -447,6 +447,27 @@ def begin(repo: Path, url: str, project: str, planned: dict,
 
 #: The two tables `gban setup` replaces in a TOML config, every time, whichever it records.
 _OURS = ("graphban", "gbfleet")
+
+
+def _newline(path: Path) -> str | None:
+    """The line ending a text file uses on disk: `\r\n` if it has one, else `\n`. None when
+    the file cannot be read or holds no line ending yet."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if b"\r\n" in data:
+        return "\r\n"
+    return "\n" if b"\n" in data else None
+
+
+def _write_text(path: Path, text: str, newline: str | None) -> None:
+    """Write `text` (held with `\n` in memory) using `newline` on disk. Undo reads a file with
+    its line endings folded to `\n`; `Path.write_text` would then write the platform's ending,
+    which turns an LF file into CRLF on Windows and loses a CRLF file's endings everywhere
+    else. None is the platform's ending, for a file that has none of its own yet."""
+    with open(path, "w", encoding="utf-8", newline=newline) as fh:
+        fh.write(text)
 
 
 def _vsha(value: object) -> str:
@@ -520,8 +541,22 @@ def _capture(config: Path, key: list[str]) -> dict:
             "tail": rest[len(rest.rstrip()):]}
 
 
+def _newline_before(config: Path, entries: list[dict]) -> str | None:
+    """The line ending the config had before the adopt; the one it has now when the adopt
+    created it or the manifest predates the record."""
+    return next((e["newline"] for e in entries if e.get("newline")), None) or _newline(config)
+
+
+def _before(config: Path, key: list[str]) -> dict:
+    """What a home-entry record keeps of the config file itself, read before the adopt writes
+    it: its line ending (`gban setup` rewrites the file with the platform's, and undo puts
+    this one back) and, for a TOML table, `_capture`."""
+    return {"newline": _newline(config), **_capture(config, key)}
+
+
 def _undo_toml(config: Path, restore: list[dict], remove: list[dict]) -> None:
     text = config.read_text(encoding="utf-8")
+    newline = _newline_before(config, restore + remove)
     drop = {e["key"][1] for e in restore + remove}
     lines = [(o, l) for o, l in _split_toml(text) if o not in drop]
     body = "".join(l for _, l in lines)
@@ -549,11 +584,12 @@ def _undo_toml(config: Path, restore: list[dict], remove: list[dict]) -> None:
     if not result.strip() and all(e.get("file_existed") is False for e in restore + remove):
         config.unlink()
         return
-    config.write_text(result, encoding="utf-8")
+    _write_text(config, result, newline)
 
 
 def _undo_json(config: Path, restore: list[dict], remove: list[dict]) -> None:
     blob = json.loads(config.read_text(encoding="utf-8"))
+    newline = _newline_before(config, restore + remove)
     for e in restore:
         node = blob
         for part in e["key"][:-1]:
@@ -571,7 +607,7 @@ def _undo_json(config: Path, restore: list[dict], remove: list[dict]) -> None:
             else:
                 break
     # The form `gban setup` writes the file in: undo adds no reformatting of its own.
-    config.write_text(json.dumps(blob, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _write_text(config, json.dumps(blob, indent=2, sort_keys=True) + "\n", newline)
 
 
 # ---- undo ---------------------------------------------------------------------------------------
@@ -621,6 +657,9 @@ def _undo_gitignore(m: Manifest, rec: dict, now: str | None, result: dict) -> bo
         before = (m.dir / rec["copy"]).read_bytes()
     kept_before = set(before.decode("utf-8", "replace").splitlines())
     added = set(m.data.get("gitignore_lines") or []) | {HEADER}
+    # The line ending it had before the adopt (`gitignore.ensure` rewrote it with the
+    # platform's); the one it has now when the adopt created it.
+    newline = (_newline(m.dir / rec["copy"]) if rec.get("copy") else None) or _newline(target)
     text = target.read_text(encoding="utf-8")
     keep: list[str] = []
     dropped = 0
@@ -634,7 +673,7 @@ def _undo_gitignore(m: Manifest, rec: dict, now: str | None, result: dict) -> bo
     if not dropped:
         return False
     body = "\n".join(keep).rstrip("\n")
-    target.write_text(body + "\n" if body else "", encoding="utf-8")
+    _write_text(target, body + "\n" if body else "", newline)
     result["gitignore_removed"] = sorted(added - kept_before)
     _left(result, "file", path=rec["path"], sha256_written=rec.get("sha256_after"),
           sha256_now=now, note="changed after the adopt; only the lines it added were removed")
@@ -787,6 +826,7 @@ def render_rules(project: str, rules: list[dict]) -> str:
 def write_export(repo: Path, section: str) -> Path:
     """Put `section` in the marked block of the instructions file, replacing an earlier one."""
     path = instructions_file(repo)
+    newline = _newline(path)  # the file's own line ending stays; a new file takes the platform's
     text = path.read_text(encoding="utf-8") if path.is_file() else ""
     if EXPORT_START in text and EXPORT_END in text.split(EXPORT_START, 1)[1]:
         head, rest = text.split(EXPORT_START, 1)
@@ -794,5 +834,5 @@ def write_export(repo: Path, section: str) -> Path:
         text = head + section + tail
     else:
         text = (text.rstrip("\n") + "\n\n" if text.strip() else "") + section
-    path.write_text(text, encoding="utf-8")
+    _write_text(path, text, newline)
     return path
