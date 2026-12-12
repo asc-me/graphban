@@ -1449,6 +1449,10 @@ export const api = {
     request<import("@/lib/types").ImportRunSummary[]>(`/projects/${encodeURIComponent(projectId)}/rules/import-runs`),
   importRun: (projectId: string, runId: number) =>
     request<import("@/lib/types").ImportRunReport>(`/projects/${encodeURIComponent(projectId)}/rules/import-runs/${runId}`),
+  importRecommendation: (projectId: string, runId?: number) =>
+    request<import("@/lib/types").ImportRecommendation>(
+      `/projects/${encodeURIComponent(projectId)}/rules/recommendation${runId != null ? `?run_id=${runId}` : ""}`,
+    ),
   adoptImportRun: (projectId: string, runId: number, findingIds: number[], reason: string) =>
     request<import("@/lib/types").RuleProposal[]>(
       `/projects/${encodeURIComponent(projectId)}/rules/import-runs/${runId}/adopt`,

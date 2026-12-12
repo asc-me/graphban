@@ -1,9 +1,11 @@
 /**
  * The setup wizard (GRPH-1601): a new project sets its repo-specific rules by answering plain
  * questions, one stage at a time (Plan, Build, Review, Merge, Learn). Spec and Release are
- * skipped, and the page says why. Every question starts on "Keep the default". With no repo
- * detections yet, every question says "Nothing detected" and a person sets the value with the
- * shared editors. Answers live in this component's memory only: nothing is stored before Apply,
+ * skipped, and the page says why. Every question starts on "Keep the default". Each question's
+ * "detected" line lists the latest import run's findings on that rule with their file citations
+ * (GRPH-2415); it says "Nothing detected" only when the run found nothing at all. Above the steps
+ * the run's recommended level, tightenings and kept-outside findings are shown; nothing is
+ * applied from them, and a person sets each value with the shared editors. Answers live in this component's memory only: nothing is stored before Apply,
  * and Exit, in-app navigation or a reload discards them (after a confirm when an answer differs from its default).
  * The last step is the shared review sheet with one reason; it saves through the batch write,
  * all-or-nothing. A refusal returns to the step holding the refused rule with the server's words,
@@ -15,8 +17,8 @@ import { Button } from "@/components/ui/button";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { cn } from "@/lib/cn";
 import { errorDetail } from "@/lib/errors";
-import { useRuleToggles, useSetRuleToggles } from "@/lib/queries";
-import type { RuleFlowRule, RuleToggleBatchEntry, RulesFlow } from "@/lib/types";
+import { useImportRecommendation, useRuleToggles, useSetRuleToggles } from "@/lib/queries";
+import type { ImportCitation, ImportRecommendation, RuleFlowRule, RuleToggleBatchEntry, RulesFlow } from "@/lib/types";
 
 import { cleanParams, useCanWriteRules } from "./LibraryRuleControls";
 import { RuleReviewSheet, type Params, type RuleChange } from "./RuleReviewSheet";
@@ -37,6 +39,111 @@ const LEAVE_PROMPT = "Leave setup? Your answers are not saved and will be discar
 
 const isAskable = (r: RuleFlowRule) =>
   r.control === "toggle" && !r.unmeasured_reason && !r.locked && !!r.params && Object.keys(r.params.value ?? {}).length > 0;
+
+/** `path:lines`, the file a finding cites. */
+const citeText = (c: ImportCitation) => (c.path ? `${c.path}${c.lines ? `:${c.lines}` : ""}` : "no file");
+
+function Cite({ c }: { c: ImportCitation }) {
+  const text = citeText(c);
+  return c.url ? (
+    <a href={c.url} target="_blank" rel="noreferrer" className={cn(MONO, "text-[10.5px] text-accent underline")}>
+      {text}
+    </a>
+  ) : (
+    <span className={cn(MONO, "text-[10.5px] text-fg-2")}>{text}</span>
+  );
+}
+
+const showParams = (v: Record<string, unknown> | null | undefined) =>
+  v == null ? "off" : Object.entries(v).map(([k, x]) => `${k}=${JSON.stringify(x)}`).join(", ") || "on";
+
+/** What one question's "detected" line says: the run's findings on the rule, each with its file. */
+function Detected({ ruleId, rec, loading, error }: { ruleId: string; rec?: ImportRecommendation; loading: boolean; error: string | null }) {
+  const base = "text-[11.5px] text-muted";
+  if (loading) return <span className={base} data-testid="rules-wizard-detected">Reading the import run…</span>;
+  if (error) return <span className={base} data-testid="rules-wizard-detected">Detections could not be read: {error}</span>;
+  if (!rec || rec.run_id == null)
+    return <span className={base} data-testid="rules-wizard-detected">No import run yet: run `gban rules import` to detect what the repo holds.</span>;
+  if (rec.detected.length === 0) return <span className={base} data-testid="rules-wizard-detected">Nothing detected</span>;
+  const mine = rec.detected.filter((d) => d.rule_id === ruleId);
+  const conflict = rec.conflicts.find((c) => c.rule_id === ruleId);
+  if (mine.length === 0)
+    return (
+      <span className={base} data-testid="rules-wizard-detected">
+        No finding names this rule ({rec.detected.length} found elsewhere in the run).
+      </span>
+    );
+  return (
+    <div className="flex flex-col gap-0.5" data-testid="rules-wizard-detected">
+      <span className={base}>Detected in the repo:</span>
+      <ul className="flex flex-col gap-0.5">
+        {mine.map((d) => (
+          <li key={d.finding_id} className="flex flex-wrap items-baseline gap-1.5 text-[11.5px] text-fg-2" data-testid="rules-wizard-detected-finding">
+            <span>{d.quote}</span>
+            <Cite c={d} />
+            {d.refused && <span className="text-muted">(not filed: {d.refused})</span>}
+          </li>
+        ))}
+      </ul>
+      {conflict && (
+        <span className="text-[11.5px] text-fg-2" data-testid="rules-wizard-detected-conflict">
+          Sources disagree; the stricter value ({showParams(conflict.chosen)}) is recommended:{" "}
+          {conflict.findings.map((f) => `${citeText(f)} says ${showParams(f.params)}`).join("; ")}.
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** The run's recommendation: a level the pack ships, what the repo holds above it, what stays outside. */
+function Recommendation({ rec }: { rec: ImportRecommendation }) {
+  if (rec.run_id == null) return null;
+  const level = rec.level;
+  return (
+    <section className="flex flex-col gap-1.5 rounded-[12px] border border-[#2a333a] p-3" data-testid="rules-wizard-recommendation" aria-label="Recommended from your repo">
+      <span className={cn(MONO, "text-[10px] font-semibold tracking-[0.06em] text-muted")}>FROM IMPORT RUN #{rec.run_id}</span>
+      {level ? (
+        <p className="text-[13px]" data-testid="rules-wizard-level">
+          Closest level: <strong>{level.title}</strong>. The repo already holds {level.held.length} of its{" "}
+          {level.held.length + level.missing.length} rules
+          {level.missing.length > 0 && <> and not {level.missing.map((m) => m.rule_id).join(", ")}</>}.
+        </p>
+      ) : (
+        <p className="text-[13px] text-fg-2" data-testid="rules-wizard-level">No level: {rec.reason}</p>
+      )}
+      {level?.keep_current && level.keep_current.length > 0 && (
+        <p className="text-[12px] text-fg-2">
+          Kept as they are (already stricter than the level): {level.keep_current.map((k) => k.rule_id).join(", ")}.
+        </p>
+      )}
+      {rec.tightenings.length > 0 && (
+        <div className="flex flex-col gap-0.5" data-testid="rules-wizard-tightenings">
+          <span className="text-[12px] font-semibold">Tighter than the level, already in the repo</span>
+          {rec.tightenings.map((t) => (
+            <span key={t.rule_id} className="flex flex-wrap items-baseline gap-1.5 text-[11.5px] text-fg-2">
+              {t.title}: {showParams(t.params)}
+              {t.citations.map((c) => (
+                <Cite key={c.finding_id} c={c} />
+              ))}
+            </span>
+          ))}
+        </div>
+      )}
+      {rec.kept_outside.length > 0 && (
+        <div className="flex flex-col gap-0.5" data-testid="rules-wizard-kept-outside">
+          <span className="text-[12px] font-semibold">Kept outside Graphban</span>
+          {rec.kept_outside.map((k) => (
+            <span key={k.finding_id} className="flex flex-wrap items-baseline gap-1.5 text-[11.5px] text-fg-2">
+              {k.bucket === "external" ? "Enforced outside Graphban" : "Guidance (no primitive can express it)"}: {k.label ?? k.text}
+              <Cite c={k} />
+            </span>
+          ))}
+        </div>
+      )}
+      <span className="text-small text-muted">{rec.trial}</span>
+    </section>
+  );
+}
 
 /** One answer: absent = "Keep the default". */
 type Answers = Record<string, Params>;
@@ -59,6 +166,8 @@ export function SetupWizard({
   const canWrite = useCanWriteRules(activeId);
   const save = useSetRuleToggles(activeId);
   const { data: toggles } = useRuleToggles(activeId);
+  const recQ = useImportRecommendation(activeId);
+  const recError = recQ.isError ? errorDetail(recQ.error, "the server did not answer") : null;
   const steps = WIZARD_STEPS.map((id) => flow.stages.find((s) => s.id === id)).filter((s): s is NonNullable<typeof s> => !!s);
   const [index, setIndex] = React.useState(0); // index === steps.length is the review step
   const [answers, setAnswers] = React.useState<Answers>({});
@@ -234,6 +343,7 @@ export function SetupWizard({
             </li>
           ))}
         </ul>
+        {recQ.data && <Recommendation rec={recQ.data} />}
 
         {step && (
           <section className="flex flex-col gap-3" aria-label={`${step.title} questions`} data-testid={`rules-wizard-step-${step.id}`}>
@@ -252,7 +362,7 @@ export function SetupWizard({
                   <span className="text-[13px] font-semibold leading-snug">{r.title}</span>
                   {r.summary && <span className="text-[12px] leading-snug text-fg-2">{r.summary}</span>}
                   <span className={cn(MONO, "text-[10.5px] text-muted")}>{r.id}</span>
-                  <span className="text-[11.5px] text-muted" data-testid="rules-wizard-detected">Nothing detected</span>
+                  <Detected ruleId={r.id} rec={recQ.data} loading={recQ.isLoading} error={recError} />
                   <div className="flex gap-1.5" role="group" aria-label={`${r.title}: your answer`}>
                     <button
                       type="button"

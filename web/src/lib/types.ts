@@ -4355,6 +4355,55 @@ export interface ImportRunReport {
   findings: ImportFinding[];
 }
 
+/** A finding's file citation, as the recommendation names it (GRPH-2415). */
+export interface ImportCitation { finding_id: number; path: string | null; lines: string | null; url?: string | null }
+
+/** One finding of the run, for the setup wizard's detected column. `gap` reads as `guidance`. */
+export interface DetectedFinding extends ImportCitation {
+  bucket: "proposed" | "external" | "guidance" | string;
+  stage: string;
+  rule_id: string | null;
+  quote: string;
+  label: string | null;
+  refused: string | null;
+}
+
+export interface LevelScore {
+  profile: string;
+  title: string;
+  score: number;
+  held: { rule_id: string; pin: Record<string, unknown>; value: Record<string, unknown>; finding_ids: number[] }[];
+  missing: { rule_id: string; pin: Record<string, unknown>; value: Record<string, unknown> | null }[];
+  /** Pins the project already beats: applying the level would loosen them, so they stay. */
+  keep_current?: { rule_id: string; pin: Record<string, unknown>; current: Record<string, unknown> | null }[];
+}
+
+/** GET /projects/{id}/rules/recommendation: the level, tightenings and kept-outside findings
+ * an import run implies. Reads only; `level` is null (with `reason`) when nothing can be named. */
+export interface ImportRecommendation {
+  project_id: string;
+  run_id: number | null;
+  commit: string | null;
+  pack_loaded: boolean;
+  pack_version: string | null;
+  trial: string;
+  level: LevelScore | null;
+  reason: string | null;
+  scores: LevelScore[];
+  tightenings: {
+    rule_id: string;
+    kind: "library" | "new_rule";
+    primitive: string | null;
+    title: string;
+    params: Record<string, unknown>;
+    level_value: Record<string, unknown> | null;
+    citations: ImportCitation[];
+  }[];
+  kept_outside: (ImportCitation & { bucket: "external" | "guidance"; stage: string; label: string | null; text: string })[];
+  conflicts: { rule_id: string; chosen: Record<string, unknown>; note: string; findings: (ImportCitation & { params: Record<string, unknown> })[] }[];
+  detected: DetectedFinding[];
+}
+
 export interface ImportRunSummary { id: number; commit: string; created_by: string; created_at: string | null; unread: number }
 
 /** Who decided a proposal, when and why, read from its audit event (GRPH-1807). */

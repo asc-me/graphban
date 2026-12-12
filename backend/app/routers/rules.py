@@ -429,6 +429,15 @@ def get_import_run(project_id: str, run_id: int, db: Session = Depends(get_db),
     return _adoption(import_runs.report, db, project_id, run_id)
 
 
+@router.get("/projects/{project_id}/rules/recommendation")
+def import_recommendation(project_id: str, run_id: int | None = None,
+                          db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """The level, tightenings and kept-outside findings the project's import run implies
+    (GRPH-2415): the latest run unless `run_id` names one. Reads only; nothing is applied."""
+    authz.require_readable(db, user.id, project_id)
+    return _adoption(rules_recommend.recommend_level, db, project_id, run_id)
+
+
 @router.post("/projects/{project_id}/rules/import-runs/{run_id}/adopt")
 def adopt_import_run(project_id: str, run_id: int, body: ImportAdopt,
                      db: Session = Depends(get_db), principal=Depends(get_user_or_agent_key)):
