@@ -666,3 +666,111 @@ def test_drift_measures_a_generated_files_pin_against_the_blanked_default(client
         assert d["state"] == "clean" and d["drift"] == []
     finally:
         P.CURRENT.profiles.pop("gen")
+
+
+# ---- a trial's rules observe (GRPH-2416 / PRD-P123) ----------------------------------------------
+# `gban adopt --apply` ends with POST /rules/adopt-trial. The failure these exist for: a trial
+# that blocks somebody's claim, review or merge on day one is a trial nobody keeps — so every
+# rule it applies observes, a rule the repo already enforced itself (and the project had active)
+# included.
+
+EFFORT = "review.sabotage_required"
+DONE = T.DONE_PREDICATES_RULE
+
+
+@pytest.fixture()
+def trial_pack(client, monkeypatch):
+    from app.services import rule_proposals as RP
+    monkeypatch.setattr(RP, "FILE_READER", lambda repo, path, commit: True)
+    monkeypatch.setattr(T, "LIBRARY", {})
+    for rid, params in ((EFFORT, {"min_effort": 0}), (DONE, {"predicates": []})):
+        T.register(T.LibraryRule(id=rid, stage="review", title=rid, summary="s",
+                                 enforcement="enforced", enforcer=R.Enforcer("doc", "x"),
+                                 default_on=False, default_params=params))
+    monkeypatch.setattr(P, "CURRENT", P.Pack(
+        "t", "1.0.0", "1.0.0", "0.0.0", {EFFORT: {"primitive": "sabotage_receipt"}}, {},
+        {"exploratory": {"id": "exploratory", "title": "Exploratory", "version": "1",
+                         "rules": {EFFORT: {"state": "on", "params": {"min_effort": 1}}}},
+         "standard": {"id": "standard", "title": "Standard", "version": "1",
+                      "rules": {EFFORT: {"state": "on", "params": {"min_effort": 3}},
+                                DONE: {"state": "on", "params": {"predicates": ["suite_green"]}}}}},
+        []))
+
+
+def _trial_finding(rule_id, params, path=".claude/settings.json"):
+    return {"bucket": "proposed", "stage": "Review", "quote": f"{rule_id} {params}",
+            "source": {"path": path, "lines": "1-2"},
+            "proposal": {"kind": "tighten", "rule_id": rule_id, "params": params,
+                         "citations": [{"kind": "file", "ref": {"path": path, "commit": "abc123",
+                                                                 "lines": "1-2"}}]}}
+
+
+def _trial_project(client, auth, findings):
+    pid = client.post("/api/projects", json={"name": "Trial"}, headers=auth).json()["id"]
+    r = client.post(f"/api/projects/{pid}/rules/import-runs",
+                    json={"commit": "abc123", "findings": findings}, headers=auth)
+    assert r.status_code == 201, r.text
+    return pid, r.json()["id"]
+
+
+def test_a_trial_applies_the_level_and_tightenings_and_every_rule_observes(client, auth,
+                                                                           trial_pack):
+    # The repo enforces sabotage at min_effort 5 itself, and the project already has that rule
+    # ACTIVE at 5: adopting must not leave it enforcing.
+    pid, run = _trial_project(client, auth, [_trial_finding(EFFORT, {"min_effort": 5}),
+                                             _trial_finding(DONE, {"predicates": ["suite_green"]})])
+    r = client.put(f"/api/rules/toggles/{EFFORT}", params={"project_id": pid},
+                   json={"on": True, "params": {"min_effort": 5}, "reason": "ours already"},
+                   headers=auth)
+    assert r.status_code == 200, r.text
+    db = _db()
+    try:
+        assert R.levels_in_force(db, pid)[EFFORT] == "enforce"
+    finally:
+        db.close()
+
+    r = client.post(f"/api/projects/{pid}/rules/adopt-trial", json={"run_id": run}, headers=auth)
+
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["level"] == "standard"
+    assert out["applied"] == sorted([EFFORT, DONE]) == out["observing"]
+    db = _db()
+    try:
+        levels = R.levels_in_force(db, pid)
+        for rid in out["applied"]:
+            got = T.resolve(db, rid, pid)
+            assert got["state"] == "observing", (rid, got)
+            assert levels[rid] == "observe", rid
+        assert "enforce" not in {levels[rid] for rid in out["applied"]}
+        # The stricter value the repo holds is kept, observing; the level's own pin is applied.
+        assert T.resolve(db, EFFORT, pid)["params"]["value"]["min_effort"] == 5
+        assert T.resolve(db, DONE, pid)["params"]["value"]["predicates"] == ["suite_green"]
+    finally:
+        db.close()
+    applied = client.get("/api/rules/profiles", params={"project_id": pid}, headers=auth).json()
+    assert applied["applied"]["profile"] == "standard"
+
+
+def test_a_trial_with_no_run_applies_nothing_and_says_why(client, auth, trial_pack):
+    pid = client.post("/api/projects", json={"name": "Bare"}, headers=auth).json()["id"]
+    r = client.post(f"/api/projects/{pid}/rules/adopt-trial", json={}, headers=auth)
+    assert r.status_code == 200, r.text
+    assert r.json()["level"] is None and r.json()["applied"] == []
+    assert "import" in r.json()["reason"]
+
+
+def test_a_trial_is_a_persons_act_and_changes_nothing_when_refused(client, auth, trial_pack):
+    pid, run = _trial_project(client, auth, [_trial_finding(EFFORT, {"min_effort": 1})])
+    db = _db()
+    try:
+        from app.errors import Refused as Refusal
+        from app.models import ApiKey
+        with pytest.raises(Refusal):
+            RO.adopt_trial(db, ApiKey(id="k", name="k", project_id=pid), pid, run_id=run)
+        assert T.resolve(db, EFFORT, pid)["on"]["value"] is False
+    finally:
+        db.close()
+    r = client.post(f"/api/projects/{pid}/rules/adopt-trial", json={"run_id": run}, headers=auth)
+    assert r.status_code == 200, r.text
+    assert r.json()["level"] == "exploratory" and r.json()["applied"] == [EFFORT]

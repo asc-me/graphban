@@ -271,6 +271,120 @@ def apply_project_profile(db: Session, user, project_id: str, profile_id: str, *
             "excepted": excepted, "skipped_locked": locked}
 
 
+# ---- a trial's rules (GRPH-2416 / PRD-P123) ---------------------------------------------------
+# `gban adopt --apply` applies the recommended level and tightenings here, every rule observing:
+# a trial records what each rule would have done and never blocks a claim, review or merge —
+# including a rule the repo already enforced itself, or one the project had active before.
+
+TRIAL_REASON = "gban adopt: a trial — every adopted rule observes and blocks nothing"
+
+
+def _can_observe(rule_id: str) -> bool:
+    """A rule held in a `RuleToggle` row can observe. `memory.write_mode` is a column on the
+    project and always in force, so a trial leaves it as it is."""
+    return rule_id != rule_toggles.MEMORY_WRITE_MODE_RULE
+
+
+def adopt_trial(db: Session, user, project_id: str, *, run_id: int | None = None,
+                reason: str | None = None) -> dict:
+    """Apply what `rules_recommend.recommend_level` names for the project's import run — the
+    level's `on` pins (a pin the project already beats, `keep_current`, keeps the project's
+    value) and the library tightenings — with every rule OBSERVING, and adopt the run's open custom-rule proposals
+    (which start observing). One transaction for the library rules: a refusal at any rule
+    writes nothing and names it. An org-locked rule is skipped and named (the org's value
+    holds, and a project cannot set it). An `off` pin is not applied: turning a rule off is
+    not something a trial observes."""
+    from app.models import ImportFinding
+    from app.services import rule_proposals, rules_recommend
+    rule_toggles._require_person(db, user)
+    authz.require_writable(db, user.id, project_id)
+    if authz.project_role(db, user.id, project_id) not in rule_toggles.PROJECT_ADMIN_ROLES:
+        raise Refused(403, "adopting rules needs the project's owner or an admin",
+                      rule_id=rule_toggles.ADMIN_RULE)
+    why = rule_toggles._reason(reason or TRIAL_REASON)
+    rec = rules_recommend.recommend_level(db, project_id, run_id)
+    level = rec.get("level")
+    wants: dict[str, dict] = {}
+    left: list[dict] = []
+    kept_current: list[str] = []
+    prof = None
+    if level is not None:
+        prof, plan = _plan(level["profile"])
+        keep = {k["rule_id"] for k in level.get("keep_current") or []}
+        for rid, changes in sorted(plan.items()):
+            if rid in keep:
+                # The project already holds something stricter: its value stays, and it
+                # observes like the rest — an adopt never leaves a rule it names enforcing.
+                wants[rid] = {"on": True}
+                kept_current.append(rid)
+            elif not changes["on"]:
+                left.append({"rule_id": rid, "why": "an off pin: a trial observes, it never "
+                                                    "turns a rule off"})
+            else:
+                wants[rid] = {"on": True, **({"params": changes["params"]}
+                                             if "params" in changes else {})}
+    for t in rec.get("tightenings") or []:
+        if t.get("kind") != "library" or t["rule_id"] not in rule_toggles.LIBRARY:
+            continue
+        w = wants.setdefault(t["rule_id"], {"on": True})
+        w["params"] = {**(w.get("params") or {}), **(t.get("params") or {})}
+    for rid in sorted(wants):
+        if not _can_observe(rid):
+            wants.pop(rid)
+            left.append({"rule_id": rid, "why": "always in force, so it cannot observe; "
+                                                "left as it is"})
+    locked = sorted(rid for rid in wants if rule_toggles.resolve(db, rid, project_id)["locked"])
+    for rid in locked:
+        wants.pop(rid)
+    staged = []
+    for rid, changes in sorted(wants.items()):
+        try:
+            row, before, old = rule_toggles._stage_project_toggle(db, project_id, rid,
+                                                                  dict(changes), user)
+            # Every write re-arms observing — a rule the project had active included.
+            row.observing_since = utcnow()
+            db.flush()
+        except (NotFound, Validation, Refused) as e:
+            db.rollback()
+            if isinstance(e, Refused):
+                e.detail = f"{rid}: {e.detail}"
+                raise e
+            raise Validation(f"{rid}: {e}", hint="nothing was applied") from e
+        except Exception:
+            db.rollback()
+            raise
+        staged.append((rid, row, before, old))
+    db.commit()
+    for rid, row, before, old in staged:
+        rule_toggles._record_project_toggle(db, project_id, rid, row, before, old, user, why)
+    custom: list[str] = []
+    drafts = [c["finding_id"] for t in rec.get("tightenings") or [] if t.get("kind") == "new_rule"
+              for c in t.get("citations") or [] if c.get("finding_id")]
+    if drafts:
+        pids = [f.proposal_id for f in db.scalars(select(ImportFinding).where(
+            ImportFinding.id.in_(drafts))) if f.proposal_id]
+        from app.models import RuleProposal
+        open_ids = [p.id for p in db.scalars(select(RuleProposal).where(
+            RuleProposal.id.in_(pids), RuleProposal.status == "open"))] if pids else []
+        if open_ids:
+            custom = [p.rule_id for p in rule_proposals.adopt(db, user, project_id, open_ids, why)]
+    applied = sorted(rid for rid, *_ in staged)
+    if level is not None:
+        events_svc.record_user(
+            db, user, action="apply_rule_profile", target_type="project", target_id=project_id,
+            project_id=project_id,
+            meta={"profile": level["profile"], "profile_version": prof.get("version"),
+                  "pack_version": rule_pack.CURRENT.version, "reason": why,
+                  "rules": applied, "written": applied, "observe": True, "trial": True,
+                  "exceptions": sorted(l["rule_id"] for l in left), "skipped": locked,
+                  "pins": _pins(prof)})
+    return {"project_id": project_id, "run_id": rec.get("run_id"),
+            "level": level["profile"] if level else None, "reason": rec.get("reason"),
+            "applied": applied, "observing": applied, "custom_rules": sorted(custom),
+            "kept_current": kept_current, "left": left, "skipped_locked": locked, "kept_outside": rec.get("kept_outside") or [],
+            "trial": rec.get("trial")}
+
+
 def _loses_entries(now: dict, want: dict) -> bool:
     """True when a list param now holds fewer entries than the level pinned (the hand edit
     removed one); adding entries is not a loosening."""
