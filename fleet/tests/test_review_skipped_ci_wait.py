@@ -102,6 +102,34 @@ def test_a_head_read_from_ci_when_no_head_commit_is_reported():
     assert watcher.review_hold(row)[0] == "stale"
 
 
+# -- the stuck watcher (`gbfleet service status`, the stall notice) ------------------------
+
+def _judged(row: dict) -> dict:
+    return watcher._judge("drain-p122", "GRPH-P122", [row], [row], set())
+
+
+def test_the_stuck_watcher_reports_two_change_asks_as_a_persons():
+    row = _judged(_row(CHANGE, CHANGE))
+    assert row["reason"] == watcher.REASON_PERSON
+    assert "GRPH-2410" in row["person_act"] and OLD[:12] in row["person_act"]
+
+
+def test_the_stuck_watcher_does_not_report_a_ci_wait_hold_as_a_persons():
+    """Sabotage: make `needs_person` return every hold. It reads `needs-person` again."""
+    row = _judged(_row(CI_WAIT, CI_WAIT))
+    assert row["reason"] == watcher.REASON_IDLE  # withheld from review, so not unclaimed
+    assert "person_act" not in row
+
+
+def test_the_stuck_watcher_does_not_report_an_old_heads_hold_after_the_head_moves():
+    """Sabotage: filter `_judge`'s reviews on the raw `review_needs_person`. The new head's
+    row stops being an unclaimed review."""
+    row = _judged(_row(CHANGE, CHANGE, head=NEW, why=_why(head=OLD, last=CHANGE)))
+    assert row["reason"] == watcher.REASON_REVIEW  # the new head is reviewable work
+    assert row["detail"] == "GRPH-2410"
+    assert "person_act" not in row and OLD[:12] not in str(row)
+
+
 # -- the drain ----------------------------------------------------------------------------
 
 def _go(git_repo, tmp_path, scripts, state, review, sleep=lambda _: None):
