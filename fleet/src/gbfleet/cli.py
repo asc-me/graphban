@@ -340,6 +340,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="load the key file of an already-installed service (e.g. drain) instead of "
              f"writing <name>.env from ${API_KEY_ENV}. No key is copied, and uninstalling "
              "this unit never deletes the borrowed file")
+    svc_install.add_argument(
+        "--drain", default="", metavar="DRAIN",
+        help="install a drain-record service (GRPH-2395): the unit runs `until --drain "
+             "DRAIN`, which reads the record's scopes every cycle. Same as putting --drain "
+             "after `--`")
     svc_install.add_argument("rest", nargs=argparse.REMAINDER,
                              help="arguments for `gbfleet until`")
     svc_status = svc_do.add_parser("status", help="installed? running? and with which PATH?")
@@ -481,6 +486,12 @@ def build_parser() -> argparse.ArgumentParser:
              "line items only. Bare `--line` is the project's line; a line id names it. "
              "Exclusive with --prd. Runs in its own clone: one supervisor lock per checkout, "
              "so do not start it on a checkout a --prd drain holds")
+    until.add_argument(
+        "--drain", default="", metavar="DRAIN",
+        help="run the scopes a drain RECORD names (GRPH-2395): read at the start of every "
+             "cycle, so a scope added with add_to_drain is run on the next cycle with no "
+             "restart and no new key. Exclusive with --prd, --line and --seats. Without it, "
+             "--prd and --line create or reuse their own one-scope record and run as before")
     until.add_argument(
         "--mcp-server", action="append", default=[], metavar="NAME",
         help="share one of YOUR MCP servers with each child, by exact name (e.g. context7). "
@@ -1263,12 +1274,23 @@ def _until(args) -> int:
             print(f"gbfleet until: {problem}", file=sys.stderr)
             return 2
         args.on = args.on[0]
-        if args.prd or args.line is not None:
-            print("gbfleet until: --on cannot be combined with --prd or --line", file=sys.stderr)
+        if args.prd or args.line is not None or args.drain:
+            print("gbfleet until: --on cannot be combined with --prd, --line or --drain",
+                  file=sys.stderr)
             return 2
         return _watch(args, api_key)
     if args.line is not None and args.prd:
         print("gbfleet until: --prd and --line cannot be combined", file=sys.stderr)
+        return 2
+    if args.drain and (args.prd or args.line is not None):
+        # GRPH-2395. The record is the scope; a flag beside it would be a second answer.
+        print("gbfleet until: --drain takes its scopes from the drain record; it cannot be "
+              "combined with --prd or --line", file=sys.stderr)
+        return 2
+    if args.drain and args.seats_file:
+        print("gbfleet until: --drain cannot be combined with --seats: a pre-minted seat "
+              "carries no scope, so its child could claim past every scope in the record",
+              file=sys.stderr)
         return 2
     if args.subagents is not None and args.subagents < 0:
         print("gbfleet until: --subagents must be 0 or more", file=sys.stderr)
@@ -1313,6 +1335,12 @@ def _until(args) -> int:
 
     planner = Graphban(base_url=args.server, api_key=api_key, allowed=PLANNER_TOOLS, project_id=args.project)
     supervisor = Graphban(base_url=args.server, api_key=api_key, allowed=ALLOWED_TOOLS, project_id=args.project)
+    if args.dry_run and args.drain:
+        print("gbfleet until: --dry-run with --drain is not supported yet; dry-run each "
+              "scope with --prd or --line", file=sys.stderr)
+        planner.close()
+        supervisor.close()
+        return 2
     if args.dry_run:
         # BEFORE the lock and before anything is minted (GRPH-819). A dry run that acquired the
         # repository would stop being one, and a planner asking "what would this take?" while a
@@ -1362,8 +1390,23 @@ def _until(args) -> int:
             print(f"capped at --max-workers {args.max_workers}; "
                   f"{got['clusters_free']} clusters are free", file=sys.stderr)
         return 0
+    from . import until as until_mod
+    if not args.drain and (args.prd or args.line is not None):
+        # GRPH-2395. A `--prd` / `--line` run creates or reuses its one-scope drain record,
+        # best effort: whatever the answer, the run below is the run it always was.
+        note = until_mod.ensure_scope_record(
+            planner, prd=args.prd or None, line=args.line if not args.prd else None,
+            name=os.environ.get(until_mod._SERVICE_NAME_ENV, ""))
+        print(f"gbfleet until: {note}", file=sys.stderr)
+    runner = run_until
+    if args.drain:
+        def runner(*a, **kw):  # noqa: E306 — same call, the record's scopes instead of one
+            kw.pop("prd", None)
+            kw.pop("line", None)
+            return until_mod.run_drain(*a, drain=args.drain, run_one=run_until,
+                                       on_scope=emit_until, **kw)
     try:
-        result = run_until(
+        result = runner(
             Path(args.repo),
             factory,
             planner,
@@ -1702,6 +1745,10 @@ def _service(args) -> int:
         return 0
 
     rest = [a for a in (args.rest or []) if a != "--"]
+    if getattr(args, "drain", "") and rest and "--drain" not in rest \
+            and not any(a.startswith("--drain=") for a in rest):
+        # In front: anything after a child command template belongs to that template.
+        rest = ["--drain", args.drain, *rest]
     # No until arguments is not "nothing to run" when that name already has a unit.
     # Status tells the operator to run exactly `install --name X`, and that command
     # has to load the unit as written (GRPH-1872). A name with no unit still falls
