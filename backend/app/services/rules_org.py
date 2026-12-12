@@ -96,13 +96,33 @@ def _enforceable(rule_id: str) -> bool:
     return r is not None and not r.unmeasured_reason
 
 
+def profile_order() -> list[str]:
+    """The loaded pack's profile ids, loosest first: `STRICTNESS`, then the pack's others by id.
+    Empty when no pack is loaded, so nothing can name a level the pack does not ship."""
+    pack = rule_pack.CURRENT
+    profiles = pack.profiles if pack else {}
+    return [p for p in STRICTNESS if p in profiles] + sorted(p for p in profiles if p not in STRICTNESS)
+
+
+def profile_pins(profile_id: str) -> dict[str, dict]:
+    """The rules a loaded profile pins, by rule id (`{}` for a profile the pack lacks)."""
+    pack = rule_pack.CURRENT
+    prof = pack.profiles.get(profile_id) if pack else None
+    return _pins(prof) if prof else {}
+
+
+def profile_usable(profile_id: str) -> bool:
+    """False when the profile pins repo-specific rules, so applying it is refused (`_plan`)."""
+    return not _repo_specific_pins(profile_pins(profile_id))
+
+
 def project_profiles(db: Session, user, project_id: str) -> dict:
     """The pack's profiles with their pins, and the project's applied level (the latest
     `apply_rule_profile` event for it, or None). Readable by anyone who can read the project."""
     authz.require_readable(db, user.id, project_id)
     pack = rule_pack.CURRENT
     profiles = pack.profiles if pack else {}
-    order = [p for p in STRICTNESS if p in profiles] + sorted(p for p in profiles if p not in STRICTNESS)
+    order = profile_order()
     ev = _last_applied_any(db, "project", project_id)
     meta = (ev.meta or {}) if ev else {}
     applied = None

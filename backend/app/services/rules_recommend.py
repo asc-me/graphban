@@ -19,7 +19,9 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import CodeNode, Item, Observation, RuleSuggestionDismissal
+from app.models import (
+    CodeNode, ImportFinding, ImportRun, Item, Observation, RuleProposal, RuleSuggestionDismissal,
+)
 from app.services import observations as observations_svc
 from app.services import platform as platform_svc
 from app.services import rule_pack
@@ -335,3 +337,215 @@ def restore(db: Session, project_id: str, suggestion_id: str) -> bool:
     db.delete(row)
     db.commit()
     return True
+
+
+# ---- a level from the repo's own config (GRPH-2415 / PRD-P123) --------------------------------
+# An import run's findings say what the repo already holds: each filed proposal (from the
+# server's parsers or the prose skill attached to the run) is a value on one rule. From those the
+# engine names the pack profile the repo is closest to, what it holds on top of that level, and
+# what stays outside Graphban. It reads only: nothing is applied, and a trial's rules observe.
+
+#: A run's buckets as the recommendation names them (`gap` is guidance: no primitive holds it).
+_OUTSIDE = {"external": "external", "gap": "guidance"}
+_STRICTER = "tighten"
+
+
+def _cite_of(f: ImportFinding) -> dict:
+    src = f.source or {}
+    return {"finding_id": f.id, "path": src.get("path"), "lines": src.get("lines") or None,
+            "url": src.get("url")}
+
+
+def _primitive(p: RuleProposal) -> str | None:
+    from app.services import rules_import
+    return p.primitive or (rules_import._library_primitive(p.rule_id) if p.rule_id else None)
+
+
+def _value_holds(primitive: str | None, have: dict | None, want: dict | None) -> bool:
+    """True when `have` (None = off) is at least as strict as `want` on every param `want`
+    names. Equal counts; a param with no comparator must match exactly."""
+    if want is None:
+        return True
+    if have is None:
+        return False
+    for k, v in want.items():
+        if have.get(k) == v:
+            continue
+        if primitive is None or rule_pack.direction(primitive, {k: v}, {k: have.get(k)}) != _STRICTER:
+            return False
+    return True
+
+
+def _held_values(db: Session, findings: list[ImportFinding]) -> tuple[dict, list[dict], list[dict]]:
+    """`(held, conflicts, new_rules)`. `held` maps a library rule to the value the repo holds
+    (`{"params", "primitive", "findings"}`); when sources disagree it keeps the stricter value
+    and the conflict lists every finding with its file."""
+    pids = [f.proposal_id for f in findings if f.proposal_id]
+    props = {p.id: p for p in db.scalars(select(RuleProposal).where(RuleProposal.id.in_(pids)))} \
+        if pids else {}
+    by_rule: dict[str, list[tuple[ImportFinding, RuleProposal]]] = {}
+    new_rules: list[dict] = []
+    for f in findings:
+        p = props.get(f.proposal_id) if f.proposal_id else None
+        if p is None:
+            continue
+        if p.kind == "new_rule":
+            new_rules.append({"rule_id": p.rule_id, "kind": "new_rule", "primitive": p.primitive,
+                              "title": (p.draft or {}).get("title") or p.rule_id,
+                              "params": p.params or {}, "level_value": None,
+                              "citations": [_cite_of(f)]})
+        elif p.rule_id and p.kind in ("turn_on", "tighten"):
+            by_rule.setdefault(p.rule_id, []).append((f, p))
+    held: dict[str, dict] = {}
+    conflicts: list[dict] = []
+    for rid, rows in sorted(by_rule.items()):
+        prim = _primitive(rows[0][1])
+        best = rows[0][1].params or {}
+        for _, p in rows[1:]:
+            cand = p.params or {}
+            if cand != best and prim and rule_pack.direction(prim, best, cand) == _STRICTER:
+                best = cand
+        held[rid] = {"params": best, "primitive": prim, "findings": [f.id for f, _ in rows]}
+        if len({repr(sorted((p.params or {}).items())) for _, p in rows}) > 1:
+            conflicts.append({
+                "rule_id": rid, "chosen": best,
+                "note": "the repo's sources disagree; the stricter value is recommended",
+                "findings": [{**_cite_of(f), "params": p.params or {}} for f, p in rows]})
+    return held, conflicts, new_rules
+
+
+def _score_profiles(held: dict[str, dict]) -> list[dict]:
+    """Each usable profile, loosest first, with the pins the repo holds and the ones it does
+    not. Only `on` pins are counted: an `off` pin is not something a repo can show it holds."""
+    from app.services import rules_org
+    out = []
+    for pid in rules_org.profile_order():
+        if not rules_org.profile_usable(pid):
+            continue
+        prof = rule_pack.CURRENT.profiles[pid]
+        has, lacks = [], []
+        for rid, pin in sorted(rules_org.profile_pins(pid).items()):
+            if pin.get("state", "on") != "on":
+                continue
+            want = pin.get("params") or {}
+            h = held.get(rid)
+            prim = (h or {}).get("primitive") or _library_primitive_of(rid)
+            row = {"rule_id": rid, "pin": want}
+            if h is not None and _value_holds(prim, h["params"], want):
+                has.append({**row, "value": h["params"], "finding_ids": h["findings"]})
+            else:
+                lacks.append({**row, "value": h["params"] if h else None})
+        out.append({"profile": pid, "title": prof.get("title", pid), "held": has,
+                    "missing": lacks, "score": len(has)})
+    return out
+
+
+def _library_primitive_of(rule_id: str) -> str | None:
+    from app.services import rules_import
+    return rules_import._library_primitive(rule_id)
+
+
+def _current(db: Session, project_id: str, rule_id: str) -> dict | None:
+    """The rule's current params when it is on, else None (off, or not a library rule)."""
+    try:
+        cur = rule_toggles.resolve(db, rule_id, project_id)
+    except Exception:  # noqa: BLE001 — a rule the library does not carry has no current value
+        return None
+    return dict(cur["params"]["value"] or {}) if cur["on"]["value"] else None
+
+
+def _after_level(db: Session, project_id: str, rule_id: str, pin: dict | None,
+                 primitive: str | None) -> tuple[dict | None, bool]:
+    """`(value, kept)`: the rule's value once the level is recommended. The pin over the
+    current params, unless the project already holds something stricter: a recommendation
+    never loosens, so then the current value stays and `kept` is True. None is off."""
+    cur = _current(db, project_id, rule_id)
+    if pin is None or pin.get("state", "on") != "on":
+        return cur, False
+    pinned = {**(cur or {}), **(pin.get("params") or {})}
+    if cur is not None and cur != pinned and primitive \
+            and rule_pack.direction(primitive, pinned, cur) == _STRICTER:
+        return cur, True
+    return pinned, False
+
+
+def _latest_run(db: Session, project_id: str) -> ImportRun | None:
+    return db.scalars(select(ImportRun).where(ImportRun.project_id == project_id)
+                      .order_by(ImportRun.id.desc()).limit(1)).first()
+
+
+def recommend_level(db: Session, project_id: str, run_id: int | None = None) -> dict:
+    """The level, tightenings and kept-outside findings an import run implies.
+
+    - **level**: the usable pack profile whose `on` pins the repo already holds the most of; a
+      tie goes to the looser (`rules_org.profile_order`). None, with `reason`, when no pack is
+      loaded or the project has no run — never a level the pack does not ship.
+    - **tightenings**: a held value stricter than what the rule would be once the level is
+      applied, and each custom rule a finding drafts. Never a loosening.
+    - **kept_outside**: `external` findings (enforced outside Graphban) and `guidance` ones (no
+      primitive can express them), named as such.
+    - **conflicts**: a rule two sources set differently; the stricter value is kept.
+    - **detected**: every finding with its file citation, for the setup wizard.
+    """
+    from app.services import rules_org
+    run = db.get(ImportRun, run_id) if run_id is not None else _latest_run(db, project_id)
+    if run is not None and run.project_id != project_id:
+        run = None
+    if run_id is not None and run is None:
+        from app.errors import NotFound
+        raise NotFound(f"import run {run_id!r} not found in this project")
+    pack = rule_pack.CURRENT
+    base = {"project_id": project_id, "run_id": run.id if run else None,
+            "commit": run.commit_sha if run else None, "pack_loaded": pack is not None,
+            "pack_version": pack.version if pack else None,
+            "trial": "adopted rules start observing: a trial records, it never blocks"}
+    if run is None:
+        return {**base, "level": None, "reason": "no import run: run `gban rules import`",
+                "scores": [], "tightenings": [], "kept_outside": [], "conflicts": [],
+                "detected": []}
+    findings = [f for f in db.scalars(select(ImportFinding).where(
+        ImportFinding.run_id == run.id).order_by(ImportFinding.id)) if f.bucket != "notice"]
+    props = {p.id: p for p in db.scalars(select(RuleProposal).where(RuleProposal.id.in_(
+        [f.proposal_id for f in findings if f.proposal_id])))} if findings else {}
+    detected = [{**_cite_of(f), "bucket": _OUTSIDE.get(f.bucket, f.bucket), "stage": f.stage,
+                 "rule_id": props[f.proposal_id].rule_id if f.proposal_id in props else None,
+                 "quote": f.quote, "label": f.label, "refused": f.refused} for f in findings]
+    kept = [{**_cite_of(f), "bucket": _OUTSIDE[f.bucket], "stage": f.stage,
+             "label": f.label, "text": f.text or f.quote}
+            for f in findings if f.bucket in _OUTSIDE]
+    held, conflicts, new_rules = _held_values(db, findings)
+    scores = _score_profiles(held) if pack is not None else []
+    level, reason = None, None
+    if pack is None:
+        reason = "no rule pack is loaded, so there is no level to name"
+    elif not scores:
+        reason = "the loaded pack ships no usable profile"
+    else:
+        top = max(s["score"] for s in scores)
+        level = next(s for s in scores if s["score"] == top)  # loosest first: a tie goes looser
+    pins = rules_org.profile_pins(level["profile"]) if level else {}
+    if level is not None:
+        # Pins the project already beats: applying the level would loosen them, so they are
+        # named to leave out (`except`), never recommended down.
+        level = {**level, "keep_current": [
+            {"rule_id": rid, "pin": pin.get("params") or {}, "current": after}
+            for rid, pin in sorted(pins.items())
+            for after, kept in [_after_level(db, project_id, rid, pin, _library_primitive_of(rid))]
+            if kept]}
+    tightenings = []
+    for rid, h in sorted(held.items()):
+        if rid not in rule_toggles.LIBRARY:
+            continue
+        after, _kept = _after_level(db, project_id, rid, pins.get(rid), h["primitive"])
+        if h["params"] == after or not h["primitive"]:
+            continue
+        if rule_pack.direction(h["primitive"], after, h["params"]) != _STRICTER:
+            continue  # never loosen, and a change with no direction is a person's call
+        tightenings.append({"rule_id": rid, "kind": "library", "primitive": h["primitive"],
+                            "title": rule_toggles.LIBRARY[rid].title, "params": h["params"],
+                            "level_value": after,
+                            "citations": [_cite_of(f) for f in findings if f.id in h["findings"]]})
+    tightenings += new_rules
+    return {**base, "level": level, "reason": reason, "scores": scores,
+            "tightenings": tightenings, "kept_outside": kept, "conflicts": conflicts,
+            "detected": detected}
