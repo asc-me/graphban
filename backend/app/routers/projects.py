@@ -231,7 +231,7 @@ def set_watcher_opt_in_on_approval(
 @router.post("/{project_id}/retag", response_model=ProjectOut)
 def retag(
     project_id: str,
-    body: ProjectRetagIn, WatcherOptInOnApprovalWrite,
+    body: ProjectRetagIn,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
