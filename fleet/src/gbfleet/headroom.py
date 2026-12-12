@@ -163,3 +163,85 @@ class Headroom:
                 available, room,
             )
         return Verdict(True, "", available, room)
+
+
+# ---- host capacity for a multi-scope drain (GRPH-2396, P122 "Parallel scheduler") ----------
+#
+# "Host capacity comes from the existing memory gate plus adapter availability (an adapter that
+# is out of quota, or not installed on this host, offers no seats)." One number per cycle, with
+# the reason beside it, because a drain that idles on capacity has to say which half bound.
+
+
+@dataclass(frozen=True)
+class Capacity:
+    """How many MORE seats this host offers this cycle. `seats is None` is "memory not
+    measurable here, the gate does not bind" — never read as 0, and never as unlimited by an
+    adapter: no usable adapter is always 0."""
+
+    seats: int | None
+    reason: str = ""
+    adapters: tuple[str, ...] = ()
+    unavailable: tuple[str, ...] = ()
+
+
+def room_for(room: Headroom, running: int) -> int | None:
+    """How many more children the memory gate admits now: `allow` asked as a count.
+
+    The first child is never gated (the module rule), so with nothing running it is at least
+    one. None when memory cannot be read, the same answer `allow` gives as "did not bind"."""
+    available = room._estimate()
+    fit = fits(available, room.per_child, reserve=room.reserve)
+    if fit is None:
+        return None
+    if running <= 0:
+        return max(1, fit)
+    return max(0, fit)
+
+
+def usable_adapters(
+    names, *, out_of_quota=(), which: Callable[[str], str | None] | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(usable, unavailable-with-why) for the adapters a drain is configured with.
+
+    Not installed is the named vendor's binary missing from PATH (the explicit-selection rule:
+    the NAMED vendor is resolved, nothing is scanned for). Out of quota is whatever the caller
+    has learned this run — a vendor limit, an adapter called dead. An unknown name offers
+    nothing either: a seat on an adapter gbfleet cannot run is not a seat."""
+    import shutil
+
+    from .adapters import ADAPTERS
+
+    look = shutil.which if which is None else which
+    spent = set(out_of_quota or ())
+    usable: list[str] = []
+    unavailable: list[str] = []
+    for name in dict.fromkeys(n for n in names if n):
+        known = ADAPTERS.get(name)
+        if known is None:
+            unavailable.append(f"{name}: no such adapter")
+        elif name in spent:
+            unavailable.append(f"{name}: out of quota")
+        elif look(known.binary) is None:
+            unavailable.append(f"{name}: {known.binary} not installed on this host")
+        else:
+            usable.append(name)
+    return tuple(usable), tuple(unavailable)
+
+
+def host_capacity(
+    room: Headroom, running: int, adapters, *, out_of_quota=(),
+    which: Callable[[str], str | None] | None = None,
+) -> Capacity:
+    """The memory gate's count, or 0 when no configured adapter can run here."""
+    usable, unavailable = usable_adapters(adapters, out_of_quota=out_of_quota, which=which)
+    if not usable:
+        said = "; ".join(unavailable) or "no adapter configured"
+        return Capacity(0, f"no usable adapter on this host ({said})", usable, unavailable)
+    seats = room_for(room, running)
+    if seats is None:
+        return Capacity(None, "memory not measurable on this host; gate did not bind",
+                        usable, unavailable)
+    reason = "" if seats > 0 else (
+        f"no room for another {gigabytes(room.per_child)} child "
+        f"({gigabytes(room.reserve)} reserved)")
+    return Capacity(seats, reason, usable, unavailable)

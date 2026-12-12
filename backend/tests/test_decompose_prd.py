@@ -2939,6 +2939,26 @@ def test_p106_claim_subheading_clauses_routes_the_anaphor_with_its_antecedent():
     assert "Scope and decisions" not in combined
 
 
+# GRPH-2032: the antecedent matches no section while the anaphor's own text does
+# ("the Grok CLI" -> "Scope and decisions"). Gating on the clause's own text would mark
+# the anaphor assigned while nothing places it, so it would vanish from `unassigned`.
+_ANAPHOR_ORPHAN_ANTECEDENT = _P106_ANAPHOR.split("## Acceptance")[0] + """\
+## Acceptance
+1. The zebra migration runs nightly and writes a manifest.
+2. The same for the Grok CLI.
+"""
+
+
+def test_claim_subheading_clauses_reports_an_anaphor_whose_antecedent_matches_no_section():
+    bodies = prd_svc.section_bodies(_ANAPHOR_ORPHAN_ANTECEDENT)
+    combined, _level, _pieces, unassigned, unfiled = prd_svc.claim_subheading_clauses(
+        _ANAPHOR_ORPHAN_ANTECEDENT, _P106_ANAPHOR_TITLES, bodies)
+    assert unassigned == ["The zebra migration runs nightly and writes a manifest.",
+                          "The same for the Grok CLI."]
+    assert unfiled == []
+    assert not any("The same for the Grok CLI." in clauses for clauses in combined.values())
+
+
 def test_anaphoric_openings_route_as_their_antecedent_and_others_as_themselves():
     body = ("## Settings UI\nAI settings lists harnesses.\n\n"
             "## Scope and decisions\nD6. The Grok CLI.\n\n## Acceptance\n"
