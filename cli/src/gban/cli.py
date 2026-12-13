@@ -7,7 +7,9 @@ new act becomes a second place the rules live.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
+import io
 import json
 import os
 import shutil
@@ -212,7 +214,10 @@ def _parser() -> argparse.ArgumentParser:
                      "`deploy.sh --local` into a compose directory like ubuntu-srv's, generates "
                      "the deployment secrets (never printed), publishes the ports on 127.0.0.1, "
                      "installs the compose update helper, opens the web app for your first "
-                     "account, then runs `gban setup` and the harness bridge step. Running it "
+                     "account, then runs the harness bridge step. Inside a git checkout it then "
+                     "hands that checkout to `gban adopt` (the plan; every repo change goes "
+                     "through its manifest); outside one it runs `gban setup` only when exactly "
+                     "one project exists. Running it "
                      "again repairs or reports; it never upgrades, resets data or rewrites the "
                      "env file."))
     srv_do = srv.add_subparsers(dest="server_act", required=True)
@@ -1794,11 +1799,52 @@ def cmd_server(args) -> int:
     except server_mod.Stop as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return exc.code
-    _out({"ok": res.code == 0, "version": res.version, "url": res.web_url, "root": res.root,
-          "bind": res.bind, "lan": opts.lan, "web_port": res.web_port,
-          "api_port": res.api_port, "https_port": res.https_port, "helper": res.helper, "lines": res.lines},
-         server_mod.summary(res, opts), args.as_json)
-    return res.code
+    payload = {"ok": res.code == 0, "version": res.version, "url": res.web_url, "root": res.root,
+               "bind": res.bind, "lan": opts.lan, "web_port": res.web_port,
+               "api_port": res.api_port, "https_port": res.https_port, "helper": res.helper,
+               "lines": res.lines, "adopt": None}
+    if not res.adopt:
+        _out(payload, server_mod.summary(res, opts), args.as_json)
+        return res.code
+    if not args.as_json:
+        print(server_mod.summary(res, opts), flush=True)
+    code, adopted = _install_hands_off_to_adopt(args, res)
+    if args.as_json:
+        payload["adopt"] = adopted
+        payload["ok"] = payload["ok"] and code == 0
+        _out(payload, "", True)
+    return res.code or code
+
+
+def _install_hands_off_to_adopt(args, res) -> tuple[int, dict | None]:
+    """`gban adopt` for the checkout `server install` ran in (GRPH-2440), entered after its
+    server and sign-in steps: the install stored the URL and the session, and the adopt is
+    pointed at that URL, so neither step runs or prompts again. Without `--apply` it is the
+    plan (or, on a terminal, whatever `gban adopt` alone does there); nothing in the repo is
+    changed outside a manifest. Returns the adopt's exit code and, for `--json`, its document."""
+    found = adopt_mod.current(Path(res.adopt))
+    if found is not None:  # a re-run of the install in a repo already adopted: nothing to plan
+        note = {"repo": res.adopt, "skipped": True, "manifest": str(found),
+                "reason": "already adopted"}
+        if not args.as_json:
+            print(f"\n{PROG}: {res.adopt} is already adopted (manifest {found}); "
+                  "nothing to plan")
+        return 0, note
+    adopt_args = argparse.Namespace(
+        server=res.web_url, project=args.project, as_json=args.as_json, apply=False,
+        scope="user", no_install=False, no_permissions=False, no_report=False, undo=False,
+        delete_project=False, yes=False, export=False)
+    if not args.as_json:
+        print(f"\n{PROG}: handing {res.adopt} to `{PROG} adopt`", flush=True)
+        return cmd_adopt(adopt_args), None
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = cmd_adopt(adopt_args)
+    try:
+        doc = json.loads(buf.getvalue() or "null")
+    except ValueError:
+        doc = {"output": buf.getvalue()}
+    return code, doc
 
 
 def cmd_clean(args) -> int:

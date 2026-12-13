@@ -131,8 +131,14 @@ cloning anything (there is no offline install). macOS and Linux only. It:
    `~/.graphban/server/apply`;
 8. prints the sign-up URL and tries to open a browser (no browser, e.g. over SSH, is normal),
    then waits up to 15 minutes for the pairing code it prints to be approved;
-9. runs `gban setup` and the harness bridge step against the new server, and prints the
-   version, directories, bind address and ports, update-helper state and each harness.
+9. runs the harness bridge step against the new server and sends the machine report, and
+   prints the version, directories, bind address and ports, update-helper state and each
+   harness;
+10. inside a git checkout, runs no `gban setup` on it: it hands the checkout to `gban adopt`
+    (the plan, pointed at the new server and session, so adopt never asks for either again),
+    and every repo change goes through the adopt's manifest. Outside a checkout it runs
+    `gban setup` only when exactly one project exists, and names the next step:
+    `cd <your repo> && gban adopt`. An install that stops earlier never reaches this step.
 
 Running it again is safe: an existing install is started (repair), not re-cloned, upgraded
 or re-keyed. Upgrades go through Settings → This box → Updates.
