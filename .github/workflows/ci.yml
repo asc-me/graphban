@@ -643,19 +643,50 @@ jobs:
       # GRPH-2484: a leg ended from outside (0xC000013A, a console Ctrl-C/Ctrl-Break) prints
       # no FAILED line and no summary, and the CI-red note then has nothing to quote. A
       # fresh shell, because the event that ended pytest can end the step's shell too.
+      #
+      # This step runs after ANY failure in the job, so it says only what the leg's own
+      # files show. `pytest -q` prints its last line with NO `====` border
+      # (`1 failed, 1 passed in 0.01s`), and Windows Python ends each line with CR: both
+      # are allowed for, or every ordinary red test would be reported as a Ctrl-C death.
+      # backend/tests/test_ci_shape.py runs this script against real `pytest -q` output.
       - name: Name the exit when no test reported a failure
         if: failure()
         working-directory: fleet
         shell: bash
         run: |
-          code=$(cat shard-exit.txt 2>/dev/null || echo "unrecorded (the step's shell was ended too)")
-          if grep -Eq '^=+ .*[0-9]+ (passed|failed|errors?|skipped).* in [0-9.]+s' shard-suite.log 2>/dev/null; then
-            echo "The suite printed its summary (exit ${code}); the FAILED lines above say what broke."
+          if [ ! -f shard-suite.log ]; then
+            echo "The test run never started (no shard-suite.log): the failed step above says why."
             exit 0
           fi
-          echo "::error::The test run exited ${code} and printed no summary line: no test reported a failure. -1073741510 / 3221225786 is 0xC000013A, the process was ended by a console Ctrl-C/Ctrl-Break event (GRPH-2484)."
+          code=$(cat shard-exit.txt 2>/dev/null | tr -d ' \r\n' || true)
+          # Colour codes and CRs off, so the patterns below can anchor on whole lines.
+          tr -d '\r' < shard-suite.log | sed -E $'s/\033\\[[0-9;]*m//g' > shard-suite.clean
+          summary=$(grep -E '^(=+ )?(no tests ran|[0-9]+ (passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?|rerun)[, ].*) in [0-9.]+s( \([0-9:]+\))?( =+)?$' shard-suite.clean | tail -n 1 || true)
+          if [ -n "$summary" ]; then
+            echo "The suite ran to its summary line (exit ${code:-unrecorded}): ${summary}"
+            exit 0
+          fi
+          case "$code" in
+            -1073741510|3221225786|130)
+              how="exited ${code}. That is the Ctrl-C exit (0xC000013A is -1073741510 / 3221225786; 130 is a shell's 128+SIGINT): a console Ctrl-C/Ctrl-Break event ended the process (GRPH-2484)." ;;
+            "")
+              how="left no exit code: the step's shell ended before it could record one, which is what a console Ctrl-C/Ctrl-Break event (0xC000013A, GRPH-2484) does to every process on the console." ;;
+            *)
+              how="exited ${code}, not a code this step reads as the Ctrl-C exit (0xC000013A): the last lines it printed, above, say how it ended." ;;
+          esac
+          if grep -Eq '^(FAILED|ERROR) ' shard-suite.clean; then
+            said="the FAILED/ERROR lines above were printed before it ended"
+          else
+            said="no test reported a failure"
+          fi
+          echo "::error::The test run printed no summary line; ${said}. It ${how}"
           echo "Tests started and not finished when it ended:"
-          cat test-trail/*.txt 2>/dev/null | awk -F '\t' '$1=="start"{s[$2]=1} $1=="end"{delete s[$2]} END{for (k in s) print "  " k}'
+          inflight=$(cat test-trail/*.txt 2>/dev/null | awk -F '\t' '{sub(/\r$/, "")} $1=="start"{s[$2]=1} $1=="end"{delete s[$2]} END{for (k in s) print "  " k}' || true)
+          if [ -n "$inflight" ]; then
+            echo "$inflight"
+          else
+            echo "  (none recorded in test-trail/)"
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
