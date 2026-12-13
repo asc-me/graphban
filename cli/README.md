@@ -25,6 +25,9 @@ The formula carries no `resource` stanzas — `graphban-cli` has no runtime depe
 there is nothing to vendor and nothing to regenerate when a transitive moves. The supervisor
 is deliberately not in the tap; see below.
 
+To try it on a repo: `gban server install` (a server on this computer), then `gban adopt` from
+inside the checkout — see [Adopting a repo](#adopting-a-repo-gban-adopt).
+
 Add the supervisor too if you run waves — a separate package, and `gban fleet` hands off to
 it. At a terminal, `gban fleet` will offer to run this for you when it finds no supervisor;
 it asks first and never installs on a bare return, because a person who typed a read-only
@@ -70,7 +73,7 @@ uv tool install "git+https://github.com/asc-me/graphban.git#subdirectory=cli"
 Releasing is [docs/releasing.md](https://github.com/asc-me/graphban/blob/main/docs/releasing.md).
 
 ```bash
-gban login --server https://cloud.agentldgr.dev
+gban --server https://cloud.agentldgr.dev login   # --server and --project go before the command
 gban doctor                       # both halves: the ledger, and the local fleet
                                   # (also reports the result to the server; --no-report opts out)
 gban agents                       # the roster, and why an agent is stuck
@@ -160,24 +163,26 @@ install's own containers as free; anything else holding it is "Port taken", nami
 so a later `gban server install` reuses both and says so; `--delete-data` asks first
 (`--yes` answers for a script) and then removes them too.
 
-## Enabling delegation on a project
+## Adopting a repo (`gban adopt`)
 
 ```bash
-gban login          # once, at a terminal
-gban setup          # everything mechanical between that and a delegating agent
-gban setup --auto   # …or every project whose repository sits here or beside here
+gban adopt                          # the plan: every file, home-config entry and service it would touch
+gban adopt --apply                  # make those changes, snapshotted first in one manifest
+gban adopt --undo                   # preview what the undo restores, deletes and leaves
+gban adopt --undo --apply           # undo without asking; the server project is kept
+gban adopt --undo --delete-project  # …and delete the server project too, after a confirmation
+gban adopt --undo --export          # first write the project's rules into AGENTS.md (else CLAUDE.md)
 ```
 
-An agent with the delegation skill runs all of this for you except `gban login`, which it
-hands back as a `! gban login` line to type — it needs a terminal, and no agent has one — and
-then carries on from where you left it.
-
-**The directory names the project.** Run `setup` from inside the repository the work belongs
-to and it matches that directory against the projects you can read. An explicit `--project`
-wins; nothing else does. In particular the default `gban login` stores is *not* used here and
-is named in the refusal when it exists — logging in once inside one project must not quietly
-mint a credential for it while you are standing in another repository, and a key in the wrong
-project is not a mistake anybody notices quickly.
+This is how a repo is moved onto Graphban: after `gban server install` (above), run it from
+inside the checkout. It writes nothing without `--apply`. The apply first writes one manifest,
+`.graphban/adopt/<UTC time>/manifest.json` (gitignored), snapshotting every repo file, home-config
+entry, `.gitignore` line, service and credential it is about to touch, and then runs `gban
+setup` (below) inside it — so everything setup does to an adopted repo is recorded there, and
+`gban adopt --undo` reverses it. A manifest that cannot be written stops the adopt before any
+change. `--scope`, `--no-install`, `--no-permissions` and `--no-report` mean what they mean for
+`gban setup`; `--verbose` lists every skill file in the plan instead of one line; `--yes`
+answers every question yes. A repo already adopted is refused until `gban adopt --undo`.
 
 **`gban adopt` on a terminal is guided.** With stdin and stdout on a terminal, `gban adopt`
 alone takes a checkout from nothing set up to adopted, asking before each thing it would do:
@@ -219,7 +224,34 @@ service it would uninstall, the credential it would revoke and the project's fat
 terminal it then asks `Undo these changes? [y/N]`; without one (or with `--json`) it only
 previews. `--undo --apply` (or `--yes`) undoes without asking. The preview and the undo read
 the same decision per file and entry (`adopt.decide_files` / `decide_entries`), so they cannot
-disagree.
+disagree. `--undo --export` first writes the project's rules in plain words into a marked
+section of `AGENTS.md` (else `CLAUDE.md`, else a new `AGENTS.md`), so a repo leaving Graphban
+keeps them; `--undo --delete-project` also deletes the server project, after a confirmation
+(`--yes` confirms it for a script).
+
+## Enabling delegation on a project
+
+`gban setup` is the step `gban adopt --apply` runs. A repo adopted with `gban adopt --apply`
+already has it done — do not run it again there; its changes would not be in the adopt's
+manifest, so `--undo` would not reverse them. Run `gban setup` yourself on a repo that is
+**not** adopted.
+
+```bash
+gban login          # once, at a terminal
+gban setup          # everything mechanical between that and a delegating agent
+gban setup --auto   # …or every project whose repository sits here or beside here
+```
+
+An agent with the delegation skill runs all of this for you except `gban login`, which it
+hands back as a `! gban login` line to type — it needs a terminal, and no agent has one — and
+then carries on from where you left it.
+
+**The directory names the project.** Run `setup` from inside the repository the work belongs
+to and it matches that directory against the projects you can read. An explicit `--project`
+wins; nothing else does. In particular the default `gban login` stores is *not* used here and
+is named in the refusal when it exists — logging in once inside one project must not quietly
+mint a credential for it while you are standing in another repository, and a key in the wrong
+project is not a mistake anybody notices quickly.
 
 `setup` mints a project-scoped credential, writes the `graphban` and `gbfleet` MCP entries
 into every parent harness that would actually read them, stores that key next to the login
@@ -301,7 +333,7 @@ fails silently, since a gate that always says yes looks exactly like a gate that
 
 ```bash
 gban stack map --dry-run
-gban stack map --project <id>
+gban --project <id> stack map
 ```
 
 Reads this checkout and posts one app-topology record to `POST /api/platform/stack/app`.
