@@ -8688,8 +8688,8 @@ def apply_link_overrides(
         if not isinstance(entry, dict):
             ignore(entry, "not a {section, depends_on} object")
             continue
-        dep = _resolve_section(str(entry.get("section", "")), order)
-        tgt = _resolve_section(str(entry.get("depends_on", "")), order)
+        dep = _resolve_section(str(entry.get("section") or entry.get("a") or ""), order)
+        tgt = _resolve_section(str(entry.get("depends_on") or entry.get("b") or ""), order)
         before = len(kept)
         if dep and tgt:
             kept = [e for e in kept
@@ -8700,8 +8700,21 @@ def apply_link_overrides(
         if not isinstance(entry, dict):
             ignore(entry, "not a {section, depends_on} object")
             continue
-        dep = _resolve_section(str(entry.get("section", "")), order)
-        tgt = _resolve_section(str(entry.get("depends_on", "")), order)
+        # GRPH-2460. `link_items` writes a dependency as `{a, b, type}` — a depends on b —
+        # and a caller reaches for the same shape here. Read it as `{section, depends_on}`
+        # rather than as two blank names, which reported every such link as naming a
+        # section the PRD does not have.
+        if entry.get("type") not in (None, "", "dependency"):
+            ignore(entry, "only a dependency link can be added between sections")
+            continue
+        dep_name = str(entry.get("section") or entry.get("a") or "").strip()
+        tgt_name = str(entry.get("depends_on") or entry.get("b") or "").strip()
+        if not dep_name or not tgt_name:
+            ignore(entry, "names no section: pass {section, depends_on} (or {a, b}, "
+                          "a depending on b)")
+            continue
+        dep = _resolve_section(dep_name, order)
+        tgt = _resolve_section(tgt_name, order)
         if not dep or not tgt:
             ignore(entry, "names a section this PRD does not have")
         elif dep == tgt or any(e["section"] == dep and e["depends_on"] == tgt for e in kept):
