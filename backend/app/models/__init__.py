@@ -907,8 +907,13 @@ class Item(Base):
         """`done` AND carrying work (GRPH-1671). An item closed as a duplicate or as
         superseded is `done` so it leaves the board, but it delivered nothing: the item its
         `resolution` points at carries the delivery. Every count of what a PRD section has
-        delivered reads this, never `status == "done"` alone."""
-        return self.status == "done" and not self.resolution
+        delivered reads this, never `status == "done"` alone.
+
+        A `framing` close (GRPH-2433) is the exception: the item framed a section whose
+        work its dependencies built and signed off, so its section IS delivered."""
+        if self.status != "done":
+            return False
+        return not self.resolution or (self.resolution or {}).get("kind") == "framing"
 
     # The backstop for the mint path (services/items.py): even if minting is bypassed
     # or two agents race, the database refuses a duplicate number within a project.
