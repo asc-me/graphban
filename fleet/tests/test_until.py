@@ -3634,9 +3634,9 @@ def _empty_child_run(
         for pid in _running_pids(git_repo, state):
             _end_pid(pid)
 
-    saved = until_mod.CLAIM_WINDOW
+    saved = until_delegate.CLAIM_WINDOW
     if claim_window is not None:
-        until_mod.CLAIM_WINDOW = claim_window
+        until_delegate.CLAIM_WINDOW = claim_window
     try:
         result = run(
             git_repo, _factory(scripts, "sleeper"),
@@ -3645,7 +3645,7 @@ def _empty_child_run(
             limits=Limits(max_workers=1, child_wall_clock=3600),
         )
     finally:
-        until_mod.CLAIM_WINDOW = saved
+        until_delegate.CLAIM_WINDOW = saved
     return result, seen
 
 
