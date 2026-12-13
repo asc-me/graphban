@@ -39,6 +39,10 @@ dev = [
     # backend and fleet. pytest-timeout fails the one test and dumps its stack instead; the
     # ceiling is under [tool.pytest.ini_options], where its sizing is measured.
     "pytest-timeout>=2.4",
+    # GRPH-2461: `pytest -q` is 130s serial for 1028 tests with the slowest at 3.35s, so the
+    # time is spread evenly and parallelises well: `pytest -q -n auto` measured 27s. Both
+    # cli CI jobs (`cli-tests`, `windows-cli`) run under `-n auto`.
+    "pytest-xdist>=3.6",
 ]
 
 [build-system]
@@ -72,7 +76,7 @@ pythonpath = ["src", "tests"]
 #   slowest single test of 1.12s — over 6x the measured remainder, and 420s is ~375x the
 #   slowest legitimate test.
 # The method is left at pytest-timeout's default (SIGALRM where the platform has it, a timer
-# thread where it does not). The `windows` job runs this same suite where there is no
+# thread where it does not). The `windows-cli` job runs this same suite where there is no
 # SIGALRM, so forcing `timeout_method = "signal"` would leave the second platform unbounded,
 # and forcing `"thread"` ends a timeout with `os._exit(1)`. backend/pyproject.toml's
 # [tool.pytest.ini_options] carries the measurement of three hang shapes against both
