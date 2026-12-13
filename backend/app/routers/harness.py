@@ -8,6 +8,8 @@ Session-authenticated, like the Fleet view beside it: the caller is a person dec
 to change a preference, not an agent working inside one. The supervisor's own view of the same
 facts is `fleet_status.measured`, which it already reads, and `gbfleet doctor` prints.
 """
+from datetime import date, datetime, timedelta, timezone
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -24,6 +26,7 @@ from app.services import routing as routing_svc
 from app.services import harness as harness_svc
 from app.services import harness_rules
 from app.services import headroom as headroom_svc
+from app.services import impact as impact_svc
 from app.services import quotas
 from app.services import harness_surface as surface_svc
 
@@ -203,6 +206,30 @@ def harness_savings(project_id: str, window_days: int | None = None,
     elif project_id not in authz.key_writable_ids(db, who):
         raise HTTPException(404, "no such project")
     return harness_svc.savings(db, project_id, window_days=window_days)
+
+
+@router.get("/impact")
+def harness_impact(project_id: str, start: date | None = Query(None, alias="from"),
+                   end: date | None = Query(None, alias="to"),
+                   db: Session = Depends(get_db), who=Depends(get_user_or_agent_key)):
+    """GRPH-P126 — the console's five impact groups for one project, computed on the box.
+
+    Caught before merge, rule effect, fixed without you, delivery speed and human attention,
+    over the ISO weeks whose Monday falls in [`from`, `to`] (default: the 12 weeks to today).
+    A value nobody reported is unavailable with its reason, never 0. Same credential rule as
+    `/savings`: a user reads what they can read, a key the projects it can write.
+    """
+    end = end or datetime.now(timezone.utc).date()
+    start = start or end - timedelta(weeks=12)
+    if start > end:
+        raise HTTPException(422, "from must be on or before to")
+    if (end - start).days > 1000:
+        raise HTTPException(422, "the range may span at most 1000 days")
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "no such project")
+    return impact_svc.impact(db, project_id, start=start, end=end)
 
 
 @router.get("/recommendations")
