@@ -94,6 +94,18 @@ class ClaudeCode(Adapter):
         """
         return usage_facts(result_record(stdout))
 
+    @staticmethod
+    def session_facts(stdout: str) -> dict:
+        """The `session_id` claude's `--output-format json` record names (GRPH-2449).
+
+        The same one-line `type: result` record `result_facts` reads (fixture
+        `claude_result.json`); `claude --resume <session_id>` continues that session. No
+        record, or one without a session id, is {}.
+        """
+        record = result_record(stdout)
+        sid = record.get("session_id") if isinstance(record, dict) else None
+        return {"session_id": sid} if isinstance(sid, str) and sid else {}
+
     def same_model(self, asked: str, answered: str) -> bool:
         """`--model sonnet` answers as `claude-sonnet-5-5` (measured, 2.1.339).
 

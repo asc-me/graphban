@@ -66,6 +66,33 @@ def _item_brief(client, item_id: str | None) -> dict | None:
     return brief if isinstance(brief, dict) else None
 
 
+def session_to_resume(client, item_id: str | None, adapter: str) -> str | None:
+    """The exact adapter session a rework of `item_id` resumes, or None to start fresh.
+
+    GRPH-2449 (P125 Warm rework part 4). Read from the item's attempt record in the ledger
+    — the brief's `session` — on every call, never cached in this process, so a drain
+    restarted between the bounce and the resume finds the same session. None when the
+    item's latest attempt reported no session (every item in flight when this shipped, an
+    adapter that keeps none), when that session belongs to another adapter, or when the
+    ledger cannot be read: a resume on a guess would write to somebody else's session.
+
+    Call it BEFORE the rework's own launch post. The server reads the item's latest attempt
+    record only, and a launch post opens a new one with no session yet — so asked afterwards,
+    the answer is None and the rework starts fresh (the safe misread, never the wrong session).
+    """
+    brief = _item_brief(client, item_id)
+    session = brief.get("session") if isinstance(brief, dict) else None
+    if not isinstance(session, dict):
+        return None
+    sid = session.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return None
+    recorded = session.get("adapter")
+    if recorded and adapter and recorded.partition(":")[0] != adapter.partition(":")[0]:
+        return None
+    return sid
+
+
 def _skip_exhausted(wave: Wave, check):
     """Wrap an `installed` checker so adapters the wave stopped walking resolve to nothing."""
     def wrapped(row):
