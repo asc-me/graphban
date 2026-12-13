@@ -120,6 +120,10 @@ class Report:
     #: the drain no longer spawns for. None when the run ended before a pass could be
     #: counted (a config refusal, a server error).
     no_progress: dict | None = None
+    #: GRPH-2457. `{"items": {item: {stage: seconds}}, "completed": [{item, completed_at,
+    #: totals}]}`: the time each touched item spent in each stage since the last pass. None
+    #: when the run ended before a pass could be timed.
+    stages: dict | None = None
 
     def as_json(self) -> dict:
         payload = {
@@ -253,6 +257,9 @@ class Report:
         # GRPH-2428. Only when a pass was counted: absent means this run counted none.
         if self.no_progress is not None:
             payload["no_progress"] = dict(self.no_progress)
+        # GRPH-2457. Only when a pass was timed: absent means this run timed none.
+        if self.stages is not None:
+            payload["stages"] = dict(self.stages)
         if self.detail:
             payload["detail"] = self.detail
         return payload
@@ -672,6 +679,79 @@ def _count_pass(planner: Graphban, wave: Wave, path: Path, record: dict, progres
     if new != record:
         _save_no_progress(path, new)
     return new
+
+
+# ---- GRPH-2457: stage timings ----
+#
+# `drain_outcome.note_stages` is the arithmetic; this reads the rows a pass touched, keeps
+# the record between `until` processes (one per repository and scope, beside the
+# no-progress record) and mirrors the last completed item for `gbfleet service status`.
+
+_ITEM_LINE = re.compile(r"^(?:" + re.escape(outcome_mod.NEEDS_PERSON) + r")?([A-Za-z]+-\d+):")
+
+
+def stage_timings_path(repo: Path | str, state: Path | str | None = None, *,
+                       scope: str = "") -> Path:
+    """Where the stage-timings record for this repository and scope persists."""
+    tag = re.sub(r"[^A-Za-z0-9_.-]", "_", str(scope or "")) or "all"
+    if state:
+        return Path(state) / f"stage-timings.{tag}.json"
+    return state_root() / f"{repo_key(repo_root(repo))}.stage-timings.{tag}.json"
+
+
+def _pass_items(wave: Wave, progress: dict, record: dict) -> list[str]:
+    """The items a pass touched: spawned for, merged or waited on, plus every item the record
+    still tracks (an item waiting on CI or a reviewer is touched by nobody, and its wait is
+    exactly what has to be measured)."""
+    found = set((progress.get("items") or {}).keys())
+    found.update(str(k) for k in (getattr(wave, "merged", None) or {}))
+    for line in [*(getattr(wave, "review_waits", None) or []),
+                 *(getattr(wave, "merge_pending", None) or [])]:
+        m = _ITEM_LINE.match(str(line or ""))
+        if m:
+            found.add(m.group(1))
+    found.update((record.get("items") or {}).keys())
+    return sorted(i for i in found if i)
+
+
+def time_stages(planner: Graphban, wave: Wave, path: Path, progress: dict, *,
+                clock: Callable[[], float] = time.time) -> dict:
+    """Read each touched item once, charge the time since the last pass to its stages, and
+    persist. Returns `{"items": {item: {stage: seconds}}, "completed": [...]}` for the
+    summary. Best effort: a row that cannot be read is skipped this pass (its span is charged
+    on the next read), and a record that cannot be written costs the measurement, never the
+    run."""
+    try:
+        record = json.loads(path.read_text())
+        record = record if isinstance(record, dict) else {}
+    except (OSError, ValueError):
+        record = {}
+    seen: dict[str, str] = {}
+    for item in _pass_items(wave, progress, record):
+        try:
+            row = _details(planner, item)
+        except Exception as exc:  # noqa: BLE001 - a measurement never ends the run
+            observe.emit("stage_timings_unread", item=item, detail=str(exc))
+            continue
+        if row is None:
+            continue
+        got = (getattr(wave, "merged", None) or {}).get(item)
+        stage = outcome_mod.stage_of(row, merged=bool(getattr(got, "ok", False)))
+        if stage:
+            seen[item] = stage
+    new, this_pass, completed = outcome_mod.note_stages(record, seen, clock())
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(new))
+    except OSError as exc:
+        observe.emit("stage_timings_unrecorded", detail=str(exc))
+    if completed:
+        drain = service_drain()
+        if drain is not None:
+            from . import service as service_mod
+
+            service_mod.record_stage_totals(drain["service"], completed[-1])
+    return {"items": this_pass, "completed": completed}
 
 
 def notify_no_progress(planner: Graphban, stall: dict, prd: str | None, *,
