@@ -454,3 +454,114 @@ def stopped_items(record: dict | None) -> dict[str, str]:
 def is_stop_line(line: str) -> bool:
     """Whether `line` is a `stopped_items` wait line: the stop itself, not a refusal."""
     return _STOP_LINE in str(line or "")
+
+
+# ---- GRPH-2457: where an item's time went, stage by stage ----
+#
+# Each pass reads the rows it touched and names the stage each is in. The time since the
+# item was last seen is charged to the stage it was in THEN: what was true over that span is
+# what the earlier read said, and the later read only says where it went next. Pure here;
+# `until` reads the rows, supplies the clock and persists the record between processes.
+
+WAITING_TO_BE_PICKED = "waiting_to_be_picked"
+BUILDING = "building"
+WAITING_ON_CI = "waiting_on_ci"
+WAITING_FOR_REVIEWER = "waiting_for_reviewer"
+REVIEWING = "reviewing"
+WAITING_TO_MERGE = "waiting_to_merge"
+#: The stages, in the order an item goes through them.
+STAGES = (WAITING_TO_BE_PICKED, BUILDING, WAITING_ON_CI, WAITING_FOR_REVIEWER, REVIEWING,
+          WAITING_TO_MERGE)
+#: Merged: the item has left every stage, and its totals are final.
+COMPLETE = "complete"
+
+
+def ci_green_on_head(row: dict) -> bool:
+    """Whether the item's current head has a passing `suite_green` (the same head rule as
+    `ci_red_on_head`). Unattested, in progress and red are all "not green"."""
+    atts = _attestations(row)
+    head = str(row.get("head_commit") or "").strip().lower()
+    if not head and atts:
+        head = str(atts[-1].get("commit")).strip().lower()
+    if not head:
+        return False
+    return any(pred.get("passed")
+               for ev in atts if str(ev.get("commit")).strip().lower() == head
+               for pred in _suite_rows(ev))
+
+
+def stage_of(row: dict, *, merged: bool = False) -> str:
+    """The stage `row` is in, `COMPLETE` once merged, or "" for a status no stage covers
+    (`backlog`, `blocked`): time there is not charged to the drain."""
+    status = str(row.get("status") or "")
+    if status == "next":
+        return WAITING_TO_BE_PICKED
+    if status == "in_progress":
+        return BUILDING
+    if status == "review":
+        if str(row.get("review_claimed_by") or "").strip():
+            return REVIEWING
+        return WAITING_FOR_REVIEWER if ci_green_on_head(row) else WAITING_ON_CI
+    if status == "done":
+        return COMPLETE if merged or row.get("merged") else WAITING_TO_MERGE
+    return ""
+
+
+def note_stages(record: dict | None, seen: dict[str, str], now: float,
+                ) -> tuple[dict, dict[str, dict[str, float]], list[dict]]:
+    """Charge the time since each item was last seen to the stage it was in then.
+
+    `seen` is `{item: stage}` for the items this pass read (an unread item is absent and
+    keeps its last reading, so the next read charges the whole span). Returns
+    `(new record, {item: {stage: seconds}} for this pass, [completed])`. A completed entry is
+    `{item, completed_at, totals}`; the newest also becomes the record's `last_completed`,
+    and the item leaves the record. An item first seen this pass is charged nothing.
+    """
+    old = dict(record or {})
+    items = {k: dict(v) for k, v in (old.get("items") or {}).items() if isinstance(v, dict)}
+    this_pass: dict[str, dict[str, float]] = {}
+    completed: list[dict] = []
+    for item, stage in sorted(seen.items()):
+        entry = items.get(item)
+        totals = dict((entry or {}).get("totals") or {})
+        if entry is not None:
+            was = str(entry.get("stage") or "")
+            at = entry.get("at")
+            span = max(0.0, float(now) - float(now if at is None else at))
+            if was in STAGES and span:
+                this_pass[item] = {was: span}
+                totals[was] = float(totals.get(was) or 0) + span
+        if stage == COMPLETE:
+            items.pop(item, None)
+            completed.append({"item": item, "completed_at": float(now),
+                              "totals": {s: totals[s] for s in STAGES if s in totals}})
+            continue
+        items[item] = {"stage": stage, "at": float(now), "totals": totals}
+    new: dict = {"items": items}
+    last = completed[-1] if completed else old.get("last_completed")
+    if last:
+        new["last_completed"] = last
+    return new, this_pass, completed
+
+
+def _clock(seconds: float) -> str:
+    """`1h02m03s`, `4m05s`, `6s`."""
+    s = int(round(float(seconds or 0)))
+    h, rest = divmod(s, 3600)
+    m, s = divmod(rest, 60)
+    if h:
+        return f"{h}h{m:02d}m{s:02d}s"
+    if m:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
+
+
+def stage_totals_line(last: dict | None) -> str:
+    """One line naming each stage's total for a completed item, in stage order, every stage
+    named (0s included, so a missing stage reads as "took no time", not "not measured")."""
+    if not last:
+        return ""
+    totals = last.get("totals") or {}
+    parts = [f"{s.replace('_', ' ')} {_clock(totals.get(s) or 0)}" for s in STAGES]
+    total = sum(float(totals.get(s) or 0) for s in STAGES)
+    return f"{last.get('item')}: {', '.join(parts)} (total {_clock(total)})"

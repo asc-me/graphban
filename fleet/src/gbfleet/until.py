@@ -83,7 +83,8 @@ from .until_notices import (
     fruitless_path, fruitless_passes, fruitless_backoff, record_pass, no_progress_path,
     no_progress_record, _save_no_progress, _details, _write_no_progress_blocker,
     _stop_no_progress_items, _recheck_no_progress_stop, _pass_refusals, _count_pass,
-    notify_no_progress, _ACCEPT_RE, _held_by_review, _unready, _server_line_unready,
+    notify_no_progress, stage_timings_path, time_stages,
+    _ACCEPT_RE, _held_by_review, _unready, _server_line_unready,
     _unready_description, _wait_ids,
 )
 from .until_review import (
@@ -521,6 +522,10 @@ def run(
                 "count": int(stall.get("count") or 0), "stalled": bool(stall.get("stall")),
                 "reason": str((stall.get("stall") or {}).get("reason") or ""),
                 "stopped": sorted(stall.get("stopped") or {})}
+            # GRPH-2457. Where each touched item's time went since the last pass.
+            result.stages = time_stages(
+                planner, wave, stage_timings_path(repo, state, scope=drain or line or prd or ""),
+                progress)
             if wave.observations_refused:
                 result.ok = False
             minted = result.minted
