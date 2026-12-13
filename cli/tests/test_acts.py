@@ -247,6 +247,23 @@ def test_a_verb_that_needs_a_project_says_so_rather_than_guessing(home, monkeypa
     assert "needs a project" in capsys.readouterr().err
 
 
+def test_the_needs_a_project_refusal_quotes_a_command_the_parser_accepts(home, capsys):
+    """The refusal once said `gban login --project …`, which argparse rejects (`--project` is
+    top-level). The command it quotes must parse with `_parser()`."""
+    import shlex
+
+    config.save_settings(url="http://gb.invalid")
+    (home / config.SETTINGS_FILE).write_text(json.dumps({"url": "http://gb.invalid"}))
+    with pytest.raises(SystemExit):
+        main(["seats", "issue", "worker"])
+    err = capsys.readouterr().err
+    quoted = re.search(r"run `(gban [^`]+)`", err)
+    assert quoted, err
+    argv = shlex.split(quoted.group(1).replace("…", "core"))
+    ns = cli_mod._parser().parse_args(argv[1:])  # SystemExit(2) on the old text
+    assert ns.command == "login" and ns.project == "core"
+
+
 def test_json_output_carries_no_human_rendering(home, monkeypatch, capsys):
     """10, for the new verbs."""
     _run(monkeypatch, ["--json", "agents"])
