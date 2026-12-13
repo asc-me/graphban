@@ -8,6 +8,7 @@ live in the database and outlive the cache. A source that could not be read is r
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import re
@@ -549,3 +550,83 @@ def recommend_level(db: Session, project_id: str, run_id: int | None = None) -> 
     return {**base, "level": level, "reason": reason, "scores": scores,
             "tightenings": tightenings, "kept_outside": kept, "conflicts": conflicts,
             "detected": detected}
+
+
+# ---- a level previewed, nothing written (GRPH-2438 / PRD-P124) ----------------------------------
+# `gban adopt`'s plan shows the level `--apply` would apply. The preview runs the SAME scan the
+# apply runs (`import_rescan.scan`: parsers, comparison, proposals filed, folded or refused) and
+# the same `recommend_level` over it, inside one outer transaction that is rolled back: what the
+# scan commits only releases a savepoint. Running the real pipeline, not a re-implementation of
+# it, is what makes "preview equals apply" hold when the repo has not changed.
+
+@contextlib.contextmanager
+def _scratch():
+    """A session whose every commit is undone when the block ends."""
+    from sqlalchemy.orm import Session as _Session
+
+    from app.db import engine
+    conn = engine.connect()
+    outer = conn.begin()
+    if conn.dialect.name == "sqlite":
+        # pysqlite opens no transaction on `begin()`, and a RELEASE of the outermost
+        # savepoint would then commit: an explicit BEGIN makes the rollback below real.
+        conn.exec_driver_sql("BEGIN")
+    s = _Session(bind=conn, join_transaction_mode="create_savepoint", autoflush=False)
+    try:
+        yield s
+    finally:
+        s.close()
+        outer.rollback()
+        conn.close()
+
+
+def _scrub(obj):
+    """Drop row ids a rolled-back run handed out: they name nothing once the preview ends."""
+    if isinstance(obj, dict):
+        return {k: (None if k in ("finding_id", "proposal_id", "guidance_id", "run_id")
+                    else [] if k == "finding_ids" else _scrub(v)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_scrub(v) for v in obj]
+    return obj
+
+
+def expect_of(rec: dict) -> dict:
+    """What a person is shown and an apply must match: the profile, and each tightening's rule
+    id and params, in a stable order."""
+    level = rec.get("level") or None
+    return {"profile": level["profile"] if isinstance(level, dict) else level,
+            "tightenings": sorted(({"rule_id": t.get("rule_id"), "params": t.get("params") or {}}
+                                   for t in rec.get("tightenings") or []),
+                                  key=lambda t: (str(t["rule_id"]), repr(t["params"])))}
+
+
+def same_expect(a: dict | None, b: dict | None) -> bool:
+    """`a` and `b` (each `expect_of`-shaped) name the same level and tightenings."""
+    def norm(e):
+        e = e if isinstance(e, dict) else {}
+        return expect_of({"level": {"profile": e["profile"]} if e.get("profile") else None,
+                          "tightenings": e.get("tightenings") or []})
+    return norm(a) == norm(b)
+
+
+def preview(db: Session, user, project_id: str, **body) -> dict:
+    """`POST .../rules/import-runs/preview`: the scan and the level it implies, persisting
+    nothing — no run, no finding, no proposal. Same body, same authz and the same refusals as
+    `.../import-runs/scan`: the scan itself runs, so a caller it refuses is refused alike."""
+    from app.models import User
+    from app.services import import_rescan, import_runs
+    with _scratch() as s:
+        who = s.get(User, user.id) or user
+        run_id = import_rescan.scan(s, who, project_id, **body)
+        rec = recommend_level(s, project_id, run_id)
+        rep = import_runs.report(s, project_id, run_id)
+    findings = [{k: f[k] for k in ("bucket", "stage", "quote", "source", "label", "text",
+                                   "refused")}
+                | {"proposal": {k: (f["proposal"] or {}).get(k) for k in
+                                ("kind", "rule_id", "primitive", "params", "loosens")}
+                   if f.get("proposal") else None}
+                for f in rep["findings"]]
+    return {**_scrub(rec), "previewed": True, "commit": rep["commit"],
+            "clean": rep["clean"], "sources_read": rep["sources_read"],
+            "sources_unread": rep["sources_unread"], "findings": findings,
+            "expect": expect_of(rec)}

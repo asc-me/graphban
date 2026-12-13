@@ -415,6 +415,18 @@ def outside(recommendation: dict | None) -> list[str]:
     return out
 
 
+def expect_of(rec: dict | None) -> dict:
+    """What the person is shown and `adopt-trial` must still find (GRPH-2438): the level's
+    profile and each tightening's rule id and params — the server's `rules_recommend.expect_of`,
+    for a server whose preview does not carry `expect`."""
+    rec = rec or {}
+    level = rec.get("level")
+    return {"profile": level.get("profile") if isinstance(level, dict) else level,
+            "tightenings": sorted(({"rule_id": t.get("rule_id"), "params": t.get("params") or {}}
+                                   for t in rec.get("tightenings") or []),
+                                  key=lambda t: (str(t["rule_id"]), repr(t["params"])))}
+
+
 def plan(repo: Path, scope: str = "user", home: Path | None = None,
          grok: Path | None = None, pack: object = None, services: list[dict] | None = None,
          recommendation: dict | None = None, project: dict | None = None) -> dict:
@@ -423,8 +435,8 @@ def plan(repo: Path, scope: str = "user", home: Path | None = None,
     A file found only during apply (a pack file the server sends) is snapshotted when it is
     reached, through `touch`, before it is written. `pack` is the server's `/api/playbooks`
     answer: each of its paths that holds the repo's own file is listed in `kept`. `services`
-    (`setup.services_plan`) and `recommendation` (the server's `/rules/recommendation`, read
-    only) are carried as given; `outside` is derived from the second. `project` says which
+    (`setup.services_plan`) and `recommendation` (the server's `/rules/import-runs/preview`,
+    which writes nothing — GRPH-2438) are carried as given; `outside` is derived from the second. `project` says which
     server project the adopt lands on: `{"action": "use", "id", "how"}`, or `{"action":
     "create", "name", "repo_url"}` when none matched — then `--apply` creates it first.
     """
