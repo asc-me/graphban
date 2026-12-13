@@ -1433,6 +1433,32 @@ _JOB_EPILOGUE = re.compile(r"^(?:Post job cleanup\.|Cleaning up orphan processes
 #: Lines of the failed step's output the note carries, and the width of each.
 _STEP_TAIL_LINES = 30
 _STEP_LINE_WIDTH = 240
+#: Later steps that reported an `##[error]` of their own, and the output lines kept from each.
+_LATER_STEPS = 3
+_LATER_STEP_LINES = 12
+
+
+def _step_errors_and_output(body: list[str], named: bool) -> tuple[list[str], list[str]]:
+    """One step's `##[error]` messages and its output lines. A `named` step opens on its
+    `##[group]Run` line; that header, up to its `##[endgroup]`, is the command and not output."""
+    errors: list[str] = []
+    output: list[str] = []
+    in_header = named
+    for ln in body[1:] if named else body:
+        text = ln.strip()
+        if in_header:
+            if text.startswith("##[endgroup]"):
+                in_header = False
+            continue
+        if text.startswith("##[error]"):
+            msg = text[len("##[error]"):].strip()[:_STEP_LINE_WIDTH]
+            if msg and msg not in errors:
+                errors.append(msg)
+            continue
+        if text.startswith(("##[group]", "##[endgroup]")) or not text:
+            continue
+        output.append(ln.rstrip()[:_STEP_LINE_WIDTH])
+    return errors, output
 
 
 def _failed_step_from_log(log: str, tail: int = _STEP_TAIL_LINES,
@@ -1444,6 +1470,12 @@ def _failed_step_from_log(log: str, tail: int = _STEP_TAIL_LINES,
     is the only copy of the log it will see: the failed step's `Run` line, its `##[error]`
     lines, and the last `tail` lines of its output. The failed step is the one holding the
     first `##[error]`; with none, the last step that ran. "" when the log is empty.
+
+    A step that ran AFTER the failed one and reported an `##[error]` of its own is carried
+    too, with its last lines: that is where a workflow's `if: failure()` step says what the
+    failed step could not (the Windows fleet leg names the exit code and the tests still
+    running when pytest was ended from outside, GRPH-2484). A later step with no `##[error]`
+    is an upload or a cleanup and is left out.
     """
     lines = [_LOG_STAMP.sub("", ln) for ln in _ANSI.sub("", log or "").replace("\r", "")
              .splitlines()]
@@ -1464,24 +1496,19 @@ def _failed_step_from_log(log: str, tail: int = _STEP_TAIL_LINES,
     end = next((i for i, _ in starts if i > begin), epilogue)
     if first_error is not None and first_error >= end:
         end = first_error + 1
-    body = lines[begin:end]
-    errors: list[str] = []
-    output: list[str] = []
-    in_header = bool(step)
-    for ln in body[1:] if step else body:
-        text = ln.strip()
-        if in_header:
-            if text.startswith("##[endgroup]"):
-                in_header = False
+    errors, output = _step_errors_and_output(lines[begin:end], bool(step))
+    later: list[str] = []
+    carried = 0
+    after = [(i, name) for i, name in starts if i >= end]
+    for n, (i, name) in enumerate(after):
+        stop = after[n + 1][0] if n + 1 < len(after) else epilogue
+        said, printed = _step_errors_and_output(lines[i:stop], True)
+        if not said or carried >= _LATER_STEPS:
             continue
-        if text.startswith("##[error]"):
-            msg = text[len("##[error]"):].strip()[:_STEP_LINE_WIDTH]
-            if msg and msg not in errors:
-                errors.append(msg)
-            continue
-        if text.startswith(("##[group]", "##[endgroup]")) or not text:
-            continue
-        output.append(ln.rstrip()[:_STEP_LINE_WIDTH])
+        carried += 1
+        later.append(f"a later step also reported an error: Run {name[:_STEP_LINE_WIDTH]}")
+        later += [f"##[error]{e}" for e in said[:5]]
+        later += [f"  {ln}" for ln in printed[-_LATER_STEP_LINES:]]
     if not (step or errors or output):
         return ""
     head = [f"failed step: Run {step[:_STEP_LINE_WIDTH]}" if step else
@@ -1491,7 +1518,7 @@ def _failed_step_from_log(log: str, tail: int = _STEP_TAIL_LINES,
 
     def _render() -> str:
         lines_out = head + ([f"last {len(kept)} line(s) of the step's output:"] + kept
-                            if kept else [])
+                            if kept else []) + later
         return "\n".join(lines_out)
 
     # Over the byte cap, drop the OLDEST tail lines first: the end is where the cause is.

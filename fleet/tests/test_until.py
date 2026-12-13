@@ -5413,6 +5413,73 @@ def test_failed_step_note_is_bounded_and_keeps_the_end():
     assert until._failed_step_from_log("") == ""
 
 
+#: The Windows fleet leg as GRPH-2484 shapes it: pytest is ended from outside mid-run, then an
+#: `if: failure()` step names the exit and the tests still running, then an upload runs clean.
+_ENDED_FROM_OUTSIDE_LOG = (
+    "2026-12-13T10:00:00.0000000Z ##[group]Run uv venv --python 3.12 .venv\n"
+    "2026-12-13T10:00:00.1000000Z \x1b[36;1muv venv --python 3.12 .venv\x1b[0m\n"
+    "2026-12-13T10:00:00.2000000Z shell: C:\\Program Files\\Git\\bin\\bash.EXE\n"
+    "2026-12-13T10:00:00.3000000Z ##[endgroup]\n"
+    "2026-12-13T10:01:00.0000000Z ........................................ [ 47%]\n"
+    "2026-12-13T10:01:01.0000000Z ##[error]Process completed with exit code -1073741510.\n"
+    "2026-12-13T10:01:02.0000000Z ##[group]Run if [ ! -f shard-suite.log ]; then\n"
+    "2026-12-13T10:01:02.1000000Z \x1b[36;1mif [ ! -f shard-suite.log ]; then\x1b[0m\n"
+    "2026-12-13T10:01:02.2000000Z shell: C:\\Program Files\\Git\\bin\\bash.EXE\n"
+    "2026-12-13T10:01:02.3000000Z ##[endgroup]\n"
+    "2026-12-13T10:01:03.0000000Z ##[error]The test run printed no summary line; no test "
+    "reported a failure. It exited -1073741510.\n"
+    "2026-12-13T10:01:03.1000000Z Tests started and not finished when it ended:\n"
+    "2026-12-13T10:01:03.2000000Z   tests/test_supervisor.py::test_a_stopped_child_is_reaped\n"
+    "2026-12-13T10:01:04.0000000Z ##[group]Run actions/upload-artifact@v4\n"
+    "2026-12-13T10:01:04.1000000Z with:\n"
+    "2026-12-13T10:01:04.2000000Z ##[endgroup]\n"
+    "2026-12-13T10:01:05.0000000Z Artifact windows-fleet-ids-2 has been successfully uploaded\n"
+    "2026-12-13T10:01:06.0000000Z Post job cleanup.\n"
+)
+
+
+def test_a_later_step_that_reported_its_own_error_travels_with_the_failed_step(monkeypatch):
+    """A workflow's `if: failure()` step is where it says what the failed step could not.
+    Sabotage: drop `+ later` from the note `_failed_step_from_log` renders and the exit-naming
+    line and the test that was still running never reach the builder."""
+    _forge_red_job(monkeypatch, _ENDED_FROM_OUTSIDE_LOG)
+    out = until.failed_test_summary(Path("."), "gb/x")
+    lines = out.splitlines()
+    assert "failed step: Run uv venv --python 3.12 .venv" in lines
+    assert "##[error]Process completed with exit code -1073741510." in lines
+    at = lines.index("a later step also reported an error: Run if [ ! -f shard-suite.log ]; then")
+    assert at > lines.index("last 1 line(s) of the step's output:")
+    assert lines[at + 1].startswith("##[error]The test run printed no summary line; no test")
+    assert lines[at + 2:] == ["  Tests started and not finished when it ended:",
+                              "    tests/test_supervisor.py::test_a_stopped_child_is_reaped"]
+    # a later step that reported no error is an upload or a cleanup, and is not carried
+    assert "upload-artifact" not in out and "successfully uploaded" not in out
+    assert "shell: C:" not in out and "Post job cleanup." not in out
+
+
+def test_a_long_failed_step_does_not_push_the_later_steps_error_out_of_the_note():
+    log = ("##[group]Run pytest\n##[endgroup]\n"
+           + "".join(f"line {i} {'x' * 500}\n" for i in range(30))
+           + "##[error]Process completed with exit code 1.\n"
+           "##[group]Run ./say-why.sh\n##[endgroup]\n"
+           "##[error]the leg was ended from outside\nstill running: tests/a.py::t\n")
+    out = until._failed_step_from_log(log)
+    assert len(out.encode()) <= 3072
+    assert out.splitlines()[-3:] == ["a later step also reported an error: Run ./say-why.sh",
+                                     "##[error]the leg was ended from outside",
+                                     "  still running: tests/a.py::t"]
+    assert "line 29 " in out and "line 0 " not in out
+
+
+def test_only_the_first_few_later_steps_are_carried():
+    log = ("##[group]Run pytest\n##[endgroup]\n##[error]Process completed with exit code 1.\n"
+           + "".join(f"##[group]Run step-{i}\n##[endgroup]\n##[error]said {i}\n" for i in range(6)))
+    out = until._failed_step_from_log(log)
+    assert [ln for ln in out.splitlines() if ln.startswith("a later step")] == [
+        f"a later step also reported an error: Run step-{i}" for i in range(3)]
+    assert "##[error]said 2" in out and "said 3" not in out
+
+
 def test_failed_lines_and_a_cancel_keep_their_notes(monkeypatch):
     _forge_red_job(monkeypatch, "FAILED tests/a.py::t - boom\n##[error]Process completed with exit code 1.\n")
     out = until.failed_test_summary(Path("."), "gb/x")
