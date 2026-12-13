@@ -96,6 +96,11 @@ CONFIG_DIR = Path.home() / ".config" / "gbfleet"
 #: terminals on one key are two agents. So a 15s restart is 240 rows an hour against a project
 #: with nothing to do, which is the shape of the PRD-39 walk finding (63 registrations, no
 #: ready work). Five minutes trades pickup latency for that, and `--every` moves it.
+#:
+#: GRPH-2444: it is the pickup interval only for NEW work. A cycle that ends with work in
+#: flight (a child still running, a review row held until CI answers on its head) does not
+#: exit to be restarted: `until.hold_cycles` waits on events (`events.py`: CI finished, a PR
+#: changed, an item's status changed) and uses this same number only as its fallback poll.
 RESTART_SEC = 300
 
 #: Consecutive cycles with nothing open before a service drain stops restarting
