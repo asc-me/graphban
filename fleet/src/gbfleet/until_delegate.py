@@ -75,6 +75,10 @@ def session_to_resume(client, item_id: str | None, adapter: str) -> str | None:
     item's latest attempt reported no session (every item in flight when this shipped, an
     adapter that keeps none), when that session belongs to another adapter, or when the
     ledger cannot be read: a resume on a guess would write to somebody else's session.
+
+    Call it BEFORE the rework's own launch post. The server reads the item's latest attempt
+    record only, and a launch post opens a new one with no session yet — so asked afterwards,
+    the answer is None and the rework starts fresh (the safe misread, never the wrong session).
     """
     brief = _item_brief(client, item_id)
     session = brief.get("session") if isinstance(brief, dict) else None
