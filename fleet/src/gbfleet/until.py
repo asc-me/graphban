@@ -33,6 +33,7 @@ from typing import Callable
 from . import adopt as adopt_mod
 from . import deps
 from . import drain_outcome as outcome_mod
+from . import events as events_mod
 from . import worktree as wt_mod
 from . import observe
 from . import waits as wait_mod
@@ -252,6 +253,8 @@ def run(
     acknowledge_reach: set[str] | None = None,
     on_notice: Callable[[dict], None] | None = None,
     drain: str | None = None,
+    cycle_wait: float | None = None,
+    events: "events_mod.EventSource | None" = None,
 ) -> Report:
     """Hold the repo lock and run until idle, a cap, or a config refusal.
 
@@ -274,6 +277,12 @@ def run(
     remote's own default ref otherwise (GRPH-1012). It never takes this checkout's HEAD:
     a supervisor standing on a feature branch used to build every child on it. The wave
     report says which of the three named the base.
+
+    `cycle_wait` (GRPH-2444) is the poll interval between cycles when a cycle ends with work
+    still in flight (a live child, a pending CI run, a merge waiting on CI). Instead of
+    exiting for the service to restart it, the run waits on `events` — CI finished, a PR
+    changed, an item's status changed — for at most that long and runs another cycle. An
+    installed service takes its `--every`; a one-off `until` takes None and exits as before.
     """
     if planner.allowed & {"mint_enrolment"} and "mint_enrolment" in ALLOWED_TOOLS:
         raise ConfigError("ALLOWED_TOOLS must not include mint_enrolment")
@@ -460,8 +469,14 @@ def run(
                                               stall_path)
             progress: dict = {"claimed": False, "items": {},
                               "stopped": outcome_mod.stopped_items(stall)}
-            try:
-              result = _loop(
+            svc = service_drain(prd)
+            hold_for = cycle_wait if cycle_wait is not None else (
+                float(svc["every"]) if svc else None)
+            loop_minted = minted
+
+            def _cycle() -> Report:
+              nonlocal loop_minted
+              got = _loop(
                 wave, children, occupied, persist,
                 repo, workspace, wave_name, api_key, server,
                 launch_factory, planner, supervisor, identity, pool,
@@ -469,7 +484,7 @@ def run(
                 empty_ticks=empty_ticks,
                 mint_tries=mint_tries,
                 mint_budget=mint_budget,
-                minted_start=minted,
+                minted_start=loop_minted,
                 request=request,
                 prd=prd,
                 line=line,
@@ -487,6 +502,21 @@ def run(
                 drain=view,
                 progress=progress,
               )
+              loop_minted = got.minted
+              return got
+
+            try:
+              if hold_for is None:
+                result = _cycle()
+              else:
+                if events is None:
+                  events = events_mod.Sources([
+                      events_mod.GitHubSource(repo),
+                      events_mod.LedgerSource.for_client(planner)])
+                result = hold_cycles(
+                    _cycle, children=children, wave=wave, interval=hold_for,
+                    waker=events_mod.Waker(events, sleep=sleep),
+                    interest_of=lambda r: cycle_interest(planner, children, wave, r))
             except ToolFailed as exc:
                 # GRPH-1669. A roster read (`fleet_status`) answered with a tool error.
                 # Stop the children this wave started and reap them — salvage and publish
@@ -585,6 +615,69 @@ def run(
                       minted=minted, spawned=len(wave.spawned), waits=pin_lines))
     finally:
         silence.stop()
+
+
+def in_flight(children: list[Child], wave: Wave, result: Report) -> list[str]:
+    """What a finished cycle left in flight (GRPH-2444): empty means it may exit.
+
+    A live child, a signed-off merge still waiting on CI, or a wait on a CI run. Each is
+    finished by something outside this process, so exiting for the service to restart the
+    drain would only add the restart interval to the wait.
+    """
+    why: list[str] = []
+    live = [c for c in children if c.running]
+    if live:
+        why.append(f"{len(live)} live child(ren)")
+    pending = list(getattr(wave, "merge_pending", None) or [])
+    if pending or result.reason == "merge-pending":
+        why.append(f"{len(pending) or 1} merge(s) pending")
+    if events_mod.ci_waits(result.waits or []):
+        why.append("CI pending")
+    return why
+
+
+def cycle_interest(planner: Graphban, children: list[Child], wave: Wave,
+                   result: Report) -> "events_mod.Interest":
+    """The branches and items the next wait listens for (GRPH-2444)."""
+    interest = events_mod.Interest()
+    interest.branches |= {c.branch for c in children if c.running and c.branch}
+    lines = list(result.waits or []) + list(getattr(wave, "merge_pending", None) or [])
+    interest.items |= events_mod.items_named(lines)
+    interest.items |= {str(i) for i in (result.review or []) if i}
+    for item in sorted(interest.items):
+        try:
+            got = planner.call("get_item_details", id=item) or {}
+        except (NotPermitted, ToolFailed, ServerUnreachable):
+            continue
+        branch = str(got.get("branch") or "")
+        if branch:
+            interest.branches.add(branch)
+    return interest
+
+
+def hold_cycles(
+    cycle: Callable[[], Report], *, children: list[Child], wave: Wave, interval: float,
+    waker: "events_mod.Waker",
+    interest_of: Callable[[Report], "events_mod.Interest"],
+) -> Report:
+    """Run cycles until one ends with nothing in flight (GRPH-2444).
+
+    The service restarting between cycles is not the wait: while a cycle leaves work in
+    flight, this waits on events for at most `interval` — the service's `--every`, now the
+    fallback — and runs the next cycle in the same process, without a new registration.
+    A dead adapter is not held: nothing it starts can finish.
+    """
+    result = cycle()
+    while True:
+        why = in_flight(children, wave, result)
+        if not why or result.reason == outcome_mod.ADAPTER_DEAD:
+            return result
+        observe.emit("cycle_hold", detail=(
+            f"not exiting on {result.reason}: {', '.join(why)}; waiting on events "
+            f"(poll interval {interval:.0f}s)"))
+        wake = waker.wait(interest_of(result), interval)
+        watchdog_mod.current.progress(f"wake:{wake.by}")
+        result = cycle()
 
 
 def _drain_live(wave, children, persist, planner, supervisor, limits, poll, sleep, debug,
