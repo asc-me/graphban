@@ -1272,9 +1272,19 @@ def _live_builder(item_id: str, details: dict, live: list | None,
     return None
 
 
-#: Batched hotspots (GRPH-2451, GRPH-P125). The most items one worker's seat is handed from
-#: one collision cluster, seed included. 1 turns batching off: one child per item, as before.
-BATCH_CAP = 3
+#: Batched hotspots (GRPH-2451, GRPH-P125). The most items one worker is handed from one
+#: collision cluster, seed included. 1 is batching OFF: one child per item, as before.
+#:
+#: OFF until the rest of the section lands; the PRD's default is 3 and GRPH-2453 raises it.
+#: A batch that reaches a child today is built on ONE branch: the supervisor pushes one
+#: branch and opens one PR per child, so the second item's commits would land in the first
+#: item's PR while it is in review (the GRPH-948 shape). What has to exist first:
+#: - a branch and a PR per batch item, and the drain following each mate's seat the way it
+#:   follows the seed's (GRPH-2453, GRPH-2454);
+#: - the server holding a batch worker's registrations to one call tree itself. Today that
+#:   rests on the child declaring `parent_agent_id` on its extra registrations
+#:   (`seat.BATCH_INSTRUCTION`), which is a sentence, not a control (GRPH-2495).
+BATCH_CAP = 1
 
 
 def _brief_of(details: dict) -> dict:
@@ -1334,33 +1344,47 @@ def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
     return mates
 
 
-def _delegate_batch(planner: Graphban, seed: str, mates: list[str],
+def _delegate_batch(planner: Graphban, seed: str, seed_code: str, mates: list[str],
                     details_for: dict[str, dict], base_args: dict,
-                    delegated: set[str]) -> list[str]:
-    """Delegate each mate to the seed's seat: no seat of its own (GRPH-2451).
+                    delegated: set[str]) -> list[tuple[str, str]]:
+    """A bound seat for each mate, handed to the seed's worker (GRPH-2451).
 
-    The child registered on the seat this drain minted is a declared child of the delegator
-    (`seat` lineage), so its claim on a mate links the delegation instead of superseding it.
-    A refused mate is left out of the batch and not marked delegated: the next pass offers it
-    to its own seat. Returns the seed and every mate the server accepted, in order.
+    One server seat binds one item, and registering on it is the claim the server accepts
+    for a named item: `claim_next` refuses a caller that already holds one, and it does not
+    take an id. So every item of the batch gets its own bound seat and the ONE child redeems
+    them all (`seat.BATCH_INSTRUCTION`). The server refuses a mate's seat when its areas are
+    reserved by somebody else, the same check the seed's seat passed.
+
+    A refused mate, or one the server answered without a seat, is left out and not marked
+    delegated: the next pass offers it to its own worker. Returns `(item, code)` for the seed
+    and every mate that got a seat, in build order.
     """
-    batch = [seed]
+    batch = [(seed, seed_code)]
     for mate in mates:
-        args = {k: v for k, v in base_args.items() if k not in ("id", "seat", "lane",
+        args = {k: v for k, v in base_args.items() if k not in ("id", "lane",
                                                                 "acknowledge_reach")}
         lane = str(((_brief_of(details_for[mate]).get("lane") or {}).get("value"))
                    or "backend")
         try:
-            planner.call("delegate", id=mate, lane=lane, seat=False, **args)
+            reply = planner.call("delegate", id=mate, lane=lane, **args)
         except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
             observe.emit("batch_member_refused", item=mate,
                          detail=f"{mate}: not batched with {seed}: {exc}")
             continue
+        got = reply.get("enrolment_code") if isinstance(reply, dict) else None
+        if not got or (isinstance(reply, dict) and reply.get("bound_only")):
+            # No seat, so nothing the seed's worker can claim it through; and a bound-only
+            # seat is refused every claim once its own item leaves in_progress.
+            observe.emit("batch_member_refused", item=mate,
+                         detail=f"{mate}: not batched with {seed}: the server gave it no "
+                                "bound seat the worker can redeem")
+            continue
         delegated.add(mate)
-        batch.append(mate)
+        batch.append((mate, str(got)))
     if len(batch) > 1:
         observe.emit("batched", item=seed,
-                     detail=f"{', '.join(batch)} share files; one seat builds them in order")
+                     detail=f"{', '.join(i for i, _ in batch)} share files; one worker "
+                            "builds them in order")
     return batch
 
 
@@ -1395,9 +1419,11 @@ def _delegate_next(
     """Write the delegation for the seed of the next free cluster, before its seat is minted.
 
     GRPH-2451. Up to `batch_cap - 1` of the seed's cluster mates that share its files, tier
-    and reach are delegated to the same seat (`batch_mates`); `bound_out["batch"]` is the
-    list, seed first, for the seat's instruction. A bound-only seat is never batched: the
-    server refuses it every claim once its bound item leaves in_progress.
+    and reach are handed to the seed's worker (`batch_mates`), each through a bound seat of
+    its own; `bound_out["batch"]` is the `(item, code)` list, seed first, for the worker's
+    `Seat`. Absent when nothing was batched, which is every call at the default cap of 1. A
+    bound-only seat is never batched: the server refuses it every claim once its bound item
+    leaves in_progress.
 
     GRPH-2396. With `scopes` (a multi-scope drain) the clusters are the drain's, in the
     drain's order (blocking line fix, scope priority, oldest ready), with any whose scopes
@@ -1714,9 +1740,10 @@ def _delegate_next(
             seed = candidate
             if code and bound_out is not None and not bound_out.get("bound_only"):
                 mates = batch_mates(seed, row["ranked"], details_for, request, batch_cap)
-                if mates:
-                    bound_out["batch"] = _delegate_batch(
-                        planner, seed, mates, details_for, delegate_args, delegated)
+                batch = _delegate_batch(planner, seed, code, mates, details_for,
+                                        delegate_args, delegated) if mates else []
+                if len(batch) > 1:
+                    bound_out["batch"] = batch
             # Marked delegated before the child exists so two ticks cannot mint two
             # seats for it. The "delegated" event waits until the child has actually
             # claimed: a bound seat that registers and is told `taken` is not staffed

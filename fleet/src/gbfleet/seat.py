@@ -142,11 +142,12 @@ class Seat:
     #: that ignores the sentence still cannot take one. Empty on every other seat.
     #: Last field, so a seat built positionally anywhere keeps its meaning.
     review_skip: tuple = ()
-    #: Batched hotspots (GRPH-2451, GRPH-P125). The items this BOUND seat builds, in order,
-    #: seed first: ready members of one collision cluster, same tier and reach, delegated to
-    #: this seat by the drain. Empty, or one item, on every seat that is not a batch, and the
-    #: instruction is then byte-identical. Last field, so a seat built positionally anywhere
-    #: keeps its meaning.
+    #: Batched hotspots (GRPH-2451, GRPH-P125). `(item, enrolment code)` for every item this
+    #: worker builds, in order, seed first: ready members of one collision cluster, same tier
+    #: and reach, each given a bound seat of its own by the drain. The first pair is `item`
+    #: and `code`. Empty, or one pair, on every seat that is not a batch, and the instruction
+    #: is then byte-identical. Last field, so a seat built positionally anywhere keeps its
+    #: meaning.
     batch: tuple = ()
 
     def mcp_config(self, name: str = "graphban") -> dict:
@@ -395,47 +396,95 @@ BOUND_ONLY_INSTRUCTION = (
 )
 
 
-def subagent_clause(subagents: int | None) -> str:
+#: GRPH-2451 (GRPH-P125, Batched hotspots). One worker, several items that share files, built
+#: one after another in one session. ONE text for the whole seat: the bound paragraph and a
+#: batch paragraph appended after it told the child both "do NOT call claim_next" and "call
+#: claim_next", and the server refuses the second anyway — a caller that holds an item is
+#: refused `claim_next` (GRPH-504), and moving an item to review does not let go of it.
+#:
+#: So every item reaches the child the way the first one does: through a seat bound to it.
+#: Registering on a bound seat is `claim_item` for a NAMED item, and it mints a new agent row,
+#: so it lands while the first item is still held. Three things follow, and each is said here:
+#:
+#: - The extra registrations happen FIRST, before any building. A seat is redeemable for 30
+#:   minutes after it is minted, and the first item alone usually takes longer than that.
+#: - The extra registrations DECLARE THE FIRST ONE AS THEIR PARENT. They are the same process,
+#:   which is what `parent_agent_id` means, and without it two seats on one credential read as
+#:   two independent sessions: the worker could be handed its own item to review. The
+#:   reviewer is a different process on a different seat and stays independent of all of them.
+#:   NOT the control, exactly like BOUNDARY: a child that leaves the argument out is not
+#:   stopped. That is one of the reasons `until_delegate.BATCH_CAP` is 1, and GRPH-2495 is
+#:   the server holding the rule itself.
+#: - Every held item is heartbeated under the agent id that holds it, or its lease lapses
+#:   while an earlier item is being built.
+#:
+#: `backend/tests/test_batch_seat_claims.py` pins the server half: the second registration
+#: claims while the first item is held or in review, `claim_next` does not, and the two
+#: registrations are not handed each other's work.
+BATCH_INSTRUCTION = (
+    "Register with `register_agent` using enrolment_code={code!r}, worktree={worktree!r} "
+    "and branch={branch!r}.\n"
+    "You are a SEPARATE PROCESS, not a subagent. On this first registration do NOT set "
+    "parent_agent_id — you have no parent. Declaring one would make you and your reviewer "
+    "count as one call tree, and review across this fleet would stop meaning anything.\n"
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET +
+    "This seat is a BATCH of {count} items that share files, to build in this order: "
+    "{items}. Each item has its own bound seat, and registering on a seat claims its item "
+    "for you. The registration above is for {item}; the `agent_id` in its reply is your "
+    "FIRST agent id. Before you build anything, register once more for each other item, "
+    "with the same worktree, branch and capabilities, and with parent_agent_id set to your "
+    "FIRST agent id: {others}. Those registrations are still you, the same process, and "
+    "saying so is what stops you being handed your own work to review. Do it now: a seat "
+    "can only be redeemed for 30 minutes after it was minted. Read every reply's "
+    "`assigned`. `claimed` means you HOLD that item under the agent_id that reply returned. "
+    "`taken` means somebody else holds it (the reply says who): leave that item out and "
+    "carry on with the rest; if every item is taken, EXIT — that is the normal end of your "
+    "run, not a failure.\n"
+    "Build the items you hold one after another, in the listed order, in this session: read "
+    "the item with get_item_details, build it, COMMIT it, then move it to review with "
+    "evidence, passing the agent_id that holds it. While you work, heartbeat every item you "
+    "hold and have not yet moved to review, each with its own agent_id, every few minutes: "
+    "a lease that lapses gives that item to somebody else. When the last one is in review, "
+    "call claim_review with your FIRST agent id and wait_seconds=0 and review what you did "
+    "NOT build — sign_off, or bounce with a reason — and call it again until it answers "
+    "claimed=false; then EXIT. Do NOT call claim_cluster or claim_next: every item of this "
+    "batch reaches you through its seat, and reviewing is the other half of the work "
+    "(PRD-39 D-h)."
+)
+
+
+def batch_of(seat: "Seat") -> list[tuple[str, str]]:
+    """The `(item, code)` pairs a BATCH seat builds, seed first, else `[]` (GRPH-2451).
+
+    A batch is a bound seat that is not bound-only and carries two or more items, the first
+    of them its own. Anything else is not a batch and gets the instruction it always got: a
+    list the seat's own item does not head would send the child to register for work the
+    binding sentence never named.
+    """
+    pairs = [(str(i), str(c)) for i, c in (seat.batch or ()) if i and c]
+    if (not seat.item or seat.bound_only or seat.review_only or len(pairs) < 2
+            or pairs[0] != (seat.item, seat.code)):
+        return []
+    return pairs
+
+
+def subagent_clause(subagents: int | None, *, batch: bool = False) -> str:
     """The run's cap on vendor subagents, as one paragraph (GRPH-1726). Empty when the flag
     was omitted, so the instruction stays byte-identical. Advice, not a deny: no adapter
-    strips the tool."""
+    strips the tool. On a `batch` seat the last sentence names the one place the child does
+    declare a parent (GRPH-2451), so the two paragraphs do not disagree."""
     if subagents is None:
         return ""
     if subagents == 0:
         return ("Do not spawn vendor subagents (Task, spawn_subagent or the like). "
                 "Do the work yourself in this process.")
+    own = ("You, the fleet child, set parent_agent_id only on the extra registrations of "
+           "your batch, as told above." if batch else
+           "You still do not set parent_agent_id yourself.")
     return (f"You may start at most {subagents} vendor subagent(s) (Task, spawn_subagent or "
             "the like). Those subagents do not register, do not set parent_agent_id, and do "
             "not call claim, sign_off, bounce, or mint_enrolment. You, the fleet child, "
-            "integrate their edits, commit, and move the item to review. You still do not "
-            "set parent_agent_id yourself.")
-
-
-def batch_clause(seat: Seat) -> str:
-    """The batch a bound seat builds, as one paragraph (GRPH-2451). Empty unless the seat is
-    bound and carries two or more items, so every other instruction stays byte-identical.
-
-    The worker does not discover the batch: the drain read `collision_clusters`, delegated
-    every listed item to this seat, and this sentence is how the child learns the list. There
-    is no claim-by-id door, so the later items are taken through `claim_next` with `skip` —
-    an item it hands back that is not on the list is released, not built.
-    """
-    items = [str(i) for i in (seat.batch or ()) if i]
-    if not seat.item or len(items) < 2:
-        return ""
-    rest = [i for i in items if i != seat.item]
-    return (
-        f"This seat is a BATCH of {len(items)} items that share files, in this order: "
-        f"{', '.join(items)}. Build them one after another in this session, keeping your "
-        f"context. {seat.item} comes first through the binding above. When it is committed "
-        "and in review, take the next listed item: call claim_next with skip naming every "
-        "item it has handed you that is not on this list; if it hands you one that is not "
-        "on the list, release_item it with reason 'not in this batch' and call claim_next "
-        "again with it added to skip. Build, COMMIT and move each to review with evidence "
-        f"before claiming the next. Each of {', '.join(rest)} was delegated to this seat; if "
-        "one is already held by somebody else, skip it and carry on. Review only after the "
-        "last listed item is in review."
-    )
+            f"integrate their edits, commit, and move the item to review. {own}")
 
 
 def instruction_for(seat: Seat, worktree: Path, branch: str, *,
@@ -443,16 +492,22 @@ def instruction_for(seat: Seat, worktree: Path, branch: str, *,
                     subagents: int | None = None) -> str:
     # `review_only` first. A seat cannot be both that and bound — the server refuses to mint
     # one that is — and if that ever changed, the narrower promise is the one to state.
+    batch = batch_of(seat)
     if seat.review_only:
         tmpl = REVIEW_ONLY_INSTRUCTION
     elif seat.item and seat.bound_only:
         tmpl = BOUND_ONLY_INSTRUCTION
+    elif batch:
+        tmpl = BATCH_INSTRUCTION
     elif seat.item:
         tmpl = BOUND_INSTRUCTION
     else:
         tmpl = INSTRUCTION
     text = tmpl.format(code=seat.code, worktree=str(worktree), branch=branch,
-                       item=seat.item or "")
+                       item=seat.item or "", count=len(batch),
+                       items=", ".join(i for i, _ in batch),
+                       others="; ".join(f"{i} with enrolment_code={c!r}"
+                                        for i, c in batch[1:]))
     if seat.declare or seat.entitlements:
         # Spliced into the SAME sentence as the code, worktree and branch — the one every
         # vendor's child has delivered correctly — rather than a template placeholder, so the
@@ -473,12 +528,9 @@ def instruction_for(seat: Seat, worktree: Path, branch: str, *,
                  f"{', '.join(conflicts)}. It was not merged. Before anything else run "
                  f"`git merge {behind_ref or 'main'}` (no rebase, no force-push), resolve "
                  "keeping both sides, and commit. Your copy of AGENTS.md may be stale until you do.")
-    clause = subagent_clause(subagents)
+    clause = subagent_clause(subagents, batch=bool(batch))
     if clause:
         text += "\n\n" + clause
-    batch_text = batch_clause(seat)
-    if batch_text:
-        text += "\n\n" + batch_text
     if seat.review_skip:
         # The sentence names the ids. The control is claim_review's pr_unlinked withhold:
         # a child that does not pass skip is still not handed the row.
