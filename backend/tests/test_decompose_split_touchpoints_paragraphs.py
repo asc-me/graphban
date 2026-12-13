@@ -313,12 +313,12 @@ def test_p122_rerun_leaves_nothing_blocked_on_no_piece(client, auth, monkeypatch
                 and "oversized section refused" in (r.blocker or "")]
 
 
-def test_a_single_paragraph_section_is_still_refused_by_name(client, auth, monkeypatch):
-    """No second paragraph either: the refusal says so, and the item is blocked.
+def test_a_single_paragraph_section_is_offered_whole(client, auth, monkeypatch):
+    """No second paragraph either: the section is offered whole, unblocked (GRPH-2459).
 
-    Two clauses on one paragraph: there is something to partition and nothing to cut it
-    on. One clause is offered whole instead (GRPH-2420,
-    `test_an_oversized_one_paragraph_one_clause_section_is_offered_whole`).
+    Two clauses on one paragraph: there is something to partition but nothing the author
+    wrote to cut it on, and a frozen body cannot be given a heading. The section is the
+    smallest piece it has (`test_decompose_oversized_one_paragraph.py` pins the rest).
     """
     _no_embedder(monkeypatch)
     body = ("# One\n\n## Outposts\n\nHosts attach, lease clusters, show on a page, and"
@@ -327,5 +327,7 @@ def test_a_single_paragraph_section_is_still_refused_by_name(client, auth, monke
     prd_id = _post(client, auth, "One", body)
     [p] = [p for p in _decompose(prd_id, touchpoints=_HOSTS_TPS)["proposals"]
            if p["section"] == "Outposts"]
-    assert p["split_refused"].endswith(_NO_PIECE), p["split_refused"]
-    assert p["blocked"] is True
+    assert _NO_PIECE not in p["split_refused"], p["split_refused"]
+    assert "offered whole" in p["split_refused"], p["split_refused"]
+    assert p["oversized_reason"] == "touchpoint_areas 3 > 2"
+    assert p["blocked"] is False, p["blocker"]

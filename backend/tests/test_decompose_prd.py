@@ -3476,9 +3476,15 @@ def _refused_then_reshaped(client, auth):
     prd = client.post("/api/prds", json={"title": "Savings", "body": _RESPLIT_BEFORE},
                       headers=auth).json()
     approve_id(prd["id"])
+    from unittest.mock import patch
+
     db = SessionLocal()
-    first = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), create=True,
-                              touchpoints=_RESPLIT_TPS)
+    # Filed, and rerun unchanged, as before GRPH-2459: the one-paragraph section is
+    # refused rather than offered whole, so it is the refusal the pieces answer.
+    no_whole = patch.object(prd_svc, "one_paragraph_whole", lambda body: False)
+    with no_whole:
+        first = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), create=True,
+                                  touchpoints=_RESPLIT_TPS)
     by = {p["section"]: p for p in first["proposals"]}
     assert "oversized section refused" in by["Savings measure"]["blocker"]
     rows = {r.prd_section: r for r in db.scalars(select(Item).where(Item.prd_id == prd["id"]))}
@@ -3489,7 +3495,9 @@ def _refused_then_reshaped(client, auth):
     assert db.scalars(select(Link).where(
         Link.a == rows["Report"].id, Link.b == blocked.id, Link.type == "dependency")).first()
     # Unchanged, the section is still covered: a rerun files nothing a second time.
-    again = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), touchpoints=_RESPLIT_TPS)
+    with no_whole:
+        again = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]),
+                                  touchpoints=_RESPLIT_TPS)
     assert again["proposals"] == []
     # The section gains pieces (the rebaseline the blocker asked for).
     stored = prd_svc.get_prd(db, prd["id"])
