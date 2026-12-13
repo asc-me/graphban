@@ -1272,6 +1272,98 @@ def _live_builder(item_id: str, details: dict, live: list | None,
     return None
 
 
+#: Batched hotspots (GRPH-2451, GRPH-P125). The most items one worker's seat is handed from
+#: one collision cluster, seed included. 1 turns batching off: one child per item, as before.
+BATCH_CAP = 3
+
+
+def _brief_of(details: dict) -> dict:
+    brief = details.get("brief")
+    return brief if isinstance(brief, dict) else {}
+
+
+def _tier_for(details: dict, request: str | None) -> str:
+    """The tier the drain asks for this item: `--tier`, else the brief's suggestion, and a
+    bounce that named the tier it needs outranks both (GRPH-933). Same rule as the seed's."""
+    suggested = _brief_of(details).get("tier")
+    suggested = suggested if isinstance(suggested, dict) else {}
+    want = str(request or suggested.get("value") or "cheap")
+    if suggested.get("basis") == "needs_tier" and suggested.get("value"):
+        want = str(suggested["value"])
+    return want
+
+
+def _reach_of(details: dict) -> str:
+    reach = _brief_of(details).get("reach")
+    return str((reach.get("value") if isinstance(reach, dict) else reach) or "")
+
+
+def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
+                request: str | None, cap: int = BATCH_CAP) -> list[str]:
+    """The other ready members of the seed's cluster that go to the seed's seat (GRPH-2451).
+
+    `ranked` is the cluster's clean ready members in the drain's order — the same list the
+    seed was picked from, so every member here has passed the dependency, in-base, live-child
+    and outside-repo checks. A mate shares a declared touchpoint with the seed (one cluster is
+    joined by transitivity; a member that only reaches the seed through a third item is not
+    the seed's hotspot) and runs at the same tier and reach: a cheap item does not ride on a
+    frontier seat, and repo work does not ride with deployment work. At most `cap - 1`.
+    """
+    if cap <= 1 or seed not in details_for:
+        return []
+    mine = _touchpoints_of(details_for[seed])
+    if not mine:
+        # Declared nothing: collides with everything, shares nothing in particular.
+        return []
+    key = (_tier_for(details_for[seed], request), _reach_of(details_for[seed]))
+    mates: list[str] = []
+    for other in ranked:
+        if other == seed or other not in details_for:
+            continue
+        theirs = _touchpoints_of(details_for[other])
+        if not theirs or not tp_mod.collide(theirs, mine):
+            continue
+        if (_tier_for(details_for[other], request), _reach_of(details_for[other])) != key:
+            observe.emit("batch_skipped", item=other,
+                         detail=f"{other}: shares files with {seed} but not its tier and "
+                                "reach; not batched with it")
+            continue
+        mates.append(other)
+        if len(mates) >= cap - 1:
+            break
+    return mates
+
+
+def _delegate_batch(planner: Graphban, seed: str, mates: list[str],
+                    details_for: dict[str, dict], base_args: dict,
+                    delegated: set[str]) -> list[str]:
+    """Delegate each mate to the seed's seat: no seat of its own (GRPH-2451).
+
+    The child registered on the seat this drain minted is a declared child of the delegator
+    (`seat` lineage), so its claim on a mate links the delegation instead of superseding it.
+    A refused mate is left out of the batch and not marked delegated: the next pass offers it
+    to its own seat. Returns the seed and every mate the server accepted, in order.
+    """
+    batch = [seed]
+    for mate in mates:
+        args = {k: v for k, v in base_args.items() if k not in ("id", "seat", "lane",
+                                                                "acknowledge_reach")}
+        lane = str(((_brief_of(details_for[mate]).get("lane") or {}).get("value"))
+                   or "backend")
+        try:
+            planner.call("delegate", id=mate, lane=lane, seat=False, **args)
+        except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+            observe.emit("batch_member_refused", item=mate,
+                         detail=f"{mate}: not batched with {seed}: {exc}")
+            continue
+        delegated.add(mate)
+        batch.append(mate)
+    if len(batch) > 1:
+        observe.emit("batched", item=seed,
+                     detail=f"{', '.join(batch)} share files; one seat builds them in order")
+    return batch
+
+
 def _delegate_next(
     planner: Graphban,
     agent_id: str,
@@ -1298,8 +1390,14 @@ def _delegate_next(
     leased: dict | None = None,
     leases: "heartbeat_mod.DrainLeases | None" = None,
     refused_text: dict[str, str] | None = None,
+    batch_cap: int = BATCH_CAP,
 ) -> tuple[str | None, str | None, str | None]:
     """Write the delegation for the seed of the next free cluster, before its seat is minted.
+
+    GRPH-2451. Up to `batch_cap - 1` of the seed's cluster mates that share its files, tier
+    and reach are delegated to the same seat (`batch_mates`); `bound_out["batch"]` is the
+    list, seed first, for the seat's instruction. A bound-only seat is never batched: the
+    server refuses it every claim once its bound item leaves in_progress.
 
     GRPH-2396. With `scopes` (a multi-scope drain) the clusters are the drain's, in the
     drain's order (blocking line fix, scope priority, oldest ready), with any whose scopes
@@ -1614,6 +1712,11 @@ def _delegate_next(
                 observe.emit("delegate_refused", item=candidate, detail=str(exc))
                 continue
             seed = candidate
+            if code and bound_out is not None and not bound_out.get("bound_only"):
+                mates = batch_mates(seed, row["ranked"], details_for, request, batch_cap)
+                if mates:
+                    bound_out["batch"] = _delegate_batch(
+                        planner, seed, mates, details_for, delegate_args, delegated)
             # Marked delegated before the child exists so two ticks cannot mint two
             # seats for it. The "delegated" event waits until the child has actually
             # claimed: a bound seat that registers and is told `taken` is not staffed
