@@ -136,6 +136,12 @@ def note_project(project: str, name: str, repo_url: str | None) -> None:
         m.project_created(project, name, repo_url)
 
 
+def note_project_unmade() -> None:
+    m = active()
+    if m is not None:
+        m.project_unmade()
+
+
 def saved_as() -> Path | None:
     """What setup names instead of a `.bak-<stamp>` path inside an adopt: the manifest."""
     m = active()
@@ -229,6 +235,14 @@ class Manifest:
         self.data["project"] = project
         self.data["project_created"] = {"id": project, "name": name, "repo_url": repo_url,
                                         "created_at": _iso()}
+        self.save()
+
+    def project_unmade(self) -> None:
+        """The project this adopt created was deleted again — its name was taken (GRPH-2437) —
+        so there is none for undo to offer. The record of the attempt stays."""
+        self.data["project"] = ""
+        if isinstance(self.data.get("project_created"), dict):
+            self.data["project_created"]["deleted_at"] = _iso()
         self.save()
 
     def settle(self, state: str, step: str | None = None, why: str = "") -> None:

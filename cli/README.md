@@ -172,6 +172,16 @@ is named in the refusal when it exists — logging in once inside one project mu
 mint a credential for it while you are standing in another repository, and a key in the wrong
 project is not a mistake anybody notices quickly.
 
+**`gban adopt` creates the project when there is none.** Where `setup` refuses a checkout that
+no project answers to (by its `origin` remote or its directory name) and none is named, `gban
+adopt` plans to create one: named for the directory, slugged, with the `origin` remote as its
+repo URL. `--apply` creates it as its own step, `project`, right after the manifest records the
+intent and before anything else is written — so a create the server refuses stops there with
+the repo and home configs untouched, and `gban adopt --undo` removes the manifest. A name
+already held by a project you cannot read stops with `--project` as the fix; no other name is
+tried. `gban adopt --undo` names a project the adopt created and, at a terminal, asks whether
+to delete it too (default no); without one it is kept unless `--delete-project --yes`.
+
 `setup` mints a project-scoped credential, writes the `graphban` and `gbfleet` MCP entries
 into every parent harness that would actually read them, stores that key next to the login
 session (a `gb_sk_…`, never the refresh token), installs the supervisor if it is missing,

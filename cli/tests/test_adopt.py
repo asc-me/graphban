@@ -392,7 +392,7 @@ def test_undo_returns_every_repo_file_and_home_config_byte_identical(world, caps
         setup_mod.Client(URL, api_key="gb_sk_new1").call("POST", "/api/mcp", {})
     # The project, its rules and history stay on the server.
     assert server.projects == {"core"} and server.deleted == []
-    assert out["project"] == {"id": "core", "server": URL, "deleted": False}
+    assert out["project"] == {"id": "core", "server": URL, "created": False, "deleted": False}
     # Undone: the manifest folder is removed last, so the repo is byte-identical with nothing
     # filtered out; it can be adopted again, and a second undo has nothing to do.
     assert _tree(repo, home) == before
@@ -1069,7 +1069,7 @@ def test_undo_keeps_a_created_project_and_delete_project_deletes_it(fresh, capsy
 
     assert _adopt_unnamed("--undo") == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["project"] == {"id": "repo", "server": URL, "deleted": False}
+    assert out["project"] == {"id": "repo", "server": URL, "created": True, "deleted": False}
     assert "repo" in server.projects and server.deleted == []
 
     assert _adopt_unnamed("--apply") == 0

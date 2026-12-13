@@ -780,7 +780,7 @@ def cmd_adopt(args) -> int:
                   file=sys.stderr)
             if args.as_json:
                 print(json.dumps({"ok": False, "applied": False, "project": project or None,
-                                  "stopped_at": step, "done": done,
+                                  "stopped_at": step, "done": done, "error": str(exc),
                                   "manifest": str(manifest.path),
                                   "undo": f"{PROG} adopt --undo"}, indent=2, sort_keys=True))
             return 1
@@ -809,8 +809,9 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict) -> list
                  f"     project: create {target['name']}"
                  + (f" (repo_url {target['repo_url']})" if target.get("repo_url") else
                     " (no git remote, so no repo_url)")
-                 + " — no project here matches this directory; an undo keeps it, "
-                 f"`{PROG} adopt --undo --delete-project` deletes it"]
+                 + " — no project here matches this directory; a name taken by a project "
+                 "you cannot read stops the apply (name one with --project). "
+                 f"`{PROG} adopt --undo` asks on a terminal whether to delete it (default no)"]
     else:
         human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
                  f"     project: {project}"
@@ -869,6 +870,22 @@ def _confirm_project_delete(args, project: str, url: str) -> bool:
     return answer.strip() == project
 
 
+def _ask_delete_created(project: str) -> bool:
+    """A project the adopt itself created: ask on a terminal, default no. Without one it is
+    kept, as any other project is, unless `--delete-project --yes` was passed (GRPH-2437)."""
+    if not sys.stdin.isatty():
+        print(f"     it is kept; `{PROG} adopt --undo --delete-project --yes` deletes it too",
+              file=sys.stderr)
+        return False
+    print(f"     delete {project} as well — its items, PRDs, rules and history? [y/N] ",
+          end="", file=sys.stderr, flush=True)
+    try:
+        answer = input("")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
 def cmd_adopt_undo(args, repo: Path) -> int:
     """`gban adopt --undo`: reverse the newest adopt from its manifest (GRPH-P123)."""
     try:
@@ -888,10 +905,18 @@ def cmd_adopt_undo(args, repo: Path) -> int:
         print(f"{PROG}: this adopt names no project, so there is none to delete; "
               f"run `{PROG} adopt --undo` without --delete-project", file=sys.stderr)
         return EXIT_REFUSED
-    delete = args.delete_project and _confirm_project_delete(args, project, url)
-    if args.delete_project and not delete:
-        print(f"{PROG}: not confirmed; nothing was changed", file=sys.stderr)
-        return EXIT_REFUSED
+    # A project this adopt made, and did not delete again (GRPH-2437): undo names it and, on
+    # a terminal, asks whether it goes too.
+    created = bool(manifest.data.get("project_created")) and bool(project)
+    if created:
+        print(f"{PROG}: this adopt created the project {project} on {url}", file=sys.stderr)
+    if args.delete_project:
+        delete = _confirm_project_delete(args, project, url)
+        if not delete:
+            print(f"{PROG}: not confirmed; nothing was changed", file=sys.stderr)
+            return EXIT_REFUSED
+    else:
+        delete = created and _ask_delete_created(project)
 
     def revoke(key_id):
         try:
@@ -911,7 +936,7 @@ def cmd_adopt_undo(args, repo: Path) -> int:
     # removed last, only when every step — this one too — succeeded (GRPH-2418).
     result = adopt_mod.undo(manifest, revoke=revoke, export=export if args.export else None,
                             delete=delete_project if delete else None)
-    result["project"] = {"id": project, "server": url,
+    result["project"] = {"id": project or None, "server": url, "created": created,
                          "deleted": result.pop("project_deleted")}
     ok = not result["failed"]
     human = [f"{PROG}: undid the adopt of {repo} ({manifest.path})" if ok else
@@ -933,9 +958,12 @@ def cmd_adopt_undo(args, repo: Path) -> int:
                      f"{left.get('sha256_now')} — {left['note']}")
     for f in result["failed"]:
         human.append(f"     FAILED {f['step']}: {f['error']}")
-    human.append(f"     project {project} on {url} "
-                 + ("deleted" if result["project"]["deleted"] else
-                    "kept, with its rules and history"))
+    if project:
+        human.append(f"     project {project} on {url} "
+                     + ("deleted" if result["project"]["deleted"] else
+                        "kept, with its rules and history"))
+    else:
+        human.append(f"     no project was created on {url}")
     if result["manifest_removed"]:
         human.append(f"     manifest folder removed ({manifest.dir})")
     elif any(f["step"] == "manifest folder" for f in result["failed"]):
