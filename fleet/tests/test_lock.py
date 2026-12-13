@@ -323,6 +323,13 @@ print(json.dumps({"exit_code": proc.returncode, "stdout": stdout, "stderr": stde
 """
 
 
+def _last_line(text: str) -> str:
+    """The last non-blank line of a subprocess's stderr: for a Python process that died,
+    the exception; for `gbfleet mcp`, the last thing it said it was doing."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return lines[-1] if lines else "<empty>"
+
+
 def test_mcp_initialize_succeeds_while_another_supervisor_holds_the_repo(
     git_repo: Path, state: Path
 ):
@@ -350,18 +357,25 @@ def test_mcp_initialize_succeeds_while_another_supervisor_holds_the_repo(
             cwd=str(git_repo),
         )
         out_lines = result.stdout.strip().splitlines()
+        # The cause goes on the FIRST line of each message below. A CI bounce carries only
+        # pytest's one-line `FAILED <id> - <first line>` back to a seat that cannot read the
+        # job log, so a cause printed after a newline never arrives (GRPH-2478).
         assert out_lines, (
-            f"the attach script printed nothing on stdout (exit {result.returncode}); "
-            f"its stderr:\n{result.stderr}")
+            f"the attach script printed nothing on stdout: exit {result.returncode}, "
+            f"stderr ends {_last_line(result.stderr)!r}\n{result.stderr}")
         data = json.loads(out_lines[-1])
         assert data["exit_code"] == 0, (
-            f"gbfleet mcp exited {data['exit_code']}: {data['stderr']}")
+            f"gbfleet mcp exited {data['exit_code']}, stderr ends "
+            f"{_last_line(data['stderr'])!r}\n{data['stderr']}")
         assert "attached read-only" in data["stderr"], (
-            "gbfleet mcp did not attach to the holder — it took a lock of its own, so "
-            f"this test did not exercise GRPH-881. Its stderr:\n{data['stderr']}")
+            "gbfleet mcp did not attach to the holder (stderr ends "
+            f"{_last_line(data['stderr'])!r}): it took a lock of its own, so this test "
+            f"did not exercise GRPH-881.\n{data['stderr']}")
         # Parse the JSON-RPC reply from stdout.
         lines = [l for l in data["stdout"].strip().splitlines() if l.strip()]
-        assert lines, "no JSON-RPC reply on stdout — initialize was never answered"
+        assert lines, (
+            "no JSON-RPC reply on stdout — initialize was never answered; gbfleet mcp "
+            f"exited 0 and its stderr ends {_last_line(data['stderr'])!r}\n{data['stderr']}")
         reply = json.loads(lines[0])
         assert reply.get("result", {}).get("protocolVersion"), (
             f"no protocolVersion in reply: {reply}")
