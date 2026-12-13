@@ -140,3 +140,24 @@ describe("ImpactView", () => {
     expect(harnessImpact.mock.calls[1][1]).toEqual({ days: 30 });
   });
 });
+
+describe("ImpactView ratio pairs", () => {
+  it("prints a duration numerator as a duration, never raw seconds", async () => {
+    harnessImpact.mockResolvedValueOnce(report({
+      fixed_without_you: { ...(report().fixed_without_you as any), mean_seconds_blocked: ratio(4423, 256527, 58) },
+    }));
+    show();
+    const row = await screen.findByTestId("impact-fixed-blocked");
+    expect(row.textContent).not.toContain("256527");
+    expect(row.textContent).toContain("71.3h total over 58");
+  });
+
+  it("groups the numerator of a count ratio", async () => {
+    harnessImpact.mockResolvedValueOnce(report({
+      fixed_without_you: { ...(report().fixed_without_you as any), tokens_per_fix: ratio(1819460, 616796828, 339) },
+    }));
+    show();
+    const row = await screen.findByTestId("impact-fixed-tokens");
+    expect(row.textContent).toContain("616,796,828 of 339");
+  });
+});
