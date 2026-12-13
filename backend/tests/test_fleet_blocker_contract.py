@@ -32,15 +32,17 @@ FLEET = Path(__file__).resolve().parents[2] / "fleet" / "src" / "gbfleet"
 #: given a marker check below — that is the point.
 KNOWN_WRITERS = {
     ("supervisor.py", "merge_blocker(reason)"),
-    ("until.py", "external_hold_text(checks)"),
-    ("until.py", "text"),
-    ("until.py", "f'planner decision: duplicate or superseded — {detail}'"),
+    ("until_merge.py", "external_hold_text(checks)"),
+    ("until_delegate.py", "text"),
+    ("until_notices.py", "text"),
+    ("until_review.py", "f'planner decision: duplicate or superseded — {detail}'"),
     # Not a write: the no-progress backstop's local record of an item's current blocker,
     # read from the server row. `test_no_progress_record_is_not_sent` holds it to that.
-    ("until.py", "str((row or {}).get('blocker') or '')"),
+    ("until_notices.py", "str((row or {}).get('blocker') or '')"),
 }
 
-#: `blocker=text` writers in until.py, by enclosing function, and what builds `text`.
+#: `blocker=text` writers in the `until_*.py` modules (GRPH-2455 split `until.py`), by enclosing
+#: function, and what builds `text`.
 TEXT_WRITERS = {
     "_hold": "dependency hold",
     "_keep_for_rework": "dependency hold",
@@ -144,9 +146,10 @@ def test_dependency_hold_mark_is_a_gbfleet_hold():
     mark = _module_str("deps.py", "HOLD_MARK")
     assert _accepted(mark), mark
     assert _returns_use(_function("deps.py", "hold_text"), "HOLD_MARK")
-    # Every `blocker=text` writer in until.py is listed, and the dependency-hold ones build
-    # `text` from the hold.
-    texts = [fn for name, v, fn in _writers() if (name, ast.unparse(v)) == ("until.py", "text")]
+    # Every `blocker=text` writer in the `until_*.py` modules is listed, and the dependency-hold
+    # ones build `text` from the hold.
+    texts = [fn for name, v, fn in _writers()
+             if name.startswith("until") and ast.unparse(v) == "text"]
     assert all(fn is not None for fn in texts), texts
     assert sorted(fn.name for fn in texts) == sorted(TEXT_WRITERS), [fn.name for fn in texts]
     for fn in texts:
@@ -161,13 +164,13 @@ def test_dependency_hold_mark_is_a_gbfleet_hold():
 
 
 def test_external_check_hold_mark_is_a_gbfleet_hold():
-    mark = _module_str("until.py", "EXTERNAL_HOLD_MARK")
+    mark = _module_str("until_merge.py", "EXTERNAL_HOLD_MARK")
     assert _accepted(mark), mark
-    assert _returns_use(_function("until.py", "external_hold_text"), "EXTERNAL_HOLD_MARK")
+    assert _returns_use(_function("until_merge.py", "external_hold_text"), "EXTERNAL_HOLD_MARK")
 
 
 def test_planner_decision_blocker_names_a_decision():
-    [value] = [v for name, v, _ in _writers() if name == "until.py"
+    [value] = [v for name, v, _ in _writers() if name == "until_review.py"
                and isinstance(v, ast.JoinedStr)]
     head = value.values[0]
     assert isinstance(head, ast.Constant) and isinstance(head.value, str)
@@ -194,7 +197,7 @@ def _rendered(name: str, func: str, consts: dict[str, str]) -> str:
 
 def test_no_progress_stop_blocker_is_accepted():
     """`_write_no_progress_blocker` writes `drain_outcome.no_progress_blocker(...)`."""
-    fn = _function("until.py", "_write_no_progress_blocker")
+    fn = _function("until_notices.py", "_write_no_progress_blocker")
     built = [ast.unparse(n.value) for n in ast.walk(fn) if isinstance(n, ast.Assign)
              and any(isinstance(t, ast.Name) and t.id == "text" for t in n.targets)]
     assert built and all("no_progress_blocker(" in src for src in built), built
@@ -207,7 +210,7 @@ def test_no_progress_stop_blocker_is_accepted():
 def test_no_progress_record_is_not_sent():
     """The `"blocker":` entry in `_stop_no_progress_items` is a local record. The function
     sends nothing to the server itself; the write goes through `_write_no_progress_blocker`."""
-    fn = _function("until.py", "_stop_no_progress_items")
+    fn = _function("until_notices.py", "_stop_no_progress_items")
     calls = [ast.unparse(n.func) for n in ast.walk(fn) if isinstance(n, ast.Call)]
     assert not any(c.endswith(".call") for c in calls), calls
     assert "_write_no_progress_blocker" in calls, calls

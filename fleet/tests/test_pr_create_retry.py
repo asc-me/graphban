@@ -12,6 +12,7 @@ from pathlib import Path
 
 from gbfleet import propose as propose_mod
 from gbfleet import until
+from gbfleet import until_merge
 
 
 REPO = Path("/tmp/does-not-matter")
@@ -289,7 +290,7 @@ def test_a_rebuilt_item_gets_a_pr_for_its_new_branch(monkeypatch):
         {"headRefName": "gb/old", "headRefOid": "aaa"}, ""))
     monkeypatch.setattr(propose_mod, "close_item_prs",
                         lambda repo, item, keeper, **kw: closed.append((item, keeper)) or ())
-    monkeypatch.setattr(until, "_tip", lambda repo, b: "bbb")
+    monkeypatch.setattr(until_merge, "_tip", lambda repo, b: "bbb")
     monkeypatch.setattr(until.wt_mod, "is_ancestor", lambda *a: False)
     planner = _Planner()
     row = _row(branch="gb/new", evidence=[{"kind": "url", "url": old}])
@@ -320,7 +321,7 @@ def test_a_rebuilt_item_stops_logging_review_branch_mismatch(monkeypatch):
     _wire(monkeypatch, _Gh())
     monkeypatch.setattr(propose_mod, "view", lambda repo, sel: (heads[sel], ""))
     monkeypatch.setattr(propose_mod, "close_item_prs", lambda *a, **kw: ())
-    monkeypatch.setattr(until, "_tip", lambda repo, b: "bbb")
+    monkeypatch.setattr(until_merge, "_tip", lambda repo, b: "bbb")
     monkeypatch.setattr(until.wt_mod, "is_ancestor", lambda *a: False)
     events: list[tuple] = []
     monkeypatch.setattr(until.observe, "emit", lambda ev, **kw: events.append((ev, kw)))
