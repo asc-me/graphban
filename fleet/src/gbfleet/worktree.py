@@ -26,6 +26,8 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from . import hostos
+
 BRANCH_PREFIX = "gb/"
 
 #: Bound on every git command that can talk to a remote, and on `_git` (push goes
@@ -160,8 +162,8 @@ def _note_git_timeout(args: list[str]) -> None:
 
 
 #: Where the supervisor's shared ssh connections live (GRPH-2491). `None` is
-#: `~/.config/gbfleet/ssh`. A unix socket path is capped near 104 bytes on macOS, so a
-#: directory too deep for one is not used and git opens its own connections as before.
+#: `~/.config/gbfleet/ssh`. A directory too deep for a unix socket path is not used, and
+#: git opens its own connections as before (`_SOCKET_NAME_ROOM`).
 SSH_CONTROL_DIR: Path | None = None
 
 #: How long a shared connection outlives its last git call. Long enough to span the gap
@@ -169,7 +171,16 @@ SSH_CONTROL_DIR: Path | None = None
 #: for long.
 SSH_CONTROL_PERSIST = "300"
 
-_SOCKET_PATH_MAX = 100
+#: The longest unix socket path the kernel takes, short of its NUL: `sun_path` is 104
+#: bytes on macOS (108 on Linux; the smaller one is used everywhere).
+_SOCKET_PATH_MAX = 103
+
+#: What ssh puts after the directory: `/`, the 40-character `%C` hash, and the
+#: `.<16 random characters>` it binds the master socket under before renaming it into
+#: place. Leaving the suffix out of the sum lets through a directory whose socket ssh
+#: then refuses ("path too long for Unix domain socket"); ssh carries on without the
+#: shared connection, with that line in every git call's stderr.
+_SOCKET_NAME_ROOM = 1 + 40 + 17
 _ssh_command_cache: dict[str, str | None] = {}
 
 
@@ -194,7 +205,14 @@ def shared_ssh_command(cwd: Path | str) -> str | None:
     ControlMaster under the supervisor's state dir lets every git call in the run ride
     one connection. None — leave git alone — when the user set `GIT_SSH_COMMAND`,
     `GIT_SSH` or `core.sshCommand` themselves, or the remote is not ssh.
+
+    None on Windows too. A shared connection is a unix-domain socket: Win32-OpenSSH has
+    no ControlMaster, and the ssh bundled with Git for Windows fails or hangs on one. The
+    options there would turn a remote that sometimes times out into one that fails on
+    every claim, read, push and release, so git keeps its own connections as before.
     """
+    if hostos.WINDOWS:
+        return None
     if os.environ.get("GIT_SSH_COMMAND") or os.environ.get("GIT_SSH"):
         return None
     key = str(cwd)
@@ -227,8 +245,7 @@ def _control_master_command() -> str | None:
         from .service import CONFIG_DIR
 
         directory = CONFIG_DIR / "ssh"
-    # `%C` is a 40-character hash of the connection; the socket needs room for it.
-    if len(str(directory)) + 42 > _SOCKET_PATH_MAX:
+    if len(os.fsencode(str(directory))) + _SOCKET_NAME_ROOM > _SOCKET_PATH_MAX:
         return None
     try:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -392,8 +409,8 @@ def create(
     # second clone's claim is refused. The claim comes BEFORE the read on purpose. The
     # holder drops it only once its branch is on the remote, so a clone that gets the
     # claim and then reads the heads sees every branch an earlier holder published.
-    _retry_connection(lambda: reserve_remote_name(repo, branch, base_sha), branch)
     try:
+        reserve_remote_name(repo, branch, base_sha)
         # A name the remote already has is an earlier run's branch (GRPH-1088). Cutting
         # it and pushing later fast-forwards that ref when the old tip is an ancestor —
         # `push_branch` is right to allow that for a branch this process just published,
@@ -411,7 +428,9 @@ def create(
             )
         _git(repo, "worktree", "add", "-q", "-b", branch, str(path), base_sha)
     except BaseException:
-        # Nothing was cut under the name, so nothing holds it.
+        # Nothing was cut under the name, so nothing holds it. A refused claim left no
+        # record in this clone and this makes no network call; a claim whose answer never
+        # arrived did (`reserve_remote_name`), and is dropped if it landed.
         release_remote_name(repo, branch)
         raise
     return Worktree(path=Path(path), branch=branch, repo=Path(repo), base=base_sha)
@@ -457,22 +476,26 @@ def _note_retry(branch: str, attempt: int, why: str) -> None:
                  detail=f"{branch}: remote did not answer ({why[:160]}); asking again")
 
 
-def _retry_connection(claim, branch: str) -> None:
-    """Run `claim()`, again after a pause each time it raises a connection-level `GitError`.
+def _claim_remote_ref(repo: Path | str, remote: str, ref: str, claim: str,
+                      branch: str) -> tuple[bool, str]:
+    """`_create_remote_ref` for a slot claim, pushed again while the connection fails.
 
-    `RemoteBranchTaken` and any other refusal propagate on the first raise.
+    The SAME `claim` commit every time, never a fresh one. A connection that drops after
+    the push was sent (`Connection reset`, `closed by remote host`) can leave the claim
+    on the remote with no answer. Pushing that commit again is answered "up to date" —
+    git sends nothing for a ref that already has the sha, and no other clone can have
+    made this one — so the retry reads the claim as held. A fresh commit there would be
+    refused by this clone's own claim and read as another clone's: the name skipped, and
+    the slot held until `SLOT_CLAIM_TTL` with nobody to drop it. A refusal (`[rejected]`,
+    permission denied) is returned on the first answer.
     """
     for attempt, delay in enumerate((*REMOTE_RETRY_DELAYS, None), start=1):
-        try:
-            claim()
-            return
-        except BranchExists:
-            raise
-        except GitError as exc:
-            if delay is None or not connection_failed(str(exc)):
-                raise
-            _note_retry(branch, attempt, str(exc))
-            _pause(delay)
+        ok, err = _create_remote_ref(repo, remote, ref, claim)
+        if ok or delay is None or not connection_failed(err):
+            return ok, err
+        _note_retry(branch, attempt, err)
+        _pause(delay)
+    return ok, err  # pragma: no cover — the loop always returns
 
 
 def _read_remote_name(repo: Path | str, branch: str) -> RemoteName:
@@ -591,13 +614,24 @@ def reserve_remote_name(repo: Path | str, branch: str, sha: str) -> None:
     Any other failure raises `GitError`: whether the name is free is unknown, and cutting
     a name that might be taken is the defect this closes. The claim is kept under the
     same ref name in this clone, which is how `release_remote_name` knows it is ours.
+
+    A connection that was never answered is tried again (`_claim_remote_ref`, GRPH-2491).
+    When it is still unanswered after the last try, whether the claim landed is unknown:
+    it is kept in this clone too, so the caller's `release_remote_name` drops it from the
+    remote if it did land, and it raises `GitError` as before. A record still here on the
+    next claim of the name (that release went unanswered as well) is dropped first.
     """
     remote = remote_for(repo)
     if not remote:
         return
     ref = slot_ref(branch)
+    if _git(repo, "rev-parse", "--verify", "--quiet", ref, check=False).strip():
+        # This clone's own earlier claim on the name, from a cut whose claim and whose
+        # release both went unanswered. Left on the remote it would refuse the claim
+        # below as if another clone held the name.
+        release_remote_name(repo, branch)
     claim = _claim_commit(repo, branch, sha)
-    ok, err = _create_remote_ref(repo, remote, ref, claim)
+    ok, err = _claim_remote_ref(repo, remote, ref, claim, branch)
     if not ok and push_rejected(err):
         old = _abandoned_claim(repo, remote, branch)
         if old:
@@ -621,6 +655,8 @@ def reserve_remote_name(repo: Path | str, branch: str, sha: str) -> None:
             f"{branch} is claimed on {remote} by another clone that has not pushed it "
             f"yet ({err[:160]}); taking the next name"
         )
+    if connection_failed(err):
+        _git(repo, "update-ref", ref, claim, check=False)
     raise GitError(
         f"could not ask {remote} to claim {branch} ({err}); not cutting a name another "
         "clone might be cutting too"

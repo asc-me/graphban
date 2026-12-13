@@ -41,7 +41,10 @@ Sabotage, each run against this file (what failed is in the item's evidence):
 """
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -562,6 +565,74 @@ def test_a_claim_that_times_out_is_made_again(world, no_pause, monkeypatch):
     assert "refs/gbfleet/slots/gb/line-1" in _remote_refs(world.origin, "refs/gbfleet/")
 
 
+_RESET = "Connection reset by 140.82.112.4 port 22 fatal: the remote end hung up"
+
+
+def _claim_lands_unanswered(monkeypatch, times: int) -> list[str]:
+    """The first `times` claim pushes reach the remote and are answered `Connection reset`."""
+    real = wt._create_remote_ref
+    calls: list[str] = []
+
+    def dropped(repo, remote, ref, sha):
+        calls.append(sha)
+        answer = real(repo, remote, ref, sha)
+        return (False, _RESET) if len(calls) <= times else answer
+
+    monkeypatch.setattr(wt, "_create_remote_ref", dropped)
+    return calls
+
+
+def test_a_claim_that_landed_before_the_connection_dropped_is_held_on_the_retry(
+        world, no_pause, monkeypatch):
+    """The push reached the remote, the answer did not. The retry pushes the same claim
+    commit, the remote already has it, and the name is this clone's.
+
+    Sabotage: write a fresh `_claim_commit` for each attempt — the retry is refused by
+    this clone's own claim and `create` raises `RemoteBranchTaken`."""
+    calls = _claim_lands_unanswered(monkeypatch, times=1)
+
+    tree = wt.create(world.a, world.tmp / "kid", wave="line", agent_id="1")
+
+    assert tree.branch == "gb/line-1" and tree.path.exists()
+    assert len(calls) == 2 and calls[0] == calls[1] and len(no_pause) == 1
+    ref = "refs/gbfleet/slots/gb/line-1"
+    assert _remote_refs(world.origin, "refs/gbfleet/") == {ref: calls[0]}
+    assert _git(world.a, "rev-parse", ref) == calls[0]
+
+
+def test_a_claim_never_answered_that_landed_anyway_is_dropped(world, no_pause, monkeypatch):
+    """Every attempt is answered `Connection reset`, and the first one landed. The cut is
+    refused, and the claim is not left on the remote for `SLOT_CLAIM_TTL`.
+
+    Sabotage: drop the `update-ref` on a connection failure in `reserve_remote_name` —
+    this clone has no record of the claim, drops nothing, and the remote keeps it."""
+    calls = _claim_lands_unanswered(monkeypatch, times=99)
+
+    with pytest.raises(wt.GitError) as refused:
+        wt.create(world.a, world.tmp / "kid", wave="line", agent_id="1")
+
+    assert not isinstance(refused.value, wt.BranchExists)
+    assert len(calls) == 4 and len(no_pause) == 3
+    assert _remote_refs(world.origin, "refs/gbfleet/") == {}
+    assert not wt.branch_exists(world.a, "gb/line-1")
+
+
+def test_this_clones_own_leftover_claim_does_not_refuse_its_next_cut(world, no_pause):
+    """A claim of this clone's that is still on the remote and still recorded here (its
+    cut and its release both went unanswered) is dropped before the name is claimed again.
+
+    Sabotage: drop the leftover release at the top of `reserve_remote_name` — the new
+    claim is refused by the old one and `create` raises `RemoteBranchTaken`."""
+    wt.reserve_remote_name(world.a, "gb/line-1", world.main)
+    left = _remote_refs(world.origin, "refs/gbfleet/")["refs/gbfleet/slots/gb/line-1"]
+
+    tree = wt.create(world.a, world.tmp / "kid", wave="line", agent_id="1")
+
+    assert tree.branch == "gb/line-1"
+    now = _remote_refs(world.origin, "refs/gbfleet/")["refs/gbfleet/slots/gb/line-1"]
+    assert now != left and now == _git(world.a, "rev-parse", "refs/gbfleet/slots/gb/line-1")
+
+
 def test_a_rejected_claim_is_not_retried_and_raises_as_before(world, no_pause):
     """Clone B claims first; clone A's claim is `[rejected]`, raised at once as
     `RemoteBranchTaken`, with no pause and no second push."""
@@ -584,19 +655,63 @@ def test_connection_failed_tells_a_timeout_from_a_refusal():
 
 # ---- GRPH-2491: the supervisor's git calls share one ssh connection --------------------
 
+#: A shared connection is a unix-domain socket; Windows keeps git's own connections.
+posix_only = pytest.mark.skipif(os.name == "nt", reason="no ssh ControlMaster on Windows")
+
+
 @pytest.fixture
-def ssh_world(git_repo: Path, tmp_path: Path, monkeypatch):
+def ssh_world(git_repo: Path, monkeypatch):
+    """A checkout whose remote is ssh, and a control directory short enough for a socket
+    (pytest's own tmp_path is too deep for one on macOS)."""
     wt._ssh_command_cache.clear()
     monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
     monkeypatch.delenv("GIT_SSH", raising=False)
-    control = Path("/tmp") / f"gbssh-{tmp_path.name[-12:]}"
+    root = Path(tempfile.mkdtemp(prefix="gbssh-", dir=None if os.name == "nt" else "/tmp"))
+    control = root / "ssh"
     monkeypatch.setattr(wt, "SSH_CONTROL_DIR", control)
     _git(git_repo, "remote", "add", "origin", "git@github.com:example/repo.git")
     yield git_repo, control
     wt._ssh_command_cache.clear()
-    subprocess.run(["rm", "-rf", str(control)], check=False)
+    shutil.rmtree(root, ignore_errors=True)
 
 
+def test_a_windows_supervisor_keeps_gits_own_connections(ssh_world, monkeypatch):
+    """GRPH-2491 bounce. Win32-OpenSSH has no ControlMaster and Git for Windows' ssh fails
+    or hangs on one, so an ssh remote gets no `GIT_SSH_COMMAND` there.
+
+    Sabotage: drop the `hostos.WINDOWS` guard in `shared_ssh_command` — the environment
+    carries the ControlMaster options."""
+    repo, control = ssh_world
+    monkeypatch.setattr(wt.hostos, "WINDOWS", True)
+
+    assert wt.shared_ssh_command(repo) is None
+    assert wt.git_env(repo) is None
+    base = {"GIT_TERMINAL_PROMPT": "0"}
+    assert wt.git_env(repo, base) == {"GIT_TERMINAL_PROMPT": "0"}
+    assert not control.exists()
+
+
+@posix_only
+def test_a_control_directory_too_deep_for_a_socket_is_not_used(ssh_world, monkeypatch):
+    """ssh binds the master socket at `<dir>/<40-char %C>.<16 random chars>`, and a unix
+    socket path holds 103 bytes: 45 for the directory, no more.
+
+    Sabotage: budget for `<dir>/%C` alone (`len + 42 > 100`) — the 46-byte directory gets
+    a ControlPath ssh then refuses as too long."""
+    repo, control = ssh_world
+    fits = control.parent / ("s" * (45 - len(str(control.parent)) - 1))
+    deep = control.parent / ("s" * (46 - len(str(control.parent)) - 1))
+    assert len(str(fits)) == 45 and len(str(deep)) == 46
+
+    monkeypatch.setattr(wt, "SSH_CONTROL_DIR", deep)
+    assert wt.git_env(repo) is None and not deep.exists()
+
+    wt._ssh_command_cache.clear()
+    monkeypatch.setattr(wt, "SSH_CONTROL_DIR", fits)
+    assert f"ControlPath={fits}/%C" in wt.git_env(repo)["GIT_SSH_COMMAND"]
+
+
+@posix_only
 def test_an_ssh_remote_gets_a_shared_control_master(ssh_world):
     repo, control = ssh_world
     env = wt.git_env(repo)
