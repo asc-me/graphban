@@ -526,3 +526,108 @@ def test_a_server_with_no_project_points_at_gban_adopt(tmp_path, monkeypatch):
     assert code == 0 and project == ""
     [line] = [l for l in lines if l["name"] == "project"]
     assert "gban adopt" in line["detail"] and "web app" not in line["detail"]
+
+
+# ---- the hand-off to `gban adopt` (GRPH-2440) -------------------------------------------------
+
+
+def _checkout(world, monkeypatch):
+    repo = world.tmp / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    monkeypatch.chdir(repo)
+    return repo.resolve()
+
+
+@POSIX
+def test_inside_a_checkout_install_runs_no_setup_and_hands_the_repo_to_adopt(
+        world, monkeypatch, capsys):
+    repo = _checkout(world, monkeypatch)
+    handed = []
+
+    def adopt(args):
+        # Entered after the install's server and sign-in steps: both are already stored.
+        handed.append({"server": args.server, "apply": args.apply, "undo": args.undo,
+                       "cwd": os.getcwd(), "url": config.settings().get("url"),
+                       "session": config.session().get("refresh_token")})
+        print("ADOPT PLAN")
+        return 0
+
+    monkeypatch.setattr(cli_mod, "cmd_adopt", adopt)
+    code = _install()
+    out, err = capsys.readouterr()
+
+    assert code == 0, err
+    assert world.setup_clients == [], "no `gban setup` runs on the checkout"
+    assert handed == [{"server": "http://localhost:8080", "apply": False, "undo": False,
+                       "cwd": str(repo), "url": "http://localhost:8080",
+                       "session": "R-paired"}], "the adopt plan runs once, after pairing"
+    assert world.installs == ["install"], "the harness step still runs"
+    assert world.reports, "the machine report is still sent"
+    assert "gban setup" not in out.replace("no `gban setup` ran", "")
+    assert out.index("is running at") < out.index("ADOPT PLAN"), \
+        "the hand-off follows the install's own summary"
+
+
+@POSIX
+def test_an_install_that_did_not_succeed_never_reaches_adopt(world, monkeypatch, capsys):
+    _checkout(world, monkeypatch)
+    world.approve_after = 10 ** 6
+    monkeypatch.setattr(cli_mod, "cmd_adopt", lambda args: pytest.fail("adopt was entered"))
+    code = _install()
+    _out, err = capsys.readouterr()
+    assert code == 1 and server_mod.NOT_SET_UP in err
+
+
+@POSIX
+def test_an_already_adopted_checkout_is_not_planned_again(world, monkeypatch, capsys):
+    _checkout(world, monkeypatch)
+    monkeypatch.setattr(cli_mod.adopt_mod, "current", lambda repo: repo / "manifest.json")
+    monkeypatch.setattr(cli_mod, "cmd_adopt", lambda args: pytest.fail("adopt was entered"))
+    code = _install()
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert "already adopted" in out and world.setup_clients == []
+
+
+@POSIX
+def test_json_install_in_a_checkout_carries_the_adopt_plan_in_one_document(
+        world, monkeypatch, capsys):
+    import json
+    _checkout(world, monkeypatch)
+
+    def adopt(args):
+        assert args.as_json
+        print(json.dumps({"ok": True, "applied": False, "plan": {"steps": []}}))
+        return 0
+
+    monkeypatch.setattr(cli_mod, "cmd_adopt", adopt)
+    code = cli_mod.main(["--json", "server", "install"])
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    doc = json.loads(out)
+    assert doc["adopt"] == {"ok": True, "applied": False, "plan": {"steps": []}}
+
+
+@POSIX
+def test_outside_a_checkout_the_next_step_names_gban_adopt(world, monkeypatch, capsys):
+    monkeypatch.setattr(cli_mod, "cmd_adopt", lambda args: pytest.fail("adopt was entered"))
+    code = _install()
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert world.setup_clients == ["R-paired"], "one project, outside a checkout: setup as before"
+    assert "next: `cd <your repo> && gban adopt`" in out
+
+
+def test_several_projects_outside_a_checkout_point_at_gban_adopt_not_setup(tmp_path, monkeypatch):
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path / "gbanhome"))
+
+    class Two:
+        def call(self, method, path, body=None):
+            return [{"id": "a"}, {"id": "b"}]
+
+    monkeypatch.setattr(setup_mod, "harness_step", lambda url, install=True: [])
+    monkeypatch.setattr(machine_mod, "send", lambda url, project, lines: [])
+    lines, code, project = server_mod.setup_here(Two(), "http://gb.invalid")
+    [line] = [l for l in lines if l["name"] == "project"]
+    assert "cd <your repo> && gban adopt" in line["detail"] and "gban setup" not in line["detail"]

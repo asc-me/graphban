@@ -13,9 +13,11 @@ gban adopt --apply           # make those changes, snapshotted first in one mani
 ```
 
 `gban server install` needs Docker, git and access to GitHub; it publishes the ports on
-127.0.0.1 only. Create your first project in the web app it opens, then run the adopt
-from the repo's checkout. Run `server install` from outside the repo, so every change the
-repo gets goes through the adopt's manifest.
+127.0.0.1 only. The adopt finds the repo's project on the server, or plans one named after
+the directory that `--apply` creates. Run inside a checkout, `server install` runs no
+`gban setup` on it: once the server is up and you are signed in, it hands the checkout to
+`gban adopt` and prints the plan, so every change the repo gets goes through the adopt's
+manifest. Run elsewhere, it ends by naming the next step, `cd <your repo> && gban adopt`.
 
 `gban adopt` writes nothing until `--apply`. The apply records each repo file it writes,
 each `.gitignore` line, each `~/.claude.json` / `~/.grok/config.toml` / `~/.codex/config.toml`
