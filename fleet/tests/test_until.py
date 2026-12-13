@@ -4462,7 +4462,7 @@ def test_a_server_that_accepts_and_never_replies_does_not_stall_the_loop(tmp_pat
     buf = io.StringIO()
     observe.configure(tmp_path, stream=buf)
     supervisor = Graphban(
-        base_url=f"http://127.0.0.1:{port}", api_key="k", deadline=0.4, timeout=30.0,
+        base_url=f"http://127.0.0.1:{port}", api_key="k", deadline=0.4, timeout=300.0,
     )
 
     class _Down:
@@ -4498,17 +4498,22 @@ def test_a_server_that_accepts_and_never_replies_does_not_stall_the_loop(tmp_pat
             moved["exc"] = f"{type(exc).__name__}: {exc}"
 
     th = threading.Thread(target=go, daemon=True)
-    started = time.monotonic()
     th.start()
-    th.join(3.0)
-    elapsed = time.monotonic() - started
+    # GRPH-2476: the join bounds a HANG, not speed. It used to be 3 s plus `elapsed < 2.5`,
+    # which four contended copies of this module blew in 8 of 8 runs (3.198 s) with the
+    # deadline working. Every bound the loop has on this read (0.4 s) is far inside 30 s,
+    # and the client's own per-read timeout is 300 s, so only a read nothing bounds is
+    # still alive here.
+    th.join(30.0)
+    # Read BEFORE the sockets close. Closing them ends the read, so a loop that nothing
+    # bounded comes back a moment later and would look returned. `elapsed` used to catch that.
+    alive = th.is_alive()
     stop.set()
     listener.close()
     for conn in held:
         conn.close()
     supervisor.close()
-    assert not th.is_alive(), "timed out: until loop still blocked on a server that never replies"
-    assert elapsed < 2.5, elapsed
+    assert not alive, "timed out: until loop still blocked on a server that never replies"
     names = [
         json.loads(line)["event"]
         for line in buf.getvalue().splitlines() if line.startswith("{")
@@ -4533,9 +4538,13 @@ def test_a_read_the_socket_timeout_cannot_unblock_still_returns_the_loop(tmp_pat
     from gbfleet.client import ServerUnreachable
     from gbfleet.until import Limits, Wave, _loop
 
+    unstuck = threading.Event()
+
     class _Stuck(httpx.BaseTransport):
+        # Stuck until the test is over, not for a fixed 30 s: the join below is 30 s, and a
+        # read that came back on its own at the same moment would let a sabotaged run pass.
         def handle_request(self, request):
-            time.sleep(30)
+            unstuck.wait(300)
             raise httpx.ReadTimeout("stuck", request=request)
 
         def close(self):
@@ -4581,13 +4590,14 @@ def test_a_read_the_socket_timeout_cannot_unblock_still_returns_the_loop(tmp_pat
             moved["exc"] = f"{type(exc).__name__}: {exc}"
 
     th = threading.Thread(target=go, daemon=True)
-    started = time.monotonic()
     th.start()
-    th.join(3.0)
-    elapsed = time.monotonic() - started
+    # GRPH-2476: a bound on a hang, not on speed (see the test above). The caller deadline
+    # is 0.4 s; the stuck read never returns while this thread waits.
+    th.join(30.0)
+    alive = th.is_alive()
+    unstuck.set()
     supervisor.close()
-    assert not th.is_alive(), "timed out: until loop still waiting on a read that never returns"
-    assert elapsed < 2.5, elapsed
+    assert not alive, "timed out: until loop still waiting on a read that never returns"
     names = [
         json.loads(line)["event"]
         for line in buf.getvalue().splitlines() if line.startswith("{")
