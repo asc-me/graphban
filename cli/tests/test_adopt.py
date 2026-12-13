@@ -27,8 +27,9 @@ class Server:
     """Mints a key and answers `get_context` for the keys it issued, as test_setup's does."""
 
     def __init__(self):
-        self.minted, self.issued, self.by_id = [], set(), {}
+        self.minted, self.issued, self.by_id, self.key_project = [], set(), {}, {}
         self.revoked, self.deleted, self.projects = [], [], {"core"}
+        self.listing = [{"id": "core", "name": "Core", "repo_url": None}]  # GET /api/projects
         self.rules = [{"id": "R1", "title": "Two agents per change",
                        "summary": "A builder never\n  signs off its own work.",
                        "enforcement": "observe"}]
@@ -49,6 +50,24 @@ class Server:
                       "custom_rules": [], "left": []}
 
     def call(self, method, path, body=None):
+        # `/api/projects` and its rule routes, for any project id (GRPH-2435).
+        if method == "GET" and path == "/api/projects":
+            return [dict(p) for p in self.listing]
+        if method == "POST" and path == "/api/projects":
+            pid = setup_mod.slug(body["name"])
+            self.writes.append(("create-project", body))
+            self.listing.append({"id": pid, "name": body["name"], "repo_url": None})
+            self.projects.add(pid)
+            return {"id": pid, "name": body["name"]}
+        if method == "PATCH" and path.startswith("/api/projects/"):
+            pid = path.rsplit("/", 1)[1]
+            self.writes.append(("patch-project", pid, body))
+            for p in self.listing:
+                if p["id"] == pid:
+                    p.update(body)
+            return {"id": pid, **body}
+        if path.startswith("/api/projects/") and "/rules/" in path:
+            path = "/api/projects/core/rules/" + path.split("/rules/", 1)[1]
         if path == "/api/playbooks":
             if self.pack is None:
                 raise Refused(404, "no pack", "")
@@ -57,6 +76,7 @@ class Server:
             self.minted.append(body)
             fresh = f"gb_sk_new{len(self.minted)}"
             self.issued.add(fresh)
+            self.key_project[fresh] = body.get("project_id") or "core"
             self.by_id[f"key_{len(self.minted)}"] = fresh
             return {"id": f"key_{len(self.minted)}", "plaintext": fresh}
         if method == "DELETE" and path.startswith("/api/api-keys/"):
@@ -67,6 +87,7 @@ class Server:
         if method == "DELETE" and path.startswith("/api/projects/"):
             self.deleted.append(path.rsplit("/", 1)[1])
             self.projects.discard(path.rsplit("/", 1)[1])
+            self.writes.append(("delete-project", path.rsplit("/", 1)[1]))
             return {}
         if method == "GET" and path.startswith("/api/rules?project_id="):
             return {"version": "x", "rules": self.rules}
@@ -81,11 +102,12 @@ class Server:
         raise AssertionError(f"unexpected {method} {path}")
 
 
-def _context(server, project="core"):
+def _context(server):
     def call(self, method, path, body=None):
         if self.api_key not in server.issued:
             raise Refused(401, "invalid api key", "")
-        ctx = {"project_id": project, "writable_projects": [project], "key_project_id": project,
+        pid = server.key_project.get(self.api_key, "core")
+        ctx = {"project_id": pid, "writable_projects": [pid], "key_project_id": pid,
                "eligible_roles": ["planner", "worker"], "fleet_wave": None, "missing_tiers": []}
         return {"result": {"content": [{"text": json.dumps(ctx)}]}}
     return call
@@ -940,190 +962,118 @@ def test_no_install_installs_no_service(world, capsys, monkeypatch):
     assert json.loads(path.read_text(encoding="utf-8"))["services"] == []
 
 
-# ---- a checkout with no project: adopt creates it (GRPH-2437) ------------------------------------
-#
-# The failure these exist for: a first adopt that refuses because the server has no project yet,
-# or one that quietly lands on `repo-2` because somebody else holds `repo`. The create is its own
-# step, recorded in the manifest, and a refused create changes nothing but the manifest.
-
-ORIGIN = "git@github.com:Acme/Repo.git"
-
-
-def creating(world, monkeypatch, *, taken_by: int = 0, refuse: str = ""):
-    """The world's server, with no project this checkout answers to and a working create.
-    `taken_by` ids already held (by projects the caller cannot read); `refuse` a create the
-    server says no to."""
-    server = world["server"]
-    server.projects = set()
-    server.created, server.patched = [], []
-    real = server.call
-
-    def call(method, path, body=None):
-        if method == "GET" and path == "/api/projects":
-            return [{"id": "elsewhere", "name": "Elsewhere"}]
-        if method == "POST" and path == "/api/projects":
-            if refuse:
-                raise Refused(402, refuse, "")
-            pid = body["name"] if not taken_by else f"{body['name']}-{taken_by + 1}"
-            server.created.append(pid)
-            server.projects.add(pid)
-            server.writes.append(("create", body))
-            return {"id": pid, "name": body["name"]}
-        if method == "PATCH" and path.startswith("/api/projects/"):
-            server.patched.append((path.rsplit("/", 1)[1], body))
-            return {}
-        # Everything else this test reaches is the project's own path: answer as for `core`.
-        if path.startswith("/api/projects/repo/"):
-            path = "/api/projects/core/" + path[len("/api/projects/repo/"):]
-        return real(method, path, body)
-    monkeypatch.setattr(server, "call", call)
-    monkeypatch.setattr(setup_mod.Client, "call", _context(server, "repo"))
-    _git(world["repo"], "remote", "add", "origin", ORIGIN)
-    return server
+# ---- a repo no project matches: the adopt creates one (GRPH-2435) -------------------------------
 
 
 def _adopt_unnamed(*extra: str) -> int:
+    """`gban adopt` as a person runs it in a fresh repo: no --project, no stored default."""
     return cli_mod.main(["--json", "--server", URL, "adopt", "--no-report", *extra])
 
 
-def test_the_plan_names_the_project_it_would_create(world, capsys, monkeypatch):
-    server = creating(world, monkeypatch)
-    before = _tree(world["repo"], world["home"])
-
-    assert _adopt_unnamed() == 0
-
-    plan = json.loads(capsys.readouterr().out)["plan"]
-    assert plan["create_project"] == {"name": "repo", "repo_url": "github.com/acme/repo"}
-    assert plan["steps"][:3] == ["manifest", "project", "gitignore"]
-    assert server.created == [] and _tree(world["repo"], world["home"]) == before
-    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0
-    human = capsys.readouterr().out
-    assert "--apply creates 'repo' with the repo URL github.com/acme/repo" in human
-    assert "manifest, project, gitignore, setup" in human
+@pytest.fixture()
+def fresh(world, monkeypatch):
+    """A server with no projects, and a checkout with an origin remote."""
+    monkeypatch.delenv(config.PROJECT_ENV, raising=False)
+    _git(world["repo"], "remote", "add", "origin", "git@github.com:Acme/Repo.git")
+    world["server"].listing = []
+    world["server"].projects = set()
+    return world
 
 
-def test_apply_creates_the_project_before_setup_and_records_it(world, capsys, monkeypatch):
-    server = creating(world, monkeypatch)
-    order = []
-    real_run = setup_mod.run
-    monkeypatch.setattr(setup_mod, "run", lambda client, url, project, *a, **k: order.append(
-        ("setup", project, list(server.created))) or real_run(client, url, project, *a, **k))
+def test_the_plan_names_the_project_it_will_create_and_changes_nothing(fresh, capsys):
+    repo, server = fresh["repo"], fresh["server"]
+    before = _tree(repo, fresh["home"])
 
-    assert _adopt_unnamed("--apply") == 0
+    code = _adopt_unnamed()
 
     out = json.loads(capsys.readouterr().out)
-    assert out["project"] == "repo" and out["done"] == adopt.steps(create=True)
-    assert order == [("setup", "repo", ["repo"])], "the project exists before setup runs"
-    assert server.writes[0] == ("create", {"name": "repo"})
-    assert server.patched == [("repo", {"repo_url": "github.com/acme/repo"})]
-    [path] = adopt.manifests(world["repo"])
-    m = json.loads(path.read_text(encoding="utf-8"))
-    assert m["project"] == "repo" and m["project_created"] is True
-    assert m["project_create"] == {"name": "repo", "repo_url": "github.com/acme/repo"}
+    assert code == 0, out
+    assert out["applied"] is False and out["project"] is None
+    assert out["plan"]["project"] == {"action": "create", "name": "repo",
+                                      "repo_url": "github.com/acme/repo"}
+    assert out["plan"]["steps"][:3] == ["manifest", "project", "gitignore"]
+    assert server.writes == [] and server.listing == [] and server.minted == []
+    assert _tree(repo, fresh["home"]) == before
 
 
-def test_the_manifest_records_the_intent_before_the_create(world, monkeypatch):
-    server = creating(world, monkeypatch)
-    seen = []
-    real = server.call
+def test_the_human_plan_says_create(fresh, capsys):
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0
+    text = capsys.readouterr().out
+    assert "project: create repo (repo_url github.com/acme/repo)" in text
 
-    def call(method, path, body=None):
-        if method == "POST" and path == "/api/projects":
-            [path_] = adopt.manifests(world["repo"])
-            seen.append(json.loads(path_.read_text(encoding="utf-8")))
-        return real(method, path, body)
-    monkeypatch.setattr(server, "call", call)
+
+def test_apply_creates_the_project_first_and_the_manifest_records_it(fresh, capsys):
+    repo, server = fresh["repo"], fresh["server"]
+
+    code = _adopt_unnamed("--apply")
+
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    assert out["project"] == "repo" and out["project_created"] is True
+    assert out["done"][:3] == ["manifest", "project", "gitignore"]
+    # Created, then given the remote, before the credential is minted — and minted in it.
+    assert server.writes[0] == ("create-project", {"name": "repo"})
+    assert server.writes[1] == ("patch-project", "repo", {"repo_url": "github.com/acme/repo"})
+    assert [k["project_id"] for k in server.minted] == ["repo"]
+    assert server.listing == [{"id": "repo", "name": "repo", "repo_url": "github.com/acme/repo"}]
+    [path] = adopt.manifests(repo)
+    m = json.loads(path.read_text())
+    assert m["project"] == "repo" and m["state"] == "applied"
+    assert m["project_created"]["id"] == "repo"
+    assert m["project_created"]["repo_url"] == "github.com/acme/repo"
+
+
+def test_without_a_remote_the_created_project_has_no_repo_url(fresh, capsys):
+    _git(fresh["repo"], "remote", "remove", "origin")
+    assert _adopt_unnamed("--apply") == 0, capsys.readouterr()
+    assert [w[0] for w in fresh["server"].writes].count("patch-project") == 0
+    assert fresh["server"].writes[0] == ("create-project", {"name": "repo"})
+
+
+def test_a_project_matching_the_remote_or_name_is_used_and_nothing_is_created(fresh, capsys):
+    server = fresh["server"]
+    server.listing = [{"id": "core", "name": "Core", "repo_url": "github.com/acme/repo"}]
+    server.projects = {"core"}
+
+    code = _adopt_unnamed("--apply")
+
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    assert out["project"] == "core" and out["project_created"] is False
+    assert not [w for w in server.writes if w[0] == "create-project"]
+    m = json.loads(adopt.manifests(fresh["repo"])[0].read_text())
+    assert m["project"] == "core" and m["project_created"] is None
+
+
+@pytest.mark.parametrize("listing", [
+    [{"id": "a", "name": "A", "repo_url": "github.com/acme/repo"},
+     {"id": "b", "name": "B", "repo_url": "github.com/acme/repo"}],
+    [{"id": "repo", "name": "x", "repo_url": None},
+     {"id": "y", "name": "Repo", "repo_url": None}],
+])
+def test_several_matches_are_still_refused_and_nothing_is_created(fresh, capsys, listing):
+    fresh["server"].listing = listing
+    before = _tree(fresh["repo"])
+
+    code = _adopt_unnamed("--apply")
+
+    assert code == cli_mod.EXIT_REFUSED
+    assert "matches several projects" in capsys.readouterr().err
+    assert fresh["server"].writes == [] and _tree(fresh["repo"]) == before
+
+
+def test_undo_keeps_a_created_project_and_delete_project_deletes_it(fresh, capsys):
+    server = fresh["server"]
+    assert _adopt_unnamed("--apply") == 0
+    capsys.readouterr()
+
+    assert _adopt_unnamed("--undo") == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["project"] == {"id": "repo", "server": URL, "created": True, "deleted": False}
+    assert "repo" in server.projects and server.deleted == []
 
     assert _adopt_unnamed("--apply") == 0
-    [before] = seen
-    assert before["project_create"]["name"] == "repo" and before["project_created"] is False
-    assert before["project"] == ""
-
-
-def test_a_refused_create_stops_at_project_and_undo_removes_the_manifest(world, capsys,
-                                                                         monkeypatch):
-    server = creating(world, monkeypatch, refuse="the plan allows 3 projects")
-    before = _tree(world["repo"], world["home"])
-
-    code = _adopt_unnamed("--apply")
-
-    captured = capsys.readouterr()
-    assert code == 1
-    assert "stopped at step `project`: the plan allows 3 projects" in captured.err
-    assert "gban adopt --undo" in captured.err
-    out = json.loads(captured.out)
-    assert out["stopped_at"] == "project" and out["done"] == ["manifest"]
-    assert out["error"] == "the plan allows 3 projects"
-    assert server.minted == [] and server.created == []
-    after = {k: v for k, v in _tree(world["repo"], world["home"]).items()
-             if not _in_manifest_folder(k)}
-    assert after == before, "a refused create wrote outside the manifest"
-    [path] = adopt.manifests(world["repo"])
-    assert json.loads(path.read_text(encoding="utf-8"))["project_created"] is False
-
-    assert cli_mod.main(["--json", "--server", URL, "adopt", "--undo"]) == 0
-    undone = json.loads(capsys.readouterr().out)
-    assert undone["manifest_removed"] is True and undone["project"]["created"] is False
-    assert adopt.manifests(world["repo"]) == []
-    assert _tree(world["repo"], world["home"]) == before
-    assert server.deleted == []
-
-
-def test_a_name_taken_by_an_unreadable_project_stops_and_tries_no_other(world, capsys,
-                                                                        monkeypatch):
-    server = creating(world, monkeypatch, taken_by=1)
-    before = _tree(world["repo"], world["home"])
-
-    code = _adopt_unnamed("--apply")
-
-    captured = capsys.readouterr()
-    assert code == 1
-    assert "stopped at step `project`" in captured.err
-    assert "'repo' is taken by a project you cannot read" in captured.err
-    assert "--project" in captured.err
-    assert [w for w in server.writes if w[0] == "create"] == [("create", {"name": "repo"})], \
-        "a second name was tried"
-    assert server.deleted == ["repo-2"], "the suffixed project the server made stayed"
-    assert server.minted == [] and server.patched == []
-    [path] = adopt.manifests(world["repo"])
-    m = json.loads(path.read_text(encoding="utf-8"))
-    assert m["project_created"] is False and m["project"] == ""
-    after = {k: v for k, v in _tree(world["repo"], world["home"]).items()
-             if not _in_manifest_folder(k)}
-    assert after == before
-
-
-def test_a_suffixed_project_that_cannot_be_deleted_is_kept_and_said(world, capsys,
-                                                                     monkeypatch):
-    server = creating(world, monkeypatch, taken_by=1)
-    taken = server.call
-
-    def call(method, path, body=None):
-        if method == "DELETE" and path == "/api/projects/repo-2":
-            raise Refused(403, "only an owner may delete a project", "")
-        return taken(method, path, body)
-    monkeypatch.setattr(server, "call", call)
-
-    code = _adopt_unnamed("--apply")
-
-    err = capsys.readouterr().err
-    assert code == 1
-    assert "stopped at step `project`" in err
-    assert "could not delete it again: only an owner may delete a project" in err
-    assert "`gban adopt --undo` offers to delete it" in err
-    assert "--project" in err
-    [path] = adopt.manifests(world["repo"])
-    m = json.loads(path.read_text(encoding="utf-8"))
-    assert m["project_created"] is True and m["project"] == "repo-2", \
-        "a project the delete left behind must stay recorded for --undo"
-
-
-def test_an_ambiguous_checkout_is_still_refused_not_created(world, capsys, monkeypatch):
-    server = creating(world, monkeypatch)
-    real = server.call
-    monkeypatch.setattr(server, "call", lambda m, p, b=None: (
-        [{"id": "repo", "name": "x"}, {"id": "y", "name": "Repo"}]
-        if (m, p) == ("GET", "/api/projects") else real(m, p, b)))
-    assert _adopt_unnamed("--apply") == cli_mod.EXIT_REFUSED
-    assert "several projects" in capsys.readouterr().err
-    assert server.created == [] and adopt.manifests(world["repo"]) == []
+    capsys.readouterr()
+    assert _adopt_unnamed("--undo", "--delete-project", "--yes") == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["project"]["deleted"] is True and server.deleted == ["repo"]

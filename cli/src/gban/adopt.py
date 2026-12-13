@@ -130,6 +130,18 @@ def note_credential(minted: object, reused: bool = False) -> None:
         m.credential(minted, reused)
 
 
+def note_project(project: str, name: str, repo_url: str | None) -> None:
+    m = active()
+    if m is not None:
+        m.project_created(project, name, repo_url)
+
+
+def note_project_unmade() -> None:
+    m = active()
+    if m is not None:
+        m.project_unmade()
+
+
 def saved_as() -> Path | None:
     """What setup names instead of a `.bak-<stamp>` path inside an adopt: the manifest."""
     m = active()
@@ -217,16 +229,20 @@ class Manifest:
         self.data["credential"] = {"id": minted, "reused": bool(reused)}
         self.save()
 
-    def project_made(self, project_id: str) -> None:
-        """The server created the project: undo now knows there is one it may offer to delete."""
-        self.data["project"] = project_id
-        self.data["project_created"] = True
+    def project_created(self, project: str, name: str, repo_url: str | None) -> None:
+        """This adopt made the server project (GRPH-2435). Undo keeps it, as it keeps any
+        project; `--undo --delete-project` deletes it."""
+        self.data["project"] = project
+        self.data["project_created"] = {"id": project, "name": name, "repo_url": repo_url,
+                                        "created_at": _iso()}
         self.save()
 
     def project_unmade(self) -> None:
-        """The created project was deleted again (its name was taken): nothing to offer."""
+        """The project this adopt created was deleted again — its name was taken (GRPH-2437) —
+        so there is none for undo to offer. The record of the attempt stays."""
         self.data["project"] = ""
-        self.data["project_created"] = False
+        if isinstance(self.data.get("project_created"), dict):
+            self.data["project_created"]["deleted_at"] = _iso()
         self.save()
 
     def settle(self, state: str, step: str | None = None, why: str = "") -> None:
@@ -369,22 +385,11 @@ def detect(repo: Path) -> list[dict]:
 
 
 #: The order `gban adopt --apply` takes, each a step a failure stops at (GRPH-2416).
-STEPS = ("manifest", "gitignore", "setup", "playbook pack", "services", "rules import",
-         "level")
-
-#: The step that creates the server project, when the checkout has none (GRPH-2437). It runs
-#: right after the manifest records the intent and before anything else is written, so a create
-#: the server refuses leaves the repo and the home configs as they were.
+#: The step `--apply` runs first when no project matched the directory (GRPH-2435).
 PROJECT_STEP = "project"
 
-
-def steps(create: bool = False) -> list[str]:
-    """The apply's steps, with `project` second when the adopt creates the project."""
-    out = list(STEPS)
-    if create:
-        out.insert(1, PROJECT_STEP)
-    return out
-
+STEPS = ("manifest", "gitignore", "setup", "playbook pack", "services", "rules import",
+         "level")
 
 #: What an adopt never moves, whatever the repo holds: named in the plan so nobody reads the
 #: absence of a line as "taken care of".
@@ -412,15 +417,16 @@ def outside(recommendation: dict | None) -> list[str]:
 
 def plan(repo: Path, scope: str = "user", home: Path | None = None,
          grok: Path | None = None, pack: object = None, services: list[dict] | None = None,
-         recommendation: dict | None = None, create: dict | None = None) -> dict:
+         recommendation: dict | None = None, project: dict | None = None) -> dict:
     """Every repo file and home entry the adopt expects to write, read without changing anything.
 
     A file found only during apply (a pack file the server sends) is snapshotted when it is
     reached, through `touch`, before it is written. `pack` is the server's `/api/playbooks`
     answer: each of its paths that holds the repo's own file is listed in `kept`. `services`
     (`setup.services_plan`) and `recommendation` (the server's `/rules/recommendation`, read
-    only) are carried as given; `outside` is derived from the second. `create` — `{name,
-    repo_url}` — is the project `--apply` creates when the checkout has none (GRPH-2437).
+    only) are carried as given; `outside` is derived from the second. `project` says which
+    server project the adopt lands on: `{"action": "use", "id", "how"}`, or `{"action":
+    "create", "name", "repo_url"}` when none matched — then `--apply` creates it first.
     """
     from gban import gitignore, playbooks, setup as setup_mod
 
@@ -454,8 +460,9 @@ def plan(repo: Path, scope: str = "user", home: Path | None = None,
             "services": list(services or []),
             "recommendation": recommendation,
             "outside": outside(recommendation),
-            "steps": steps(create is not None),
-            "create_project": dict(create) if create is not None else None,
+            "project": project,
+            "steps": (list(STEPS[:1]) + [PROJECT_STEP] + list(STEPS[1:])
+                      if (project or {}).get("action") == "create" else list(STEPS)),
             "gitignore_lines": gitignore.missing(repo) if gitignore.usable(repo) else [],
             "detected": detect(repo),
             "kept": kept(repo, files_of_pack) if files_of_pack is not None else [],
@@ -465,10 +472,6 @@ def plan(repo: Path, scope: str = "user", home: Path | None = None,
 def begin(repo: Path, url: str, project: str, planned: dict,
           now: float | None = None) -> Manifest:
     """Write the manifest and every snapshot, or nothing at all.
-
-    When `planned["create_project"]` is set the project does not exist yet: `project` is "",
-    and the manifest records the intent (`project_create`, `project_created: false`) before
-    the create is attempted. `Manifest.project_made` records the id once it returns.
 
     Raises `Refused` when the repo is already adopted, and when the manifest cannot be written —
     in which case whatever this call created is removed, so the repo is byte-identical.
@@ -492,10 +495,8 @@ def begin(repo: Path, url: str, project: str, planned: dict,
                                           for e in planned.get("home_entries", [])],
             "gitignore_lines": [], "planned_gitignore_lines": list(
                 planned.get("gitignore_lines", [])),
-            "services": [], "credential": None, "undone_at": None}
-    if planned.get("create_project"):
-        data["project_create"] = dict(planned["create_project"])
-        data["project_created"] = False
+            "services": [], "credential": None, "project_created": None,
+            "undone_at": None}
     manifest = Manifest(repo, folder, data)
     try:
         folder.mkdir(parents=True)

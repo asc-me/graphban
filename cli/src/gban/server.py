@@ -678,8 +678,9 @@ def setup_here(client, url: str) -> tuple[list[dict], int, str]:
                            f"{len(projects)} projects — `gban setup --project <id>` names one"))
     else:
         lines.append(_line("setup", UNKNOWN, "project",
-                           why or "no project yet — create one in the web app (New project), "
-                           "then `gban setup`"))
+                           why or "no project yet — `cd` into your repository and run `gban adopt`: "
+                           "it plans one named after the directory, and `gban adopt --apply` "
+                           "creates it"))
     lines += setup_mod.harness_step(url, install=True)
     lines += machine_mod.send(url, project, lines)
     return lines, code, project

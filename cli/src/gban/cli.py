@@ -667,16 +667,16 @@ def cmd_adopt(args) -> int:
         return EXIT_REFUSED
     client = authenticated(url, act="adopt")
     asked = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
-    create = None  # the project `--apply` creates when the checkout has none (GRPH-2437)
+    create = None
     try:
         project, how = setup_mod.resolve_project(
             client, repo, asked, config.settings().get("project", ""))
+        target = {"action": "use", "id": project, "how": how}
     except setup_mod.NoProject as exc:
-        if not exc.name:
-            print(f"{PROG}: {exc}", file=sys.stderr)
-            return EXIT_REFUSED
-        project, how = "", "created from the repo"
-        create = {"name": exc.name, "repo_url": exc.repo_url or None}
+        # Nothing here matches: the adopt makes the project, named after the directory, with
+        # the checkout's remote as its repo_url (GRPH-2435). The plan names it; --apply makes it.
+        create = {"action": "create", "name": exc.name, "repo_url": exc.repo_url}
+        project, how, target = "", "created by this adopt", create
     except setup_mod.Unresolved as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
@@ -687,24 +687,24 @@ def cmd_adopt(args) -> int:
     install = not args.no_install
     if not args.apply:
         # Read only, both of them: the plan changes no server state (GRPH-2416).
-        if create is not None:
-            recommendation = {"level": None, "reason": "the project does not exist yet; "
-                              "--apply creates it, then imports the rules at HEAD",
+        if create:
+            recommendation = {"level": None, "reason": "the project does not exist yet — "
+                              "--apply creates it, then imports the repo's rules into it",
                               "tightenings": [], "kept_outside": []}
         else:
             try:
-                recommendation = client.call("GET",
-                                             f"/api/projects/{project}/rules/recommendation")
+                recommendation = client.call(
+                    "GET", f"/api/projects/{project}/rules/recommendation")
             except (Unreachable, Refused, NoSession) as exc:
                 recommendation = {"level": None, "reason": f"could not read it: {exc}",
                                   "tightenings": [], "kept_outside": []}
         planned = adopt_mod.plan(repo, args.scope, pack=pack,
                                  services=setup_mod.services_plan(url, repo, install),
-                                 recommendation=recommendation, create=create)
+                                 recommendation=recommendation, project=target)
         _out({"ok": True, "applied": False, "project": project or None, "plan": planned},
              "\n".join(_adopt_plan_lines(repo, project, url, planned)), args.as_json)
         return 0
-    planned = adopt_mod.plan(repo, args.scope, pack=pack, create=create)
+    planned = adopt_mod.plan(repo, args.scope, pack=pack, project=target)
     try:
         manifest = adopt_mod.begin(repo, url, project, planned)
     except adopt_mod.Refused as exc:
@@ -714,13 +714,12 @@ def cmd_adopt(args) -> int:
     run, trial = None, None
     with adopt_mod.activate(manifest):
         try:
-            if create is not None:
-                # Before anything but the manifest is written: a refused create leaves the
-                # repo and the home configs as they were (GRPH-2437).
+            if create:
+                # Before the credential step: the key is minted in the project made here.
                 step = adopt_mod.PROJECT_STEP
-                project = _adopt_create_project(client, manifest, create)
+                project = setup_mod.create_project(client, create["name"], create["repo_url"])
                 done.append(step)
-            step = "gitignore"
+                step = "gitignore"
             # The manifest folder is gitignored first, before a key or a copy of one is added.
             lines = gitignore_mod.ensure(repo)
             done.append(step)
@@ -795,59 +794,28 @@ def cmd_adopt(args) -> int:
     human.append(f"\n     adopted {repo} onto {project}. Everything changed is in "
                  f"{manifest.path}; `{PROG} adopt --undo` puts it back")
     _out({"lines": lines, "ok": code == 0, "applied": True, "project": project,
+          "project_created": bool(create),
           "manifest": str(manifest.path), "done": done,
           "import_run": (run or {}).get("id"), "rules": trial, **made},
          "\n".join(human), args.as_json)
     return code
 
 
-class _NameTaken(Exception):
-    """The project name is held by a project the caller cannot read (GRPH-2437)."""
-
-
-def _adopt_create_project(client, manifest, create: dict) -> str:
-    """`POST /api/projects` for a checkout with no project, recorded in the manifest the moment
-    it returns. The server gives a taken id a `-2` rather than refusing it; adopt never takes
-    another name silently, so a created id that is not the name's own is deleted again and the
-    apply stops with `--project` as the fix."""
-    name = create["name"]
-    made = client.call("POST", "/api/projects", {"name": name})
-    got = str((made or {}).get("id") or "") if isinstance(made, dict) else ""
-    if not got:
-        raise RuntimeError("the server answered the create without a project id")
-    manifest.project_made(got)
-    if got != setup_mod.project_id_for(name):
-        kept = ""
-        try:
-            client.call("DELETE", f"/api/projects/{got}")
-            manifest.project_unmade()
-        except (Unreachable, Refused, NoSession) as exc:
-            # Still recorded as created in the manifest, so `--undo` offers to delete it.
-            why = exc.detail if isinstance(exc, Refused) else str(exc)
-            kept = (f"; deleting {got!r} again failed ({why}), so it is kept and "
-                    f"`{PROG} adopt --undo` offers to delete it")
-            print(f"{PROG}: created {got!r} but could not delete it again: {why}. It is kept; "
-                  f"`{PROG} adopt --undo` offers to delete it", file=sys.stderr)
-        raise _NameTaken(
-            f"the name {name!r} is taken by a project you cannot read (the server would have "
-            f"named this one {got!r}); no other name is tried — name the project to adopt "
-            f"onto with --project{kept}")
-    if create.get("repo_url"):
-        client.call("PATCH", f"/api/projects/{got}", {"repo_url": create["repo_url"]})
-    return got
-
-
 def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict) -> list[str]:
     """`gban adopt` without --apply: every item --apply would touch, and what stays outside."""
-    create = planned.get("create_project")
-    onto = f"a new project {create['name']}" if create else project
-    human = [f"{PROG}: adopt {repo} onto {onto} at {url} — dry run, nothing written"]
-    if create:
-        human.append(f"     project: none here answers to this checkout, so --apply creates "
-                     f"{create['name']!r}"
-                     + (f" with the repo URL {create['repo_url']}" if create.get("repo_url")
-                        else " (no origin remote, so no repo URL)")
-                     + "; name an existing one with --project instead")
+    target = planned.get("project") or {}
+    if target.get("action") == "create":
+        human = [f"{PROG}: adopt {repo} onto a new project at {url} — dry run, nothing written",
+                 f"     project: create {target['name']}"
+                 + (f" (repo_url {target['repo_url']})" if target.get("repo_url") else
+                    " (no git remote, so no repo_url)")
+                 + " — no project here matches this directory; a name taken by a project "
+                 "you cannot read stops the apply (name one with --project). "
+                 f"`{PROG} adopt --undo` asks on a terminal whether to delete it (default no)"]
+    else:
+        human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
+                 f"     project: {project}"
+                 + (f" — {target['how']}" if target.get("how") not in (None, "named") else "")]
     human.append("     repo files (snapshotted in the manifest before any change):")
     human += [f"       {f['path']}  ({f['state']})" for f in planned["repo_files"]]
     human += [f"       .gitignore + {line}" for line in planned["gitignore_lines"]]
@@ -902,7 +870,7 @@ def _confirm_project_delete(args, project: str, url: str) -> bool:
     return answer.strip() == project
 
 
-def _ask_delete_created(project: str, url: str) -> bool:
+def _ask_delete_created(project: str) -> bool:
     """A project the adopt itself created: ask on a terminal, default no. Without one it is
     kept, as any other project is, unless `--delete-project --yes` was passed (GRPH-2437)."""
     if not sys.stdin.isatty():
@@ -932,20 +900,23 @@ def cmd_adopt_undo(args, repo: Path) -> int:
     # The server the adopt ran against, not whatever --server says now: the credential and
     # the project live there.
     client = authenticated(url, act="adopt --undo")
+    if args.delete_project and not project:
+        # An apply that stopped before it created its project has none to delete.
+        print(f"{PROG}: this adopt names no project, so there is none to delete; "
+              f"run `{PROG} adopt --undo` without --delete-project", file=sys.stderr)
+        return EXIT_REFUSED
+    # A project this adopt made, and did not delete again (GRPH-2437): undo names it and, on
+    # a terminal, asks whether it goes too.
     created = bool(manifest.data.get("project_created")) and bool(project)
     if created:
         print(f"{PROG}: this adopt created the project {project} on {url}", file=sys.stderr)
-    delete = False
-    if args.delete_project and not project:
-        print(f"{PROG}: this adopt recorded no project; there is none to delete",
-              file=sys.stderr)
-    elif args.delete_project:
+    if args.delete_project:
         delete = _confirm_project_delete(args, project, url)
         if not delete:
             print(f"{PROG}: not confirmed; nothing was changed", file=sys.stderr)
             return EXIT_REFUSED
-    elif created:
-        delete = _ask_delete_created(project, url)
+    else:
+        delete = created and _ask_delete_created(project)
 
     def revoke(key_id):
         try:
