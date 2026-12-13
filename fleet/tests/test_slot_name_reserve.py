@@ -34,6 +34,10 @@ Sabotage, each run against this file (what failed is in the item's evidence):
 (j) drop the lease from `release_remote_name`: it deletes a claim another clone wrote.
 (k) in `release_unused_name`, drop the `tip != cut` check: a resumed branch with
     unpushed work gives its name away at the reap.
+(l) make `_abandoned_claim` return "": an old claim is never taken over.
+(m) make it return the sha whatever its age: a live claim is taken from its holder.
+(n) replace the takeover's `--force-with-lease=<ref>:<old>` with `--force`: two clones
+    taking over one old claim both get it.
 """
 from __future__ import annotations
 
@@ -233,6 +237,62 @@ def test_giving_a_name_back_never_drops_somebody_elses_claim(world):
     assert _remote_refs(world.origin, "refs/gbfleet/") == theirs
     assert wt.release_remote_name(world.b, "gb/line-1") is True
     assert _remote_refs(world.origin, "refs/gbfleet/") == {}
+
+
+def _claimed_long_ago(world: World, monkeypatch, age: float) -> str:
+    """Clone A claims `gb/line-1` `age` seconds ago and is then gone. Returns the claim."""
+    monkeypatch.setenv("GIT_COMMITTER_DATE", f"@{int(time.time() - age)} +0000")
+    wt.reserve_remote_name(world.a, "gb/line-1", world.main)
+    monkeypatch.delenv("GIT_COMMITTER_DATE")
+    return _remote_refs(world.origin, "refs/gbfleet/")["refs/gbfleet/slots/gb/line-1"]
+
+
+def test_a_claim_nobody_dropped_is_taken_over_once_it_is_old(world, monkeypatch):
+    """A clone deleted with unpushed work, or a supervisor killed before the reap, leaves
+    a claim only it could drop. Without an end to it each one costs a slot name for good."""
+    old = _claimed_long_ago(world, monkeypatch, wt.SLOT_CLAIM_TTL + 3600)
+
+    tree = wt.create(world.b, world.tmp / "kid-b", wave="line", agent_id="1")
+
+    assert tree.branch == "gb/line-1"
+    [(ref, claim)] = _remote_refs(world.origin, "refs/gbfleet/").items()
+    assert ref == "refs/gbfleet/slots/gb/line-1" and claim != old
+    # The clone that was only slow, not gone: its record is spent and it drops nothing.
+    assert wt.release_remote_name(world.a, "gb/line-1") is False
+    assert _remote_refs(world.origin, "refs/gbfleet/") == {ref: claim}
+
+
+def test_two_clones_taking_over_one_old_claim_do_not_both_get_it(world, monkeypatch):
+    """The takeover is a compare-and-swap on the claim that was READ as abandoned. Clone B
+    reads it; another supervisor replaces it first; B's swap is then refused."""
+    _claimed_long_ago(world, monkeypatch, wt.SLOT_CLAIM_TTL + 3600)
+    real = wt._abandoned_claim
+    raced: list[str] = []
+
+    def racing(repo, remote, branch):
+        old = real(repo, remote, branch)
+        if Path(repo) == world.b and not raced:
+            raced.append(old)
+            wt.reserve_remote_name(world.a, branch, world.main)
+        return old
+
+    monkeypatch.setattr(wt, "_abandoned_claim", racing)
+    with pytest.raises(wt.RemoteBranchTaken):
+        wt.create(world.b, world.tmp / "kid-b", wave="line", agent_id="1")
+
+    assert raced and raced[0]
+    [(_ref, claim)] = _remote_refs(world.origin, "refs/gbfleet/").items()
+    assert claim == _git(world.a, "rev-parse", "refs/gbfleet/slots/gb/line-1")
+    assert not wt.branch_exists(world.b, "gb/line-1")
+
+
+def test_a_claim_inside_its_time_is_not_taken_over(world, monkeypatch):
+    old = _claimed_long_ago(world, monkeypatch, wt.SLOT_CLAIM_TTL - 3600)
+
+    with pytest.raises(wt.RemoteBranchTaken):
+        wt.create(world.b, world.tmp / "kid-b", wave="line", agent_id="1")
+
+    assert _remote_refs(world.origin, "refs/gbfleet/") == {"refs/gbfleet/slots/gb/line-1": old}
 
 
 def test_a_claim_that_could_not_be_asked_stops_the_cut(world):

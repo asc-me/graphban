@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -385,11 +386,42 @@ def _claim_commit(repo: Path | str, branch: str, base_sha: str) -> str:
     return sha
 
 
+#: How long a claim holds a name that no branch was ever pushed under (GRPH-2479). A clone
+#: deleted with unpushed work, or a supervisor killed between the cut and the reap, leaves
+#: a claim nobody can drop: only the clone that wrote it knows it is its own. Past this
+#: age another clone takes the name. Long on purpose — the claim guards the time between
+#: a cut and its first push, which is hours — and safe to get wrong: a holder that was
+#: only slow has its later push refused and moved to a free name (`move_to_free_name`).
+SLOT_CLAIM_TTL = 7 * 24 * 3600.0
+
+
+def _abandoned_claim(repo: Path | str, remote: str, branch: str) -> str:
+    """The sha of the claim on `branch` when it is older than `SLOT_CLAIM_TTL`, else "".
+
+    "" for anything that could not be read. An unread claim is not an abandoned one.
+    """
+    ref = slot_ref(branch)
+    listed = _bounded_git(["git", "ls-remote", remote, ref], repo)
+    if listed.returncode != 0:
+        return ""
+    sha = next((parts[0] for line in listed.stdout.splitlines()
+                if len(parts := line.split()) >= 2 and parts[1] == ref), "")
+    if not sha:
+        return ""
+    if _bounded_git(["git", "fetch", "-q", "--no-tags", remote, ref], repo).returncode != 0:
+        return ""
+    stamp = _git(repo, "show", "-s", "--format=%ct", sha, check=False).strip()
+    if not stamp.isdigit():
+        return ""
+    return sha if time.time() - int(stamp) > SLOT_CLAIM_TTL else ""
+
+
 def reserve_remote_name(repo: Path | str, branch: str, sha: str) -> None:
     """Claim `branch` on the remote before cutting it from `sha` (GRPH-2479).
 
     No remote: nothing to claim, as `remote_name` reads it. A lease refusal raises
-    `RemoteBranchTaken` — another clone holds the name and has not published it yet.
+    `RemoteBranchTaken` — another clone holds the name and has not published it yet —
+    unless that claim is older than `SLOT_CLAIM_TTL`, in which case it is replaced.
     Any other failure raises `GitError`: whether the name is free is unknown, and cutting
     a name that might be taken is the defect this closes. The claim is kept under the
     same ref name in this clone, which is how `release_remote_name` knows it is ours.
@@ -397,10 +429,26 @@ def reserve_remote_name(repo: Path | str, branch: str, sha: str) -> None:
     remote = remote_for(repo)
     if not remote:
         return
+    ref = slot_ref(branch)
     claim = _claim_commit(repo, branch, sha)
-    ok, err = _create_remote_ref(repo, remote, slot_ref(branch), claim)
+    ok, err = _create_remote_ref(repo, remote, ref, claim)
+    if not ok and push_rejected(err):
+        old = _abandoned_claim(repo, remote, branch)
+        if old:
+            # Compare-and-swap on the claim that was read as abandoned: of two clones
+            # taking it over at once, one wins and the other is refused as before.
+            swapped = _bounded_git(
+                ["git", "push", "-q", f"--force-with-lease={ref}:{old}", remote,
+                 f"{claim}:{ref}"], repo)
+            if swapped.returncode == 0:
+                from . import observe
+
+                observe.emit("slot_claim_replaced", branch=branch,
+                             detail=f"{branch}: took over a claim older than "
+                                    f"{SLOT_CLAIM_TTL / 86400:g} days ({old[:12]})")
+                ok = True
     if ok:
-        _git(repo, "update-ref", slot_ref(branch), claim)
+        _git(repo, "update-ref", ref, claim)
         return
     if push_rejected(err):
         raise RemoteBranchTaken(
