@@ -2,11 +2,18 @@
 
 **Agent memory. Linear execution.** An agent-native dev tool: a skinny linear tracker +
 persistent agent memory (pgvector) + request triage + a PRD editor, with native MCP tools
-so agents read/write project context through the *same code path* as the web app. Runs
-fully offline with `docker compose up`.
+so agents read/write project context through the *same code path* as the web app.
+
+**Try it on a repo:** `gban server install` puts a server on this computer, then `gban adopt`
+inside your checkout prints the plan, `gban adopt --apply` makes the changes in one manifest,
+and `gban adopt --undo` backs them out. See
+[Getting started → Try it on a repo](getting-started.md#try-it-on-a-repo-one-command).
+Running the Compose stack from a clone (`docker compose up`, fully offline) is the
+alternative: [Run it from a clone](getting-started.md#run-it-from-a-clone-docker-compose).
 
 ## Start here
 
+- **[Try it on a repo](getting-started.md#try-it-on-a-repo-one-command)** — `gban server install`, then `gban adopt` (plan, `--apply`, `--undo`)
 - **[Product overview](product-overview.md)** — vision, goals, target users, philosophy, licensing
 - **[Design philosophy](design-philosophy.md)** — the harness-engineering principles the codebase is built to, and how they're enforced
 - **[Getting started](getting-started.md)** — install, run, first login, a guided tour
