@@ -66,6 +66,16 @@ function show() {
 
 beforeEach(() => harnessImpact.mockClear());
 
+// The registration, read from App.tsx's source as self-host-routes.test.tsx does: a render of
+// the view cannot show whether the app routes to it.
+const APP = Object.values(import.meta.glob("../../App.tsx", { query: "?raw", import: "default", eager: true }) as Record<string, string>)[0];
+
+describe("Impact route", () => {
+  it("is a project view at /impact, the path the left navigation links to", () => {
+    expect(APP).toContain('["impact", <ImpactView />]');
+  });
+});
+
 describe("ImpactView", () => {
   it("renders the five groups, each with its coverage", async () => {
     show();
