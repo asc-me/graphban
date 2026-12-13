@@ -51,6 +51,7 @@ class Server:
         self.previews = []  # each preview's body: a preview is a read, never a write
         self.preview_refusal = None  # a `Refused` the preview raises, as the scan would
         self.now = None  # the real run's `expect`, when it differs from the preview's
+        self.governed = None  # GRPH-2439: the preview's `governed`/`in_force`/`would`
 
     def call(self, method, path, body=None):
         # `/api/projects` and its rule routes, for any project id (GRPH-2435).
@@ -100,7 +101,8 @@ class Server:
             if self.preview_refusal is not None:
                 raise self.preview_refusal
             rec = {**self.recommendation, "run_id": None, "previewed": True}
-            return {**rec, "expect": adopt.expect_of(rec)}
+            return {**rec, "expect": adopt.expect_of(rec),
+                    **(self.governed or {"governed": False, "in_force": [], "would": []})}
         if method == "POST" and path == "/api/projects/core/rules/import-runs/scan":
             self.writes.append(("import", body))
             return {"id": 9, "commit": body["commit"], "findings": [], "sources_unread": []}
@@ -1176,3 +1178,66 @@ def test_a_failed_preview_applies_no_level_and_the_adopt_completes(world, capsys
     assert out["rules"]["skipped"] is True
     line = next(l for l in out["lines"] if l["name"] == "rules")["detail"]
     assert "the preview failed: the server is busy" in line
+
+
+# ---- GRPH-2439: a governed project's rules are never changed by a trial --------------------------
+#
+# The failure: an owner adopting their clone of a governed project loosens it for the team. The
+# plan says so up front, with the count and what the trial would have set; the apply reports it.
+
+WOULD = [{"rule_id": "review.sabotage_required",
+          "now": {"on": True, "params": {"min_effort": 2}, "state": "active"},
+          "trial": {"on": True, "state": "observing", "params": {"min_effort": 5}}},
+         {"rule_id": "merge.done_predicates", "now": {"on": False, "params": None,
+                                                      "state": "active"},
+          "trial": {"on": True, "state": "observing"}}]
+
+
+def _govern(server):
+    server.governed = {"governed": True, "in_force": ["review.sabotage_required"],
+                       "would": WOULD}
+    server.trial = {"applied": False, "governed": True, "drift": False,
+                    "in_force": ["review.sabotage_required"], "would": WOULD,
+                    "level": "standard", "observing": [], "custom_rules": []}
+
+
+def test_the_plan_says_up_front_the_project_has_rules_in_force(world, capsys):
+    _govern(world["server"])
+
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+
+    human = capsys.readouterr().out.splitlines()
+    up_front = next(i for i, l in enumerate(human) if "already has rules in force" in l)
+    assert up_front < next(i for i, l in enumerate(human) if "repo files" in l)
+    assert "(1 rule: review.sabotage_required)" in human[up_front]
+    assert "the adopt will not change them" in human[up_front]
+    text = "\n".join(human)
+    assert "It would have set:" in text
+    assert ("review.sabotage_required: on, active {'min_effort': 2} -> on, observing "
+            "{'min_effort': 5}") in text
+    assert "merge.done_predicates: off -> on, observing" in text
+    assert "all applied observing" not in text
+    assert world["server"].writes == []
+
+
+def test_apply_on_a_governed_project_completes_and_reports_what_it_would_have_set(world,
+                                                                                  capsys):
+    _govern(world["server"])
+
+    code = _adopt("--apply")
+
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    assert out["done"] == list(adopt.STEPS)
+    assert out["rules"]["governed"] is True and out["rules"]["applied"] is False
+    line = next(l for l in out["lines"] if l["name"] == "rules")
+    assert line["status"] == doctor_mod.PASS
+    assert "already has rules in force (1 rule" in line["detail"]
+    assert "the adopt did not change them" in line["detail"]
+    assert "review.sabotage_required: on, active" in line["detail"]
+
+
+def test_a_project_with_no_rules_in_force_plans_as_before(world, capsys):
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    human = capsys.readouterr().out
+    assert "rules in force" not in human and "all applied observing" in human
