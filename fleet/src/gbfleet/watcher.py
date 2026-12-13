@@ -424,15 +424,28 @@ _ASKS_CHANGE = re.compile(
     r"does not (meet|satisfy|pin|cover)|not met|uncovered|add (a|an|the)|remove)\b", re.I)
 
 
+#: A CI wait phrased as an absence: "missing suite_green", "no passing CI attestation yet",
+#: "suite_green is missing" (GRPH-2469). The absence is CI's, not the work's, so the word
+#: "missing" in it asks for no change. Taken out before `_ASKS_CHANGE` reads the reason.
+_CI_ABSENT = re.compile(
+    r"\b(missing|no|without|awaiting|lacks?|lacking)\s+(an?\s+|the\s+|any\s+)?"
+    r"(passing\s+|passed\s+|green\s+)?(PR\s+)?(suite_green|CI\b|attestation)"
+    r"|\b(suite_green|CI|attestation)\s+(is\s+|still\s+)*(missing|absent)\b", re.I)
+
+
 def ci_wait_only(reason: str) -> bool:
     """Whether a NOT YET's reason waited only on CI, and asked for no change (GRPH-2423).
 
     "Sign-off refused only by PR CI cooldown (no suite_green yet)" is CI not having answered;
     the work passed review. Counting it toward the two-reviewer hold parked GRPH-2410 for a
     person minutes before its `suite_green` landed.
+
+    GRPH-2469: "sign_off refused only for missing suite_green at this head" is the same
+    wait. Its "missing" names CI's absent answer, so it is not read as a change ask; "the
+    stall notice test is missing" still is.
     """
     text = str(reason or "")
-    return bool(_CI_WAIT.search(text)) and not _ASKS_CHANGE.search(text)
+    return bool(_CI_WAIT.search(text)) and not _ASKS_CHANGE.search(_CI_ABSENT.sub(" ", text))
 
 
 def _suite_verdict(e: dict) -> bool | None:
