@@ -1,4 +1,4 @@
-"""Merge, pull requests and CI for `gbfleet until` (split from `until.py`, GRPH-2455).
+"""Merge, the pull request and CI for `gbfleet until` (split from `until.py`, GRPH-2455).
 
 Whether an item's work is already in the base, the pull request that carries it, the CI
 verdict on its head, red-run reopen and bounce, external checks, and a branch that is gone.
