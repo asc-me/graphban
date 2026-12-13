@@ -15,22 +15,25 @@ Two halves, both against one real bare remote and real git:
 * A push the remote refuses because the name carries another item's commits goes out
   under a free name, and the item's branch is pointed there (`kind="moved"`).
 
-Sabotage, each run against this file:
+Sabotage, each run against this file (what failed is in the item's evidence):
 
-(a) drop `reserve_remote_name(repo, branch, base_sha)` from `worktree.create`:
-    the race test fails (both clones take `gb/line-1`), with the claim tests.
-(b) in `create`, read the remote heads BEFORE taking the claim (the old order) and skip
-    the read after: `test_a_name_published_and_released_by_another_clone_is_still_refused`
-    still passes only because the read exists at all; delete the read and it fails.
-(c) drop `release_remote_name` from `push_branch`: the claim outlives the push and
-    `test_the_claim_is_dropped_once_the_branch_itself_is_on_the_remote` fails.
-(d) drop the release from `reap`: `test_a_tree_that_built_nothing_gives_its_name_back`.
-(e) make `_move_if_rejected` return `pushed` unchanged: the `_publish_in_review` test
-    fails (nothing under the moved name, no `moved` observation).
-(f) drop the `pushed.rejected` branch from `until._publish_if_local_only`: the drain
-    test fails the same way.
+(a) drop `reserve_remote_name(...)` from `worktree.create`: both clones take `gb/line-1`.
+(b) skip the remote-heads read that follows the claim: a name another clone published
+    and released is cut again.
+(c) drop `release_remote_name` from `push_branch`: the claim outlives the push.
+(d) drop it from `reap`: a tree that built nothing holds its name for good.
+(e) make `supervisor._move_if_rejected` return `pushed` unchanged: nothing is published
+    under the moved name and no `moved` observation is posted.
+(f) drop the `pushed.rejected` branch from `until._publish_if_local_only`: the same, in
+    the drain.
 (g) drop the `remote_holds` early return from `move_to_free_name`: a branch the remote
-    is merely ahead of is moved, and the "remote is ahead" test fails.
+    is merely ahead of is moved.
+(h) claim with the base commit itself instead of `_claim_commit`: the second clone's
+    push is "up to date", no lease is consulted, and both hold the name.
+(i) in `until._publish_if_local_only`, read "the name is on the remote" as "pushed".
+(j) drop the lease from `release_remote_name`: it deletes a claim another clone wrote.
+(k) in `release_unused_name`, drop the `tip != cut` check: a resumed branch with
+    unpushed work gives its name away at the reap.
 """
 from __future__ import annotations
 
@@ -199,12 +202,20 @@ def test_a_tree_that_built_nothing_gives_its_name_back(world):
 def test_a_reaped_tree_with_unpushed_work_keeps_its_name(world):
     """Committed and not yet published is exactly the window the claim is for."""
     tree = wt.create(world.a, world.tmp / "kid", wave="line", agent_id="1")
-    _commit(tree.path, "a.py", f"{ITEM}: the work")
+    tip = _commit(tree.path, "a.py", f"{ITEM}: the work")
 
     assert wt.reap(tree).removed
     assert list(_remote_refs(world.origin, "refs/gbfleet/")) == ["refs/gbfleet/slots/gb/line-1"]
     with pytest.raises(wt.RemoteBranchTaken):
         wt.create(world.b, world.tmp / "kid-b", wave="line", agent_id="1")
+
+    # A later child resumes the branch and adds nothing. Its worktree's `base` is the
+    # branch's own tip (`resume`), so "nothing beyond the base" is true and says nothing:
+    # the work is still unpushed, and the name is still held.
+    _git(world.a, "worktree", "add", "-q", str(world.tmp / "again"), "gb/line-1")
+    resumed = wt.Worktree(path=world.tmp / "again", branch="gb/line-1", repo=world.a, base=tip)
+    assert wt.reap(resumed).removed
+    assert list(_remote_refs(world.origin, "refs/gbfleet/")) == ["refs/gbfleet/slots/gb/line-1"]
 
 
 def test_giving_a_name_back_never_drops_somebody_elses_claim(world):
@@ -233,7 +244,7 @@ def test_a_claim_that_could_not_be_asked_stops_the_cut(world):
         wt.create(world.a, world.tmp / "kid", wave="line", agent_id="1")
 
     assert not isinstance(refused.value, wt.BranchExists)
-    assert "could not claim gb/line-1" in str(refused.value)
+    assert "could not ask origin to claim gb/line-1" in str(refused.value)
     assert not wt.branch_exists(world.a, "gb/line-1")
 
 

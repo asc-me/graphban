@@ -408,7 +408,7 @@ def reserve_remote_name(repo: Path | str, branch: str, sha: str) -> None:
             f"yet ({err[:160]}); taking the next name"
         )
     raise GitError(
-        f"could not claim {branch} on {remote} ({err}); not cutting a name another "
+        f"could not ask {remote} to claim {branch} ({err}); not cutting a name another "
         "clone might be cutting too"
     )
 
@@ -443,6 +443,29 @@ def release_remote_name(repo: Path | str, branch: str) -> bool:
         return gone
     except (OSError, subprocess.SubprocessError, GitError):
         return False
+
+
+def release_unused_name(repo: Path | str, branch: str) -> bool:
+    """Drop this clone's claim on `branch` when nothing was ever committed under it.
+
+    Measured from the claim, not from a worktree's `base`: a resumed tree's base is the
+    branch's own earlier tip, so "nothing beyond its base" there can be a branch full of
+    work that was never pushed — exactly what the claim is still guarding. The claim's
+    parent is the commit the branch was cut from, and only a branch still sitting on it
+    (or gone) built nothing. Never raises.
+    """
+    try:
+        claim = _git(repo, "rev-parse", "--verify", "--quiet", slot_ref(branch),
+                     check=False).strip()
+        if not claim:
+            return False
+        cut = _git(repo, "rev-parse", "--verify", "--quiet", f"{claim}^", check=False).strip()
+        tip = _commit_sha(repo, f"refs/heads/{branch}")
+        if tip and tip != cut:
+            return False
+    except (OSError, subprocess.SubprocessError, GitError):
+        return False
+    return release_remote_name(repo, branch)
 
 
 def remote_holds(repo: Path | str, branch: str, sha: str) -> bool | None:
@@ -1107,11 +1130,9 @@ def reap(wt: Worktree, message: str | None = None) -> Reaped:
             seat.unlink()
 
     leftover = porcelain(wt.path) + seats_present(wt.path)
-    if wt.base and not commits_beyond_base(wt.repo, wt.branch, wt.base):
-        # GRPH-2479. Nothing was built, so nothing will be pushed under this name: a
-        # reviewer's tree, or a child that never started. The claim `create` made goes
-        # back.
-        release_remote_name(wt.repo, wt.branch)
+    # GRPH-2479. A reviewer's tree, or a child that never started: nothing was built, so
+    # nothing will ever be pushed under this name, and the claim `create` made goes back.
+    release_unused_name(wt.repo, wt.branch)
     # Diff shape is taken AFTER salvage and BEFORE removal: uncommitted work is now on
     # the branch, and the worktree still exists to be asked.
     shape = diff_shape_against(wt.path, wt.base or "", "HEAD")
