@@ -562,12 +562,21 @@ jobs:
     # is not a Win32 application. Those are green on every PR today because CI was
     # Ubuntu only. This job is what makes a POSIX-only break fail a PR (GRPH-588).
     # Do not drop it as slow — that is the point of it.
-    name: Fleet + CLI tests (Windows)
+    name: Fleet + CLI tests (Windows) (${{ matrix.shard }}/3)
     needs: changes
     if: >-
       (needs.changes.outputs.fleet == 'true' || needs.changes.outputs.cli == 'true')
       && needs.changes.outputs.stamp_only != 'true'
     runs-on: windows-latest
+    # GRPH-2456: this job was the longest in CI (29 min on GRPH-2428). The fleet suite runs as
+    # three parallel legs, split by test FILE (scripts/windows_shard_check.py packs them by
+    # size, deterministically). The cli suite is 0.5 min, so it rides on leg 1 rather than
+    # paying a venv install of its own. `windows-shard-check` proves the legs together run
+    # exactly the ids one unsharded run collected. `ci.needs` sees one result for the matrix.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     # Derived, not measured, and the comment says so rather than implying a number nobody
     # took: no seat that can reach this job runs Windows. The two suites it runs measured
     # 15.2 min (fleet, 869.87s of pytest) and 0.5 min (cli, 26.95s) on 2026-11-25, and this
@@ -588,20 +597,54 @@ jobs:
       # file and prompts `Terminate batch job (Y/N)?` then exits
       # STATUS_CONTROL_C_EXIT (-1073741510) — the bounce. Git Bash does neither.
       # Stdin from /dev/null so a leftover prompt cannot hang the runner (GRPH-855).
-      - name: Fleet suite
+      - name: Fleet suite (this shard)
         working-directory: fleet
         shell: bash
         run: |
           uv venv --python 3.12 .venv
           uv pip install -e ".[dev]"
-          .venv/Scripts/python -m pytest -q </dev/null
+          python ../scripts/windows_shard_check.py files tests ${{ matrix.shard }}/3 > shard-files.txt
+          # The ids this leg runs, for windows-shard-check. Collection only, no tests run.
+          .venv/Scripts/python -m pytest -q --collect-only $(cat shard-files.txt) </dev/null > shard-ids.txt
+          .venv/Scripts/python -m pytest -q $(cat shard-files.txt) </dev/null
       - name: CLI suite
+        if: matrix.shard == 1
         working-directory: cli
         shell: bash
         run: |
           uv venv --python 3.12 .venv
           uv pip install -e ".[dev]"
           .venv/Scripts/python -m pytest -q </dev/null
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-fleet-ids-${{ matrix.shard }}
+          path: fleet/shard-ids.txt
+          if-no-files-found: ignore
+
+  # GRPH-2456: the coverage receipt for the sharded windows job. Every test id the single job
+  # ran must still run, exactly once, on some leg.
+  windows-shard-check:
+    name: Windows shards cover the whole fleet suite
+    needs: [changes, windows]
+    if: needs.windows.result == 'success'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: windows-fleet-ids-*
+          path: shard-ids
+      - name: Collected ids across shards equal the full suite
+        working-directory: fleet
+        shell: bash
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install -e ".[dev]"
+          .venv/Scripts/python -m pytest -q --collect-only </dev/null > all-ids.txt
+          python ../scripts/windows_shard_check.py verify all-ids.txt ../shard-ids/*/shard-ids.txt
 
   # GRPH-P57 D2: the security scans that a fleet merge into the RELEASE ref requires, attested
   # as `scans_clean` on the pull request's head. Deliberately NOT in `ci.needs` and never a
@@ -672,7 +715,7 @@ jobs:
     # Every job defined above must appear here. A job that runs but is not needed by this
     # gate is worse than no job: it burns the minutes and reports nowhere.
     # `test_ci_gate_covers_every_job` in the backend suite is what enforces that.
-    needs: [changes, refusal-ratchet, backend-sqlite, backend-sqlite-ratchet, backend-postgres, backend-packaging, frontend, fleet, cli-tests, windows]
+    needs: [changes, refusal-ratchet, backend-sqlite, backend-sqlite-ratchet, backend-postgres, backend-packaging, frontend, fleet, cli-tests, windows, windows-shard-check]
     # `always()` so a failed/skipped suite still runs the gate (otherwise a broken
     # filter looks like a green PR). Fork PRs are excluded: this job talks to the
     # LAN ledger on ubuntu-srv, and a public repo must not run untrusted checkout
