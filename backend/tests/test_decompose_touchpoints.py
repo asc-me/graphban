@@ -396,3 +396,44 @@ def test_decompose_does_not_propose_a_root_doc_no_change_verb_names(client, auth
     assert "cli/src/graphban/trial.py" in why["touchpoints"], why["touchpoints"]
     assert "README.md" not in why["touchpoints"], why["touchpoints"]
     assert "README.md" not in {e["path"] for e in why["touchpoint_evidence"]}, why
+
+
+# ── GRPH-2433: a clause-less Decisions section the other sections build is framing ─────
+
+_P123_SHAPED = (
+    "# Adopt\n\n## Problem\n\nTrying the tool takes several commands and nothing backs out.\n\n"
+    "## Decisions\n\nOwner, 2026-12-11:\n"
+    "- Undo restores the repo files to what the manifest holds.\n"
+    "- Plan and apply sets every adopted rule to observe.\n\n"
+    "## Plan and apply\n\n`gban adopt --apply` writes the manifest and applies rules in "
+    "observe mode.\n\nTouches: `cli/src/gban/adopt.py`.\n\n"
+    "## Undo\n\n`gban adopt --undo` reads the newest manifest and reverses it.\n\n"
+    "Touches: `cli/src/gban/adopt.py`.\n\n"
+    "## Acceptance\n\n"
+    "- Plan and apply: every rule the adopt applies is in observe mode.\n"
+    "- Undo: after adopt then undo every repo file is byte-identical to before.\n"
+)
+
+
+def _proposed_sections(client, auth, body):
+    prd = client.post("/api/prds", json={"title": "Adopt", "body": body},
+                      headers=auth).json()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return dry, {p["section"]: p for p in dry["proposals"]}
+
+
+def test_a_clauseless_decisions_section_others_build_is_not_proposed(client, auth):
+    dry, by = _proposed_sections(client, auth, _P123_SHAPED)
+    assert "Decisions" not in by
+    assert {"Plan and apply", "Undo"} <= set(by)
+    assert dry["framing_carried"] == ["Decisions"]
+    # Its text travels with the items that build it, as Problem does.
+    assert "Undo restores the repo files" in by["Undo"]["description"]
+    assert "Decisions" not in dry["no_acceptance"]
+
+
+def test_a_decisions_section_with_its_own_clause_is_still_proposed(client, auth):
+    body = _P123_SHAPED + "- Decisions: the owner's decisions are each recorded.\n"
+    dry, by = _proposed_sections(client, auth, body)
+    assert "Decisions" in by
+    assert dry["framing_carried"] == []
