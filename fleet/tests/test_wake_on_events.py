@@ -1,4 +1,4 @@
-"""GRPH-2444: the drain waits on events, not only a timer.
+"""GRPH-2444, GRPH-2445: the drain waits on events, not only a timer.
 
 A drain with an item waiting on CI wakes within 60s of a CI-finished event for that branch
 while its poll interval is 300s; with no event source (or an event dropped) it falls back
@@ -395,11 +395,16 @@ _REAL_LOOP = until._loop
 
 
 def _run(monkeypatch, git_repo, tmp_path, scripts, state, rows, *, clock, sleep, source,
-         **kw):
-    """`until.run` on a fake server, recording when each cycle (`_loop`) starts."""
+         details=False, **kw):
+    """`until.run` on a fake server, recording when each cycle (`_loop`) starts.
+
+    `details`: `get_item_details` answers with the review rows themselves (GRPH-2445: the
+    stage timings read each row there), not the fake server's `next` seed."""
     workspace = tmp_path / "ws"
     roles: list[str] = []
-    planner, supervisor = _clients(workspace, review=rows, minted_roles=roles)
+    planner, supervisor = _clients(
+        workspace, review=rows, minted_roles=roles,
+        item_details={r["id"]: r for r in rows} if details else None)
     started: list[float] = []
 
     def loop(*a, **k):
@@ -606,3 +611,179 @@ def test_run_does_not_exit_while_a_child_it_started_is_still_running(
     # Nothing changes on the item the child holds: each wait is the 300s poll.
     assert cycles == [0.0, pytest.approx(300.0), pytest.approx(600.0)]
     assert result.reason == "review-unsigned"
+
+
+# --- GRPH-2445: the stage timings say whether an event or the poll woke the drain --------
+
+
+def test_a_wake_records_whether_an_event_or_the_poll_ended_it():
+    """`by` is `event` or `poll` and nothing else. A poll with no source to ask is said
+    apart (`listening` false, with why), so it is not read as "no event came"."""
+    event = ev.Event(ev.CI_FINISHED, "gb/x", "CI green")
+    assert ev.Wake("event", 45.0, event=event).record() == {
+        "by": "event", "waited": 45.0,
+        "event": {"kind": ev.CI_FINISHED, "ref": "gb/x", "detail": "CI green"}}
+    assert ev.Wake("poll", 300.0).record() == {
+        "by": "poll", "waited": 300.0, "listening": True}
+    assert ev.Wake("fallback", 300.0, note="gh is not installed").record() == {
+        "by": "poll", "waited": 300.0, "listening": False, "note": "gh is not installed"}
+
+
+def test_the_hold_hands_each_wake_to_its_caller_before_the_cycle_it_starts():
+    """A dropped event and one that arrives, on `hold_cycles`: CI on the held branch had
+    already finished at the wait's first read, so that change is never seen as an event and
+    the wait ends on the 300s poll; the PR merging at t=340 is seen, and wakes the drain
+    within 60s of it."""
+    clock = FakeClock()
+    progress = {"ci_held": [{"item": "GRPH-7", "branch": "gb/wave-7"}]}
+    order: list = []
+
+    def read(branch):
+        return "green", ("MERGED@abc" if clock() >= 340 else "OPEN@abc")
+
+    def cycle():
+        order.append(("cycle", clock()))
+        if len([o for o in order if o[0] == "cycle"]) == 3:
+            progress["ci_held"] = []
+        return _report("idle-with-waits")
+
+    until.hold_cycles(
+        cycle, children=[], progress=progress, interval=300.0,
+        waker=ev.Waker(ev.GitHubSource(None, read_branch=read, available=lambda: True),
+                       sleep=clock.sleep, clock=clock),
+        on_wake=lambda wake: order.append((wake.by, wake.waited)))
+    assert [o[0] for o in order] == ["cycle", "poll", "cycle", "event", "cycle"]
+    assert order[1] == ("poll", pytest.approx(300.0))
+    assert order[2] == ("cycle", pytest.approx(300.0))
+    assert 340.0 <= order[4][1] <= 400.0       # the 60s target: only for the event that came
+
+
+def _stage_clock(monkeypatch, clock: FakeClock) -> None:
+    """Stage timings read wall time (they outlive the process); here, the test's clock."""
+    real = until.time_stages
+    monkeypatch.setattr(until, "time_stages", lambda *a, **k: real(
+        *a, **{**k, "clock": lambda: 1_000.0 + clock()}))
+
+
+def test_the_stage_timings_say_an_event_woke_the_drain(
+    monkeypatch, git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """Acceptance, the event, on the call. A review row held on CI, a 300s poll, CI green at
+    t=40: the pass summary's stage timings say the second cycle was woken by the
+    CI-finished event, how long the wait was, and what that cycle then charged: the item's
+    wait on CI from the read before the wait to the read that ended the woken cycle.
+
+    Sabotage: drop `on_wake=_woke` from `run`'s `hold_cycles(...)` call (or the `on_wake`
+    call in `hold_cycles`) and `wakes` is empty."""
+    clock = FakeClock()
+    rows = [_row(CI_WAIT, CI_WAIT)]
+    source = ev.GitHubSource(None, read_branch=ScriptedCI(clock, "gb/x", 40.0),
+                             available=lambda: True)
+    _stage_clock(monkeypatch, clock)
+    result, _, started = _run(
+        monkeypatch, git_repo, tmp_path, scripts, state, rows, clock=clock,
+        sleep=_ci_finishes(clock, rows, 40.0), source=source, cycle_wait=300.0, details=True)
+    assert len(started) == 2
+    wakes = result.as_json()["stages"]["wakes"]
+    assert len(wakes) == 1
+    (wake,) = wakes
+    assert wake["by"] == "event"
+    assert wake["event"] == {"kind": ev.CI_FINISHED, "ref": "gb/x", "detail": "CI green"}
+    assert 40.0 <= wake["waited"] <= 100.0 and wake["waited"] == pytest.approx(started[1])
+    # Charged by the woken cycle when it ended: the wait, and the cycle's own length.
+    assert wake["items"] == {"GRPH-2410": {"waiting_on_ci": pytest.approx(clock())}}
+    assert clock() >= wake["waited"]
+    assert "listening" not in wake
+
+
+def test_a_dropped_and_a_late_event_are_recorded_as_the_poll_that_woke_the_drain(
+    monkeypatch, git_repo: Path, tmp_path: Path, scripts, state: Path, capsys,
+):
+    """Acceptance, the poll, on the call, with a source listening the whole time.
+
+    Dropped: CI on the branch had finished by the wait's first read, so the change is never
+    reported, though the server released the row at t=40. The wait ends on the 300s poll,
+    the cycle it starts reads the ledger and staffs the row as it always did, and the stage
+    timings say `poll`: the item's wait on CI ran through the whole 300s interval, not the
+    40s CI took. No `wake_fallback` is logged, because a source was answering."""
+    clock = FakeClock()
+    rows = [_row(CI_WAIT, CI_WAIT)]
+    source = ev.GitHubSource(None, read_branch=lambda branch: ("green", "OPEN@abc"),
+                             available=lambda: True)
+    _stage_clock(monkeypatch, clock)
+    result, roles, started = _run(
+        monkeypatch, git_repo, tmp_path, scripts, state, rows, clock=clock,
+        sleep=_ci_finishes(clock, rows, 40.0), source=source, cycle_wait=300.0, details=True)
+    assert started == [0.0, pytest.approx(300.0)]
+    assert "worker" in roles                   # the poll's cycle did the work regardless
+    assert result.as_json()["stages"]["wakes"] == [{
+        "by": "poll", "waited": pytest.approx(300.0), "listening": True,
+        "items": {"GRPH-2410": {"waiting_on_ci": pytest.approx(clock())}}}]
+    assert clock() >= 300.0
+    logged = _logged(capsys)
+    assert "wake" not in logged and "wake_fallback" not in logged
+
+
+def test_a_late_event_wakes_the_cycle_after_the_poll_it_missed(
+    monkeypatch, git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """Late: CI finishes at t=400, after the 300s poll. The poll wakes the second cycle,
+    which finds the row still held; the event wakes the third within 60s of arriving. The
+    stage timings keep both, in order, and split the item's wait on CI between them."""
+    clock = FakeClock()
+    rows = [_row(CI_WAIT, CI_WAIT)]
+    source = ev.GitHubSource(None, read_branch=ScriptedCI(clock, "gb/x", 400.0),
+                             available=lambda: True)
+    _stage_clock(monkeypatch, clock)
+    result, _, started = _run(
+        monkeypatch, git_repo, tmp_path, scripts, state, rows, clock=clock,
+        sleep=_ci_finishes(clock, rows, 400.0), source=source, cycle_wait=300.0, details=True)
+    assert len(started) == 3 and started[1] == pytest.approx(300.0)
+    assert 400.0 <= started[2] <= 460.0
+    stages = result.as_json()["stages"]
+    poll, event = stages["wakes"]
+    assert (poll["by"], poll["listening"]) == ("poll", True)
+    assert poll["waited"] == pytest.approx(300.0)
+    assert event["by"] == "event" and event["event"]["kind"] == ev.CI_FINISHED
+    assert event["waited"] == pytest.approx(started[2] - 300.0)
+    # The poll's cycle found the row still held and ended at once; the event's cycle
+    # charged the rest, up to its own end.
+    assert poll["items"] == {"GRPH-2410": {"waiting_on_ci": pytest.approx(300.0)}}
+    assert event["items"] == {"GRPH-2410": {"waiting_on_ci": pytest.approx(clock() - 300.0)}}
+    # The run's own totals are the sum of what its cycles charged.
+    assert stages["items"]["GRPH-2410"]["waiting_on_ci"] == pytest.approx(clock())
+
+
+def test_a_poll_with_no_event_source_is_recorded_as_one_nothing_was_listening_for(
+    monkeypatch, git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """`gh` is not installed: the poll woke the drain, and the record says no source could
+    be asked, so it is not counted as an event that failed to come."""
+    clock = FakeClock()
+    rows = [_row(CI_WAIT, CI_WAIT)]
+    source = ev.GitHubSource(None, read_branch=ScriptedCI(clock, "gb/x", 40.0),
+                             available=lambda: False)
+    result, _, started = _run(
+        monkeypatch, git_repo, tmp_path, scripts, state, rows, clock=clock,
+        sleep=_ci_finishes(clock, rows, 40.0), source=source, cycle_wait=300.0, details=True)
+    (wake,) = result.as_json()["stages"]["wakes"]
+    assert (wake["by"], wake["listening"]) == ("poll", False)
+    assert wake["waited"] == pytest.approx(300.0) and "unreachable" in wake["note"]
+
+
+def test_only_a_run_that_waits_between_cycles_reports_wakes(
+    monkeypatch, git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """A one-off `until` never waits, so it has no `wakes` at all; a run that holds and
+    found nothing to hold for says so with an empty list. Neither is the other."""
+    clock = FakeClock()
+    one_off, _, _ = _run(
+        monkeypatch, git_repo, tmp_path / "a", scripts, state, [_row(CI_WAIT, CI_WAIT)],
+        clock=clock, sleep=clock.sleep, source=None)
+    assert "wakes" not in one_off.as_json()["stages"]
+
+    held, _, started = _run(
+        monkeypatch, git_repo, tmp_path / "b", scripts, state, [_row(CHANGE, CHANGE)],
+        clock=clock, sleep=clock.sleep, source=None, cycle_wait=300.0)
+    assert len(started) == 1
+    assert held.as_json()["stages"]["wakes"] == []

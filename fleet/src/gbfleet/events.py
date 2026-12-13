@@ -13,8 +13,14 @@ reports an event the drain is interested in. When no source can be reached — n
 server unreachable — the wait finishes on the interval and says so (`wake_fallback`), once
 per change rather than once per wait; a source that answers again mid-wait is listened to
 for the rest of it. A dropped event is the same shape: nothing arrives, the interval
-elapses, and the drain looks again exactly as it did before this module existed. Nothing
-here is a gate; it only decides how long a sleep is.
+elapses, and the drain looks again exactly as it did before this module existed. A late
+one is too: the poll has already started the cycle that reads what the event would have
+said. The 60-second target is a promise about an event that arrives, never about one that
+does not. Nothing here is a gate; it only decides how long a sleep is.
+
+Which of the two ended a wait is kept (`Wake.record`, GRPH-2445): the drain's stage timings
+carry it, so a stage that took a poll interval longer than it should can be told from one
+an event ended on time.
 """
 
 from __future__ import annotations
@@ -84,6 +90,26 @@ class Wake:
     waited: float
     event: Event | None = None
     note: str = ""
+
+    def record(self) -> dict:
+        """What the stage timings keep of this wake (GRPH-2445): whether an event or the
+        poll ended the wait, and how long it lasted.
+
+        ``by`` is ``event`` or ``poll``, nothing else. A poll with ``listening`` true means
+        a source was asked for the whole wait and reported nothing of ours: nothing
+        happened, or the event was dropped or is late, and the cycle the poll starts reads
+        the state as it always did. ``listening`` false is the poll with no source to ask
+        (``note`` says why), so it is not read as "no event came".
+        """
+        if self.by == "event" and self.event is not None:
+            return {"by": "event", "waited": float(self.waited),
+                    "event": {"kind": self.event.kind, "ref": self.event.ref,
+                              "detail": self.event.detail}}
+        out: dict = {"by": "poll", "waited": float(self.waited),
+                     "listening": self.by != "fallback"}
+        if self.note:
+            out["note"] = self.note
+        return out
 
 
 class Waker:
