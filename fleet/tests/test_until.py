@@ -5187,20 +5187,27 @@ _SSH_TIMEOUT = (
 
 
 def _origin_times_out_once(monkeypatch) -> dict:
-    """The first `git ls-remote --heads` times out the way ssh does; every later one is real."""
+    """One whole cut's `git ls-remote --heads` times out the way ssh does; every later one
+    is real.
+
+    One cut is the first ask and each retry `worktree.create` makes of a connection that
+    was never answered (GRPH-2491), with the pauses between them taken out.
+    """
     from gbfleet import worktree as wt_mod
 
     real = wt_mod._bounded_git
+    asks = 1 + len(wt_mod.REMOTE_RETRY_DELAYS)
     seen = {"ls_remote": 0}
 
     def fake(cmd, *args, **kwargs):
         if list(cmd[:3]) == ["git", "ls-remote", "--heads"]:
             seen["ls_remote"] += 1
-            if seen["ls_remote"] == 1:
+            if seen["ls_remote"] <= asks:
                 return subprocess.CompletedProcess(cmd, 128, stdout="", stderr=_SSH_TIMEOUT)
         return real(cmd, *args, **kwargs)
 
     monkeypatch.setattr(wt_mod, "_bounded_git", fake)
+    monkeypatch.setattr(wt_mod, "_pause", lambda _seconds: None)
     return seen
 
 
@@ -5256,7 +5263,8 @@ def test_a_transient_spawn_failure_is_delegated_again_while_another_child_runs(
         base_branch="main",
     )
     summary = result.as_json()
-    assert seen["ls_remote"] >= 2, seen
+    # The whole first cut timed out (its retries too), and a later cut was answered.
+    assert seen["ls_remote"] >= 5, seen
     failed = [f for name, f in events if name == "spawn_failed"]
     assert failed and failed[0].get("item") == "GRPH-A", failed
     assert "timed out" in failed[0]["detail"], failed
