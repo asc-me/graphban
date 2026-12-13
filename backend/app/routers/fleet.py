@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.db import get_db
@@ -711,6 +711,11 @@ class AttemptIn(BaseModel):
     #: the adapter can see them. Null is not zero (PRD-38 D3).
     diff_shape: dict | None = None
     tool_errors: int | None = None
+    #: GRPH-2449: the adapter's own session id for this child and when its last turn ended,
+    #: so a drain restarted between a bounce and the rework resumes that exact session. Read
+    #: back on the item's brief as `session`.
+    session_id: str | None = Field(default=None, max_length=128)
+    last_turn_at: datetime | None = None
 
 
 @router.post("/attempts")
@@ -749,6 +754,8 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
             "branch_published_at": (harness_svc.published_now()
                                     if body.branch_published else None),
             "diff_shape": body.diff_shape, "tool_errors": body.tool_errors,
+            "session_id": (body.session_id or "").strip() or None,
+            "last_turn_at": harness_svc._aware(body.last_turn_at),
         })
     db.commit()
     # 202 means stored but not yet counted, and it is the honest answer to every post that

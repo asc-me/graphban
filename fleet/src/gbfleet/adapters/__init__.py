@@ -458,6 +458,26 @@ def result_facts(adapter: str, stdout: str) -> dict:
         return {}
 
 
+def session_facts(adapter: str, stdout: str) -> dict:
+    """`{"session_id": ...}` when the adapter's CLI reported its own session, else {}.
+
+    GRPH-2449 (P125 Warm rework): the supervisor posts this on the child's attempt record so
+    a rework can resume that exact session, across drain restarts. Read by each adapter's own
+    module (`session_facts`), from what its CLI printed; an adapter with none, or one whose
+    sessions are not kept (codex runs `--ephemeral`), returns {} and its rework starts fresh.
+    """
+    impl = ADAPTERS.get(adapter)
+    reader = getattr(impl, "session_facts", None) if impl is not None else None
+    if reader is None:
+        return {}
+    try:
+        found = reader(stdout) or {}
+    except Exception:  # noqa: BLE001 — a vendor's malformed record is not this process's crash
+        return {}
+    sid = found.get("session_id")
+    return {"session_id": sid.strip()} if isinstance(sid, str) and sid.strip() else {}
+
+
 def result_record(stdout: str) -> dict | None:
     """The `{"type": "result", ...}` object a `--output-format json` run prints at exit.
 
@@ -845,5 +865,6 @@ __all__ = [
     "ADAPTERS", "Adapter", "AdapterError", "AdapterUnavailable", "Resolved", "Support",
     "UnknownAdapter", "VersionUnsupported", "canonical_vendor", "checked_tuning",
     "default_exit_meaning", "explain_exit", "fit_version", "parse_version", "reports_tokens", "resolve",
+    "session_facts",
     "result_record", "result_record_span", "same_model", "usage_facts",
 ]
