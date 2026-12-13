@@ -287,6 +287,32 @@ def test_an_unpriced_model_costs_NULL_never_zero(client):
     assert r.tokens_source == "reported" and r.input_tokens == 11
 
 
+def _list_price(model: str) -> tuple[float | None, float | None]:
+    """(input, output) per million tokens, read back through the one lookup Usage and the
+    Harness savings report use."""
+    return (llm_meter.estimate_cost("anthropic", model, 1_000_000, 0),
+            llm_meter.estimate_cost("anthropic", model, 0, 1_000_000))
+
+
+@pytest.mark.parametrize("model", ["fable", "claude-fable-5-2", "FABLE"])
+def test_fable_has_a_list_price(model):
+    """GRPH-2480: tier s runs on Fable and was the largest token bucket on the Harness
+    savings table, priced as NULL because the table had no Fable row. Fable 5.2 lists at
+    8/40 per Mtoken (platform.claude.com pricing page, read 2026-12-13)."""
+    assert _list_price(model) == (8.0, 40.0)
+
+
+@pytest.mark.parametrize("model, want", [
+    ("opus", (4.0, 20.0)), ("claude-opus-5-5", (4.0, 20.0)), ("claude-opus-4-8", (5.0, 25.0)),
+    ("claude-opus-4-1", (15.0, 75.0)), ("sonnet", (2.0, 10.0)),
+    ("claude-sonnet-4-6", (3.0, 15.0)), ("haiku", (0.10, 0.50)),
+    ("claude-haiku-4-5", (1.0, 5.0)), ("claude-fable-5-1", (10.0, 50.0)),
+])
+def test_anthropic_rows_match_the_published_page(model, want):
+    """A bare family name prices at its current model; a versioned id keeps its own."""
+    assert _list_price(model) == pytest.approx(want)
+
+
 def test_a_provider_that_reports_nothing_is_flagged_as_estimated(client):
     """chars/4 is for charting an order of magnitude, and only honest if stamped.
     An estimate with no flag is a fabricated number wearing reported's clothes."""
