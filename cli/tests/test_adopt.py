@@ -364,7 +364,7 @@ def test_without_apply_nothing_is_written(world, capsys):
 # edited after the adopt, or a home entry another repo's adopt has taken over.
 
 def _undo(*extra: str) -> int:
-    return cli_mod.main(["--json", "--server", URL, "adopt", "--undo", *extra])
+    return cli_mod.main(["--json", "--server", URL, "adopt", "--undo", "--apply", *extra])
 
 
 def _bare(tree: dict[str, bytes]) -> dict[str, bytes]:
@@ -469,7 +469,7 @@ def test_a_partial_undo_prints_what_remains_and_how_to_finish(world, capsys, mon
     monkeypatch.setattr(harness_mod, "uninstall",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("busy")))
 
-    assert cli_mod.main(["--server", URL, "adopt", "--undo"]) == 1
+    assert cli_mod.main(["--server", URL, "adopt", "--undo", "--apply"]) == 1
 
     out = capsys.readouterr().out
     assert "did not finish" in out and "FAILED service harness bridge" in out
@@ -1085,14 +1085,14 @@ def test_undo_keeps_a_created_project_and_delete_project_deletes_it(fresh, capsy
     assert _adopt_unnamed("--apply") == 0
     capsys.readouterr()
 
-    assert _adopt_unnamed("--undo") == 0
+    assert _adopt_unnamed("--undo", "--apply") == 0
     out = json.loads(capsys.readouterr().out)
     assert out["project"] == {"id": "repo", "server": URL, "created": True, "deleted": False}
     assert "repo" in server.projects and server.deleted == []
 
     assert _adopt_unnamed("--apply") == 0
     capsys.readouterr()
-    assert _adopt_unnamed("--undo", "--delete-project", "--yes") == 0
+    assert _adopt_unnamed("--undo", "--apply", "--delete-project", "--yes") == 0
     out = json.loads(capsys.readouterr().out)
     assert out["project"]["deleted"] is True and server.deleted == ["repo"]
 

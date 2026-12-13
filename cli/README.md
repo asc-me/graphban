@@ -182,6 +182,16 @@ already held by a project you cannot read stops with `--project` as the fix; no 
 tried. `gban adopt --undo` names a project the adopt created and, at a terminal, asks whether
 to delete it too (default no); without one it is kept unless `--delete-project --yes`.
 
+**`gban adopt --undo` previews first.** Alone it prints what the undo would do and changes
+nothing: each repo file it would restore, delete or trim (`.gitignore` loses only the adopt's
+lines), each file or home entry it would leave because it changed since the adopt (with the
+hash the adopt wrote and the one it has now), each home entry it would restore or remove, each
+service it would uninstall, the credential it would revoke and the project's fate. On a
+terminal it then asks `Undo these changes? [y/N]`; without one (or with `--json`) it only
+previews. `--undo --apply` (or `--yes`) undoes without asking. The preview and the undo read
+the same decision per file and entry (`adopt.decide_files` / `decide_entries`), so they cannot
+disagree.
+
 `setup` mints a project-scoped credential, writes the `graphban` and `gbfleet` MCP entries
 into every parent harness that would actually read them, stores that key next to the login
 session (a `gb_sk_…`, never the refresh token), installs the supervisor if it is missing,
