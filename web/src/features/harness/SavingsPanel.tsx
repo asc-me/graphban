@@ -228,6 +228,13 @@ function CostSaved({ h }: { h: SavingsHeadlineCost }) {
  * no figure is a hollow slot whose title says why — never a zero-height bar, because no
  * figure is not a zero saving. The current week is marked "so far".
  */
+/** "2026-12-06" as "Dec 6", read as a calendar date so no timezone shifts it. */
+function shortDate(iso: string): string {
+  const [, m, d] = iso.split("-").map(Number);
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${months[m - 1]} ${d}`;
+}
+
 function WeeklyTrend({ weeks }: { weeks: SavingsWeek[] }) {
   const max = Math.max(1, ...weeks.map((w) => (w.tokens === null ? 0 : Math.abs(w.tokens))));
   return (
@@ -238,7 +245,8 @@ function WeeklyTrend({ weeks }: { weeks: SavingsWeek[] }) {
       ) : (
         <div className="flex h-[56px] items-end gap-[3px]" role="list">
           {weeks.map((w) => {
-            const soFar = w.this_week_so_far ? " (this week so far)" : "";
+            const soFar = (w.this_week_so_far ? " (this week so far)" : "")
+              + (w.partial_from ? ` (from ${shortDate(w.partial_from)})` : "");
             if (w.tokens === null) {
               const title = `${w.week}${soFar}: no figure — ${reasonText(w.reason)}`;
               return (
@@ -408,7 +416,7 @@ function CreatedToDone({ weeks }: { weeks: CreatedToDoneWeek[] }) {
           <tbody>
             {weeks.map((w) => (
               <tr key={w.week} data-testid="savings-created-to-done-row">
-                <td className="py-1 pr-4">{w.week}{w.this_week_so_far && <span className="text-faint"> (so far)</span>}</td>
+                <td className="py-1 pr-4">{w.week}{w.partial_from && <span className="text-faint" data-testid="savings-week-partial"> (from {shortDate(w.partial_from)})</span>}{w.this_week_so_far && <span className="text-faint"> (so far)</span>}</td>
                 <td className="py-1 pr-4">{w.items_created}</td>
                 <td className="py-1 pr-4">{w.items_done}</td>
                 <td className="py-1 pr-4">

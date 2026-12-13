@@ -173,17 +173,33 @@ def tag(obj: Any, *, feature: str = "", project_id: str = "") -> None:
 #: the number — and that survives being roughly right. A model matching no prefix gets
 #: NULL, which is the honest "we cannot price this", not a guess.
 #:
-#: The bare family names (`opus`, `sonnet`, `haiku`) are what a harness CLI reports as its
-#: model and what attempt telemetry stores, so they price as their `claude-` family.
+#: The bare family names (`fable`, `opus`, `sonnet`, `haiku`) are what a harness CLI
+#: reports as its model and what attempt telemetry stores, so they price as their
+#: `claude-` family at its CURRENT model's list price. A versioned id (`claude-opus-4-1`)
+#: matches its longer, versioned prefix, so an older model keeps its own price.
+#:
+#: Anthropic rows: read from https://platform.claude.com/docs/en/about-claude/pricing on
+#: 2026-12-13 (every Anthropic row checked against that page that day; standard, non-batch,
+#: base input/output). Haiku 5.5 steps up to 0.50/2.50 for prompts over 100K tokens; the
+#: table carries the <=100K rate, since a span records totals, not per-request prompt size.
 #:
 #: This is the box's ONE price table: Usage and the Harness savings report both read it,
 #: and every money figure shown carries `PRICES_VERSION`. Change the version whenever a
 #: price or a prefix here changes.
-PRICES_VERSION = "2026-12-13"
+PRICES_VERSION = "2026-12-13.1"
 PRICES: list[tuple[tuple[str, ...], float, float]] = [
-    (("claude-opus", "opus"), 15.0, 75.0),
-    (("claude-sonnet", "sonnet"), 3.0, 15.0),
-    (("claude-haiku", "haiku"), 1.0, 5.0),
+    (("claude-fable", "fable"), 8.0, 40.0),             # Fable 5.2
+    (("claude-fable-5", "claude-fable-5-0", "claude-fable-5-1"), 10.0, 50.0),
+    (("claude-fable-5-2",), 8.0, 40.0),
+    (("claude-opus", "opus"), 4.0, 20.0),               # Opus 5.5
+    (("claude-opus-5", "claude-opus-5-0"), 5.0, 25.0),
+    (("claude-opus-5-5",), 4.0, 20.0),
+    (("claude-opus-4",), 15.0, 75.0),                   # Opus 4, 4.1
+    (("claude-opus-4-5", "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8"), 5.0, 25.0),
+    (("claude-sonnet", "sonnet"), 2.0, 10.0),           # Sonnet 5.5, Sonnet 5
+    (("claude-sonnet-4",), 3.0, 15.0),                  # Sonnet 4, 4.5, 4.6
+    (("claude-haiku", "haiku"), 0.10, 0.50),            # Haiku 5.5, prompts <=100K
+    (("claude-haiku-4",), 1.0, 5.0),                    # Haiku 4.5
     (("gpt-4.1", "gpt-4o"), 2.5, 10.0),
     (("gpt-5",), 1.25, 10.0),
     (("o1", "o3", "o4"), 15.0, 60.0),

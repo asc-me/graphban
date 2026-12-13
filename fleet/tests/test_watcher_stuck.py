@@ -507,7 +507,11 @@ def test_main_on_stuck_mints_through_the_server_and_starts_one_frontier_child(
     assert "WORKER-Q7Z2K9" not in " ".join(spawned[0])
     seat_file = tmp_path / "stuck" / "gb-p7--stuck.seat"
     assert seat_file.read_text().strip() == "WORKER-Q7Z2K9" and str(seat_file) in spawned[0][4]
-    assert sleeps == [11]
+    # The watcher slept once, for its service interval. `time.sleep` is patched
+    # process-wide, so `gbfleet.client._wait_bounded`'s sub-second polls (1ms doubling to
+    # 50ms) land in the same record when its first look misses under contention
+    # (GRPH-2477, as GRPH-2475 did for test_watcher_prd_approved): whole seconds only.
+    assert [s for s in sleeps if s >= 1] == [11]
     mints = [b for n, b in calls if n == "unstick" and b["action"] == "mint"]
     assert len(mints) == 1 and mints[0]["agent_id"] == "GRPH-A9"
     assert all(b["project_id"] == "agentledger" for n, b in calls if n == "unstick")

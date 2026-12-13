@@ -264,11 +264,42 @@ def test_savings_report_prices_the_saving_from_the_boxs_one_table(client, auth, 
                                "tokens": 5000, "partial": False}
     for w in weeks:
         if w["week"] != seeded:
+            w = {k: v for k, v in w.items() if k != "partial_from"}  # the cut first week
             assert w == {"week": w["week"], "this_week_so_far": w["week"] == names[-1],
                          "tokens": None, "reason": "nothing_reported"}
 
     done = out["created_to_done_by_week"]
     assert sum(w["items_done"] for w in done) == 50
+
+
+def test_a_week_the_window_start_cuts_is_flagged_partial_in_both_weekly_views(
+        client, auth, monkeypatch):
+    """A 7-day window ending on Sunday 2026-12-13 starts on Sunday 12-06, partway through
+    W49: that week is `partial_from` Dec 6 in both views, and a whole week carries no flag."""
+    now = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(harness_svc, "_now", lambda: now)
+    project = _project(client, auth)
+    _seed(project, source="item", n=25, tokens_in=80, tokens_out=20, wall=50,
+          when=now - timedelta(days=1))
+    from app.db import SessionLocal
+    s = SessionLocal()
+    try:
+        out = harness_svc.savings(s, project, window_days=7)
+    finally:
+        s.close()
+    first = out["weekly_tokens_saved"][0]
+    assert first["week"] == "2026-W49" and first["partial_from"] == "2026-12-06"
+
+    since = now - timedelta(days=7)
+    rows = [{"week": "2026-W49", "items_created": 1, "items_done": 1,
+             "created_to_done_count": 1, "created_to_done_seconds": 60},
+            {"week": "2026-W50", "items_created": 1, "items_done": 0}]
+    done = harness_svc._created_to_done_by_week(rows, "2026-W50", since)
+    assert done[0]["partial_from"] == "2026-12-06" and "partial_from" not in done[1]
+
+    # A window that starts at the very start of a week cuts nothing.
+    monday = datetime(2026, 12, 7, 0, 0, tzinfo=timezone.utc)
+    assert harness_svc._cut_week(monday) is None
 
 
 def test_an_unpriced_model_makes_cost_unavailable_never_zero(client, auth):
