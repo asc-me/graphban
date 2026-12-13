@@ -57,7 +57,9 @@ function Count({ v }: { v: number | null | undefined }) {
 function Figure({ f, unit, fmt }: { f: ImpactFigure | undefined; unit: string; fmt?: (v: number) => string }) {
   if (!f) return <span className="text-muted">not available: not reported</span>;
   if (f.status !== "available") return <Unavailable u={f} />;
-  return <>{fmt ? fmt(f.value) : f.value.toLocaleString("en-US")}{unit} <span className="text-faint">({f.numerator} of {f.denominator})</span></>;
+  // A duration figure's numerator is a total in the value's own unit, so it prints as a duration.
+  const pair = fmt ? `${fmt(f.numerator)} total over ${n(f.denominator)}` : `${n(f.numerator)} of ${n(f.denominator)}`;
+  return <>{fmt ? fmt(f.value) : f.value.toLocaleString("en-US")}{unit} <span className="text-faint">({pair})</span></>;
 }
 
 const secs = (s: number) => (s >= 3600 ? `${(s / 3600).toFixed(1)}h` : s >= 60 ? `${Math.round(s / 60)}m` : `${s}s`);
