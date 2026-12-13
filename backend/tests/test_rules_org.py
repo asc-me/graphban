@@ -1,5 +1,6 @@
 """PRD-P63 S4 (GRPH-1264): oversight profiles and org recommendations (D6, D11, D13)."""
 import pytest
+from sqlalchemy import select
 
 from app.models import RuleToggle
 from app.services import rule_pack as P
@@ -715,25 +716,15 @@ def _trial_project(client, auth, findings):
 
 def test_a_trial_applies_the_level_and_tightenings_and_every_rule_observes(client, auth,
                                                                            trial_pack):
-    # The repo enforces sabotage at min_effort 5 itself, and the project already has that rule
-    # ACTIVE at 5: adopting must not leave it enforcing.
+    # The repo enforces sabotage at min_effort 5 itself: adopting must not make it enforcing.
     pid, run = _trial_project(client, auth, [_trial_finding(EFFORT, {"min_effort": 5}),
                                              _trial_finding(DONE, {"predicates": ["suite_green"]})])
-    r = client.put(f"/api/rules/toggles/{EFFORT}", params={"project_id": pid},
-                   json={"on": True, "params": {"min_effort": 5}, "reason": "ours already"},
-                   headers=auth)
-    assert r.status_code == 200, r.text
-    db = _db()
-    try:
-        assert R.levels_in_force(db, pid)[EFFORT] == "enforce"
-    finally:
-        db.close()
 
     r = client.post(f"/api/projects/{pid}/rules/adopt-trial", json={"run_id": run}, headers=auth)
 
     assert r.status_code == 200, r.text
     out = r.json()
-    assert out["level"] == "standard"
+    assert out["level"] == "standard" and out["governed"] is False
     assert out["applied"] == sorted([EFFORT, DONE]) == out["observing"]
     db = _db()
     try:
@@ -774,3 +765,85 @@ def test_a_trial_is_a_persons_act_and_changes_nothing_when_refused(client, auth,
     r = client.post(f"/api/projects/{pid}/rules/adopt-trial", json={"run_id": run}, headers=auth)
     assert r.status_code == 200, r.text
     assert r.json()["level"] == "exploratory" and r.json()["applied"] == [EFFORT]
+
+
+# ---- a trial on a governed project only reports (GRPH-2439 / PRD-P124) ---------------------------
+# The failure: an owner adopting their clone of a governed project loosens every rule it already
+# enforces to observing — for the whole team, and `--undo` keeps server rules as they are.
+
+def _enforce(client, auth, pid, rid, params):
+    r = client.put(f"/api/rules/toggles/{rid}", params={"project_id": pid},
+                   json={"on": True, "params": params, "reason": "ours already"}, headers=auth)
+    assert r.status_code == 200, r.text
+
+
+def _states(pid):
+    db = _db()
+    try:
+        return {rid: (T.resolve(db, rid, pid)["on"]["value"], T.resolve(db, rid, pid)["state"],
+                      T.resolve(db, rid, pid)["params"]["value"]) for rid in (EFFORT, DONE)}
+    finally:
+        db.close()
+
+
+def test_a_trial_on_a_project_with_rules_in_force_changes_nothing_and_reports(client, auth,
+                                                                              trial_pack):
+    pid, run = _trial_project(client, auth, [_trial_finding(EFFORT, {"min_effort": 5}),
+                                             _trial_finding(DONE, {"predicates": ["suite_green"]})])
+    _enforce(client, auth, pid, EFFORT, {"min_effort": 2})
+    before = _states(pid)
+    assert before[EFFORT][:2] == (True, "active")
+
+    r = client.post(f"/api/projects/{pid}/rules/adopt-trial", json={"run_id": run}, headers=auth)
+
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["applied"] is False and out["governed"] is True
+    assert out["in_force"] == [EFFORT]
+    would = {w["rule_id"]: w for w in out["would"]}
+    assert set(would) == {EFFORT, DONE}
+    assert would[EFFORT]["now"] == {"on": True, "params": {"min_effort": 2}, "state": "active"}
+    assert would[EFFORT]["trial"]["state"] == "observing"
+    assert would[EFFORT]["trial"]["params"]["min_effort"] == 5
+    assert would[DONE]["now"]["on"] is False
+    assert _states(pid) == before
+    applied = client.get("/api/rules/profiles", params={"project_id": pid}, headers=auth).json()
+    assert not (applied.get("applied") or {}).get("profile")
+
+
+def test_the_preview_says_the_project_is_governed_and_what_the_trial_would_set(client, auth,
+                                                                               trial_pack):
+    pid = client.post("/api/projects", json={"name": "Gov"}, headers=auth).json()["id"]
+    body = {"commit": "abc123", "files": {}}
+    r = client.post(f"/api/projects/{pid}/rules/import-runs/preview", json=body, headers=auth)
+    assert r.status_code == 200, r.text
+    assert r.json()["governed"] is False and r.json()["would"] == []
+    _enforce(client, auth, pid, EFFORT, {"min_effort": 2})
+    r = client.post(f"/api/projects/{pid}/rules/import-runs/preview", json=body, headers=auth)
+    assert r.status_code == 200, r.text
+    assert r.json()["governed"] is True and r.json()["in_force"] == [EFFORT]
+
+
+@pytest.mark.parametrize("how", ["observing", "always_in_force", "off"])
+def test_rules_that_do_not_put_a_project_in_force(client, auth, trial_pack, how):
+    from app.models import utcnow
+    pid, _run = _trial_project(client, auth, [_trial_finding(EFFORT, {"min_effort": 5})])
+    if how == "off":
+        r = client.put(f"/api/rules/toggles/{EFFORT}", params={"project_id": pid},
+                       json={"on": False, "reason": "not ours"}, headers=auth)
+        assert r.status_code == 200, r.text
+    else:
+        _enforce(client, auth, pid, EFFORT, {"min_effort": 2})
+    db = _db()
+    try:
+        row = db.scalar(select(RuleToggle).where(RuleToggle.project_id == pid,
+                                                 RuleToggle.rule_id == EFFORT))
+        if how == "observing":
+            row.observing_since = utcnow()
+        elif how == "always_in_force":
+            # Only a rule that cannot observe is on: memory.write_mode is always in force.
+            row.rule_id = T.MEMORY_WRITE_MODE_RULE
+        db.commit()
+        assert RO.rules_in_force(db, pid) == []
+    finally:
+        db.close()

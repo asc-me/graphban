@@ -426,9 +426,12 @@ def scan_import_run(project_id: str, body: ImportScanWrite, db: Session = Depend
 def preview_import_run(project_id: str, body: ImportScanWrite, db: Session = Depends(get_db),
                        user: User = Depends(get_current_user)):
     """The scan `.../import-runs/scan` would run and the level it implies, persisting nothing:
-    no import run, no finding, no proposal (GRPH-2438). Same body, authz and refusals."""
+    no import run, no finding, no proposal (GRPH-2438). Same body, authz and refusals.
+    `governed`, `in_force` and `would` (GRPH-2439): on a project with rules in force the
+    adopt's trial changes nothing, and `would` lists what it would have set."""
     try:
-        return rules_recommend.preview(db, user, project_id, **body.model_dump())
+        rec = rules_recommend.preview(db, user, project_id, **body.model_dump())
+        return {**rec, **rules_org.governed(db, project_id, rec)}
     except NotFound as e:
         raise HTTPException(404, str(e)) from e
     except AppError as e:
@@ -465,7 +468,9 @@ class AdoptTrial(BaseModel):
 def adopt_trial(project_id: str, body: AdoptTrial, db: Session = Depends(get_db),
                 user: User = Depends(get_current_user)):
     """`gban adopt --apply`'s last step (GRPH-2416): the recommended level and tightenings,
-    every rule observing — nothing the adopt applies blocks a claim, a review or a merge."""
+    every rule observing — nothing the adopt applies blocks a claim, a review or a merge. On a
+    project with rules in force it writes nothing and answers `applied: false, governed: true`
+    with `would` (GRPH-2439)."""
     return _adoption(rules_org.adopt_trial, db, user, project_id, run_id=body.run_id,
                      reason=body.reason or None, expect=body.expect)
 

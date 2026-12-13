@@ -723,8 +723,9 @@ def cmd_adopt(args) -> int:
             # terminal the person sees exactly the preview that is passed as `expect`.
             shown = _adopt_preview(client, project, repo)
             if shown.get("state") != "unknown" and sys.stderr.isatty():
-                print(f"{PROG}: rules previewed for {project}: {_preview_words(shown)}",
-                      file=sys.stderr)
+                print(f"{PROG}: rules previewed for {project}: {_preview_words(shown)}"
+                      + (f" — {_governed_words(shown)}; the adopt will not change them"
+                         if shown.get("governed") else ""), file=sys.stderr)
             # The manifest folder is gitignored first, before a key or a copy of one is added.
             lines = gitignore_mod.ensure(repo)
             done.append(step)
@@ -784,6 +785,13 @@ def cmd_adopt(args) -> int:
                     f"apply: previewed {_expect_words(trial.get('previewed'))}, now "
                     f"{_expect_words(trial.get('now'))}. Every other step stays applied; apply "
                     f"the new level from import run {run.get('id')} on the web Rules page"))
+            elif trial.get("governed"):
+                # GRPH-2439: the project already has rules in force; the trial changed none.
+                lines.append(doctor_mod._line(
+                    "ledger", doctor_mod.PASS, "rules", _governed_words(trial)
+                    + "; the adopt did not change them"
+                    + (". It would have set: " + "; ".join(_would_words(trial["would"]))
+                       if trial.get("would") else "")))
             elif not trial.get("skipped"):
                 lines.append(doctor_mod._line(
                     "ledger", doctor_mod.PASS, "rules",
@@ -855,6 +863,26 @@ def _preview_words(rec: dict) -> str:
     return _expect_words(rec.get("expect"))
 
 
+def _governed_words(rec: dict) -> str:
+    n = len(rec.get("in_force") or [])
+    return (f"this project already has rules in force ({n} rule{'s' if n != 1 else ''}"
+            + (": " + ", ".join(rec["in_force"]) if rec.get("in_force") else "") + ")")
+
+
+def _would_words(would: list[dict]) -> list[str]:
+    """Each rule a governed trial would have set, and the change (GRPH-2439)."""
+    out = []
+    for w in would or []:
+        now, to = w.get("now"), w.get("trial") or {}
+        was = ("new custom rule" if now is None else
+               f"{'on' if now.get('on') else 'off'}"
+               + (f", {now['state']}" if now.get("on") and now.get("state") else "")
+               + (f" {now['params']}" if now.get("params") else ""))
+        out.append(f"{w.get('rule_id')}: {was} -> on, observing"
+                   + (f" {to['params']}" if to.get("params") else ""))
+    return out
+
+
 def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict) -> list[str]:
     """`gban adopt` without --apply: every item --apply would touch, and what stays outside."""
     target = planned.get("project") or {}
@@ -870,6 +898,10 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict) -> list
         human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
                  f"     project: {project}"
                  + (f" — {target['how']}" if target.get("how") not in (None, "named") else "")]
+    rec = planned.get("recommendation") or {}
+    if rec.get("governed"):
+        # Said up front (GRPH-2439): a trial never changes the rules of a governed project.
+        human.append(f"     rules: {_governed_words(rec)}; the adopt will not change them")
     human.append("     repo files (snapshotted in the manifest before any change):")
     human += [f"       {f['path']}  ({f['state']})" for f in planned["repo_files"]]
     human += [f"       .gitignore + {line}" for line in planned["gitignore_lines"]]
@@ -887,14 +919,28 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict) -> list
               for k in planned["kept"]] or (
         ["       none"] if planned["pack_read"] else
         ["       unknown: the server's pack could not be read"])
-    rec = planned.get("recommendation") or {}
+    if rec.get("governed"):
+        human.append("     rules: none applied — the project has rules in force, so the trial "
+                     "only reports. It would have set:")
+        human += [f"       {w}" for w in _would_words(rec.get("would"))] or ["       nothing"]
+    else:
+        human += _adopt_level_lines(rec)
+    human.append("     stays outside Graphban:")
+    human += [f"       {o}" for o in planned["outside"]]
+    human.append(f"     `{PROG} adopt --apply` does it, in this order: "
+                 + ", ".join(planned["steps"]))
+    return human
+
+
+def _adopt_level_lines(rec: dict) -> list[str]:
+    """The plan's rules section on a project with no rules in force: what --apply applies."""
     level = rec.get("level")
     run = (f"from import run {rec['run_id']} at {str(rec.get('commit'))[:12]}"
            if rec.get("run_id") else f"previewed at {str(rec['commit'])[:12]}"
            if rec.get("commit") else "")
-    human.append("     rules, all applied observing — nothing blocks a claim, a review or a "
-                 "merge (--apply previews again, runs the import at HEAD, and applies the "
-                 "level only if that run names what its preview showed):")
+    human = ["     rules, all applied observing — nothing blocks a claim, a review or a "
+             "merge (--apply previews again, runs the import at HEAD, and applies the "
+             "level only if that run names what its preview showed):"]
     if rec.get("state") == "unknown":
         human.append(f"       rules: unknown — {rec.get('reason') or 'the preview failed'}")
     elif rec.get("state") == "after_create":
@@ -907,10 +953,6 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict) -> list
         human.append(f"       level: none yet — {rec.get('reason') or 'no recommendation'}")
     human += [f"       tightening: {t['rule_id']} {t.get('params') or ''}".rstrip()
               for t in rec.get("tightenings") or []]
-    human.append("     stays outside Graphban:")
-    human += [f"       {o}" for o in planned["outside"]]
-    human.append(f"     `{PROG} adopt --apply` does it, in this order: "
-                 + ", ".join(planned["steps"]))
     return human
 
 

@@ -274,7 +274,9 @@ def apply_project_profile(db: Session, user, project_id: str, profile_id: str, *
 # ---- a trial's rules (GRPH-2416 / PRD-P123) ---------------------------------------------------
 # `gban adopt --apply` applies the recommended level and tightenings here, every rule observing:
 # a trial records what each rule would have done and never blocks a claim, review or merge —
-# including a rule the repo already enforced itself, or one the project had active before.
+# including a rule the repo already enforced itself. A project that already has rules in force
+# (`rules_in_force`) is governed: the trial writes nothing there and reports what it would have
+# set (GRPH-2439).
 
 TRIAL_REASON = "gban adopt: a trial — every adopted rule observes and blocks nothing"
 
@@ -298,7 +300,11 @@ def adopt_trial(db: Session, user, project_id: str, *, run_id: int | None = None
     `expect` (GRPH-2438) is what the person was shown: the previewed profile and each
     tightening's rule id and params (`rules_recommend.expect_of`). When the run's recommendation
     differs from it, nothing is applied and the answer is `{"applied": False, "drift": True,
-    "previewed", "now"}` — a rule the person was not shown is never applied."""
+    "previewed", "now"}` — a rule the person was not shown is never applied.
+
+    A project with rules in force (`rules_in_force`, GRPH-2439) is governed: nothing is
+    written and the answer is `{"applied": False, "governed": True, "in_force", "would"}`,
+    `would` naming each rule the trial would have set and the change. It is not an error."""
     from app.models import ImportFinding
     from app.services import rule_proposals, rules_recommend
     rule_toggles._require_person(db, user)
@@ -317,38 +323,18 @@ def adopt_trial(db: Session, user, project_id: str, *, run_id: int | None = None
                     "observing": [], "custom_rules": [],
                     "kept_outside": rec.get("kept_outside") or [], "trial": rec.get("trial")}
     level = rec.get("level")
-    wants: dict[str, dict] = {}
-    left: list[dict] = []
-    kept_current: list[str] = []
-    prof = None
-    if level is not None:
-        prof, plan = _plan(level["profile"])
-        keep = {k["rule_id"] for k in level.get("keep_current") or []}
-        for rid, changes in sorted(plan.items()):
-            if rid in keep:
-                # The project already holds something stricter: its value stays, and it
-                # observes like the rest — an adopt never leaves a rule it names enforcing.
-                wants[rid] = {"on": True}
-                kept_current.append(rid)
-            elif not changes["on"]:
-                left.append({"rule_id": rid, "why": "an off pin: a trial observes, it never "
-                                                    "turns a rule off"})
-            else:
-                wants[rid] = {"on": True, **({"params": changes["params"]}
-                                             if "params" in changes else {})}
-    for t in rec.get("tightenings") or []:
-        if t.get("kind") != "library" or t["rule_id"] not in rule_toggles.LIBRARY:
-            continue
-        w = wants.setdefault(t["rule_id"], {"on": True})
-        w["params"] = {**(w.get("params") or {}), **(t.get("params") or {})}
-    for rid in sorted(wants):
-        if not _can_observe(rid):
-            wants.pop(rid)
-            left.append({"rule_id": rid, "why": "always in force, so it cannot observe; "
-                                                "left as it is"})
-    locked = sorted(rid for rid in wants if rule_toggles.resolve(db, rid, project_id)["locked"])
-    for rid in locked:
-        wants.pop(rid)
+    prof, wants, left, kept_current, locked = _trial_plan(db, project_id, rec)
+    in_force = rules_in_force(db, project_id)
+    if in_force:
+        # GRPH-2439: a project with rules in force is governed — a trial run from one person's
+        # checkout never loosens it for the team. Nothing is written; the adopt still completes.
+        return {"project_id": project_id, "run_id": rec.get("run_id"), "applied": False,
+                "governed": True, "in_force": in_force,
+                "would": _would(db, project_id, rec, wants),
+                "level": level["profile"] if level else None, "reason": rec.get("reason"),
+                "observing": [], "custom_rules": [], "kept_current": [], "left": left,
+                "skipped_locked": locked, "kept_outside": rec.get("kept_outside") or [],
+                "trial": rec.get("trial"), "drift": False}
     staged = []
     for rid, changes in sorted(wants.items()):
         try:
@@ -394,8 +380,103 @@ def adopt_trial(db: Session, user, project_id: str, *, run_id: int | None = None
     return {"project_id": project_id, "run_id": rec.get("run_id"),
             "level": level["profile"] if level else None, "reason": rec.get("reason"),
             "applied": applied, "observing": applied, "custom_rules": sorted(custom),
-            "kept_current": kept_current, "left": left, "skipped_locked": locked, "kept_outside": rec.get("kept_outside") or [],
-            "trial": rec.get("trial"), "drift": False}
+            "kept_current": kept_current, "left": left, "skipped_locked": locked,
+            "kept_outside": rec.get("kept_outside") or [], "trial": rec.get("trial"),
+            "drift": False, "governed": False}
+
+
+def rules_in_force(db: Session, project_id: str) -> list[str]:
+    """The rules the project ITSELF has turned on that enforce (GRPH-2439): a library rule whose
+    `on` comes from the project's own row and is active (not observing), and the project's own
+    custom rules that are active. A rule always in force (it cannot observe), one the org
+    locked, one whose `on` the org set, and one drawn unmeasured do not count."""
+    from app.models import CustomRule
+    from app.services import custom_rules
+    out: list[str] = []
+    for row in db.scalars(select(RuleToggle).where(RuleToggle.project_id == project_id)):
+        rid = row.rule_id
+        lib = rule_toggles.LIBRARY.get(rid)
+        if lib is None or lib.unmeasured_reason or not _can_observe(rid) or row.on is not True:
+            continue
+        st = rule_toggles.resolve(db, rid, project_id)
+        if (not st["locked"] and st["on"]["value"] and st["on"]["source"] == "project"
+                and st.get("state") == "active"):
+            out.append(rid)
+    for row in db.scalars(select(CustomRule).where(CustomRule.project_id == project_id,
+                                                   CustomRule.state == "active")):
+        st = custom_rules.resolve(db, row.rule_id, project_id)
+        if (st.get("scope") == "project" and not st["locked"] and st["on"]["value"]
+                and not st.get("unmeasured_reason") and st.get("state") == "active"):
+            out.append(row.rule_id)
+    return sorted(out)
+
+
+def _trial_plan(db: Session, project_id: str, rec: dict):
+    """What a trial would write for `rec` (a `rules_recommend` recommendation): the profile,
+    each rule's changes, the rules it leaves (and why), the kept-current ones and the
+    org-locked ones it skips. Reads only."""
+    level = rec.get("level")
+    wants: dict[str, dict] = {}
+    left: list[dict] = []
+    kept_current: list[str] = []
+    prof = None
+    if level is not None:
+        prof, plan = _plan(level["profile"])
+        keep = {k["rule_id"] for k in level.get("keep_current") or []}
+        for rid, changes in sorted(plan.items()):
+            if rid in keep:
+                # The project already holds something stricter: its value stays, and it
+                # observes like the rest — an adopt never leaves a rule it names enforcing.
+                wants[rid] = {"on": True}
+                kept_current.append(rid)
+            elif not changes["on"]:
+                left.append({"rule_id": rid, "why": "an off pin: a trial observes, it never "
+                                                    "turns a rule off"})
+            else:
+                wants[rid] = {"on": True, **({"params": changes["params"]}
+                                             if "params" in changes else {})}
+    for t in rec.get("tightenings") or []:
+        if t.get("kind") != "library" or t["rule_id"] not in rule_toggles.LIBRARY:
+            continue
+        w = wants.setdefault(t["rule_id"], {"on": True})
+        w["params"] = {**(w.get("params") or {}), **(t.get("params") or {})}
+    for rid in sorted(wants):
+        if not _can_observe(rid):
+            wants.pop(rid)
+            left.append({"rule_id": rid, "why": "always in force, so it cannot observe; "
+                                                "left as it is"})
+    locked = sorted(rid for rid in wants if rule_toggles.resolve(db, rid, project_id)["locked"])
+    for rid in locked:
+        wants.pop(rid)
+    return prof, wants, left, kept_current, locked
+
+
+def _would(db: Session, project_id: str, rec: dict, wants: dict[str, dict]) -> list[dict]:
+    """Each rule a trial would have set, and the change: what it is now, and what the trial
+    would make it (on, observing, with these params)."""
+    out = []
+    for rid, changes in sorted(wants.items()):
+        st = rule_toggles.resolve(db, rid, project_id)
+        out.append({"rule_id": rid,
+                    "now": {"on": st["on"]["value"], "params": st["params"]["value"],
+                            "state": st.get("state")},
+                    "trial": {"on": True, "state": "observing",
+                              **({"params": changes["params"]} if "params" in changes else {})}})
+    out += [{"rule_id": t.get("rule_id"), "now": None,
+             "trial": {"on": True, "state": "observing", "params": t.get("params") or {},
+                       "custom": True}}
+            for t in rec.get("tightenings") or [] if t.get("kind") == "new_rule"]
+    return out
+
+
+def governed(db: Session, project_id: str, rec: dict) -> dict:
+    """For the adopt's plan (GRPH-2439): whether the project has rules in force — then the
+    trial will not change them — the rules that do, and what the trial would have set."""
+    in_force = rules_in_force(db, project_id)
+    if not in_force:
+        return {"governed": False, "in_force": [], "would": []}
+    _prof, wants, _left, _kept, _locked = _trial_plan(db, project_id, rec)
+    return {"governed": True, "in_force": in_force, "would": _would(db, project_id, rec, wants)}
 
 
 def _loses_entries(now: dict, want: dict) -> bool:
