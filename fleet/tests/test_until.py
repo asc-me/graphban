@@ -5372,6 +5372,7 @@ def test_red_job_with_no_test_line_carries_the_failed_steps_errors_and_tail(monk
     assert "shell: C:" not in out
     # nothing from another step or the runner's post-job phase
     assert "Syncing repository" not in out and "unrelated cleanup line" not in out
+    assert "Post job cleanup." not in out
     assert "\x1b" not in out and "2026-12-10T" not in out
 
 
@@ -5380,6 +5381,25 @@ def test_failed_step_errors_without_a_run_group_still_travel():
     assert "failed step: not named in the log" in out
     assert "##[error]Process completed with exit code 3." in out
     assert "INTERNALERROR> boom" in out
+
+
+def test_the_runners_post_job_phase_is_not_the_failed_step():
+    """With no `##[error]` the failed step is the last one that ran BEFORE the runner's own
+    post-job phase. Sabotage: make `_JOB_EPILOGUE` match nothing and the note names the
+    `post` step and carries its cleanup output instead of the step that died."""
+    log = ("##[group]Run python -m pytest fleet/tests\n##[endgroup]\n"
+           "collected 12 items\n"
+           "Windows fatal exception: code 0xc000013a\n"
+           "Post job cleanup.\n"
+           "##[group]Run actions/checkout@v4 post\n##[endgroup]\n"
+           "git config --unset-all extensions.worktreeConfig\n"
+           "Cleaning up orphan processes\n")
+    out = until._failed_step_from_log(log)
+    assert out.splitlines()[0] == "failed step: Run python -m pytest fleet/tests"
+    assert "last 2 line(s) of the step's output:" in out
+    assert out.splitlines()[-1].strip() == "Windows fatal exception: code 0xc000013a"
+    assert "Post job cleanup." not in out and "checkout" not in out
+    assert "git config" not in out and "orphan" not in out
 
 
 def test_failed_step_note_is_bounded_and_keeps_the_end():
