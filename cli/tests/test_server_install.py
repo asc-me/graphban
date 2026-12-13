@@ -508,3 +508,21 @@ def test_urls_outside_github_https_and_loopback_are_refused():
     with pytest.raises(ValueError):
         server_mod._fetch_json("file:///etc/passwd")
     assert server_mod._healthy("file:///etc/passwd") is False
+
+
+def test_a_server_with_no_project_points_at_gban_adopt(tmp_path, monkeypatch):
+    """A fresh server has no project, and `gban adopt` makes one (GRPH-2435): the install's
+    setup line says so, instead of sending the person to the web app first."""
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path / "gbanhome"))
+
+    class Empty:
+        def call(self, method, path, body=None):
+            assert (method, path) == ("GET", "/api/projects")
+            return []
+
+    monkeypatch.setattr(setup_mod, "harness_step", lambda url, install=True: [])
+    monkeypatch.setattr(machine_mod, "send", lambda url, project, lines: [])
+    lines, code, project = server_mod.setup_here(Empty(), "http://gb.invalid")
+    assert code == 0 and project == ""
+    [line] = [l for l in lines if l["name"] == "project"]
+    assert "gban adopt" in line["detail"] and "web app" not in line["detail"]
