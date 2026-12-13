@@ -28,6 +28,7 @@ from . import heartbeat as heartbeat_mod
 from .heartbeat import lapsed_under_live
 from . import spend as spend_mod
 from . import touchpoints as tp_mod
+from . import warm as warm_mod
 from .spawn import LaunchFailed, VendorLimit
 from .adapters import AdapterError
 from .headroom import Headroom
@@ -82,15 +83,8 @@ def session_to_resume(client, item_id: str | None, adapter: str) -> str | None:
     """
     brief = _item_brief(client, item_id)
     session = brief.get("session") if isinstance(brief, dict) else None
-    if not isinstance(session, dict):
-        return None
-    sid = session.get("session_id")
-    if not isinstance(sid, str) or not sid:
-        return None
-    recorded = session.get("adapter")
-    if recorded and adapter and recorded.partition(":")[0] != adapter.partition(":")[0]:
-        return None
-    return sid
+    # One rule for "may this adapter resume that session", shared with the spawn (GRPH-2447).
+    return warm_mod.session_id_for(session, adapter)
 
 
 def _skip_exhausted(wave: Wave, check):
@@ -538,20 +532,56 @@ def _spawn_one(
     debug: bool,
     base: str = "",
     ledger: Graphban | None = None,
+    rework: "warm_mod.Rework | None" = None,
 ) -> None:
     before = len(wave.spawned)
     blocked_before = len(wave.resume_blocked)
     wave.slots_exhausted = {}
-    # No `room=` on purpose (GRPH-842). `_start`'s own gate is for `up`, which decides how
-    # many seats to run in one go; this loop asks `_no_room` BEFORE minting, because a seat
-    # minted into a full machine is a consumed enrolment nothing registers on. Passing one
-    # here would gate the same spawn twice and count the refusal as a reviewer failure.
-    _start(
-        wave, [seat], launch_factory, repo, workspace, wave_name, supervisor,
-        limits, debug=debug, occupied=occupied, items=_declared_into(wave,
-                                                                     item_status(planner)),
-        into=children, persist=persist, base=base, ledger=ledger,
-    )
+    # GRPH-2447 (P125 Warm rework). A bounced item's child resumes the builder's own adapter
+    # session when it can; `rework` is what the ledger held before this spawn's launch post.
+    warm = warm_mod.Applied()
+    if rework is not None and rework.item == seat.item:
+        launch_factory = warm_mod.factory(launch_factory, rework, post=planner.post_attempt,
+                                          applied=warm)
+    mark = (len(wave.failures), len(wave.unredeemed), wave.unused_seats,
+            dict(wave.adapters.streak), dict(wave.adapters.dead))
+
+    def start() -> None:
+        # No `room=` on purpose (GRPH-842). `_start`'s own gate is for `up`, which decides
+        # how many seats to run in one go; this loop asks `_no_room` BEFORE minting, because
+        # a seat minted into a full machine is a consumed enrolment nothing registers on.
+        # Passing one here would gate the same spawn twice and count the refusal as a
+        # reviewer failure.
+        _start(
+            wave, [seat], launch_factory, repo, workspace, wave_name, supervisor,
+            limits, debug=debug, occupied=occupied,
+            items=_declared_into(wave, item_status(planner)),
+            into=children, persist=persist, base=base, ledger=ledger,
+        )
+
+    start()
+    if (warm.resumed and len(wave.spawned) == before
+            and len(wave.resume_blocked) == blocked_before
+            and len(wave.failures) > mark[0]):
+        # The resume started nothing: the child exited, or was stopped at its window,
+        # without registering. Whatever the adapter said, that is "session gone" — a fresh
+        # child on the SAME seat, which was never redeemed. The failed launch is not counted
+        # against the adapter: a session it no longer holds is not a broken adapter.
+        said = wave.failures[-1]
+        observe.emit("warm_resume_failed", item=seat.item or "", adapter=warm.adapter,
+                     session=warm.resumed,
+                     detail=f"{seat.item}: the resume of {warm.adapter} session "
+                            f"{warm.resumed} started no child ({said.splitlines()[0][:200]}); "
+                            "starting a fresh child with the notes")
+        del wave.failures[mark[0]:]
+        del wave.unredeemed[mark[1]:]
+        wave.unused_seats = mark[2]
+        wave.adapters.streak = dict(mark[3])
+        wave.adapters.dead = dict(mark[4])
+        warm.force_fresh = (f"the resume of session {warm.resumed} started no child, "
+                            "so the session is treated as gone")
+        warm.resumed = ""
+        start()
     occupied.update(c.branch for c in children)
     persist()
     if len(wave.spawned) == before and len(wave.resume_blocked) > blocked_before:
@@ -1614,6 +1644,10 @@ def _delegate_next(
                 observe.emit("delegate_refused", item=candidate, detail=str(exc))
                 continue
             seed = candidate
+            if bound_out is not None:
+                # GRPH-2447. What a rework of this item needs, from the details read above —
+                # before the spawn's launch post, after which the server answers "no session".
+                bound_out["rework"] = warm_mod.read(candidate, details)
             # Marked delegated before the child exists so two ticks cannot mint two
             # seats for it. The "delegated" event waits until the child has actually
             # claimed: a bound seat that registers and is told `taken` is not staffed

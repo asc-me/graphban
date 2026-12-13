@@ -3401,6 +3401,14 @@ class AttemptTelemetry(Base):
     #: adapter reported none — that attempt cannot be resumed and the rework starts fresh.
     session_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     last_turn_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: GRPH-2447 (P125 Warm rework): the adapter session this attempt RESUMED, posted when the
+    #: supervisor starts a child with the adapter's resume. NULL means it started fresh. The
+    #: item's resume count is the number of its rows where this is set — kept here so a drain
+    #: restart does not reset it.
+    resumed_session: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: GRPH-2447: the adapter's own "context is full" signal for this attempt, posted at
+    #: child exit. NULL means the adapter reported none; the rework after a true one is fresh.
+    context_full: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
     derived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     reported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

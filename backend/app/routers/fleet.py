@@ -716,6 +716,12 @@ class AttemptIn(BaseModel):
     #: back on the item's brief as `session`.
     session_id: str | None = Field(default=None, max_length=128)
     last_turn_at: datetime | None = None
+    #: GRPH-2447: on the LAUNCH shape, the adapter session this child was started to resume.
+    #: The item's resume count is read from these, so a drain restart does not reset it.
+    resumed_session: str | None = Field(default=None, max_length=128)
+    #: GRPH-2447: on the EXIT shape, the adapter's own "context is full" signal. The rework
+    #: after a true one starts fresh.
+    context_full: bool | None = None
 
 
 @router.post("/attempts")
@@ -744,7 +750,8 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
     if body.enrolment_code:
         row = harness_svc.record_launch(db, target=target, winner=body.winner,
                                         runner_up=body.runner_up, source=body.source,
-                                        adapter=body.adapter, resolution=body.resolution)
+                                        adapter=body.adapter, resolution=body.resolution,
+                                        resumed_session=body.resumed_session)
     else:
         row = harness_svc.record_exit(db, target=target, values={
             "binary_version": body.binary_version, "turns_used": body.turns_used,
@@ -756,6 +763,7 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
             "diff_shape": body.diff_shape, "tool_errors": body.tool_errors,
             "session_id": (body.session_id or "").strip() or None,
             "last_turn_at": harness_svc._aware(body.last_turn_at),
+            "context_full": body.context_full,
         })
     db.commit()
     # 202 means stored but not yet counted, and it is the honest answer to every post that
