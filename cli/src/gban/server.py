@@ -705,8 +705,13 @@ def setup_here(client, url: str, repo: Path | None = None) -> tuple[list[dict], 
 # ---- the command ------------------------------------------------------------------------------
 
 
-def install(opts: Options, say=lambda text: None) -> Result:
-    """Every step in order. Raises Stop for a refusal before or during the stack's start."""
+def install(opts: Options, say=lambda text: None, hand_off: bool = True) -> Result:
+    """Every step in order. Raises Stop for a refusal before or during the stack's start.
+
+    `hand_off=False` is `gban adopt` installing a server in-process (GRPH-2436): the install
+    keeps every step and failure mode of its own, but names no checkout to hand to `gban
+    adopt` (`res.adopt` stays ""), because the adopt that called it carries on by itself; the
+    two never recurse."""
     check_platform()
     home = root()
     res = Result(root=str(home), bind=bind_host(opts.lan))
@@ -768,14 +773,14 @@ def install(opts: Options, say=lambda text: None) -> Result:
     # Only an install that succeeded gets here: healthy, paired, URL and session stored. The
     # checkout is handed to `gban adopt` by the caller, after this (GRPH-2440).
     repo = playbooks.checkout(Path.cwd())
-    res.adopt = str(repo) if repo is not None else ""
+    res.adopt = str(repo) if repo is not None and hand_off else ""
     lines, code, _project = setup_here(client, res.web_url, repo)
     res.lines = lines
     res.code = code
     return res
 
 
-def summary(res: Result, opts: Options) -> str:
+def summary(res: Result, opts: Options, next_step: bool = True) -> str:
     home = Path(res.root)
     out = [doctor_mod.render(res.lines)] if res.lines else []
     harness = [l for l in res.lines if l["name"].startswith("harness") or l["name"] == "report"]
@@ -802,8 +807,9 @@ def summary(res: Result, opts: Options) -> str:
     if failed:
         out.append("     the local harness is NOT available to the server until "
                    f"{', '.join(dict.fromkeys(l['name'] for l in failed))} is fixed; {RETRY}")
-    out.append(f"     next: `gban adopt` plans {res.adopt}" if res.adopt
-               else f"     next: {NEXT_STEP}")
+    if next_step:
+        out.append(f"     next: `gban adopt` plans {res.adopt}" if res.adopt
+                   else f"     next: {NEXT_STEP}")
     return "\n".join(out)
 
 
@@ -897,6 +903,17 @@ def bridge_state() -> str:
                _svc_run(["systemctl", "--user", "is-active", "--quiet", harness_mod.UNIT]))
     return (f"running ({harness_mod.unit_path(kind)})" if code == 0 else
             f"installed ({harness_mod.unit_path(kind)}) but not running")
+
+
+def installed_url() -> str:
+    """The web URL of a server `gban server install` set up on this computer, or "" when there
+    is none (GRPH-2436). Reads the install's own files only: no docker call, no network."""
+    home = root()
+    env = env_path(home)
+    if not ((home / INSTALLED).is_file() and env.is_file()):
+        return ""
+    web, _api = env_ports(env)
+    return f"http://localhost:{web}"
 
 
 def status() -> dict:
