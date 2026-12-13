@@ -244,7 +244,7 @@ def test_a_child_that_worked_and_then_stalled_is_reported_with_a_duration(
 
 
 def test_a_child_that_goes_quiet_and_comes_back_is_no_longer_reported(
-    git_repo: Path, tmp_path: Path, scripts, state: Path
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch
 ):
     """Being quiet is a state, not a mark on a permanent record.
 
@@ -253,6 +253,22 @@ def test_a_child_that_goes_quiet_and_comes_back_is_no_longer_reported(
     to disprove by hand. `_catch_the_disowned` makes the same correction for `quiet`.
     """
     workspace = tmp_path / "ws"
+    # GRPH-2476: ordering, not a fixed delay. The child is released once the supervisor has
+    # REPORTED the silence, and told to stop only once a later sample has cleared it.
+    here = scripts["stalls_then_talks"].parent
+    original = supervisor._watch_output
+    seen = {"reported": False}
+
+    def watch_then_release(wave, children, limits, **kw):
+        original(wave, children, limits, **kw)
+        if not seen["reported"]:
+            if wave.silent:
+                seen["reported"] = True
+                (here / "release").write_text("", encoding="utf-8")
+        elif not wave.silent:
+            (here / "done").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(supervisor, "_watch_output", watch_then_release)
     wave = up(
         git_repo,
         _seats(1),
@@ -263,6 +279,7 @@ def test_a_child_that_goes_quiet_and_comes_back_is_no_longer_reported(
         workspace=workspace,
         poll=0.05,
     )
+    assert seen["reported"], "the child was never reported quiet, so nothing was reset"
     assert not wave.silent, (
         f"a child that went quiet and then started writing again is still reported "
         f"quiet: {wave.silent}"
