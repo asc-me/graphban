@@ -112,6 +112,9 @@ def _parser() -> argparse.ArgumentParser:
                                 ".claude/settings.local.json")
     adopt_cmd.add_argument("--no-report", action="store_true",
                            help="do not send the result to the server (Settings → Machines)")
+    adopt_cmd.add_argument("--verbose", action="store_true",
+                           help="list every repo file the plan touches, each skill file "
+                                "included, instead of one line for the skills")
     adopt_cmd.add_argument("--undo", action="store_true",
                            help="reverse the newest adopt from its manifest: restore or delete "
                                 "the repo files it wrote, take back its .gitignore lines and "
@@ -680,7 +683,7 @@ def cmd_adopt(args) -> int:
         # Nothing here matches: the adopt makes the project, named after the directory, with
         # the checkout's remote as its repo_url (GRPH-2435). The plan names it; --apply makes it.
         create = {"action": "create", "name": exc.name, "repo_url": exc.repo_url}
-        project, how, target = "", "created by this adopt", create
+        project, how, target = "", "will be created", create
     except setup_mod.Unresolved as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
@@ -703,8 +706,11 @@ def cmd_adopt(args) -> int:
         planned = adopt_mod.plan(repo, args.scope, pack=pack,
                                  services=setup_mod.services_plan(url, repo, install),
                                  recommendation=recommendation, project=target)
-        _out({"ok": True, "applied": False, "project": project or None, "plan": planned},
-             "\n".join(_adopt_plan_lines(repo, project, url, planned)), args.as_json)
+        _out({"ok": True, "applied": False, "project": project or None, "plan": planned,
+              "server": url, "project_how": how},
+             "\n".join(_adopt_plan_lines(repo, project, url, planned,
+                                          verbose=getattr(args, "verbose", False))),
+             args.as_json)
         return 0
     planned = adopt_mod.plan(repo, args.scope, pack=pack, project=target)
     try:
@@ -823,13 +829,14 @@ def cmd_adopt(args) -> int:
     lines.append(doctor_mod._line("config", doctor_mod.PASS, "manifest", str(manifest.path)))
     if not args.no_report:
         lines += machine_mod.send(url, project, lines)
-    human = [doctor_mod.render(lines)]
-    if how != "named":
-        human.insert(0, f"{PROG}: {project} — {how}")
+    human = [f"{PROG}: server {url}",
+             f"     project: {project} — {'created by this adopt' if create else how}",
+             doctor_mod.render(lines)]
     human.append(f"\n     adopted {repo} onto {project}. Everything changed is in "
                  f"{manifest.path}; `{PROG} adopt --undo` puts it back")
     _out({"lines": lines, "ok": code == 0, "applied": True, "project": project,
-          "project_created": bool(create),
+          "project_created": bool(create), "server": url,
+          "project_how": "created by this adopt" if create else how,
           "manifest": str(manifest.path), "done": done,
           "import_run": (run or {}).get("id"), "rules": trial, **made},
          "\n".join(human), args.as_json)
@@ -887,31 +894,52 @@ def _would_words(would: list[dict]) -> list[str]:
     return out
 
 
-def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict) -> list[str]:
-    """`gban adopt` without --apply: every item --apply would touch, and what stays outside."""
+def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
+                      verbose: bool = False) -> list[str]:
+    """`gban adopt` without --apply: every item --apply would touch, and what stays outside.
+    The first lines name the server, the project and how it was matched (GRPH-2442); the
+    skills are one line unless `verbose`."""
     target = planned.get("project") or {}
     if target.get("action") == "create":
         human = [f"{PROG}: adopt {repo} onto a new project at {url} — dry run, nothing written",
+                 f"     server: {url}",
                  f"     project: create {target['name']}"
                  + (f" (repo_url {target['repo_url']})" if target.get("repo_url") else
                     " (no git remote, so no repo_url)")
-                 + " — no project here matches this directory; a name taken by a project "
+                 + " — will be created: no project here matches this directory; a name taken by a project "
                  "you cannot read stops the apply (name one with --project). "
                  f"`{PROG} adopt --undo` asks on a terminal whether to delete it (default no)"]
     else:
         human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
-                 f"     project: {project}"
-                 + (f" — {target['how']}" if target.get("how") not in (None, "named") else "")]
+                 f"     server: {url}",
+                 f"     project: {project} — {target.get('how') or 'named'}"]
     rec = planned.get("recommendation") or {}
     if rec.get("governed"):
         # Said up front (GRPH-2439): a trial never changes the rules of a governed project.
         human.append(f"     rules: {_governed_words(rec)}; the adopt will not change them")
     human.append("     repo files (snapshotted in the manifest before any change):")
-    human += [f"       {f['path']}  ({f['state']})" for f in planned["repo_files"]]
+    skills = planned.get("skills") or {}
+    human += [f"       {f['path']}  ({f['state']})" for f in planned["repo_files"]
+              if verbose or not f.get("skill")]
+    if skills.get("files") and not verbose:
+        human.append(f"       {adopt_mod.skills_line(skills)} — --verbose lists each file")
     human += [f"       .gitignore + {line}" for line in planned["gitignore_lines"]]
     human.append("     home-config entries added or replaced:")
-    human += [f"       {e['config']}: {'.'.join(e['key'])} ({e['action']})"
-              for e in planned["home_entries"]] or ["       none"]
+    named: set[str] = set()
+    for e in planned["home_entries"]:
+        human.append(f"       {e['config']}: {'.'.join(e['key'])} ({e['action']})")
+        clash = e.get("replaces")
+        if clash and e["config"] not in named:
+            # Said once per file: Grok and Codex keep one entry per machine (GRPH-2442).
+            named.add(e["config"])
+            who = "Grok" if e.get("harness") == "grok" else "Codex"
+            other = clash.get("project") or clash.get("repo") or "another repo"
+            human.append(f"         replaces the entry {other} uses"
+                         + (f" ({clash['repo']})" if clash.get("repo") and clash.get("project")
+                            else "")
+                         + f"; that repo's {who} will point here until it is re-adopted")
+    if not planned["home_entries"]:
+        human.append("       none")
     human.append("     services:")
     human += [f"       {s['name']}: {s['action']} — {s['detail']}" for s in planned["services"]]
     human.append("     the repo's own agent and quality config (the rules import reads it):")

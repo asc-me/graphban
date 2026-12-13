@@ -1241,3 +1241,92 @@ def test_a_project_with_no_rules_in_force_plans_as_before(world, capsys):
     assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
     human = capsys.readouterr().out
     assert "rules in force" not in human and "all applied observing" in human
+
+
+# ---- plan output (GRPH-2442) --------------------------------------------------------------------
+#
+# The failure these exist for: a plan of one line per skill file (32 lines for 16 skills) that
+# buries the project, how it was matched, and a Grok entry it takes from another repo.
+
+def _skill_lines(text: str) -> list[str]:
+    return [l for l in text.splitlines() if "/SKILL.md" in l]
+
+
+def test_the_plan_prints_one_line_for_the_skills_and_verbose_every_file(world, capsys):
+    repo = world["repo"]
+    slugs = setup_mod.shipped_slugs()
+    assert slugs, "no shipped skills to summarise"
+    mine = repo / setup_mod.SKILL_DEST_DIRS[0] / slugs[0] / "SKILL.md"
+    mine.parent.mkdir(parents=True)
+    mine.write_text("mine\n", encoding="utf-8")
+    n = len(slugs) * len(setup_mod.SKILL_DEST_DIRS)
+
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    text = capsys.readouterr().out
+    assert _skill_lines(text) == []
+    want = (f"{len(slugs)} skills in .claude/skills and .agents/skills "
+            f"({n} files: 1 edited, {n - 1} new)")
+    assert sum(1 for l in text.splitlines() if " skills in " in l) == 1
+    assert want in text, text
+
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report",
+                         "--verbose"]) == 0
+    text = capsys.readouterr().out
+    assert len(_skill_lines(text)) == n
+    assert f"{mine.relative_to(repo).as_posix()}  (edited)" in text
+    assert " skills in " not in text
+
+    assert _adopt() == 0
+    plan = json.loads(capsys.readouterr().out)["plan"]
+    assert plan["skills"] == {"count": len(slugs), "folders": list(setup_mod.SKILL_DEST_DIRS),
+                              "files": n, "edited": 1, "new": n - 1}
+    # Every field the JSON had stays: each skill file is still a repo file.
+    assert sum(1 for f in plan["repo_files"] if f["skill"]) == n
+    assert all({"path", "state"} <= set(f) for f in plan["repo_files"])
+
+
+def test_the_first_lines_name_the_server_the_project_and_how_it_matched(world, capsys):
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1].strip() == f"server: {URL}"
+    assert lines[2].strip() == "project: core — named"
+
+    assert _adopt() == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["server"] == URL and out["project_how"] == "named"
+
+
+def test_a_matched_or_created_project_says_how(fresh, capsys):
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1].strip() == f"server: {URL}"
+    assert lines[2].strip().startswith("project: create repo (repo_url github.com/acme/repo) — will be created")
+
+    fresh["server"].listing = [{"id": "core", "name": "Core",
+                                "repo_url": "github.com/acme/repo"}]
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[2].strip() == "project: core — matched the git remote 'github.com/acme/repo'"
+
+
+def test_a_grok_entry_another_repo_uses_is_named(world, capsys):
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    text = capsys.readouterr().out
+    want = ("replaces the entry elsewhere uses (" + OTHER + "); that repo's Grok will point "
+            "here until it is re-adopted")
+    assert text.count(want) == 1, text
+
+    assert _adopt() == 0
+    entries = json.loads(capsys.readouterr().out)["plan"]["home_entries"]
+    grok = [e for e in entries if e["config"] == str(world["grok"])]
+    fleet = [e for e in grok if e["key"][-1] == setup_mod.FLEET_SERVER]
+    assert fleet and fleet[0]["replaces"] == {"repo": OTHER, "project": "elsewhere"}
+    assert all(e["replaces"] is None for e in entries if e["config"] == str(world["claude"]))
+
+
+def test_a_grok_entry_for_this_repo_is_not_a_clash(world, capsys):
+    world["grok"].write_text('[mcp_servers.gbfleet]\ncommand = "gbfleet"\n'
+                             f'args = ["mcp", "--repo", "{world["repo"]}", "--project", "core"]\n',
+                             encoding="utf-8")
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    assert "replaces the entry" not in capsys.readouterr().out
