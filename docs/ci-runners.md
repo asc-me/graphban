@@ -2,7 +2,8 @@
 
 CI runs on our own machines. Only three workflows still use GitHub-hosted runners:
 
-- **`Fleet + CLI tests (Windows)`** (`windows-latest`). We have no Windows runner.
+- **`Fleet tests (Windows)` and `CLI tests (Windows)`** (`windows-latest`). We have no Windows
+  runner.
 - **`release-cli.yml` and `release-fleet.yml`** (`ubuntu-latest`). They publish to PyPI
   with trusted publishing, which is kept on GitHub's runners.
 
