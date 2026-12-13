@@ -28,6 +28,7 @@ import os
 import re
 import subprocess
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -4919,7 +4920,21 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
                             if wave is not None else None)),
             diff_shape=child.diff_shape,
             **facts,
+            **_session_post(child),
         )
+
+
+def _session_post(child: Child) -> dict:
+    """The adapter's session and the time of its last turn, for the attempt record (GRPH-2449).
+
+    Stored in the ledger, not here, so a drain restarted between a bounce and the rework
+    resumes that exact session. The last turn is the child's exit, which this reap observed.
+    An adapter that reported no session posts nothing, and its rework starts fresh.
+    """
+    found = adapters.session_facts(child.adapter, child.stdout_text())
+    if not found:
+        return {}
+    return {**found, "last_turn_at": datetime.now(timezone.utc).isoformat()}
 
 
 def _exit_meaning(child: Child, code: int | None, *,

@@ -3395,6 +3395,12 @@ class AttemptTelemetry(Base):
     # refusal is longer; VARCHAR(64) truncated them on Postgres (GRPH-819).
     exit_meaning: Mapped[str | None] = mapped_column(String(256), nullable=True)
     adapter_launched: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    #: GRPH-2449 (P125 Warm rework): the adapter's own session id for this child, as its
+    #: CLI reported it, and when its last turn ended. Stored here, in the ledger, so a drain
+    #: restarted between a bounce and the rework resumes that exact session. NULL means the
+    #: adapter reported none — that attempt cannot be resumed and the rework starts fresh.
+    session_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_turn_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     derived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     reported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
