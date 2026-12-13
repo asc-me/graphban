@@ -5,17 +5,23 @@
  * would-have record, who proposed and adopted it, and a Promote button that needs a reason. A custom
  * rule also offers Remove beside it, under the same reason (GRPH-1939): the nudge's "or remove it".
  * Adopted guidance sits under the stage as ADVISORY text with its citations.
+ *
+ * GRPH-2465 / P126: beside Promote, the rule's effect from the impact read — fixes after sign-off
+ * per 100 items while observing and, once it has enforced, while enforcing; or the reason there is
+ * no comparison yet. A side with no period is never drawn as a rate. It changes nothing Promote does.
  */
 import * as React from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useProjectCtx } from "@/features/ProjectContext";
+import { reasonText } from "@/features/impact/ImpactView";
 import { cn } from "@/lib/cn";
 import { errorDetail } from "@/lib/errors";
 import {
   useAdoptedProposals,
   useCustomRules,
+  useHarnessImpact,
   usePromoteRule,
   useRemoveCustomRule,
   useProposalDecisions,
@@ -23,7 +29,7 @@ import {
   useRuleObservations,
   useRuleToggles,
 } from "@/lib/queries";
-import type { RuleObservationSummary } from "@/lib/types";
+import type { ImpactRuleEffect, ImpactRuleRow, RuleObservationSummary } from "@/lib/types";
 
 import { Citation } from "./StageProposals";
 
@@ -77,6 +83,69 @@ export function measureLine(o: RuleObservationSummary | null | undefined): { kin
     return { kind: "dashed", text: `Would-have not measured yet · no ${noun} checked since ${since}` };
   }
   return { kind: "plain", text: `${verb} · ${o.checks} ${noun} checked since ${since}` };
+}
+
+/** The Impact page's default range, so both read one cached report. The rule-effect window is the
+ * server's fixed 26 weeks ending on the range's last day (today), whatever the range. */
+const IMPACT_DAYS = 90;
+
+const rate = (v: number | undefined) => (v == null ? null : v.toLocaleString("en-US", { maximumFractionDigits: 1 }));
+
+/** GRPH-2465: one rule's effect, in words. Only an `available` row draws rates; every other state
+ * says why, and an enforcing side without a period is never a 0. */
+export function ruleEffectText(
+  effect: ImpactRuleEffect | undefined,
+  ruleId: string,
+): { kind: "rates" | "reason"; text: string } {
+  if (!effect) return { kind: "reason", text: "Rule effect: not available: not reported" };
+  if (effect.status !== "available") return { kind: "reason", text: `Rule effect: ${reasonText(effect.reason)}` };
+  const row: ImpactRuleRow | undefined = effect.rules.find((r) => r.rule_id === ruleId);
+  if (!row) {
+    return { kind: "reason", text: `Rule effect: not available: nothing reported for this rule in the last ${effect.weeks} weeks` };
+  }
+  if (row.status === "available") {
+    const o = rate(row.observing?.fixes_per_100_items);
+    const e = rate(row.enforcing?.fixes_per_100_items);
+    if (o != null && e != null) {
+      return {
+        kind: "rates",
+        text: `Rule effect: fixes after sign-off per 100 items — observing ${o}, enforcing ${e}`,
+      };
+    }
+    return { kind: "reason", text: "Rule effect: not available: a rate was not reported" };
+  }
+  if (row.status === "no_comparison_period") {
+    return { kind: "reason", text: "Rule effect: no comparison yet: no observe period to compare against" };
+  }
+  if (row.status === "not_enough_data") {
+    const floor = row.floor ?? effect.floor;
+    const why = row.enforcing == null
+      ? "it has not enforced yet, so there is no enforcing period"
+      : `fewer than ${floor} signed-off items on one side`;
+    return { kind: "reason", text: `Rule effect: no comparison yet: ${why}; needs at least ${floor} signed-off items observing and enforcing` };
+  }
+  return { kind: "reason", text: `Rule effect: ${reasonText(row.reason)}` };
+}
+
+function RuleEffectFigure({ ruleId, projectId }: { ruleId: string; projectId: string }) {
+  const { data, isError, isLoading } = useHarnessImpact(projectId, IMPACT_DAYS);
+  const re = data?.rule_effect;
+  const status = re?.status === "available" ? re.rules.find((r) => r.rule_id === ruleId)?.status : re?.status;
+  const line = isLoading
+    ? { kind: "reason" as const, text: "Rule effect: reading…" }
+    : isError
+      ? { kind: "reason" as const, text: "Rule effect: not read" }
+      : ruleEffectText(data?.rule_effect, ruleId);
+  return (
+    <span
+      className={cn("text-small", line.kind === "rates" ? "text-fg-2" : "text-muted")}
+      data-testid={`rule-effect-${ruleId}`}
+      data-effect={line.kind}
+      data-status={status}
+    >
+      {line.text}
+    </span>
+  );
 }
 
 export function ObservingRow({
@@ -172,6 +241,7 @@ export function ObservingRow({
             Remove
           </Button>
         )}
+        <RuleEffectFigure ruleId={ruleId} projectId={projectId} />
         <button type="button" className="text-[11.5px] text-accent underline" onClick={() => setOpen(!open)}>
           {open ? "Hide would-have record" : `Would-have record (${rows?.length ?? 0})`}
         </button>

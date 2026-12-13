@@ -5,7 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api } from "@/lib/api";
-import type { RuleGuidance, RuleProposal, RuleToggle } from "@/lib/types";
+import type { ImpactReport, ImpactRuleRow, RuleGuidance, RuleProposal, RuleToggle } from "@/lib/types";
 
 import { ObservingRules } from "./ObservingRules";
 
@@ -13,6 +13,7 @@ vi.mock("@/lib/api", () => ({
   api: {
     ruleToggles: vi.fn(), customRules: vi.fn(), ruleGuidance: vi.fn(), ruleObservations: vi.fn(),
     ruleProposals: vi.fn(), promoteRule: vi.fn(), removeCustomRule: vi.fn(), events: vi.fn(),
+    harnessImpact: vi.fn(),
   },
 }));
 vi.mock("@/features/ProjectContext", () => ({
@@ -62,7 +63,20 @@ beforeEach(() => {
   vi.mocked(api.ruleObservations).mockResolvedValue([]);
   vi.mocked(api.ruleProposals).mockResolvedValue([]);
   vi.mocked(api.events).mockResolvedValue({ results: [], total: 0 } as never);
+  vi.mocked(api.harnessImpact).mockResolvedValue(impact([]));
 });
+
+/** Only rule_effect is read here; the other groups are unavailable. */
+function impact(rules: ImpactRuleRow[], over: Partial<ImpactReport> = {}): ImpactReport {
+  const u = { status: "unavailable" as const, reason: "no_rows_reported" };
+  return {
+    range: { from: "2026-09-14", to: "2026-12-13" },
+    coverage: { deployments_reporting_v2: 1, partial: false, has_v2: true },
+    caught_before_merge: u, fixed_without_you: u, delivery: u, human_attention: u,
+    rule_effect: { status: "available", floor: 20, weeks: 26, window: { from: "2026-06-15", to: "2026-12-13" }, rules },
+    ...over,
+  };
+}
 
 describe("ObservingRules", () => {
   it("draws an observing rule ADVISORY with since date and would-have count", async () => {
@@ -217,5 +231,64 @@ describe("ObservingRules", () => {
     expect(g).toHaveTextContent("ADVISORY");
     expect(g).toHaveTextContent("Squash before merge");
     expect(g).toHaveTextContent("item GRPH-5");
+  });
+
+  describe("rule effect (GRPH-2465)", () => {
+    it("shows both rates beside Promote when both sides have enough data", async () => {
+      toggles([toggle({ observation: obs() })]);
+      vi.mocked(api.harnessImpact).mockResolvedValue(impact([{
+        rule_id: "merge.x", status: "available",
+        observing: { signed_off_items: 40, fixes_after_signoff: 6, fixes_per_100_items: 15 },
+        enforcing: { signed_off_items: 25, fixes_after_signoff: 1, fixes_per_100_items: 4 },
+      }]));
+      view();
+      const fx = await screen.findByTestId("rule-effect-merge.x");
+      await waitFor(() => expect(fx).toHaveTextContent("fixes after sign-off per 100 items — observing 15, enforcing 4"));
+      expect(fx.getAttribute("data-effect")).toBe("rates");
+      // It sits in the Promote row and Promote is unchanged.
+      expect(fx.parentElement).toContainElement(screen.getByRole("button", { name: "Promote" }));
+      expect(api.harnessImpact).toHaveBeenCalledWith("core", { days: 90 });
+    });
+
+    it("an observing rule with no enforcing period shows its reason, never an enforcing rate", async () => {
+      toggles([toggle({ observation: obs() })]);
+      vi.mocked(api.harnessImpact).mockResolvedValue(impact([{
+        rule_id: "merge.x", status: "not_enough_data", floor: 20,
+        observing: { signed_off_items: 40, fixes_after_signoff: 6 }, enforcing: null,
+      }]));
+      view();
+      const fx = await screen.findByTestId("rule-effect-merge.x");
+      await waitFor(() => expect(fx.getAttribute("data-status")).toBe("not_enough_data"));
+      expect(fx).toHaveTextContent("no comparison yet: it has not enforced yet");
+      expect(fx).toHaveTextContent("at least 20 signed-off items");
+      expect(fx.getAttribute("data-effect")).toBe("reason");
+      expect(fx.textContent).not.toMatch(/enforcing \d/);
+      expect(fx.textContent).not.toMatch(/\b0\b/);
+    });
+
+    it("names no_comparison_period, a below-floor side, a missing row and an unavailable group", async () => {
+      toggles([
+        toggle({ rule_id: "a.none", title: "A", observation: obs() }),
+        toggle({ rule_id: "b.low", title: "B", observation: obs() }),
+        toggle({ rule_id: "c.missing", title: "C", observation: obs() }),
+      ]);
+      vi.mocked(api.harnessImpact).mockResolvedValue(impact([
+        { rule_id: "a.none", status: "no_comparison_period", observing: null, enforcing: { signed_off_items: 30, fixes_after_signoff: 2 } },
+        { rule_id: "b.low", status: "not_enough_data", floor: 20,
+          observing: { signed_off_items: 40, fixes_after_signoff: 6 }, enforcing: { signed_off_items: 5, fixes_after_signoff: 0 } },
+      ]));
+      view();
+      await waitFor(() => expect(screen.getByTestId("rule-effect-a.none")).toHaveTextContent("no observe period to compare against"));
+      expect(screen.getByTestId("rule-effect-b.low")).toHaveTextContent("fewer than 20 signed-off items on one side");
+      expect(screen.getByTestId("rule-effect-c.missing")).toHaveTextContent("nothing reported for this rule in the last 26 weeks");
+    });
+
+    it("an unavailable rule-effect group says why", async () => {
+      toggles([toggle({ observation: obs() })]);
+      vi.mocked(api.harnessImpact).mockResolvedValue(impact([], { rule_effect: { status: "unavailable", reason: "needs_work_summary_v2" } }));
+      view();
+      const fx = await screen.findByTestId("rule-effect-merge.x");
+      await waitFor(() => expect(fx).toHaveTextContent("not available: this box sends only the first summary"));
+    });
   });
 });
