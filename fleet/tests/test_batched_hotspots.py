@@ -8,7 +8,8 @@ redeemed while the first item is held) is pinned in
 `backend/tests/test_batch_seat_claims.py`, against the real claim rule.
 
 Batching is OFF at the default cap (`BATCH_CAP == 1`) until each batch item has its own
-branch and PR (GRPH-2453); every batching test here asks for a cap by name.
+branch and PR (GRPH-2453). The `_delegate_next` tests ask for a cap by name; the loop test
+sets `until_delegate.BATCH_CAP`, the one constant the drain reads, and runs `until.run`.
 
 Sabotage, each run against this file:
 - In `batch_mates`, drop the `(tier, reach) != key` check: the different-tier and
@@ -21,14 +22,26 @@ Sabotage, each run against this file:
   transitivity test's default-cap line with it.
 - In `instruction_for`, select `BOUND_INSTRUCTION` for a batch seat: the two batch
   instruction tests fail.
+- In `until._loop`, build the worker's `Seat` with `batch=()`:
+  `test_the_loop_puts_the_batch_on_one_childs_seat` fails (the child is told about the
+  seed alone while the mate is already marked delegated).
+- Bind the cap when `_delegate_next` is defined again (`batch_cap: int = BATCH_CAP`): the
+  same loop test fails, because setting the constant no longer reaches the drain.
+- In `batch_mates`, drop the `scope` check: the multi-scope test fails (an item of another
+  PRD is given a seat under the seed's scope).
 """
 from __future__ import annotations
 
 from pathlib import Path
 
+from gbfleet import until, until_delegate
+from gbfleet.scheduler import Scope
 from gbfleet.seat import BOUND_INSTRUCTION, Seat, batch_of, instruction_for
 from gbfleet.until import _delegate_next
 from gbfleet.until_delegate import BATCH_CAP, batch_mates
+
+from tests.test_supervisor import KEY
+from tests.test_until import _capturing_factory, _clients
 
 
 class _Planner:
@@ -47,6 +60,11 @@ class _Planner:
             return dict(self.details[kw["id"]])
         if tool == "related_work":
             return {"results": []}
+        if tool == "search_items":
+            # The multi-scope drain's owner map: every item, with the PRD it is on.
+            return {"results": [{"id": k, "prd_id": v.get("prd_id")}
+                                for k, v in self.details.items()
+                                if v.get("status") == kw.get("status")]}
         if tool == "delegate":
             if kw["id"] in self.refuse:
                 from gbfleet.client import ToolFailed
@@ -59,8 +77,9 @@ class _Planner:
 
 
 def _item(item_id, *, tps=("fleet/src/gbfleet/until.py",), tier="frontier", reach="repo",
-          status="next"):
+          status="next", prd=None):
     return {"id": item_id, "status": status, "blocker": "", "touchpoints": list(tps),
+            "prd_id": prd,
             "brief": {"lane": {"value": "backend"}, "tier": {"value": tier},
                       "reach": {"value": reach}, "blocked_by": []}}
 
@@ -164,6 +183,96 @@ def test_a_mate_the_server_gave_no_seat_is_not_in_the_batch(tmp_path: Path):
         tmp_path, {"A": _item("A"), "B": _item("B")}, seatless={"B"})
     assert "batch" not in flags
     assert delegated == {"A"}
+
+
+# ---- a multi-scope drain: a mate is on the scope its seat is minted under ---------------------
+
+P1, P2 = "GRPH-P1", "GRPH-P2"
+
+
+def test_a_member_of_another_scope_is_not_batched_in_a_multi_scope_drain(tmp_path: Path):
+    """A multi-scope drain reads the divvy project-wide, so one cluster can hold items of two
+    PRDs. A mate's seat is minted with the seed's `scope`; B is on another PRD, so it keeps
+    its own seat. C, on the seed's PRD, is still batched."""
+    details = {"A": _item("A", prd=P1), "B": _item("B", prd=P2), "C": _item("C", prd=P1)}
+    planner = _Planner([{"items": ["A", "B", "C"]}], details)
+    flags: dict = {}
+    delegated: set[str] = set()
+    seed, _code, _want = _delegate_next(
+        planner, "GRPH-A1", "w", delegated, None, repo=tmp_path, base="", bound_out=flags,
+        scopes=[Scope(P1, priority=1), Scope(P2, priority=2)], ours=set(), batch_cap=3)
+    assert seed == "A"
+    assert [(d["id"], d["scope"]) for d in planner.delegations] == [("A", P1), ("C", P1)]
+    assert flags["batch"] == [("A", "WORKER-A"), ("C", "WORKER-C")]
+    assert delegated == {"A", "C"}, "B is offered to a seat of its own scope on a later pass"
+
+
+def test_scope_is_the_items_prd_or_line_and_unknown_is_not_a_mate():
+    details = {"A": _item("A", prd=P1), "B": _item("B", prd=P1), "C": _item("C"),
+               "L": {**_item("L"), "line_id": "GRPH-L1"}}
+    ranked = ["A", "B", "C", "L"]
+    assert batch_mates("A", ranked, details, None, cap=4, scope=P1) == ["B"]
+    assert batch_mates("A", ranked, details, None, cap=4, scope="GRPH-L1") == ["L"]
+    # A one-scope or unscoped wave names no scope: every seat carries the wave's own.
+    assert batch_mates("A", ranked, details, None, cap=4) == ["B", "C", "L"]
+
+
+# ---- the loop: `until.run` puts the batch on ONE child's seat ---------------------------------
+
+#: Both items declare the one file the test repository has, at one tier and reach.
+_HOTSPOT = {"touchpoints": ["README.md"],
+            "brief": {"lane": {"value": "backend"}, "tier": {"value": "cheap", "basis": "none"},
+                      "reach": {"value": "repo"}, "text": "Item seed"}}
+
+
+def _drain(git_repo: Path, tmp_path: Path, scripts, state: Path):
+    """`until.run` over one cluster of two ready items that share a declared touchpoint.
+    Returns the report, the delegations the server saw and each child's instruction."""
+    workspace = tmp_path / "ws"
+    delegations: list = []
+    captured: list = []
+    planner, supervisor = _clients(
+        workspace, clusters=1, cluster_items=[["GRPH-7", "GRPH-8"]],
+        delegations=delegations, bound_seats=True,
+        item_details={"GRPH-7": _HOTSPOT, "GRPH-8": _HOTSPOT})
+    result = until.run(
+        git_repo, _capturing_factory(scripts, "works_then_exits", captured),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=1)
+    return result, delegations, captured
+
+
+def test_the_loop_puts_the_batch_on_one_childs_seat(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """Acceptance 1, through the loop. The cap is the constant, set the way GRPH-2453 will
+    raise it; nothing here passes `batch_cap` or builds a `Seat`. Two delegations, ONE
+    child, and the instruction that child reads names both items and both seats."""
+    monkeypatch.setattr(until_delegate, "BATCH_CAP", 2)
+    result, delegations, captured = _drain(git_repo, tmp_path, scripts, state)
+    assert result.spawned == 1, result.detail
+    assert [(d["id"], d["seat"]) for d in delegations] == [("GRPH-7", True), ("GRPH-8", True)]
+    assert len(captured) == 1, "one child for the two items"
+    text = captured[0]
+    assert "BATCH of 2 items" in text and "in this order: GRPH-7, GRPH-8." in text
+    assert text.startswith("Register with `register_agent` using enrolment_code='WORKER-BOUND1'")
+    assert "GRPH-8 with enrolment_code='WORKER-BOUND2'" in text
+    assert "This seat is BOUND to" not in text, "not the one-item instruction"
+
+
+def test_the_loop_at_the_default_cap_spawns_a_child_for_the_seed_alone(
+    git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """The same drain with the constant as shipped: one delegation, and a child that is told
+    about GRPH-7 only. GRPH-8 was not delegated, so a later pass seats it on its own."""
+    assert until_delegate.BATCH_CAP == 1
+    result, delegations, captured = _drain(git_repo, tmp_path, scripts, state)
+    assert result.spawned == 1, result.detail
+    assert [d["id"] for d in delegations] == ["GRPH-7"]
+    assert len(captured) == 1
+    text = captured[0]
+    assert "BOUND to GRPH-7" in text and "WORKER-BOUND1" in text
+    assert "BATCH" not in text and "GRPH-8" not in text
 
 
 # ---- the child's half: one instruction for the whole seat ------------------------------------

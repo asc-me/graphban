@@ -1284,6 +1284,10 @@ def _live_builder(item_id: str, details: dict, live: list | None,
 #: - the server holding a batch worker's registrations to one call tree itself. Today that
 #:   rests on the child declaring `parent_agent_id` on its extra registrations
 #:   (`seat.BATCH_INSTRUCTION`), which is a sentence, not a control (GRPH-2495).
+#:
+#: Read when `_delegate_next` and `batch_mates` are CALLED, never as a parameter default: a
+#: default is bound when the function is defined, so raising this constant would have changed
+#: nothing the drain does. This one name turns batching on, for the loop and for a test.
 BATCH_CAP = 1
 
 
@@ -1308,8 +1312,14 @@ def _reach_of(details: dict) -> str:
     return str((reach.get("value") if isinstance(reach, dict) else reach) or "")
 
 
+def _in_scope(details: dict, scope: str) -> bool:
+    """Is this item on the PRD or line `scope` names, by the item's own `prd_id`/`line_id`."""
+    return scope in (str(details.get("prd_id") or ""), str(details.get("line_id") or ""))
+
+
 def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
-                request: str | None, cap: int = BATCH_CAP) -> list[str]:
+                request: str | None, cap: int | None = None,
+                scope: str | None = None) -> list[str]:
     """The other ready members of the seed's cluster that go to the seed's seat (GRPH-2451).
 
     `ranked` is the cluster's clean ready members in the drain's order — the same list the
@@ -1317,8 +1327,16 @@ def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
     and outside-repo checks. A mate shares a declared touchpoint with the seed (one cluster is
     joined by transitivity; a member that only reaches the seed through a third item is not
     the seed's hotspot) and runs at the same tier and reach: a cheap item does not ride on a
-    frontier seat, and repo work does not ride with deployment work. At most `cap - 1`.
+    frontier seat, and repo work does not ride with deployment work. At most `cap - 1`;
+    `cap=None` is `BATCH_CAP` as it stands at this call.
+
+    `scope` is the scope the seed's seat is bound under in a multi-scope drain. There the
+    divvy is project-wide, so one cluster can hold items of two PRDs, and a mate's seat is
+    minted with the seed's `scope`: a member that is not on that scope is not a mate. An item
+    that does not say which PRD or line it is on is left out too ("cannot tell" is not "same
+    scope"). None on a one-scope or unscoped wave, whose seats all carry the wave's scope.
     """
+    cap = BATCH_CAP if cap is None else cap
     if cap <= 1 or seed not in details_for:
         return []
     mine = _touchpoints_of(details_for[seed])
@@ -1332,6 +1350,11 @@ def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
             continue
         theirs = _touchpoints_of(details_for[other])
         if not theirs or not tp_mod.collide(theirs, mine):
+            continue
+        if scope and not _in_scope(details_for[other], scope):
+            observe.emit("batch_skipped", item=other,
+                         detail=f"{other}: shares files with {seed} but is not on {scope}, "
+                                "the scope its seat is bound under; not batched with it")
             continue
         if (_tier_for(details_for[other], request), _reach_of(details_for[other])) != key:
             observe.emit("batch_skipped", item=other,
@@ -1414,7 +1437,7 @@ def _delegate_next(
     leased: dict | None = None,
     leases: "heartbeat_mod.DrainLeases | None" = None,
     refused_text: dict[str, str] | None = None,
-    batch_cap: int = BATCH_CAP,
+    batch_cap: int | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Write the delegation for the seed of the next free cluster, before its seat is minted.
 
@@ -1423,7 +1446,9 @@ def _delegate_next(
     its own; `bound_out["batch"]` is the `(item, code)` list, seed first, for the worker's
     `Seat`. Absent when nothing was batched, which is every call at the default cap of 1. A
     bound-only seat is never batched: the server refuses it every claim once its bound item
-    leaves in_progress.
+    leaves in_progress. `batch_cap=None`, which is what the loop sends, is `BATCH_CAP` as it
+    stands at this call. In a multi-scope drain a mate is on the scope the seed was seated
+    under: its seat is minted with that scope.
 
     GRPH-2396. With `scopes` (a multi-scope drain) the clusters are the drain's, in the
     drain's order (blocking line fix, scope priority, oldest ready), with any whose scopes
@@ -1739,7 +1764,8 @@ def _delegate_next(
                 continue
             seed = candidate
             if code and bound_out is not None and not bound_out.get("bound_only"):
-                mates = batch_mates(seed, row["ranked"], details_for, request, batch_cap)
+                mates = batch_mates(seed, row["ranked"], details_for, request, batch_cap,
+                                    scope=row["seat_scope"] if scopes is not None else None)
                 batch = _delegate_batch(planner, seed, code, mates, details_for,
                                         delegate_args, delegated) if mates else []
                 if len(batch) > 1:
