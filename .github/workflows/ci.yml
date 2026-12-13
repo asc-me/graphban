@@ -510,10 +510,22 @@ jobs:
     needs: changes
     if: needs.changes.outputs.fleet == 'true' && needs.changes.outputs.stamp_only != 'true'
     runs-on: [self-hosted, graphban-ci]
-    # 15.2 min measured: 45s of `uv venv` + `uv pip install -e ".[dev]"`, then 869.87s for
-    # `pytest -q` (2610 passed, 11 skipped). 2x → 30. This is the job where a hang is most
-    # likely — it drives real child processes and real vendor binaries — so the 600s
-    # per-test ceiling in fleet/pyproject.toml fires first and names the stuck test.
+    # GRPH-2462: the suite runs under pytest-xdist and prints its 25 slowest tests, so a
+    # test that starts waiting on something real is named in this job's log. Measured on
+    # darwin (18 logical cores, from this branch): `pytest -q -n auto --durations=25` took
+    # 169s, 265s, 202s and 209s on four runs of 3688 tests, on a host other work was
+    # loading at the time. The first run was green. The other three each had one failure,
+    # a different timing-sensitive test each time (GRPH-2474, GRPH-2475). The same suite
+    # took 734s before, serial or parallel, because about 35 doctor tests each waited
+    # 20-64s on the host's vendor CLIs and most calls to the mock server slept 50ms.
+    #
+    # The bound stays 30 and is NOT 2x the darwin figure. This runner has not been measured
+    # under xdist (`gh` is refused inside a fleet child, so no run was readable from the
+    # branch that made this change), and its last serial measurement was 869.87s for 2610
+    # tests: about 1230s for today's 3688 if `auto` resolved to one worker here. 30 covers
+    # that plus the 45s install, and stays above the 600s per-test ceiling in
+    # fleet/pyproject.toml, which fires first and names a stuck test. This is still the job
+    # where a hang is most likely: it drives real child processes.
     timeout-minutes: 30
     defaults:
       run:
@@ -581,12 +593,20 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3]
-    # Measured on windows-latest, PR #3068 (run 49072407145): the unsharded fleet step took
-    # 20m37s including its venv install. A leg runs about a third of that plus its own
-    # install and a collect-only pass, so ~8 min; 2x the whole unsharded step is 41, and 40
-    # is kept as the bound so a leg that somehow ran the entire suite still finishes rather
-    # than being cancelled with no test named. Note the fleet suite here runs
-    # pytest-timeout's timer-thread method: Windows has no SIGALRM.
+    # Measured on windows-latest, PR #3068 (run 49072407145): the unsharded SERIAL fleet step
+    # took 20m37s including its venv install. A leg runs about a third of that plus its own
+    # install and a collect-only pass, so ~8 min serial.
+    #
+    # GRPH-2462: each leg now runs its files under `-n auto --durations=25`, so it should
+    # take less than that, and its log names its 25 slowest tests. No Windows run under
+    # xdist was readable from the branch that made this change (the darwin figure for the
+    # whole suite is 169-265s, on 18 logical cores), so the bound is still derived from the
+    # serial measurement: 2x the whole unsharded step is 41, and 40 is kept so a leg that
+    # somehow ran the entire suite on one worker still finishes rather than being cancelled
+    # with no test named. It must stay above the 600s per-test ceiling in
+    # fleet/pyproject.toml. Note the fleet suite here runs pytest-timeout's timer-thread
+    # method: Windows has no SIGALRM. The collect-only pass stays serial: it runs no tests,
+    # and `windows-shard-check` compares its output line for line.
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
