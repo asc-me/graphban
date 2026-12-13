@@ -1,0 +1,807 @@
+"""The drain record and the scope it drains (split from `until.py`, GRPH-2455).
+
+A `--prd` / `--line` / `--drain` run reads and keeps its one-scope drain record here
+(GRPH-2395), resolves the PRD or line it names, and asks the server whether that scope is
+still open. Nothing in this module imports a sibling `until_*` module: the others build on it.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Callable
+from . import deps
+from . import drain_outcome as outcome_mod
+from . import observe
+from . import waits as wait_mod
+from .client import Graphban, NotPermitted, ObservationRefused, ServerUnreachable, ToolFailed
+from .tiers import TierTable
+from . import spend as spend_mod
+from .headroom import Headroom
+from . import headroom as headroom_mod
+from . import scheduler as sched
+from .supervisor import Wave
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # annotations only: this base module imports no sibling at run time
+    from .until_notices import Report
+
+
+#: Statuses that still have work a restart might pick up (GRPH-1645). `done` is
+#: not one of them: counting it is the scan an idle drain must not do.
+_OPEN_STATUSES = ("backlog", "next", "in_progress", "review", "blocked")
+
+#: 4xx-shaped server refusals that will not change this process. Quota is config, not idle.
+_CONFIG_CODES = frozenset({
+    "forbidden", "not_permitted", "unauthorized", "unauthorised",
+    "quota", "revoked", "validation", "role",
+})
+
+
+class ConfigError(RuntimeError):
+    """Operator/credential/adapter. Exit 2. Not a cap and not idle."""
+
+
+# ---- GRPH-2395: the drain record drives the run (PRD GRPH-P122 "Service reads the record") ----
+#
+# `until --drain <id>` holds no scope of its own. At the start of every cycle of the loop it
+# reads the record (`fleet_status.drains`) and hands the scopes it names to the parallel
+# scheduler (`scheduler`, GRPH-2396): one wave, one planner and one supervisor client, so one
+# key mints and records every seat of every scope. A scope added with `add_to_drain` while
+# the drain runs is in the next cycle's read — no restart, no reinstall, no new key — and a
+# scope removed is not seated again (a seat already building it runs to its own end).
+#
+# A scope's completion and notices are GRPH-2399's (`drain_scope_pass` below): a finished PRD
+# scope leaves the record on its own and a notice says so, while the run goes on for the
+# rest. A drain run still ends the way an unscoped run does (`idle`, `review-unsigned`, ...)
+# once nothing is left to do this run, and a service restarts it on its interval; that start
+# reads the record again. A drain is never unloaded: with no scopes it idles until
+# `add_to_drain`. The shared spend cap is read in the same call (GRPH-2400,
+# `DrainView.spend`): a drain at its cap ends `spend_cap`, and a scope at its own ceiling is
+# seated no more. Merger election and review coverage are GRPH-2398's and are
+# wired: the run's Merger names the record (`Merger.drain`), and the planner registers with
+# `scope: {"drain": <record>}` (`run_scope`), which the review watcher reads the scopes from.
+
+
+def read_drain(planner: Graphban, ref: str) -> dict:
+    """The drain record `ref` names (its id or its name), from `fleet_status` (GRPH-2394).
+
+    Read fresh on every call: the record is the only source of the scopes. A drain the project
+    does not have is a ConfigError naming how one is made; an unreachable server or a refused
+    read raises as the client raised it, for the caller to report.
+    """
+    got = planner.call("fleet_status")
+    drains = (got or {}).get("drains") if isinstance(got, dict) else None
+    if drains is None:
+        raise ConfigError(
+            "fleet_status carries no `drains`: this server predates the drain record "
+            "(GRPH-2394), so --drain has nothing to read; use --prd or --line")
+    for row in drains:
+        if isinstance(row, dict) and ref in (row.get("id"), row.get("name")):
+            return row
+    names = ", ".join(sorted(str(r.get("name")) for r in drains if isinstance(r, dict)))
+    raise ConfigError(
+        f"this project has no drain {ref!r} (drains: {names or 'none'}); a planner makes one "
+        "with add_to_drain(drain, scope)")
+
+
+@dataclass
+class DrainView:
+    """The drain record as one run holds it, re-read at the start of every cycle (GRPH-2395).
+
+    `scopes` is the last GOOD read, in the record's own order (the order added; the scheduler
+    applies priority). `error` says why the latest read failed, and is empty when it did not:
+    the loop seats nothing new on a record it could not read, and never reads the failure as
+    "no scopes" — the old scopes still say which live work and review rows are this drain's.
+    """
+
+    ref: str
+    name: str = ""
+    scopes: "list[sched.Scope]" = field(default_factory=list)
+    error: str = ""
+    #: How many reads succeeded. A test (and the log) can tell "read every cycle" from "once".
+    reads: int = 0
+    #: GRPH-2399. This run's scope checks: what it posted, and which scopes it took out.
+    watch: "ScopeWatch" = field(default_factory=lambda: ScopeWatch())
+    #: GRPH-2411. Every cluster lease on the record at the last good read, this host's and the
+    #: other attached hosts' (`drains[].leases`).
+    leases: list = field(default_factory=list)
+    #: GRPH-2400. The record's `spend` block, read in the same call as the scopes: the last
+    #: good value, and whether the latest read worked (`spend.DrainSpend`). A failed read
+    #: keeps the last value and stops minting until a read succeeds.
+    spend: "spend_mod.DrainSpend" = field(default_factory=lambda: spend_mod.DrainSpend())
+
+    def refresh(self, planner: Graphban) -> bool:
+        """Read the record once. True when the scopes are not what the last read named.
+
+        A drain that is gone, or a server with no drain record, raises ConfigError: that is
+        not an outage, and waiting will not bring it back. An unreachable server or a tool
+        error is kept in `error`, with the scopes left as they were.
+        """
+        try:
+            record = read_drain(planner, self.ref)
+        except (ToolFailed, ServerUnreachable) as exc:
+            self.error = str(exc) or type(exc).__name__
+            self.spend.read(None, error=self.error)
+            return False
+        except NotPermitted as exc:
+            raise ConfigError(f"this key cannot read the drain record: {exc}") from exc
+        if not isinstance(record.get("spend"), dict):
+            # GRPH-2400. Limits nobody read are not "no limit", and waiting will not bring
+            # them: the server has to be the one that computes the block.
+            raise ConfigError(
+                f"the drain record {self.ref!r} carries no `spend` block: this server "
+                "predates drain spend (GRPH-2400), so the deployment, org and drain limits "
+                "cannot be read and --drain mints nothing; use --prd or --line, or upgrade "
+                "the server")
+        self.spend.read(record)
+        self.error = ""
+        self.reads += 1
+        self.name = str(record.get("name") or self.ref)
+        fresh = [sched.Scope.from_record(row) for row in record.get("scopes") or []
+                 if isinstance(row, dict) and row.get("scope")]
+        changed = fresh != self.scopes
+        self.scopes = fresh
+        self.leases = [r for r in record.get("leases") or [] if isinstance(r, dict)]
+        return changed
+
+    def keys(self, kind: str) -> set[str]:
+        return {s.key for s in self.scopes if s.kind == kind}
+
+    def sentence(self) -> str:
+        named = ", ".join(s.key for s in self.scopes) or "no scopes"
+        return f"drain {self.name or self.ref!r}: {named}"
+
+    def owns(self, row: dict) -> bool:
+        """Is this item row one of the drain's? The rule `_split_by_prd` applies to one scope,
+        over every scope: a row on a line belongs to that line (so only a line in the record
+        makes it ours), and any other row belongs to its PRD."""
+        if row.get("line_id"):
+            return row.get("line_id") in self.keys("line")
+        return bool(row.get("prd_id")) and row.get("prd_id") in self.keys("prd")
+
+    def split(self, rows: list[dict]) -> tuple[list[dict], list[dict]]:
+        """(this drain's review rows, everyone else's)."""
+        return ([r for r in rows if self.owns(r)], [r for r in rows if not self.owns(r)])
+
+    def widen(self, beyond: list[dict]) -> list[dict]:
+        """What `review.staff_every_row` adds (GRPH-1273): other PRDs' rows, as for a `--prd`
+        run. Never a row on a line, never a row with neither scope."""
+        if not self.keys("prd"):
+            return []
+        return [r for r in beyond if r.get("prd_id") and not r.get("line_id")]
+
+    def bind(self, row: dict) -> tuple[str | None, str | None]:
+        """`(prd, line)` a seat for this row is scoped to: its line when it has one, else its
+        PRD. One of the two is always None; both are None for a row the drain does not own."""
+        if not self.owns(row):
+            return None, None
+        if row.get("line_id"):
+            return None, str(row["line_id"])
+        return str(row["prd_id"]), None
+
+
+# ---- GRPH-2399: a scope's completion and notices (PRD GRPH-P122 "Completion and notices") ----
+#
+# A single-PRD drain ends when its PRD has nothing left: it posts `drained` and its service
+# unloads. A drain of many scopes must not end for one of them. So, while it runs, the drain
+# asks of each PRD scope the question `--prd` asks of its run: nothing ready, nothing unsigned
+# and no live lease. A scope whose build items are all done (or whose PRD is closed) leaves the
+# record (`remove_from_drain`) and a `drained` notice names the drain it left; the run goes on
+# for the others. A scope with open items nobody can move posts `stalled`, item by item, and
+# stays: it is not finished, and dropping it would lose it silently once it is unblocked.
+#
+# A line never leaves. A maintenance line is never "finished", and a `--line` run today posts
+# no notice and never unloads; a line in a drain behaves the same. The drain is never
+# unloaded either: a record with no scopes idles (`idle`, exit 0, restarted by its service)
+# until a planner adds one.
+
+#: How often a running drain re-asks each scope (seconds). A check reads the scope's items,
+#: so it is not done every poll; an exit always checks (`force`).
+SCOPE_CHECK_SECONDS = 60.0
+
+
+@dataclass
+class ScopeWatch:
+    """What one `--drain` run remembers of its scope checks (GRPH-2399).
+
+    `posted` is the last outcome posted per scope this run: `working` is posted only when the
+    state changed to it (it clears a stall alert), a stall every check (the server answers
+    `changed: false` for the same text). `left` names the scopes this run took out of the
+    record, in order. Nothing here outlives the run: the server holds the last notice.
+    """
+
+    every: float = SCOPE_CHECK_SECONDS
+    last_check: float | None = None
+    posted: dict[str, str] = field(default_factory=dict)
+    left: list[str] = field(default_factory=list)
+
+    def due(self, now: float) -> bool:
+        return self.last_check is None or now - self.last_check >= self.every
+
+
+def _scope_notice(planner: Graphban, drain: "DrainView", key: str,
+                  found: "outcome_mod.Outcome", *,
+                  on_notice: Callable[[dict], None] | None = None) -> dict | None:
+    """Post one scope's outcome, naming the drain. The notice when the server took it as new."""
+    open_items = [{"item": i, "reason": why} for i, why in sorted(found.reasons.items())]
+    name = drain.name or drain.ref
+    try:
+        got = planner.post_drain_notice(prd=key, outcome=found.state, open_items=open_items,
+                                        drain=name)
+    except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
+        observe.emit("drain_notice_failed", detail=f"{key}: {exc}")
+        return None
+    if not got.get("changed") or found.state == outcome_mod.WORKING:
+        return None
+    notice = {"prd": key, "drain": name, "outcome": found.state, "open": open_items,
+              "sent_at": datetime.now(timezone.utc).isoformat()}
+    if on_notice is not None:
+        try:
+            on_notice(notice)
+        except Exception as exc:  # noqa: BLE001 - a hook never stops the drain
+            observe.emit("drain_notice_hook_failed", detail=str(exc))
+    return notice
+
+
+def drain_scope_pass(planner: Graphban, drain: "DrainView", wave: Wave, watch: ScopeWatch, *,
+                     seated: set[str] | frozenset[str] = frozenset(),
+                     merging: set[str] | frozenset[str] = frozenset(),
+                     on_notice: Callable[[dict], None] | None = None,
+                     now: float | None = None, force: bool = False) -> list[str]:
+    """Ask each PRD scope of the record whether it is finished (GRPH-2399). Returns the scopes
+    that left the drain on this pass.
+
+    `seated`: scope keys a live seat of this run is on. `merging`: item ids this run's Merger
+    is still landing — a scope with one of them stays until it lands, or the Merger, which
+    merges only the record's scopes, would never land it. A scope that cannot be read this
+    pass is left as it is: unknown is not finished.
+    """
+    clock = time.monotonic() if now is None else now
+    if not force and not watch.due(clock):
+        return []
+    watch.last_check = clock
+    name = drain.name or drain.ref
+    left: list[str] = []
+    for scope in list(drain.scopes):
+        if scope.kind != "prd":
+            continue
+        key = scope.key
+        holds: list[dict] = []
+        try:
+            items = _prd_open_items(planner, key, holds)
+        except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
+            observe.emit("drain_scope_unread", detail=f"{key}: {exc}")
+            continue
+        if not items:
+            # A scope joins a drain only with tasks (`add_to_drain` refuses gaps), so a listing
+            # with no rows at all is a read that said nothing, not a PRD with everything done.
+            observe.emit("drain_scope_unread", detail=f"{key}: its item listing was empty")
+            continue
+        found = outcome_mod.scope_state(
+            items, seated=key in seated, closed=_prd_status(planner, key) == "closed",
+            dependency_holds=holds, review_waits=list(wave.review_waits),
+            delegate_refused=list(wave.delegate_refused))
+        if found.state == outcome_mod.DRAINED:
+            landing = sorted(merging & {i.id for i in items})
+            if landing:
+                observe.emit("drain_scope_merging",
+                             detail=f"{key}: finished, stays until {', '.join(landing)} merge")
+                continue
+            try:
+                planner.call("remove_from_drain", drain=name, scope=key)
+            except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
+                # Not said as gone: the notice waits for the scope to actually leave.
+                observe.emit("drain_scope_leave_failed", detail=f"{key}: {exc}")
+                continue
+            drain.scopes = [s for s in drain.scopes if s.key != key]
+            watch.left.append(key)
+            left.append(key)
+            observe.emit("drain_scope_left",
+                         detail=f"{key} finished and left drain {name!r}; "
+                                f"{drain.sentence()}")
+            _scope_notice(planner, drain, key, found, on_notice=on_notice)
+            watch.posted[key] = found.state
+            continue
+        if found.state == outcome_mod.WORKING and watch.posted.get(key) == found.state:
+            continue
+        _scope_notice(planner, drain, key, found, on_notice=on_notice)
+        watch.posted[key] = found.state
+    return left
+
+
+def _drain_capacity(room: Headroom, running: int, wave: Wave, adapter: str,
+                    tiers: TierTable, matrix) -> "headroom_mod.Capacity":
+    """How many MORE seats this host offers a drain this cycle (GRPH-2396's `capacity`).
+
+    The memory gate's count, and adapter availability over every adapter this run could
+    launch: the `--adapter`, the `--tier` lanes and the matrix's harnesses. One that is
+    installed and not out of quota is enough; none is 0 seats, with the reason.
+
+    The run's own `--adapter` is not looked up on PATH: it was resolved before the loop
+    started (that is where its launch factory came from), possibly from `--binary`, which
+    PATH knows nothing about. Asking PATH again would call a working adapter "not installed"
+    and idle the drain. It still offers nothing once this run has called it dead or its
+    vendor out of quota.
+
+    A run whose `adapter` is not a registered one launches through a factory its caller
+    handed in, which this module cannot look up at all: only memory is counted there, and
+    the per-spawn checks (a dead adapter, a vendor limit) still stand.
+    """
+    import shutil
+
+    from .adapters import ADAPTERS
+
+    if adapter not in ADAPTERS:
+        seats = headroom_mod.room_for(room, running)
+        why = ("memory not measurable on this host; gate did not bind" if seats is None
+               else "" if seats else "no room for another child")
+        return headroom_mod.Capacity(seats, why)
+    own = ADAPTERS[adapter].binary
+    names = [adapter, *(lane.adapter for lane in tiers.lanes.values()),
+             *(row.harness for row in (matrix.rows if matrix is not None else ()))]
+    spent = set(wave.vendor_out) | set(wave.adapters.dead)
+    return headroom_mod.host_capacity(
+        room, running, names, out_of_quota=spent,
+        which=lambda binary: binary if binary == own else shutil.which(binary))
+
+
+def ensure_scope_record(planner: Graphban, *, prd: str | None = None, line: str | None = None,
+                        name: str = "") -> str:
+    """Create or reuse the one-scope drain record of a `--prd` / `--line` run (GRPH-2395).
+
+    The record is named `name` (the service name), else the scope's own key. Reuse when a
+    drain already holds the scope; otherwise `add_to_drain`. Best effort, ALWAYS: an existing
+    install keeps working unchanged, so a refusal (unapproved PRD, coverage gaps, an older
+    server, a key that may not plan) or any failure to ask is returned as a sentence for the
+    log, and the run goes on draining its one scope exactly as before. Returns that sentence.
+
+    A scope held by a drain that is NOT this run's own record is said as what it is: the
+    scope was moved into a shared drain and this unit is the old one. The server keeps a
+    scope in one drain only, so the move was `remove_from_drain` here and `add_to_drain`
+    there; what is left is to uninstall this unit, and the sentence says so. The run still
+    drains its scope — refusing would stop an install whose record merely has another name.
+    """
+    try:
+        key = resolve_prd(planner, prd) if prd else resolve_line(planner, line or "")
+        own = (name or key).strip()
+        try:
+            got = planner.call("fleet_status")
+        except Exception:  # noqa: BLE001 — reuse is an optimisation; add_to_drain still answers
+            got = None
+        if isinstance(got, dict) and "drains" not in got:
+            # A server from before GRPH-2394 (seen on a live deployment, 2026-12-11): it has
+            # no record to write to, so nothing is asked of it.
+            return ("no drain record for this run (this server keeps none yet); it drains "
+                    "its one scope as before")
+        for row in ((got or {}).get("drains") or []) if isinstance(got, dict) else []:
+            for scope in (row or {}).get("scopes") or []:
+                if not (isinstance(scope, dict) and scope.get("scope") == key):
+                    continue
+                held = str(row.get("name") or row.get("id") or "")
+                if held == own:
+                    return f"{key} is recorded as drain {held!r}"
+                return (f"{key} is in drain {held!r}, not this run's own record ({own!r}). "
+                        f"If `until --drain {held}` runs it, two supervisors now drain {key}: "
+                        "uninstall this unit. This run still drains it")
+        planner.call("add_to_drain", drain=own, scope=key)
+        return f"{key} recorded as drain {own!r}"
+    except Exception as exc:  # noqa: BLE001 — a record that cannot be written changes nothing
+        return f"no drain record for this run ({exc}); it drains its one scope as before"
+
+
+#: What removing a `--prd` / `--line` unit may call to release its one-scope record
+#: (GRPH-2395). A narrower client than `PLANNER_TOOLS`: an uninstall needs no minting. (The
+#: running `--drain` loop also removes a scope — a finished one, GRPH-2399.)
+RECORD_RELEASE_TOOLS: frozenset[str] = frozenset({
+    "fleet_status", "get_prd", "get_context", "remove_from_drain",
+})
+
+
+def release_scope_record(planner: Graphban, *, prd: str | None = None, line: str | None = None,
+                         name: str = "") -> str:
+    """Take a removed `--prd` / `--line` unit's scope out of ITS OWN one-scope record.
+
+    The other half of `ensure_scope_record` (GRPH-2395): the record a unit made for itself
+    would outlive the unit and keep `add_to_drain` on any other drain refused, since a scope
+    is in one drain only. So removing the unit releases it, and moving a single-PRD service
+    into a shared drain is "remove the old unit, then one `add_to_drain`".
+
+    Only the record named `name` (the service, else the scope's key), and only this unit's
+    scope: a scope a planner already moved into another drain is left there, and a shared
+    drain that happens to share a name with a `--drain` unit is never touched (its unit has
+    no `--prd` and no `--line`, so this is not called for it). Best effort: the sentence
+    returned says what happened, and when the release did not happen it names the call
+    that does it by hand.
+    """
+    own = name
+    try:
+        key = resolve_prd(planner, prd) if prd else resolve_line(planner, line or "")
+        own = (name or key).strip()
+        got = planner.call("fleet_status")
+        drains = (got or {}).get("drains") if isinstance(got, dict) else None
+        if drains is None:
+            return "this server keeps no drain records; nothing to release"
+        for row in drains:
+            for scope in (row or {}).get("scopes") or []:
+                if not (isinstance(scope, dict) and scope.get("scope") == key):
+                    continue
+                held = str(row.get("name") or row.get("id") or "")
+                if held != own:
+                    return f"{key} is in drain {held!r}, not this unit's record; left there"
+                planner.call("remove_from_drain", drain=own, scope=key)
+                return (f"{key} released from drain {own!r}; `add_to_drain` can now put it "
+                        "in another drain")
+        return f"{key} is in no drain; nothing to release"
+    except Exception as exc:  # noqa: BLE001 — an uninstall is never stopped by its record
+        scope = prd or line or "the scope"
+        return (f"NOT released ({exc}). Before `add_to_drain` on another drain, call "
+                f"remove_from_drain({own or '<this unit>'!r}, {scope!r})")
+
+
+#: Set by the service unit (`service.SERVICE_NAME_ENV` / `SERVICE_EVERY_ENV`); named here
+#: rather than imported so `until` does not pull the service module in on every run.
+_SERVICE_NAME_ENV = "GBFLEET_SERVICE_NAME"
+_SERVICE_EVERY_ENV = "GBFLEET_SERVICE_EVERY"
+
+
+def service_drain(prd: str | None = None, environ=None) -> dict | None:
+    """The record this process declares when it runs as an installed service (GRPH-1649).
+
+    `{"service": name, "every": seconds, "prd": key or None}` when the unit set both variables
+    and the interval is a positive integer; None otherwise. A one-off `until` declares
+    nothing, because nothing restarts it: the server must not tell a person that drain will
+    pick their ticket up.
+    """
+    env = os.environ if environ is None else environ
+    name = (env.get(_SERVICE_NAME_ENV) or "").strip()
+    raw = (env.get(_SERVICE_EVERY_ENV) or "").strip()
+    if not name or not raw.isdigit() or int(raw) <= 0:
+        return None
+    return {"service": name, "every": int(raw), "prd": prd or None}
+
+
+def _merge_pending(merger, wave: Wave) -> list[str]:
+    """Signed-off items this drain is still trying to merge (GRPH-1577).
+
+    A refusal that can clear — CI not yet attested, a cooldown, auto-merge armed —
+    stays in `watching`. A skip and a bounce have already left it. One line per item,
+    so a stop can name them. Empty means nothing is waiting on a merge.
+    """
+    if not getattr(merger, "enabled", False):
+        return []
+    lines: list[str] = []
+    for item_id in list(getattr(merger, "watching", {}) or {}):
+        got = wave.merged.get(item_id)
+        reason = (got.reason if got is not None else "") or "merge not finished"
+        lines.append(f"{item_id}: {reason}")
+    return lines
+
+
+def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None,
+                    ) -> list[outcome_mod.OpenItem]:
+    got = planner.call("search_items", prd_id=prd, fields="full", limit=10_000)
+    rows = got.get("results") if isinstance(got, dict) else None
+    if not isinstance(rows, list):
+        raise ToolFailed("search_items", "error", "PRD listing carried no results list")
+    items = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        status = str(row.get("status") or "")
+        tags = set(row.get("tags") or [])
+        item_id = str(row.get("id") or "")
+        ready = status == "next" and not row.get("blocker")
+        if ready and item_id:
+            # GRPH-1942. `blocker` is free text; a dependency link never sets it. An item
+            # whose dependency is not done is held, as the server's clusters hold it.
+            waiting = _dependencies_not_done(planner, item_id)
+            if waiting:
+                ready = False
+                if holds is not None:
+                    holds.append({"item": item_id, "waiting_on": ", ".join(
+                        f"{w['id']} ({w['status']})" for w in waiting)})
+        holder = str(row.get("claimed_by") or row.get("review_claimed_by") or "")
+        items.append(outcome_mod.OpenItem(
+            id=item_id, status=status,
+            walk=bool(tags & {"walk", "planner-only"}),
+            ready=ready,
+            live=bool(holder),
+            blocker=str(row.get("blocker") or ""),
+            parked=bool(tags & PERSON_WAIT_TAGS),
+            missing=_missing_for_build(row) if status != "done" else (),
+            held_by=holder,
+            ci_red=outcome_mod.ci_red_on_head(row) if status == "review" else ""))
+    return items
+
+
+#: Typed waits on a person (GRPH-1962). An item carrying one is deliberately parked, so
+#: it does not keep a `--prd` drain from exiting `idle`. `wait:merge` waits on a merge,
+#: not a person, and is not here.
+PERSON_WAIT_TAGS = frozenset(
+    f"wait:{kind}" for kind in wait_mod.WAIT_KINDS if kind != "merge")
+
+
+def _missing_for_build(row: dict) -> tuple[str, ...]:
+    """What the server row says a build lacks. A field the row does not carry is not
+    missing: absence is unreported, not empty."""
+    missing: list[str] = []
+    if "description" in row and "## Acceptance" not in str(row.get("description") or ""):
+        missing.append("acceptance")
+    if "touchpoints" in row and not row.get("touchpoints"):
+        missing.append("touchpoints")
+    return tuple(missing)
+
+
+class _Repeats:
+    """Says whether a recurring line is worth printing again (GRPH-817).
+
+    NEW, or OLD ENOUGH. A holder set that has not changed says nothing new; the same holder an
+    hour later says the wave is still waiting, which is different information from silence.
+    `_HEARTBEAT` is the floor, so a long wait is visible without being a transcript.
+
+    Cleared when the condition lifts, so the next occurrence reports immediately rather than
+    inheriting the last one's timer.
+    """
+
+    def __init__(self) -> None:
+        self.last: str = ""
+        self.at: float = 0.0
+        #: How many times this same condition has been reported. Lets the caller say "still",
+        #: which is the difference between a heartbeat and a line that looks like a hang.
+        self.repeats: int = 0
+
+    def changed(self, key: str, *, now: Callable[[], float] = time.monotonic) -> bool:
+        stamp = now()
+        if key != self.last:
+            self.last, self.at, self.repeats = key, stamp, 0
+            return True
+        if (stamp - self.at) >= _HEARTBEAT:
+            self.at, self.repeats = stamp, self.repeats + 1
+            return True
+        return False
+
+    def clear(self) -> None:
+        self.last, self.at, self.repeats = "", 0.0, 0
+
+
+#: How long the same contention line waits before repeating. Long enough that a wave which
+#: waits ten minutes prints twice rather than six hundred times.
+_HEARTBEAT = 300.0
+
+
+def _prd_arg_refused(exc: BaseException) -> bool:
+    text = f"{exc} {getattr(exc, 'hint', '')}".lower()
+    return "prd_id" in text or "does not take" in text
+
+
+def _held_on_server(planner: Graphban, *, prd: str | None = None) -> list[tuple[str, str]]:
+    """Every GRPH-950 hold the server carries, as (item, blocker). Empty when unreadable.
+
+    The search matches on blocker text, but a row that does not carry `blocker` says nothing
+    about it (GRPH-1182): `search_items` full rows omitted the field, so every hit read as
+    unheld and no later run ever adopted, re-checked or lifted a hold. Such a row is confirmed
+    against `get_item_details`, the read that does carry it, never dropped as clean.
+
+    When the wave names a PRD the search is scoped to it (GRPH-1645). An old server
+    that refuses `prd_id` is retried without it and the rows are filtered here.
+    """
+    args: dict = {"query": deps.HOLD_MARK, "limit": 200, "fields": "full"}
+    if prd:
+        args["prd_id"] = prd
+    try:
+        got = planner.call("search_items", **args) or {}
+    except ToolFailed as exc:
+        if not (prd and _prd_arg_refused(exc)):
+            return []
+        try:
+            got = planner.call(
+                "search_items", query=deps.HOLD_MARK, limit=200, fields="full") or {}
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            return []
+    except (NotPermitted, ServerUnreachable):
+        return []
+    out: list[tuple[str, str]] = []
+    for row in (got.get("results") if isinstance(got, dict) else None) or []:
+        item_id = str(row.get("id") or "") if isinstance(row, dict) else ""
+        if not item_id:
+            continue
+        named = row.get("prd_id") if isinstance(row, dict) else None
+        if prd and named is not None and str(named) != prd:
+            continue
+        if "blocker" in row:
+            blocker = str(row["blocker"] or "")
+        else:
+            try:
+                details = planner.call("get_item_details", id=item_id) or {}
+            except (ToolFailed, NotPermitted, ServerUnreachable):
+                continue
+            blocker = str(details.get("blocker") or "") if isinstance(details, dict) else ""
+        if deps.is_hold(blocker):
+            out.append((item_id, blocker))
+    return out
+
+
+def _prd_status(planner: Graphban, prd: str) -> str | None:
+    """The PRD's status, or None when this read did not say. Missing is not closed."""
+    try:
+        got = planner.call("get_prd", prd_id=prd) or {}
+    except (ToolFailed, NotPermitted, ServerUnreachable):
+        return None
+    if not isinstance(got, dict):
+        return None
+    status = got.get("status")
+    return status if isinstance(status, str) and status else None
+
+
+def _open_in_prd(planner: Graphban, prd: str) -> int | None:
+    """How many items in `prd` are still open, or None when the server did not say.
+
+    Trusts `total` only. A page without an int total, a row that names another
+    PRD, or a server that refuses `prd_id` is unknown — the caller keeps the
+    ordinary loop. Unknown is not zero: zero is what stops a service.
+    """
+    total = 0
+    for status in _OPEN_STATUSES:
+        try:
+            got = planner.call(
+                "search_items", status=status, prd_id=prd, fields="full", limit=1,
+            ) or {}
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            return None
+        if not isinstance(got, dict) or not isinstance(got.get("total"), int):
+            return None
+        for row in got.get("results") or []:
+            if not isinstance(row, dict):
+                continue
+            named = row.get("prd_id")
+            if named is not None and str(named) != prd:
+                return None
+        total += got["total"]
+    return total
+
+
+def _quiet_prd(planner: Graphban, prd: str | None, merger, wave: Wave,
+               leave: Callable[..., Report]) -> Report | None:
+    """A PRD with nothing open exits without the history scan (GRPH-1645).
+
+    None means the ordinary loop still has to run: the server did not say, the
+    PRD still has an open item, or a merge is still in flight. A closed PRD
+    stops on this cycle. An empty one stops only after `QUIET_CYCLES` service
+    restarts. A one-off `until` reports idle and unloads nothing. A blocked-only
+    PRD has an open count above zero and is not this path.
+    """
+    if not prd:
+        return None
+    status = _prd_status(planner, prd)
+    opened = _open_in_prd(planner, prd)
+    if opened is None:
+        return None
+    from . import service as service_mod
+
+    drain = service_drain(prd)
+    if opened > 0:
+        if drain is not None:
+            service_mod.reset_quiet_cycle(drain["service"])
+        return None
+    if merger.enabled:
+        merger.tick(wave)
+        if _merge_pending(merger, wave):
+            return None
+    if status == "closed":
+        if drain is not None:
+            service_mod.stop_restarting(drain["service"])
+        return leave(service_mod.REASON_PRD_CLOSED, 0, review=[], waits=[])
+    if drain is None:
+        return leave("idle", 0, review=[], waits=[])
+    cycles = service_mod.note_quiet_cycle(drain["service"], prd)
+    if cycles >= service_mod.QUIET_CYCLES:
+        service_mod.stop_restarting(drain["service"])
+        return leave(service_mod.REASON_NO_OPEN, 0, review=[], waits=[])
+    return leave("idle", 0, review=[], waits=[])
+
+
+def _dependencies_not_done(planner: Graphban, item_id: str) -> list[dict]:
+    """Dependency rows whose status is not `done`.
+
+    `deps.check` only sees done rows: a done-but-unmerged dependency is the gap
+    `blocked_by` cannot see. When `merge.reopen_on_red` moves that row back to next,
+    in_progress or review, it drops out of `deps.check`, and an empty absent list is
+    not "in base" (GRPH-1605). A failed read is empty — not evidence the work is
+    unfinished. A row that does not say its status is not counted: absence is not
+    "not done".
+    """
+    try:
+        got = planner.call("get_item_details", id=item_id) or {}
+    except (ToolFailed, NotPermitted, ServerUnreachable):
+        return []
+    # A dependency link reads `a` depends on `b`. `related_work` returns both
+    # directions with no direction field, so it would count an item's dependents as
+    # its dependencies (GRPH-1866): only links where this item is `a` count.
+    out: list[dict] = []
+    seen: set[str] = set()
+    for link in (got.get("links") if isinstance(got, dict) else None) or []:
+        if not isinstance(link, dict) or link.get("type") != "dependency":
+            continue
+        if str(link.get("a") or "") != item_id:
+            continue
+        dep_id = str(link.get("b") or "")
+        if not dep_id or dep_id in seen:
+            continue
+        seen.add(dep_id)
+        try:
+            row = planner.call("get_item_details", id=dep_id) or {}
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            continue
+        status = row.get("status") if isinstance(row, dict) else None
+        if not isinstance(status, str) or not status or status == "done":
+            continue
+        out.append({"id": dep_id, "status": status})
+    return out
+
+
+def resolve_prd(planner: Graphban, prd: str) -> str:
+    """The canonical key of the PRD `--prd` names (GRPH-1190).
+
+    `get_prd` resolves any spelling the server accepts and answers with the current key as
+    `id`. A refusal, or a server that cannot be reached, ends the run with the server's
+    reason: comparing against the raw string instead is how the PRD's own review rows came
+    to be listed outside it while the run exited idle.
+    """
+    try:
+        got = planner.call("get_prd", prd_id=prd)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        raise ConfigError(f"--prd {prd} could not be resolved: {exc}") from exc
+    key = str(got.get("id") or "")
+    if not key:
+        raise ConfigError(f"--prd {prd} could not be resolved: get_prd answered with no id")
+    return key
+
+
+def _split_by_prd(rows: list[dict], prd: str | None,
+                  line: str | None = None) -> tuple[list[dict], list[dict]]:
+    """(this run's review rows, everyone else's) — GRPH-1188, GRPH-1697. Without `--prd` or
+    `--line` every row is this run's, as before. With `--prd`, a row with another `prd_id`, a
+    `line_id`, or neither is outside. With `--line`, only the line's own rows are inside."""
+    if line:
+        return ([r for r in rows if r.get("line_id") == line],
+                [r for r in rows if r.get("line_id") != line])
+    if not prd:
+        return rows, []
+    return ([r for r in rows if r.get("prd_id") == prd and not r.get("line_id")],
+            [r for r in rows if r.get("prd_id") != prd or r.get("line_id")])
+
+
+def _widen(beyond: list[dict], prd: str | None, line: str | None) -> list[dict]:
+    """What `review.staff_every_row` adds to a run (GRPH-1273, GRPH-1697): other PRDs' rows,
+    for a `--prd` run only. Never a row with `line_id`, never a row with neither scope, and
+    never anything for a `--line` run."""
+    if line or not prd:
+        return []
+    return [r for r in beyond if r.get("prd_id") and not r.get("line_id")]
+
+
+def resolve_line(planner: Graphban, line: str) -> str:
+    """The key of the project's maintenance line, from `get_context` (GRPH-1697).
+
+    `line` is "" for bare `--line`, or a line id. A PRD id is refused with "use --prd", and a
+    project with no line is refused naming `create_line`. Never `get_prd`.
+    """
+    try:
+        got = planner.call("get_context")
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        raise ConfigError(f"--line could not be resolved: {exc}") from exc
+    ml = (got or {}).get("maintenance_line")
+    if not isinstance(ml, dict) or not (ml.get("id") or ml.get("key")):
+        raise ConfigError("--line: this project has no maintenance line; create it with "
+                          "`create_line` first")
+    names = {str(ml.get(k)) for k in ("id", "key", "line_id") if ml.get(k)}
+    key = str(ml.get("key") or ml.get("id"))
+    if line and line not in names:
+        if "-P" in line or line.upper().startswith("PRD"):
+            raise ConfigError(f"--line {line} names a PRD: use --prd")
+        raise ConfigError(f"--line {line} is not this project's line ({key})")
+    return key

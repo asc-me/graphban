@@ -9,6 +9,8 @@ import httpx
 import pytest
 
 from gbfleet import until
+from gbfleet import until_delegate
+from gbfleet import until_merge
 from gbfleet.cli import make_launch_factory
 from gbfleet.client import ALLOWED_TOOLS, Graphban
 from gbfleet.seat import Seat
@@ -3632,9 +3634,9 @@ def _empty_child_run(
         for pid in _running_pids(git_repo, state):
             _end_pid(pid)
 
-    saved = until_mod.CLAIM_WINDOW
+    saved = until_delegate.CLAIM_WINDOW
     if claim_window is not None:
-        until_mod.CLAIM_WINDOW = claim_window
+        until_delegate.CLAIM_WINDOW = claim_window
     try:
         result = run(
             git_repo, _factory(scripts, "sleeper"),
@@ -3643,7 +3645,7 @@ def _empty_child_run(
             limits=Limits(max_workers=1, child_wall_clock=3600),
         )
     finally:
-        until_mod.CLAIM_WINDOW = saved
+        until_delegate.CLAIM_WINDOW = saved
     return result, seen
 
 
@@ -3886,7 +3888,7 @@ def test_leave_keeps_a_child_inside_its_claim_window(
     # The memory gate reads this host; it is not what this test is about.
     monkeypatch.setattr(until_mod, "_room_refusal", lambda *_a, **_k: None)
     if window is not None:
-        monkeypatch.setattr(until_mod, "CLAIM_WINDOW", window)
+        monkeypatch.setattr(until_delegate, "CLAIM_WINDOW", window)
     workspace = tmp_path / "ws"
     planner, supervisor = _clients(
         workspace, clusters=1, workers=0,
@@ -4005,7 +4007,7 @@ def test_a_row_whose_ci_run_is_in_progress_gets_no_reviewer_and_waits(
     gets no reviewer; until waits (the one CI wait, GRPH-1392's) and does not exit
     `review-unsigned` because of it."""
     from gbfleet import until
-    monkeypatch.setattr(until, "ci_verdict", lambda *a: ("pending", "89a0225d2552", ""))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("pending", "89a0225d2552", ""))
     workspace = tmp_path / "ws"
     roles: list[str] = []
     planner, supervisor = _clients(
@@ -4099,7 +4101,7 @@ def test_a_green_pr_head_that_descends_from_a_red_item_branch_is_reviewable(
     events: list[tuple] = []
     monkeypatch.setattr(propose_mod, "view", lambda *_a, **_k: (
         {"headRefName": "gb/line-12", "headRefOid": green}, ""))
-    monkeypatch.setattr(until, "ci_verdict", verdict)
+    monkeypatch.setattr(until_merge, "ci_verdict", verdict)
     monkeypatch.setattr(until.observe, "emit", lambda ev, **kw: events.append((ev, kw)))
     row = _pr_row("gb/line-17")
     ready, waiting, blocked = _ci_attested(
@@ -4135,9 +4137,9 @@ def test_a_pr_head_that_does_not_descend_is_named_not_skipped(tmp_path, monkeypa
     events: list[tuple] = []
     monkeypatch.setattr(propose_mod, "view", lambda *_a, **_k: (
         {"headRefName": "gb/line-12", "headRefOid": other}, ""))
-    monkeypatch.setattr(until, "ci_verdict", verdict)
-    monkeypatch.setattr(until, "failed_test_summary", lambda *_a: "")
-    monkeypatch.setattr(until, "transport_flake_jobs", lambda *_a: [])
+    monkeypatch.setattr(until_merge, "ci_verdict", verdict)
+    monkeypatch.setattr(until_merge, "failed_test_summary", lambda *_a: "")
+    monkeypatch.setattr(until_merge, "transport_flake_jobs", lambda *_a: [])
     monkeypatch.setattr(until.observe, "emit", lambda ev, **kw: events.append((ev, kw)))
     row = _pr_row("gb/line-17")
     ready, _waiting, blocked = _ci_attested(
@@ -4926,7 +4928,7 @@ def test_an_exited_childs_green_in_progress_item_is_moved_to_review(
                      {"kind": "attestation", "commit": head,
                       "predicates": [{"name": "suite_green", "passed": True}]}]}}
     server = _ExitServer(rows)
-    monkeypatch.setattr(until_mod, "ci_verdict",
+    monkeypatch.setattr(until_merge, "ci_verdict",
                         lambda *_a: (_ for _ in ()).throw(AssertionError("gh asked")))
     exited: dict = {}
     until_mod._track_exits(exited, [_Exited("GRPH-1905", "gb/line-407")])
@@ -4953,7 +4955,7 @@ def test_an_exited_childs_item_waits_on_ci_and_holds_the_cycle_while_it_runs(
         "id": "GRPH-1901", "status": "in_progress", "branch": "gb/line-407",
         "evidence": [{"kind": "url", "url": "https://github.com/o/r/pull/2244"}]}}
     server = _ExitServer(rows)
-    monkeypatch.setattr(until_mod, "ci_verdict", lambda *_a: ("pending", head, ""))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *_a: ("pending", head, ""))
     exited: dict = {}
     until_mod._track_exits(exited, [_Exited("GRPH-1901", "gb/line-407")])
     lines, pending = until_mod._settle_exited(server, exited, _Wave(), repo, "GRPH-A1")
@@ -4979,7 +4981,7 @@ def test_an_exited_childs_gated_branch_is_named_under_the_gate(monkeypatch, tmp_
     server = _ExitServer(rows)
     wave = _Wave()
     wave.unproposed["gb/line-407"] = "changes files outside every declared touchpoint: a.py"
-    monkeypatch.setattr(until_mod, "ci_verdict",
+    monkeypatch.setattr(until_merge, "ci_verdict",
                         lambda *_a: (_ for _ in ()).throw(AssertionError("gh asked")))
     exited: dict = {}
     until_mod._track_exits(exited, [_Exited("GRPH-1910", "gb/line-407")])

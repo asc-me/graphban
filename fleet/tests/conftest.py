@@ -149,12 +149,12 @@ def no_asking_the_real_forge_about_ci(monkeypatch):
     poll: on a developer box a shim refuses it at once, on the Windows runner it is a real
     `gh.exe` that takes its time to fail, and the timing-sensitive wave tests then read the
     runner rather than the code. `unknown` is what a repo with no CI answers, so it holds
-    nothing. A test that wants a verdict patches `until.ci_verdict` itself; the rollup
+    nothing. A test that wants a verdict patches `until_merge.ci_verdict` itself; the rollup
     parser is tested through `propose.ci_rollup`, which this does not touch.
     """
-    from gbfleet import until
+    from gbfleet import until_merge
 
-    monkeypatch.setattr(until, "ci_verdict", lambda *a: ("unknown", "", ""))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("unknown", "", ""))
 
 
 @pytest.fixture(autouse=True)

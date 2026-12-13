@@ -20,6 +20,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import gbfleet.until as until_mod
+from gbfleet import until_merge
 from gbfleet.until import run
 
 from tests.test_merge_after_sign_off import _server
@@ -60,7 +61,7 @@ def test_a_gated_exited_childs_item_makes_the_drain_idle_with_waits_and_is_named
     touchpoint gate, and the drain said `idle`. It must say `idle-with-waits` and name it."""
     items = {"GRPH-1910": {"id": "GRPH-1910", "status": "in_progress",
                            "branch": "gb/line-407", "evidence": []}}
-    monkeypatch.setattr(until_mod, "ci_verdict",
+    monkeypatch.setattr(until_merge, "ci_verdict",
                         lambda *_a: (_ for _ in ()).throw(AssertionError("gh asked")))
     seen = _seed(monkeypatch, "GRPH-1910", "gb/line-407", gate=GATE)
     workspace = tmp_path / "ws"
@@ -91,7 +92,7 @@ def test_an_exited_childs_pr_with_ci_running_keeps_the_drain_polling(
         verdicts["n"] += 1
         return ("pending", "", "") if verdicts["n"] <= 3 else ("none", "", "")
 
-    monkeypatch.setattr(until_mod, "ci_verdict", ci_verdict)
+    monkeypatch.setattr(until_merge, "ci_verdict", ci_verdict)
     seen = _seed(monkeypatch, "GRPH-1901", "gb/line-407")
     slept = {"n": 0, "pending_then": []}
 
