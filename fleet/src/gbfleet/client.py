@@ -805,17 +805,25 @@ def _wait_bounded(done: threading.Event, deadline: float) -> bool:
     sat in that acquire for 50 minutes while its worker stayed in `poll` (GRPH-1786).
     `is_set` reads the flag without that lock, and `time.sleep` returns whether or
     not the condition does, so this wait ends when the clock says it ends.
+
+    The pause between looks starts at 1ms and doubles to 50ms (GRPH-2462). At a flat
+    50ms, every reply that was not already there on the first look cost the caller a
+    whole 50ms, however soon after it landed: a drain makes hundreds of calls a pass,
+    and against the test suite's in-process server that sleep was half the run time of
+    every test that drives the loop. A reply that takes seconds is still polled at 50ms.
     """
     if deadline < 0:
         deadline = 0.0
     end = time.monotonic() + deadline
+    pause = 0.001
     while True:
         if done.is_set():
             return True
         remaining = end - time.monotonic()
         if remaining <= 0:
             return False
-        time.sleep(min(0.05, remaining))
+        time.sleep(min(pause, remaining))
+        pause = min(pause * 2, 0.05)
 
 
 def _shutdown_pooled_sockets(client: httpx.Client) -> None:

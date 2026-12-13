@@ -105,6 +105,13 @@ class VendorBinaryRefused(AssertionError):
 _PROBE_FREE_MODULES = {"test_doctor", "test_matrix", "test_surface"}
 
 
+#: Directories a test has declared to stand for THIS MACHINE's install of the vendor CLIs
+#: (`installed_vendor_clis`). They sit under the temp directory, because that is the only
+#: place a test may write, and are treated as host anyway: without them the sentinel below
+#: can only trip on a machine that happens to have a vendor CLI, which CI's runners do not.
+_PRETEND_HOST_DIRS: list[Path] = []
+
+
 def _vendor_binary_names() -> set[str]:
     from gbfleet import adapters
 
@@ -136,6 +143,8 @@ def _host_vendor_binary(cmd, names: set[str], roots: list[Path]) -> bool:
         resolved = path.resolve()
     except OSError:
         resolved = path
+    if any(resolved.is_relative_to(d) for d in _PRETEND_HOST_DIRS):
+        return True
     return not any(resolved.is_relative_to(r) for r in roots)
 
 
@@ -214,6 +223,27 @@ def stub_vendor_probe(monkeypatch, tmp_path_factory):
     from gbfleet import surface
 
     monkeypatch.setattr(surface, "grok_inspect", lambda _repo: {})
+
+
+@pytest.fixture
+def installed_vendor_clis(tmp_path, monkeypatch):
+    """Every vendor CLI is installed on this machine, wherever the suite runs (GRPH-2462).
+
+    One stand-in per adapter, first on PATH, in a directory `vendor_binary_sentinel` and
+    `stub_vendor_probe` treat as the host's. A test that reaches the installed-model probe
+    then finds something to probe on a CI runner with no vendor CLI at all, and a probe that
+    is not stubbed fails there the way it fails on a developer's machine.
+    """
+    from gbfleet import adapters
+
+    host = (tmp_path / "host-bin").resolve()
+    host.mkdir()
+    for adapter in adapters.ADAPTERS.values():
+        make_stub_binary(host / adapter.binary, prints="this stand-in must never run")
+    monkeypatch.setenv("PATH", str(host) + os.pathsep + os.environ.get("PATH", ""))
+    _PRETEND_HOST_DIRS.append(host)
+    yield host
+    _PRETEND_HOST_DIRS.remove(host)
 
 
 @pytest.fixture(autouse=True)
