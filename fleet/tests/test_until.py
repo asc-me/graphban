@@ -4505,12 +4505,15 @@ def test_a_server_that_accepts_and_never_replies_does_not_stall_the_loop(tmp_pat
     # and the client's own per-read timeout is 300 s, so only a read nothing bounds is
     # still alive here.
     th.join(30.0)
+    # Read BEFORE the sockets close. Closing them ends the read, so a loop that nothing
+    # bounded comes back a moment later and would look returned. `elapsed` used to catch that.
+    alive = th.is_alive()
     stop.set()
     listener.close()
     for conn in held:
         conn.close()
     supervisor.close()
-    assert not th.is_alive(), "timed out: until loop still blocked on a server that never replies"
+    assert not alive, "timed out: until loop still blocked on a server that never replies"
     names = [
         json.loads(line)["event"]
         for line in buf.getvalue().splitlines() if line.startswith("{")
