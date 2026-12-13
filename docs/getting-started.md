@@ -6,6 +6,7 @@ Two tools, then one command, at a terminal, inside the repo:
 
 ```bash
 uv tool install graphban-cli && uv tool install graphban-fleet
+# no `gban server install` needed first: with no server, the adopt offers it
 cd ~/code/your-repo
 gban adopt                   # guided: offers a server, signs you in, plans, asks before it applies
 ```
