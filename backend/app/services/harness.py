@@ -1374,16 +1374,29 @@ def savings(db: Session, project_id: str, *, window_days: int | None = None) -> 
     heads = sorted({r.tier_head or "" for r in firsts})
     scorers = [_savings_scorer(h, [r for r in firsts if (r.tier_head or "") == h], by_item)
                for h in heads]
+    from app.providers import llm_meter
     from app.services import work_summary as work_summary_svc
 
+    rows = work_summary_svc.attempt_rows(db, project_id, since=since)
+    routing = routing_saving([_routing_row(r) for r in rows])
+    this_week = week_of(_now())
     return {
         "project_id": project_id,
         "window_days": window,
         "floor": SAVINGS_FLOOR,
         # The console's routing saving (GBC-449), computed here from the very rows the work
         # summary pushes for this window, so box and console state the same number.
-        "routing_saving": routing_saving(
-            [_routing_row(r) for r in work_summary_svc.attempt_rows(db, project_id, since=since)]),
+        "routing_saving": routing,
+        # The savings report (GRPH-2467). Money is priced on read from the box's one price
+        # table and every money figure carries its version; nothing priced is stored.
+        "prices": {"table": "llm_meter.PRICES", "version": llm_meter.PRICES_VERSION,
+                   "basis": "list_price"},
+        "tokens_saved": _headline(routing, "tokens"),
+        "cost_saved": _headline(routing, "usd"),
+        "weekly_tokens_saved": _weekly_saving(rows, since, this_week),
+        "tokens_by_model_and_tier": _tokens_by_model_and_tier(rows),
+        "created_to_done_by_week": _created_to_done_by_week(
+            work_summary_svc.item_rows(db, project_id, since=since), this_week),
         # One row per scorer head; a refit is a new head, so a window spanning one shows two
         # rows. There is no pooled total: figures from different scorers are not summed.
         "per_scorer": True,
@@ -1402,8 +1415,10 @@ def savings(db: Session, project_id: str, *, window_days: int | None = None) -> 
 #
 # A cell is a `tier_requested`. Its holdout group is the rows whose `tier_source` is
 # `holdout`; its routed group is every other row. saving = (holdout per sign-off - routed per
-# sign-off) x routed sign-offs, for tokens (in + out) and wall seconds. Money is not computed
-# here: the box keeps no list-price table (PRD-41 D19), so prices are the console's alone.
+# sign-off) x routed sign-offs, for tokens (in + out) and wall seconds. Money (`usd`) is the
+# same saving priced at list prices from the box's one price table, `llm_meter.PRICES`
+# (GRPH-P126), over exactly the token rows the token saving counts. The console prices with
+# its own table, so the amounts may differ; whether money is available, and why not, agree.
 
 #: Sign-offs each group needs before a cell has a saving (the console's HOLDOUT_FLOOR).
 ROUTING_SAVING_FLOOR = 20
@@ -1423,6 +1438,7 @@ def _routing_row(row: dict) -> dict:
     return {
         "tier_requested": row.get("tier_requested") or "",
         "tier_source": row.get("tier_source") or "",
+        "vendor": row.get("vendor") or "",
         "model": row.get("model") or "",
         "signed_off": row.get("signed_off"),
         "attempts_finished": row.get("attempts_finished"),
@@ -1474,6 +1490,52 @@ def _group_measure(rows: list[dict], measure: str) -> dict:
             "any": any_value, "all_covered": all_covered}
 
 
+def _row_usd(r: dict) -> float | None:
+    """The row's tokens at list price from `llm_meter.PRICES`. None when unpriced."""
+    from app.providers import llm_meter
+
+    return llm_meter.estimate_cost(r.get("vendor") or "", r.get("model") or "",
+                                   r.get("tokens_in"), r.get("tokens_out"))
+
+
+def _group_usd(rows: list[dict]) -> tuple[float, set[str]]:
+    """List-price cost of the rows the token measure counts (fully reported ones only), and
+    the models among them the price table cannot price."""
+    total = 0.0
+    unpriced: set[str] = set()
+    for r in rows:
+        tokens = _row_tokens(r)
+        if not _fully_reported(tokens, r.get("tokens_attempts"), r.get("attempts_finished")):
+            continue
+        usd = _row_usd(r)
+        if usd is None:
+            unpriced.add(r.get("model") or "")
+        else:
+            total += usd
+    return total, unpriced
+
+
+def _cell_usd(cell: dict, routed: list[dict], holdout: list[dict], rs: int, hs: int) -> None:
+    """Price the cell's token saving. A token saving that is not there is not priced, and a
+    model with no list price makes the money unavailable (`no_list_price`), never $0."""
+    from app.providers import llm_meter
+
+    cell["price_version"] = llm_meter.PRICES_VERSION
+    if cell["saving_tokens"] is None:
+        cell["saving_usd"] = None
+        cell["usd_reason"] = f"tokens_{cell.get('tokens_reason') or 'not_reported'}"
+        return
+    r_usd, r_unpriced = _group_usd(routed)
+    h_usd, h_unpriced = _group_usd(holdout)
+    unpriced = r_unpriced | h_unpriced
+    if unpriced:
+        cell["saving_usd"] = None
+        cell["usd_reason"] = "no_list_price"
+        cell["unpriced_models"] = sorted(unpriced)
+        return
+    cell["saving_usd"] = (h_usd / hs - r_usd / rs) * rs
+
+
 def _cell_saving(routed: list[dict], holdout: list[dict], rs: int, hs: int,
                  measure: str) -> tuple[float | None, str | None, dict]:
     r = _group_measure(routed, measure)
@@ -1520,6 +1582,7 @@ def routing_saving(rows: list[dict], *, floor: int = ROUTING_SAVING_FLOOR) -> di
             cell[f"{measure}_reporting"] = reporting
             if reason:
                 cell[f"{measure}_reason"] = reason
+        _cell_usd(cell, g["routed"], g["holdout"], rs, hs)
         cells.append(cell)
 
     if not cells:
@@ -1540,6 +1603,8 @@ def routing_saving(rows: list[dict], *, floor: int = ROUTING_SAVING_FLOOR) -> di
         "status": "available",
         "tokens": _total("saving_tokens"),
         "seconds": _total("saving_seconds"),
+        "usd": _total("saving_usd"),
+        "price_version": cells[0]["price_version"],
         "cells": cells,
         "partial": bool(left_out),
         "cells_left_out": {
@@ -1550,8 +1615,113 @@ def routing_saving(rows: list[dict], *, floor: int = ROUTING_SAVING_FLOOR) -> di
         },
         "tokens_partial": any(c["saving_tokens"] is None for c in cells),
         "seconds_partial": any(c["saving_seconds"] is None for c in cells),
+        "usd_partial": any(c["saving_usd"] is None for c in cells),
         "floor": floor,
     }
+
+
+# ---- the savings report (GRPH-2467, GRPH-P126 "Savings report read") ---------------------------
+
+def _headline(routing: dict, measure: str) -> dict:
+    """Tokens or cost saved over the qualifying cells, or why there is no figure. A figure
+    that sums only some cells says so (`partial`), and money carries its price version."""
+    from app.providers import llm_meter
+
+    key = "usd" if measure == "usd" else "tokens"
+    out: dict = {key: None}
+    if measure == "usd":
+        out["price_version"] = llm_meter.PRICES_VERSION
+        out["basis"] = "list_price"
+    if routing["status"] != "available":
+        out["reason"] = routing["reason"]
+        return out
+    out[key] = routing[measure]
+    out["partial"] = bool(routing[f"{measure}_partial"] or routing["partial"])
+    if out[key] is None:
+        reasons = sorted({c.get(f"{measure}_reason") for c in routing["cells"]} - {None})
+        out["reason"] = reasons[0] if len(reasons) == 1 else "mixed"
+    return out
+
+
+def _weeks(since: datetime, now: datetime) -> list[str]:
+    weeks: list[str] = []
+    day = since
+    while day <= now:
+        w = week_of(day)
+        if not weeks or weeks[-1] != w:
+            weeks.append(w)
+        day += timedelta(days=1)
+    if week_of(now) not in weeks:
+        weeks.append(week_of(now))
+    return weeks
+
+
+def _weekly_saving(rows: list[dict], since: datetime, this_week: str) -> list[dict]:
+    """The routing saving's tokens week by week, every week of the window. A week with no
+    figure carries `tokens: None` and its reason, never 0. The current week is marked
+    `this_week_so_far` and is not a whole week to compare against another."""
+    by_week: dict[str, list[dict]] = {}
+    for r in rows:
+        by_week.setdefault(r["week"], []).append(_routing_row(r))
+    out: list[dict] = []
+    for week in _weeks(since, _now()):
+        rs = routing_saving(by_week.get(week, []))
+        out.append({"week": week, "this_week_so_far": week == this_week,
+                    **_headline(rs, "tokens")})
+    return out
+
+
+def _tokens_by_model_and_tier(rows: list[dict]) -> dict:
+    """Tokens per (tier_requested, vendor, model) over the window, routed and holdout
+    together, each priced at list price. Unreported tokens are None, never 0; an unpriced
+    model's cost is None with `no_list_price`."""
+    from app.providers import llm_meter
+
+    groups: dict[tuple, dict] = {}
+    for r in rows:
+        g = groups.setdefault((r["tier_requested"], r["vendor"], r["model"]), {
+            "attempts_finished": 0, "tokens_in": 0, "tokens_out": 0, "tokens_attempts": 0})
+        g["attempts_finished"] += r.get("attempts_finished") or 0
+        if r.get("tokens_attempts"):
+            g["tokens_in"] += r.get("tokens_in") or 0
+            g["tokens_out"] += r.get("tokens_out") or 0
+            g["tokens_attempts"] += r["tokens_attempts"]
+    out: list[dict] = []
+    for (tier, vendor, model), g in sorted(groups.items()):
+        row = {"tier_requested": tier, "vendor": vendor, "model": model,
+               "attempts_finished": g["attempts_finished"],
+               "tokens_attempts": g["tokens_attempts"]}
+        if not g["tokens_attempts"]:
+            row.update(tokens_in=None, tokens_out=None, tokens=None, tokens_partial=True,
+                       tokens_reason="not_reported", usd=None,
+                       usd_reason="tokens_not_reported")
+        else:
+            row.update(tokens_in=g["tokens_in"], tokens_out=g["tokens_out"],
+                       tokens=g["tokens_in"] + g["tokens_out"],
+                       tokens_partial=g["tokens_attempts"] < g["attempts_finished"])
+            usd = llm_meter.estimate_cost(vendor, model, g["tokens_in"], g["tokens_out"])
+            row["usd"] = usd
+            if usd is None:
+                row["usd_reason"] = "no_list_price"
+        out.append(row)
+    return {"price_version": llm_meter.PRICES_VERSION, "basis": "list_price", "rows": out}
+
+
+def _created_to_done_by_week(rows: list[dict], this_week: str) -> list[dict]:
+    """Created to done per week (the week items were done), from the rows the work summary
+    pushes. A week with no measured duration has `mean_seconds: None` and its reason."""
+    out: list[dict] = []
+    for r in rows:
+        count = r.get("created_to_done_count") or 0
+        entry = {"week": r["week"], "this_week_so_far": r["week"] == this_week,
+                 "items_created": r["items_created"], "items_done": r["items_done"],
+                 "created_to_done_count": count,
+                 "created_to_done_seconds": r.get("created_to_done_seconds") if count else None,
+                 "mean_seconds": (r["created_to_done_seconds"] / count) if count else None}
+        if not count:
+            entry["reason"] = "none_done" if not r["items_done"] else "not_measured"
+        out.append(entry)
+    return out
 
 
 def _savings_scorer(head: str, firsts: list, by_item: dict[str, list]) -> dict:

@@ -172,10 +172,18 @@ def tag(obj: Any, *, feature: str = "", project_id: str = "") -> None:
 #: negotiation. The point is the shape of spend — which feature and which tenant moves
 #: the number — and that survives being roughly right. A model matching no prefix gets
 #: NULL, which is the honest "we cannot price this", not a guess.
+#:
+#: The bare family names (`opus`, `sonnet`, `haiku`) are what a harness CLI reports as its
+#: model and what attempt telemetry stores, so they price as their `claude-` family.
+#:
+#: This is the box's ONE price table: Usage and the Harness savings report both read it,
+#: and every money figure shown carries `PRICES_VERSION`. Change the version whenever a
+#: price or a prefix here changes.
+PRICES_VERSION = "2026-12-13"
 PRICES: list[tuple[tuple[str, ...], float, float]] = [
-    (("claude-opus",), 15.0, 75.0),
-    (("claude-sonnet",), 3.0, 15.0),
-    (("claude-haiku",), 1.0, 5.0),
+    (("claude-opus", "opus"), 15.0, 75.0),
+    (("claude-sonnet", "sonnet"), 3.0, 15.0),
+    (("claude-haiku", "haiku"), 1.0, 5.0),
     (("gpt-4.1", "gpt-4o"), 2.5, 10.0),
     (("gpt-5",), 1.25, 10.0),
     (("o1", "o3", "o4"), 15.0, 60.0),
