@@ -105,10 +105,14 @@ class Waker:
             observe.emit("wake_fallback", detail=note)
             self._fallback_said = note
 
-    def wait(self, interest: Interest, interval: float) -> Wake:
-        interval = max(0.0, float(interval))
+    def wait(self, interest: Interest, interval: float, *, at_least: float = 0.0) -> Wake:
+        """Wait up to `interval`, and never less than `at_least` (a backoff the caller owes:
+        an event that arrives inside it is kept and ends the wait when the backoff is up)."""
+        at_least = max(0.0, float(at_least))
+        interval = max(0.0, float(interval), at_least)
         start = self.clock()
         slept = 0.0
+        early: Event | None = None
 
         def waited() -> float:
             # The clock, but never less than what was slept: a caller whose `sleep` does not
@@ -138,13 +142,14 @@ class Waker:
                         observe.emit("wake_source_back", detail="event source answering again")
                         self._fallback_said = ""
                     note = ""
-                for event in events:
-                    if interest.matches(event):
-                        observe.emit("wake", detail=(
-                            f"woke on {event.kind} for {event.ref} after {waited():.0f}s"
-                            + (f": {event.detail}" if event.detail else "")))
-                        return Wake("event", waited(), event=event)
-            left = interval - waited()
+                if early is None:
+                    early = next((e for e in events if interest.matches(e)), None)
+            if early is not None and waited() >= at_least:
+                observe.emit("wake", detail=(
+                    f"woke on {early.kind} for {early.ref} after {waited():.0f}s"
+                    + (f": {early.detail}" if early.detail else "")))
+                return Wake("event", waited(), event=early)
+            left = (at_least if early is not None else interval) - waited()
             if left <= 0:
                 # `fallback`: the last read of this wait had no source to ask, so the wait
                 # was a plain sleep of the poll interval. `poll`: a source was listening and

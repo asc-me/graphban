@@ -212,11 +212,10 @@ def _report(reason="idle", waits=None, exit=0):
     return Report(ok=exit == 0, reason=reason, exit=exit, waits=list(waits or []))
 
 
-def _hold(cycle, *, children=(), progress=None, wave=None, source=None, clock=None,
-          on_hold=None):
+def _hold(cycle, *, children=(), progress=None, source=None, clock=None, on_hold=None):
     clock = clock or FakeClock()
     return until.hold_cycles(
-        cycle, children=list(children), wave=wave or SimpleNamespace(spawned=[]),
+        cycle, children=list(children),
         progress=progress if progress is not None else {}, interval=300.0,
         waker=ev.Waker(source, sleep=clock.sleep, clock=clock), on_hold=on_hold)
 
@@ -233,7 +232,7 @@ def test_a_live_child_holds_the_drain_across_cycles():
         return _report("review-unsigned", exit=1)
 
     result = until.hold_cycles(
-        cycle, children=[child], wave=SimpleNamespace(spawned=[]), progress={},
+        cycle, children=[child], progress={},
         interval=300.0, waker=ev.Waker(None, sleep=lambda s: None),
         on_hold=lambda r: held.append(r.reason))
     assert len(cycles) == 3
@@ -320,42 +319,73 @@ def test_an_exit_no_wait_can_change_is_not_held(reason, code):
     assert n == [1] and result.reason == reason
 
 
-def test_a_cycle_whose_children_claimed_nothing_is_not_held(caplog):
-    """GRPH-2426 / GRPH-2428 count a pass per process. A cycle that started children and saw
-    none of them claim is such a pass: the process exits so it is counted and the next one
-    waits its backoff, instead of starting children again here with nothing counted."""
+def test_a_held_cycle_owes_its_backoff_before_the_next_one(caplog):
+    """GRPH-2426 inside a hold. `on_hold` answers what the next cycle owes (the fruitless
+    backoff): the CI event at t=30 does not start a cycle before the 120s are up, and it is
+    not lost either — the cycle starts then, not at the 300s poll."""
     caplog.set_level(logging.INFO, logger="gbfleet")
-    wave = SimpleNamespace(spawned=[])
-    progress = {"ci_held": [{"item": "GRPH-7", "branch": "gb/w"}]}
-    n = []
+    clock = FakeClock()
+    progress = {"ci_held": [{"item": "GRPH-7", "branch": "gb/wave-7"}]}
+    started: list[float] = []
 
     def cycle():
-        n.append(1)
-        wave.spawned.append(object())  # a reviewer that exited holding nothing
-        return _report("idle-with-waits")
-
-    _hold(cycle, wave=wave, progress=progress)
-    assert n == [1]
-    assert "cycle_exit" in _events(caplog) and "cycle_hold" not in _events(caplog)
-
-
-def test_a_cycle_whose_child_claimed_is_held_and_the_claim_is_kept_for_the_process():
-    wave = SimpleNamespace(spawned=[])
-    progress = {"claimed": False, "ci_held": [{"item": "GRPH-7", "branch": "gb/w"}]}
-    seen: list[bool] = []
-
-    def cycle():
-        seen.append(progress["claimed"])  # cleared for each cycle
-        if len(seen) == 1:
-            wave.spawned.append(object())
-            progress["claimed"] = True    # the loop's latch: the child claimed
-        else:
+        started.append(clock())
+        if len(started) == 2:
             progress["ci_held"] = []
         return _report("idle-with-waits")
 
-    _hold(cycle, wave=wave, progress=progress)
-    assert seen == [False, False]
-    assert progress["claimed"] is True  # what `run` records: a claim in ANY cycle
+    source = ev.GitHubSource(None, read_branch=ScriptedCI(clock, "gb/wave-7", 30.0),
+                             available=lambda: True)
+    _hold(cycle, progress=progress, source=source, clock=clock, on_hold=lambda r: 120.0)
+    assert started == [0.0, pytest.approx(120.0)]
+    assert "fruitless_backoff" in _events(caplog) and "wake" in _events(caplog)
+
+
+def test_a_backoff_longer_than_the_poll_interval_is_waited_out():
+    clock = FakeClock()
+    wake = ev.Waker(None, sleep=clock.sleep, clock=clock).wait(
+        ev.Interest(branches={"b"}), 300.0, at_least=600.0)
+    assert wake.waited == pytest.approx(600.0)
+
+
+def _wave(**kw):
+    base = dict(spawned=[], touched={}, merged={}, spend={}, delegate_refused=[],
+                spawn_failed=[], review_waits=[])
+    return SimpleNamespace(**{**base, **kw})
+
+
+def test_a_pass_mark_counts_only_what_the_wave_gained_since():
+    """One cycle is one pass (GRPH-2426, GRPH-2428): the wave is cumulative over the
+    process, so a later cycle is counted from what the wave held when it began."""
+    ok, red = SimpleNamespace(ok=True), SimpleNamespace(ok=False)
+    wave = _wave(spawned=["a"], touched={"gb/1": ["x.py"], "gb/2": []},
+                 merged={"GRPH-1": ok, "GRPH-2": red}, spend={"a": {"tokens_in": 5}},
+                 delegate_refused=[{"item": "GRPH-1"}], spawn_failed=["old"],
+                 review_waits=["GRPH-9: waits"])
+    # An empty mark is the start of the process: the whole wave, as before the hold existed.
+    whole = until.PassMark().since(wave)
+    assert whole.spawned == ["a"] and whole.touched == {"gb/1": ["x.py"]}
+    assert set(whole.merged) == {"GRPH-1", "GRPH-2"} and whole.spawn_failed == ["old"]
+
+    mark = until.PassMark(wave)
+    quiet = mark.since(wave)
+    assert quiet.spawned == [] and quiet.touched == {} and quiet.spend == {}
+    assert not any(got.ok for got in quiet.merged.values())
+    assert quiet.delegate_refused == [] and quiet.spawn_failed == []
+    assert quiet.review_waits == ["GRPH-9: waits"]  # the waits in force, not a history
+
+    wave.spawned.append("b")
+    wave.touched["gb/1"] = ["x.py", "y.py"]   # a child that outlived its cycle committed
+    wave.touched["gb/3"] = ["z.py"]
+    wave.merged["GRPH-2"] = ok                # the red merge of the last pass landed
+    wave.spend["b"] = {"tokens_in": 7}
+    wave.delegate_refused.append({"item": "GRPH-3"})
+    wave.spawn_failed.append("new")
+    got = mark.since(wave)
+    assert got.spawned == ["b"]
+    assert got.touched == {"gb/1": ["x.py", "y.py"], "gb/3": ["z.py"]}
+    assert set(got.merged) == {"GRPH-2"} and set(got.spend) == {"b"}
+    assert got.delegate_refused == [{"item": "GRPH-3"}] and got.spawn_failed == ["new"]
 
 
 # --- through `until.run` and the real `_loop` --------------------------------------------
@@ -483,3 +513,96 @@ def test_run_does_not_hold_a_row_that_waits_on_a_person(
         sleep=clock.sleep, source=None, cycle_wait=300.0)
     assert len(started) == 1
     assert result.reason == "review-needs-person"
+
+
+def test_run_counts_each_held_cycle_as_a_pass(
+    monkeypatch, git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """The bounce's third point. GRPH-2426 and GRPH-2428 count passes, and a process that
+    holds runs more than one: the held cycle is counted when it is held, from what the wave
+    gained in it, and the cycle after it counts only its own child."""
+    clock = FakeClock()
+    rows = [_row(CI_WAIT, CI_WAIT)]
+    source = ev.GitHubSource(None, read_branch=ScriptedCI(clock, "gb/x", 40.0),
+                             available=lambda: True)
+    passes: list[tuple[float, int]] = []
+    counted: list[tuple[int, list[str]]] = []
+    real_count = until._count_pass
+
+    def record_pass(path, *, spawned, claimed):
+        passes.append((clock(), spawned))
+        return 0
+
+    def count_pass(planner, wave, path, record, progress, **kw):
+        counted.append((len(wave.spawned), sorted(progress.get("items") or {})))
+        return real_count(planner, wave, path, record, progress, **kw)
+
+    monkeypatch.setattr(until, "record_pass", record_pass)
+    monkeypatch.setattr(until, "_count_pass", count_pass)
+    result, _, started = _run(
+        monkeypatch, git_repo, tmp_path, scripts, state, rows, clock=clock,
+        sleep=_ci_finishes(clock, rows, 40.0), source=source, cycle_wait=300.0)
+    assert len(started) == 2
+    # The held cycle spawned nothing and is counted before the wait; the second cycle
+    # started the reviewers for the released row, and they are what it is counted with.
+    assert result.spawned >= 1
+    assert [n for _, n in passes] == [0, result.spawned]
+    assert passes[0][0] < started[1] <= passes[1][0]
+    assert [n for n, _ in counted] == [0, result.spawned]
+    assert counted[0][1] == [] and counted[1][1] == ["GRPH-2410"]
+
+
+def test_run_makes_the_next_cycle_wait_out_a_fruitless_backoff(
+    monkeypatch, git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """A held cycle that left a fruitless count (GRPH-2426) is not followed by another the
+    moment CI answers: the 120s backoff is waited out first, as a new process would."""
+    clock = FakeClock()
+    rows = [_row(CI_WAIT, CI_WAIT)]
+    source = ev.GitHubSource(None, read_branch=ScriptedCI(clock, "gb/x", 40.0),
+                             available=lambda: True)
+    asked: list[int] = []
+
+    def fruitless_passes(path):
+        asked.append(1)
+        return 0 if len(asked) == 1 else 2  # none at the start; two after the held cycle
+
+    monkeypatch.setattr(until, "fruitless_passes", fruitless_passes)
+    _, _, started = _run(
+        monkeypatch, git_repo, tmp_path, scripts, state, rows, clock=clock,
+        sleep=_ci_finishes(clock, rows, 40.0), source=source, cycle_wait=300.0)
+    assert started == [0.0, pytest.approx(until.fruitless_backoff(2))]
+    assert until.fruitless_backoff(2) == 120.0
+
+
+def test_run_does_not_exit_while_a_child_it_started_is_still_running(
+    monkeypatch, git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """Acceptance 3, the live child, on the call: `run` hands the hold the same children
+    the loop fills, so a cycle that leaves one running is followed by another in this
+    process, and the first cycle that finds it finished ends the run."""
+    clock = FakeClock()
+    child = FakeChild("gb/live", held=["GRPH-1"])
+    cycles: list[float] = []
+
+    def loop(wave, children, *a, **k):
+        cycles.append(clock())
+        if len(cycles) == 1:
+            children.append(child)
+        elif len(cycles) == 3:
+            child.running = False
+        return Report(ok=False, reason="review-unsigned", exit=1)
+
+    monkeypatch.setattr(until, "_loop", loop)
+    monkeypatch.setattr(until.adopt_mod, "persist", lambda path, children: None)
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(workspace, review=[])
+    result = until.run(
+        git_repo, _factory(scripts, "works_then_exits"), planner, supervisor,
+        api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
+        workspace=workspace, poll=0, sleep=clock.sleep, clock=clock,
+        limits=Limits(max_workers=1), cycle_wait=300.0,
+        events=ev.LedgerSource(lambda item: "in_progress"))
+    # Nothing changes on the item the child holds: each wait is the 300s poll.
+    assert cycles == [0.0, pytest.approx(300.0), pytest.approx(600.0)]
+    assert result.reason == "review-unsigned"

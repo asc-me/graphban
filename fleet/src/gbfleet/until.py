@@ -29,6 +29,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable
 from . import adopt as adopt_mod
 from . import deps
@@ -282,8 +283,10 @@ def run(
     still in flight: a child still running, or a review row held only until CI answers on
     its head. Instead of exiting for the service to restart it, the run waits on `events` —
     CI finished, a PR changed, an item's status changed — for at most that long and runs
-    another cycle in this process (`hold_cycles`). An installed service takes its `--every`;
-    a one-off `until` takes None and exits as before.
+    another cycle in this process (`hold_cycles`). Each cycle is counted as the pass it is,
+    so the fruitless backoff and the no-progress stop work inside a hold as they do between
+    processes. An installed service takes its `--every`; a one-off `until` takes None and
+    exits as before.
     """
     if planner.allowed & {"mint_enrolment"} and "mint_enrolment" in ALLOWED_TOOLS:
         raise ConfigError("ALLOWED_TOOLS must not include mint_enrolment")
@@ -479,14 +482,37 @@ def run(
             stages_path = stage_timings_path(repo, state, scope=drain or line or prd or "")
             #: Stage timings of the cycles a hold ran before the last one (GRPH-2457).
             held_stages: dict = {"items": {}, "completed": []}
+            #: One cycle is one pass. The wave's facts are cumulative over the process, so
+            #: each pass is counted from what the wave held when it began; the first begins
+            #: with the process and counts the adopted children too, as it always did.
+            mark = PassMark()
+            cycles = 0
 
             def _stages() -> dict:
                 watched = progress.get("merging")
                 return time_stages(planner, wave, stages_path, progress,
                                    merging=watched() if callable(watched) else None)
 
+            def _count() -> None:
+                # GRPH-2426, GRPH-2428: the pass that just ended, into both records.
+                nonlocal stall
+                seen = mark.since(wave)
+                record_pass(passes_path, spawned=len(seen.spawned),
+                            claimed=bool(progress.get("claimed")))
+                stall = _count_pass(planner, seen, stall_path, stall, progress,
+                                    prd=None if line else prd, on_notice=on_notice)
+
             def _cycle() -> Report:
-              nonlocal loop_minted
+              nonlocal loop_minted, stall, mark, cycles
+              if cycles:
+                # A later pass of this process starts as a new process would: a stop a
+                # person lifted during the wait is read, and nothing is carried over from
+                # the pass before it.
+                stall = _recheck_no_progress_stop(planner, stall, stall_path)
+                progress.update(claimed=False, items={},
+                                stopped=outcome_mod.stopped_items(stall))
+                mark = PassMark(wave)
+              cycles += 1
               got = _loop(
                 wave, children, occupied, persist,
                 repo, workspace, wave_name, api_key, server,
@@ -516,12 +542,15 @@ def run(
               loop_minted = got.minted
               return got
 
-            def _held(_: Report) -> None:
-                # A held cycle is measured and recorded as an exit would have been: the
-                # stage it leaves each item in is read now, not charged whole to the stage
-                # the item was in when the process started.
+            def _held(_: Report) -> float:
+                # A held cycle is counted, measured and recorded as an exit would have
+                # been. Returns the backoff the next cycle owes (GRPH-2426): a cycle whose
+                # children claimed nothing is not followed by another the moment an event
+                # arrives.
+                _count()
                 _add_stages(held_stages, _stages())
                 persist()
+                return fruitless_backoff(fruitless_passes(passes_path))
 
             try:
               if hold_for is None:
@@ -532,7 +561,7 @@ def run(
                       events_mod.GitHubSource(repo),
                       events_mod.LedgerSource.for_client(planner)])
                 result = hold_cycles(
-                    _cycle, children=children, wave=wave, progress=progress,
+                    _cycle, children=children, progress=progress,
                     interval=hold_for,
                     waker=events_mod.Waker(events, sleep=sleep, clock=clock),
                     on_hold=_held)
@@ -555,7 +584,7 @@ def run(
                                      limits, poll, sleep, debug, chosen_base.ref)
                 if exc.reason == "cap":
                     # GRPH-2428. A pass that spent every child slot is a pass like any other.
-                    _count_pass(planner, wave, stall_path, stall, progress,
+                    _count_pass(planner, mark.since(wave), stall_path, stall, progress,
                                 prd=None if line else prd, on_notice=on_notice)
                 if waited:
                     raise CapError(exc.reason,
@@ -563,14 +592,9 @@ def run(
                                    "and be reaped before exiting]") from exc
                 raise
             result.wave = wave
-            # GRPH-2444. Counted once, over every cycle this process ran: the wave is one,
-            # and its facts (what was spawned, claimed, committed, merged) are cumulative.
-            # A held cycle is not a pass of its own — one whose children claimed nothing is
-            # never held (`hold_cycles`), so the backoff and the stop below still see it.
-            record_pass(passes_path, spawned=len(wave.spawned),
-                        claimed=bool(progress.get("claimed")))
-            stall = _count_pass(planner, wave, stall_path, stall, progress,
-                                prd=None if line else prd, on_notice=on_notice)
+            # The last cycle. Every cycle a hold ran before it was counted when it was held
+            # (`_held`), so the backoff and the no-progress stop see each one (GRPH-2444).
+            _count()
             result.no_progress = {
                 "count": int(stall.get("count") or 0), "stalled": bool(stall.get("stall")),
                 "reason": str((stall.get("stall") or {}).get("reason") or ""),
@@ -688,36 +712,23 @@ NO_HOLD = frozenset({"config", "handoff-failed", outcome_mod.ADAPTER_DEAD})
 
 
 def hold_cycles(
-    cycle: Callable[[], Report], *, children: list[Child], wave: Wave, progress: dict,
+    cycle: Callable[[], Report], *, children: list[Child], progress: dict,
     interval: float, waker: "events_mod.Waker",
-    on_hold: Callable[[Report], None] | None = None,
+    on_hold: Callable[[Report], float | None] | None = None,
 ) -> Report:
     """Run cycles until one ends with nothing in flight (GRPH-2444).
 
     The service restarting between cycles is not the wait: while a cycle leaves work in
     flight (`in_flight`), this waits on events for at most `interval` — the service's
     `--every`, now the fallback poll — and runs the next cycle in the same process, without
-    a new registration. `on_hold(result)` is called for each cycle that is held.
+    a new registration. A cycle that ended on a `NO_HOLD` reason exits as before.
 
-    Not held, so the process exits exactly as before: a cycle that ended on a `NO_HOLD`
-    reason, and a cycle whose own children never claimed anything. The second is the
-    fruitless pass (GRPH-2426) and the no-progress pass (GRPH-2428): both are counted per
-    process, so holding it would start children again with no backoff and nothing counted.
+    `on_hold(result)` is called for each cycle that is held, before the wait: `run` counts
+    the cycle as the pass it is (GRPH-2426, GRPH-2428) there. What it returns is the least
+    the wait may last (the fruitless backoff), whatever arrives sooner.
     """
-    # `progress["claimed"]` is the loop's own latch: set once any child holds or held
-    # anything (a reviewer's claim is current, not remembered, so it cannot be read back
-    # from the children afterwards). Cleared per cycle here and restored to "ever", which
-    # is what `run` records for the process.
-    ever = bool(progress.get("claimed"))
     while True:
-        before = len(wave.spawned)
-        progress["claimed"] = False
-        try:
-            result = cycle()
-        finally:
-            claimed = bool(progress.get("claimed"))
-            ever = ever or claimed
-            progress["claimed"] = ever
+        result = cycle()
         why = in_flight(children, progress)
         if not why:
             return result
@@ -726,20 +737,54 @@ def hold_cycles(
                 f"exiting on {result.reason} with work in flight ({', '.join(why)}): "
                 "waiting here cannot change it"))
             return result
-        started = len(wave.spawned) - before
-        if False:
-            observe.emit("cycle_exit", detail=(
-                f"exiting on {result.reason} with work in flight ({', '.join(why)}): the "
-                f"{started} child(ren) this cycle started claimed nothing, so the pass is "
-                "counted and the next one waits its backoff"))
-            return result
         observe.emit("cycle_hold", detail=(
             f"not exiting on {result.reason}: {', '.join(why)}; waiting on events "
             f"(poll interval {interval:.0f}s)"))
-        if on_hold is not None:
-            on_hold(result)
-        wake = waker.wait(cycle_interest(children, progress), interval)
+        owed = float((on_hold(result) if on_hold is not None else 0) or 0)
+        if owed:
+            observe.emit("fruitless_backoff", detail=(
+                f"the cycle's children claimed nothing; the next one starts no sooner "
+                f"than {owed:.0f}s from now"))
+        wake = waker.wait(cycle_interest(children, progress), interval, at_least=owed)
         watchdog_mod.current.progress(f"wake:{wake.by}")
+
+
+class PassMark:
+    """What a wave held when a pass began (GRPH-2444).
+
+    A wave's facts are cumulative over the process, and a process that holds between cycles
+    runs more than one pass. `since(wave)` is the wave as the pass counters read it
+    (`record_pass`, `_count_pass`), holding only what was added after the mark: the children
+    spawned, the branches whose changed files moved, the merges that completed, the spend
+    reported and the refusals recorded. An empty mark is the start of the process: `since`
+    is then the whole wave.
+    """
+
+    def __init__(self, wave: Wave | None = None) -> None:
+        self.spawned = 0
+        self.touched: dict[str, list[str]] = {}
+        self.merged: set = set()
+        self.spend: set = set()
+        self.refused = self.failed = 0
+        if wave is None:
+            return
+        self.spawned = len(wave.spawned)
+        self.touched = {k: list(v or []) for k, v in wave.touched.items()}
+        self.merged = {k for k, got in wave.merged.items() if getattr(got, "ok", False)}
+        self.spend = set(wave.spend)
+        self.refused = len(wave.delegate_refused)
+        self.failed = len(wave.spawn_failed)
+
+    def since(self, wave: Wave) -> SimpleNamespace:
+        return SimpleNamespace(
+            spawned=list(wave.spawned[self.spawned:]),
+            touched={k: v for k, v in wave.touched.items()
+                     if v and list(v) != self.touched.get(k)},
+            merged={k: got for k, got in wave.merged.items() if k not in self.merged},
+            spend={k: row for k, row in wave.spend.items() if k not in self.spend},
+            delegate_refused=list(wave.delegate_refused[self.refused:]),
+            spawn_failed=list(wave.spawn_failed[self.failed:]),
+            review_waits=list(wave.review_waits))
 
 
 def _add_stages(total: dict, got: dict) -> dict:
