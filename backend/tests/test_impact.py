@@ -574,3 +574,61 @@ def test_the_route_refuses_a_caller_without_read_access(client, auth, project):
     assert client.get(f"/api/harness/impact?project_id={project}").status_code == 401
     assert client.get(f"/api/harness/impact?project_id={project}&from=2026-12-09&to=2026-12-01",
                       headers=auth).status_code == 422
+
+
+# ---- one gate read per page load (GRPH-2490) ------------------------------------------------
+
+def _two_read_reference(start: date, end: date) -> dict:
+    """What `impact()` answered when it read the gate rows twice: once over the range and once
+    over the rule-effect window. Every other row function is fed nothing here."""
+    window = imp.rule_effect_window(end)
+    gates = imp._rows(ws.gate_rows, None, "p", start, end)
+    win = imp._rows(ws.gate_rows, None, "p", date.fromisoformat(window["from"]), end)
+    return imp.build_impact(
+        gates=imp._gate_aggs(gates), gates_coverage=imp._coverage(gates) if gates else None,
+        rule_window=imp._rule_window_aggs(win), window=window, line=imp.line_agg([]),
+        attention=imp.attention_agg([]), delivery=imp.delivery_agg([]),
+        v1_items=imp.v1_items_agg([]),
+        deployments=[{"deployment_id": "this_box", "label": "this box", "v1": False,
+                      "v2": True}],
+        person_time=None, has_v2=True)
+
+
+@pytest.mark.parametrize("days", [7, 90, 365])
+def test_one_read_reads_the_gate_rows_once_and_answers_as_two_reads_did(monkeypatch, days):
+    """The range and the 26-week rule-effect window share their last day, so one gate read over
+    both spans serves both. It is one call however long the range, and the caught-before-merge
+    and rule-effect figures are the ones the two separate reads gave."""
+    gate_rows = []
+    day = date(2025, 11, 5)
+    n = 0
+    while day <= date(2026, 12, 13):
+        level = "observe" if n % 3 else "enforce"
+        counts = ({"would_refuse": n % 5} if level == "observe" else
+                  {"refusals": 3, "refusals_then_changed": 2, "refusals_then_unchanged": 1})
+        gate_rows.append(_rule(day.isoformat(), f"r.{n % 4}", level,
+                               "high" if n % 2 else "standard", signed_off_items=10 + n % 7,
+                               fixes_after_signoff=n % 3, **counts))
+        gate_rows.append({"at": day.isoformat(), "source": "review", "rule_id": "",
+                          "level": "enforce", "risk_class": "standard", "refusals": 2,
+                          "refusals_then_changed": 1, "refusals_then_unchanged": 1})
+        day += timedelta(days=5)
+        n += 1
+    _feed(monkeypatch, gate_rows=gate_rows)
+    end = date(2026, 12, 9)
+    start = end - timedelta(days=days - 1)
+    expected = _two_read_reference(start, end)
+
+    real, calls = ws.gate_rows, []
+
+    def spy(db, project_id, *, since=None, until=None):
+        calls.append((since, until))
+        return real(db, project_id, since=since, until=until)
+
+    monkeypatch.setattr(ws, "gate_rows", spy)
+    out = imp.impact(None, "p", start=start, end=end)
+    assert len(calls) == 1, calls
+    assert out["caught_before_merge"]["status"] == "available"
+    assert out["rule_effect"]["status"] == "available"
+    assert out["caught_before_merge"] == expected["caught_before_merge"]
+    assert out["rule_effect"] == expected["rule_effect"]
