@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -337,6 +338,21 @@ def _probe(
     Trust is pre-seeded into the isolated store rather than granted with `--trust`,
     because `--trust` only records during a real session and a real session is a model
     call. The adapter's use of `--trust` is asserted separately, in argv.
+
+    The doctor is asked about `subject` by name, and the probe fails if grok started
+    anything else (GRPH-2474). A bare `grok mcp doctor` starts every server in the merged
+    config, the operator's included, and that is what hung this probe until its timeout:
+    2 of 96 bare runs, eight loops at once. Both were sampled, on grok 1.0.106, darwin.
+    The main thread sat in `read()` on a pipe, beside a child that had exited and not
+    been reaped, and `lsof` showed the write end of that pipe open in a sibling stdio
+    server grok had just spawned (the operator's `npx @playwright/mcp`). grok spawns its
+    stdio servers together and each spawn waits on a pipe for its own child's `exec`.
+    The sibling holding that pipe after its own `exec` is what a fork landing between
+    the pipe's creation and its close-on-exec flag leaves behind. That is inferred from
+    the descriptors, since the binary is stripped. The sibling then lives until grok
+    closes its stdin, which grok was no longer going to do. It takes two stdio servers
+    to happen, and every probe here names an HTTP one, so a named doctor spawns no
+    process at all.
     """
     # `GROK_HOME` IS the `.grok` directory, so its contents sit directly inside it.
     home = tmp_path / "grok-home"
@@ -374,15 +390,9 @@ def _probe(
         )
 
     doctor = subprocess.run(
-        # Only `subject` is started (GRPH-2474). A bare `grok mcp doctor` also starts
-        # every server the operator has configured — `npx -y ...@latest` and `uvx
-        # ...@latest` stdio servers, OAuth-gated remotes, gbfleet's own PATH shims —
-        # because GROK_HOME does not bound them (see the docstring). Each of those is a
-        # stranger's process and a stranger's network round trip inside a contract test
-        # about one server, and the probe's intermittent 180s hang (cause not yet caught
-        # in a sample) is most plausibly among them. Naming the server changes none of what is asserted: the
-        # *Config sources* block is still printed in full, the merge and the trust gate
-        # still decide which `subject` wins, and the stanza is the same stanza.
+        # `subject`, never a bare doctor: see the docstring. Naming the server changes
+        # none of what is asserted. The *Config sources* block is still printed in
+        # full, and the merge and the trust gate still decide which `subject` wins.
         ["grok", "mcp", "doctor", subject],
         cwd=project,
         capture_output=True,
@@ -396,7 +406,39 @@ def _probe(
         # Verified: with GROK_HOME set, doctor reports `~/.grok/config.toml not found`.
         env={**os.environ, "GROK_HOME": str(home)},
     )
-    return doctor.stdout + doctor.stderr
+    out = doctor.stdout + doctor.stderr
+    reported = _stanza_names(out)
+    # Said here, with the exit code and everything grok printed. A caller that finds no
+    # stanza can only report an empty string, which is how this failure was first seen
+    # (`assert 'seat.invalid' in ''`) and why nobody could say what grok had done.
+    assert subject in reported, (
+        f"grok's doctor exited {doctor.returncode} without reporting on `{subject}` at "
+        f"all. Everything it printed:\n{out}"
+    )
+    strangers = [name for name in reported if name != subject]
+    assert not strangers, (
+        f"the probe asked grok about `{subject}` and grok also started {strangers}. Every "
+        "extra server is somebody else's process inside this test, and two stdio ones "
+        f"started together are how this probe came to hang (GRPH-2474).\n{out}"
+    )
+    return out
+
+
+def _stanza_names(out: str) -> list[str]:
+    """The name of every server grok's doctor reported on, in order.
+
+    A stanza header is `<name> (<transport>: <target>)` at the outer indent. The lines
+    under *Config sources* and under each stanza are indented further, and grok's log
+    lines on stderr begin with a timestamp, so neither is counted.
+    """
+    names = []
+    for line in out.splitlines():
+        if line.startswith((" " * 4, "\t")):
+            continue
+        header = re.match(r"\s*(\S+) \(\w+: ", line)
+        if header:
+            names.append(header.group(1))
+    return names
 
 
 def _graphban_block(out: str, name: str = "graphban") -> str:
