@@ -1906,6 +1906,8 @@ def _service_status(state) -> None:
     print(state.line())
     for text in service_mod.notice_lines(state.notice):
         print(text)
+    for text in service_mod.stage_lines(getattr(state, "stage_totals", None)):
+        print(text)
     if state.kind == "systemd":
         # Printed whatever the answer, because "no" here is the difference between a service
         # that survives your logout and one that does not, and it is invisible from every

@@ -18,6 +18,7 @@ from . import worktree as wt_mod
 from . import observe
 from . import waits as wait_mod
 from . import watchdog as watchdog_mod
+from . import watcher as watcher_mod
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
 from .state import repo_key, repo_root, state_root
 from .supervisor import Wave
@@ -1120,6 +1121,40 @@ def review_ci_branch(repo: Path, row: dict, logged: set | None = None) -> tuple[
     return item_branch, ""
 
 
+_LEDGER_JOBS = re.compile(r"failing jobs: ([^;]+)")
+
+
+def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
+                 logged: set) -> tuple[str, str, str]:
+    """Narrow a `green` / `unknown` rollup by the ledger's `suite_green` (GRPH-2486).
+
+    Returns the `(state, head, job)` `_ci_attested` acts on:
+    - a passing `suite_green` on the head, or a row with no CI attestation at all: as given;
+    - a failing one and no passing one: `red`, naming the jobs it names, so the item goes
+      back to its builder and no reviewer starts;
+    - nothing yet on the head: `pending`, so the row waits on CI, logged once per head as
+      `review_waits_on_ci` naming what GitHub read.
+
+    The wait has no release. `sign_off` is refused without `suite_green` on the head, so a
+    reviewer started on a count of reads or a timer can only say NOT YET and exit, and it
+    would be started while the run is still going. The row is reviewable when CI answers.
+    """
+    ledger, detail = ledger_ci(row, head)
+    head = head or watcher_mod.current_head(row)
+    if ledger == "red":
+        m = _LEDGER_JOBS.search(detail)
+        return "red", head, (m.group(1).strip() if m else "") or job or "suite_green"
+    if ledger != "waiting":
+        return state, head, job
+    key = ("review_waits_on_ci", item, head)
+    if key not in logged:
+        logged.add(key)
+        observe.emit("review_waits_on_ci", item=item, commit=head, detail=(
+            f"{item}: no suite_green recorded at {head[:12] or 'its head'} yet "
+            f"(GitHub rollup: {state}); no reviewer until CI attests it"))
+    return "pending", head, job
+
+
 def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                  planner: Graphban | None = None,
                  agent_id: str = "") -> tuple[list[dict], list[dict], list[dict]]:
@@ -1128,6 +1163,10 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
     A reviewer cannot `sign_off` until CI has attested the head, so a spawn against pending
     CI is wasted: those rows are held back, logged once per head as `review_waits_on_ci`, and
     returned second so the loop keeps polling for them instead of reading them as unsigned.
+
+    A `green` or `unknown` rollup is narrowed by the ledger (GRPH-2486, `_ledger_gate`): a
+    row CI attests is spawnable only with a passing `suite_green` on its head, waits as CI
+    while none has landed, and goes back to its builder on a failing one.
 
     An `external` row — every Actions job passed, and only a third-party or non-required
     check is red — is not bounced (GRPH-1757). It stays reviewable and logs
@@ -1152,6 +1191,11 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
         # is named; it is not skipped in silence.
         branch, _pr_head = review_ci_branch(repo, row, logged)
         state, head, job = ci_verdict(repo, branch)
+        if state in ("green", "unknown"):
+            # GRPH-2486. GitHub's rollup is not the gate a reviewer meets: `sign_off`
+            # needs a passing `suite_green` in the ledger on the head. Spawning before
+            # it lands is a reviewer that says NOT YET and exits.
+            state, head, job = _ledger_gate(row, item, state, head, job, logged)
         if state == "pending":
             key = ("review_waits_on_ci", item, head)
             if key not in logged:
@@ -1709,3 +1753,4 @@ def _apply_builder_ci_blockers(
 # above is bound before a sibling that is still loading asks for it (GRPH-2455).
 from .until_notices import Report
 from .until_review import _hand_exited_to_review, _release_empty_review, review_held
+from .until_review import ledger_ci

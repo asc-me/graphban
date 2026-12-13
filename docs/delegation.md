@@ -20,6 +20,15 @@ return: `spawn` gives you an agent id at registration and nothing after it.
 
 ## The short version
 
+**A repo moved on with `gban adopt --apply` already has this done.** The adopt runs `gban
+setup` inside its manifest, so `gban adopt --undo` reverses it; do not run `gban setup` again
+there (its changes would land outside that manifest). Restart the harness and go to
+[§2](#2-the-delegating-process-registers-as-an-agent) and [§5](#5-the-two-calls):
+`register_agent`, then `delegate(seat=true)` and `spawn`. To try Graphban on a repo, that is the path:
+`gban server install`, then `gban adopt` ([getting started](getting-started.md#try-it-on-a-repo-one-command)).
+
+For a repo that is **not** adopted, `gban setup` is the step:
+
 ```bash
 gban login          # you, at a terminal, once. It refuses without a tty, on purpose.
 gban setup          # from inside the repo: resolves the project from the directory,
@@ -72,8 +81,9 @@ properly first.
 
 ## 1. The credential — planner or all-in-one
 
-> `gban setup` does this section, and mints the right kind. Read on if you are doing it by
-> hand, or if setup refused.
+> `gban setup` does this section, and mints the right kind — and on a repo adopted with
+> `gban adopt --apply`, the adopt already ran it. Read on if you are doing it by hand, or if
+> setup refused.
 
 
 Two different mechanisms sit in front of the two halves of this, and confusing them wastes

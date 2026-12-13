@@ -83,7 +83,8 @@ from .until_notices import (
     fruitless_path, fruitless_passes, fruitless_backoff, record_pass, no_progress_path,
     no_progress_record, _save_no_progress, _details, _write_no_progress_blocker,
     _stop_no_progress_items, _recheck_no_progress_stop, _pass_refusals, _count_pass,
-    notify_no_progress, _ACCEPT_RE, _held_by_review, _unready, _server_line_unready,
+    notify_no_progress, stage_timings_path, time_stages,
+    _ACCEPT_RE, _held_by_review, _unready, _server_line_unready,
     _unready_description, _wait_ids,
 )
 from .until_review import (
@@ -521,6 +522,11 @@ def run(
                 "count": int(stall.get("count") or 0), "stalled": bool(stall.get("stall")),
                 "reason": str((stall.get("stall") or {}).get("reason") or ""),
                 "stopped": sorted(stall.get("stopped") or {})}
+            # GRPH-2457. Where each touched item's time went since the last pass.
+            watched = progress.get("merging")
+            result.stages = time_stages(
+                planner, wave, stage_timings_path(repo, state, scope=drain or line or prd or ""),
+                progress, merging=watched() if callable(watched) else None)
             if wave.observations_refused:
                 result.ok = False
             minted = result.minted
@@ -940,6 +946,11 @@ def _loop(
                     prd_id=prd or "", line_id=line or "", agent_id=agent_id,
                     verified_path=verified_merges,
                     drain=drain.ref if drain is not None else "")
+    # GRPH-2457. What this merger still watches when the pass ends, for the stage timings:
+    # a `done` item waits to merge only while a merger here can end the wait. None when the
+    # drain does not merge or its merger disabled itself.
+    progress["merging"] = lambda: (
+        set(merger.watching) if merger.enabled and not merger.disabled_because else None)
     # GRPH-2395. A `--drain` run has no `prd` and no `line`: which rows are this run's is the
     # record's answer, re-read every cycle. A one-scope run asks exactly what it asked before.
     #: item -> the scope key its seat was minted under, for the per-scope ceilings.

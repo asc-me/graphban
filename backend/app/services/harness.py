@@ -865,6 +865,32 @@ def record_exit(db: Session, *, target: Target, values: dict) -> AttemptTelemetr
     return row
 
 
+def session_for(db: Session, item_id: str) -> dict | None:
+    """The adapter session a rework of this item would resume, or None (GRPH-2449).
+
+    Read from the item's LATEST attempt record — by when the supervisor last posted to it —
+    and only that one. A later attempt that reported no session means the rework starts
+    fresh: an older attempt's session is the abandoned one, and a fresh child never writes
+    to it (P125 Warm rework part 10). Rows with no item are a reviewer's, never a builder's,
+    and are not read. Stored in the ledger, so a drain restart does not lose it.
+    """
+    row = db.scalars(
+        select(AttemptTelemetry)
+        .where(AttemptTelemetry.item_id == item_id,
+               AttemptTelemetry.reported_at.is_not(None))
+        .order_by(AttemptTelemetry.reported_at.desc(), AttemptTelemetry.id.desc())
+        .limit(1)).first()
+    if row is None or not row.session_id:
+        return None
+    return {
+        "attempt_id": row.id,
+        "session_id": row.session_id,
+        "adapter": row.adapter_launched,
+        "last_turn_at": (_aware(row.last_turn_at).isoformat()
+                         if row.last_turn_at is not None else None),
+    }
+
+
 def published_now() -> datetime:
     """The moment a supervisor reported publishing. A function so the route never has to
     reach for a clock, and `_merge`'s never-write-a-null rule keeps a later post from
@@ -953,6 +979,8 @@ def row_dict(row: AttemptTelemetry) -> dict:
         "tokens_out": row.tokens_out,
         "exit_meaning": row.exit_meaning,
         "session_id": row.session_id,
+        "last_turn_at": (_aware(row.last_turn_at).isoformat()
+                         if row.last_turn_at is not None else None),
         "derived": row.derived_at is not None,
         "reported": row.reported_at is not None,
         "branch_published": row.branch_published_at is not None,

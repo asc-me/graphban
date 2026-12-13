@@ -9,6 +9,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 from typing import Callable
+from . import drain_outcome as outcome_mod
 from . import observe
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
 from . import watcher as watcher_mod
@@ -370,8 +371,38 @@ def review_needs_person(row: dict) -> str:
 
     GRPH-2423: only a person's hold. NOT YETs that only waited on CI (`review_waits_on_ci`,
     see `review_held_for_ci`) and a hold naming a head the row has moved past are not.
+
+    GRPH-2487: a hold that is only the no-progress backstop's own blocker reads as
+    `review-no-progress: ...`, not the server's "blocked by a person-only step": nothing on
+    the item needs a person's act beyond clearing that blocker. An item that really has a
+    person-only step (`human-only`, or an open person wait) keeps the server's wording.
     """
-    return watcher_mod.needs_person(row)
+    why = watcher_mod.needs_person(row)
+    if why and no_progress_hold(row):
+        return f"{REVIEW_NO_PROGRESS}: {' '.join(str(row.get('blocker') or '').split())}"
+    return why
+
+
+#: GRPH-2487. The label on a review row held only by the no-progress backstop's blocker.
+REVIEW_NO_PROGRESS = "review-no-progress"
+#: The tag that marks an item whose step only a person can take.
+HUMAN_ONLY_TAG = "human-only"
+
+
+def person_only_step(row: dict) -> str:
+    """The person-only step this row really has, or "": the `human-only` tag, or an open
+    person wait (`wait:decision` unanswered, `wait:merge`, ...)."""
+    tags = {str(t).lower() for t in row.get("tags") or []}
+    if HUMAN_ONLY_TAG in tags:
+        return HUMAN_ONLY_TAG
+    return watcher_mod.person_wait(row)
+
+
+def no_progress_hold(row: dict) -> bool:
+    """Whether this row's blocker is the no-progress backstop's own, on an item with no
+    person-only step of its own (GRPH-2487)."""
+    return (outcome_mod.is_no_progress_blocker(str(row.get("blocker") or ""))
+            and not person_only_step(row))
 
 
 def review_held_for_ci(row: dict) -> bool:
@@ -392,6 +423,57 @@ def ci_held_line(row: dict) -> str:
     head = watcher_mod.current_head(row)[:12] or "its head"
     return (f"{row.get('id')}: review_waits_on_ci ({CI_HELD_MARK}; withheld from review "
             f"until suite_green lands on {head})")
+
+
+def _ci_attestations(row: dict) -> list[dict]:
+    """The row's CI attestations: a commit, and a `suite_green` or `ci_in_progress`
+    predicate. A sign-off receipt is the reviewer's, not CI's."""
+    out = []
+    for e in row.get("evidence") or []:
+        if (not isinstance(e, dict) or e.get("kind") != "attestation"
+                or e.get("adapter") == "fleet.sign_off"
+                or not str(e.get("commit") or "").strip()):
+            continue
+        names = {p.get("name") for p in e.get("predicates") or [] if isinstance(p, dict)}
+        if names & {"suite_green", "ci_in_progress"}:
+            out.append(e)
+    return out
+
+
+def ledger_ci(row: dict, head: str = "") -> tuple[str, str]:
+    """`(state, detail)` for the ledger's `suite_green` at the row's head (GRPH-2486).
+
+    `head` is the PR head GitHub named, else the row's own current head. state is:
+    - "green": a passing `suite_green` covers the head (one green run is enough);
+    - "red": a failing one covers it and none passes; detail is that predicate's detail;
+    - "waiting": CI attests this row (some CI attestation is on it) and nothing has
+      answered on this head yet, either still running or not started;
+    - "": the row carries no CI attestation at all. Nothing here says CI attests this
+      repo, so the GitHub rollup alone decides, as before.
+    """
+    atts = _ci_attestations(row)
+    if not atts:
+        return "", ""
+    head = (head or watcher_mod.current_head(row)).strip().lower()
+    if not head:
+        return "waiting", ""
+    green, failed = False, ""
+    for e in atts:
+        if not watcher_mod._covers(e, head):
+            continue
+        verdict = watcher_mod._suite_verdict(e)
+        if verdict is True:
+            green = True
+        elif verdict is False:
+            for p in e.get("predicates") or []:
+                if (isinstance(p, dict) and p.get("name") == "suite_green"
+                        and p.get("passed") is False):
+                    failed = str(p.get("detail") or "") or "failed"
+    if green:
+        return "green", ""
+    if failed:
+        return "red", failed
+    return "waiting", ""
 
 
 def review_hold_withheld(row: dict) -> bool:

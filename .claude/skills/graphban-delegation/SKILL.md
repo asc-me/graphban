@@ -28,6 +28,14 @@ the feature is absent.
 
 ## 2. Enabling it — you do all of it except the two lines a person must type
 
+**First, check whether the repo is adopted.** A repo moved on with `gban adopt --apply` has a
+manifest under `.graphban/adopt/<UTC time>/manifest.json` (one with no `undone_at`). The adopt
+ran `gban setup` inside that manifest, so setup is already done and `gban adopt --undo`
+reverses it. Do **not** run `gban setup` on top: its changes would land outside the manifest,
+where `--undo` cannot reach them. The tools are missing because MCP servers are read at
+startup — ask for a restart of this session and stop, as at the end of this step. Everything
+below is for a repo that is **not** adopted.
+
 **Run this yourself:**
 
 ```bash

@@ -1,9 +1,8 @@
-"""The vendor session an attempt ran in (GRPH-2447, P125 "Warm rework").
+"""The adapter's session on an attempt record (GRPH-2449, P125 "Warm rework").
 
-`attempt_telemetry.session_id` is the id the child's own CLI reported, and `session_at` is
-when the supervisor read it at the child's exit. A bounced item whose builder session is
-inside the window is resumed in it; a row with no session id starts fresh, which is every
-row that exists when this ships.
+`attempt_telemetry.session_id` is the session id the child's CLI reported and
+`last_turn_at` when its last turn ended. Both nullable: every row before this, and every
+attempt whose adapter reports no session, has none — and resumes nothing.
 """
 from typing import Sequence, Union
 
@@ -20,9 +19,10 @@ def upgrade() -> None:
     op.add_column("attempt_telemetry",
                   sa.Column("session_id", sa.String(length=128), nullable=True))
     op.add_column("attempt_telemetry",
-                  sa.Column("session_at", sa.DateTime(timezone=True), nullable=True))
+                  sa.Column("last_turn_at", sa.DateTime(timezone=True), nullable=True))
 
 
 def downgrade() -> None:
-    op.drop_column("attempt_telemetry", "session_at")
-    op.drop_column("attempt_telemetry", "session_id")
+    with op.batch_alter_table("attempt_telemetry") as batch:
+        batch.drop_column("last_turn_at")
+        batch.drop_column("session_id")

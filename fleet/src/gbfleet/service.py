@@ -1495,6 +1495,40 @@ def last_no_progress(name: str) -> dict | None:
     return loaded if isinstance(loaded, dict) and loaded.get("count") else None
 
 
+# ---- GRPH-2457: the stage totals of the last item the drain completed ----
+
+def stage_totals_state_path(name: str) -> Path:
+    """Where a service drain keeps the stage totals of the last item it saw merged."""
+    return CONFIG_DIR / "stage-timings" / f"{name}.json"
+
+
+def record_stage_totals(name: str, completed: dict) -> None:
+    """Remember `{item, completed_at, totals}`. A write that fails is dropped."""
+    path = stage_totals_state_path(name)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(completed), encoding="utf-8")
+    except OSError:
+        return
+
+
+def last_stage_totals(name: str) -> dict | None:
+    """The last completed item's totals, or None when none is recorded or readable."""
+    try:
+        loaded = json.loads(stage_totals_state_path(name).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return loaded if isinstance(loaded, dict) and loaded.get("item") else None
+
+
+def stage_lines(completed: dict | None) -> list[str]:
+    """What `service status` prints for the last completed item: every stage, in order."""
+    from .drain_outcome import stage_totals_line
+
+    line = stage_totals_line(completed)
+    return [f"  last completed: {line}"] if line else []
+
+
 def reset_quiet_cycle(name: str) -> None:
     """The PRD has open items again. The empty-cycle count does not carry over."""
     try:
@@ -1651,6 +1685,9 @@ class Status:
     #: spawning for those items and told a person. Read before `running`: the process is
     #: restarted every interval, and on GBC-P24 it read `running` for seven hours.
     no_progress: dict | None = None
+    #: GRPH-2457. `{item, completed_at, totals}` for the last item this drain saw merged:
+    #: seconds per stage, waiting to be picked through waiting to merge. None when none.
+    stage_totals: dict | None = None
 
     @property
     def no_progress_phrase(self) -> str:
@@ -1794,7 +1831,8 @@ def status(name: str = DEFAULT_NAME, *, kind: str = "") -> Status:
                   run_reason=run_reason, unready=unready, stall=stall,
                   stalled=stalled, log_state=log_state, not_loaded=not_loaded,
                   notice=last_notice(name), env_path=env_path_for(borrowed or name),
-                  credential=borrowed, no_progress=last_no_progress(name))
+                  credential=borrowed, no_progress=last_no_progress(name),
+                  stage_totals=last_stage_totals(name))
 
 
 def _path_in(unit: Path, kind: str) -> str:

@@ -8104,36 +8104,3 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
     gitops_svc.apply_observe_answer(db, item)
     gitops_svc.apply_already_evidence(item)
     return {"item_id": item.key, "kind": kind, "recorded": True}
-
-
-def latest_build_session(db: Session, item: Item) -> dict:
-    """The newest vendor session a BUILDER of `item` ran in (GRPH-2447, warm rework).
-
-    Read from `attempt_telemetry`, which the supervisor fills at each child's exit, so a drain
-    restart does not lose it. Only delegated attempts count: a delegation is a build handoff,
-    and a reviewer's session holds none of the builder's context. `session` is None when no
-    build attempt reported one — every item in flight when this shipped, and every adapter
-    that cannot say — and the drain then starts a fresh child; None is "nothing to resume",
-    never "resumed nothing".
-    """
-    from app.models import AttemptTelemetry
-
-    row = db.scalar(
-        select(AttemptTelemetry)
-        .where(AttemptTelemetry.item_id == item.id,
-               AttemptTelemetry.delegation_id.is_not(None),
-               AttemptTelemetry.session_id.is_not(None),
-               AttemptTelemetry.session_at.is_not(None))
-        .order_by(AttemptTelemetry.session_at.desc(), AttemptTelemetry.id.desc())
-        .limit(1))
-    if row is None:
-        return {"item_id": item.id, "session": None}
-    at = row.session_at
-    if at is not None and at.tzinfo is None:
-        at = at.replace(tzinfo=timezone.utc)
-    return {"item_id": item.id, "session": {
-        "session_id": row.session_id,
-        "adapter": row.adapter_launched,
-        "at": at.isoformat() if at is not None else None,
-        "attempt_id": row.id,
-    }}

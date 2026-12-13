@@ -395,23 +395,6 @@ class Adapter:
     ) -> Launch:
         raise NotImplementedError
 
-    #: GRPH-2447 (warm rework). True when this vendor can continue a session it reported:
-    #: `session_of` reads the id off a finished child's stdout and `resume` turns a fresh
-    #: launch into one that continues it. False means a bounce always starts a fresh child.
-    resumes: ClassVar[bool] = False
-
-    def session_of(self, stdout: str) -> str:
-        """The session id this vendor's stdout reported, or "" when it reported none."""
-        return ""
-
-    def resume(self, launch: Launch, session_id: str, cwd: Path) -> Launch | None:
-        """`launch`, changed to continue `session_id` in `cwd`, or None when it cannot be.
-
-        None is "start fresh", never an error: a session the vendor no longer holds is the
-        ordinary end of a warm window, and the drain falls back to a fresh child.
-        """
-        return None
-
     def exit_meaning(self, code: int) -> str:
         """What a non-zero exit means for THIS vendor.
 
@@ -475,26 +458,24 @@ def result_facts(adapter: str, stdout: str) -> dict:
         return {}
 
 
-def supports_resume(adapter: str) -> bool:
-    """Can a bounce on this adapter resume the builder's session? (GRPH-2447)"""
-    impl = ADAPTERS.get(adapter)
-    return impl is not None and bool(getattr(impl, "resumes", False))
+def session_facts(adapter: str, stdout: str) -> dict:
+    """`{"session_id": ...}` when the adapter's CLI reported its own session, else {}.
 
-
-def session_of(adapter: str, stdout: str) -> str:
-    """The session id a finished child of `adapter` reported, or "" (GRPH-2447).
-
-    "" for a vendor that reports none and for a malformed stream: a guessed id would resume
-    nothing, or the wrong thing.
+    GRPH-2449 (P125 Warm rework): the supervisor posts this on the child's attempt record so
+    a rework can resume that exact session, across drain restarts. Read by each adapter's own
+    module (`session_facts`), from what its CLI printed; an adapter with none, or one whose
+    sessions are not kept (codex runs `--ephemeral`), returns {} and its rework starts fresh.
     """
     impl = ADAPTERS.get(adapter)
-    if impl is None or not getattr(impl, "resumes", False):
-        return ""
+    reader = getattr(impl, "session_facts", None) if impl is not None else None
+    if reader is None:
+        return {}
     try:
-        found = impl.session_of(stdout or "")
+        found = reader(stdout) or {}
     except Exception:  # noqa: BLE001 — a vendor's malformed record is not this process's crash
-        return ""
-    return found.strip() if isinstance(found, str) else ""
+        return {}
+    sid = found.get("session_id")
+    return {"session_id": sid.strip()} if isinstance(sid, str) and sid.strip() else {}
 
 
 def result_record(stdout: str) -> dict | None:
@@ -884,5 +865,6 @@ __all__ = [
     "ADAPTERS", "Adapter", "AdapterError", "AdapterUnavailable", "Resolved", "Support",
     "UnknownAdapter", "VersionUnsupported", "canonical_vendor", "checked_tuning",
     "default_exit_meaning", "explain_exit", "fit_version", "parse_version", "reports_tokens", "resolve",
+    "session_facts",
     "result_record", "result_record_span", "same_model", "usage_facts",
 ]

@@ -13,8 +13,9 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Collection
 from . import drain_outcome as outcome_mod
+from . import propose as propose_mod
 from . import worktree as wt_mod
 from . import observe
 from . import waits as wait_mod
@@ -120,6 +121,10 @@ class Report:
     #: the drain no longer spawns for. None when the run ended before a pass could be
     #: counted (a config refusal, a server error).
     no_progress: dict | None = None
+    #: GRPH-2457. `{"items": {item: {stage: seconds}}, "completed": [{item, completed_at,
+    #: totals}]}`: the time each touched item spent in each stage since the last pass. None
+    #: when the run ended before a pass could be timed.
+    stages: dict | None = None
 
     def as_json(self) -> dict:
         payload = {
@@ -253,6 +258,9 @@ class Report:
         # GRPH-2428. Only when a pass was counted: absent means this run counted none.
         if self.no_progress is not None:
             payload["no_progress"] = dict(self.no_progress)
+        # GRPH-2457. Only when a pass was timed: absent means this run timed none.
+        if self.stages is not None:
+            payload["stages"] = dict(self.stages)
         if self.detail:
             payload["detail"] = self.detail
         return payload
@@ -539,11 +547,36 @@ def _stop_no_progress_items(planner: Graphban, stall: dict,
             continue
         entry = {"marked": False, "status": str((row or {}).get("status") or ""),
                  "blocker": str((row or {}).get("blocker") or ""),
-                 "reason": str(stall.get("reason") or "")}
+                 "reason": item_stall_reason(stall, item)}
         if row is not None:
             _write_no_progress_blocker(planner, item, entry)
         stopped[item] = entry
     return stopped
+
+
+def refusal_subject(line: str) -> str:
+    """The item a refusal line is about: its leading `<item>:` (after an optional
+    `review-needs-person: `), or "" for a line that names no item first (GRPH-2487)."""
+    m = _ITEM_LINE.match(" ".join(str(line or "").split()))
+    return m.group(1) if m else ""
+
+
+def refusals_about(item: str, refusals) -> list[str]:
+    """Only the refusal lines about `item` (GRPH-2487). A refusal recorded for another item
+    in the same pass is never one of them, nor is a line that names no item."""
+    return [r for r in refusals or [] if refusal_subject(r) == item]
+
+
+def item_stall_reason(stall: dict, item: str) -> str:
+    """The stall's sentence for one item: its count and spend, and only what the children
+    were told about that item (GRPH-2487).
+
+    The stall's own `reason` quotes every item's refusals. Written onto each item's blocker,
+    GRPH-2408 carried "the children were told: GRPH-2432: bound_seat_refused (reach)", a
+    refusal of a different item, and read as a person-only step.
+    """
+    return outcome_mod.no_progress_reason(
+        {**stall, "refusals": refusals_about(item, stall.get("refusals"))})
 
 
 def _recheck_no_progress_stop(planner: Graphban, record: dict, path: Path) -> dict:
@@ -607,7 +640,10 @@ def _pass_refusals(wave: Wave, rows: dict[str, dict]) -> list[str]:
             said.append(text)
 
     for item, row in sorted(rows.items()):
-        for why in (review_refusal(row), review_needs_person(row), _latest_refusal(row)):
+        # GRPH-2487. The backstop's own blocker is the stop, not something a child was told.
+        own_hold = no_progress_hold(row)
+        for why in (review_refusal(row), "" if own_hold else review_needs_person(row),
+                    _latest_refusal(row)):
             if why:
                 add(f"{item}: {why}")
     for refused in wave.delegate_refused:
@@ -672,6 +708,106 @@ def _count_pass(planner: Graphban, wave: Wave, path: Path, record: dict, progres
     if new != record:
         _save_no_progress(path, new)
     return new
+
+
+# ---- GRPH-2457: stage timings ----
+#
+# `drain_outcome.note_stages` is the arithmetic; this reads the rows a pass touched, keeps
+# the record between `until` processes (one per repository and scope, beside the
+# no-progress record) and mirrors the last completed item for `gbfleet service status`.
+
+_ITEM_LINE = re.compile(r"^(?:" + re.escape(outcome_mod.NEEDS_PERSON) + r")?([A-Za-z]+-\d+):")
+
+
+def stage_timings_path(repo: Path | str, state: Path | str | None = None, *,
+                       scope: str = "") -> Path:
+    """Where the stage-timings record for this repository and scope persists."""
+    tag = re.sub(r"[^A-Za-z0-9_.-]", "_", str(scope or "")) or "all"
+    if state:
+        return Path(state) / f"stage-timings.{tag}.json"
+    return state_root() / f"{repo_key(repo_root(repo))}.stage-timings.{tag}.json"
+
+
+def _pass_items(wave: Wave, progress: dict, record: dict) -> list[str]:
+    """The items a pass touched: spawned for, merged or waited on, plus every item the record
+    tracks in a stage (an item waiting on CI or a reviewer is touched by nobody, and its wait
+    is exactly what has to be measured). A parked item is read again only when the pass
+    touches it: nothing is charged while it is parked, so there is nothing to read it for."""
+    found = set((progress.get("items") or {}).keys())
+    found.update(str(k) for k in (getattr(wave, "merged", None) or {}))
+    for line in [*(getattr(wave, "review_waits", None) or []),
+                 *(getattr(wave, "merge_pending", None) or [])]:
+        m = _ITEM_LINE.match(str(line or ""))
+        if m:
+            found.add(m.group(1))
+    found.update(item for item, entry in (record.get("items") or {}).items()
+                 if isinstance(entry, dict) and entry.get("stage") in outcome_mod.STAGES)
+    return sorted(i for i in found if i)
+
+
+def _merge_candidate(row: dict) -> bool:
+    """Whether a merger would take this `done` row up: the same two facts `Merger` asks of a
+    row before it watches it (a `fleet.sign_off` naming a commit, and a PR to merge)."""
+    return bool(propose_mod.reviewed_commit(row) and propose_mod.pr_selector(row))
+
+
+def time_stages(planner: Graphban, wave: Wave, path: Path, progress: dict, *,
+                merging: Collection[str] | None = None,
+                clock: Callable[[], float] = time.time) -> dict:
+    """Read each touched item once, charge the time since the last pass to its stages, and
+    persist. Returns `{"items": {item: {stage: seconds}}, "completed": [...]}` for the
+    summary. Best effort: a row that cannot be read is skipped this pass (its span is charged
+    on the next read), and a record that cannot be written costs the measurement, never the
+    run.
+
+    `merging`: the items this drain's merger is still watching, or None when the drain has
+    no working merger. A `done` item is waiting to merge only while a merger here can still
+    end the wait: it is watched, or it is a merge candidate this pass's merger gave no final
+    answer on. Any other `done` item ends at `done` (`DONE_UNMERGED`), and one whose merge
+    landed by any route (merged this pass, or a merge receipt on the row) is complete.
+    """
+    try:
+        record = json.loads(path.read_text())
+        record = record if isinstance(record, dict) else {}
+    except (OSError, ValueError):
+        record = {}
+    tracked = record.get("items") if isinstance(record.get("items"), dict) else {}
+    verdicts = getattr(wave, "merged", None) or {}
+    seen: dict[str, str] = {}
+    for item in _pass_items(wave, progress, record):
+        got = verdicts.get(item)
+        if getattr(got, "ok", False):
+            # Merged this pass. The row could add nothing, so it is not read.
+            seen[item] = outcome_mod.COMPLETE
+            continue
+        try:
+            row = _details(planner, item)
+        except Exception as exc:  # noqa: BLE001 - a measurement never ends the run
+            observe.emit("stage_timings_unread", item=item, detail=str(exc))
+            continue
+        if row is None:
+            continue
+        waits = merging is not None and (
+            item in merging
+            or (_merge_candidate(row) and not getattr(got, "final", False)))
+        stage = outcome_mod.stage_of(
+            row, merged=bool(propose_mod.merge_receipt(row)), merging=waits)
+        if stage in outcome_mod.STAGES or item in tracked:
+            seen[item] = stage
+    new, this_pass, completed = outcome_mod.note_stages(record, seen, clock())
+    if new != record:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(new))
+        except OSError as exc:
+            observe.emit("stage_timings_unrecorded", detail=str(exc))
+    if completed:
+        drain = service_drain()
+        if drain is not None:
+            from . import service as service_mod
+
+            service_mod.record_stage_totals(drain["service"], completed[-1])
+    return {"items": this_pass, "completed": completed}
 
 
 def notify_no_progress(planner: Graphban, stall: dict, prd: str | None, *,
@@ -866,5 +1002,5 @@ def _wait_ids(planner: Graphban) -> list[str]:
 
 # Sibling `until_*` modules refer to each other, so they are imported LAST: every name
 # above is bound before a sibling that is still loading asks for it (GRPH-2455).
-from .until_review import review_needs_person, review_refusal
+from .until_review import no_progress_hold, review_needs_person, review_refusal
 from .until_merge import _latest_refusal

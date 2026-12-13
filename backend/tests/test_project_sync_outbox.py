@@ -64,7 +64,7 @@ def test_alembic_head_is_the_proposal_migration():
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
     assert script.get_heads() == ["0270"]
-    assert script.get_revision("0270").down_revision == "0269"  # GRPH-2447, attempt session
+    assert script.get_revision("0270").down_revision == "0269"  # GRPH-2449, attempt session
     assert script.get_revision("0268").down_revision == "0267"  # GRPH-2400, drain scope spend cap
     assert script.get_revision("0269").down_revision == "0268"  # GRPH-2411, drain host leases
     assert script.get_revision("0267").down_revision == "0266"  # GRPH-2398, merger lease

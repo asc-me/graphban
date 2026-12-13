@@ -50,6 +50,9 @@ The catch is that the operator's model and provider settings are not read either
 child runs codex's default model unless `-m` names one.
 
 **`--ephemeral`** keeps the child's session out of the operator's `~/.codex` history.
+So codex has no `session_facts` (GRPH-2449): the `thread_id` its `--json` stream names
+belongs to a session that is not kept, and recording it would hand a rework a session that
+cannot be resumed. A codex rework starts fresh with the notes.
 
 **A failed MCP server does not fail the run.** Against a stub that answered 500, codex
 printed `MCP server unavailable server_name="graphban"` to stderr, answered the prompt

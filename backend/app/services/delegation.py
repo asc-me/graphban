@@ -725,6 +725,9 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
         "tier": tier_for(prev_row, _fleet().bounce_needs_tier(item), db=db, item=item),
         "previous": previous,
         "attempts": attempts,
+        # GRPH-2449: the adapter session a rework resumes, read from the ledger so a drain
+        # restarted between bounce and resume finds the exact one. None: start fresh.
+        "session": harness_svc.session_for(db, item.id),
         "pinned": _pinned(item),
         "text": _text(item, summary=summary, touchpoints=touchpoints, blocked_by=blocked_by,
                       checklist=checklist, lessons=lessons, previous=previous,
