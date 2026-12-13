@@ -1396,7 +1396,7 @@ def savings(db: Session, project_id: str, *, window_days: int | None = None) -> 
         "weekly_tokens_saved": _weekly_saving(rows, since, this_week),
         "tokens_by_model_and_tier": _tokens_by_model_and_tier(rows),
         "created_to_done_by_week": _created_to_done_by_week(
-            work_summary_svc.item_rows(db, project_id, since=since), this_week),
+            work_summary_svc.item_rows(db, project_id, since=since), this_week, since),
         # One row per scorer head; a refit is a new head, so a window spanning one shows two
         # rows. There is no pooled total: figures from different scorers are not summed.
         "per_scorer": True,
@@ -1643,6 +1643,17 @@ def _headline(routing: dict, measure: str) -> dict:
     return out
 
 
+def _cut_week(since: datetime) -> tuple[str, str] | None:
+    """The week the window's start cuts, with the date the window starts in it, or None when
+    the window starts at the very start of a week (that week is whole)."""
+    since = _aware(since)
+    monday = (since - timedelta(days=since.weekday())).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    if since <= monday:
+        return None
+    return week_of(since), since.date().isoformat()
+
+
 def _weeks(since: datetime, now: datetime) -> list[str]:
     weeks: list[str] = []
     day = since
@@ -1669,10 +1680,14 @@ def _weekly_saving(rows: list[dict], since: datetime, this_week: str) -> list[di
     for r in rows:
         by_week.setdefault(r["week"], []).append(_routing_row(r))
     out: list[dict] = []
+    cut = _cut_week(since)
     for week in _weeks(since, _now()):
         rs = routing_saving(by_week.get(week, []))
-        out.append({"week": week, "this_week_so_far": week == this_week,
-                    **_headline(rs, "tokens")})
+        entry = {"week": week, "this_week_so_far": week == this_week,
+                 **_headline(rs, "tokens")}
+        if cut and cut[0] == week:
+            entry["partial_from"] = cut[1]
+        out.append(entry)
     return out
 
 
@@ -1712,10 +1727,13 @@ def _tokens_by_model_and_tier(rows: list[dict]) -> dict:
     return {"price_version": llm_meter.PRICES_VERSION, "basis": "list_price", "rows": out}
 
 
-def _created_to_done_by_week(rows: list[dict], this_week: str) -> list[dict]:
+def _created_to_done_by_week(rows: list[dict], this_week: str,
+                             since: datetime | None = None) -> list[dict]:
     """Created to done per week (the week items were done), from the rows the work summary
-    pushes. A week with no measured duration has `mean_seconds: None` and its reason."""
+    pushes. A week with no measured duration has `mean_seconds: None` and its reason. The
+    week the window's start cuts carries `partial_from`, the date the window starts in it."""
     out: list[dict] = []
+    cut = _cut_week(since) if since is not None else None
     for r in rows:
         count = r.get("created_to_done_count") or 0
         entry = {"week": r["week"], "this_week_so_far": r["week"] == this_week,
@@ -1725,6 +1743,8 @@ def _created_to_done_by_week(rows: list[dict], this_week: str) -> list[dict]:
                  "mean_seconds": (r["created_to_done_seconds"] / count) if count else None}
         if not count:
             entry["reason"] = "none_done" if not r["items_done"] else "not_measured"
+        if cut and cut[0] == r["week"]:
+            entry["partial_from"] = cut[1]
         out.append(entry)
     return out
 

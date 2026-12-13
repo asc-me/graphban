@@ -3595,6 +3595,8 @@ export interface SavingsHeadlineCost {
 export interface SavingsWeek extends SavingsHeadlineTokens {
   week: string;
   this_week_so_far: boolean;
+  /** Set when the window's start cuts this week: the date (YYYY-MM-DD) the window starts in it. */
+  partial_from?: string;
 }
 
 export interface TokensByModelAndTierRow {
@@ -3621,6 +3623,8 @@ export interface TokensByModelAndTier {
 export interface CreatedToDoneWeek {
   week: string;
   this_week_so_far: boolean;
+  /** Set when the window's start cuts this week: the date (YYYY-MM-DD) the window starts in it. */
+  partial_from?: string;
   items_created: number;
   items_done: number;
   created_to_done_count: number;

@@ -176,7 +176,7 @@ function report(): Partial<HarnessSavings> {
       ],
     },
     created_to_done_by_week: [
-      { week: "2026-W49", this_week_so_far: false, items_created: 6, items_done: 4, created_to_done_count: 4,
+      { week: "2026-W49", this_week_so_far: false, partial_from: "2026-12-06", items_created: 6, items_done: 4, created_to_done_count: 4,
         created_to_done_seconds: 4 * 7200, mean_seconds: 7200 },
       { week: "2026-W50", this_week_so_far: true, items_created: 2, items_done: 0, created_to_done_count: 0,
         created_to_done_seconds: null, mean_seconds: null, reason: "none_done" },
@@ -185,6 +185,13 @@ function report(): Partial<HarnessSavings> {
 }
 
 describe("Savings report panels (GRPH-P126)", () => {
+  it("marks a week the window's start cuts as partial, never a bare week label (GRPH-2481)", async () => {
+    wrap(<SavingsPanel projectId="core" />);
+    const rows = await screen.findAllByTestId("savings-created-to-done-row");
+    expect(within(rows[0]).getByTestId("savings-week-partial")).toHaveTextContent("(from Dec 6)");
+    expect(within(rows[1]).queryByTestId("savings-week-partial")).toBeNull();
+  });
+
   beforeEach(() => {
     harnessSavings.mockReset();
     harnessSavings.mockImplementation(async () => payload(report()));
