@@ -1732,7 +1732,7 @@ def _project(args, act: str) -> str:
     project = config.resolve(args.project, config.PROJECT_ENV, "project")
     if not project:
         print(f"{PROG}: `{PROG} {act}` needs a project. Pass --project, set "
-              f"${config.PROJECT_ENV}, or run `gban login --project …` once.", file=sys.stderr)
+              f"${config.PROJECT_ENV}, or run `gban --project … login` once.", file=sys.stderr)
         raise SystemExit(EXIT_REFUSED)
     return project
 
