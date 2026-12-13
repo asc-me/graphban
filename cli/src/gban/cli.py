@@ -688,16 +688,14 @@ def cmd_adopt(args) -> int:
     if not args.apply:
         # Read only, both of them: the plan changes no server state (GRPH-2416).
         if create:
-            recommendation = {"level": None, "reason": "the project does not exist yet — "
-                              "--apply creates it, then imports the repo's rules into it",
-                              "tightenings": [], "kept_outside": []}
+            recommendation = {"level": None, "state": "after_create",
+                              "reason": "previewed once the project exists — --apply creates "
+                              "it, previews the repo's rules against it, and applies only what "
+                              "that preview names", "tightenings": [], "kept_outside": []}
         else:
-            try:
-                recommendation = client.call(
-                    "GET", f"/api/projects/{project}/rules/recommendation")
-            except (Unreachable, Refused, NoSession) as exc:
-                recommendation = {"level": None, "reason": f"could not read it: {exc}",
-                                  "tightenings": [], "kept_outside": []}
+            # The scan --apply runs, previewed: nothing is written on the server, and a repo
+            # with no import run still gets a level (GRPH-2438).
+            recommendation = _adopt_preview(client, project, repo)
         planned = adopt_mod.plan(repo, args.scope, pack=pack,
                                  services=setup_mod.services_plan(url, repo, install),
                                  recommendation=recommendation, project=target)
@@ -720,6 +718,13 @@ def cmd_adopt(args) -> int:
                 project = setup_mod.create_project(client, create["name"], create["repo_url"])
                 done.append(step)
                 step = "gitignore"
+            # What the level step may apply, previewed before the rules import writes anything:
+            # the trial applies it only if the real run still says the same (GRPH-2438). On a
+            # terminal the person sees exactly the preview that is passed as `expect`.
+            shown = _adopt_preview(client, project, repo)
+            if shown.get("state") != "unknown" and sys.stderr.isatty():
+                print(f"{PROG}: rules previewed for {project}: {_preview_words(shown)}",
+                      file=sys.stderr)
             # The manifest folder is gitignored first, before a key or a copy of one is added.
             lines = gitignore_mod.ensure(repo)
             done.append(step)
@@ -760,16 +765,34 @@ def cmd_adopt(args) -> int:
                    if rules_mod.failed(run) else "")))
             done.append(step)
             step = "level"
-            trial = client.call("POST", f"/api/projects/{project}/rules/adopt-trial",
-                                {"run_id": run.get("id")})
-            lines.append(doctor_mod._line(
-                "ledger", doctor_mod.PASS, "rules",
-                (f"level {trial['level']} applied, " if trial.get("level") else
-                 f"no level ({trial.get('reason') or 'none recommended'}), ")
-                + f"{len(trial.get('observing') or [])} rules observing"
-                + (f", {len(trial.get('custom_rules') or [])} custom rules observing"
-                   if trial.get("custom_rules") else "")
-                + " — nothing the adopt applied blocks a claim, a review or a merge"))
+            if shown.get("state") == "unknown":
+                # Nothing was shown, so nothing is applied: a rule the person was not shown
+                # never is. The rest of the adopt stands.
+                trial = {"applied": False, "drift": False, "skipped": True,
+                         "reason": f"the preview failed: {shown.get('reason')}"}
+                lines.append(doctor_mod._line(
+                    "ledger", doctor_mod.UNKNOWN, "rules",
+                    f"no level applied — {trial['reason']}. Apply one from import run "
+                    f"{run.get('id')} on the web Rules page"))
+            else:
+                trial = client.call("POST", f"/api/projects/{project}/rules/adopt-trial",
+                                    {"run_id": run.get("id"), "expect": shown["expect"]})
+            if trial.get("drift"):
+                lines.append(doctor_mod._line(
+                    "ledger", doctor_mod.UNKNOWN, "rules",
+                    "no level applied — the repo's rules changed between the preview and the "
+                    f"apply: previewed {_expect_words(trial.get('previewed'))}, now "
+                    f"{_expect_words(trial.get('now'))}. Every other step stays applied; apply "
+                    f"the new level from import run {run.get('id')} on the web Rules page"))
+            elif not trial.get("skipped"):
+                lines.append(doctor_mod._line(
+                    "ledger", doctor_mod.PASS, "rules",
+                    (f"level {trial['level']} applied, " if trial.get("level") else
+                     f"no level ({trial.get('reason') or 'none recommended'}), ")
+                    + f"{len(trial.get('observing') or [])} rules observing"
+                    + (f", {len(trial.get('custom_rules') or [])} custom rules observing"
+                       if trial.get("custom_rules") else "")
+                    + " — nothing the adopt applied blocks a claim, a review or a merge"))
             done.append(step)
         except Exception as exc:
             # Stop here, and record what was written so far: `--undo` reverses a partial
@@ -799,6 +822,37 @@ def cmd_adopt(args) -> int:
           "import_run": (run or {}).get("id"), "rules": trial, **made},
          "\n".join(human), args.as_json)
     return code
+
+
+def _adopt_preview(client, project: str, repo: Path) -> dict:
+    """The server's preview of the rules import (`POST .../import-runs/preview`): the level and
+    tightenings `--apply` would apply, nothing written (GRPH-2438). A refusal or a failure is
+    `state: unknown` with the reason — in the server's own words when it refused — never a
+    silent "none"."""
+    unknown = {"level": None, "state": "unknown", "tightenings": [], "kept_outside": []}
+    try:
+        rec = client.call("POST", f"/api/projects/{project}/rules/import-runs/preview",
+                          rules_mod.import_body(repo))
+    except Refused as exc:
+        return {**unknown, "reason": exc.detail + (f" — {exc.hint}" if exc.hint else "")}
+    except (Unreachable, NoSession, rules_mod.Unreadable) as exc:
+        return {**unknown, "reason": str(exc)}
+    if not isinstance(rec, dict):
+        return {**unknown, "reason": "the server's preview was not an object"}
+    return {**rec, "state": "previewed",
+            "expect": rec.get("expect") or adopt_mod.expect_of(rec)}
+
+
+def _expect_words(expect: dict | None) -> str:
+    e = expect if isinstance(expect, dict) else {}
+    t = e.get("tightenings") or []
+    return (f"level {e.get('profile') or 'none'}"
+            + (" + " + ", ".join(f"{x.get('rule_id')} {x.get('params') or ''}".rstrip()
+                                 for x in t) if t else ""))
+
+
+def _preview_words(rec: dict) -> str:
+    return _expect_words(rec.get("expect"))
 
 
 def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict) -> list[str]:
@@ -836,10 +890,16 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict) -> list
     rec = planned.get("recommendation") or {}
     level = rec.get("level")
     run = (f"from import run {rec['run_id']} at {str(rec.get('commit'))[:12]}"
-           if rec.get("run_id") else "")
+           if rec.get("run_id") else f"previewed at {str(rec['commit'])[:12]}"
+           if rec.get("commit") else "")
     human.append("     rules, all applied observing — nothing blocks a claim, a review or a "
-                 "merge (--apply runs a fresh import at HEAD first, and applies what it names):")
-    if level:
+                 "merge (--apply previews again, runs the import at HEAD, and applies the "
+                 "level only if that run names what its preview showed):")
+    if rec.get("state") == "unknown":
+        human.append(f"       rules: unknown — {rec.get('reason') or 'the preview failed'}")
+    elif rec.get("state") == "after_create":
+        human.append(f"       rules: previewed once the project exists — {rec.get('reason')}")
+    elif level:
         human.append(f"       level: {level.get('title') or level['profile']} {run}".rstrip())
         human += [f"         {h['rule_id']} (the repo holds it)" for h in level.get("held") or []]
         human += [f"         {m['rule_id']} (new to the repo)" for m in level.get("missing") or []]

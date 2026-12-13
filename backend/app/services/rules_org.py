@@ -286,14 +286,19 @@ def _can_observe(rule_id: str) -> bool:
 
 
 def adopt_trial(db: Session, user, project_id: str, *, run_id: int | None = None,
-                reason: str | None = None) -> dict:
+                reason: str | None = None, expect: dict | None = None) -> dict:
     """Apply what `rules_recommend.recommend_level` names for the project's import run — the
     level's `on` pins (a pin the project already beats, `keep_current`, keeps the project's
     value) and the library tightenings — with every rule OBSERVING, and adopt the run's open custom-rule proposals
     (which start observing). One transaction for the library rules: a refusal at any rule
     writes nothing and names it. An org-locked rule is skipped and named (the org's value
     holds, and a project cannot set it). An `off` pin is not applied: turning a rule off is
-    not something a trial observes."""
+    not something a trial observes.
+
+    `expect` (GRPH-2438) is what the person was shown: the previewed profile and each
+    tightening's rule id and params (`rules_recommend.expect_of`). When the run's recommendation
+    differs from it, nothing is applied and the answer is `{"applied": False, "drift": True,
+    "previewed", "now"}` — a rule the person was not shown is never applied."""
     from app.models import ImportFinding
     from app.services import rule_proposals, rules_recommend
     rule_toggles._require_person(db, user)
@@ -303,6 +308,14 @@ def adopt_trial(db: Session, user, project_id: str, *, run_id: int | None = None
                       rule_id=rule_toggles.ADMIN_RULE)
     why = rule_toggles._reason(reason or TRIAL_REASON)
     rec = rules_recommend.recommend_level(db, project_id, run_id)
+    if expect is not None:
+        now = rules_recommend.expect_of(rec)
+        if not rules_recommend.same_expect(expect, now):
+            return {"project_id": project_id, "run_id": rec.get("run_id"), "applied": False,
+                    "drift": True, "previewed": expect, "now": now,
+                    "level": now["profile"], "reason": rec.get("reason"),
+                    "observing": [], "custom_rules": [],
+                    "kept_outside": rec.get("kept_outside") or [], "trial": rec.get("trial")}
     level = rec.get("level")
     wants: dict[str, dict] = {}
     left: list[dict] = []
@@ -382,7 +395,7 @@ def adopt_trial(db: Session, user, project_id: str, *, run_id: int | None = None
             "level": level["profile"] if level else None, "reason": rec.get("reason"),
             "applied": applied, "observing": applied, "custom_rules": sorted(custom),
             "kept_current": kept_current, "left": left, "skipped_locked": locked, "kept_outside": rec.get("kept_outside") or [],
-            "trial": rec.get("trial")}
+            "trial": rec.get("trial"), "drift": False}
 
 
 def _loses_entries(now: dict, want: dict) -> bool:

@@ -48,6 +48,9 @@ class Server:
                                                          "review.sabotage_required"],
                       "applied": ["merge.done_predicates", "review.sabotage_required"],
                       "custom_rules": [], "left": []}
+        self.previews = []  # each preview's body: a preview is a read, never a write
+        self.preview_refusal = None  # a `Refused` the preview raises, as the scan would
+        self.now = None  # the real run's `expect`, when it differs from the preview's
 
     def call(self, method, path, body=None):
         # `/api/projects` and its rule routes, for any project id (GRPH-2435).
@@ -91,13 +94,21 @@ class Server:
             return {}
         if method == "GET" and path.startswith("/api/rules?project_id="):
             return {"version": "x", "rules": self.rules}
-        if method == "GET" and path == "/api/projects/core/rules/recommendation":
-            return self.recommendation
+        if method == "POST" and path == "/api/projects/core/rules/import-runs/preview":
+            # Writes nothing (GRPH-2438): not appended to `writes`.
+            self.previews.append(body)
+            if self.preview_refusal is not None:
+                raise self.preview_refusal
+            rec = {**self.recommendation, "run_id": None, "previewed": True}
+            return {**rec, "expect": adopt.expect_of(rec)}
         if method == "POST" and path == "/api/projects/core/rules/import-runs/scan":
             self.writes.append(("import", body))
             return {"id": 9, "commit": body["commit"], "findings": [], "sources_unread": []}
         if method == "POST" and path == "/api/projects/core/rules/adopt-trial":
             self.writes.append(("adopt-trial", body))
+            if self.now is not None and body.get("expect") != self.now:
+                return {"applied": False, "drift": True, "previewed": body.get("expect"),
+                        "now": self.now, "level": self.now["profile"]}
             return self.trial
         raise AssertionError(f"unexpected {method} {path}")
 
@@ -881,13 +892,15 @@ def test_the_plan_changes_nothing_anywhere_and_names_every_item(world, capsys):
     assert [s["name"] for s in plan["services"]] == ["supervisor", "harness bridge",
                                                      "code map service"]
     assert plan["recommendation"]["level"]["profile"] == "standard"
+    # The level comes from the preview (GRPH-2438), which ships the scan's own body.
+    assert len(server.previews) == 1 and "commit" in server.previews[0]
     assert any(".pre-commit-config.yaml:1-4: ruff on commit" in o for o in plan["outside"])
     assert plan["steps"] == list(adopt.STEPS)
 
     assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
     human = capsys.readouterr().out
     for want in (".gitignore  (edited)", ".graphban/playbooks.json  (new)",
-                 "code map service: ", "level: Standard from import run 3",
+                 "code map service: ", "level: Standard previewed at abc123def456",
                  "review.sabotage_required (the repo holds it)",
                  "merge.done_predicates (new to the repo)",
                  "tightening: review.tests_broken", "all applied observing",
@@ -916,11 +929,14 @@ def test_apply_runs_the_steps_in_order_and_ends_with_every_rule_observing(world,
     assert _adopt("--apply") == 0
 
     out = json.loads(capsys.readouterr().out)
-    assert order == [("setup", False), ("playbook pack", None), ("services", None),
-                     ("scan", None), ("adopt-trial", None)]
+    assert order == [("preview", None), ("setup", False), ("playbook pack", None),
+                     ("services", None), ("scan", None), ("adopt-trial", None)]
     assert out["done"] == list(adopt.STEPS)
     assert out["import_run"] == 9
-    assert world["server"].writes[1] == ("adopt-trial", {"run_id": 9})
+    # The trial is told what was previewed: the profile and each tightening (GRPH-2438).
+    assert world["server"].writes[1] == ("adopt-trial", {"run_id": 9, "expect": {
+        "profile": "standard",
+        "tightenings": [{"rule_id": "review.tests_broken", "params": {"min_tests_failed": 1}}]}})
     assert out["rules"]["observing"] == out["rules"]["applied"]
     rules_line = next(l for l in out["lines"] if l["name"] == "rules")
     assert "2 rules observing" in rules_line["detail"]
@@ -1077,3 +1093,86 @@ def test_undo_keeps_a_created_project_and_delete_project_deletes_it(fresh, capsy
     assert _adopt_unnamed("--undo", "--delete-project", "--yes") == 0
     out = json.loads(capsys.readouterr().out)
     assert out["project"]["deleted"] is True and server.deleted == ["repo"]
+
+
+# ---- the plan previews the import; the apply applies only what was previewed (GRPH-2438) -------
+#
+# The failure these exist for: a plan that says "none" when the server refused to answer, and an
+# apply that applies rules nobody was shown because the repo changed in between.
+
+def test_a_refused_preview_prints_unknown_with_the_servers_reason_and_the_rest_of_the_plan(
+        world, capsys):
+    world["server"].preview_refusal = Refused(403, "read-only access to this project's project")
+
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+
+    human = capsys.readouterr().out
+    assert "rules: unknown — read-only access to this project's project" in human
+    assert "level: none" not in human
+    for want in (".gitignore  (edited)", "stays outside Graphban:",
+                 "manifest, gitignore, setup, playbook pack, services, rules import, level"):
+        assert want in human, want
+    assert world["server"].writes == []
+
+
+def test_the_plan_for_a_project_it_will_create_says_previewed_once_it_exists(fresh, capsys):
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0
+    human = capsys.readouterr().out
+    assert "rules: previewed once the project exists" in human
+    assert fresh["server"].previews == []  # nothing to preview against yet
+
+
+def _drift(server):
+    server.now = {"profile": "exploratory", "tightenings": []}
+
+
+def test_apply_on_drift_exits_0_keeps_every_step_and_names_both_levels(world, capsys):
+    _drift(world["server"])
+
+    code = _adopt("--apply")
+
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    assert out["done"] == list(adopt.STEPS)
+    assert out["rules"]["drift"] is True and out["rules"]["applied"] is False
+    line = next(l for l in out["lines"] if l["name"] == "rules")["detail"]
+    assert "previewed level standard + review.tests_broken" in line
+    assert "now level exploratory" in line
+    assert "import run 9 on the web Rules page" in line
+    [path] = adopt.manifests(world["repo"])
+    assert json.loads(path.read_text(encoding="utf-8"))["state"] == "applied"
+
+
+def test_apply_on_drift_prints_both_levels_to_a_person(world, capsys):
+    _drift(world["server"])
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--apply",
+                         "--no-report"]) == 0
+    human = capsys.readouterr().out
+    assert "previewed level standard" in human and "now level exploratory" in human
+    assert "web Rules page" in human
+
+
+def test_a_project_the_adopt_created_stays_created_on_drift(fresh, capsys):
+    _drift(fresh["server"])
+
+    code = _adopt_unnamed("--apply")
+
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    assert out["project_created"] is True and out["rules"]["drift"] is True
+    assert ("delete-project", "repo") not in fresh["server"].writes
+    [path] = adopt.manifests(fresh["repo"])
+    assert json.loads(path.read_text())["project_created"]["id"] == "repo"
+
+
+def test_a_failed_preview_applies_no_level_and_the_adopt_completes(world, capsys):
+    world["server"].preview_refusal = Refused(503, "the server is busy")
+
+    code = _adopt("--apply")
+
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    assert not any(w[0] == "adopt-trial" for w in world["server"].writes)
+    assert out["rules"]["skipped"] is True
+    line = next(l for l in out["lines"] if l["name"] == "rules")["detail"]
+    assert "the preview failed: the server is busy" in line
