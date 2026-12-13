@@ -515,7 +515,9 @@ jobs:
     # darwin (18 logical cores, from this branch): `pytest -q -n auto --durations=25` took
     # 169s, 265s, 202s and 209s on four runs of 3688 tests, on a host other work was
     # loading at the time. The first run was green. The other three each had one failure,
-    # a different timing-sensitive test each time (GRPH-2474, GRPH-2475). The same suite
+    # a different timing-sensitive test each time (GRPH-2474, GRPH-2475). Run again after
+    # merging main, starting from a load average of 6, two consecutive runs of 3693 tests
+    # were green: 182s and 195s. The same suite
     # took 734s before, serial or parallel, because about 35 doctor tests each waited
     # 20-64s on the host's vendor CLIs and most calls to the mock server slept 50ms.
     #
