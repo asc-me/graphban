@@ -73,7 +73,7 @@ uv tool install "git+https://github.com/asc-me/graphban.git#subdirectory=cli"
 Releasing is [docs/releasing.md](https://github.com/asc-me/graphban/blob/main/docs/releasing.md).
 
 ```bash
-gban login --server https://cloud.agentldgr.dev
+gban --server https://cloud.agentldgr.dev login   # --server and --project go before the command
 gban doctor                       # both halves: the ledger, and the local fleet
                                   # (also reports the result to the server; --no-report opts out)
 gban agents                       # the roster, and why an agent is stuck
@@ -333,7 +333,7 @@ fails silently, since a gate that always says yes looks exactly like a gate that
 
 ```bash
 gban stack map --dry-run
-gban stack map --project <id>
+gban --project <id> stack map
 ```
 
 Reads this checkout and posts one app-topology record to `POST /api/platform/stack/app`.
