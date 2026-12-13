@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 
 from gbfleet import propose, until
+from gbfleet import until_merge
 from gbfleet.client import NotPermitted
 from gbfleet.supervisor import Limits
 from gbfleet.until import _ci_attested, run
@@ -22,7 +23,7 @@ HEAD = "abcdef1234567890"
 
 
 def _verdict(monkeypatch, state, head=HEAD, job=""):
-    monkeypatch.setattr(until, "ci_verdict", lambda *a: (state, head, job))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: (state, head, job))
 
 
 def _events(monkeypatch):
@@ -65,7 +66,7 @@ def test_green_ci_spawns(monkeypatch):
 
 def test_red_ci_bounces_the_item_to_its_author(monkeypatch):
     _verdict(monkeypatch, "red", job="fleet-tests")
-    monkeypatch.setattr(until, "failed_test_summary", lambda *a: "FAILED tests/test_x.py::test_y")
+    monkeypatch.setattr(until_merge, "failed_test_summary", lambda *a: "FAILED tests/test_x.py::test_y")
     seen = _events(monkeypatch)
     planner = _Planner()
     got = _ci_attested([ROW], Path("."), set(), planner=planner, agent_id="GRPH-P1")
@@ -159,7 +160,7 @@ def test_the_loop_polls_through_pending_ci_then_spawns_on_green(
         order.append(f"ci:{state_}")
         return state_, HEAD, ""
 
-    monkeypatch.setattr(until, "ci_verdict", verdict)
+    monkeypatch.setattr(until_merge, "ci_verdict", verdict)
     workspace = tmp_path / "ws"
     planner, supervisor = _clients(workspace, review=REVIEW,
                                    on_mint=lambda role: order.append("mint"))
@@ -181,7 +182,7 @@ def test_the_loop_polls_through_pending_ci_then_spawns_on_green(
 def test_the_loop_bounces_a_red_row_and_spawns_no_reviewer(
     git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
 ):
-    monkeypatch.setattr(until, "ci_verdict", lambda *a: ("red", HEAD, "fleet-tests"))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", HEAD, "fleet-tests"))
     workspace = tmp_path / "ws"
     roles: list[str] = []
     calls: list[str] = []

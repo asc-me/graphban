@@ -19,6 +19,7 @@ import pytest
 from gbfleet import observe
 from gbfleet import propose as propose_mod
 from gbfleet import until as until_mod
+from gbfleet import until_delegate
 from gbfleet.until import run
 
 from tests.test_merge_after_sign_off import _done_item, _only_gh, _server
@@ -75,7 +76,7 @@ def _first_cycle(seen: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
 def test_a_signed_off_draft_is_merged_in_the_contention_cycle_that_finds_it(
     git_repo: Path, tmp_path: Path, scripts, state: Path, forge, events, monkeypatch,
 ):
-    monkeypatch.setattr(until_mod, "_clusters", _held_elsewhere)
+    monkeypatch.setattr(until_delegate, "_clusters", _held_elsewhere)
     gh = forge(_Forge(draft=True, head=REVIEWED))
     items = {"SA-2008": _signed_off_draft("SA-2008")}
     workspace = tmp_path / "ws"
@@ -107,7 +108,7 @@ def test_a_signed_off_item_that_does_not_merge_says_why_in_its_merge_event(
 ):
     """Never silent: a merge the forge will not do yet is a `merge` event naming the item
     and the reason, in the same contention cycle."""
-    monkeypatch.setattr(until_mod, "_clusters", _held_elsewhere)
+    monkeypatch.setattr(until_delegate, "_clusters", _held_elsewhere)
     gh = forge(_Forge(draft=True, head=REVIEWED, status="BLOCKED"))
     items = {"SA-2008": _signed_off_draft("SA-2008")}
     workspace = tmp_path / "ws"

@@ -17,6 +17,7 @@ import pytest
 from gbfleet import observe
 from gbfleet import supervisor as sup
 from gbfleet import until as until_mod
+from gbfleet import until_delegate
 from gbfleet import worktree as wt_mod
 from gbfleet.seat import Seat
 from gbfleet.supervisor import Limits, Wave, _start
@@ -243,8 +244,8 @@ def test_a_full_slot_space_is_one_stall_not_a_config_error(monkeypatch):
                                 "detail": "no free gb/line-* slot under 1000"}
         return []
 
-    monkeypatch.setattr(until_mod, "_start", full)
-    monkeypatch.setattr(until_mod, "item_status", lambda planner: {})
+    monkeypatch.setattr(until_delegate, "_start", full)
+    monkeypatch.setattr(until_delegate, "item_status", lambda planner: {})
     events: list = []
     monkeypatch.setattr(observe, "emit", lambda name, **kw: events.append((name, kw)))
 

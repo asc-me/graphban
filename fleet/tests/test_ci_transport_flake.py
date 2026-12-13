@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 
 from gbfleet import propose, supervisor as sup, until
+from gbfleet import until_merge
 from gbfleet.until import _ci_attested
 
 ROW = {"id": "GRPH-1", "branch": "gb/x"}
@@ -33,7 +34,7 @@ def _forge(monkeypatch, log):
         return _cp(json.dumps(rollup)) if args[0] == "pr" else _cp(log)
 
     monkeypatch.setattr(propose, "_gh", fake)
-    monkeypatch.setattr(until, "ci_verdict", lambda *a: ("red", HEAD, "Security scans"))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", HEAD, "Security scans"))
     monkeypatch.setattr(until.observe, "emit", lambda *a, **k: None)
     return calls
 
