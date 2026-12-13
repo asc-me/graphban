@@ -183,7 +183,9 @@ describe("OutpostsView", () => {
 
     expect(document.body).toHaveTextContent(/Set up this machine/i);
     expect(document.body).toHaveTextContent("uv tool install graphban-cli");
-    expect(document.body).toHaveTextContent("gban login --server");
+    // --server is a top-level gban option: `gban login --server x` exits 2 in argparse.
+    expect(document.body).toHaveTextContent(`gban --server ${window.location.origin} login`);
+    expect(document.body).not.toHaveTextContent("gban login --server");
     expect(document.body).toHaveTextContent("uv tool install graphban-fleet");
     expect(document.body).not.toHaveTextContent("npm install");
     expect(document.body).not.toHaveTextContent("gban adapter install");
