@@ -340,11 +340,14 @@ def human_attention(a: dict | None, has_v2: bool | None = None) -> dict:
 def build_impact(*, gates: list[dict], gates_coverage: dict | None, rule_window: list[dict],
                  window: dict, line: dict | None, attention: dict | None, delivery: dict | None,
                  v1_items: dict | None, deployments: list[dict] | None = None,
-                 person_time: dict | None = None) -> dict:
+                 person_time: dict | None = None, has_v2: bool | None = None) -> dict:
+    """`has_v2` None reads it from the rows, as the console does for a scope that may hold
+    boxes sending only the first summary. The box passes True: see `impact`."""
     deployments = deployments or []
     v1_only = [d for d in deployments if d["v1"] and not d["v2"]]
-    has_v2 = bool(gates or rule_window or line is not None or attention is not None
-                  or delivery is not None)
+    if has_v2 is None:
+        has_v2 = bool(gates or rule_window or line is not None or attention is not None
+                      or delivery is not None)
     signed_off = attention.get("signed_off_items") if attention else None
     return {
         "coverage": {
@@ -521,10 +524,11 @@ def impact(db: Session, project_id: str, *, start: date, end: date) -> dict:
     attention = _rows(ws.attention_rows, db, project_id, start, end)
     delivery = _rows(ws.delivery_rows, db, project_id, start, end)
     items = _rows(ws.item_rows, db, project_id, start, end)
-    # One deployment, this box. It computes every v2 kind, so it is never "first summary only".
-    v2 = bool(gates or line or attention or delivery)
+    # One deployment, this box. It computes every v2 kind itself, so it is never "first summary
+    # only" and `needs_work_summary_v2` is never true of it: a group with no rows here is
+    # `no_rows_reported` (`no_line_rows` for the line), which is what `has_v2=True` gives.
     deployments = [{"deployment_id": "this_box", "label": "this box", "v1": bool(items),
-                    "v2": True}] if v2 or items else []
+                    "v2": True}]
     out = build_impact(
         gates=_gate_aggs(gates),
         gates_coverage=_coverage(gates) if gates else None,
@@ -536,6 +540,7 @@ def impact(db: Session, project_id: str, *, start: date, end: date) -> dict:
         v1_items=v1_items_agg(items),
         deployments=deployments,
         person_time=None,
+        has_v2=True,
     )
     out["range"] = {"from": start.isoformat(), "to": end.isoformat()}
     return out
