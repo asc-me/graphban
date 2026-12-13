@@ -41,6 +41,12 @@ dev = [
     # a wait that never returns is a live failure mode here, not a hypothetical. The ceiling
     # is under [tool.pytest.ini_options].
     "pytest-timeout>=2.4",
+    # GRPH-2462: both fleet CI jobs (`fleet`, `windows-fleet`) run `pytest -q -n auto
+    # --durations=25`. Parallel only paid once the doctor, matrix and surface tests stopped
+    # running the host's vendor CLIs (`tests/conftest.py`, `no_host_vendor_binaries`): before
+    # that about 35 tests waited 20-64s each on a real `cursor-agent --list-models` and the
+    # suite took the same ~734s serial or under `-n 8`.
+    "pytest-xdist>=3.6",
 ]
 
 [build-system]

@@ -122,10 +122,12 @@ def _bounded(limit: int = 200):
 def _child_until_released(scripts) -> Path:
     """Point the stand-in at a child that ends only when `release` appears.
 
-    The shared `works_until_released` script also dies after 10s, so a test that
-    forgets to release cannot hang the suite. That cap is a wall-clock budget.
-    On a loaded host the supervisor has not answered the reconnect poll inside
-    those 10s, the child exits, and the wave ends "before reconnect" (GRPH-1879).
+    The shared `works_until_released` script ends itself when nobody releases it, so a
+    test that forgets to release cannot hang the suite. When this was written that was
+    a 10 s wall-clock budget: on a loaded host the supervisor had not answered the
+    reconnect poll inside those 10 s, the child exited, and the wave ended "before
+    reconnect" (GRPH-1879). The shared script now counts `HELD_LOOKS` looks instead
+    (GRPH-2462); this copy has no bound of its own.
     Callers pass `sleep=_bounded()`, so a missing release still fails by count
     and the child can outlive any load.
     """
