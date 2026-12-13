@@ -46,7 +46,7 @@ def parse_shard(value: str) -> tuple[int, int]:
 
 def read_ids(path: Path) -> list[str]:
     """Node ids from `pytest --collect-only -q` output; the summary lines are not ids."""
-    return [ln.strip() for ln in path.read_text().splitlines() if "::" in ln]
+    return [ln.strip() for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if "::" in ln]
 
 
 def verify(all_ids: list[str], shard_ids: list[list[str]]) -> list[str]:
@@ -63,6 +63,10 @@ def verify(all_ids: list[str], shard_ids: list[list[str]]) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
+    # LF, never CRLF: on Windows a text-mode stdout writes "\r\n", and the workflow feeds this
+    # output to pytest through `$(cat ...)`. Bash does not split on "\r", so every path but the
+    # last would reach pytest as "tests/test_x.py\r" — file not found, on every leg.
+    sys.stdout.reconfigure(newline="\n")  # type: ignore[union-attr]
     if len(argv) == 3 and argv[0] == "files":
         i, n = parse_shard(argv[2])
         for path in partition(test_files(Path(argv[1])), n)[i - 1]:

@@ -603,7 +603,9 @@ jobs:
         run: |
           uv venv --python 3.12 .venv
           uv pip install -e ".[dev]"
-          python ../scripts/windows_shard_check.py files tests ${{ matrix.shard }}/3 > shard-files.txt
+          .venv/Scripts/python ../scripts/windows_shard_check.py files tests ${{ matrix.shard }}/3 > shard-files.txt
+          # Fails the leg loudly if it got no files, rather than letting a bare `pytest` run all.
+          test -s shard-files.txt
           # The ids this leg runs, for windows-shard-check. Collection only, no tests run.
           .venv/Scripts/python -m pytest -q --collect-only $(cat shard-files.txt) </dev/null > shard-ids.txt
           .venv/Scripts/python -m pytest -q $(cat shard-files.txt) </dev/null
@@ -644,7 +646,7 @@ jobs:
           uv venv --python 3.12 .venv
           uv pip install -e ".[dev]"
           .venv/Scripts/python -m pytest -q --collect-only </dev/null > all-ids.txt
-          python ../scripts/windows_shard_check.py verify all-ids.txt ../shard-ids/*/shard-ids.txt
+          .venv/Scripts/python ../scripts/windows_shard_check.py verify all-ids.txt ../shard-ids/*/shard-ids.txt
 
   # GRPH-P57 D2: the security scans that a fleet merge into the RELEASE ref requires, attested
   # as `scans_clean` on the pull request's head. Deliberately NOT in `ci.needs` and never a
