@@ -399,6 +399,13 @@ def _rows(fn, db: Session, project_id: str, start: date, end: date) -> list[dict
                                                                  until=until)]
 
 
+def _within(rows: list[dict], start: date, end: date) -> list[dict]:
+    """The rows `_rows` would have read over [`start`, `end`]: those of the weeks in its span."""
+    since, until = _span(start, end)
+    lo, hi = since.date().isoformat(), until.date().isoformat()
+    return [r for r in rows if lo <= r["week_start"] < hi]
+
+
 def _coverage(rows: list[dict]) -> dict:
     return {"deployments_reported": 1 if rows else 0,
             "weeks_reported": len({r["week_start"] for r in rows})}
@@ -518,8 +525,14 @@ def impact(db: Session, project_id: str, *, start: date, end: date) -> dict:
     Live: every row is computed from the stored data at the moment of the read.
     """
     window = rule_effect_window(end)
-    gates = _rows(ws.gate_rows, db, project_id, start, end)
-    win = _rows(ws.gate_rows, db, project_id, date.fromisoformat(window["from"]), end)
+    win_start = date.fromisoformat(window["from"])
+    # One gate read over the weeks of both the range and the rule-effect window (they share
+    # `end`, so they overlap): each is that read's rows in its own weeks. A gate row belongs to
+    # one week and is counted from that week's events only, so slicing the wider read gives
+    # the same rows as reading each span on its own (GRPH-2490).
+    both = _rows(ws.gate_rows, db, project_id, min(start, win_start), end)
+    gates = _within(both, start, end)
+    win = _within(both, win_start, end)
     line = _rows(ws.line_rows, db, project_id, start, end)
     attention = _rows(ws.attention_rows, db, project_id, start, end)
     delivery = _rows(ws.delivery_rows, db, project_id, start, end)
