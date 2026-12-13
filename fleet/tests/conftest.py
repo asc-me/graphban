@@ -91,6 +91,140 @@ def no_booting_out_the_real_service(monkeypatch):
     monkeypatch.delenv("GBFLEET_SERVICE_EVERY", raising=False)
 
 
+class VendorBinaryRefused(AssertionError):
+    """A test executed a vendor CLI installed on the host (GRPH-2462)."""
+
+
+#: The modules whose tests reach the installed-model probe without testing it: `doctor.run()`
+#: -> `check_matrix` -> `matrix.doctor_lines` -> `installed_checker` -> `resolve` and
+#: `known_models`, which ran the developer's own `cursor-agent --list-models`, `grok models`,
+#: `codex debug models` and waited on each one. That made these the slowest tests in the suite
+#: (20-64s each) and their outcome a report on which vendor CLIs the machine had installed.
+#: The probe's own tests (`test_adapters`, `test_*_adapter`, `test_model_selection`) point it
+#: at stub binaries under the test's temp directory and are not listed here.
+_PROBE_FREE_MODULES = {"test_doctor", "test_matrix", "test_surface"}
+
+
+def _vendor_binary_names() -> set[str]:
+    from gbfleet import adapters
+
+    return {a.binary.lower() for a in adapters.ADAPTERS.values()}
+
+
+def _temp_roots(tmp_path_factory) -> list[Path]:
+    import tempfile
+
+    roots = [tmp_path_factory.getbasetemp(), Path(tempfile.gettempdir())]
+    return [r.resolve() for r in roots]
+
+
+def _host_vendor_binary(cmd, names: set[str], roots: list[Path]) -> bool:
+    """True when `cmd` runs a vendor CLI that is not a stub this test wrote under a temp dir."""
+    if isinstance(cmd, (str, bytes, os.PathLike)):
+        argv0 = cmd if isinstance(cmd, os.PathLike) else None
+    else:
+        argv0 = cmd[0] if cmd else None
+    if argv0 is None:
+        return False
+    path = Path(os.fsdecode(argv0))
+    name = path.name.lower()
+    if path.suffix.lower() in {".exe", ".cmd", ".bat"}:
+        name = path.stem.lower()
+    if name not in names:
+        return False
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    return not any(resolved.is_relative_to(r) for r in roots)
+
+
+@pytest.fixture
+def vendor_binary_sentinel(monkeypatch, tmp_path_factory):
+    """Fail the test if it starts a host vendor binary by ANY route (GRPH-2462).
+
+    Guarded at `subprocess.Popen`, which `subprocess.run` and every other helper go through,
+    rather than at `adapters._run_version` alone: `codex.read_catalog` calls `subprocess.run`
+    directly, and a sentinel one wrapper too high would let it through. The refusal is also
+    asserted at teardown, because `installed_checker` swallows any exception `known_models`
+    raises ("cannot be asked") and the raise alone would not reach the test.
+    """
+    names = _vendor_binary_names()
+    roots = _temp_roots(tmp_path_factory)
+    refused: list[str] = []
+    real_popen = subprocess.Popen
+
+    class GuardedPopen(real_popen):
+        def __init__(self, args, *a, **kw):
+            if _host_vendor_binary(args, names, roots):
+                shown = args if isinstance(args, (str, bytes)) else " ".join(map(str, args))
+                refused.append(str(shown))
+                raise VendorBinaryRefused(f"test executed a host vendor binary: {shown}")
+            super().__init__(args, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", GuardedPopen)
+    yield refused
+    assert not refused, (
+        "a test executed vendor binaries installed on this machine; stub the probe "
+        f"(`stub_vendor_probe`) instead: {refused}")
+
+
+def _fixed_version(adapter) -> str:
+    """A version string the adapter's own support range permits."""
+    from gbfleet.adapters import _fmt, parse_version
+
+    support = adapter.support
+    if support.exact is not None:
+        return _fmt(support.exact)
+    if support.verified_against and support.permits(parse_version(support.verified_against)):
+        return support.verified_against
+    return _fmt(support.minimum)
+
+
+@pytest.fixture
+def stub_vendor_probe(monkeypatch, tmp_path_factory):
+    """The installed-model probe answers for host vendor binaries without running them.
+
+    The fixed answer: `--version` reports a version inside the adapter's support range, and
+    every other probe (`--list-models`, `models`, `debug models`) prints nothing, which each
+    adapter's `known_models` reads as None — "cannot be asked", never "not served" (D11). A
+    stub binary the test wrote under its temp directory still runs for real, so a test that
+    builds a fake vendor keeps the answer it built.
+    """
+    from gbfleet import adapters
+
+    names = _vendor_binary_names()
+    roots = _temp_roots(tmp_path_factory)
+    by_binary = {a.binary.lower(): a for a in adapters.ADAPTERS.values()}
+    real = adapters._run_version
+
+    def fixed(binary, argv):
+        if not _host_vendor_binary([binary], names, roots):
+            return real(binary, argv)
+        path = Path(binary)
+        name = path.stem if path.suffix.lower() in {".exe", ".cmd", ".bat"} else path.name
+        adapter = by_binary[name.lower()]
+        if tuple(argv) == tuple(adapter.version_argv):
+            return _fixed_version(adapter)
+        return ""
+
+    monkeypatch.setattr(adapters, "_run_version", fixed)
+    # The harness-surface scan `doctor --surface` runs asks grok what it loads with a bare
+    # `grok inspect --json`. Its fixed answer is an empty inventory: nothing loaded.
+    from gbfleet import surface
+
+    monkeypatch.setattr(surface, "grok_inspect", lambda _repo: {})
+
+
+@pytest.fixture(autouse=True)
+def no_host_vendor_binaries(request):
+    """In the doctor, matrix and surface tests, nothing executes a host vendor binary."""
+    if request.module.__name__.rsplit(".", 1)[-1] not in _PROBE_FREE_MODULES:
+        return
+    request.getfixturevalue("vendor_binary_sentinel")
+    request.getfixturevalue("stub_vendor_probe")
+
+
 @pytest.fixture(autouse=True)
 def roomy_machine(request, monkeypatch):
     """Pin `hostos.available_memory` unless a test asks for the real one.
