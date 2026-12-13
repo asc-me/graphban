@@ -996,6 +996,14 @@ export const api = {
     if (opts.windowDays) q.set("window_days", String(opts.windowDays));
     return request<import("@/lib/types").HarnessSavings>(`/harness/savings?${q.toString()}`);
   },
+  /** GRPH-P126: the five impact groups for one project over the last `days` days. */
+  harnessImpact: (projectId: string, opts: { days: number }) => {
+    const day = (d: Date) => d.toISOString().slice(0, 10);
+    const to = new Date();
+    const from = new Date(to.getTime() - opts.days * 86_400_000);
+    const q = new URLSearchParams({ project_id: projectId, from: day(from), to: day(to) });
+    return request<import("@/lib/types").ImpactReport>(`/harness/impact?${q.toString()}`);
+  },
   /** GRPH-P108: the open bench request, else the latest, else null. */
   benchRequest: (projectId: string) =>
     request<{ request: import("@/lib/types").BenchRequest | null }>(
