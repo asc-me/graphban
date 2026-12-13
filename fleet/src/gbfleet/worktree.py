@@ -301,8 +301,139 @@ def create(
             f"does not."
         )
 
+    # GRPH-2479. The `ls-remote` above is a read, and the name only reached the remote
+    # at the first push — so two clones cutting at once both read "free" and both took
+    # `gb/wave-216`. Creating the ref now, with a lease that says it must not exist, is
+    # the one step the remote arbitrates: the second clone's create is refused and the
+    # slot loop takes the next name. CI runs on pull requests, not branch pushes, so a
+    # ref at the base costs nothing until the child pushes onto it (a fast-forward).
+    reserve_remote_name(repo, branch, base_sha)
     _git(repo, "worktree", "add", "-q", "-b", branch, str(path), base_sha)
     return Worktree(path=Path(path), branch=branch, repo=Path(repo), base=base_sha)
+
+
+#: What `git push` prints when the remote ref is not an ancestor of what was pushed, or
+#: when a lease (`--force-with-lease=<ref>:`) found the ref already there.
+_REJECTED_MARKERS = ("non-fast-forward", "fetch first", "stale info", "[rejected]",
+                     "already exists")
+
+
+def push_rejected(text: str) -> bool:
+    """True when a push failure is the remote refusing to move a ref somebody else owns.
+
+    Not a network failure, not a permission failure: those leave the name's owner
+    unknown, and moving the work to another name on an unknown is how it would end up
+    under two names for no reason.
+    """
+    low = (text or "").lower()
+    return any(marker in low for marker in _REJECTED_MARKERS)
+
+
+def _create_remote_ref(repo: Path | str, remote: str, name: str, sha: str) -> tuple[bool, str]:
+    """`(ok, error)`: create `refs/heads/<name>` at `sha` on `remote`, only if it is absent.
+
+    `--force-with-lease=<ref>:` with an empty expected value is git's "must not exist":
+    the remote compares and swaps, so of two clones creating one name at once exactly
+    one wins, whatever sha each pushes.
+    """
+    ref = f"refs/heads/{name}"
+    proc = _bounded_git(
+        ["git", "push", "-q", f"--force-with-lease={ref}:", remote, f"{sha}:{ref}"], repo,
+    )
+    if proc.returncode == 0:
+        return True, ""
+    return False, (proc.stderr or proc.stdout or "push failed").strip().replace("\n", " ")[:300]
+
+
+def reserve_remote_name(repo: Path | str, branch: str, sha: str) -> None:
+    """Claim `branch` on the remote at `sha` before cutting it (GRPH-2479).
+
+    No remote: nothing to claim, as `remote_name` reads it. A lease refusal raises
+    `RemoteBranchTaken` — another clone took the name between the read and now. Any
+    other failure raises `GitError`: whether the name is free is unknown, and cutting
+    a name that might be taken is the defect this closes.
+    """
+    remote = remote_for(repo)
+    if not remote:
+        return
+    ok, err = _create_remote_ref(repo, remote, branch, sha)
+    if ok:
+        return
+    if push_rejected(err):
+        raise RemoteBranchTaken(
+            f"{branch} was created on {remote} by someone else between the check and the "
+            f"cut ({err[:160]}); taking the next name"
+        )
+    raise GitError(
+        f"could not reserve {branch} on {remote} ({err}); not cutting a name another "
+        "clone might be cutting too"
+    )
+
+
+def remote_holds(repo: Path | str, branch: str, sha: str) -> bool | None:
+    """Whether the remote's `branch` already contains `sha`. None when it cannot be read.
+
+    The remote tip is fetched first: an ancestry check against a sha this clone has never
+    seen answers False, and False here would move an item's own branch.
+    """
+    there = remote_name(repo, branch)
+    if not there.known:
+        return None
+    if not there.exists:
+        return False
+    if there.sha == sha:
+        return True
+    proc = _bounded_git(["git", "fetch", "-q", there.remote, f"refs/heads/{branch}"], repo)
+    if proc.returncode != 0:
+        return None
+    return is_ancestor(Path(repo), sha, there.sha)
+
+
+def move_to_free_name(repo: Path | str, branch: str, item: str = "") -> Pushed:
+    """Publish `branch`'s tip under a name nobody owns, and say which (GRPH-2479).
+
+    For a push the remote refused because the name already carries another item's work.
+    Forcing would destroy that work; waiting for a person stranded GRPH-2455 for hours.
+    The tip goes to `<branch>--<item>--moved` (then with the tip's sha, then numbered),
+    created with a must-not-exist lease so this cannot land on somebody else's ref
+    either. A name already holding exactly this tip is reused, so a retry is a no-op.
+    `Pushed.branch` is the new name and `moved_from` the old one; the local `branch` is
+    left where it is.
+    """
+    remote = remote_for(repo)
+    if not remote:
+        return Pushed(branch=branch, skipped=True, reason="this repository has no remote")
+    sha = _git(repo, "rev-parse", "--verify", f"{branch}^{{commit}}").strip()
+    if remote_holds(repo, branch, sha):
+        # The remote is AHEAD and already carries this tip — the child pushed more from its
+        # own checkout. That is this item's branch, not somebody else's.
+        return Pushed(branch=branch, remote=remote, ok=True)
+    label = re.sub(r"[^A-Za-z0-9]+", "-", item or "work").strip("-") or "work"
+    stem = f"{branch}{ITEM_BRANCH_SEP}{label}--moved"
+    names = [stem, f"{stem}-{sha[:8]}", *(f"{stem}-{sha[:8]}-{n}" for n in range(2, 10))]
+    last = ""
+    for name in names:
+        local = _commit_sha(repo, name)
+        if local and local != sha:
+            continue
+        there = remote_name(repo, name)
+        if not there.known:
+            return Pushed(branch=name, remote=remote,
+                          reason=f"could not ask {remote} about {name}: {there.reason}")
+        if there.exists and there.sha != sha:
+            continue
+        if not there.exists:
+            ok, err = _create_remote_ref(repo, remote, name, sha)
+            if not ok:
+                last = err
+                if push_rejected(err):
+                    continue
+                return Pushed(branch=name, remote=remote, reason=f"push refused: {err[:200]}")
+        if not local:
+            _git(repo, "branch", name, sha)
+        return Pushed(branch=name, remote=remote, ok=True, moved_from=branch)
+    return Pushed(branch=branch, remote=remote,
+                  reason=f"no free name under {stem} on {remote}" + (f" ({last})" if last else ""))
 
 
 def porcelain(worktree: Path) -> list[str]:
@@ -584,6 +715,11 @@ class Pushed:
     ok: bool = False
     skipped: bool = False
     reason: str = ""
+    #: GRPH-2479. The remote refused to move `branch` because it carries somebody else's
+    #: commits (non-fast-forward). `move_to_free_name` is the answer, not a person.
+    rejected: bool = False
+    #: Set by `move_to_free_name`: the name the work could not be pushed under.
+    moved_from: str = ""
 
 
 def commits_beyond_base(repo: Path | str, branch: str, base: str) -> int:
@@ -862,7 +998,8 @@ def push_branch(repo: Path | str, branch: str, base: str) -> Pushed:
         # Loud, never silent. A branch that did not reach the remote is invisible to review,
         # and a supervisor that swallowed the failure would leave the reviewer to infer it
         # from an empty diff — which is exactly the defect this exists to close.
-        return Pushed(branch=branch, remote=remote, reason=f"push refused: {str(exc)[:200]}")
+        return Pushed(branch=branch, remote=remote, reason=f"push refused: {str(exc)[:200]}",
+                      rejected=push_rejected(str(exc)))
     return Pushed(branch=branch, remote=remote, ok=True)
 
 
@@ -1177,7 +1314,8 @@ def push_commit(repo: Path | str, sha: str, branch: str) -> Pushed:
     try:
         _git(repo, "push", "-q", remote, f"{sha}:refs/heads/{branch}")
     except GitError as exc:
-        return Pushed(branch=branch, remote=remote, reason=f"push refused: {str(exc)[:200]}")
+        return Pushed(branch=branch, remote=remote, reason=f"push refused: {str(exc)[:200]}",
+                      rejected=push_rejected(str(exc)))
     return Pushed(branch=branch, remote=remote, ok=True)
 
 

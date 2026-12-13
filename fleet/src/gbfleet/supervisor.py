@@ -520,6 +520,9 @@ class Wave:
     #: Original branch -> (side branch, why). A salvage or rework that must not move the
     #: ref a landed fix already uses (GRPH-1053).
     diverted: dict[str, tuple[str, str]] = field(default_factory=dict)
+    #: Original branch -> the name its tip was pushed under instead, because the remote
+    #: already had the original carrying another item's commits (GRPH-2479).
+    moved: dict[str, str] = field(default_factory=dict)
     #: "{item}: pinned until {stamp}" for a bounce pin whose author has no live child
     #: (GRPH-1324). Cleared when that item is delegated. An exit while any remain names
     #: them under `waits` and is not `idle`.
@@ -3223,11 +3226,12 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
                 pushed = wt_mod.push_commit(repo, capped, child.branch)
             else:
                 pushed = wt_mod.push_branch(repo, child.branch, child.base)
+                pushed = _move_if_rejected(wave, client, repo, child.branch, item, pushed)
         except Exception as exc:  # noqa: BLE001 — a failed publish is reported, never fatal
             _note_once(wave, f"{child.branch}: publish on review failed ({exc})")
             wave.review_unreadable[child.branch] = list(items)
             continue
-        wave.published[child.branch] = pushed
+        wave.published[pushed.branch if pushed.moved_from else child.branch] = pushed
         if capped:
             _note_once(wave, _capped_line(child.branch, owner, capped, later))
             if pushed.ok and owner not in items:
@@ -3252,6 +3256,38 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
             wave.review_unreadable[child.branch] = list(items)
             if not pushed.skipped:
                 _note_once(wave, f"{child.branch}: {pushed.reason}")
+
+
+def _move_if_rejected(wave: Wave, client: Graphban | None, repo: Path, branch: str,
+                      item: str, pushed: wt_mod.Pushed) -> wt_mod.Pushed:
+    """A push the remote refused as non-fast-forward goes out under a free name (GRPH-2479).
+
+    The name on the remote carries another item's commits — two drains in separate clones
+    cut the same `gb/<wave>-N`, and the other pushed first. Forcing would destroy that
+    item's work, and blocking the item for a person stranded GRPH-2455 for hours. So the
+    tip is pushed under `move_to_free_name`'s name and the item's branch is pointed there
+    (`kind="moved"`), and the wave goes on. Anything that is not a rejection, or a move
+    that itself failed, is returned as it was and reported the old way.
+    """
+    if not (pushed.rejected and item):
+        return pushed
+    try:
+        moved = wt_mod.move_to_free_name(repo, branch, item)
+    except Exception as exc:  # noqa: BLE001 — reported, never fatal
+        _note_once(wave, f"{branch}: {pushed.reason}; moving it to a free name failed ({exc})")
+        return pushed
+    if not moved.ok:
+        _note_once(wave, f"{branch}: {pushed.reason}; moving it to a free name failed: "
+                         f"{moved.reason}")
+        return pushed
+    wave.moved[branch] = moved.branch
+    reason = (f"{branch} on {moved.remote} carries another item's commits (the push was "
+              f"refused as non-fast-forward); pushed as {moved.branch}")
+    observe.emit("branch_moved", item=item, branch=branch, detail=f"{item}: {reason}")
+    _observe(wave, client, item, "branch move not recorded", kind="moved",
+             branch=moved.branch, commit=_branch_head(repo, moved.branch) or None,
+             reason=reason)
+    return moved
 
 
 def _first_item_tip(repo: Path, branch: str, base: str,
@@ -3339,9 +3375,16 @@ def _publish(wave: Wave, tree: Worktree, *, client: Graphban | None = None,
             pushed = wt_mod.push_commit(tree.repo, capped, target)
         else:
             pushed = wt_mod.push_branch(tree.repo, target, tree.base)
+            if not divert_reason:
+                pushed = _move_if_rejected(wave, client, tree.repo, target, item, pushed)
     except Exception as exc:  # noqa: BLE001 — a failed publish is reported, never fatal
         wave.failures.append(f"{target}: publish failed ({exc})")
         return ""
+    if pushed.moved_from:
+        # GRPH-2479. The PR, the published receipt and the return all name the new ref:
+        # the old one is another item's.
+        target = pushed.branch
+        tree = replace(tree, branch=target)
     if capped:
         wave.failures.append(_capped_line(target, owner, capped, later))
     wave.published[target] = pushed

@@ -6606,7 +6606,7 @@ def _linked_pr_is_superseded(repo: Path, row: dict, branch: str) -> bool:
 
 
 def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planner,
-                           logged: set) -> str:
+                           logged: set, rows_moved: dict | None = None) -> str:
     """Push `branch` when it exists only in this clone (GRPH-1891). "" when fine, else why not.
 
     `gh pr create` on an unpushed branch dies with `Head ref must be a branch`, and the
@@ -6617,14 +6617,32 @@ def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planne
     `_pr_opened` runs every poll and the server appends every observation, so an
     unguarded post grew a stuck item's evidence by one note per cycle. The kind is
     `unpushed`, not `withheld`: the server renders `withheld` as "pushed `{branch}`".
+
+    A push the remote refuses because the name carries another item's commits (GRPH-2479)
+    is moved to a free name, the item's branch is pointed there, and the new name is put
+    in `rows_moved[item]` so the caller proposes it instead of the other item's ref.
     """
+    if rows_moved is None:
+        rows_moved = {}
     try:
         if not wt_mod.branch_exists(repo, branch):
             return ""
         remote = wt_mod.remote_name(repo, branch)
-        if not remote.known or remote.exists:
+        if not remote.known:
+            return ""
+        # GRPH-2479. A name on the remote is not the same as this branch on the remote:
+        # `create` reserves the name at the base, and another clone may have pushed its
+        # own item under it. Only a remote tip that IS this tip needs no push.
+        if remote.exists and remote.sha == _tip(repo, branch):
             return ""
         pushed = wt_mod.push_branch(repo, branch, base)
+        if pushed.rejected and item:
+            moved = wt_mod.move_to_free_name(repo, branch, item)
+            if moved.ok:
+                if moved.moved_from:
+                    _record_moved(planner, item, branch, moved, repo, logged)
+                    rows_moved[item] = moved.branch
+                return ""
     except (OSError, subprocess.SubprocessError, wt_mod.GitError):
         return ""
     if pushed.ok or pushed.skipped:
@@ -6640,6 +6658,23 @@ def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planne
             observe.emit("unpushed_note_lost", item=item,
                          detail=f"{item}: unpushed note not recorded: {exc}")
     return f"branch {branch} was never pushed and the push failed: {why}"
+
+
+def _record_moved(planner, item: str, branch: str, moved, repo: Path, logged: set) -> None:
+    """Point `item`'s branch at the name its tip was moved to (GRPH-2479). Never fatal."""
+    reason = (f"{branch} on {moved.remote} carries another item's commits (the push was "
+              f"refused as non-fast-forward); pushed as {moved.branch}")
+    observe.emit("branch_moved", item=item, branch=branch, detail=f"{item}: {reason}")
+    key = ("moved", item, moved.branch)
+    if planner is None or key in logged:
+        return
+    logged.add(key)
+    try:
+        planner.post_observation(item_id=item, kind="moved", branch=moved.branch,
+                                 commit=_tip(repo, moved.branch) or None, reason=reason)
+    except Exception as exc:  # noqa: BLE001 — reported, never fatal
+        observe.emit("moved_note_lost", item=item,
+                     detail=f"{item}: branch move not recorded: {exc}")
 
 
 def _pr_opened(rows: list[dict], repo: Path, base: str, logged: set, *,
@@ -6671,11 +6706,15 @@ def _pr_opened(rows: list[dict], repo: Path, base: str, logged: set, *,
                 not superseded and not _pr_missing_is_the_only_refusal(row)):
             ready.append(row)
             continue
-        unpushed = _publish_if_local_only(repo, branch, base, item, planner, logged)
+        moved: dict = {}
+        unpushed = _publish_if_local_only(repo, branch, base, item, planner, logged, moved)
         if unpushed:
             _note_pr_wait(logged, item, unpushed)
             waiting.append(row)
             continue
+        if moved.get(item):
+            branch = moved[item]
+            row["branch"] = branch
         try:
             subject = propose.title_subject(repo, branch, base)
             title, body = propose.describe(branch, [item] if item else [], subject)
