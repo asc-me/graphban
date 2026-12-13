@@ -108,6 +108,7 @@ export const SECTIONS: SectionDef[] = [
       { view: "live", icon: <Radio size={15} />, label: "Live", desc: "Who is on the project right now", dot: "agents_online", dotFallback: "live_agents", measure: "agents live", measureOne: "agent live" },
       { view: "runs", icon: <PlayCircle size={15} />, label: "Runs", desc: "Every supervisor drain on this box" },
       { view: "harness", icon: <Gauge size={15} />, label: "Harness", desc: "Which agent can review which change" },
+      { view: "impact", icon: <ChartLine size={15} />, label: "Impact", desc: "What the gates caught and what got fixed" },
     ],
   },
 ];

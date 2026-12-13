@@ -4765,3 +4765,72 @@ export interface SavingsContributionRow {
   holdout_wall_seconds: number;
   holdout_tokens: number;
 }
+
+// ---- GRPH-P126: the Impact read (GET /api/harness/impact) ----------------------------------
+
+/** A figure nobody reported: it says why. It is never rendered as 0 or as a dash alone. */
+export interface ImpactUnavailable { status: "unavailable"; reason: string; needs?: string }
+export interface ImpactRatio {
+  status: "available"; value: number; numerator: number; denominator: number;
+}
+export type ImpactFigure = ImpactRatio | ImpactUnavailable;
+export interface ImpactCoverage { deployments_reported: number; weeks_reported: number }
+export interface ImpactCatchPart {
+  status: "available";
+  refusals: number | null; catches: number | null; friction: number | null;
+  high_risk_catches: number | null; unclassified_catches: number; high_risk_partial: boolean;
+  catches_per_100_signed_off: ImpactFigure;
+}
+export interface ImpactPerRule {
+  rule_id: string; level: string; risk_class: string | null;
+  refusals: number | null; catches: number | null; friction: number | null;
+  high_risk_catches: number | null; would_refuse: number | null;
+}
+export type ImpactCaught = ImpactUnavailable | (ImpactCatchPart & {
+  coverage: ImpactCoverage;
+  rule_gates: ImpactCatchPart | ImpactUnavailable;
+  review: ImpactCatchPart | ImpactUnavailable;
+  per_rule: ImpactPerRule[];
+});
+export interface ImpactRuleSide {
+  signed_off_items: number | null; fixes_after_signoff: number | null; fixes_per_100_items?: number;
+}
+export interface ImpactRuleRow {
+  rule_id: string;
+  status: "available" | "unavailable" | "not_enough_data" | "no_comparison_period";
+  reason?: string; floor?: number;
+  observing: ImpactRuleSide | null; enforcing: ImpactRuleSide | null;
+}
+export type ImpactRuleEffect = ImpactUnavailable | {
+  status: "available"; floor: number; weeks: number;
+  window: { from: string; to: string }; rules: ImpactRuleRow[];
+};
+export type ImpactFixed = ImpactUnavailable | {
+  status: "available"; coverage: ImpactCoverage;
+  fixes_merged: number; fixes_found_by_fleet: number | null; fixes_refixed: number | null;
+  blocking_fixes_closed: number | null;
+  found_by_fleet_pct: ImpactFigure; stuck_pct: ImpactFigure;
+  mean_seconds_blocked: ImpactFigure; tokens_per_fix: ImpactFigure;
+  share_of_signed_off_pct: ImpactFigure; person_time: ImpactUnavailable | Record<string, unknown>;
+};
+export type ImpactDelivery = ImpactUnavailable | {
+  status: "available"; kind: "buckets" | "mean"; coverage: ImpactCoverage;
+  items_done: number | null;
+  median_bucket?: { status: "available"; value: string } | ImpactUnavailable;
+  share_within_24h_pct?: ImpactFigure;
+  mean_seconds_created_to_done?: ImpactFigure;
+  partial?: boolean;
+};
+export type ImpactAttention = ImpactUnavailable | {
+  status: "available"; coverage: ImpactCoverage;
+  decisions_per_100_signed_off: ImpactFigure; mean_seconds_waited: ImpactFigure;
+};
+export interface ImpactReport {
+  range: { from: string; to: string };
+  coverage: { deployments_reporting_v2: number; partial: boolean; has_v2: boolean };
+  caught_before_merge: ImpactCaught;
+  rule_effect: ImpactRuleEffect;
+  fixed_without_you: ImpactFixed;
+  delivery: ImpactDelivery;
+  human_attention: ImpactAttention;
+}
