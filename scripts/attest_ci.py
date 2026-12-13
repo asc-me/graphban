@@ -626,22 +626,130 @@ def _search_items(url: str, key: str, **arguments) -> list[dict]:
     return [r for r in rows or [] if isinstance(r, dict)]
 
 
-def items_on_branch(url: str, key: str, branch: str, search=None) -> list[str]:
+#: Supervisor notes that name a commit on the item's own branch: the branch head
+#: (`items.HEAD_MARKER`) and a child's commit (`items.COMMITTED_MARKER`). The strings are
+#: copied, not imported: this script runs in CI with no backend on the path.
+_ITEM_COMMIT_MARKERS = ("gbfleet: head is ", "gbfleet: committed ")
+_NOTE_SHA = re.compile(r"\b([0-9a-f]{7,40})\b")
+
+
+def recorded_commits(row: dict) -> list[str]:
+    """Every commit a supervisor note on `row` names as the item's head or commit."""
+    out: list[str] = []
+    for e in row.get("evidence") or []:
+        if not isinstance(e, dict):
+            continue
+        detail = str(e.get("detail") or "")
+        for marker in _ITEM_COMMIT_MARKERS:
+            if marker not in detail:
+                continue
+            m = _NOTE_SHA.search(detail[detail.index(marker) + len(marker):])
+            if m and m.group(1) not in out:
+                out.append(m.group(1))
+    return out
+
+
+def _git_answer(*args: str) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(["git", *args], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def carries(commit: str, sha: str) -> bool | None:
+    """Whether `sha` is `commit` or one of its ancestors. None when git cannot say.
+
+    Three answers on purpose. A checkout that cannot read `commit` at all, or a shallow
+    one, has not looked: an ancestor past the shallow boundary is absent from it and
+    would read as "not in the history". A full checkout that has `commit` and not `sha`
+    HAS looked — everything `commit` reaches is there, so `sha` is not in its history.
+    """
+    if not commit or not sha:
+        return None
+    have = _git_answer("cat-file", "-e", f"{commit}^{{commit}}")
+    if have is None or have.returncode != 0:
+        return None
+    shallow = _git_answer("rev-parse", "--is-shallow-repository")
+    if shallow is None or shallow.returncode != 0 or shallow.stdout.strip() != "false":
+        return None
+    there = _git_answer("cat-file", "-e", f"{sha}^{{commit}}")
+    if there is None:
+        return None
+    if there.returncode != 0:
+        return False
+    got = _git_answer("merge-base", "--is-ancestor", sha, commit)
+    if got is None or got.returncode not in (0, 1):
+        return None
+    return got.returncode == 0
+
+
+def _named_in_range(item: str, base: str, commit: str) -> bool:
+    """True when a commit subject in `base..commit` names `item` as a whole key."""
+    if not base or not commit:
+        return False
+    got = _git_answer("log", "--format=%s", f"{base}..{commit}")
+    if got is None or got.returncode != 0:
+        return False
+    want = re.compile(rf"(?<![A-Za-z0-9-]){re.escape(item)}(?![0-9])")
+    return any(want.search(line) for line in got.stdout.splitlines())
+
+
+def on_another_history(row: dict, commit: str, base: str = "") -> str:
+    """Why `commit` is not this item's work, or "" (GRPH-2479).
+
+    A branch NAME is not a history. Two drains in separate clones both cut `gb/wave-216`;
+    one pushed, and its CI run was attested on the other clone's item too, whose commits
+    were never on the remote. So an item matched by branch name alone is dropped when the
+    ledger names commits for it and the attested commit carries none of them.
+
+    "" is not "it is this item's work". It also covers an item with no commit recorded
+    and a checkout that could not answer: nothing was compared, and the branch match
+    stands as it did before. Only a comparison that ran and found a different history
+    drops the item.
+    """
+    recorded = recorded_commits(row)
+    if not recorded or not commit:
+        return ""
+    answers = [carries(commit, sha) for sha in recorded]
+    if any(a is True for a in answers) or any(a is None for a in answers):
+        return ""
+    item = str(row.get("id") or "")
+    if item and _named_in_range(item, base, commit):
+        return ""
+    named = ", ".join(sha[:12] for sha in recorded[-3:])
+    return (f"its recorded commit(s) {named} are not in {commit[:12]}'s history: another "
+            "item's work under the same branch name")
+
+
+def items_on_branch(url: str, key: str, branch: str, search=None, *, commit: str = "",
+                    base: str = "", dropped: list | None = None) -> list[str]:
     """Keys of items whose recorded `branch` is this run's head branch (GRPH-1409).
 
     Two items can share one branch and one PR, and a PR title names only one of them. The
     other then had no run that could ever attest it. Best effort: an unreachable server
     adds nothing, and the PR text still decides.
+
+    With `commit` (GRPH-2479), an item whose recorded commits are not in that commit's
+    history is left out: see `on_another_history`. Each one goes into `dropped` as
+    `(key, why)` so the caller can say it rather than skip it silently.
     """
     if not branch:
         return []
     search = search or _search_items  # looked up at call time, so a test can replace it
     found: list[str] = []
+    seen: set[str] = set()
     for status in ("in_progress", "review", "done"):
         for row in search(url, key, status=status, fields="full", limit=10_000):
             k = str(row.get("id") or "")
-            if row.get("branch") == branch and k and k not in found:
-                found.append(k)
+            if row.get("branch") != branch or not k or k in seen:
+                continue
+            seen.add(k)
+            why = on_another_history(row, commit, base) if commit else ""
+            if why:
+                if dropped is not None:
+                    dropped.append((k, why))
+                continue
+            found.append(k)
     return found
 
 
@@ -735,11 +843,18 @@ def main(argv: list[str] | None = None) -> int:
     # recorded branch this is are attested too, and each one that the text did not name is
     # printed so it is never attested silently.
     if declared(args.title, args.body, args.text, args.branch) is None:
-        for extra in items_on_branch(url, key, args.branch):
+        dropped: list = []
+        for extra in items_on_branch(url, key, args.branch, commit=args.commit,
+                                     base=args.base, dropped=dropped):
             if extra not in keys:
                 print(f"{extra}: recorded branch is {args.branch}, not named in the PR text; "
                       "attesting it too")
                 keys.append(extra)
+        # GRPH-2479: never silent. An item left out here gets no receipt from this run.
+        for skipped, why in dropped:
+            if skipped not in keys:
+                print(f"{skipped}: recorded branch is {args.branch}, but {why}; "
+                      "not attesting it")
     # GRPH-1541: said out loud, so a PR that meant to claim one of these knows to write
     # `Fixes <id>` or `Attests: <id>` rather than finding out at `done`.
     for skipped in (k for k in mentioned if k not in keys):

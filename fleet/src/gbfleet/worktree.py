@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import uuid
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -267,21 +268,6 @@ def create(
             "attach this worker to somebody else's history, and auto-suffixing would "
             "make the branch stop identifying the agent. Reap or rename it first."
         )
-    # Before any worktree exists. A name the remote already has is an earlier run's
-    # branch (GRPH-1088). Cutting it and pushing later fast-forwards that ref when
-    # the old tip is an ancestor — `push_branch` is right to allow that for a branch
-    # this process just published, so the refusal is choosing a different name.
-    named = remote_name(repo, branch)
-    if not named.known:
-        raise GitError(
-            f"could not ask {named.remote} whether {branch} already exists "
-            f"({named.reason}); not cutting a name that might be an earlier run's"
-        )
-    if named.exists:
-        raise RemoteBranchTaken(
-            f"{branch} exists on {named.remote} at {named.sha[:12]}; refusing to "
-            "cut onto a branch the remote already has"
-        )
     base_sha = _git(repo, "rev-parse", base).strip()
 
     # Checked against the base COMMIT, before the worktree exists. Checking afterwards
@@ -301,15 +287,43 @@ def create(
             f"does not."
         )
 
-    # GRPH-2479. The `ls-remote` above is a read, and the name only reached the remote
-    # at the first push — so two clones cutting at once both read "free" and both took
-    # `gb/wave-216`. Creating the ref now, with a lease that says it must not exist, is
-    # the one step the remote arbitrates: the second clone's create is refused and the
-    # slot loop takes the next name. CI runs on pull requests, not branch pushes, so a
-    # ref at the base costs nothing until the child pushes onto it (a fast-forward).
+    # GRPH-2479. The `ls-remote` below is a read, and a branch only reaches the remote at
+    # its first push — so two clones cutting at once both read "free" and both took
+    # `gb/wave-216`. The name is claimed first, as a slot ref the remote creates only if
+    # it is absent: that compare-and-swap is the one step the remote arbitrates, and the
+    # second clone's claim is refused. The claim comes BEFORE the read on purpose. The
+    # holder drops it only once its branch is on the remote, so a clone that gets the
+    # claim and then reads the heads sees every branch an earlier holder published.
     reserve_remote_name(repo, branch, base_sha)
-    _git(repo, "worktree", "add", "-q", "-b", branch, str(path), base_sha)
+    try:
+        # A name the remote already has is an earlier run's branch (GRPH-1088). Cutting
+        # it and pushing later fast-forwards that ref when the old tip is an ancestor —
+        # `push_branch` is right to allow that for a branch this process just published,
+        # so the refusal is choosing a different name.
+        named = remote_name(repo, branch)
+        if not named.known:
+            raise GitError(
+                f"could not ask {named.remote} whether {branch} already exists "
+                f"({named.reason}); not cutting a name that might be an earlier run's"
+            )
+        if named.exists:
+            raise RemoteBranchTaken(
+                f"{branch} exists on {named.remote} at {named.sha[:12]}; refusing to "
+                "cut onto a branch the remote already has"
+            )
+        _git(repo, "worktree", "add", "-q", "-b", branch, str(path), base_sha)
+    except BaseException:
+        # Nothing was cut under the name, so nothing holds it.
+        release_remote_name(repo, branch)
+        raise
     return Worktree(path=Path(path), branch=branch, repo=Path(repo), base=base_sha)
+
+
+#: Where a slot name is claimed on the remote before its branch exists there (GRPH-2479).
+#: Not under `refs/heads/`: a claim is not a branch. It carries no work, no reviewer
+#: should see it in a branch list, and "is this branch on the remote" must go on meaning
+#: "its commits were published" everywhere that asks.
+SLOT_REF_PREFIX = "refs/gbfleet/slots/"
 
 
 #: What `git push` prints when the remote ref is not an ancestor of what was pushed, or
@@ -329,14 +343,13 @@ def push_rejected(text: str) -> bool:
     return any(marker in low for marker in _REJECTED_MARKERS)
 
 
-def _create_remote_ref(repo: Path | str, remote: str, name: str, sha: str) -> tuple[bool, str]:
-    """`(ok, error)`: create `refs/heads/<name>` at `sha` on `remote`, only if it is absent.
+def _create_remote_ref(repo: Path | str, remote: str, ref: str, sha: str) -> tuple[bool, str]:
+    """`(ok, error)`: create the full ref name `ref` at `sha` on `remote`, only if absent.
 
     `--force-with-lease=<ref>:` with an empty expected value is git's "must not exist":
     the remote compares and swaps, so of two clones creating one name at once exactly
     one wins, whatever sha each pushes.
     """
-    ref = f"refs/heads/{name}"
     proc = _bounded_git(
         ["git", "push", "-q", f"--force-with-lease={ref}:", remote, f"{sha}:{ref}"], repo,
     )
@@ -345,29 +358,91 @@ def _create_remote_ref(repo: Path | str, remote: str, name: str, sha: str) -> tu
     return False, (proc.stderr or proc.stdout or "push failed").strip().replace("\n", " ")[:300]
 
 
+def slot_ref(branch: str) -> str:
+    return f"{SLOT_REF_PREFIX}{branch}"
+
+
+def _claim_commit(repo: Path | str, branch: str, base_sha: str) -> str:
+    """A commit no other claim has: the base's tree, the base as parent, a random token.
+
+    The claim cannot be the base commit itself. Two clones cutting from one base would
+    push the same sha, and git sends nothing for a ref that already has the sha it is
+    asked to have — the second push is "up to date", the lease is never consulted, and
+    both clones are told they hold the name. Measured against a real remote; it is the
+    incident again, one layer down.
+    """
+    proc = subprocess.run(
+        ["git", "commit-tree", "--no-gpg-sign", f"{base_sha}^{{tree}}", "-p", base_sha,
+         "-m", f"gbfleet: slot claim {branch} {uuid.uuid4().hex}"],
+        cwd=str(repo), capture_output=True, text=True, env=_identity_env(repo),
+    )
+    sha = proc.stdout.strip()
+    if proc.returncode != 0 or not sha:
+        raise GitError(
+            f"could not write a claim for {branch} in {repo}: "
+            f"{(proc.stderr or proc.stdout).strip()[:200]}"
+        )
+    return sha
+
+
 def reserve_remote_name(repo: Path | str, branch: str, sha: str) -> None:
-    """Claim `branch` on the remote at `sha` before cutting it (GRPH-2479).
+    """Claim `branch` on the remote before cutting it from `sha` (GRPH-2479).
 
     No remote: nothing to claim, as `remote_name` reads it. A lease refusal raises
-    `RemoteBranchTaken` — another clone took the name between the read and now. Any
-    other failure raises `GitError`: whether the name is free is unknown, and cutting
-    a name that might be taken is the defect this closes.
+    `RemoteBranchTaken` — another clone holds the name and has not published it yet.
+    Any other failure raises `GitError`: whether the name is free is unknown, and cutting
+    a name that might be taken is the defect this closes. The claim is kept under the
+    same ref name in this clone, which is how `release_remote_name` knows it is ours.
     """
     remote = remote_for(repo)
     if not remote:
         return
-    ok, err = _create_remote_ref(repo, remote, branch, sha)
+    claim = _claim_commit(repo, branch, sha)
+    ok, err = _create_remote_ref(repo, remote, slot_ref(branch), claim)
     if ok:
+        _git(repo, "update-ref", slot_ref(branch), claim)
         return
     if push_rejected(err):
         raise RemoteBranchTaken(
-            f"{branch} was created on {remote} by someone else between the check and the "
-            f"cut ({err[:160]}); taking the next name"
+            f"{branch} is claimed on {remote} by another clone that has not pushed it "
+            f"yet ({err[:160]}); taking the next name"
         )
     raise GitError(
-        f"could not reserve {branch} on {remote} ({err}); not cutting a name another "
+        f"could not claim {branch} on {remote} ({err}); not cutting a name another "
         "clone might be cutting too"
     )
+
+
+def release_remote_name(repo: Path | str, branch: str) -> bool:
+    """Drop THIS clone's claim on `branch`. True when the remote deleted it (GRPH-2479).
+
+    Called when the branch itself has reached the remote (the head holds the name now),
+    when a tree ends with nothing built (nothing will ever be pushed under it), and when
+    a cut failed after the claim. A clone that holds no claim does nothing and makes no
+    network call. The delete is a compare-and-swap on the claim this clone wrote, so a
+    claim somebody else has made since is left alone. Never raises: a claim that could
+    not be dropped costs one slot name, and the work it guarded is already safe.
+    """
+    try:
+        ref = slot_ref(branch)
+        claim = _git(repo, "rev-parse", "--verify", "--quiet", ref, check=False).strip()
+        if not claim:
+            return False
+        remote = remote_for(repo)
+        if not remote:
+            return False
+        proc = _bounded_git(
+            ["git", "push", "-q", f"--force-with-lease={ref}:{claim}", remote, f":{ref}"],
+            repo,
+        )
+        gone = proc.returncode == 0
+        if gone or push_rejected(proc.stderr or proc.stdout or ""):
+            # Dropped, or the remote no longer has what this clone wrote. Either way the
+            # local record is spent. A network failure keeps it, for the next attempt.
+            _git(repo, "update-ref", "-d", ref, check=False)
+        return gone
+    except (OSError, subprocess.SubprocessError, GitError):
+        return False
 
 
 def remote_holds(repo: Path | str, branch: str, sha: str) -> bool | None:
@@ -423,7 +498,7 @@ def move_to_free_name(repo: Path | str, branch: str, item: str = "") -> Pushed:
         if there.exists and there.sha != sha:
             continue
         if not there.exists:
-            ok, err = _create_remote_ref(repo, remote, name, sha)
+            ok, err = _create_remote_ref(repo, remote, f"refs/heads/{name}", sha)
             if not ok:
                 last = err
                 if push_rejected(err):
@@ -1000,6 +1075,8 @@ def push_branch(repo: Path | str, branch: str, base: str) -> Pushed:
         # from an empty diff — which is exactly the defect this exists to close.
         return Pushed(branch=branch, remote=remote, reason=f"push refused: {str(exc)[:200]}",
                       rejected=push_rejected(str(exc)))
+    # GRPH-2479. The branch itself now holds the name on the remote; the claim is spent.
+    release_remote_name(repo, branch)
     return Pushed(branch=branch, remote=remote, ok=True)
 
 
@@ -1030,6 +1107,11 @@ def reap(wt: Worktree, message: str | None = None) -> Reaped:
             seat.unlink()
 
     leftover = porcelain(wt.path) + seats_present(wt.path)
+    if wt.base and not commits_beyond_base(wt.repo, wt.branch, wt.base):
+        # GRPH-2479. Nothing was built, so nothing will be pushed under this name: a
+        # reviewer's tree, or a child that never started. The claim `create` made goes
+        # back.
+        release_remote_name(wt.repo, wt.branch)
     # Diff shape is taken AFTER salvage and BEFORE removal: uncommitted work is now on
     # the branch, and the worktree still exists to be asked.
     shape = diff_shape_against(wt.path, wt.base or "", "HEAD")
@@ -1316,6 +1398,7 @@ def push_commit(repo: Path | str, sha: str, branch: str) -> Pushed:
     except GitError as exc:
         return Pushed(branch=branch, remote=remote, reason=f"push refused: {str(exc)[:200]}",
                       rejected=push_rejected(str(exc)))
+    release_remote_name(repo, branch)  # GRPH-2479: the head holds the name now
     return Pushed(branch=branch, remote=remote, ok=True)
 
 
