@@ -547,11 +547,36 @@ def _stop_no_progress_items(planner: Graphban, stall: dict,
             continue
         entry = {"marked": False, "status": str((row or {}).get("status") or ""),
                  "blocker": str((row or {}).get("blocker") or ""),
-                 "reason": str(stall.get("reason") or "")}
+                 "reason": item_stall_reason(stall, item)}
         if row is not None:
             _write_no_progress_blocker(planner, item, entry)
         stopped[item] = entry
     return stopped
+
+
+def refusal_subject(line: str) -> str:
+    """The item a refusal line is about: its leading `<item>:` (after an optional
+    `review-needs-person: `), or "" for a line that names no item first (GRPH-2487)."""
+    m = _ITEM_LINE.match(" ".join(str(line or "").split()))
+    return m.group(1) if m else ""
+
+
+def refusals_about(item: str, refusals) -> list[str]:
+    """Only the refusal lines about `item` (GRPH-2487). A refusal recorded for another item
+    in the same pass is never one of them, nor is a line that names no item."""
+    return [r for r in refusals or [] if refusal_subject(r) == item]
+
+
+def item_stall_reason(stall: dict, item: str) -> str:
+    """The stall's sentence for one item: its count and spend, and only what the children
+    were told about that item (GRPH-2487).
+
+    The stall's own `reason` quotes every item's refusals. Written onto each item's blocker,
+    GRPH-2408 carried "the children were told: GRPH-2432: bound_seat_refused (reach)", a
+    refusal of a different item, and read as a person-only step.
+    """
+    return outcome_mod.no_progress_reason(
+        {**stall, "refusals": refusals_about(item, stall.get("refusals"))})
 
 
 def _recheck_no_progress_stop(planner: Graphban, record: dict, path: Path) -> dict:
@@ -615,7 +640,10 @@ def _pass_refusals(wave: Wave, rows: dict[str, dict]) -> list[str]:
             said.append(text)
 
     for item, row in sorted(rows.items()):
-        for why in (review_refusal(row), review_needs_person(row), _latest_refusal(row)):
+        # GRPH-2487. The backstop's own blocker is the stop, not something a child was told.
+        own_hold = no_progress_hold(row)
+        for why in (review_refusal(row), "" if own_hold else review_needs_person(row),
+                    _latest_refusal(row)):
             if why:
                 add(f"{item}: {why}")
     for refused in wave.delegate_refused:
@@ -974,5 +1002,5 @@ def _wait_ids(planner: Graphban) -> list[str]:
 
 # Sibling `until_*` modules refer to each other, so they are imported LAST: every name
 # above is bound before a sibling that is still loading asks for it (GRPH-2455).
-from .until_review import review_needs_person, review_refusal
+from .until_review import no_progress_hold, review_needs_person, review_refusal
 from .until_merge import _latest_refusal
