@@ -62,14 +62,16 @@ function Figure({ f, unit, fmt }: { f: ImpactFigure | undefined; unit: string; f
 
 const secs = (s: number) => (s >= 3600 ? `${(s / 3600).toFixed(1)}h` : s >= 60 ? `${Math.round(s / 60)}m` : `${s}s`);
 
-function Group({ title, testid, coverage, children }: {
-  title: string; testid: string; coverage?: ImpactCoverage; children: ReactNode;
+function Group({ title, testid, coverage, note, children }: {
+  title: string; testid: string; coverage?: ImpactCoverage;
+  /** Replaces the weeks-reported line for a group whose window is not the picked range. */
+  note?: string; children: ReactNode;
 }) {
   return (
     <section data-testid={testid} className="mb-6">
       <h2 className="text-base font-medium">{title}</h2>
       <p className="text-xs text-faint" data-testid={`${testid}-coverage`}>
-        {coverage ? `Coverage: ${coverage.weeks_reported} ${coverage.weeks_reported === 1 ? "week" : "weeks"} reported` : "Coverage: no weeks reported"}
+        {note ?? (coverage ? `Coverage: ${coverage.weeks_reported} ${coverage.weeks_reported === 1 ? "week" : "weeks"} reported` : "Coverage: no weeks reported")}
       </p>
       <div className="mt-2">{children}</div>
     </section>
@@ -91,7 +93,8 @@ export function ImpactGroups({ r }: { r: ImpactReport }) {
         )}
       </Group>
 
-      <Group title="Rule effect" testid="impact-rule-effect">
+      <Group title="Rule effect" testid="impact-rule-effect"
+        note={re.status === "available" ? `Window: the last ${re.weeks} weeks, ${re.window.from} to ${re.window.to}; the range does not apply` : undefined}>
         {re.status !== "available" ? <Unavailable u={re} testid="impact-rule-effect-unavailable" /> : (
           <ul>
             {re.rules.map((x) => (

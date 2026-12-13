@@ -23,7 +23,7 @@ function report(over: Partial<ImpactReport> = {}): ImpactReport {
       catches_per_100_signed_off: ratio(8, 4, 50),
       rule_gates: unavailable("no_rows_reported"), review: unavailable("no_rows_reported"), per_rule: [],
     },
-    rule_effect: { status: "available", floor: 20, weeks: 26, window: { from: "a", to: "b" }, rules: [
+    rule_effect: { status: "available", floor: 20, weeks: 26, window: { from: "2026-06-15", to: "2026-12-13" }, rules: [
       { rule_id: "R1", status: "not_enough_data", floor: 20, observing: null, enforcing: null },
     ] },
     fixed_without_you: {
@@ -73,7 +73,9 @@ describe("ImpactView", () => {
       expect(await screen.findByTestId(`impact-${id}`)).toBeInTheDocument();
     }
     expect(screen.getByTestId("impact-caught-coverage")).toHaveTextContent("3 weeks reported");
-    expect(screen.getByTestId("impact-rule-effect-coverage")).toHaveTextContent("no weeks reported");
+    const ruleCov = screen.getByTestId("impact-rule-effect-coverage");
+    expect(ruleCov).toHaveTextContent("Window: the last 26 weeks, 2026-06-15 to 2026-12-13; the range does not apply");
+    expect(ruleCov).not.toHaveTextContent("no weeks reported");
     expect(screen.getByTestId("impact-caught-catches")).toHaveTextContent("4");
   });
 
@@ -85,6 +87,16 @@ describe("ImpactView", () => {
     expect(blocked).toHaveTextContent("not available: no blocking fixes were closed in this range");
     expect(blocked.textContent).not.toMatch(/\b0\b/);
     expect(screen.getByTestId("impact-attention-waited")).toHaveTextContent("nothing waited on a person");
+  });
+
+  it("an unavailable rule effect says why and claims no window", async () => {
+    harnessImpact.mockResolvedValueOnce(report({ rule_effect: unavailable("no_rows_reported") }));
+    show();
+    expect(await screen.findByTestId("impact-rule-effect-unavailable")).toHaveTextContent(
+      "not available: nothing was reported in this range");
+    const cov = screen.getByTestId("impact-rule-effect-coverage");
+    expect(cov).toHaveTextContent("Coverage: no weeks reported");
+    expect(cov).not.toHaveTextContent("Window");
   });
 
   it("shows an unreported count in words, not as 0", async () => {
