@@ -22,6 +22,7 @@ import { OutpostsView } from "@/features/fleet/OutpostsView";
 import { McpToolsView } from "@/features/mcp/McpToolsView";
 import { LessonsView } from "@/features/lessons/LessonsView";
 import { HarnessView } from "@/features/harness/HarnessView";
+import { ImpactView } from "@/features/impact/ImpactView";
 import { LiveView } from "@/features/live/LiveView";
 import { RunsView } from "@/features/runs/RunsView";
 import { RunDetailView } from "@/features/runs/RunDetail";
@@ -92,6 +93,7 @@ const PROJECT_VIEWS: [string, React.ReactNode][] = [
   ["fleet", <FleetPage />],
   ["outposts", <OutpostsView />],
   ["harness", <HarnessView />],
+  ["impact", <ImpactView />],
   ["activity", <ActivityView />],
   ["live", <LiveView />],
   ["runs", <RunsView />],

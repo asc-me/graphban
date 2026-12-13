@@ -26,6 +26,7 @@ export const keys = {
   harnessGuidance: (projectId: string, windowDays?: number) =>
     ["harness-guidance", projectId, windowDays ?? null] as const,
   harnessCapacity: (projectId: string) => ["harness-capacity", projectId] as const,
+  harnessImpact: (projectId: string, days: number) => ["harness-impact", projectId, days] as const,
   harnessSavings: (projectId: string, windowDays?: number) =>
     ["harness-savings", projectId, windowDays ?? null] as const,
   harnessLadder: (projectId: string) => ["harness-ladder", projectId] as const,
@@ -1899,6 +1900,15 @@ export function useHarnessGuidance(projectId?: string, opts: { windowDays?: numb
   return useQuery({
     queryKey: keys.harnessGuidance(projectId ?? "", opts.windowDays),
     queryFn: () => api.harnessGuidance(projectId!, { windowDays: opts.windowDays }),
+    enabled: !!projectId,
+  });
+}
+
+/** GRPH-P126: the Impact read; the range is part of the key, so changing it refetches. */
+export function useHarnessImpact(projectId: string | undefined, days: number) {
+  return useQuery({
+    queryKey: keys.harnessImpact(projectId ?? "", days),
+    queryFn: () => api.harnessImpact(projectId!, { days }),
     enabled: !!projectId,
   });
 }
