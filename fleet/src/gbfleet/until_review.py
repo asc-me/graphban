@@ -9,6 +9,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 from typing import Callable
+from . import drain_outcome as outcome_mod
 from . import observe
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
 from . import watcher as watcher_mod
@@ -370,8 +371,38 @@ def review_needs_person(row: dict) -> str:
 
     GRPH-2423: only a person's hold. NOT YETs that only waited on CI (`review_waits_on_ci`,
     see `review_held_for_ci`) and a hold naming a head the row has moved past are not.
+
+    GRPH-2487: a hold that is only the no-progress backstop's own blocker reads as
+    `review-no-progress: ...`, not the server's "blocked by a person-only step": nothing on
+    the item needs a person's act beyond clearing that blocker. An item that really has a
+    person-only step (`human-only`, or an open person wait) keeps the server's wording.
     """
-    return watcher_mod.needs_person(row)
+    why = watcher_mod.needs_person(row)
+    if why and no_progress_hold(row):
+        return f"{REVIEW_NO_PROGRESS}: {' '.join(str(row.get('blocker') or '').split())}"
+    return why
+
+
+#: GRPH-2487. The label on a review row held only by the no-progress backstop's blocker.
+REVIEW_NO_PROGRESS = "review-no-progress"
+#: The tag that marks an item whose step only a person can take.
+HUMAN_ONLY_TAG = "human-only"
+
+
+def person_only_step(row: dict) -> str:
+    """The person-only step this row really has, or "": the `human-only` tag, or an open
+    person wait (`wait:decision` unanswered, `wait:merge`, ...)."""
+    tags = {str(t).lower() for t in row.get("tags") or []}
+    if HUMAN_ONLY_TAG in tags:
+        return HUMAN_ONLY_TAG
+    return watcher_mod.person_wait(row)
+
+
+def no_progress_hold(row: dict) -> bool:
+    """Whether this row's blocker is the no-progress backstop's own, on an item with no
+    person-only step of its own (GRPH-2487)."""
+    return (outcome_mod.is_no_progress_blocker(str(row.get("blocker") or ""))
+            and not person_only_step(row))
 
 
 def review_held_for_ci(row: dict) -> bool:
