@@ -523,9 +523,10 @@ def run(
                 "reason": str((stall.get("stall") or {}).get("reason") or ""),
                 "stopped": sorted(stall.get("stopped") or {})}
             # GRPH-2457. Where each touched item's time went since the last pass.
+            watched = progress.get("merging")
             result.stages = time_stages(
                 planner, wave, stage_timings_path(repo, state, scope=drain or line or prd or ""),
-                progress)
+                progress, merging=watched() if callable(watched) else None)
             if wave.observations_refused:
                 result.ok = False
             minted = result.minted
@@ -945,6 +946,11 @@ def _loop(
                     prd_id=prd or "", line_id=line or "", agent_id=agent_id,
                     verified_path=verified_merges,
                     drain=drain.ref if drain is not None else "")
+    # GRPH-2457. What this merger still watches when the pass ends, for the stage timings:
+    # a `done` item waits to merge only while a merger here can end the wait. None when the
+    # drain does not merge or its merger disabled itself.
+    progress["merging"] = lambda: (
+        set(merger.watching) if merger.enabled and not merger.disabled_because else None)
     # GRPH-2395. A `--drain` run has no `prd` and no `line`: which rows are this run's is the
     # record's answer, re-read every cycle. A one-scope run asks exactly what it asked before.
     #: item -> the scope key its seat was minted under, for the per-scope ceilings.

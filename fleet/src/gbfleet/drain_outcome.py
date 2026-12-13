@@ -474,6 +474,15 @@ STAGES = (WAITING_TO_BE_PICKED, BUILDING, WAITING_ON_CI, WAITING_FOR_REVIEWER, R
           WAITING_TO_MERGE)
 #: Merged: the item has left every stage, and its totals are final.
 COMPLETE = "complete"
+#: `done`, and no merger of this drain is going to merge it: the drain does not merge, its
+#: merger gave the item up, or the item is not a merge candidate. Final like `COMPLETE`, and
+#: said apart from it, so "waiting to merge 0s" is not read as a merge that took no time.
+DONE_UNMERGED = "done_unmerged"
+#: The readings after which an item is no longer tracked.
+FINAL = (COMPLETE, DONE_UNMERGED)
+#: A status no stage covers (`backlog`, `blocked`, `next` under a blocker): the item waits
+#: on a person, and time there is charged to no stage.
+PARKED = ""
 
 
 def ci_green_on_head(row: dict) -> bool:
@@ -490,12 +499,17 @@ def ci_green_on_head(row: dict) -> bool:
                for pred in _suite_rows(ev))
 
 
-def stage_of(row: dict, *, merged: bool = False) -> str:
-    """The stage `row` is in, `COMPLETE` once merged, or "" for a status no stage covers
-    (`backlog`, `blocked`): time there is not charged to the drain."""
+def stage_of(row: dict, *, merged: bool = False, merging: bool = False) -> str:
+    """The stage `row` is in, a `FINAL` reading, or `PARKED`.
+
+    `merged`: its merge landed, by any route the caller can read (this drain's merger, or a
+    merge receipt on the row). `merging`: a merger of this drain is still going to try. A
+    `done` row with neither is `DONE_UNMERGED`, never `WAITING_TO_MERGE`: nothing here ends
+    that wait, so it would be charged on every pass for ever.
+    """
     status = str(row.get("status") or "")
     if status == "next":
-        return WAITING_TO_BE_PICKED
+        return PARKED if str(row.get("blocker") or "").strip() else WAITING_TO_BE_PICKED
     if status == "in_progress":
         return BUILDING
     if status == "review":
@@ -503,19 +517,26 @@ def stage_of(row: dict, *, merged: bool = False) -> str:
             return REVIEWING
         return WAITING_FOR_REVIEWER if ci_green_on_head(row) else WAITING_ON_CI
     if status == "done":
-        return COMPLETE if merged or row.get("merged") else WAITING_TO_MERGE
-    return ""
+        if merged:
+            return COMPLETE
+        return WAITING_TO_MERGE if merging else DONE_UNMERGED
+    return PARKED
 
 
 def note_stages(record: dict | None, seen: dict[str, str], now: float,
                 ) -> tuple[dict, dict[str, dict[str, float]], list[dict]]:
     """Charge the time since each item was last seen to the stage it was in then.
 
-    `seen` is `{item: stage}` for the items this pass read (an unread item is absent and
+    `seen` is `{item: reading}` for the items this pass read (an unread item is absent and
     keeps its last reading, so the next read charges the whole span). Returns
     `(new record, {item: {stage: seconds}} for this pass, [completed])`. A completed entry is
-    `{item, completed_at, totals}`; the newest also becomes the record's `last_completed`,
-    and the item leaves the record. An item first seen this pass is charged nothing.
+    `{item, completed_at, merged, totals}`; the newest also becomes the record's
+    `last_completed`, and the item leaves the record.
+
+    An item first seen this pass is charged nothing, and one first seen `FINAL` or `PARKED`
+    is not tracked at all: there is nothing of it to report. A tracked item read `PARKED`
+    keeps its totals and takes that reading, so the span up to this read goes to the stage
+    it was in and the span after it goes to no stage.
     """
     old = dict(record or {})
     items = {k: dict(v) for k, v in (old.get("items") or {}).items() if isinstance(v, dict)}
@@ -523,20 +544,28 @@ def note_stages(record: dict | None, seen: dict[str, str], now: float,
     completed: list[dict] = []
     for item, stage in sorted(seen.items()):
         entry = items.get(item)
-        totals = dict((entry or {}).get("totals") or {})
-        if entry is not None:
-            was = str(entry.get("stage") or "")
-            at = entry.get("at")
-            span = max(0.0, float(now) - float(now if at is None else at))
-            if was in STAGES and span:
-                this_pass[item] = {was: span}
-                totals[was] = float(totals.get(was) or 0) + span
-        if stage == COMPLETE:
+        if entry is None:
+            if stage in STAGES:
+                items[item] = {"stage": stage, "at": float(now), "totals": {}}
+            continue
+        totals = dict(entry.get("totals") or {})
+        was = str(entry.get("stage") or "")
+        at = entry.get("at")
+        span = max(0.0, float(now) - float(now if at is None else at))
+        if was in STAGES and span:
+            this_pass[item] = {was: span}
+            totals[was] = float(totals.get(was) or 0) + span
+        if stage in FINAL:
             items.pop(item, None)
             completed.append({"item": item, "completed_at": float(now),
+                              "merged": stage == COMPLETE,
                               "totals": {s: totals[s] for s in STAGES if s in totals}})
             continue
-        items[item] = {"stage": stage, "at": float(now), "totals": totals}
+        if stage not in STAGES and not totals:
+            items.pop(item, None)      # parked with nothing measured: nothing to keep
+            continue
+        items[item] = {"stage": stage if stage in STAGES else PARKED, "at": float(now),
+                       "totals": totals}
     new: dict = {"items": items}
     last = completed[-1] if completed else old.get("last_completed")
     if last:
@@ -558,10 +587,14 @@ def _clock(seconds: float) -> str:
 
 def stage_totals_line(last: dict | None) -> str:
     """One line naming each stage's total for a completed item, in stage order, every stage
-    named (0s included, so a missing stage reads as "took no time", not "not measured")."""
+    named (0s included, so a missing stage reads as "took no time", not "not measured"). An
+    item that ended at `done` without a merge says so: its merge wait was not measured."""
     if not last:
         return ""
     totals = last.get("totals") or {}
     parts = [f"{s.replace('_', ' ')} {_clock(totals.get(s) or 0)}" for s in STAGES]
     total = sum(float(totals.get(s) or 0) for s in STAGES)
-    return f"{last.get('item')}: {', '.join(parts)} (total {_clock(total)})"
+    tail = f"total {_clock(total)}"
+    if last.get("merged") is False:
+        tail += "; done, not merged by this drain"
+    return f"{last.get('item')}: {', '.join(parts)} ({tail})"

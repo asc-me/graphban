@@ -13,8 +13,9 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Collection
 from . import drain_outcome as outcome_mod
+from . import propose as propose_mod
 from . import worktree as wt_mod
 from . import observe
 from . import waits as wait_mod
@@ -701,8 +702,9 @@ def stage_timings_path(repo: Path | str, state: Path | str | None = None, *,
 
 def _pass_items(wave: Wave, progress: dict, record: dict) -> list[str]:
     """The items a pass touched: spawned for, merged or waited on, plus every item the record
-    still tracks (an item waiting on CI or a reviewer is touched by nobody, and its wait is
-    exactly what has to be measured)."""
+    tracks in a stage (an item waiting on CI or a reviewer is touched by nobody, and its wait
+    is exactly what has to be measured). A parked item is read again only when the pass
+    touches it: nothing is charged while it is parked, so there is nothing to read it for."""
     found = set((progress.get("items") or {}).keys())
     found.update(str(k) for k in (getattr(wave, "merged", None) or {}))
     for line in [*(getattr(wave, "review_waits", None) or []),
@@ -710,24 +712,46 @@ def _pass_items(wave: Wave, progress: dict, record: dict) -> list[str]:
         m = _ITEM_LINE.match(str(line or ""))
         if m:
             found.add(m.group(1))
-    found.update((record.get("items") or {}).keys())
+    found.update(item for item, entry in (record.get("items") or {}).items()
+                 if isinstance(entry, dict) and entry.get("stage") in outcome_mod.STAGES)
     return sorted(i for i in found if i)
 
 
+def _merge_candidate(row: dict) -> bool:
+    """Whether a merger would take this `done` row up: the same two facts `Merger` asks of a
+    row before it watches it (a `fleet.sign_off` naming a commit, and a PR to merge)."""
+    return bool(propose_mod.reviewed_commit(row) and propose_mod.pr_selector(row))
+
+
 def time_stages(planner: Graphban, wave: Wave, path: Path, progress: dict, *,
+                merging: Collection[str] | None = None,
                 clock: Callable[[], float] = time.time) -> dict:
     """Read each touched item once, charge the time since the last pass to its stages, and
     persist. Returns `{"items": {item: {stage: seconds}}, "completed": [...]}` for the
     summary. Best effort: a row that cannot be read is skipped this pass (its span is charged
     on the next read), and a record that cannot be written costs the measurement, never the
-    run."""
+    run.
+
+    `merging`: the items this drain's merger is still watching, or None when the drain has
+    no working merger. A `done` item is waiting to merge only while a merger here can still
+    end the wait: it is watched, or it is a merge candidate this pass's merger gave no final
+    answer on. Any other `done` item ends at `done` (`DONE_UNMERGED`), and one whose merge
+    landed by any route (merged this pass, or a merge receipt on the row) is complete.
+    """
     try:
         record = json.loads(path.read_text())
         record = record if isinstance(record, dict) else {}
     except (OSError, ValueError):
         record = {}
+    tracked = record.get("items") if isinstance(record.get("items"), dict) else {}
+    verdicts = getattr(wave, "merged", None) or {}
     seen: dict[str, str] = {}
     for item in _pass_items(wave, progress, record):
+        got = verdicts.get(item)
+        if getattr(got, "ok", False):
+            # Merged this pass. The row could add nothing, so it is not read.
+            seen[item] = outcome_mod.COMPLETE
+            continue
         try:
             row = _details(planner, item)
         except Exception as exc:  # noqa: BLE001 - a measurement never ends the run
@@ -735,16 +759,20 @@ def time_stages(planner: Graphban, wave: Wave, path: Path, progress: dict, *,
             continue
         if row is None:
             continue
-        got = (getattr(wave, "merged", None) or {}).get(item)
-        stage = outcome_mod.stage_of(row, merged=bool(getattr(got, "ok", False)))
-        if stage:
+        waits = merging is not None and (
+            item in merging
+            or (_merge_candidate(row) and not getattr(got, "final", False)))
+        stage = outcome_mod.stage_of(
+            row, merged=bool(propose_mod.merge_receipt(row)), merging=waits)
+        if stage in outcome_mod.STAGES or item in tracked:
             seen[item] = stage
     new, this_pass, completed = outcome_mod.note_stages(record, seen, clock())
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(new))
-    except OSError as exc:
-        observe.emit("stage_timings_unrecorded", detail=str(exc))
+    if new != record:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(new))
+        except OSError as exc:
+            observe.emit("stage_timings_unrecorded", detail=str(exc))
     if completed:
         drain = service_drain()
         if drain is not None:
