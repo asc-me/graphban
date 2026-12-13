@@ -33,6 +33,70 @@ def telemetry_ack(request):
                 for i, _ in enumerate(body.get("seats") or [])]})
     return httpx.Response(200, json={"ok": True, "path": request.url.path})
 
+#: How long a release-file stand-in (`works_until_released`, `talks_until_released`,
+#: `silent_until_released`) stays alive when nothing releases it: this many looks at its
+#: `release` file, `HELD_LOOK` seconds apart. Two minutes of looking on an idle host.
+#:
+#: This was `end = time.time() + 10` (GRPH-1536), described as a cap that "only bounds a
+#: sabotaged run". It also bounded every passing run on a slow enough host. Under
+#: `pytest -n auto` on a CI runner that three jobs share (GRPH-2462), five drains took over
+#: 10 s to reach the event they hold a child open for, the child ended itself, and each test
+#: read that as the loop doing the wrong thing: "the second child waited out the first".
+#: `test_offline` met the same wall first and took the cap out of its own copy (GRPH-1879).
+#:
+#: A count, not a deadline: a look the host is late for is not charged, so a stalled machine
+#: or a stepped clock cannot spend the hold. CPU contention still stretches the supervisor
+#: more than it stretches a child that only sleeps, which is why the count is large: these
+#: tests take 1-2 s alone and measured under 10 s beside 72 busy processes. Nothing a passing
+#: test does waits this long. A test that never releases its child, and a sabotaged run that
+#: makes the release unreachable, still end, in about two minutes instead of ten seconds.
+HELD_LOOKS = 6000
+HELD_LOOK = 0.02
+
+#: Written beside a release-file stand-in that ran out of looks. `pytest_runtest_makereport`
+#: below reads it, so a red test says its child gave up instead of only failing an ordering.
+HOLD_EXPIRED = "hold-expired"
+
+
+def held_until_released(looks: int = HELD_LOOKS) -> str:
+    """The lines of a stand-in that wait for `here / 'release'`. Needs `here` and `time`."""
+    return (
+        f"for _ in range({looks}):\n"
+        "    if (here / 'release').exists():\n"
+        "        break\n"
+        f"    time.sleep({HELD_LOOK})\n"
+        "else:\n"
+        "    try:\n"
+        f"        (here / {HOLD_EXPIRED!r}).write_text('', encoding='utf-8')\n"
+        "    except OSError:\n"
+        "        pass\n"
+    )
+
+
+def hold_expired_note(tmp_path: Path | None) -> str | None:
+    """What to add to a failed test's report when its held child ran out of looks."""
+    if tmp_path is None or not (tmp_path / HOLD_EXPIRED).exists():
+        return None
+    return (
+        f"A release-file stand-in under {tmp_path} was never released: it looked for its "
+        f"`release` file {HELD_LOOKS} times, {HELD_LOOK}s apart, and ended itself. The test "
+        "did not reach the event it releases the child on. If the assertion above is about "
+        "ordering (\"while the child was still alive\"), the child was gone because of this, "
+        "and the cause is whatever kept the event from happening for that long."
+    )
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    if report.when != "call" or not report.failed:
+        return
+    note = hold_expired_note(getattr(item, "funcargs", {}).get("tmp_path"))
+    if note:
+        report.sections.append(("held child", note))
+
+
 #: What the memory gate reads in a test that has not said otherwise (GRPH-842). Enough
 #: for any wave the suite runs, so a gate meant to catch a full MACHINE cannot be tripped
 #: by whatever else the developer has open.
@@ -648,46 +712,40 @@ def scripts(tmp_path: Path) -> dict[str, Path]:
 
     # A builder that stays alive until the test lets it go, so "X happened while the
     # builder was still running" is an ordering fact, not a wall-clock budget a loaded
-    # CI host can blow (GRPH-1536). It notes its own exit next to itself; the 10 s cap
-    # only bounds a sabotaged run, it is never what a passing test waits on.
+    # CI host can blow (GRPH-1536). It notes its own exit next to itself. It gives up
+    # after `HELD_LOOKS` looks, which only a sabotaged run or a forgotten release reaches.
     write(
         "works_until_released",
         "import pathlib, time\n"
         "here = pathlib.Path(__file__).resolve().parent\n"
         "pathlib.Path('feature.py').write_text('print(1)\\n', encoding='utf-8')\n"
-        "end = time.time() + 10\n"
-        "while time.time() < end and not (here / 'release').exists():\n"
-        "    time.sleep(0.02)\n"
-        "(here / 'builder-exited').write_text('', encoding='utf-8')\n",
+        + held_until_released()
+        + "(here / 'builder-exited').write_text('', encoding='utf-8')\n",
     )
 
     # `talks_then_stalls` held open by the test instead of by a 1.5 s budget (GRPH-1608).
     # Silence is counted from the supervisor SAMPLE that first saw the output, not from
     # the write, so on a loaded host the first sample can land late enough that no later
     # one fits inside a fixed stall. This one stays quiet until the test has seen the
-    # quiet reported; the 10 s cap only bounds a sabotaged run.
+    # quiet reported; `HELD_LOOKS` only bounds a sabotaged run.
     write(
         "talks_until_released",
         "import pathlib, sys, time\n"
         "here = pathlib.Path(__file__).resolve().parent\n"
         "sys.stdout.write('starting work\\n')\n"
         "sys.stdout.flush()\n"
-        "end = time.time() + 10\n"
-        "while time.time() < end and not (here / 'release').exists():\n"
-        "    time.sleep(0.02)\n",
+        + held_until_released(),
     )
 
     # `silent_then_exits` held open by the test instead of by a 1.5 s budget (GRPH-1715).
     # It writes nothing and stays alive until the test releases it, so "a live child that
     # has said nothing" is a state the test waits for, not a window a slow runner can miss.
-    # The 10 s cap only bounds a sabotaged run.
+    # `HELD_LOOKS` only bounds a sabotaged run.
     write(
         "silent_until_released",
         "import pathlib, time\n"
         "here = pathlib.Path(__file__).resolve().parent\n"
-        "end = time.time() + 10\n"
-        "while time.time() < end and not (here / 'release').exists():\n"
-        "    time.sleep(0.02)\n",
+        + held_until_released(),
     )
 
     # Leaves an uncommitted diff and keeps running, so a partition can interrupt it with
