@@ -112,10 +112,28 @@ def test_dependency_on_a_blocker_touching_a_file_only_the_dependent_creates_is_r
                  ["web/src/views/Settings.tsx", "web/src/lib/api.ts"])
     fix = _item(client, key, "settings follow-up", ["web/src/views/Settings.tsx"])
     _code_node(db, page["project_id"], "web/src/lib/api.ts")  # on the base; Settings.tsx is not
+    _set(db, page["id"], branch="gb/settings-page")  # the page's work is on its branch
 
     text = _refused(client, key, page["id"], fix["id"])
     assert "web/src/views/Settings.tsx" in text and "exist only on" in text
     assert _dep_links(db, page["id"], fix["id"]) == []
+
+
+def test_dependency_on_the_item_that_creates_a_file_no_branch_has_is_accepted(
+        client, auth, db):
+    """GRPH-2458: GRPH-2446 → GRPH-2455 was refused because the split's new files were in no
+    code map; neither item had a branch, so the blocker is the one that creates them."""
+    key = _key(client, auth)
+    edit = _item(client, key, "edit the review loop",
+                 ["fleet/src/gbfleet/until_review.py", "fleet/src/gbfleet/until.py"])
+    split = _item(client, key, "split until.py",
+                  ["fleet/src/gbfleet/until.py", "fleet/src/gbfleet/until_review.py"])
+    _code_node(db, edit["project_id"], "fleet/src/gbfleet/until.py")  # until_review.py is not
+
+    out = _mcp(client, key, "link_items", {"a": edit["id"], "b": split["id"],
+                                           "type": "dependency"})
+    assert out["type"] == "dependency" and "unverified" not in out, out
+    assert len(_dep_links(db, edit["id"], split["id"])) == 1
 
 
 def test_sound_dependencies_are_still_accepted(client, auth, db):

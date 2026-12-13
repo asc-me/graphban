@@ -4306,9 +4306,15 @@ _GLOB_CHARS = set("*?[")
 
 def _branch_only_paths(db: Session, dependent: Item, blocker: Item) -> tuple[list[str], bool]:
     """The literal paths the blocker touches that only the dependent's unlanded work creates:
-    named in both items' touchpoints and absent from the project's code map, which describes
-    the base. Returns `(paths, verifiable)`; with no code map at all nothing can say which
-    files exist on the base, so `verifiable` is False rather than the list reading empty."""
+    named in both items' touchpoints, absent from the project's code map, which describes
+    the base, and with the dependent's branch the only one cut. Returns `(paths, verifiable)`;
+    with no code map at all nothing can say which files exist on the base, so `verifiable`
+    is False rather than the list reading empty.
+
+    A file missing from the base exists on the dependent's branch only if the dependent HAS
+    one (GRPH-2458). With no branch on the dependent — or one on the blocker too — the file
+    is in no branch anyone can point at, and a file the blocker declares that nobody has yet
+    is one the blocker creates: exactly what makes the dependency clearable."""
     from app.models import CodeNode
 
     if dependent.status == "done":
@@ -4318,7 +4324,7 @@ def _branch_only_paths(db: Session, dependent: Item, blocker: Item) -> tuple[lis
     projects = {dependent.project_id, blocker.project_id}
     if not db.scalar(select(CodeNode.id).where(CodeNode.project_id.in_(projects)).limit(1)):
         return [], False
-    if not shared:
+    if not shared or not dependent.branch or blocker.branch:
         return [], True
     known = set(db.scalars(select(CodeNode.path).where(
         CodeNode.project_id.in_(projects), CodeNode.path.in_(shared))))
