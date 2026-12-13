@@ -210,10 +210,14 @@ def test_a_zombie_drain_is_not_running(tmp_path):
 
 # ---- against the server's real reply shapes, through `main` ------------------------------------
 
-#: Shorter than any service interval: what `gbfleet.lock`'s reclaim loop polls at while a
-#: byte-range lock's release trails process teardown on Windows (GRPH-2000). `time.sleep` is
-#: patched process-wide, so such polls land in the same record as the watcher's wait (GRPH-2382).
-LOCK_POLL = 0.05
+#: Shorter than any service interval, standing in for `gbfleet.lock`'s reclaim loop polling
+#: while a byte-range lock's release trails process teardown on Windows (GRPH-2000).
+#: `time.sleep` is patched process-wide, so such polls land in the same record as the
+#: watcher's wait (GRPH-2382). Sub-second like the real 0.05s poll, but a value NO module
+#: sleeps at: `gbfleet.client._wait_bounded` also polls at 0.05s, and under contention its
+#: first look misses, the patched sleep returns at once, and it spins thousands of 0.05s
+#: entries into the record (GRPH-2475). Counting this value counts only the simulated polls.
+LOCK_POLL = 0.0473
 
 
 def watcher_waits(sleeps: list[float]) -> list[float]:
@@ -295,6 +299,7 @@ def test_main_reads_real_reply_shapes_and_starts_until_prd(tmp_path, git_repo, m
     # Held the process while the drain ran, at the service's interval — however many short
     # polls other modules made through the same patched `time.sleep` (GRPH-2382).
     assert watcher_waits(sleeps) == [11]
+    # The simulated polls reached the same record — the filter above is what kept them out.
     assert sleeps.count(LOCK_POLL) == lock_polls
     assert {n for n, _ in calls} == {"search_items", "get_prd"}
     assert all(a.get("project_id") == "agentledger" for _, a in calls)
