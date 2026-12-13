@@ -79,10 +79,14 @@ def test_sign_offs_are_never_summed_across_left_out_cells():
     assert [c["routed_signed_off"] for c in out["cells"]] == [30, 40]
 
 
-def _seed(project_id: str, *, source: str, n: int, tokens_in: int, tokens_out: int, wall: int,
-          tier: str = "cheap", model: str = "sonnet"):
+def _seed(project_id: str, *, source: str, n: int, tokens_in: int | None,
+          tokens_out: int | None, wall: int, tier: str = "cheap", model: str = "sonnet",
+          when: datetime | None = None):
+    """`n` signed-off attempts derived at `when` (yesterday by default). `tokens_in` and
+    `tokens_out` of None are attempts that reported no tokens."""
     from app.db import SessionLocal
 
+    when = when or datetime.now(timezone.utc) - timedelta(days=1)
     s = SessionLocal()
     try:
         for i in range(n):
@@ -94,7 +98,7 @@ def _seed(project_id: str, *, source: str, n: int, tokens_in: int, tokens_out: i
                 id=f"at_{uuid.uuid4().hex[:12]}", project_id=project_id, item_id=item.id,
                 tier_source=source, tier_requested=tier, vendor="anthropic", model=model,
                 outcome="signed_off", tokens_in=tokens_in, tokens_out=tokens_out,
-                wall_seconds=wall, derived_at=datetime.now(timezone.utc) - timedelta(days=1)))
+                wall_seconds=wall, derived_at=when))
         s.commit()
     finally:
         s.close()
@@ -199,15 +203,32 @@ def _savings(project: str) -> dict:
         s.close()
 
 
-def test_savings_report_prices_the_saving_from_the_boxs_one_table(client, auth):
+@pytest.fixture
+def frozen_now(monkeypatch) -> datetime:
+    """The read's clock held at the moment the test started, so the weeks a test names are
+    the weeks the read computes, whatever second the suite runs in."""
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(harness_svc, "_now", lambda: now)
+    return now
+
+
+def _project(client, auth) -> str:
+    return client.post("/api/projects", json={"name": f"HS{uuid.uuid4().hex[:6]}"},
+                       headers=auth).json()["id"]
+
+
+def test_savings_report_prices_the_saving_from_the_boxs_one_table(client, auth, frozen_now):
     """Cost saved is the token saving at `llm_meter.PRICES` list prices, and every money
     figure carries that table's version."""
     from app.providers import llm_meter
 
+    now = frozen_now
     project = client.post("/api/projects", json={"name": f"HS{uuid.uuid4().hex[:6]}"},
                           headers=auth).json()["id"]
-    _seed(project, source="item", n=25, tokens_in=80, tokens_out=20, wall=50)
-    _seed(project, source="holdout", n=25, tokens_in=240, tokens_out=60, wall=150)
+    yesterday = now - timedelta(days=1)
+    _seed(project, source="item", n=25, tokens_in=80, tokens_out=20, wall=50, when=yesterday)
+    _seed(project, source="holdout", n=25, tokens_in=240, tokens_out=60, wall=150,
+          when=yesterday)
     out = _savings(project)
 
     version = llm_meter.PRICES_VERSION
@@ -229,12 +250,22 @@ def test_savings_report_prices_the_saving_from_the_boxs_one_table(client, auth):
     assert (row["tier_requested"], row["model"], row["tokens"]) == ("cheap", "sonnet", 10000)
     assert row["usd"] == pytest.approx(per(25 * 320, 25 * 80))
 
+    # The weekly series, by value: the seeded week carries the whole saving, and every other
+    # week of the window has no figure, which is None with its reason and never 0.
     weeks = out["weekly_tokens_saved"]
-    assert weeks and weeks[-1]["this_week_so_far"] is True
-    assert sum(1 for w in weeks if w["this_week_so_far"]) == 1
-    # A week with no figure is None with its reason, never 0.
+    names = [w["week"] for w in weeks]
+    assert names == sorted(set(names))
+    assert names[0] == harness_svc.week_of(now - timedelta(days=harness_svc.WINDOW_DAYS))
+    assert names[-1] == harness_svc.week_of(now) and len(names) in (13, 14)
+    assert [w["this_week_so_far"] for w in weeks] == [False] * (len(weeks) - 1) + [True]
+    seeded = harness_svc.week_of(now - timedelta(days=1))
+    by_week = {w["week"]: w for w in weeks}
+    assert by_week[seeded] == {"week": seeded, "this_week_so_far": seeded == names[-1],
+                               "tokens": 5000, "partial": False}
     for w in weeks:
-        assert w["tokens"] is not None or w["reason"]
+        if w["week"] != seeded:
+            assert w == {"week": w["week"], "this_week_so_far": w["week"] == names[-1],
+                         "tokens": None, "reason": "nothing_reported"}
 
     done = out["created_to_done_by_week"]
     assert sum(w["items_done"] for w in done) == 50
@@ -279,3 +310,157 @@ def test_a_week_with_no_items_done_states_why():
                     "items_done": 0, "created_to_done_count": 0,
                     "created_to_done_seconds": None, "mean_seconds": None,
                     "reason": "none_done"}]
+
+
+def test_a_week_with_measured_items_states_their_mean():
+    """The mean is the week's seconds over the items they cover, not over every item done."""
+    out = harness_svc._created_to_done_by_week([
+        {"week": "2026-W01", "items_created": 2, "items_done": 4,
+         "created_to_done_seconds": 600, "created_to_done_count": 3},
+        {"week": "2026-W02", "items_created": 0, "items_done": 2, "created_to_done_count": 0},
+    ], "2026-W02")
+    assert out == [
+        {"week": "2026-W01", "this_week_so_far": False, "items_created": 2, "items_done": 4,
+         "created_to_done_count": 3, "created_to_done_seconds": 600, "mean_seconds": 200.0},
+        # Items were done, and none of them has a duration the box can state.
+        {"week": "2026-W02", "this_week_so_far": True, "items_created": 0, "items_done": 2,
+         "created_to_done_count": 0, "created_to_done_seconds": None, "mean_seconds": None,
+         "reason": "not_measured"},
+    ]
+
+
+def test_savings_states_created_to_done_from_stored_items_and_no_saving_without_attempts(
+        client, auth, frozen_now):
+    """Three items done 100, 200 and 300 seconds after they were created give a 200 second
+    mean for their week. With no attempt reported, the saving is unavailable with its
+    reason, and the money still names the price table it would have used."""
+    from app.db import SessionLocal
+    from app.providers import llm_meter
+
+    project = _project(client, auth)
+    created = (frozen_now - timedelta(days=1)).replace(hour=12, minute=0, second=0,
+                                                       microsecond=0)
+    s = SessionLocal()
+    try:
+        for seconds in (100, 200, 300):
+            item = Item(id=f"hs{uuid.uuid4().hex[:10]}", project_id=project,
+                        number=int(uuid.uuid4().int % 10**8), title="t", status="done",
+                        created_at=created)
+            item.done_at = created + timedelta(seconds=seconds)
+            s.add(item)
+        s.commit()
+    finally:
+        s.close()
+    out = _savings(project)
+
+    week = harness_svc.week_of(created)
+    assert out["created_to_done_by_week"] == [{
+        "week": week, "this_week_so_far": week == harness_svc.week_of(frozen_now),
+        "items_created": 3, "items_done": 3, "created_to_done_count": 3,
+        "created_to_done_seconds": 600, "mean_seconds": 200.0}]
+    assert out["tokens_saved"] == {"tokens": None, "reason": "nothing_reported"}
+    assert out["cost_saved"] == {"usd": None, "reason": "nothing_reported",
+                                 "price_version": llm_meter.PRICES_VERSION,
+                                 "basis": "list_price"}
+    assert out["tokens_by_model_and_tier"]["rows"] == []
+    assert {w["tokens"] for w in out["weekly_tokens_saved"]} == {None}
+    assert {w["reason"] for w in out["weekly_tokens_saved"]} == {"nothing_reported"}
+
+
+def test_tokens_nobody_reported_are_unavailable_never_zero(client, auth, frozen_now):
+    """Tokens by model and tier: a model whose attempts reported no tokens has no token
+    figure and no cost, each with its reason; a model that reported for only some of its
+    attempts states what it has and says it is partial."""
+    from app.providers import llm_meter
+
+    project = _project(client, auth)
+    when = frozen_now - timedelta(days=1)
+    _seed(project, source="item", n=4, tokens_in=None, tokens_out=None, wall=50,
+          tier="frontier", model="opus", when=when)
+    _seed(project, source="item", n=3, tokens_in=100, tokens_out=50, wall=50, model="haiku",
+          when=when)
+    _seed(project, source="item", n=2, tokens_in=None, tokens_out=None, wall=50,
+          model="haiku", when=when)
+    rows = {r["model"]: r for r in _savings(project)["tokens_by_model_and_tier"]["rows"]}
+
+    assert rows["opus"] == {
+        "tier_requested": "frontier", "vendor": "anthropic", "model": "opus",
+        "attempts_finished": 4, "tokens_attempts": 0, "tokens_in": None, "tokens_out": None,
+        "tokens": None, "tokens_partial": True, "tokens_reason": "not_reported", "usd": None,
+        "usd_reason": "tokens_not_reported"}
+    haiku = rows["haiku"]
+    assert (haiku["attempts_finished"], haiku["tokens_attempts"]) == (5, 3)
+    assert (haiku["tokens_in"], haiku["tokens_out"], haiku["tokens"]) == (300, 150, 450)
+    assert haiku["tokens_partial"] is True and "tokens_reason" not in haiku
+    assert haiku["usd"] == pytest.approx(
+        llm_meter.estimate_cost("anthropic", "haiku", 300, 150))
+
+
+def _cell_rows(tier: str, *, routed_tokens: int | None, holdout_tokens: int | None,
+               model: str = "sonnet") -> list[dict]:
+    """A cell of 25 routed and 25 holdout sign-offs. Tokens of None were never reported."""
+    def row(source: str, tokens: int | None) -> dict:
+        out = {"tier_requested": tier, "tier_source": source, "vendor": "anthropic",
+               "model": model, "signed_off": 25, "attempts_finished": 25}
+        if tokens is not None:
+            out.update(tokens_in=tokens, tokens_out=0, tokens_attempts=25)
+        return out
+    return [row("item", routed_tokens), row("holdout", holdout_tokens)]
+
+
+def test_a_headline_that_sums_only_some_cells_says_it_is_partial():
+    """`partial` is True when a cell was left out below the floor, and when a qualifying
+    cell has no figure for the measure. Either way the total is not the whole saving."""
+    whole = _cell_rows("cheap", routed_tokens=2500, holdout_tokens=7500)
+    rs = harness_svc.routing_saving(whole)
+    assert harness_svc._headline(rs, "tokens") == {"tokens": 5000, "partial": False}
+    assert harness_svc._headline(rs, "usd")["partial"] is False
+
+    # A cell left out below the floor: every measure's headline is partial.
+    left_out = harness_svc.routing_saving(whole + [
+        {"tier_requested": "frontier", "tier_source": "item", "signed_off": 30,
+         "attempts_finished": 30, "tokens_in": 9, "tokens_out": 0, "tokens_attempts": 30}])
+    assert left_out["partial"] is True and left_out["tokens_partial"] is False
+    assert harness_svc._headline(left_out, "tokens") == {"tokens": 5000, "partial": True}
+    assert harness_svc._headline(left_out, "usd")["partial"] is True
+
+    # A qualifying cell that reported no tokens: nothing is left out, the sum is still partial.
+    unreported = harness_svc.routing_saving(
+        whole + _cell_rows("frontier", routed_tokens=None, holdout_tokens=None))
+    assert unreported["partial"] is False and unreported["tokens_partial"] is True
+    assert harness_svc._headline(unreported, "tokens") == {"tokens": 5000, "partial": True}
+
+    # A qualifying cell on a model with no list price: tokens are whole, money is partial.
+    unpriced = harness_svc.routing_saving(whole + _cell_rows(
+        "frontier", routed_tokens=2500, holdout_tokens=7500, model="no-such-model"))
+    assert harness_svc._headline(unpriced, "tokens") == {"tokens": 10000, "partial": False}
+    money = harness_svc._headline(unpriced, "usd")
+    assert money["partial"] is True and money["usd"] == pytest.approx(rs["usd"])
+
+    # No cell has the measure: no figure, the cells' one reason, and still partial.
+    none = harness_svc.routing_saving(
+        _cell_rows("cheap", routed_tokens=None, holdout_tokens=7500))
+    assert harness_svc._headline(none, "tokens") == {
+        "tokens": None, "partial": True, "reason": "not_reported"}
+
+
+def test_each_week_of_the_series_meets_the_floor_on_its_own(client, auth, frozen_now):
+    """The weekly series is the routing saving of each week's rows alone, floor included.
+    30 routed and 30 holdout sign-offs spread over three weeks qualify as a window, so the
+    headline has a figure; no single week has 20 in each group, so each of those weeks has
+    no figure and says `holdout_too_small`. It is never a share of the window's total."""
+    project = _project(client, auth)
+    stamps = [frozen_now - timedelta(days=d) for d in (15, 8, 1)]
+    for when in stamps:
+        _seed(project, source="item", n=10, tokens_in=80, tokens_out=20, wall=50, when=when)
+        _seed(project, source="holdout", n=10, tokens_in=240, tokens_out=60, wall=150,
+              when=when)
+    out = _savings(project)
+
+    assert out["tokens_saved"] == {"tokens": 6000, "partial": False}
+    seeded = {harness_svc.week_of(w) for w in stamps}
+    assert len(seeded) == 3
+    for w in out["weekly_tokens_saved"]:
+        assert w["tokens"] is None
+        assert w["reason"] == ("holdout_too_small" if w["week"] in seeded
+                               else "nothing_reported")

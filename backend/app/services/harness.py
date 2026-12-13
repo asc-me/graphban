@@ -1659,7 +1659,12 @@ def _weeks(since: datetime, now: datetime) -> list[str]:
 def _weekly_saving(rows: list[dict], since: datetime, this_week: str) -> list[dict]:
     """The routing saving's tokens week by week, every week of the window. A week with no
     figure carries `tokens: None` and its reason, never 0. The current week is marked
-    `this_week_so_far` and is not a whole week to compare against another."""
+    `this_week_so_far` and is not a whole week to compare against another.
+
+    Each week is `routing_saving` over that week's rows alone, floor included: a week is a
+    comparison of its own routed and holdout attempts, never a share of the window's total.
+    So a window can have a headline figure while every week in it is below the floor, and
+    the weeks do not add up to the headline."""
     by_week: dict[str, list[dict]] = {}
     for r in rows:
         by_week.setdefault(r["week"], []).append(_routing_row(r))
