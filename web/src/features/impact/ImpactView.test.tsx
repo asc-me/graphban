@@ -95,8 +95,19 @@ describe("ImpactView", () => {
     expect(await screen.findByTestId("impact-rule-effect-unavailable")).toHaveTextContent(
       "not available: nothing was reported in this range");
     const cov = screen.getByTestId("impact-rule-effect-coverage");
-    expect(cov).toHaveTextContent("Coverage: no weeks reported");
+    expect(cov).toHaveTextContent("Coverage: not available");
     expect(cov).not.toHaveTextContent("Window");
+  });
+
+  it("an unavailable group whose rows exist does not claim that no weeks were reported", async () => {
+    harnessImpact.mockResolvedValueOnce(report({ delivery: unavailable("buckets_partially_reported") }));
+    show();
+    expect(await screen.findByTestId("impact-delivery-unavailable")).toHaveTextContent(
+      "not available: delivery times were reported for only some weeks");
+    const cov = screen.getByTestId("impact-delivery-coverage");
+    expect(cov).toHaveTextContent("Coverage: not available");
+    expect(cov).not.toHaveTextContent("no weeks reported");
+    expect(cov.textContent).not.toMatch(/\b0\b/);
   });
 
   it("shows an unreported count in words, not as 0", async () => {

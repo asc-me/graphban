@@ -66,12 +66,14 @@ function Group({ title, testid, coverage, note, children }: {
   title: string; testid: string; coverage?: ImpactCoverage;
   /** Replaces the weeks-reported line for a group whose window is not the picked range. */
   note?: string; children: ReactNode;
+  // An unavailable group carries no coverage. Its rows may still exist (`not_reported`,
+  // `buckets_partially_reported`), so the line never claims that no weeks were reported.
 }) {
   return (
     <section data-testid={testid} className="mb-6">
       <h2 className="text-base font-medium">{title}</h2>
       <p className="text-xs text-faint" data-testid={`${testid}-coverage`}>
-        {note ?? (coverage ? `Coverage: ${coverage.weeks_reported} ${coverage.weeks_reported === 1 ? "week" : "weeks"} reported` : "Coverage: no weeks reported")}
+        {note ?? (coverage ? `Coverage: ${coverage.weeks_reported} ${coverage.weeks_reported === 1 ? "week" : "weeks"} reported` : "Coverage: not available")}
       </p>
       <div className="mt-2">{children}</div>
     </section>
