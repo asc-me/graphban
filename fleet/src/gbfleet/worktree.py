@@ -159,6 +159,103 @@ def _note_git_timeout(args: list[str]) -> None:
     )
 
 
+#: Where the supervisor's shared ssh connections live (GRPH-2491). `None` is
+#: `~/.config/gbfleet/ssh`. A unix socket path is capped near 104 bytes on macOS, so a
+#: directory too deep for one is not used and git opens its own connections as before.
+SSH_CONTROL_DIR: Path | None = None
+
+#: How long a shared connection outlives its last git call. Long enough to span the gap
+#: between two drain passes, short enough that a stopped supervisor leaves nothing behind
+#: for long.
+SSH_CONTROL_PERSIST = "300"
+
+_SOCKET_PATH_MAX = 100
+_ssh_command_cache: dict[str, str | None] = {}
+
+
+def _ssh_url(url: str) -> bool:
+    """True for `ssh://…`, `git+ssh://…` and scp-like `user@host:path`. Not a local path."""
+    url = url.strip()
+    if "://" in url:
+        return url.split("://", 1)[0].lower() in ("ssh", "git+ssh", "ssh+git")
+    if not url or url.startswith(("/", ".", "~")):
+        return False
+    head, colon, _ = url.partition(":")
+    # A Windows drive (`C:\…`) is one letter; an scp host is not.
+    return bool(colon) and "/" not in head and len(head) > 1
+
+
+def shared_ssh_command(cwd: Path | str) -> str | None:
+    """The `GIT_SSH_COMMAND` that shares one ssh connection for `cwd`'s remote, or None.
+
+    GRPH-2491. One cut opened a fresh ssh connection for the slot claim, another for the
+    `ls-remote`, then more for the push and the release; with several drains cutting at
+    once github.com stopped answering new connections ("banner exchange" timeouts). A
+    ControlMaster under the supervisor's state dir lets every git call in the run ride
+    one connection. None — leave git alone — when the user set `GIT_SSH_COMMAND`,
+    `GIT_SSH` or `core.sshCommand` themselves, or the remote is not ssh.
+    """
+    if os.environ.get("GIT_SSH_COMMAND") or os.environ.get("GIT_SSH"):
+        return None
+    key = str(cwd)
+    if key in _ssh_command_cache:
+        return _ssh_command_cache[key]
+    command: str | None = None
+    try:
+        configured = subprocess.run(
+            ["git", "config", "--get", "core.sshCommand"], cwd=key,
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+        url = subprocess.run(
+            ["git", "ls-remote", "--get-url"], cwd=key,
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        configured, url = "", ""
+    if not configured and _ssh_url(url):
+        command = _control_master_command()
+    _ssh_command_cache[key] = command
+    return command
+
+
+def _control_master_command() -> str | None:
+    import shlex
+
+    if SSH_CONTROL_DIR is not None:
+        directory = Path(SSH_CONTROL_DIR)
+    else:
+        from .service import CONFIG_DIR
+
+        directory = CONFIG_DIR / "ssh"
+    # `%C` is a 40-character hash of the connection; the socket needs room for it.
+    if len(str(directory)) + 42 > _SOCKET_PATH_MAX:
+        return None
+    try:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError:
+        return None
+    return (
+        "ssh -o ControlMaster=auto "
+        f"-o ControlPersist={SSH_CONTROL_PERSIST} "
+        f"-o ControlPath={shlex.quote(str(directory / '%C'))}"
+    )
+
+
+def git_env(cwd: Path | str, base: dict[str, str] | None = None) -> dict[str, str] | None:
+    """The environment for a git call that may talk to `cwd`'s remote.
+
+    `base` (default: this process's environment) with the shared ssh connection added
+    when `shared_ssh_command` gives one. None when there is nothing to add and no `base`,
+    so `subprocess` inherits the environment as it always has.
+    """
+    command = shared_ssh_command(cwd)
+    if command is None:
+        return base
+    env = dict(os.environ if base is None else base)
+    env["GIT_SSH_COMMAND"] = command
+    return env
+
+
 def _bounded_git(args: list[str], cwd: Path | str) -> subprocess.CompletedProcess[str]:
     """Run `args` and return. A timeout is a finished process with code 124, plus a log line.
 
@@ -171,7 +268,7 @@ def _bounded_git(args: list[str], cwd: Path | str) -> subprocess.CompletedProces
     try:
         return subprocess.run(
             args, cwd=str(cwd), capture_output=True, text=True,
-            timeout=GIT_NETWORK_TIMEOUT,
+            timeout=GIT_NETWORK_TIMEOUT, env=git_env(cwd),
         )
     except subprocess.TimeoutExpired:
         _note_git_timeout(args)
@@ -295,13 +392,13 @@ def create(
     # second clone's claim is refused. The claim comes BEFORE the read on purpose. The
     # holder drops it only once its branch is on the remote, so a clone that gets the
     # claim and then reads the heads sees every branch an earlier holder published.
-    reserve_remote_name(repo, branch, base_sha)
+    _retry_connection(lambda: reserve_remote_name(repo, branch, base_sha), branch)
     try:
         # A name the remote already has is an earlier run's branch (GRPH-1088). Cutting
         # it and pushing later fast-forwards that ref when the old tip is an ancestor —
         # `push_branch` is right to allow that for a branch this process just published,
         # so the refusal is choosing a different name.
-        named = remote_name(repo, branch)
+        named = _read_remote_name(repo, branch)
         if not named.known:
             raise GitError(
                 f"could not ask {named.remote} whether {branch} already exists "
@@ -318,6 +415,75 @@ def create(
         release_remote_name(repo, branch)
         raise
     return Worktree(path=Path(path), branch=branch, repo=Path(repo), base=base_sha)
+
+
+#: What ssh prints when a connection never got as far as the remote answering
+#: (GRPH-2491). A banner-exchange timeout is github.com not answering a NEW connection
+#: — not a refusal — and asking again a moment later usually gets an answer.
+_CONNECTION_MARKERS = (
+    "kex_exchange_identification", "banner exchange", "connection timed out",
+    "operation timed out", "connection reset", "connection closed by remote host",
+    "ssh_exchange_identification",
+)
+
+#: Sleeps between attempts at a remote read or claim in `create`: three retries,
+#: growing. A test sets it to zeros.
+REMOTE_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 10.0)
+
+
+def connection_failed(text: str) -> bool:
+    """True when `text` is ssh failing to reach the remote, never the remote refusing.
+
+    A refusal (`[rejected]`, `already exists`, permission denied) is an answer, and asking
+    again gets the same one; only a connection that was never answered is worth retrying.
+    """
+    low = (text or "").lower()
+    if push_rejected(low) or "permission denied" in low:
+        return False
+    return any(marker in low for marker in _CONNECTION_MARKERS)
+
+
+def _pause(seconds: float) -> None:
+    from . import observe
+
+    observe.touch_loop()
+    time.sleep(seconds)
+
+
+def _note_retry(branch: str, attempt: int, why: str) -> None:
+    from . import observe
+
+    observe.emit("git_remote_retry", branch=branch, attempt=attempt,
+                 detail=f"{branch}: remote did not answer ({why[:160]}); asking again")
+
+
+def _retry_connection(claim, branch: str) -> None:
+    """Run `claim()`, again after a pause each time it raises a connection-level `GitError`.
+
+    `RemoteBranchTaken` and any other refusal propagate on the first raise.
+    """
+    for attempt, delay in enumerate((*REMOTE_RETRY_DELAYS, None), start=1):
+        try:
+            claim()
+            return
+        except BranchExists:
+            raise
+        except GitError as exc:
+            if delay is None or not connection_failed(str(exc)):
+                raise
+            _note_retry(branch, attempt, str(exc))
+            _pause(delay)
+
+
+def _read_remote_name(repo: Path | str, branch: str) -> RemoteName:
+    """`remote_name`, asked again while the answer is a connection that never got one."""
+    for attempt, delay in enumerate((*REMOTE_RETRY_DELAYS, None), start=1):
+        named = remote_name(repo, branch)
+        if named.known or delay is None or not connection_failed(named.reason):
+            return named
+        _note_retry(branch, attempt, named.reason)
+        _pause(delay)
+    return named  # pragma: no cover — the loop always returns
 
 
 #: Where a slot name is claimed on the remote before its branch exists there (GRPH-2479).

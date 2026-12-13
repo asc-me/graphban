@@ -471,3 +471,162 @@ def test_a_moved_name_that_is_taken_too_grows_the_tip_sha(world):
 
     assert got.ok and got.branch == f"{MOVED}-{tip[:8]}" and got.moved_from == tree.branch
     assert _remote_refs(world.origin)[f"refs/heads/{got.branch}"] == tip
+
+
+# ---- GRPH-2491: an ssh connection that is never answered is asked again ----------------
+
+_BANNER = ("kex_exchange_identification: read: Operation timed out\r\n"
+           "banner exchange: Connection to 140.82.112.4 port 22: Operation timed out")
+
+
+@pytest.fixture
+def no_pause(monkeypatch):
+    pauses: list[float] = []
+    monkeypatch.setattr(wt, "_pause", pauses.append)
+    return pauses
+
+
+def test_a_remote_read_that_times_out_twice_is_asked_again_and_cuts(world, no_pause,
+                                                                    monkeypatch):
+    """Sabotage: return `remote_name` once in `_read_remote_name` (no retry) — the first
+    banner-exchange answer raises `GitError` and nothing is cut."""
+    real = wt.remote_name
+    calls: list[str] = []
+
+    def flaky(repo, branch):
+        calls.append(branch)
+        if len(calls) <= 2:
+            return wt.RemoteName(known=False, exists=False, remote="origin", reason=_BANNER)
+        return real(repo, branch)
+
+    monkeypatch.setattr(wt, "remote_name", flaky)
+
+    tree = wt.create(world.a, world.tmp / "kid", wave="line", agent_id="1")
+
+    assert tree.branch == "gb/line-1" and tree.path.exists()
+    assert len(calls) == 3
+    assert len(no_pause) == 2 and no_pause[0] < no_pause[1]
+
+
+def test_a_remote_read_that_never_answers_gives_up_after_three_retries(world, no_pause,
+                                                                       monkeypatch):
+    calls: list[str] = []
+
+    def down(repo, branch):
+        calls.append(branch)
+        return wt.RemoteName(known=False, exists=False, remote="origin", reason=_BANNER)
+
+    monkeypatch.setattr(wt, "remote_name", down)
+
+    with pytest.raises(wt.GitError) as refused:
+        wt.create(world.a, world.tmp / "kid", wave="line", agent_id="1")
+
+    assert "could not ask origin whether gb/line-1 already exists" in str(refused.value)
+    assert len(calls) == 4 and len(no_pause) == 3
+    assert not wt.branch_exists(world.a, "gb/line-1")
+    # The claim made for the cut is given back.
+    assert _remote_refs(world.origin, "refs/gbfleet/") == {}
+
+
+def test_a_read_refused_for_another_reason_is_not_asked_again(world, no_pause, monkeypatch):
+    calls: list[str] = []
+
+    def denied(repo, branch):
+        calls.append(branch)
+        return wt.RemoteName(known=False, exists=False, remote="origin",
+                             reason="git@github.com: Permission denied (publickey).")
+
+    monkeypatch.setattr(wt, "remote_name", denied)
+
+    with pytest.raises(wt.GitError):
+        wt.create(world.a, world.tmp / "kid", wave="line", agent_id="1")
+    assert len(calls) == 1 and no_pause == []
+
+
+def test_a_claim_that_times_out_is_made_again(world, no_pause, monkeypatch):
+    real = wt._create_remote_ref
+    calls: list[str] = []
+
+    def flaky(repo, remote, ref, sha):
+        calls.append(ref)
+        if len(calls) == 1:
+            return False, _BANNER.replace("\r\n", " ")
+        return real(repo, remote, ref, sha)
+
+    monkeypatch.setattr(wt, "_create_remote_ref", flaky)
+
+    tree = wt.create(world.a, world.tmp / "kid", wave="line", agent_id="1")
+
+    assert tree.branch == "gb/line-1"
+    assert len(calls) == 2 and len(no_pause) == 1
+    assert "refs/gbfleet/slots/gb/line-1" in _remote_refs(world.origin, "refs/gbfleet/")
+
+
+def test_a_rejected_claim_is_not_retried_and_raises_as_before(world, no_pause):
+    """Clone B claims first; clone A's claim is `[rejected]`, raised at once as
+    `RemoteBranchTaken`, with no pause and no second push."""
+    wt.reserve_remote_name(world.b, "gb/line-1", world.main)
+
+    with pytest.raises(wt.RemoteBranchTaken):
+        wt.create(world.a, world.tmp / "kid", wave="line", agent_id="1")
+    assert no_pause == []
+
+
+def test_connection_failed_tells_a_timeout_from_a_refusal():
+    assert wt.connection_failed(_BANNER)
+    assert wt.connection_failed("ssh: connect to host github.com port 22: Connection timed out")
+    assert wt.connection_failed("Connection reset by 140.82.112.4 port 22")
+    assert not wt.connection_failed(" ! [rejected] x -> x (stale info)")
+    assert not wt.connection_failed("! [remote rejected] already exists")
+    assert not wt.connection_failed("Permission denied (publickey).")
+    assert not wt.connection_failed("")
+
+
+# ---- GRPH-2491: the supervisor's git calls share one ssh connection --------------------
+
+@pytest.fixture
+def ssh_world(git_repo: Path, tmp_path: Path, monkeypatch):
+    wt._ssh_command_cache.clear()
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    monkeypatch.delenv("GIT_SSH", raising=False)
+    control = Path("/tmp") / f"gbssh-{tmp_path.name[-12:]}"
+    monkeypatch.setattr(wt, "SSH_CONTROL_DIR", control)
+    _git(git_repo, "remote", "add", "origin", "git@github.com:example/repo.git")
+    yield git_repo, control
+    wt._ssh_command_cache.clear()
+    subprocess.run(["rm", "-rf", str(control)], check=False)
+
+
+def test_an_ssh_remote_gets_a_shared_control_master(ssh_world):
+    repo, control = ssh_world
+    env = wt.git_env(repo)
+    assert env is not None
+    command = env["GIT_SSH_COMMAND"]
+    assert "ControlMaster=auto" in command and "ControlPersist=" in command
+    assert f"ControlPath={control}/%C" in command
+    assert control.is_dir()
+
+
+def test_a_user_set_git_ssh_command_is_left_untouched(ssh_world, monkeypatch):
+    repo, _ = ssh_world
+    monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -i ~/.ssh/mine")
+    assert wt.git_env(repo) is None
+    assert wt.git_env(repo, {"GIT_SSH_COMMAND": "ssh -i ~/.ssh/mine"}) == {
+        "GIT_SSH_COMMAND": "ssh -i ~/.ssh/mine"}
+
+
+def test_a_user_set_core_ssh_command_is_left_untouched(ssh_world):
+    repo, _ = ssh_world
+    _git(repo, "config", "core.sshCommand", "ssh -i ~/.ssh/mine")
+    assert wt.git_env(repo) is None
+
+
+def test_a_local_or_https_remote_gets_nothing(git_repo: Path, tmp_path: Path, monkeypatch):
+    wt._ssh_command_cache.clear()
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    _git(git_repo, "remote", "add", "origin", "https://github.com/example/repo.git")
+    assert wt.git_env(git_repo) is None
+    assert not wt._ssh_url(str(tmp_path / "origin.git"))
+    assert not wt._ssh_url("C:\\repos\\origin.git")
+    assert wt._ssh_url("ssh://git@github.com/example/repo.git")
+    wt._ssh_command_cache.clear()
