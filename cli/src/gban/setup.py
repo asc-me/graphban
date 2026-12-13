@@ -1645,6 +1645,34 @@ class Unresolved(Exception):
     """The directory does not name a project on this deployment (GRPH-795)."""
 
 
+class NoProject(Unresolved):
+    """Nothing on the deployment answers to this checkout, by remote or by name, and none was
+    named — the one refusal `gban adopt` turns into a project to create (GRPH-2437). Ambiguity
+    stays a plain `Unresolved`: a checkout that matches two projects is not one with none."""
+
+    def __init__(self, message: str, name: str, repo_url: str):
+        super().__init__(message)
+        self.name, self.repo_url = name, repo_url
+
+
+def origin_remote(here: Path) -> str:
+    """The checkout's `origin` remote, normalized as `git_remotes` does. "" when there is no
+    origin (another remote is not the repo's own URL, so it is not offered as one)."""
+    try:
+        got = subprocess.run(["git", "-C", str(here), "remote", "get-url", "origin"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return normalize_remote(got.stdout) if got.returncode == 0 else ""
+
+
+def project_id_for(name: str) -> str:
+    """The id `POST /api/projects` gives a project of this name when the id is free — the same
+    rule as backend/app/services/projects.py:unique_slug before it adds a `-2`. A created
+    project with any other id means the name was taken by a project the caller cannot read."""
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:32] or "project"
+
+
 def resolve_project(client, here: Path, asked: str = "", stored: str = "") -> tuple[str, str]:
     """Which project this directory belongs to. `(project_id, how)`.
 
@@ -1680,10 +1708,11 @@ def resolve_project(client, here: Path, asked: str = "", stored: str = "") -> tu
             f"{here.name!r} matches several projects ({', '.join(sorted(str(p.get('id')) for p in hits))}), "
             "so none was chosen — name one with --project")
     known = ", ".join(sorted(str(p.get("id") or "") for p in projects)) or "none"
-    raise Unresolved(
+    raise NoProject(
         f"unable to resolve a project: no project here is named {slug(here.name)!r} "
         f"(you can read: {known})"
         + (f". A default of {stored!r} is stored from `gban login`, and is deliberately NOT "
            f"used here — this directory is not its repository. Pass --project {stored} if you "
            "mean it" if stored else "")
-        + (". Name one with --project" if not stored else ""))
+        + (". Name one with --project" if not stored else ""),
+        name=slug(here.name), repo_url=origin_remote(here))
