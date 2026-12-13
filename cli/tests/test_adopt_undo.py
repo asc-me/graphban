@@ -76,7 +76,7 @@ def test_a_refused_create_stops_at_project_and_leaves_the_configs_byte_identical
     after = {k: v for k, v in _tree(repo, home).items() if str(path.parent) not in k}
     assert after == before
 
-    assert _adopt("--undo") == 0
+    assert _adopt("--undo", "--apply") == 0
     out = json.loads(capsys.readouterr().out)
     assert out["project"] == {"id": None, "server": URL, "created": False, "deleted": False}
     assert adopt.manifests(repo) == [] and _tree(repo, home) == before
@@ -112,7 +112,7 @@ def test_a_name_taken_by_an_unreadable_project_stops_and_tries_no_other(
     after = {k: v for k, v in _tree(repo, home).items() if str(path.parent) not in k}
     assert after == before
 
-    assert _adopt("--undo") == 0
+    assert _adopt("--undo", "--apply") == 0
     out = json.loads(capsys.readouterr().out)
     assert out["project"]["id"] is None and out["project"]["created"] is False
     assert server.deleted == ["repo-2"] and adopt.manifests(repo) == []
@@ -141,7 +141,7 @@ def test_undo_on_a_terminal_names_the_created_project_and_asks(fresh, capsys, mo
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or "y")
 
-    assert _adopt("--undo") == 0
+    assert _adopt("--undo", "--apply") == 0
 
     captured = capsys.readouterr()
     assert "this adopt created the project repo" in captured.err
@@ -157,7 +157,7 @@ def test_undo_on_a_terminal_keeps_it_by_default(fresh, capsys, monkeypatch):
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda prompt="": "")
 
-    assert _adopt("--undo") == 0
+    assert _adopt("--undo", "--apply") == 0
 
     out = json.loads(capsys.readouterr().out)
     assert out["project"]["created"] is True and out["project"]["deleted"] is False
@@ -171,7 +171,7 @@ def test_undo_without_a_terminal_keeps_it_unless_told(fresh, capsys, monkeypatch
     monkeypatch.setattr("builtins.input", lambda prompt="": (_ for _ in ()).throw(
         AssertionError("asked without a terminal")))
 
-    assert _adopt("--undo") == 0
+    assert _adopt("--undo", "--apply") == 0
     assert "--delete-project --yes" in capsys.readouterr().err
     assert server.deleted == []
 
@@ -183,6 +183,126 @@ def test_undo_of_an_adopt_onto_an_existing_project_never_asks(world, capsys, mon
     monkeypatch.setattr("builtins.input", lambda prompt="": (_ for _ in ()).throw(
         AssertionError("asked about a project the adopt did not create")))
 
-    assert _adopt_core("--undo") == 0
+    assert _adopt_core("--undo", "--apply") == 0
     out = json.loads(capsys.readouterr().out)
     assert out["project"] == {"id": "core", "server": URL, "created": False, "deleted": False}
+
+
+# ---- undo previews by default (GRPH-2441) ---------------------------------------------------
+#
+# The failure these exist for: `gban adopt` defaults to a dry run, but `--undo` used to act at
+# once. The preview reads the decisions the undo acts on, so the two cannot disagree.
+
+
+def _seen(capsys) -> dict:
+    return json.loads(capsys.readouterr().out)
+
+
+def test_undo_without_apply_changes_nothing_and_lists_what_apply_then_does(world, capsys):
+    repo, home, server = world["repo"], world["home"], world["server"]
+    assert _adopt_core("--apply") == 0
+    capsys.readouterr()
+    # A file changed since the adopt: the preview names it with both hashes, and the undo
+    # leaves it.
+    playbooks = repo / ".graphban" / "playbooks.json"
+    playbooks.write_text("{}\n", encoding="utf-8")
+    adopted = _tree(repo, home)
+
+    assert _adopt_core("--undo") == 0
+    shown = _seen(capsys)
+    assert _tree(repo, home) == adopted, "the preview changed something"
+    assert shown["preview"] is True and server.revoked == [] and world["uninstalled"] == []
+    assert adopt.current(repo) is not None
+    left = [f for f in shown["files"] if f["action"] == "leave"]
+    assert [f["path"] for f in left] == [".graphban/playbooks.json"]
+    assert left[0]["sha256_written"] and left[0]["sha256_now"] \
+        and left[0]["sha256_written"] != left[0]["sha256_now"]
+    assert shown["project"]["fate"].startswith("project core on")
+    assert "kept" in shown["project"]["fate"]
+
+    assert _adopt_core("--undo", "--apply") == 0
+    done = _seen(capsys)
+
+    def by(action, rows, key="path"):
+        return sorted(r[key] for r in rows if r["action"] == action)
+
+    assert by("restore", shown["files"]) == sorted(done["restored"])
+    assert by("delete", shown["files"]) == sorted(done["deleted"])
+    assert by("restore", shown["entries"], "entry") == sorted(done["entries_restored"])
+    assert by("remove", shown["entries"], "entry") == sorted(done["entries_removed"])
+    assert sorted(f["path"] for f in shown["files"] if f["action"] in ("leave", "trim")) == \
+        sorted(l["path"] for l in done["left"] if l["what"] == "file")
+    assert by("leave", shown["entries"], "entry") == \
+        sorted(l["entry"] for l in done["left"] if l["what"] == "entry")
+    assert [s["name"] for s in shown["services"]] == [s["name"] for s in done["services_removed"]]
+    assert shown["credential"] == {"id": "key_1", "action": "revoke"}
+    assert done["credential"]["revoked"] is True and server.revoked == ["key_1"]
+    assert shown["files"], "the preview listed nothing"
+
+
+def test_undo_preview_in_words_names_each_change_and_how_to_do_it(world, capsys, monkeypatch):
+    repo, home = world["repo"], world["home"]
+    assert _adopt_core("--apply") == 0
+    capsys.readouterr()
+    adopted = _tree(repo, home)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+
+    assert cli_mod.main(["--server", URL, "adopt", "--undo"]) == 0
+
+    out = capsys.readouterr().out
+    assert _tree(repo, home) == adopted
+    assert "would:" in out and "restore: .gitignore" in out
+    assert "delete: .graphban/playbooks.json" in out
+    assert "uninstall: harness bridge" in out and "revoke: credential key_1" in out
+    assert "project core on" in out and "kept, with its rules and history" in out
+    assert "`gban adopt --undo --apply` does it; nothing was changed" in out
+
+
+def test_undo_on_a_terminal_asks_and_no_changes_nothing(world, capsys, monkeypatch):
+    repo, home = world["repo"], world["home"]
+    assert _adopt_core("--apply") == 0
+    capsys.readouterr()
+    adopted = _tree(repo, home)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+
+    assert cli_mod.main(["--server", URL, "adopt", "--undo"]) == 0
+
+    err = capsys.readouterr().err
+    assert "Undo these changes? [y/N]" in err and "nothing was changed" in err
+    assert _tree(repo, home) == adopted and world["server"].revoked == []
+
+
+def test_undo_on_a_terminal_yes_undoes(world, capsys, monkeypatch):
+    repo, home = world["repo"], world["home"]
+    before = _tree(repo, home)
+    assert _adopt_core("--apply") == 0
+    capsys.readouterr()
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+
+    assert cli_mod.main(["--server", URL, "adopt", "--undo"]) == 0
+
+    assert "Undo these changes? [y/N]" in capsys.readouterr().err
+    assert _tree(repo, home) == before and adopt.current(repo) is None
+
+
+def test_undo_yes_undoes_without_asking(world, capsys, monkeypatch):
+    repo, home = world["repo"], world["home"]
+    before = _tree(repo, home)
+    assert _adopt_core("--apply") == 0
+    capsys.readouterr()
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": (_ for _ in ()).throw(
+        AssertionError("asked despite --yes")))
+
+    assert _adopt_core("--undo", "--yes") == 0
+    assert _tree(repo, home) == before
+
+
+def test_preview_of_a_created_project_says_it_will_ask(fresh, capsys):
+    _apply(capsys)
+    assert _adopt("--undo") == 0
+    shown = _seen(capsys)
+    assert shown["project"]["created"] is True and "unless you say yes" in shown["project"]["fate"]
+    assert fresh["server"].deleted == [] and adopt.current(fresh["repo"]) is not None

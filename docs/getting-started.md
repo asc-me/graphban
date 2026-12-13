@@ -24,11 +24,16 @@ entry, each service and the credential it mints in `.graphban/adopt/<UTC time>/m
 To back out:
 
 ```bash
-gban adopt --undo            # restores the repo and home config from the manifest; the server project is kept
+gban adopt --undo            # shows what the undo restores, deletes and leaves; on a terminal asks "Undo these changes? [y/N]"
+gban adopt --undo --apply    # restores the repo and home config from the manifest without asking; the server project is kept
 gban server uninstall        # stops and removes the server; the database is kept unless --delete-data
 ```
 
-A file you changed since the adopt is left alone and named. `--undo --delete-project` also
+Like `gban adopt`, `--undo` alone changes nothing: it lists each repo file it would restore
+or delete, each home entry it would restore or remove, each service it would uninstall, the
+credential it would revoke and what happens to the project. Without a terminal it only
+previews; `--undo --apply` (or `--yes`) undoes. A file you changed since the adopt is left
+alone and named, with the hash the adopt wrote and the one it has now. `--undo --delete-project` also
 deletes the server project, after a confirmation. To run Graphban another way — Docker
 Compose from a clone, a native service, or a deployment — see [Run it from a clone](#run-it-from-a-clone-docker-compose) below and
 [Native install](native-install.md).
