@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from gbfleet import until
+from gbfleet import until_delegate
 from gbfleet.bench import request as request_mod
 from gbfleet.client import Graphban, ObservationRefused, _is_bench_request_act
 from gbfleet.matrix import Matrix, Row  # noqa: F401
@@ -477,7 +478,7 @@ def test_a_refusal_is_logged_once_per_distinct_detail(monkeypatch):
     """Not one line per idle cycle: the drain that wrote 2141 of these (GRPH-2227)."""
     events: list[dict] = []
     monkeypatch.setattr(until.observe, "emit", lambda ev, **kw: events.append({"ev": ev, **kw}))
-    monkeypatch.setattr(until, "_BENCH_REFUSALS_LOGGED", set())
+    monkeypatch.setattr(until_delegate, "_BENCH_REFUSALS_LOGGED", set())
     client, _sent, _state = _box_with_the_servers_rule(line="GRPH-L2")
     for _ in range(5):
         until._bench_request_tick(client, agent_id="GRPH-A9", line_id="GRPH-L1",
