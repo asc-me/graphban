@@ -142,6 +142,12 @@ class Seat:
     #: that ignores the sentence still cannot take one. Empty on every other seat.
     #: Last field, so a seat built positionally anywhere keeps its meaning.
     review_skip: tuple = ()
+    #: Batched hotspots (GRPH-2451, GRPH-P125). The items this BOUND seat builds, in order,
+    #: seed first: ready members of one collision cluster, same tier and reach, delegated to
+    #: this seat by the drain. Empty, or one item, on every seat that is not a batch, and the
+    #: instruction is then byte-identical. Last field, so a seat built positionally anywhere
+    #: keeps its meaning.
+    batch: tuple = ()
 
     def mcp_config(self, name: str = "graphban") -> dict:
         """The vendor-neutral core of every adapter's config file.
@@ -405,6 +411,33 @@ def subagent_clause(subagents: int | None) -> str:
             "set parent_agent_id yourself.")
 
 
+def batch_clause(seat: Seat) -> str:
+    """The batch a bound seat builds, as one paragraph (GRPH-2451). Empty unless the seat is
+    bound and carries two or more items, so every other instruction stays byte-identical.
+
+    The worker does not discover the batch: the drain read `collision_clusters`, delegated
+    every listed item to this seat, and this sentence is how the child learns the list. There
+    is no claim-by-id door, so the later items are taken through `claim_next` with `skip` —
+    an item it hands back that is not on the list is released, not built.
+    """
+    items = [str(i) for i in (seat.batch or ()) if i]
+    if not seat.item or len(items) < 2:
+        return ""
+    rest = [i for i in items if i != seat.item]
+    return (
+        f"This seat is a BATCH of {len(items)} items that share files, in this order: "
+        f"{', '.join(items)}. Build them one after another in this session, keeping your "
+        f"context. {seat.item} comes first through the binding above. When it is committed "
+        "and in review, take the next listed item: call claim_next with skip naming every "
+        "item it has handed you that is not on this list; if it hands you one that is not "
+        "on the list, release_item it with reason 'not in this batch' and call claim_next "
+        "again with it added to skip. Build, COMMIT and move each to review with evidence "
+        f"before claiming the next. Each of {', '.join(rest)} was delegated to this seat; if "
+        "one is already held by somebody else, skip it and carry on. Review only after the "
+        "last listed item is in review."
+    )
+
+
 def instruction_for(seat: Seat, worktree: Path, branch: str, *,
                     behind_ref: str = "", conflicts: list[str] | None = None,
                     subagents: int | None = None) -> str:
@@ -443,6 +476,9 @@ def instruction_for(seat: Seat, worktree: Path, branch: str, *,
     clause = subagent_clause(subagents)
     if clause:
         text += "\n\n" + clause
+    batch_text = batch_clause(seat)
+    if batch_text:
+        text += "\n\n" + batch_text
     if seat.review_skip:
         # The sentence names the ids. The control is claim_review's pr_unlinked withhold:
         # a child that does not pass skip is still not handed the row.

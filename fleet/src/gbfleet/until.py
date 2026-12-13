@@ -1927,7 +1927,8 @@ def _loop(
                 empty = 0
                 seat = Seat(shared=dict(shared or {}),
                             code=code, server_url=server, api_key=api_key, role="worker",
-                            item=seed, bound_only=bool(flags.get("bound_only")))
+                            item=seed, bound_only=bool(flags.get("bound_only")),
+                            batch=tuple(flags.get("batch") or ()))
                 minted += 1
                 factory = launch_factory
                 chosen = (adapter, "")
