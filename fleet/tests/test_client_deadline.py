@@ -325,3 +325,57 @@ def test_until_survives_a_timed_out_collision_clusters_call(tmp_path, git_repo, 
                if line.startswith("{") and json.loads(line).get("event") == "retry"]
     assert any(e["tool"] == "collision_clusters" and "ReadTimeout" in e["error"]
                for e in retries), retries
+
+
+def _fake_clock(monkeypatch, on_sleep=lambda pauses: None):
+    """`client.time` with a clock only `sleep` moves, and the pauses that were asked for."""
+    from gbfleet import client as client_mod
+
+    now = [100.0]
+    pauses: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        pauses.append(seconds)
+        now[0] += seconds
+        on_sleep(pauses)
+
+    monkeypatch.setattr(
+        client_mod, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
+    return now, pauses
+
+
+def test_a_reply_just_after_the_first_look_is_not_charged_a_whole_fifty_milliseconds(monkeypatch):
+    """GRPH-2462. The wait for a reply looks again after 1ms, not after 50.
+
+    Asserted on the pauses the wait asks for, with the clock injected: a wall-clock bound
+    here would be a load-sensitive test of a load-sensitive thing. Sabotage: put the flat
+    `time.sleep(min(0.05, remaining))` back and the first pause is 0.05.
+    """
+    from gbfleet.client import _wait_bounded
+
+    done = threading.Event()
+    _now, pauses = _fake_clock(
+        monkeypatch, on_sleep=lambda seen: done.set() if len(seen) == 3 else None)
+
+    assert _wait_bounded(done, 30.0) is True
+    assert pauses == [0.001, 0.002, 0.004], pauses
+
+
+def test_a_reply_that_never_comes_is_polled_at_fifty_milliseconds_until_the_deadline(monkeypatch):
+    """The other half: the pause stops growing at 50ms and the wait ends ON the deadline.
+
+    Sabotage: let the pause keep doubling and the last looks are seconds apart, so the
+    cap assertion fails; drop `min(pause, remaining)` and the clock runs past the deadline.
+    """
+    from gbfleet.client import _wait_bounded
+
+    now, pauses = _fake_clock(monkeypatch)
+
+    assert _wait_bounded(threading.Event(), 2.0) is False
+    assert now[0] == pytest.approx(102.0), "the wait did not end at its deadline"
+    assert max(pauses) == 0.05, pauses
+    # Only the last look may be shorter: it is cut to what is left before the deadline.
+    assert pauses[:-1] == sorted(pauses[:-1]), "the pause shrank before the last look"
+    # 1+2+4+8+16+32 ms of short looks, then 50ms ones: a 2s wait is about 45 looks, not 2000.
+    assert len(pauses) < 60, len(pauses)
+

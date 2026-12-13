@@ -431,6 +431,44 @@ def test_both_cli_jobs_run_the_suite_in_parallel():
     )
 
 
+def test_both_fleet_jobs_run_the_suite_in_parallel_and_name_the_slow_tests():
+    """GRPH-2462: both fleet jobs run the suite under xdist and print the slowest tests.
+
+    `--durations=25` is the part that keeps this true. The fleet suite went from 734s to
+    under four minutes by removing waits nobody had seen: about 35 tests each ran the host's
+    vendor CLIs for 20-64s, and the rest paid a 50ms sleep on most calls to a mock server.
+    A slow test that CI never names comes back the same way.
+
+    The collection-only pass in `windows-fleet` stays serial: it runs no tests, and
+    `windows-shard-check` compares its ids line for line.
+
+    Sabotage: drop `-n auto` or `--durations=25` from either job, or `pytest-xdist` from
+    fleet/pyproject.toml or fleet/uv.lock.
+    """
+    jobs = _workflow()["jobs"]
+    for name in ("fleet", "windows-fleet"):
+        runs = [
+            line for step in jobs[name]["steps"]
+            for line in str(step.get("run", "")).splitlines()
+            if "-m pytest" in line and "--collect-only" not in line
+        ]
+        assert runs, f"{name} never runs the fleet suite"
+        for line in runs:
+            assert "-n auto" in line, f"{name} runs the fleet suite serially: {line.strip()!r}"
+            assert "--durations=25" in line, (
+                f"{name} does not name its slowest tests: {line.strip()!r}"
+            )
+    dev = tomllib.loads((REPO / "fleet" / "pyproject.toml").read_text())[
+        "project"]["optional-dependencies"]["dev"]
+    assert any(d.startswith("pytest-xdist") for d in dev), (
+        f"fleet dev extra {dev!r} lacks pytest-xdist, so `-n auto` is an unknown option"
+    )
+    locked = tomllib.loads((REPO / "fleet" / "uv.lock").read_text())["package"]
+    assert any(p["name"] == "pytest-xdist" for p in locked), (
+        "fleet/uv.lock does not lock pytest-xdist; run `uv lock` in fleet/"
+    )
+
+
 def test_the_canvas_bench_does_not_apt_install():
     """GRPH-1514: the bench step must not ask apt for Chromium's libraries.
 

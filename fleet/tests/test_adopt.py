@@ -566,6 +566,7 @@ def test_mcp_ticks_the_leftover_pid(
     from gbfleet import cli
     from gbfleet import spawn as spawn_mod
     from tests.test_supervisor import KEY
+    from tests.test_until import _clients
 
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -579,7 +580,7 @@ def test_mcp_ticks_the_leftover_pid(
             return "tok"
 
         def _alive(pid: int) -> bool:
-            return pid == sleeper.pid
+            return pid == sleeper.pid and sleeper.poll() is None
 
         monkeypatch.setattr(adopt, "process_start_token", _tok)
         monkeypatch.setattr(adopt, "pid_is_alive", _alive)
@@ -601,6 +602,13 @@ def test_mcp_ticks_the_leftover_pid(
 
         def fake_serve(fleet) -> None:
             seen["children"] = list(fleet.children)
+            # GRPH-2462: the tick talks to a server that answers. `http://gb.invalid` does
+            # not, and a tick that cannot reach the server with no presence TTL learned
+            # stops every child ("stopping rather than guessing a ceiling"). `_alive` used
+            # to answer True for the sleeper whatever happened to it, so that stop waited
+            # out both of its 10s graces and the test took 21s to assert on a child the
+            # tick had just tried to kill.
+            fleet.client = _clients(workspace)[1]
             fleet.tick()
             seen["file"] = path.read_text(encoding="utf-8")
 

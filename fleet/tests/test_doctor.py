@@ -658,3 +658,63 @@ def test_a_merge_pending_exit_0_is_not_a_drained_queue(monkeypatch):
     assert "NOT running" not in finding.detail
     assert "drained" not in finding.detail
     assert "until --line" not in finding.remedy
+
+
+# ---- GRPH-2462: the doctor's tests start no vendor CLI installed on the machine ---------------
+
+def test_the_doctor_asks_about_every_installed_vendor_cli_and_starts_none(
+    git_repo: Path, installed_vendor_clis: Path, vendor_binary_sentinel, monkeypatch,
+):
+    """`doctor.run()` reaches the installed-model probe, and in this suite the probe is stubbed.
+
+    Before GRPH-2462 every `doctor.run()` in this file ran the developer's own `cursor-agent
+    --list-models`, `grok models` and the rest and waited on each: 20-64s a test, and a result
+    that depended on what the machine had installed. `installed_vendor_clis` puts a stand-in
+    for every vendor CLI on PATH, so this fails on a CI runner that has none of them too.
+
+    Sabotage: drop `stub_vendor_probe` from `no_host_vendor_binaries` in conftest.py and this
+    fails with `test executed a host vendor binary`, as does every other `doctor.run()` test
+    here on a machine with a vendor CLI installed.
+    """
+    from gbfleet import adapters
+
+    asked: list[tuple[Path, tuple[str, ...]]] = []
+    fixed_answer = adapters._run_version
+
+    def recorded(binary, argv):
+        asked.append((Path(binary), tuple(argv)))
+        return fixed_answer(binary, argv)
+
+    monkeypatch.setattr(adapters, "_run_version", recorded)
+    doctor.run(repo=git_repo, out=io.StringIO())
+
+    # The probe was reached and it was about the installed CLIs. Without this the test
+    # also passes on a doctor that never looked, which is a clean result nobody earned.
+    probed = {binary for binary, _ in asked}
+    assert probed, "doctor.run() never asked a vendor CLI anything"
+    assert all(binary.parent == installed_vendor_clis for binary in probed), probed
+    versions = {tuple(a.version_argv) for a in adapters.ADAPTERS.values()}
+    assert any(argv not in versions for _, argv in asked), (
+        f"only versions were asked, never a model listing: {asked}")
+    assert vendor_binary_sentinel == []
+
+
+def test_a_doctor_test_that_starts_an_installed_vendor_cli_fails(
+    installed_vendor_clis: Path, vendor_binary_sentinel,
+):
+    """The sentinel itself: it refuses the start, and it remembers it for teardown.
+
+    Teardown is the part that matters. `matrix.installed_checker` swallows whatever
+    `known_models` raises ("cannot be asked"), so a refusal raised inside the probe never
+    reaches the test that caused it. Sabotage: make `GuardedPopen` call `super().__init__`
+    without looking and the stand-in runs.
+    """
+    import shutil
+
+    binary = shutil.which("cursor-agent")
+    assert binary and Path(binary).parent == installed_vendor_clis
+    with pytest.raises(AssertionError, match="test executed a host vendor binary"):
+        subprocess.run([binary, "--list-models"], capture_output=True, text=True)
+    assert len(vendor_binary_sentinel) == 1 and "--list-models" in vendor_binary_sentinel[0]
+    # Emptied on purpose: left in place, the fixture's teardown fails this test too.
+    vendor_binary_sentinel.clear()
