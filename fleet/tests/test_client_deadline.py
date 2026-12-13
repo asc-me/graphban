@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from gbfleet.client import Graphban, _post_within
+from gbfleet.client import ATTEMPT_TIMEOUT, Graphban, _post_within
 
 
 def _server(behaviour):
@@ -32,22 +32,33 @@ def _server(behaviour):
     return srv, conns
 
 
-def _run_bounded(url, deadline, limit):
+def _run_bounded(url, deadline, limit, client=None):
+    """Call `_post_within` on a worker and return its outcome.
+
+    GRPH-2470: only the call is timed. The client is built before the clock starts and closed
+    after the worker has signalled, so a slow `httpx.Client()` (SSL context, on a loaded
+    Windows runner) or a slow close is not counted against the deadline under test.
+    """
     out = {}
+    client = client or httpx.Client(timeout=30.0)
+    returned = threading.Event()
 
     def go():
         t = time.monotonic()
         try:
-            with httpx.Client(timeout=30.0) as client:
-                _post_within(client, url, {}, deadline)
+            _post_within(client, url, {}, deadline)
         except BaseException as exc:  # noqa: BLE001
             out["exc"] = exc
-        out["elapsed"] = time.monotonic() - t
+        finally:
+            out["elapsed"] = time.monotonic() - t
+            returned.set()
 
     th = threading.Thread(target=go, daemon=True)
     th.start()
-    th.join(limit)
-    assert not th.is_alive(), "_post_within hung past its deadline"
+    try:
+        assert returned.wait(limit), "_post_within hung past its deadline"
+    finally:
+        threading.Thread(target=client.close, daemon=True).start()
     return out
 
 
@@ -55,31 +66,34 @@ def test_post_attempt_against_a_silent_server_returns_within_its_bound():
     """GRPH-1786. REST used to call `.post` on the loop's thread. A peer that accepts
     and never answers must come back as None inside the attempt bound, not block it.
 
+    GRPH-2470: only `post_attempt` is timed. The client and its pool are built before the
+    clock starts and closed after the call has signalled, so neither counts against the bound.
+
     Sabotage: send `_post` back to `client.post` with no caller-side deadline and
-    this thread is still alive at the join bound.
+    `post_attempt` has not returned at the wait bound.
     """
     srv, _ = _server(lambda c: time.sleep(30))
+    client = Graphban(base_url=f"http://127.0.0.1:{srv.getsockname()[1]}", api_key="k")
+    client._client()  # build the pool now, outside the timed section
     out: dict = {}
+    returned = threading.Event()
 
     def go():
         started = time.monotonic()
-        client = Graphban(
-            base_url=f"http://127.0.0.1:{srv.getsockname()[1]}", api_key="k",
-        )
         try:
             out["got"] = client.post_attempt(enrolment_code="ENR-1")
         finally:
             out["elapsed"] = time.monotonic() - started
-            client.close()
+            returned.set()
 
     th = threading.Thread(target=go, daemon=True)
     th.start()
     try:
-        th.join(5)
-        assert not th.is_alive(), "timed out: post_attempt still blocked on a silent server"
+        assert returned.wait(5), "timed out: post_attempt still blocked on a silent server"
         assert out["got"] is None
-        assert out["elapsed"] < 4, out["elapsed"]
+        assert out["elapsed"] < ATTEMPT_TIMEOUT + 2, out["elapsed"]
     finally:
+        threading.Thread(target=client.close, daemon=True).start()
         srv.close()
 
 
@@ -152,22 +166,10 @@ def test_half_open_peer_times_out_even_if_close_cannot_unblock_the_read():
     """GRPH-1244: closing the client did not interrupt a blocked recv on macOS. The caller must
     stop waiting at the deadline on its own."""
     transport = _HalfOpenTransport()
-    out = {}
-
-    def go():
-        t = time.monotonic()
-        try:
-            with httpx.Client(transport=transport) as client:
-                _post_within(client, "http://x/", {}, 1)
-        except BaseException as exc:  # noqa: BLE001
-            out["exc"] = exc
-        out["elapsed"] = time.monotonic() - t
-
-    th = threading.Thread(target=go, daemon=True)
-    th.start()
-    th.join(5)
-    transport.release.set()
-    assert not th.is_alive(), "_post_within hung on a half-open peer"
+    try:
+        out = _run_bounded("http://x/", 1, 5, client=httpx.Client(transport=transport))
+    finally:
+        transport.release.set()
     assert isinstance(out["exc"], httpx.ReadTimeout)
     assert out["elapsed"] < 3
 
@@ -183,25 +185,12 @@ def test_per_read_timeout_applies_on_the_stream_path():
             pass
 
     srv, _ = _server(headers_then_nothing)
-    seen = {}
-
-    def go():
-        t = time.monotonic()
-        try:
-            with httpx.Client(timeout=30.0) as client:
-                # deadline far above the limit: only the per-read timeout can fire in time
-                _post_within(client, f"http://127.0.0.1:{srv.getsockname()[1]}/", {}, 2)
-        except BaseException as exc:  # noqa: BLE001
-            seen["exc"] = exc
-        seen["elapsed"] = time.monotonic() - t
-
     try:
-        th = threading.Thread(target=go, daemon=True)
-        th.start()
-        th.join(6)
+        # deadline far above the limit: only the per-read timeout can fire in time
+        seen = _run_bounded(f"http://127.0.0.1:{srv.getsockname()[1]}/", 2, 6,
+                            client=httpx.Client(timeout=30.0))
     finally:
         srv.close()
-    assert not th.is_alive()
     assert isinstance(seen["exc"], httpx.ReadTimeout)
     assert seen["elapsed"] < 3.5
 
