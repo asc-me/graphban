@@ -14,7 +14,7 @@ jobs:
   # that over-runs — a green tick has to mean the thing was tested.
   changes:
     name: What changed
-    # Every job but `windows` runs on our own runners (ubuntu-srv, rog-om-01), and this repo is
+    # Every job but the Windows ones runs on our own runners (ubuntu-srv, rog-om-01), and this repo is
     # public. A fork's PR never runs on them: this job is skipped for a fork, so every job that
     # needs it is skipped too. Outside contributors' runs also need approval (repo setting).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -510,10 +510,24 @@ jobs:
     needs: changes
     if: needs.changes.outputs.fleet == 'true' && needs.changes.outputs.stamp_only != 'true'
     runs-on: [self-hosted, graphban-ci]
-    # 15.2 min measured: 45s of `uv venv` + `uv pip install -e ".[dev]"`, then 869.87s for
-    # `pytest -q` (2610 passed, 11 skipped). 2x → 30. This is the job where a hang is most
-    # likely — it drives real child processes and real vendor binaries — so the 600s
-    # per-test ceiling in fleet/pyproject.toml fires first and names the stuck test.
+    # GRPH-2462: the suite runs under pytest-xdist and prints its 25 slowest tests, so a
+    # test that starts waiting on something real is named in this job's log. Measured on
+    # darwin (18 logical cores, from this branch): `pytest -q -n auto --durations=25` took
+    # 169s, 265s, 202s and 209s on four runs of 3688 tests, on a host other work was
+    # loading at the time. The first run was green. The other three each had one failure,
+    # a different timing-sensitive test each time (GRPH-2474, GRPH-2475). Run again after
+    # merging main, starting from a load average of 6, two consecutive runs of 3693 tests
+    # were green: 182s and 195s. The same suite
+    # took 734s before, serial or parallel, because about 35 doctor tests each waited
+    # 20-64s on the host's vendor CLIs and most calls to the mock server slept 50ms.
+    #
+    # The bound stays 30 and is NOT 2x the darwin figure. This runner has not been measured
+    # under xdist (`gh` is refused inside a fleet child, so no run was readable from the
+    # branch that made this change), and its last serial measurement was 869.87s for 2610
+    # tests: about 1230s for today's 3688 if `auto` resolved to one worker here. 30 covers
+    # that plus the 45s install, and stays above the 600s per-test ceiling in
+    # fleet/pyproject.toml, which fires first and names a stuck test. This is still the job
+    # where a hang is most likely: it drives real child processes.
     timeout-minutes: 30
     defaults:
       run:
@@ -528,15 +542,17 @@ jobs:
       # Installed, not just on the path: the suite asserts against the console script
       # and the packaged version, and refuses to run against an uninstalled tree.
       - run: uv pip install -e ".[dev]"
-      - run: .venv/bin/python -m pytest -q
+      - run: .venv/bin/python -m pytest -q -n auto --durations=25
 
   cli-tests:
     name: CLI tests
     needs: changes
     if: needs.changes.outputs.cli == 'true' && needs.changes.outputs.stamp_only != 'true'
     runs-on: [self-hosted, graphban-ci]
-    # 0.5 min measured: `pytest -q` 26.95s for 480 passed, slowest single test 1.12s, and the
-    # venv install under a second against a warm uv cache. 2x that is one minute, which is
+    # GRPH-2461: the suite grew to 1028 tests and `pytest -q` to 130s serial (darwin, from
+    # origin/main, slowest single test 3.35s — the time is spread evenly), so it runs under
+    # pytest-xdist: `pytest -q -n auto` measured 27s, green on two consecutive runs. The venv
+    # install is under a second against a warm uv cache. 2x that is one minute, which is
     # less than the checkout and install this job pays before pytest even starts, so the
     # bound is this workflow's 10-minute floor for a small suite job — still 1/36th of the
     # 360-minute default it replaces.
@@ -554,43 +570,51 @@ jobs:
       # Installed, not just importable: the packaging guard asserts against the declared
       # entry point, and an uninstalled tree would let a collision through.
       - run: uv pip install -e ".[dev]"
-      - run: .venv/bin/python -m pytest -q
+      - run: .venv/bin/python -m pytest -q -n auto
 
-  windows:
+  windows-fleet:
     # The Windows port of gbfleet was walked on a box (GRPH-576, GRPH-588, GRPH-599)
     # and then never gated. First Windows run: 50 failures, 32 of them `#!/bin/sh`
     # is not a Win32 application. Those are green on every PR today because CI was
-    # Ubuntu only. This job is what makes a POSIX-only break fail a PR (GRPH-588).
-    # Do not drop it as slow — that is the point of it.
-    name: Fleet + CLI tests (Windows) (${{ matrix.shard }}/3)
+    # Ubuntu only. This job and `windows-cli` are what make a POSIX-only break fail a PR
+    # (GRPH-588). Do not drop either as slow — that is the point of them.
+    #
+    # GRPH-2461: one job used to run both suites when EITHER changed, so a cli-only PR paid
+    # the whole fleet suite on Windows (PR #3068, run 49072407145: fleet step 20m37s, cli
+    # step 4m02s, every other job done in ~8 min). Each Windows job now gates on its own
+    # suite only.
+    name: Fleet tests (Windows) (${{ matrix.shard }}/3)
     needs: changes
-    if: >-
-      (needs.changes.outputs.fleet == 'true' || needs.changes.outputs.cli == 'true')
-      && needs.changes.outputs.stamp_only != 'true'
+    if: needs.changes.outputs.fleet == 'true' && needs.changes.outputs.stamp_only != 'true'
     runs-on: windows-latest
     # GRPH-2456: this job was the longest in CI (29 min on GRPH-2428). The fleet suite runs as
     # three parallel legs, split by test FILE (scripts/windows_shard_check.py packs them by
-    # size, deterministically). The cli suite is 0.5 min, so it rides on leg 1 rather than
-    # paying a venv install of its own. `windows-shard-check` proves the legs together run
-    # exactly the ids one unsharded run collected. `ci.needs` sees one result for the matrix.
+    # size, deterministically). `windows-shard-check` proves the legs together run exactly
+    # the ids one unsharded run collected. `ci.needs` sees one result for the matrix.
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3]
-    # Derived, not measured, and the comment says so rather than implying a number nobody
-    # took: no seat that can reach this job runs Windows. The two suites it runs measured
-    # 15.2 min (fleet, 869.87s of pytest) and 0.5 min (cli, 26.95s) on 2026-11-25, and this
-    # job pays both plus two venv installs on a GitHub-hosted runner slower than the
-    # self-hosted Linux hosts those figures came from. 2x the measured 15.7 min is 31; 40
-    # leaves room for the platform difference this seat cannot measure. Note the fleet suite
-    # here runs pytest-timeout's timer-thread method: Windows has no SIGALRM.
+    # Measured on windows-latest, PR #3068 (run 49072407145): the unsharded SERIAL fleet step
+    # took 20m37s including its venv install. A leg runs about a third of that plus its own
+    # install and a collect-only pass, so ~8 min serial.
+    #
+    # GRPH-2462: each leg now runs its files under `-n auto --durations=25`, so it should
+    # take less than that, and its log names its 25 slowest tests. No Windows run under
+    # xdist was readable from the branch that made this change (the darwin figure for the
+    # whole suite is 169-265s, on 18 logical cores), so the bound is still derived from the
+    # serial measurement: 2x the whole unsharded step is 41, and 40 is kept so a leg that
+    # somehow ran the entire suite on one worker still finishes rather than being cancelled
+    # with no test named. It must stay above the 600s per-test ceiling in
+    # fleet/pyproject.toml. Note the fleet suite here runs pytest-timeout's timer-thread
+    # method: Windows has no SIGALRM. The collect-only pass stays serial: it runs no tests,
+    # and `windows-shard-check` compares its output line for line.
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      # Fleet and CLI are separate distributions (PRD-22 D-e, PRD-40 D2) with their
-      # own pyproject and venv — same rules as the Ubuntu jobs: pytest is not on the
-      # host PATH, use the venv.
+      # Fleet is a separate distribution (PRD-22 D-e) with its own pyproject and venv —
+      # same rules as the Ubuntu job: pytest is not on the host PATH, use the venv.
       # bash, not pwsh or cmd.exe. `stop()` sends CTRL_BREAK; on this runner that
       # event reaches the job shell. pwsh enters its debugger (`Entering debug
       # mode` — first tip of PR #759). cmd.exe on a multi-line `run:` is a batch
@@ -608,15 +632,7 @@ jobs:
           test -s shard-files.txt
           # The ids this leg runs, for windows-shard-check. Collection only, no tests run.
           .venv/Scripts/python -m pytest -q --collect-only $(cat shard-files.txt) </dev/null > shard-ids.txt
-          .venv/Scripts/python -m pytest -q $(cat shard-files.txt) </dev/null
-      - name: CLI suite
-        if: matrix.shard == 1
-        working-directory: cli
-        shell: bash
-        run: |
-          uv venv --python 3.12 .venv
-          uv pip install -e ".[dev]"
-          .venv/Scripts/python -m pytest -q </dev/null
+          .venv/Scripts/python -m pytest -q -n auto --durations=25 $(cat shard-files.txt) </dev/null
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -624,12 +640,38 @@ jobs:
           path: fleet/shard-ids.txt
           if-no-files-found: ignore
 
-  # GRPH-2456: the coverage receipt for the sharded windows job. Every test id the single job
+  windows-cli:
+    # The CLI half of the Windows gate (GRPH-588, GRPH-2461); see `windows-fleet`. Same
+    # reason to exist, same rule: do not drop it as slow.
+    name: CLI tests (Windows)
+    needs: changes
+    if: needs.changes.outputs.cli == 'true' && needs.changes.outputs.stamp_only != 'true'
+    runs-on: windows-latest
+    # Measured on windows-latest, PR #3068 (run 49072407145): the serial cli step took 4m02s
+    # including its venv install. Under `-n auto` the suite measured 130s -> 27s on darwin,
+    # so this job should be well under that; 2x the serial 4m02s is ~8, and the bound is
+    # this workflow's 10-minute floor for a small suite job. It must stay above the 420s
+    # per-test ceiling in cli/pyproject.toml so a hung test is named before the job dies.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      # CLI is a separate distribution (PRD-40 D2) with its own pyproject and venv.
+      # bash and stdin from /dev/null for the reasons on `windows-fleet` (PR #759, GRPH-855).
+      - name: CLI suite
+        working-directory: cli
+        shell: bash
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install -e ".[dev]"
+          .venv/Scripts/python -m pytest -q -n auto </dev/null
+
+  # GRPH-2456: the coverage receipt for the sharded windows-fleet job. Every test id the single job
   # ran must still run, exactly once, on some leg.
   windows-shard-check:
     name: Windows shards cover the whole fleet suite
-    needs: [changes, windows]
-    if: needs.windows.result == 'success'
+    needs: [changes, windows-fleet]
+    if: needs.windows-fleet.result == 'success'
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -717,7 +759,7 @@ jobs:
     # Every job defined above must appear here. A job that runs but is not needed by this
     # gate is worse than no job: it burns the minutes and reports nowhere.
     # `test_ci_gate_covers_every_job` in the backend suite is what enforces that.
-    needs: [changes, refusal-ratchet, backend-sqlite, backend-sqlite-ratchet, backend-postgres, backend-packaging, frontend, fleet, cli-tests, windows, windows-shard-check]
+    needs: [changes, refusal-ratchet, backend-sqlite, backend-sqlite-ratchet, backend-postgres, backend-packaging, frontend, fleet, cli-tests, windows-fleet, windows-cli, windows-shard-check]
     # `always()` so a failed/skipped suite still runs the gate (otherwise a broken
     # filter looks like a green PR). Fork PRs are excluded: this job talks to the
     # LAN ledger on ubuntu-srv, and a public repo must not run untrusted checkout

@@ -1265,8 +1265,66 @@ def job_killed(log: str, verdict: str = "") -> str:
     return ""
 
 
+#: An Actions log line's leading timestamp, stripped before a vitest or tsc line is matched.
+_LOG_STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z\s?")
+#: A vitest failure: ` FAIL  <file> > <suite> > <test>`, or ` FAIL  <file>` alone when the
+#: whole file failed to load (GRPH-2471). The file must look like a JS/TS source, so a prose
+#: line that happens to start with FAIL is not taken for one.
+_VITEST_FAIL = re.compile(r"^\s*FAIL\s+(\S+\.[cm]?[jt]sx?)(?:\s+>\s+(.+?))?\s*(?:\[.*\])?\s*$")
+#: The first error line vitest prints under a FAIL heading: `AssertionError: expected ...`,
+#: `TypeError: ...`, `Error: ...`.
+_VITEST_ERROR = re.compile(r"^\s*((?:[A-Z]\w*)?Error\b:?.*)$")
+#: vitest's tally: `Tests  1 failed | 120 passed (121)`.
+_VITEST_TALLY = re.compile(r"^\s*Tests\s+(\d+ failed\b.*?)\s*$")
+#: A TypeScript compiler error, in tsc's plain `file(line,col): error TSnnnn: msg` form or its
+#: `--pretty` `file:line:col - error TSnnnn: msg` form (GRPH-2471).
+_TSC_ERROR = re.compile(
+    r"^\s*(\S+?)(?:\((\d+),\d+\)|:(\d+):\d+\s+-)\s*:?\s*error\s+(TS\d+):\s*(.*?)\s*$")
+#: The formats the reader looks for, named in the note when it finds none of them.
+_FORMATS_LOOKED_FOR = ("pytest FAILED/ERROR, vitest FAIL, tsc `error TS`")
+
+
+def _vitest_and_tsc_from_log(lines: list[str], max_lines: int = 10) -> list[str]:
+    """vitest `FAIL` tests (each with its first error line) and tsc errors (GRPH-2471).
+
+    A frontend job's log carries neither pytest form, so before this the note said "no pytest
+    FAILED or ERROR lines found" for a vitest failure that named its test plainly.
+    """
+    vitest: list[str] = []
+    tsc: list[str] = []
+    tally = ""
+    for i, line in enumerate(lines):
+        m = _VITEST_FAIL.match(line)
+        if m:
+            entry = f"FAIL {m.group(1)}" + (f" > {m.group(2)}" if m.group(2) else "")
+            for nxt in lines[i + 1:i + 12]:
+                if _VITEST_FAIL.match(nxt):
+                    break
+                e = _VITEST_ERROR.match(nxt)
+                if e:
+                    entry += f" - {e.group(1).strip()}"
+                    break
+            if entry not in vitest:
+                vitest.append(entry)
+            continue
+        t = _TSC_ERROR.match(line)
+        if t:
+            entry = f"{t.group(1)}:{t.group(2) or t.group(3)} error {t.group(4)}: {t.group(5)}"
+            if entry not in tsc:
+                tsc.append(entry)
+            continue
+        v = _VITEST_TALLY.match(line)
+        if v:
+            tally = f"vitest: {v.group(1)}"
+    out = vitest[:max_lines]
+    if tally:
+        out.append(tally)
+    return out + tsc[:max_lines]
+
+
 def _failed_tests_from_log(log: str, max_lines: int = 10, max_bytes: int = 2048) -> str:
-    """The pytest `FAILED`/`ERROR <nodeid> - <message>` lines of a job log plus its last tally line."""
+    """The failures a job log names: pytest `FAILED`/`ERROR <nodeid> - <message>` lines plus its
+    last tally line, then vitest `FAIL` tests and tsc `error TS` lines (GRPH-2471)."""
     log = _ANSI.sub("", log).replace("\r", "")
     failed: list[str] = []
     tally = ""
@@ -1280,6 +1338,8 @@ def _failed_tests_from_log(log: str, max_lines: int = 10, max_bytes: int = 2048)
     out = failed[:max_lines]
     if tally:
         out.append(tally)
+    out += _vitest_and_tsc_from_log([_LOG_STAMP.sub("", ln) for ln in log.splitlines()],
+                                    max_lines)
     return "\n".join(out).encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
 
 
@@ -1328,7 +1388,8 @@ def failed_test_summary(repo: Path, branch: str) -> str:
         elif killed:
             parts.append(f"{name}: {killed}")
         else:
-            parts.append(f"{name}: log read, no pytest FAILED or ERROR lines found")
+            parts.append(f"{name}: log read, no pytest FAILED or ERROR lines found "
+                         f"(looked for {_FORMATS_LOOKED_FOR})")
     return "\n".join(parts) or "failing test names unavailable: no failed check in the rollup"
 
 

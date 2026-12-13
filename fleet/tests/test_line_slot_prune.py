@@ -171,10 +171,27 @@ def test_slot_search_finds_the_name_the_prune_freed(git_repo, tmp_path, no_launc
     assert [t.branch for t in no_launch] == ["gb/line-1"]
 
 
-def test_without_the_prune_the_same_repo_stalls_with_counts(git_repo, tmp_path, no_launch):
+def test_without_the_prune_the_same_repo_stalls_with_counts(
+    git_repo, tmp_path, no_launch, monkeypatch,
+):
     _fill(git_repo, 1000)
+    # GRPH-2462: the slot search asks `branch_exists` once per name, and each ask is a `git
+    # rev-parse` process: 1000 of them took 10s alone and 43s beside the rest of the suite.
+    # The same answers come from one listing of the refs `_fill` just wrote. The search, its
+    # counts and its message are still the real ones, and `asked` holds it to one ask a slot.
+    heads = set(_git(git_repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").split())
+    assert len(heads) == 1001, sorted(heads)[:5]
+    asked: list[str] = []
+
+    def listed(repo, branch: str) -> bool:
+        assert Path(repo) == git_repo
+        asked.append(branch)
+        return branch in heads
+
+    monkeypatch.setattr(wt_mod, "branch_exists", listed)
     wave = Wave()
     _run_start(git_repo, tmp_path / "ws", wave)
+    assert asked == [f"gb/line-{i}" for i in range(1, 1001)]
     assert no_launch == []
     assert wave.slots_exhausted["local"] == 1000
     assert wave.slots_exhausted["remote"] == 0

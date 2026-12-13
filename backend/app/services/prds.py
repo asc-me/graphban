@@ -7631,6 +7631,12 @@ def paragraph_pieces(text: str) -> list[tuple[str, str]]:
     """
     if any(_INLINE_ACCEPTANCE.match(line) for line in (text or "").splitlines()):
         return []
+    return [(_paragraph_label(i, p), p) for i, p in enumerate(_paragraphs(text), 1)]
+
+
+def _paragraphs(text: str) -> list[str]:
+    """The paragraphs of a section as `paragraph_pieces` cuts them, with no refusal for an
+    inline `Acceptance:` list: there it is one more paragraph (GRPH-2459 counts them)."""
     blocks: list[list[str]] = [[]]
     in_fence = False
     for line in (text or "").splitlines():
@@ -7655,10 +7661,25 @@ def paragraph_pieces(text: str) -> list[tuple[str, str]]:
             continue
         merged.append(list(block))
     paras = ["\n".join(b).strip() for b in merged]
-    paras = [p for p in paras
-             if p and not all(_TOUCHES_LINE.match(ln.strip()) for ln in p.splitlines()
-                              if ln.strip())]
-    return [(_paragraph_label(i, p), p) for i, p in enumerate(paras, 1)]
+    return [p for p in paras
+            if p and not all(_TOUCHES_LINE.match(ln.strip()) for ln in p.splitlines()
+                             if ln.strip())]
+
+
+def one_paragraph_whole(body: str) -> bool:
+    """An oversized section that is offered whole because it is one paragraph (GRPH-2459).
+
+    No sub-heading, no bold piece and no second paragraph: the section is the smallest
+    piece its author wrote, and on an approved PRD it is frozen, so a refusal that asks for
+    pieces could only be answered by a rebaseline. It is offered whole, as a section whose
+    pieces share one clause is (GRPH-2402, GRPH-1938). A body over the size limit is still
+    refused: there the size is the problem (GRPH-1900). A paragraph followed by its own
+    `Acceptance:` list is two paragraphs, and stays refused as it was.
+    """
+    if len(body or "") > OVERSIZED_BODY_CHARS:
+        return False
+    _preamble, real = section_pieces(body)
+    return not real and len(_paragraphs(body)) <= 1
 
 
 def section_pieces(text: str) -> tuple[str, list[tuple[str, str]]]:
@@ -8667,8 +8688,8 @@ def apply_link_overrides(
         if not isinstance(entry, dict):
             ignore(entry, "not a {section, depends_on} object")
             continue
-        dep = _resolve_section(str(entry.get("section", "")), order)
-        tgt = _resolve_section(str(entry.get("depends_on", "")), order)
+        dep = _resolve_section(str(entry.get("section") or entry.get("a") or ""), order)
+        tgt = _resolve_section(str(entry.get("depends_on") or entry.get("b") or ""), order)
         before = len(kept)
         if dep and tgt:
             kept = [e for e in kept
@@ -8679,8 +8700,21 @@ def apply_link_overrides(
         if not isinstance(entry, dict):
             ignore(entry, "not a {section, depends_on} object")
             continue
-        dep = _resolve_section(str(entry.get("section", "")), order)
-        tgt = _resolve_section(str(entry.get("depends_on", "")), order)
+        # GRPH-2460. `link_items` writes a dependency as `{a, b, type}` — a depends on b —
+        # and a caller reaches for the same shape here. Read it as `{section, depends_on}`
+        # rather than as two blank names, which reported every such link as naming a
+        # section the PRD does not have.
+        if entry.get("type") not in (None, "", "dependency"):
+            ignore(entry, "only a dependency link can be added between sections")
+            continue
+        dep_name = str(entry.get("section") or entry.get("a") or "").strip()
+        tgt_name = str(entry.get("depends_on") or entry.get("b") or "").strip()
+        if not dep_name or not tgt_name:
+            ignore(entry, "names no section: pass {section, depends_on} (or {a, b}, "
+                          "a depending on b)")
+            continue
+        dep = _resolve_section(dep_name, order)
+        tgt = _resolve_section(tgt_name, order)
         if not dep or not tgt:
             ignore(entry, "names a section this PRD does not have")
         elif dep == tgt or any(e["section"] == dep and e["depends_on"] == tgt for e in kept):
@@ -8849,9 +8883,20 @@ def _resplittable_sections(db: Session, prd: Prd, cov: dict,
             continue
         body = bodies.get(p["section"], "").strip()
         _preamble, real = section_pieces(body)
-        if len(real) >= 2 or all(_offered_whole_now(it, body) for it in rows):
+        if (len(real) >= 2 or all(_offered_whole_now(it, body) for it in rows)
+                or all(_one_paragraph_whole_now(it, body) for it in rows)):
             out[p["section"]] = sorted(rows, key=lambda r: r.number or 0)
     return out
+
+
+def _one_paragraph_whole_now(it, body: str) -> bool:
+    """A refused item whose one-paragraph section is now offered whole (GRPH-2459).
+
+    Refused for a signal other than the body's size, on a section with no sub-heading,
+    bold piece or second paragraph: `one_paragraph_whole` files it unblocked now.
+    """
+    reason = (it.blocker or "").split(_REFUSED_OVERSIZED, 1)[-1].strip()
+    return not reason.startswith("body_chars ") and one_paragraph_whole(body)
 
 
 def _offered_whole_now(it, body: str) -> bool:
@@ -9475,6 +9520,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             no_partition = (
                 f"{size['oversized_reason']}; one acceptance clause, so a split partitions "
                 "nothing and the section is offered whole")
+        if (size["oversized"] and not sub_items and not no_partition
+                and "body_chars" not in exceeded and one_paragraph_whole(body)):
+            no_partition = (
+                f"{size['oversized_reason']}; one paragraph and no sub-heading or bold "
+                "piece, the smallest piece the section has, so it is offered whole")
         split_refused = no_partition
         if size["oversized"] and not sub_items and not no_partition:
             # Only one piece and no lead to split it from. Saying "no bold piece" when
@@ -9530,7 +9580,10 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             # Always present. False means every signal was measured and none exceeded,
             # or the section exceeded one and was refused because it has no pieces.
             "oversized": size["oversized"] and offered_split,
-            "oversized_reason": size["oversized_reason"] if offered_split else "",
+            # GRPH-2459. Offered whole, the reason is still reported: it is what was
+            # measured, and `split_refused` says why no split followed.
+            "oversized_reason": (size["oversized_reason"]
+                                 if offered_split or no_partition else ""),
             "split_refused": split_refused,
             # GRPH-2305. The refused-blocked items this proposal replaces: filing it moves
             # their links onto what it files and closes them as superseded. [] otherwise.

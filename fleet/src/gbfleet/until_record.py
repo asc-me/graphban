@@ -251,9 +251,14 @@ def drain_scope_pass(planner: Graphban, drain: "DrainView", wave: Wave, watch: S
                      seated: set[str] | frozenset[str] = frozenset(),
                      merging: set[str] | frozenset[str] = frozenset(),
                      on_notice: Callable[[dict], None] | None = None,
-                     now: float | None = None, force: bool = False) -> list[str]:
+                     now: float | None = None, force: bool = False,
+                     agent_id: str = "") -> list[str]:
     """Ask each PRD scope of the record whether it is finished (GRPH-2399). Returns the scopes
     that left the drain on this pass.
+
+    `agent_id`: this run's registered planner id. `remove_from_drain` is planner-gated, and on
+    a key that runs a fleet the server refuses a caller that does not say who it is
+    (GRPH-2473), so the id rides on the call.
 
     `seated`: scope keys a live seat of this run is on. `merging`: item ids this run's Merger
     is still landing — a scope with one of them stays until it lands, or the Merger, which
@@ -292,7 +297,8 @@ def drain_scope_pass(planner: Graphban, drain: "DrainView", wave: Wave, watch: S
                              detail=f"{key}: finished, stays until {', '.join(landing)} merge")
                 continue
             try:
-                planner.call("remove_from_drain", drain=name, scope=key)
+                planner.call("remove_from_drain", drain=name, scope=key,
+                             **({"agent_id": agent_id} if agent_id else {}))
             except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
                 # Not said as gone: the notice waits for the scope to actually leave.
                 observe.emit("drain_scope_leave_failed", detail=f"{key}: {exc}")
@@ -395,10 +401,30 @@ def ensure_scope_record(planner: Graphban, *, prd: str | None = None, line: str 
 
 #: What removing a `--prd` / `--line` unit may call to release its one-scope record
 #: (GRPH-2395). A narrower client than `PLANNER_TOOLS`: an uninstall needs no minting. (The
-#: running `--drain` loop also removes a scope — a finished one, GRPH-2399.)
+#: running `--drain` loop also removes a scope — a finished one, GRPH-2399.) `register_agent`
+#: is how the release says who is calling (GRPH-2473): `remove_from_drain` is planner-gated,
+#: and on a key that runs a fleet the server refuses an unidentified caller.
 RECORD_RELEASE_TOOLS: frozenset[str] = frozenset({
-    "fleet_status", "get_prd", "get_context", "remove_from_drain",
+    "fleet_status", "get_prd", "get_context", "remove_from_drain", "register_agent",
 })
+
+
+def _release_identity(planner: Graphban) -> str:
+    """Register this uninstall as a planner and return its agent_id, or "" (GRPH-2473).
+
+    Asked only when there is a record to release, so an uninstall with nothing to do costs
+    no agent row. A server or key that will not register us is not the end: the release is
+    still asked without an id, which a key running no fleet accepts, and a refusal then
+    lands in `release_scope_record`'s "NOT released" sentence as before.
+    """
+    try:
+        payload = planner.call("register_agent", label="gbfleet service uninstall",
+                               role_hint="planner")
+    except Exception:  # noqa: BLE001 — see the docstring
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    return str(payload.get("agent_id") or payload.get("id") or "")
 
 
 def release_scope_record(planner: Graphban, *, prd: str | None = None, line: str | None = None,
@@ -432,7 +458,9 @@ def release_scope_record(planner: Graphban, *, prd: str | None = None, line: str
                 held = str(row.get("name") or row.get("id") or "")
                 if held != own:
                     return f"{key} is in drain {held!r}, not this unit's record; left there"
-                planner.call("remove_from_drain", drain=own, scope=key)
+                agent_id = _release_identity(planner)
+                planner.call("remove_from_drain", drain=own, scope=key,
+                             **({"agent_id": agent_id} if agent_id else {}))
                 return (f"{key} released from drain {own!r}; `add_to_drain` can now put it "
                         "in another drain")
         return f"{key} is in no drain; nothing to release"

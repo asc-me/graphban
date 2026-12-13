@@ -70,8 +70,9 @@ from .supervisor import (
 from .until_record import (
     _OPEN_STATUSES, _CONFIG_CODES, ConfigError, read_drain, DrainView, SCOPE_CHECK_SECONDS,
     ScopeWatch, _scope_notice, drain_scope_pass, _drain_capacity, ensure_scope_record,
-    RECORD_RELEASE_TOOLS, release_scope_record, _SERVICE_NAME_ENV, _SERVICE_EVERY_ENV,
-    service_drain, _merge_pending, _prd_open_items, PERSON_WAIT_TAGS, _missing_for_build,
+    RECORD_RELEASE_TOOLS, _release_identity, release_scope_record, _SERVICE_NAME_ENV,
+    _SERVICE_EVERY_ENV, service_drain, _merge_pending, _prd_open_items, PERSON_WAIT_TAGS,
+    _missing_for_build,
     _Repeats, _HEARTBEAT, _prd_arg_refused, _held_on_server, _prd_status, _open_in_prd,
     _quiet_prd, _dependencies_not_done, resolve_prd, _split_by_prd, _widen, resolve_line,
 )
@@ -109,7 +110,9 @@ from .until_merge import (
     _external_cycles, _hold_external_red, _take_external_red, _note_branch_mismatch,
     review_ci_branch, _ci_attested, _TRANSPORT_ERROR, transport_flake_jobs,
     _rerun_transport_flake, _ANSI, _JOB_ID, _FAILED_LINE, _TALLY_COUNTS, _TALLY_LINE,
-    _TIMEOUT_LINE, _CANCELED_LINE, job_killed, _failed_tests_from_log, failed_test_summary,
+    _TIMEOUT_LINE, _CANCELED_LINE, job_killed, _LOG_STAMP, _VITEST_FAIL, _VITEST_ERROR,
+    _VITEST_TALLY, _TSC_ERROR, _FORMATS_LOOKED_FOR, _vitest_and_tsc_from_log,
+    _failed_tests_from_log, failed_test_summary,
     REOPEN_ON_RED, _REOPEN_HEAD, red_tests_note_marker, name_red_tests, REVIEW_CI_RED,
     ci_red_reopen_note, ci_red_blocker, CI_RED_BOUNCE, _return_or_block_ci_red, _block_ci_red,
     _BUILDER_CI_STATUSES, _BUILDER_CI_LIMIT, _BUILDER_CI_BLOCKER, _in_wave_scope, _has_wait_tag,
@@ -987,7 +990,8 @@ def _loop(
                   if item in seated_under and any(child is c for c in live_now)}
         merging = set(getattr(merger, "watching", {}) or {}) if merger.enabled else set()
         left = drain_scope_pass(planner, drain, wave, drain.watch, seated=seated,
-                                merging=merging, on_notice=on_notice, force=force)
+                                merging=merging, on_notice=on_notice, force=force,
+                                agent_id=agent_id)
         if left:
             merger.scopes = (drain.keys("prd"), drain.keys("line"))
             # The cycle's owner map (GRPH-2410) was made for the scopes the record had when

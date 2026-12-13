@@ -173,8 +173,9 @@ def test_a_child_that_produces_nothing_is_reported_quiet(
     git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch
 ):
     workspace = tmp_path / "ws"
-    # Released only once the supervisor has REPORTED the silence; the 10 s cap bounds a
-    # sabotaged run and is never what a passing test waits on.
+    # Released only once the supervisor has REPORTED the silence; the stand-in's own hold
+    # (`HELD_LOOKS` in conftest) bounds a sabotaged run and is never what a passing test
+    # waits on.
     _release_after_first_reading(monkeypatch, scripts, when=lambda wave: bool(wave.silent))
     wave = up(
         git_repo,

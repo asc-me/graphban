@@ -131,8 +131,15 @@ cloning anything (there is no offline install). macOS and Linux only. It:
    `~/.graphban/server/apply`;
 8. prints the sign-up URL and tries to open a browser (no browser, e.g. over SSH, is normal),
    then waits up to 15 minutes for the pairing code it prints to be approved;
-9. runs `gban setup` and the harness bridge step against the new server, and prints the
-   version, directories, bind address and ports, update-helper state and each harness.
+9. runs the harness bridge step against the new server and sends the machine report, and
+   prints the version, directories, bind address and ports, update-helper state and each
+   harness;
+10. inside a git checkout, runs no `gban setup` on it: it hands the checkout to `gban adopt`
+    (the plan, pointed at the new server and session, so adopt never asks for either again;
+    on a terminal it then asks whether to apply), and every repo change goes through the
+    adopt's manifest. An install that `gban adopt` itself started skips this step. Outside a checkout it runs
+    `gban setup` only when exactly one project exists, and names the next step:
+    `cd <your repo> && gban adopt`. An install that stops earlier never reaches this step.
 
 Running it again is safe: an existing install is started (repair), not re-cloned, upgraded
 or re-keyed. Upgrades go through Settings → This box → Updates.
@@ -171,6 +178,28 @@ wins; nothing else does. In particular the default `gban login` stores is *not* 
 is named in the refusal when it exists — logging in once inside one project must not quietly
 mint a credential for it while you are standing in another repository, and a key in the wrong
 project is not a mistake anybody notices quickly.
+
+**`gban adopt` on a terminal is guided.** With stdin and stdout on a terminal, `gban adopt`
+alone takes a checkout from nothing set up to adopted, asking before each thing it would do:
+
+1. **Server.** With no `--server` and no stored URL it uses the server `gban server install`
+   set up on this computer; with none it says so and asks `Install a Graphban server on this
+   computer now? [y/N]`. A yes runs `gban server install` in-process — its own sign-up URL,
+   its own 15-minute wait for pairing, its own failure modes — and skips that install's
+   hand-off to adopt, so the two never recurse. An install that does not finish stops the adopt
+   with the install's message and nothing written (no manifest, no repo file, no home entry);
+   `gban adopt` again resumes the install at its unfinished step. A no installs nothing and
+   prints the command. A configured server that is unreachable stops with its URL and the
+   reason; a second server is never installed over a configured one.
+2. **Sign-in.** With no session it runs the `gban login --pair` flow and carries on once the
+   code is approved; a pairing that is not approved stops with nothing written.
+3. **Project.** As below: found from the repo, or planned to be created.
+4. **Plan.** It prints the plan, then asks `Apply these changes? [y/N]`. A yes runs exactly what
+   `--apply` runs; anything else writes nothing and exits 0.
+
+Without a terminal nothing is asked: `gban adopt` prints the plan and `--apply` applies.
+`--json` never prompts. `--yes` answers yes to every question, for a script that wants the
+guided path (with `--json --yes` the one document printed is the apply's).
 
 **`gban adopt` creates the project when there is none.** Where `setup` refuses a checkout that
 no project answers to (by its `origin` remote or its directory name) and none is named, `gban

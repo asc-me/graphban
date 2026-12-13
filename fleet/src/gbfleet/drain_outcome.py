@@ -25,6 +25,10 @@ _STALLED_REASONS = frozenset({"stalled", "review-unsigned", "review-needs-person
 STUCK = "stuck"
 #: The wait-line prefix `until.needs_person_line` writes (GRPH-1830).
 NEEDS_PERSON = "review-needs-person: "
+#: The tag `until` writes after `<item>: ` on a review row's wait line when that row waits on
+#: CI, not a person (GRPH-2423, GRPH-1417): NOT YETs that only waited on `suite_green`, or a
+#: CI run still going. The server releases it when CI answers on the head.
+CI_WAIT = "review_waits_on_ci"
 #: Exits that are stalled only when open build items remain.
 _IDLE_REASONS = frozenset({"idle", "idle-with-waits"})
 
@@ -113,12 +117,26 @@ def _short_blocker(text: str) -> str:
 @dataclass(frozen=True)
 class Outcome:
     state: str
-    #: item id -> why it is not moving. Filled for `stalled` only.
+    #: item id -> why it is not moving. Filled for `stalled`, and for a `working` cycle whose
+    #: only open items wait on CI (GRPH-2469), so the notice names the wait.
     reasons: dict[str, str] = field(default_factory=dict)
 
 
 def _build_open(items: list[OpenItem]) -> list[OpenItem]:
     return [i for i in items if i.status != "done" and not i.walk]
+
+
+def _ci_wait(item: OpenItem, review_waits: list[str]) -> str:
+    """The CI wait line naming this review item, without its `<item>: ` prefix, or ""
+    (GRPH-2469). A person's hold on the same item wins: it is not a CI wait."""
+    if item.status != "review" or item.ci_red:
+        return ""
+    if any(w.startswith(f"{NEEDS_PERSON}{item.id}:") for w in review_waits):
+        return ""
+    for line in review_waits:
+        if line.startswith(f"{item.id}: {CI_WAIT}"):
+            return line.split(":", 1)[1].strip()
+    return ""
 
 
 def _reason_for(item: OpenItem, held: list[dict], dependency_holds: list[dict],
@@ -167,10 +185,13 @@ def unfinished(items: list[OpenItem], *, held: list[dict] | None = None,
     Anything else is `stuck`. Reasons are read from the server rows, the same text a
     notice carries, so the notice and the exit agree.
     """
+    # GRPH-2469. A review item waiting on CI is not stuck: CI answers on its own and the
+    # server then hands it a reviewer.
     return {
         i.id: _reason_for(i, held or [], dependency_holds or [], review_waits or [],
                           delegate_refused or [])
-        for i in _build_open(items) if not i.parked}
+        for i in _build_open(items)
+        if not i.parked and not _ci_wait(i, review_waits or [])}
 
 
 def classify(reason: str, items: list[OpenItem], *, spawned: int = 0,
@@ -184,6 +205,13 @@ def classify(reason: str, items: list[OpenItem], *, spawned: int = 0,
         return Outcome(DRAINED)
     if spawned or any(i.live for i in open_items):
         return Outcome(WORKING)
+    # GRPH-2469. A review item whose hold only waits on CI is in flight, not stalled: once
+    # `suite_green` lands on its head the next cycle gets it a reviewer. Its reason is still
+    # carried, so the notice names the CI wait.
+    on_ci = {i.id: _ci_wait(i, review_waits or []) for i in open_items}
+    on_ci = {k: v for k, v in on_ci.items() if v}
+    if on_ci and all(i.id in on_ci for i in open_items):
+        return Outcome(WORKING, on_ci)
     if reason in _STALLED_REASONS or reason in _IDLE_REASONS:
         if any(i.ready for i in open_items) and reason in _IDLE_REASONS \
                 and not delegate_refused:

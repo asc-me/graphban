@@ -335,19 +335,42 @@ def test_every_job_declares_which_changes_it_needs():
     )
 
 
-def test_windows_job_gates_fleet_and_cli_on_windows_latest():
-    """GRPH-855: Ubuntu-only CI let POSIX-only fleet breaks stay green (GRPH-588)."""
-    job = _workflow()["jobs"]["windows"]
-    assert job["runs-on"] == "windows-latest"
-    guard = job["if"]
-    assert "fleet" in guard and "cli" in guard, (
-        f"windows job if: {guard!r} — a fleet- or cli-only PR would not pay for it, "
-        "which is the opposite of a Windows gate"
+# GRPH-2461: the Windows gate is one job per suite, each gated on its own suite's change
+# output, so a cli-only PR does not pay the ~20 min fleet suite on Windows.
+WINDOWS_JOBS = {"windows-fleet": "fleet", "windows-cli": "cli"}
+
+
+def test_each_windows_job_gates_only_on_its_own_suite_on_windows_latest():
+    """GRPH-855: Ubuntu-only CI let POSIX-only fleet breaks stay green (GRPH-588).
+
+    GRPH-2461: one `windows` job ran both suites when EITHER changed, so a cli-only PR waited
+    ~17 min for a fleet suite it did not touch (PR #3068). Each Windows job names its own
+    suite's output and not the other's. Sabotage: add `|| needs.changes.outputs.cli ==
+    'true'` to `windows-fleet`'s `if`, or drop `windows-cli` entirely.
+    """
+    jobs = _workflow()["jobs"]
+    assert "windows" not in jobs, (
+        "the combined `windows` job is back: a fleet- or cli-only PR pays both suites"
     )
+    for name, suite in WINDOWS_JOBS.items():
+        assert name in jobs, f"no `{name}` job — {suite} changes are not gated on Windows"
+        job = jobs[name]
+        assert job["runs-on"] == "windows-latest", (name, job["runs-on"])
+        guard = job["if"]
+        other = next(s for s in WINDOWS_JOBS.values() if s != suite)
+        assert f"needs.changes.outputs.{suite} == 'true'" in guard, (
+            f"{name} if: {guard!r} — a {suite}-only PR would not pay for it, which is the "
+            "opposite of a Windows gate"
+        )
+        assert f"outputs.{other}" not in guard, (
+            f"{name} if: {guard!r} also names {other}, so a {other}-only PR pays the "
+            f"{suite} suite on Windows — the cost GRPH-2461 removed"
+        )
+        assert "needs.changes.outputs.stamp_only != 'true'" in guard, (name, guard)
 
 
 def test_windows_pytest_is_not_an_interactive_shell_wrapper():
-    """The job this item adds must not die to the wrapper that runs pytest.
+    """The Windows jobs must not die to the wrapper that runs pytest.
 
     First tip of PR #759 used the default Windows shell (pwsh). A child `stop()` sends
     CTRL_BREAK; pwsh treated it as a break-into-debugger (`Entering debug mode`) and
@@ -358,24 +381,92 @@ def test_windows_pytest_is_not_an_interactive_shell_wrapper():
     STATUS_CONTROL_C_EXIT (-1073741510) — the bounce.
 
     bash on the Windows runner does neither. Stdin from `/dev/null` so a leftover
-    prompt cannot hang the runner. Sabotage: put `shell: cmd` back on a pytest step.
+    prompt cannot hang the runner. Checked on every Windows job (GRPH-2461 split one into
+    two). Sabotage: put `shell: cmd` back on a pytest step in either job, or drop a
+    `</dev/null`.
     """
-    job = _workflow()["jobs"]["windows"]
-    pytest_steps = [
-        step for step in job["steps"] if "pytest" in str(step.get("run", ""))
-    ]
-    assert pytest_steps, "windows job never invokes pytest"
-    for step in pytest_steps:
-        shell = step.get("shell")
-        assert shell == "bash", (
-            f"step {step.get('name')!r} uses shell: {shell!r}. pwsh enters its "
-            "debugger on CTRL_BREAK; cmd.exe prompts Terminate batch job (Y/N)? — "
-            "both killed PR #759. bash does not."
-        )
-        assert "</dev/null" in step["run"], (
-            f"step {step.get('name')!r} leaves pytest stdin attached — a TTY or a "
-            "cmd.exe Y/N prompt can hang the runner. Redirect from /dev/null."
-        )
+    jobs = _workflow()["jobs"]
+    for name in WINDOWS_JOBS:
+        pytest_steps = [
+            step for step in jobs[name]["steps"] if "pytest" in str(step.get("run", ""))
+        ]
+        assert pytest_steps, f"{name} job never invokes pytest"
+        for step in pytest_steps:
+            shell = step.get("shell")
+            assert shell == "bash", (
+                f"{name} step {step.get('name')!r} uses shell: {shell!r}. pwsh enters its "
+                "debugger on CTRL_BREAK; cmd.exe prompts Terminate batch job (Y/N)? — "
+                "both killed PR #759. bash does not."
+            )
+            invocations = [
+                line for line in step["run"].splitlines()
+                if "-m pytest" in line
+            ]
+            assert invocations, (name, step.get("name"))
+            for line in invocations:
+                assert "</dev/null" in line, (
+                    f"{name} step {step.get('name')!r} leaves pytest stdin attached in "
+                    f"{line.strip()!r} — a TTY or a cmd.exe Y/N prompt can hang the runner. "
+                    "Redirect from /dev/null."
+                )
+
+
+def test_both_cli_jobs_run_the_suite_in_parallel():
+    """GRPH-2461: the cli suite is 130s serial and 27s under `-n auto`, with the time spread
+    evenly. Both cli jobs run it under xdist, and xdist is in the dev extra they install.
+    Sabotage: drop `-n auto` from either job, or `pytest-xdist` from cli/pyproject.toml."""
+    jobs = _workflow()["jobs"]
+    for name in ("cli-tests", "windows-cli"):
+        runs = [
+            line for step in jobs[name]["steps"]
+            for line in str(step.get("run", "")).splitlines() if "-m pytest" in line
+        ]
+        assert runs, f"{name} never invokes pytest"
+        for line in runs:
+            assert "-n auto" in line, f"{name} runs the cli suite serially: {line.strip()!r}"
+    dev = tomllib.loads((REPO / "cli" / "pyproject.toml").read_text())[
+        "project"]["optional-dependencies"]["dev"]
+    assert any(d.startswith("pytest-xdist") for d in dev), (
+        f"cli dev extra {dev!r} lacks pytest-xdist, so `-n auto` is an unknown option"
+    )
+
+
+def test_both_fleet_jobs_run_the_suite_in_parallel_and_name_the_slow_tests():
+    """GRPH-2462: both fleet jobs run the suite under xdist and print the slowest tests.
+
+    `--durations=25` is the part that keeps this true. The fleet suite went from 734s to
+    under four minutes by removing waits nobody had seen: about 35 tests each ran the host's
+    vendor CLIs for 20-64s, and the rest paid a 50ms sleep on most calls to a mock server.
+    A slow test that CI never names comes back the same way.
+
+    The collection-only pass in `windows-fleet` stays serial: it runs no tests, and
+    `windows-shard-check` compares its ids line for line.
+
+    Sabotage: drop `-n auto` or `--durations=25` from either job, or `pytest-xdist` from
+    fleet/pyproject.toml or fleet/uv.lock.
+    """
+    jobs = _workflow()["jobs"]
+    for name in ("fleet", "windows-fleet"):
+        runs = [
+            line for step in jobs[name]["steps"]
+            for line in str(step.get("run", "")).splitlines()
+            if "-m pytest" in line and "--collect-only" not in line
+        ]
+        assert runs, f"{name} never runs the fleet suite"
+        for line in runs:
+            assert "-n auto" in line, f"{name} runs the fleet suite serially: {line.strip()!r}"
+            assert "--durations=25" in line, (
+                f"{name} does not name its slowest tests: {line.strip()!r}"
+            )
+    dev = tomllib.loads((REPO / "fleet" / "pyproject.toml").read_text())[
+        "project"]["optional-dependencies"]["dev"]
+    assert any(d.startswith("pytest-xdist") for d in dev), (
+        f"fleet dev extra {dev!r} lacks pytest-xdist, so `-n auto` is an unknown option"
+    )
+    locked = tomllib.loads((REPO / "fleet" / "uv.lock").read_text())["package"]
+    assert any(p["name"] == "pytest-xdist" for p in locked), (
+        "fleet/uv.lock does not lock pytest-xdist; run `uv lock` in fleet/"
+    )
 
 
 def test_the_canvas_bench_does_not_apt_install():

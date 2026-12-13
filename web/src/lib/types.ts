@@ -3515,6 +3515,118 @@ export interface HarnessSavings {
   estimate: boolean;
   /** The resolved tier scorer's own calibration (its stored `s0`), or null. */
   calibration: { head: string; s0: Record<string, unknown> | null } | null;
+  /** GRPH-2466: the console's per-tier routing saving. */
+  routing_saving?: RoutingSaving;
+  /** GRPH-2467 / GRPH-P126 savings report. Money is priced on read at list prices. */
+  prices?: { table: string; version: string; basis: "list_price" };
+  tokens_saved?: SavingsHeadlineTokens;
+  cost_saved?: SavingsHeadlineCost;
+  weekly_tokens_saved?: SavingsWeek[];
+  tokens_by_model_and_tier?: TokensByModelAndTier;
+  created_to_done_by_week?: CreatedToDoneWeek[];
+}
+
+/** A routing-saving cell below the floor: left out with its reason, never summed in. */
+export interface RoutingCellLeftOut {
+  tier_requested: string;
+  reason: string;
+  routed_signed_off: number;
+  holdout_signed_off: number;
+}
+
+/** One qualifying per-tier cell. A null saving is unavailable with its `*_reason`, never 0. */
+export interface RoutingCell {
+  tier_requested: string;
+  routed_signed_off: number;
+  holdout_signed_off: number;
+  saving_tokens: number | null;
+  saving_seconds: number | null;
+  saving_usd: number | null;
+  tokens_reason?: string;
+  seconds_reason?: string;
+  usd_reason?: string;
+  unpriced_models?: string[];
+  price_version: string;
+}
+
+/** `routing_saving`: available (cells + left-out cells) or unavailable (every cell left out). */
+export type RoutingSaving =
+  | {
+      status: "available";
+      tokens: number | null;
+      seconds: number | null;
+      usd: number | null;
+      price_version: string;
+      cells: RoutingCell[];
+      partial: boolean;
+      cells_left_out: { count: number; no_holdout: number; holdout_too_small: number; cells: RoutingCellLeftOut[] };
+      tokens_partial: boolean;
+      seconds_partial: boolean;
+      usd_partial: boolean;
+      floor: number;
+    }
+  | {
+      status: "unavailable";
+      reason: string;
+      /** Every cell, each left out with its own reason. */
+      cells: RoutingCellLeftOut[];
+      floor: number;
+      routed_signed_off?: number;
+      holdout_signed_off?: number;
+    };
+
+/** Tokens saved over the qualifying cells; null with `reason` when there is no figure. */
+export interface SavingsHeadlineTokens {
+  tokens: number | null;
+  partial?: boolean;
+  reason?: string;
+}
+
+/** Cost saved at list prices, always with the price version it was priced at. */
+export interface SavingsHeadlineCost {
+  usd: number | null;
+  partial?: boolean;
+  reason?: string;
+  price_version: string;
+  basis: "list_price";
+}
+
+/** One ISO week of the window. `tokens: null` is a week with no figure (`reason`), never 0. */
+export interface SavingsWeek extends SavingsHeadlineTokens {
+  week: string;
+  this_week_so_far: boolean;
+}
+
+export interface TokensByModelAndTierRow {
+  tier_requested: string;
+  vendor: string;
+  model: string;
+  attempts_finished: number;
+  tokens_attempts: number;
+  tokens_in: number | null;
+  tokens_out: number | null;
+  tokens: number | null;
+  tokens_partial: boolean;
+  tokens_reason?: string;
+  usd: number | null;
+  usd_reason?: string;
+}
+
+export interface TokensByModelAndTier {
+  price_version: string;
+  basis: "list_price";
+  rows: TokensByModelAndTierRow[];
+}
+
+export interface CreatedToDoneWeek {
+  week: string;
+  this_week_so_far: boolean;
+  items_created: number;
+  items_done: number;
+  created_to_done_count: number;
+  created_to_done_seconds: number | null;
+  mean_seconds: number | null;
+  reason?: string;
 }
 
 export interface HarnessReport {
@@ -4652,4 +4764,73 @@ export interface SavingsContributionRow {
   holdout_signed_off: number;
   holdout_wall_seconds: number;
   holdout_tokens: number;
+}
+
+// ---- GRPH-P126: the Impact read (GET /api/harness/impact) ----------------------------------
+
+/** A figure nobody reported: it says why. It is never rendered as 0 or as a dash alone. */
+export interface ImpactUnavailable { status: "unavailable"; reason: string; needs?: string }
+export interface ImpactRatio {
+  status: "available"; value: number; numerator: number; denominator: number;
+}
+export type ImpactFigure = ImpactRatio | ImpactUnavailable;
+export interface ImpactCoverage { deployments_reported: number; weeks_reported: number }
+export interface ImpactCatchPart {
+  status: "available";
+  refusals: number | null; catches: number | null; friction: number | null;
+  high_risk_catches: number | null; unclassified_catches: number; high_risk_partial: boolean;
+  catches_per_100_signed_off: ImpactFigure;
+}
+export interface ImpactPerRule {
+  rule_id: string; level: string; risk_class: string | null;
+  refusals: number | null; catches: number | null; friction: number | null;
+  high_risk_catches: number | null; would_refuse: number | null;
+}
+export type ImpactCaught = ImpactUnavailable | (ImpactCatchPart & {
+  coverage: ImpactCoverage;
+  rule_gates: ImpactCatchPart | ImpactUnavailable;
+  review: ImpactCatchPart | ImpactUnavailable;
+  per_rule: ImpactPerRule[];
+});
+export interface ImpactRuleSide {
+  signed_off_items: number | null; fixes_after_signoff: number | null; fixes_per_100_items?: number;
+}
+export interface ImpactRuleRow {
+  rule_id: string;
+  status: "available" | "unavailable" | "not_enough_data" | "no_comparison_period";
+  reason?: string; floor?: number;
+  observing: ImpactRuleSide | null; enforcing: ImpactRuleSide | null;
+}
+export type ImpactRuleEffect = ImpactUnavailable | {
+  status: "available"; floor: number; weeks: number;
+  window: { from: string; to: string }; rules: ImpactRuleRow[];
+};
+export type ImpactFixed = ImpactUnavailable | {
+  status: "available"; coverage: ImpactCoverage;
+  fixes_merged: number; fixes_found_by_fleet: number | null; fixes_refixed: number | null;
+  blocking_fixes_closed: number | null;
+  found_by_fleet_pct: ImpactFigure; stuck_pct: ImpactFigure;
+  mean_seconds_blocked: ImpactFigure; tokens_per_fix: ImpactFigure;
+  share_of_signed_off_pct: ImpactFigure; person_time: ImpactUnavailable | Record<string, unknown>;
+};
+export type ImpactDelivery = ImpactUnavailable | {
+  status: "available"; kind: "buckets" | "mean"; coverage: ImpactCoverage;
+  items_done: number | null;
+  median_bucket?: { status: "available"; value: string } | ImpactUnavailable;
+  share_within_24h_pct?: ImpactFigure;
+  mean_seconds_created_to_done?: ImpactFigure;
+  partial?: boolean;
+};
+export type ImpactAttention = ImpactUnavailable | {
+  status: "available"; coverage: ImpactCoverage;
+  decisions_per_100_signed_off: ImpactFigure; mean_seconds_waited: ImpactFigure;
+};
+export interface ImpactReport {
+  range: { from: string; to: string };
+  coverage: { deployments_reporting_v2: number; partial: boolean; has_v2: boolean };
+  caught_before_merge: ImpactCaught;
+  rule_effect: ImpactRuleEffect;
+  fixed_without_you: ImpactFixed;
+  delivery: ImpactDelivery;
+  human_attention: ImpactAttention;
 }

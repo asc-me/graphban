@@ -96,15 +96,56 @@ def wt(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _slow_toolset(root: Path, seconds: float) -> Toolset:
-    """A toolset whose `run_tests` blocks — the thing the turn loop cannot fire during."""
-    runner = make_stub_script(root / "backend" / "slow.py", sleep=seconds,
-                              prints=(f"1 passed in {seconds}s",))
-    return Toolset(root=root, cfg=VerifyConfig(argv=stub_argv(runner), cwd=root / "backend",
-                                               source="slow.py"))
-
-
 # ---- the one that matters ---------------------------------------------------------------
+
+
+class _BlockedRunner(FakeCoord):
+    """Counts only the beats that land while the blocking `run_tests` subprocess is running,
+    and releases that subprocess once it has seen `release_after` of them (GRPH-2475).
+
+    The subprocess marks `started` when it begins blocking and waits for `release`. A beat
+    that finds `started` and not yet `release` landed inside the block, by construction —
+    the proof is an ordering between files, not a count inside a wall-clock window.
+    """
+
+    def __init__(self, root: Path, *, release_after: int):
+        super().__init__(interval=0.02)
+        self.started = root / "started"
+        self.release = root / "release"
+        self.release_after = release_after
+        self.during = 0
+
+    def beat(self) -> dict:
+        reply = super().beat()
+        if self.started.exists() and not self.release.exists():
+            self.during += 1
+            if self.during >= self.release_after:
+                self.release.touch()
+        return reply
+
+
+#: How long the blocked tool call waits to be released before giving up on its own. Only so
+#: a heartbeat that does not beat fails rather than hangs; nothing passes by reaching it.
+BLOCK_DEADLINE = 30.0
+
+
+def _blocking_toolset(root: Path, coord: _BlockedRunner) -> Toolset:
+    """A toolset whose `run_tests` blocks until the coordinator releases it, or the deadline."""
+    runner = root / "backend" / "blocked.py"
+    runner.write_text("\n".join([
+        "import pathlib, sys, time",
+        f"started, release = pathlib.Path({str(coord.started)!r}), "
+        f"pathlib.Path({str(coord.release)!r})",
+        "started.touch()",
+        f"end = time.monotonic() + {BLOCK_DEADLINE}",
+        "while not release.exists() and time.monotonic() < end:",
+        "    time.sleep(0.005)",
+        "print('released' if release.exists() else 'deadline', flush=True)",
+        "print('1 passed in 0.1s', flush=True)",
+        "sys.exit(0)",
+    ]) + "\n", encoding="utf-8")
+    return Toolset(root=root, cfg=VerifyConfig(argv=stub_argv(runner), cwd=root / "backend",
+                                               source="blocked.py"))
 
 
 def test_beats_land_during_a_blocking_tool_call(wt):
@@ -113,20 +154,24 @@ def test_beats_land_during_a_blocking_tool_call(wt):
 
     A version that beats between turns passes every other test in this file and leaves the
     original defect in place.
+
+    The tool call blocks until three beats have landed inside it, not for a fixed 0.4s: on a
+    loaded host the beat thread was not scheduled three times in 0.4s (GRPH-2475). A version
+    with no thread lands none, the call runs to its deadline, and the assertion fails.
     """
-    coord = FakeCoord(interval=0.02)
+    coord = _BlockedRunner(wt, release_after=3)
     hb = Heartbeat(coord)
     hb.start()
     try:
-        before = coord.beats
-        _slow_toolset(wt, 0.4).execute(ToolCall(id="c", name="run_tests", input={}))
-        during = coord.beats - before
+        _blocking_toolset(wt, coord).execute(ToolCall(id="c", name="run_tests", input={}))
     finally:
         hb.stop()
 
-    assert during >= 3, (
-        f"only {during} beats landed while the agent was blocked for 0.4s at a 0.02s "
-        "cadence — the heartbeat is not running independently of the turn loop"
+    assert coord.started.exists(), "the blocking tool call never ran"
+    assert coord.during >= 3 and coord.release.exists(), (
+        f"only {coord.during} beats landed while the agent was blocked for up to "
+        f"{BLOCK_DEADLINE:.0f}s at a 0.02s cadence — the heartbeat is not running "
+        "independently of the turn loop"
     )
 
 

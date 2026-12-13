@@ -1937,7 +1937,8 @@ def test_until_waits_for_room_instead_of_spawning_into_a_full_machine(
     # GRPH-1608: the live child is held until the gate has refused, not for a 1.0 s wall
     # clock a loaded runner can spend before the loop comes round to the next spawn — at
     # which point nothing is live, the first child is never gated, and nothing is refused.
-    # The wall clock and the script's own 10 s cap only bound a sabotaged run.
+    # The wall clock only bounds a sabotaged run; the script's own hold (`HELD_LOOKS` in
+    # conftest) is longer than it.
     release = scripts["works_until_released"].parent / "release"
     refuse = until._room_refusal
 
@@ -5224,8 +5225,9 @@ def test_a_transient_spawn_failure_is_delegated_again_while_another_child_runs(
     delegated again and its child starts, while GRPH-B's child is still running.
 
     Sabotage: drop the `retry` uncooling in `_loop`. GRPH-A stays cooled while a child is
-    live and is offered again only after GRPH-B's child exits (its 10 s cap), so the
-    launch for GRPH-A sees `builder-exited`.
+    live and is offered again only after GRPH-B's child exits (when its hold runs out,
+    `HELD_LOOKS` in conftest, about two minutes), so the launch for GRPH-A sees
+    `builder-exited`.
     """
     repo = _clone_with_origin(tmp_path)
     workspace = tmp_path / "ws"
