@@ -58,7 +58,7 @@ function GroupRow({ label, g, testid }: { label: string; g: SavingsGroup; testid
       <td className="py-1 pr-4" data-testid={`${testid}-n`}>n={g.n}</td>
       <td className="py-1 pr-4">{pct(g.sign_off_rate)} <span className="text-faint">({g.signed_off} signed off)</span></td>
       <td className="py-1 pr-4">{duration(g.wall_seconds_per_sign_off)}</td>
-      <td className="py-1 pr-4">{num(g.tokens_per_sign_off)}</td>
+      <td className="py-1 pr-4">{tokens(g.tokens_per_sign_off)}</td>
     </tr>
   );
 }
@@ -99,7 +99,7 @@ function ScorerRow({ s, floor }: { s: SavingsScorer; floor: number }) {
       <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-small" data-testid="savings-estimates">
         <span>
           {grey ? "estimate (unproven)" : "saved per sign-off"}: {duration(s.saved_per_sign_off.wall_seconds)} wall ·{" "}
-          {num(s.saved_per_sign_off.tokens)} tokens
+          {tokens(s.saved_per_sign_off.tokens)} tokens
         </span>
         <span>cheap failures avoided ≈ {num(s.cheap_failures_avoided)}</span>
         <span>cheap sign-offs forgone ≈ {num(s.cheap_sign_offs_forgone)}</span>
@@ -154,8 +154,11 @@ const REASONS: Record<string, string> = {
 export const reasonText = (r: string | null | undefined) => (r ? REASONS[r] ?? r.replace(/_/g, " ") : "no figure");
 
 /** Whole tokens with a sign; null is unavailable, never zero. */
-export const tokens = (v: number | null | undefined) =>
-  v === null || v === undefined ? "—" : Math.round(v).toLocaleString("en-US");
+export const tokens = (v: number | null | undefined) => {
+  if (v === null || v === undefined) return "—";
+  const r = Math.round(v);
+  return `${r < 0 ? "−" : ""}${Math.abs(r).toLocaleString("en-US")}`;
+};
 
 /** US dollars; null is unavailable, never $0. */
 export function usd(v: number | null | undefined): string {
