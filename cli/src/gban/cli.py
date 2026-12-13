@@ -667,9 +667,16 @@ def cmd_adopt(args) -> int:
         return EXIT_REFUSED
     client = authenticated(url, act="adopt")
     asked = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
+    create = None
     try:
         project, how = setup_mod.resolve_project(
             client, repo, asked, config.settings().get("project", ""))
+        target = {"action": "use", "id": project, "how": how}
+    except setup_mod.NoProject as exc:
+        # Nothing here matches: the adopt makes the project, named after the directory, with
+        # the checkout's remote as its repo_url (GRPH-2435). The plan names it; --apply makes it.
+        create = {"action": "create", "name": exc.name, "repo_url": exc.repo_url}
+        project, how, target = "", "created by this adopt", create
     except setup_mod.Unresolved as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
@@ -680,18 +687,24 @@ def cmd_adopt(args) -> int:
     install = not args.no_install
     if not args.apply:
         # Read only, both of them: the plan changes no server state (GRPH-2416).
-        try:
-            recommendation = client.call("GET", f"/api/projects/{project}/rules/recommendation")
-        except (Unreachable, Refused, NoSession) as exc:
-            recommendation = {"level": None, "reason": f"could not read it: {exc}",
+        if create:
+            recommendation = {"level": None, "reason": "the project does not exist yet — "
+                              "--apply creates it, then imports the repo's rules into it",
                               "tightenings": [], "kept_outside": []}
+        else:
+            try:
+                recommendation = client.call(
+                    "GET", f"/api/projects/{project}/rules/recommendation")
+            except (Unreachable, Refused, NoSession) as exc:
+                recommendation = {"level": None, "reason": f"could not read it: {exc}",
+                                  "tightenings": [], "kept_outside": []}
         planned = adopt_mod.plan(repo, args.scope, pack=pack,
                                  services=setup_mod.services_plan(url, repo, install),
-                                 recommendation=recommendation)
-        _out({"ok": True, "applied": False, "project": project, "plan": planned},
+                                 recommendation=recommendation, project=target)
+        _out({"ok": True, "applied": False, "project": project or None, "plan": planned},
              "\n".join(_adopt_plan_lines(repo, project, url, planned)), args.as_json)
         return 0
-    planned = adopt_mod.plan(repo, args.scope, pack=pack)
+    planned = adopt_mod.plan(repo, args.scope, pack=pack, project=target)
     try:
         manifest = adopt_mod.begin(repo, url, project, planned)
     except adopt_mod.Refused as exc:
@@ -701,6 +714,12 @@ def cmd_adopt(args) -> int:
     run, trial = None, None
     with adopt_mod.activate(manifest):
         try:
+            if create:
+                # Before the credential step: the key is minted in the project made here.
+                step = adopt_mod.PROJECT_STEP
+                project = setup_mod.create_project(client, create["name"], create["repo_url"])
+                done.append(step)
+                step = "gitignore"
             # The manifest folder is gitignored first, before a key or a copy of one is added.
             lines = gitignore_mod.ensure(repo)
             done.append(step)
@@ -760,7 +779,7 @@ def cmd_adopt(args) -> int:
                   f"in {manifest.path}; run `{PROG} adopt --undo` to put it back",
                   file=sys.stderr)
             if args.as_json:
-                print(json.dumps({"ok": False, "applied": False, "project": project,
+                print(json.dumps({"ok": False, "applied": False, "project": project or None,
                                   "stopped_at": step, "done": done,
                                   "manifest": str(manifest.path),
                                   "undo": f"{PROG} adopt --undo"}, indent=2, sort_keys=True))
@@ -775,6 +794,7 @@ def cmd_adopt(args) -> int:
     human.append(f"\n     adopted {repo} onto {project}. Everything changed is in "
                  f"{manifest.path}; `{PROG} adopt --undo` puts it back")
     _out({"lines": lines, "ok": code == 0, "applied": True, "project": project,
+          "project_created": bool(create),
           "manifest": str(manifest.path), "done": done,
           "import_run": (run or {}).get("id"), "rules": trial, **made},
          "\n".join(human), args.as_json)
@@ -783,8 +803,19 @@ def cmd_adopt(args) -> int:
 
 def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict) -> list[str]:
     """`gban adopt` without --apply: every item --apply would touch, and what stays outside."""
-    human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
-             "     repo files (snapshotted in the manifest before any change):"]
+    target = planned.get("project") or {}
+    if target.get("action") == "create":
+        human = [f"{PROG}: adopt {repo} onto a new project at {url} — dry run, nothing written",
+                 f"     project: create {target['name']}"
+                 + (f" (repo_url {target['repo_url']})" if target.get("repo_url") else
+                    " (no git remote, so no repo_url)")
+                 + " — no project here matches this directory; an undo keeps it, "
+                 f"`{PROG} adopt --undo --delete-project` deletes it"]
+    else:
+        human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
+                 f"     project: {project}"
+                 + (f" — {target['how']}" if target.get("how") not in (None, "named") else "")]
+    human.append("     repo files (snapshotted in the manifest before any change):")
     human += [f"       {f['path']}  ({f['state']})" for f in planned["repo_files"]]
     human += [f"       .gitignore + {line}" for line in planned["gitignore_lines"]]
     human.append("     home-config entries added or replaced:")
@@ -852,6 +883,11 @@ def cmd_adopt_undo(args, repo: Path) -> int:
     # The server the adopt ran against, not whatever --server says now: the credential and
     # the project live there.
     client = authenticated(url, act="adopt --undo")
+    if args.delete_project and not project:
+        # An apply that stopped before it created its project has none to delete.
+        print(f"{PROG}: this adopt names no project, so there is none to delete; "
+              f"run `{PROG} adopt --undo` without --delete-project", file=sys.stderr)
+        return EXIT_REFUSED
     delete = args.delete_project and _confirm_project_delete(args, project, url)
     if args.delete_project and not delete:
         print(f"{PROG}: not confirmed; nothing was changed", file=sys.stderr)
