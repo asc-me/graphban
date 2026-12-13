@@ -47,9 +47,14 @@ def telemetry_ack(request):
 #: A count, not a deadline: a look the host is late for is not charged, so a stalled machine
 #: or a stepped clock cannot spend the hold. CPU contention still stretches the supervisor
 #: more than it stretches a child that only sleeps, which is why the count is large: these
-#: tests take 1-2 s alone and measured under 10 s beside 72 busy processes. Nothing a passing
+#: tests take 1-2 s alone and 5-6 s under 18 xdist workers on an 18-core host. Reproduced
+#: with four copies of the suites that use these stand-ins running at once at background
+#: priority: with the 10 s deadline `test_a_transient_spawn_failure_is_delegated_again_
+#: while_another_child_runs` failed in all four (`[('GRPH-B', False), ('GRPH-A', True)]`,
+#: GRPH-B's child had ended itself), with the count it passed in all four. Nothing a passing
 #: test does waits this long. A test that never releases its child, and a sabotaged run that
 #: makes the release unreachable, still end, in about two minutes instead of ten seconds.
+#: `tests/test_held_stand_in.py` holds all of this.
 HELD_LOOKS = 6000
 HELD_LOOK = 0.02
 
