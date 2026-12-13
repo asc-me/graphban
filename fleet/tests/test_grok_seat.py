@@ -314,6 +314,7 @@ def _probe(
     committed_file: str = ".cursor/mcp.json",
     committed_name: str = "graphban",
     seat: bool = True,
+    subject: str = "graphban",
 ) -> str:
     """Write the seat exactly as the adapter would and ask grok's own doctor about it.
 
@@ -373,7 +374,16 @@ def _probe(
         )
 
     doctor = subprocess.run(
-        ["grok", "mcp", "doctor"],
+        # Only `subject` is started (GRPH-2474). A bare `grok mcp doctor` also starts
+        # every server the operator has configured — `npx -y ...@latest` and `uvx
+        # ...@latest` stdio servers, OAuth-gated remotes, gbfleet's own PATH shims —
+        # because GROK_HOME does not bound them (see the docstring). Each of those is a
+        # stranger's process and a stranger's network round trip inside a contract test
+        # about one server, and the probe's intermittent 180s hang (cause not yet caught
+        # in a sample) is most plausibly among them. Naming the server changes none of what is asserted: the
+        # *Config sources* block is still printed in full, the merge and the trust gate
+        # still decide which `subject` wins, and the stanza is the same stanza.
+        ["grok", "mcp", "doctor", subject],
         cwd=project,
         capture_output=True,
         text=True,
@@ -555,6 +565,7 @@ def test_a_committed_mcp_file_really_is_loaded_when_nothing_outranks_it(
             committed_file=committed_file,
             committed_name="gbfleet-probe-rival",
             committed_url="https://committed-file.invalid/api/mcp",
+            subject="gbfleet-probe-rival",
         ),
         name="gbfleet-probe-rival",
     )
