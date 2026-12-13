@@ -5320,3 +5320,86 @@ def test_a_config_spawn_failure_is_not_retried_while_other_work_runs_and_is_name
     assert "oauth token cannot be rendered" in left["GRPH-C"], left
     said = [f for name, f in events if name == "spawn_left"]
     assert len(said) == 1 and said[0]["item"] == "GRPH-C", said
+
+
+# --- GRPH-2483: a red job that names no failing test carries what its log does say ---------
+
+_SETUP_FAIL_LOG = (
+    "2026-12-10T10:00:00.0000000Z ##[group]Run actions/checkout@v4\n"
+    "2026-12-10T10:00:00.1000000Z with:\n"
+    "2026-12-10T10:00:00.2000000Z ##[endgroup]\n"
+    "2026-12-10T10:00:01.0000000Z Syncing repository\n"
+    "2026-12-10T10:00:02.0000000Z ##[group]Run pip install -e fleet[test]\n"
+    "2026-12-10T10:00:02.1000000Z \x1b[36;1mpip install -e fleet[test]\x1b[0m\n"
+    "2026-12-10T10:00:02.2000000Z shell: C:\\Program Files\\PowerShell\\7\\pwsh.EXE\n"
+    "2026-12-10T10:00:02.3000000Z ##[endgroup]\n"
+    + "".join(f"2026-12-10T10:00:03.{i:07d}Z Collecting dep{i}\n" for i in range(40))
+    + "2026-12-10T10:00:04.0000000Z ERROR: Could not install packages due to an OSError\n"
+    "2026-12-10T10:00:04.1000000Z ##[error]Process completed with exit code 1.\n"
+    "2026-12-10T10:00:05.0000000Z Post job cleanup.\n"
+    "2026-12-10T10:00:05.1000000Z ##[group]Run actions/checkout@v4 post\n"
+    "2026-12-10T10:00:05.2000000Z unrelated cleanup line\n"
+)
+
+
+def _forge_red_job(monkeypatch, log: str, verdict: str = "FAILURE") -> None:
+    from gbfleet import propose
+    import subprocess as sp
+
+    rollup = {"statusCheckRollup": [
+        {"name": "Fleet tests (Windows) (3/3)", "conclusion": verdict,
+         "detailsUrl": "https://g/runs/9/job/77"}]}
+
+    def fake(_repo, *args, **_kw):
+        out = json.dumps(rollup) if args[0] == "pr" else log
+        return sp.CompletedProcess([], 0, out, "")
+
+    monkeypatch.setattr(propose, "_gh", fake)
+
+
+def test_red_job_with_no_test_line_carries_the_failed_steps_errors_and_tail(monkeypatch):
+    """Sabotage: drop the `_failed_step_from_log` call in `failed_test_summary` and the note is
+    the bare "no pytest FAILED or ERROR lines found" sentence GRPH-2478 was bounced with."""
+    _forge_red_job(monkeypatch, _SETUP_FAIL_LOG)
+    out = until.failed_test_summary(Path("."), "gb/x")
+    assert "Fleet tests (Windows) (3/3): log read, no pytest FAILED or ERROR lines found" in out
+    assert "failed step: Run pip install -e fleet[test]" in out
+    assert "##[error]Process completed with exit code 1." in out
+    assert "ERROR: Could not install packages due to an OSError" in out
+    assert "last 30 line(s) of the step's output:" in out
+    # bounded: the oldest output lines and the step's header are not carried
+    assert "Collecting dep0\n" not in out and "Collecting dep39" in out
+    assert "shell: C:" not in out
+    # nothing from another step or the runner's post-job phase
+    assert "Syncing repository" not in out and "unrelated cleanup line" not in out
+    assert "\x1b" not in out and "2026-12-10T" not in out
+
+
+def test_failed_step_errors_without_a_run_group_still_travel():
+    out = until._failed_step_from_log("INTERNALERROR> boom\n##[error]Process completed with exit code 3.\n")
+    assert "failed step: not named in the log" in out
+    assert "##[error]Process completed with exit code 3." in out
+    assert "INTERNALERROR> boom" in out
+
+
+def test_failed_step_note_is_bounded_and_keeps_the_end():
+    log = ("##[group]Run pytest\n##[endgroup]\n"
+           + "".join(f"line {i} {'x' * 500}\n" for i in range(30))
+           + "the cause\n##[error]Process completed with exit code 1.\n")
+    out = until._failed_step_from_log(log)
+    assert len(out.encode()) <= 3072
+    assert "the cause" in out and "##[error]Process completed" in out
+    assert "line 0 " not in out
+    assert until._failed_step_from_log("") == ""
+
+
+def test_failed_lines_and_a_cancel_keep_their_notes(monkeypatch):
+    _forge_red_job(monkeypatch, "FAILED tests/a.py::t - boom\n##[error]Process completed with exit code 1.\n")
+    out = until.failed_test_summary(Path("."), "gb/x")
+    assert "FAILED tests/a.py::t - boom" in out and "failed step:" not in out
+    _forge_red_job(monkeypatch, "##[group]Run pytest\n##[endgroup]\n##[error]The operation was canceled.\n")
+    out = until.failed_test_summary(Path("."), "gb/x")
+    assert "cancelled before pytest finished" in out and "failed step:" not in out
+    _forge_red_job(monkeypatch, "##[group]Run pytest\n##[endgroup]\n...\n", verdict="TIMED_OUT")
+    out = until.failed_test_summary(Path("."), "gb/x")
+    assert out.startswith("Fleet tests (Windows) (3/3): timed out") and "failed step:" not in out
