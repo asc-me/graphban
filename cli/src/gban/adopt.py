@@ -734,8 +734,9 @@ def _remove_empty_parents(path: Path, repo: Path) -> None:
         parent = parent.parent
 
 
-def _undo_gitignore(m: Manifest, rec: dict, now: str | None, result: dict) -> bool:
-    """`.gitignore` changed since the adopt: it loses only the lines the adopt added."""
+def _gitignore_trim(m: Manifest, rec: dict) -> dict | None:
+    """`.gitignore` changed since the adopt: what it reads as once it loses only the lines the
+    adopt added, or None when it holds none of them. Reads, writes nothing."""
     from gban.gitignore import HEADER
     target = m.repo / rec["path"]
     before = b""
@@ -757,62 +758,140 @@ def _undo_gitignore(m: Manifest, rec: dict, now: str | None, result: dict) -> bo
         if line == HEADER and keep and keep[-1] == "":
             keep.pop()  # the blank line `gitignore.ensure` put before its block
     if not dropped:
-        return False
+        return None
     body = "\n".join(keep).rstrip("\n")
-    _write_text(target, body + "\n" if body else "", newline)
-    result["gitignore_removed"] = sorted(added - kept_before)
-    _left(result, "file", path=rec["path"], sha256_written=rec.get("sha256_after"),
-          sha256_now=now, note="changed after the adopt; only the lines it added were removed")
-    return True
+    return {"text": body + "\n" if body else "", "newline": newline,
+            "removed": sorted(added - kept_before)}
 
 
-def _undo_files(m: Manifest, result: dict) -> None:
+def decide_files(m: Manifest) -> list[dict]:
+    """What undo does to each repo file the adopt recorded — the one place it is decided, read
+    by the preview and acted on by `undo` (GRPH-2441). `action` is `restore` (put back the
+    bytes from before), `delete` (the adopt created it), `trim` (`.gitignore` changed since:
+    only the adopt's lines go), `leave` (changed since the adopt wrote it) or `none` (already
+    as it was). Reads, writes nothing."""
+    out: list[dict] = []
     for rec in m.data["files"]:
         target = m.repo / rec["path"]
         now = _sha(target.read_bytes()) if target.is_file() else None
         before, written = rec.get("sha256_before"), rec.get("sha256_after")
+        d = {"path": rec["path"], "sha256_before": before, "sha256_written": written,
+             "sha256_now": now, "_rec": rec}
         if now == before:
-            continue  # never written, or already back
-        if (written is not None and now == written) or (written is None and now is None):
-            if rec.get("existed"):
-                copy = m.dir / rec["copy"]
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(copy.read_bytes())
-                shutil.copymode(copy, target)
-                result["restored"].append(rec["path"])
-                if rec["path"] == ".gitignore":
-                    result["gitignore_removed"] = list(m.data.get("gitignore_lines") or [])
-            else:
-                target.unlink()
-                _remove_empty_parents(target, m.repo)
-                result["deleted"].append(rec["path"])
-            continue
-        if rec["path"] == ".gitignore" and target.is_file() and _undo_gitignore(
-                m, rec, now, result):
-            continue
-        _left(result, "file", path=rec["path"], sha256_before=before, sha256_written=written,
-              sha256_now=now, note="changed since the adopt wrote it; left as it is")
+            d["action"] = "none"  # never written, or already back
+        elif (written is not None and now == written) or (written is None and now is None):
+            d["action"] = "restore" if rec.get("existed") else "delete"
+        elif rec["path"] == ".gitignore" and target.is_file() and (
+                trim := _gitignore_trim(m, rec)) is not None:
+            d.update(action="trim", _trim=trim, gitignore_removed=trim["removed"])
+        else:
+            d["action"] = "leave"
+        out.append(d)
+    return out
+
+
+def decide_entries(m: Manifest) -> list[dict]:
+    """What undo does to each home-config entry the adopt wrote: `restore` (the value from
+    before), `remove` (the adopt added it), `leave` (changed since — another adopt, or by
+    hand) or `none` (already as it was). Reads, writes nothing."""
+    out: list[dict] = []
+    for e in m.data.get("home_entries") or []:
+        if not e.get("written"):
+            continue  # planned, never reached
+        value, present = read_entry(Path(e["config"]), e["key"])
+        now = _vsha(value) if present else None
+        old_sha = _vsha(e["old"]) if e.get("action") == "replace" else None
+        written = e.get("written_sha", "?")
+        d = {"entry": f"{e['config']}: {'.'.join(e['key'])}", "config": e["config"],
+             "sha256_written": e.get("written_sha"), "sha256_now": now, "_rec": e}
+        if now == old_sha:
+            d["action"] = "none"
+        elif present and now == written:
+            d["action"] = "restore" if e.get("action") == "replace" else "remove"
+        else:
+            d["action"] = "leave"
+        out.append(d)
+    return out
+
+
+def decide_credential(m: Manifest) -> dict | None:
+    """`revoke` a credential this adopt minted; `keep` one it reused; None when it has none."""
+    cred = m.data.get("credential") or {}
+    if not cred.get("id"):
+        return None
+    return {"id": cred["id"], "action": "keep" if cred.get("reused") else "revoke"}
+
+
+def _public(d: dict) -> dict:
+    return {k: v for k, v in d.items() if not k.startswith("_")}
+
+
+def preview(m: Manifest) -> dict:
+    """Everything `undo` would do, from the same decisions it acts on; nothing is changed
+    (GRPH-2441). Files and entries already as they were are not listed."""
+    files = [_public(d) for d in decide_files(m) if d["action"] != "none"]
+    entries = [_public(d) for d in decide_entries(m) if d["action"] != "none"]
+    return {"manifest": str(m.path),
+            "files": files, "entries": entries,
+            "services": [{"name": s["name"], "unit": s["unit"]}
+                         for s in m.data.get("services") or []],
+            "credential": decide_credential(m)}
+
+
+def _left(result: dict, what: str, **fields) -> None:
+    result["left"].append({"what": what, **fields})
+
+
+def _remove_empty_parents(path: Path, repo: Path) -> None:
+    parent = path.parent
+    while parent != repo and repo in parent.parents:
+        try:
+            parent.rmdir()
+        except OSError:
+            return
+        parent = parent.parent
+
+
+def _undo_files(m: Manifest, result: dict) -> None:
+    for d in decide_files(m):
+        rec, action = d["_rec"], d["action"]
+        target = m.repo / rec["path"]
+        if action == "restore":
+            copy = m.dir / rec["copy"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(copy.read_bytes())
+            shutil.copymode(copy, target)
+            result["restored"].append(rec["path"])
+            if rec["path"] == ".gitignore":
+                result["gitignore_removed"] = list(m.data.get("gitignore_lines") or [])
+        elif action == "delete":
+            target.unlink()
+            _remove_empty_parents(target, m.repo)
+            result["deleted"].append(rec["path"])
+        elif action == "trim":
+            trim = d["_trim"]
+            _write_text(target, trim["text"], trim["newline"])
+            result["gitignore_removed"] = trim["removed"]
+            _left(result, "file", path=rec["path"], sha256_written=d["sha256_written"],
+                  sha256_now=d["sha256_now"],
+                  note="changed after the adopt; only the lines it added were removed")
+        elif action == "leave":
+            _left(result, "file", path=rec["path"], sha256_before=d["sha256_before"],
+                  sha256_written=d["sha256_written"], sha256_now=d["sha256_now"],
+                  note="changed since the adopt wrote it; left as it is")
 
 
 def _undo_entries(m: Manifest, result: dict) -> None:
     by_config: dict[str, tuple[list, list]] = {}
-    for e in m.data.get("home_entries") or []:
-        if not e.get("written"):
-            continue  # planned, never reached
-        config = Path(e["config"])
-        value, present = read_entry(config, e["key"])
-        now = _vsha(value) if present else None
-        old_sha = _vsha(e["old"]) if e.get("action") == "replace" else None
-        if now == old_sha:
-            continue  # already as it was before the adopt
-        written = e.get("written_sha", "?")
-        name = f"{e['config']}: {'.'.join(e['key'])}"
-        if present and now == written:
-            restore, remove = by_config.setdefault(e["config"], ([], []))
-            (restore if e.get("action") == "replace" else remove).append(e)
-            continue
-        _left(result, "entry", entry=name, sha256_written=e.get("written_sha"), sha256_now=now,
-              note="changed since this adopt wrote it (another adopt, or by hand); left as it is")
+    for d in decide_entries(m):
+        if d["action"] in ("restore", "remove"):
+            restore, remove = by_config.setdefault(d["config"], ([], []))
+            (restore if d["action"] == "restore" else remove).append(d["_rec"])
+        elif d["action"] == "leave":
+            _left(result, "entry", entry=d["entry"], sha256_written=d["sha256_written"],
+                  sha256_now=d["sha256_now"],
+                  note="changed since this adopt wrote it (another adopt, or by hand); "
+                       "left as it is")
     for config_s, (restore, remove) in by_config.items():
         config = Path(config_s)
         (_undo_toml if _is_toml(config) else _undo_json)(config, restore, remove)
@@ -882,8 +961,8 @@ def undo(m: Manifest, *, revoke=None, uninstall=_uninstall_service, export=None,
             result["services_removed"].append(
                 {"name": svc["name"], "removed": uninstall(svc["name"], svc["unit"])})
         step(f"service {svc['name']}", do_service)
-    cred = m.data.get("credential") or {}
-    if cred.get("id") and not cred.get("reused"):
+    cred = decide_credential(m) or {}
+    if cred.get("action") == "revoke":
         def do_revoke():
             revoke(cred["id"])
             result["credential"] = {"id": cred["id"], "revoked": True}
@@ -891,7 +970,7 @@ def undo(m: Manifest, *, revoke=None, uninstall=_uninstall_service, export=None,
             result["failed"].append({"step": "credential", "error": "no server to revoke on"})
         else:
             step("credential", do_revoke)
-    elif cred.get("id"):
+    elif cred:
         result["credential"] = {"id": cred["id"], "revoked": False,
                                 "note": "reused, not minted by this adopt; kept"}
     if delete is not None and not result["failed"]:

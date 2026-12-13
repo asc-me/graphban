@@ -101,7 +101,8 @@ def _parser() -> argparse.ArgumentParser:
                      "the adopt before any change. Without --apply it only prints what it "
                      "would touch."))
     adopt_cmd.add_argument("--apply", action="store_true",
-                           help="make the changes; without it nothing is written")
+                           help="make the changes; without it nothing is written. With --undo: "
+                                "undo without asking")
     adopt_cmd.add_argument("--scope", choices=["user", "project"], default="user",
                            help="as `gban setup --scope`")
     adopt_cmd.add_argument("--no-install", action="store_true",
@@ -117,12 +118,15 @@ def _parser() -> argparse.ArgumentParser:
                                 "home-config entries, uninstall the services it installed and "
                                 "revoke the credential it minted. A file or entry changed since "
                                 "is left and named with both hashes. The server project, its "
-                                "rules and its history are kept")
+                                "rules and its history are kept. Alone it prints what it would "
+                                "do and, on a terminal, asks; --undo --apply (or --yes) undoes "
+                                "without asking")
     adopt_cmd.add_argument("--delete-project", action="store_true",
                            help="with --undo: also delete the server project, after a "
                                 "confirmation")
     adopt_cmd.add_argument("--yes", action="store_true",
-                           help="with --delete-project: confirm without a prompt (for scripts)")
+                           help="with --undo: undo without asking; with --delete-project: confirm "
+                                "the delete without a prompt (for scripts)")
     adopt_cmd.add_argument("--export", action="store_true",
                            help="with --undo: first write the project's rules in plain words "
                                 "into a marked section of AGENTS.md (else CLAUDE.md, else a new "
@@ -988,6 +992,56 @@ def _ask_delete_created(project: str) -> bool:
     return answer.strip().lower() in ("y", "yes")
 
 
+def _undo_project_fate(args, project: str, url: str, created: bool) -> str:
+    """What the undo does with the server project, in words, before it asks anything."""
+    if not project:
+        return f"no project was created on {url}; nothing to keep or delete"
+    if args.delete_project:
+        return (f"project {project} on {url} is deleted, after a confirmation"
+                if not args.yes else f"project {project} on {url} is deleted (--yes)")
+    if created:
+        return (f"project {project} on {url} was created by this adopt; it is kept unless you "
+                "say yes when asked (default no), or pass --delete-project")
+    return f"project {project} on {url} is kept, with its rules and history"
+
+
+def _undo_preview_lines(repo: Path, manifest, shown: dict, fate: str, export: bool) -> list[str]:
+    """`gban adopt --undo` without --apply: each thing the undo would do (GRPH-2441)."""
+    human = [f"{PROG}: undo of the adopt of {repo} ({manifest.path}) would:"]
+    if export:
+        human.append("     first write the project's rules into AGENTS.md (else CLAUDE.md, "
+                     "else a new AGENTS.md)")
+    verbs = {"restore": "restore", "delete": "delete",
+             "trim": "remove the adopt's lines from"}
+    for f in shown["files"]:
+        if f["action"] in verbs:
+            human.append(f"     {verbs[f['action']]}: {f['path']}")
+    for e in shown["entries"]:
+        if e["action"] in ("restore", "remove"):
+            human.append(f"     entry {e['action']}: {e['entry']}")
+    for svc in shown["services"]:
+        human.append(f"     uninstall: {svc['name']} ({svc['unit']})")
+    cred = shown["credential"]
+    if cred and cred["action"] == "revoke":
+        human.append(f"     revoke: credential {cred['id']}")
+    elif cred:
+        human.append(f"     keep: credential {cred['id']} (reused, not minted by this adopt)")
+    for f in shown["files"]:
+        if f["action"] == "trim":
+            human.append(f"     (.gitignore changed after the adopt: written "
+                         f"{f['sha256_written']}, now {f['sha256_now']})")
+        elif f["action"] == "leave":
+            human.append(f"     LEAVE {f['path']}: written {f['sha256_written']}, now "
+                         f"{f['sha256_now']} — changed since the adopt wrote it")
+    for e in shown["entries"]:
+        if e["action"] == "leave":
+            human.append(f"     LEAVE {e['entry']}: written {e['sha256_written']}, now "
+                         f"{e['sha256_now']} — changed since this adopt wrote it")
+    human.append(f"     {fate}")
+    human.append(f"     and remove the manifest folder {manifest.dir}")
+    return human
+
+
 def cmd_adopt_undo(args, repo: Path) -> int:
     """`gban adopt --undo`: reverse the newest adopt from its manifest (GRPH-P123)."""
     try:
@@ -999,9 +1053,6 @@ def cmd_adopt_undo(args, repo: Path) -> int:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     url, project = manifest.data.get("server") or "", manifest.data.get("project") or ""
-    # The server the adopt ran against, not whatever --server says now: the credential and
-    # the project live there.
-    client = authenticated(url, act="adopt --undo")
     if args.delete_project and not project:
         # An apply that stopped before it created its project has none to delete.
         print(f"{PROG}: this adopt names no project, so there is none to delete; "
@@ -1010,6 +1061,32 @@ def cmd_adopt_undo(args, repo: Path) -> int:
     # A project this adopt made, and did not delete again (GRPH-2437): undo names it and, on
     # a terminal, asks whether it goes too.
     created = bool(manifest.data.get("project_created")) and bool(project)
+    # The preview first, from the same decisions the undo acts on (GRPH-2441): without
+    # --apply/--yes it is all that happens unless a person at a terminal says yes.
+    shown = adopt_mod.preview(manifest)
+    fate = _undo_project_fate(args, project, url, created)
+    go = args.apply or args.yes
+    if not go:
+        lines = _undo_preview_lines(repo, manifest, shown, fate, args.export)
+        if args.as_json or not sys.stdin.isatty():
+            if not args.as_json:
+                lines.append(f"     `{PROG} adopt --undo --apply` does it; nothing was changed")
+            _out({"ok": True, "preview": True, "project": {"id": project or None, "server": url,
+                                                          "created": created, "fate": fate},
+                  **shown}, "\n".join(lines), args.as_json)
+            return 0
+        print("\n".join(lines), file=sys.stderr)
+        print("     Undo these changes? [y/N] ", end="", file=sys.stderr, flush=True)
+        try:
+            answer = input("")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            print(f"{PROG}: not undone; nothing was changed", file=sys.stderr)
+            return 0
+    # The server the adopt ran against, not whatever --server says now: the credential and
+    # the project live there.
+    client = authenticated(url, act="adopt --undo")
     if created:
         print(f"{PROG}: this adopt created the project {project} on {url}", file=sys.stderr)
     if args.delete_project:
