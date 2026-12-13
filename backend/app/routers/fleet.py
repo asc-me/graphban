@@ -711,6 +711,9 @@ class AttemptIn(BaseModel):
     #: the adapter can see them. Null is not zero (PRD-38 D3).
     diff_shape: dict | None = None
     tool_errors: int | None = None
+    #: GRPH-2447. The vendor session the child ran in, as its CLI reported it. Stored with
+    #: the time of this post as the session's last turn; a bounce inside the window resumes it.
+    session_id: str | None = None
 
 
 @router.post("/attempts")
@@ -749,6 +752,9 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
             "branch_published_at": (harness_svc.published_now()
                                     if body.branch_published else None),
             "diff_shape": body.diff_shape, "tool_errors": body.tool_errors,
+            "session_id": (body.session_id or "").strip()[:128] or None,
+            "session_at": (harness_svc.published_now()
+                           if (body.session_id or "").strip() else None),
         })
     db.commit()
     # 202 means stored but not yet counted, and it is the honest answer to every post that
@@ -758,6 +764,23 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
     if row.derived_at is None:
         return JSONResponse(status_code=202, content=harness_svc.row_dict(row))
     return harness_svc.row_dict(row)
+
+
+@router.get("/sessions/{item_id}")
+def get_build_session(item_id: str, db: Session = Depends(get_db),
+                      key: ApiKey = Depends(get_agent_key)):
+    """The newest builder session of one item, for a drain deciding whether a bounce resumes it
+    (GRPH-2447, warm rework). `session` is null when no build attempt reported one.
+
+    Key-authenticated like `/attempts`, its writer. An item this key cannot read answers 404,
+    the same as one that does not exist.
+    """
+    from app.services import items as items_svc
+
+    item = items_svc.get_item(db, item_id)
+    if item is None or not authz.can_read(db, key.user_id, item.project_id):
+        raise HTTPException(404, "no such item")
+    return fleet_svc.latest_build_session(db, item)
 
 
 @router.get("/watcher-attempts")

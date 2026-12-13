@@ -952,6 +952,7 @@ def row_dict(row: AttemptTelemetry) -> dict:
         "tokens_in": row.tokens_in,
         "tokens_out": row.tokens_out,
         "exit_meaning": row.exit_meaning,
+        "session_id": row.session_id,
         "derived": row.derived_at is not None,
         "reported": row.reported_at is not None,
         "branch_published": row.branch_published_at is not None,

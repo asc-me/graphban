@@ -3395,6 +3395,13 @@ class AttemptTelemetry(Base):
     # refusal is longer; VARCHAR(64) truncated them on Postgres (GRPH-819).
     exit_meaning: Mapped[str | None] = mapped_column(String(256), nullable=True)
     adapter_launched: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    #: GRPH-2447 (warm rework). The vendor session this child ran in, as its own CLI
+    #: reported it (claude's result record `session_id`, codex's `thread.started`
+    #: `thread_id`), and when the supervisor read it at exit — the session's last turn. A
+    #: bounce within the window resumes that session; NULL is "no resumable session", and
+    #: such an item starts fresh.
+    session_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    session_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     derived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     reported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -395,6 +395,23 @@ class Adapter:
     ) -> Launch:
         raise NotImplementedError
 
+    #: GRPH-2447 (warm rework). True when this vendor can continue a session it reported:
+    #: `session_of` reads the id off a finished child's stdout and `resume` turns a fresh
+    #: launch into one that continues it. False means a bounce always starts a fresh child.
+    resumes: ClassVar[bool] = False
+
+    def session_of(self, stdout: str) -> str:
+        """The session id this vendor's stdout reported, or "" when it reported none."""
+        return ""
+
+    def resume(self, launch: Launch, session_id: str, cwd: Path) -> Launch | None:
+        """`launch`, changed to continue `session_id` in `cwd`, or None when it cannot be.
+
+        None is "start fresh", never an error: a session the vendor no longer holds is the
+        ordinary end of a warm window, and the drain falls back to a fresh child.
+        """
+        return None
+
     def exit_meaning(self, code: int) -> str:
         """What a non-zero exit means for THIS vendor.
 
@@ -456,6 +473,28 @@ def result_facts(adapter: str, stdout: str) -> dict:
         return reader(stdout) or {}
     except Exception:  # noqa: BLE001 — a vendor's malformed record is not this process's crash
         return {}
+
+
+def supports_resume(adapter: str) -> bool:
+    """Can a bounce on this adapter resume the builder's session? (GRPH-2447)"""
+    impl = ADAPTERS.get(adapter)
+    return impl is not None and bool(getattr(impl, "resumes", False))
+
+
+def session_of(adapter: str, stdout: str) -> str:
+    """The session id a finished child of `adapter` reported, or "" (GRPH-2447).
+
+    "" for a vendor that reports none and for a malformed stream: a guessed id would resume
+    nothing, or the wrong thing.
+    """
+    impl = ADAPTERS.get(adapter)
+    if impl is None or not getattr(impl, "resumes", False):
+        return ""
+    try:
+        found = impl.session_of(stdout or "")
+    except Exception:  # noqa: BLE001 — a vendor's malformed record is not this process's crash
+        return ""
+    return found.strip() if isinstance(found, str) else ""
 
 
 def result_record(stdout: str) -> dict | None:
