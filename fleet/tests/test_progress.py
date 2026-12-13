@@ -254,10 +254,14 @@ def test_a_child_that_goes_quiet_and_comes_back_is_no_longer_reported(
     """
     workspace = tmp_path / "ws"
     # GRPH-2476: ordering, not a fixed delay. The child is released once the supervisor has
-    # REPORTED the silence, and told to stop only once a later sample has cleared it.
+    # REPORTED the silence, and told to stop once a later sample has cleared it. A run where
+    # no sample ever clears it (the sabotage: drop the `wave.silent.pop`) is told to stop
+    # after `GIVE_UP` more samples, a count rather than a deadline, so it fails on the
+    # assertion below instead of holding the child until the stand-in runs out of looks.
     here = scripts["stalls_then_talks"].parent
     original = supervisor._watch_output
-    seen = {"reported": False}
+    GIVE_UP = 400
+    seen = {"reported": False, "since": 0, "cleared": False}
 
     def watch_then_release(wave, children, limits, **kw):
         original(wave, children, limits, **kw)
@@ -265,7 +269,11 @@ def test_a_child_that_goes_quiet_and_comes_back_is_no_longer_reported(
             if wave.silent:
                 seen["reported"] = True
                 (here / "release").write_text("", encoding="utf-8")
-        elif not wave.silent:
+            return
+        seen["since"] += 1
+        if not wave.silent:
+            seen["cleared"] = True
+        if seen["cleared"] or seen["since"] >= GIVE_UP:
             (here / "done").write_text("", encoding="utf-8")
 
     monkeypatch.setattr(supervisor, "_watch_output", watch_then_release)
@@ -274,7 +282,10 @@ def test_a_child_that_goes_quiet_and_comes_back_is_no_longer_reported(
         _seats(1),
         _factory(scripts, "stalls_then_talks"),
         _server(workspace),
-        limits=Limits(max_workers=1, quiet_after=0.2),
+        # The quiet phase is held until the silence is reported, so the threshold costs
+        # nothing to raise; at 1 s a loaded host has to stall the TALKING child for a whole
+        # second before the last sample re-reports it.
+        limits=Limits(max_workers=1, quiet_after=1.0),
         state=state,
         workspace=workspace,
         poll=0.05,

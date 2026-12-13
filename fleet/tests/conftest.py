@@ -678,7 +678,9 @@ def scripts(tmp_path: Path) -> dict[str, Path]:
     # ...and the one that comes back. A child quiet for a while and then productive
     # again must stop being reported as quiet, or the summary accuses a working child.
     # Held by the test, not by sleeps (GRPH-2476): quiet until `release`, then talking until
-    # `done`; the 10 s cap only bounds a sabotaged run.
+    # `done`. Both waits are counts of looks, not deadlines (see `HELD_LOOKS`): a 10 s cap
+    # here would end the child before its talking phase on exactly the loaded host this
+    # stand-in exists for. `HELD_LOOKS` only bounds a sabotaged run.
     # It must still be TALKING when it exits, not merely have talked once. A child that
     # speaks and then falls silent again for its last half-second is quiet at the end,
     # and reporting it is correct — the first version of this stand-in tested the
@@ -687,13 +689,13 @@ def scripts(tmp_path: Path) -> dict[str, Path]:
         "stalls_then_talks",
         "import pathlib, sys, time\n"
         "here = pathlib.Path(__file__).resolve().parent\n"
-        "cap = time.time() + 10\n"
-        "while time.time() < cap and not (here / 'release').exists():\n"
-        "    time.sleep(0.02)\n"
-        "while time.time() < cap and not (here / 'done').exists():\n"
+        + held_until_released()
+        + f"for _ in range({HELD_LOOKS}):\n"
+        "    if (here / 'done').exists():\n"
+        "        break\n"
         "    sys.stdout.write('back at work\\n')\n"
         "    sys.stdout.flush()\n"
-        "    time.sleep(0.05)\n",
+        f"    time.sleep({HELD_LOOK})\n",
     )
 
     # ...and its control. Same lifetime, same exit, the only difference is that this one
