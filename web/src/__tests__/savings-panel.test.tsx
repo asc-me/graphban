@@ -5,7 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { HarnessView } from "@/features/harness/HarnessView";
-import { SavingsPanel, calibrationFigures, duration } from "@/features/harness/SavingsPanel";
+import { SavingsPanel, calibrationFigures, duration, reasonText, usd } from "@/features/harness/SavingsPanel";
 import { ProjectProvider } from "@/features/ProjectContext";
 import type { HarnessSavings, SavingsGroup, SavingsScorer } from "@/lib/types";
 
@@ -141,7 +141,153 @@ describe("SavingsPanel", () => {
   });
 });
 
+/** The GRPH-2467 savings report fields, as the server serves them. */
+function report(): Partial<HarnessSavings> {
+  return {
+    prices: { table: "llm_meter.PRICES", version: "2026-11-01", basis: "list_price" },
+    tokens_saved: { tokens: 1_250_000, partial: true },
+    cost_saved: { usd: 41.5, partial: true, price_version: "2026-11-01", basis: "list_price" },
+    weekly_tokens_saved: [
+      { week: "2026-W48", this_week_so_far: false, tokens: 400_000, partial: false },
+      { week: "2026-W49", this_week_so_far: false, tokens: null, reason: "holdout_too_small" },
+      { week: "2026-W50", this_week_so_far: true, tokens: 200_000, partial: false },
+    ],
+    routing_saving: {
+      status: "available", tokens: 1_250_000, seconds: 7200, usd: 41.5, price_version: "2026-11-01",
+      cells: [{
+        tier_requested: "cheap", routed_signed_off: 40, holdout_signed_off: 22,
+        saving_tokens: 1_250_000, saving_seconds: 7200, saving_usd: 41.5, price_version: "2026-11-01",
+      }],
+      partial: true,
+      cells_left_out: {
+        count: 1, no_holdout: 1, holdout_too_small: 0,
+        cells: [{ tier_requested: "frontier", reason: "no_holdout", routed_signed_off: 30, holdout_signed_off: 0 }],
+      },
+      tokens_partial: false, seconds_partial: false, usd_partial: false, floor: 20,
+    },
+    tokens_by_model_and_tier: {
+      price_version: "2026-11-01", basis: "list_price",
+      rows: [
+        { tier_requested: "cheap", vendor: "anthropic", model: "haiku", attempts_finished: 50, tokens_attempts: 50,
+          tokens_in: 900_000, tokens_out: 100_000, tokens: 1_000_000, tokens_partial: false, usd: 1.4 },
+        { tier_requested: "cheap", vendor: "local", model: "qwen", attempts_finished: 5, tokens_attempts: 0,
+          tokens_in: null, tokens_out: null, tokens: null, tokens_partial: true, tokens_reason: "not_reported",
+          usd: null, usd_reason: "tokens_not_reported" },
+      ],
+    },
+    created_to_done_by_week: [
+      { week: "2026-W49", this_week_so_far: false, items_created: 6, items_done: 4, created_to_done_count: 4,
+        created_to_done_seconds: 4 * 7200, mean_seconds: 7200 },
+      { week: "2026-W50", this_week_so_far: true, items_created: 2, items_done: 0, created_to_done_count: 0,
+        created_to_done_seconds: null, mean_seconds: null, reason: "none_done" },
+    ],
+  };
+}
+
+describe("Savings report panels (GRPH-P126)", () => {
+  beforeEach(() => {
+    harnessSavings.mockReset();
+    harnessSavings.mockImplementation(async () => payload(report()));
+  });
+
+  it("leads with tokens saved, cost saved at list prices with the price version, and the weekly trend", async () => {
+    wrap(<SavingsPanel projectId="core" />);
+    const tok = await screen.findByTestId("savings-tokens-saved");
+    expect(within(tok).getByTestId("savings-tokens-saved-value")).toHaveTextContent("1,250,000");
+    expect(within(tok).getByTestId("savings-tokens-saved-partial")).toBeInTheDocument();
+    const cost = screen.getByTestId("savings-cost-saved");
+    expect(cost).toHaveTextContent("COST SAVED AT LIST PRICES");
+    expect(within(cost).getByTestId("savings-cost-saved-value")).toHaveTextContent("$41.50");
+    expect(within(cost).getByTestId("savings-price-version")).toHaveTextContent("list prices · price table 2026-11-01");
+    expect(screen.getByTestId("savings-weekly")).toBeInTheDocument();
+    // The calibration figures stay where they were.
+    expect(screen.getByTestId("savings-calibration")).toBeInTheDocument();
+    expect(screen.getByTestId("savings-scorer")).toBeInTheDocument();
+  });
+
+  it("draws a week with no figure as a hollow slot titled with its reason, never a zero bar", async () => {
+    wrap(<SavingsPanel projectId="core" />);
+    await screen.findByTestId("savings-weekly");
+    const bars = screen.getAllByTestId("savings-week-bar");
+    expect(bars.map((b) => b.dataset.week)).toEqual(["2026-W48", "2026-W50"]);
+    expect(bars[0]).toHaveStyle({ height: "100%" });
+    expect(bars[1]).toHaveStyle({ height: "50%" });
+    expect(bars[1]).toHaveAttribute("title", "2026-W50 (this week so far): 200,000 tokens");
+    const missing = screen.getAllByTestId("savings-week-missing");
+    expect(missing).toHaveLength(1);
+    expect(missing[0]).toHaveAttribute("data-week", "2026-W49");
+    expect(missing[0]).toHaveAttribute("title", "2026-W49: no figure — fewer sign-offs than the floor in a group");
+    expect(missing[0].className).toContain("border-dashed");
+    expect(missing[0]).not.toHaveAttribute("data-tokens");
+  });
+
+  it("lists per-tier cells, the left-out cells with their reasons, tokens by model and tier, and created to done", async () => {
+    wrap(<SavingsPanel projectId="core" />);
+    const cell = await screen.findByTestId("savings-tier-cell");
+    expect(cell).toHaveAttribute("data-tier", "cheap");
+    expect(cell).toHaveTextContent("40 / 22");
+    expect(cell).toHaveTextContent("1,250,000");
+    expect(within(cell).getByTestId("savings-tier-cell-usd")).toHaveTextContent("$41.50");
+
+    const left = screen.getByTestId("savings-left-out-cell");
+    expect(left).toHaveAttribute("data-reason", "no_holdout");
+    expect(left).toHaveTextContent("frontier — no holdout attempts to compare against · routed 30, holdout 0 signed off");
+    expect(screen.getByTestId("savings-left-out")).toHaveTextContent("floor of 20");
+
+    const rows = screen.getAllByTestId("savings-model-tier-row");
+    expect(rows[0]).toHaveTextContent("anthropic haiku");
+    expect(rows[0]).toHaveTextContent("1,000,000");
+    expect(rows[0]).toHaveTextContent("$1.40");
+    expect(rows[1]).toHaveTextContent("— tokens not reported");
+    expect(rows[1]).not.toHaveTextContent("$0");
+    expect(screen.getByTestId("savings-model-tier")).toHaveTextContent("price table 2026-11-01");
+
+    const ctd = screen.getAllByTestId("savings-created-to-done-row");
+    expect(ctd[0]).toHaveTextContent("2.0h over 4");
+    expect(ctd[1]).toHaveTextContent("(so far)");
+    expect(ctd[1]).toHaveTextContent("— no item done this week");
+  });
+
+  it("shows unavailable headlines with their reason, and every cell left out when none qualifies", async () => {
+    harnessSavings.mockImplementation(async () => payload({
+      ...report(),
+      tokens_saved: { tokens: null, reason: "no_holdout" },
+      cost_saved: { usd: null, reason: "no_holdout", price_version: "2026-11-01", basis: "list_price" },
+      routing_saving: {
+        status: "unavailable", reason: "no_holdout", floor: 20,
+        cells: [
+          { tier_requested: "cheap", reason: "no_holdout", routed_signed_off: 12, holdout_signed_off: 0 },
+          { tier_requested: "frontier", reason: "no_holdout", routed_signed_off: 8, holdout_signed_off: 0 },
+        ],
+      },
+    }));
+    wrap(<SavingsPanel projectId="core" />);
+    expect(await screen.findByTestId("savings-tokens-saved-unavailable")).toHaveTextContent(
+      "unavailable — no holdout attempts to compare against",
+    );
+    expect(screen.queryByTestId("savings-tokens-saved-value")).toBeNull();
+    expect(screen.getByTestId("savings-cost-saved-unavailable")).toBeInTheDocument();
+    expect(screen.getByTestId("savings-price-version")).toHaveTextContent("2026-11-01");
+    expect(screen.queryByTestId("savings-tier-cells")).toBeNull();
+    expect(screen.getAllByTestId("savings-left-out-cell").map((c) => c.dataset.tier)).toEqual(["cheap", "frontier"]);
+  });
+
+  it("renders no report panels for a server that does not serve the report", async () => {
+    harnessSavings.mockImplementation(async () => payload());
+    wrap(<SavingsPanel projectId="core" />);
+    await screen.findByTestId("savings-scorer");
+    expect(screen.queryByTestId("savings-report")).toBeNull();
+  });
+});
+
 describe("helpers", () => {
+  it("states money and reasons without inventing a zero", () => {
+    expect(usd(null)).toBe("—");
+    expect(usd(-3.5)).toBe("−$3.50");
+    expect(reasonText("holdout_too_small")).toBe("fewer sign-offs than the floor in a group");
+    expect(reasonText("something_new")).toBe("something new");
+  });
+
   it("formats durations and keeps null as unreported", () => {
     expect(duration(null)).toBe("—");
     expect(duration(45)).toBe("45s");
