@@ -394,6 +394,63 @@ def ci_held_line(row: dict) -> str:
             f"until suite_green lands on {head})")
 
 
+#: GRPH-2486. How many reads one head may wait on a `suite_green` the ledger has not recorded
+#: while GitHub already reads it green (or cannot read it). Past this the row is reviewable,
+#: so an attestation that never posts does not wedge the queue; the release is logged.
+CI_LEDGER_WAIT_READS = 20
+
+
+def _ci_attestations(row: dict) -> list[dict]:
+    """The row's CI attestations: a commit, and a `suite_green` or `ci_in_progress`
+    predicate. A sign-off receipt is the reviewer's, not CI's."""
+    out = []
+    for e in row.get("evidence") or []:
+        if (not isinstance(e, dict) or e.get("kind") != "attestation"
+                or e.get("adapter") == "fleet.sign_off"
+                or not str(e.get("commit") or "").strip()):
+            continue
+        names = {p.get("name") for p in e.get("predicates") or [] if isinstance(p, dict)}
+        if names & {"suite_green", "ci_in_progress"}:
+            out.append(e)
+    return out
+
+
+def ledger_ci(row: dict, head: str = "") -> tuple[str, str]:
+    """`(state, detail)` for the ledger's `suite_green` at the row's head (GRPH-2486).
+
+    `head` is the PR head GitHub named, else the row's own current head. state is:
+    - "green": a passing `suite_green` covers the head (one green run is enough);
+    - "red": a failing one covers it and none passes; detail is that predicate's detail;
+    - "waiting": CI attests this row (some CI attestation is on it) and nothing has
+      answered on this head yet, either still running or not started;
+    - "": the row carries no CI attestation at all. Nothing here says CI attests this
+      repo, so the GitHub rollup alone decides, as before.
+    """
+    atts = _ci_attestations(row)
+    if not atts:
+        return "", ""
+    head = (head or watcher_mod.current_head(row)).strip().lower()
+    if not head:
+        return "waiting", ""
+    green, failed = False, ""
+    for e in atts:
+        if not watcher_mod._covers(e, head):
+            continue
+        verdict = watcher_mod._suite_verdict(e)
+        if verdict is True:
+            green = True
+        elif verdict is False:
+            for p in e.get("predicates") or []:
+                if (isinstance(p, dict) and p.get("name") == "suite_green"
+                        and p.get("passed") is False):
+                    failed = str(p.get("detail") or "") or "failed"
+    if green:
+        return "green", ""
+    if failed:
+        return "red", failed
+    return "waiting", ""
+
+
 def review_hold_withheld(row: dict) -> bool:
     """Whether the server's `review_needs_person` withholds this row from `claim_review`
     right now, whoever it waits on (GRPH-1830). An old head's hold is not counted."""
