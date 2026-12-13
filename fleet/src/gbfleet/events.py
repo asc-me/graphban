@@ -10,16 +10,16 @@ the three things that actually unblock it instead:
 
 `Waker.wait` blocks for at most the poll interval and returns early the moment a source
 reports an event the drain is interested in. When no source can be reached — no `gh`, the
-server unreachable — or a source raises mid-wait, the wait finishes on the interval and says
-so (`wake_fallback`), once per change rather than once per wait. A dropped event is the same
-shape: nothing arrives, the interval elapses, and the drain looks again exactly as it did
-before this module existed. Nothing here is a gate; it only decides how long a sleep is.
+server unreachable — the wait finishes on the interval and says so (`wake_fallback`), once
+per change rather than once per wait; a source that answers again mid-wait is listened to
+for the rest of it. A dropped event is the same shape: nothing arrives, the interval
+elapses, and the drain looks again exactly as it did before this module existed. Nothing
+here is a gate; it only decides how long a sleep is.
 """
 
 from __future__ import annotations
 
 import json
-import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,9 +39,6 @@ SLICE_S = 15.0
 #: CI states that mean the run has finished (`propose.ci_rollup`). `unknown` is not one: no
 #: PR or no checks is not a finished run.
 _CI_DONE = frozenset({"green", "red", "external"})
-
-_ITEM_ID = re.compile(r"^\s*([A-Z][A-Z0-9]*-\d+)\b")
-
 
 class SourceUnreachable(Exception):
     """A source that cannot be asked right now. The wait falls back to the interval."""
@@ -109,40 +106,55 @@ class Waker:
             self._fallback_said = note
 
     def wait(self, interest: Interest, interval: float) -> Wake:
+        interval = max(0.0, float(interval))
         start = self.clock()
-        deadline = start + max(0.0, float(interval))
-        if self.source is None or not interest:
+        slept = 0.0
+
+        def waited() -> float:
+            # The clock, but never less than what was slept: a caller whose `sleep` does not
+            # move the clock (a test's no-op) still reaches the interval instead of spinning.
+            return max(self.clock() - start, slept)
+
+        listening = self.source is not None and bool(interest)
+        note = ""
+        if not listening:
             note = ("no event source configured" if self.source is None
                     else "nothing to wait on")
             note = f"{note}; waiting the poll interval ({interval:.0f}s)"
             self._fallback(note)
-            self.sleep(max(0.0, deadline - self.clock()))
-            return Wake("fallback", self.clock() - start, note=note)
         while True:
-            try:
-                events = self.source.read(interest)
-            except SourceUnreachable as exc:
-                note = (f"event source unreachable ({exc}); falling back to the poll "
-                        f"interval ({interval:.0f}s)")
-                self._fallback(note)
-                self.sleep(max(0.0, deadline - self.clock()))
-                return Wake("fallback", self.clock() - start, note=note)
-            if self._fallback_said:
-                observe.emit("wake_source_back", detail="event source answering again")
-                self._fallback_said = ""
-            for event in events:
-                if interest.matches(event):
-                    waited = self.clock() - start
-                    observe.emit("wake", detail=(
-                        f"woke on {event.kind} for {event.ref} after {waited:.0f}s"
-                        + (f": {event.detail}" if event.detail else "")))
-                    return Wake("event", waited, event=event)
-            left = deadline - self.clock()
+            if listening:
+                # Asked every slice, also after a failed read: a source that comes back
+                # mid-wait is listened to for the rest of it.
+                try:
+                    events = self.source.read(interest)
+                except SourceUnreachable as exc:
+                    note = (f"event source unreachable ({exc}); falling back to the poll "
+                            f"interval ({interval:.0f}s)")
+                    self._fallback(note)
+                    events = []
+                else:
+                    if self._fallback_said:
+                        observe.emit("wake_source_back", detail="event source answering again")
+                        self._fallback_said = ""
+                    note = ""
+                for event in events:
+                    if interest.matches(event):
+                        observe.emit("wake", detail=(
+                            f"woke on {event.kind} for {event.ref} after {waited():.0f}s"
+                            + (f": {event.detail}" if event.detail else "")))
+                        return Wake("event", waited(), event=event)
+            left = interval - waited()
             if left <= 0:
-                return Wake("poll", self.clock() - start)
+                # `fallback`: the last read of this wait had no source to ask, so the wait
+                # was a plain sleep of the poll interval. `poll`: a source was listening and
+                # nothing it reported was ours.
+                return Wake("fallback" if note else "poll", waited(), note=note)
             # A wait is the loop working, not the loop silent (`watchdog.SilenceWatch`).
             observe.touch_loop()
-            self.sleep(min(self.slice_s, left))
+            step = min(self.slice_s, left)
+            self.sleep(step)
+            slept += step
 
 
 class GitHubSource:
@@ -214,8 +226,13 @@ class LedgerSource:
     @classmethod
     def for_client(cls, client) -> "LedgerSource":
         def status_of(item: str) -> str:
-            got = client.call("get_item_details", id=item)
-            return str((got or {}).get("status") or "")
+            got = client.call("get_item_details", id=item) or {}
+            status = str(got.get("status") or "")
+            # A review row the server withholds from reviewers (`review_needs_person`: on a
+            # person, or on CI until `suite_green` lands on its head, GRPH-2423) keeps the
+            # status `review` when it is released. The release is the change the drain
+            # waits on, so the hold is part of what is compared.
+            return f"{status}, held" if got.get("review_needs_person") else status
         return cls(status_of)
 
     def read(self, interest: Interest) -> list[Event]:
@@ -256,19 +273,3 @@ class Sources:
 def _gh_available() -> bool:
     from . import propose
     return bool(propose.find())
-
-
-def items_named(lines: Iterable[str]) -> set[str]:
-    """Item ids at the head of wait / merge-pending lines (``"GRPH-1: review waits on CI"``)."""
-    found: set[str] = set()
-    for line in lines:
-        m = _ITEM_ID.match(str(line))
-        if m:
-            found.add(m.group(1))
-    return found
-
-
-def ci_waits(lines: Iterable[str]) -> bool:
-    """Whether any wait line is a wait on CI or a merge (a pending run, not a person)."""
-    return any(("waits on CI" in str(line)) or ("CI" in str(line) and "pending" in str(line))
-               for line in lines)
