@@ -817,15 +817,21 @@ def _adopt_create_project(client, manifest, create: dict) -> str:
         raise RuntimeError("the server answered the create without a project id")
     manifest.project_made(got)
     if got != setup_mod.project_id_for(name):
+        kept = ""
         try:
             client.call("DELETE", f"/api/projects/{got}")
             manifest.project_unmade()
-        except Exception:  # still recorded as created: `--undo` offers to delete it
-            pass
+        except (Unreachable, Refused, NoSession) as exc:
+            # Still recorded as created in the manifest, so `--undo` offers to delete it.
+            why = exc.detail if isinstance(exc, Refused) else str(exc)
+            kept = (f"; deleting {got!r} again failed ({why}), so it is kept and "
+                    f"`{PROG} adopt --undo` offers to delete it")
+            print(f"{PROG}: created {got!r} but could not delete it again: {why}. It is kept; "
+                  f"`{PROG} adopt --undo` offers to delete it", file=sys.stderr)
         raise _NameTaken(
             f"the name {name!r} is taken by a project you cannot read (the server would have "
             f"named this one {got!r}); no other name is tried — name the project to adopt "
-            "onto with --project")
+            f"onto with --project{kept}")
     if create.get("repo_url"):
         client.call("PATCH", f"/api/projects/{got}", {"repo_url": create["repo_url"]})
     return got

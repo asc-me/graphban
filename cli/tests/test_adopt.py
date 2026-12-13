@@ -1093,6 +1093,31 @@ def test_a_name_taken_by_an_unreadable_project_stops_and_tries_no_other(world, c
     assert after == before
 
 
+def test_a_suffixed_project_that_cannot_be_deleted_is_kept_and_said(world, capsys,
+                                                                     monkeypatch):
+    server = creating(world, monkeypatch, taken_by=1)
+    taken = server.call
+
+    def call(method, path, body=None):
+        if method == "DELETE" and path == "/api/projects/repo-2":
+            raise Refused(403, "only an owner may delete a project", "")
+        return taken(method, path, body)
+    monkeypatch.setattr(server, "call", call)
+
+    code = _adopt_unnamed("--apply")
+
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "stopped at step `project`" in err
+    assert "could not delete it again: only an owner may delete a project" in err
+    assert "`gban adopt --undo` offers to delete it" in err
+    assert "--project" in err
+    [path] = adopt.manifests(world["repo"])
+    m = json.loads(path.read_text(encoding="utf-8"))
+    assert m["project_created"] is True and m["project"] == "repo-2", \
+        "a project the delete left behind must stay recorded for --undo"
+
+
 def test_an_ambiguous_checkout_is_still_refused_not_created(world, capsys, monkeypatch):
     server = creating(world, monkeypatch)
     real = server.call
