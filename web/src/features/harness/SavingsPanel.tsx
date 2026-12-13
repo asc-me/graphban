@@ -190,7 +190,7 @@ function Headline({
         <div className="font-mono text-lead text-fg" data-testid={`${testid}-value`}>{value}</div>
       )}
       {partial && value !== null && (
-        <div className="text-[11px] text-faint" data-testid={`${testid}-partial`}>
+        <div className="text-small text-faint" data-testid={`${testid}-partial`}>
           partial — some tiers have no figure or were left out
         </div>
       )}
@@ -215,7 +215,7 @@ function CostSaved({ h }: { h: SavingsHeadlineCost }) {
       partial={h.partial}
       reason={h.reason}
       note={
-        <div className="font-mono text-[11px] text-faint" data-testid="savings-price-version">
+        <div className="font-mono text-small text-faint" data-testid="savings-price-version">
           list prices · price table {h.price_version}
         </div>
       }
@@ -275,7 +275,7 @@ function WeeklyTrend({ weeks }: { weeks: SavingsWeek[] }) {
           })}
         </div>
       )}
-      <div className="text-[11px] text-faint">
+      <div className="text-small text-faint">
         Each week compares its own routed and holdout attempts; the weeks do not add up to the total.
       </div>
     </div>
