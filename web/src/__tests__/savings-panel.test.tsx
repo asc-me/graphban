@@ -106,6 +106,21 @@ describe("SavingsPanel", () => {
     expect(within(row).getByTestId("savings-estimates")).not.toHaveTextContent("saved per sign-off");
   });
 
+  it("renders token means as whole numbers and one minus sign for negatives (GRPH-2482)", async () => {
+    harnessSavings.mockImplementation(async () => payload({
+      scorers: [scorer({
+        below_floor: true,
+        routed: group({ tokens_per_sign_off: 1799600.1 }),
+        saved_per_sign_off: { wall_seconds: -660, tokens: -3976810.1 },
+      })],
+    }));
+    wrap(<SavingsPanel projectId="core" />);
+    const row = await screen.findByTestId("savings-scorer");
+    expect(row).toHaveTextContent("1,799,600");
+    expect(row).not.toHaveTextContent("1,799,600.1");
+    expect(row).toHaveTextContent("−11m wall · −3,976,810 tokens");
+  });
+
   it("re-reads the measure for the window the person picks", async () => {
     wrap(<SavingsPanel projectId="core" />);
     await screen.findByTestId("savings-scorer");
