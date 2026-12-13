@@ -7504,9 +7504,16 @@ def park(db: Session, attempt, *, agent_id: str | None = None,
 #: so the three endings — committed, built-and-stranded, nothing built — are told apart
 #: on the item itself. The reap disposition (`only_credential`, `salvaged`) stays the
 #: wave's bookkeeping and keeps its meaning; this is the fact that reaches the ITEM.
+#: GRPH-2479 adds `moved`: the remote refused the item's branch because the name carries
+#: another item's commits, so the supervisor pushed the tip under a free name. The one
+#: kind that re-points `item.branch`: the PR, the review and the CI attestation all read
+#: that field, and left on the old name they would read the other item's work.
 OBSERVATION_KINDS = ("cut_from", "pr_opened", "salvage", "withheld", "merged_trunk",
                      "behind_conflict", "undeclared_warned", "undeclared_held",
-                     "rule_would_have", "unpushed", "build_outcome")
+                     "rule_would_have", "unpushed", "build_outcome", "moved")
+
+#: The prefix of a `moved` note (GRPH-2479), followed by the new branch in backticks.
+BRANCH_MOVED_MARKER = "gbfleet: branch moved to "
 
 #: The prefix of every `build_outcome` note (GRPH-1021), followed by one of
 #: `BUILD_OUTCOMES`. A reader finds the outcome by this marker, not by the prose after it.
@@ -7797,6 +7804,12 @@ def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str |
     if kind == "build_outcome":
         return _build_outcome_receipt(branch=branch, commit=commit, outcome=outcome,
                                       reason=reason)
+    if kind == "moved":
+        why = (reason or "").strip()
+        if not why:
+            raise ObservationError(422, "moved names the branch the push was refused on")
+        return {"kind": "note",
+                "detail": f"{BRANCH_MOVED_MARKER}`{branch}` — {why}{_head_tail(commit)}"}
     if kind == "merged_trunk":
         why = (reason or "").strip()
         if not why:
@@ -8077,6 +8090,11 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
         _send_back_behind(db, item, branch=cleaned, reason=(reason or "").strip())
     if kind == "undeclared_held":
         _hold_undeclared(db, item, branch=cleaned, reason=(reason or "").strip())
+    if kind == "moved":
+        # GRPH-2479. The old name is another item's ref on the remote. Everything that
+        # reads `item.branch` — the PR, a reviewer's fetch, `items_on_branch` in the CI
+        # attestation — has to read the name this item's commits are actually under.
+        item.branch = cleaned
     if receipt.get("kind") == "url":
         # The cooldown clock. `update_item` starts it from a url receipt; this route is
         # now the writer of that receipt, so the clock has to start here or a draft PR

@@ -309,6 +309,52 @@ def test_an_unpushed_branch_is_said_without_claiming_a_push(client, auth, db):
     assert "pushed `" not in note["detail"]
 
 
+def test_a_moved_branch_re_points_the_item_and_says_why(client, auth, db):
+    """GRPH-2479: the remote refused the item's branch because the name carries another
+    item's commits, and the supervisor pushed the tip under a free name. `item.branch` is
+    what the PR, the reviewer and the CI attestation read, so it has to follow.
+
+    Sabotage: drop `item.branch = cleaned` from `record_observation`. The note still lands
+    and the branch assertions fail — the item goes on naming the other item's ref.
+    """
+    proj, hand, planner = _project(client, auth)
+    worker, item = _item(client, hand, title="moved")
+    _bind(db, proj, item, wave="wave-1")
+    _ok(client, hand, "update_item", {"id": item, "status": "in_progress",
+                                      "agent_id": worker["agent_id"]})
+    db.expire_all()
+    row = db.get(Item, item)
+    row.branch = "gb/wave-216"
+    db.commit()
+    new = f"gb/wave-216--{item}--moved"
+    why = ("gb/wave-216 on origin carries another item's commits (the push was refused "
+           f"as non-fast-forward); pushed as {new}")
+
+    empty = _post(client, planner, item_id=item, kind="moved", branch=new, reason=" ")
+    assert empty.status_code == 422, empty.text
+    nameless = _post(client, planner, item_id=item, kind="moved", branch=" ", reason=why)
+    assert nameless.status_code == 422, nameless.text
+    assert _ok(client, hand, "get_item_details", {"id": item})["branch"] == "gb/wave-216"
+
+    got = _post(client, planner, item_id=item, kind="moved", branch=new, commit=HEAD,
+                reason=why)
+
+    assert got.status_code == 200, got.text
+    details = _ok(client, hand, "get_item_details", {"id": item})
+    assert details["branch"] == new
+    assert details["status"] == "in_progress", "a move is not a send-back"
+    [note] = [n for n in _notes(client, hand, item)
+              if n["detail"].startswith(fleet_svc.BRANCH_MOVED_MARKER)]
+    assert note["detail"] == (f"{fleet_svc.BRANCH_MOVED_MARKER}`{new}` — {why}; "
+                              f"gbfleet: head is {HEAD}")
+    # The new tip is a head the item is known by, so a reviewer may sign off at it.
+    from app.services.items import recorded_heads
+    assert HEAD in recorded_heads(details["evidence"])
+    # And the search CI's `items_on_branch` runs no longer finds it under the old name.
+    full = _ok(client, hand, "search_items", {"status": "in_progress", "fields": "full"})
+    assert [r["branch"] for r in full["results"] if r["id"] == item] == [new]
+
+
 def test_the_three_build_outcomes_are_told_apart_on_the_item(client, auth, db):
     """GRPH-1021: committed, stranded and nothing-built each leave a distinct note on the
     item, led by `BUILD_OUTCOME_MARKER` and the outcome word. An outcome outside the three

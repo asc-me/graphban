@@ -582,10 +582,17 @@ def main(argv: list[str] | None = None) -> int:
     # The item's own PR still attaches when its body only mentions it: its recorded branch
     # is this head branch (GRPH-1409's lookup, which scans lacked until GRPH-1541).
     if url and key and attest_ci.declared(args.title, args.body, args.text, args.branch) is None:
-        for extra in attest_ci.items_on_branch(url, key, args.branch):
+        dropped: list = []
+        for extra in attest_ci.items_on_branch(url, key, args.branch, commit=args.head,
+                                               base=args.base, dropped=dropped):
             if extra not in keys:
                 print(f"{extra}: recorded branch is {args.branch}; attesting it too")
                 keys.append(extra)
+        # GRPH-2479: a branch name shared with another item's history attests nothing.
+        for skipped, why in dropped:
+            if skipped not in keys:
+                print(f"{skipped}: recorded branch is {args.branch}, but {why}; "
+                      "not attesting it")
     for skipped in (k for k in mentioned if k not in keys):
         print(f"{skipped}: only mentioned in the PR body, not attesting it")
     if not url or not key:
