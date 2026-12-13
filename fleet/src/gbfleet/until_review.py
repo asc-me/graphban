@@ -394,12 +394,6 @@ def ci_held_line(row: dict) -> str:
             f"until suite_green lands on {head})")
 
 
-#: GRPH-2486. How many reads one head may wait on a `suite_green` the ledger has not recorded
-#: while GitHub already reads it green (or cannot read it). Past this the row is reviewable,
-#: so an attestation that never posts does not wedge the queue; the release is logged.
-CI_LEDGER_WAIT_READS = 20
-
-
 def _ci_attestations(row: dict) -> list[dict]:
     """The row's CI attestations: a commit, and a `suite_green` or `ci_in_progress`
     predicate. A sign-off receipt is the reviewer's, not CI's."""

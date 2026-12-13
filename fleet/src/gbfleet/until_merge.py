@@ -1124,13 +1124,6 @@ def review_ci_branch(repo: Path, row: dict, logged: set | None = None) -> tuple[
 _LEDGER_JOBS = re.compile(r"failing jobs: ([^;]+)")
 
 
-def _ledger_waits(logged: set, item: str, head: str) -> int:
-    n = 0
-    while ("review_ci_unattested_read", item, f"{head}#{n + 1}") in logged:
-        n += 1
-    return n
-
-
 def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
                  logged: set) -> tuple[str, str, str]:
     """Narrow a `green` / `unknown` rollup by the ledger's `suite_green` (GRPH-2486).
@@ -1139,9 +1132,12 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
     - a passing `suite_green` on the head, or a row with no CI attestation at all: as given;
     - a failing one and no passing one: `red`, naming the jobs it names, so the item goes
       back to its builder and no reviewer starts;
-    - nothing yet on the head: `pending`, so the row waits on CI. Bounded: past
-      `CI_LEDGER_WAIT_READS` reads of one head it is `review_ci_unattested` and reviewable,
-      so an attestation that never posts cannot wedge the queue.
+    - nothing yet on the head: `pending`, so the row waits on CI, logged once per head as
+      `review_waits_on_ci` naming what GitHub read.
+
+    The wait has no release. `sign_off` is refused without `suite_green` on the head, so a
+    reviewer started on a count of reads or a timer can only say NOT YET and exit, and it
+    would be started while the run is still going. The row is reviewable when CI answers.
     """
     ledger, detail = ledger_ci(row, head)
     head = head or watcher_mod.current_head(row)
@@ -1150,16 +1146,12 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
         return "red", head, (m.group(1).strip() if m else "") or job or "suite_green"
     if ledger != "waiting":
         return state, head, job
-    n = _ledger_waits(logged, item, head) + 1
-    if n > CI_LEDGER_WAIT_READS:
-        key = ("review_ci_unattested", item, head)
-        if key not in logged:
-            logged.add(key)
-            observe.emit("review_ci_unattested", item=item, commit=head, detail=(
-                f"{item}: no suite_green recorded at {head[:12] or 'its head'} after "
-                f"{CI_LEDGER_WAIT_READS} reads; reviewable on the GitHub rollup ({state})"))
-        return state, head, job
-    logged.add(("review_ci_unattested_read", item, f"{head}#{n}"))
+    key = ("review_waits_on_ci", item, head)
+    if key not in logged:
+        logged.add(key)
+        observe.emit("review_waits_on_ci", item=item, commit=head, detail=(
+            f"{item}: no suite_green recorded at {head[:12] or 'its head'} yet "
+            f"(GitHub rollup: {state}); no reviewer until CI attests it"))
     return "pending", head, job
 
 
@@ -1761,4 +1753,4 @@ def _apply_builder_ci_blockers(
 # above is bound before a sibling that is still loading asks for it (GRPH-2455).
 from .until_notices import Report
 from .until_review import _hand_exited_to_review, _release_empty_review, review_held
-from .until_review import CI_LEDGER_WAIT_READS, ledger_ci
+from .until_review import ledger_ci

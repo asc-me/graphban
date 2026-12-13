@@ -4,16 +4,24 @@ GitHub's rollup reading green is not the gate a reviewer meets: `sign_off` needs
 ledger's `suite_green` on the head. A row CI attests waits as CI until that lands, gets a
 reviewer once it passes, and goes back to its builder when it fails.
 
+The wait has no release: not after a number of reads and not on a timer. A reviewer started
+without `suite_green` on the head is refused at `sign_off` whatever it finds, so it can only
+say NOT YET and exit.
+
 Sabotage: make `_ledger_gate` return `(state, head, job)` unchanged (drop the green check)
-and `test_no_passing_suite_green_starts_no_reviewer` fails: the row is spawnable.
+and `test_no_passing_suite_green_starts_no_reviewer` fails: the row is spawnable. The loop
+test fails with it: a reviewer is minted before the attestation lands.
 """
 from __future__ import annotations
 
 from pathlib import Path
 
 from gbfleet import until, until_merge
-from gbfleet.until import _ci_attested
-from gbfleet.until_review import CI_LEDGER_WAIT_READS, ledger_ci
+from gbfleet.supervisor import Limits
+from gbfleet.until import _ci_attested, run
+from gbfleet.until_review import ledger_ci
+from tests.test_supervisor import KEY, _factory
+from tests.test_until import _clients
 
 HEAD = "abcdef1234567890"
 
@@ -79,16 +87,55 @@ def test_no_passing_suite_green_starts_no_reviewer(monkeypatch):
     seen = _events(monkeypatch)
     row = _row(RUNNING)
     assert _ci_attested([row], Path("."), set(), planner=_Planner()) == ([], [row], [])
-    assert [e for e, _ in seen] == ["review_waits_on_ci"]
-    assert seen[0][1]["commit"] == HEAD
+    (event, kw), = seen
+    assert event == "review_waits_on_ci" and kw["commit"] == HEAD
+    assert "no suite_green" in kw["detail"] and "green" in kw["detail"]
 
 
 def test_unknown_rollup_with_no_ledger_answer_waits_too(monkeypatch):
-    """No checks registered yet (just pushed), but this row is attested by CI: wait."""
+    """No checks registered yet (just pushed), but this row is attested by CI: wait.
+
+    The head is the row's own, since GitHub named none."""
     _rollup(monkeypatch, "unknown", head="")
-    _events(monkeypatch)
+    seen = _events(monkeypatch)
     row = _row(RUNNING)
     assert _ci_attested([row], Path("."), set()) == ([], [row], [])
+    (event, kw), = seen
+    assert event == "review_waits_on_ci" and kw["commit"] == HEAD
+
+
+def test_the_wait_is_never_released_by_reads(monkeypatch):
+    """The bounce on the first build: 20 reads at a 1 s poll released the row to a reviewer
+    while CI was still running. However often the head is read, it waits, and says so once."""
+    for state, head in (("green", HEAD), ("unknown", "")):
+        _rollup(monkeypatch, state, head=head)
+        seen = _events(monkeypatch)
+        row = _row(RUNNING)
+        logged: set = set()
+        for _ in range(500):
+            assert _ci_attested([row], Path("."), logged) == ([], [row], [])
+        assert [e for e, _ in seen] == ["review_waits_on_ci"]  # once per head
+        # The answer landing is what releases it.
+        done = _row(RUNNING, GREEN)
+        assert _ci_attested([done], Path("."), logged) == ([done], [], [])
+
+
+def test_a_new_head_waits_on_its_own_run(monkeypatch):
+    """A push after a green run: the old head's `suite_green` does not start a reviewer."""
+    new = "fedcba9876543210"
+    _rollup(monkeypatch, "unknown", head="")
+    seen = _events(monkeypatch)
+    row = _row(RUNNING, GREEN, head_commit=new)
+    logged: set = set()
+    assert _ci_attested([row], Path("."), logged) == ([], [row], [])
+    assert seen[0][1]["commit"] == new
+    started = _att([{"name": "ci_in_progress", "passed": True}], commit=new)
+    row = _row(RUNNING, GREEN, started, head_commit=new)
+    assert _ci_attested([row], Path("."), logged) == ([], [row], [])
+    passed = _att([{"name": "suite_green", "passed": True}], commit=new)
+    row = _row(RUNNING, GREEN, started, passed, head_commit=new)
+    assert _ci_attested([row], Path("."), logged) == ([row], [], [])
+    assert len(seen) == 1
 
 
 def test_passing_suite_green_starts_one_reviewer(monkeypatch):
@@ -122,12 +169,37 @@ def test_a_row_with_no_ci_attestation_keeps_the_rollup_rule(monkeypatch):
     assert _ci_attested([_row()], Path("."), set()) == ([_row()], [], [])
 
 
-def test_an_attestation_that_never_lands_releases_after_the_bound(monkeypatch):
-    _rollup(monkeypatch, "green")
-    seen = _events(monkeypatch)
-    row = _row(RUNNING)
-    logged: set = set()
-    for _ in range(CI_LEDGER_WAIT_READS):
-        assert _ci_attested([row], Path("."), logged) == ([], [row], [])
-    assert _ci_attested([row], Path("."), logged) == ([row], [], [])
-    assert [e for e, _ in seen].count("review_ci_unattested") == 1
+# --- the loop -----------------------------------------------------------------------------
+
+
+def test_the_loop_starts_no_reviewer_until_suite_green_lands(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """GitHub reads green from the first pass. The drain polls, starting nobody, until the
+    ledger carries `suite_green` on the head; the next pass starts the reviewer."""
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("green", HEAD, ""))
+    row = {"id": "GRPH-9", "status": "review", "branch": "gb/p-9", "head_commit": HEAD,
+           "claimed_by": "GRPH-A1", "review_claimed_by": "", "evidence": [RUNNING]}
+    order: list[str] = []
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(workspace, review=[row],
+                                   on_mint=lambda role: order.append("mint"))
+
+    def sleep(_seconds):
+        order.append("sleep")
+        if order.count("sleep") == 30 and GREEN not in row["evidence"]:
+            row["evidence"].append(GREEN)
+            order.append("green")
+
+    result = run(
+        git_repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=sleep, empty_ticks=3,
+        limits=Limits(max_workers=1),
+    )
+    assert "mint" in order, order
+    landed = order.index("green")
+    assert "mint" not in order[:landed], order       # nobody while CI had not answered
+    assert order[landed + 1] == "mint", order        # one reviewer on the next pass
+    assert order[:landed].count("sleep") == 30       # it waited, rather than exiting
+    assert result.spawned >= 1
