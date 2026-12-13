@@ -77,7 +77,8 @@ def test_sign_offs_are_never_summed_across_left_out_cells():
     assert [c["routed_signed_off"] for c in out["cells"]] == [30, 40]
 
 
-def _seed(project_id: str, *, source: str, n: int, tokens_in: int, tokens_out: int, wall: int):
+def _seed(project_id: str, *, source: str, n: int, tokens_in: int, tokens_out: int, wall: int,
+          tier: str = "cheap"):
     from app.db import SessionLocal
 
     s = SessionLocal()
@@ -89,7 +90,7 @@ def _seed(project_id: str, *, source: str, n: int, tokens_in: int, tokens_out: i
             s.flush()
             s.add(AttemptTelemetry(
                 id=f"at_{uuid.uuid4().hex[:12]}", project_id=project_id, item_id=item.id,
-                tier_source=source, tier_requested="cheap", vendor="anthropic", model="sonnet",
+                tier_source=source, tier_requested=tier, vendor="anthropic", model="sonnet",
                 outcome="signed_off", tokens_in=tokens_in, tokens_out=tokens_out,
                 wall_seconds=wall, derived_at=datetime.now(timezone.utc) - timedelta(days=1)))
         s.commit()
@@ -126,3 +127,59 @@ def test_routing_row_reads_attempt_counts_by_the_console_names():
     assert (new["tokens_attempts"], new["wall_attempts"]) == (3, 2)
     old = _routing_row({"tokens_reported": 4, "wall_seconds_reported": 5})
     assert (old["tokens_attempts"], old["wall_attempts"]) == (4, 5)
+
+
+def test_a_cell_below_the_floor_is_left_out_and_not_in_the_total():
+    """GRPH-2466: each `tier_requested` is its own cell. A qualifying cell's saving is the
+    total; a cell below the floor is listed as left out with its own counts and adds nothing,
+    even though pooling the two would clear the floor in both groups."""
+    def _row(tier, source, signed_off, tokens, wall):
+        return {"tier_requested": tier, "tier_source": source, "signed_off": signed_off,
+                "attempts_finished": signed_off, "tokens_in": tokens, "tokens_out": 0,
+                "tokens_attempts": signed_off, "wall_seconds": wall, "wall_attempts": signed_off}
+
+    out = harness_svc.routing_saving([
+        _row("cheap", "item", 25, 2500, 1250),
+        _row("cheap", "holdout", 25, 7500, 3750),
+        # 19 + 25 routed and 5 + 25 holdout would clear the floor if pooled.
+        _row("frontier", "item", 19, 100, 10),
+        _row("frontier", "holdout", 5, 90000, 9000),
+    ])
+    assert out["status"] == "available"
+    assert [c["tier_requested"] for c in out["cells"]] == ["cheap"]
+    assert out["tokens"] == 5000
+    assert out["seconds"] == 2500
+    assert out["partial"] is True
+    assert out["cells_left_out"]["count"] == 1
+    assert out["cells_left_out"]["holdout_too_small"] == 1
+    assert out["cells_left_out"]["cells"] == [{
+        "tier_requested": "frontier", "reason": "holdout_too_small",
+        "routed_signed_off": 19, "holdout_signed_off": 5}]
+
+
+def test_harness_savings_reports_per_tier_cells_and_keeps_the_pooled_figures(client, auth):
+    """`harness.savings` from real telemetry: the cheap cell qualifies, the frontier cell has
+    no holdout and is left out of the total; the pooled per-scorer figures stay."""
+    project = client.post("/api/projects", json={"name": f"HS{uuid.uuid4().hex[:6]}"},
+                          headers=auth).json()["id"]
+    _seed(project, source="item", n=25, tokens_in=80, tokens_out=20, wall=50)
+    _seed(project, source="holdout", n=25, tokens_in=240, tokens_out=60, wall=150)
+    _seed(project, source="item", n=30, tokens_in=1000, tokens_out=0, wall=500, tier="frontier")
+
+    from app.db import SessionLocal
+
+    s = SessionLocal()
+    try:
+        out = harness_svc.savings(s, project)
+    finally:
+        s.close()
+    rs = out["routing_saving"]
+    assert rs["status"] == "available"
+    assert [c["tier_requested"] for c in rs["cells"]] == ["cheap"]
+    assert (rs["tokens"], rs["seconds"]) == (5000, 2500)
+    assert rs["cells_left_out"]["cells"] == [{
+        "tier_requested": "frontier", "reason": "no_holdout",
+        "routed_signed_off": 30, "holdout_signed_off": 0}]
+    # The pooled comparison readers already use is still in the response.
+    assert out["per_scorer"] is True and out["scorers"]
+    assert {"routed", "holdout", "saved_per_sign_off"} <= set(out["scorers"][0])
