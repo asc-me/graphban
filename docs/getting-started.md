@@ -1,16 +1,34 @@
 # Getting started
 
-## Try it on a repo (two commands)
+## Try it on a repo (one command)
 
-Two tools, then two commands: one puts a server on this computer, one moves a repo onto it.
+Two tools, then one command, at a terminal, inside the repo:
 
 ```bash
 uv tool install graphban-cli && uv tool install graphban-fleet
+# no `gban server install` needed first: with no server, the adopt offers it
+cd ~/code/your-repo
+gban adopt                   # guided: offers a server, signs you in, plans, asks before it applies
+```
+
+On a terminal `gban adopt` asks before each thing it would do. With no server configured and
+none installed on this computer it asks `Install a Graphban server on this computer now?
+[y/N]` and, on a yes, runs `gban server install` (below) for you — the sign-up URL, the wait
+for pairing and all. With no session it pairs this computer. Then it prints the plan — every
+file, home-config entry, service and rule it would touch — and asks `Apply these changes?
+[y/N]`; a yes is exactly `gban adopt --apply`, anything else writes nothing. If the install
+does not finish, the adopt stops with nothing written; run `gban adopt` again to resume.
+
+Without a terminal (a script, a pipe) nothing is asked, and the two steps are explicit:
+
+```bash
 gban server install          # Docker on this computer; opens the web app for your first account
 cd ~/code/your-repo
 gban adopt                   # the plan: every file, home-config entry and service it would touch
 gban adopt --apply           # make those changes, snapshotted first in one manifest
 ```
+
+`--json` never prompts; `--yes` answers yes to every question.
 
 `gban server install` needs Docker, git and access to GitHub; it publishes the ports on
 127.0.0.1 only. The adopt finds the repo's project on the server, or plans one named after

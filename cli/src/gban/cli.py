@@ -101,7 +101,10 @@ def _parser() -> argparse.ArgumentParser:
                      ".gitignore line, every service it installs and the credential it mints. "
                      "Then runs `gban setup` inside it. A manifest that cannot be written stops "
                      "the adopt before any change. Without --apply it only prints what it "
-                     "would touch."))
+                     "would touch. On a terminal it is guided: with no server configured it "
+                     "offers to install one here, with no session it pairs this computer, and "
+                     "after the plan it asks whether to apply it. Without a terminal, or with "
+                     "--json, it never asks."))
     adopt_cmd.add_argument("--apply", action="store_true",
                            help="make the changes; without it nothing is written. With --undo: "
                                 "undo without asking")
@@ -130,8 +133,10 @@ def _parser() -> argparse.ArgumentParser:
                            help="with --undo: also delete the server project, after a "
                                 "confirmation")
     adopt_cmd.add_argument("--yes", action="store_true",
-                           help="with --undo: undo without asking; with --delete-project: confirm "
-                                "the delete without a prompt (for scripts)")
+                           help="answer yes to every question: without --undo, the guided path "
+                                "(install a server if none, then apply the plan) for scripts; "
+                                "with --undo: undo without asking; with --delete-project: "
+                                "confirm the delete without a prompt")
     adopt_cmd.add_argument("--export", action="store_true",
                            help="with --undo: first write the project's rules in plain words "
                                 "into a marked section of AGENTS.md (else CLAUDE.md, else a new "
@@ -422,6 +427,15 @@ def cmd_login(args) -> int:
 
 def _login_pair(args, url: str) -> int:
     """Device-code sign-in (GRPH-1366): the identity is whoever approves the code in the app."""
+    got = _pair_wait(url)
+    if got is None:
+        return EXIT_REFUSED
+    return _finish_login(args, url, got.get("email") or "", got)
+
+
+def _pair_wait(url: str) -> dict | None:
+    """Show the pairing code and wait for its approval. The approved pair, or None after saying
+    why there is none (expired, used, cancelled). Stores nothing: the caller does that."""
     started = pair_start(url)
     code = started.get("user_code") or ""
     print(f"{PROG}: open the quick-start dialog in {url} (step 3) and enter this code:\n\n"
@@ -437,15 +451,15 @@ def _login_pair(args, url: str) -> int:
             except Refused:
                 print(f"{PROG}: the code expired or was already used. Run `{PROG} login --pair` "
                       f"again.", file=sys.stderr)
-                return EXIT_REFUSED
+                return None
             if got.get("status") == "approved":
-                return _finish_login(args, url, got.get("email") or "", got)
+                return got
     except KeyboardInterrupt:
         print(f"\n{PROG}: cancelled", file=sys.stderr)
-        return EXIT_REFUSED
+        return None
     print(f"{PROG}: the code expired before anyone approved it. Run `{PROG} login --pair` "
           f"again.", file=sys.stderr)
-    return EXIT_REFUSED
+    return None
 
 
 def _finish_login(args, url: str, email: str, pair: dict) -> int:
@@ -671,13 +685,20 @@ def cmd_adopt(args) -> int:
         return EXIT_REFUSED
     if args.undo:
         return cmd_adopt_undo(args, repo)
-    url = _server(args)
     found = adopt_mod.current(repo)
     if found is not None:
         print(f"{PROG}: {repo} is already adopted; its manifest is {found}. "
               f"Run `{PROG} adopt --undo` first", file=sys.stderr)
         return EXIT_REFUSED
-    client = authenticated(url, act="adopt")
+    # The guided trial (GRPH-2436): on a terminal (or with --yes) a missing server is offered
+    # and a missing session is paired here, before anything is written anywhere.
+    guided = _adopt_guided(args)
+    url, code = _adopt_server(args, guided)
+    if url is None:
+        return code
+    client, code = _adopt_client(args, url, guided)
+    if client is None:
+        return code
     asked = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
     create = None
     try:
@@ -697,26 +718,17 @@ def cmd_adopt(args) -> int:
     except (Unreachable, Refused, NoSession):
         pack = None
     install = not args.no_install
-    if not args.apply:
-        # Read only, both of them: the plan changes no server state (GRPH-2416).
-        if create:
-            recommendation = {"level": None, "state": "after_create",
-                              "reason": "previewed once the project exists — --apply creates "
-                              "it, previews the repo's rules against it, and applies only what "
-                              "that preview names", "tightenings": [], "kept_outside": []}
-        else:
-            # The scan --apply runs, previewed: nothing is written on the server, and a repo
-            # with no import run still gets a level (GRPH-2438).
-            recommendation = _adopt_preview(client, project, repo)
-        planned = adopt_mod.plan(repo, args.scope, pack=pack,
-                                 services=setup_mod.services_plan(url, repo, install),
-                                 recommendation=recommendation, project=target)
-        _out({"ok": True, "applied": False, "project": project or None, "plan": planned,
-              "server": url, "project_how": how},
-             "\n".join(_adopt_plan_lines(repo, project, url, planned,
-                                          verbose=getattr(args, "verbose", False))),
-             args.as_json)
-        return 0
+    # With --json --yes there is one document, the apply's; no plan is printed before it.
+    if not args.apply and not (guided and args.as_json):
+        code = _adopt_dry_run(args, repo, client, project, how, url, create, target, pack,
+                              install)
+        if code or not guided:
+            return code
+        # Guided: the plan above, then one question; a yes runs exactly what --apply runs.
+        if not _adopt_ask(args, "Apply these changes? [y/N] "):
+            print(f"{PROG}: nothing was applied and nothing written. `{PROG} adopt --apply` "
+                  "applies this plan", file=sys.stderr)
+            return 0
     planned = adopt_mod.plan(repo, args.scope, pack=pack, project=target)
     try:
         manifest = adopt_mod.begin(repo, url, project, planned)
@@ -846,6 +858,126 @@ def cmd_adopt(args) -> int:
           "import_run": (run or {}).get("id"), "rules": trial, **made},
          "\n".join(human), args.as_json)
     return code
+
+
+def _adopt_guided(args) -> bool:
+    """Whether `gban adopt` asks its questions (GRPH-2436): with --yes (every answer yes), or
+    on a terminal — stdin and stdout both — unless --json was asked for, which never prompts."""
+    if getattr(args, "yes", False):
+        return True
+    if args.as_json:
+        return False
+    return _terminal()
+
+
+def _terminal() -> bool:
+    """stdin and stdout both on a terminal: a person is there to answer and to read."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _adopt_ask(args, question: str) -> bool:
+    """One [y/N] question on stderr; --yes answers it. Anything but y/yes is no."""
+    if getattr(args, "yes", False):
+        print(f"{PROG}: {question}yes (--yes)", file=sys.stderr)
+        return True
+    print(f"{PROG}: {question}", end="", file=sys.stderr, flush=True)
+    try:
+        answer = input("")
+    except (EOFError, KeyboardInterrupt):
+        print(file=sys.stderr)
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _adopt_server(args, guided: bool) -> tuple[str | None, int]:
+    """The server step: the configured URL; else, guided, the one `gban server install` set up
+    here; else, guided, an offer to install one in-process. (None, exit code) means stop with
+    nothing of the adopt written. A configured server is never replaced: an unreachable one
+    stops at sign-in with its URL and the reason."""
+    url = config.resolve(args.server, config.URL_ENV, "url")
+    if url:
+        return url, 0
+    if not guided:
+        return _server(args), 0  # the plain refusal, as before
+    local = server_mod.installed_url()
+    if local:
+        print(f"{PROG}: no server configured; using the one installed on this computer at "
+              f"{local}", file=sys.stderr)
+        return local, 0
+    print(f"{PROG}: no server is configured (no --server, no stored URL) and none is installed "
+          "on this computer", file=sys.stderr)
+    if not _adopt_ask(args, "Install a Graphban server on this computer now? [y/N] "):
+        print(f"     nothing was installed and nothing written. `{PROG} server install` installs "
+              f"one; `{PROG} adopt --server <url>` uses one you already run", file=sys.stderr)
+        return None, 0
+    opts = server_mod.Options()
+    say = (lambda text: print(f"{PROG}: {text}", file=sys.stderr))
+    stopped = (f"{PROG}: adopt stopped: the server install did not finish, and the adopt wrote "
+               f"nothing. Run `{PROG} adopt` again: the install resumes at its unfinished step")
+    try:
+        # P110's own install, prompts and waits included; it hands nothing back to adopt.
+        res = server_mod.install(opts, say=say, hand_off=False)
+    except server_mod.Stop as exc:
+        print(f"{PROG}: {exc}\n{stopped}", file=sys.stderr)
+        return None, exc.code or 1
+    except Exception as exc:  # a crash inside the install: the same stop, with its words
+        print(f"{PROG}: the install failed: {type(exc).__name__}: {exc}\n{stopped}",
+              file=sys.stderr)
+        return None, 1
+    print(server_mod.summary(res, opts, next_step=False), file=sys.stderr)
+    if res.code:
+        print(stopped, file=sys.stderr)
+        return None, res.code
+    return res.web_url, 0
+
+
+def _adopt_client(args, url: str, guided: bool) -> tuple[object | None, int]:
+    """The sign-in step: the stored session; else, guided, the `gban login --pair` flow.
+    (None, exit code) when the server is unreachable or the pairing was not approved — nothing
+    of the adopt is written then."""
+    try:
+        return authenticated(url, act="adopt"), 0
+    except NoSession:
+        if not guided:
+            raise
+    except Unreachable as exc:
+        print(f"{PROG}: the server at {url} is not reachable ({exc}); the adopt stops here and "
+              "changed nothing. It does not install a second server over a configured one",
+              file=sys.stderr)
+        return None, EXIT_UNREACHABLE
+    print(f"{PROG}: this computer is not signed in to {url}; pairing it now", file=sys.stderr)
+    got = _pair_wait(url)
+    if got is None or not got.get("refresh_token"):
+        print(f"{PROG}: adopt stopped: the sign-in was not approved; nothing was written",
+              file=sys.stderr)
+        return None, EXIT_REFUSED
+    config.save_session(got["refresh_token"], user=got.get("email") or "")
+    config.save_settings(url=url)
+    return authenticated(url, act="adopt"), 0
+
+
+def _adopt_dry_run(args, repo: Path, client, project: str, how: str, url: str, create,
+                   target: dict, pack, install: bool) -> int:
+    """`gban adopt` without --apply: the plan, read only."""
+    # Read only, both of them: the plan changes no server state (GRPH-2416).
+    if create:
+        recommendation = {"level": None, "state": "after_create",
+                          "reason": "previewed once the project exists — --apply creates "
+                          "it, previews the repo's rules against it, and applies only what "
+                          "that preview names", "tightenings": [], "kept_outside": []}
+    else:
+        # The scan --apply runs, previewed: nothing is written on the server, and a repo
+        # with no import run still gets a level (GRPH-2438).
+        recommendation = _adopt_preview(client, project, repo)
+    planned = adopt_mod.plan(repo, args.scope, pack=pack,
+                             services=setup_mod.services_plan(url, repo, install),
+                             recommendation=recommendation, project=target)
+    _out({"ok": True, "applied": False, "project": project or None, "plan": planned,
+          "server": url, "project_how": how},
+         "\n".join(_adopt_plan_lines(repo, project, url, planned,
+                                      verbose=getattr(args, "verbose", False))),
+         args.as_json)
+    return 0
 
 
 def _adopt_preview(client, project: str, repo: Path) -> dict:
