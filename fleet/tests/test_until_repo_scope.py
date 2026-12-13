@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from gbfleet import until
+from gbfleet import until_delegate
 from gbfleet.until import _delegate_next, plan
 
 
@@ -81,7 +82,7 @@ def _item(item_id: str, touchpoints: list[str], status: str = "next") -> dict:
 def events(monkeypatch):
     got: list[tuple[str, dict]] = []
     monkeypatch.setattr(until.observe, "emit", lambda ev, **kw: got.append((ev, kw)))
-    monkeypatch.setattr(until, "_outside", {})
+    monkeypatch.setattr(until_delegate, "_outside", {})
     return got
 
 

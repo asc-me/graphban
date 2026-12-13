@@ -1,0 +1,1672 @@
+"""Merge, the pull request and CI for `gbfleet until` (split from `until.py`, GRPH-2455).
+
+Whether an item's work is already in the base, the pull request that carries it, the CI
+verdict on its head, red-run reopen and bounce, external checks, and a branch that is gone.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import json
+import time
+from pathlib import Path
+from typing import Callable
+from . import deps
+from . import drain_outcome as outcome_mod
+from . import worktree as wt_mod
+from . import observe
+from . import waits as wait_mod
+from . import watchdog as watchdog_mod
+from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
+from .state import repo_key, repo_root, state_root
+from .supervisor import Wave
+
+def verified_merges_path(repo: Path | str, state: Path | str | None = None) -> Path:
+    """Where GRPH-1645's merge receipts persist between `until` processes.
+
+    GRPH-2320: the CLI and the service never pass `state`, and this used to answer None
+    for that case — so the receipts lived in memory only, and a line drain restarted every
+    poll interval re-emitted `already merged and recorded` for every long-merged item on
+    every cycle. With no `state` the file lives in the default state root beside the lock
+    and the children roster, keyed per repository like them.
+    """
+    if state:
+        return Path(state) / "verified-merges.json"
+    return state_root() / f"{repo_key(repo_root(repo))}.verified-merges.json"
+
+
+def _attested_here(entry: dict, branch: str) -> bool:
+    """Is this evidence entry about `branch`? (GRPH-983, reading 2)
+
+    A CI attestation records the ref it ran on in its predicate detail — `CI passed on <branch>
+    at <sha>` — so an attestation naming a DIFFERENT branch is about a different PR and says
+    nothing about this item. An entry that names no branch is believed: receipts written before
+    the ref was recorded are still good evidence, and refusing them would trade one false
+    reading for another.
+    """
+    if not branch:
+        return True
+    named = str(entry.get("branch") or "").strip()
+    if not named:
+        # Receipts written before the field existed carry the ref only in the predicate prose.
+        # Read as a fallback, never as the primary: a consumer that depended on this regex
+        # would read every receipt as unnamed after a wording change, and unnamed is the
+        # BELIEVED case — the guard would switch itself off silently.
+        for pred in entry.get("predicates") or []:
+            if not isinstance(pred, dict):
+                continue
+            found = re.search(r"CI passed on (\S+) at ", str(pred.get("detail") or ""))
+            if found:
+                named = found.group(1)
+                break
+    return not named or named == branch
+
+
+def _tip(repo: Path, ref: str) -> str:
+    """The commit `ref` names in this clone, or "" when git cannot say."""
+    if not ref:
+        return ""
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "--verify", ref],
+            cwd=str(repo), capture_output=True, text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def _names_token(text: str, token: str) -> bool:
+    """True when `token` appears as its own token, not as a prefix of a longer key."""
+    if not token:
+        return False
+    return re.search(rf"(?<![\w/.-]){re.escape(token)}(?![\w/.-])", text) is not None
+
+
+def _url_text_names_item(entry: dict, details: dict, propose_mod) -> bool:
+    """Does this url receipt's own text say it is about this item?
+
+    The supervisor writes "draft PR opened by gbfleet for <branch>". A receipt that
+    names another item's key — "opened PR #803 for GRPH-891" on GRPH-890 — does not.
+    """
+    detail = str(entry.get("detail") or "")
+    branch = str(details.get("branch") or "").strip()
+    key = str(details.get("id") or "").strip()
+    if branch and propose_mod._receipt_branch(detail) == branch:
+        return True
+    return _names_token(detail, key) or _names_token(detail, branch)
+
+
+def _pr_text_names_item(pr: dict, item_id: str) -> bool:
+    """Does the forge's title or body name this item, as its own token?
+
+    A branch lookup returns the PR whose head is that branch. On a shared branch
+    that PR is another item's merge: GRPH-890's branch `gb/p45-followups` resolves
+    to PR #920, which names GRPH-990/995/996 and not GRPH-890. The head equalling
+    the branch is how the forge found the PR, not proof it is this item's. An
+    empty title and body names nothing, and that is not a match.
+    """
+    text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
+    return _names_token(text, item_id)
+
+
+def _pr_label(pr: dict, selector: str) -> str:
+    number = pr.get("number")
+    if isinstance(number, int) or (isinstance(number, str) and str(number).isdigit()):
+        return f"#{int(number)}"
+    found = re.search(r"/pull/(\d+)", selector or str(pr.get("url") or ""))
+    return f"#{found.group(1)}" if found else (selector or "PR")
+
+
+def _merge_sha(pr: dict) -> str:
+    got = pr.get("mergeCommit")
+    if isinstance(got, dict) and str(got.get("oid") or "").strip():
+        return str(got["oid"]).strip()
+    return str(pr.get("headRefOid") or "").strip()
+
+
+def _merged_line(pr: dict, selector: str, carrier: str) -> str:
+    """"PR #900 (a url receipt) is MERGED at c0ffee000000" — carrier and sha, named."""
+    sha = _merge_sha(pr)
+    at = f" at {sha}" if sha else ""
+    return f"PR {_pr_label(pr, selector)} ({carrier}) is MERGED{at}"
+
+
+def _merged_pr_of(details: dict, repo: Path) -> str:
+    """Why this item's own PR is MERGED, or "".
+
+    Candidates, in order: the item's `pr` field (its own, by declaration), every
+    `/pull/` url receipt, then the item's branch. A url receipt is believed only
+    when its text names this item's key or its branch, or the forge reports
+    `headRefName` equal to that branch. A PR found by the branch name is believed
+    only when its title or body names this item — the head match is the lookup.
+    A MERGED PR that fails its check gets `in_base_ignored` and is skipped, so a
+    sibling receipt, or a sibling PR that shares the branch, cannot hide this
+    item's own PR and cannot hold the item.
+
+    The receipt stays. Evidence only appends, so an item already poisoned this way
+    (GRPH-890, and any sibling of it) becomes delegable by not believing the
+    receipt — there is nothing to retract.
+
+    A declared `pr` is the only candidate when it is set. That is the PR the item
+    named, and a url beside it is not a second opinion, the same rule `pr_selector`
+    already uses. Only a definitive MERGED counts; an open PR or an unreachable
+    forge is "".
+    """
+    from . import propose as propose_mod
+
+    branch = str(details.get("branch") or "").strip()
+    declared = str(details.get("pr") or "").strip()
+    candidates: list[tuple[str, str, dict | None]] = []
+    if declared:
+        candidates.append((declared, "the item's pr", None))
+    else:
+        for entry in details.get("evidence") or []:
+            if not isinstance(entry, dict) or entry.get("kind") != "url":
+                continue
+            url = str(entry.get("url") or "").strip()
+            if "/pull/" not in url:
+                continue
+            candidates.append((url, "a url receipt", entry))
+        if branch:
+            candidates.append((branch, "the item's branch", None))
+
+    item_id = str(details.get("id") or "")
+    for selector, carrier, entry in candidates:
+        pr, _err = propose_mod.view(repo, selector)
+        if not isinstance(pr, dict):
+            continue
+        merged = str(pr.get("state") or "").upper() == "MERGED"
+        if entry is not None:
+            ours = _url_text_names_item(entry, details, propose_mod)
+            head = str(pr.get("headRefName") or "").strip()
+            # About this item only. `if False` here believes every url receipt.
+            if not ours and not (branch and head == branch):
+                if merged:
+                    observe.emit(
+                        "in_base_ignored", item=item_id,
+                        detail=_merged_line(pr, selector, carrier),
+                    )
+                continue
+        # About this item only. `if False` here believes every PR the branch names.
+        # The head equalling the branch is how the forge found the PR, not proof.
+        if carrier == "the item's branch" and not _pr_text_names_item(pr, item_id):
+            if merged:
+                observe.emit(
+                    "in_base_ignored", item=item_id,
+                    detail=_merged_line(pr, selector, carrier),
+                )
+            continue
+        if merged:
+            return _merged_line(pr, selector, carrier)
+        if entry is None and carrier == "the item's pr":
+            return ""
+    return ""
+
+
+def _in_base_reason(details: dict, repo: Path | None, base: str) -> str:
+    """Why this item's work is already in `base`, or "" when it is not.
+
+    The string names the signal that matched and what it believed (GRPH-1024), and
+    for a forge match the carrier and the sha (GRPH-1023), so a hold can be read
+    without the source. "" is "not in the base". No repo or no base is also "", and
+    that is not a hold: a clone that cannot look must not read as merged. Empty also
+    covers "this clone cannot tell" (`reaches` is None). `_already_in_base` is this
+    answer as a bool.
+
+    A git-merged item still `next` (waiting on sign-off) is not a new build.
+
+    GRPH-930: a squash merge rewrites the SHA, so `reaches` returns False for a commit
+    whose work IS in the base via the squash. When the forge says the PR is MERGED, the
+    work is carried by the squash SHA — same fallback as `deps.check` (GRPH-868). Without
+    it, a squash-merged item still `next` would be re-delegated and rebuilt for nothing.
+
+    GRPH-983 closes two ways this said "delivered" about work that did not exist. Both cost
+    real items, and both presented as a supervisor exiting `idle, spawned 0` with ready work
+    on the board — the failure looking exactly like having nothing to do.
+
+    1. **An empty branch.** A branch cut from the base and never committed to still points AT
+       the base, so it is trivially an ancestor and `reaches` says True. A child that produced
+       nothing marked its item delivered. Counting the branch's own commits does NOT separate
+       the two — once a branch merges, `rev-list base..branch` is 0 for the same reason — so
+       the branch's ancestry is treated as necessary and never sufficient: it needs a receipt
+       that work existed. Wave p48a left GRPH-982/983/984/985 undelegable this way in one wave.
+
+    2. **A sibling PR's attestation.** An attestation says CI ran green on a sha, not that the
+       sha implements this item, and CI attaches receipts by scanning a PR body for item keys —
+       so a PR that merely MENTIONS an id, including to say "this is not that item", leaves a
+       merged sha here. GRPH-955 was made permanently undelegable by two of my own PRs that
+       way, and evidence only appends, so it could not be undone: the work had to be re-filed
+       as GRPH-981 and the item's bounce history was lost. An attestation that NAMES a branch
+       is therefore only believed about that branch. One with no branch recorded is still
+       believed, because refusing it would drop the receipts written before that was recorded.
+
+    3. **A sibling PR's url, and a sibling PR that shares the branch (GRPH-1023).**
+       GRPH-983 hardened the attestation. The url carrier was the same hole, and so is
+       the branch lookup behind it: `gh pr view <branch>` returns whichever PR has that
+       head. GRPH-890 carried one url whose text says it belongs to GRPH-891 (PR #803,
+       head `fix/release-notes-squash`). Ignoring that url still left the branch
+       `gb/p45-followups`, whose merged PR #920 names GRPH-990/995/996 and not GRPH-890.
+       Believing it held the item and the wave exited idle. `_merged_pr_of` believes a
+       url about this item only, and a branch-found PR only when its title or body names
+       this item. The poisoned receipt stays and is not believed.
+    """
+    if not base or repo is None:
+        return ""
+    from .worktree import reaches as wt_reaches
+
+    branch = str(details.get("branch") or "").strip()
+    # COMMIT-BEARING only. A plain `note`, or a `test` receipt with no commit, says nothing
+    # about whether a revision exists — and an item accumulates notes as a matter of course, so
+    # "has evidence" was satisfied by any item anyone had written on. GRPH-983 itself carries
+    # two notes, which would have held its own empty branch gb/p48a-1 under the first version
+    # of this fix.
+    usable = [e for e in (details.get("evidence") or [])
+              if isinstance(e, dict) and str(e.get("commit") or "").strip()
+              and _attested_here(e, branch)]
+
+    # Ancestry is necessary, not sufficient (1): an empty branch is an ancestor too. A receipt
+    # that work existed — a commit recorded for this branch, or this item's PR — is the second
+    # signal, and git cannot supply it. The sentence names what was believed (GRPH-1024) and,
+    # when this clone can name it, the tip sha (GRPH-1023).
+    if branch and wt_reaches(repo, base, branch) is True:
+        commits: list[str] = []
+        for entry in usable:
+            commit = str(entry.get("commit") or "").strip()
+            if commit and commit not in commits:
+                commits.append(commit)
+        pr = str(details.get("pr") or "").strip()
+        if commits or pr:
+            believed: list[str] = []
+            if commits:
+                shown = ", ".join(commits[:3])
+                if len(commits) > 3:
+                    shown += f" (+{len(commits) - 3} more)"
+                believed.append(f"commit receipt {shown}")
+            if pr:
+                believed.append(f"pr {pr}")
+            sha = _tip(repo, branch)
+            at = f" at {sha}" if sha else ""
+            return (f"branch {branch} reaches {base}{at}; "
+                    f"believed {' and '.join(believed)} says work existed")
+    seen: list[str] = []
+    for entry in usable:
+        commit = str(entry.get("commit") or "").strip()
+        if not commit or commit in seen:
+            continue
+        seen.append(commit)
+        if wt_reaches(repo, base, commit) is True:
+            kind = str(entry.get("kind") or "receipt")
+            about = f" about {branch}" if branch else ""
+            return (f"commit {commit} reaches {base}; "
+                    f"believed a {kind} receipt{about}")
+    # GRPH-930 / GRPH-1023. SHA ancestry says "not in base", but a squash merge rewrites
+    # the SHA. Ask the forge about this item's own PR only — a sibling url, and a merged
+    # PR found by the branch name that does not name this item, are not it. The carrier
+    # and the sha come from `_merged_pr_of`; "believed the forge" names the signal
+    # (GRPH-1024) so an operator can tell it from an ancestry hold.
+    merged_line = _merged_pr_of(details, repo)
+    if merged_line:
+        return (f"{merged_line}; believed the forge, "
+                f"because ancestry did not find the work in {base}")
+    return ""
+
+
+def _already_in_base(details: dict, repo: Path | None, base: str) -> bool:
+    """True when `_in_base_reason` names a signal. The reason names the carrier."""
+    return bool(_in_base_reason(details, repo, base))
+
+
+def _settle_exited(planner: Graphban, exited: dict[str, dict], wave: Wave, repo: Path,
+                   agent_id: str) -> tuple[list[str], bool]:
+    """GRPH-1919. `(wait lines, CI still running)` for items an exited child left in_progress.
+
+    - Not `in_progress` any more: the child (or a person) moved it on. Forgotten.
+    - Its branch was not proposed (the touchpoint gate, a mixed branch, ...): a wait that
+      names the item under the gate's reason. The cycle is not `idle`.
+    - An open PR whose head carries a passing `suite_green`: moved to `review` with a note
+      naming the child and the head. That is the hand-off the child never made.
+    - An open PR whose CI has not attested yet: a wait. While a run is in progress the
+      cycle stays open, as it does for a review row whose CI is running (GRPH-1417).
+    - No PR and no gate: nothing for the drain to hand off; the server's lease lapse is
+      the answer. Forgotten, with one observe line.
+
+    An unreadable item is kept: unknown is not settled.
+    """
+    from . import propose
+    from .heartbeat import _same_commit
+
+    lines: list[str] = []
+    pending = False
+    for item, seen in list(exited.items()):
+        try:
+            row = planner.call("get_item_details", id=item)
+        except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
+            watchdog_mod.current.retry("get_item_details(exited)", exc)
+            continue
+        if not isinstance(row, dict) or row.get("status") != "in_progress":
+            exited.pop(item, None)
+            continue
+        branch = str(row.get("branch") or "").strip() or seen["branch"]
+        gate = wave.unproposed.get(branch) or wave.unproposed.get(seen["branch"])
+        if gate:
+            lines.append(f"{item}: in_progress after its child {seen['child']} exited; "
+                         f"{branch} not proposed — {gate}")
+            continue
+        url = _linked_pr(row)
+        if not url:
+            exited.pop(item, None)
+            observe.emit("exited_in_progress", item=item,
+                         detail=f"{item}: in_progress after {seen['child']} exited, with no "
+                                "PR to hand to review")
+            continue
+        head = _tip(repo, branch)
+        if head and any(_same_commit(head, c) for c in propose.green_commits(row)):
+            if _hand_exited_to_review(planner, item, seen, head, url, agent_id):
+                exited.pop(item, None)
+                continue
+            lines.append(f"{item}: in_progress after its child {seen['child']} exited; "
+                         f"{head[:12]} carries suite_green but moving it to review was refused")
+            continue
+        if head and any(_same_commit(head, c) for c in propose.red_commits(row)):
+            lines.append(f"{item}: in_progress after its child {seen['child']} exited; "
+                         f"CI is red at {head[:12]} ({url})")
+            continue
+        state, _ci_head, _job = ci_verdict(repo, branch)
+        if state == "pending":
+            pending = True
+        lines.append(f"{item}: in_progress after its child {seen['child']} exited; waits on "
+                     f"suite_green at {head[:12] or 'an unread head'} ({url})")
+    return lines, pending
+
+
+_REFUSED_AT_DONE = "refused at `done` ("
+
+
+def _attests_suite(ev: dict) -> bool:
+    """An attestation row that carries a `suite_green` predicate, passed or failed."""
+    if ev.get("kind") != "attestation":
+        return False
+    return any(isinstance(p, dict) and p.get("name") == "suite_green"
+               for p in ev.get("predicates") or [])
+
+
+def _latest_refusal(row: dict) -> str:
+    """The newest `done` refusal, or "" when CI has attested `suite_green` since it.
+
+    A passing attestation lets the next sign_off through; a failing one is a red run a
+    reviewer can bounce on. Either way the refusal no longer describes the row's gate.
+    """
+    for ev in reversed(row.get("evidence") or []):
+        if not isinstance(ev, dict):
+            continue
+        if _attests_suite(ev):
+            return ""
+        detail = str(ev.get("detail") or "")
+        if detail.startswith(_REFUSED_AT_DONE):
+            return detail
+    return ""
+
+
+def ci_unattestable(row: dict) -> bool:
+    """GRPH-1409. The newest `done` refusal on this row is `pr_ci_not_green` after the cooldown.
+
+    Silence from CI past the cooldown does not change on its own, so another reviewer would
+    only be refused the same way. Only that wording counts: a CI run that FAILED is a bounce
+    a reviewer can make, so it keeps its reviewer.
+    """
+    detail = _latest_refusal(row)
+    return (detail.startswith(_REFUSED_AT_DONE + "pr_ci_not_green)")
+            and "cooldown over" in detail)
+
+
+def ci_run_in_progress(repo: Path, row: dict, logged: set | None = None) -> str:
+    """GRPH-1417. A description of a CI run for this row's head that is queued or in progress,
+    or "". Asks the forge (`gh run list`); any failure to ask reads as "none", so an
+    unreachable forge falls back to the GRPH-1409 exit rather than waiting forever.
+
+    The branch is `review_ci_branch` (GRPH-1770): the reviewer's CI check reads the
+    recorded PR's head when that head is another branch descending from `item.branch`.
+    A run at that PR head counts, not only a run of the commit the refusal named.
+    """
+    import subprocess
+    m = re.search(r"commit ([0-9a-f]{7,40})", _latest_refusal(row))
+    branch, pr_head = review_ci_branch(repo, row, logged)
+    if not m or not branch:
+        return ""
+    wanted = [m.group(1)]
+    if pr_head and pr_head not in wanted:
+        wanted.append(pr_head)
+    try:
+        done = subprocess.run(
+            ["gh", "run", "list", "--branch", branch, "--limit", "50",
+             "--json", "databaseId,status,name,headSha"],
+            cwd=str(repo), capture_output=True, text=True, timeout=60)
+        if done.returncode != 0:
+            return ""
+        runs = json.loads(done.stdout or "[]")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    for run in runs:
+        head_sha = str(run.get("headSha") or "")
+        if (any(head_sha.startswith(sha) for sha in wanted)
+                and run.get("status") in ("queued", "in_progress", "waiting", "pending", "requested")):
+            return f"run {run.get('databaseId')} {run.get('name') or ''} {run.get('status')}".replace("  ", " ")
+    return ""
+
+
+def _name_ci_stuck(report: Report, ci_stuck: list[dict]) -> Report:
+    """GRPH-1409: a `review-unsigned` exit also names the rows no reviewer was spawned for."""
+    if ci_stuck:
+        stuck = "; ".join(ci_stuck_detail(r) for r in ci_stuck)
+        report.detail = f"{report.detail}; {stuck}" if report.detail else stuck
+    return report
+
+
+def ci_stuck_detail(row: dict) -> str:
+    detail = _latest_refusal(row).split("): ", 1)[-1]
+    return (f"{row.get('id')}: sign_off refused pr_ci_not_green ({detail[:300]}); another "
+            "reviewer cannot clear it — needs a CI attestation or an owner close")
+
+
+def _done_refusals(row: dict) -> list[str]:
+    """Every `refused at done` note on the row, oldest first."""
+    found: list[str] = []
+    for ev in row.get("evidence") or []:
+        if not isinstance(ev, dict):
+            continue
+        detail = str(ev.get("detail") or "")
+        if detail.startswith("refused at `done` ("):
+            found.append(detail)
+    return found
+
+
+def _pr_missing_is_the_only_refusal(row: dict) -> bool:
+    """True when nothing but `pr_missing` has refused this row, including no refusal yet.
+
+    A different refusal is a verdict a reviewer can clear, so this gate leaves that row
+    spawnable. No refusal yet is the same gate: the first spawn is the one that used to
+    walk into `pr_missing` on a branch nobody had proposed.
+    """
+    return all(d.startswith("refused at `done` (pr_missing)") for d in _done_refusals(row))
+
+
+def _is_pr_url(url: str) -> bool:
+    low = (url or "").lower()
+    return "/pull/" in low or "/merge_requests/" in low
+
+
+def _linked_pr(row: dict) -> str:
+    """A PR url already on the row, or "".
+
+    `sign_off` refuses `pr_missing` until one is linked. Evidence is what a review
+    listing carries; `github_url` is read when a fuller record has it.
+    """
+    direct = str(row.get("github_url") or "")
+    if _is_pr_url(direct):
+        return direct
+    pr = row.get("pr")
+    if isinstance(pr, dict) and _is_pr_url(str(pr.get("url") or "")):
+        return str(pr["url"])
+    # The newest link wins (GRPH-1881): a rebuilt item's later PR supersedes the first.
+    for ev in reversed(row.get("evidence") or []):
+        if isinstance(ev, dict) and _is_pr_url(str(ev.get("url") or "")):
+            return str(ev["url"])
+    return ""
+
+
+def _recorded_pr_url(row: dict) -> str:
+    """The row's PR url, including a string `pr` field `_linked_pr` does not read."""
+    found = _linked_pr(row)
+    if found:
+        return found
+    pr = row.get("pr")
+    return pr.strip() if isinstance(pr, str) and _is_pr_url(pr) else ""
+
+
+def _stamp_link(row: dict, branch: str, url: str) -> None:
+    """Remember the link on this poll's copy, so the same pass does not open it twice."""
+    evidence = list(row.get("evidence") or [])
+    evidence.append({
+        "kind": "url",
+        "url": url,
+        "detail": f"draft PR opened by gbfleet for {branch}",
+    })
+    row["evidence"] = evidence
+
+
+def _record_pr(planner, item: str, branch: str, url: str) -> bool:
+    """Link `url` on the item. False when it did not land — `sign_off` would still refuse."""
+    if planner is None or not item or not url:
+        return False
+    try:
+        planner.post_observation(item_id=item, kind="pr_opened", branch=branch, url=url)
+    except Exception:  # noqa: BLE001 — a lost link is a wait, not a spawn
+        return False
+    return True
+
+
+#: Builder evidence that the empty branch was a choice, not a failed push (GRPH-1843).
+#: Bouncing that loops the same item back onto the same builder. A planner decides
+#: duplicate or superseded instead.
+_NO_CHANGE_PHRASES = (
+    "nothing to commit",
+    "no change was needed",
+    "no change needed",
+    "identical to base",
+    "nothing to change",
+    "branch is identical",
+)
+
+
+def _evidence_text(row: dict) -> str:
+    parts: list[str] = []
+    for ev in row.get("evidence") or []:
+        if isinstance(ev, dict):
+            parts.append(str(ev.get("detail") or ""))
+        else:
+            parts.append(str(ev))
+    return "\n".join(parts).lower()
+
+
+def _no_change_needed(row: dict) -> bool:
+    text = _evidence_text(row)
+    return any(phrase in text for phrase in _NO_CHANGE_PHRASES)
+
+
+def _no_commits_between(reason: str) -> bool:
+    return "no commits between" in (reason or "").lower()
+
+
+def _ref_readable(repo: Path, ref: str) -> bool:
+    done = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        cwd=str(repo), capture_output=True, text=True,
+    )
+    return done.returncode == 0 and bool((done.stdout or "").strip())
+
+
+def _empty_branch_reason(row: dict, repo: Path, base: str) -> str:
+    """Why this review row's branch has nothing ahead of `base`, or "".
+
+    A ref this checkout cannot see is not empty. `commits_beyond_base` returns 0
+    when the rev-list fails, and that 0 would bounce work the supervisor has not
+    fetched yet.
+    """
+    branch = str(row.get("branch") or "").strip()
+    item = str(row.get("id") or "")
+    if not branch or not item:
+        return ""
+    if not wt_mod.branch_exists(repo, branch):
+        return ""
+    trunk = (base or "").strip() or "HEAD"
+    if trunk != "HEAD" and not _ref_readable(repo, trunk):
+        return ""
+    if wt_mod.commits_beyond_base(repo, branch, trunk) > 0:
+        return ""
+    # 0 beyond the base is also what a MERGED branch counts (GRPH-983 point 1), and
+    # GRPH-1408 puts a git-merged, unsigned item in review on purpose. Ancestry is
+    # necessary, not sufficient: a receipt that work existed on this branch keeps it.
+    if _work_receipt(row, repo, branch):
+        return ""
+    return f"{item}: {branch} has no commits beyond {trunk}"
+
+
+def _work_receipt(row: dict, repo: Path, branch: str) -> str:
+    """The receipt that says `branch` carried work, or "" when there is none (GRPH-1843).
+
+    The item's PR, or a commit-bearing receipt about this branch whose commit is in
+    the branch's history. A receipt left by an earlier attempt on a branch that was
+    cut again from the base is not in its history, so it does not hold the new,
+    empty branch.
+    """
+    pr = str(row.get("pr") or "").strip()
+    if pr:
+        return f"pr {pr}"
+    for entry in row.get("evidence") or []:
+        if not isinstance(entry, dict):
+            continue
+        commit = str(entry.get("commit") or "").strip()
+        if not commit or not _attested_here(entry, branch):
+            continue
+        if wt_mod.is_ancestor(repo, commit, branch):
+            return f"commit receipt {commit}"
+    return ""
+
+
+#: The receipt prefix the server reads as "this branch is gone" (GRPH-1010) —
+#: `fleet.BRANCH_GONE_PREFIX`. The branch is the token after it.
+BRANCH_GONE_PREFIX = "gbfleet: branch gone:"
+#: How long a branch seen on the remote is trusted before `ls-remote` is asked again.
+GONE_RECHECK_SECONDS = 120
+_ITEM_KEY = re.compile(r"[A-Za-z][A-Za-z0-9]*-\d+")
+
+
+def _branch_gone(row: dict, repo: Path, seen: dict, now: float) -> str:
+    """The remote `row`'s branch is gone from, or "" (GRPH-1010).
+
+    Only a row with a PR: a branch that was never pushed is `publish_pending`, not gone.
+    No remote, or an `ls-remote` that failed, is unknown — never gone. A branch seen on
+    the remote is not asked about again for GONE_RECHECK_SECONDS; one found gone stays gone.
+    """
+    branch = str(row.get("branch") or "").strip()
+    item = str(row.get("id") or "")
+    if not branch or not item or not str(row.get("pr") or "").strip():
+        return ""
+    key = (item, branch)
+    cached = seen.get(key)
+    if isinstance(cached, str):
+        return cached
+    if isinstance(cached, float) and now - cached < GONE_RECHECK_SECONDS:
+        return ""
+    answer = wt_mod.remote_name(repo, branch)
+    if not answer.known or not answer.remote:
+        return ""
+    if answer.exists:
+        seen[key] = now
+        return ""
+    seen[key] = answer.remote
+    return answer.remote
+
+
+def _merge_commit_for(row: dict, repo: Path, base: str) -> str:
+    """The commit in `base` that carries `row`'s work, or "" (GRPH-1010).
+
+    The gbfleet Merger's own receipt first. Then the squash subject GitHub writes,
+    `... (#<pr>)`, and the `<KEY>: ...` subject this repository uses.
+    """
+    for e in row.get("evidence") or []:
+        if (isinstance(e, dict) and e.get("kind") == "url"
+                and str(e.get("commit") or "").strip()
+                and str(e.get("detail") or "").startswith("merged by gbfleet")):
+            return str(e["commit"]).strip()
+    trunk = (base or "").strip() or "HEAD"
+    patterns = []
+    pr = re.search(r"/pull/(\d+)", str(row.get("pr") or ""))
+    if pr:
+        patterns.append(rf"\(#{pr.group(1)}\)$")
+    item = str(row.get("id") or "")
+    if _ITEM_KEY.fullmatch(item):
+        patterns.append(rf"^{item}[:( ]")
+    for pattern in patterns:
+        proc = subprocess.run(
+            ["git", "log", "-n", "1", "--format=%H", "-E", f"--grep={pattern}", trunk],
+            cwd=str(repo), capture_output=True, text=True)
+        sha = proc.stdout.strip() if proc.returncode == 0 else ""
+        if sha:
+            return sha
+    return ""
+
+
+def _record_branch_gone(planner, row: dict, branch: str, remote: str, commit: str,
+                        base: str, agent_id: str) -> None:
+    """Put the absence on the item, once, naming the branch (GRPH-1010).
+
+    With the merge commit it is a `url` receipt carrying `commit`: the server then offers
+    the row and tells the reviewer to read that commit. Without one it is a note, and the
+    server withholds the row as `branch_gone`. A refused write is reported; the loop still
+    keeps a row with nothing to read away from a reviewer.
+    """
+    item = str(row.get("id") or "")
+    head = f"{BRANCH_GONE_PREFIX} {branch} is not on {remote}"
+    for e in row.get("evidence") or []:
+        if not isinstance(e, dict) or not str(e.get("detail") or "").startswith(head):
+            continue
+        if not commit or str(e.get("commit") or "").strip() == commit:
+            return
+    trunk = (base or "").strip() or "HEAD"
+    if commit:
+        receipt = {"kind": "url", "url": str(row.get("pr") or ""), "commit": commit,
+                   "detail": f"{head}; its work is in {trunk} as {commit[:12]} — review that "
+                             "commit (GRPH-1010)"}
+    else:
+        receipt = {"kind": "note",
+                   "detail": f"{head}, and no merge commit for it was found in {trunk}; "
+                             "nothing for a reviewer to read (GRPH-1010)"}
+    args: dict = {"id": item, "evidence": [receipt]}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("review_branch_gone_unrecorded", item=item,
+                     detail=f"{item}: {head}; recording it was refused: {exc}")
+        return
+    observe.emit("review_branch_gone", item=item, detail=receipt["detail"])
+
+
+def _gone_branches(planner, rows: list[dict], repo: Path, base: str, seen: dict,
+                   agent_id: str, now: float | None = None) -> tuple[list[dict], list[str]]:
+    """(rows a reviewer can read, wait lines for the rest) — GRPH-1010.
+
+    A row whose branch is gone and whose merge commit is in the base stays: that commit is
+    what gets reviewed. A row whose branch is gone with no merge commit found leaves the
+    rows that can spawn a reviewer, and its wait line names the branch. Restoring
+    `kept.append(row)` for it spawns a reviewer into nothing again.
+    """
+    now = time.monotonic() if now is None else now
+    kept: list[dict] = []
+    waits: list[str] = []
+    for row in rows:
+        remote = _branch_gone(row, repo, seen, now)
+        if not remote:
+            kept.append(row)
+            continue
+        branch = str(row.get("branch") or "").strip()
+        commit = _merge_commit_for(row, repo, base)
+        _record_branch_gone(planner, row, branch, remote, commit, base, agent_id)
+        if commit:
+            kept.append(row)
+            continue
+        trunk = (base or "").strip() or "HEAD"
+        waits.append(f"{row.get('id')}: branch {branch} is gone from {remote} and no merge "
+                     f"commit for it is in {trunk}; nothing for a reviewer to read")
+    return kept, waits
+
+
+def _note_pr_wait(logged: set, item: str, reason: str) -> None:
+    key = ("review_waits_on_pr", item, (reason or "")[:200])
+    if key in logged:
+        return
+    logged.add(key)
+    observe.emit("review_waits_on_pr", item=item, detail=f"{item}: {reason}")
+
+
+def _linked_pr_is_superseded(repo: Path, row: dict, branch: str) -> bool:
+    """The row's recorded PR heads another branch than `item.branch` and does not carry it (GRPH-1881).
+
+    A rebuilt item keeps the first child's draft PR as its only link, so no PR is ever
+    opened for the new branch and the drain logs `review_branch_mismatch` forever. A PR
+    on a branch that descends from `item.branch` is still that item's PR (GRPH-1770).
+    """
+    url = _linked_pr(row)
+    if not url or not branch:
+        return False
+    from . import propose
+    try:
+        pr, _err = propose.view(repo, url)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    if not isinstance(pr, dict):
+        return False
+    pr_branch = str(pr.get("headRefName") or "").strip()
+    if not pr_branch or pr_branch == branch:
+        return False
+    item_head = _tip(repo, branch)
+    pr_head = str(pr.get("headRefOid") or "").strip()
+    if item_head and pr_head and wt_mod.is_ancestor(repo, item_head, pr_head):
+        return False
+    return True
+
+
+def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planner,
+                           logged: set) -> str:
+    """Push `branch` when it exists only in this clone (GRPH-1891). "" when fine, else why not.
+
+    `gh pr create` on an unpushed branch dies with `Head ref must be a branch`, and the
+    drain used to wait on that forever. Unknown remote state is not a refusal: the open
+    below reports whatever is really wrong.
+
+    A failed push is said on the item ONCE per (item, branch) for the life of `logged`.
+    `_pr_opened` runs every poll and the server appends every observation, so an
+    unguarded post grew a stuck item's evidence by one note per cycle. The kind is
+    `unpushed`, not `withheld`: the server renders `withheld` as "pushed `{branch}`".
+    """
+    try:
+        if not wt_mod.branch_exists(repo, branch):
+            return ""
+        remote = wt_mod.remote_name(repo, branch)
+        if not remote.known or remote.exists:
+            return ""
+        pushed = wt_mod.push_branch(repo, branch, base)
+    except (OSError, subprocess.SubprocessError, wt_mod.GitError):
+        return ""
+    if pushed.ok or pushed.skipped:
+        return ""
+    why = (pushed.reason or "").strip() or "the push failed"
+    key = ("unpushed", item, branch)
+    if planner is not None and item and key not in logged:
+        logged.add(key)
+        try:
+            planner.post_observation(item_id=item, kind="unpushed", branch=branch,
+                                     reason=why)
+        except Exception as exc:  # noqa: BLE001 — reported, never fatal
+            observe.emit("unpushed_note_lost", item=item,
+                         detail=f"{item}: unpushed note not recorded: {exc}")
+    return f"branch {branch} was never pushed and the push failed: {why}"
+
+
+def _pr_opened(rows: list[dict], repo: Path, base: str, logged: set, *,
+               planner=None, agent_id: str = "") -> tuple[list[dict], list[dict]]:
+    """Split unheld review rows into (has a linked PR, waiting for one) (GRPH-1730).
+
+    A reviewer's `sign_off` is refused `pr_missing` for a branch with no linked PR, so a
+    spawn for one is wasted: nine reviewers passed the same head on GRPH-1727 after
+    `gh pr create` hit the GraphQL rate limit once and was never tried again. The PR is
+    opened HERE, each poll, before a reviewer is spawned. A rate limit falls back to the
+    REST pulls endpoint inside `propose` (GRPH-1752); this is the retry of that failure,
+    and of any other transient `gh` error, on the next poll.
+
+    A row whose open failed is held back. A `skipped` answer (no gh, no base) does not
+    hold a row: a repo that cannot propose must not wedge its review queue. A row that
+    already carries some other `done` refusal keeps its reviewer.
+    """
+    from . import propose
+    from .supervisor import _branch_head
+
+    ready: list[dict] = []
+    waiting: list[dict] = []
+    for row in rows:
+        branch = str(row.get("branch") or "")
+        item = str(row.get("id") or "")
+        superseded = bool(branch and _linked_pr(row)
+                          and _linked_pr_is_superseded(repo, row, branch))
+        if not branch or (_linked_pr(row) and not superseded) or (
+                not superseded and not _pr_missing_is_the_only_refusal(row)):
+            ready.append(row)
+            continue
+        unpushed = _publish_if_local_only(repo, branch, base, item, planner, logged)
+        if unpushed:
+            _note_pr_wait(logged, item, unpushed)
+            waiting.append(row)
+            continue
+        try:
+            subject = propose.title_subject(repo, branch, base)
+            title, body = propose.describe(branch, [item] if item else [], subject)
+            got = propose.propose(
+                repo, branch, base, title=title, body=body,
+                head=_branch_head(repo, branch),
+                items=[item] if item else ())
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            got = propose.Proposed(branch=branch, reason=f"gh could not run: {exc}")
+        if got.url:
+            # An existing PR and a PR this call just opened are the same fact: until the
+            # url is on the item, the next sign_off is still `pr_missing`.
+            if _record_pr(planner, item, branch, got.url):
+                _stamp_link(row, branch, got.url)
+                if superseded and item:
+                    try:
+                        propose.close_item_prs(
+                            repo, item, got.url,
+                            comment=f"Superseded by {got.url} (item rebuilt on {branch})",
+                            older_drafts_only=True)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                ready.append(row)
+                continue
+            _note_pr_wait(logged, item, got.reason or "PR opened but not recorded on the item")
+            waiting.append(row)
+            continue
+        if got.skipped:
+            ready.append(row)
+            continue
+        reason = got.reason or "no PR"
+        # GRPH-1843. "No commits between" is not a retry: the branch has nothing
+        # to propose, and parking it here renewed the review hold every cycle.
+        if _no_commits_between(reason) and _release_empty_review(
+                planner, row, reason, agent_id):
+            continue
+        _note_pr_wait(logged, item, reason)
+        waiting.append(row)
+    return ready, waiting
+
+
+def ci_verdict(repo: Path, branch: str) -> tuple[str, str, str]:
+    """(state, head, failing_job) for `branch`'s PR (GRPH-1392): `propose.ci_rollup`.
+
+    `unknown` (no gh, no PR, no checks, unreadable) does not hold a reviewer: a repo without
+    CI must not wedge its review queue.
+    """
+    from . import propose
+    return propose.ci_rollup(repo, branch)
+
+
+#: How many times the same head may show only an external check red before it is held
+#: (GRPH-1757). Below this the head stays reviewable. A bounce is never one of the exits.
+EXTERNAL_RED_HOLD_AFTER = 3
+
+#: Tail of the blocker `_hold_external_red` writes. Not the dependency hold mark: that
+#: lift clears only its own sentence, and this one is not a missing commit.
+EXTERNAL_HOLD_MARK = "[gbfleet external check hold]"
+
+
+def external_hold_text(checks: str) -> str:
+    """The blocker a person reads when an external check stays red (GRPH-1757).
+
+    Names the check. Avoids the words the builder-CI sweep treats as "the author blocked
+    on a missing local engine", so that sweep does not reopen this hold into a rebuild.
+    """
+    shown = checks.strip() or "unknown check"
+    return (f"external check still red: {shown}. "
+            f"Repo actions passed; not returned to the author. {EXTERNAL_HOLD_MARK}")
+
+
+def _lift_external_hold(planner: Graphban, item: str, agent_id: str) -> None:
+    """Clear the external-check hold once the head is actually green."""
+    args: dict = {"id": item, "blocker": ""}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("ci_red_external_unlifted", item=item, detail=str(exc))
+        return
+    observe.emit("ci_red_external_lifted", item=item,
+                 detail=f"{item}: external check hold cleared; the head is green")
+
+
+def _external_cycles(logged: set, item: str, head: str) -> int:
+    n = 0
+    while ("ci_red_external_cycle", item, f"{head}#{n + 1}") in logged:
+        n += 1
+    return n
+
+
+def _hold_external_red(planner: Graphban, item: str, checks: str, head: str,
+                       agent_id: str) -> bool:
+    """Write the named hold. False when the write was refused — the caller then waits
+    and retries, and does not bounce."""
+    note = (f"gbfleet: external check still red after {EXTERNAL_RED_HOLD_AFTER} reads "
+            f"at {head[:12]}: {checks}. Not returned to the author.")
+    args: dict = {
+        "id": item,
+        "blocker": external_hold_text(checks),
+        "evidence": [{"kind": "note", "detail": note}],
+    }
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("ci_red_external_unrecorded", item=item, detail=str(exc))
+        return False
+    observe.emit("ci_red_external_hold", item=item, commit=head, job=checks,
+                 detail=f"{item}: held on {checks} at {head[:12]}")
+    return True
+
+
+def _take_external_red(row: dict, item: str, head: str, job: str, logged: set,
+                       planner: Graphban | None, agent_id: str,
+                       ready: list[dict], waiting: list[dict], _blocked: list[dict]) -> None:
+    """Do not bounce. Log `ci_red_external` once, review until the hold, then hold.
+
+    The hold stays in `waiting`, not `blocked`. `blocked` is a row that left `review`
+    (a bounce). This row is still in review: dropping it there lets the drain exit
+    idle while the item sits unsigned, which reads as a clear queue.
+    """
+    if EXTERNAL_HOLD_MARK in str(row.get("blocker") or ""):
+        waiting.append(row)
+        return
+    n = _external_cycles(logged, item, head) + 1
+    logged.add(("ci_red_external_cycle", item, f"{head}#{n}"))
+    log_key = ("ci_red_external", item, head)
+    if log_key not in logged:
+        logged.add(log_key)
+        from . import propose
+        unread = str(getattr(propose.ci_rollup, "required_note", "") or "")
+        extra = f" ({unread})" if unread else ""
+        observe.emit(
+            "ci_red_external", item=item, commit=head, job=job,
+            detail=f"{item}: external check red at {head[:12]}: {job}{extra}")
+    if n >= EXTERNAL_RED_HOLD_AFTER:
+        hold_key = ("ci_red_external_hold", item, head)
+        if hold_key not in logged:
+            if planner is not None and _hold_external_red(planner, item, job, head, agent_id):
+                logged.add(hold_key)
+        waiting.append(row)
+        return
+    ready.append(row)
+
+
+def _tip(repo: Path, branch: str) -> str:
+    """`branch`'s commit, or "" when this clone cannot name it."""
+    if not branch:
+        return ""
+    try:
+        return wt_mod._git(repo, "rev-parse", branch).strip()
+    except (OSError, wt_mod.GitError):
+        return ""
+
+
+def _note_branch_mismatch(logged: set | None, row: dict, item_branch: str, item_head: str,
+                          pr_branch: str, pr_head: str) -> None:
+    """One `review_branch_mismatch` for this pair of heads. A repeat poll says nothing."""
+    item = str(row.get("id") or "")
+    key = ("review_branch_mismatch", item,
+           f"{item_branch}@{item_head}|{pr_branch}@{pr_head}")
+    if logged is not None and key in logged:
+        return
+    if logged is not None:
+        logged.add(key)
+    detail = (f"{item}: review_branch_mismatch item.branch {item_branch}"
+              f"@{item_head[:12] or '?'} pr {pr_branch}@{pr_head[:12] or '?'}")
+    observe.emit("review_branch_mismatch", item=item, branch=item_branch,
+                 pr_branch=pr_branch, commit=item_head, pr_head=pr_head, detail=detail)
+
+
+def review_ci_branch(repo: Path, row: dict, logged: set | None = None) -> tuple[str, str]:
+    """`(branch, pr_head)` the review gate and the reviewer's CI check read (GRPH-1770).
+
+    `item.branch` and "" unless the item's recorded PR has its head on another branch
+    that descends from `item.branch`. That PR head is where CI ran: GRPH-1715 sat in
+    review for two hours because `gb/line-17` was red while PR #1878 on `gb/line-12`
+    was green, and every check asked `gh` about `item.branch`.
+
+    A different head that does not descend is not that PR. The drain emits one
+    `review_branch_mismatch` naming both branches and both heads, and the checks stay
+    on `item.branch`. Looking only at `item.branch` and saying nothing is how the row
+    waited. No recorded PR, or a PR that cannot be read, is not a mismatch: there are
+    not two heads to name, and the checks stay on `item.branch`.
+    """
+    item_branch = str(row.get("branch") or "").strip()
+    url = _recorded_pr_url(row)
+    if not item_branch or not url:
+        return item_branch, ""
+    from . import propose
+    try:
+        pr, _err = propose.view(repo, url)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pr = None
+    if not isinstance(pr, dict):
+        return item_branch, ""
+    pr_branch = str(pr.get("headRefName") or "").strip()
+    pr_head = str(pr.get("headRefOid") or "").strip()
+    if not pr_branch or pr_branch == item_branch:
+        return item_branch, ""
+    item_head = _tip(repo, item_branch)
+    if item_head and pr_head and wt_mod.is_ancestor(repo, item_head, pr_head):
+        return pr_branch, pr_head
+    _note_branch_mismatch(logged, row, item_branch, item_head, pr_branch, pr_head)
+    return item_branch, ""
+
+
+def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
+                 planner: Graphban | None = None,
+                 agent_id: str = "") -> tuple[list[dict], list[dict], list[dict]]:
+    """Split unheld review rows into (spawnable, waiting on CI, blocked on red CI) (GRPH-1392).
+
+    A reviewer cannot `sign_off` until CI has attested the head, so a spawn against pending
+    CI is wasted: those rows are held back, logged once per head as `review_waits_on_ci`, and
+    returned second so the loop keeps polling for them instead of reading them as unsigned.
+
+    An `external` row — every Actions job passed, and only a third-party or non-required
+    check is red — is not bounced (GRPH-1757). It stays reviewable and logs
+    `ci_red_external` naming the check. The same head still external after
+    `EXTERNAL_RED_HOLD_AFTER` reads is a named hold, never a bounce.
+
+    A red row is bounced to its author ONCE (GRPH-1472), the reason naming the failing job
+    and tests, and no reviewer is spawned for it. A later red head on a row already bounced
+    by this path is reopened to `next` with the blocker cleared (GRPH-1471): parking
+    `blocked` with a prose blocker is not claimable, which is how a red review sits until a
+    person moves it. If either write is refused the row stays spawnable, so a reviewer is
+    still the fallback, never a wedged row. A returned or reopened row has left `review`,
+    so the loop drops it rather than reading it as unsigned work.
+    """
+    ready: list[dict] = []
+    waiting: list[dict] = []
+    blocked: list[dict] = []
+    for row in rows:
+        item = str(row.get("id") or "")
+        # GRPH-1770: CI for a recorded PR whose head is another branch is that head's,
+        # not `item.branch`. A head that does not descend stays on `item.branch` and
+        # is named; it is not skipped in silence.
+        branch, _pr_head = review_ci_branch(repo, row, logged)
+        state, head, job = ci_verdict(repo, branch)
+        if state == "pending":
+            key = ("review_waits_on_ci", item, head)
+            if key not in logged:
+                logged.add(key)
+                observe.emit("review_waits_on_ci", item=item, commit=head,
+                             detail=f"{item}: CI has not finished at {head[:12]}")
+            waiting.append(row)
+            continue
+        if state == "external":
+            # GRPH-1757. A third-party status (Unkey preview, Vercel, …) is not an Actions
+            # failure. Bouncing here sends the author to rebuild code that already passed,
+            # and the next attempt escalates off the cheap tier. Below the hold the head is
+            # reviewable; the same red head N times is a named hold, never a bounce.
+            _take_external_red(row, item, head, job, logged, planner, agent_id,
+                               ready, waiting, blocked)
+            continue
+        if state == "red":
+            key = ("review_ci_red", item, head)
+            if key not in logged:
+                logged.add(key)
+                observe.emit("review_ci_red", item=item, commit=head, job=job,
+                             detail=f"{item}: CI failed at {head[:12]}: {job}")
+            if planner is not None and _rerun_transport_flake(
+                    repo, branch, item, head, logged):
+                # GRPH-1501: the check could not run; it was rerun, so wait for it.
+                waiting.append(row)
+                continue
+            if planner is not None and _return_or_block_ci_red(
+                    planner, row, head, job, agent_id,
+                    repo=repo, branch=branch):
+                blocked.append(row)
+                continue
+        if (state == "green" and planner is not None
+                and EXTERNAL_HOLD_MARK in str(row.get("blocker") or "")):
+            _lift_external_hold(planner, item, agent_id)
+        ready.append(row)
+    return ready, waiting, blocked
+
+
+_TRANSPORT_ERROR = re.compile(
+    r"ConnectionResetError|ConnectionRefusedError|Connection refused|Connection reset"
+    r"|Errno 104|Errno 111|RemoteDisconnected|Bad Gateway|Service Unavailable"
+    r"|\b50[234]\b.{0,40}(?:Server Error|Gateway|Unavailable)", re.I)
+
+
+def transport_flake_jobs(repo: Path, branch: str) -> list[str]:
+    """Job ids of failed checks whose log shows a transport error and no test failure.
+
+    GRPH-1501: a check that could not talk to the server did not run, which is not a fail.
+    A log with any pytest `FAILED` or `ERROR <nodeid>` line is a real failure and is never listed.
+    """
+    from . import propose
+    not_failed = propose._PASSING | propose._RUNNING
+    try:
+        done = propose._gh(repo, "pr", "view", branch, "--json", "statusCheckRollup")
+        if done.returncode != 0:
+            return []
+        rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    jobs: list[str] = []
+    for check in rollup:
+        verdict = str(check.get("conclusion") or check.get("state") or "").upper()
+        if verdict in not_failed:
+            continue
+        m = _JOB_ID.search(str(check.get("detailsUrl") or check.get("targetUrl") or ""))
+        if not m:
+            return []
+        try:
+            # Actions logs carry pytest colour. `gh api` refuses that body unless
+            # this flag is set, and the CI-red note then names no tests (GRPH-1758).
+            got = propose._gh(repo, "api",
+                              f"repos/{{owner}}/{{repo}}/actions/jobs/{m.group(1)}/logs",
+                              "--allow-escape-sequences")
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if got.returncode != 0:
+            if not _TRANSPORT_ERROR.search(got.stderr or ""):
+                return []
+        else:
+            log = _ANSI.sub("", got.stdout or "")
+            if _failed_tests_from_log(log) or not _TRANSPORT_ERROR.search(log):
+                return []
+        jobs.append(m.group(1))
+    return jobs
+
+
+def _rerun_transport_flake(repo: Path, branch: str, item: str, head: str, logged: set) -> bool:
+    """Rerun a red head's jobs ONCE when every failure was a transport error (GRPH-1501)."""
+    from . import propose
+    key = ("ci_flake_rerun", item, head)
+    if key in logged or not branch:
+        return False
+    jobs = transport_flake_jobs(repo, branch)
+    if not jobs:
+        return False
+    logged.add(key)
+    for job in jobs:
+        try:
+            propose._gh(repo, "run", "rerun", "--job", job)
+        except (OSError, subprocess.SubprocessError):
+            return False
+    observe.emit("review_ci_flake_rerun", item=item, commit=head,
+                 detail=f"{item}: CI died on a transport error at {head[:12]}; rerun {','.join(jobs)}")
+    return True
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_JOB_ID = re.compile(r"/job/(\d+)")
+#: A pytest short-summary outcome line. `ERROR <nodeid>` is how pytest reports a failure in a
+#: fixture's setup or teardown — a pytest-timeout hit there, a DB error in a fixture — and it
+#: names the test as plainly as `FAILED` does (GRPH-2389). The ERROR form must name a test file
+#: (`path.py` or `path.py::id`), so a captured `ERROR    app.mod:file.py:12 ...` log record or a
+#: bare `ERROR:` message is not taken for one.
+_FAILED_LINE = re.compile(
+    r"^\s*(?:\d{4}-\d\d-\d\dT[\d:.]+Z\s+)?"
+    r"(FAILED\s+\S.*|ERROR\s+\S*\.py(?:::\S+)?(?:\s.*)?)$")
+#: The tally: `N failed` or `N error(s)` anywhere in pytest's counts, so `41 passed, 1 error
+#: in 4.23s` is kept as well as `2 failed, 40 passed` (GRPH-2389).
+_TALLY_COUNTS = r"(?:\d+ [a-z]+, )*\d+ (?:failed|errors?)\b"
+_TALLY_LINE = re.compile(rf"=+\s*({_TALLY_COUNTS}.*?)\s*=+\s*$|^(\d+ failed, .*)$"
+                         rf"|^({_TALLY_COUNTS}.* in [\d.]+s\b.*)$")
+
+
+#: What an Actions log says when the runner killed the job rather than a step failing: the
+#: `timeout-minutes` message, and the `##[error]The operation was canceled.` the running step
+#: ends on (GRPH-1968: the SQLite job's log ended at pytest 99% with exactly that).
+_TIMEOUT_LINE = re.compile(r"has exceeded the maximum execution time of (\d+) minutes?")
+_CANCELED_LINE = re.compile(r"##\[error\]The operation was cancell?ed\.")
+
+
+def job_killed(log: str, verdict: str = "") -> str:
+    """Why a red job has no FAILED line because it never got to fail one, or "" (GRPH-1968).
+
+    A job cancelled by its own `timeout-minutes` ends mid-pytest: no FAILED line and no
+    tally, which used to read as "log read, no pytest FAILED lines found" — a sentence that
+    sends the reader hunting for a test failure that does not exist. The bound is named when
+    the log carries it; a cancel with no stated bound says it may be either.
+    """
+    m = _TIMEOUT_LINE.search(log or "")
+    if m:
+        return (f"timed out — the job hit its {m.group(1)}-minute timeout-minutes and was "
+                "cancelled before pytest finished; no test failed, the job ran out of time")
+    if verdict.upper() == "TIMED_OUT":
+        return ("timed out — the job hit its timeout-minutes and was cancelled before pytest "
+                "finished; no test failed, the job ran out of time")
+    if _CANCELED_LINE.search(log or "") or verdict.upper() == "CANCELLED":
+        return ("cancelled before pytest finished (`The operation was canceled.`) — a "
+                "timeout-minutes kill or a manual/superseding cancel, not a test failure")
+    return ""
+
+
+#: An Actions log line's leading timestamp, stripped before a vitest or tsc line is matched.
+_LOG_STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z\s?")
+#: A vitest failure: ` FAIL  <file> > <suite> > <test>`, or ` FAIL  <file>` alone when the
+#: whole file failed to load (GRPH-2471). The file must look like a JS/TS source, so a prose
+#: line that happens to start with FAIL is not taken for one.
+_VITEST_FAIL = re.compile(r"^\s*FAIL\s+(\S+\.[cm]?[jt]sx?)(?:\s+>\s+(.+?))?\s*(?:\[.*\])?\s*$")
+#: The first error line vitest prints under a FAIL heading: `AssertionError: expected ...`,
+#: `TypeError: ...`, `Error: ...`.
+_VITEST_ERROR = re.compile(r"^\s*((?:[A-Z]\w*)?Error\b:?.*)$")
+#: vitest's tally: `Tests  1 failed | 120 passed (121)`.
+_VITEST_TALLY = re.compile(r"^\s*Tests\s+(\d+ failed\b.*?)\s*$")
+#: A TypeScript compiler error, in tsc's plain `file(line,col): error TSnnnn: msg` form or its
+#: `--pretty` `file:line:col - error TSnnnn: msg` form (GRPH-2471).
+_TSC_ERROR = re.compile(
+    r"^\s*(\S+?)(?:\((\d+),\d+\)|:(\d+):\d+\s+-)\s*:?\s*error\s+(TS\d+):\s*(.*?)\s*$")
+#: The formats the reader looks for, named in the note when it finds none of them.
+_FORMATS_LOOKED_FOR = ("pytest FAILED/ERROR, vitest FAIL, tsc `error TS`")
+
+
+def _vitest_and_tsc_from_log(lines: list[str], max_lines: int = 10) -> list[str]:
+    """vitest `FAIL` tests (each with its first error line) and tsc errors (GRPH-2471).
+
+    A frontend job's log carries neither pytest form, so before this the note said "no pytest
+    FAILED or ERROR lines found" for a vitest failure that named its test plainly.
+    """
+    vitest: list[str] = []
+    tsc: list[str] = []
+    tally = ""
+    for i, line in enumerate(lines):
+        m = _VITEST_FAIL.match(line)
+        if m:
+            entry = f"FAIL {m.group(1)}" + (f" > {m.group(2)}" if m.group(2) else "")
+            for nxt in lines[i + 1:i + 12]:
+                if _VITEST_FAIL.match(nxt):
+                    break
+                e = _VITEST_ERROR.match(nxt)
+                if e:
+                    entry += f" - {e.group(1).strip()}"
+                    break
+            if entry not in vitest:
+                vitest.append(entry)
+            continue
+        t = _TSC_ERROR.match(line)
+        if t:
+            entry = f"{t.group(1)}:{t.group(2) or t.group(3)} error {t.group(4)}: {t.group(5)}"
+            if entry not in tsc:
+                tsc.append(entry)
+            continue
+        v = _VITEST_TALLY.match(line)
+        if v:
+            tally = f"vitest: {v.group(1)}"
+    out = vitest[:max_lines]
+    if tally:
+        out.append(tally)
+    return out + tsc[:max_lines]
+
+
+def _failed_tests_from_log(log: str, max_lines: int = 10, max_bytes: int = 2048) -> str:
+    """The failures a job log names: pytest `FAILED`/`ERROR <nodeid> - <message>` lines plus its
+    last tally line, then vitest `FAIL` tests and tsc `error TS` lines (GRPH-2471)."""
+    log = _ANSI.sub("", log).replace("\r", "")
+    failed: list[str] = []
+    tally = ""
+    for line in log.splitlines():
+        m = _FAILED_LINE.match(line)
+        if m and m.group(1).strip() not in failed:
+            failed.append(m.group(1).strip())
+        t = _TALLY_LINE.search(re.sub(r"^\d{4}-\d\d-\d\dT[\d:.]+Z\s+", "", line.strip()))
+        if t:
+            tally = (t.group(1) or t.group(2) or t.group(3) or "").strip()
+    out = failed[:max_lines]
+    if tally:
+        out.append(tally)
+    out += _vitest_and_tsc_from_log([_LOG_STAMP.sub("", ln) for ln in log.splitlines()],
+                                    max_lines)
+    return "\n".join(out).encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
+
+
+def failed_test_summary(repo: Path, branch: str) -> str:
+    """The failing tests of `branch`'s red CI jobs, or why they could not be read (GRPH-1458).
+
+    `gh` works here (the planner's machine) and not in a child's sandbox, so the cause is read
+    once, now, and travels in the note. A bare job name is never the whole answer: when the
+    log cannot be read the summary says so.
+    """
+    from . import propose
+    not_failed = propose._PASSING | propose._RUNNING
+    try:
+        done = propose._gh(repo, "pr", "view", branch, "--json", "statusCheckRollup")
+        if done.returncode != 0:
+            return ("failing test names unavailable: gh pr view failed "
+                    f"({(done.stderr or '').strip()[:200]})")
+        rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return f"failing test names unavailable: could not read the check rollup ({exc})"
+    parts: list[str] = []
+    for check in rollup:
+        verdict = str(check.get("conclusion") or check.get("state") or "").upper()
+        if verdict in not_failed:
+            continue
+        name = str(check.get("name") or check.get("context") or "unknown job")
+        m = _JOB_ID.search(str(check.get("detailsUrl") or check.get("targetUrl") or ""))
+        if not m:
+            parts.append(f"{name}: log could not be read (no job id in the check URL)")
+            continue
+        try:
+            got = propose._gh(repo, "api",
+                              f"repos/{{owner}}/{{repo}}/actions/jobs/{m.group(1)}/logs",
+                              "--allow-escape-sequences")
+        except (OSError, subprocess.SubprocessError) as exc:
+            parts.append(f"{name}: log could not be read ({exc})")
+            continue
+        if got.returncode != 0:
+            parts.append(f"{name}: log could not be read "
+                         f"(gh api: {(got.stderr or '').strip()[:200]})")
+            continue
+        body = _failed_tests_from_log(got.stdout or "")
+        killed = job_killed(_ANSI.sub("", got.stdout or ""), verdict)
+        if body:
+            parts.append(f"{name}:\n{body}")
+        elif killed:
+            parts.append(f"{name}: {killed}")
+        else:
+            parts.append(f"{name}: log read, no pytest FAILED or ERROR lines found "
+                         f"(looked for {_FORMATS_LOOKED_FOR})")
+    return "\n".join(parts) or "failing test names unavailable: no failed check in the rollup"
+
+
+#: The prefix `merge.reopen_on_red` writes on `bounce_reason` (backend/app/services/fleet.py).
+REOPEN_ON_RED = "merge.reopen_on_red"
+_REOPEN_HEAD = re.compile(r"signed-off head ([0-9a-f]{7,40})")
+
+
+def red_tests_note_marker(head: str) -> str:
+    return f"gbfleet: failing tests at reopened head {head or 'unknown'}"
+
+
+def name_red_tests(planner: Graphban, repo: Path, item_id: str, agent_id: str = "") -> str | None:
+    """Name the failing tests on an item `merge.reopen_on_red` sent back (GRPH-1458).
+
+    The server reopens with the failing JOB names only ("failing jobs: fleet, windows"), and
+    the resumed child cannot read the log — its sandbox refuses `gh`, and should. `until`
+    runs where `gh` works, so before the next child is spawned on the item it reads the red
+    jobs' logs and appends their pytest FAILED lines as an evidence note, which the child
+    reads in `get_item_details`. Once per reopened head: the note is the record, so a
+    restarted loop does not write it twice. Returns the note written, else None.
+    """
+    try:
+        details = planner.call("get_item_details", id=item_id)
+    except Exception:  # noqa: BLE001 - a read failure is silence, as in `_item_brief`
+        return None
+    if not isinstance(details, dict):
+        return None
+    reason = str(details.get("bounce_reason") or "")
+    if not reason.startswith(REOPEN_ON_RED):
+        return None
+    m = _REOPEN_HEAD.search(reason)
+    marker = red_tests_note_marker(m.group(1) if m else "")
+    for ev in details.get("evidence") or []:
+        if isinstance(ev, dict) and str(ev.get("detail") or "").startswith(marker):
+            return None
+    branch = str(details.get("branch") or "").strip()
+    tests = (failed_test_summary(repo, branch) if branch else
+             "failing test names unavailable: the item records no branch to read CI for")
+    note = f"{marker} (read by gbfleet from the CI job logs; gh is not needed):\n{tests}"
+    args: dict = {"id": item_id, "evidence": [{"kind": "note", "detail": note}]}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("red_tests_refused", item=item_id,
+                     detail=f"{item_id}: could not record the failing tests: {exc}")
+        return None
+    observe.emit("red_tests_named", item=item_id, detail=note[:400])
+    return note
+
+
+REVIEW_CI_RED = "gbfleet.review_ci_red"
+
+
+def ci_red_reopen_note(head: str, job: str, tests: str = "") -> str:
+    """Evidence on a review row whose CI failed, sent back to its builder (GRPH-1471)."""
+    lead = (f"{REVIEW_CI_RED}: CI red at {head[:12]} — failing check: {job}. "
+            "gbfleet held review until the branch is green; fix on the branch, then move "
+            "back to review.")
+    if tests:
+        return f"{lead}\nFailing tests:\n{tests}"
+    return lead
+
+
+def ci_red_blocker(head: str, job: str, tests: str = "") -> str:
+    """Legacy name for the prose in a red-CI reopen note (GRPH-1392, GRPH-1471)."""
+    return ci_red_reopen_note(head, job, tests)
+
+
+#: The prefix `bounce_reason` carries when `_return_or_block_ci_red` sent the row back.
+CI_RED_BOUNCE = "gbfleet CI red:"
+
+
+def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, agent_id: str,
+                            *, repo: Path | None = None, branch: str = "") -> bool:
+    """Bounce a red review row to its author once; reopen a later red head to `next`.
+
+    False when the write was refused (the row then falls back to a reviewer).
+    A second red head is not parked `blocked`: that status is not claimable.
+    """
+    item = str(row.get("id") or "")
+    if review_held(row):
+        # GRPH-1501: a live review claim decides first; a rework would race its sign-off.
+        return False
+    reason = row.get("bounce_reason")
+    if reason is None:
+        try:
+            details = planner.call("get_item_details", id=item)
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            details = None
+        reason = details.get("bounce_reason") if isinstance(details, dict) else ""
+    if str(reason or "").startswith(CI_RED_BOUNCE):
+        return _block_ci_red(planner, item, head, job, agent_id, repo=repo, branch=branch)
+    tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
+    args: dict = {"id": item, "reason": f"{CI_RED_BOUNCE} {ci_red_blocker(head, job, tests)}"}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("bounce", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("review_ci_red_unrecorded", item=item, detail=str(exc))
+        return False
+    observe.emit("review_ci_red_bounced", item=item, commit=head, job=job,
+                 detail=f"{item}: returned to its author on {job} at {head[:12]}")
+    return True
+
+
+def _block_ci_red(planner: Graphban, item: str, head: str, job: str, agent_id: str,
+                  *, repo: Path | None = None, branch: str = "") -> bool:
+    """Reopen a review row to `next` when its CI is red. False when the write was refused.
+
+    GRPH-1471: a free-text `blocked` blocker is not claimable — the builder must get the item
+    back with the failing tests named, not a sentence that nothing hands out.
+    """
+    tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
+    note = ci_red_reopen_note(head, job, tests)
+    args: dict = {
+        "id": item,
+        "status": "next",
+        "blocker": "",
+        "evidence": [{"kind": "note", "detail": note}],
+    }
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("review_ci_red_unrecorded", item=item, detail=str(exc))
+        return False
+    observe.emit("review_ci_red_reopened", item=item, commit=head, job=job,
+                 detail=f"{item}: reopened on {job} at {head[:12]}")
+    return True
+
+
+#: Statuses a builder's blocker leaves its item in (GRPH-1708). One read each per poll.
+_BUILDER_CI_STATUSES = ("blocked", "next")
+_BUILDER_CI_LIMIT = 200
+
+#: A builder blocker that is about CI or a missing local engine, not a person (GRPH-1708).
+_BUILDER_CI_BLOCKER = re.compile(
+    r"\b(?:ci|postgres(?:ql)?|suite_green|engine_evidence|github actions|gh)\b",
+    re.IGNORECASE,
+)
+
+
+def _in_wave_scope(row: dict, prd: str | None, line: str | None) -> bool:
+    """Only the drain's own PRD or line. An unscoped drain matches nothing here."""
+    if line:
+        return row.get("line_id") == line
+    if prd:
+        return str(row.get("prd_id") or "") == prd
+    return False
+
+
+def _has_wait_tag(row: dict) -> bool:
+    tags = row.get("tags") or []
+    return any(str(t) in wait_mod.WAIT_TAGS for t in tags if t)
+
+
+def is_builder_ci_blocker(blocker: str) -> bool:
+    """Whether a free-text blocker names CI / Postgres / gh / suite_green (GRPH-1708)."""
+    text = str(blocker or "").strip()
+    if not text or deps.is_hold(text):
+        return False
+    if outcome_mod.is_no_progress_blocker(text):
+        # GRPH-2428. The stop quotes what the children were told, and that may name CI. It
+        # waits on a person; it is not a builder mistaking a missing local CI for a wait.
+        return False
+    return bool(_BUILDER_CI_BLOCKER.search(text))
+
+
+def _builder_ci_misblocked_rows(
+    planner: Graphban, prd: str | None, line: str | None,
+    *, inside: Callable[[dict], bool] | None = None,
+) -> list[dict]:
+    """Items a builder blocked mistaking missing local CI for a human wait (GRPH-1708).
+
+    Narrow on purpose: the row is in this drain's PRD or line, was built (`built_by`) on a
+    pushed `branch`, carries NO typed `wait:*` tag (a typed wait is a person's, P30 D11), and
+    its blocker text is about CI / Postgres / gh / suite_green — not a dependency hold, not a
+    decision. Anything else is left exactly as the wait read found it.
+    """
+    if not prd and not line and inside is None:
+        return []
+    # GRPH-2395: a `--drain` run names its rows with `inside` (the record's scopes).
+    in_scope = inside if inside is not None else (lambda r: _in_wave_scope(r, prd, line))
+    out: list[dict] = []
+    seen: set[str] = set()
+    for status in _BUILDER_CI_STATUSES:
+        got = planner.call("search_items", status=status, fields="full",
+                           limit=_BUILDER_CI_LIMIT)
+        rows = got.get("results") if isinstance(got, dict) else None
+        if not isinstance(rows, list):
+            raise ToolFailed("search_items", "error",
+                             f"{status} listing carried no results list")
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            item_id = str(row.get("id") or "")
+            if not item_id or item_id in seen:
+                continue
+            if not in_scope(row):
+                continue
+            if _has_wait_tag(row):
+                continue
+            if not str(row.get("built_by") or "").strip():
+                continue
+            if not str(row.get("branch") or "").strip():
+                continue
+            if not is_builder_ci_blocker(str(row.get("blocker") or "")):
+                continue
+            seen.add(item_id)
+            out.append(row)
+    return out
+
+
+def _apply_builder_ci_blockers(
+    planner: Graphban,
+    rows: list[dict],
+    repo: Path,
+    waits: list[str],
+    logged: set[tuple[str, str, str]],
+    *,
+    agent_id: str = "",
+) -> tuple[list[str], bool, bool]:
+    """Name builder CI waits and reopen a finished red head. Returns (waits, pending, reopened).
+
+    An id leaves `waits` only when it is reported here as CI pending or CI red. Green or
+    unknown CI leaves the row — and every typed wait — exactly as it was.
+    """
+    pending = False
+    reopened = False
+    waits = list(waits)
+    for row in rows:
+        item_id = str(row["id"])
+        branch = str(row.get("branch") or "")
+        state, head, job = ci_verdict(repo, branch)
+        if state not in ("red", "pending"):
+            continue
+        waits = [w for w in waits if w != item_id]
+        if state == "red":
+            # One reopen per red head: a child that blocks again on the same red head is
+            # named, not re-delegated in a loop.
+            key = ("builder_ci_red", item_id, head)
+            first = key not in logged
+            if first:
+                logged.add(key)
+                observe.emit(
+                    "builder_ci_red", item=item_id, commit=head, job=job,
+                    detail=f"{item_id}: builder blocked on missing local CI; "
+                           f"CI red at {head[:12]}: {job}",
+                )
+            if first and _block_ci_red(planner, item_id, head, job, agent_id,
+                                       repo=repo, branch=branch):
+                reopened = True
+            else:
+                wait_line = f"{item_id}: CI red ({job})"
+                if wait_line not in waits:
+                    waits.append(wait_line)
+            continue
+        pending = True
+        key = ("builder_ci_pending", item_id, head)
+        if key not in logged:
+            logged.add(key)
+            observe.emit(
+                "builder_ci_pending", item=item_id, commit=head,
+                detail=f"{item_id}: builder blocked; CI pending at {head[:12]}",
+            )
+        wait_line = f"{item_id}: CI pending at {head[:12]}"
+        if wait_line not in waits:
+            waits.append(wait_line)
+    return waits, pending, reopened
+
+
+# Sibling `until_*` modules refer to each other, so they are imported LAST: every name
+# above is bound before a sibling that is still loading asks for it (GRPH-2455).
+from .until_notices import Report
+from .until_review import _hand_exited_to_review, _release_empty_review, review_held

@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from gbfleet import until
+from gbfleet import until_merge
 from gbfleet.until import _apply_builder_ci_blockers, _builder_ci_misblocked_rows
 
 HEAD = "abcdef1234567890"
@@ -80,7 +81,7 @@ def test_line_scope_matches_line_rows():
 
 def test_green_or_unknown_ci_leaves_waits_untouched(monkeypatch):
     for state in ("green", "unknown"):
-        monkeypatch.setattr(until, "ci_verdict", lambda *a, s=state: (s, HEAD, ""))
+        monkeypatch.setattr(until_merge, "ci_verdict", lambda *a, s=state: (s, HEAD, ""))
         planner = _Planner({})
         waits, pending, reopened = _apply_builder_ci_blockers(
             planner, [ROW], Path("."), ["GRPH-1681", "GRPH-7"], set())
@@ -92,7 +93,7 @@ def test_green_or_unknown_ci_leaves_waits_untouched(monkeypatch):
 def test_wait_decision_row_survives_the_whole_read(monkeypatch):
     """The bounce repro: wait:decision + person blocker + green CI stays a wait."""
     tagged = {**ROW, "tags": ["wait:decision"], "blocker": "needs a person: decide pricing"}
-    monkeypatch.setattr(until, "ci_verdict", lambda *a: ("green", HEAD, ""))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("green", HEAD, ""))
     planner = _Planner({"blocked": [tagged], "next": []})
     rows = _builder_ci_misblocked_rows(planner, "PRD-86", None)
     waits, _, _ = _apply_builder_ci_blockers(
@@ -101,8 +102,8 @@ def test_wait_decision_row_survives_the_whole_read(monkeypatch):
 
 
 def test_red_reopens_once_per_head(monkeypatch):
-    monkeypatch.setattr(until, "ci_verdict", lambda *a: ("red", HEAD, "backend-postgres"))
-    monkeypatch.setattr(until, "failed_test_summary", lambda *a: "")
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", HEAD, "backend-postgres"))
+    monkeypatch.setattr(until_merge, "failed_test_summary", lambda *a: "")
     planner = _Planner({})
     logged: set = set()
     _apply_builder_ci_blockers(planner, [ROW], Path("."), [], logged, agent_id="P")
@@ -114,8 +115,8 @@ def test_red_reopens_once_per_head(monkeypatch):
 
 
 def test_red_head_reopens_and_names_the_job(monkeypatch):
-    monkeypatch.setattr(until, "ci_verdict", lambda *a: ("red", HEAD, "backend-postgres"))
-    monkeypatch.setattr(until, "failed_test_summary", lambda *a: "")
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", HEAD, "backend-postgres"))
+    monkeypatch.setattr(until_merge, "failed_test_summary", lambda *a: "")
     planner = _Planner({"blocked": [ROW], "next": [], "backlog": []})
     logged: set = set()
     waits, pending, reopened = _apply_builder_ci_blockers(
@@ -128,7 +129,7 @@ def test_red_head_reopens_and_names_the_job(monkeypatch):
 
 
 def test_pending_is_named_and_not_a_bare_wait_id(monkeypatch):
-    monkeypatch.setattr(until, "ci_verdict", lambda *a: ("pending", HEAD, ""))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("pending", HEAD, ""))
     planner = _Planner({})
     waits, pending, _ = _apply_builder_ci_blockers(
         planner, [ROW], Path("."), ["GRPH-1681"], set())
@@ -139,8 +140,8 @@ def test_pending_is_named_and_not_a_bare_wait_id(monkeypatch):
 
 def test_sabotage_skipping_reopen_names_ci_red_instead_of_redelegating(monkeypatch):
     """Sabotage: if `_block_ci_red` always refuses, the wait line must name the failing job."""
-    monkeypatch.setattr(until, "ci_verdict", lambda *a: ("red", HEAD, "backend"))
-    monkeypatch.setattr(until, "_block_ci_red", lambda *a, **k: False)
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", HEAD, "backend"))
+    monkeypatch.setattr(until_merge, "_block_ci_red", lambda *a, **k: False)
     waits, pending, reopened = _apply_builder_ci_blockers(
         _Planner({}), [ROW], Path("."), ["GRPH-1681"], set())
     assert reopened is False

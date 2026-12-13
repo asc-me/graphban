@@ -19,6 +19,7 @@ import subprocess
 from pathlib import Path
 
 from gbfleet import propose, until
+from gbfleet import until_merge
 
 HEAD = "abcdef1234567890"
 REFUSAL = (
@@ -52,7 +53,7 @@ def _forge(monkeypatch):
         return _cp(LOG)
 
     monkeypatch.setattr(propose, "_gh", fake)
-    monkeypatch.setattr(until, "ci_verdict", lambda *a: ("red", HEAD, "fleet"))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", HEAD, "fleet"))
     monkeypatch.setattr(until.observe, "emit", lambda *a, **k: None)
     return calls
 

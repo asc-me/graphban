@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 
 from gbfleet import propose, until
+from gbfleet import until_merge
 from gbfleet.until import _ci_attested
 
 ROW = {"id": "GRPH-1", "branch": "gb/x"}
@@ -89,7 +90,7 @@ def _gh(monkeypatch, rollup, *, rules=None, rules_rc=0):
     monkeypatch.setattr(propose, "find", lambda: "/usr/bin/gh")
     monkeypatch.setattr(propose, "_gh", fake)
     # The suite pins ci_verdict to unknown so no test shells out. This one is the reading.
-    monkeypatch.setattr(until, "ci_verdict",
+    monkeypatch.setattr(until_merge, "ci_verdict",
                         lambda repo, branch: propose.ci_rollup(repo, branch))
 
 
@@ -192,7 +193,7 @@ def test_actions_still_running_waits_on_the_external_status(monkeypatch):
 def test_a_green_head_lifts_the_external_hold(monkeypatch):
     seen = _events(monkeypatch)
     planner = _Planner()
-    monkeypatch.setattr(until, "ci_verdict", lambda *a: ("green", HEAD, ""))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("green", HEAD, ""))
     row = {**ROW, "blocker": until.external_hold_text(UNKEY)}
     got = _ci_attested([row], Path("."), set(), planner=planner, agent_id="GRPH-P1")
     assert got == ([row], [], [])
