@@ -287,6 +287,11 @@ def run(
     so the fruitless backoff and the no-progress stop work inside a hold as they do between
     processes. An installed service takes its `--every`; a one-off `until` takes None and
     exits as before.
+
+    A run that holds says what woke each cycle (GRPH-2445): `Report.stages["wakes"]` has one
+    entry per wait, `by` an `event` or the `poll`, beside the stage time the woken cycle
+    charged. A dropped or late event is a `poll` entry: the interval was waited and the cycle
+    read the state itself.
     """
     if planner.allowed & {"mint_enrolment"} and "mint_enrolment" in ALLOWED_TOOLS:
         raise ConfigError("ALLOWED_TOOLS must not include mint_enrolment")
@@ -487,11 +492,27 @@ def run(
             #: with the process and counts the adopted children too, as it always did.
             mark = PassMark()
             cycles = 0
+            #: The wake that started the cycle now running (GRPH-2445). None for the first
+            #: cycle of the process: the service (or a person) started that one.
+            woke: events_mod.Wake | None = None
+
+            def _woke(wake: "events_mod.Wake") -> None:
+                nonlocal woke
+                woke = wake
 
             def _stages() -> dict:
                 watched = progress.get("merging")
-                return time_stages(planner, wave, stages_path, progress,
-                                   merging=watched() if callable(watched) else None)
+                got = time_stages(planner, wave, stages_path, progress,
+                                  merging=watched() if callable(watched) else None)
+                if hold_for is not None:
+                    # GRPH-2445. Called once per cycle, when it ends: what woke the cycle
+                    # goes beside what the cycle charged. Only a run that waits between
+                    # cycles has the key, so its absence is "this run never waits", and an
+                    # empty list is "it could have and did not".
+                    got["wakes"] = [] if woke is None else [
+                        {**woke.record(),
+                         "items": {k: dict(v) for k, v in (got.get("items") or {}).items()}}]
+                return got
 
             def _count() -> None:
                 # GRPH-2426, GRPH-2428: the pass that just ended, into both records.
@@ -564,7 +585,7 @@ def run(
                     _cycle, children=children, progress=progress,
                     interval=hold_for,
                     waker=events_mod.Waker(events, sleep=sleep, clock=clock),
-                    on_hold=_held)
+                    on_hold=_held, on_wake=_woke)
             except ToolFailed as exc:
                 # GRPH-1669. A roster read (`fleet_status`) answered with a tool error.
                 # Stop the children this wave started and reap them — salvage and publish
@@ -715,6 +736,7 @@ def hold_cycles(
     cycle: Callable[[], Report], *, children: list[Child], progress: dict,
     interval: float, waker: "events_mod.Waker",
     on_hold: Callable[[Report], float | None] | None = None,
+    on_wake: Callable[["events_mod.Wake"], None] | None = None,
 ) -> Report:
     """Run cycles until one ends with nothing in flight (GRPH-2444).
 
@@ -726,6 +748,11 @@ def hold_cycles(
     `on_hold(result)` is called for each cycle that is held, before the wait: `run` counts
     the cycle as the pass it is (GRPH-2426, GRPH-2428) there. What it returns is the least
     the wait may last (the fruitless backoff), whatever arrives sooner.
+
+    `on_wake(wake)` is called when the wait ends, before the cycle it starts (GRPH-2445):
+    `run` puts what woke the cycle on its stage timings. An event that was dropped, or that
+    arrives after the interval, changes nothing here: the wait ends on the poll and the next
+    cycle reads the state itself, as every cycle does.
     """
     while True:
         result = cycle()
@@ -747,6 +774,8 @@ def hold_cycles(
                 f"than {owed:.0f}s from now"))
         wake = waker.wait(cycle_interest(children, progress), interval, at_least=owed)
         watchdog_mod.current.progress(f"wake:{wake.by}")
+        if on_wake is not None:
+            on_wake(wake)
 
 
 class PassMark:
@@ -788,12 +817,18 @@ class PassMark:
 
 
 def _add_stages(total: dict, got: dict) -> dict:
-    """Add one cycle's stage timings (`time_stages`) into `total`, and return `total`."""
+    """Add one cycle's stage timings (`time_stages`) into `total`, and return `total`.
+
+    `wakes` (GRPH-2445) is kept in cycle order, one entry per wait that started a cycle; it
+    is on `total` only when a cycle carried the key, which is a run that holds.
+    """
     for item, spans in (got.get("items") or {}).items():
         mine = total["items"].setdefault(item, {})
         for stage, seconds in (spans or {}).items():
             mine[stage] = float(mine.get(stage) or 0) + float(seconds or 0)
     total["completed"].extend(got.get("completed") or [])
+    if "wakes" in got:
+        total.setdefault("wakes", []).extend(got["wakes"] or [])
     return total
 
 

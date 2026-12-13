@@ -124,6 +124,11 @@ class Report:
     #: GRPH-2457. `{"items": {item: {stage: seconds}}, "completed": [{item, completed_at,
     #: totals}]}`: the time each touched item spent in each stage since the last pass. None
     #: when the run ended before a pass could be timed.
+    #: GRPH-2445. A run that waits between cycles (`until.hold_cycles`) adds `"wakes"`: one
+    #: `{by: "event" | "poll", waited, items, ...}` per wait, in order, where `items` is what
+    #: the cycle that wake started charged when it ended: the wait and the cycle's own
+    #: length (`events.Wake.record` for the rest). Absent on a run that never waits; `[]`
+    #: when it could have and no cycle was held.
     stages: dict | None = None
 
     def as_json(self) -> dict:
