@@ -443,8 +443,11 @@ def plan(repo: Path, scope: str = "user", home: Path | None = None,
     from gban import gitignore, playbooks, setup as setup_mod
 
     files = [".gitignore", setup_mod.SETTINGS_REL, playbooks.RECEIPT.as_posix()]
-    for slug in setup_mod.shipped_slugs():
-        files += [p.relative_to(repo).as_posix() for p in setup_mod.skill_dests(repo, slug)]
+    slugs = setup_mod.shipped_slugs()
+    skill_files: list[str] = []
+    for slug in slugs:
+        skill_files += [p.relative_to(repo).as_posix() for p in setup_mod.skill_dests(repo, slug)]
+    files += skill_files
     dests, _ = setup_mod.destinations(repo, scope, home or setup_mod.claude_home(),
                                       grok or setup_mod.grok_home())
     entries = []
@@ -455,19 +458,26 @@ def plan(repo: Path, scope: str = "user", home: Path | None = None,
             except ValueError:
                 pass
             continue
+        clash = _clash(dest, repo)
         for name in (setup_mod.LEDGER_SERVER, setup_mod.FLEET_SERVER):
             key, old, existed = setup_mod.entry_value(dest, repo, name)
             entries.append({"config": str(dest.path), "key": key, "project": str(repo.resolve()),
                             "action": "replace" if existed else "add",
-                            "old": old if existed else None, "written": False})
+                            "old": old if existed else None, "written": False,
+                            "harness": dest.harness,
+                            "replaces": clash if existed else None})
     seen: list[str] = []
     for f in files:
         if f not in seen:
             seen.append(f)
     files_of_pack = pack_files(pack) if pack is not None else None
+    repo_files = [{"path": f, "state": "edited" if (repo / f).is_file() else "new"}
+                  for f in seen]
+    for f in repo_files:
+        f["skill"] = f["path"] in skill_files
     return {"files": seen,
-            "repo_files": [{"path": f, "state": "edited" if (repo / f).is_file() else "new"}
-                           for f in seen],
+            "repo_files": repo_files,
+            "skills": skills_summary(slugs, [f for f in repo_files if f["skill"]]),
             "home_entries": entries,
             "services": list(services or []),
             "recommendation": recommendation,
@@ -479,6 +489,43 @@ def plan(repo: Path, scope: str = "user", home: Path | None = None,
             "detected": detect(repo),
             "kept": kept(repo, files_of_pack) if files_of_pack is not None else [],
             "pack_read": files_of_pack is not None}
+
+
+def skills_summary(slugs: list[str], files: list[dict]) -> dict:
+    """The shipped skills as one count (GRPH-2442): how many, in which folders, and how many of
+    their files are edited and new. The plan prints it as one line; `--verbose` lists the files."""
+    from gban import setup as setup_mod
+    return {"count": len(slugs), "folders": list(setup_mod.SKILL_DEST_DIRS),
+            "files": len(files), "edited": sum(1 for f in files if f["state"] == "edited"),
+            "new": sum(1 for f in files if f["state"] == "new")}
+
+
+def skills_line(skills: dict) -> str:
+    """'16 skills in .claude/skills and .agents/skills (32 files: 30 edited, 2 new)'."""
+    n, folders = skills.get("count", 0), list(skills.get("folders") or [])
+    where = (" and ".join(folders) if len(folders) <= 2 else
+             ", ".join(folders[:-1]) + " and " + folders[-1])
+    parts = [f"{skills[k]} {k}" for k in ("edited", "new") if skills.get(k)]
+    return (f"{n} skill{'s' if n != 1 else ''} in {where} ({skills.get('files', 0)} files"
+            + (": " + ", ".join(parts) if parts else "") + ")")
+
+
+def _clash(dest, repo: Path) -> dict | None:
+    """A Grok or Codex entry that points at ANOTHER repo's project (GRPH-2442). Those files hold
+    one entry per machine, so replacing it repoints that repo here: `{repo, project}` of what it
+    points at now, or None when it is this repo's or there is no entry."""
+    from gban import setup as setup_mod
+    if dest.harness not in ("grok", "codex"):
+        return None
+    old = setup_mod.existing_target(dest, repo)
+    if old is None:
+        return None
+    was_repo, was_project = old
+    try:
+        same = bool(was_repo) and Path(was_repo).resolve() == repo.resolve()
+    except (OSError, ValueError):
+        same = was_repo == str(repo)
+    return None if same else {"repo": was_repo or None, "project": was_project or None}
 
 
 def begin(repo: Path, url: str, project: str, planned: dict,
