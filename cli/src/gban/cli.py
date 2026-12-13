@@ -667,9 +667,16 @@ def cmd_adopt(args) -> int:
         return EXIT_REFUSED
     client = authenticated(url, act="adopt")
     asked = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
+    create = None
     try:
         project, how = setup_mod.resolve_project(
             client, repo, asked, config.settings().get("project", ""))
+        target = {"action": "use", "id": project, "how": how}
+    except setup_mod.NoProject as exc:
+        # Nothing here matches: the adopt makes the project, named after the directory, with
+        # the checkout's remote as its repo_url (GRPH-2435). The plan names it; --apply makes it.
+        create = {"action": "create", "name": exc.name, "repo_url": exc.repo_url}
+        project, how, target = "", "created by this adopt", create
     except setup_mod.Unresolved as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
@@ -680,18 +687,22 @@ def cmd_adopt(args) -> int:
     install = not args.no_install
     if not args.apply:
         # Read only, both of them: the plan changes no server state (GRPH-2416).
-        try:
-            recommendation = client.call("GET", f"/api/projects/{project}/rules/recommendation")
-        except (Unreachable, Refused, NoSession) as exc:
-            recommendation = {"level": None, "reason": f"could not read it: {exc}",
-                              "tightenings": [], "kept_outside": []}
+        if create:
+            recommendation = {"level": None, "state": "after_create",
+                              "reason": "previewed once the project exists — --apply creates "
+                              "it, previews the repo's rules against it, and applies only what "
+                              "that preview names", "tightenings": [], "kept_outside": []}
+        else:
+            # The scan --apply runs, previewed: nothing is written on the server, and a repo
+            # with no import run still gets a level (GRPH-2438).
+            recommendation = _adopt_preview(client, project, repo)
         planned = adopt_mod.plan(repo, args.scope, pack=pack,
                                  services=setup_mod.services_plan(url, repo, install),
-                                 recommendation=recommendation)
-        _out({"ok": True, "applied": False, "project": project, "plan": planned},
+                                 recommendation=recommendation, project=target)
+        _out({"ok": True, "applied": False, "project": project or None, "plan": planned},
              "\n".join(_adopt_plan_lines(repo, project, url, planned)), args.as_json)
         return 0
-    planned = adopt_mod.plan(repo, args.scope, pack=pack)
+    planned = adopt_mod.plan(repo, args.scope, pack=pack, project=target)
     try:
         manifest = adopt_mod.begin(repo, url, project, planned)
     except adopt_mod.Refused as exc:
@@ -701,6 +712,19 @@ def cmd_adopt(args) -> int:
     run, trial = None, None
     with adopt_mod.activate(manifest):
         try:
+            if create:
+                # Before the credential step: the key is minted in the project made here.
+                step = adopt_mod.PROJECT_STEP
+                project = setup_mod.create_project(client, create["name"], create["repo_url"])
+                done.append(step)
+                step = "gitignore"
+            # What the level step may apply, previewed before the rules import writes anything:
+            # the trial applies it only if the real run still says the same (GRPH-2438). On a
+            # terminal the person sees exactly the preview that is passed as `expect`.
+            shown = _adopt_preview(client, project, repo)
+            if shown.get("state") != "unknown" and sys.stderr.isatty():
+                print(f"{PROG}: rules previewed for {project}: {_preview_words(shown)}",
+                      file=sys.stderr)
             # The manifest folder is gitignored first, before a key or a copy of one is added.
             lines = gitignore_mod.ensure(repo)
             done.append(step)
@@ -741,16 +765,34 @@ def cmd_adopt(args) -> int:
                    if rules_mod.failed(run) else "")))
             done.append(step)
             step = "level"
-            trial = client.call("POST", f"/api/projects/{project}/rules/adopt-trial",
-                                {"run_id": run.get("id")})
-            lines.append(doctor_mod._line(
-                "ledger", doctor_mod.PASS, "rules",
-                (f"level {trial['level']} applied, " if trial.get("level") else
-                 f"no level ({trial.get('reason') or 'none recommended'}), ")
-                + f"{len(trial.get('observing') or [])} rules observing"
-                + (f", {len(trial.get('custom_rules') or [])} custom rules observing"
-                   if trial.get("custom_rules") else "")
-                + " — nothing the adopt applied blocks a claim, a review or a merge"))
+            if shown.get("state") == "unknown":
+                # Nothing was shown, so nothing is applied: a rule the person was not shown
+                # never is. The rest of the adopt stands.
+                trial = {"applied": False, "drift": False, "skipped": True,
+                         "reason": f"the preview failed: {shown.get('reason')}"}
+                lines.append(doctor_mod._line(
+                    "ledger", doctor_mod.UNKNOWN, "rules",
+                    f"no level applied — {trial['reason']}. Apply one from import run "
+                    f"{run.get('id')} on the web Rules page"))
+            else:
+                trial = client.call("POST", f"/api/projects/{project}/rules/adopt-trial",
+                                    {"run_id": run.get("id"), "expect": shown["expect"]})
+            if trial.get("drift"):
+                lines.append(doctor_mod._line(
+                    "ledger", doctor_mod.UNKNOWN, "rules",
+                    "no level applied — the repo's rules changed between the preview and the "
+                    f"apply: previewed {_expect_words(trial.get('previewed'))}, now "
+                    f"{_expect_words(trial.get('now'))}. Every other step stays applied; apply "
+                    f"the new level from import run {run.get('id')} on the web Rules page"))
+            elif not trial.get("skipped"):
+                lines.append(doctor_mod._line(
+                    "ledger", doctor_mod.PASS, "rules",
+                    (f"level {trial['level']} applied, " if trial.get("level") else
+                     f"no level ({trial.get('reason') or 'none recommended'}), ")
+                    + f"{len(trial.get('observing') or [])} rules observing"
+                    + (f", {len(trial.get('custom_rules') or [])} custom rules observing"
+                       if trial.get("custom_rules") else "")
+                    + " — nothing the adopt applied blocks a claim, a review or a merge"))
             done.append(step)
         except Exception as exc:
             # Stop here, and record what was written so far: `--undo` reverses a partial
@@ -760,8 +802,8 @@ def cmd_adopt(args) -> int:
                   f"in {manifest.path}; run `{PROG} adopt --undo` to put it back",
                   file=sys.stderr)
             if args.as_json:
-                print(json.dumps({"ok": False, "applied": False, "project": project,
-                                  "stopped_at": step, "done": done,
+                print(json.dumps({"ok": False, "applied": False, "project": project or None,
+                                  "stopped_at": step, "done": done, "error": str(exc),
                                   "manifest": str(manifest.path),
                                   "undo": f"{PROG} adopt --undo"}, indent=2, sort_keys=True))
             return 1
@@ -775,16 +817,60 @@ def cmd_adopt(args) -> int:
     human.append(f"\n     adopted {repo} onto {project}. Everything changed is in "
                  f"{manifest.path}; `{PROG} adopt --undo` puts it back")
     _out({"lines": lines, "ok": code == 0, "applied": True, "project": project,
+          "project_created": bool(create),
           "manifest": str(manifest.path), "done": done,
           "import_run": (run or {}).get("id"), "rules": trial, **made},
          "\n".join(human), args.as_json)
     return code
 
 
+def _adopt_preview(client, project: str, repo: Path) -> dict:
+    """The server's preview of the rules import (`POST .../import-runs/preview`): the level and
+    tightenings `--apply` would apply, nothing written (GRPH-2438). A refusal or a failure is
+    `state: unknown` with the reason — in the server's own words when it refused — never a
+    silent "none"."""
+    unknown = {"level": None, "state": "unknown", "tightenings": [], "kept_outside": []}
+    try:
+        rec = client.call("POST", f"/api/projects/{project}/rules/import-runs/preview",
+                          rules_mod.import_body(repo))
+    except Refused as exc:
+        return {**unknown, "reason": exc.detail + (f" — {exc.hint}" if exc.hint else "")}
+    except (Unreachable, NoSession, rules_mod.Unreadable) as exc:
+        return {**unknown, "reason": str(exc)}
+    if not isinstance(rec, dict):
+        return {**unknown, "reason": "the server's preview was not an object"}
+    return {**rec, "state": "previewed",
+            "expect": rec.get("expect") or adopt_mod.expect_of(rec)}
+
+
+def _expect_words(expect: dict | None) -> str:
+    e = expect if isinstance(expect, dict) else {}
+    t = e.get("tightenings") or []
+    return (f"level {e.get('profile') or 'none'}"
+            + (" + " + ", ".join(f"{x.get('rule_id')} {x.get('params') or ''}".rstrip()
+                                 for x in t) if t else ""))
+
+
+def _preview_words(rec: dict) -> str:
+    return _expect_words(rec.get("expect"))
+
+
 def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict) -> list[str]:
     """`gban adopt` without --apply: every item --apply would touch, and what stays outside."""
-    human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
-             "     repo files (snapshotted in the manifest before any change):"]
+    target = planned.get("project") or {}
+    if target.get("action") == "create":
+        human = [f"{PROG}: adopt {repo} onto a new project at {url} — dry run, nothing written",
+                 f"     project: create {target['name']}"
+                 + (f" (repo_url {target['repo_url']})" if target.get("repo_url") else
+                    " (no git remote, so no repo_url)")
+                 + " — no project here matches this directory; a name taken by a project "
+                 "you cannot read stops the apply (name one with --project). "
+                 f"`{PROG} adopt --undo` asks on a terminal whether to delete it (default no)"]
+    else:
+        human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
+                 f"     project: {project}"
+                 + (f" — {target['how']}" if target.get("how") not in (None, "named") else "")]
+    human.append("     repo files (snapshotted in the manifest before any change):")
     human += [f"       {f['path']}  ({f['state']})" for f in planned["repo_files"]]
     human += [f"       .gitignore + {line}" for line in planned["gitignore_lines"]]
     human.append("     home-config entries added or replaced:")
@@ -804,10 +890,16 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict) -> list
     rec = planned.get("recommendation") or {}
     level = rec.get("level")
     run = (f"from import run {rec['run_id']} at {str(rec.get('commit'))[:12]}"
-           if rec.get("run_id") else "")
+           if rec.get("run_id") else f"previewed at {str(rec['commit'])[:12]}"
+           if rec.get("commit") else "")
     human.append("     rules, all applied observing — nothing blocks a claim, a review or a "
-                 "merge (--apply runs a fresh import at HEAD first, and applies what it names):")
-    if level:
+                 "merge (--apply previews again, runs the import at HEAD, and applies the "
+                 "level only if that run names what its preview showed):")
+    if rec.get("state") == "unknown":
+        human.append(f"       rules: unknown — {rec.get('reason') or 'the preview failed'}")
+    elif rec.get("state") == "after_create":
+        human.append(f"       rules: previewed once the project exists — {rec.get('reason')}")
+    elif level:
         human.append(f"       level: {level.get('title') or level['profile']} {run}".rstrip())
         human += [f"         {h['rule_id']} (the repo holds it)" for h in level.get("held") or []]
         human += [f"         {m['rule_id']} (new to the repo)" for m in level.get("missing") or []]
@@ -838,6 +930,22 @@ def _confirm_project_delete(args, project: str, url: str) -> bool:
     return answer.strip() == project
 
 
+def _ask_delete_created(project: str) -> bool:
+    """A project the adopt itself created: ask on a terminal, default no. Without one it is
+    kept, as any other project is, unless `--delete-project --yes` was passed (GRPH-2437)."""
+    if not sys.stdin.isatty():
+        print(f"     it is kept; `{PROG} adopt --undo --delete-project --yes` deletes it too",
+              file=sys.stderr)
+        return False
+    print(f"     delete {project} as well — its items, PRDs, rules and history? [y/N] ",
+          end="", file=sys.stderr, flush=True)
+    try:
+        answer = input("")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
 def cmd_adopt_undo(args, repo: Path) -> int:
     """`gban adopt --undo`: reverse the newest adopt from its manifest (GRPH-P123)."""
     try:
@@ -852,10 +960,23 @@ def cmd_adopt_undo(args, repo: Path) -> int:
     # The server the adopt ran against, not whatever --server says now: the credential and
     # the project live there.
     client = authenticated(url, act="adopt --undo")
-    delete = args.delete_project and _confirm_project_delete(args, project, url)
-    if args.delete_project and not delete:
-        print(f"{PROG}: not confirmed; nothing was changed", file=sys.stderr)
+    if args.delete_project and not project:
+        # An apply that stopped before it created its project has none to delete.
+        print(f"{PROG}: this adopt names no project, so there is none to delete; "
+              f"run `{PROG} adopt --undo` without --delete-project", file=sys.stderr)
         return EXIT_REFUSED
+    # A project this adopt made, and did not delete again (GRPH-2437): undo names it and, on
+    # a terminal, asks whether it goes too.
+    created = bool(manifest.data.get("project_created")) and bool(project)
+    if created:
+        print(f"{PROG}: this adopt created the project {project} on {url}", file=sys.stderr)
+    if args.delete_project:
+        delete = _confirm_project_delete(args, project, url)
+        if not delete:
+            print(f"{PROG}: not confirmed; nothing was changed", file=sys.stderr)
+            return EXIT_REFUSED
+    else:
+        delete = created and _ask_delete_created(project)
 
     def revoke(key_id):
         try:
@@ -875,7 +996,7 @@ def cmd_adopt_undo(args, repo: Path) -> int:
     # removed last, only when every step — this one too — succeeded (GRPH-2418).
     result = adopt_mod.undo(manifest, revoke=revoke, export=export if args.export else None,
                             delete=delete_project if delete else None)
-    result["project"] = {"id": project, "server": url,
+    result["project"] = {"id": project or None, "server": url, "created": created,
                          "deleted": result.pop("project_deleted")}
     ok = not result["failed"]
     human = [f"{PROG}: undid the adopt of {repo} ({manifest.path})" if ok else
@@ -897,9 +1018,12 @@ def cmd_adopt_undo(args, repo: Path) -> int:
                      f"{left.get('sha256_now')} — {left['note']}")
     for f in result["failed"]:
         human.append(f"     FAILED {f['step']}: {f['error']}")
-    human.append(f"     project {project} on {url} "
-                 + ("deleted" if result["project"]["deleted"] else
-                    "kept, with its rules and history"))
+    if project:
+        human.append(f"     project {project} on {url} "
+                     + ("deleted" if result["project"]["deleted"] else
+                        "kept, with its rules and history"))
+    else:
+        human.append(f"     no project was created on {url}")
     if result["manifest_removed"]:
         human.append(f"     manifest folder removed ({manifest.dir})")
     elif any(f["step"] == "manifest folder" for f in result["failed"]):

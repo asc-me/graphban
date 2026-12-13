@@ -1645,6 +1645,64 @@ class Unresolved(Exception):
     """The directory does not name a project on this deployment (GRPH-795)."""
 
 
+class NoProject(Unresolved):
+    """No project matches the directory at all — not by remote, not by name (GRPH-2435).
+
+    Still an `Unresolved`, so `gban setup` and `gban swamp setup` refuse as before. `gban adopt`
+    catches it and plans to create the project: `name` is the directory's, `repo_url` the
+    checkout's first remote (normalized) or None. A remote or name that matches SEVERAL projects
+    is a plain `Unresolved`, and stays refused everywhere."""
+
+    def __init__(self, message: str, name: str, repo_url: str | None):
+        super().__init__(message)
+        self.name = name
+        self.repo_url = repo_url
+
+
+class NameTaken(Exception):
+    """The name `gban adopt` would create is held by a project the caller cannot read
+    (GRPH-2437). The fix is `--project`; no other name is tried."""
+
+
+def project_id_for(name: str) -> str:
+    """The id `POST /api/projects` gives a project of this name when that id is free — the rule
+    in backend/app/services/projects.py:unique_slug before it adds a `-2`."""
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:32] or "project"
+
+
+def create_project(client, name: str, repo_url: str | None = None) -> str:
+    """Create the project `gban adopt` planned, and return its id (GRPH-2435).
+
+    The adopt manifest records the project the moment the server makes it — before the
+    `repo_url` patch — so a failure after that point still leaves a manifest that names it."""
+    made = client.call("POST", "/api/projects", {"name": name})
+    pid = str((made or {}).get("id") or "") if isinstance(made, dict) else ""
+    if not pid:
+        raise RuntimeError(f"the server created no project for {name!r}")
+    adopt.note_project(pid, name, repo_url)
+    if pid != project_id_for(name):
+        # The server gives a taken id a `-2` rather than refusing it (unique_slug). The name is
+        # held by a project the caller cannot read — they would have matched it otherwise — so
+        # the suffixed one is deleted again and the adopt stops: it never picks another name
+        # silently (GRPH-2437).
+        kept = ""
+        try:
+            client.call("DELETE", f"/api/projects/{pid}")
+            adopt.note_project_unmade()
+        except (Unreachable, Refused) as exc:
+            # Still recorded as created in the manifest, so `--undo` offers to delete it.
+            why = exc.detail if isinstance(exc, Refused) else str(exc)
+            kept = (f"; deleting {pid!r} again failed ({why}), so it is kept and "
+                    "`gban adopt --undo` offers to delete it")
+        raise NameTaken(
+            f"the name {name!r} is taken by a project you cannot read (the server would have "
+            f"named this one {pid!r}); no other name is tried — name the project to adopt "
+            f"onto with --project{kept}")
+    if repo_url:
+        client.call("PATCH", f"/api/projects/{pid}", {"repo_url": repo_url})
+    return pid
+
+
 def resolve_project(client, here: Path, asked: str = "", stored: str = "") -> tuple[str, str]:
     """Which project this directory belongs to. `(project_id, how)`.
 
@@ -1680,10 +1738,11 @@ def resolve_project(client, here: Path, asked: str = "", stored: str = "") -> tu
             f"{here.name!r} matches several projects ({', '.join(sorted(str(p.get('id')) for p in hits))}), "
             "so none was chosen — name one with --project")
     known = ", ".join(sorted(str(p.get("id") or "") for p in projects)) or "none"
-    raise Unresolved(
+    raise NoProject(
         f"unable to resolve a project: no project here is named {slug(here.name)!r} "
         f"(you can read: {known})"
         + (f". A default of {stored!r} is stored from `gban login`, and is deliberately NOT "
            f"used here — this directory is not its repository. Pass --project {stored} if you "
            "mean it" if stored else "")
-        + (". Name one with --project" if not stored else ""))
+        + (". Name one with --project" if not stored else ""),
+        here.name, remotes[0] if remotes else None)

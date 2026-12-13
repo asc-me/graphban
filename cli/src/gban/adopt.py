@@ -130,6 +130,18 @@ def note_credential(minted: object, reused: bool = False) -> None:
         m.credential(minted, reused)
 
 
+def note_project(project: str, name: str, repo_url: str | None) -> None:
+    m = active()
+    if m is not None:
+        m.project_created(project, name, repo_url)
+
+
+def note_project_unmade() -> None:
+    m = active()
+    if m is not None:
+        m.project_unmade()
+
+
 def saved_as() -> Path | None:
     """What setup names instead of a `.bak-<stamp>` path inside an adopt: the manifest."""
     m = active()
@@ -215,6 +227,22 @@ class Manifest:
 
     def credential(self, minted: object, reused: bool) -> None:
         self.data["credential"] = {"id": minted, "reused": bool(reused)}
+        self.save()
+
+    def project_created(self, project: str, name: str, repo_url: str | None) -> None:
+        """This adopt made the server project (GRPH-2435). Undo keeps it, as it keeps any
+        project; `--undo --delete-project` deletes it."""
+        self.data["project"] = project
+        self.data["project_created"] = {"id": project, "name": name, "repo_url": repo_url,
+                                        "created_at": _iso()}
+        self.save()
+
+    def project_unmade(self) -> None:
+        """The project this adopt created was deleted again — its name was taken (GRPH-2437) —
+        so there is none for undo to offer. The record of the attempt stays."""
+        self.data["project"] = ""
+        if isinstance(self.data.get("project_created"), dict):
+            self.data["project_created"]["deleted_at"] = _iso()
         self.save()
 
     def settle(self, state: str, step: str | None = None, why: str = "") -> None:
@@ -357,6 +385,9 @@ def detect(repo: Path) -> list[dict]:
 
 
 #: The order `gban adopt --apply` takes, each a step a failure stops at (GRPH-2416).
+#: The step `--apply` runs first when no project matched the directory (GRPH-2435).
+PROJECT_STEP = "project"
+
 STEPS = ("manifest", "gitignore", "setup", "playbook pack", "services", "rules import",
          "level")
 
@@ -384,16 +415,30 @@ def outside(recommendation: dict | None) -> list[str]:
     return out
 
 
+def expect_of(rec: dict | None) -> dict:
+    """What the person is shown and `adopt-trial` must still find (GRPH-2438): the level's
+    profile and each tightening's rule id and params — the server's `rules_recommend.expect_of`,
+    for a server whose preview does not carry `expect`."""
+    rec = rec or {}
+    level = rec.get("level")
+    return {"profile": level.get("profile") if isinstance(level, dict) else level,
+            "tightenings": sorted(({"rule_id": t.get("rule_id"), "params": t.get("params") or {}}
+                                   for t in rec.get("tightenings") or []),
+                                  key=lambda t: (str(t["rule_id"]), repr(t["params"])))}
+
+
 def plan(repo: Path, scope: str = "user", home: Path | None = None,
          grok: Path | None = None, pack: object = None, services: list[dict] | None = None,
-         recommendation: dict | None = None) -> dict:
+         recommendation: dict | None = None, project: dict | None = None) -> dict:
     """Every repo file and home entry the adopt expects to write, read without changing anything.
 
     A file found only during apply (a pack file the server sends) is snapshotted when it is
     reached, through `touch`, before it is written. `pack` is the server's `/api/playbooks`
     answer: each of its paths that holds the repo's own file is listed in `kept`. `services`
-    (`setup.services_plan`) and `recommendation` (the server's `/rules/recommendation`, read
-    only) are carried as given; `outside` is derived from the second.
+    (`setup.services_plan`) and `recommendation` (the server's `/rules/import-runs/preview`,
+    which writes nothing — GRPH-2438) are carried as given; `outside` is derived from the second. `project` says which
+    server project the adopt lands on: `{"action": "use", "id", "how"}`, or `{"action":
+    "create", "name", "repo_url"}` when none matched — then `--apply` creates it first.
     """
     from gban import gitignore, playbooks, setup as setup_mod
 
@@ -427,7 +472,9 @@ def plan(repo: Path, scope: str = "user", home: Path | None = None,
             "services": list(services or []),
             "recommendation": recommendation,
             "outside": outside(recommendation),
-            "steps": list(STEPS),
+            "project": project,
+            "steps": (list(STEPS[:1]) + [PROJECT_STEP] + list(STEPS[1:])
+                      if (project or {}).get("action") == "create" else list(STEPS)),
             "gitignore_lines": gitignore.missing(repo) if gitignore.usable(repo) else [],
             "detected": detect(repo),
             "kept": kept(repo, files_of_pack) if files_of_pack is not None else [],
@@ -460,7 +507,8 @@ def begin(repo: Path, url: str, project: str, planned: dict,
                                           for e in planned.get("home_entries", [])],
             "gitignore_lines": [], "planned_gitignore_lines": list(
                 planned.get("gitignore_lines", [])),
-            "services": [], "credential": None, "undone_at": None}
+            "services": [], "credential": None, "project_created": None,
+            "undone_at": None}
     manifest = Manifest(repo, folder, data)
     try:
         folder.mkdir(parents=True)

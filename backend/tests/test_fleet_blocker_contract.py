@@ -35,6 +35,16 @@ KNOWN_WRITERS = {
     ("until.py", "external_hold_text(checks)"),
     ("until.py", "text"),
     ("until.py", "f'planner decision: duplicate or superseded — {detail}'"),
+    # Not a write: the no-progress backstop's local record of an item's current blocker,
+    # read from the server row. `test_no_progress_record_is_not_sent` holds it to that.
+    ("until.py", "str((row or {}).get('blocker') or '')"),
+}
+
+#: `blocker=text` writers in until.py, by enclosing function, and what builds `text`.
+TEXT_WRITERS = {
+    "_hold": "dependency hold",
+    "_keep_for_rework": "dependency hold",
+    "_write_no_progress_blocker": "no-progress stop",
 }
 
 
@@ -134,11 +144,14 @@ def test_dependency_hold_mark_is_a_gbfleet_hold():
     mark = _module_str("deps.py", "HOLD_MARK")
     assert _accepted(mark), mark
     assert _returns_use(_function("deps.py", "hold_text"), "HOLD_MARK")
-    # Both `blocker=text` writers in until.py build `text` from the dependency hold.
+    # Every `blocker=text` writer in until.py is listed, and the dependency-hold ones build
+    # `text` from the hold.
     texts = [fn for name, v, fn in _writers() if (name, ast.unparse(v)) == ("until.py", "text")]
-    assert len(texts) == 2, texts
+    assert all(fn is not None for fn in texts), texts
+    assert sorted(fn.name for fn in texts) == sorted(TEXT_WRITERS), [fn.name for fn in texts]
     for fn in texts:
-        assert fn is not None
+        if TEXT_WRITERS[fn.name] != "dependency hold":
+            continue
         built = [n.value for n in ast.walk(fn) if isinstance(n, ast.Assign)
                  and any(isinstance(t, ast.Name) and t.id == "text" for t in n.targets)]
         assert built, fn.name
@@ -159,3 +172,42 @@ def test_planner_decision_blocker_names_a_decision():
     head = value.values[0]
     assert isinstance(head, ast.Constant) and isinstance(head.value, str)
     assert _accepted(head.value), head.value
+
+
+def _rendered(name: str, func: str, consts: dict[str, str]) -> str:
+    """The string `func` returns, with each `{NAME}` from `consts` filled in and every other
+    placeholder left empty. `func` must return one f-string (or a concatenation of them)."""
+    returns = [n.value for n in ast.walk(_function(name, func))
+               if isinstance(n, ast.Return) and n.value is not None]
+    assert len(returns) == 1, f"{name}:{func} no longer returns one string"
+    parts: list[str] = []
+    for node in ast.walk(returns[0]):
+        if isinstance(node, ast.JoinedStr):
+            for piece in node.values:
+                if isinstance(piece, ast.Constant):
+                    parts.append(str(piece.value))
+                elif isinstance(piece, ast.FormattedValue):
+                    parts.append(consts.get(ast.unparse(piece.value), ""))
+    assert parts, f"{name}:{func} no longer returns an f-string"
+    return "".join(parts)
+
+
+def test_no_progress_stop_blocker_is_accepted():
+    """`_write_no_progress_blocker` writes `drain_outcome.no_progress_blocker(...)`."""
+    fn = _function("until.py", "_write_no_progress_blocker")
+    built = [ast.unparse(n.value) for n in ast.walk(fn) if isinstance(n, ast.Assign)
+             and any(isinstance(t, ast.Name) and t.id == "text" for t in n.targets)]
+    assert built and all("no_progress_blocker(" in src for src in built), built
+    mark = _module_str("drain_outcome.py", "NO_PROGRESS_MARK")
+    text = _rendered("drain_outcome.py", "no_progress_blocker", {"NO_PROGRESS_MARK": mark})
+    assert mark in text, text
+    assert _accepted(text), text
+
+
+def test_no_progress_record_is_not_sent():
+    """The `"blocker":` entry in `_stop_no_progress_items` is a local record. The function
+    sends nothing to the server itself; the write goes through `_write_no_progress_blocker`."""
+    fn = _function("until.py", "_stop_no_progress_items")
+    calls = [ast.unparse(n.func) for n in ast.walk(fn) if isinstance(n, ast.Call)]
+    assert not any(c.endswith(".call") for c in calls), calls
+    assert "_write_no_progress_blocker" in calls, calls

@@ -27,8 +27,9 @@ class Server:
     """Mints a key and answers `get_context` for the keys it issued, as test_setup's does."""
 
     def __init__(self):
-        self.minted, self.issued, self.by_id = [], set(), {}
+        self.minted, self.issued, self.by_id, self.key_project = [], set(), {}, {}
         self.revoked, self.deleted, self.projects = [], [], {"core"}
+        self.listing = [{"id": "core", "name": "Core", "repo_url": None}]  # GET /api/projects
         self.rules = [{"id": "R1", "title": "Two agents per change",
                        "summary": "A builder never\n  signs off its own work.",
                        "enforcement": "observe"}]
@@ -47,8 +48,29 @@ class Server:
                                                          "review.sabotage_required"],
                       "applied": ["merge.done_predicates", "review.sabotage_required"],
                       "custom_rules": [], "left": []}
+        self.previews = []  # each preview's body: a preview is a read, never a write
+        self.preview_refusal = None  # a `Refused` the preview raises, as the scan would
+        self.now = None  # the real run's `expect`, when it differs from the preview's
 
     def call(self, method, path, body=None):
+        # `/api/projects` and its rule routes, for any project id (GRPH-2435).
+        if method == "GET" and path == "/api/projects":
+            return [dict(p) for p in self.listing]
+        if method == "POST" and path == "/api/projects":
+            pid = setup_mod.slug(body["name"])
+            self.writes.append(("create-project", body))
+            self.listing.append({"id": pid, "name": body["name"], "repo_url": None})
+            self.projects.add(pid)
+            return {"id": pid, "name": body["name"]}
+        if method == "PATCH" and path.startswith("/api/projects/"):
+            pid = path.rsplit("/", 1)[1]
+            self.writes.append(("patch-project", pid, body))
+            for p in self.listing:
+                if p["id"] == pid:
+                    p.update(body)
+            return {"id": pid, **body}
+        if path.startswith("/api/projects/") and "/rules/" in path:
+            path = "/api/projects/core/rules/" + path.split("/rules/", 1)[1]
         if path == "/api/playbooks":
             if self.pack is None:
                 raise Refused(404, "no pack", "")
@@ -57,6 +79,7 @@ class Server:
             self.minted.append(body)
             fresh = f"gb_sk_new{len(self.minted)}"
             self.issued.add(fresh)
+            self.key_project[fresh] = body.get("project_id") or "core"
             self.by_id[f"key_{len(self.minted)}"] = fresh
             return {"id": f"key_{len(self.minted)}", "plaintext": fresh}
         if method == "DELETE" and path.startswith("/api/api-keys/"):
@@ -67,16 +90,25 @@ class Server:
         if method == "DELETE" and path.startswith("/api/projects/"):
             self.deleted.append(path.rsplit("/", 1)[1])
             self.projects.discard(path.rsplit("/", 1)[1])
+            self.writes.append(("delete-project", path.rsplit("/", 1)[1]))
             return {}
         if method == "GET" and path.startswith("/api/rules?project_id="):
             return {"version": "x", "rules": self.rules}
-        if method == "GET" and path == "/api/projects/core/rules/recommendation":
-            return self.recommendation
+        if method == "POST" and path == "/api/projects/core/rules/import-runs/preview":
+            # Writes nothing (GRPH-2438): not appended to `writes`.
+            self.previews.append(body)
+            if self.preview_refusal is not None:
+                raise self.preview_refusal
+            rec = {**self.recommendation, "run_id": None, "previewed": True}
+            return {**rec, "expect": adopt.expect_of(rec)}
         if method == "POST" and path == "/api/projects/core/rules/import-runs/scan":
             self.writes.append(("import", body))
             return {"id": 9, "commit": body["commit"], "findings": [], "sources_unread": []}
         if method == "POST" and path == "/api/projects/core/rules/adopt-trial":
             self.writes.append(("adopt-trial", body))
+            if self.now is not None and body.get("expect") != self.now:
+                return {"applied": False, "drift": True, "previewed": body.get("expect"),
+                        "now": self.now, "level": self.now["profile"]}
             return self.trial
         raise AssertionError(f"unexpected {method} {path}")
 
@@ -85,7 +117,8 @@ def _context(server):
     def call(self, method, path, body=None):
         if self.api_key not in server.issued:
             raise Refused(401, "invalid api key", "")
-        ctx = {"project_id": "core", "writable_projects": ["core"], "key_project_id": "core",
+        pid = server.key_project.get(self.api_key, "core")
+        ctx = {"project_id": pid, "writable_projects": [pid], "key_project_id": pid,
                "eligible_roles": ["planner", "worker"], "fleet_wave": None, "missing_tiers": []}
         return {"result": {"content": [{"text": json.dumps(ctx)}]}}
     return call
@@ -370,7 +403,7 @@ def test_undo_returns_every_repo_file_and_home_config_byte_identical(world, caps
         setup_mod.Client(URL, api_key="gb_sk_new1").call("POST", "/api/mcp", {})
     # The project, its rules and history stay on the server.
     assert server.projects == {"core"} and server.deleted == []
-    assert out["project"] == {"id": "core", "server": URL, "deleted": False}
+    assert out["project"] == {"id": "core", "server": URL, "created": False, "deleted": False}
     # Undone: the manifest folder is removed last, so the repo is byte-identical with nothing
     # filtered out; it can be adopted again, and a second undo has nothing to do.
     assert _tree(repo, home) == before
@@ -859,13 +892,15 @@ def test_the_plan_changes_nothing_anywhere_and_names_every_item(world, capsys):
     assert [s["name"] for s in plan["services"]] == ["supervisor", "harness bridge",
                                                      "code map service"]
     assert plan["recommendation"]["level"]["profile"] == "standard"
+    # The level comes from the preview (GRPH-2438), which ships the scan's own body.
+    assert len(server.previews) == 1 and "commit" in server.previews[0]
     assert any(".pre-commit-config.yaml:1-4: ruff on commit" in o for o in plan["outside"])
     assert plan["steps"] == list(adopt.STEPS)
 
     assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
     human = capsys.readouterr().out
     for want in (".gitignore  (edited)", ".graphban/playbooks.json  (new)",
-                 "code map service: ", "level: Standard from import run 3",
+                 "code map service: ", "level: Standard previewed at abc123def456",
                  "review.sabotage_required (the repo holds it)",
                  "merge.done_predicates (new to the repo)",
                  "tightening: review.tests_broken", "all applied observing",
@@ -894,11 +929,14 @@ def test_apply_runs_the_steps_in_order_and_ends_with_every_rule_observing(world,
     assert _adopt("--apply") == 0
 
     out = json.loads(capsys.readouterr().out)
-    assert order == [("setup", False), ("playbook pack", None), ("services", None),
-                     ("scan", None), ("adopt-trial", None)]
+    assert order == [("preview", None), ("setup", False), ("playbook pack", None),
+                     ("services", None), ("scan", None), ("adopt-trial", None)]
     assert out["done"] == list(adopt.STEPS)
     assert out["import_run"] == 9
-    assert world["server"].writes[1] == ("adopt-trial", {"run_id": 9})
+    # The trial is told what was previewed: the profile and each tightening (GRPH-2438).
+    assert world["server"].writes[1] == ("adopt-trial", {"run_id": 9, "expect": {
+        "profile": "standard",
+        "tightenings": [{"rule_id": "review.tests_broken", "params": {"min_tests_failed": 1}}]}})
     assert out["rules"]["observing"] == out["rules"]["applied"]
     rules_line = next(l for l in out["lines"] if l["name"] == "rules")
     assert "2 rules observing" in rules_line["detail"]
@@ -938,3 +976,203 @@ def test_no_install_installs_no_service(world, capsys, monkeypatch):
     assert _adopt("--apply", "--no-install") == 0
     [path] = adopt.manifests(world["repo"])
     assert json.loads(path.read_text(encoding="utf-8"))["services"] == []
+
+
+# ---- a repo no project matches: the adopt creates one (GRPH-2435) -------------------------------
+
+
+def _adopt_unnamed(*extra: str) -> int:
+    """`gban adopt` as a person runs it in a fresh repo: no --project, no stored default."""
+    return cli_mod.main(["--json", "--server", URL, "adopt", "--no-report", *extra])
+
+
+@pytest.fixture()
+def fresh(world, monkeypatch):
+    """A server with no projects, and a checkout with an origin remote."""
+    monkeypatch.delenv(config.PROJECT_ENV, raising=False)
+    _git(world["repo"], "remote", "add", "origin", "git@github.com:Acme/Repo.git")
+    world["server"].listing = []
+    world["server"].projects = set()
+    return world
+
+
+def test_the_plan_names_the_project_it_will_create_and_changes_nothing(fresh, capsys):
+    repo, server = fresh["repo"], fresh["server"]
+    before = _tree(repo, fresh["home"])
+
+    code = _adopt_unnamed()
+
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    assert out["applied"] is False and out["project"] is None
+    assert out["plan"]["project"] == {"action": "create", "name": "repo",
+                                      "repo_url": "github.com/acme/repo"}
+    assert out["plan"]["steps"][:3] == ["manifest", "project", "gitignore"]
+    assert server.writes == [] and server.listing == [] and server.minted == []
+    assert _tree(repo, fresh["home"]) == before
+
+
+def test_the_human_plan_says_create(fresh, capsys):
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0
+    text = capsys.readouterr().out
+    assert "project: create repo (repo_url github.com/acme/repo)" in text
+
+
+def test_apply_creates_the_project_first_and_the_manifest_records_it(fresh, capsys):
+    repo, server = fresh["repo"], fresh["server"]
+
+    code = _adopt_unnamed("--apply")
+
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    assert out["project"] == "repo" and out["project_created"] is True
+    assert out["done"][:3] == ["manifest", "project", "gitignore"]
+    # Created, then given the remote, before the credential is minted — and minted in it.
+    assert server.writes[0] == ("create-project", {"name": "repo"})
+    assert server.writes[1] == ("patch-project", "repo", {"repo_url": "github.com/acme/repo"})
+    assert [k["project_id"] for k in server.minted] == ["repo"]
+    assert server.listing == [{"id": "repo", "name": "repo", "repo_url": "github.com/acme/repo"}]
+    [path] = adopt.manifests(repo)
+    m = json.loads(path.read_text())
+    assert m["project"] == "repo" and m["state"] == "applied"
+    assert m["project_created"]["id"] == "repo"
+    assert m["project_created"]["repo_url"] == "github.com/acme/repo"
+
+
+def test_without_a_remote_the_created_project_has_no_repo_url(fresh, capsys):
+    _git(fresh["repo"], "remote", "remove", "origin")
+    assert _adopt_unnamed("--apply") == 0, capsys.readouterr()
+    assert [w[0] for w in fresh["server"].writes].count("patch-project") == 0
+    assert fresh["server"].writes[0] == ("create-project", {"name": "repo"})
+
+
+def test_a_project_matching_the_remote_or_name_is_used_and_nothing_is_created(fresh, capsys):
+    server = fresh["server"]
+    server.listing = [{"id": "core", "name": "Core", "repo_url": "github.com/acme/repo"}]
+    server.projects = {"core"}
+
+    code = _adopt_unnamed("--apply")
+
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    assert out["project"] == "core" and out["project_created"] is False
+    assert not [w for w in server.writes if w[0] == "create-project"]
+    m = json.loads(adopt.manifests(fresh["repo"])[0].read_text())
+    assert m["project"] == "core" and m["project_created"] is None
+
+
+@pytest.mark.parametrize("listing", [
+    [{"id": "a", "name": "A", "repo_url": "github.com/acme/repo"},
+     {"id": "b", "name": "B", "repo_url": "github.com/acme/repo"}],
+    [{"id": "repo", "name": "x", "repo_url": None},
+     {"id": "y", "name": "Repo", "repo_url": None}],
+])
+def test_several_matches_are_still_refused_and_nothing_is_created(fresh, capsys, listing):
+    fresh["server"].listing = listing
+    before = _tree(fresh["repo"])
+
+    code = _adopt_unnamed("--apply")
+
+    assert code == cli_mod.EXIT_REFUSED
+    assert "matches several projects" in capsys.readouterr().err
+    assert fresh["server"].writes == [] and _tree(fresh["repo"]) == before
+
+
+def test_undo_keeps_a_created_project_and_delete_project_deletes_it(fresh, capsys):
+    server = fresh["server"]
+    assert _adopt_unnamed("--apply") == 0
+    capsys.readouterr()
+
+    assert _adopt_unnamed("--undo") == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["project"] == {"id": "repo", "server": URL, "created": True, "deleted": False}
+    assert "repo" in server.projects and server.deleted == []
+
+    assert _adopt_unnamed("--apply") == 0
+    capsys.readouterr()
+    assert _adopt_unnamed("--undo", "--delete-project", "--yes") == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["project"]["deleted"] is True and server.deleted == ["repo"]
+
+
+# ---- the plan previews the import; the apply applies only what was previewed (GRPH-2438) -------
+#
+# The failure these exist for: a plan that says "none" when the server refused to answer, and an
+# apply that applies rules nobody was shown because the repo changed in between.
+
+def test_a_refused_preview_prints_unknown_with_the_servers_reason_and_the_rest_of_the_plan(
+        world, capsys):
+    world["server"].preview_refusal = Refused(403, "read-only access to this project's project")
+
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+
+    human = capsys.readouterr().out
+    assert "rules: unknown — read-only access to this project's project" in human
+    assert "level: none" not in human
+    for want in (".gitignore  (edited)", "stays outside Graphban:",
+                 "manifest, gitignore, setup, playbook pack, services, rules import, level"):
+        assert want in human, want
+    assert world["server"].writes == []
+
+
+def test_the_plan_for_a_project_it_will_create_says_previewed_once_it_exists(fresh, capsys):
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0
+    human = capsys.readouterr().out
+    assert "rules: previewed once the project exists" in human
+    assert fresh["server"].previews == []  # nothing to preview against yet
+
+
+def _drift(server):
+    server.now = {"profile": "exploratory", "tightenings": []}
+
+
+def test_apply_on_drift_exits_0_keeps_every_step_and_names_both_levels(world, capsys):
+    _drift(world["server"])
+
+    code = _adopt("--apply")
+
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    assert out["done"] == list(adopt.STEPS)
+    assert out["rules"]["drift"] is True and out["rules"]["applied"] is False
+    line = next(l for l in out["lines"] if l["name"] == "rules")["detail"]
+    assert "previewed level standard + review.tests_broken" in line
+    assert "now level exploratory" in line
+    assert "import run 9 on the web Rules page" in line
+    [path] = adopt.manifests(world["repo"])
+    assert json.loads(path.read_text(encoding="utf-8"))["state"] == "applied"
+
+
+def test_apply_on_drift_prints_both_levels_to_a_person(world, capsys):
+    _drift(world["server"])
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--apply",
+                         "--no-report"]) == 0
+    human = capsys.readouterr().out
+    assert "previewed level standard" in human and "now level exploratory" in human
+    assert "web Rules page" in human
+
+
+def test_a_project_the_adopt_created_stays_created_on_drift(fresh, capsys):
+    _drift(fresh["server"])
+
+    code = _adopt_unnamed("--apply")
+
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    assert out["project_created"] is True and out["rules"]["drift"] is True
+    assert ("delete-project", "repo") not in fresh["server"].writes
+    [path] = adopt.manifests(fresh["repo"])
+    assert json.loads(path.read_text())["project_created"]["id"] == "repo"
+
+
+def test_a_failed_preview_applies_no_level_and_the_adopt_completes(world, capsys):
+    world["server"].preview_refusal = Refused(503, "the server is busy")
+
+    code = _adopt("--apply")
+
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    assert not any(w[0] == "adopt-trial" for w in world["server"].writes)
+    assert out["rules"]["skipped"] is True
+    line = next(l for l in out["lines"] if l["name"] == "rules")["detail"]
+    assert "the preview failed: the server is busy" in line
