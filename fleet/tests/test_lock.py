@@ -312,10 +312,22 @@ proc = subprocess.Popen(
                     "TMPDIR": sys.argv[2], "TMP": sys.argv[2], "TEMP": sys.argv[2]},
 )
 init_msg = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}) + "\\n"
-stdout, stderr = proc.communicate(init_msg, timeout=10)
+# GRPH-2478: no wall-clock budget here. The event this waits on is `mcp` answering and
+# exiting once stdin closes; a `timeout=10` raised TimeoutExpired on a loaded Windows shard
+# (interpreter start, imports, and a refused connect to 127.0.0.1:1 that Windows retries
+# for about two seconds), which killed this script before its one print — the test then
+# read an empty stdout. A real hang is caught by pytest-timeout, which names the test.
+stdout, stderr = proc.communicate(init_msg)
 # Write the exit code and stdout for the test to read.
 print(json.dumps({"exit_code": proc.returncode, "stdout": stdout, "stderr": stderr}))
 """
+
+
+def _last_line(text: str) -> str:
+    """The last non-blank line of a subprocess's stderr: for a Python process that died,
+    the exception; for `gbfleet mcp`, the last thing it said it was doing."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return lines[-1] if lines else "<empty>"
 
 
 def test_mcp_initialize_succeeds_while_another_supervisor_holds_the_repo(
@@ -325,22 +337,45 @@ def test_mcp_initialize_succeeds_while_another_supervisor_holds_the_repo(
     stdin and assert a JSON-RPC result (protocolVersion + serverInfo) on stdout, exit 0
     after stdin closes. If initialize still exits 3 under a held lock, this test fails.
     """
-    holder = _spawn_holder(git_repo, state)
     subprocess_state = state.parent / "subprocess-state"
     subprocess_state.mkdir()
+    # GRPH-2478: the holder must hold the lock `mcp` will look for. `mcp` takes no state
+    # argument; with TMPDIR/TMP/TEMP pointed at `subprocess_state` it resolves
+    # `state_root()` to `subprocess_state/gbfleet-<user>`. A holder on the `state` fixture
+    # locked a different file, so `mcp` acquired its own lock and served as a full
+    # supervisor — the attach path this test is named for never ran, and its sabotage
+    # (exit 3 under a held lock) passed.
+    holder_state = subprocess_state / f"gbfleet-{user_tag()}"
+    holder_state.mkdir()
+    holder = _spawn_holder(git_repo, holder_state)
     try:
+        # No `timeout=` (GRPH-2478): see MCP_ATTACH_SCRIPT. pytest-timeout is the ceiling.
         result = subprocess.run(
             [sys.executable, "-c", MCP_ATTACH_SCRIPT, str(git_repo),
              str(subprocess_state)],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True,
             cwd=str(git_repo),
         )
-        data = json.loads(result.stdout.strip().splitlines()[-1])
+        out_lines = result.stdout.strip().splitlines()
+        # The cause goes on the FIRST line of each message below. A CI bounce carries only
+        # pytest's one-line `FAILED <id> - <first line>` back to a seat that cannot read the
+        # job log, so a cause printed after a newline never arrives (GRPH-2478).
+        assert out_lines, (
+            f"the attach script printed nothing on stdout: exit {result.returncode}, "
+            f"stderr ends {_last_line(result.stderr)!r}\n{result.stderr}")
+        data = json.loads(out_lines[-1])
         assert data["exit_code"] == 0, (
-            f"gbfleet mcp exited {data['exit_code']}: {data['stderr']}")
+            f"gbfleet mcp exited {data['exit_code']}, stderr ends "
+            f"{_last_line(data['stderr'])!r}\n{data['stderr']}")
+        assert "attached read-only" in data["stderr"], (
+            "gbfleet mcp did not attach to the holder (stderr ends "
+            f"{_last_line(data['stderr'])!r}): it took a lock of its own, so this test "
+            f"did not exercise GRPH-881.\n{data['stderr']}")
         # Parse the JSON-RPC reply from stdout.
         lines = [l for l in data["stdout"].strip().splitlines() if l.strip()]
-        assert lines, "no JSON-RPC reply on stdout — initialize was never answered"
+        assert lines, (
+            "no JSON-RPC reply on stdout — initialize was never answered; gbfleet mcp "
+            f"exited 0 and its stderr ends {_last_line(data['stderr'])!r}\n{data['stderr']}")
         reply = json.loads(lines[0])
         assert reply.get("result", {}).get("protocolVersion"), (
             f"no protocolVersion in reply: {reply}")
