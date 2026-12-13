@@ -648,6 +648,10 @@ jobs:
       # files show. `pytest -q` prints its last line with NO `====` border
       # (`1 failed, 1 passed in 0.01s`), and Windows Python ends each line with CR: both
       # are allowed for, or every ordinary red test would be reported as a Ctrl-C death.
+      # The summary is matched by its structure, not by a list of words: `no tests ran`
+      # or one or more `<count> <category>` parts joined by `, `, then ` in <seconds>s`
+      # and, from a minute up, ` (h:mm:ss)`. One part alone (`1 failed in 0.01s`, or the
+      # `1 error in 0.30s` of a module that does not import) is a summary too.
       # backend/tests/test_ci_shape.py runs this script against real `pytest -q` output.
       - name: Name the exit when no test reported a failure
         if: failure()
@@ -661,7 +665,8 @@ jobs:
           code=$(cat shard-exit.txt 2>/dev/null | tr -d ' \r\n' || true)
           # Colour codes and CRs off, so the patterns below can anchor on whole lines.
           tr -d '\r' < shard-suite.log | sed -E $'s/\033\\[[0-9;]*m//g' > shard-suite.clean
-          summary=$(grep -E '^(=+ )?(no tests ran|[0-9]+ (passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?|rerun)[, ].*) in [0-9.]+s( \([0-9:]+\))?( =+)?$' shard-suite.clean | tail -n 1 || true)
+          part='[0-9]+ [a-z]+( [a-z]+)*'
+          summary=$(grep -E "^(=+ )?(no tests ran|${part}(, ${part})*) in [0-9]+\.[0-9]+s( \([0-9:]+\))?( =+)?\$" shard-suite.clean | tail -n 1 || true)
           if [ -n "$summary" ]; then
             echo "The suite ran to its summary line (exit ${code:-unrecorded}): ${summary}"
             exit 0

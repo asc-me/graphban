@@ -569,18 +569,78 @@ def _run_exit_namer(leg: Path) -> str:
     return done.stdout
 
 
-def _real_pytest_run(where: Path, *flags: str) -> tuple[int, str]:
-    """What `pytest <flags> --durations=25` really prints for one red and one green test.
+_RED_AND_GREEN = "def test_green():\n    assert True\n\n\ndef test_red():\n    assert 1 == 2\n"
+# After the session's last test, pytest's clock is moved on 75 seconds, so pytest itself
+# prints the duration a real Windows shard has: from a minute up it adds ` (h:mm:ss)`.
+# `time` is what pytest 8.3 measures the session with, `perf_counter` what 8.4 on does.
+_A_CLOCK_MOVED_ON = (
+    "import _pytest.timing as timing\n\n\n"
+    "def pytest_sessionfinish(session):\n"
+    "    for name in ('time', 'perf_counter'):\n"
+    "        real = getattr(timing, name)\n"
+    "        setattr(timing, name, lambda real=real: real() + 75)\n"
+)
+
+# shape -> (the sample's files, pytest's flags, its exit status, its last line).
+# The last line is what pytest printed, colour codes off; `S` stands for the seconds.
+_SUMMARY_SHAPES: dict[str, tuple[dict[str, str], list[str], int, str]] = {
+    # `-q` as the leg runs it; with the CRLF line ends Windows Python writes; with colour
+    # forced; and unquiet, where the line has its `====` border.
+    "quiet": ({"test_sample.py": _RED_AND_GREEN}, ["-q"], 1, "1 failed, 1 passed in S"),
+    "quiet-crlf": ({"test_sample.py": _RED_AND_GREEN}, ["-q"], 1, "1 failed, 1 passed in S"),
+    "quiet-colour": (
+        {"test_sample.py": _RED_AND_GREEN}, ["-q", "--color=yes"], 1, "1 failed, 1 passed in S"),
+    "bordered": ({"test_sample.py": _RED_AND_GREEN}, [], 1, "=+ 1 failed, 1 passed in S =+"),
+    # ONE category, so ` in ` follows it directly: a shard where every selected test
+    # is red, alone and as xdist prints it, plain and coloured.
+    "only-red": (
+        {"test_sample.py": "def test_red():\n    assert 1 == 2\n"}, ["-q"], 1, "1 failed in S"),
+    "only-red-xdist": (
+        {"test_sample.py": "def test_red():\n    assert 1 == 2\n"}, ["-q", "-n", "2"], 1,
+        "1 failed in S"),
+    "only-red-colour": (
+        {"test_sample.py": "def test_red():\n    assert 1 == 2\n"}, ["-q", "--color=yes"], 1,
+        "1 failed in S"),
+    # A module that does not import: under xdist, as the leg runs, pytest exits 1; serial,
+    # it stops at collection and exits 2. Either way the summary is `1 error in`.
+    "import-error-xdist": (
+        {"test_sample.py": "import no_such_module_grph_2484\n\n\ndef test_x():\n    pass\n"},
+        ["-q", "-n", "2"], 1, "1 error in S"),
+    "import-error": (
+        {"test_sample.py": "import no_such_module_grph_2484\n\n\ndef test_x():\n    pass\n"},
+        ["-q"], 2, "1 error in S"),
+    # Nothing collected: exit 5, and a summary with no count in it.
+    "no-tests": ({"test_sample.py": "X = 1\n"}, ["-q"], 5, "no tests ran in S"),
+    # Every part pytest can put after the first, a singular `warning` among them.
+    "many-parts": (
+        {"test_sample.py": (
+            "import warnings\n\nimport pytest\n\n\n"
+            "def test_green():\n    warnings.warn('w')\n\n\n"
+            "def test_red():\n    assert 1 == 2\n\n\n"
+            "@pytest.mark.skip\ndef test_skipped():\n    pass\n\n\n"
+            "@pytest.mark.xfail\ndef test_xfailed():\n    assert 0\n"
+        )}, ["-q"], 1, "1 failed, 1 passed, 1 skipped, 1 xfailed, 1 warning in S"),
+    # A run of a minute or more, which every real shard is: ` (0:01:15)` after the seconds.
+    "over-a-minute": (
+        {"test_sample.py": _RED_AND_GREEN, "conftest.py": _A_CLOCK_MOVED_ON}, ["-q"], 1,
+        r"1 failed, 1 passed in S \(0:01:15\)"),
+    "over-a-minute-bordered": (
+        {"test_sample.py": _RED_AND_GREEN, "conftest.py": _A_CLOCK_MOVED_ON}, [], 1,
+        r"=+ 1 failed, 1 passed in S \(0:01:15\) =+"),
+}
+
+
+def _real_pytest_run(where: Path, files: dict[str, str], *flags: str) -> tuple[int, str]:
+    """What `pytest <flags> --durations=25` really prints for the sample in `files`.
 
     Real output, not a remembered line: the first build of this step matched a `====`
-    border that `-q` does not print, and a hand-written sample would have agreed with it.
+    border that `-q` does not print, and the second a `, ` after the first category that
+    a one-category summary does not have. A hand-written sample agreed with both.
     """
     where.mkdir()
     (where / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
-    (where / "test_sample.py").write_text(
-        "def test_green():\n    assert True\n\n\ndef test_red():\n    assert 1 == 2\n",
-        encoding="utf-8",
-    )
+    for name, body in files.items():
+        (where / name).write_text(body, encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "PY_COLORS", "FORCE_COLOR"))}
     done = subprocess.run(
         [sys.executable, "-m", "pytest", *flags, "--durations=25", "-p", "no:cacheprovider",
@@ -597,36 +657,42 @@ _needs_bash = pytest.mark.skipif(
 
 
 @_needs_bash
-@pytest.mark.parametrize("shape", ["quiet", "quiet-crlf", "quiet-colour", "bordered"])
-def test_an_ordinary_red_test_is_not_reported_as_a_summaryless_death(tmp_path, shape):
-    """GRPH-2484, the bounce: the step asked "did pytest print a summary" with a pattern
-    that required the `====` border. The leg runs `pytest -q`, whose last line is bare
-    (`1 failed, 1 passed in 0.01s`), so EVERY ordinary failure was annotated as
-    `exited 1 and printed no summary line: no test reported a failure ... 0xC000013A` —
-    false, and the line the CI-red note quotes.
+@pytest.mark.parametrize("shape", sorted(_SUMMARY_SHAPES))
+def test_a_run_that_printed_its_summary_is_not_reported_as_a_summaryless_death(tmp_path, shape):
+    """GRPH-2484, both bounces: the step asks "did pytest print a summary" and twice
+    answered no to a line pytest really prints. First the pattern required the `====`
+    border, and the leg runs `pytest -q`, whose last line is bare. Then it required a
+    `, ` or a space after the first category AND a space before `in`, so a summary with
+    ONE category (`1 failed in 0.01s`, `1 error in 0.30s`) had no space left to match.
+    Each time an ordinary red leg was annotated `::error::The test run printed no summary
+    line ... 0xC000013A` — false, and the line the CI-red note quotes.
 
-    Each shape is real pytest output: `-q` as the leg runs it, the same with the CRLF
-    line ends Windows Python writes, with colour forced, and unquiet (bordered).
-    Sabotage: put `^=+ ` back at the front of the summary pattern, or drop the `tr -d '\\r'`.
+    Every shape in `_SUMMARY_SHAPES` is real pytest output, checked to be the shape it
+    claims before the step reads it. The step must quote that line whole and annotate
+    nothing.
+    Sabotage: put `[, ].*` back after the first category, put `^=+ ` back at the front,
+    drop the `( \\([0-9:]+\\))?`, or drop the `tr -d '\\r'`.
     """
-    flags = {"quiet-colour": ["-q", "--color=yes"], "bordered": []}.get(shape, ["-q"])
-    status, out = _real_pytest_run(tmp_path / "sample", *flags)
-    last = out.rstrip().splitlines()[-1]
-    assert status == 1 and "1 failed, 1 passed in " in re.sub(r"\x1b\[[0-9;]*m", "", last), out
+    files, flags, exit_status, last_line = _SUMMARY_SHAPES[shape]
+    status, out = _real_pytest_run(tmp_path / "sample", files, *flags)
+    raw_last = out.rstrip().splitlines()[-1]
+    last = re.sub(r"\x1b\[[0-9;]*m", "", raw_last)
     # Each shape is the shape it claims to be, or the case proves nothing.
-    assert last.startswith("=") == (shape == "bordered"), last
-    assert ("\x1b[" in last) == (shape == "quiet-colour"), last
+    assert status == exit_status, out
+    assert re.fullmatch(last_line.replace("S", r"[0-9]+\.[0-9]{2}s"), last), out
+    assert ("\x1b[" in raw_last) == shape.endswith("-colour"), raw_last
     if shape == "quiet-crlf":
         out = out.replace("\n", "\r\n")
     leg = tmp_path / "fleet"
     leg.mkdir()
     (leg / "shard-suite.log").write_bytes(out.encode("utf-8"))
-    (leg / "shard-exit.txt").write_bytes(b"1\r\n" if shape == "quiet-crlf" else b"1\n")
+    recorded = f"{status}\r\n" if shape == "quiet-crlf" else f"{status}\n"
+    (leg / "shard-exit.txt").write_bytes(recorded.encode("utf-8"))
 
     said = _run_exit_namer(leg)
     assert "::error::" not in said, said
     assert "0xC000013A" not in said and "no test reported a failure" not in said, said
-    assert "ran to its summary line (exit 1): " in said and "1 failed, 1 passed in " in said, said
+    assert said == f"The suite ran to its summary line (exit {status}): {last}\n", said
 
 
 @_needs_bash
