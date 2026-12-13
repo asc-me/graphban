@@ -632,7 +632,30 @@ jobs:
           test -s shard-files.txt
           # The ids this leg runs, for windows-shard-check. Collection only, no tests run.
           .venv/Scripts/python -m pytest -q --collect-only $(cat shard-files.txt) </dev/null > shard-ids.txt
-          .venv/Scripts/python -m pytest -q -n auto --durations=25 $(cat shard-files.txt) </dev/null
+          # GRPH-2484: the run's output and its exit status are kept, and every test notes
+          # its start and end in test-trail/ (fleet/tests/conftest.py `TRAIL_ENV`), so the
+          # step below can say what happened when pytest dies without a summary.
+          set +e
+          GBFLEET_TEST_TRAIL="$PWD/test-trail" PYTHONUNBUFFERED=1 .venv/Scripts/python -m pytest -q -n auto --durations=25 $(cat shard-files.txt) </dev/null 2>&1 | tee shard-suite.log
+          status=${PIPESTATUS[0]}
+          echo "$status" > shard-exit.txt
+          exit "$status"
+      # GRPH-2484: a leg ended from outside (0xC000013A, a console Ctrl-C/Ctrl-Break) prints
+      # no FAILED line and no summary, and the CI-red note then has nothing to quote. A
+      # fresh shell, because the event that ended pytest can end the step's shell too.
+      - name: Name the exit when no test reported a failure
+        if: failure()
+        working-directory: fleet
+        shell: bash
+        run: |
+          code=$(cat shard-exit.txt 2>/dev/null || echo "unrecorded (the step's shell was ended too)")
+          if grep -Eq '^=+ .*[0-9]+ (passed|failed|errors?|skipped).* in [0-9.]+s' shard-suite.log 2>/dev/null; then
+            echo "The suite printed its summary (exit ${code}); the FAILED lines above say what broke."
+            exit 0
+          fi
+          echo "::error::The test run exited ${code} and printed no summary line: no test reported a failure. -1073741510 / 3221225786 is 0xC000013A, the process was ended by a console Ctrl-C/Ctrl-Break event (GRPH-2484)."
+          echo "Tests started and not finished when it ended:"
+          cat test-trail/*.txt 2>/dev/null | awk -F '\t' '$1=="start"{s[$2]=1} $1=="end"{delete s[$2]} END{for (k in s) print "  " k}'
       - uses: actions/upload-artifact@v4
         if: always()
         with:

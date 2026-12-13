@@ -289,6 +289,82 @@ def test_closing_the_tree_handle_leaves_the_children_running(tmp_path: Path):
         top.wait(timeout=10)
 
 
+# --- a console break never leaves the child's own group (GRPH-2484) ------------------
+
+class _FakePopen:
+    pid = 424242
+    returncode = None
+
+    def poll(self):
+        return None
+
+
+def _windows_breaks(monkeypatch, **tree_kwargs) -> list[tuple[int, int]]:
+    """Run `terminate()` down the WINDOWS branch and return every `os.kill` it made.
+
+    Forced onto that branch on every host, so a POSIX run checks the decision too: the
+    branch is a pure decision about whether to call `os.kill`, and `os.kill` is mocked,
+    so nothing is signalled anywhere. `_make_job` is stubbed so no job object is made.
+    """
+    import signal as _signal
+
+    calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(hostos, "WINDOWS", True)
+    monkeypatch.setattr(hostos, "_make_job", lambda: None, raising=False)
+    monkeypatch.setattr(_signal, "CTRL_BREAK_EVENT", 1, raising=False)
+    monkeypatch.setattr(hostos.os, "kill", lambda pid, sig: calls.append((pid, sig)))
+    hostos.ProcessTree(_FakePopen(), **tree_kwargs).terminate()
+    return calls
+
+
+def test_terminate_sends_no_break_to_a_process_that_leads_no_group(monkeypatch):
+    """GenerateConsoleCtrlEvent addresses a process GROUP. Given a pid that leads none it
+    does not fail: the event reaches every process on the console — in CI the pytest
+    runner and its xdist workers, which die with 0xC000013A and print no failing test
+    (GRPH-2484). A Popen started without `spawn_kwargs()`, and any adopted pid, cannot be
+    shown to lead a group, so neither gets a break; `kill()` is the guaranteed path.
+
+    Sabotage: restore the unconditional `os.kill(self.pid, CTRL_BREAK_EVENT)` and the
+    first two assertions fail.
+    """
+    assert _windows_breaks(monkeypatch) == [], (
+        "terminate() sent a console break to a pid nobody declared a group leader: on "
+        "Windows that reaches the supervisor and everything sharing its console"
+    )
+    assert _windows_breaks(monkeypatch, attached=True, own_group=True) == [], (
+        "terminate() sent a console break to an ADOPTED pid — it cannot be vouched for, "
+        "and it may since have been reused by a process in our own group"
+    )
+
+
+def test_terminate_still_breaks_a_child_spawn_put_in_its_own_group(monkeypatch):
+    """The other half: the graceful stop stays for the children that can take it, or
+    every Windows child is killed outright and loses what it was flushing."""
+    assert _windows_breaks(monkeypatch, own_group=True) == [(_FakePopen.pid, 1)]
+
+
+def test_spawn_declares_its_child_a_group_leader(tmp_path: Path):
+    """`spawn()` is the one caller that SAW `spawn_kwargs()` reach Popen, so it is the
+    one that says so. Without it every Windows child loses its graceful stop."""
+    from gbfleet.spawn import Launch, spawn
+
+    script = tmp_path / "s.py"
+    script.write_text("import time; time.sleep(30)\n", encoding="utf-8")
+    launch = Launch(
+        adapter="fake",
+        argv=[sys.executable, str(script)],
+        seat_path=tmp_path / "seat.json",
+        config={"mcpServers": {}},
+        instruction="",
+    )
+    child = spawn(launch, tmp_path, "gb/x", tmp_path / "logs")
+    try:
+        assert child.tree is not None and child.tree.own_group is True
+    finally:
+        child.process.kill()
+        child.process.wait(timeout=10)
+
+
 @posix_only
 def test_the_posix_branch_still_uses_a_session_and_killpg(tmp_path: Path):
     """Named so the port cannot quietly change behaviour on the platform that already

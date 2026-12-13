@@ -512,3 +512,33 @@ def test_no_ci_step_pushes():
     pushing = [f"{name}: {step.get('name') or step['run'][:40]}" for name, step in steps
                if "git push" in (step.get("run") or "")]
     assert pushing == [], pushing
+
+
+def test_a_windows_fleet_leg_that_dies_without_a_summary_says_so():
+    """GRPH-2484: a leg ended from outside (0xC000013A, a console Ctrl-Break) printed only
+    `Process completed with exit code -1073741510.` — no FAILED line, no summary — so the
+    CI-red note had nothing to quote and no test was named.
+
+    The suite step keeps pytest's output and exit status and sets the per-test trail; a
+    separate `if: failure()` step (a fresh shell, since the event can end the first one)
+    names the exit, says no test reported a failure, and lists the tests in flight.
+    Sabotage: drop the `failure()` step, the `shard-exit.txt` record, or the trail env.
+    """
+    steps = _workflow()["jobs"]["windows-fleet"]["steps"]
+    suite = next(
+        s for s in steps
+        if "-m pytest" in str(s.get("run", "")) and "-n auto" in str(s.get("run", ""))
+    )
+    run = suite["run"]
+    assert "GBFLEET_TEST_TRAIL=" in run, "the leg leaves no per-test trail to read"
+    assert "tee shard-suite.log" in run, "the leg keeps no copy of pytest's output"
+    assert "PIPESTATUS[0]" in run and "shard-exit.txt" in run, (
+        "the leg does not record pytest's own exit status (tee's would hide it)"
+    )
+    after = steps[steps.index(suite) + 1:]
+    namer = [s for s in after if s.get("if") == "failure()" and "shard-exit.txt" in str(s.get("run", ""))]
+    assert namer, "no failure() step names the exit when pytest printed no summary"
+    body = namer[0]["run"]
+    assert "no test reported a failure" in body
+    assert "test-trail" in body, "the failure step does not list the tests in flight"
+    assert namer[0].get("shell") == "bash"
