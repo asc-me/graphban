@@ -8010,7 +8010,36 @@ def _piece_given(piece_text: str, given: list[str]) -> list[str]:
     copy this exists to stop (GRPH-1910). A path the preamble alone names is reported
     in `unassigned_touchpoints` for the caller to place with `_piece_override`.
     """
-    return [t for t in given if _text_names_path(piece_text, t)]
+    return [t for t in given if _text_names_path(_without_touches(piece_text), t)]
+
+
+def _without_touches(text: str) -> str:
+    """`text` minus any `Touches:` line (GRPH-2512).
+
+    The section's `Touches:` line lands in the text of the piece it follows (GRPH-2380),
+    but it is the section's list, not that piece naming those paths: read as the piece's
+    own, the last piece claimed every path on it.
+    """
+    return "\n".join(line for line in (text or "").splitlines()
+                     if not _TOUCHES_LINE.match(line.strip()))
+
+
+def _inherited_blocker(paths: list[str]) -> str:
+    """Why a piece that borrowed its section's paths is filed blocked (GRPH-2512).
+
+    Borrowed paths over-reserve, the safe direction for the collision divvy, but a piece
+    filed with them read exactly like one that resolved its own: GRPH-P127's pieces went
+    to backlog carrying their section's list and nothing said so. The paths are named so
+    whoever clears the blocker confirms them, or replaces them with the piece's own.
+    """
+    return ("touchpoints inherited from the section, not named by this piece: "
+            f"{', '.join(paths)}. Confirm them or set the piece's own `touchpoints`, "
+            "then clear this blocker.")
+
+
+def _inherited_note(paths: list[str]) -> str:
+    """The evidence note a filed piece carries for the paths it borrowed (GRPH-2512)."""
+    return f"decompose: touchpoints inherited from the section: {', '.join(paths)}"
 
 
 #: A piece's own file list: `Files: a.py, b/`, bold or bulleted too (GRPH-2268).
@@ -8210,6 +8239,11 @@ def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[d
         )
         item.blocker = _SPLIT_HOLD
         item.prd_section_hash = section_fingerprint(prd.body or "", section)
+        inherited = sub.get("touchpoints_inherited_paths") or []
+        if inherited:
+            # GRPH-2512. Borrowed paths leave a trace on the item, not only in the reply.
+            item.evidence = items_svc.append_evidence(
+                item.evidence, [{"kind": "note", "detail": _inherited_note(inherited)}])
         made.append((item, sub.get("blocker") or ""))
     if len(made) >= 2:
         first = made[0][0]
@@ -9358,19 +9392,26 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     # all of them the same paths again (GRPH-1910).
                     with _phase("touchpoints"):
                         own_found = [e["path"] for e in propose_touchpoints(
-                            db, prd, f"{p['section']} {heading}", gbody)]
+                            db, prd, f"{p['section']} {heading}", _without_touches(gbody))]
                     sub_tps = list(dict.fromkeys([*sub_tps, *own_found]))
                     # GRPH-2123. A piece whose text names none of the caller's paths and
                     # places nothing of its own inherits the section's list, as it would
                     # the inferred one below (GRPH-1906). Left empty, passing touchpoints
                     # made a piece worse than passing none: no touchpoints means no PR.
+                    # GRPH-2512. Only the given paths no sibling names: a path another
+                    # piece named is that piece's, and handing it on too is the copy
+                    # GRPH-1910 stopped. All of them only when siblings named every one.
                     inherited = not sub_tps
                     if inherited:
-                        sub_tps = list(given)
+                        named_elsewhere = {
+                            t for h2, b2 in real if h2 != heading
+                            for t in _piece_given(f"{h2}\n{b2}", given)}
+                        sub_tps = ([t for t in given if t not in named_elsewhere]
+                                   or list(given))
                 else:
                     with _phase("touchpoints"):
                         sub_tps = [e["path"] for e in propose_touchpoints(
-                            db, prd, f"{p['section']} {heading}", piece)]
+                            db, prd, f"{p['section']} {heading}", _without_touches(piece))]
                     # GRPH-1906. A piece names less of the world than the section it was
                     # cut out of, and "this piece resolved nothing" must not read as
                     # "nobody knows where this work lands" — the section does. The
@@ -9385,6 +9426,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 drafts.append({"heading": heading, "gbody": gbody, "own": own,
                                "acceptance": own + inline,
                                "tps": sub_tps, "inherited": inherited,
+                               "inherited_tps": list(sub_tps) if inherited else [],
                                # A path of its own: resolved from its text, or typed for
                                # it. Borrowed from the section, or none, is not its own.
                                "own_tp": bool(sub_tps) and not inherited})
@@ -9429,9 +9471,13 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             split_framing = "\n\n".join(part for part in (preamble, framing) if part)
             for d in kept:
                 heading, gbody, sub_clauses, sub_tps = d["heading"], d["gbody"], d["own"], d["tps"]
-                claimed_by_pieces.append(list(sub_tps))
+                # GRPH-2512. A borrowed path is not claimed: a given path no piece named is
+                # reported in `unassigned_touchpoints`, whichever piece carries it.
+                claimed_by_pieces.append([t for t in sub_tps if t not in d["inherited_tps"]])
+                inherited_tps = list(d["inherited_tps"])
                 if split_ui:
                     sub_tps = [t for t in sub_tps if not _is_web_touchpoint(t)]
+                    inherited_tps = [t for t in inherited_tps if not _is_web_touchpoint(t)]
                 sub_no_clause = not sub_clauses and not parse_acceptance(gbody)[0]
                 # GRPH-2510. The piece's own text under its own heading, so the body says
                 # which part it is. Framing alone carried a folded piece's `### part 3`
@@ -9447,6 +9493,10 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     "acceptance": list(d["acceptance"]),
                     "touchpoints": sub_tps,
                     "touchpoints_inherited": d["inherited"],
+                    # GRPH-2512. The paths it borrowed from its section, filed as an
+                    # evidence note and a blocker naming them. [] for a piece that
+                    # resolved its own.
+                    "touchpoints_inherited_paths": inherited_tps,
                     "description": _compose_task(
                         prd, piece, sub_clauses, context, gate_text, design_text),
                     "blocker": _piece_blocker(
@@ -9508,8 +9558,27 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         if sub_items and touches:
             extra = [t for t in touches if not (split_ui and _is_web_touchpoint(t))]
             for sub in sub_items:
+                # GRPH-2512. A `Touches:` path the piece did not have and its own text does
+                # not name is borrowed from the section, as the fallback paths are.
+                if not sub.get("remainder"):
+                    own_text = _without_touches(f"{sub['heading']}\n{sub.get('_gbody') or ''}")
+                    borrowed = [t for t in extra
+                                if t not in sub["touchpoints"]
+                                or t in sub.get("touchpoints_inherited_paths", [])]
+                    borrowed = [t for t in borrowed if not _text_names_path(own_text, t)]
+                    if borrowed:
+                        sub["touchpoints_inherited"] = True
+                        sub["touchpoints_inherited_paths"] = list(dict.fromkeys(
+                            [*sub.get("touchpoints_inherited_paths", []), *borrowed]))
                 sub["touchpoints"] = list(dict.fromkeys([*sub["touchpoints"], *extra]))
             claimed_by_pieces = [list(dict.fromkeys([*c, *touches])) for c in claimed_by_pieces]
+        # GRPH-2512. A piece that borrowed paths is filed blocked naming them, so it is
+        # never mistaken for one that resolved its own.
+        for sub in sub_items:
+            if sub.get("touchpoints_inherited_paths") and not sub.get("remainder"):
+                sub["blocker"] = (f"{sub['blocker']}\n"
+                                  f"{_inherited_blocker(sub['touchpoints_inherited_paths'])}"
+                                  ).strip()
         # `split` includes the pieces' own `propose_touchpoints`, also in `touchpoints`.
         clock = _lap("split", clock)
         # Null when the section was not split: every given path is on the section's own

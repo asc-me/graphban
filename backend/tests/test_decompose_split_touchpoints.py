@@ -46,8 +46,12 @@ def test_every_piece_of_a_split_inherits_the_given_section_touchpoints(client, a
             assert "no touchpoints" not in sub["blocker"], (section, sub["heading"])
         for sub in named:
             assert sub["touchpoints_inherited"] is True, (section, sub["heading"])
-        # Every given path is on an item, so none is reported unassigned.
-        assert p["unassigned_touchpoints"] == []
+            # GRPH-2512. Borrowed, so blocked naming the paths to confirm.
+            assert sub["touchpoints_inherited_paths"] == _GIVEN[section]
+            assert "touchpoints inherited from the section" in sub["blocker"]
+        # GRPH-2512. No piece named a given path, so each is reported for the caller to
+        # key to a piece, even though the pieces carry them.
+        assert p["unassigned_touchpoints"] == _GIVEN[section]
 
 
 def test_a_split_with_named_pieces_and_a_remainder_gives_each_the_override(
@@ -61,7 +65,12 @@ def test_a_split_with_named_pieces_and_a_remainder_gives_each_the_override(
     ]
     for sub in p["sub_items"]:
         assert sub["touchpoints"] == _GIVEN[_INSTALL], sub["heading"]
-        assert sub["blocker"] == "", (sub["heading"], sub["blocker"])
+        if sub.get("remainder"):
+            assert sub["blocker"] == "", (sub["heading"], sub["blocker"])
+        else:
+            # GRPH-2512. A piece that borrowed the section's paths is blocked naming them.
+            assert sub["blocker"] == prd_svc._inherited_blocker(_GIVEN[_INSTALL]), \
+                (sub["heading"], sub["blocker"])
 
 
 def test_no_clause_is_both_on_a_piece_and_unplaced(client, auth, monkeypatch):
@@ -210,3 +219,122 @@ def test_a_split_piece_title_matches_its_body_heading(client, auth, monkeypatch)
             assert own == [f"### {heading}"], (row.title, own)
     finally:
         db.close()
+
+
+# GRPH-2512, found reviewing merge f792e153 (GRPH-1910 against GRPH-1906). A piece that
+# named none of the given paths received ALL of them, its sibling's included, and a path
+# no piece named was not reported; and the paths a piece borrowed from its section left
+# no trace on the filed item, so GRPH-P127's pieces read as having resolved their own.
+_ALERT = "Alert"
+_ALERT_GIVEN = ["backend/app/alert.py", "web/src/Counter.tsx", "docs/alert.md"]
+_ALERT_BODY = """\
+# Alerts
+
+## Alert
+
+### Server
+The server raises the alert in `backend/app/alert.py` when a drain stalls and records \
+when it was raised.
+
+### Bell
+The bell shows how many alerts are open and clears them once somebody reads them.
+
+## Acceptance
+
+### Alert
+- The server raises the alert when a drain stalls
+- The server records when the alert was raised
+- The bell shows how many alerts are open
+"""
+
+
+def _alert_decompose(client, auth, monkeypatch, body=_ALERT_BODY, **kw):
+    from app.db import SessionLocal
+    from tests.prd_approve import approve_id
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = client.post("/api/prds", json={"title": "Alerts", "body": body},
+                      headers=auth).json()
+    approve_id(prd["id"])
+    db = SessionLocal()
+    try:
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), **kw)
+    finally:
+        db.close()
+    [p] = [p for p in out["proposals"] if p["section"] == _ALERT]
+    return out, p
+
+
+def test_an_unnamed_piece_gets_no_siblings_path_and_the_leftover_is_reported(
+        client, auth, monkeypatch):
+    """Bell names nothing: it does not get Server's path, and an unnamed path is listed."""
+    _out, p = _alert_decompose(client, auth, monkeypatch,
+                               touchpoints={_ALERT: _ALERT_GIVEN})
+    by = {s["heading"]: s for s in p["sub_items"]}
+    assert {"Server", "Bell"} <= set(by), (list(by), p["split_refused"])
+    assert by["Server"]["touchpoints"] == ["backend/app/alert.py"]
+    assert by["Server"]["touchpoints_inherited"] is False
+    assert "backend/app/alert.py" not in by["Bell"]["touchpoints"], by["Bell"]["touchpoints"]
+    assert by["Bell"]["touchpoints"] == ["web/src/Counter.tsx", "docs/alert.md"]
+    assert by["Bell"]["touchpoints_inherited"] is True
+    assert "docs/alert.md" in p["unassigned_touchpoints"], p["unassigned_touchpoints"]
+    assert "backend/app/alert.py" not in p["unassigned_touchpoints"]
+
+
+def _filed(out, section=_ALERT):
+    from app.db import SessionLocal
+    from app.models import Item
+
+    db = SessionLocal()
+    try:
+        rows = [db.get(Item, i) for i in out["created"]]
+        return {r.title.split(" — ", 1)[-1]: (r.status, r.blocker, list(r.evidence or []),
+                                              list(r.touchpoints or []))
+                for r in rows if r.prd_section == section}
+    finally:
+        db.close()
+
+
+def test_a_filed_piece_that_borrowed_paths_says_so_and_is_blocked(client, auth, monkeypatch):
+    """create=true: the borrowed paths are on the item as a note and a blocker."""
+    out, _p = _alert_decompose(client, auth, monkeypatch, create=True,
+                               touchpoints={_ALERT: _ALERT_GIVEN})
+    rows = _filed(out)
+    status, blocker, evidence, tps = rows["Bell"]
+    assert tps == ["web/src/Counter.tsx", "docs/alert.md"]
+    assert status == "blocked"
+    assert blocker == prd_svc._inherited_blocker(tps), blocker
+    notes = [e["detail"] for e in evidence if e.get("kind") == "note"]
+    assert prd_svc._inherited_note(tps) in notes, notes
+
+
+def test_a_filed_piece_that_resolved_its_own_paths_carries_no_such_note(
+        client, auth, monkeypatch):
+    """Server named its path: no inherited note, no inherited blocker."""
+    out, _p = _alert_decompose(client, auth, monkeypatch, create=True,
+                               touchpoints={_ALERT: _ALERT_GIVEN})
+    status, blocker, evidence, tps = _filed(out)["Server"]
+    assert tps == ["backend/app/alert.py"]
+    assert "inherited" not in blocker, blocker
+    assert status == "backlog", (status, blocker)
+    assert not [e for e in evidence if "inherited" in (e.get("detail") or "")], evidence
+
+
+def test_a_touches_line_path_a_piece_did_not_name_is_marked_inherited(
+        client, auth, monkeypatch):
+    """GRPH-2380's `Touches:` line is borrowed by every piece that did not name the path."""
+    body = _ALERT_BODY.replace(
+        "clears them once somebody reads them.\n",
+        "clears them once somebody reads them.\n\n"
+        "Touches: `backend/app/alert.py`, `docs/alert.md`\n")
+    _out, p = _alert_decompose(client, auth, monkeypatch, body=body,
+                               touchpoints={_ALERT: _ALERT_GIVEN[:2]})
+    by = {s["heading"]: s for s in p["sub_items"]}
+    assert {"Server", "Bell"} <= set(by), (list(by), p["split_refused"])
+    # Server named `alert.py` itself; only the docs path is borrowed.
+    assert by["Server"]["touchpoints_inherited"] is True
+    assert by["Server"]["touchpoints_inherited_paths"] == ["docs/alert.md"]
+    assert prd_svc._inherited_blocker(["docs/alert.md"]) in by["Server"]["blocker"]
+    assert "docs/alert.md" in by["Bell"]["touchpoints_inherited_paths"]
+    assert "backend/app/alert.py" in by["Bell"]["touchpoints_inherited_paths"]
+    assert by["Bell"]["touchpoints_inherited"] is True
