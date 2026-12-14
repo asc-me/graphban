@@ -1723,14 +1723,22 @@ def _start(
                     except wt_mod.ResumeFailed as exc:
                         # Do not abort. Spawn from HEAD; leave the leftover ref listed.
                         _resume_miss_once(wave, str(exc), branch=orphan.branch)
+            # GRPH-2496. The taken names are read ONCE per cut, not asked about one at a time:
+            # a cut that walked hundreds of taken names made a claim push and a read for each.
+            # A failed read is not "nothing taken"; those names are asked one by one, as before.
+            listed = (wt_mod.taken_wave_names(repo, wave_name) if tree is None
+                      else wt_mod.TakenNames(frozenset()))
             while tree is None:
                 slot = str(slot_n)
                 slot_n += 1
                 agent_slot = f"{wave_name}-{slot}"
                 branch = wt_mod.branch_name(wave_name, slot)
-                if branch in taken or wt_mod.branch_exists(repo, branch):
+                if (branch in listed.names or branch in taken
+                        or wt_mod.branch_exists(repo, branch)):
+                    if branch in listed.heads and branch not in taken:
+                        wave.remote_taken.append(listed.heads[branch])
                     taken.add(branch)
-                    local_taken.add(branch)
+                    (remote_taken if branch in listed.names else local_taken).add(branch)
                     if slot_n > 1000:
                         raise _slots_exhausted(wave_name, local_taken, remote_taken)
                     continue

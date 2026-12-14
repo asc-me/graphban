@@ -745,3 +745,117 @@ def test_a_local_or_https_remote_gets_nothing(git_repo: Path, tmp_path: Path, mo
     assert not wt._ssh_url("C:\\repos\\origin.git")
     assert wt._ssh_url("ssh://git@github.com/example/repo.git")
     wt._ssh_command_cache.clear()
+
+
+# ---- GRPH-2496: a cut reads the taken names once, not once per name -------------------
+#
+# The remote's `gb/w-*` heads are written AFTER the clones are made, so the clones carry no
+# remote-tracking copies of them: the only way the cut can learn they are taken is the one
+# `ls-remote` the cut makes.
+#
+# Sabotage, each run against this file (what failed is in the item's evidence):
+#
+# (o) drop the pre-read (`taken_wave_names` returns nothing without asking): the cut asks
+#     about gb/w-1 .. gb/w-50 one at a time, 100+ remote calls, and the count test fails.
+# (p) drop `reserve_remote_name` from `worktree.create`: a name another clone claims mid-cut
+#     is cut anyway, and the race test takes gb/w-51 instead of moving on to gb/w-52.
+# (q) report a failed pre-read as `read=True`: the caller is told the names were read.
+#     The fallback test's `read` assertion fails.
+
+def _heads(origin: Path, first: int, last: int, sha: str) -> None:
+    for n in range(first, last + 1):
+        _git(origin, "update-ref", f"refs/heads/gb/w-{n}", sha)
+
+
+def _cut(repo: Path, workspace: Path, wave_name: str) -> Wave:
+    wave = Wave()
+    list(_start(
+        wave, [Seat(code="WORKER-1", server_url="http://gb.invalid", api_key="k")],
+        lambda *a, **k: None, repo, workspace, wave_name, None, Limits(max_workers=1),
+        base="main",
+    ))
+    return wave
+
+
+@pytest.fixture
+def remote_calls(monkeypatch) -> list[list[str]]:
+    """Every git call that talks to the remote, by argv (ls-remote, push, fetch)."""
+    calls: list[list[str]] = []
+    real = wt._bounded_git
+
+    def counting(cmd, *args, **kwargs):
+        if len(cmd) > 1 and cmd[1] in ("ls-remote", "push", "fetch") and "--get-url" not in cmd:
+            calls.append(list(cmd))
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(wt, "_bounded_git", counting)
+    return calls
+
+
+def test_a_cut_walks_taken_names_with_one_remote_read(world, no_launch, remote_calls):
+    _heads(world.origin, 1, 50, world.main)
+
+    wave = _cut(world.a, world.tmp / "ws-a", "w")
+
+    assert not wave.failures, wave.failures
+    assert [t.branch for t in no_launch] == ["gb/w-51"]
+    pre_read = [c for c in remote_calls if c[1] == "ls-remote" and c[-1] == "refs/heads/gb/w-*"]
+    per_name = [c for c in remote_calls if c[1] == "ls-remote" and c[-1] == "refs/heads/gb/w-51"]
+    claims = [c for c in remote_calls if c[1] == "push"]
+    assert len(pre_read) == 1, remote_calls
+    assert len(claims) == 1 and len(per_name) == 1, remote_calls
+    # The whole cut: the one read, the one claim, the one per-name read. Not one call per
+    # taken name.
+    assert len(remote_calls) == 3, remote_calls
+
+
+def test_a_name_another_clone_claims_mid_cut_is_refused_and_the_walk_moves_on(
+    world, no_launch, monkeypatch,
+):
+    """Clone B claims gb/w-51 after clone A's read said it was free and before A's claim.
+    `worktree.create`'s claim is the arbiter: A is refused at the name and takes gb/w-52."""
+    _heads(world.origin, 1, 50, world.main)
+    real = wt.reserve_remote_name
+    raced: list[str] = []
+
+    def racing(repo, branch, sha):
+        if Path(repo) == world.a and branch == "gb/w-51" and not raced:
+            raced.append(branch)
+            real(world.b, branch, sha)
+        return real(repo, branch, sha)
+
+    monkeypatch.setattr(wt, "reserve_remote_name", racing)
+
+    wave = _cut(world.a, world.tmp / "ws-a", "w")
+
+    assert raced == ["gb/w-51"]
+    assert not wave.failures, wave.failures
+    assert [t.branch for t in no_launch] == ["gb/w-52"]
+    assert "refs/gbfleet/slots/gb/w-51" in _remote_refs(world.origin, "refs/gbfleet/")
+
+
+def test_a_failed_pre_read_asks_each_name_and_says_it_did_not_read(
+    world, no_launch, monkeypatch,
+):
+    """The one read fails: the cut falls back to asking each name, as it did before, and
+    the answer says the names were NOT read. A failed read is never "nothing is taken"."""
+    _heads(world.origin, 1, 50, world.main)
+    real = wt._bounded_git
+    per_name: list[str] = []
+
+    def failing(cmd, *args, **kwargs):
+        if cmd[1:2] == ["ls-remote"] and cmd[-1] == "refs/heads/gb/w-*":
+            return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="fatal: timed out")
+        if cmd[1:2] == ["ls-remote"] and cmd[-1].startswith("refs/heads/gb/w-"):
+            per_name.append(cmd[-1])
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(wt, "_bounded_git", failing)
+
+    assert wt.taken_wave_names(world.a, "w").read is False
+
+    wave = _cut(world.a, world.tmp / "ws-a", "w")
+
+    assert not wave.failures, wave.failures
+    assert [t.branch for t in no_launch] == ["gb/w-51"]
+    assert sorted(per_name) == sorted(f"refs/heads/gb/w-{n}" for n in range(1, 52))
