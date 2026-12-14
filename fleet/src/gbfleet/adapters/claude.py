@@ -106,6 +106,35 @@ class ClaudeCode(Adapter):
         sid = record.get("session_id") if isinstance(record, dict) else None
         return {"session_id": sid} if isinstance(sid, str) and sid else {}
 
+    #: GRPH-2447 (P125 Warm rework): `claude --resume <session_id>` continues a session.
+    resumes = True
+
+    def resume(self, launch: Launch, session_id: str, cwd: Path) -> Launch | None:
+        """`launch` with `--resume <session_id>`, placed before the positional prompt.
+
+        Measured on 2.1.340 with `--print --output-format json`:
+
+        - The session is found from ANOTHER directory. A session started in one worktree
+          and resumed from a second answered with what the first was told, reported the
+          same `session_id`, and appended to the first directory's transcript. So a rework
+          in a new worktree path needs no copy of the transcript.
+        - The resumed session's tools run in the process's cwd (the new worktree), which is
+          where `spawn` starts the child. `cwd` is therefore not put on argv.
+        - A session id claude does not hold exits 1 with an empty stdout and
+          `No conversation found with session ID: <id>` on stderr, before any model call.
+
+        `--fork-session` is NOT passed: the rework continues the builder's own session and
+        its exit record names the same id, which is the one the next resume uses. A launch
+        selected onto another `CLAUDE_CONFIG_DIR` does not hold the session; that is the
+        "not found" exit above, and the rework after it starts fresh.
+        """
+        from dataclasses import replace
+
+        argv = list(launch.argv)
+        if not argv or argv[-1] != POINTER or "--resume" in argv:
+            return None
+        return replace(launch, argv=[*argv[:-1], "--resume", session_id, POINTER])
+
     def same_model(self, asked: str, answered: str) -> bool:
         """`--model sonnet` answers as `claude-sonnet-5-5` (measured, 2.1.339).
 

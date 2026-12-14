@@ -49,10 +49,12 @@ reads `CODEX_HOME` under `--ignore-user-config`, and that was confirmed: the run
 The catch is that the operator's model and provider settings are not read either, so a
 child runs codex's default model unless `-m` names one.
 
-**`--ephemeral`** keeps the child's session out of the operator's `~/.codex` history.
-So codex has no `session_facts` (GRPH-2449): the `thread_id` its `--json` stream names
-belongs to a session that is not kept, and recording it would hand a rework a session that
-cannot be resumed. A codex rework starts fresh with the notes.
+**`--ephemeral` is not passed (GRPH-2447).** It kept the child's session out of the
+operator's `~/.codex` history, and a session that is not kept cannot be resumed. A bounced
+item's rework resumes the builder's own thread (P125 "Warm rework"), so the session is kept:
+`session_facts` reads the `thread_id` of the `--json` stream's `thread.started` event and
+`resume` builds `codex exec --cd <worktree> resume ... <thread_id> -`. The cost is that a
+child's sessions are listed in the operator's `~/.codex/sessions` beside their own.
 
 **A failed MCP server does not fail the run.** Against a stub that answered 500, codex
 printed `MCP server unavailable server_name="graphban"` to stderr, answered the prompt
@@ -329,6 +331,66 @@ class Codex(Adapter):
             tin, tout, seen = tin + i, tout + o, True
         return {"tokens_in": tin, "tokens_out": tout} if seen else {}
 
+    @staticmethod
+    def session_facts(stdout: str) -> dict:
+        """The `thread_id` of the `--json` stream's `thread.started` event (GRPH-2447).
+
+        Measured on 0.174.0: the first line is `{"type":"thread.started","thread_id":"<uuid>"}`
+        and `codex exec resume <thread_id>` continues that thread, reporting the same id. The
+        LAST `thread.started` is read, so a stream that names two reports the one that ran
+        last. No such event, or one without an id, is {}.
+        """
+        found = ""
+        for line in (stdout or "").splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("type") == "thread.started":
+                tid = event.get("thread_id")
+                if isinstance(tid, str) and tid.strip():
+                    found = tid.strip()
+        return {"session_id": found} if found else {}
+
+    #: GRPH-2447 (P125 Warm rework): `codex exec resume <thread_id>` continues a session.
+    resumes = True
+
+    def resume(self, launch: Launch, session_id: str, cwd: Path) -> Launch | None:
+        """`launch` as `codex exec --cd <cwd> resume <options> <session_id> -`.
+
+        Measured on 0.174.0:
+
+        - `codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]` takes the options this adapter
+          passes (`--json`, `--ignore-user-config`, `--disable`, the approval bypass, `-c`,
+          `-m`) and reads the prompt from stdin when PROMPT is `-`.
+        - `resume` has NO `--cd`, and a resumed thread runs its commands in the directory
+          the thread was STARTED in (`pwd` answered the first run's directory from a second
+          one). A rework runs in a different worktree path, so that would edit a tree that
+          is gone. `--cd <cwd>` given to `exec`, BEFORE `resume`, moves the working root:
+          the same `pwd` then answered `<cwd>`.
+        - A thread codex does not hold exits 1, stdout empty, stderr
+          `Error: thread/resume: thread/resume failed: no rollout found for thread id <id>`.
+
+        None when the argv is not the shape `launch` builds, so a changed launch starts
+        fresh rather than resuming on a guess.
+        """
+        from dataclasses import replace
+
+        argv = list(launch.argv)
+        if len(argv) < 3 or argv[1] != "exec" or argv[-1] != "-":
+            return None
+        options = argv[2:-1]
+        if "resume" in options:
+            return None  # already a resume
+        if "--cd" in options:
+            at = options.index("--cd")
+            del options[at:at + 2]
+        return replace(launch, argv=[argv[0], "exec", "--cd", str(cwd), "resume",
+                                     *options, session_id, "-"])
+
     def known_models(self, binary: Path) -> frozenset[str] | None:
         """Every `slug` in `codex debug models`, or None when that cannot be read.
 
@@ -431,7 +493,7 @@ class Codex(Adapter):
                 str(binary), "exec",
                 # One JSON event per line; the last is `turn.completed` with `usage`.
                 "--json",
-                "--ephemeral",
+                # No `--ephemeral` (GRPH-2447): a session that is not kept cannot be resumed.
                 # Bounded tool list: no operator servers, no codex_apps connectors.
                 "--ignore-user-config",
                 "--disable", "apps",

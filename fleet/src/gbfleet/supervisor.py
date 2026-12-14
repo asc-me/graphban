@@ -4934,7 +4934,13 @@ def _session_post(child: Child) -> dict:
     found = adapters.session_facts(child.adapter, child.stdout_text())
     if not found:
         return {}
-    return {**found, "last_turn_at": datetime.now(timezone.utc).isoformat()}
+    post = {**found, "last_turn_at": datetime.now(timezone.utc).isoformat()}
+    # GRPH-2447. The adapter's OWN "context is full" signal, read by its module off what the
+    # CLI printed. Posted only when it said so: the rework after it starts fresh. Absent is
+    # "no signal", which leaves the resume cap as the only limit.
+    if adapters.context_full(child.adapter, child.stdout_text(), child.tail(lines=200)):
+        post["context_full"] = True
+    return post
 
 
 def _exit_meaning(child: Child, code: int | None, *,

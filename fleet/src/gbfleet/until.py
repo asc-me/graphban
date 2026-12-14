@@ -1389,6 +1389,9 @@ def _loop(
                         wave, children, occupied, persist, seat, launching,
                         repo, workspace, wave_name, supervisor, limits, planner, debug,
                         base=base, ledger=planner,
+                        # GRPH-2447: the seed's rework, read before its delegation. A
+                        # review spawn has no seed, and `flags` may not exist yet.
+                        rework=flags.get("rework") if seed else None,
                     )
                     if seed and len(children) > before:
                         child = children[-1]
