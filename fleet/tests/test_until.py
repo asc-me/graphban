@@ -5187,13 +5187,15 @@ _SSH_TIMEOUT = (
 
 
 def _origin_times_out_once(monkeypatch) -> dict:
-    """One whole cut's `git ls-remote --heads` times out the way ssh does; every later one
-    is real.
+    """One whole cut's `git ls-remote` calls time out the way ssh does; every later one is
+    real.
 
     One cut is, in order: the one-read pre-read of the taken names (GRPH-2496, not retried:
     a failed read falls back to per-name asks), then the first ask and each retry
     `worktree.create` makes of a connection that was never answered (GRPH-2491), with the
-    pauses between them taken out.
+    pauses between them taken out. The pre-read lists heads and slot claims together and
+    carries no `--heads` (GRPH-2498), so the match is on `ls-remote` alone; `--get-url`
+    asks nothing of the remote and is left real.
     """
     from gbfleet import worktree as wt_mod
 
@@ -5202,7 +5204,7 @@ def _origin_times_out_once(monkeypatch) -> dict:
     seen = {"ls_remote": 0}
 
     def fake(cmd, *args, **kwargs):
-        if list(cmd[:3]) == ["git", "ls-remote", "--heads"]:
+        if list(cmd[:2]) == ["git", "ls-remote"] and "--get-url" not in cmd:
             seen["ls_remote"] += 1
             if seen["ls_remote"] <= asks:
                 return subprocess.CompletedProcess(cmd, 128, stdout="", stderr=_SSH_TIMEOUT)

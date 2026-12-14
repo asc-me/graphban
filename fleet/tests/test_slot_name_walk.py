@@ -94,9 +94,12 @@ def remote_calls(monkeypatch) -> list[list[str]]:
 
 
 def _heads(origin: Path, first: int, last: int, sha: str) -> None:
+    # Bytes, not text: in text mode Python writes "\n" to the pipe as os.linesep, and on
+    # Windows `git update-ref --stdin` dies on the "\r" ("create ...: extra input").
     lines = "".join(f"create refs/heads/gb/w-{n} {sha}\n" for n in range(first, last + 1))
-    subprocess.run(["git", "-C", str(origin), "update-ref", "--stdin"], input=lines,
-                   text=True, check=True)
+    done = subprocess.run(["git", "-C", str(origin), "update-ref", "--stdin"],
+                          input=lines.encode("ascii"), capture_output=True)
+    assert done.returncode == 0, f"update-ref --stdin failed: {done.stderr!r}"
 
 
 def _cut(repo: Path, workspace: Path, wave_name: str = "w") -> Wave:
