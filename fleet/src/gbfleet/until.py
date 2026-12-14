@@ -136,6 +136,7 @@ from .until_delegate import (
     _release_delegated, _adopt_holds, _resume_holds, _rework_line, _keep_for_rework,
     _recheck_holds, _touchpoints_of, _outside, _UNREAD, _base_tree, _touchpoint_present,
     _outside_repo, _note_outside, _settle_outside, _holds_sentence, _live_builder, _delegate_next,
+    _follow_batch,
     _refusal_print, _record_refusal_on_item, _PINNED_UNTIL_RE, _RESERVED_UNTIL_RE,
     _bounce_pin_stamp, _named_pin_exit, GATED_MAX, _bound_claim_detail, _bound_refusal_retries,
     _refusal_label, _unavailable_reason, _remember_refused, _forget_refused, _note_refused,
@@ -1409,6 +1410,10 @@ def _loop(
                                 delegated.discard(seed)
                             return "unstaffed"
                         owners[seed] = child
+                        # GRPH-2454. The batch's other items are this child's too: a mate
+                        # sent back on red CI is not seated on a second child while this
+                        # one runs, and is released with the seed when it exits.
+                        _follow_batch(child, seat, flags, owners)
                         _forget_refused(wave, seed)
                         # GRPH-1849. Present only when this seed jumped a backlog member.
                         # An absent reason is the old walk: first ready member by id.

@@ -407,6 +407,16 @@ class Child:
     #: child starts at 0 and posts on the first tick, which is the right gap to close
     #: after a supervisor restart.
     lease_kept_at: float = 0.0
+    #: GRPH-2454 (P125 Batched hotspots). `(item, delegation id)` for every item this child
+    #: was handed on a batch seat, in build order; empty for a child with one item. The
+    #: roster shows this child under ONE of the seats it registered on, so without this the
+    #: drain knows one item only. Not persisted: an adopted child starts empty, and a
+    #: rework of one of its other items then starts fresh, as it did before batching.
+    batch: tuple = ()
+    #: GRPH-2454. The adapter session this child was started to RESUME, or "" for a fresh
+    #: child. A batch worker's session is on every item it built, so a second rework that
+    #: names the same session waits for this child to exit: one session, one writer.
+    resumed_session: str = ""
 
     @property
     def pid(self) -> int:
