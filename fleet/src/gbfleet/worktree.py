@@ -361,6 +361,9 @@ class Worktree:
     merged_ref_sha: str = ""
     behind_ref: str = ""
     behind_conflicts: list[str] = field(default_factory=list)
+    #: GRPH-2448. Set by `resume_bounced`: the branch's head BEFORE the base was merged in,
+    #: which is where `trunk_seen_at` starts looking for what a session last held.
+    resumed_head: str = ""
 
 
 def branch_exists(repo: Path, branch: str) -> bool:
@@ -1935,10 +1938,13 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "") -> Workt
     # GRPH-1440. A resumed branch carries the AGENTS.md, skills and docs of the day it was
     # cut. Merge the base in before the child starts. Where the merge would conflict, do not
     # attempt it: the child starts on the branch as it stands and is told which files clash.
+    head = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}",
+                check=False).strip()
     conflicts = conflicted_paths(repo, base_sha, branch)
     if conflicts:
         return Worktree(path=path, branch=branch, repo=repo, base=base_sha,
-                        behind_ref=merge_from, behind_conflicts=conflicts)
+                        behind_ref=merge_from, behind_conflicts=conflicts,
+                        resumed_head=head)
     # Anything but a clean merge is git failing to answer, and still must not fall through
     # to a sibling cut from the base.
     proc = subprocess.run(
@@ -1952,7 +1958,7 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "") -> Workt
             f"{branch}: merge of {merge_from} failed ({proc.stderr.strip() or proc.returncode})"
         )
     return Worktree(path=path, branch=branch, repo=repo, base=base_sha,
-                    merged_ref=merge_from, merged_ref_sha=base_sha)
+                    merged_ref=merge_from, merged_ref_sha=base_sha, resumed_head=head)
 
 
 def choose_resume(
@@ -2147,6 +2153,32 @@ def changed_paths(repo: Path | str, old: str, new: str) -> list[str] | None:
     if proc.returncode != 0:
         return None
     return [line for line in proc.stdout.splitlines() if line.strip()]
+
+
+def trunk_seen_at(repo: Path | str, head: str, trunk: str, when: float) -> str:
+    """The commit of `trunk` that the branch at `head` held at `when`, or "" (GRPH-2448).
+
+    `when` is unix seconds: the last turn of the session that worked on the branch. What
+    that session had of the trunk is the merge base of the trunk and the branch AS IT STOOD
+    THEN, not as it stands now. The drain merges the trunk into a branch before proposing
+    it, after the session's last turn, so today's merge base would hide every file that
+    merge brought in. The branch as it stood then is its newest first-parent commit
+    committed at or before `when`: the session's own commits and merges are older than its
+    last turn, and a merge the drain made afterwards is newer. First-parent, because a trunk
+    commit that such a merge brought in is older than `when` and was still never in the
+    session's tree.
+
+    "" when git cannot answer. `changed_paths(repo, <this>, trunk)` is then what the trunk
+    changed since: a net tree diff, so paths only and no file changed and changed back.
+    """
+    head, trunk = (head or "").strip(), (trunk or "").strip()
+    if not head or not trunk or not when or when <= 0:
+        return ""
+    then = _git(repo, "rev-list", "-1", "--first-parent", f"--before={int(when)}", head,
+                check=False).strip()
+    if not then:
+        return ""
+    return _git(repo, "merge-base", then, trunk, check=False).strip()
 
 
 def shared_with_missed(repo: Path | str, base: str, ref: str, branch: str) -> list[str] | None:

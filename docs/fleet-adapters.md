@@ -684,9 +684,26 @@ instruction, when any of these holds. The drain logs which one as `warm_fresh`.
 
 The resume turn names a merge conflict first and the bounce second. The drain never
 force-merges: when merging the base into the item's branch conflicts, the session is resumed
-anyway and told which files conflict. Changed files are given as paths only. The resumed
-child is a new process on a new seat, so the turn ends with the usual registration
-instruction. A fresh child never writes to the abandoned session.
+anyway and told which files conflict. The resumed child is a new process on a new seat, so
+the turn ends with the usual registration instruction. A fresh child never writes to the
+abandoned session.
+
+Before the resume, the drain merges the base into the item's branch, and the turn lists the
+files the base changed since the session's last turn (GRPH-2448). The list is paths only,
+never diffs or contents, and comes after the bounce. "Since the last turn" is measured from
+the base as the session's tree held it then: the merge base of the base and the branch's
+newest first-parent commit made at or before the last turn. A merge the drain made later,
+such as the one before proposing, does not count as seen. The turn gives one of three
+answers and `warm_resume` carries the count as `changed`:
+
+| Answer | The turn says | `changed` |
+| --- | --- | --- |
+| the base changed files | the paths, up to 200, then how many more and the `git diff --name-only` that lists them | the count |
+| the base changed nothing | that it changed no files since the last turn | `0` |
+| git could not say (no last-turn time, an unreadable ref) | that the list could not be worked out, so any file may be stale | `null` |
+
+When the merge conflicted, the same list is given and said to be not in the tree yet. A
+worktree the drain merged no base into (a first cut, a salvage resume) gets no list.
 
 ## The registration window (GRPH-1400)
 

@@ -231,7 +231,8 @@ def test_a_conflicting_merge_is_resumed_anyway_and_named_before_the_bounce(
 
 def test_changed_files_are_a_list_of_paths():
     turn = warm.resume_turn(_rework(), worktree="/w/t", branch="gb/w-3",
-                            changed=["backend/app/models/__init__.py", "docs/api-reference.md"],
+                            changed=warm.Changed(ref="origin/main", paths=(
+                                "backend/app/models/__init__.py", "docs/api-reference.md")),
                             instruction="REGISTER")
     assert "- backend/app/models/__init__.py\n- docs/api-reference.md" in turn
     assert "paths only" in turn and "diff" not in turn
