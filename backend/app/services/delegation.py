@@ -1337,7 +1337,8 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
              wave: str | None = None,
              scope: str | None = None,
              acknowledge_reach: bool = False,
-             bound_only: bool = False) -> tuple[Delegation, str | None, str | None]:
+             bound_only: bool = False,
+             batch_of: str | None = None) -> tuple[Delegation, str | None, str | None]:
     """Write what the delegator asked for. Claims nothing, spawns nothing. Returns the new
     row, the id of the caller's own open delegation it withdrew (PRD-35 D14), and the bound
     seat's enrolment code when `seat` was asked for (PRD-36 D2), else None.
@@ -1345,6 +1346,10 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
     A bound seat is refused, before anything is written, when the item's touch areas are
     reserved by someone else (PRD-36 D13): a steered claim bypasses the divvy, so the
     collision check the divvy would have made happens here and names the holder.
+
+    `batch_of` (GRPH-2495) names the delegation of the batch's SEED: this item's seat is then
+    minted into that batch, for the seed's worker to redeem. The two seats' agents are one
+    process, and `fleet.independent` reads it off the seats rather than a declared parent.
     """
     from app.services import fleet as fleet_svc
     from app.services import items as items_svc
@@ -1361,6 +1366,8 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
             + (f": {item.blocker}" if item.blocker else " (status blocked)"),
             hint="clear the blocker before delegating")
     _refuse_by_reach(item, acknowledge_reach)
+    batch_seat = _batch_seat(db, agent=agent, item=item, batch_of=batch_of, seat=seat,
+                             bound_only=bound_only) if batch_of else None
     if bound_only and not seat:
         # Before any write. A flag without a seat has nothing to store it on, and accepting
         # the delegation would look like the child had been bound when it had not.
@@ -1449,8 +1456,41 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
             # a smaller one.
             prd_id=scope or None,
             # GRPH-1089. Opt-in. Absent stays today's seat: the child reviews after it builds.
-            bound_only=bound_only)
+            bound_only=bound_only,
+            # GRPH-2495. The seed's seat, or the batch that seat already belongs to.
+            batch_of=(batch_seat.batch_of or batch_seat.id) if batch_seat else None)
     return row, withdrew, code
+
+
+def _batch_seat(db: Session, *, agent: Agent, item: Item, batch_of: str, seat: bool,
+                bound_only: bool) -> Enrolment:
+    """The seed's seat for `batch_of`, the seed's delegation id, or refuse (GRPH-2495).
+
+    Refused before anything is written. A batch is the caller's own: a delegation somebody
+    else opened, or one in another project, cannot be named. It needs a seat on both sides,
+    since the batch is read off the seats; and not bound-only, whose seat is refused every
+    claim once its own item leaves in_progress, so no worker could take the rest through it.
+    """
+    if not seat:
+        raise DelegationRefused("batch_of needs a seat for this item: pass seat=true",
+                                code="validation")
+    if bound_only:
+        raise DelegationRefused("a batch mate's seat cannot be bound_only", code="validation")
+    seed = db.get(Delegation, batch_of)
+    if seed is None or seed.project_id != item.project_id or seed.delegated_by != agent.id:
+        raise DelegationRefused(
+            f"batch_of {batch_of!r} is not a delegation of yours in this project",
+            hint="pass the delegation_id the seed's delegate call returned",
+            code="validation")
+    if seed.item_id == item.id:
+        raise DelegationRefused("an item cannot be batched with itself", code="validation")
+    found = db.scalars(select(Enrolment).where(Enrolment.delegation_id == seed.id)
+                       .order_by(Enrolment.created_at)).first()
+    if found is None:
+        raise DelegationRefused(
+            f"batch_of {batch_of!r} has no seat: delegate the seed with seat=true",
+            code="validation")
+    return found
 
 
 def _new_id() -> str:

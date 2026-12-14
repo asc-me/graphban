@@ -1311,9 +1311,8 @@ def _live_builder(item_id: str, details: dict, live: list | None,
 #: item's PR while it is in review (the GRPH-948 shape). What has to exist first:
 #: - a branch and a PR per batch item, and the drain following each mate's seat the way it
 #:   follows the seed's (GRPH-2453, GRPH-2454);
-#: - the server holding a batch worker's registrations to one call tree itself. Today that
-#:   rests on the child declaring `parent_agent_id` on its extra registrations
-#:   (`seat.BATCH_INSTRUCTION`), which is a sentence, not a control (GRPH-2495).
+#: The server now holds a batch worker's registrations to one call tree itself (GRPH-2495):
+#: every mate's seat is minted with `batch_of=<the seed's delegation>`.
 #:
 #: Read when `_delegate_next` and `batch_mates` are CALLED, never as a parameter default: a
 #: default is bound when the function is defined, so raising this constant would have changed
@@ -1415,7 +1414,7 @@ def _grouped_on_a_guess(cluster: dict) -> bool:
 
 def _delegate_batch(planner: Graphban, seed: str, seed_code: str, mates: list[str],
                     details_for: dict[str, dict], base_args: dict,
-                    delegated: set[str]) -> list[tuple[str, str]]:
+                    delegated: set[str], seed_delegation: str) -> list[tuple[str, str]]:
     """A bound seat for each mate, handed to the seed's worker (GRPH-2451).
 
     One server seat binds one item, and registering on it is the claim the server accepts
@@ -1423,6 +1422,10 @@ def _delegate_batch(planner: Graphban, seed: str, seed_code: str, mates: list[st
     take an id. So every item of the batch gets its own bound seat and the ONE child redeems
     them all (`seat.BATCH_INSTRUCTION`). The server refuses a mate's seat when its areas are
     reserved by somebody else, the same check the seed's seat passed.
+
+    Every mate's seat is minted with `batch_of=seed_delegation` (GRPH-2495), so the server
+    reads the worker's registrations as one process: none of them is handed another's item
+    to review, and the child declares no parent.
 
     A refused mate, or one the server answered without a seat, is left out and not marked
     delegated: the next pass offers it to its own worker. Returns `(item, code)` for the seed
@@ -1435,7 +1438,8 @@ def _delegate_batch(planner: Graphban, seed: str, seed_code: str, mates: list[st
         lane = str(((_brief_of(details_for[mate]).get("lane") or {}).get("value"))
                    or "backend")
         try:
-            reply = planner.call("delegate", id=mate, lane=lane, **args)
+            reply = planner.call("delegate", id=mate, lane=lane, batch_of=seed_delegation,
+                                 **args)
         except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
             observe.emit("batch_member_refused", item=mate,
                          detail=f"{mate}: not batched with {seed}: {exc}")
@@ -1747,6 +1751,7 @@ def _delegate_next(
                 want = str(suggested["value"])
             note = f"gbfleet until, wave {wave_name}"
             code: str | None = None
+            seed_delegation = ""
             # GRPH-1311. `acknowledge_reach=true` is recorded on the delegation the same
             # way the MCP argument is. Only the items named on `--acknowledge-reach` get
             # it; every other call stays the call it was, with the argument absent.
@@ -1775,6 +1780,8 @@ def _delegate_next(
                 reply = planner.call("delegate", **delegate_args)
                 if bound_out is not None and isinstance(reply, dict):
                     bound_out["bound_only"] = bool(reply.get("bound_only"))
+                seed_delegation = str((reply.get("delegation_id") if isinstance(reply, dict)
+                                       else None) or "")
                 got_code = reply.get("enrolment_code") if isinstance(reply, dict) else None
                 code = str(got_code) if got_code else None
             except ToolFailed as exc:
@@ -1828,8 +1835,17 @@ def _delegate_next(
                                         f"areas (predicted); {', '.join(mates)} not batched "
                                         "with it, one item at a time")
                     mates = []
+                if mates and not seed_delegation:
+                    # GRPH-2495. A mate's seat names the seed's delegation, which is what
+                    # makes the worker's registrations one process to the server. With no
+                    # id to name, a batch would rest on nothing: one item at a time.
+                    observe.emit("batch_skipped", item=seed,
+                                 detail=f"{seed}: the server returned no delegation id to "
+                                        f"batch under; {', '.join(mates)} not batched with it")
+                    mates = []
                 batch = _delegate_batch(planner, seed, code, mates, details_for,
-                                        delegate_args, delegated) if mates else []
+                                        delegate_args, delegated,
+                                        seed_delegation) if mates else []
                 if len(batch) > 1:
                     bound_out["batch"] = batch
             # Marked delegated before the child exists so two ticks cannot mint two
