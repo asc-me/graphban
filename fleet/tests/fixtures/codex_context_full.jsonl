@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"01a2726f-cba8-7892-8ee5-1036f7097397"}
+{"type":"turn.started"}
+{"type":"error","message":"Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."}
+{"type":"turn.failed","error":{"message":"Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."}}

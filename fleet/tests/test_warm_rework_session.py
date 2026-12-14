@@ -52,15 +52,17 @@ class _Client:
 def _child(adapter: str, stdout: str, seat: str = "seat-1"):
     return SimpleNamespace(
         running=False, reported=False, process=SimpleNamespace(poll=lambda: 0),
-        stdout_text=lambda: stdout, adapter=adapter, seat_id=seat, binary_version="",
+        stdout_text=lambda: stdout, tail=lambda *a, **k: "", adapter=adapter, seat_id=seat,
+        binary_version="",
         started_at=0.0, turn_budget=None, diff_shape=None, stopped_because=None,
         model="", branch="gb/wave-1")
 
 
-def test_claude_names_its_session_and_codex_names_none():
+def test_claude_and_codex_name_their_sessions():
     assert adapters.session_facts("claude", CLAUDE) == {"session_id": SESSION}
-    # codex runs --ephemeral: its thread is not kept, so there is nothing to resume.
-    assert adapters.session_facts("codex", '{"type":"thread.started","thread_id":"t1"}') == {}
+    # GRPH-2447: codex no longer runs --ephemeral, so its thread is kept and can be resumed.
+    assert adapters.session_facts(
+        "codex", '{"type":"thread.started","thread_id":"t1"}') == {"session_id": "t1"}
     assert adapters.session_facts("claude", "") == {}
     assert adapters.session_facts("claude", "not json\n") == {}
     assert adapters.session_facts("no-such-adapter", CLAUDE) == {}

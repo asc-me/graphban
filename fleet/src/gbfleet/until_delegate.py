@@ -28,6 +28,7 @@ from . import heartbeat as heartbeat_mod
 from .heartbeat import lapsed_under_live
 from . import spend as spend_mod
 from . import touchpoints as tp_mod
+from . import warm as warm_mod
 from .spawn import LaunchFailed, VendorLimit
 from .adapters import AdapterError
 from .headroom import Headroom
@@ -82,15 +83,8 @@ def session_to_resume(client, item_id: str | None, adapter: str) -> str | None:
     """
     brief = _item_brief(client, item_id)
     session = brief.get("session") if isinstance(brief, dict) else None
-    if not isinstance(session, dict):
-        return None
-    sid = session.get("session_id")
-    if not isinstance(sid, str) or not sid:
-        return None
-    recorded = session.get("adapter")
-    if recorded and adapter and recorded.partition(":")[0] != adapter.partition(":")[0]:
-        return None
-    return sid
+    # One rule for "may this adapter resume that session", shared with the spawn (GRPH-2447).
+    return warm_mod.session_id_for(session, adapter)
 
 
 def _skip_exhausted(wave: Wave, check):
@@ -538,20 +532,60 @@ def _spawn_one(
     debug: bool,
     base: str = "",
     ledger: Graphban | None = None,
+    rework: "warm_mod.Rework | None" = None,
 ) -> None:
     before = len(wave.spawned)
     blocked_before = len(wave.resume_blocked)
     wave.slots_exhausted = {}
-    # No `room=` on purpose (GRPH-842). `_start`'s own gate is for `up`, which decides how
-    # many seats to run in one go; this loop asks `_no_room` BEFORE minting, because a seat
-    # minted into a full machine is a consumed enrolment nothing registers on. Passing one
-    # here would gate the same spawn twice and count the refusal as a reviewer failure.
-    _start(
-        wave, [seat], launch_factory, repo, workspace, wave_name, supervisor,
-        limits, debug=debug, occupied=occupied, items=_declared_into(wave,
-                                                                     item_status(planner)),
-        into=children, persist=persist, base=base, ledger=ledger,
-    )
+    # GRPH-2447 (P125 Warm rework). A bounced item's child resumes the builder's own adapter
+    # session when it can; `rework` is what the ledger held before this spawn's launch post.
+    warm = warm_mod.Applied()
+    if rework is not None and rework.item == seat.item:
+        launch_factory = warm_mod.factory(launch_factory, rework, post=planner.post_attempt,
+                                          applied=warm)
+    mark = (len(wave.failures), len(wave.unredeemed), wave.unused_seats,
+            dict(wave.adapters.streak), dict(wave.adapters.dead))
+
+    def start() -> None:
+        # No `room=` on purpose (GRPH-842). `_start`'s own gate is for `up`, which decides
+        # how many seats to run in one go; this loop asks `_no_room` BEFORE minting, because
+        # a seat minted into a full machine is a consumed enrolment nothing registers on.
+        # Passing one here would gate the same spawn twice and count the refusal as a
+        # reviewer failure.
+        _start(
+            wave, [seat], launch_factory, repo, workspace, wave_name, supervisor,
+            limits, debug=debug, occupied=occupied,
+            items=_declared_into(wave, item_status(planner)),
+            into=children, persist=persist, base=base, ledger=ledger,
+        )
+
+    start()
+    if (warm.resumed and len(wave.spawned) == before
+            and len(wave.resume_blocked) == blocked_before
+            and len(wave.failures) > mark[0]):
+        # The resume started nothing: the child exited, or was stopped at its window,
+        # without registering. GRPH-2450 (part 9): that is one of two things and never a
+        # third. The adapter's own module says whether what the child printed is its exact
+        # "context full" signature; every other failure, an unknown or changed error
+        # included, is "session gone". Both mean a fresh child on the SAME seat, which was
+        # never redeemed. The failed launch is not counted against the adapter: a session
+        # it no longer holds, or one that is full, is not a broken adapter.
+        said = wave.failures[-1]
+        outcome, why = warm_mod.resume_failed(warm.adapter, warm.resumed, said)
+        observe.emit("warm_resume_failed", item=seat.item or "", adapter=warm.adapter,
+                     session=warm.resumed, outcome=outcome,
+                     detail=f"{seat.item}: the resume of {warm.adapter} session "
+                            f"{warm.resumed} started no child ({said.splitlines()[0][:200]}); "
+                            f"read as {outcome.replace('_', ' ')}, starting a fresh child "
+                            "with the notes")
+        del wave.failures[mark[0]:]
+        del wave.unredeemed[mark[1]:]
+        wave.unused_seats = mark[2]
+        wave.adapters.streak = dict(mark[3])
+        wave.adapters.dead = dict(mark[4])
+        warm.force_fresh = why
+        warm.resumed = ""
+        start()
     occupied.update(c.branch for c in children)
     persist()
     if len(wave.spawned) == before and len(wave.resume_blocked) > blocked_before:
@@ -1281,9 +1315,8 @@ def _live_builder(item_id: str, details: dict, live: list | None,
 #: item's PR while it is in review (the GRPH-948 shape). What has to exist first:
 #: - a branch and a PR per batch item, and the drain following each mate's seat the way it
 #:   follows the seed's (GRPH-2453, GRPH-2454);
-#: - the server holding a batch worker's registrations to one call tree itself. Today that
-#:   rests on the child declaring `parent_agent_id` on its extra registrations
-#:   (`seat.BATCH_INSTRUCTION`), which is a sentence, not a control (GRPH-2495).
+#: The server now holds a batch worker's registrations to one call tree itself (GRPH-2495):
+#: every mate's seat is minted with `batch_of=<the seed's delegation>`.
 #:
 #: Read when `_delegate_next` and `batch_mates` are CALLED, never as a parameter default: a
 #: default is bound when the function is defined, so raising this constant would have changed
@@ -1385,7 +1418,7 @@ def _grouped_on_a_guess(cluster: dict) -> bool:
 
 def _delegate_batch(planner: Graphban, seed: str, seed_code: str, mates: list[str],
                     details_for: dict[str, dict], base_args: dict,
-                    delegated: set[str]) -> list[tuple[str, str]]:
+                    delegated: set[str], seed_delegation: str) -> list[tuple[str, str]]:
     """A bound seat for each mate, handed to the seed's worker (GRPH-2451).
 
     One server seat binds one item, and registering on it is the claim the server accepts
@@ -1393,6 +1426,10 @@ def _delegate_batch(planner: Graphban, seed: str, seed_code: str, mates: list[st
     take an id. So every item of the batch gets its own bound seat and the ONE child redeems
     them all (`seat.BATCH_INSTRUCTION`). The server refuses a mate's seat when its areas are
     reserved by somebody else, the same check the seed's seat passed.
+
+    Every mate's seat is minted with `batch_of=seed_delegation` (GRPH-2495), so the server
+    reads the worker's registrations as one process: none of them is handed another's item
+    to review, and the child declares no parent.
 
     A refused mate, or one the server answered without a seat, is left out and not marked
     delegated: the next pass offers it to its own worker. Returns `(item, code)` for the seed
@@ -1405,7 +1442,8 @@ def _delegate_batch(planner: Graphban, seed: str, seed_code: str, mates: list[st
         lane = str(((_brief_of(details_for[mate]).get("lane") or {}).get("value"))
                    or "backend")
         try:
-            reply = planner.call("delegate", id=mate, lane=lane, **args)
+            reply = planner.call("delegate", id=mate, lane=lane, batch_of=seed_delegation,
+                                 **args)
         except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
             observe.emit("batch_member_refused", item=mate,
                          detail=f"{mate}: not batched with {seed}: {exc}")
@@ -1717,6 +1755,7 @@ def _delegate_next(
                 want = str(suggested["value"])
             note = f"gbfleet until, wave {wave_name}"
             code: str | None = None
+            seed_delegation = ""
             # GRPH-1311. `acknowledge_reach=true` is recorded on the delegation the same
             # way the MCP argument is. Only the items named on `--acknowledge-reach` get
             # it; every other call stays the call it was, with the argument absent.
@@ -1745,6 +1784,8 @@ def _delegate_next(
                 reply = planner.call("delegate", **delegate_args)
                 if bound_out is not None and isinstance(reply, dict):
                     bound_out["bound_only"] = bool(reply.get("bound_only"))
+                seed_delegation = str((reply.get("delegation_id") if isinstance(reply, dict)
+                                       else None) or "")
                 got_code = reply.get("enrolment_code") if isinstance(reply, dict) else None
                 code = str(got_code) if got_code else None
             except ToolFailed as exc:
@@ -1784,6 +1825,10 @@ def _delegate_next(
                 observe.emit("delegate_refused", item=candidate, detail=str(exc))
                 continue
             seed = candidate
+            if bound_out is not None:
+                # GRPH-2447. What a rework of this item needs, from the details read above —
+                # before the spawn's launch post, after which the server answers "no session".
+                bound_out["rework"] = warm_mod.read(candidate, details)
             if code and bound_out is not None and not bound_out.get("bound_only"):
                 mates = batch_mates(seed, row["ranked"], details_for, request, batch_cap,
                                     scope=row["seat_scope"] if scopes is not None else None)
@@ -1794,8 +1839,17 @@ def _delegate_next(
                                         f"areas (predicted); {', '.join(mates)} not batched "
                                         "with it, one item at a time")
                     mates = []
+                if mates and not seed_delegation:
+                    # GRPH-2495. A mate's seat names the seed's delegation, which is what
+                    # makes the worker's registrations one process to the server. With no
+                    # id to name, a batch would rest on nothing: one item at a time.
+                    observe.emit("batch_skipped", item=seed,
+                                 detail=f"{seed}: the server returned no delegation id to "
+                                        f"batch under; {', '.join(mates)} not batched with it")
+                    mates = []
                 batch = _delegate_batch(planner, seed, code, mates, details_for,
-                                        delegate_args, delegated) if mates else []
+                                        delegate_args, delegated,
+                                        seed_delegation) if mates else []
                 if len(batch) > 1:
                     bound_out["batch"] = batch
             # Marked delegated before the child exists so two ticks cannot mint two

@@ -45,7 +45,9 @@ from tests.test_until import _capturing_factory, _clients
 
 
 class _Planner:
-    def __init__(self, clusters, details, *, bound_only=False, refuse=(), seatless=()):
+    def __init__(self, clusters, details, *, bound_only=False, refuse=(), seatless=(),
+                 no_delegation_id=False):
+        self.no_delegation_id = no_delegation_id
         self.clusters = clusters
         self.details = details
         self.bound_only = bound_only
@@ -70,9 +72,11 @@ class _Planner:
                 from gbfleet.client import ToolFailed
                 raise ToolFailed("delegate", "conflict", "areas are reserved by GRPH-A9")
             self.delegations.append(dict(kw))
+            reply = {} if self.no_delegation_id else {"delegation_id": f"dlg_{kw['id']}"}
             if kw.get("seat") and kw["id"] not in self.seatless:
-                return {"enrolment_code": f"WORKER-{kw['id']}", "bound_only": self.bound_only}
-            return {}
+                return {**reply, "enrolment_code": f"WORKER-{kw['id']}",
+                        "bound_only": self.bound_only}
+            return reply
         raise AssertionError(tool)
 
 
@@ -106,6 +110,9 @@ def test_two_ready_items_sharing_a_touchpoint_go_to_one_worker(tmp_path: Path):
     assert [(d["id"], d["seat"]) for d in planner.delegations] == [("A", True), ("B", True)]
     mate = planner.delegations[1]
     assert (mate["tier"], mate["wave"], mate["agent_id"]) == ("frontier", "w", "GRPH-A1")
+    # GRPH-2495. The mate's seat is minted into the seed's batch; the seed's is not.
+    assert mate["batch_of"] == "dlg_A"
+    assert "batch_of" not in planner.delegations[0]
     assert flags["batch"] == [("A", "WORKER-A"), ("B", "WORKER-B")]
     assert delegated == {"A", "B"}, "the loop does not mint B a worker of its own"
 
@@ -165,6 +172,25 @@ def test_a_bound_only_seat_is_never_batched(tmp_path: Path):
         tmp_path, {"A": _item("A"), "B": _item("B")}, bound_only=True)
     assert [d["id"] for d in planner.delegations] == ["A"]
     assert "batch" not in flags
+
+
+def test_every_mate_is_minted_into_the_seeds_batch(tmp_path: Path):
+    """GRPH-2495. Each mate's `delegate` names the seed's delegation as `batch_of`, which is
+    what the server reads to hold the worker's registrations to one process."""
+    _seed, _code, planner, flags, _delegated = _run(
+        tmp_path, {"A": _item("A"), "B": _item("B"), "C": _item("C")}, cap=3)
+    assert [(d["id"], d.get("batch_of")) for d in planner.delegations] == [
+        ("A", None), ("B", "dlg_A"), ("C", "dlg_A")]
+    assert len(flags["batch"]) == 3
+
+
+def test_no_seed_delegation_id_means_no_batch(tmp_path: Path):
+    """A seed reply without a delegation id leaves nothing to name: the mates are not
+    batched (absence is restrictive), and are offered to their own seats later."""
+    seed, _code, planner, flags, delegated = _run(
+        tmp_path, {"A": _item("A"), "B": _item("B")}, no_delegation_id=True)
+    assert seed == "A" and [d["id"] for d in planner.delegations] == ["A"]
+    assert "batch" not in flags and delegated == {"A"}
 
 
 def test_a_refused_mate_is_left_for_its_own_seat(tmp_path: Path):
@@ -289,8 +315,9 @@ def test_the_instruction_hands_every_item_through_its_own_seat(tmp_path: Path):
     assert text.startswith("Register with `register_agent` using enrolment_code='WORKER-A'")
     assert "B with enrolment_code='WORKER-B'; C with enrolment_code='WORKER-C'" in text
     # The extra registrations are the same process, and say so.
-    assert "parent_agent_id set to your FIRST agent id" in text
-    assert "On this first registration do NOT set parent_agent_id" in text
+    # GRPH-2495. None of them declares a parent: the server knows the seats are one batch.
+    assert "parent_agent_id set to" not in text
+    assert "Do NOT set parent_agent_id on any registration" in text
     # Redeemed up front (a seat lasts 30 minutes), and every lease kept alive.
     assert "Before you build anything, register once more for each other item" in text
     assert "heartbeat every item you hold" in text
@@ -306,9 +333,9 @@ def test_the_batch_instruction_does_not_contradict_itself(tmp_path: Path):
     assert "This seat is BOUND to" not in text, "the single-item paragraph is not also there"
     assert text.count("call claim_review") == 1
     assert "When the last one is in review, call claim_review with your FIRST agent id" in text
-    # With a subagent cap, the two paragraphs agree on who declares a parent.
-    assert "You still do not set parent_agent_id yourself" not in text
-    assert "set parent_agent_id only on the extra registrations of your batch" in text
+    # With a subagent cap, the two paragraphs agree: nobody declares a parent.
+    assert "You still do not set parent_agent_id yourself" in text
+    assert "set parent_agent_id only on" not in text
 
 
 def test_the_declaration_still_rides_the_register_sentence(tmp_path: Path):

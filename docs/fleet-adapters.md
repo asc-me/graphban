@@ -655,6 +655,72 @@ setup` names a non-`off` Grok profile when it writes Grok's config. What the fle
 does not do: a child that never registers posts no attempt record (PRD-38 D3, by design),
 so the ledger shows one agent fewer — the spawn reply's stderr tail is where the cause is.
 
+## Warm rework: resuming the builder's session (GRPH-2447)
+
+When an item is bounced, or reopened on red CI, the drain resumes the builder's own adapter
+session with the bounce reason as its next turn, instead of starting a cold child. The session
+id and the time of its last turn are on the item's attempt record in the ledger (GRPH-2449),
+so a drain restarted between the bounce and the rework resumes the same session.
+
+| Adapter | Session id read from | Resume launch | Measured |
+| --- | --- | --- | --- |
+| `claude` | `session_id` of the `--output-format json` result record | `--resume <id>` before the prompt | 2.1.340: found from another directory, tools run in the new worktree, same id reported back |
+| `codex` | `thread_id` of the `--json` stream's `thread.started` event | `codex exec --cd <worktree> resume ... <id> -` | 0.174.0: `resume` has no `--cd` and runs where the thread was started unless `exec --cd` moves it |
+| every other adapter | none | none | a rework starts a fresh child |
+
+A rework starts a **fresh** child, with the notes of every earlier attempt appended to its
+instruction, when any of these holds. The drain logs which one as `warm_fresh`.
+
+| Fresh when | Why |
+| --- | --- |
+| the item was not sent back (no `bounce_reason`) | only a bounce or a red-CI reopen resumes |
+| the item's latest attempt recorded no session | nothing to resume; every item in flight when this shipped |
+| the adapter has no resume, or the session was recorded by another adapter | a session one CLI kept is not another's to continue |
+| the session's last turn is older than the window | default 2 hours; `GBFLEET_RESUME_WINDOW` (seconds) overrides it, and a non-positive or unparseable value is ignored |
+| the item was already resumed 2 times | counted per item from its attempt records, so a drain restart does not reset it |
+| the adapter reported its context full | the adapter's own signal, read by its module (the table below); the drain computes no token heuristic, and an adapter with no such signal relies on the cap of 2 |
+| the ledger reported no last-turn time or no resume count | a resume on a guess is worse than a cold start |
+| the resumed child exited, or was stopped at its window, without registering | read as one of two things, named as `outcome` on `warm_resume_failed`: `context_full` when what the child printed is the adapter's exact signature below, and `session_gone` for every other failure, an unknown or changed error included. Either way a fresh child is started on the same seat, and the failed resume is not counted against the adapter |
+
+Each resume-capable adapter module names the exact signature it treats as "context full" as
+its `CONTEXT_FULL` (GRPH-2450), pinned by `fleet/tests/test_warm_rework_signature.py` against
+what the CLI printed. It is read at a child's exit, where it is posted as `context_full` on
+the attempt record, and off a resume that started no child.
+
+| Adapter | "Context full" is | Measured |
+| --- | --- | --- |
+| `claude` | the exit record's `terminal_reason` is `prompt_too_long` | 2.1.340: exit 1, the record alone on stdout, no model call. A first turn over the window and a `--resume` of that session both report it; `result` starts `Prompt is too long`. The field is matched, not the words, which a child's own last message can carry |
+| `codex` | an `error` or `turn.failed` event of the `--json` stream whose message starts `Codex ran out of room in the model's context window.` | 0.174.0: exit 1, both events on stdout. The same sentence inside an `item.completed` is a command's output or the model's message and is not matched. A turn over codex's own 1,048,576-character cap is a different error (`Input exceeds the maximum length`) and is not matched |
+| every other adapter | nothing | no resume, so no signal is read |
+
+A signal that is misread costs only the warm context: both outcomes start a fresh child with
+the notes of every earlier attempt. The claude CLI lists two more terminal reasons that read
+like a context limit (`blocking_limit`, `rapid_refill_breaker`); neither was observed, so
+neither is matched, and a session that ended on one is limited by the cap of 2.
+
+The resume turn names a merge conflict first and the bounce second. The drain never
+force-merges: when merging the base into the item's branch conflicts, the session is resumed
+anyway and told which files conflict. The resumed child is a new process on a new seat, so
+the turn ends with the usual registration instruction. A fresh child never writes to the
+abandoned session.
+
+Before the resume, the drain merges the base into the item's branch, and the turn lists the
+files the base changed since the session's last turn (GRPH-2448). The list is paths only,
+never diffs or contents, and comes after the bounce. "Since the last turn" is measured from
+the base as the session's tree held it then: the merge base of the base and the branch's
+newest first-parent commit made at or before the last turn. A merge the drain made later,
+such as the one before proposing, does not count as seen. The turn gives one of three
+answers and `warm_resume` carries the count as `changed`:
+
+| Answer | The turn says | `changed` |
+| --- | --- | --- |
+| the base changed files | the paths, up to 200, then how many more and the `git diff --name-only` that lists them | the count |
+| the base changed nothing | that it changed no files since the last turn | `0` |
+| git could not say (no last-turn time, an unreadable ref) | that the list could not be worked out, so any file may be stale | `null` |
+
+When the merge conflicted, the same list is given and said to be not in the tree yet. A
+worktree the drain merged no base into (a first cut, a salvage resume) gets no list.
+
 ## The registration window (GRPH-1400)
 
 A child has a bounded time to call `register_agent` before the supervisor presumes it broken
@@ -857,7 +923,7 @@ MCP server on `127.0.0.1` that logged each request's headers and method.
 | seat inside the worktree? | **No.** Codex reads its seat from argv and the environment. The supervisor still writes `Launch.config` to a private temp file outside the worktree, holding the servers' URLs, commands and the NAMES of the variables, but no credential |
 | operator's `~/.codex/config.toml` | **Unchanged.** Its SHA-1 was the same before and after each live run. `--trust` is never passed: `--help` says it saves trust "for this project and future chats" and "persists even with `--ephemeral`", in the operator's config. A per-child `CODEX_HOME` was ruled out because `auth.json` lives there too |
 | what else is in the child | `--ignore-user-config --disable apps`. Measured: by default the child also loads the operator's servers and the ChatGPT account's `codex_apps` connectors, whose tools include site deploys and setting environment variables on a hosted site. With `--ignore-user-config` alone it loads graphban and `codex_apps`. With both flags it loads graphban only. Auth still works: `--help` says it "still uses `CODEX_HOME`", and the run answered. The catch: the operator's model and provider settings are not read either, so name a model with `-m` |
-| session history | `--ephemeral`, so a child's session is not written into the operator's `~/.codex` history |
+| session history | **Kept** (GRPH-2447): `--ephemeral` is not passed, because a bounced item's rework resumes the builder's own thread with `codex exec resume`. A child's sessions are listed in the operator's `~/.codex/sessions` beside their own |
 | a failed MCP server | **does not fail the run.** Against a stub that answered 500, codex logged `MCP server unavailable server_name="graphban"` on stderr, answered the prompt and exited 0. `registration_latency` catches it, as it does for grok |
 | model | `-m <slug>`, checked against `codex debug models` |
 | effort (GRPH-2341) | `-c model_reasoning_effort="<level>"`. `codex debug models` lists each model's `supported_reasoning_levels` and `default_reasoning_level`; the API's own 400 (`invalid_enum_value`) lists `none, minimal, low, medium, high, xhigh, max`. An effort runs only when it is in **both**, so `ultra` (in the catalog for gpt-6.2-sol, not in the API list) is refused until a run proves it. A cell that names no effort runs at the catalog default, checked the same way; the launch then passes no effort and codex uses that default |

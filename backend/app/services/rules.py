@@ -215,6 +215,19 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "PRD, and it may not act as an agent registered on another key.",
          "enforced", _src("app/security/authz.py", "require_prd_key_caller"), "code",
          risk="standard"),
+    Rule("fleet.in_progress_has_a_holder", "build", "An item an agent starts has a lease holder",
+         "An agent's update_item(status=in_progress) on an item nobody holds claims it for that "
+         "agent, through the same gates as claim_item, or is refused. It never leaves an "
+         "in_progress item with no holder (GRPH-2497).",
+         "enforced", _src("app/services/items.py", "claim_for_in_progress"), "code",
+         risk="standard"),
+    Rule("fleet.touchpoints_respect_held_areas", "build",
+         "A touchpoint add does not take an area another agent holds",
+         "Adding touchpoints to your own claimed item is refused, naming the holder, when a new "
+         "path collides with another agent's live area reservation. The claim stands "
+         "(GRPH-2497).",
+         "enforced", _src("app/services/items.py", "refuse_held_touchpoints"), "code",
+         risk="standard"),
     Rule("prd_links.one_org", "plan", "A PRD link joins two PRDs of one organization",
          "A link request to a PRD in another organization, one the caller cannot read, or one "
          "that does not exist gets one indistinguishable refusal (GRPH-P104 S1).",

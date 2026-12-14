@@ -102,6 +102,35 @@ def pytest_runtest_makereport(item, call):
         report.sections.append(("held child", note))
 
 
+#: GRPH-2484. When set, each test appends `start\t<nodeid>` and `end\t<nodeid>` to
+#: `<dir>/<xdist worker>.txt`, flushed at once. A shard ended from OUTSIDE (a console
+#: Ctrl-Break gives 0xC000013A) prints no FAILED line and no summary, and `-q` dots name
+#: no test; the started-but-unfinished ids in this trail are the tests that were running
+#: when it died. The Windows fleet job sets it and prints them on failure.
+TRAIL_ENV = "GBFLEET_TEST_TRAIL"
+
+
+def trail_mark(event: str, nodeid: str) -> None:
+    where = os.environ.get(TRAIL_ENV)
+    if not where:
+        return
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "main")
+    try:
+        Path(where).mkdir(parents=True, exist_ok=True)
+        with open(Path(where) / f"{worker}.txt", "a", encoding="utf-8") as fh:
+            fh.write(f"{event}\t{nodeid}\n")
+    except OSError:  # pragma: no cover - a diagnostic must never fail a test
+        pass
+
+
+def pytest_runtest_logstart(nodeid, location):
+    trail_mark("start", nodeid)
+
+
+def pytest_runtest_logfinish(nodeid, location):
+    trail_mark("end", nodeid)
+
+
 #: What the memory gate reads in a test that has not said otherwise (GRPH-842). Enough
 #: for any wave the suite runs, so a gate meant to catch a full MACHINE cannot be tripped
 #: by whatever else the developer has open.

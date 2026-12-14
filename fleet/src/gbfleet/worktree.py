@@ -333,6 +333,14 @@ def agent_slug(agent_id: str) -> str:
     return cleaned
 
 
+def wave_prefix(wave: str) -> str:
+    """`gb/<wave>-`: the prefix every `branch_name(wave, ...)` carries."""
+    wave_part = re.sub(r"[^A-Za-z0-9]+", "-", wave).strip("-").lower()
+    if not wave_part:
+        raise ValueError(f"wave {wave!r} has nothing usable in it")
+    return f"{BRANCH_PREFIX}{wave_part}-"
+
+
 def branch_name(wave: str, agent_id: str) -> str:
     """`gb/<wave>-<agent-short-id>`.
 
@@ -340,10 +348,7 @@ def branch_name(wave: str, agent_id: str) -> str:
     single item, so an item-derived name would stop being true the moment the cluster
     changed underneath it. Deterministic and collision-free by construction.
     """
-    wave_part = re.sub(r"[^A-Za-z0-9]+", "-", wave).strip("-").lower()
-    if not wave_part:
-        raise ValueError(f"wave {wave!r} has nothing usable in it")
-    return f"{BRANCH_PREFIX}{wave_part}-{agent_slug(agent_id)}"
+    return f"{wave_prefix(wave)}{agent_slug(agent_id)}"
 
 
 @dataclass(frozen=True)
@@ -361,6 +366,9 @@ class Worktree:
     merged_ref_sha: str = ""
     behind_ref: str = ""
     behind_conflicts: list[str] = field(default_factory=list)
+    #: GRPH-2448. Set by `resume_bounced`: the branch's head BEFORE the base was merged in,
+    #: which is where `trunk_seen_at` starts looking for what a session last held.
+    resumed_head: str = ""
 
 
 def branch_exists(repo: Path, branch: str) -> bool:
@@ -371,6 +379,71 @@ def branch_exists(repo: Path, branch: str) -> bool:
         text=True,
     )
     return proc.returncode == 0
+
+
+@dataclass(frozen=True)
+class TakenNames:
+    """The `gb/<wave>-*` names a cut should not walk into (GRPH-2496).
+
+    `names` is a SKIP list only. A name missing from it is not thereby free: `create` claims
+    and reads each name it actually picks (GRPH-2479), and that stays the arbiter.
+    `heads` maps the subset the remote answered for to the refusal text the slot loop
+    records for it, as it always did. `read` is False when the remote was asked and did
+    not answer: then `names` holds only what this clone already knows, and the caller asks
+    about each name itself. A failed read is never "nothing is taken".
+
+    Slot claims (`refs/gbfleet/slots/`) are deliberately NOT skipped: a claim another clone
+    holds is refused by `create` at once, and an abandoned one older than
+    `SLOT_CLAIM_TTL` is taken over there. Skipping claims would make that takeover unreachable.
+    """
+
+    names: frozenset[str]
+    heads: dict[str, str] = field(default_factory=dict)
+    read: bool = True
+
+
+def taken_wave_names(repo: Path | str, wave: str) -> TakenNames:
+    """The `gb/<wave>-*` heads already taken, from one remote read plus local refs (GRPH-2496).
+
+    The read is one `git ls-remote --heads` for the wave's prefix, and when it succeeds
+    its answer is the whole skip set. The clone's remote-tracking heads
+    (`refs/remotes/<remote>/gb/<wave>-*`) are used ONLY when the read fails, as the best
+    this clone knows. They are never pruned, so after a success they would keep skipping a
+    head somebody deleted on the remote. A cut used to make a claim push and a per-name
+    read for every taken name, about 3 s apiece: hundreds of names meant minutes and
+    hundreds of ssh connections.
+    """
+    prefix = wave_prefix(wave)
+    remote = remote_for(repo)
+    if not remote:
+        # No remote: nothing can be taken elsewhere.
+        return TakenNames(frozenset())
+    tracking = _ref_names(repo, f"refs/remotes/{remote}/{prefix}*", f"refs/remotes/{remote}/")
+    proc = _bounded_git(
+        ["git", "ls-remote", "--heads", remote, f"refs/heads/{prefix}*"], repo,
+    )
+    if proc.returncode != 0:
+        # Not "nothing taken": the caller asks each name, one at a time, as before.
+        return TakenNames(frozenset(tracking), read=False)
+    heads: dict[str, str] = {}
+    want = "refs/heads/"
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].startswith(want + prefix):
+            name = parts[1][len(want):]
+            heads[name] = (
+                f"{name} exists on {remote} at {parts[0][:12]}; refusing to cut onto a "
+                "branch the remote already has"
+            )
+    # The fresh read is authoritative for heads. Tracking refs are never pruned here
+    # (fetch.prune is off), so a head deleted on the remote would stay skipped forever.
+    return TakenNames(frozenset(heads), heads=heads, read=True)
+
+
+def _ref_names(repo: Path | str, pattern: str, strip: str) -> set[str]:
+    """Branch names of the local refs matching `pattern`, with `strip` removed. Never raises."""
+    out = _git(repo, "for-each-ref", "--format=%(refname)", pattern, check=False)
+    return {ref[len(strip):] for ref in out.splitlines() if ref.startswith(strip)}
 
 
 def create(
@@ -1935,10 +2008,13 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "") -> Workt
     # GRPH-1440. A resumed branch carries the AGENTS.md, skills and docs of the day it was
     # cut. Merge the base in before the child starts. Where the merge would conflict, do not
     # attempt it: the child starts on the branch as it stands and is told which files clash.
+    head = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}",
+                check=False).strip()
     conflicts = conflicted_paths(repo, base_sha, branch)
     if conflicts:
         return Worktree(path=path, branch=branch, repo=repo, base=base_sha,
-                        behind_ref=merge_from, behind_conflicts=conflicts)
+                        behind_ref=merge_from, behind_conflicts=conflicts,
+                        resumed_head=head)
     # Anything but a clean merge is git failing to answer, and still must not fall through
     # to a sibling cut from the base.
     proc = subprocess.run(
@@ -1952,7 +2028,7 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "") -> Workt
             f"{branch}: merge of {merge_from} failed ({proc.stderr.strip() or proc.returncode})"
         )
     return Worktree(path=path, branch=branch, repo=repo, base=base_sha,
-                    merged_ref=merge_from, merged_ref_sha=base_sha)
+                    merged_ref=merge_from, merged_ref_sha=base_sha, resumed_head=head)
 
 
 def choose_resume(
@@ -2147,6 +2223,32 @@ def changed_paths(repo: Path | str, old: str, new: str) -> list[str] | None:
     if proc.returncode != 0:
         return None
     return [line for line in proc.stdout.splitlines() if line.strip()]
+
+
+def trunk_seen_at(repo: Path | str, head: str, trunk: str, when: float) -> str:
+    """The commit of `trunk` that the branch at `head` held at `when`, or "" (GRPH-2448).
+
+    `when` is unix seconds: the last turn of the session that worked on the branch. What
+    that session had of the trunk is the merge base of the trunk and the branch AS IT STOOD
+    THEN, not as it stands now. The drain merges the trunk into a branch before proposing
+    it, after the session's last turn, so today's merge base would hide every file that
+    merge brought in. The branch as it stood then is its newest first-parent commit
+    committed at or before `when`: the session's own commits and merges are older than its
+    last turn, and a merge the drain made afterwards is newer. First-parent, because a trunk
+    commit that such a merge brought in is older than `when` and was still never in the
+    session's tree.
+
+    "" when git cannot answer. `changed_paths(repo, <this>, trunk)` is then what the trunk
+    changed since: a net tree diff, so paths only and no file changed and changed back.
+    """
+    head, trunk = (head or "").strip(), (trunk or "").strip()
+    if not head or not trunk or not when or when <= 0:
+        return ""
+    then = _git(repo, "rev-list", "-1", "--first-parent", f"--before={int(when)}", head,
+                check=False).strip()
+    if not then:
+        return ""
+    return _git(repo, "merge-base", then, trunk, check=False).strip()
 
 
 def shared_with_missed(repo: Path | str, base: str, ref: str, branch: str) -> list[str] | None:
