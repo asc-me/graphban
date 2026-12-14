@@ -803,10 +803,10 @@ def test_a_cut_walks_taken_names_with_one_remote_read(world, no_launch, remote_c
     per_name = [c for c in remote_calls if c[1] == "ls-remote" and c[-1] == "refs/heads/gb/w-51"]
     claims = [c for c in remote_calls if c[1] == "push"]
     assert len(pre_read) == 1, remote_calls
-    assert len(claims) == 1 and len(per_name) == 1, remote_calls
-    # The whole cut: the one read, the one claim, the one per-name read. Not one call per
-    # taken name.
-    assert len(remote_calls) == 3, remote_calls
+    # GRPH-2498: the fresh pre-read (heads and claims) stands in for the per-name read.
+    assert len(claims) == 1 and len(per_name) == 0, remote_calls
+    # The whole cut: the one read and the one claim. Not one call per taken name.
+    assert len(remote_calls) == 2, remote_calls
 
 
 def test_a_name_another_clone_claims_mid_cut_is_refused_and_the_walk_moves_on(

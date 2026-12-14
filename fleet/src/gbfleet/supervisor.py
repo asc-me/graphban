@@ -1235,7 +1235,7 @@ def resolve_wave_base(repo: Path, client=None, *, base_branch: str = "",
 
 
 def _tree_for(repo: Path, workspace: Path, wave_name: str, slot: str,
-              base: str = "") -> Worktree:
+              base: str = "", listed: wt_mod.TakenNames | None = None) -> Worktree:
     """One worktree on its own branch.
 
     D-g names the branch `gb/<wave>-<agent-short-id>`, and the agent id does not exist
@@ -1248,7 +1248,8 @@ def _tree_for(repo: Path, workspace: Path, wave_name: str, slot: str,
     here with one resolved by `resolve_wave_base` (GRPH-1012) — so it is a fetched remote
     ref whenever this repository has a remote, and never the checkout's HEAD by accident.
     Empty means HEAD (the default `wt_mod.create` behaviour), which is what a repository
-    with no remote falls back to.
+    with no remote falls back to. `listed` is the walk's one read of the taken names, passed
+    through to `wt_mod.create` (GRPH-2498).
     """
     try:
         workspace.mkdir(parents=True, exist_ok=True)
@@ -1263,7 +1264,7 @@ def _tree_for(repo: Path, workspace: Path, wave_name: str, slot: str,
         ) from exc
     try:
         return wt_mod.create(repo, workspace / f"{wave_name}-{slot}", wave_name, slot,
-                             base=base or "HEAD")
+                             base=base or "HEAD", listed=listed)
     except wt_mod.GitError as exc:
         text = str(exc).lower()
         if "operation not permitted" in text or "permission denied" in text:
@@ -1727,6 +1728,8 @@ def _start(
             # GRPH-2496. The taken names are read ONCE per cut, not asked about one at a time:
             # a cut that walked hundreds of taken names made a claim push and a read for each.
             # A failed read is not "nothing taken"; those names are asked one by one, as before.
+            # GRPH-2498: the one read lists slot claims too, and a name it shows taken gets
+            # no claim push and no release push.
             listed = (wt_mod.taken_wave_names(repo, wave_name) if tree is None
                       else wt_mod.TakenNames(frozenset()))
             while tree is None:
@@ -1736,15 +1739,17 @@ def _start(
                 branch = wt_mod.branch_name(wave_name, slot)
                 if (branch in listed.names or branch in taken
                         or wt_mod.branch_exists(repo, branch)):
-                    if branch in listed.heads and branch not in taken:
-                        wave.remote_taken.append(listed.heads[branch])
+                    said = listed.heads.get(branch) or listed.claims.get(branch)
+                    if said and branch not in taken:
+                        wave.remote_taken.append(said)
                     taken.add(branch)
                     (remote_taken if branch in listed.names else local_taken).add(branch)
                     if slot_n > 1000:
                         raise _slots_exhausted(wave_name, local_taken, remote_taken)
                     continue
                 try:
-                    tree = _tree_for(repo, workspace, wave_name, slot, base=base)
+                    tree = _tree_for(repo, workspace, wave_name, slot, base=base,
+                                     listed=listed)
                 except wt_mod.BranchExists as exc:
                     taken.add(branch)
                     if isinstance(exc, wt_mod.RemoteBranchTaken):

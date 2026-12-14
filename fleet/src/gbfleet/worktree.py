@@ -383,61 +383,126 @@ def branch_exists(repo: Path, branch: str) -> bool:
 
 @dataclass(frozen=True)
 class TakenNames:
-    """The `gb/<wave>-*` names a cut should not walk into (GRPH-2496).
+    """The `gb/<wave>-*` names a cut should not walk into (GRPH-2496, GRPH-2498).
 
-    `names` is a SKIP list only. A name missing from it is not thereby free: `create` claims
-    and reads each name it actually picks (GRPH-2479), and that stays the arbiter.
-    `heads` maps the subset the remote answered for to the refusal text the slot loop
-    records for it, as it always did. `read` is False when the remote was asked and did
-    not answer: then `names` holds only what this clone already knows, and the caller asks
-    about each name itself. A failed read is never "nothing is taken".
+    `names` is the SKIP list: every head the remote has under the wave's prefix, and every
+    slot claim (`refs/gbfleet/slots/`) another clone holds and has not yet given up. A
+    name in it is never claimed and never released, so it costs no network call at all.
+    `heads` and `claims` map the names the remote answered for to the refusal text the
+    slot loop records for each. A claim older than `SLOT_CLAIM_TTL` is NOT skipped: it is
+    left to `create`, which takes it over (GRPH-2479), and a claim whose age could not be
+    read is skipped as live. A name missing from `names` is not thereby free: `create`
+    claims it with a compare-and-swap, and that stays the arbiter.
 
-    Slot claims (`refs/gbfleet/slots/`) are deliberately NOT skipped: a claim another clone
-    holds is refused by `create` at once, and an abandoned one older than
-    `SLOT_CLAIM_TTL` is taken over there. Skipping claims would make that takeover unreachable.
+    `read` is False when the remote was asked and did not answer: then `names` holds only
+    what this clone already knows, and `create` asks about each name itself. A failed read
+    is never "nothing is taken". `read_at` is the `time.monotonic()` of a successful read,
+    which `create` uses to decide whether the read still stands in for its own (0: never).
     """
 
     names: frozenset[str]
     heads: dict[str, str] = field(default_factory=dict)
     read: bool = True
+    claims: dict[str, str] = field(default_factory=dict)
+    read_at: float = 0.0
+
+
+#: How long a successful `taken_wave_names` read stands in for `create`'s own read of the
+#: name it claims (GRPH-2498). The read covered heads AND claims, so a name it showed free
+#: can only have a head by now if another clone claimed, cut, pushed and released it inside
+#: this window. Past it, `create` asks again — one more call, never one per name.
+LISTING_FRESH_SECONDS = 120.0
 
 
 def taken_wave_names(repo: Path | str, wave: str) -> TakenNames:
-    """The `gb/<wave>-*` heads already taken, from one remote read plus local refs (GRPH-2496).
+    """The `gb/<wave>-*` names already taken, from ONE remote read (GRPH-2496, GRPH-2498).
 
-    The read is one `git ls-remote --heads` for the wave's prefix, and when it succeeds
-    its answer is the whole skip set. The clone's remote-tracking heads
-    (`refs/remotes/<remote>/gb/<wave>-*`) are used ONLY when the read fails, as the best
-    this clone knows. They are never pruned, so after a success they would keep skipping a
-    head somebody deleted on the remote. A cut used to make a claim push and a per-name
-    read for every taken name, about 3 s apiece: hundreds of names meant minutes and
-    hundreds of ssh connections.
+    One `git ls-remote` with two patterns: the wave's heads and the wave's slot claims.
+    When it succeeds its answer is the whole skip set. When any claims are listed, one
+    `git fetch` of those claims reads their ages, so an abandoned one is left for `create`
+    to take over rather than skipped for good; that fetch failing skips every claim. The
+    clone's remote-tracking heads (`refs/remotes/<remote>/gb/<wave>-*`) are used ONLY when
+    the read fails, as the best this clone knows. They are never pruned, so after a
+    success they would keep skipping a head somebody deleted on the remote.
+
+    A cut used to make a claim push, a per-name read and a release push for every taken
+    name, about 3 s apiece: 260 old `gb/line-N` heads cost one spawn eight minutes and
+    every drain its watchdog.
     """
     prefix = wave_prefix(wave)
     remote = remote_for(repo)
     if not remote:
         # No remote: nothing can be taken elsewhere.
-        return TakenNames(frozenset())
+        return TakenNames(frozenset(), read_at=time.monotonic())
     tracking = _ref_names(repo, f"refs/remotes/{remote}/{prefix}*", f"refs/remotes/{remote}/")
+    slots = f"{SLOT_REF_PREFIX}{prefix}"
     proc = _bounded_git(
-        ["git", "ls-remote", "--heads", remote, f"refs/heads/{prefix}*"], repo,
+        ["git", "ls-remote", remote, f"{slots}*", f"refs/heads/{prefix}*"], repo,
     )
     if proc.returncode != 0:
-        # Not "nothing taken": the caller asks each name, one at a time, as before.
+        # Not "nothing taken": `create` asks each name, one at a time, as before.
         return TakenNames(frozenset(tracking), read=False)
+    read_at = time.monotonic()
     heads: dict[str, str] = {}
+    claimed: dict[str, str] = {}
     want = "refs/heads/"
     for line in proc.stdout.splitlines():
         parts = line.split()
-        if len(parts) >= 2 and parts[1].startswith(want + prefix):
-            name = parts[1][len(want):]
+        if len(parts) < 2:
+            continue
+        sha, ref = parts[0], parts[1]
+        if ref.startswith(want + prefix):
+            name = ref[len(want):]
             heads[name] = (
-                f"{name} exists on {remote} at {parts[0][:12]}; refusing to cut onto a "
+                f"{name} exists on {remote} at {sha[:12]}; refusing to cut onto a "
                 "branch the remote already has"
             )
+        elif ref.startswith(slots):
+            claimed[ref[len(SLOT_REF_PREFIX):]] = sha
+    mine = {name for name in claimed
+            if _git(repo, "rev-parse", "--verify", "--quiet", slot_ref(name),
+                    check=False).strip() == claimed[name]}
+    abandoned = _abandoned_claims(repo, remote,
+                                  {n: s for n, s in claimed.items() if n not in mine})
+    claims = {
+        name: (f"{name} is claimed on {remote} by another clone that has not pushed it "
+               f"yet ({sha[:12]}); taking the next name")
+        for name, sha in claimed.items()
+        if name not in abandoned and name not in mine and name not in heads
+    }
     # The fresh read is authoritative for heads. Tracking refs are never pruned here
     # (fetch.prune is off), so a head deleted on the remote would stay skipped forever.
-    return TakenNames(frozenset(heads), heads=heads, read=True)
+    # This clone's OWN leftover claim is not skipped: `reserve_remote_name` drops it first.
+    return TakenNames(frozenset(heads) | frozenset(claims), heads=heads, read=True,
+                      claims=claims, read_at=read_at)
+
+
+def _abandoned_claims(repo: Path | str, remote: str, claimed: dict[str, str]) -> set[str]:
+    """The names in `claimed` whose claim is older than `SLOT_CLAIM_TTL`. Never raises.
+
+    One fetch for all of them, stored nowhere but the object database: a claim under
+    `refs/gbfleet/slots/` in this clone means THIS clone wrote it. Anything that could
+    not be read is not abandoned — an unread claim is a live one.
+    """
+    if not claimed:
+        return set()
+    try:
+        refs = [slot_ref(name) for name in sorted(claimed)]
+        if _bounded_git(["git", "fetch", "-q", "--no-tags", "--no-write-fetch-head", remote,
+                         *refs], repo).returncode != 0:
+            return set()
+        out = _git(repo, "log", "--no-walk=unsorted", "--format=%H %ct",
+                   *sorted(set(claimed.values())), check=False)
+    except (OSError, subprocess.SubprocessError, GitError):
+        return set()
+    stamps = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            stamps[parts[0]] = int(parts[1])
+    now = time.time()
+    return {name for name, sha in claimed.items()
+            if sha in stamps and now - stamps[sha] > SLOT_CLAIM_TTL}
 
 
 def _ref_names(repo: Path | str, pattern: str, strip: str) -> set[str]:
@@ -447,8 +512,15 @@ def _ref_names(repo: Path | str, pattern: str, strip: str) -> set[str]:
 
 
 def create(
-    repo: Path, path: Path, wave: str, agent_id: str, base: str = "HEAD"
+    repo: Path, path: Path, wave: str, agent_id: str, base: str = "HEAD",
+    listed: TakenNames | None = None,
 ) -> Worktree:
+    """Cut `gb/<wave>-<agent_id>` from `base` into `path`, claiming the name first.
+
+    `listed` (GRPH-2498) is the caller's `taken_wave_names` for this wave. When it read the
+    remote successfully, under `LISTING_FRESH_SECONDS` ago, and does not list this name,
+    it stands in for the per-name read after the claim: a cut is then one claim push.
+    """
     branch = branch_name(wave, agent_id)
     if branch_exists(repo, branch):
         raise BranchExists(
@@ -487,8 +559,13 @@ def create(
         # A name the remote already has is an earlier run's branch (GRPH-1088). Cutting
         # it and pushing later fast-forwards that ref when the old tip is an ancestor —
         # `push_branch` is right to allow that for a branch this process just published,
-        # so the refusal is choosing a different name.
-        named = _read_remote_name(repo, branch)
+        # so the refusal is choosing a different name. A fresh listing that read heads and
+        # claims together already answered this (GRPH-2498): a head published since would
+        # need a claim made, used and dropped inside the window, and our claim just landed.
+        if _listing_answers(listed, branch):
+            named = RemoteName(known=True, exists=False)
+        else:
+            named = _read_remote_name(repo, branch)
         if not named.known:
             raise GitError(
                 f"could not ask {named.remote} whether {branch} already exists "
@@ -507,6 +584,13 @@ def create(
         release_remote_name(repo, branch)
         raise
     return Worktree(path=Path(path), branch=branch, repo=Path(repo), base=base_sha)
+
+
+def _listing_answers(listed: TakenNames | None, branch: str) -> bool:
+    """True when `listed` is a successful, fresh read that showed `branch` free."""
+    return (listed is not None and listed.read and listed.read_at > 0
+            and time.monotonic() - listed.read_at <= LISTING_FRESH_SECONDS
+            and branch not in listed.names)
 
 
 #: What ssh prints when a connection never got as far as the remote answering
