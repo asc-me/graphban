@@ -293,10 +293,11 @@ Three properties worth knowing, each of which is a bug this command exists to no
   repository, so writing it from a scratch repo repointed the main one. When `--scope user`
   replaces a user-level `gbfleet` entry pointing at a different repository or project, the
   file is first saved as `<file>.bak-<timestamp>` and the line names the old and new targets.
-- **`--auto` matches, and says so.** A project carries no repository link — no remote, no
-  path — so `--auto` compares your project ids and names against this directory, what is in
-  it, and its siblings. One level, never a recursive walk. Two directories answering to one
-  project, or one directory answering to two, are **refused rather than guessed**: a
+- **`--auto` matches, and says so.** It looks at this directory, what is in it, and its
+  siblings — one level, never a recursive walk — and matches each checkout by git remote
+  first (a project whose `repo_url` is one of its remotes), then, for a checkout no project
+  claims by remote, by your project ids and names. Two checkouts answering to one project,
+  or one checkout answering to two, by remote or by name, are **refused rather than guessed**: a
   credential minted into the wrong repository is not a mistake anybody notices quickly.
 - **It refuses to write a key into a file git tracks.** `--scope project` on a tracked
   `.mcp.json` or `.grok/config.toml` is refused rather than warned about, because a warning

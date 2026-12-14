@@ -81,9 +81,8 @@ def _parser() -> argparse.ArgumentParser:
     setup_cmd.add_argument(
         "--auto", action="store_true",
         help="every project with a repository here: matches this directory, what is in it and "
-             "its siblings against your projects BY NAME, and refuses any ambiguity rather "
-             "than guessing. A project carries no repository link, so this is a match, not a "
-             "lookup")
+             "its siblings against your projects by git remote first (the project's repo_url), "
+             "then by directory name, and refuses any ambiguity rather than guessing")
     setup_cmd.add_argument("--no-install", action="store_true",
                            help="do not install the supervisor")
     setup_cmd.add_argument("--no-permissions", action="store_true",
