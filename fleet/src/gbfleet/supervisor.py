@@ -59,6 +59,7 @@ from .spawn import (
     await_registration, build_holdings, review_holdings,
     spawn, stop,
 )
+from .spawn import _resolved
 from .worktree import Reaped, Worktree
 
 #: Defaults chosen to be boring. PRD-22's own risk table keeps `max_workers` at 4 on
@@ -4949,6 +4950,78 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
             **facts,
             **_session_post(child),
         )
+        _report_batch_sessions(child, client)
+
+
+def _report_batch_sessions(child: Child, client: Graphban) -> None:
+    """The batch worker's session, on the attempt record of every OTHER item it claimed.
+
+    GRPH-2454 (P125 Batched hotspots). The exit post above lands on the seat this child's
+    roster row names, which is one item's. The server reads a rework's session off the item's
+    own latest attempt record, so another item of the batch sent back on red CI found none
+    and went to a fresh child. This posts the same session and last-turn time under each
+    other item's delegation, so that item's rework resumes the worker that built it.
+
+    Only the session: the run's cost, turns and exit are this child's once, on its own row.
+    Only an item THIS child claimed, read from the roster rows registered from its worktree:
+    a seat the child never redeemed, or one told `taken`, gets no record of a session that
+    never worked on its item. A roster that cannot be read posts nothing, and those items'
+    reworks start fresh, which is what every rework did before.
+
+    Which item the exit post already covered is read from this child's own roster row, not
+    assumed to be the seed: the roster matches a child on its worktree, and every seat of
+    the batch registered from that one worktree.
+    """
+    batch = [(str(i), str(d or "")) for i, d in (getattr(child, "batch", None) or ()) if i]
+    if not batch:
+        return
+    session = _session_post(child)
+    if not session:
+        return
+    names = ", ".join(i for i, _ in batch)
+    try:
+        roster = client.fleet_status()
+    except (NotPermitted, ToolFailed, ServerUnreachable, ProtocolError) as exc:
+        observe.emit("batch_session_unrecorded", branch=child.branch,
+                     detail=f"{child.branch}: the roster could not be read ({exc}); its "
+                            f"session is recorded on one item of {names} only")
+        return
+    here = _resolved(str(child.worktree))
+    claimed: set[str] = set()
+    own = ""
+    for agent in (roster.get("agents") if isinstance(roster, dict) else None) or []:
+        if not isinstance(agent, dict) or _resolved(str(agent.get("worktree") or "")) != here:
+            continue
+        got = agent.get("assigned")
+        if not isinstance(got, dict) or not got.get("item"):
+            continue
+        if child.agent_id and agent.get("id") == child.agent_id:
+            own = str(got["item"])
+        if got.get("state") == "claimed":
+            claimed.add(str(got["item"]))
+    if not own:
+        got = getattr(child, "assigned", None)
+        own = str(got.get("item") or "") if isinstance(got, dict) else ""
+    # A roster that names no item for this child: the seat it was started on is the seed's.
+    own = own or batch[0][0]
+    for item, delegation in batch:
+        if item == own:
+            continue
+        if not delegation:
+            observe.emit("batch_session_unrecorded", item=item, branch=child.branch,
+                         detail=f"{item}: the server returned no delegation id for its "
+                                "seat; the session is not recorded on it")
+            continue
+        if item not in claimed:
+            observe.emit("batch_session_unrecorded", item=item, branch=child.branch,
+                         detail=f"{item}: no registration from {child.branch}'s worktree "
+                                "claimed it; the session is not recorded on it")
+            continue
+        client.post_attempt(delegation_id=delegation, adapter=child.adapter, **session)
+        observe.emit("batch_session_recorded", item=item, branch=child.branch,
+                     session=session.get("session_id"),
+                     detail=f"{item}: built in {child.branch}'s {child.adapter} session "
+                            f"{session.get('session_id')}; recorded on its attempt record")
 
 
 def _session_post(child: Child) -> dict:
