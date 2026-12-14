@@ -1623,6 +1623,87 @@ def item_branch(branch: str, item: str) -> str:
     return f"{branch}{ITEM_BRANCH_SEP}{item}"
 
 
+# ---- a branch per batch item (GRPH-2453, GRPH-P125 Batched hotspots) --------------------------
+#
+# One worker builds several items that share files, one after another, in ONE worktree. The
+# author chose "PR per item, from main": every item has a branch of its own, cut from the
+# trunk, and so a pull request, a CI run and a review of its own. The first item keeps the
+# worktree's branch. Each later one gets `item_branch(<that branch>, <item>)`, cut here before
+# the child starts, and the child switches to it before it builds that item.
+#
+# Cut from the TRUNK and never from the worktree's head. A resumed worktree's head carries the
+# first item's earlier commits, and a branch cut there would put them in the next item's PR,
+# which is the GRPH-948 shape this section exists to avoid. What an earlier item changes
+# reaches a later one through the trunk, once it has merged: the worker merges the trunk into
+# the next item's branch (`seat.batch_step_commands`).
+
+#: How many alternative names `cut_batch_branches` tries when the first is checked out
+#: somewhere else.
+BATCH_NAME_TRIES = 9
+
+
+@dataclass(frozen=True)
+class BatchBranch:
+    """The branch one batch item is built on (GRPH-2453)."""
+
+    item: str
+    branch: str
+    #: The commit the branch stood at when the child was started: the trunk commit it was
+    #: cut from, or the head of a branch that was already there. "" when it could not be read.
+    base: str = ""
+    #: True when this call created the branch. False for the first item (the worktree's own
+    #: branch) and for a branch that already existed, which is never moved.
+    cut: bool = False
+    #: Why no branch could be made for this item, or "". The child is then told to cut it.
+    reason: str = ""
+
+
+def cut_batch_branches(repo: Path | str, branch: str, trunk: str,
+                       items) -> list[BatchBranch]:
+    """A branch for every item of a batch, the first on `branch`, the rest cut from `trunk`.
+
+    `branch` is the worktree's own branch and stays the first item's. `trunk` is a commit
+    (or a ref naming one). Every later item gets `item_branch(branch, item)` at that commit.
+
+    Never moved, never forced. A branch already there under the item's name is that item's
+    earlier work and is kept as it stands; the worker merges the trunk into it before it
+    builds. One that another checkout has checked out cannot be switched to from this
+    worktree, so the next free `<name>-N` is cut instead. A branch git refuses to create is
+    returned with the reason, so the caller can say so and the child can cut it itself.
+    """
+    repo = Path(repo)
+    held = [i for i in dict.fromkeys(items) if i]
+    if not held:
+        return []
+    rows = [BatchBranch(item=held[0], branch=branch, base=_commit_sha(repo, branch))]
+    cut_at = _commit_sha(repo, trunk)
+    for item in held[1:]:
+        want = item_branch(branch, item)
+        if not cut_at:
+            rows.append(BatchBranch(item=item, branch=want,
+                                    reason=f"{trunk or 'the trunk'} names no commit here"))
+            continue
+        row = None
+        names = [want] + [f"{want}-{n}" for n in range(2, BATCH_NAME_TRIES + 1)]
+        for name in names:
+            if not branch_exists(repo, name):
+                try:
+                    _git(repo, "branch", name, cut_at)
+                except GitError as exc:
+                    row = BatchBranch(item=item, branch=name, reason=str(exc)[:200])
+                else:
+                    row = BatchBranch(item=item, branch=name, base=cut_at, cut=True)
+                break
+            if worktree_holding(repo, name) is None:
+                row = BatchBranch(item=item, branch=name, base=_commit_sha(repo, name))
+                break
+        rows.append(row or BatchBranch(
+            item=item, branch=want,
+            reason=f"{want} and {BATCH_NAME_TRIES - 1} names after it are checked out "
+                   "in other worktrees"))
+    return rows
+
+
 # ---- which item a commit belongs to (GRPH-1407) -----------------------------------------------
 #
 # A bound worker builds its item, moves it to review, and keeps going. When it claimed and built

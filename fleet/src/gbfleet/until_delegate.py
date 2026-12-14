@@ -20,6 +20,8 @@ from . import drain_outcome as outcome_mod
 from . import observe
 from . import watchdog as watchdog_mod
 from .client import Graphban, NotPermitted, ObservationRefused, ServerUnreachable, ToolFailed
+from . import seat as seat_mod
+from . import worktree as wt_mod
 from .seat import Seat
 from .tiers import TierTable
 from . import matrix as matrix_mod
@@ -516,6 +518,84 @@ def _bench_request_tick(planner: Graphban, *, agent_id: str, matrix, server: str
         return False
 
 
+def batch_trunk(repo: Path, base: str) -> str:
+    """The ref a batch's branches are cut from and merged with: `--base`, else the remote's
+    default branch, else "" (a repository with no remote, cut from the worktree's base)."""
+    if base:
+        return base
+    try:
+        remote = wt_mod.remote_for(repo)
+        return wt_mod.default_ref(repo, remote) if remote else ""
+    except (OSError, subprocess.SubprocessError, wt_mod.GitError):
+        return ""
+
+
+def batch_factory(inner, seat: Seat, repo: Path, base: str = "", *,
+                  post: Callable[..., object] | None = None,
+                  subagents: int | None = None, cut: list | None = None):
+    """`inner`, cutting a branch per batch item before the launch is built (GRPH-2453).
+
+    `inner` is returned untouched for a seat that is not a batch. For a batch seat, the
+    moment its worktree exists and before its child starts:
+
+    - every item after the first gets a branch of its own, cut from the trunk
+      (`worktree.cut_batch_branches`). The first item keeps the worktree's branch.
+    - the instruction file is written again with those branches and the trunk named, so the
+      child registers each item's seat with that item's branch and switches to it to build.
+    - `post` (the drain's `post_observation`) records `cut_from` on each item whose branch
+      was cut here, the fact `_start` records for the first item: `sign_off` compares a
+      reviewed commit against it. A refused post is said and stops nothing.
+
+    The same shape as `warm.factory`, and outside it: the file is rewritten BEFORE `inner`
+    runs, so a warm resume that quotes the instruction quotes this one. `cut`, when given,
+    receives the `worktree.BatchBranch` rows, for the caller and for a test.
+    """
+    batch = seat_mod.batch_of(seat)
+    if not batch:
+        return inner
+
+    def wrapped(seat_, tree, instruction_file, debug_file=None):
+        if seat_mod.batch_of(seat_) != batch:
+            return inner(seat_, tree, instruction_file, debug_file)
+        trunk = batch_trunk(repo, base)
+        rows = wt_mod.cut_batch_branches(repo, tree.branch, trunk or tree.base,
+                                         [i for i, _ in batch])
+        if cut is not None:
+            cut.extend(rows)
+        for row in rows[1:]:
+            if row.reason:
+                observe.emit("batch_branch_uncut", item=row.item, branch=row.branch,
+                             detail=f"{row.item}: no branch cut for it ({row.reason}); "
+                                    "its worker is told to cut it")
+                continue
+            observe.emit("batch_branch", item=row.item, branch=row.branch, commit=row.base,
+                         detail=f"{row.item}: built on {row.branch}, "
+                                + (f"cut from {trunk or 'the base'} at {row.base[:12]}"
+                                   if row.cut else "which was already there and is kept"))
+            if not (row.cut and post is not None and row.base):
+                continue
+            try:
+                post(item_id=row.item, kind="cut_from", branch=row.branch, base=row.base)
+            except Exception as exc:  # noqa: BLE001 — a lost receipt stops no child
+                observe.emit("batch_branch_unrecorded", item=row.item, branch=row.branch,
+                             detail=f"{row.item}: base not recorded: {exc}")
+        text = seat_mod.instruction_for(
+            seat_, tree.path, tree.branch,
+            behind_ref=str(getattr(tree, "behind_ref", "") or ""),
+            conflicts=list(getattr(tree, "behind_conflicts", None) or []),
+            subagents=subagents,
+            batch_branches={row.item: row.branch for row in rows}, trunk=trunk)
+        with open(instruction_file, "w", encoding="utf-8") as handle:
+            # Rewritten in place: the file keeps the owner-only mode `_instruction_file` set.
+            handle.write(text)
+        return inner(seat_, tree, instruction_file, debug_file)
+
+    for name in ("binary_version",):
+        if hasattr(inner, name):
+            setattr(wrapped, name, getattr(inner, name))
+    return wrapped
+
+
 def _spawn_one(
     wave: Wave,
     children: list[Child],
@@ -543,6 +623,12 @@ def _spawn_one(
     if rework is not None and rework.item == seat.item:
         launch_factory = warm_mod.factory(launch_factory, rework, post=planner.post_attempt,
                                           applied=warm)
+    # GRPH-2453 (P125 Batched hotspots). A batch seat's items each get a branch of their own,
+    # cut from the trunk when the worktree exists. Outside the warm wrapper, so a resume turn
+    # that quotes the instruction quotes the one that names those branches.
+    launch_factory = batch_factory(launch_factory, seat, repo, base,
+                                   post=getattr(planner, "post_observation", None),
+                                   subagents=limits.subagents)
     mark = (len(wave.failures), len(wave.unredeemed), wave.unused_seats,
             dict(wave.adapters.streak), dict(wave.adapters.dead))
 
@@ -1309,19 +1395,19 @@ def _live_builder(item_id: str, details: dict, live: list | None,
 #: Batched hotspots (GRPH-2451, GRPH-P125). The most items one worker is handed from one
 #: collision cluster, seed included. 1 is batching OFF: one child per item, as before.
 #:
-#: OFF until the rest of the section lands; the PRD's default is 3 and GRPH-2453 raises it.
-#: A batch that reaches a child today is built on ONE branch: the supervisor pushes one
-#: branch and opens one PR per child, so the second item's commits would land in the first
-#: item's PR while it is in review (the GRPH-948 shape). What has to exist first:
-#: - a branch and a PR per batch item, and the drain following each mate's seat the way it
-#:   follows the seed's (GRPH-2453, GRPH-2454);
-#: The server now holds a batch worker's registrations to one call tree itself (GRPH-2495):
+#: 3 is the PRD's default, in force since GRPH-2453 gave every batch item a branch of its
+#: own, cut from the trunk (`batch_factory`, `worktree.cut_batch_branches`): the worker
+#: registers each item's seat with that item's branch, so the item's `branch` field, and the
+#: PR, CI run and review that read it, are the item's alone. Before that a batch was built
+#: on ONE branch, and the second item's commits would have landed in the first item's PR
+#: while it was in review (the GRPH-948 shape), which is why this stood at 1.
+#: The server holds a batch worker's registrations to one call tree itself (GRPH-2495):
 #: every mate's seat is minted with `batch_of=<the seed's delegation>`.
 #:
 #: Read when `_delegate_next` and `batch_mates` are CALLED, never as a parameter default: a
-#: default is bound when the function is defined, so raising this constant would have changed
-#: nothing the drain does. This one name turns batching on, for the loop and for a test.
-BATCH_CAP = 1
+#: default is bound when the function is defined, so changing this constant would have
+#: changed nothing the drain does. This one name sets the cap, for the loop and for a test.
+BATCH_CAP = 3
 
 
 def _brief_of(details: dict) -> dict:
@@ -1350,9 +1436,25 @@ def _in_scope(details: dict, scope: str) -> bool:
     return scope in (str(details.get("prd_id") or ""), str(details.get("line_id") or ""))
 
 
+def _carries_prior_work(details: dict,
+                        prior: "Callable[[dict], bool] | None" = None) -> bool:
+    """Does this item have a branch of its own to continue from (GRPH-2453)?
+
+    A bounced item with a recorded branch (`worktree.bounce_branch_of`), or one whose
+    recorded branch `prior` finds commits on (`worktree.prior_branch_of`, which needs the
+    repository and so is the caller's to supply). Such an item is resumed on THAT branch by
+    a seat of its own. As a batch mate it would be built on a new branch cut from the trunk:
+    reviewed work rebuilt from nothing and a second PR opened for it (GRPH-1031).
+    """
+    if wt_mod.bounce_branch_of(details):
+        return True
+    return bool(prior is not None and prior(details))
+
+
 def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
                 request: str | None, cap: int | None = None,
-                scope: str | None = None) -> list[str]:
+                scope: str | None = None,
+                prior: "Callable[[dict], bool] | None" = None) -> list[str]:
     """The other ready members of the seed's cluster that go to the seed's seat (GRPH-2451).
 
     `ranked` is the cluster's clean ready members in the drain's order — the same list the
@@ -1368,6 +1470,10 @@ def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
     minted with the seed's `scope`: a member that is not on that scope is not a mate. An item
     that does not say which PRD or line it is on is left out too ("cannot tell" is not "same
     scope"). None on a one-scope or unscoped wave, whose seats all carry the wave's scope.
+
+    GRPH-2453. A mate is built on a new branch cut from the trunk, so a member that already
+    has a branch of its own to continue from (`_carries_prior_work`; `prior` is the check
+    that needs the repository) is not a mate: it keeps its own seat, which resumes it.
     """
     cap = BATCH_CAP if cap is None else cap
     if cap <= 1 or seed not in details_for:
@@ -1394,10 +1500,35 @@ def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
                          detail=f"{other}: shares files with {seed} but not its tier and "
                                 "reach; not batched with it")
             continue
+        if _carries_prior_work(details_for[other], prior):
+            observe.emit("batch_skipped", item=other,
+                         detail=f"{other}: shares files with {seed} but has a branch of its "
+                                "own to continue from; not batched, so its own seat "
+                                "resumes it")
+            continue
         mates.append(other)
         if len(mates) >= cap - 1:
             break
     return mates
+
+
+def _prior_work_check(repo: Path | None, base: str) -> "Callable[[dict], bool] | None":
+    """`batch_mates`' `prior`: does this item's recorded branch carry commits beyond the base?
+
+    None without a repository and a base to measure against, where only a bounce's recorded
+    branch is read. Unreadable is "no prior work": the item is then a mate, as it was
+    before this check existed.
+    """
+    if repo is None or not base:
+        return None
+
+    def prior(details: dict) -> bool:
+        try:
+            return bool(wt_mod.prior_branch_of(repo, details, base))
+        except (OSError, subprocess.SubprocessError, wt_mod.GitError):
+            return False
+
+    return prior
 
 
 def _grouped_on_a_guess(cluster: dict) -> bool:
@@ -1831,7 +1962,8 @@ def _delegate_next(
                 bound_out["rework"] = warm_mod.read(candidate, details)
             if code and bound_out is not None and not bound_out.get("bound_only"):
                 mates = batch_mates(seed, row["ranked"], details_for, request, batch_cap,
-                                    scope=row["seat_scope"] if scopes is not None else None)
+                                    scope=row["seat_scope"] if scopes is not None else None,
+                                    prior=_prior_work_check(repo, base))
                 if mates and row["predicted"]:
                     # GRPH-2452. Said, so "not batched" does not read as "nothing to batch".
                     observe.emit("batch_skipped", item=seed,
