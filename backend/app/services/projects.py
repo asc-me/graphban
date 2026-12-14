@@ -866,6 +866,28 @@ def _purge_unlinked(db: Session, project_id: str) -> None:
     db.flush()
 
 
+def may_delete_permanently(db: Session, user, project: Project) -> bool:
+    """Who may wipe a project for good (GRPH-2500): an admin, never just its owner.
+
+    A delete frees the project's id and tag for reuse, so references rendered under them
+    (`TAG-1`, `TAG-P1`) can come to name another project's work. Archive keeps both and is the
+    owner's act; the permanent delete is kept for an admin who really needs the data gone.
+
+    Hosted: an owner or admin of the project's org, or a platform operator. Self-host, where
+    there are no orgs: the box admin (`code_sync.is_box_admin` — the operator, or someone the
+    operator made owner/admin of a project the operator owns)."""
+    from app.config import settings
+    from app.security import authz
+    from app.services import code_sync, quotas
+
+    if settings.hosted_mode:
+        if quotas.is_platform_admin(user):
+            return True
+        return bool(project.org_id) and authz.org_admin_rank(
+            authz.org_role(db, user.id, project.org_id))
+    return code_sync.is_box_admin(db, user)
+
+
 def delete_project(db: Session, project: Project) -> dict:
     """Remove a project and everything scoped to it (GRPH-2421). The caller checks who may.
 

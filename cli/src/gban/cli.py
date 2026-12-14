@@ -130,8 +130,9 @@ def _parser() -> argparse.ArgumentParser:
                                 "do and, on a terminal, asks; --undo --apply (or --yes) undoes "
                                 "without asking")
     adopt_cmd.add_argument("--delete-project", action="store_true",
-                           help="with --undo: also delete the server project, after a "
-                                "confirmation")
+                           help="with --undo: also archive the server project, after a "
+                                "confirmation (never a delete: `gban adopt` here again "
+                                "brings it back, same id and tag)")
     adopt_cmd.add_argument("--yes", action="store_true",
                            help="answer yes to every question: without --undo, the guided path "
                                 "(install a server if none, then apply the plan) for scripts; "
@@ -708,8 +709,19 @@ def cmd_adopt(args) -> int:
     except setup_mod.NoProject as exc:
         # Nothing here matches: the adopt makes the project, named after the directory, with
         # the checkout's remote as its repo_url (GRPH-2435). The plan names it; --apply makes it.
-        create = {"action": "create", "name": exc.name, "repo_url": exc.repo_url}
-        project, how, target = "", "will be created", create
+        # An archived project that matches comes back instead (GRPH-2500): `--undo
+        # --delete-project` archived it, and its id and tag are still its own. A live match
+        # never reaches here — resolve_project only reads live projects, so it wins.
+        try:
+            back = setup_mod.archived_match(client, repo)
+        except (Unreachable, Refused):
+            back = None
+        if back is not None:
+            project, how = back
+            target = {"action": "unarchive", "id": project, "how": how}
+        else:
+            create = {"action": "create", "name": exc.name, "repo_url": exc.repo_url}
+            project, how, target = "", "will be created", create
     except setup_mod.Unresolved as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
@@ -743,6 +755,14 @@ def cmd_adopt(args) -> int:
                 # Before the credential step: the key is minted in the project made here.
                 step = adopt_mod.PROJECT_STEP
                 project = setup_mod.create_project(client, create["name"], create["repo_url"])
+                done.append(step)
+                step = "gitignore"
+            elif target.get("action") == "unarchive":
+                # Brought back, not made again (GRPH-2500): the same id and tag.
+                step = adopt_mod.PROJECT_STEP
+                setup_mod.unarchive_project(client, project)
+                manifest.data["project_unarchived"] = {"id": project, "at": adopt_mod._iso()}
+                manifest.save()
                 done.append(step)
                 step = "gitignore"
             # What the level step may apply, previewed before the rules import writes anything:
@@ -846,13 +866,15 @@ def cmd_adopt(args) -> int:
     lines.append(doctor_mod._line("config", doctor_mod.PASS, "manifest", str(manifest.path)))
     if not args.no_report:
         lines += machine_mod.send(url, project, lines)
+    unarchived = target.get("action") == "unarchive"
     human = [f"{PROG}: server {url}",
-             f"     project: {project} — {'created by this adopt' if create else how}",
+             f"     project: {project} — {'created by this adopt' if create else how}"
+             + (" — unarchived by this adopt, same id and tag" if unarchived else ""),
              doctor_mod.render(lines)]
     human.append(f"\n     adopted {repo} onto {project}. Everything changed is in "
                  f"{manifest.path}; `{PROG} adopt --undo` puts it back")
     _out({"lines": lines, "ok": code == 0, "applied": True, "project": project,
-          "project_created": bool(create), "server": url,
+          "project_created": bool(create), "project_unarchived": unarchived, "server": url,
           "project_how": "created by this adopt" if create else how,
           "manifest": str(manifest.path), "done": done,
           "import_run": (run or {}).get("id"), "rules": trial, **made},
@@ -965,6 +987,13 @@ def _adopt_dry_run(args, repo: Path, client, project: str, how: str, url: str, c
                           "reason": "previewed once the project exists — --apply creates "
                           "it, previews the repo's rules against it, and applies only what "
                           "that preview names", "tightenings": [], "kept_outside": []}
+    elif target.get("action") == "unarchive":
+        # Nothing is asked of an archived project before it is back (GRPH-2500).
+        recommendation = {"level": None, "state": "after_create",
+                          "reason": "previewed once the project is unarchived — --apply "
+                          "unarchives it, previews the repo's rules against it, and applies "
+                          "only what that preview names", "tightenings": [],
+                          "kept_outside": []}
     else:
         # The scan --apply runs, previewed: nothing is written on the server, and a repo
         # with no import run still gets a level (GRPH-2438).
@@ -1045,7 +1074,12 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
                     " (no git remote, so no repo_url)")
                  + " — will be created: no project here matches this directory; a name taken by a project "
                  "you cannot read stops the apply (name one with --project). "
-                 f"`{PROG} adopt --undo` asks on a terminal whether to delete it (default no)"]
+                 f"`{PROG} adopt --undo` asks on a terminal whether to archive it (default no)"]
+    elif target.get("action") == "unarchive":
+        human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
+                 f"     server: {url}",
+                 f"     project: unarchive {project} — {target.get('how')}: `--apply` brings "
+                 "it back with the same id and tag; no new project is made"]
     else:
         human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
                  f"     server: {url}",
@@ -1125,15 +1159,20 @@ def _adopt_level_lines(rec: dict) -> list[str]:
     return human
 
 
-def _confirm_project_delete(args, project: str, url: str) -> bool:
+def _confirm_project_archive(args, project: str, url: str) -> bool:
+    """`--delete-project` archives (GRPH-2500): the project leaves the lists and refuses work,
+    its id and tag stay its own, and `gban adopt` in this repo again unarchives it. A
+    permanent delete — the data wiped, the id and tag free to be issued again — is an admin's
+    act on the server, which this never calls."""
     if args.yes:
         return True
     if not sys.stdin.isatty():
-        print(f"{PROG}: --delete-project deletes {project} on {url}; pass --yes to confirm "
+        print(f"{PROG}: --delete-project archives {project} on {url}; pass --yes to confirm "
               "without a terminal", file=sys.stderr)
         return False
-    print(f"{PROG}: --delete-project deletes the project {project} on {url}: its items, PRDs, "
-          "rules and history. This cannot be undone.", file=sys.stderr)
+    print(f"{PROG}: --delete-project archives the project {project} on {url}: it leaves the "
+          "project lists and refuses work, and keeps its items, PRDs, rules, history and tag. "
+          f"`{PROG} adopt` here again brings it back.", file=sys.stderr)
     try:
         answer = input(f"     type `{project}` to confirm: ")
     except EOFError:
@@ -1141,14 +1180,15 @@ def _confirm_project_delete(args, project: str, url: str) -> bool:
     return answer.strip() == project
 
 
-def _ask_delete_created(project: str) -> bool:
+def _ask_archive_created(project: str) -> bool:
     """A project the adopt itself created: ask on a terminal, default no. Without one it is
-    kept, as any other project is, unless `--delete-project --yes` was passed (GRPH-2437)."""
+    kept, as any other project is, unless `--delete-project --yes` was passed (GRPH-2437).
+    Yes archives it — never a delete (GRPH-2500)."""
     if not sys.stdin.isatty():
-        print(f"     it is kept; `{PROG} adopt --undo --delete-project --yes` deletes it too",
+        print(f"     it is kept; `{PROG} adopt --undo --delete-project --yes` archives it too",
               file=sys.stderr)
         return False
-    print(f"     delete {project} as well — its items, PRDs, rules and history? [y/N] ",
+    print(f"     archive {project} as well? `{PROG} adopt` here again brings it back [y/N] ",
           end="", file=sys.stderr, flush=True)
     try:
         answer = input("")
@@ -1160,13 +1200,14 @@ def _ask_delete_created(project: str) -> bool:
 def _undo_project_fate(args, project: str, url: str, created: bool) -> str:
     """What the undo does with the server project, in words, before it asks anything."""
     if not project:
-        return f"no project was created on {url}; nothing to keep or delete"
+        return f"no project was created on {url}; nothing to keep or archive"
+    back = f"; `{PROG} adopt` here again brings it back"
     if args.delete_project:
-        return (f"project {project} on {url} is deleted, after a confirmation"
-                if not args.yes else f"project {project} on {url} is deleted (--yes)")
+        return (f"project {project} on {url} is archived, after a confirmation{back}"
+                if not args.yes else f"project {project} on {url} is archived (--yes){back}")
     if created:
         return (f"project {project} on {url} was created by this adopt; it is kept unless you "
-                "say yes when asked (default no), or pass --delete-project")
+                "say yes when asked (default no), or pass --delete-project, which archives it")
     return f"project {project} on {url} is kept, with its rules and history"
 
 
@@ -1219,8 +1260,8 @@ def cmd_adopt_undo(args, repo: Path) -> int:
         return EXIT_REFUSED
     url, project = manifest.data.get("server") or "", manifest.data.get("project") or ""
     if args.delete_project and not project:
-        # An apply that stopped before it created its project has none to delete.
-        print(f"{PROG}: this adopt names no project, so there is none to delete; "
+        # An apply that stopped before it created its project has none to archive.
+        print(f"{PROG}: this adopt names no project, so there is none to archive; "
               f"run `{PROG} adopt --undo` without --delete-project", file=sys.stderr)
         return EXIT_REFUSED
     # A project this adopt made, and did not delete again (GRPH-2437): undo names it and, on
@@ -1255,12 +1296,12 @@ def cmd_adopt_undo(args, repo: Path) -> int:
     if created:
         print(f"{PROG}: this adopt created the project {project} on {url}", file=sys.stderr)
     if args.delete_project:
-        delete = _confirm_project_delete(args, project, url)
-        if not delete:
+        archive = _confirm_project_archive(args, project, url)
+        if not archive:
             print(f"{PROG}: not confirmed; nothing was changed", file=sys.stderr)
             return EXIT_REFUSED
     else:
-        delete = created and _ask_delete_created(project)
+        archive = created and _ask_archive_created(project)
 
     def revoke(key_id):
         try:
@@ -1273,15 +1314,19 @@ def cmd_adopt_undo(args, repo: Path) -> int:
         got = client.call("GET", f"/api/rules?project_id={project}")
         return adopt_mod.write_export(repo, adopt_mod.render_rules(project, got.get("rules") or []))
 
-    def delete_project():
-        client.call("DELETE", f"/api/projects/{project}")
+    def archive_project():
+        # Archived, never deleted (GRPH-2500): a delete frees the id and tag for reuse, so
+        # `TAG-1` could come to name another project's item. A permanent delete is an admin's
+        # act on the server, not something an undo does.
+        client.call("POST", f"/api/projects/{project}/archive",
+                    {"reason": f"`{PROG} adopt --undo --delete-project` of {repo}"})
 
-    # The project is deleted inside the undo, before the manifest folder goes: the folder is
+    # The project is archived inside the undo, before the manifest folder goes: the folder is
     # removed last, only when every step — this one too — succeeded (GRPH-2418).
     result = adopt_mod.undo(manifest, revoke=revoke, export=export if args.export else None,
-                            delete=delete_project if delete else None)
+                            archive=archive_project if archive else None)
     result["project"] = {"id": project or None, "server": url, "created": created,
-                         "deleted": result.pop("project_deleted")}
+                         "archived": result.pop("project_archived")}
     ok = not result["failed"]
     human = [f"{PROG}: undid the adopt of {repo} ({manifest.path})" if ok else
              f"{PROG}: undo of {repo} did not finish ({manifest.path})"]
@@ -1304,7 +1349,8 @@ def cmd_adopt_undo(args, repo: Path) -> int:
         human.append(f"     FAILED {f['step']}: {f['error']}")
     if project:
         human.append(f"     project {project} on {url} "
-                     + ("deleted" if result["project"]["deleted"] else
+                     + ("archived; `" + PROG + " adopt` here again brings it back"
+                        if result["project"]["archived"] else
                         "kept, with its rules and history"))
     else:
         human.append(f"     no project was created on {url}")

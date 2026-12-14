@@ -231,7 +231,7 @@ class Manifest:
 
     def project_created(self, project: str, name: str, repo_url: str | None) -> None:
         """This adopt made the server project (GRPH-2435). Undo keeps it, as it keeps any
-        project; `--undo --delete-project` deletes it."""
+        project; `--undo --delete-project` archives it (GRPH-2500)."""
         self.data["project"] = project
         self.data["project_created"] = {"id": project, "name": name, "repo_url": repo_url,
                                         "created_at": _iso()}
@@ -397,7 +397,8 @@ _ALWAYS_OUTSIDE = (
     "the supervisor tool once installed — an undo leaves it; "
     "`uv tool uninstall graphban-fleet` removes it",
     "the server project, its rules and its history — an undo keeps them; "
-    "`gban adopt --undo --delete-project` deletes the project",
+    "`gban adopt --undo --delete-project` archives the project, and `gban adopt` here again "
+    "brings it back",
     "prose (CLAUDE.md, AGENTS.md, CONTRIBUTING, ADRs) — not read here; your own agent reads it "
     "with /graphban-rules-import against the import run",
 )
@@ -438,7 +439,9 @@ def plan(repo: Path, scope: str = "user", home: Path | None = None,
     (`setup.services_plan`) and `recommendation` (the server's `/rules/import-runs/preview`,
     which writes nothing — GRPH-2438) are carried as given; `outside` is derived from the second. `project` says which
     server project the adopt lands on: `{"action": "use", "id", "how"}`, or `{"action":
-    "create", "name", "repo_url"}` when none matched — then `--apply` creates it first.
+    "create", "name", "repo_url"}` when none matched — then `--apply` creates it first — or
+    `{"action": "unarchive", "id", "how"}` when the only match is archived (GRPH-2500): then
+    `--apply` unarchives it first, and no new project is made.
     """
     from gban import gitignore, playbooks, setup as setup_mod
 
@@ -484,7 +487,8 @@ def plan(repo: Path, scope: str = "user", home: Path | None = None,
             "outside": outside(recommendation),
             "project": project,
             "steps": (list(STEPS[:1]) + [PROJECT_STEP] + list(STEPS[1:])
-                      if (project or {}).get("action") == "create" else list(STEPS)),
+                      if (project or {}).get("action") in ("create", "unarchive")
+                      else list(STEPS)),
             "gitignore_lines": gitignore.missing(repo) if gitignore.usable(repo) else [],
             "detected": detect(repo),
             "kept": kept(repo, files_of_pack) if files_of_pack is not None else [],
@@ -972,7 +976,7 @@ def _rmtree(folder: Path) -> None:
 
 
 def undo(m: Manifest, *, revoke=None, uninstall=_uninstall_service, export=None,
-         delete=None) -> dict:
+         archive=None) -> dict:
     """Reverse one adopt. Every step is attempted; a step that fails is recorded under
     `failed` and the manifest folder stays, so the undo can be run again — everything already
     back reads as back and is skipped.
@@ -982,14 +986,15 @@ def undo(m: Manifest, *, revoke=None, uninstall=_uninstall_service, export=None,
     names it under `manifest_kept`.
 
     `revoke(key_id)` revokes the adopt's credential on the server; `export()` writes the
-    project's rules into the agent instructions and returns the path; `delete()` deletes the
-    server project, and runs only once everything else is back. All are passed in so this
+    project's rules into the agent instructions and returns the path; `archive()` archives
+    the server project — never a delete, which would free its id and tag for reuse
+    (GRPH-2500) — and runs only once everything else is back. All are passed in so this
     module never imports a server client.
     """
     result: dict = {"manifest": str(m.path), "restored": [], "deleted": [], "left": [],
                     "entries_restored": [], "entries_removed": [], "gitignore_removed": [],
                     "services_removed": [], "credential": None, "exported": None, "failed": [],
-                    "project_deleted": False, "manifest_removed": False, "manifest_kept": None}
+                    "project_archived": False, "manifest_removed": False, "manifest_kept": None}
 
     def step(name, fn):
         try:
@@ -1020,11 +1025,11 @@ def undo(m: Manifest, *, revoke=None, uninstall=_uninstall_service, export=None,
     elif cred:
         result["credential"] = {"id": cred["id"], "revoked": False,
                                 "note": "reused, not minted by this adopt; kept"}
-    if delete is not None and not result["failed"]:
-        def do_delete():
-            delete()
-            result["project_deleted"] = True
-        step("delete project", do_delete)
+    if archive is not None and not result["failed"]:
+        def do_archive():
+            archive()
+            result["project_archived"] = True
+        step("archive project", do_archive)
     if result["failed"]:
         result["manifest_kept"] = str(m.dir)
         return result

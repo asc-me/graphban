@@ -170,7 +170,7 @@ gban adopt                          # the plan: every file, home-config entry an
 gban adopt --apply                  # make those changes, snapshotted first in one manifest
 gban adopt --undo                   # preview what the undo restores, deletes and leaves
 gban adopt --undo --apply           # undo without asking; the server project is kept
-gban adopt --undo --delete-project  # …and delete the server project too, after a confirmation
+gban adopt --undo --delete-project  # …and archive the server project too, after a confirmation
 gban adopt --undo --export          # first write the project's rules into AGENTS.md (else CLAUDE.md)
 ```
 
@@ -214,7 +214,10 @@ intent and before anything else is written — so a create the server refuses st
 the repo and home configs untouched, and `gban adopt --undo` removes the manifest. A name
 already held by a project you cannot read stops with `--project` as the fix; no other name is
 tried. `gban adopt --undo` names a project the adopt created and, at a terminal, asks whether
-to delete it too (default no); without one it is kept unless `--delete-project --yes`.
+to archive it too (default no); without one it is kept unless `--delete-project --yes`.
+`gban adopt` in a repo whose only match is an archived project plans `project: unarchive <id>`
+and `--apply` brings it back — same id and tag, no new project; a live match wins over an
+archived one.
 
 **`gban adopt --undo` previews first.** Alone it prints what the undo would do and changes
 nothing: each repo file it would restore, delete or trim (`.gitignore` loses only the adopt's
@@ -226,8 +229,10 @@ previews. `--undo --apply` (or `--yes`) undoes without asking. The preview and t
 the same decision per file and entry (`adopt.decide_files` / `decide_entries`), so they cannot
 disagree. `--undo --export` first writes the project's rules in plain words into a marked
 section of `AGENTS.md` (else `CLAUDE.md`, else a new `AGENTS.md`), so a repo leaving Graphban
-keeps them; `--undo --delete-project` also deletes the server project, after a confirmation
-(`--yes` confirms it for a script).
+keeps them; `--undo --delete-project` also archives the server project, after a confirmation
+(`--yes` confirms it for a script). It never deletes it: a delete frees the project's id and
+tag to be issued again, so `TAG-1` could come to name another project's item. A permanent
+delete is an admin's act on the server (`DELETE /api/projects/{id}`, GRPH-2500).
 
 ## Enabling delegation on a project
 

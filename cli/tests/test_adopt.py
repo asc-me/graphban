@@ -29,6 +29,7 @@ class Server:
     def __init__(self):
         self.minted, self.issued, self.by_id, self.key_project = [], set(), {}, {}
         self.revoked, self.deleted, self.projects = [], [], {"core"}
+        self.archived = []  # each project archived, in order (GRPH-2500)
         self.listing = [{"id": "core", "name": "Core", "repo_url": None}]  # GET /api/projects
         self.rules = [{"id": "R1", "title": "Two agents per change",
                        "summary": "A builder never\n  signs off its own work.",
@@ -56,7 +57,19 @@ class Server:
     def call(self, method, path, body=None):
         # `/api/projects` and its rule routes, for any project id (GRPH-2435).
         if method == "GET" and path == "/api/projects":
+            return [dict(p) for p in self.listing if not p.get("archived_at")]
+        if method == "GET" and path == "/api/projects?include_archived=true":
             return [dict(p) for p in self.listing]
+        if method == "POST" and path.startswith("/api/projects/") and \
+                path.rsplit("/", 1)[1] in ("archive", "unarchive"):
+            pid, act = path.split("/")[3], path.rsplit("/", 1)[1]
+            self.writes.append((f"{act}-project", pid))
+            if act == "archive":
+                self.archived.append(pid)
+            for p in self.listing:
+                if p["id"] == pid:
+                    p["archived_at"] = "2026-12-14T00:00:00Z" if act == "archive" else None
+            return {"id": pid}
         if method == "POST" and path == "/api/projects":
             pid = setup_mod.slug(body["name"])
             self.writes.append(("create-project", body))
@@ -405,7 +418,7 @@ def test_undo_returns_every_repo_file_and_home_config_byte_identical(world, caps
         setup_mod.Client(URL, api_key="gb_sk_new1").call("POST", "/api/mcp", {})
     # The project, its rules and history stay on the server.
     assert server.projects == {"core"} and server.deleted == []
-    assert out["project"] == {"id": "core", "server": URL, "created": False, "deleted": False}
+    assert out["project"] == {"id": "core", "server": URL, "created": False, "archived": False}
     # Undone: the manifest folder is removed last, so the repo is byte-identical with nothing
     # filtered out; it can be adopted again, and a second undo has nothing to do.
     assert _tree(repo, home) == before
@@ -476,7 +489,7 @@ def test_a_partial_undo_prints_what_remains_and_how_to_finish(world, capsys, mon
     assert f"manifest kept: {path.parent}" in out and "adopt --undo` again" in out
 
 
-def test_a_failed_project_delete_keeps_the_manifest(world, capsys, monkeypatch):
+def test_a_failed_project_archive_keeps_the_manifest(world, capsys, monkeypatch):
     repo, server = world["repo"], world["server"]
     assert _adopt("--apply") == 0
     [path] = adopt.manifests(repo)
@@ -484,7 +497,7 @@ def test_a_failed_project_delete_keeps_the_manifest(world, capsys, monkeypatch):
     real = server.call
 
     def call(method, path_, body=None):
-        if method == "DELETE" and path_.startswith("/api/projects/"):
+        if method == "POST" and path_.endswith("/archive"):
             raise Refused(503, "server busy", "")
         return real(method, path_, body)
     monkeypatch.setattr(server, "call", call)
@@ -492,14 +505,14 @@ def test_a_failed_project_delete_keeps_the_manifest(world, capsys, monkeypatch):
     assert _undo("--delete-project", "--yes") == 1
 
     out = json.loads(capsys.readouterr().out)
-    assert [f["step"] for f in out["failed"]] == ["delete project"]
-    assert out["project"]["deleted"] is False and path.is_file()
+    assert [f["step"] for f in out["failed"]] == ["archive project"]
+    assert out["project"]["archived"] is False and path.is_file()
 
     monkeypatch.setattr(server, "call", real)
     assert _undo("--delete-project", "--yes") == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["project"]["deleted"] is True and out["manifest_removed"] is True
-    assert server.deleted == ["core"] and not path.parent.exists()
+    assert out["project"]["archived"] is True and out["manifest_removed"] is True
+    assert server.archived == ["core"] and server.deleted == [] and not path.parent.exists()
 
 
 def test_a_manifest_folder_that_cannot_be_removed_is_named_and_not_undone_twice(
@@ -597,7 +610,7 @@ def test_a_service_that_was_there_before_stays(world, capsys, monkeypatch):
     assert world["uninstalled"] == []
 
 
-def test_delete_project_only_after_confirmation(world, capsys, monkeypatch):
+def test_delete_project_archives_only_after_confirmation(world, capsys, monkeypatch):
     repo, server = world["repo"], world["server"]
     assert _adopt("--apply") == 0
     capsys.readouterr()
@@ -606,12 +619,13 @@ def test_delete_project_only_after_confirmation(world, capsys, monkeypatch):
 
     assert _undo("--delete-project") != 0
     assert "--yes" in capsys.readouterr().err
-    assert server.deleted == [] and server.revoked == []
+    assert server.archived == [] and server.revoked == []
     assert _tree(repo, world["home"]) == adopted, "an unconfirmed undo changed something"
 
     assert _undo("--delete-project", "--yes") == 0
     out = json.loads(capsys.readouterr().out)
-    assert server.deleted == ["core"] and out["project"]["deleted"] is True
+    assert server.archived == ["core"] and out["project"]["archived"] is True
+    assert server.deleted == []
 
 
 def test_delete_project_takes_the_typed_name_at_a_terminal(world, capsys, monkeypatch):
@@ -620,10 +634,10 @@ def test_delete_project_takes_the_typed_name_at_a_terminal(world, capsys, monkey
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda prompt="": "nope")
     assert _undo("--delete-project") != 0
-    assert server.deleted == []
+    assert server.archived == []
     monkeypatch.setattr("builtins.input", lambda prompt="": "core")
     assert _undo("--delete-project") == 0
-    assert server.deleted == ["core"]
+    assert server.archived == ["core"] and server.deleted == []
 
 
 def test_export_writes_the_rules_into_the_marked_section_of_the_right_file(world, capsys):
@@ -1080,21 +1094,95 @@ def test_several_matches_are_still_refused_and_nothing_is_created(fresh, capsys,
     assert fresh["server"].writes == [] and _tree(fresh["repo"]) == before
 
 
-def test_undo_keeps_a_created_project_and_delete_project_deletes_it(fresh, capsys):
+def test_undo_keeps_a_created_project_and_delete_project_archives_it(fresh, capsys):
     server = fresh["server"]
     assert _adopt_unnamed("--apply") == 0
     capsys.readouterr()
 
     assert _adopt_unnamed("--undo", "--apply") == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["project"] == {"id": "repo", "server": URL, "created": True, "deleted": False}
+    assert out["project"] == {"id": "repo", "server": URL, "created": True, "archived": False}
     assert "repo" in server.projects and server.deleted == []
 
     assert _adopt_unnamed("--apply") == 0
     capsys.readouterr()
     assert _adopt_unnamed("--undo", "--apply", "--delete-project", "--yes") == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["project"]["deleted"] is True and server.deleted == ["repo"]
+    assert out["project"]["archived"] is True and server.archived == ["repo"]
+    assert server.deleted == []
+
+
+# ---- undo archives, a re-adopt unarchives (GRPH-2500) ----------------------------------------
+#
+# The failure these exist for: `--undo --delete-project` deleted the project, which freed its id
+# and tag, so the next project made on the box was issued the same tag and `TAG-1` named two
+# different items.
+
+
+def _calls(server, monkeypatch) -> list:
+    seen, real = [], server.call
+
+    def call(method, path, body=None):
+        seen.append((method, path))
+        return real(method, path, body)
+    monkeypatch.setattr(server, "call", call)
+    return seen
+
+
+def test_undo_delete_project_archives_and_never_calls_delete(fresh, capsys, monkeypatch):
+    server = fresh["server"]
+    assert _adopt_unnamed("--apply") == 0
+    capsys.readouterr()
+    seen = _calls(server, monkeypatch)
+
+    assert _adopt_unnamed("--undo", "--apply", "--delete-project", "--yes") == 0
+
+    out = json.loads(capsys.readouterr().out)
+    assert out["project"] == {"id": "repo", "server": URL, "created": True, "archived": True}
+    assert ("POST", "/api/projects/repo/archive") in seen
+    assert not any(m == "DELETE" and p.startswith("/api/projects/") for m, p in seen), seen
+    [row] = [p for p in server.listing if p["id"] == "repo"]
+    assert row["archived_at"] and "repo" in server.projects
+
+
+def test_adopt_after_an_archiving_undo_plans_unarchive_and_apply_brings_it_back(
+        fresh, capsys, monkeypatch):
+    server = fresh["server"]
+    assert _adopt_unnamed("--apply") == 0
+    assert _adopt_unnamed("--undo", "--apply", "--delete-project", "--yes") == 0
+    capsys.readouterr()
+    before = [dict(p) for p in server.listing]
+    writes = len(server.writes)
+
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0  # the plan, in words
+    assert "project: unarchive repo" in capsys.readouterr().out
+    assert _adopt_unnamed() == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["plan"]["project"]["action"] == "unarchive"
+    assert plan["plan"]["project"]["id"] == "repo" and plan["project"] == "repo"
+    assert server.writes[writes:] == [] and server.listing == before  # the plan changed nothing
+
+    assert _adopt_unnamed("--apply") == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["project"] == "repo" and out["project_unarchived"] is True
+    assert out["project_created"] is False and out["done"][:2] == ["manifest", "project"]
+    assert ("unarchive-project", "repo") in server.writes
+    assert not any(w[0] == "create-project" for w in server.writes[writes:])
+    assert [p["id"] for p in server.listing] == [p["id"] for p in before]  # no new project
+    [row] = [p for p in server.listing if p["id"] == "repo"]
+    assert not row.get("archived_at")
+
+
+def test_a_live_match_wins_over_an_archived_one(fresh, capsys):
+    server = fresh["server"]
+    server.listing += [{"id": "repo", "name": "repo", "repo_url": None,
+                        "archived_at": "2026-12-01T00:00:00Z"},
+                       {"id": "repo-live", "name": "Repo", "repo_url": None}]
+
+    assert _adopt_unnamed() == 0
+
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["project"] == "repo-live" and plan["plan"]["project"]["action"] == "use"
 
 
 # ---- the plan previews the import; the apply applies only what was previewed (GRPH-2438) -------

@@ -379,3 +379,60 @@ def test_a_project_recreated_under_the_same_name_finds_nothing_of_the_old_one(cl
         assert pid not in machine.projects and "core" in machine.projects
     finally:
         db.close()
+
+
+# ---- permanent delete is an admin's act; an owner archives (GRPH-2500) ----------------------
+
+def test_an_owner_who_is_not_an_admin_is_refused_and_told_to_archive(client, auth):
+    """ops@ owns the project it made but is no admin of this box: the delete is refused with a
+    reason naming archive, and the project is whole."""
+    ops = _login(client, "ops@ascme-labs.com")
+    r = client.post("/api/projects", json={"name": "Ops own"}, headers=ops)
+    assert r.status_code == 201, r.text
+    pid = r.json()["id"]
+    r = client.delete(f"/api/projects/{pid}", headers=ops)
+    assert r.status_code == 403, r.text
+    assert r.json()["rule_id"] == "project.delete_needs_admin"
+    assert "archive" in r.json()["detail"].lower()
+    assert pid in [p["id"] for p in client.get("/api/projects", headers=ops).json()]
+    # Archive is still the owner's to do.
+    r = client.post(f"/api/projects/{pid}/archive", json={"reason": "done"}, headers=ops)
+    assert r.status_code == 200, r.text
+
+
+def test_an_admin_who_owns_the_project_deletes_it(client, auth, walk):
+    """alex is the box's operator: the permanent delete stands for an admin."""
+    r = client.delete(f"/api/projects/{walk['pid']}", headers=auth)
+    assert r.status_code == 200, r.text
+
+
+def test_the_owner_refusal_is_the_admin_check(client, auth, monkeypatch):
+    """Sabotage guard: with the admin check forced true the owner's delete goes through, so the
+    refusal above is the admin check and nothing else."""
+    from app.services import projects as projects_svc
+
+    ops = _login(client, "ops@ascme-labs.com")
+    pid = client.post("/api/projects", json={"name": "Ops two"}, headers=ops).json()["id"]
+    monkeypatch.setattr(projects_svc, "may_delete_permanently", lambda *a, **k: True)
+    assert client.delete(f"/api/projects/{pid}", headers=ops).status_code == 200
+
+
+def test_a_hosted_org_owner_is_an_admin_and_a_plain_org_member_is_not(client, monkeypatch):
+    from app.config import settings
+    from app.models import Project, User
+    from app.security import authz
+    from app.services import projects as projects_svc
+
+    roles = {"u1": "owner", "u3": "member"}
+    monkeypatch.setattr(settings, "hosted_mode", True)
+    monkeypatch.setattr(authz, "org_role",
+                        lambda db, uid, org: roles.get(uid) if org == "org-del" else None)
+    project = Project(id="p-hosted-del", name="Hosted del", tag="HDEL", org_id="org-del")
+    db = _db()
+    try:
+        assert projects_svc.may_delete_permanently(db, db.get(User, "u1"), project)
+        assert not projects_svc.may_delete_permanently(db, db.get(User, "u3"), project)
+        project.org_id = None  # a hosted project with no org has no org admin
+        assert not projects_svc.may_delete_permanently(db, db.get(User, "u1"), project)
+    finally:
+        db.close()
