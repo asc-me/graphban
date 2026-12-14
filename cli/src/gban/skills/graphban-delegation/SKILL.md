@@ -95,9 +95,9 @@ machine, so a missing one is not a failed setup.
 
 **Several projects at once.** If the person has more than one project and their repositories
 sit side by side, `gban setup --auto` does all of them: it matches this directory, what is in
-it, and its siblings against their project names. A project carries no repository link, so
-that is a match and not a lookup — it refuses every ambiguity rather than guessing, and names
-each project it could not place. Read those lines out; they are the ones needing a decision.
+it, and its siblings against their projects — by git remote first (a project's `repo_url`),
+then by directory name. It refuses every ambiguity rather than guessing, and names each
+project it could not place. Read those lines out; they are the ones needing a decision.
 
 **When setup passes, ask for a restart of the session that will call `delegate`/`spawn` and
 stop.** That is Claude Code, or Grok, or both — MCP servers are read at startup, so the

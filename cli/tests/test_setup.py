@@ -1582,6 +1582,134 @@ def test_a_project_without_repo_url_never_matches_an_empty_remote(tmp_path):
         setup_mod.resolve_project(Listing([{"id": "a", "name": "A"}]), here)
 
 
+
+# ---- --auto matches by git remote first, like setup and adopt (GRPH-2501) -----------------------
+
+WEB = {"id": "web", "name": "Web", "repo_url": "github.com/acme/web"}
+
+
+def test_auto_matches_a_checkout_by_remote_when_its_directory_is_named_otherwise(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    frontend = _checkout(work / "frontend", "git@github.com:acme/web.git")
+    here = _repo(work, "graphban")
+
+    found, notes = setup_mod.match([WEB], here)
+
+    assert found == {"web": frontend}, notes
+    assert notes == []
+
+
+def test_auto_still_matches_by_name_when_the_remote_matches_nothing(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    _checkout(work / "super-arc", "git@github.com:acme/unrelated.git")
+    here = _repo(work, "graphban")
+
+    found, notes = setup_mod.match(
+        [{"id": "super-arc", "name": "Super Arc", "repo_url": "github.com/acme/app"}], here)
+
+    assert found["super-arc"].name == "super-arc"
+
+
+def test_auto_refuses_two_checkouts_carrying_one_projects_remote(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    _checkout(work / "frontend", "git@github.com:acme/web.git")
+    _checkout(work / "web-2", "https://github.com/acme/web")
+    here = _repo(work, "graphban")
+
+    found, notes = setup_mod.match([WEB], here)
+
+    assert found == {}
+    detail = " ".join(n["detail"] for n in notes)
+    assert "frontend" in detail and "web-2" in detail
+
+
+def test_auto_refuses_one_remote_matching_two_projects(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    _checkout(work / "frontend", "git@github.com:acme/web.git")
+    here = _repo(work, "graphban")
+
+    found, notes = setup_mod.match([WEB, {**WEB, "id": "web-copy", "name": "Copy"}], here)
+
+    assert found == {}
+    assert any("several projects" in n["detail"] and "web" in n["detail"]
+               and "web-copy" in n["detail"] for n in notes)
+
+
+def test_a_project_matched_by_remote_is_not_also_matched_by_name(tmp_path):
+    """`web` is carried by `frontend`'s remote; a sibling merely NAMED `web` must not be
+    offered as a second home for it (which would refuse it as ambiguous)."""
+    work = tmp_path / "work"
+    work.mkdir()
+    frontend = _checkout(work / "frontend", "git@github.com:acme/web.git")
+    _checkout(work / "web", "git@github.com:someone/else.git")
+    here = _repo(work, "graphban")
+
+    found, notes = setup_mod.match([WEB], here)
+
+    assert found == {"web": frontend}
+    assert notes == []
+
+
+def test_a_checkout_claimed_by_remote_is_not_matched_by_name_to_another_project(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    frontend = _checkout(work / "frontend", "git@github.com:acme/web.git")
+    here = _repo(work, "graphban")
+
+    found, notes = setup_mod.match([WEB, {"id": "frontend", "name": "Frontend"}], here)
+
+    assert found == {"web": frontend}
+    assert any(n["name"] == "frontend" for n in notes)
+
+
+def test_the_auto_command_sets_up_a_project_by_remote(tmp_path, monkeypatch, capsys):
+    import json as _json
+
+    from gban import cli as cli_mod
+
+    work = tmp_path / "work"
+    work.mkdir()
+    _checkout(work / "frontend", "git@github.com:acme/web.git")
+    here = _repo(work, "graphban")
+    monkeypatch.chdir(here)
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path / "gbanhome"))
+    config.save_settings(url=URL)
+    config.save_session("r", user="a@b.c")
+
+    class Rows:
+        def call(self, method, path, body=None):
+            assert path == "/api/projects"
+            return [WEB]
+
+    ran = []
+    monkeypatch.setattr(cli_mod, "authenticated", lambda url, act="": Rows())
+    monkeypatch.setattr(setup_mod, "harness_step", lambda *a, **k: [])
+    monkeypatch.setattr(setup_mod, "run",
+                        lambda client, url, project, repo, **kw: (
+                            ran.append((project, repo.name)),
+                            ([_line("config", "PASS", "written", "x")], 0, {}))[1])
+
+    code = cli_mod.main(["--json", "setup", "--auto", "--no-report"])
+
+    assert code == 0
+    assert ran == [("web", "frontend")]
+    assert _json.loads(capsys.readouterr().out)["projects"]["web"]["repo"].endswith("frontend")
+
+
+def test_setup_help_says_auto_checks_the_remote_first(capsys):
+    from gban import cli as cli_mod
+
+    with pytest.raises(SystemExit):
+        cli_mod.main(["setup", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "carries no repository link" not in out
+    assert "git remote first" in out
+
+
 def test_web_agent_list_is_generated_from_setup_agents():
     """The quick-start picker's gban-route list (GRPH-1362 / G9) is exported, not copied."""
     import importlib.util
