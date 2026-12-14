@@ -28,7 +28,8 @@ from typing import Any, Callable
 
 from . import seat as seat_mod
 from . import observe
-from .hostos import ProcessTree, is_owner_only, pid_is_alive, process_start_token, spawn_kwargs
+from .hostos import (WINDOWS, ProcessTree, is_owner_only, pid_is_alive, pid_is_zombie,
+                     process_start_token, spawn_kwargs)
 from .progress import Output
 from . import shim as shim_mod
 from .seat import Seat
@@ -86,6 +87,10 @@ class Reason(str, Enum):
     SERVER_ERROR = "server_error"
 
 
+#: How often an adopted pid that is not our child is re-read with `ps` for a zombie state.
+ZOMBIE_RECHECK_SECONDS = 5.0
+
+
 class AttachedProcess:
     """A pid another supervisor spawned, duck-typed as `Popen` for `stop` / `running`.
 
@@ -98,11 +103,23 @@ class AttachedProcess:
         self.pid = pid
         self._token = start_token
         self.returncode: int | None = None
+        #: `waitpid` said this pid is not our child, so only `ps` can see it as a zombie.
+        self._not_ours = False
+        self._zombie_checked = float("-inf")
 
     def poll(self) -> int | None:
         if self.returncode is not None:
             return self.returncode
+        reaped = self._reap()
+        if reaped is not None:
+            self.returncode = reaped
+            return reaped
         if not pid_is_alive(self.pid):
+            self.returncode = 0
+            return 0
+        if self._is_zombie():
+            # GRPH-2494. `kill(pid, 0)` succeeds on a zombie, so `pid_is_alive` alone kept
+            # an exited reviewer in `live` and its review rows waiting on it for 17 minutes.
             self.returncode = 0
             return 0
         now = process_start_token(self.pid)
@@ -110,6 +127,38 @@ class AttachedProcess:
             self.returncode = 0
             return 0
         return None
+
+    def _reap(self) -> int | None:
+        """The exit code when this pid is OUR child and has exited, reaping it (GRPH-2494).
+
+        A drain cycle re-adopts the children its previous cycle spawned, in the same
+        process, so the adopted pid is often still ours to `waitpid`. Nothing else would
+        reap it: the original `Popen` is gone. None when it is running or not our child.
+        """
+        if WINDOWS or self.pid <= 0:
+            return None
+        try:
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+        except ChildProcessError:
+            self._not_ours = True
+            return None
+        except OSError:
+            return None
+        if pid == 0:
+            return None
+        return os.waitstatus_to_exitcode(status)
+
+    def _is_zombie(self) -> bool:
+        """Whether the pid has exited and a parent that is not us has not reaped it. Read
+        with `ps`, so at most once per `ZOMBIE_RECHECK_SECONDS`. Our own child never gets
+        here as a zombie: `_reap` collected it."""
+        if not self._not_ours:
+            return False
+        now = time.monotonic()
+        if now - self._zombie_checked < ZOMBIE_RECHECK_SECONDS:
+            return False
+        self._zombie_checked = now
+        return pid_is_zombie(self.pid)
 
     def wait(self, timeout: float | None = None) -> int:
         if self.poll() is not None:
