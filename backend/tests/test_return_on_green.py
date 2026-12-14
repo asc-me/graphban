@@ -34,6 +34,14 @@ def _to_review(client, key, worker, title):
     item = claimed["item"]["id"]
     _ok(client, key, "update_item",
         {"id": item, "status": "review", "agent_id": worker})
+    # GRPH-1730 withholds a branch with no PR. The column releases that gate.
+    from app.db import SessionLocal
+    s = SessionLocal()
+    try:
+        s.get(Item, item).github_url = "https://github.com/o/r/pull/1"
+        s.commit()
+    finally:
+        s.close()
     return item
 
 
@@ -216,17 +224,18 @@ def test_an_item_in_progress_is_not_pulled_back_to_review(client, key, auth, pro
     assert _green_notes(got) == []
 
 
-def test_a_blocker_keeps_a_ci_red_row_next(client, key, auth, proj):
+def test_a_blocker_keeps_a_ci_red_row_out_of_review(client, key, auth, proj):
     worker = _agent(client, key, "w")
     reviewer = _agent(client, key, "rev")
     item = _to_review(client, key, worker, "held by a person")
     _bounce(client, key, reviewer, item, _ci_reason())
     _ok(client, key, "update_item",
-        {"id": item, "agent_id": worker, "blocker": "waiting on a product answer"})
+        {"id": item, "agent_id": worker, "blocker": "waiting on a product decision"})
 
     got = _post(client, _gate(client, auth, proj), item)
 
-    assert got["status"] == "next"
+    # GRPH-1961: a blocker on a `next` row makes it `blocked`; green does not return it.
+    assert got["status"] == "blocked"
     assert got["bounce_reason"].startswith(CI_RED_BOUNCE_PREFIX)
     assert _green_notes(got) == []
 

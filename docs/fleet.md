@@ -13,7 +13,7 @@ It has two tabs: **Fleet management** and **Harness config**.
   read "not enrolled", "branch orphaned" or "holding nothing".
 - **Provision a wave**: mint one seat per agent. A seat grants a role for one session and expires;
   paste it into the agent's prompt, not its MCP config. A wave is one round of work: its name
-  becomes the branch prefix. **End wave** revokes every seat and releases every lease it
+  becomes the branch prefix. **End wave** (inside the Wave tab, behind a confirmation) revokes every seat and releases every lease it
   issued, is irreversible, and names which wave. A seat is not an API key: the key is minted on
   Settings → API keys. A wave key minted here is swept by End wave; a key you made yourself is never swept.
 - **Review queue**: items waiting for a second pair of eyes, with who built each.
@@ -35,6 +35,297 @@ seat and the key to run on. If the route refuses this key outright mid-wave (403
 masked 404), the supervisor reports it once, stops spawning and ends the wave not-ok, rather
 than printing a `FAILED` line per receipt.
 
+### Draining the maintenance line
+
+`gbfleet until --line` drains the project's maintenance line instead of a PRD. Bare `--line`
+is the line in `get_context.maintenance_line`; `--line <id>` names it. A PRD id is refused
+with "use --prd", `--prd` with `--line` is refused, and a project with no line is refused
+with a pointer to `create_line`. The line is never resolved through `get_prd`. Its review
+seats (`mint_enrolment`) carry the line. `delegate` cannot carry one, so a build seat is bound
+`bound_only` to its line item and exits once that item is in review. `collision_clusters`
+has no line filter, so the run filters the clusters to the line's items itself.
+
+- A `--line` run claims, reviews and exits on line items only. A `--prd` run does not claim
+  line items, and a line row in review is listed under `review_outside_prd` there: it spawns
+  no reviewer and does not fail the run. Rows with neither a PRD nor a line are listed the
+  same way and are staffed by nobody.
+- `review.staff_every_row` still widens a `--prd` run across other PRDs (its reviewer seat has
+  no PRD scope, as before). It does not widen to rows with `line_id` or to rows with neither
+  scope, and a `--line` run never widens into PRD reviews.
+- A `--line` run's JSON always has `unready`, a list of `{id, missing}` (`acceptance`,
+  `touchpoints`). `[]` means it looked and found none. Which items count is the server's
+  claim pool: an open, unheld, unblocked line item that `collision_clusters` leaves out. When nothing is claimable and
+  `unready` is not empty the run finishes `ok: false`, `reason: "unready"`, exit 0.
+- Run the line drain in its own clone. There is one supervisor lock per checkout, unchanged,
+  so do not start `--line` on a checkout a `--prd` drain holds.
+
+### One worker for items that share files (batched hotspots)
+
+When two or more ready items share a declared touchpoint, and so sit in one collision
+cluster, `gbfleet until` hands up to three of them to ONE worker (`BATCH_CAP` in
+`fleet/src/gbfleet/until_delegate.py`; 1 turns batching off). The worker builds them one
+after another in one session and one worktree. Each item is still delivered alone:
+
+- **A branch per item, cut from the trunk.** The first item keeps the worktree's branch
+  (`gb/<wave>-N`). Each later item gets `gb/<wave>-N--<item>`, cut from `--base` (else the
+  remote's default branch) when the child starts. The log has one `batch_branch` event per
+  item, and each cut branch's base is recorded on its item (`cut_from`).
+- **A PR, a CI run and a review per item.** The worker registers each item's seat with that
+  item's branch, so the item's own `branch` names it. The drain opens each review row's PR
+  from that field, and each item is reviewed and signed off on its own. One worker's
+  registrations are never handed each other's work to review.
+- **Main is merged into the next item's branch by the same worker.** Before it builds each
+  later item, and again before it hands that item to review, the worker switches to the
+  item's branch, fetches and merges the trunk. Once an earlier item has merged, that is how
+  its work reaches the next one. A conflict is the worker's to resolve; nothing is rebased
+  or forced.
+
+Not batched: items with different tiers or reach, a cluster the server grouped on inferred
+touch areas (`predicted: true`), a member on another PRD or line in a multi-scope drain, and
+an item that already has a branch of its own to continue from (a bounce, or commits on its
+recorded branch). Each of those keeps a seat of its own, and a `batch_skipped` event says
+which rule left it out. A fourth overlapping item waits for the next worker.
+
+### Reusing an installed service's key (`--credential`)
+
+`gbfleet service install` normally reads `$GBFLEET_API_KEY` and writes it to an owner-only
+`~/.config/gbfleet/<name>.env` that the unit loads. A PRD drain that runs on the same key as
+the line drain does not need its own copy:
+
+```
+gbfleet service install --name GRPH-P1 --credential drain -- --repo /srv/graphban ...
+```
+
+- The unit (launchd, systemd and Task Scheduler alike) loads `drain.env`. No `GRPH-P1.env` is
+  written, the shell's `$GBFLEET_API_KEY` is not needed, and the unit records which service it
+  borrowed from (`# gbfleet-credential:` on systemd and Task Scheduler,
+  `GBFLEET_SERVICE_CREDENTIAL` in the plist).
+- `--credential` naming a service with no env file is refused with the missing path, and
+  nothing is written. With neither `$GBFLEET_API_KEY` nor `--credential`, install refuses and
+  names `--credential` as the fix.
+- **Uninstall rule:** `service uninstall` deletes the env file only when the unit wrote it
+  itself. Uninstalling a borrower removes its unit (and Task Scheduler runner) and leaves the
+  borrowed file, so removing a PRD drain cannot break the line drain. Uninstalling the lender
+  still deletes its own file, and every borrower then fails at startup until reinstalled.
+- `service status` prints a `key:` line naming the file the unit loads and whose it is,
+  never the key itself.
+
+### Opening a held-back branch's PR by hand
+
+gbfleet opens no PR for a branch that changed files outside its item's touchpoints. A planner
+who declares those files and opens the PR itself records it on the item as a `url` row:
+
+    {"kind": "url", "url": "<the PR>", "detail": "draft PR opened by planner for <branch>"}
+
+That detail is the canonical wording. With it, the bounce gate treats the PR as a pending
+merge, the same as gbfleet's own `draft PR opened by gbfleet for <branch>` row (GRPH-1929).
+Once the item is signed off, the Merger watches the PR. If a base change conflicts with it,
+the item is bounced to `next`. An item with a merge receipt, or one an owner closed as merged
+by hand, still refuses the bounce.
+
+A PR link recorded in other words is not a pending merge. The bounce refusal names both
+receipts it looked for. When the Merger hits a conflict and the server refuses the bounce
+that way, it blocks the item with the conflict and stops watching it. It does not log the
+same failure on every cycle.
+
+### A `--prd` drain that exits `stuck`
+
+With `--prd`, `until` exits `idle` only when every build item of that PRD is done or
+deliberately parked. Parked means closed by an owner, or blocked on a typed wait on a person
+(`wait:decision`, `wait:secret`, `wait:access`, `wait:deploy`). `wait:merge` is not a person
+wait. Any other unfinished item turns `idle` or `idle-with-waits` into `reason: "stuck"`,
+exit 1 (GRPH-1962). The summary carries a `stuck` list of `{item, reason}`, read from the
+server rows:
+
+- `held on dependency: <id> (<status>)`: a dependency link whose target is not done.
+- `not ready: <status>: <blocker text>`: the row's free-text blocker, shortened to 200
+  characters. This is the stale note that kept GRPH-P92 exiting `idle` for hours.
+- `not ready: <status>: missing acceptance, touchpoints`: the row has no `## Acceptance`
+  heading in its description, or it has an empty touchpoints list.
+- `held elsewhere: <status>, held by <agent>`: claimed, or under review, by an agent outside
+  this drain.
+- `ready, not claimed this cycle`, or `not ready: status <status>` when nothing else applies.
+
+A `stuck` exit posts a `stalled` drain notice listing these items. The server only records a
+notice that differs from the last one, so the same stuck set notifies once rather than on
+every cycle. `gbfleet service status` prints `<name>: stuck: <item> <reason>; ...` and never
+reads it as `idle between runs`. If the PRD listing cannot be read, the exit keeps its
+original reason.
+
+### Reading the last drain notice
+
+A `--prd` drain run as a service remembers the last notice `until` sent (one per change
+of state) under `~/.config/gbfleet/notice/<name>.json`. `gbfleet service status --name <prd>`
+prints it under the service line:
+
+- `last notice: drained, sent <time>` after a drained notice.
+- `last notice: stalled (held), sent <time>` followed by one `<item>: <reason>` line per open
+  item after a drain stall.
+
+"stalled (held)" is a drain stall. The existing `stalled (...)` service line is the
+`loop_silent` check (a supervisor that stopped writing) and keeps its own wording.
+
+### The drain record (GRPH-P122)
+
+A drain is also a ledger record: one per repo, covering any number of PRDs and lines. A
+planner puts a scope in it with `add_to_drain(drain, scope, settings?)` and takes one out with
+`remove_from_drain(drain, scope)`; `fleet_status` carries the project's drains under `drains`.
+The first `add_to_drain` to a name creates the drain and pins the project's `repo_url`. A
+drain made before the project had one reads `repo: null`, `repo_known: false`, and pins it on
+its next write once the project sets it; a pinned repo never moves.
+
+`add_to_drain` refuses, and names why: a PRD that is not approved (or is closed), one
+`prd_coverage` reports with gaps or `shaped: false`, a PRD or line already in another drain,
+and a scope from another project whose `repo_url` differs or was never set. A scope in a
+project the calling key cannot write is `not_found`, because the drain's one key mints the
+seats for every scope in the record. A key limited to one PRD adds and removes that PRD
+only.
+
+Per-scope `settings` are `priority`, `tiers` (lane to tier), `allow` (for example `psql`),
+`max_seats` and `spend_cap` (a hard ceiling for that scope alone). The drain's own caps
+(`max_workers`, `spend_cap` in tokens per rolling 24h, `merge`, `tiers`, `allows`) are a
+person's, set with `PUT /api/fleet/drains/{drain}`.
+
+**Spend** (GRPH-2400). Every drain record carries a `spend` block: tokens spent over the
+rolling 24 hours, per scope (`by_scope[]`, with `reported`/`unreported` attempt counts beside
+the tokens), and the cap that applies. The shared cap is the LOWEST of the deployment's
+(`FLEET_SPEND_CAP`), the org's (the sum of its entitlements' stated `token_budget`) and the
+drain's `spend_cap`; `cap_from` names which one bound. When the drain's spend reaches it, every
+scope stops minting new seats, including scopes under their own ceiling; a scope's own
+`spend_cap` only ever stops that scope earlier. Running seats finish and their spend still
+counts, so a drain can end slightly over: `over_by` says by how much, and nothing more is
+minted until enough spend leaves the window. The supervisor reads all of this in the same
+`fleet_status` call that reads the record; when that read fails it keeps the last value it read
+and mints nothing new until a read succeeds (`gbfleet.spend.DrainSpend`).
+
+A `--drain` run obeys the block it read that cycle. At the shared cap it exits `spend_cap`
+(exit 1), before the lock when the drain starts at its cap: no seat is minted for any scope,
+builder or reviewer, the running seats are waited for, and the record is read once more so the
+sentence says by how much the drain ended over. A service restarts it on its interval, and that
+start reads the record again. A scope at its own ceiling gets no new builder or reviewer seat
+while the other scopes run on; its sentence is in the run's `waits`, so an exit over its ready
+work is `idle-with-waits` (or `review-unsigned` for its review rows), never a bare `idle`. The
+JSON summary carries `drain_spend`: `spent`, `cap`, `cap_from`, `reached`, `over_by`,
+`by_scope[]` (which scope used what), `stopped` (why nothing is minted, empty when minting is
+open), `stopped_scopes` and `unread` (why the latest read gave no block). A record with no
+`spend` block comes from a server that predates this: the run exits `config` and mints
+nothing, because limits nobody read are not "no limit".
+
+One supervisor key mints and records every seat of the drain: a planner on the project key
+`gban setup` mints a seat scoped to each scope in the record, and that same key's seat check
+and receipts pass for all of them.
+
+#### Running a drain from its record (GRPH-2395)
+
+`gbfleet until --drain <name-or-id>` (or `gbfleet service install --drain <name> -- ...`) runs
+the scopes the record names. It reads the record from `fleet_status` at the start of every
+cycle of its loop, so a scope added with `add_to_drain` is seated on the next cycle and a
+removed scope is seated no more, with no restart, no reinstall and no new key. A seat already
+building a removed scope's item runs to its own end. The one process holds one planner and
+one supervisor client, and every scope's seats are minted and recorded through them.
+
+Each cycle the scopes go to the parallel scheduler (GRPH-2396): one unscoped
+`collision_clusters` read partitions the whole project, the clusters are restricted to the
+record's scopes and ordered (a blocking line fix, then scope `priority`, then the oldest ready
+item), and seats = min(free clusters, host capacity, `--max-workers` minus live seats,
+per-scope `max_seats`). A PRD scope's seat is scoped to that PRD; a line scope's seat is
+bound to its item (`bound_only`). A review row of a scope in the record gets a review-only
+seat scoped to that row's PRD or line, and a row of any other scope is reported in
+`review_outside_prd`. With `--merge`, only items of the record's scopes are merged, and an
+empty record merges nothing.
+
+A read of the record that fails mid-run keeps the last scopes it read: with work in flight
+the loop waits and reads again, seating nothing new; with none it exits
+`server_unreachable`, never `idle`. A record that cannot be read at start exits
+`server_error`. A drain the project does not have, or one deleted mid-run, exits `config`.
+The JSON summary carries `drain`, `scopes` (the last good read: `scope`, `kind`, `priority`,
+`max_seats`), `drain_reads` and `drain_spend` (see Spend above).
+
+`--drain` is refused beside `--prd`, `--line` or `--seats`, by `until` and by `service
+install`. `--dry-run` with `--drain` is not supported yet; dry-run each scope with `--prd` or
+`--line`.
+
+A finished scope leaves the drain on its own (GRPH-2399). While the run goes on — once a
+minute, and again when the loop ends on its own (`idle`, `review-unsigned`, ...) — it asks
+each PRD scope what `--prd` asks of its run: nothing ready, nothing unsigned, no live lease.
+A run that ends on a cap (`spend_cap`, `budget`, `capacity`) or on an error asks nothing on
+its way out, and a drain at its shared spend cap starts no run: a scope that finished then
+leaves on the first run that starts under the cap. A scope whose build items are all done,
+or whose PRD is closed, is taken out of the record with `remove_from_drain` and a `drained`
+notice (`POST /api/fleet/drain-notices` with `drain`) says it left that drain and that the
+drain keeps running for its other scopes. A scope still landing a merge stays until it
+lands. A scope whose open items nobody can move posts `stalled`, item by item, naming the
+drain, and stays in the record; `working` clears that alert once it moves. An empty item
+listing is a read that said nothing, never "done". A line never leaves and posts nothing, as
+a `--line` run never unloads. The summary carries `scopes_left`. A drain is never unloaded:
+with no scopes it ends each run `idle`, exit 0, and its service starts it again on its
+interval, which reads the record again, until a planner adds a scope.
+
+`--budget` stays the whole run's own cap, beside the drain's shared spend cap. A drain run
+also has none of what is specific to one PRD or one line as a run exit: the `stuck` exit and
+the quiet-PRD stop of a `--prd` run, and the `unready` list and bench request of a `--line`
+run.
+
+A drain has one merger, whichever hosts serve it (GRPH-2398). A `--drain` run's Merger asks
+`POST /api/fleet/merger-lease` by the record's name before every merge, and a `--prd` /
+`--line` run asks by its scope, which the server resolves to the drain holding it, in
+whichever project that drain lives. Only the host holding the lease merges; a host that is
+refused, or that could not ask, merges nothing and keeps the item due. The lease lapses on
+the presence timeout, so another attached host takes merging over when the merging host
+dies. `gbfleet up --merge` and the review-ready watcher's `--merge` name no PRD, line or
+drain and ask for no lease.
+
+Several hosts can serve one drain (GRPH-2411, "Outposts"): run `gbfleet until --drain <id>` on
+each machine that has `gbfleet` and the repo. Before a host seats a cluster it leases it with
+`POST /api/fleet/cluster-lease`; the server grants each cluster, whole, to one host only, and
+a refused or unanswered ask seats nothing. A cluster the record shows another host leasing
+(`drains[].leases`) is held, not counted as free work. Every cycle the host declares its
+capacity, adapters and seats and renews the leases its live seats build
+(`POST /api/fleet/drain-host`); a finished seat's lease is given back on that cycle. A host that
+stops renewing lapses after the presence timeout (150s), or the drain's `lease_seconds`. Another
+host then takes its work, after checking that the dead host's branch did not move past the last
+commit it reported; when it moved, the cluster's open items are blocked "held for a person"
+rather than built twice, and an unreadable remote takes nothing.
+
+Review coverage comes from the record too: a `--drain` planner registers with
+`capabilities.scope = {"drain": <record>}` and no list of PRDs, and the review-ready watcher
+reads that record's scopes from `fleet_status.drains` every cycle.
+
+Host capacity is the memory gate's count plus adapter availability: the run's own `--adapter`
+(resolved at start, `--binary` included) unless this run called it dead or out of quota, and
+any `--tier` lane or matrix harness installed on PATH. With none usable the drain seats
+nothing and logs `drain_bound` with the reason.
+
+`--prd X` and `--line L` keep working unchanged. At start each creates or reuses a one-scope
+record named after the service (or the scope's key for a one-off run): its own record is
+reused, otherwise `add_to_drain` makes it. This is best effort: a refusal (an unapproved PRD,
+coverage gaps, an older server) is one log line, and the run drains its one scope as before.
+
+**Moving a single-PRD service into a shared drain** is removing the old unit, then one
+`add_to_drain`:
+
+1. `gbfleet service uninstall --name <old unit>` (or `gbfleet drain remove <name>` for a drain
+   made by `drain create`). Removing a `--prd` or `--line` unit releases the one-scope record
+   it made for itself: with the unit's own key, before the key file is deleted, it calls
+   `remove_from_drain(<its drain>, X)` and prints one `drain record:` line saying so.
+2. `add_to_drain(<shared drain>, X)`. The shared drain's next cycle seats X's ready items.
+
+In that order: a scope can be in one drain only, so while the old unit's record holds X,
+`add_to_drain` is refused (`already in drain '<service>'; ... remove_from_drain there
+first`), and a unit left installed records its scope again at every start.
+
+The release is best effort and never stops a removal. When it could not be asked (no key in
+the env file, the server unreachable) the line says `NOT released` and names the call to make
+by hand before step 2: `remove_from_drain(<the old unit's drain>, X)`; the drain is named
+after the service, and `fleet_status.drains` lists it. A scope a planner already moved into
+another drain is left there, and a `--drain` unit's removal never touches the record it runs.
+The record of a one-off `until --prd X` (no service) is named after X and is released by
+hand the same way.
+
+An old unit that is still installed after its scope moved does not take the scope back and
+does not stop: its log says the scope is in another drain, that two supervisors now drain it,
+and to uninstall the unit.
+
 ## Harness config
 
 - **Tier map**: harness × tier, editable for this deployment. An override is stored beside the
@@ -45,8 +336,115 @@ than printing a `FAILED` line per receipt.
 - **Mix**: your share of recent spawns. Off means the scorer always picks the winner.
   Unregistered harnesses cannot take a share. Performance and rankings are on [harness.md](harness.md).
 
+## gbfleet bench
+
+A bench suite is a TOML manifest: a `[suite]` header (`id`, `version` as semver) and
+`[[task]]` rows. Each task has `id`, `kind` (`build` or `review`), `base_sha`, a `[task.brief]`
+(`title`, `description`, `acceptance`), `touchpoints`, `capabilities` (PRD-41 leaves, mirrored in
+`gbfleet.bench.suite.CAPABILITY_LEAVES`), and `size_band`.
+
+- **build**: `reference` (the reference solution's ref in the suite's repo, never copied into a
+  child's worktree) and `[task.check]` (`command`, `tests`).
+- **review**: `expect` (`bounce` or `sign_off`), `ref` (the planted-defect or clean ref) and a
+  `[task.check]`.
+
+The loader refuses a build task with no `base_sha` or `check`, a review task with no `expect`,
+and a capability that is not a leaf, naming the task id and the field.
+
+`gbfleet bench validate MANIFEST [--repo DIR]` runs each build task's check at `base_sha` (must
+fail; else `green_at_base`) and at the reference (must pass). A review task's planted-defect ref
+must make a check red and its clean ref must leave it green. A check command that cannot start
+(a missing binary) reports `check_unrunnable`, one that outlives the timeout `check_timed_out`, and
+test files that cannot be laid over `base_sha` from the reference `bad_overlay`; none counts as a red check. The command runs as argv, not through a
+shell: split POSIX-style, except on Windows, where backslashes in paths are kept. One line per task; exit 1 if
+any task does not discriminate.
+
+`gbfleet bench harvest [--repo DIR] [--branch B] [--since 180d] [--limit N] [--sabotage-items IDS]`
+scans first-parent commits (two-parent merges, and single-parent squash merges whose subject ends in `(#<n>)`, with the parent as base) and proposes candidate build tasks locally; it writes nothing to the
+server. A candidate's `base_sha` is the merge's first parent, and its check is the test files the
+merge added or modified (the PRD-41 test-path pattern, mirrored as `TEST_RE_SOURCE`), run with
+pytest (Python) or the package manager's runner (JS), from the component: the nearest ancestor of
+the test files holding `pyproject.toml` or `package.json` is the working directory and test paths
+are relative to it. Python uses that directory's `.venv/bin/python`, else `uv run python` when it
+has `uv.lock`, else gbfleet's interpreter; a src-layout component's `src/` goes first on
+`PYTHONPATH`, so an editable install of the repo's own checkout is not what gets tested. A repo overrides this per path prefix with
+`[[check]] prefix, cwd, command` in `.gbfleet/bench.toml`; `bench run --suite repo` resolves the same way. The check runs 3 times at the parent (all
+must be red) and 3 times at the merge (all must be green). Dropped merges print with a reason:
+`flaky`, `green_at_parent`, `red_at_merge` or `no_tests`. Items named by `--sabotage-items` (a
+red sabotage) rank first, then the most recent. Candidates are saved in the repo's git dir.
+
+`gbfleet bench adopt IDS --server URL --project P` posts chosen candidates to the repo suite
+with `expected_version` (read from the server, or `--expected-version N`). On a 409 it prints the
+suite's current version and exits 1.
+
+`gbfleet bench run --suite template|repo|all --adapter vendor[:model] --server URL --project P
+[--dry-run]` runs one baseline. It opens a bench run on the server (a scratch project and one bound
+seat per task), then for each build task cuts a worktree at `base_sha` with the check's test files
+held out (added files absent, modified files at their base version), spawns the child through the
+ordinary supervisor path (`start_one`: registration window, `--child-wall-clock`, reap and
+salvage), and on exit restores the held-out files and runs the check. Outcomes are
+`never_registered`, `no_branch`, `check_red`, `check_green`, `timed_out` or `harness_error`, and
+are posted to `/api/bench/results`. A failure to acquire seats records `harness_error` for every
+task. Review tasks are not run.
+
+The children register in the scratch project, not in `--project`, so they and the supervisor's
+roster reads use the credential the open-run reply carries in `api_key` (scoped to the scratch
+project). `$GBFLEET_API_KEY` is only for the source project: a project-scoped key cannot reach the
+scratch project. A reply without `api_key` records `harness_error` for every task and spawns nothing.
+
+`--dry-run` lists the tasks, adapter, model and an estimated token spend (by `size_band`) and
+spawns nothing. A task whose estimate exceeds a `fleet_policy.caps` value (`per_attempt_tokens`,
+`per_item_tokens`) is skipped with the cap named. `--suite repo` with no adopted tasks exits 2
+(`repo suite has 0 tasks; run gbfleet bench harvest or use --suite template`); `--suite all`
+reports an empty suite as 0 tasks and never skips it.
+
+### The bench request (`Benchmark harnesses`)
+
+A person with write access presses **Benchmark harnesses** on the Harness performance page. That
+records one bench request on the box (`queued`); a project has at most one open request. The box
+runs nothing. A `gbfleet until --line` drain takes it, and only a line drain: a `--prd` drain
+never claims one.
+
+**When a line drain takes it.** On a poll cycle where the line is idle: nothing ready to build,
+nothing in review, no live child and no refused delegation. Maintenance work always goes first,
+so a line that is never idle leaves the request `queued`. The claim is a lease, heartbeated while
+the drain works. A second drain that loses the atomic claim gets 409 and carries on with its own
+cycle. A drain that stops mid-run lets the lease lapse; the request returns to `queued`, the next
+idle line drain takes it, and the pairs already settled are kept and only the rest run. A pair
+already on the request that this drain's tier map no longer names (the map was edited, or the
+first drain ran on another machine) is settled as `skipped` with the reason `no longer in this
+drain's tier map`, so the request can still finish. The drain sleeps its poll interval after a
+bench tick, as after any other.
+
+**What it runs.** Each `(harness, model)` cell of the project's tier map, cheap and frontier
+alike, one pair at a time. A pair whose harness `gbfleet doctor` does not report available on the
+drain's machine is recorded as `skipped` with doctor's reason. Every other pair runs
+`gbfleet bench run --suite all --adapter <harness>:<model>` exactly as a person would, so
+`fleet_policy.caps` still skips an over-cap task with the cap named.
+
+**What it records.** On the request: the pair being run (`running`), each finished pair's
+baseline id (`done`) or failure (`failed`; no baseline is posted, so the grid row keeps what it
+had), and each skip with its reason. The request is `done` once every pair is settled, however
+many failed, and `failed` only when the drain could not start at all (the tier map names no
+pair). `gbfleet` does not change how a baseline is scored or shown.
+
 ## Reading an empty result
 
 "No ready work to partition" means nothing is ready, not that everything is done. "Nothing
 waiting for a second pair of eyes" is about the review queue only. If no API key reaches the
 project, the page says so and points to Settings.
+
+## The local hook (`--on-notify`)
+
+`gbfleet service install --on-notify <command> -- --prd GRPH-Pxx ...` runs `<command>` once
+for each drain notice the server accepts as a change of state, with the notice as JSON on
+stdin: `{"prd", "outcome", "open", "sent_at"}`. It runs once per notice, not once
+per cycle. A hook that exits non-zero is logged (`drain_notice_hook_failed`) and the drain
+carries on; a hook still running after 30 seconds is killed. Without `--on-notify` nothing
+runs and the notice still reaches the server.
+
+The command is run directly, not through a shell: split like a shell command line on Linux
+and macOS, and handed to CreateProcess as is on Windows. For
+pipes or redirects, ask for the shell yourself: `--on-notify "sh -c 'jq .outcome >> ~/drains.log'"`.
+
+Fleet shows only what is running: live agents, and running drains in the Wave tab, each linking to its report on the Runs page. Counts read "online now" and "seen this week"; there is no lifetime agent total.

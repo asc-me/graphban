@@ -45,7 +45,7 @@ def _edit(client, auth, prd, section, text):
     db = SessionLocal()
     try:
         row = db.get(prd_svc.Prd, prd["id"])
-        prd_svc.update_prd(db, prd["id"], body=prd_svc.replace_section(row.body, section, text))
+        prd_svc.update_prd(db, prd["id"], outside_baseline=True, body=prd_svc.replace_section(row.body, section, text))
     finally:
         db.close()
 
@@ -168,7 +168,7 @@ def test_a_renamed_section_is_reported_as_gone_not_drifted(client, auth):
     db = SessionLocal()
     try:
         row = db.get(prd_svc.Prd, prd["id"])
-        prd_svc.update_prd(db, prd["id"],
+        prd_svc.update_prd(db, prd["id"], outside_baseline=True,
                            body=row.body.replace("## Ingest", "## Ingestion"))
     finally:
         db.close()

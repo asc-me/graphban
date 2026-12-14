@@ -20,6 +20,15 @@ return: `spawn` gives you an agent id at registration and nothing after it.
 
 ## The short version
 
+**A repo moved on with `gban adopt --apply` already has this done.** The adopt runs `gban
+setup` inside its manifest, so `gban adopt --undo` reverses it; do not run `gban setup` again
+there (its changes would land outside that manifest). Restart the harness and go to
+[§2](#2-the-delegating-process-registers-as-an-agent) and [§5](#5-the-two-calls):
+`register_agent`, then `delegate(seat=true)` and `spawn`. To try Graphban on a repo, that is the path:
+`gban server install`, then `gban adopt` ([getting started](getting-started.md#try-it-on-a-repo-one-command)).
+
+For a repo that is **not** adopted, `gban setup` is the step:
+
 ```bash
 gban login          # you, at a terminal, once. It refuses without a tty, on purpose.
 gban setup          # from inside the repo: resolves the project from the directory,
@@ -72,8 +81,9 @@ properly first.
 
 ## 1. The credential — planner or all-in-one
 
-> `gban setup` does this section, and mints the right kind. Read on if you are doing it by
-> hand, or if setup refused.
+> `gban setup` does this section, and mints the right kind — and on a repo adopted with
+> `gban adopt --apply`, the adopt already ran it. Read on if you are doing it by hand, or if
+> setup refused.
 
 
 Two different mechanisms sit in front of the two halves of this, and confusing them wastes
@@ -332,6 +342,19 @@ work, no unsigned review, and no live lease — rather than merely on the last c
 There is no LLM inside it. Fanning the same wave out by hand keeps a frontier context awake
 for its entire length, polling and adjudicating bounces.
 
+`claim_next`, `claim_cluster`, and `next_cluster` do not hand out an item that still has
+an unfinished `dependency` link. `claim_item` refuses that only for a stale `in_progress`
+reclaim — the row the cluster pool still offers. An explicit claim of a fresh item the
+caller named still takes it. A worker that stops because a dependency is not built names that item's
+id in the blocker (`needs GRPH-1685`). The server records those ids as dependency links,
+not only as the sentence. When every named item is `done`, the blocker clears itself, the
+item is ready again, and a note on the item says which ids finished.
+
+Each pass of a drain (`gbfleet until`, and `up` when that client may write) checks
+`blocked` items and `next` items that are not ready. A blocker that names only done items
+is cleared, and the pass reports that it did. A blocker that names a person or a decision
+— including a typed `wait:` — is left alone. That is the default. It does not need a flag.
+
 ---
 
 ## What this runbook cannot tell you
@@ -349,3 +372,4 @@ worth running before a wave rather than after one.
 - [Does the fleet actually work?](fleet-supervisor-walk.md) — the acceptance walk against a real server
 - [MCP tools](mcp.md) — `delegate`, `mint_enrolment`, `register_agent` in the tool table
 - [Data model](data-model.md) — the `delegations` and `enrolments` tables
+- [Tier scorer](tier-scorer.md) — fitting and wiring the `delegation.tier` scorer

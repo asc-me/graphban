@@ -152,8 +152,14 @@ def test_a_clean_idle_status_carries_no_reason(git_repo: Path, monkeypatch):
     unit.write_text("[Service]\n", encoding="utf-8")
     monkeypatch.setattr(service, "_running_systemd", lambda n: (False, "inactive", 0))
     monkeypatch.setattr(service, "linger", lambda: True)
+    # GRPH-1698: exit 0 is idle only when the drain's log says its queue was empty.
+    log = service.CONFIG_DIR / "logs" / f"{name}.log"
+    log.write_text('{"ok": true, "reason": "idle"}\n', encoding="utf-8")
     state = service.status(name, kind="systemd")
     assert state.reason == "" and state.idle
+    log.write_text("no run result yet\n", encoding="utf-8")
+    state = service.status(name, kind="systemd")
+    assert state.reason == "" and not state.idle and "reason unknown" in state.line()
 
 
 def test_the_committed_servers_file_marks_host_optional_servers():
@@ -164,3 +170,86 @@ def test_the_committed_servers_file_marks_host_optional_servers():
              if ln.strip() and not ln.lstrip().startswith("#")]
     assert "browser?" in names and "browser-use?" in names
     assert "browser" not in names and "browser-use" not in names
+
+
+@pytest.mark.parametrize("reason,unready,says", [
+    ("unready", 3, "unready, last exit 0, 3 line item(s)"),
+    ("", 0, "reason unknown"),
+])
+def test_an_unsettled_exit_0_does_not_fail_the_install(
+        git_repo: Path, monkeypatch, quick, capsys, reason, unready, says):
+    """GRPH-1698: exit 0 with `reason: unready` (or no reason yet) is not idle — and not a
+    crash. The install names it and succeeds; "NOT running ... gave no reason" was wrong.
+
+    Sabotage: drop the `unsettled` branch in `cli` and this exits 1 with "NOT running".
+    """
+    plan = _plan(git_repo, kind="systemd")
+
+    def fake(n, kind=""):
+        return service.Status(
+            name=n, kind="systemd", installed=True, running=False, last_exit=0,
+            unit_path=service.unit_path_for(n, "systemd"), path_env="/usr/bin",
+            run_reason=reason, unready=unready)
+
+    monkeypatch.setenv(service.API_KEY_ENV, KEY)
+    monkeypatch.setattr(service, "make_plan", lambda rest, **kw: plan)
+    monkeypatch.setattr(service, "status", fake)
+    code = main(["service", "install", "--", *_args(git_repo)])
+    out = capsys.readouterr()
+    assert code == 0, out.err
+    assert says in out.out
+    assert "NOT running" not in out.err and "NOT running" not in out.out
+
+
+def test_service_status_names_merge_pending_and_not_a_drained_queue(
+        git_repo: Path, monkeypatch, capsys):
+    """GRPH-1818. ``gbfleet service status`` prints the until record's reason.
+
+    Sabotage: make ``_service_status`` print "idle between runs" whenever
+    ``last_exit == 0``, and this output no longer names merge-pending.
+    """
+    monkeypatch.setattr(service, "host", lambda: service.Host("launchd"))
+    monkeypatch.setattr(service, "installed_names", lambda kind="": ["drain"])
+
+    def fake(name, kind=""):
+        return service.Status(
+            name=name, kind="launchd", installed=True, running=False, last_exit=0,
+            unit_path=service.unit_path_for(name, "launchd"), path_env="/usr/bin",
+            run_reason="merge-pending")
+
+    monkeypatch.setattr(service, "status", fake)
+    code = main(["service", "status", "--name", "drain"])
+    out = capsys.readouterr()
+    assert code == 0, out.err
+    assert "merge-pending" in out.out
+    assert "idle between runs" not in out.out
+    assert "drained" not in out.out
+    assert "no ready work" not in out.out
+
+
+def test_install_of_a_merge_pending_exit_does_not_say_the_queue_drained(
+        git_repo: Path, monkeypatch, quick, capsys):
+    """The install caller uses ``Status.idle``. A merge-pending exit 0 must not
+    take the "no ready work" branch.
+
+    Sabotage: drop the ``unsettled`` branch in ``cli._service`` and this exits 1
+    with "NOT running".
+    """
+    plan = _plan(git_repo, kind="systemd")
+
+    def fake(n, kind=""):
+        return service.Status(
+            name=n, kind="systemd", installed=True, running=False, last_exit=0,
+            unit_path=service.unit_path_for(n, "systemd"), path_env="/usr/bin",
+            run_reason="merge-pending")
+
+    monkeypatch.setenv(service.API_KEY_ENV, KEY)
+    monkeypatch.setattr(service, "make_plan", lambda rest, **kw: plan)
+    monkeypatch.setattr(service, "status", fake)
+    code = main(["service", "install", "--", *_args(git_repo)])
+    out = capsys.readouterr()
+    assert code == 0, out.err
+    assert "merge-pending" in out.out
+    assert "NOT running" not in out.err and "NOT running" not in out.out
+    assert "no ready work" not in out.out
+    assert "drained" not in out.out

@@ -1,28 +1,21 @@
 import * as React from "react";
 
-import type { RoadmapPhase } from "@/lib/types";
-
-import { RoadmapBoard } from "./RoadmapBoard";
+import { RoadmapBoard, roadmapIsEmpty, usePublicRoadmap } from "./RoadmapBoard";
 
 /** Public, read-only roadmap for the shareable link: /embed/roadmap */
 export function EmbedRoadmapPage() {
-  const [phases, setPhases] = React.useState<RoadmapPhase[] | null>(null);
-
-  React.useEffect(() => {
+  const qs = React.useMemo(() => {
     const params = new URLSearchParams(window.location.search);
     // Prefer the unguessable share token; `project` stays as a self-host fallback.
     const token = params.get("token");
     const project = params.get("project");
-    const qs = token
-      ? `?token=${encodeURIComponent(token)}`
+    return token
+      ? `token=${encodeURIComponent(token)}`
       : project
-        ? `?project_id=${encodeURIComponent(project)}`
+        ? `project_id=${encodeURIComponent(project)}`
         : "";
-    fetch(`/api/public/roadmap${qs}`)
-      .then((r) => (r.ok ? r.json() : []))
-      .then(setPhases)
-      .catch(() => setPhases([]));
   }, []);
+  const roadmap = usePublicRoadmap(qs);
 
   return (
     <div className="mx-auto max-w-5xl px-6 py-10">
@@ -40,10 +33,14 @@ export function EmbedRoadmapPage() {
           <div className="font-mono text-[10px] tracking-[0.6px] text-faint">PUBLIC · READ ONLY</div>
         </div>
       </div>
-      {phases === null ? (
+      {roadmap === null ? (
         <div className="p-8 text-center text-[13px] text-muted">Loading…</div>
+      ) : "notFound" in roadmap ? (
+        <div className="p-8 text-center text-[13px] text-muted">This roadmap does not exist or is not public.</div>
+      ) : roadmapIsEmpty(roadmap.lanes, roadmap.phases) ? (
+        <div className="p-8 text-center text-[13px] text-muted">Nothing on the roadmap yet.</div>
       ) : (
-        <RoadmapBoard phases={phases} />
+        <RoadmapBoard lanes={roadmap.lanes} phases={roadmap.phases} />
       )}
     </div>
   );

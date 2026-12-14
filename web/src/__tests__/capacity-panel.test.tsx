@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CapacityPanel } from "@/features/harness/CapacityPanel";
 import type { HarnessBurnDown, HarnessCapacity, HarnessCapacityEntitlement } from "@/lib/types";
@@ -135,20 +135,31 @@ describe("CapacityPanel", () => {
     expect(await screen.findByTestId("capacity-burn-unreported")).toHaveTextContent("+3 unreported");
   });
 
-  it("sorts the table worst first and shows budget left with its bar", async () => {
-    capacity.mockResolvedValueOnce({ ...base, entitlements: [
-      { ...entitlement, id: "ok", state: "available", token_budget: 20_000_000, burn_down: burn(), reset_cadence: "monthly" },
-      { ...entitlement, id: "gone", state: "unreachable", last_known_state: "available" },
-      { ...entitlement, id: "bad", state: "broken", vendor_text: "401" },
-    ] });
-    show();
-    await openView("ents");
-    const rows = screen.getAllByTestId("capacity-row");
-    expect(rows.map((r) => r.dataset.state)).toEqual(["broken", "unreachable", "available"]);
-    expect(within(rows[1]).getByTestId("capacity-unreachable")).toHaveTextContent("last known AVAILABLE");
-    expect(within(rows[2]).getByTestId("capacity-budget")).toHaveTextContent("14M of 20M");
-    expect(within(rows[2]).getByTestId("capacity-budget-bar")).toHaveStyle({ width: "68%" });
-    expect(within(rows[2]).getByTestId("capacity-reset")).toHaveTextContent(/^monthly · Dec 1/);
+  describe("with the clock pinned mid-month", () => {
+    // The reset label drops its date when the reset falls on today, so a test that reads the
+    // real clock fails on the 1st of a month. Fake only Date: userEvent and findBy keep real timers.
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-11-15T12:00:00Z"));
+    });
+    afterEach(() => vi.useRealTimers());
+
+    it("sorts the table worst first and shows budget left with its bar", async () => {
+      capacity.mockResolvedValueOnce({ ...base, entitlements: [
+        { ...entitlement, id: "ok", state: "available", token_budget: 20_000_000, burn_down: burn(), reset_cadence: "monthly" },
+        { ...entitlement, id: "gone", state: "unreachable", last_known_state: "available" },
+        { ...entitlement, id: "bad", state: "broken", vendor_text: "401" },
+      ] });
+      show();
+      await openView("ents");
+      const rows = screen.getAllByTestId("capacity-row");
+      expect(rows.map((r) => r.dataset.state)).toEqual(["broken", "unreachable", "available"]);
+      expect(within(rows[1]).getByTestId("capacity-unreachable")).toHaveTextContent("last known AVAILABLE");
+      expect(within(rows[2]).getByTestId("capacity-budget")).toHaveTextContent("14M of 20M");
+      expect(within(rows[2]).getByTestId("capacity-budget-bar")).toHaveStyle({ width: "68%" });
+      // The burn-down ends 2026-12-01T12:00Z; from Nov 15 that is not today, so the label names Dec 1.
+      expect(within(rows[2]).getByTestId("capacity-reset")).toHaveTextContent(/^monthly · Dec 1 /);
+    });
   });
 
   it("states the owner's next reset when no period is placed", async () => {

@@ -1,6 +1,25 @@
 export type Status = "backlog" | "next" | "in_progress" | "review" | "done" | "blocked";
 export type Fidelity = "low" | "high";
 /** What kind of change an item is (GRPH-1358); `""` = not recorded, NOT "not a feature". */
+export type Severity = "" | "security";
+
+/** The project's maintenance line (GRPH-1681). */
+export interface MaintenanceLine {
+  id: string;
+  title: string;
+}
+
+/** `GET /projects/{id}/line/unscoped_fixes` (GRPH-1686): `count` is present, and 0 when none. */
+export interface UnscopedFixes {
+  ids: string[];
+  count: number;
+}
+
+/** POST /items body for a fix (GRPH-1683): scope is `line_id` or `prd_id` + `blocks`. */
+export interface ItemCreateBody extends Partial<ItemDetail> {
+  blocks?: string;
+}
+
 export type ItemKind = "feature" | "fix" | "chore" | "";
 /**
  * Where an item's work lands (GRPH-832). `repo` changes files in a worktree; `deploy` acts on
@@ -16,15 +35,65 @@ export interface User {
   handle: string;
   email: string;
   avatar: string;
+  /** Second colour of an ombre dot; absent or null is a solid dot. */
+  avatar2?: string | null;
+  /** Tile pattern id; absent is `none`. */
+  avatar_pattern?: ProjectPattern | null;
   initials: string;
+  /** `GET /auth/me` only. */
+  api_keys?: { count: number; projects: string[] };
+  /** License acceptance (GRPH-2107), `GET /auth/me` only. `license_current: false` sends the
+   *  app to the accept screen; absent (an older server) is not treated as a refusal. */
+  license_version_accepted?: string | null;
+  license_accepted_at?: string | null;
+  license_version_current?: string;
+  license_current?: boolean;
+  /** Ascme Labs product-update emails opt-in (GRPH-2109), `GET /auth/me` only. */
+  product_updates?: boolean;
 }
+
+/** `PATCH /auth/me` body: every field optional, all-or-nothing. */
+export interface ProfilePatch {
+  name?: string;
+  handle?: string;
+  initials?: string;
+  avatar?: string;
+  avatar2?: string | null;
+  avatar_pattern?: ProjectPattern;
+  /** Opt in/out of product-update emails (GRPH-2109). */
+  product_updates?: boolean;
+}
+
+/** `GET /auth/me/handle-check`. */
+export interface HandleCheck {
+  handle: string;
+  available: boolean;
+  code: string | null;
+  org: string | null;
+}
+
+/** Tile pattern laid over a project's fill. `none` is unpatterned. */
+export type ProjectPattern =
+  | "none"
+  | "speckled"
+  | "crosshatch"
+  | "chevron"
+  | "herringbone"
+  | "stripes"
+  | "paisley"
+  | "bubbles";
 
 export interface Project {
   id: string;
   name: string;
   /** Short key prefix: item/request/PRD keys render as <TAG>-<n> / -R<n> / -P<n> (PRD-13). */
   tag: string;
+  /** The one solid colour for chips, graph nodes, borders and text. Not the tile's second colour. */
   accent: string;
+  /** Ombre's second colour. Null = solid. Only shapes the tile fill. */
+  accent2?: string | null;
+  /** Pattern over the tile fill. Only shapes the tile fill. */
+  pattern?: ProjectPattern;
   visibility: string;
   description: string;
   share_global_memory: boolean;
@@ -33,6 +102,13 @@ export interface Project {
   embed_model: string;
   /** Normalized repository (`github.com/acme/app`); null = never set (GRPH-1365). */
   repo_url?: string | null;
+  /** What a linked box publishes to the org for this project (GRPH-1674); both default on. */
+  publish_to_org?: { specs: boolean; item_digests: boolean };
+  /** GRPH-2406: PRDs approved from now on start opted in to the standing watcher. Default off. */
+  watcher_opt_in_on_approval?: boolean;
+  /** Set when the project is archived (GRPH-1955): out of the default lists, refusing work writes. Null is live. */
+  archived_at?: string | null;
+  archived_reason?: string;
   // Memory auto-triage toggles (AL-227).
   memory_auto_reject: boolean;
   memory_write_mode: string;
@@ -69,6 +145,8 @@ export interface ProjectSummary {
   default_branch: string | null;
   /** Null when nothing has ever happened, not an epoch. */
   last_activity_at: string | null;
+  /** Only present on an `include_archived` read; null is live (GRPH-1955). */
+  archived_at?: string | null;
 }
 
 // ── Deploy config + Organizations (hosted-only, AL-74b) ────────────────────
@@ -166,6 +244,25 @@ export interface Machine {
   last_reported_at: string;
 }
 
+/** GET /machines/harnesses — one offered harness's best state across the caller's machines on
+ *  the server's own host (GRPH-P106 Detection). Selectable only when `available`. */
+export interface HarnessOffer {
+  name: string;
+  label: string;
+  installed: boolean;
+  version: string;
+  same_host: boolean;
+  state: "available" | "not_signed_in" | "bridge_not_running" | "error";
+  available: boolean;
+  /** The command that fixes it — set for `bridge_not_running` (`gban harness serve`). */
+  command: string;
+  detail: string;
+  machine: string;
+  /** The server holds this machine's bridge token (GRPH-2084), so "Use" needs no paste. A
+   *  boolean only: the token itself is never sent to the browser. Absent from an older server. */
+  token_held?: boolean;
+}
+
 /** GET /setup/instance — booleans only; the server never sends a secret's value. */
 export interface InstancePosture {
   jwt_secret_set: boolean;
@@ -182,6 +279,29 @@ export interface ProjectSetup {
   offline: boolean;
   steps: SetupStep[];
   onboarding: Onboarding | null;
+  /** When the project first met the established thresholds (GRPH-2342); null = never. One way. */
+  established_at?: string | null;
+}
+
+/** One stalled drain: a drain with an open stuck notice (GRPH-2342). */
+export interface StalledDrain {
+  drain: string;
+  reasons: string[];
+  prd_id: string | null;
+  since: string | null;
+}
+
+/** GET /projects/{id}/waiting-on-you (GRPH-2342). Triage and memory come from the counts read. */
+export interface WaitingOnYou {
+  project_id: string;
+  /** Items in review: the Tracker's Review column. */
+  review_unsigned: number;
+  stalled_drains: {
+    /** null while the stuck watcher is not reporting — unknown, never 0. */
+    count: number | null;
+    drains: StalledDrain[] | null;
+    watcher: { reporting: boolean; reported_at: string | null; every: number | null };
+  };
 }
 
 export type SetupConfirm =
@@ -541,6 +661,20 @@ export interface Org {
   name: string;
   plan: string;
   role: OrgRole;
+  /** Your org-only handle, present only where it differs from your account handle. */
+  handle?: string | null;
+}
+
+/** A pending invitation addressed to the caller (`GET /me/invites`). */
+export interface MyInvite {
+  id: string;
+  token: string;
+  org_id: string;
+  org_name: string;
+  role: OrgRole;
+  invited_by: string;
+  created_at: string;
+  expires_at?: string | null;
 }
 
 export interface OrgProjectAccess {
@@ -759,15 +893,24 @@ export interface Item {
   reporter: Reporter;
   pr: PR | null;
   github_url: string;
-  /** A valid attestation receipt exists, so `done` will not 409 (GRPH-1228: the list omits `evidence`). */
+  /** A valid attestation receipt exists (GRPH-1228: the list omits `evidence`). Not a sign-off:
+   *  `done` can still 409 without `reviewed_by` (GRPH-2312). */
   has_attestation?: boolean;
   assignee: string;
   claimed_by: string | null;
+  /** Who signed it off independently (GRPH-2312); null/absent until then. A CI attestation is not a sign-off. */
+  reviewed_by?: string | null;
   prd_id: string | null;
   prd_section: string;
   fidelity: Fidelity;
   /** Always sent by the server; optional only so fixtures predating it still type-check. */
   kind?: ItemKind;
+  /** The maintenance line a fix is filed on (GRPH-1681); null/absent for every other item. */
+  line_id?: string | null;
+  /** GRPH-1683: `""` = not recorded, `security` = a security fix. */
+  severity?: Severity;
+  /** GRPH-1695: a fix's provenance. Sent on fixes only; null = "not recorded". */
+  found_during?: string | null;
   /** Where this item's work lands (GRPH-832). `deploy` is refused to every spawned agent. */
   reach: Reach;
   created_at: string;
@@ -781,9 +924,11 @@ export interface Item {
 }
 
 export interface ItemResolution {
-  kind: "duplicate" | "superseded";
-  /** The item (or, for superseded, the PRD) that carries the work instead. */
+  kind: "duplicate" | "superseded" | "moved";
+  /** The item (or, for superseded, the PRD) that carries the work instead. Empty for `moved`. */
   of: string;
+  /** For `moved` (GRPH-1979): the box the item went to, and its id there. */
+  to?: { box_label: string; item_id: string } | null;
   reason: string;
   by: string;
   at: string;
@@ -1365,6 +1510,8 @@ export interface SyncStatus {
   last_floors?: { cleared?: boolean; reason?: string; orgs?: number; n_band?: string } | null;
   last_redacted_models?: number | null;
   last_snapshot_at?: string | null;
+  /** GRPH-2304: the tier-routing savings rows the last contribution sent, as sent. */
+  last_savings_rows?: SavingsContributionRow[] | null;
   projects: SyncProjectState[];
   /** GRPH-1517 deployment link — never the token or the key. */
   linked_email?: string;
@@ -1421,11 +1568,58 @@ export interface SyncMappingRow {
   last_push_reason: string | null;
 }
 
+/**
+ * Full-sync progress from `GET /api/sync/projects` (GRPH-1739).
+ * `off` is not a progress reading: the project is local or digests and is not pushing.
+ * A cleared manifest must not come back as `running`.
+ */
+export type SyncBackfill =
+  | { state: "off" }
+  | {
+      total: number;
+      confirmed: number;
+      parked: number;
+      state: "running" | "done" | "parked" | "refused";
+    };
+
+export interface LocalSyncProject {
+  project_id: string;
+  /** No mapping row is `local`. It is not reported as digests. */
+  sync_level: "sync" | "digests" | "local";
+  cloud_permission: "read_only" | "comments" | "proposals" | null;
+  backfill: SyncBackfill;
+  queued: number;
+  parked: { count: number; reasons: string[] };
+  backlog_bytes: number;
+  /**
+   * The outbox table is at its 100 MB cap. `false` means that table was measured
+   * and is under the cap. `null` means this read did not measure it — not "fine".
+   */
+  backlog_full: boolean | null;
+  /** Why the queue is not moving. Null means it is not held. */
+  held_by: "budget" | "retry_after" | "contract" | null;
+  last_push_at: string | null;
+  /** `unknown` is a real result. It is not a success. */
+  last_push_result: "ok" | "refused" | "unknown" | null;
+}
+
+export interface SyncBudget {
+  bytes_per_min: number;
+  requests_per_min: number;
+}
+
+export interface ProjectSyncResult {
+  project: LocalSyncProject;
+  backfill: (SyncBackfill & { seeded?: number; skipped?: number; reason?: string | null; owner_label?: string | null }) | null;
+}
+
 export interface CloudProjectsResult {
   status: "ok" | "refused" | "unknown";
   projects?: CloudProject[];
   reason?: string;
   mapping: SyncMappingRow[];
+  /** Absent means this response was not the project-sync read. An empty list means none exist. */
+  local?: LocalSyncProject[];
 }
 
 export interface ProjectPushResult {
@@ -1839,6 +2033,36 @@ export interface Prd extends PrdSummary {
   body: string;
   created_at: string;
   updated_at: string;
+  /** GRPH-P115 D2: opted in to standing watchers, and the merge choice inside that opt-in. */
+  watcher_opt_in?: boolean;
+  watcher_merge?: boolean;
+  /** GRPH-2406: who set the opt-in last; null when never set. */
+  watcher_opt_in_source?: WatcherOptInSource;
+}
+
+/** GRPH-2406: `person` switched on the PRD's page; `project_setting` turned on at approval. */
+export type WatcherOptInSource = "person" | "project_setting" | null;
+
+/** GRPH-2307: `GET /prds/{id}/watcher-opt-in` — the state, and whether THIS person may switch it. */
+export interface WatcherOptIn {
+  prd: string;
+  opt_in: boolean;
+  merge: boolean;
+  /** GRPH-2406: who set the opt-in last. Older servers leave it out. */
+  source?: WatcherOptInSource;
+  can_set: boolean;
+  /** Why `can_set` is false (the PUT's refusal); null when it is true. */
+  reason: string | null;
+}
+
+/** GRPH-2307: one row of `GET /fleet/watchers` — a watcher by its wave tag. */
+export interface WatcherRow {
+  watcher: string;
+  paused: boolean;
+  /** Its newest notice; null for a tag known only by its pause. */
+  last_kind: "watcher_cap" | "watcher_refused" | "watcher_notice" | null;
+  last_title: string | null;
+  last_at: string | null;
 }
 
 export interface PrdCoverageSection {
@@ -1846,7 +2070,10 @@ export interface PrdCoverageSection {
   /** False for framing prose (Problem, Goals, Non-goals, …) — never counted as a gap. */
   implementable: boolean;
   item_count: number;
+  /** Delivered items — excludes ones closed as duplicate/superseded (GRPH-1672). */
   done: number;
+  /** Closed as duplicate or superseded: `done` on the board, delivered nothing. */
+  resolved: number;
   by_status: Record<string, number>;
   gap: boolean;
   /** Heading with no substance (placeholder / blank). Not a task gap. */
@@ -1898,6 +2125,8 @@ export interface PrdCoverage {
   empty_sections: string[];
   total_items: number;
   done_items: number;
+  /** Closed as duplicate/superseded — not in `done_items` nor the `percent_done` denominator. */
+  resolved_items: number;
   percent_done: number;
   open_high_fidelity: number;
 }
@@ -1948,6 +2177,59 @@ export interface RoadmapPhase {
   done: number;
   total: number;
   milestones: { title: string; tag: string; done: boolean }[];
+}
+
+/** GRPH-2345/2346/2347: the roadmap built from PRD state. Every PRD sits in one lane, placed
+ *  on read by the rule named in `rule`. */
+export type RoadmapLaneKey = "now" | "next" | "later" | "shipped";
+
+export interface RoadmapRef {
+  id: string;
+  key: string | null;
+  title: string | null;
+}
+
+export interface RoadmapWait {
+  kind: "item" | "person" | "decision" | "note";
+  /** Set for a person, decision or note. */
+  label?: string;
+  /** Set for an item. */
+  id?: string;
+  key?: string;
+  title?: string;
+}
+
+export type RoadmapFlag =
+  | { kind: "blocked"; items: (RoadmapRef & { waits_on: RoadmapWait[] })[] }
+  | { kind: "follow_up_of"; parent: RoadmapRef }
+  | { kind: "waiting_on"; prds: (RoadmapRef & { items: string[] })[] };
+
+export interface RoadmapCard {
+  id: string;
+  title: string;
+  status: string;
+  lane: RoadmapLaneKey;
+  /** The lane rule that placed this card, e.g. "item started". */
+  rule: string;
+  /** The one-line state reason, e.g. "approved, 6 tasks, none started". */
+  reason: string;
+  done: number;
+  total: number;
+  active: number;
+  drain_live: boolean;
+  /** "all tasks done, ready to close" when every item of an unclosed PRD is done. */
+  note: string | null;
+  flags: RoadmapFlag[];
+}
+
+export interface RoadmapLane {
+  key: RoadmapLaneKey;
+  name: string;
+  prds: RoadmapCard[];
+}
+
+export interface RoadmapLanes {
+  lanes: RoadmapLane[];
 }
 
 export type LinkType = "dependency" | "code" | "semantic" | "tag";
@@ -2274,7 +2556,8 @@ export interface DashboardData {
   shard_count: number;
   prd_count: number;
   mcp_calls: number;
-  recent_items: { id: string; title: string; status: Status; date: string }[];
+  /** `updated_at` (GRPH-2145) is when the item last moved; older servers omit it. */
+  recent_items: { id: string; title: string; status: Status; date: string; updated_at?: string | null; actor?: string | null }[];
 }
 
 export interface DuplicateHit {
@@ -2430,6 +2713,29 @@ export interface FleetPresence {
   total: number;
 }
 
+/** One host's latest declaration on a drain it serves (GRPH-2411, P122 "Outposts"). */
+export interface FleetDrainHost {
+  host: string;
+  agent_id: string;
+  /** More seats the host offered on its last cycle; `null` is "not measurable", never 0. */
+  capacity: number | null;
+  adapters: string[];
+  /** Seats (live children) the host runs for this drain now. */
+  seats: number;
+  leased_items: number;
+  seen_at: string | null;
+  /** False once the host has stopped declaring for longer than the drain's lease window. */
+  live: boolean;
+}
+
+/** A drain record as `GET /fleet` carries it — only the fields the Outposts page reads. */
+export interface FleetDrain {
+  id: string;
+  name: string;
+  lease_seconds?: number;
+  hosts?: FleetDrainHost[];
+}
+
 export interface FleetOverview {
   agents: FleetAgent[];
   /** Offline agents holding nothing, folded into an exact count (GRPH-1229). */
@@ -2446,6 +2752,9 @@ export interface FleetOverview {
   roles: string[];
   presence_ttl_seconds: number;
   heartbeat_interval_seconds: number;
+  /** The project's drain records (GRPH-2394); each names the hosts serving it (GRPH-2411).
+   *  Absent from a server that predates drains — not "no drains". */
+  drains?: FleetDrain[];
   review_queue: {
     id: string; key: string; title: string; branch: string;
     built_by: string | null; built_by_label: string | null; reviewed_by: string | null;
@@ -2538,6 +2847,14 @@ export interface FleetTierCell {
   /** Best-measured model per performance grading, or null when NOT MEASURED. A null here must
    *  never be filled in by a guess (PRD-47 G3). */
   graded_model: string | null;
+  /** GRPH-2280: `unavailable` only when the harness's latest KNOWN listing omits
+   *  `effective_model`. `offered`/`asked_at` are null while the listing is unknown or empty. */
+  availability?: {
+    status: "ok" | "unavailable";
+    offered: string[] | null;
+    asked_at: string | null;
+    machine?: string;
+  };
   /** Finished attempts for `effective_model` over the last 30 days, or null when none finished
    *  (never zeros). `below_floor` means too few runs to call it graded. */
   measured: {
@@ -2600,6 +2917,14 @@ export interface FleetPolicyCaps {
   period?: "day" | "week" | "month" | null;
 }
 
+export type LadderRungId = "subscription" | "api_key" | "local";
+export type TieBreakId = "soonest_reset" | "most_headroom" | "cheapest";
+
+export interface RungPreference {
+  order?: string[] | null;
+  tie_break?: TieBreakId | null;
+}
+
 export interface FleetPolicy {
   local_only: boolean;
   reviewer_cross_vendor: boolean;
@@ -2612,6 +2937,16 @@ export interface FleetPolicy {
   /** GRPH-P76: next available (S4) or stack-ranked subscriptions on the policy. */
   routing_mode?: "next_available" | "custom_hierarchy" | null;
   subscription_order?: string[] | null;
+  /**
+   * GRPH-1713: a preference WITHIN each ladder rung — an explicit order (api_key and local; the
+   * subscription rung's is `subscription_order`; kept only under custom hierarchy) and the
+   * rung's own tie-break. The ladder order itself is fixed.
+   */
+  rung_preference?: Partial<Record<LadderRungId, RungPreference>> | null;
+  /** GRPH-1505: the router's LAST sort key. Absent = soonest reset (the default, not stored). */
+  tie_break?: "soonest_reset" | "most_headroom" | "cheapest" | null;
+  /** GRPH-1505: when the ladder's top rung has no headroom. Absent = fall through. */
+  when_exhausted?: "fall_through" | "hold_until_reset" | null;
 }
 
 export interface FleetProfileRead {
@@ -2681,6 +3016,9 @@ export interface OrgOverview {
  *  the Lessons catalog total. Both come from this payload (GRPH-1064) — the tiles
  *  must not fetch the lists and call `.length`.
  */
+/** Measures `/counts` computes only when named in `?include=` (GRPH-2143). */
+export type CountsInclude = "triage_waiting";
+
 export type ShellCounts = {
   items: number;
   items_in_progress: number;
@@ -2696,9 +3034,29 @@ export type ShellCounts = {
   fleet_agents: number;
   outposts: number;
   live_agents: number;
+  /** The canonical measures (GRPH-2143), each defined once server-side. Optional so a server
+   *  that predates them reads as "not reported", never as zero. */
+  agents_online?: number;
+  /** The Triage page's "waiting" number; null when a triage source failed (unread, not 0).
+   *  Present only when the read asked for it (`include: ["triage_waiting"]`). */
+  triage_waiting?: number | null;
+  blocked?: number;
+  in_progress?: number;
+  memory_to_review?: number;
+  shards?: number;
 };
 
 /** A deployment credential (PRD-25). `used_by` and `falling_back` are DERIVED server-side. */
+/** GET /platform/credentials/scope-default (GRPH-2119): the caller's own scope default chat
+ *  credential, for a model picker that runs before a project exists. Never carries the key. */
+export type ScopeDefaultCredential = {
+  id: string;
+  kind: string;
+  label: string;
+  model: string;
+  state: Credential["state"];
+};
+
 export type Credential = {
   id: string;
   kind: string;
@@ -2955,8 +3313,45 @@ export interface HarnessUtilization {
   };
 }
 
+/** A baseline suite result for a cell (GRPH-P98 §6). Never pooled with natural or probe. */
+export interface HarnessBaseline {
+  suite_id: string;
+  suite_version: string;
+  /** The binary the suite ran on; it always matches the cell's own key.binary_version. */
+  binary_version?: string;
+  n: number;
+  green: number;
+  rate: number | null;
+  below_floor: boolean;
+  /** Tasks left out of n as plumbing (never_registered, harness_error, no leaf verdict). */
+  excluded?: number;
+  excluded_reasons?: { task_id: string; reason: string }[];
+}
+
+/** A quick or partial baseline for a cell: labelled, never a candidate (GRPH-2250). */
+export interface HarnessBaselineIncomplete {
+  status: "partial" | "quick";
+  /** `12 of 31 tasks` for a partial one, `quick` for a quick one. */
+  label: string;
+  tasks_done: number;
+  tasks_planned: number | null;
+  run_id: string | null;
+  id: string;
+}
+
 export interface HarnessCell {
   key: HarnessCellKey;
+  /**
+   * The vendor group and model the grid shows this cell under (GRPH-2088): the vendor folded
+   * onto its company spelling (`grok` is `xai`). `key` keeps the stored spelling. Absent on a
+   * response that predates the field.
+   */
+  group?: { vendor: string; model: string };
+  baseline?: HarnessBaseline | null;
+  /** Set when `baseline` is null and only a quick or partial result exists. */
+  baseline_incomplete?: HarnessBaselineIncomplete | null;
+  /** `baseline` on a row only a bench baseline covers: its natural n is 0. */
+  layer?: "baseline";
   kind?: "family" | "leaf" | "other";
   family?: string;
   /** `family rollup` for a family cell; the leaf id; or `other`. Criterion 3. */
@@ -2990,6 +3385,15 @@ export interface HarnessReviewCell {
   family: "F";
   label: string;
   key: HarnessCellKey;
+  /**
+   * The reviewer pair the row is labelled with (GRPH-2095): the vendor folded onto its company
+   * spelling (`grok` is `xai`), an empty model a `model not reported` row. Absent on a response
+   * that predates the field.
+   */
+  group?: { vendor: string; model: string };
+  model_reported?: boolean;
+  /** The raw reviewer_vendor : reviewer_model spellings this row folds. */
+  members?: { vendor: string; model: string }[];
   checked: number;
   below_floor: boolean;
   f1: { rate: number | null; n: number; false_bounce: number; confirmed: number };
@@ -3074,6 +3478,161 @@ export interface HarnessSurface {
   notes?: HarnessSurfaceNote[];
 }
 
+/** GRPH-P117 Savings measure — one group (routed or holdout) of one scorer head. Every cost
+ *  arrives with its n; a null per-sign-off figure is unreported, never 0. */
+export interface SavingsGroup {
+  n: number;
+  signed_off: number;
+  sign_off_rate: number | null;
+  signed_off_items: number;
+  wall_seconds_per_sign_off: number | null;
+  tokens_per_sign_off: number | null;
+  wall_reported: number;
+  tokens_reported: number;
+  size_bands: Record<"S" | "M" | "L", number>;
+  below_floor: boolean;
+}
+
+/** One scorer head's routed-against-holdout row. `below_floor` is never a saving. */
+export interface SavingsScorer {
+  head: string | null;
+  below_floor: boolean;
+  routed: SavingsGroup;
+  holdout: SavingsGroup;
+  frontier_routed: number;
+  cheap_failures_avoided: number | null;
+  cheap_sign_offs_forgone: number | null;
+  saved_per_sign_off: { wall_seconds: number | null; tokens: number | null };
+}
+
+/** GET /api/harness/savings (GRPH-2313/2315). */
+export interface HarnessSavings {
+  project_id: string;
+  window_days: number;
+  floor: number;
+  per_scorer: boolean;
+  scorers: SavingsScorer[];
+  estimate: boolean;
+  /** The resolved tier scorer's own calibration (its stored `s0`), or null. */
+  calibration: { head: string; s0: Record<string, unknown> | null } | null;
+  /** GRPH-2466: the console's per-tier routing saving. */
+  routing_saving?: RoutingSaving;
+  /** GRPH-2467 / GRPH-P126 savings report. Money is priced on read at list prices. */
+  prices?: { table: string; version: string; basis: "list_price" };
+  tokens_saved?: SavingsHeadlineTokens;
+  cost_saved?: SavingsHeadlineCost;
+  weekly_tokens_saved?: SavingsWeek[];
+  tokens_by_model_and_tier?: TokensByModelAndTier;
+  created_to_done_by_week?: CreatedToDoneWeek[];
+}
+
+/** A routing-saving cell below the floor: left out with its reason, never summed in. */
+export interface RoutingCellLeftOut {
+  tier_requested: string;
+  reason: string;
+  routed_signed_off: number;
+  holdout_signed_off: number;
+}
+
+/** One qualifying per-tier cell. A null saving is unavailable with its `*_reason`, never 0. */
+export interface RoutingCell {
+  tier_requested: string;
+  routed_signed_off: number;
+  holdout_signed_off: number;
+  saving_tokens: number | null;
+  saving_seconds: number | null;
+  saving_usd: number | null;
+  tokens_reason?: string;
+  seconds_reason?: string;
+  usd_reason?: string;
+  unpriced_models?: string[];
+  price_version: string;
+}
+
+/** `routing_saving`: available (cells + left-out cells) or unavailable (every cell left out). */
+export type RoutingSaving =
+  | {
+      status: "available";
+      tokens: number | null;
+      seconds: number | null;
+      usd: number | null;
+      price_version: string;
+      cells: RoutingCell[];
+      partial: boolean;
+      cells_left_out: { count: number; no_holdout: number; holdout_too_small: number; cells: RoutingCellLeftOut[] };
+      tokens_partial: boolean;
+      seconds_partial: boolean;
+      usd_partial: boolean;
+      floor: number;
+    }
+  | {
+      status: "unavailable";
+      reason: string;
+      /** Every cell, each left out with its own reason. */
+      cells: RoutingCellLeftOut[];
+      floor: number;
+      routed_signed_off?: number;
+      holdout_signed_off?: number;
+    };
+
+/** Tokens saved over the qualifying cells; null with `reason` when there is no figure. */
+export interface SavingsHeadlineTokens {
+  tokens: number | null;
+  partial?: boolean;
+  reason?: string;
+}
+
+/** Cost saved at list prices, always with the price version it was priced at. */
+export interface SavingsHeadlineCost {
+  usd: number | null;
+  partial?: boolean;
+  reason?: string;
+  price_version: string;
+  basis: "list_price";
+}
+
+/** One ISO week of the window. `tokens: null` is a week with no figure (`reason`), never 0. */
+export interface SavingsWeek extends SavingsHeadlineTokens {
+  week: string;
+  this_week_so_far: boolean;
+  /** Set when the window's start cuts this week: the date (YYYY-MM-DD) the window starts in it. */
+  partial_from?: string;
+}
+
+export interface TokensByModelAndTierRow {
+  tier_requested: string;
+  vendor: string;
+  model: string;
+  attempts_finished: number;
+  tokens_attempts: number;
+  tokens_in: number | null;
+  tokens_out: number | null;
+  tokens: number | null;
+  tokens_partial: boolean;
+  tokens_reason?: string;
+  usd: number | null;
+  usd_reason?: string;
+}
+
+export interface TokensByModelAndTier {
+  price_version: string;
+  basis: "list_price";
+  rows: TokensByModelAndTierRow[];
+}
+
+export interface CreatedToDoneWeek {
+  week: string;
+  this_week_so_far: boolean;
+  /** Set when the window's start cuts this week: the date (YYYY-MM-DD) the window starts in it. */
+  partial_from?: string;
+  items_created: number;
+  items_done: number;
+  created_to_done_count: number;
+  created_to_done_seconds: number | null;
+  mean_seconds: number | null;
+  reason?: string;
+}
+
 export interface HarnessReport {
   project_id?: string;
   org_id?: string;
@@ -3089,6 +3648,13 @@ export interface HarnessReport {
   generated_at: string;
   cells: HarnessCell[];
   below_floor_count: number;
+  /** One group per display vendor, with a row per model and one for no model (GRPH-2088). */
+  vendor_groups?: HarnessVendorGroup[];
+  /**
+   * Models with history that the latest known listing for their harness does not offer
+   * (GRPH-2282). `listed_at` is when that listing was asked. Absent on an older response.
+   */
+  removed_models?: { vendor: string; model: string; listed_at: string }[];
   coverage?: { attempts: number; with_leaf: number; rate: number | null };
   capability_set?: {
     leaves: string[];
@@ -3101,6 +3667,20 @@ export interface HarnessReport {
   unavailable?: HarnessUnavailable[];
   /** Absent on a response that predates the field. The page must not read that as a match. */
   surface?: HarnessSurface;
+}
+
+export interface HarnessVendorGroup {
+  vendor: string;
+  runs: number;
+  rows: {
+    model: string;
+    /** The model, or `model not reported` when the vendor named none. */
+    label: string;
+    model_reported: boolean;
+    runs: number;
+    /** The stored vendor:model pairs this row folds. */
+    members: { vendor: string; model: string }[];
+  }[];
 }
 
 export interface HarnessUnavailable {
@@ -3425,17 +4005,94 @@ export interface RuleToggle {
   params: RuleToggleValue<Record<string, RuleParamValue>>;
   /** Per field, what a Reset would inherit (GRPH-1631). */
   inherits?: { on: RuleToggleInherits; params: RuleToggleInherits };
+  /** Per field, the VALUE a Reset would land on: the org row's, else the library default (GRPH-1727). */
+  inherited?: { on: boolean; params: Record<string, RuleParamValue> };
   locked: boolean;
   /** The org id holding the lock; null when unlocked. */
   locked_by: string | null;
   /** Only on `merge.done_predicates`: each predicate `done` needs and where it came from. */
   effective_predicates?: EffectivePredicate[];
+  /** GRPH-1777: `observing` (on, measured, not enforced) or `active`. */
+  state?: string | null;
+  /** Present while `state` is `observing`; null/absent reads UNMEASURED, never 0. */
+  observation?: RuleObservationSummary | null;
+}
+
+/** What an observing rule has recorded since it began observing (GRPH-1777). */
+export interface RuleObservationSummary {
+  since: string | null;
+  would_hold: number | null;
+  would_refuse: number | null;
+  would_allow?: number | null;
+  would_have: number | null;
+  decision_due: boolean;
+  decision_due_reason: string | null;
+  /** Who measures the would-have (GRPH-1809). Absent from an older server: read as "server". */
+  measured_by?: "server" | "supervisor" | "brief";
+  /** Server rules: checks that ran since adoption (sign-offs checked). */
+  checks?: number | null;
+  /** What a check is ("sign-offs"); null when the server does not count this rule's checks. */
+  checks_noun?: string | null;
+  /** Supervisor rules: when the fleet supervisor last reported; null = not yet. */
+  last_supervisor_report?: string | null;
+}
+
+/** One would-have outcome row; the rule's own history, kept across promotion. */
+export interface RuleObservation {
+  id: number;
+  rule_id: string;
+  outcome: "would_hold" | "would_refuse";
+  item_id: string | null;
+  commit: string | null;
+  detail: Record<string, unknown>;
+  at: string;
+}
+
+/** Adopted or open guidance for a stage: ADVISORY text with its citations (GRPH-1780). */
+export interface RuleGuidance {
+  id: number;
+  project_id: string;
+  kind: string;
+  stage: string;
+  label: string;
+  text: string;
+  citations: RuleProposalCitation[];
+  proposer: string;
+  proposer_kind: string;
+  status: string;
+  created_at: string;
 }
 
 export interface EffectivePredicate {
   name: string;
   source: "deployment" | "project";
   when?: string;
+}
+
+/** A measured value from `GET /rules/effect`: never a bare 0 when `status` is not `measured`. */
+export interface RuleMeasured {
+  status: "measured" | "insufficient" | "unavailable";
+  value: number | null;
+  n: number | null;
+  min_n: number;
+  reason: string | null;
+}
+
+export interface RuleEffectRule {
+  rule_id: string;
+  /** Earliest recorded off→on in this scope; null when the rule was never adopted or its time is unknown. */
+  adopted_at?: string | null;
+  /** The server's caveat on the escape windows (observational, no cause claimed). */
+  escape_note?: string | null;
+  caught: RuleMeasured & { items?: string[] };
+  cost: { overridden: RuleMeasured; held_seconds: RuleMeasured };
+  escape_rate: { before: RuleMeasured; after: RuleMeasured };
+}
+
+/** `GET /rules/effect` for one project (GRPH-1265). */
+export interface RuleEffect {
+  scope: string;
+  rules: RuleEffectRule[];
 }
 
 export interface RuleToggles {
@@ -3682,13 +4339,54 @@ export interface HarnessRoutingReason {
   at: string | null;
 }
 
+/** GRPH-1712: one decision a draft policy would have moved, re-ranked from its stored candidates. */
+export interface RoutingReplayMove {
+  item_key: string;
+  at: string;
+  from: { verdict: string; entitlement_id: string | null };
+  to: { verdict: string; entitlement_id: string | null };
+}
+
+/** GRPH-1712: GET /harness/capacity/replay — the routing decisions of the window re-ranked under a
+ *  draft policy. `moved`/`held` are null when nothing in the window is replayable (unknown, not 0). */
+export interface RoutingReplay {
+  project_id: string;
+  days: number;
+  window_start: string;
+  window_end: string;
+  decisions: number;
+  replayable: number;
+  not_replayable: number;
+  moved: number | null;
+  held: number | null;
+  examples: RoutingReplayMove[];
+  reason: string | null;
+}
+
+/** The draft a replay re-ranks under; an absent key keeps what each decision recorded. */
+export interface RoutingReplayProposal {
+  tie_break?: string;
+  when_exhausted?: string;
+  ladder?: string[];
+  routing_mode?: string;
+  subscription_order?: string[] | null;
+  /** GRPH-1713: api_key and local orders (sent only with a routing_mode). */
+  rung_order?: Partial<Record<"api_key" | "local", string[]>> | null;
+  /** GRPH-1713: a rung's own tie-break. */
+  rung_tie_break?: Partial<Record<LadderRungId, string>> | null;
+  days?: number;
+}
+
 /** GRPH-1405: where the test suites run — the `build.test_scope` rule's `mode` param. */
 export type TestScopeMode = "agent_full" | "agent_and_pr" | "agent_targeted";
+
+/** GRPH-1703: what a builder does with a bug it finds — the `build.found_bug` rule's `mode` param. */
+export type FoundBugMode = "fix_in_build" | "file_ticket";
 
 /** One row of the bell's panel (GRPH-1527). */
 export interface AlertRow {
   id: string;
-  kind: "response_needed";
+  kind: "response_needed" | "drain_drained" | "drain_stalled" | "drain_stuck" | "watcher_cap" | "watcher_refused" | "watcher_notice";
   /** The project the wait lives in — the Triage row is there. */
   project: string;
   /** The project's tag, for the meta line. */
@@ -3696,13 +4394,18 @@ export interface AlertRow {
   /** The wait item's own title: the row headline. `question` is the secondary line. */
   title?: string;
   /** Derived impact (GRPH-1607): a live drain is held on it, a ticket is blocked, or neither. */
-  impact?: "drain_waiting" | "blocks" | "question";
+  /** `watcher` (GRPH-2307): a standing watcher's cap, refused start or started/idle/stuck notice. */
+  impact?: "drain_waiting" | "blocks" | "question" | "drain" | "watcher";
   /** `live | scheduled | not_live | unknown` — the drain-status read behind `impact`. */
   drain?: "live" | "scheduled" | "not_live" | "unknown";
   question: string;
   body: string;
-  wait: string;
+  /** Empty on a drain notice (P99): it has no wait. */
+  wait: string | null;
   ticket: string | null;
+  /** A drain notice's run and PRD id (GRPH-2217); `run_id` is null when no run can be resolved. */
+  run_id?: string | null;
+  prd_id?: string | null;
   prd: string | null;
   asked_by: string | null;
   created_at: string | null;
@@ -3718,4 +4421,420 @@ export interface PushStatus {
 export interface AlertsFeed {
   unread: number;
   alerts: AlertRow[];
+}
+
+/** A blocking fix on a PRD (GRPH-1684): `blocks` are the keys of the items it holds. */
+export interface BlockingFix { id: string; status: string; blocks: string[] }
+
+/** `/prds/{id}/completeness`. `blocking_fixes` is absent when the server did not compute it. */
+export interface PrdCompleteness { blocking_fixes?: BlockingFix[] }
+
+/** A cited file span, an item, an observation, a lesson or a url (GRPH-1775). */
+export type RuleProposalCitation =
+  | { kind: "file"; ref: { path: string; commit: string; lines: string } }
+  | { kind: "item" | "observation" | "lesson" | "url"; ref: string };
+
+/** A rule proposal (GRPH-1775 / P91 D2). `loosens` is the server's own direction verdict. */
+export interface RuleProposal {
+  id: number;
+  project_id: string;
+  kind: string;
+  rule_id: string;
+  primitive: string;
+  draft: Record<string, unknown>;
+  params: Record<string, unknown>;
+  citations: RuleProposalCitation[];
+  proposer: string;
+  proposer_kind: string;
+  direction: string;
+  loosens: boolean;
+  status: string;
+  folded: boolean;
+  /** GRPH-2083: what a card reads, computed by the server on the project and org reads. */
+  stage?: string | null;
+  label?: string | null;
+  current?: ProposalValue | null;
+  proposed?: ProposalValue | null;
+  change?: "turn_on" | "tighten" | "loosen" | "new_rule" | null;
+  effect?: string | null;
+  created_at: string;
+  decided_by?: string | null;
+  decided_reason?: string | null;
+}
+
+/** A rule's value as a proposal card shows it; `source` is project / org / platform default / off. */
+export interface ProposalValue {
+  on: boolean;
+  params: Record<string, unknown>;
+  source?: string;
+}
+
+/** One finding of a rules import run (GRPH-1951 / P92 D3). */
+export interface ImportFinding {
+  id: number;
+  /** `notice`: a rescan's drift notice (`source gone` / `source moved`, in `label`), never filed. */
+  bucket: "proposed" | "external" | "gap" | "notice";
+  stage: string;
+  quote: string;
+  source: { path: string; url?: string };
+  label: string | null;
+  text: string | null;
+  proposal_id: number | null;
+  guidance_id: number | null;
+  /** Why the pipeline refused to file this finding; null when it was filed. */
+  refused?: string | null;
+  proposal: RuleProposal | null;
+}
+
+export interface ImportRunReport {
+  id: number;
+  project_id: string;
+  commit: string;
+  created_by: string;
+  created_at: string | null;
+  sources_unread: { path: string; reason?: string }[];
+  sources_read: { path: string }[];
+  findings: ImportFinding[];
+}
+
+/** A finding's file citation, as the recommendation names it (GRPH-2415). */
+export interface ImportCitation { finding_id: number; path: string | null; lines: string | null; url?: string | null }
+
+/** One finding of the run, for the setup wizard's detected column. `gap` reads as `guidance`. */
+export interface DetectedFinding extends ImportCitation {
+  bucket: "proposed" | "external" | "guidance" | string;
+  stage: string;
+  rule_id: string | null;
+  quote: string;
+  label: string | null;
+  refused: string | null;
+}
+
+export interface LevelScore {
+  profile: string;
+  title: string;
+  score: number;
+  held: { rule_id: string; pin: Record<string, unknown>; value: Record<string, unknown>; finding_ids: number[] }[];
+  missing: { rule_id: string; pin: Record<string, unknown>; value: Record<string, unknown> | null }[];
+  /** Pins the project already beats: applying the level would loosen them, so they stay. */
+  keep_current?: { rule_id: string; pin: Record<string, unknown>; current: Record<string, unknown> | null }[];
+}
+
+/** GET /projects/{id}/rules/recommendation: the level, tightenings and kept-outside findings
+ * an import run implies. Reads only; `level` is null (with `reason`) when nothing can be named. */
+export interface ImportRecommendation {
+  project_id: string;
+  run_id: number | null;
+  commit: string | null;
+  pack_loaded: boolean;
+  pack_version: string | null;
+  trial: string;
+  level: LevelScore | null;
+  reason: string | null;
+  scores: LevelScore[];
+  tightenings: {
+    rule_id: string;
+    kind: "library" | "new_rule";
+    primitive: string | null;
+    title: string;
+    params: Record<string, unknown>;
+    level_value: Record<string, unknown> | null;
+    citations: ImportCitation[];
+  }[];
+  kept_outside: (ImportCitation & { bucket: "external" | "guidance"; stage: string; label: string | null; text: string })[];
+  conflicts: { rule_id: string; chosen: Record<string, unknown>; note: string; findings: (ImportCitation & { params: Record<string, unknown> })[] }[];
+  detected: DetectedFinding[];
+}
+
+export interface ImportRunSummary { id: number; commit: string; created_by: string; created_at: string | null; unread: number }
+
+/** Who decided a proposal, when and why, read from its audit event (GRPH-1807). */
+export interface ProposalDecision {
+  by: string;
+  at: string | null;
+  reason: string | null;
+}
+
+/** The rule-primitive contract as served by the API (GRPH-1773 / GRPH-1810). */
+export interface RulePrimitiveParam {
+  name: string;
+  type: string;
+  required: boolean;
+  comparator: string | null;
+}
+
+export interface RulePrimitive {
+  id: string;
+  stage: string;
+  level: string;
+  params: RulePrimitiveParam[];
+}
+
+export interface RulePrimitiveContract {
+  api_version: string;
+  primitives: RulePrimitive[];
+}
+
+export interface CustomRuleWrite {
+  slug: string;
+  primitive: string;
+  title: string;
+  why: string;
+  reason: string;
+  params: Record<string, unknown>;
+}
+
+/** A custom rule with its author and why (GRPH-1774 / P91 D1). */
+export interface CustomRule {
+  rule_id: string;
+  primitive: string;
+  stage: string;
+  title: string;
+  why: string;
+  claims: string;
+  params: Record<string, unknown>;
+  state: string;
+  author: string | null;
+  reason: string;
+  created_at: string;
+  on: boolean;
+  source: string;
+  unmeasured_reason?: string | null;
+}
+
+/** One open PRD-link thread or pending link request in the org oversight view (GRPH-P104 S5). */
+export interface OversightSuggestion {
+  message: number;
+  title: string;
+  outcome: "undecided" | "filed" | "declined" | "conflict";
+  code: string;
+  item: string | null;
+  stale: boolean;
+}
+export interface OversightQuestion {
+  message: number;
+  body: string;
+  stale: boolean;
+}
+export interface OversightThread {
+  link: {
+    id: string;
+    status: string;
+    reason: string;
+    from: { id: string; title?: string; status?: string };
+    to: { id: string; title?: string; status?: string };
+  };
+  projects: { from: string; to: string };
+  status: "pending" | "accepted";
+  latest_kind: string | null;
+  age_seconds: number;
+  suggestions: OversightSuggestion[];
+  questions: OversightQuestion[];
+  stale: boolean;
+  can_decide: boolean;
+}
+export interface LinkOversight {
+  stale_after_hours: number;
+  threads: OversightThread[];
+}
+
+/** A stored tier scorer a `delegation.tier` pointer can name (GRPH-P107 S3). */
+export type TierScorerView = {
+  name: string; job: string; auc: number | null; gate_passed: boolean;
+  cheap_model: string; created_at: string | null;
+};
+/** One decider job's pointer and what it resolves to (GRPH-P105 S1). `source: "none"` with an
+ *  empty `head` is a role with no pointer. */
+export type DeciderRoleView = {
+  role: string;
+  project: Record<string, unknown> | null;
+  org: Record<string, unknown> | null;
+  platform: Record<string, unknown> | null;
+  source: string;
+  credential_id: string | null;
+  head: string;
+  gate_passed: boolean;
+  calibration: Record<string, unknown>;
+};
+
+/** GRPH-2248: one task of one pair of a bench request. */
+export interface BenchTask {
+  task_id: string;
+  state: "pending" | "running" | "done" | "skipped";
+  outcome: string;
+  detail: string;
+  claimed_by: string | null;
+  lease_expires_at: string | null;
+  /** The drain and harness binary version that ran it. */
+  drain: string | null;
+  binary_version: string;
+}
+
+/** GRPH-P108: one harness:model pair of a bench request. */
+export interface BenchPair {
+  tasks?: BenchTask[];
+  vendor: string;
+  model: string;
+  state: "pending" | "running" | "done" | "failed" | "skipped";
+  baseline_id: string | null;
+  failure: string;
+  skip_reason: string;
+}
+
+/** GRPH-P108: a person's request that the line's drain benchmark the harnesses. */
+export interface BenchRequest {
+  id: string;
+  project_id: string;
+  requested_by: string;
+  /** "quick" is the fixed quick sample; "all" is the full suite. */
+  suite: string;
+  status: "queued" | "running" | "done" | "failed" | "cancelled";
+  claimed_by: string | null;
+  lease_expires_at: string | null;
+  pairs: BenchPair[];
+  current: { vendor: string; model: string } | null;
+  failure: string;
+  /** When the last task posted; null before the first. */
+  last_task_at?: string | null;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+/** One row of the Runs report (GRPH-2215). A fact with no record reads "not recorded". */
+export interface RunRow {
+  id: string;
+  name: string;
+  scope: string;
+  scope_kind: string;
+  scope_id: string;
+  machine: string;
+  started_at: string;
+  closed_at: string | null;
+  /** running | drained | stalled | stopped | expired | "ended, no exit recorded" */
+  outcome: string;
+  exit_reason: string;
+  items_built: number | string;
+  items_reviewed: number | string;
+  items_bounced: number | string;
+  items_merged: number | string;
+  pr_count: number | string;
+  tokens: number | string;
+}
+
+export interface RunsReport {
+  runs: RunRow[];
+  total: number;
+  machines: string[];
+  scopes: string[];
+  retention_days: number;
+  call_detail_retention_days: number;
+}
+
+export interface RunsFilter { outcome?: string; scope?: string; machine?: string }
+
+/** The run detail (GRPH-2216). `action` names what happened ("claimed", "claimed for review",
+ *  "signed off", "bounced"); `kind` is the coarse bucket, shown only when there is no action (GRPH-2232). */
+export interface RunTimelineEvent { ts: string; kind: "claim" | "review" | "bounce" | "merge"; action?: string; agent_id: string; item: string }
+export interface RunChild { id: string; item_id: string; vendor: string; model: string; wall_seconds: number | string; outcome: string }
+export interface LeftBehindCheck {
+  name: string;
+  state: "found" | "nothing" | "could_not_run";
+  found: string[];
+  /** "ran, found N" | "ran, found nothing" | "could not run: <why>" */
+  result: string;
+}
+export interface RunDetail {
+  run: RunRow;
+  timeline: { events: RunTimelineEvent[]; call_detail: string; note: string | null };
+  children: RunChild[];
+  left_behind: { checks: LeftBehindCheck[]; nothing_left_behind: boolean };
+  call_detail_retention_days: number;
+}
+
+/** One weekly tier-routing savings row a box contributes (GRPH-2304). Raw sums per group. */
+export interface SavingsContributionRow {
+  week: string;
+  scorer_hash: string;
+  cheap_model: string;
+  cheap_binary_version: string;
+  frontier_model: string;
+  frontier_binary_version: string;
+  routed_n: number;
+  routed_signed_off: number;
+  routed_wall_seconds: number;
+  routed_tokens: number;
+  holdout_n: number;
+  holdout_signed_off: number;
+  holdout_wall_seconds: number;
+  holdout_tokens: number;
+}
+
+// ---- GRPH-P126: the Impact read (GET /api/harness/impact) ----------------------------------
+
+/** A figure nobody reported: it says why. It is never rendered as 0 or as a dash alone. */
+export interface ImpactUnavailable { status: "unavailable"; reason: string; needs?: string }
+export interface ImpactRatio {
+  status: "available"; value: number; numerator: number; denominator: number;
+}
+export type ImpactFigure = ImpactRatio | ImpactUnavailable;
+export interface ImpactCoverage { deployments_reported: number; weeks_reported: number }
+export interface ImpactCatchPart {
+  status: "available";
+  refusals: number | null; catches: number | null; friction: number | null;
+  high_risk_catches: number | null; unclassified_catches: number; high_risk_partial: boolean;
+  catches_per_100_signed_off: ImpactFigure;
+}
+export interface ImpactPerRule {
+  rule_id: string; level: string; risk_class: string | null;
+  refusals: number | null; catches: number | null; friction: number | null;
+  high_risk_catches: number | null; would_refuse: number | null;
+}
+export type ImpactCaught = ImpactUnavailable | (ImpactCatchPart & {
+  coverage: ImpactCoverage;
+  rule_gates: ImpactCatchPart | ImpactUnavailable;
+  review: ImpactCatchPart | ImpactUnavailable;
+  per_rule: ImpactPerRule[];
+});
+export interface ImpactRuleSide {
+  signed_off_items: number | null; fixes_after_signoff: number | null; fixes_per_100_items?: number;
+}
+export interface ImpactRuleRow {
+  rule_id: string;
+  status: "available" | "unavailable" | "not_enough_data" | "no_comparison_period";
+  reason?: string; floor?: number;
+  observing: ImpactRuleSide | null; enforcing: ImpactRuleSide | null;
+}
+export type ImpactRuleEffect = ImpactUnavailable | {
+  status: "available"; floor: number; weeks: number;
+  window: { from: string; to: string }; rules: ImpactRuleRow[];
+};
+export type ImpactFixed = ImpactUnavailable | {
+  status: "available"; coverage: ImpactCoverage;
+  fixes_merged: number; fixes_found_by_fleet: number | null; fixes_refixed: number | null;
+  blocking_fixes_closed: number | null;
+  found_by_fleet_pct: ImpactFigure; stuck_pct: ImpactFigure;
+  mean_seconds_blocked: ImpactFigure; tokens_per_fix: ImpactFigure;
+  share_of_signed_off_pct: ImpactFigure; person_time: ImpactUnavailable | Record<string, unknown>;
+};
+export type ImpactDelivery = ImpactUnavailable | {
+  status: "available"; kind: "buckets" | "mean"; coverage: ImpactCoverage;
+  items_done: number | null;
+  median_bucket?: { status: "available"; value: string } | ImpactUnavailable;
+  share_within_24h_pct?: ImpactFigure;
+  mean_seconds_created_to_done?: ImpactFigure;
+  partial?: boolean;
+};
+export type ImpactAttention = ImpactUnavailable | {
+  status: "available"; coverage: ImpactCoverage;
+  decisions_per_100_signed_off: ImpactFigure; mean_seconds_waited: ImpactFigure;
+};
+export interface ImpactReport {
+  range: { from: string; to: string };
+  coverage: { deployments_reporting_v2: number; partial: boolean; has_v2: boolean };
+  caught_before_merge: ImpactCaught;
+  rule_effect: ImpactRuleEffect;
+  fixed_without_you: ImpactFixed;
+  delivery: ImpactDelivery;
+  human_attention: ImpactAttention;
 }

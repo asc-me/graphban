@@ -252,3 +252,23 @@ def test_a_caller_with_no_readable_projects_is_shown_no_model_usage(client, db):
     body = client.get("/api/usage", headers=headers).json()
 
     assert body["model_usage"]["rows"] == [], body["model_usage"]
+
+
+def test_identity_host_never_prints_the_dev_default(client, monkeypatch):
+    """GRPH-2148: `app_base_url` left at its dev default is not this box's address."""
+    from app.config import DEFAULT_APP_BASE_URL, settings
+
+    monkeypatch.setattr(settings, "app_base_url", DEFAULT_APP_BASE_URL)
+    auth = _login(client)
+    body = client.get("/api/usage", headers=auth).json()
+    assert "localhost:5173" not in body["identity"]["host"]
+    assert body["identity"]["host"] == ""
+
+
+def test_identity_host_carries_a_configured_public_url(client, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "app_base_url", "https://graphban.example.com")
+    auth = _login(client)
+    body = client.get("/api/usage", headers=auth).json()
+    assert body["identity"]["host"] == "https://graphban.example.com"

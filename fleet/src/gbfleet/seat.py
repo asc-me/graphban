@@ -137,6 +137,18 @@ class Seat:
     #: ledger event to it. Empty is the default and the S1 behaviour: nothing is declared.
     #: Last field, so a seat built positionally anywhere keeps its meaning.
     entitlements: tuple = ()
+    #: Item ids `claim_review` must pass over (GRPH-1730). Review rows whose PR is not
+    #: linked yet. A hint: the server withholds the same rows (`pr_unlinked`), so a child
+    #: that ignores the sentence still cannot take one. Empty on every other seat.
+    #: Last field, so a seat built positionally anywhere keeps its meaning.
+    review_skip: tuple = ()
+    #: Batched hotspots (GRPH-2451, GRPH-P125). `(item, enrolment code)` for every item this
+    #: worker builds, in order, seed first: ready members of one collision cluster, same tier
+    #: and reach, each given a bound seat of its own by the drain. The first pair is `item`
+    #: and `code`. Empty, or one pair, on every seat that is not a batch, and the instruction
+    #: is then byte-identical. Last field, so a seat built positionally anywhere keeps its
+    #: meaning.
+    batch: tuple = ()
 
     def mcp_config(self, name: str = "graphban") -> dict:
         """The vendor-neutral core of every adapter's config file.
@@ -384,20 +396,186 @@ BOUND_ONLY_INSTRUCTION = (
 )
 
 
+#: GRPH-2451 (GRPH-P125, Batched hotspots). One worker, several items that share files, built
+#: one after another in one session. ONE text for the whole seat: the bound paragraph and a
+#: batch paragraph appended after it told the child both "do NOT call claim_next" and "call
+#: claim_next", and the server refuses the second anyway — a caller that holds an item is
+#: refused `claim_next` (GRPH-504), and moving an item to review does not let go of it.
+#:
+#: So every item reaches the child the way the first one does: through a seat bound to it.
+#: Registering on a bound seat is `claim_item` for a NAMED item, and it mints a new agent row,
+#: so it lands while the first item is still held. Three things follow, and each is said here:
+#:
+#: - The extra registrations happen FIRST, before any building. A seat is redeemable for 30
+#:   minutes after it is minted, and the first item alone usually takes longer than that.
+#: - NO registration declares a parent (GRPH-2495). The extra registrations are the same
+#:   process, and the SERVER knows it: the drain minted every mate's seat into the seed's
+#:   batch (`delegate(batch_of=)`), and `fleet.independent` answers False for two agents on
+#:   seats of one batch. This used to ask the child to set `parent_agent_id` on them, a
+#:   sentence rather than a control. The reviewer is a different process on a seat outside
+#:   the batch and stays independent of all of them.
+#: - Every held item is heartbeated under the agent id that holds it, or its lease lapses
+#:   while an earlier item is being built.
+#:
+#: `backend/tests/test_batch_seat_claims.py` pins the server half: the second registration
+#: claims while the first item is held or in review, `claim_next` does not, and the two
+#: registrations are not handed each other's work.
+#:
+#: GRPH-2453. "PR per item, from main": each item is built on a branch of its own, cut from
+#: the trunk, in this one worktree. Two things carry that, and each is said here:
+#:
+#: - Each extra registration names THAT ITEM'S branch. The server points an item's `branch`
+#:   at the branch its claimant registered (`_try_claim`), and the item's PR, its CI run and
+#:   its reviewer's fetch all read that field. Registered with the worktree's branch, every
+#:   item of the batch would have advertised the first item's branch.
+#: - The child switches branch before it builds each later item, then merges the trunk into
+#:   it (`batch_step_commands`). That merge is the PRD's "when one merges, the same worker
+#:   merges main into the next item's branch": an earlier item's work reaches a later one
+#:   through the trunk and no other way.
+BATCH_INSTRUCTION = (
+    "Register with `register_agent` using enrolment_code={code!r}, worktree={worktree!r} "
+    "and branch={branch!r}.\n"
+    "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id on any "
+    "registration — you have no parent. Declaring one would make you and your reviewer "
+    "count as one call tree, and review across this fleet would stop meaning anything.\n"
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET +
+    "This seat is a BATCH of {count} items that share files, to build in this order: "
+    "{items}. Each item has its own bound seat, and registering on a seat claims its item "
+    "for you. The registration above is for {item}; the `agent_id` in its reply is your "
+    "FIRST agent id. Before you build anything, register once more for each other item, "
+    "with the same worktree and capabilities and with THAT ITEM'S OWN branch: {others}. "
+    "Those registrations are "
+    "still you, the same process; the server already knows these seats are one batch, so "
+    "it will not hand you your own work to review. Do it now: a seat "
+    "can only be redeemed for 30 minutes after it was minted. Read every reply's "
+    "`assigned`. `claimed` means you HOLD that item under the agent_id that reply returned. "
+    "`taken` means somebody else holds it (the reply says who): leave that item out and "
+    "carry on with the rest; if every item is taken, EXIT — that is the normal end of your "
+    "run, not a failure.\n"
+    "Each item is built on a branch of its own, cut from {trunk}, and becomes its own pull "
+    "request with its own review: {branches}. This worktree starts on {branch}, which is "
+    "{item}'s. Before you build each later item, with the tree clean, run these here, with "
+    "that item's branch: {step}. If the branch does not exist yet, cut it with `git switch "
+    "-c <branch> {trunk}`. The merge is how an earlier item of this batch reaches the next "
+    "one: once it has merged into {trunk}, merging {trunk} brings it to the branch you are "
+    "about to build on. Resolve a conflict keeping both sides and commit the merge (no "
+    "rebase, no force-push). Run the fetch and the merge once more just before you move "
+    "that item to review. Never commit one item's work on another item's branch, and never "
+    "merge one item's branch into another: work that has not merged into {trunk} is not "
+    "part of the next item.\n"
+    "Build the items you hold one after another, in the listed order, in this session: read "
+    "the item with get_item_details, build it, COMMIT it, then move it to review with "
+    "evidence, passing the agent_id that holds it. While you work, heartbeat every item you "
+    "hold and have not yet moved to review, each with its own agent_id, every few minutes: "
+    "a lease that lapses gives that item to somebody else. When the last one is in review, "
+    "call claim_review with your FIRST agent id and wait_seconds=0 and review what you did "
+    "NOT build — sign_off, or bounce with a reason — and call it again until it answers "
+    "claimed=false; then EXIT. Do NOT call claim_cluster or claim_next: every item of this "
+    "batch reaches you through its seat, and reviewing is the other half of the work "
+    "(PRD-39 D-h)."
+)
+
+
+#: What a batch child merges into the next item's branch when nobody named the trunk. The
+#: drain names it (`until_delegate.batch_factory`); this is the same fallback the conflict
+#: paragraph of `instruction_for` uses.
+BATCH_TRUNK_FALLBACK = "main"
+
+
+def batch_branch(branch: str, item: str) -> str:
+    """The branch a batch item after the first is built on (GRPH-2453).
+
+    `worktree.item_branch`, by the same rule, so the instruction a seat renders before any
+    branch exists names the branch the drain then cuts.
+    """
+    from .worktree import item_branch
+    return item_branch(branch, item)
+
+
+def batch_step_commands(branch: str, trunk: str = "") -> list[str]:
+    """What the worker runs, in its worktree, before it builds the item on `branch`.
+
+    Switch to the item's own branch, then merge the trunk into it (GRPH-2453). The fetch
+    comes first so the trunk is the remote's, with whatever merged while the worker built
+    the item before. A merge and never a rebase: the branch's own commits keep their shas.
+    `--no-edit`, so a merge commit never waits on an editor nobody is at.
+    `fleet/tests/test_batched_hotspots_branches.py` runs exactly these in a real repository.
+    """
+    return [f"git switch {branch}", "git fetch",
+            f"git merge --no-edit {trunk or BATCH_TRUNK_FALLBACK}"]
+
+
+def batch_of(seat: "Seat") -> list[tuple[str, str]]:
+    """The `(item, code)` pairs a BATCH seat builds, seed first, else `[]` (GRPH-2451).
+
+    A batch is a bound seat that is not bound-only and carries two or more items, the first
+    of them its own. Anything else is not a batch and gets the instruction it always got: a
+    list the seat's own item does not head would send the child to register for work the
+    binding sentence never named.
+    """
+    pairs = [(str(i), str(c)) for i, c in (seat.batch or ()) if i and c]
+    if (not seat.item or seat.bound_only or seat.review_only or len(pairs) < 2
+            or pairs[0] != (seat.item, seat.code)):
+        return []
+    return pairs
+
+
+def subagent_clause(subagents: int | None, *, batch: bool = False) -> str:
+    """The run's cap on vendor subagents, as one paragraph (GRPH-1726). Empty when the flag
+    was omitted, so the instruction stays byte-identical. Advice, not a deny: no adapter
+    strips the tool. `batch` is accepted for the caller's convenience: since GRPH-2495 a batch
+    child declares no parent either, so both seats get the same sentence."""
+    if subagents is None:
+        return ""
+    if subagents == 0:
+        return ("Do not spawn vendor subagents (Task, spawn_subagent or the like). "
+                "Do the work yourself in this process.")
+    del batch
+    own = "You still do not set parent_agent_id yourself."
+    return (f"You may start at most {subagents} vendor subagent(s) (Task, spawn_subagent or "
+            "the like). Those subagents do not register, do not set parent_agent_id, and do "
+            "not call claim, sign_off, bounce, or mint_enrolment. You, the fleet child, "
+            f"integrate their edits, commit, and move the item to review. {own}")
+
+
 def instruction_for(seat: Seat, worktree: Path, branch: str, *,
-                    behind_ref: str = "", conflicts: list[str] | None = None) -> str:
+                    behind_ref: str = "", conflicts: list[str] | None = None,
+                    subagents: int | None = None,
+                    batch_branches: dict[str, str] | None = None,
+                    trunk: str = "") -> str:
+    """The child's instruction for this seat.
+
+    `batch_branches` and `trunk` are for a batch seat (GRPH-2453): the branch each item is
+    built on, and the ref the worker merges into each. The drain passes both once it has
+    cut the branches; left out, the branches are named by `batch_branch` and the trunk is
+    `behind_ref`, else `BATCH_TRUNK_FALLBACK`. Neither changes any other seat's text.
+    """
     # `review_only` first. A seat cannot be both that and bound — the server refuses to mint
     # one that is — and if that ever changed, the narrower promise is the one to state.
+    batch = batch_of(seat)
+    trunk = trunk or behind_ref or BATCH_TRUNK_FALLBACK
+    on = {i: (branch if n == 0 else str((batch_branches or {}).get(i)
+                                        or batch_branch(branch, i)))
+          for n, (i, _) in enumerate(batch)}
     if seat.review_only:
         tmpl = REVIEW_ONLY_INSTRUCTION
     elif seat.item and seat.bound_only:
         tmpl = BOUND_ONLY_INSTRUCTION
+    elif batch:
+        tmpl = BATCH_INSTRUCTION
     elif seat.item:
         tmpl = BOUND_INSTRUCTION
     else:
         tmpl = INSTRUCTION
     text = tmpl.format(code=seat.code, worktree=str(worktree), branch=branch,
-                       item=seat.item or "")
+                       item=seat.item or "", count=len(batch),
+                       items=", ".join(i for i, _ in batch),
+                       others="; ".join(f"{i} with enrolment_code={c!r} and branch={on[i]!r}"
+                                        for i, c in batch[1:]),
+                       trunk=trunk,
+                       branches=", ".join(f"{i} on {on[i]}" for i, _ in batch),
+                       step="; ".join(f"`{c}`" for c in
+                                      batch_step_commands("<branch>", trunk)))
     if seat.declare or seat.entitlements:
         # Spliced into the SAME sentence as the code, worktree and branch — the one every
         # vendor's child has delivered correctly — rather than a template placeholder, so the
@@ -418,6 +596,19 @@ def instruction_for(seat: Seat, worktree: Path, branch: str, *,
                  f"{', '.join(conflicts)}. It was not merged. Before anything else run "
                  f"`git merge {behind_ref or 'main'}` (no rebase, no force-push), resolve "
                  "keeping both sides, and commit. Your copy of AGENTS.md may be stale until you do.")
+    clause = subagent_clause(subagents, batch=bool(batch))
+    if clause:
+        text += "\n\n" + clause
+    if seat.review_skip:
+        # The sentence names the ids. The control is claim_review's pr_unlinked withhold:
+        # a child that does not pass skip is still not handed the row.
+        text += (
+            "\n\nCall claim_review with skip="
+            + json.dumps(list(seat.review_skip))
+            + ". Those rows have no linked PR yet. The server withholds them "
+            "(pr_unlinked) until a PR url is recorded on the item, and it keeps "
+            "retrying the open while you review anything else.\n"
+        )
     return text
 
 
@@ -463,7 +654,13 @@ def _as_json(config: dict) -> str:
 #: 1.0.5, `grok mcp add --transport http graphban <url> --header "X-API-Key: ..."`
 #: writes exactly `url`, `enabled` and a `headers` sub-table. There is no `type` or
 #: `transport` key at all — grok infers HTTP from the presence of `url`.
-_GROK_RENDERED = frozenset({"type", "url", "headers"})
+_GROK_RENDERED = frozenset({"type", "url", "headers", "command", "args", "env"})
+
+#: stdio, measured on grok 1.0.89 from servers added to `~/.grok/config.toml`: `command`
+#: (string), `args` (array of strings), `env` (inline table), `enabled`. No `type` key
+#: either way — grok tells the transports apart by `url` versus `command`.
+_GROK_STDIO = frozenset({"command", "args", "env"})
+_GROK_HTTP = frozenset({"url", "headers"})
 
 _BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -521,20 +718,38 @@ def _as_toml(config: dict) -> str:
                 "Dropping them would give the child a seat missing exactly what was "
                 "added, so this refuses instead. Teach _as_toml the new field."
             )
-        # `type` is carried by the neutral config but has no TOML spelling: grok reads
-        # the transport off `url`. So it is CHECKED and then not emitted — a stdio seat
-        # rendered this way would silently become an HTTP one.
-        transport = spec.get("type", "http")
-        if transport != "http":
+        # `type` is carried by the neutral config but has no TOML spelling: grok reads the
+        # transport off `url` versus `command`. So it is CHECKED against the fields and then
+        # not emitted — a server whose fields disagree with its type would otherwise
+        # silently become the other transport.
+        has_url, has_cmd = "url" in spec, "command" in spec
+        transport = spec.get("type", "stdio" if has_cmd and not has_url else "http")
+        if transport not in ("http", "stdio"):
             raise UnrenderableSeat(
-                f"server {name!r} is transport {transport!r}, but grok infers transport "
-                "from `url` and only HTTP can be expressed here. Rendering it anyway "
-                "would silently turn it into an HTTP server."
+                f"server {name!r} is transport {transport!r}; grok's config.toml can only "
+                "say HTTP (`url`) or stdio (`command`)."
+            )
+        wrong = sorted(set(spec) & (_GROK_HTTP if transport == "stdio" else _GROK_STDIO))
+        if wrong or (transport == "stdio" and not has_cmd) or (transport == "http" and not has_url):
+            raise UnrenderableSeat(
+                f"server {name!r} is transport {transport!r} but carries "
+                f"{wrong or ('no command' if transport == 'stdio' else 'no url')}. grok infers "
+                "the transport from `url` versus `command`, so rendering it would silently "
+                "turn it into the other one."
             )
         table = f"mcp_servers.{_toml_key(name)}"
         lines = [f"[{table}]"]
-        if "url" in spec:
+        if transport == "http":
             lines.append(f"url = {_toml_string(str(spec['url']))}")
+        else:
+            lines.append(f"command = {_toml_string(str(spec['command']))}")
+            args = spec.get("args") or []
+            if args:
+                lines.append("args = [" + ", ".join(_toml_string(str(a)) for a in args) + "]")
+            env = spec.get("env") or {}
+            if env:
+                pairs = ", ".join(f"{_toml_key(k)} = {_toml_string(str(v))}" for k, v in env.items())
+                lines.append(f"env = {{ {pairs} }}")
         lines.append("enabled = true")
         headers = spec.get("headers") or {}
         if headers:

@@ -42,6 +42,7 @@ from app.config import settings
 from app.errors import Validation
 from app.models import Event, Item, Observation, Organization, PlatformObservationRollup, PlatformRuleRollup, Project
 from app.services import harness as harness_svc
+from app.services import keys as keys_svc
 from app.services import observations as observations_svc
 from app.services import quotas
 from app.services import rule_toggles
@@ -149,17 +150,23 @@ def record_override(db: Session, item: Item, rule_id: str, actor: str,
 
 
 def record_held(db: Session, item: Item, rule_id: str, started_at: datetime,
-                ended_at: datetime) -> bool:
+                ended_at: datetime, work: dict | None = None) -> bool:
     """The item was held by the rule from `started_at` to `ended_at`. Seconds are stored per
-    rule; a hold that ends before it starts is refused rather than recorded as zero."""
+    rule; a hold that ends before it starts is refused rather than recorded as zero.
+
+    `work` is the item's work mark when the rule let it pass (GRPH-2370). An override passes
+    no mark: a person letting the item through is not the work passing the rule."""
     rule_toggles._rule(rule_id)
     started, ended = _aware(started_at), _aware(ended_at)
     if ended < started:
         raise ValueError("a hold cannot end before it starts")
+    ref: dict = {"seconds": int((ended - started).total_seconds())}
+    if work is not None:
+        ref["work"] = dict(work)
     return observations_svc._add(
         db, item, kind=HELD_KIND, key=f"held:{item.id}:{rule_id}:{started.isoformat()}",
         origin="live", stage=rule_toggles.LIBRARY[rule_id].stage, rule_id=rule_id,
-        ref={"seconds": int((ended - started).total_seconds())}, occurred_at=ended)
+        ref=ref, occurred_at=ended)
 
 
 def open_hold(db: Session, item_id: str, rule_id: str) -> datetime | None:
@@ -178,16 +185,18 @@ def open_hold(db: Session, item_id: str, rule_id: str) -> datetime | None:
     return _aware(start) if start is not None else None
 
 
-def close_holds(db: Session, item: Item, rule_ids, ended_at: datetime | None = None) -> int:
+def close_holds(db: Session, item: Item, rule_ids, ended_at: datetime | None = None,
+                work: dict | None = None) -> int:
     """The item got past these rules: each open hold is recorded as held time. A rule not in
-    the loaded library holds nothing. Returns how many holds were closed."""
+    the loaded library holds nothing. Returns how many holds were closed. `work` is the item's
+    work mark at the pass (`observations.work_mark`), kept on each closed hold."""
     ended, n = _aware(ended_at or _now()), 0
     for rule_id in rule_ids:
         if rule_id not in rule_toggles.LIBRARY:
             continue
         start = open_hold(db, item.id, rule_id)
         if start is not None:
-            n += record_held(db, item, rule_id, start, max(start, ended))
+            n += record_held(db, item, rule_id, start, max(start, ended), work=work)
     return n
 
 
@@ -230,12 +239,23 @@ def _caught(db: Session, rule_id: str, project_id: str) -> list[Observation]:
 
 
 def _signoffs(db: Session, project_id: str) -> dict[str, datetime]:
-    """item id -> first sign-off time, from the audit ledger."""
+    """Stored item id -> first sign-off time, from the audit ledger.
+
+    GRPH-2390. The only writer of a `sign_off` event is the MCP audit, which leaves
+    `target_type` empty for it (`sign_off` is not an item-write tool there), so the action
+    alone selects the rows; filtering on `target_type == "item"` read none of them, and
+    dropping the filter also reads every row already written. The row's `target_id` is the
+    item KEY the tool echoed (`GRPH-12`), while the bounce observations `_window_counts`
+    compares against carry the stored item id, so each key is resolved to its stored id. A
+    target that resolves to nothing is kept under its own text."""
     out: dict[str, datetime] = {}
+    resolved: dict[str, str] = {}
     for e in db.scalars(select(Event).where(
             Event.project_id == project_id, Event.action == "sign_off",
-            Event.target_type == "item").order_by(Event.ts, Event.id)):
-        out.setdefault(e.target_id, _aware(e.ts))
+            Event.target_id != "").order_by(Event.ts, Event.id)):
+        if e.target_id not in resolved:
+            resolved[e.target_id] = keys_svc.resolve_item(db, e.target_id) or e.target_id
+        out.setdefault(resolved[e.target_id], _aware(e.ts))
     return out
 
 

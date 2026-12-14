@@ -1,6 +1,7 @@
 import { cn } from "@/lib/cn";
 
 import { ROLE_TONE } from "./liveUtils";
+import { formatCount } from "@/lib/format";
 
 export function RoleCounts({ byRole, roles }: { byRole: Record<string, number>; roles: string[] }) {
   const shown = [...roles, "all-in-one"].filter((r) => byRole[r]);
@@ -15,7 +16,7 @@ export function RoleCounts({ byRole, roles }: { byRole: Record<string, number>; 
             ROLE_TONE[r] ?? "text-muted border-line-2",
           )}
         >
-          {byRole[r]} {r}
+          {formatCount(byRole[r] ?? 0)} {r}
         </span>
       ))}
     </span>

@@ -1,0 +1,10 @@
+{
+  "_copied_from": {"repo": "graphban-control", "path": "server/src/fixtures/impact-fixture.json", "commit": "d8825b2738cc6ca78927ed2406460e11fa9d687e", "note": "A copy. Change it there and copy it again; every key below is the console's, unchanged."},
+  "_note": "GBC-465 / GBC-P26 S2. Gate rows summed per rule, level and risk class. 58 refusals, 17 unchanged: 41 catches, 9 of them on high-risk rows, 17 friction. A line of 37 fixes done, 26 found by an agent, 3 refixed: 37, 70%, 92%.",
+  "gates": [
+    { "gate_source": "rule", "rule_id": "security.no_secrets", "rule_level": "enforce", "risk_class": "high", "last_week": "2026-11-30", "refusals": 12, "refusals_then_changed": 9, "refusals_then_unchanged": 3, "would_refuse": null },
+    { "gate_source": "rule", "rule_id": "tests.before_review", "rule_level": "enforce", "risk_class": "standard", "last_week": "2026-11-30", "refusals": 40, "refusals_then_changed": 28, "refusals_then_unchanged": 12, "would_refuse": null },
+    { "gate_source": "review", "rule_id": "", "rule_level": "enforce", "risk_class": "standard", "last_week": "2026-11-30", "refusals": 6, "refusals_then_changed": 4, "refusals_then_unchanged": 2, "would_refuse": null }
+  ],
+  "line": { "fixes_done": 37, "fixes_found_by_agent": 26, "blocking_fixes_done": 5, "blocked_seconds": 7200, "blocked_count": 4, "fixes_refixed": 3, "line_tokens_in": 370000, "line_tokens_out": 185000 }
+}

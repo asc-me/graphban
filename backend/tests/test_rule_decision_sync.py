@@ -241,11 +241,17 @@ def test_a_crash_before_the_report_reports_next_pull_without_reapplying(client, 
 
     monkeypatch.setattr(code_sync.httpx, "get", lambda *a, **k: Resp())
     monkeypatch.setattr(code_sync.httpx, "post", post)
+    # Closed, not left to the garbage collector: the result's read of `pull` after the
+    # report's commit opens a transaction, and as the worker's last test that idle session
+    # held its lock against the session teardown's DROP TABLE until the 300 s timeout.
     db = _db()
-    first = code_sync.pull_rule_decisions(db, cloud_url="https://c", api_key="k")
-    assert first["reported"] is False and applied == ["4"]
-    second = code_sync.pull_rule_decisions(db, cloud_url="https://c", api_key="k")
-    assert second["changed"] is False and second["reported"] is True
+    try:
+        first = code_sync.pull_rule_decisions(db, cloud_url="https://c", api_key="k")
+        assert first["reported"] is False and applied == ["4"]
+        second = code_sync.pull_rule_decisions(db, cloud_url="https://c", api_key="k")
+        assert second["changed"] is False and second["reported"] is True
+    finally:
+        db.close()
     assert applied == ["4"]
     assert reports == [{"org_id": "org_cloud", "version": "4"}]
 

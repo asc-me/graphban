@@ -44,6 +44,9 @@ vi.mock("@/lib/api", () => ({
     item: vi.fn(async (id: string) => (served.find((i) => i.id === id) ?? items[0]) as ItemDetail),
     shards: vi.fn(async () => []),
     links: vi.fn(async () => servedLinks),
+    line: vi.fn(async () => null),
+    unscopedFixes: vi.fn(async () => ({ ids: [], count: 0 })),
+    itemsFull: vi.fn(async () => served),
     updateItem: vi.fn(async (id: string, body: Partial<Item>) => ({ ...items[0], id, ...body })),
     ownerClose: vi.fn(async (id: string) => ({ ...items[0], id, status: "done" as const })),
     resolveItem: vi.fn(async (id: string, body: { kind: string; of: string }) => ({
@@ -205,6 +208,47 @@ describe("TrackerView", () => {
     expect(api.updateItem).not.toHaveBeenCalledWith("AL-01", { status: "done" });
   });
 
+  it("opens owner-close for a CI-attested item nobody signed off — no PATCH (GRPH-2312)", async () => {
+    served = [{ ...items[0], id: "AL-A1", title: "Attested only", has_attestation: true, reviewed_by: null }];
+    try {
+      const user = userEvent.setup();
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.updateItem).mockClear();
+      renderTracker();
+      const row = (await screen.findByText("Attested only")).closest("div")!;
+      const statusBtn = within(row).getByRole("button", { name: /Actions for/ });
+      statusBtn.focus();
+      await user.keyboard("{Enter}");
+      await user.click(await screen.findByRole("menuitem", { name: /Set Done/ }));
+
+      expect(await screen.findByRole("heading", { name: /Close as merged/ })).toBeInTheDocument();
+      expect(api.updateItem).not.toHaveBeenCalled();
+    } finally {
+      served = items;
+    }
+  });
+
+  it("still PATCHes done on a signed-off item (GRPH-2312)", async () => {
+    served = [{ ...items[0], id: "AL-R1", title: "Signed off", status: "review",
+                has_attestation: true, reviewed_by: "GRPH-A1" }];
+    try {
+      const user = userEvent.setup();
+      const { api } = await import("@/lib/api");
+      vi.mocked(api.ownerClose).mockClear();
+      renderTracker();
+      const row = (await screen.findByText("Signed off")).closest("div")!;
+      const statusBtn = within(row).getByRole("button", { name: /Actions for/ });
+      statusBtn.focus();
+      await user.keyboard("{Enter}");
+      await user.click(await screen.findByRole("menuitem", { name: /Set Done/ }));
+      await waitFor(() => expect(api.updateItem).toHaveBeenCalledWith("AL-R1", { status: "done" }));
+      expect(api.ownerClose).not.toHaveBeenCalled();
+      expect(screen.queryByRole("heading", { name: /Close as merged/ })).not.toBeInTheDocument();
+    } finally {
+      served = items;
+    }
+  });
+
   it("still PATCHes done on a typed wait (GRPH-1030)", async () => {
     served = [{ ...items[0], id: "AL-W1", title: "Wait for merge", tags: ["wait:merge"],
                 status: "blocked" }];
@@ -302,6 +346,42 @@ describe("a bounced item", () => {
     } finally {
       served = items;
     }
+  });
+});
+
+describe("a resolved item in the drawer (GRPH-1999)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    Element.prototype.scrollTo = Element.prototype.scrollTo ?? (() => {});
+  });
+
+  const open = async (resolution: ItemDetail["resolution"]) => {
+    served = [{ ...items[0], id: "AL-05", title: "Resolved thing", resolution } as ItemDetail];
+    renderTracker();
+    await userEvent.click(await screen.findByText("Resolved thing"));
+    return screen.findByTestId("item-resolution");
+  };
+  afterEach(() => {
+    served = items;
+  });
+
+  it("names the box and remote id of a moved item, then the reason", async () => {
+    const panel = await open({
+      kind: "moved", of: "", to: { box_label: "laptop", item_id: "BOX-42" },
+      reason: "belongs to the laptop box", by: "alex", at: "",
+    });
+    expect(panel.textContent).toMatch(/^Moved to laptop as BOX-42 · belongs to the laptop box/);
+    expect(panel.textContent).not.toMatch(/Superseded by/);
+  });
+
+  it("keeps the duplicate label", async () => {
+    const dup = await open({ kind: "duplicate", of: "AL-02", reason: "", by: "alex", at: "" });
+    expect(dup.textContent).toMatch(/^Duplicate of AL-02/);
+  });
+
+  it("keeps the superseded label", async () => {
+    const sup = await open({ kind: "superseded", of: "PRD-9", reason: "rewritten", by: "alex", at: "" });
+    expect(sup.textContent).toMatch(/^Superseded by PRD-9 · rewritten/);
   });
 });
 
@@ -635,12 +715,18 @@ describe("the tracker board (GRPH-1144)", () => {
     const { api } = await import("@/lib/api");
     let release: (v: Item[]) => void = () => {};
     vi.mocked(api.items).mockImplementationOnce(() => new Promise<Item[]>((r) => (release = r)));
-    renderTracker();
-    expect(await screen.findByLabelText("Loading tracker")).toBeInTheDocument();
-    expect(screen.queryByText("No items yet")).not.toBeInTheDocument();
-    release([]);
-    expect(await screen.findByText("No items yet")).toBeInTheDocument();
-    expect(screen.queryByLabelText("Loading tracker")).not.toBeInTheDocument();
+    // Mounting the empty state's own "New item" re-reads the list; that read is an empty project too.
+    vi.mocked(api.items).mockImplementation(async () => []);
+    try {
+      renderTracker();
+      expect(await screen.findByLabelText("Loading tracker")).toBeInTheDocument();
+      expect(screen.queryByText("No items yet")).not.toBeInTheDocument();
+      release([]);
+      expect(await screen.findByText("No items yet")).toBeInTheDocument();
+      expect(screen.queryByLabelText("Loading tracker")).not.toBeInTheDocument();
+    } finally {
+      vi.mocked(api.items).mockImplementation(async () => served);
+    }
   });
 
   it("shows the empty state with New item when there are no items", async () => {

@@ -328,8 +328,8 @@ describe("Gitops Settings page", () => {
     gitopsSpy.mockResolvedValue(state2);
     await qc.invalidateQueries({ queryKey: ["gitops"] });
     expect(await screen.findByRole("alert")).toHaveTextContent(UNLINK_WARNING);
-    expect(screen.getByLabelText("Base branch")).toBeEnabled();
-    expect(screen.getByLabelText("Base branch")).toHaveValue("test");
+    await waitFor(() => expect(screen.getByLabelText("Base branch")).toBeEnabled());
+    await waitFor(() => expect(screen.getByLabelText("Base branch")).toHaveValue("test"));
     expect(screen.getByRole("button", { name: "Save gitops" })).toBeEnabled();
   });
 
@@ -338,8 +338,8 @@ describe("Gitops Settings page", () => {
     gitopsSpy.mockResolvedValue(state2);
     renderPage();
     expect(await screen.findByRole("alert")).toHaveTextContent(UNLINK_WARNING);
-    expect(screen.getByLabelText("Base branch")).toBeEnabled();
-    expect(screen.getByLabelText("Base branch")).toHaveValue("test");
+    await waitFor(() => expect(screen.getByLabelText("Base branch")).toBeEnabled());
+    await waitFor(() => expect(screen.getByLabelText("Base branch")).toHaveValue("test"));
     expect(screen.getByRole("button", { name: "Save gitops" })).toBeEnabled();
   });
 
@@ -545,7 +545,6 @@ describe("Gitops Settings page", () => {
       "Project",
       "Members",
       "API keys",
-      "Account",
       "Updates",
     ]) {
       await user.click(screen.getByRole("link", { name: tab }));

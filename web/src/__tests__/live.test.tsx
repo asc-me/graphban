@@ -710,7 +710,7 @@ describe("Live board", () => {
     renderLive();
     const strip = within(await screen.findByRole("list", { name: "Agent presence" }));
     expect(strip.getAllByRole("listitem")).toHaveLength(3);
-    expect(strip.getByText("6167 offline")).toBeInTheDocument();
+    expect(strip.getByText("6,167 offline")).toBeInTheDocument();
     expect(strip.queryByTestId("offline-partial")).not.toBeInTheDocument();
 
     fireEvent.click(strip.getByRole("button", { name: "show offline" }));

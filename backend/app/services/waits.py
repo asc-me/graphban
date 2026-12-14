@@ -5,12 +5,29 @@ It files a small item tagged `wait:merge` (or decision / secret / access /
 deploy), blocks the original on that item, and leaves. Free-text `blocker`
 without a type is not a wait — "please look" is stuck, not a human act.
 
+A wait comes in two shapes, and answering a decision treats them differently (GRPH-1714):
+
+- A STANDALONE wait is a small item that other items depend on and that carries no build
+  acceptance of its own. Answering it marks it `done` and releases its dependents.
+- An item that ASKS ITS OWN QUESTION (`create_item(question=…)` on the work itself) is the
+  work. It is that shape when it carries build acceptance (`## Acceptance` or any shape
+  `fleet.parse_acceptance` reads, readable or not) or when nothing depends on it. Answering it
+  records the answer, removes `wait:decision`, clears the blocker and returns it to `next`
+  (`in_progress` while its lease is live). It never reaches `done`: an answer is not proof the
+  work was built, and `done` without an attestation is the "absence reads as clean" class.
+  Its holder is also its asker, so that holder is named in `notify` directly — and because the
+  item never reaches `done`, `pending_answers` reads the stored answer rather than the status.
+
+`carries_own_work` is the one rule that tells them apart.
+
 When the wait item reaches `done`, dependents that were `blocked` return to
 `next` unless another unmet dep remains. `in_progress` with a live lease is
 not rewritten. Moving the original to `review` or `done` while a wait dep is
 open is refused: filing a wait is not finishing the work.
 """
 from __future__ import annotations
+
+from contextlib import contextmanager
 
 from sqlalchemy.orm import Session
 
@@ -38,6 +55,17 @@ def wait_tags_on(item: Item) -> list[str]:
     return [t for t in (item.tags or []) if str(t).lower() in _WAIT_TAGS_LOWER]
 
 
+def is_decision_wait(item: Item) -> bool:
+    """THE test for "is this a decision wait" (GRPH-2240): it carries the `wait:decision` tag.
+
+    `update_item`'s typed-wait refusal and `answer_wait` both read this, so an item one refuses
+    as a decision wait the other accepts. A question/options payload is optional: a worker that
+    tags a fix `wait:decision` to ask a planner something still filed a decision, and answering
+    it is how it clears.
+    """
+    return "wait:decision" in {str(t).lower() for t in item.tags or []}
+
+
 def is_human_wait(item: Item) -> bool:
     """A typed wait. `blocker="please look"` with no `wait:` tag is not one."""
     return item.status == "blocked" and bool(wait_tags_on(item))
@@ -49,7 +77,7 @@ RESPONSE_NEEDED = "response_needed"
 
 def _open_decision_state(wait: Item) -> str | None:
     """The state of ONE wait item: None unless it is an open `wait:decision`."""
-    if "wait:decision" not in {str(t).lower() for t in wait.tags or []}:
+    if not is_decision_wait(wait):
         return None
     if wait.status == "done":
         return None
@@ -59,6 +87,30 @@ def _open_decision_state(wait: Item) -> str | None:
     return RESPONSE_NEEDED if d.get("needs_person_at") else CHECKING
 
 
+def _state_with_deps(item: Item, deps) -> str | None:
+    """One item's state, given the items it depends on.
+
+    THE decision, shared by the single-item read and the batched list read (GRPH-1898): what
+    differs between them is how the dependencies are fetched, never what they mean.
+    """
+    own = _open_decision_state(item)
+    if own is not None:
+        return own
+    if item.status != "blocked":
+        return None
+    states = [st for st in (_open_decision_state(d) for d in deps if d is not None)
+              if st is not None]
+    if RESPONSE_NEEDED in states:
+        return RESPONSE_NEEDED
+    return CHECKING if states else None
+
+
+#: A list read's warmed states, keyed by item id, on the session (GRPH-1898). Read-only for
+#: as long as it is set — a write inside that window would not be seen — which is why only
+#: `batched` sets it, and only for the length of one render.
+_PRECOMPUTED_STATES = "waits.question_states"
+
+
 def question_state(db: Session, item: Item) -> str | None:
     """None | "checking" | "response_needed" (GRPH-P75 D1). The ONE definition every surface reads.
 
@@ -66,7 +118,14 @@ def question_state(db: Session, item: Item) -> str | None:
     Response Needed. A `blocked` ticket that depends on one reads the same. Gate waits (merge,
     deploy, secret, access) and every other item read None, i.e. plain blocked. Answering the
     wait clears it on the wait and on whatever waited on it.
+
+    Inside a `batched` window the answer comes from the warmed map instead of a query of its
+    own, so a list of N blocked rows costs two statements rather than one per row. An item
+    outside that map falls through to the single read, so warming can never change an answer.
     """
+    warmed = db.info.get(_PRECOMPUTED_STATES)
+    if warmed is not None and item.id in warmed:
+        return warmed[item.id]
     own = _open_decision_state(item)
     if own is not None:
         return own
@@ -77,16 +136,57 @@ def question_state(db: Session, item: Item) -> str | None:
     from app.models import Link
 
     dep_ids = db.scalars(select(Link.b).where(Link.type == "dependency", Link.a == item.id)).all()
-    states = []
-    for dep_id in dict.fromkeys(dep_ids):
-        dep = db.get(Item, dep_id)
-        if dep is not None:
-            st = _open_decision_state(dep)
-            if st is not None:
-                states.append(st)
-    if RESPONSE_NEEDED in states:
-        return RESPONSE_NEEDED
-    return CHECKING if states else None
+    return _state_with_deps(item, [db.get(Item, dep_id) for dep_id in dict.fromkeys(dep_ids)])
+
+
+def question_states(db: Session, items: list[Item]) -> dict[str, str | None]:
+    """`question_state` for a whole list, in two statements whatever its length (GRPH-1898).
+
+    One query for every blocked row's dependency edges, one for the dependencies themselves,
+    then the same `_state_with_deps` per row. Every item passed gets an entry: a missing key
+    would send `question_state` straight back to the per-row query.
+    """
+    from sqlalchemy import select
+
+    from app.models import Link
+
+    states: dict[str, str | None] = {}
+    blocked: list[str] = []
+    for it in items:
+        own = _open_decision_state(it)
+        states[it.id] = own
+        if own is None and it.status == "blocked":
+            blocked.append(it.id)
+    if not blocked:
+        return states
+
+    dep_ids: dict[str, list[str]] = {iid: [] for iid in blocked}
+    edges = db.execute(select(Link.a, Link.b).where(
+        Link.type == "dependency", Link.a.in_(blocked))).all()
+    for a, b in edges:
+        if b not in dep_ids[a]:
+            dep_ids[a].append(b)
+    wanted = {b for ids in dep_ids.values() for b in ids}
+    deps = {d.id: d for d in db.scalars(select(Item).where(Item.id.in_(wanted)))} if wanted else {}
+    by_id = {it.id: it for it in items}
+    for iid in blocked:
+        states[iid] = _state_with_deps(by_id[iid], [deps.get(d) for d in dep_ids[iid]])
+    return states
+
+
+@contextmanager
+def batched(db: Session, items: list[Item]):
+    """Answer `question_state` from a warmed map for the length of this block (GRPH-1898).
+
+    The map is dropped on exit, so no later read can be served a state computed from rows
+    that have since changed. A caller that WRITES inside the block would not see its own
+    write here — only a read path may open one.
+    """
+    db.info[_PRECOMPUTED_STATES] = question_states(db, items)
+    try:
+        yield db.info[_PRECOMPUTED_STATES]
+    finally:
+        db.info.pop(_PRECOMPUTED_STATES, None)
 
 
 def waiting(db: Session, project_id: str | None = None) -> list[Item]:
@@ -162,7 +262,7 @@ def release_waiters(db: Session, wait: Item) -> list[str]:
 ACTIONS = ("answer", "unblock", "release_claim", "escalate", "snooze")
 _ACTION_EVENTS = tuple(f"blocker.{a}" for a in ACTIONS)
 _SNAP_FIELDS = ("status", "blocker", "claimed_by", "claimed_at", "assignee", "snoozed_until",
-                "decision")
+                "decision", "tags")
 
 
 class ActionRefused(ValueError):
@@ -190,7 +290,10 @@ def _parse_dt(v):
 
 
 def _restore(item: Item, snap: dict) -> None:
+    # A snapshot written before a field joined `_SNAP_FIELDS` restores what it holds.
     for f in _SNAP_FIELDS:
+        if f not in snap:
+            continue
         v = snap[f]
         setattr(item, f, _parse_dt(v) if f in ("claimed_at", "snoozed_until") else v)
 
@@ -247,12 +350,34 @@ def set_decision(item: Item, question: str | None, options: list | None) -> None
     item.tags = tags
 
 
+def open_decision_waits(db: Session, project_id: str) -> list[Item]:
+    """Unanswered ``wait:decision`` items in this project.
+
+    ``done`` is closed, and a stored answer is closed. An empty list means
+    this project has none open. It does not mean the question was not asked:
+    the caller named the project.
+    """
+    from sqlalchemy import select
+
+    rows = db.scalars(select(Item).where(
+        Item.project_id == project_id, Item.status != "done")).all()
+    open_rows: list[Item] = []
+    for item in rows:
+        if not is_decision_wait(item):
+            continue
+        decision = item.decision if isinstance(item.decision, dict) else {}
+        if decision.get("answer"):
+            continue
+        open_rows.append(item)
+    return open_rows
+
+
 def _event(db: Session, action: str, items: dict[str, tuple[Item, dict]], *, actor, surface: str,
-           meta: dict | None = None, primary: Item) -> int:
+           meta: dict | None = None, primary: Item, actor_type: str = "user") -> int:
     from app.models import Event
 
     ev = Event(
-        actor_type="user", actor_id=getattr(actor, "id", "") or "",
+        actor_type=actor_type, actor_id=getattr(actor, "id", "") or "",
         actor_label=getattr(actor, "handle", "") or getattr(actor, "name", "") or "",
         surface=surface, action=f"blocker.{action}", target_type="item",
         target_id=primary.key, project_id=primary.project_id,
@@ -261,6 +386,12 @@ def _event(db: Session, action: str, items: dict[str, tuple[Item, dict]], *, act
     )
     db.add(ev)
     db.flush()
+    # Decision waits write the audit row here, not through events.record (GRPH-1733).
+    from app.services import project_sync_outbox as outbox
+    outbox.note_event(
+        db, project_id=primary.project_id, target_type="item", target_id=primary.key,
+        action=f"blocker.{action}", meta=ev.meta,
+    )
     return ev.id
 
 
@@ -402,7 +533,7 @@ def sweep_questions(db: Session, *, grace_seconds: int | None = None, now=None) 
     cutoff = _aware(now or utcnow()) - timedelta(seconds=grace)
     rows = db.scalars(select(Item).where(Item.decision.is_not(None), Item.status != "done")).all()
     due = [w.id for w in rows
-           if "wait:decision" in {str(t).lower() for t in w.tags or []}
+           if is_decision_wait(w)
            and not (w.decision or {}).get("answer") and not (w.decision or {}).get("needs_person_at")
            and _aware(w.created_at) <= cutoff]
     handed = []
@@ -416,10 +547,35 @@ def sweep_questions(db: Session, *, grace_seconds: int | None = None, now=None) 
     return handed
 
 
+def carries_own_work(db: Session, item: Item) -> bool:
+    """True when a decision item is itself the work, not a standalone wait (GRPH-1714).
+
+    It is the work when its description carries build acceptance (a clause `parse_acceptance`
+    reads, or acceptance text it cannot read: written acceptance is work either way), or when
+    no item depends on it, since a wait nothing waits on releases nothing by being `done`.
+    Only a dependency target with no acceptance of its own is a standalone wait.
+    """
+    from sqlalchemy import select
+
+    from app.models import Link
+    from app.services.fleet import parse_acceptance
+
+    clauses, unreadable = parse_acceptance(item.description or "")
+    if clauses or unreadable:
+        return True
+    return db.scalar(select(Link.a).where(
+        Link.type == "dependency", Link.b == item.id).limit(1)) is None
+
+
 def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: str | None = None,
                 actor=None, surface: str = "rest", agent: str | None = None,
-                source: dict | None = None, needs_person: bool = False) -> dict:
+                source: dict | None = None, needs_person: bool = False,
+                proposal_id: str | None = None) -> dict:
     """Record the answer on a decision wait, mark it done, and release what waited on it.
+
+    An item that asks its own question (`carries_own_work`) is not marked done: the answer is
+    recorded, `wait:decision` and the blocker are removed, and it returns to `next` (or stays
+    `in_progress` while its lease is live) to be built, reviewed and signed off as any work.
 
     An agent (`agent` set) must name a `source`; a person's answer carries none. `needs_person`
     records no answer: it only stamps `decision.needs_person_at` (S4 hands it to a person).
@@ -429,9 +585,11 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     from app.models import Link, utcnow
 
     wait = _get(db, wait_id)
-    if not wait.decision or "wait:decision" not in {str(t).lower() for t in wait.tags or []}:
+    if not is_decision_wait(wait):
         raise ActionRefused(f"{wait.key} is not a decision wait")
-    if wait.status == "done" or wait.decision.get("answer"):
+    # A tag with no question payload is still a decision (GRPH-2240): answer it against {}.
+    decision = wait.decision if isinstance(wait.decision, dict) else {}
+    if wait.status == "done" or decision.get("answer"):
         raise ActionRefused(f"{wait.key} is already answered")
     if agent:
         dependents = db.scalars(select(Item).join(Link, Link.a == Item.id).where(
@@ -447,7 +605,7 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     choice, text = (choice or "").strip(), (text or "").strip()
     if not choice and not text:
         raise ValueError("an answer needs a chosen `option` or free `text`")
-    options = wait.decision.get("options") or []
+    options = decision.get("options") or []
     if choice and options and choice not in options:
         raise ValueError(f"{choice!r} is not one of the options: {', '.join(options)}")
 
@@ -464,6 +622,14 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
         if dep.claimed_by and _lease_live(dep) and dep.claimed_by not in notify:
             notify.append(dep.claimed_by)
 
+    # An item that asks its own question has no dependent standing in for its asker — the
+    # holder IS the asker, and answering leaves it `in_progress` on that same live lease
+    # rather than `done` (GRPH-1717). Without this the agent that asked hears nothing until
+    # its lease lapses, which is the wait it was told would end.
+    own_work = carries_own_work(db, wait)
+    if own_work and wait.claimed_by and _lease_live(wait) and wait.claimed_by not in notify:
+        notify.append(wait.claimed_by)
+
     user = getattr(actor, "handle", "") or getattr(actor, "name", "") or ""
     if agent:
         answer = {"choice": choice, "text": text, "by": {"agent": agent, "user": user},
@@ -471,36 +637,64 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     else:
         answer = {"choice": choice, "text": text, "by": {"user": user},
                   "at": int(utcnow().timestamp())}
-    wait.decision = {**wait.decision, "answer": answer, "notify": notify, "notified": []}
+    wait.decision = {**decision, "answer": answer, "notify": notify, "notified": []}
     # Through `update_item`, the one gated writer of `done`: it clears a typed wait without an
     # attestation and releases its dependents (`release_waiters`).
     from app.services import items as items_svc
 
-    items_svc.update_item(db, wait.id, status="done", blocker="")
+    if own_work:
+        wait.tags = [t for t in (wait.tags or []) if str(t).lower() != "wait:decision"]
+        wait.blocker = ""
+        if wait.status == "blocked":
+            if _lease_live(wait):
+                wait.status = "in_progress"
+            else:
+                wait.status = "next"
+                wait.claimed_by, wait.claimed_at, wait.assignee = None, None, ""
+        db.flush()
+    else:
+        items_svc.update_item(db, wait.id, status="done", blocker="")
     db.refresh(wait)
     for dep, _ in touched.values():
         db.refresh(dep)
     released = [d.key for d, b in touched.values()
                 if d is not wait and b["status"] == "blocked" and d.status != "blocked"]
+    answer_meta = {"released": released}
+    if proposal_id:
+        # The cloud proposal that answered this wait. The actor type is cloud
+        # only for that path; a person answering from the box stays `user`.
+        answer_meta["proposal_id"] = proposal_id
     eid = _event(db, "answer", touched, actor=actor, surface=surface, primary=wait,
-                 meta={"released": released})
+                 meta=answer_meta, actor_type="cloud" if proposal_id else "user")
     alerts_svc.clear_for_item(db, wait.id)
     db.commit()
     db.refresh(wait)
-    return {"wait": wait.key, "answer": answer, "released": released, "event_id": eid,
+    return {"wait": wait.key, "status": wait.status, "answer": answer, "released": released,
+            "event_id": eid,
             "answered_by": answered_by_line(answer),
             "quote": (answer.get("source") or {}).get("quote"),
             "drain": drain_note(db, wait)}
 
 
 def pending_answers(db: Session, agent_id: str) -> list[Item]:
-    """Answered decision waits that still owe this agent a directive."""
+    """Answered decisions that still owe this agent a directive, newest answer first.
+
+    Not the `done` ones: an item that asked its own question is answered IN PLACE and stays
+    `in_progress` on its holder's live lease (GRPH-1717), so a `done` filter dropped exactly
+    the agent that asked. What marks an answer owed is the stored `answer` plus a `notify`
+    naming this agent, not the status the item landed on.
+
+    Ordered by `updated_at`, which every row carries. `done_at` is NULL on the self-decision
+    shape, and a NULL sorts first under DESC on Postgres but last on SQLite — ordering by it
+    would pick a different winner per engine once more than `limit` answers were owed.
+    """
     from sqlalchemy import select
 
-    rows = db.scalars(select(Item).where(Item.decision.is_not(None), Item.status == "done")
-                      .order_by(Item.done_at.desc()).limit(100)).all()
+    rows = db.scalars(select(Item).where(Item.decision.is_not(None))
+                      .order_by(Item.updated_at.desc()).limit(100)).all()
     return [w for w in rows
-            if agent_id in (w.decision.get("notify") or [])
+            if (w.decision or {}).get("answer")
+            and agent_id in (w.decision.get("notify") or [])
             and agent_id not in (w.decision.get("notified") or [])]
 
 
@@ -512,12 +706,18 @@ def answer_directive(db: Session, agent_id: str) -> dict | None:
     wait = waits[0]
     wait.decision = {**wait.decision, "notified": [*(wait.decision.get("notified") or []), agent_id]}
     db.commit()
+    # An item that asked its own question is still this agent's, still `in_progress` on the
+    # lease it held when it asked (GRPH-1717). Telling that holder to claim it again sends it
+    # after work it already owns.
+    still_held = wait.status == "in_progress" and wait.claimed_by == agent_id
+    next_step = ("it never left you: continue building it with this answer" if still_held else
+                 "the blocked item is back in `next`: claim it again and continue with this answer")
     return {
         "type": "decision_answered",
         "wait": wait.key,
         "question": wait.decision.get("question", ""),
         "answer": wait.decision["answer"],
-        "next": "the blocked item is back in `next`: claim it again and continue with this answer",
+        "next": next_step,
     }
 
 
@@ -533,6 +733,60 @@ def unblock(db: Session, item_id: str, *, actor=None, surface: str = "rest") -> 
                  primary=item)
     db.commit()
     return {"item": item.key, "status": item.status, "event_id": eid}
+
+
+def release_when_blocking_fix_done(db: Session, fix: Item) -> list[str]:
+    """After `fix` reaches `done`, return items it was the last open blocking fix for.
+
+    The dependency is `item DEPENDS ON fix` with reason ``blocking fix``. Each such
+    item that is blocked only by that filing goes through `unblock`. A typed wait,
+    a manual blocker, or a second blocking fix that is still open is left alone
+    (GRPH-1772).
+    """
+    from sqlalchemy import select
+
+    from app.models import Link
+    from app.services.items import BLOCKING_FIX_BLOCKER_SUFFIX, BLOCKING_FIX_REASON
+
+    if fix.status != "done":
+        return []
+    dependent_ids = db.scalars(select(Link.a).where(
+        Link.type == "dependency", Link.b == fix.id,
+        Link.reason == BLOCKING_FIX_REASON)).all()
+    released: list[str] = []
+    for dep_id in dict.fromkeys(dependent_ids):
+        dependent = db.get(Item, dep_id)
+        if dependent is None or dependent.status != "blocked":
+            continue
+        if not _blocked_only_by_filing(db, dependent, BLOCKING_FIX_BLOCKER_SUFFIX):
+            continue
+        if _open_blocking_fixes(db, dependent, BLOCKING_FIX_REASON):
+            continue
+        unblock(db, dependent.id)
+        released.append(dependent.id)
+    return released
+
+
+def _blocked_only_by_filing(db: Session, item: Item, suffix: str) -> bool:
+    """The block is the text filing writes, not a wait and not a person's note."""
+    if wait_tags_on(item) or unfinished_wait_deps(db, item):
+        return False
+    return (item.blocker or "").endswith(suffix)
+
+
+def _open_blocking_fixes(db: Session, item: Item, reason: str) -> list[Item]:
+    from sqlalchemy import select
+
+    from app.models import Link
+
+    ids = db.scalars(select(Link.b).where(
+        Link.type == "dependency", Link.a == item.id, Link.reason == reason)).all()
+    open_fixes: list[Item] = []
+    for dep_id in dict.fromkeys(ids):
+        dep = db.get(Item, dep_id)
+        if dep is not None and dep.status != "done":
+            open_fixes.append(dep)
+    return open_fixes
 
 
 def release_claim(db: Session, item_id: str, *, actor=None, surface: str = "rest") -> dict:
@@ -615,7 +869,8 @@ def undo(db: Session, item_id: str, *, actor=None, surface: str = "rest") -> dic
     snaps = (last.meta or {}).get("items") or {}
     rows = {i: db.get(Item, i) for i in snaps}
     for i, row in rows.items():
-        if row is None or _snap(row) != snaps[i]["after"]:
+        after = snaps[i]["after"]
+        if row is None or {k: v for k, v in _snap(row).items() if k in after} != after:
             raise ActionRefused(
                 f"{item.key} changed after `{last.action}`; undo is only for the latest change")
     for i, row in rows.items():
@@ -626,6 +881,12 @@ def undo(db: Session, item_id: str, *, actor=None, surface: str = "rest") -> dic
         surface=surface, action="blocker.undo", target_type="item", target_id=item.key,
         project_id=item.project_id, meta={"undoes": last.id, "action": last.action})
     db.add(ev)
+    db.flush()
+    from app.services import project_sync_outbox as outbox
+    outbox.note_event(
+        db, project_id=item.project_id, target_type="item", target_id=item.key,
+        action="blocker.undo", meta=ev.meta,
+    )
     db.commit()
     return {"item": item.key, "undone": last.action, "event_id": ev.id}
 

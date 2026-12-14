@@ -4,15 +4,32 @@ import { useMachines, useRemoveMachine } from "@/lib/queries";
 import { relTime } from "@/lib/relTime";
 import type { Machine } from "@/lib/types";
 
-/** A machine with no report for this long reads "last seen <date>" (GRPH-1442). */
-export const STALE_DAYS = 14;
+/**
+ * A report older than this is history, not current status (GRPH-1442, GRPH-2150): the machine
+ * reads "last seen <date>" and a clean report reads STALE, never ✓ CLEAN.
+ */
+export const STALE_DAYS = 7;
+
+/** True when `iso` parses and is older than STALE_DAYS. An unparseable time is not stale here. */
+export function isStaleAt(iso: string | null | undefined, now = Date.now()): boolean {
+  const t = Date.parse(iso ?? "");
+  return Number.isFinite(t) && now - t > STALE_DAYS * 86400_000;
+}
+
+export function lastSeenDate(iso: string): string {
+  return new Date(iso).toLocaleDateString();
+}
 
 /**
  * ONE state per machine, worded and coloured the same here and on the dashboard card:
  * ✓ CLEAN (green), × REPORTED · n FAIL (failure red), ○ NEVER REPORTED (grey) — plus
  * ? REPORTED · UNKNOWN (muted) for a report with no FAIL that was still not all-PASS.
  */
-export function MachineState({ machine }: { machine: Pick<Machine, "state" | "fail_count"> & { unknowns?: number } | null }) {
+export function MachineState({ machine, staleSince }: {
+  machine: Pick<Machine, "state" | "fail_count"> & { unknowns?: number } | null;
+  /** The report time when it is older than STALE_DAYS: a clean report that old reads STALE. */
+  staleSince?: string | null;
+}) {
   if (!machine) {
     return <span data-state="never" className="font-mono text-small text-faint">○ NEVER REPORTED</span>;
   }
@@ -31,12 +48,19 @@ export function MachineState({ machine }: { machine: Pick<Machine, "state" | "fa
       </span>
     );
   }
+  if (staleSince) {
+    // Clean once, too long ago to say anything about now.
+    return (
+      <span data-state="stale" className="font-mono text-small text-muted">
+        STALE · last seen {lastSeenDate(staleSince)}
+      </span>
+    );
+  }
   return <span data-state="clean" className="font-mono text-small text-accent">✓ CLEAN</span>;
 }
 
 export function isStale(m: Machine, now = Date.now()): boolean {
-  const t = Date.parse(m.last_reported_at);
-  return Number.isFinite(t) && now - t > STALE_DAYS * 86400_000;
+  return isStaleAt(m.last_reported_at, now);
 }
 
 export function MachinesPanel() {
@@ -85,10 +109,10 @@ export function MachinesPanel() {
                 <td className="pr-3 text-fg-2">{m.harnesses.join(", ") || "—"}</td>
                 <td className="pr-3 text-fg-2">
                   {isStale(m)
-                    ? `last seen ${new Date(m.last_reported_at).toLocaleDateString()}`
+                    ? `last seen ${lastSeenDate(m.last_reported_at)}`
                     : relTime(m.last_reported_at) ?? "—"}
                 </td>
-                <td className="pr-3"><MachineState machine={m} /></td>
+                <td className="pr-3"><MachineState machine={m} staleSince={isStale(m) ? m.last_reported_at : null} /></td>
                 <td className="text-right">
                   <Button
                     variant="ghost"

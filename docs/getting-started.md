@@ -1,6 +1,64 @@
 # Getting started
 
-## Run it (Docker — one command)
+## Try it on a repo (one command)
+
+Two tools, then one command, at a terminal, inside the repo:
+
+```bash
+uv tool install graphban-cli && uv tool install graphban-fleet
+# no `gban server install` needed first: with no server, the adopt offers it
+cd ~/code/your-repo
+gban adopt                   # guided: offers a server, signs you in, plans, asks before it applies
+```
+
+On a terminal `gban adopt` asks before each thing it would do. With no server configured and
+none installed on this computer it asks `Install a Graphban server on this computer now?
+[y/N]` and, on a yes, runs `gban server install` (below) for you — the sign-up URL, the wait
+for pairing and all. With no session it pairs this computer. Then it prints the plan — every
+file, home-config entry, service and rule it would touch — and asks `Apply these changes?
+[y/N]`; a yes is exactly `gban adopt --apply`, anything else writes nothing. If the install
+does not finish, the adopt stops with nothing written; run `gban adopt` again to resume.
+
+Without a terminal (a script, a pipe) nothing is asked, and the two steps are explicit:
+
+```bash
+gban server install          # Docker on this computer; opens the web app for your first account
+cd ~/code/your-repo
+gban adopt                   # the plan: every file, home-config entry and service it would touch
+gban adopt --apply           # make those changes, snapshotted first in one manifest
+```
+
+`--json` never prompts; `--yes` answers yes to every question.
+
+`gban server install` needs Docker, git and access to GitHub; it publishes the ports on
+127.0.0.1 only. The adopt finds the repo's project on the server, or plans one named after
+the directory that `--apply` creates. Run inside a checkout, `server install` runs no
+`gban setup` on it: once the server is up and you are signed in, it hands the checkout to
+`gban adopt` and prints the plan, so every change the repo gets goes through the adopt's
+manifest. Run elsewhere, it ends by naming the next step, `cd <your repo> && gban adopt`.
+
+`gban adopt` writes nothing until `--apply`. The apply records each repo file it writes,
+each `.gitignore` line, each `~/.claude.json` / `~/.grok/config.toml` / `~/.codex/config.toml`
+entry, each service and the credential it mints in `.graphban/adopt/<UTC time>/manifest.json`.
+
+To back out:
+
+```bash
+gban adopt --undo            # shows what the undo restores, deletes and leaves; on a terminal asks "Undo these changes? [y/N]"
+gban adopt --undo --apply    # restores the repo and home config from the manifest without asking; the server project is kept
+gban server uninstall        # stops and removes the server; the database is kept unless --delete-data
+```
+
+Like `gban adopt`, `--undo` alone changes nothing: it lists each repo file it would restore
+or delete, each home entry it would restore or remove, each service it would uninstall, the
+credential it would revoke and what happens to the project. Without a terminal it only
+previews; `--undo --apply` (or `--yes`) undoes. A file you changed since the adopt is left
+alone and named, with the hash the adopt wrote and the one it has now. `--undo --delete-project` also
+deletes the server project, after a confirmation. To run Graphban another way — Docker
+Compose from a clone, a native service, or a deployment — see [Run it from a clone](#run-it-from-a-clone-docker-compose) below and
+[Native install](native-install.md).
+
+## Run it from a clone (Docker Compose)
 
 ```bash
 cp .env.example .env      # optional; defaults work with zero external services
@@ -23,7 +81,11 @@ To run a team server on a Mac or a Linux box **without Docker**, see
 ## First run — create your account
 
 Open the web app and, on the sign-in screen, choose **Create an account**. Register with a
-name, handle, email, and password. A new account lands in the **Quick start** dialog:
+name, handle, email, and password. Use an email address that can receive mail: a reserved
+placeholder domain (`example.com`/`.net`/`.org`, or a `.example`, `.test`, `.invalid` or
+`.localhost` address) is refused, because password resets, invites and alerts could never
+reach it. A local demo can turn the check off with `ALLOW_PLACEHOLDER_EMAILS=true`
+([configuration](configuration.md)). A new account lands in the **Quick start** dialog:
 
 0. **Where is Graphban running?** *(self-host only)* — on the computer you code on, or on a
    dedicated server (with its address). The dialog pre-selects an answer from the address you
@@ -35,6 +97,13 @@ name, handle, email, and password. A new account lands in the **Quick start** di
 2. **Model** — stay **Offline** (the stub: chat is canned and nothing is graded; staying
    offline is recorded as your decision), point at **Ollama**, or paste a **Claude** key.
    Set `SECRET_ENCRYPTION_KEY` before pasting a key, or it is stored unencrypted.
+   If this server can reach **Claude Code** or the **Grok CLI** on its own host, each also
+   shows here as **Local · Claude Code** / **Local · Grok CLI**. It needs no API key and no
+   Ollama, and choosing it stores a local-harness credential in one click. A harness that is
+   installed but not signed in, or whose bridge isn't running, is listed greyed out with its
+   reason and the command that fixes it (for example `gban harness serve`). Harnesses appear
+   only after `gban setup` (step ③) has reported this computer with the harness bridge running.
+   So on a fresh install, step ② says so, and step ③ leads you back to ② once one is reported.
 4. **First job** — a prompt to paste into your agent, and live counts of code nodes, memories
    and items as it works. You don't have to wait for them.
 

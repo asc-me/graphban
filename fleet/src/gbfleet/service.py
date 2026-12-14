@@ -35,6 +35,7 @@ the wrong port. So the installing shell's PATH is recorded in the unit, and `sta
 """
 from __future__ import annotations
 
+import json
 import os
 import plistlib
 import shlex
@@ -95,7 +96,39 @@ CONFIG_DIR = Path.home() / ".config" / "gbfleet"
 #: terminals on one key are two agents. So a 15s restart is 240 rows an hour against a project
 #: with nothing to do, which is the shape of the PRD-39 walk finding (63 registrations, no
 #: ready work). Five minutes trades pickup latency for that, and `--every` moves it.
+#:
+#: GRPH-2444: it is the pickup interval only for NEW work. A cycle that ends with work in
+#: flight (a child still running, a review row held until CI answers on its head) does not
+#: exit to be restarted: `until.hold_cycles` waits on events (`events.py`: CI finished, a PR
+#: changed, an item's status changed) and uses this same number only as its fallback poll.
 RESTART_SEC = 300
+
+#: Consecutive cycles with nothing open before a service drain stops restarting
+#: (GRPH-1645). A closed PRD stops on the first cycle; this count is only the
+#: "still approved, but empty" case. Three matches `until`'s empty-tick patience
+#: without being a setting.
+QUIET_CYCLES = 3
+REASON_PRD_CLOSED = "prd-closed"
+REASON_NO_OPEN = "no-open-items"
+#: Clean exits that are NOT "idle between runs". `prd-closed` and `no-open-items`
+#: would otherwise print as a healthy idle, and launchd would keep starting them
+#: (GRPH-1645). ``merge-pending`` is an exit 0 while a signed-off pull request is
+#: still open (GRPH-1818).
+_NOT_BETWEEN_RUNS = (
+    "", "unready", "stalled", "stuck", "merge-pending", REASON_PRD_CLOSED, REASON_NO_OPEN,
+)
+
+#: Detail from `_running_launchd` / `_running_systemd` when the unit file is on disk
+#: and the supervisor has no job. Not a listed job whose exit code was unreadable:
+#: KeepAlive and Restart= never fire, so this must not read as "last exit unknown"
+#: (GRPH-1852).
+_NOT_LOADED = "not loaded"
+#: UnitFileState values that mean systemd will not start the unit. `enabled` and
+#: `static` are absent on purpose: a loaded, enabled unit that has exited is idle
+#: or dead, and that reading stays the exit line.
+_SYSTEMD_WILL_NOT_START = frozenset({
+    "disabled", "not-found", "masked", "masked-runtime", "bad", "invalid",
+})
 
 #: How long `install` waits before asking whether the job survived. Not tuning: `until`
 #: reaches the repo lock, the server and its first refusal in well under a second, so an
@@ -130,6 +163,185 @@ def err_reason(name: str, *, limit: int = 400) -> str:
         return ""
     last = lines[-1]
     return last if len(last) <= limit else last[: limit - 1] + "…"
+
+def last_run(name: str) -> tuple[str, int, str]:
+    """`(reason, unready_count, stall_phrase)` from the newest `until` JSON (GRPH-1698).
+
+    Exit 0 alone is not the idle signal: a `--line` drain exits 0 with `reason: unready` when
+    fixes are filed but not claimable. `stall_phrase` is empty unless that reason is
+    `stalled`; it names the ready items under `refused` so status can say which one stayed
+    refused (GRPH-1643). `("", 0, "")` means the log held no readable reason.
+    """
+    doc = _newest_summary(name)
+    if doc is None:
+        return "", 0, ""
+    un = doc.get("unready")
+    stall = ""
+    if doc["reason"] == "stalled":
+        stall = _stall_phrase(doc.get("refused"))
+    elif doc["reason"] == "stuck":
+        # GRPH-1962: the unfinished PRD items and why, the same clause shape.
+        stall = _stall_phrase(doc.get("stuck"))
+    return doc["reason"], len(un) if isinstance(un, list) else 0, stall
+
+
+def _newest_summary(name: str, *, latest: bool = False) -> dict | None:
+    """The newest `until` JSON summary in the drain's stdout log, or None.
+
+    `latest`: None when a later run's event lines follow that summary — the latest run
+    was killed before printing its own (GRPH-2335).
+    """
+    path = CONFIG_DIR / "logs" / f"{name}.log"
+    window = 65536
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            while True:
+                start = max(0, size - window)
+                fh.seek(start)
+                lines = fh.read().decode("utf-8", "replace").splitlines()
+                if start > 0 and lines:
+                    # The first line may begin mid-record; only whole lines are read.
+                    lines = lines[1:]
+                found = _summary_in(lines, latest=latest)
+                if found is _NO_LATEST:
+                    return None
+                if found is not None:
+                    return found
+                if start == 0:
+                    return None
+                # The newest record may be longer than the window (a large `resolutions`):
+                # widen rather than answer with an older run's reason.
+                window *= 4
+    except OSError:
+        return None
+
+
+#: What status says when it found nothing written by the latest run (GRPH-2318). Older
+#: text is never shown as the cause in its place.
+NO_LATEST_REASON = "no reason recorded by the latest run"
+
+
+def exit_reason(name: str, *, limit: int = 400) -> str:
+    """Why the latest run exited, from that run's own words (GRPH-2318).
+
+    Two sources, and only the one the latest run wrote counts. `until`'s final JSON
+    summary goes to `<name>.log`; a crash before it prints one leaves a traceback in
+    `<name>.err.log`. The err log is appended to forever, so its last line can be weeks
+    older than the exit being explained: it is used only when it was written at or after
+    the stdout log's last write, i.e. during or after the last run. Otherwise the
+    summary's `reason` and `detail` are the answer — unless event lines follow it, which
+    means a later run was killed before printing its own (GRPH-2335). When neither is from the latest run,
+    this says so — `NO_LATEST_REASON` — rather than quoting older text as the cause.
+    """
+    logs = CONFIG_DIR / "logs"
+    out_m = _mtime(logs / f"{name}.log")
+    err_m = _mtime(logs / f"{name}.err.log")
+    if err_m is not None and (out_m is None or err_m >= out_m):
+        said = err_reason(name, limit=limit)
+        if said:
+            return said
+    if out_m is not None:
+        doc = _newest_summary(name, latest=True)
+        if doc is not None:
+            detail = doc.get("detail")
+            said = doc["reason"]
+            if isinstance(detail, str) and detail.strip():
+                said = f"{said}: {detail.strip()}"
+            return said if len(said) <= limit else said[: limit - 1] + "…"
+    return NO_LATEST_REASON
+
+
+def _mtime(path: Path) -> float | None:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _drain_log(name: str) -> tuple[bool, str]:
+    """`(stalled, log_state)` from the service stdout log while the pid is alive.
+
+    `loop_silent` is the watchdog saying the loop has written nothing for longer than
+    its poll window (GRPH-1786). That is stalled. A file we could not read is `unread`,
+    which is not a clean running. A file that is not there yet is `absent`. Anything
+    else that was actually read is `live`.
+    """
+    path = CONFIG_DIR / "logs" / f"{name}.log"
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return False, "absent"
+    except OSError:
+        return False, "unread"
+    if _last_json_event(text) == "loop_silent":
+        return True, "stalled"
+    return False, "live"
+
+
+def _last_json_event(text: str) -> str:
+    for ln in reversed(text.splitlines()):
+        ln = ln.strip()
+        if not ln.startswith("{"):
+            continue
+        try:
+            doc = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(doc, dict) and "event" in doc:
+            return str(doc.get("event") or "")
+    return ""
+
+
+def _stall_phrase(refused: object) -> str:
+    """`GBC-125 bound_seat_refused (reach)` from a summary's `refused` list.
+
+    One clause per item, in the order the summary recorded them. A row that is
+    not an object is skipped: a bad element must not hide the ones that are real.
+    """
+    if not isinstance(refused, list):
+        return ""
+    parts: list[str] = []
+    for row in refused:
+        if not isinstance(row, dict):
+            continue
+        item = str(row.get("item") or "").strip()
+        reason = str(row.get("reason") or "").strip()
+        if item and reason:
+            parts.append(f"{item} {reason}")
+        elif item or reason:
+            parts.append(item or reason)
+    return "; ".join(parts)
+
+
+#: `_summary_in(latest=True)` met a later run's event before any summary (GRPH-2335).
+_NO_LATEST = {}
+
+
+def _summary_in(lines: list[str], *, latest: bool = False) -> dict | None:
+    """The newest `until` summary in `lines`, or None if they hold none.
+
+    `latest`: only the latest run's own summary counts (GRPH-2335). An `{"event": ...}`
+    line newer than every summary was written by a later run that was killed before it
+    printed one, so the older summary is not its answer: `_NO_LATEST`.
+    """
+    for ln in reversed(lines):
+        ln = ln.strip()
+        if not ln.startswith("{"):
+            continue
+        try:
+            doc = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        if isinstance(doc.get("reason"), str) and doc["reason"]:
+            return doc
+        if latest and "event" in doc:
+            return _NO_LATEST
+    return None
+
 
 #: What `until` is given if the operator passes nothing else. Nothing: an empty install is
 #: refused, because a service running `gbfleet until` with no server, project or repo is a
@@ -334,10 +546,78 @@ class Plan:
     common_dir: Path
     path_env: str
     every: int = RESTART_SEC
+    #: The service whose environment file this unit loads instead of writing its own
+    #: (GRPH-2293). Empty: the unit owns `<name>.env`. Set: `env_path` is that service's
+    #: file, install writes no key, and uninstall never deletes it.
+    credential: str = ""
 
     @property
     def argv(self) -> list[str]:
         return [self.binary, "until", *self.until_args]
+
+
+#: A hook that runs longer than this is killed (GRPH-1915).
+HOOK_TIMEOUT_S = 30.0
+
+
+class HookFailed(RuntimeError):
+    """The `--on-notify` command exited non-zero or ran past its time limit."""
+
+
+def run_hook(command: str, notice: dict, *, timeout: float = HOOK_TIMEOUT_S) -> None:
+    """Run the `--on-notify` command once with `notice` as JSON on stdin (GRPH-1915).
+
+    The command is never run through a shell. On POSIX it is split like a shell command
+    line (`shlex`) and run as an argv; on Windows the string goes to CreateProcess as is,
+    which splits it by the Windows rules (non-POSIX `shlex` would keep the quotes inside
+    each word). An operator who wants pipes or redirects names the shell themselves
+    (`sh -c '...'`). Raises `HookFailed` for a non-zero exit or a timeout; the caller logs
+    it and the drain carries on. On timeout the whole process group is killed, so a child
+    the hook started dies too.
+    """
+    import json
+    import shlex
+    import signal
+    import subprocess
+    posix = os.name == "posix"
+    argv: list[str] | str
+    if posix:
+        try:
+            argv = shlex.split(command)
+        except ValueError as exc:
+            raise HookFailed(f"hook command does not parse: {exc}: {command}") from exc
+    else:
+        argv = command.strip()
+    if not argv:
+        raise HookFailed("hook command is empty")
+    try:
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, text=True, start_new_session=posix)
+    except OSError as exc:
+        raise HookFailed(f"hook could not run: {exc}") from exc
+    try:
+        _, err = proc.communicate(json.dumps(notice), timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        try:
+            if posix:
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+        proc.communicate()
+        raise HookFailed(f"hook killed after {timeout:g}s: {command}") from exc
+    if proc.returncode != 0:
+        raise HookFailed(
+            f"hook exited {proc.returncode}: {command}: {(err or '').strip()[-300:]}")
+
+
+def hook_for(command: str | None):
+    """The `on_notice` callback for `until`, or None when no `--on-notify` was given."""
+    if not command:
+        return None
+    return lambda notice: run_hook(command, notice)
 
 
 def label_for(name: str) -> str:
@@ -408,6 +688,97 @@ def env_path_for(name: str) -> Path:
     return CONFIG_DIR / f"{name}.env"
 
 
+#: Written into every unit that borrows another service's credential file (GRPH-2293), so
+#: `uninstall` and `status` read the borrowing back from disk rather than guessing it.
+_CREDENTIAL_COMMENT = "gbfleet-credential:"
+#: The launchd form of the same record: a plist has no comments, so it is an environment
+#: variable. It names a SERVICE, never a key.
+CREDENTIAL_ENV = "GBFLEET_SERVICE_CREDENTIAL"
+
+
+def _credential_env_path(credential: str) -> Path:
+    """The existing env file `--credential` names, or a refusal naming the missing file."""
+    if not credential or any(c in credential for c in "/\\") or credential.startswith("."):
+        raise Refused(
+            f"--credential takes the name of an installed service (e.g. {DEFAULT_NAME}), "
+            f"not a path (got {credential!r})")
+    path = env_path_for(credential)
+    if not path.is_file():
+        raise Refused(
+            f"--credential {credential}: {path} does not exist, so there is no credential "
+            f"to borrow. Install that service first, or set ${API_KEY_ENV} and drop "
+            "--credential. No unit was written")
+    return path
+
+
+def borrowed_credential(name: str, kind: str) -> str:
+    """The service whose env file `name`'s installed unit loads, or "" when it owns its own.
+
+    Read from the unit on disk. A unit with no record — every unit written before
+    GRPH-2293 — owns `<name>.env`, which is what it loads.
+    """
+    unit = unit_path_for(name, kind)
+    try:
+        if not unit.is_file():
+            return ""
+        if kind == "launchd":
+            job = plistlib.loads(unit.read_bytes())
+            return str((job.get("EnvironmentVariables") or {}).get(CREDENTIAL_ENV, ""))
+        for line in _unit_text(unit.read_bytes()).splitlines():
+            if _CREDENTIAL_COMMENT in line:
+                # The first word: systemd's line carries a note after the name.
+                words = line.split(_CREDENTIAL_COMMENT, 1)[1].split("-->")[0].split()
+                return words[0] if words else ""
+    except (OSError, ValueError):
+        return ""
+    return ""
+
+
+def credential_path(name: str, kind: str) -> Path:
+    """The env file the installed unit for `name` loads. The path only; never its contents."""
+    borrowed = borrowed_credential(name, kind)
+    return env_path_for(borrowed or name)
+
+
+#: What `install` says when it has no `until` arguments and no unit of that name on disk.
+#: `install --name X` with no arguments reloads an existing unit instead (GRPH-1872); this
+#: refusal stays for a name nothing was ever written under, because a fresh install still
+#: has to be told what to run.
+_NOTHING_TO_RUN = (
+    "nothing to run: pass `until`'s own arguments after the command, e.g.\n"
+    "  gbfleet service install -- --repo /srv/graphban --server http://host:8080 "
+    "--project graphban --adapter claude --max-workers 2"
+)
+
+
+def watcher_refusal(ons: list[str], cap: int | None, adapter: str) -> str:
+    """Why a standing watcher may not be installed or run, or "" (GRPH-P115 D2, GRPH-2288).
+
+    One event per watcher, a spend cap chosen by the person installing it (no default, so
+    nobody gets a budget they did not choose), and an adapter that reports tokens, because a
+    cap over a vendor that prints no result record can never be reached.
+
+    Every event qualifies (GRPH-2309): answer and unstick children run on seats carrying the
+    watcher's tag (an unstick seat's `unstick:` wave is read under `watch-stuck-`), and the
+    watcher posts each one's attempt with the tokens its stdout reported.
+    """
+    from .adapters import ADAPTERS, reports_tokens
+
+    if len(ons) != 1:
+        return (f"a watcher watches one event, and {len(ons)} --on flags were given. Install "
+                "one watcher per event")
+    if not cap or cap < 1:
+        return ("--cap TOKENS is required with --on: one spend cap per watcher per rolling 24 "
+                "hours, and there is no default")
+    # `vendor[:model]`, as every `until --adapter` is written: the vendor is what reports.
+    if not reports_tokens(adapter.partition(":")[0]):
+        able = sorted(n for n in ADAPTERS if reports_tokens(n))
+        return (f"the {adapter!r} adapter reports no token usage, so the cap could never be "
+                "reached and would only look like protection. "
+                + (f"Adapters that report: {', '.join(able)}" if able else ""))
+    return ""
+
+
 def make_plan(
     until_args: list[str],
     *,
@@ -416,6 +787,8 @@ def make_plan(
     binary: str | None = None,
     path_env: str | None = None,
     every: int = RESTART_SEC,
+    on_notify: str | None = None,
+    credential: str = "",
 ) -> Plan:
     """Work out what would be written, refusing anything that cannot be right.
 
@@ -430,10 +803,33 @@ def make_plan(
             f"--every must be at least 1 second (got {every}); a zero delay makes a unit that "
             "fails at startup respawn as fast as the supervisor can fork it")
     if not until_args:
+        raise Refused(_NOTHING_TO_RUN)
+    if credential == name:
+        # Borrowing your own file is owning it, and uninstall would then keep a key it wrote.
+        credential = ""
+    env_path = _credential_env_path(credential) if credential else env_path_for(name)
+    if on_notify:
+        # `until` runs the hook; the unit just carries the flag, quoted like any argument.
+        until_args = [*until_args, "--on-notify", on_notify]
+    ons = [until_args[i + 1] for i, a in enumerate(until_args)
+           if a == "--on" and i + 1 < len(until_args)]
+    ons += [a.split("=", 1)[1] for a in until_args if a.startswith("--on=")]
+    if ons or "--on" in until_args:
+        cap = _value_of(until_args, "--cap")
+        problem = watcher_refusal(
+            ons, int(cap) if cap and cap.isdigit() else None,
+            _value_of(until_args, "--adapter") or "")
+        if problem:
+            raise Refused(problem)
+    if _value_of(until_args, "--drain") and (
+            _value_of(until_args, "--prd") is not None or "--line" in until_args
+            or any(a.startswith("--line=") for a in until_args)):
+        # GRPH-2395. `until` refuses the pair at every start; a unit that carries it would
+        # be a service that fails on every restart.
         raise Refused(
-            "nothing to run: pass `until`'s own arguments after the command, e.g.\n"
-            "  gbfleet service install -- --repo /srv/graphban --server http://host:8080 "
-            "--project graphban --adapter claude --max-workers 2")
+            "--drain takes its scopes from the drain record; it cannot be combined with "
+            "--prd or --line. Install the drain with --drain alone, and add each PRD or line "
+            "to it with add_to_drain")
     missing = [flag for flag in _REQUIRED_ARGS if flag not in until_args]
     if missing:
         raise Refused(
@@ -454,7 +850,7 @@ def make_plan(
     # everyone who opens the file, including the person debugging why the wrong repository
     # is being drained.
     root = root.resolve()
-    until_args = _replace_value(until_args, "--repo", str(root))
+    until_args = install_args(until_args)
     binary = binary or _this_gbfleet()
     try:
         common = repo_root(root)
@@ -465,7 +861,7 @@ def make_plan(
         kind=kind,
         label=label_for(name),
         unit_path=unit_path_for(name, kind),
-        env_path=env_path_for(name),
+        env_path=env_path,
         log_path=CONFIG_DIR / "logs" / f"{name}.log",
         err_path=CONFIG_DIR / "logs" / f"{name}.err.log",
         binary=binary,
@@ -476,6 +872,7 @@ def make_plan(
         # supervisor's PATH, and every one of them is the reason this service exists.
         path_env=path_env if path_env is not None else os.environ.get("PATH", ""),
         every=every,
+        credential=credential,
     )
 
 
@@ -518,6 +915,19 @@ def _this_gbfleet() -> str:
             "look up on a PATH it does not have — install it with "
             "`uv tool install graphban-fleet` and try again")
     return str(Path(found).resolve())
+
+
+def install_args(until_args: list[str]) -> list[str]:
+    """The `until` argv a unit carries for `until_args`, worked out without the disk.
+
+    `make_plan` installs exactly this, so `drain create` can compare it with its dry run
+    before anything is cloned (GRPH-1975). `--repo` is resolved the way `make_plan`
+    resolves it; `Path.resolve` does not need the directory to exist yet.
+    """
+    repo = _value_of(until_args, "--repo")
+    if repo is None:
+        return list(until_args)
+    return _replace_value(until_args, "--repo", str(Path(repo).resolve()))
 
 
 def _replace_value(args: list[str], flag: str, value: str) -> list[str]:
@@ -572,7 +982,8 @@ def _render_schtasks_runner(plan: Plan) -> str:
     return (
         "@echo off\r\n"
         f"rem {_PATH_COMMENT}{path}\r\n"
-        f'if exist "{env}" for /f "usebackq eol=# tokens=1,* delims==" %%a in ("{env}") '
+        + (f"rem {_CREDENTIAL_COMMENT}{plan.credential}\r\n" if plan.credential else "")
+        + f'if exist "{env}" for /f "usebackq eol=# tokens=1,* delims==" %%a in ("{env}") '
         f'do set "%%a=%%b"\r\n'
         f'set "PATH={path}"\r\n'
         f'set "{SERVICE_NAME_ENV}={plan.name}"\r\n'
@@ -599,9 +1010,11 @@ def _render_schtasks(plan: Plan) -> bytes:
     interval = _iso_duration(plan.every)
     # UTF-16 LE with BOM is what `schtasks /Create /XML` accepts most reliably.
     path_comment = f"{_PATH_COMMENT}{plan.path_env}"
+    credential_comment = (f"<!-- {_CREDENTIAL_COMMENT}{plan.credential} -->\n"
+                          if plan.credential else "")
     xml = f"""<?xml version="1.0" encoding="UTF-16"?>
 <!-- {path_comment} -->
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+{credential_comment}<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <URI>\\{task_name(plan.name)}</URI>
     <Description>Graphban fleet drain ({plan.name}) — user-domain Task Scheduler, not a Session-0 service</Description>
@@ -673,7 +1086,9 @@ def _render_systemd(plan: Plan) -> str:
     `EnvironmentFile` rather than `Environment=`: the key lives in a file only this user can
     read, and a unit file may never carry one.
     """
-    return f"""[Unit]
+    borrowed = (f"# {_CREDENTIAL_COMMENT} {plan.credential} — borrowed; uninstall never "
+                f"deletes {plan.env_path}\n" if plan.credential else "")
+    return f"""{borrowed}[Unit]
 Description=Graphban fleet drain ({plan.name})
 Documentation=https://github.com/asc-me/graphban/blob/main/fleet/README.md
 After=network-online.target
@@ -743,6 +1158,9 @@ def _render_launchd(plan: Plan) -> bytes:
                                  SERVICE_NAME_ENV: plan.name,
                                  SERVICE_EVERY_ENV: str(plan.every)},
     }
+    if plan.credential:
+        # A service name, not a key: what uninstall reads to leave that file alone.
+        job["EnvironmentVariables"][CREDENTIAL_ENV] = plan.credential
     return plistlib.dumps(job, sort_keys=True)
 
 
@@ -763,7 +1181,23 @@ def write_env(plan: Plan, api_key: str) -> list[str]:
     """The credential file. Returns warnings, never raises on a permission it could not set."""
     plan.env_path.parent.mkdir(parents=True, exist_ok=True)
     restrict_to_owner(plan.env_path.parent)
-    plan.env_path.write_text(f"{API_KEY_ENV}={api_key}\n", encoding="utf-8")
+    # Atomic (GRPH-1974): a temp file in the same directory, created owner-only, then renamed
+    # over the target. A reader — the unit starting, or a second `drain create` — sees the old
+    # file or the new one, never a half-written key, and the key is never on disk under a
+    # wider mode for the moment between a write and a chmod.
+    tmp = plan.env_path.with_name(f".{plan.env_path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"{API_KEY_ENV}={api_key}\n")
+        restrict_to_owner(tmp)
+        os.replace(tmp, plan.env_path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     restrict_to_owner(plan.env_path)
     # Asked for, then CHECKED. The platform where the request quietly does nothing is exactly
     # the platform where nobody was looking (GRPH-584), and this file holds a live key.
@@ -771,6 +1205,102 @@ def write_env(plan: Plan, api_key: str) -> list[str]:
         return [f"{plan.env_path} could not be restricted to you and may be readable by "
                 f"others on this host; it contains a live API key"]
     return []
+
+
+def installed_unit_path(name: str, *, kind: str = "") -> Path:
+    """The unit file already written for `name`.
+
+    Refuses with ``nothing to run`` when that file is not there: `install --name X`
+    with no `until` arguments is a reload, and a reload of a unit nobody wrote is
+    still a fresh install that has not been told what to run (GRPH-1872).
+    """
+    found = host()
+    kind = kind or found.kind
+    if not kind:
+        raise Refused(found.why)
+    path = unit_path_for(name, kind)
+    if not path.is_file():
+        raise Refused(_NOTHING_TO_RUN)
+    return path
+
+
+def refresh_env(name: str, api_key: str, *, kind: str = "") -> list[str]:
+    """Rewrite the unit's own `<name>.env` from `api_key` (a reload picks up a drifted key).
+
+    A unit that borrows another service's credential does not own that file, so it is left
+    alone; so is a reload with no key. Returns warnings, like `write_env`.
+    """
+    kind = kind or host().kind
+    if not api_key or not kind or borrowed_credential(name, kind):
+        return []
+    from types import SimpleNamespace
+    return write_env(SimpleNamespace(env_path=env_path_for(name)), api_key)  # type: ignore[arg-type]
+
+
+def reload_installed(name: str, *, kind: str = "") -> Status:
+    """Load the unit already on disk for `name`, without rewriting it.
+
+    This is what `gbfleet service install --name X` does when no `until` arguments
+    follow. Status prints that command for a unit that is installed but not loaded;
+    the arguments are already in the unit, and asking for them again is why the
+    remedy used to refuse. launchd gets `bootstrap gui/<uid>`; systemd gets
+    `--user enable --now`. The file's bytes are not touched.
+    """
+    found = host()
+    kind = kind or found.kind
+    path = installed_unit_path(name, kind=kind)
+    _load_existing(name, kind, path)
+    return _status_after_load(name, kind)
+
+
+def _status_after_load(name: str, kind: str) -> Status:
+    """Whether the job stayed up, read after it has had a chance to exit or settle.
+
+    Accepted is not running. `until` exits when there is no ready work, and a read
+    in the same instant as the load is a coin flip (GRPH-1312).
+    """
+    time.sleep(SETTLE)
+    state = status(name, kind=kind)
+    waited = 0.0
+    while state.running and waited < HEALTH_WINDOW:
+        time.sleep(HEALTH_POLL)
+        waited += HEALTH_POLL
+        state = status(name, kind=kind)
+    return state
+
+
+def _load_existing(name: str, kind: str, path: Path) -> str:
+    """Hand the supervisor the unit file that is already written. Do not render another."""
+    if kind == "launchd":
+        domain = _launchd_gui_domain()
+        if domain is None:
+            raise Refused(
+                "launchd domain needs a numeric uid; os.getuid is absent, so this unit "
+                "cannot be bootstrapped")
+        # The plist path is the job. No bootout first: this is the not-loaded case,
+        # and bootout of a label launchd does not have is not the load.
+        code, out = _run(["launchctl", "bootstrap", domain, str(path)])
+        if code != 0:
+            # A job that is already loaded answers non-zero. One retry covers the
+            # asynchronous gap the installer already knows; status is the verdict.
+            code, out = _run(["launchctl", "bootstrap", domain, str(path)])
+        return out
+    if kind == "schtasks":
+        tn = task_name(name)
+        # `/Create /F` re-registers the task from the XML already on disk. It does
+        # not write that file; a `/Change` of a task the scheduler has dropped
+        # would refuse, which is the not-loaded case again.
+        code, out = _run(["schtasks", "/Create", "/TN", tn, "/XML", str(path), "/F"])
+        if code != 0:
+            return out
+        _code, run_out = _run(["schtasks", "/Run", "/TN", tn])
+        return (out + ("\n" + run_out if run_out else "")).strip()
+    # A unit file systemd has dropped (LoadState=not-found) is invisible to
+    # `enable` until the user manager re-reads the directory. That re-read is not
+    # a rewrite of the file.
+    _run(["systemctl", "--user", "daemon-reload"])
+    _code, out = _run(["systemctl", "--user", "enable", "--now", unit_name(name)])
+    return out
 
 
 def install(plan: Plan, api_key: str) -> Installed:
@@ -781,11 +1311,17 @@ def install(plan: Plan, api_key: str) -> Installed:
     a unit that exits immediately. So the last step is a fresh `status()` read, and its answer
     is what gets reported.
     """
-    if not api_key:
+    if not api_key and not plan.credential:
         raise Refused(
             f"${API_KEY_ENV} is not set in this shell. The service needs it, and it is read "
             "from your environment now rather than typed on a command line, because argv is "
-            "world-readable")
+            f"world-readable. To reuse an installed service's key instead, pass "
+            f"`--credential <service>` (e.g. `--credential {DEFAULT_NAME}`)")
+    if plan.credential and not plan.env_path.is_file():
+        # Checked at plan time too; re-read here because the file can go in between.
+        raise Refused(
+            f"--credential {plan.credential}: {plan.env_path} does not exist. "
+            "No unit was written")
     unit = render(plan)
     # Two guards, and the second is the one that cannot be fooled. `secrets_in` finds a
     # credential put where credentials go; this finds THIS key wherever it ended up —
@@ -809,7 +1345,9 @@ def install(plan: Plan, api_key: str) -> Installed:
             "refusing to write a unit that would carry a credential: "
             + "; ".join(leaked)
             + ". A unit file is world-readable; the key belongs in the environment file")
-    warnings = write_env(plan, api_key)
+    # A borrowed credential is never written: the file belongs to the service that owns it,
+    # and a second copy of the same key is what `--credential` exists to avoid (GRPH-2293).
+    warnings = [] if plan.credential else write_env(plan, api_key)
     plan.log_path.parent.mkdir(parents=True, exist_ok=True)
     plan.unit_path.parent.mkdir(parents=True, exist_ok=True)
     plan.unit_path.write_bytes(unit)
@@ -824,20 +1362,9 @@ def install(plan: Plan, api_key: str) -> Installed:
         detail = _load_launchd(plan)
     else:
         detail = _load_systemd(plan)
-    # A beat before asking. `until` reaches the lock, the server and its first decision in
-    # well under a second, so an immediate read is a coin flip between "running" and whatever
-    # it became — and the walk that found this got "running" from `install` and "NOT running"
-    # from `status` one command later, describing the same healthy service two ways.
-    time.sleep(SETTLE)
-    state = status(plan.name, kind=plan.kind)
-    # GRPH-1312. One reading is a coin flip for a job that refuses at startup: it reads
-    # "running" and is gone a second later. Keep watching for the health window; a job that
-    # exits inside it is reported with its exit code and its err log's reason.
-    waited = 0.0
-    while state.running and waited < HEALTH_WINDOW:
-        time.sleep(HEALTH_POLL)
-        waited += HEALTH_POLL
-        state = status(plan.name, kind=plan.kind)
+    # A beat before asking, then the health window (GRPH-1312). One reading is a coin flip
+    # for a job that refuses at startup: it reads "running" and is gone a second later.
+    state = _status_after_load(plan.name, plan.kind)
     if plan.kind == "systemd" and linger() is False:
         warnings.append(
             "this user has no linger, so systemd stops your services when your last session "
@@ -852,8 +1379,213 @@ def install(plan: Plan, api_key: str) -> Installed:
                      state=state)
 
 
+def quiet_state_path(name: str) -> Path:
+    """Where a service drain remembers how many empty cycles it has already seen."""
+    return CONFIG_DIR / "quiet" / f"{name}.json"
+
+
+def note_quiet_cycle(name: str, prd: str) -> int:
+    """Count one more cycle in which `prd` had nothing open. A different PRD starts at 1.
+
+    Each launchd start is a fresh process, so the count has to live on disk. A
+    read that fails is cycle 1, not a silent zero that never reaches the stop.
+    """
+    path = quiet_state_path(name)
+    data: dict = {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    if data.get("prd") != prd:
+        data = {"prd": prd, "cycles": 0}
+    data["cycles"] = int(data.get("cycles") or 0) + 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return int(data["cycles"])
+
+
+def notice_state_path(name: str) -> Path:
+    """Where a service drain keeps the last notice it sent (GRPH-1916)."""
+    return CONFIG_DIR / "notice" / f"{name}.json"
+
+
+def record_notice(name: str, notice: dict) -> None:
+    """Remember the notice `until` just sent, so `service status` can read it back.
+
+    Written only when the server said the notice changed something, so the file is the
+    last change of state. `working` is kept too: it supersedes an older drained/stalled.
+    A write that fails is dropped; the notice itself already went out.
+    """
+    path = notice_state_path(name)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(notice), encoding="utf-8")
+    except OSError:
+        return
+
+
+def last_notice(name: str) -> dict | None:
+    """The last recorded notice, or None when there is none or it cannot be read."""
+    try:
+        loaded = json.loads(notice_state_path(name).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return loaded if isinstance(loaded, dict) and loaded.get("outcome") else None
+
+
+def notice_lines(notice: dict | None) -> list[str]:
+    """What `service status` prints for the last notice. "stalled (held)" is a drain stall;
+    "stalled (silent)" is the `loop_silent` check and is never printed here."""
+    if not notice:
+        return []
+    outcome = str(notice.get("outcome") or "")
+    when = str(notice.get("sent_at") or "unknown time")
+    if outcome == "drained":
+        return [f"  last notice: drained, sent {when}"]
+    if outcome == "stalled":
+        lines = [f"  last notice: stalled (held), sent {when}"]
+        stuck = notice.get("no_progress")
+        if isinstance(stuck, dict):
+            # GRPH-2428. The stall was the drain going nowhere: the passes and what they cost.
+            spend = stuck.get("spend") if isinstance(stuck.get("spend"), dict) else {}
+            lines.append(
+                f"    no progress for {stuck.get('count')} passes; spent "
+                f"{spend.get('tokens', 0)} tokens over {spend.get('children', 0)} children")
+        for row in notice.get("open") or []:
+            if isinstance(row, dict):
+                lines.append(f"    {row.get('item')}: {row.get('reason')}")
+        return lines
+    return [f"  last notice: {outcome}, sent {when}"]
+
+
+# ---- GRPH-2428: a drain that stopped for no progress reads `stalled`, not `running` ----
+#
+# Its own file, not the last notice: every later cycle may post another notice (`stuck`,
+# `working` for another item) and overwrite that one, while the stall is still in force.
+# `until` writes this when the count reaches its limit and removes it on the first pass
+# that makes progress, or once a person clears a stopped item.
+
+def no_progress_state_path(name: str) -> Path:
+    """Where a service drain keeps the no-progress stall in force."""
+    return CONFIG_DIR / "no-progress" / f"{name}.json"
+
+
+def record_no_progress(name: str, stall: dict) -> None:
+    """Remember the stall (`count`, `reason`, `items`, `spend`, `refusals`). A write that
+    fails is dropped; the notice and the item blockers already say it."""
+    path = no_progress_state_path(name)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(stall), encoding="utf-8")
+    except OSError:
+        return
+
+
+def clear_no_progress(name: str) -> None:
+    """The drain moved again, or a person let its items go."""
+    try:
+        no_progress_state_path(name).unlink()
+    except OSError:
+        return
+
+
+def last_no_progress(name: str) -> dict | None:
+    """The stall in force, or None when there is none or it cannot be read."""
+    try:
+        loaded = json.loads(no_progress_state_path(name).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return loaded if isinstance(loaded, dict) and loaded.get("count") else None
+
+
+# ---- GRPH-2457: the stage totals of the last item the drain completed ----
+
+def stage_totals_state_path(name: str) -> Path:
+    """Where a service drain keeps the stage totals of the last item it saw merged."""
+    return CONFIG_DIR / "stage-timings" / f"{name}.json"
+
+
+def record_stage_totals(name: str, completed: dict) -> None:
+    """Remember `{item, completed_at, totals}`. A write that fails is dropped."""
+    path = stage_totals_state_path(name)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(completed), encoding="utf-8")
+    except OSError:
+        return
+
+
+def last_stage_totals(name: str) -> dict | None:
+    """The last completed item's totals, or None when none is recorded or readable."""
+    try:
+        loaded = json.loads(stage_totals_state_path(name).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return loaded if isinstance(loaded, dict) and loaded.get("item") else None
+
+
+def stage_lines(completed: dict | None) -> list[str]:
+    """What `service status` prints for the last completed item: every stage, in order."""
+    from .drain_outcome import stage_totals_line
+
+    line = stage_totals_line(completed)
+    return [f"  last completed: {line}"] if line else []
+
+
+def reset_quiet_cycle(name: str) -> None:
+    """The PRD has open items again. The empty-cycle count does not carry over."""
+    try:
+        quiet_state_path(name).unlink()
+    except OSError:
+        return
+
+
+def _launchd_gui_domain() -> str | None:
+    """`gui/<numeric uid>` for launchctl, or None where `os.getuid` does not exist.
+
+    Windows has no `os.getuid`. A test that forces `host()` to launchd still
+    runs this branch there, and `hostos.user_tag()` is a name on Windows.
+    launchctl's domain is `gui/<numeric uid>`, so a missing uid is not a name.
+    """
+    getuid = getattr(os, "getuid", None)
+    if getuid is None:
+        return None
+    return f"gui/{getuid()}"
+
+
+def stop_restarting(name: str) -> str:
+    """Unload this service so a clean exit is not started again (GRPH-1645).
+
+    The unit file keeps `KeepAlive` / `Restart=always`. An already-installed job
+    stops because this process boots it out, not because anybody re-renders the
+    plist. A one-off `until` does not call this. An unknown host is a no-op.
+    """
+    found = host()
+    if found.kind == "launchd":
+        domain = _launchd_gui_domain()
+        if domain is None:
+            return "launchd domain needs a numeric uid; os.getuid is absent"
+        _code, out = _run(["launchctl", "bootout", f"{domain}/{label_for(name)}"])
+        return out
+    if found.kind == "systemd":
+        _code, out = _run(["systemctl", "--user", "disable", "--now", unit_name(name)])
+        return out
+    if found.kind == "schtasks":
+        tn = task_name(name)
+        _run(["schtasks", "/End", "/TN", tn])
+        _code, out = _run(["schtasks", "/Change", "/TN", tn, "/DISABLE"])
+        return out
+    return found.why
+
+
 def _load_launchd(plan: Plan) -> str:
-    domain = f"gui/{os.getuid()}"
+    domain = _launchd_gui_domain()
+    if domain is None:
+        raise Refused(
+            "launchd domain needs a numeric uid; os.getuid is absent, so this unit "
+            "cannot be bootstrapped")
     # Idempotent: a re-install replaces a running job rather than failing against it. The
     # error from booting out something that is not loaded is not interesting.
     _run(["launchctl", "bootout", f"{domain}/{plan.label}"])
@@ -889,6 +1621,15 @@ def _load_schtasks(plan: Plan) -> str:
     return (out + ("\n" + run_out if run_out else "")).strip() or f"registered {tn}"
 
 
+#: ``idle`` consults this set: ``_NOT_BETWEEN_RUNS``. ``""`` is "the log was read and
+#: named nothing" (GRPH-1698). ``stalled`` exits non-zero, so it is excluded from idle
+#: defensively and is not unsettled. ``merge-pending`` exits 0 while a signed-off pull
+#: request is still open (GRPH-1818): reading it as idle is how that PR was left behind.
+#: ``prd-closed`` and ``no-open-items`` are the same exclusion (GRPH-1645).
+_NOT_A_DRAINED_EXIT = frozenset(_NOT_BETWEEN_RUNS)
+_UNSETTLED_EXIT = frozenset({"", "unready", "merge-pending"})
+
+
 @dataclass(frozen=True)
 class Status:
     """Three answers about a service, never two.
@@ -914,14 +1655,87 @@ class Status:
     last_exit: int | None = None
     #: Windows logout policy, named rather than guessed (GRPH-852). Empty on POSIX.
     logon_policy: str = ""
-    #: Why it died, from the err log's last line, when it is not running and last exited
-    #: non-zero (GRPH-1312). Empty otherwise, and empty when the log is unreadable.
+    #: Why it died, when it is not running and last exited non-zero (GRPH-1312): the
+    #: latest run's summary, or its stderr when that was written during or after the run
+    #: (GRPH-2318); `NO_LATEST_REASON` when neither is from the latest run. Empty otherwise.
     reason: str = ""
+    #: The newest `until` run's JSON `reason` from the drain's log (GRPH-1698). None means the
+    #: log was not consulted; "" means it was and held no reason.
+    run_reason: str | None = None
+    unready: int = 0
+    #: `GBC-125 bound_seat_refused (reach)` when `run_reason` is `stalled` (GRPH-1643).
+    #: Empty when the log named the stall without a `refused` row. On `stuck` (GRPH-1962)
+    #: it names each unfinished item and its reason, from the summary's `stuck` list.
+    stall: str = ""
+    #: The process is alive and the loop has logged `loop_silent` (GRPH-1786). A pid is
+    #: not a working drain: launchd kept the 2026-11-20 process as running for 50 minutes
+    #: after it stopped writing.
+    stalled: bool = False
+    #: The last drain notice written under GRPH-1912, or None (GRPH-1916).
+    notice: dict | None = None
+    #: "live", "stalled", "absent", "unread", or "" when status did not look at the log.
+    #: Empty is the constructed-Status default and still reads as running.
+    log_state: str = ""
+    #: The unit file exists and the supervisor has no job, so it will not restart
+    #: (GRPH-1852). False is not "loaded": a listed job that has exited stays False
+    #: and keeps its exit line. Only True is the fault.
+    not_loaded: bool = False
+    #: The environment file the installed unit loads (GRPH-2293). The path only — status
+    #: never reads or prints the key. None when not installed.
+    env_path: Path | None = None
+    #: The service whose file that is, when the unit borrowed it with `--credential`.
+    credential: str = ""
+    #: The no-progress stall in force (GRPH-2428): `{count, reason, items, spend, ...}`, or
+    #: None. The drain spawned children for several passes and nothing moved, so it stopped
+    #: spawning for those items and told a person. Read before `running`: the process is
+    #: restarted every interval, and on GBC-P24 it read `running` for seven hours.
+    no_progress: dict | None = None
+    #: GRPH-2457. `{item, completed_at, totals}` for the last item this drain saw merged:
+    #: seconds per stage, waiting to be picked through waiting to merge. None when none.
+    stage_totals: dict | None = None
+
+    @property
+    def no_progress_phrase(self) -> str:
+        """`no progress for 3 passes in a row (...); spent ...; the children were told: ...`"""
+        stall = self.no_progress or {}
+        return str(stall.get("reason") or
+                   f"no progress for {stall.get('count')} passes in a row")
 
     @property
     def idle(self) -> bool:
-        """Installed, not running, and last exited cleanly: the normal state between cycles."""
+        """Installed, not running, and last exited cleanly: the normal state between cycles.
+
+        A closed PRD and a PRD with nothing open for several cycles are clean exits
+        that must not read as "idle between runs" — that reading is what kept
+        launchd restarting them (GRPH-1645). A clean exit whose reason is
+        ``merge-pending`` is not this either (GRPH-1818): the pull request is still open.
+        A unit file with no job behind it is not idle either: nothing will start it.
+        """
+        if self.not_loaded:
+            return False
+        if self.no_progress:
+            # GRPH-2428. Stopped and waiting on a person is not the pause between cycles.
+            return False
+        return self._exited_clean and self.run_reason not in _NOT_A_DRAINED_EXIT
+
+    @property
+    def _exited_clean(self) -> bool:
         return bool(self.installed) and self.running is False and self.last_exit == 0
+
+    @property
+    def unsettled(self) -> bool:
+        """Exited 0 but NOT idle: `unready`, `merge-pending`, no readable reason, or a
+        no-progress stall in force (GRPH-2428).
+
+        Not a crash either — the drain ran and exited cleanly — so install and doctor must not
+        report it as dead; they print `line()` instead. ``merge-pending`` (GRPH-1818) is a
+        signed-off pull request still open, the same shape as ``unready`` (GRPH-1698): exit 0,
+        queue not drained.
+        """
+        if self._exited_clean and self.no_progress:
+            # GRPH-2428. Exited 0 and stopped for no progress: not idle, and not a crash.
+            return True
+        return self._exited_clean and self.run_reason in _UNSETTLED_EXIT
 
     def line(self) -> str:
         where = self.kind
@@ -931,13 +1745,54 @@ class Status:
             return f"{self.name}: unknown — {self.detail}"
         if not self.installed:
             return f"{self.name}: not installed ({where})"
+        if self.not_loaded:
+            # Distinct from "last exit unknown": that one is a loaded job whose exit
+            # launchd would not say. This one will not be restarted (GRPH-1852).
+            return (
+                f"{self.name}: installed but not loaded, so it will not restart "
+                f"({where}, {self.unit_path}). "
+                f"Run `gbfleet service install --name {self.name}` again."
+            )
         if self.running is None:
             return f"{self.name}: installed at {self.unit_path}, running unknown — {self.detail}"
+        if self.no_progress and (self.running or self.last_exit in (None, 0, 1)):
+            # GRPH-2428. Before `running` and before `idle`. Exit 0 and 1 are a drain's own
+            # outcomes; any other exit is a start-up refusal or a crash, and that is said.
+            return (f"{self.name}: stalled: {self.no_progress_phrase} "
+                    f"({where}, {self.unit_path})")
         if self.running:
+            if self.stalled:
+                return f"{self.name}: stalled ({where}, {self.unit_path})"
+            if self.log_state == "unread":
+                return f"{self.name}: running, log unread ({where}, {self.unit_path})"
+            if self.log_state == "absent":
+                return f"{self.name}: running, no log yet ({where}, {self.unit_path})"
             return f"{self.name}: running ({where}, {self.unit_path})"
+        if self.run_reason == "stalled":
+            phrase = self.stall or "a ready item stayed refused"
+            return f"{self.name}: stalled: {phrase} ({where}, {self.unit_path})"
+        if self.run_reason == "stuck":
+            # GRPH-1962. Not idle: the PRD still has build items that are not done
+            # and not parked on a person.
+            phrase = self.stall or "the PRD has unfinished items"
+            return f"{self.name}: stuck: {phrase} ({where}, {self.unit_path})"
+        if self.run_reason == REASON_PRD_CLOSED:
+            return (f"{self.name}: PRD closed; not restarting "
+                    f"({where}, {self.unit_path})")
+        if self.run_reason == REASON_NO_OPEN:
+            return (f"{self.name}: no open items for {QUIET_CYCLES} cycles; not restarting "
+                    f"({where}, {self.unit_path})")
         if self.idle:
             return (f"{self.name}: idle between runs, last exit 0 ({where}, "
                     f"{self.unit_path})")
+        if self.unsettled:
+            if self.run_reason == "unready":
+                return (f"{self.name}: unready, last exit 0, {self.unready} line item(s) "
+                        f"filed but not claimable ({where}, {self.unit_path})")
+            if self.run_reason == "merge-pending":
+                return (f"{self.name}: merge-pending, last exit 0, a signed-off pull "
+                        f"request is still open ({where}, {self.unit_path})")
+            return (f"{self.name}: last exit 0, reason unknown ({where}, {self.unit_path})")
         exit_code = "unknown" if self.last_exit is None else str(self.last_exit)
         said = f" — {self.reason}" if self.reason else ""
         return (f"{self.name}: NOT running, last exit {exit_code} ({where}, "
@@ -961,11 +1816,28 @@ def status(name: str = DEFAULT_NAME, *, kind: str = "") -> Status:
         alive, detail, last_exit = _running_schtasks(name)
     else:
         alive, detail, last_exit = _running_systemd(name)
+    # The runners say `_NOT_LOADED` only when they looked and the job was absent.
+    # A failed `launchctl` stays `running is None` and must not land here.
+    not_loaded = detail == _NOT_LOADED
     died = alive is False and last_exit not in (None, 0)
+    # Read the summary whenever the process has exited, not only on exit 0. A stall
+    # exits non-zero (GRPH-1643); looking only at exit 0 left that log unread and
+    # status said "NOT running" with no item.
+    if alive is False and last_exit is not None:
+        run_reason, unready, stall = last_run(name)
+    else:
+        run_reason, unready, stall = None, 0, ""
+    stalled, log_state = _drain_log(name) if alive else (False, "")
+    borrowed = borrowed_credential(name, kind)
     return Status(name=name, kind=kind, installed=True, running=alive, unit_path=unit,
                   detail=detail, linger=linger(), path_env=_path_in(unit, kind),
                   last_exit=last_exit, logon_policy=policy,
-                  reason=err_reason(name) if died else "")
+                  reason=exit_reason(name) if died else "",
+                  run_reason=run_reason, unready=unready, stall=stall,
+                  stalled=stalled, log_state=log_state, not_loaded=not_loaded,
+                  notice=last_notice(name), env_path=env_path_for(borrowed or name),
+                  credential=borrowed, no_progress=last_no_progress(name),
+                  stage_totals=last_stage_totals(name))
 
 
 def _path_in(unit: Path, kind: str) -> str:
@@ -1001,8 +1873,42 @@ def _running_systemd(name: str) -> tuple[bool | None, str, int | None]:
     if out in ("active", "activating"):
         return True, out, None
     if out in ("inactive", "failed", "deactivating"):
+        # `inactive` is also what systemd prints for a unit file it has never
+        # loaded. The exit code of a job it does not have is the wrong story
+        # (GRPH-1852): Restart= will not fire. None from the probe is "could
+        # not ask", which stays the exit line rather than this alarm.
+        if _systemd_job_loaded(name) is False:
+            return False, _NOT_LOADED, None
         return False, out, _last_exit_systemd(name)
     return None, out or f"systemctl said nothing (exit {code})", None
+
+
+def _systemd_job_loaded(name: str) -> bool | None:
+    """Whether systemd has this unit loaded and will start it.
+
+    False when LoadState is not ``loaded``, or the unit file is disabled, masked,
+    or not-found: the file on disk is not a job. None when ``systemctl show``
+    will not say — that is not "not loaded".
+    """
+    code, out = _run(["systemctl", "--user", "show", unit_name(name),
+                      "--property=LoadState", "--property=UnitFileState"])
+    if code != 0 or "=" not in out:
+        return None
+    fields: dict[str, str] = {}
+    for line in out.splitlines():
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        fields[key.strip()] = value.strip()
+    load = fields.get("LoadState")
+    unit_file = fields.get("UnitFileState")
+    if load is None and unit_file is None:
+        return None
+    if load not in (None, "", "loaded"):
+        return False
+    if unit_file in _SYSTEMD_WILL_NOT_START:
+        return False
+    return True
 
 
 def _last_exit_systemd(name: str) -> int | None:
@@ -1041,7 +1947,9 @@ def _running_launchd(label: str) -> tuple[bool | None, str, int | None]:
             if parts[0] == "-":
                 return False, f"last exit {parts[1]}", last
             return True, f"pid {parts[0]}", last
-    return False, "not listed by launchd", None
+    # The plist can outlive the job. KeepAlive never restarts a label launchd
+    # does not have, which is not "we could not read the exit code" (GRPH-1852).
+    return False, _NOT_LOADED, None
 
 
 def _running_schtasks(name: str) -> tuple[bool | None, str, int | None]:
@@ -1137,9 +2045,12 @@ def value_of(args: list[str], flag: str) -> str | None:
 def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
     """Stop it and remove what was written. Returns what was actually removed.
 
-    **The environment file goes too.** It exists only to feed this unit, and a live API key
-    left in `~/.config` after an uninstall is the kind of leftover nobody goes looking for.
-    On Windows the cmd runner that sources it is removed with it.
+    **The environment file goes too** — when this unit wrote it. It exists only to feed this
+    unit, and a live API key left in `~/.config` after an uninstall is the kind of leftover
+    nobody goes looking for. A unit installed with `--credential` (GRPH-2293) borrowed
+    another service's file, and deleting it would break that service: it is left alone, and
+    so is any `<name>.env` the borrowing unit never wrote. On Windows the cmd runner that
+    sources it is removed with it.
     """
     found = host()
     kind = kind or found.kind
@@ -1147,13 +2058,18 @@ def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
         raise Refused(found.why)
     removed: list[str] = []
     unit = unit_path_for(name, kind)
+    # Read BEFORE the unit goes: the record of a borrowed credential lives in it.
+    borrowed = borrowed_credential(name, kind)
     if kind == "launchd":
-        _run(["launchctl", "bootout", f"gui/{os.getuid()}/{label_for(name)}"])
+        # Windows has no os.getuid; a launchd host forced there has nothing to boot out.
+        domain = _launchd_gui_domain()
+        if domain is not None:
+            _run(["launchctl", "bootout", f"{domain}/{label_for(name)}"])
     elif kind == "schtasks":
         _run(["schtasks", "/Delete", "/TN", task_name(name), "/F"])
     else:
         _run(["systemctl", "--user", "disable", "--now", unit_name(name)])
-    paths = [unit, env_path_for(name)]
+    paths = [unit] if borrowed else [unit, env_path_for(name)]
     if kind == "schtasks":
         paths.append(runner_path_for(name))
     for path in paths:

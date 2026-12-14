@@ -242,6 +242,17 @@ def test_a_claim_names_its_result_and_an_update_names_the_move():
     assert calls_svc.target_for("search_code", {"query": "x" * 500}, None) == "x" * calls_svc.TARGET_MAX
 
 
+def test_a_review_claim_names_the_item_it_leased():
+    """GRPH-2229. claim_review takes no id — the item is in the result. Sabotage: map it back to
+    `_item_id` and the claimed row reads "" again."""
+    leased = {"claimed": True, "item": {"id": "CORE-9", "title": "t"}, "branch": "gb/x"}
+    assert calls_svc.target_for("claim_review", {"agent_id": "A-1"}, leased) == "CORE-9"
+    assert calls_svc.target_for("claim_review", {}, {"id": "CORE-9"}) == "CORE-9"
+    # A poll that found nothing records nothing.
+    assert calls_svc.target_for("claim_review", {"agent_id": "A-1"}, {"claimed": False, "item": None}) == ""
+    assert calls_svc.target_for("claim_review", {"id": "CORE-1"}, None) == ""
+
+
 # ---- A13, A22: the feed never fails the call; a failed sweep is counted -----------------------
 
 def test_a_feed_write_failure_does_not_fail_the_call(client, key, db, monkeypatch):

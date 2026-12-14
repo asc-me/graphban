@@ -1,0 +1,544 @@
+"""GRPH-2453 (GRPH-P125, Batched hotspots part 4). "PR per item, from main".
+
+One worker builds a batch in one worktree, and every item of it is still delivered alone:
+
+- The cap. The drain's default is the PRD's 3: four overlapping items make one batch of
+  three and the fourth is left for the next worker.
+- A branch per item, cut from the trunk. `worktree.cut_batch_branches` cuts them when the
+  worktree exists, `until_delegate.batch_factory` runs it at launch and writes the child's
+  instruction again with each item's branch, and the child registers each item's seat with
+  THAT branch. The server points `item.branch` at the branch its claimant registered, and
+  the drain opens a review row's PR from that field (`until_merge._pr_opened`): one branch,
+  one PR and one review row per item. That the worker's own registrations cannot review
+  each other is the server's (`backend/tests/test_batch_seat_claims.py`, GRPH-2495).
+- Merging main into the next item's branch. The worker runs `seat.batch_step_commands`
+  before it builds each later item. The test here runs those exact commands in a real
+  repository with a remote, after the first item's branch has merged.
+- A worker that stops on a later item's branch. The supervisor knows it by its first item;
+  `worktree.reap_held` reads the checked-out branch, so uncommitted work is salvaged for
+  the item whose branch it is on.
+
+Sabotage, each run against this file:
+- Set `BATCH_CAP = 4`: the cap test fails (the fourth item rides in the first batch).
+- In `cut_batch_branches`, cut from `branch` in place of `trunk`: the cut-from-the-trunk
+  test fails (the next item's branch carries the first item's commit).
+- Set `BATCH_CAP = 1` ("disable batching"): the cap test, the loop test and the prior-work
+  drain test fail, with two in `test_batched_hotspots.py`.
+- In `cut_batch_branches`, drop the `worktree_holding` check: the checked-out-elsewhere
+  test fails.
+- In `_spawn_one`, drop the `batch_factory` line: the loop test fails (no branch is cut
+  and the child is told nothing about the trunk).
+- In `batch_factory`, drop the `post(...)` call: the factory test fails (no `cut_from`).
+- In `batch_factory`, do not write the instruction again: the factory tests and the loop
+  tests fail.
+- In `BATCH_INSTRUCTION`, register the others "with the same worktree, branch and
+  capabilities" again: the factory test and the loop test fail.
+- In `batch_step_commands`, drop the merge: the merge test fails.
+- In `batch_mates`, drop the `_carries_prior_work` check: the prior-work tests fail.
+- In `reap_held`, drop the `batch_item_on` branch: the stopped-on-a-later-branch test and
+  the receipt test fail (the salvage on GRPH-2's branch names GRPH-1).
+- In `_reap_exited`, nothing is asserted here; `_note_batch_salvage` is tested directly.
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+from pathlib import Path
+
+from gbfleet import propose as propose_mod
+from gbfleet import until, until_delegate
+from gbfleet import worktree as wt_mod
+from gbfleet.seat import Seat, batch_branch, batch_step_commands, instruction_for
+from gbfleet.until import _delegate_next
+from gbfleet.until_delegate import batch_factory, batch_mates
+from gbfleet.worktree import Worktree, cut_batch_branches
+
+from tests.test_batched_hotspots import _Planner, _drain, _item
+
+
+def _git(cwd: Path, *args: str) -> str:
+    done = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True)
+    assert done.returncode == 0, f"git {' '.join(args)}: {done.stderr}"
+    return done.stdout.strip()
+
+
+def _commit(cwd: Path, name: str, subject: str) -> str:
+    (cwd / name).write_text(f"{subject}\n", encoding="utf-8")
+    _git(cwd, "add", name)
+    _git(cwd, "commit", "-qm", subject)
+    return _git(cwd, "rev-parse", "HEAD")
+
+
+def _seat(*items: str) -> Seat:
+    return Seat(code=f"WORKER-{items[0]}", server_url="http://s", api_key="k", item=items[0],
+                batch=tuple((i, f"WORKER-{i}") for i in items))
+
+
+# ---- the cap ---------------------------------------------------------------------------------
+
+def test_four_overlapping_items_make_one_batch_of_three_and_leave_the_fourth(tmp_path: Path):
+    """Acceptance: no batch exceeds the cap. Nothing passes a cap here: 3 is what the drain
+    runs with. The fourth item is not delegated by the first pass, and the next pass seats
+    it alone, on a worker of its own."""
+    assert until_delegate.BATCH_CAP == 3
+    details = {k: _item(k) for k in ("A", "B", "C", "D")}
+    planner = _Planner([{"items": ["A", "B", "C", "D"]}], details)
+    delegated: set[str] = set()
+
+    first: dict = {}
+    seed, _code, _want = _delegate_next(planner, "GRPH-A1", "w", delegated, None,
+                                        repo=tmp_path, base="", bound_out=first)
+    assert seed == "A"
+    assert [i for i, _ in first["batch"]] == ["A", "B", "C"]
+    assert delegated == {"A", "B", "C"}, "D is left for the next worker"
+
+    second: dict = {}
+    seed, code, _want = _delegate_next(planner, "GRPH-A1", "w", delegated, None,
+                                       repo=tmp_path, base="", bound_out=second)
+    assert (seed, code) == ("D", "WORKER-D")
+    assert "batch" not in second, "one item is not a batch"
+    assert [d["id"] for d in planner.delegations] == ["A", "B", "C", "D"]
+    assert "batch_of" not in planner.delegations[3], "D is a seed, on a seat of its own"
+
+
+# ---- a branch per item, cut from the trunk ----------------------------------------------------
+
+def test_every_later_item_gets_a_branch_cut_from_the_trunk(git_repo: Path, tmp_path: Path):
+    """The first item keeps the worktree's branch. Each later one gets its own, at the
+    TRUNK's commit: the worktree's branch already carries the first item's work here (a
+    resumed build), and none of it is on the next item's branch."""
+    trunk = _git(git_repo, "rev-parse", "main")
+    wt = tmp_path / "wt"
+    _git(git_repo, "worktree", "add", "-q", "-b", "gb/w-1", str(wt))
+    mine = _commit(wt, "a.txt", "GRPH-1: the first item's earlier work")
+
+    rows = cut_batch_branches(git_repo, "gb/w-1", "main", ["GRPH-1", "GRPH-2", "GRPH-3"])
+
+    assert [(r.item, r.branch, r.cut) for r in rows] == [
+        ("GRPH-1", "gb/w-1", False),
+        ("GRPH-2", "gb/w-1--GRPH-2", True),
+        ("GRPH-3", "gb/w-1--GRPH-3", True)]
+    assert rows[0].base == mine and all(not r.reason for r in rows)
+    for row in rows[1:]:
+        assert row.base == trunk
+        assert _git(git_repo, "rev-parse", row.branch) == trunk
+        assert wt_mod.commits_beyond_base(git_repo, row.branch, "main") == 0
+        assert not wt_mod.is_ancestor(git_repo, mine, row.branch)
+    # The names are the ones a seat renders before any branch exists.
+    assert rows[1].branch == batch_branch("gb/w-1", "GRPH-2")
+    # The first item's branch did not move, and the worktree is still on it.
+    assert _git(git_repo, "rev-parse", "gb/w-1") == mine
+    assert _git(wt, "rev-parse", "--abbrev-ref", "HEAD") == "gb/w-1"
+
+
+def test_a_branch_already_there_is_kept_and_one_checked_out_elsewhere_is_not_used(
+    git_repo: Path, tmp_path: Path,
+):
+    """Never moved, never forced. An item's branch that exists is its earlier work. One
+    another checkout holds cannot be switched to from this worktree, so the next name is
+    cut."""
+    trunk = _git(git_repo, "rev-parse", "main")
+    _git(git_repo, "branch", "gb/w-1")
+    earlier = tmp_path / "earlier"
+    _git(git_repo, "worktree", "add", "-q", "-b", "gb/w-1--GRPH-2", str(earlier))
+    kept = _commit(earlier, "b.txt", "GRPH-2: earlier work")
+    _git(git_repo, "worktree", "remove", str(earlier))
+    held = tmp_path / "held"
+    _git(git_repo, "worktree", "add", "-q", "-b", "gb/w-1--GRPH-3", str(held))
+
+    rows = cut_batch_branches(git_repo, "gb/w-1", "main", ["GRPH-1", "GRPH-2", "GRPH-3"])
+
+    assert (rows[1].branch, rows[1].cut, rows[1].base) == ("gb/w-1--GRPH-2", False, kept)
+    assert _git(git_repo, "rev-parse", "gb/w-1--GRPH-2") == kept, "not moved to the trunk"
+    assert (rows[2].branch, rows[2].cut, rows[2].base) == ("gb/w-1--GRPH-3-2", True, trunk)
+    assert _git(git_repo, "rev-parse", "gb/w-1--GRPH-3") == trunk, "the held one is untouched"
+
+
+def test_a_trunk_that_names_no_commit_cuts_nothing_and_says_why(git_repo: Path):
+    _git(git_repo, "branch", "gb/w-1")
+    rows = cut_batch_branches(git_repo, "gb/w-1", "origin/nope", ["GRPH-1", "GRPH-2"])
+    assert rows[1].branch == "gb/w-1--GRPH-2" and not rows[1].cut
+    assert "origin/nope names no commit here" in rows[1].reason
+    assert not wt_mod.branch_exists(git_repo, "gb/w-1--GRPH-2")
+    assert cut_batch_branches(git_repo, "gb/w-1", "main", []) == []
+
+
+# ---- the launch: branches cut, the instruction names them, the base is recorded ----------------
+
+def _launch(git_repo: Path, linked_worktree: Path, seat: Seat, *, post=None, base="main"):
+    """What `_spawn_one` does for one seat: the instruction `_instruction_file` wrote, then
+    the wrapped factory. Returns the text the child reads and the rows that were cut."""
+    tree = Worktree(path=linked_worktree, branch="gb/wave-a", repo=git_repo,
+                    base=_git(git_repo, "rev-parse", "main"))
+    path = linked_worktree / ".gbfleet-instruction"
+    path.write_text(instruction_for(seat, tree.path, tree.branch), encoding="utf-8")
+    inner_calls: list = []
+
+    def inner(seat_, tree_, instruction_file, debug_file=None):
+        inner_calls.append((seat_, tree_, Path(instruction_file).read_text(encoding="utf-8")))
+        return "the launch"
+
+    rows: list = []
+    wrapped = batch_factory(inner, seat, git_repo, base, post=post, cut=rows)
+    assert wrapped(seat, tree, path) == "the launch"
+    assert len(inner_calls) == 1 and inner_calls[0][:2] == (seat, tree)
+    text = path.read_text(encoding="utf-8")
+    assert inner_calls[0][2] == text, "the launch is built from the rewritten instruction"
+    return text, rows
+
+
+def test_the_launch_cuts_a_branch_per_item_and_the_child_registers_each_on_its_own(
+    git_repo: Path, linked_worktree: Path,
+):
+    """Acceptance: each item in a batch gets its own branch cut from main. The child is told
+    to register each other item's seat with that item's branch, which is what points the
+    item's own `branch` at it, and the base of each cut branch is recorded on its item."""
+    trunk = _git(git_repo, "rev-parse", "main")
+    posts: list[dict] = []
+    text, rows = _launch(git_repo, linked_worktree, _seat("A", "B", "C"),
+                         post=lambda **kw: posts.append(kw))
+
+    assert [(r.item, r.branch) for r in rows] == [
+        ("A", "gb/wave-a"), ("B", "gb/wave-a--B"), ("C", "gb/wave-a--C")]
+    for branch in ("gb/wave-a--B", "gb/wave-a--C"):
+        assert _git(git_repo, "rev-parse", branch) == trunk
+    # One registration per item, each with ITS branch; the first is the worktree's.
+    assert text.startswith("Register with `register_agent` using enrolment_code='WORKER-A'")
+    assert "and branch='gb/wave-a'." in text.split("\n", 1)[0]
+    assert ("B with enrolment_code='WORKER-B' and branch='gb/wave-a--B'; "
+            "C with enrolment_code='WORKER-C' and branch='gb/wave-a--C'") in text
+    assert "with the same worktree, branch and capabilities" not in text
+    # Which branch each item is built on, where it was cut from, and its own PR.
+    assert "cut from main, and becomes its own pull request with its own review: " \
+           "A on gb/wave-a, B on gb/wave-a--B, C on gb/wave-a--C." in text
+    assert "Never commit one item's work on another item's branch" in text
+    # The base of every branch cut here is on its item; the first item's is `_start`'s.
+    assert posts == [
+        {"item_id": "B", "kind": "cut_from", "branch": "gb/wave-a--B", "base": trunk},
+        {"item_id": "C", "kind": "cut_from", "branch": "gb/wave-a--C", "base": trunk}]
+
+
+def test_the_instruction_names_the_branch_that_was_actually_cut(
+    git_repo: Path, linked_worktree: Path, tmp_path: Path,
+):
+    """A name another checkout holds is not the one the child is sent to."""
+    _git(git_repo, "worktree", "add", "-q", "-b", "gb/wave-a--B", str(tmp_path / "held"))
+    text, rows = _launch(git_repo, linked_worktree, _seat("A", "B"))
+    assert rows[1].branch == "gb/wave-a--B-2"
+    assert "B with enrolment_code='WORKER-B' and branch='gb/wave-a--B-2'" in text
+    assert "A on gb/wave-a, B on gb/wave-a--B-2." in text
+
+
+def test_a_refused_receipt_does_not_stop_the_launch(git_repo: Path, linked_worktree: Path):
+    def refuse(**_kw):
+        raise RuntimeError("observations route refused")
+
+    text, rows = _launch(git_repo, linked_worktree, _seat("A", "B"), post=refuse)
+    assert rows[1].cut and "branch='gb/wave-a--B'" in text
+
+
+def test_a_seat_that_is_not_a_batch_gets_the_factory_it_had(git_repo: Path):
+    def inner(*_a, **_k):
+        return None
+
+    plain = Seat(code="WORKER-A", server_url="http://s", api_key="k", item="A")
+    assert batch_factory(inner, plain, git_repo, "main") is inner
+    only = Seat(code="WORKER-A", server_url="http://s", api_key="k", item="A",
+                bound_only=True, batch=(("A", "WORKER-A"), ("B", "WORKER-B")))
+    assert batch_factory(inner, only, git_repo, "main") is inner
+
+
+def test_the_loop_cuts_the_branches_and_tells_the_child(
+    git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """Through `until.run`, at the cap as shipped. Nothing here builds a `Seat` or calls the
+    factory: the drain batches the two items, cuts the second its own branch from the base
+    and hands the one child an instruction that names it."""
+    base = _git(git_repo, "rev-parse", "HEAD")
+    result, delegations, captured = _drain(git_repo, tmp_path, scripts, state)
+    assert result.spawned == 1, result.detail
+    assert [d["id"] for d in delegations] == ["GRPH-7", "GRPH-8"]
+    assert len(captured) == 1, "one child for the two items"
+    text = captured[0]
+    own = re.search(r"branch='([^']+)'", text.split("\n", 1)[0]).group(1)
+    mate = re.search(r"GRPH-8 with enrolment_code='WORKER-BOUND2' and branch='([^']+)'", text)
+    assert mate, text
+    assert mate.group(1) == f"{own}--GRPH-8"
+    assert f"GRPH-7 on {own}, GRPH-8 on {own}--GRPH-8." in text
+    # Cut from the base the worktree was cut from, and still there after the child is reaped.
+    assert _git(git_repo, "rev-parse", mate.group(1)) == base
+
+
+# ---- a PR per item, and a review row per item -------------------------------------------------
+
+class _Gh:
+    """A recorded `gh`: every `pr create` succeeds with a url that names its head."""
+
+    def __init__(self):
+        self.created: list[tuple[str, str]] = []
+
+    def __call__(self, repo, *args, timeout=60.0):
+        if args[:2] == ("pr", "create"):
+            head = args[args.index("--head") + 1]
+            title = args[args.index("--title") + 1]
+            self.created.append((head, title))
+            return subprocess.CompletedProcess(
+                [], 0, f"https://github.com/o/r/pull/{len(self.created)}\n", "")
+        if args[:2] == ("pr", "list"):
+            return subprocess.CompletedProcess([], 0, "[]", "")
+        return subprocess.CompletedProcess([], 1, "", "no pull requests found")
+
+
+class _Ledger:
+    def __init__(self):
+        self.posts: list[dict] = []
+
+    def post_observation(self, **payload):
+        self.posts.append(payload)
+        return {"recorded": True}
+
+
+def test_each_batch_item_in_review_gets_a_pr_of_its_own_from_its_own_branch(monkeypatch):
+    """Acceptance: its own PR, and its own review. Three items of one batch reach `review`,
+    each carrying the branch its seat was registered with. The drain opens one PR per row,
+    from that row's branch and titled for that item alone, links it on that item, and hands
+    back three separate review rows: one reviewer and one sign-off each."""
+    gh = _Gh()
+    monkeypatch.setattr(propose_mod, "_gh", gh)
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose_mod, "title_subject", lambda _r, branch, _b: f"work on {branch}")
+    rows = [{"id": "GRPH-1", "branch": "gb/w-1"},
+            {"id": "GRPH-2", "branch": "gb/w-1--GRPH-2"},
+            {"id": "GRPH-3", "branch": "gb/w-1--GRPH-3"}]
+    ledger = _Ledger()
+
+    ready, waiting = until._pr_opened(rows, Path("/tmp/does-not-matter"), "origin/main",
+                                      set(), planner=ledger)
+
+    assert [r["id"] for r in ready] == ["GRPH-1", "GRPH-2", "GRPH-3"] and not waiting
+    assert [head for head, _ in gh.created] == ["gb/w-1", "gb/w-1--GRPH-2", "gb/w-1--GRPH-3"]
+    for (head, title), row in zip(gh.created, rows):
+        named = set(re.findall(r"GRPH-\d+", title.replace(head, "")))
+        assert named <= {row["id"]}, f"{title!r} names another item of the batch"
+    assert [(p["item_id"], p["kind"], p["branch"], p["url"]) for p in ledger.posts] == [
+        ("GRPH-1", "pr_opened", "gb/w-1", "https://github.com/o/r/pull/1"),
+        ("GRPH-2", "pr_opened", "gb/w-1--GRPH-2", "https://github.com/o/r/pull/2"),
+        ("GRPH-3", "pr_opened", "gb/w-1--GRPH-3", "https://github.com/o/r/pull/3")]
+
+
+# ---- when one merges, the worker merges main into the next item's branch ----------------------
+
+def _with_remote(git_repo: Path, tmp_path: Path) -> Path:
+    bare = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(bare))
+    _git(git_repo, "remote", "add", "origin", str(bare))
+    _git(git_repo, "push", "-q", "origin", "main")
+    _git(git_repo, "fetch", "-q", "origin")
+    _git(git_repo, "remote", "set-head", "origin", "main")
+    return bare
+
+
+def test_after_one_item_merges_the_worker_merges_main_into_the_next_items_branch(
+    git_repo: Path, tmp_path: Path,
+):
+    """Acceptance. The worker builds GRPH-1 on the worktree's branch; its PR merges. Before
+    it builds GRPH-2 it runs the commands its instruction gives, in the same worktree, and
+    GRPH-2's branch then carries the merged work. Before that it carried none of it, and
+    GRPH-2's own diff against main stays GRPH-2's alone."""
+    _with_remote(git_repo, tmp_path)
+    assert until_delegate.batch_trunk(git_repo, "") == "origin/main"
+    wt = tmp_path / "wt"
+    _git(git_repo, "worktree", "add", "-q", "-b", "gb/w-1", str(wt), "origin/main")
+    rows = cut_batch_branches(git_repo, "gb/w-1", "origin/main", ["GRPH-1", "GRPH-2"])
+    nxt = rows[1].branch
+
+    first = _commit(wt, "hotspot.py", "GRPH-1: the first item")
+    assert not wt_mod.is_ancestor(git_repo, first, nxt), "cut from main, not from GRPH-1"
+    # GRPH-1's PR merges: the remote's main now carries it. Nothing here fetched it.
+    _git(wt, "push", "-q", "origin", "gb/w-1:main")
+    assert not wt_mod.is_ancestor(git_repo, first, nxt)
+
+    # The same worker, the same worktree: exactly what the instruction tells it to run.
+    steps = batch_step_commands(nxt, "origin/main")
+    assert steps == [f"git switch {nxt}", "git fetch", "git merge --no-edit origin/main"]
+    for command in steps:
+        _git(wt, *command.split()[1:])
+
+    assert _git(wt, "rev-parse", "--abbrev-ref", "HEAD") == nxt
+    assert wt_mod.is_ancestor(git_repo, first, nxt), "main, with GRPH-1 in it, is merged in"
+    assert (wt / "hotspot.py").read_text(encoding="utf-8") == "GRPH-1: the first item\n"
+    assert _git(git_repo, "rev-parse", "gb/w-1") == first, "the first item's branch is untouched"
+    _commit(wt, "next.py", "GRPH-2: the next item")
+    assert _git(git_repo, "diff", "--name-only", f"origin/main...{nxt}") == "next.py"
+
+    # And the instruction the child reads carries those commands, with the trunk named.
+    text = instruction_for(_seat("GRPH-1", "GRPH-2"), wt, "gb/w-1",
+                           batch_branches={r.item: r.branch for r in rows},
+                           trunk="origin/main")
+    told = "; ".join(f"`{c}`" for c in batch_step_commands("<branch>", "origin/main"))
+    assert told == "`git switch <branch>`; `git fetch`; `git merge --no-edit origin/main`"
+    assert f"run these here, with that item's branch: {told}." in text
+    assert "once it has merged into origin/main, merging origin/main brings it to the " \
+           "branch you are about to build on" in text
+    assert "Run the fetch and the merge once more just before you move that item to review" in text
+
+
+def test_a_merge_that_conflicts_is_left_for_the_worker_and_nothing_is_forced(
+    git_repo: Path, tmp_path: Path,
+):
+    """Both items edit the hotspot. After the first merges, merging main into the second's
+    branch stops on the conflict: the branch keeps its own commit, and the worker, who wrote
+    both sides, resolves it. The step is a merge, so nothing already committed is rewritten."""
+    _with_remote(git_repo, tmp_path)
+    wt = tmp_path / "wt"
+    _git(git_repo, "worktree", "add", "-q", "-b", "gb/w-1", str(wt), "origin/main")
+    nxt = cut_batch_branches(git_repo, "gb/w-1", "origin/main", ["GRPH-1", "GRPH-2"])[1].branch
+    _commit(wt, "README.md", "GRPH-1: one edit of the hotspot")
+    _git(wt, "switch", "-q", nxt)
+    mine = _commit(wt, "README.md", "GRPH-2: another edit of the hotspot")
+    _git(wt, "push", "-q", "origin", "gb/w-1:main")
+
+    _git(wt, "fetch", "-q")
+    merged = subprocess.run(["git", "merge", "--no-edit", "origin/main"], cwd=str(wt),
+                            capture_output=True, text=True)
+    assert merged.returncode != 0 and "CONFLICT" in merged.stdout
+    assert _git(git_repo, "rev-parse", nxt) == mine, "the branch was not moved"
+    assert _git(wt, "diff", "--name-only", "--diff-filter=U") == "README.md"
+
+
+# ---- an item with a branch of its own is not a mate -------------------------------------------
+
+def test_a_member_with_a_branch_of_its_own_to_continue_from_is_not_a_mate():
+    """A mate is built on a new branch cut from the trunk. A bounced item's reviewed work is
+    on the branch it recorded, so it keeps a seat of its own, which resumes that branch."""
+    bounced = {**_item("B"), "bounce_reason": "the test does not fail", "branch": "gb/w-3"}
+    details = {"A": _item("A"), "B": bounced, "C": _item("C")}
+    assert batch_mates("A", ["A", "B", "C"], details, None, cap=3) == ["C"]
+    # A stale pointer with no bounce is not prior work on its own: that needs the repository.
+    stale = {**_item("B"), "branch": "gb/w-3"}
+    details = {"A": _item("A"), "B": stale, "C": _item("C")}
+    assert batch_mates("A", ["A", "B", "C"], details, None, cap=3) == ["B", "C"]
+    assert batch_mates("A", ["A", "B", "C"], details, None, cap=3,
+                       prior=lambda row: row.get("branch") == "gb/w-3") == ["C"]
+
+
+def test_prior_work_is_read_from_the_recorded_branch(git_repo: Path, tmp_path: Path):
+    """`_prior_work_check`: commits beyond the base on the item's recorded branch."""
+    prior = until_delegate._prior_work_check(git_repo, "main")
+    wt = tmp_path / "wt"
+    _git(git_repo, "worktree", "add", "-q", "-b", "gb/w-3", str(wt))
+    row = {**_item("B"), "branch": "gb/w-3"}
+    assert prior(row) is False, "a branch at its base carries nothing"
+    _commit(wt, "b.txt", "GRPH-2: committed, never moved to review")
+    assert prior(row) is True
+    assert prior(_item("C")) is False
+    assert until_delegate._prior_work_check(None, "main") is None
+    assert until_delegate._prior_work_check(git_repo, "") is None
+
+    # Through the drain, which is handed the repository: the three share a file main has.
+    here = ("README.md",)
+    planner = _Planner([{"items": ["A", "B", "C"]}],
+                       {"A": _item("A", tps=here), "B": {**row, "touchpoints": list(here)},
+                        "C": _item("C", tps=here)})
+    flags: dict = {}
+    _delegate_next(planner, "GRPH-A1", "w", set(), None, repo=git_repo, base="main",
+                   bound_out=flags)
+    assert [i for i, _ in flags["batch"]] == ["A", "C"], "B keeps a seat of its own"
+
+
+# ---- a batch worker that stops on a later item's branch ---------------------------------------
+
+def _batch_tree(git_repo: Path, tmp_path: Path):
+    """A batch worker's worktree: GRPH-1 committed on the worktree's branch, GRPH-2's branch
+    cut from main. Returns the `Worktree` the supervisor holds (the FIRST item's branch),
+    GRPH-1's commit and GRPH-2's branch."""
+    base = _git(git_repo, "rev-parse", "main")
+    wt = tmp_path / "wt"
+    _git(git_repo, "worktree", "add", "-q", "-b", "gb/w-1", str(wt))
+    first = _commit(wt, "a.txt", "GRPH-1: the first item")
+    nxt = cut_batch_branches(git_repo, "gb/w-1", "main", ["GRPH-1", "GRPH-2"])[1].branch
+    return Worktree(path=wt, branch="gb/w-1", repo=git_repo, base=base), first, nxt
+
+
+def test_a_worker_stopped_on_a_later_items_branch_is_salvaged_for_that_item(
+    git_repo: Path, tmp_path: Path,
+):
+    """The supervisor knows a batch worker by its first registration: its `Worktree` names
+    the first item's branch and its held items are the first item's. The worker stops with
+    uncommitted work while on GRPH-2's branch. That work is GRPH-2's: the salvage commit
+    names GRPH-2 and sits on GRPH-2's branch, and the first item's branch is reported as it
+    is, not as a salvage."""
+    tree, first, nxt = _batch_tree(git_repo, tmp_path)
+    _git(tree.path, "switch", "-q", nxt)
+    (tree.path / "b.txt").write_text("half of GRPH-2\n", encoding="utf-8")
+
+    reaped = wt_mod.reap_held(tree, "fake", ["GRPH-1"])
+
+    assert reaped.removed and reaped.disposition is wt_mod.Disposition.CLEAN
+    assert reaped.salvage is None, "nothing was salvaged onto the first item's branch"
+    assert reaped.siblings == (("GRPH-2", nxt),)
+    assert _git(git_repo, "log", "-1", "--format=%s", nxt) == \
+        "WIP: salvaged by gbfleet (fake) items=GRPH-2"
+    assert _git(git_repo, "show", f"{nxt}:b.txt") == "half of GRPH-2"
+    # The first item's branch is its finished commit, untouched, and not a salvage.
+    assert _git(git_repo, "rev-parse", "gb/w-1") == first
+    assert not wt_mod.is_salvage_subject(_git(git_repo, "log", "-1", "--format=%s", "gb/w-1"))
+    # And the next spawn for GRPH-2 finds its work on the branch its item recorded.
+    row = {"id": "GRPH-2", "status": "next", "branch": nxt}
+    assert wt_mod.prior_branch_of(git_repo, row, "main") == nxt
+
+
+def test_a_clean_stop_on_a_later_items_branch_salvages_nothing(git_repo: Path, tmp_path: Path):
+    tree, first, nxt = _batch_tree(git_repo, tmp_path)
+    _git(tree.path, "switch", "-q", nxt)
+    reaped = wt_mod.reap_held(tree, "fake", ["GRPH-1"])
+    assert reaped.removed and reaped.disposition is wt_mod.Disposition.CLEAN
+    assert reaped.salvage is None and reaped.siblings == ()
+    assert _git(git_repo, "rev-parse", nxt) == _git(git_repo, "rev-parse", "main")
+
+
+def test_a_worker_stopped_on_its_first_branch_is_salvaged_as_before(
+    git_repo: Path, tmp_path: Path,
+):
+    tree, _first, nxt = _batch_tree(git_repo, tmp_path)
+    (tree.path / "more.txt").write_text("unfinished GRPH-1\n", encoding="utf-8")
+    reaped = wt_mod.reap_held(tree, "fake", ["GRPH-1"])
+    assert reaped.disposition is wt_mod.Disposition.SALVAGED and reaped.siblings == ()
+    assert _git(git_repo, "log", "-1", "--format=%s", "gb/w-1") == \
+        "WIP: salvaged by gbfleet (fake) items=GRPH-1"
+    assert _git(git_repo, "rev-parse", nxt) == _git(git_repo, "rev-parse", "main")
+
+
+def test_which_item_a_checked_out_branch_belongs_to():
+    assert wt_mod.batch_item_on("gb/w-1", "gb/w-1--GRPH-8") == "GRPH-8"
+    assert wt_mod.batch_item_on("gb/w-1", "gb/w-1--GRPH-8-2") == "GRPH-8", "the next free name"
+    assert wt_mod.batch_item_on("gb/w-1", "gb/w-1") == ""
+    assert wt_mod.batch_item_on("gb/w-1", "gb/w-10--GRPH-8") == "", "another worker's batch"
+    assert wt_mod.batch_item_on("gb/w-1", "gb/w-1--scratch") == "", "not an item's branch"
+    assert wt_mod.batch_item_on("gb/w-1", "HEAD") == "" and wt_mod.batch_item_on("", "x") == ""
+
+
+def test_the_later_items_salvage_is_receipted_on_that_item_and_not_the_first(
+    git_repo: Path, tmp_path: Path,
+):
+    """The supervisor's half: the receipt names GRPH-2, its branch and the salvage commit.
+    Nothing is recorded on GRPH-1, whose branch carries none of it."""
+    from gbfleet import supervisor
+
+    tree, _first, nxt = _batch_tree(git_repo, tmp_path)
+    _git(tree.path, "switch", "-q", nxt)
+    (tree.path / "b.txt").write_text("half of GRPH-2\n", encoding="utf-8")
+    reaped = wt_mod.reap_held(tree, "fake", ["GRPH-1"])
+    ledger = _Ledger()
+    wave = supervisor.Wave()
+
+    supervisor._note_batch_salvage(wave, ledger, tree, reaped)
+
+    assert ledger.posts == [{"item_id": "GRPH-2", "kind": "salvage", "branch": nxt,
+                             "commit": _git(git_repo, "rev-parse", nxt), "reason": None}]
+    assert nxt in wave.published, "a push was attempted for that branch"
+    # Any other reap has nothing for it to do.
+    quiet = _Ledger()
+    supervisor._note_batch_salvage(wave, quiet, tree, wt_mod.Reaped(
+        disposition=wt_mod.Disposition.CLEAN, branch="gb/w-1"))
+    assert quiet.posts == []

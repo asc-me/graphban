@@ -151,11 +151,32 @@ function formatMetaValue(v: unknown): string {
   return String(v);
 }
 
+/**
+ * A sign-off's `rules` stamp (GRPH-2386) is every rule in force and its level — about
+ * 45 `rule id: level` pairs. Flattened inline it buried the panel's Summary under rule
+ * ids (GRPH-2392), so it is counted by level instead, and the summary says the ids are
+ * not listed rather than letting a count pass for the whole record.
+ */
+function formatRulesStamp(v: unknown): string | null {
+  if (!isRecord(v)) return null;
+  const levels = Object.values(v);
+  if (!levels.every((l) => typeof l === "string")) return null;
+  const byLevel = new Map<string, number>();
+  for (const l of levels as string[]) byLevel.set(l, (byLevel.get(l) ?? 0) + 1);
+  const counts = [...byLevel.entries()]
+    .sort(([a, na], [b, nb]) => nb - na || a.localeCompare(b))
+    .map(([l, n]) => `${n} ${l}`)
+    .join(", ");
+  const n = levels.length;
+  if (n === 0) return "no rules in force";
+  return `${n} ${n === 1 ? "rule" : "rules"} in force (${counts}); rule ids not shown here`;
+}
+
 export function summarizeMeta(meta: Record<string, unknown> | null): string {
   if (!meta) return "";
   return Object.entries(meta)
     .filter(([k]) => k !== "principal" && k !== "origin" && k !== "agent_id") // shown in the header
-    .map(([k, v]) => `${k}: ${formatMetaValue(v)}`)
+    .map(([k, v]) => `${k}: ${(k === "rules" && formatRulesStamp(v)) || formatMetaValue(v)}`)
     .join(" · ");
 }
 

@@ -67,7 +67,7 @@ TOOL_TIERS: dict[str, str] = {
     # authorship to. A role reservation sitting behind an ungiven tier is a capability
     # nobody can find; that composition was the bug, once.
     **{name: "prd" for name in (
-        "create_prd", "update_prd", "grill_prd", "answer_grill", "decompose_prd",
+        "create_prd", "create_line", "update_prd", "grill_prd", "answer_grill", "decompose_prd",
         "close_prd", "request_rebaseline", "submit_verdict",
         "put_document", "get_document", "search_docs",
         "open_design", "put_preamble", "put_set_constraints",
@@ -107,15 +107,23 @@ TOOL_TIERS: dict[str, str] = {
         "list_entitlements", "set_entitlement", "report_entitlement_event", "report_utilization",
         # PRD-35 D3: a lone agent never delegates; running a fleet is the tier.
         "delegate",
+        # GRPH-1856: opening a baseline run mints seats; running a fleet is the tier.
+        "bench",
+        # GRPH-P117: what tier routing saved is a planner's figure to quote about its fleet.
+        "tier_savings",
+        # GRPH-2394 (P122): putting a scope in a drain is running a fleet; planner-only too.
+        "add_to_drain", "remove_from_drain",
     )},
 
     # ---- misc: rare, and none of it mid-task -----------------------------------------------
     **{name: "misc" for name in (
         "extract_lessons", "generate_digest", "report_graphban_issue",
-        "learning_loop", "create_project", "publish_memory", "reject_memory",
+        "learning_loop", "unscoped_fixes", "create_project", "publish_memory", "reject_memory",
         # PRD-P63 S2a: rule toggles are a person's setting, read by the primitives in-process;
         # an agent asking which library rules are on is not on the path of a task.
         "get_rule_toggles",
+        # P91 S3: suggesting a rule is rare and never mid-task; a person adopts.
+        "propose_rule",
     )},
 }
 
@@ -155,6 +163,11 @@ CORE_TOOLS: dict[str, str] = {
 
     "answer_wait": "the answer loop: an agent that can ask a person but not answer a peer's "
                    "question strands the wait. Same class as release_item",
+    **{name: "the PRD-link loop (GRPH-P104 S3): a link request or thread message arrives as a "
+                "directive on heartbeat, and an agent shipped the directive but not the verbs "
+                "to answer it is the person-relay this exists to remove"
+       for name in ("request_prd_link", "decide_prd_link", "post_comment", "list_threads",
+                    "file_suggested_item")},
 
     # ---- review: a plain credential is how a human reviews -----------------------------------
     "claim_review": "review is not fleet administration. Tiering these would mean a reviewer "

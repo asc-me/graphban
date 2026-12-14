@@ -1,0 +1,7 @@
+{"results": [{"source": {"path": "yarn.lock", "type": "lockfile"}, "packages": [
+ {"package": {"name": "lodash", "version": "4.17.15", "ecosystem": "npm"},
+  "vulnerabilities": [{"id": "GHSA-35jh-r3h4-6jhm", "aliases": ["CVE-2021-23337"],
+    "summary": "Command injection in lodash",
+    "database_specific": {"severity": "HIGH"},
+    "affected": [{"package": {"name": "lodash", "ecosystem": "npm"},
+      "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "4.17.21"}]}]}]}]}]}]}

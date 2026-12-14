@@ -97,6 +97,21 @@ describe("HttpsPanel", () => {
     expect(String(fetchSpy.mock.calls[0][0])).toMatch(/^https:\/\/ubuntu-srv:8443\//);
   });
 
+  it("shows and probes the box-reported HTTPS port, not 8443, on a plain-http page", async () => {
+    vi.mocked(api.httpsStatus).mockResolvedValue(status({ https_port: 28443 }));
+    const fetchSpy = vi.fn().mockResolvedValue({});
+    vi.stubGlobal("fetch", fetchSpy);
+    vi.stubGlobal("location", { ...window.location, protocol: "http:", hostname: "localhost",
+      host: "localhost:28080", origin: "http://localhost:28080" });
+    mount();
+    await screen.findByTestId("trust-chip");
+    expect(screen.getAllByText("https://localhost:28443").length).toBeGreaterThan(0);
+    expect(screen.queryByText("https://localhost:8443")).toBeNull();
+    await userEvent.click(screen.getAllByRole("button", { name: "Check again" })[0]);
+    await waitFor(() => expect(screen.getByTestId("trust-chip")).toHaveTextContent("Trusted by this browser"));
+    expect(String(fetchSpy.mock.calls[0][0])).toMatch(/^https:\/\/localhost:28443\//);
+  });
+
   it("renders names with Remove only on operator rows", async () => {
     mount();
     expect(await screen.findByText("found automatically (network interface)")).toBeInTheDocument();

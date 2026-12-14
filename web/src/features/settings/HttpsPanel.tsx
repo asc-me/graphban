@@ -61,7 +61,7 @@ export function detectOs(ua = typeof navigator === "undefined" ? "" : navigator.
 }
 
 // The address and trust probe live in lib/https so lib/queries can use them without a cycle.
-import { httpsAddress, probeTrust } from "@/lib/https";
+import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 export { DEFAULT_HTTPS_PORT, httpsAddress, probeTrust } from "@/lib/https";
 
 const CHIP: Record<Trust, string> = {
@@ -86,7 +86,8 @@ export function HttpsPanel() {
 }
 
 function HttpsBody({ data }: { data: HttpsStatus }) {
-  const address = httpsAddress();
+  // The box reports the port its HTTPS listener is published on (WEB_HTTPS_PORT); 8443 only if not.
+  const address = httpsAddress(window.location, reportedHttpsPort(data));
   // Nothing has been checked yet, so the answer is "Can't tell" — even on an https page, where the
   // user may simply have clicked through the browser's certificate warning.
   const [trust, setTrust] = React.useState<Trust>("unknown");

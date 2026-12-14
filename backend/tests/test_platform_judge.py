@@ -22,6 +22,7 @@ from app.services import links as links_svc
 from app.services import prds as prd_svc
 from app.services.platform import Resolved
 from tests import attest
+from tests.prd_approve import ensure_acceptance
 
 BODY = (
     "# Spec\n\n"
@@ -47,6 +48,7 @@ def _approve(db, prd):
     prior = prd_svc.grill_history(db, prd.id, since=window)
     prd_svc.record_grill_turns(db, prd.id, prior + [
         {"role": "user", "text": f"Answer, round {len(prd_svc.baseline_chain(db, prd.id))}."}])
+    ensure_acceptance(db, prd)
     for name in prd_svc.DIMENSIONS:
         prd_svc.set_dimension(db, prd.id, name, "resolved")
     prd_svc.sync_status(db, prd)

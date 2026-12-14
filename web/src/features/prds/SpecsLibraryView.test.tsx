@@ -1,0 +1,147 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { ProjectProvider } from "@/features/ProjectContext";
+import type { SpecLibrary, SpecLibraryPrd } from "@/lib/api";
+
+/** GRPH-2156: the Specs PRD list marks the selected row, names its order, and collapses hashes. */
+
+const mocks = vi.hoisted(() => ({
+  specLibrary: vi.fn(),
+  syncStorage: vi.fn(),
+}));
+
+vi.mock("@/lib/api", () => ({
+  setActiveProjectId: vi.fn(),
+  api: {
+    projects: vi.fn(async () => [{ id: "core", name: "Core", tag: "GRPH" }]),
+    ...mocks,
+  },
+}));
+
+const { SpecsLibraryView } = await import("@/features/prds/SpecsLibraryView");
+
+const H = (c: string) => `sha256:${c.repeat(8)}`;
+
+function prd(over: Partial<SpecLibraryPrd>): SpecLibraryPrd {
+  return {
+    id: "GRPH-P1",
+    title: "Row",
+    version: "v0.1",
+    status: "draft",
+    content_hash: H("a"),
+    baseline_hash: null,
+    baseline_version: null,
+    sync_state: "in_sync",
+    conflict: null,
+    ...over,
+  };
+}
+
+// Server order is last updated, newest first: P110, P9, P101.
+function library(): SpecLibrary {
+  return {
+    prds: [
+      prd({ id: "GRPH-P110", title: "Newest", baseline_hash: H("b"), content_hash: H("c"), baseline_version: "v1.0" }),
+      prd({ id: "GRPH-P9", title: "Unchanged", status: "approved", baseline_hash: H("d"), content_hash: H("d"), baseline_version: "v1.0" }),
+      prd({ id: "GRPH-P101", title: "No baseline" }),
+    ],
+    preamble: null,
+    documents: [],
+    conflict_ids: [],
+  };
+}
+
+function Where() {
+  const loc = useLocation();
+  return <div data-testid="where">{loc.pathname}</div>;
+}
+
+function show() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={["/prds"]}>
+        <ProjectProvider>
+          <Where />
+          <Routes>
+            <Route path="/prds/:id" element={<div>prd reader</div>} />
+            <Route path="/prds" element={<SpecsLibraryView />} />
+          </Routes>
+        </ProjectProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+function rowIds(): string[] {
+  const grid = screen.getByRole("grid", { name: "PRDs" });
+  return within(grid)
+    .getAllByRole("row")
+    .map((r) => r.getAttribute("data-testid"))
+    .filter((t): t is string => !!t && t.startsWith("spec-row-prd-"))
+    .map((t) => t.replace("spec-row-prd-", ""));
+}
+
+beforeEach(() => {
+  mocks.specLibrary.mockReset();
+  mocks.specLibrary.mockResolvedValue(library());
+  mocks.syncStorage.mockReset();
+  mocks.syncStorage.mockResolvedValue(undefined);
+});
+
+describe("Specs PRD list (GRPH-2156)", () => {
+  it("marks the clicked row selected and highlighted, and only that row", async () => {
+    show();
+    const row = await screen.findByTestId("spec-row-prd-GRPH-P9");
+    const other = screen.getByTestId("spec-row-prd-GRPH-P110");
+    expect(row).toHaveAttribute("aria-selected", "false");
+
+    await userEvent.setup().click(row);
+    expect(row).toHaveAttribute("aria-selected", "true");
+    expect(row).toHaveClass("border-accent");
+    expect(other).toHaveAttribute("aria-selected", "false");
+    expect(other).not.toHaveClass("border-accent");
+    expect(screen.getByTestId("where")).toHaveTextContent(/^\/prds$/);
+    expect(within(screen.getByTestId("spec-detail")).getByText("Unchanged")).toBeInTheDocument();
+  });
+
+  it("opens a PRD from its row in one click", async () => {
+    show();
+    await userEvent.setup().click(await screen.findByTestId("spec-row-open-GRPH-P101"));
+    expect(screen.getByTestId("where")).toHaveTextContent("/prds/GRPH-P101");
+  });
+
+  it("has a header row whose sort indicator names the order, last updated by default", async () => {
+    show();
+    await screen.findByTestId("spec-row-prd-GRPH-P9");
+    const header = screen.getByTestId("prd-header");
+    expect(header).toHaveAttribute("role", "row");
+    expect(within(header).getAllByRole("columnheader").map((h) => h.textContent)).toEqual(
+      expect.arrayContaining(["ID", "Ver", "Hash", "Status", "Sync"]),
+    );
+    const sort = within(header).getByTestId("prd-sort");
+    expect(sort).toHaveTextContent("Sorted by Last updated, newest first");
+    expect(rowIds()).toEqual(["GRPH-P110", "GRPH-P9", "GRPH-P101"]);
+
+    await userEvent.setup().click(sort);
+    expect(sort).toHaveTextContent("Sorted by ID, ascending");
+    expect(within(header).getByRole("columnheader", { name: "ID" })).toHaveAttribute("aria-sort", "ascending");
+    expect(rowIds()).toEqual(["GRPH-P9", "GRPH-P101", "GRPH-P110"]);
+  });
+
+  it("shows one hash when baseline equals live, and both with a changed marker when they differ", async () => {
+    show();
+    const same = await screen.findByTestId("spec-row-prd-GRPH-P9");
+    expect(within(same).getAllByTestId(/^hash-/)).toHaveLength(1);
+    expect(within(same).queryByTestId("hash-changed")).toBeNull();
+
+    const changed = screen.getByTestId("spec-row-prd-GRPH-P110");
+    expect(within(changed).getByTestId("hash-baseline")).toBeInTheDocument();
+    expect(within(changed).getByTestId("hash-live")).toBeInTheDocument();
+    expect(within(changed).getByTestId("hash-changed")).toHaveTextContent("changed");
+  });
+});

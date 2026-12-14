@@ -417,3 +417,17 @@ describe("tier map panel", () => {
     expect(outside).toHaveLength(0);
   });
 });
+
+describe("GRPH-2280 unavailable rows", () => {
+  it("shows an unavailable row with what the harness offers", async () => {
+    const { UnavailableNote } = await import("@/features/fleet/matrixTable");
+    render(<UnavailableNote cell={cell({ harness: "agy", availability: {
+      status: "unavailable", offered: ["gemini-4-hydrogen-high"], asked_at: "2026-12-07T10:00:00Z" } })} />);
+    expect(screen.getByTestId("tier-map-unavailable").textContent).toContain("gemini-4-hydrogen-high");
+  });
+  it("shows nothing for an ok row", async () => {
+    const { UnavailableNote } = await import("@/features/fleet/matrixTable");
+    render(<UnavailableNote cell={cell({ availability: { status: "ok", offered: null, asked_at: null } })} />);
+    expect(screen.queryByTestId("tier-map-unavailable")).toBeNull();
+  });
+});

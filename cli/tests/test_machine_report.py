@@ -81,3 +81,112 @@ def test_an_undeliverable_report_prints_unknown_and_keeps_the_exit_code(home, mo
 def test_undelivered_line_is_unknown_never_pass(home):
     line = machine._unreported("http://s", "why")
     assert line["status"] == "UNKNOWN" and line["detail"] == "could not report to http://s: why"
+
+
+# --- Harness detection (GRPH-P106 Detection, GRPH-2040) ---------------------------------------
+
+class _Resp:
+    def __init__(self, body):
+        self._b = body
+
+    def read(self):
+        return self._b
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _bridge(home, token="tok"):
+    config._write(home / machine.BRIDGE_FILE, {"port": 18999, "token": token})
+
+
+def test_no_bridge_installed_reads_bridge_not_running(home, monkeypatch):
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: pytest.fail("must not probe"))
+    assert machine.probe("claude")["state"] == "bridge_not_running"
+
+
+def test_probe_asks_the_bridge_with_its_token_and_caches_for_display(home, monkeypatch):
+    _bridge(home)
+    seen = []
+
+    def urlopen(req, timeout):
+        seen.append((req.full_url, req.get_header("Authorization")))
+        return _Resp(b'{"state": "not_signed_in", "detail": "login"}')
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    assert machine.probe("claude", now=1000)["state"] == "not_signed_in"
+    assert seen == [("http://127.0.0.1:18999/v1/harnesses/claude/probe", "Bearer tok")]
+    assert machine.probe("claude", now=1030)["state"] == "not_signed_in" and len(seen) == 1
+    machine.probe("claude", now=1000 + machine.PROBE_TTL_SECONDS + 1)
+    assert len(seen) == 2  # the cache is ~60 s, never longer
+
+
+def test_a_bridge_that_went_away_is_not_a_remembered_sign_in(home, monkeypatch):
+    import urllib.error
+    _bridge(home)
+
+    def down(req, timeout):
+        raise urllib.error.URLError("connection refused")
+    monkeypatch.setattr("urllib.request.urlopen", down)
+    assert machine.probe("grok", now=1)["state"] == "bridge_not_running"
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout: _Resp(b'{"state": "available"}'))
+    assert machine.probe("grok", now=2)["state"] == "available"  # "down" was not cached
+
+
+def test_an_unknown_bridge_answer_is_an_error_not_a_sign_in_state(home, monkeypatch):
+    _bridge(home)
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout: _Resp(b'{"state": "maybe"}'))
+    assert machine.probe("claude")["state"] == "error"
+
+
+def test_report_lists_each_harness_installed_version_and_state(home, monkeypatch):
+    monkeypatch.setattr("gban.machine.shutil.which",
+                        lambda b: f"/bin/{b}" if b in ("claude", "codex") else None)
+    monkeypatch.setattr("gban.machine._binary_version", lambda exe: "2.1.0")
+    monkeypatch.setattr("gban.machine.probe", lambda name: {"state": "available", "detail": ""})
+    got = {h["name"]: h for h in machine._harnesses()}
+    assert got["claude"] == {"name": "claude", "installed": True, "version": "2.1.0",
+                             "state": "available", "detail": ""}
+    assert got["grok"]["installed"] is False and got["grok"]["state"] == "not_probed"
+    assert got["codex"]["installed"] is True and got["codex"]["state"] == "not_probed"  # D6
+
+
+# --- The bridge token rides on the report (GRPH-2084) ------------------------------------------
+
+def _quiet_payload(monkeypatch):
+    monkeypatch.setattr("gban.machine._harnesses", lambda: [])
+    monkeypatch.setattr("gban.machine._gbfleet_version", lambda: "")
+
+
+def test_payload_carries_the_bridge_token_when_harness_json_has_one(home, monkeypatch):
+    _quiet_payload(monkeypatch)
+    _bridge(home, token="gbh_secret")
+    assert machine.payload("core", [])["bridge_token"] == "gbh_secret"
+
+
+def test_payload_omits_the_bridge_token_when_there_is_none(home, monkeypatch):
+    _quiet_payload(monkeypatch)
+    assert "bridge_token" not in machine.payload("core", [])
+    config._write(home / machine.BRIDGE_FILE, {"port": 18999})
+    assert "bridge_token" not in machine.payload("core", [])
+
+
+def test_an_older_server_that_refuses_the_field_still_gets_the_report(home, monkeypatch):
+    from gban.client import Refused
+
+    _quiet_payload(monkeypatch)
+    _bridge(home, token="gbh_secret")
+    sent = []
+
+    class _Old:
+        def call(self, method, path, body=None):
+            sent.append(dict(body))
+            if "bridge_token" in body:
+                raise Refused(422, "body.bridge_token: Extra inputs are not permitted")
+            return {}
+
+    monkeypatch.setattr("gban.machine.authenticated", lambda url, act: _Old())
+    assert machine.send("http://gb.invalid", "core", []) == []
+    assert len(sent) == 2 and "bridge_token" not in sent[1]

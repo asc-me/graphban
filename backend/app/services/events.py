@@ -14,6 +14,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models import ApiKey, Event, User
+from app.services import handles
 
 logger = logging.getLogger("graphban.events")
 
@@ -49,6 +50,14 @@ def record(
             target_id=target_id, project_id=project_id, meta=meta,
         )
         db.add(event)
+        db.flush()
+        # The outbox observes the same change. Flushed first so a failed capture rolls
+        # back only its own savepoint and the audit row still commits (GRPH-1733).
+        from app.services import project_sync_outbox as outbox
+        outbox.note_event(
+            db, project_id=project_id, target_type=target_type, target_id=target_id,
+            action=action, meta=meta,
+        )
         db.commit()
         return event
     except Exception:  # noqa: BLE001 — auditing must never break the audited op
@@ -64,7 +73,8 @@ def record_key(db: Session, key: ApiKey, *, action: str, target_type: str = "",
     owner = db.get(User, key.user_id) if key.user_id else None
     m = dict(meta or {})
     if owner is not None:
-        m["principal"] = {"id": owner.id, "label": owner.handle or owner.name}
+        m["principal"] = {"id": owner.id, "label": handles.project_handle(
+            db, owner, project_id or key.project_id) or owner.name}
     record(
         db, actor_type="apikey", actor_id=key.id, actor_label=key.name or key.id,
         surface="mcp", action=action, target_type=target_type, target_id=target_id,
@@ -76,10 +86,27 @@ def record_user(db: Session, user: User, *, action: str, target_type: str = "",
                 target_id: str = "", project_id: str | None = None, meta: dict | None = None) -> None:
     """Record a user action from a REST route, attributed to the logged-in user."""
     record(
-        db, actor_type="user", actor_id=user.id, actor_label=user.handle or user.name,
+        db, actor_type="user", actor_id=user.id, actor_label=handles.project_handle(db, user, project_id) or user.name,
         surface="rest", action=action, target_type=target_type, target_id=target_id,
         project_id=project_id, meta=meta,
     )
+
+
+PRD_LINK_ACTIONS = ("prd_link_request", "prd_link_accept", "prd_link_decline", "prd_link_unlink",
+                    "prd_link_message", "prd_link_suggestion_filed", "prd_link_suggestion_declined",
+                    "prd_link_suggestion_withdrawn", "prd_link_stale_alert")
+
+
+def record_prd_link(db: Session, caller, *, action: str, link, meta: dict | None = None) -> None:
+    """Audit one PRD-link act (GRPH-P104 S5): a request, decision, message or filing. `caller`
+    is a `links.Caller`; the row names the link and carries both PRDs' ids, never a body."""
+    system = caller is None
+    record(
+        db, actor_type="system" if system else ("apikey" if caller.is_agent else "user"),
+        actor_label="" if system else caller.who, surface="rest", action=action,
+        target_type="prd_link", target_id=link.id, project_id=link.project_b_id,
+        meta={"prd_a": link.prd_a_id, "prd_b": link.prd_b_id, "project_a": link.project_a_id,
+              "project_b": link.project_b_id, **(meta or {})})
 
 
 def record_refusal(db: Session, *, rule_id: str | None, surface: str, where: str,

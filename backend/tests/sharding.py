@@ -4,13 +4,45 @@
 everything runs: local runs and any job that does not ask are unaffected.
 
 Packing is largest-first onto the least-loaded shard, by the per-file seconds in
-`shard_weights.json` (measured setup+call on Postgres, 4 workers). A file that is not in the
-weights yet gets the median weight, so a new test file still lands in exactly one shard;
-refresh the weights when the split drifts out of balance. Every shard computes the same
-partition from the same collected file list, which is what makes "exactly one shard" hold
-without the shards talking to each other.
+`shard_weights.json` (measured setup+call in a SERIAL Postgres run — see REFRESHING below).
+A file that is not in the weights yet gets the median weight, so a new test file still lands
+in exactly one shard; refresh the weights when the split drifts out of balance. Every shard
+computes the same partition from the same collected file list, which is what makes "exactly
+one shard" hold without the shards talking to each other.
 
 By file, not by test, so a module's fixtures are built once per run, not once per shard.
+
+REFRESHING (GRPH-1903). Time one SERIAL Postgres process over a large selection of files,
+summing `report.duration` where `report.when in ("setup", "call")`, and keep the median of
+three passes. Two ways to get a number that looks measured and is not:
+
+- Not `-n 4`. This docstring used to say "4 workers", and that was never the committed
+  scale: three seats measured a small `-n 4` selection 2.4x-7.6x off the committed values
+  and not consistently in one direction, so it is contention noise, not a scale.
+- Not one file at a time. Session-scoped setup lands on whichever file pays it, so a file
+  measured ALONE reads heavy: `tests/test_stale_blocker.py` is 5.91s alone and 2.13s inside
+  a 35-file session. CI runs ~173 files per shard in one `-n auto` process, so the
+  in-session figure is the CI-faithful one.
+
+The committed numbers are one scale as of 2026-12-11 (GRPH-2405): every file was re-measured
+in one refresh, replacing the older mixed-scale table (which ran 0.56x-8.31x against a
+2026-11-24 measurement). Three full-suite passes (all 619 files, 10011 tests, each ~51 min),
+each a serial `pytest tests` in its own Postgres 16 container, run side by side on an
+18-core host; the committed figure is the per-file median of the three. The whole table sums
+to ~3070s, so it is about 3.3x the old one: compare a new file's weight against this table,
+not against an older one. Across the three passes no file over 0.5s varied by more than 2.9x.
+Appending today's measurements to these is mixing scales again, so when the split actually
+drifts, re-measure the whole file in one pass instead of appending to it.
+
+Two files landed on main after that refresh and are put on its scale, not appended raw. Each
+was measured in three serial Postgres passes of a 35-file session (itself plus the same 34
+other files), and its median divided by what those 34 summed to against their committed
+weights:
+
+- `tests/test_drain_merger_lease.py`: 4.46/5.40/5.58s (median 5.40), the 34 at 0.71x, so
+  5.40/0.71 = 7.57.
+- `tests/test_drain_spend.py`: 2.47/2.34/1.92s (median 2.34), the 34 at 0.703x, so
+  2.34/0.703 = 3.33. Main carried it at 0.3, appended to the older table.
 """
 from __future__ import annotations
 
@@ -37,8 +69,25 @@ def parse(value: str | None) -> tuple[int, int] | None:
     return k, n
 
 
+#: Per-file weights that differ on SQLite by enough to unbalance its shards (GRPH-1968),
+#: laid over `shard_weights.json` when the run's DATABASE_URL is SQLite. Only outliers belong
+#: here: `tests/test_roster_bind_parameters.py` builds a roster past SQLite's 32,766-parameter
+#: limit and measured 58.78s for one call on SQLite (`-n 4`, darwin, 2026-11-30) against its
+#: 0.98 in the Postgres table — enough on its own to make SQLite shard 1/3 take 112-140s while
+#: 2/3 and 3/3 took 60-64s. Every SQLite shard reads the same URL scheme, so every shard still
+#: computes the same partition.
+_SQLITE_WEIGHTS = Path(__file__).with_name("shard_weights_sqlite.json")
+
+
+def _is_sqlite() -> bool:
+    return os.environ.get("DATABASE_URL", "sqlite").startswith("sqlite")
+
+
 def load_weights() -> dict[str, float]:
-    return json.loads(_WEIGHTS.read_text())
+    weights = json.loads(_WEIGHTS.read_text())
+    if _is_sqlite():
+        weights.update(json.loads(_SQLITE_WEIGHTS.read_text()))
+    return weights
 
 
 def partition(files: list[str], n: int, weights: dict[str, float]) -> list[list[str]]:

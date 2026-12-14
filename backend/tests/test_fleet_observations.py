@@ -291,6 +291,98 @@ def test_a_sibling_is_covered_by_who_consumed_the_seat(client, auth, db):
                       "every declared touchpoint: web/src/App.tsx")
 
 
+def test_an_unpushed_branch_is_said_without_claiming_a_push(client, auth, db):
+    """GRPH-1891: the drain could not publish a local-only review branch. `withheld`
+    renders "pushed `{branch}`", which this note must not say."""
+    proj, hand, planner = _project(client, auth)
+    _worker, item = _item(client, hand, title="unpushed")
+    _bind(db, proj, item, wave="wave-1")
+
+    empty = _post(client, planner, item_id=item, kind="unpushed", branch="gb/x", reason=" ")
+    assert empty.status_code == 422, empty.text
+    got = _post(client, planner, item_id=item, kind="unpushed", branch="gb/x",
+                reason="push refused: denied")
+    assert got.status_code == 200, got.text
+    [note] = _notes(client, hand, item)
+    assert note["detail"] == ("gbfleet: `gb/x` was never pushed and the push failed; "
+                              "not proposed as a PR — push refused: denied")
+    assert "pushed `" not in note["detail"]
+
+
+def test_a_moved_branch_re_points_the_item_and_says_why(client, auth, db):
+    """GRPH-2479: the remote refused the item's branch because the name carries another
+    item's commits, and the supervisor pushed the tip under a free name. `item.branch` is
+    what the PR, the reviewer and the CI attestation read, so it has to follow.
+
+    Sabotage: drop `item.branch = cleaned` from `record_observation`. The note still lands
+    and the branch assertions fail — the item goes on naming the other item's ref.
+    """
+    proj, hand, planner = _project(client, auth)
+    worker, item = _item(client, hand, title="moved")
+    _bind(db, proj, item, wave="wave-1")
+    _ok(client, hand, "update_item", {"id": item, "status": "in_progress",
+                                      "agent_id": worker["agent_id"]})
+    db.expire_all()
+    row = db.get(Item, item)
+    row.branch = "gb/wave-216"
+    db.commit()
+    new = f"gb/wave-216--{item}--moved"
+    why = ("gb/wave-216 on origin carries another item's commits (the push was refused "
+           f"as non-fast-forward); pushed as {new}")
+
+    empty = _post(client, planner, item_id=item, kind="moved", branch=new, reason=" ")
+    assert empty.status_code == 422, empty.text
+    nameless = _post(client, planner, item_id=item, kind="moved", branch=" ", reason=why)
+    assert nameless.status_code == 422, nameless.text
+    assert _ok(client, hand, "get_item_details", {"id": item})["branch"] == "gb/wave-216"
+
+    got = _post(client, planner, item_id=item, kind="moved", branch=new, commit=HEAD,
+                reason=why)
+
+    assert got.status_code == 200, got.text
+    details = _ok(client, hand, "get_item_details", {"id": item})
+    assert details["branch"] == new
+    assert details["status"] == "in_progress", "a move is not a send-back"
+    [note] = [n for n in _notes(client, hand, item)
+              if n["detail"].startswith(fleet_svc.BRANCH_MOVED_MARKER)]
+    assert note["detail"] == (f"{fleet_svc.BRANCH_MOVED_MARKER}`{new}` — {why}; "
+                              f"gbfleet: head is {HEAD}")
+    # The new tip is a head the item is known by, so a reviewer may sign off at it.
+    from app.services.items import recorded_heads
+    assert HEAD in recorded_heads(details["evidence"])
+    # And the search CI's `items_on_branch` runs no longer finds it under the old name.
+    full = _ok(client, hand, "search_items", {"status": "in_progress", "fields": "full"})
+    assert [r["branch"] for r in full["results"] if r["id"] == item] == [new]
+
+
+def test_the_three_build_outcomes_are_told_apart_on_the_item(client, auth, db):
+    """GRPH-1021: committed, stranded and nothing-built each leave a distinct note on the
+    item, led by `BUILD_OUTCOME_MARKER` and the outcome word. An outcome outside the three
+    is refused, so a typo cannot land as a note nobody can read."""
+    proj, hand, planner = _project(client, auth)
+    marker = fleet_svc.BUILD_OUTCOME_MARKER
+    words = {}
+    for outcome in fleet_svc.BUILD_OUTCOMES:
+        _worker, item = _item(client, hand, title=f"outcome {outcome}")
+        _bind(db, proj, item, wave="wave-1")
+        got = _post(client, planner, item_id=item, kind="build_outcome", branch="gb/o",
+                    outcome=outcome, commit=None if outcome == "nothing" else HEAD)
+        assert got.status_code == 200, got.text
+        [note] = _notes(client, hand, item)
+        assert note["detail"].startswith(f"{marker}{outcome} — "), note
+        words[outcome] = note["detail"]
+    assert len(set(words.values())) == 3
+    assert "not proposed as a PR" in words["stranded"]
+    assert HEAD[:12] in words["committed"]
+
+    _worker, item = _item(client, hand, title="outcome bad")
+    _bind(db, proj, item, wave="wave-1")
+    bad = _post(client, planner, item_id=item, kind="build_outcome", branch="gb/o",
+                outcome="merged")
+    assert bad.status_code == 422, bad.text
+    assert _notes(client, hand, item) == []
+
+
 def test_the_server_composes_each_receipt_and_refuses_a_kind_it_does_not_record_yet(
         client, auth, db):
     """The caller sends facts. The bytes on the item are the ones the readers already know.
@@ -1031,7 +1123,7 @@ def test_another_users_seat_is_an_unknown_seat_and_its_item_still_404s(client, a
     row.item_id = db.scalar(fleet_svc.select(Item.id).where(Item.key == item)) or item
     db.commit()
 
-    r = client.post("/api/auth/register", json={
+    r = client.post("/api/auth/register", json={"accept_license": True,
         "name": "Other Person", "email": "other-1648@example.com", "handle": "other1648",
         "password": "other-password"})
     assert r.status_code == 201, r.text
@@ -1085,12 +1177,25 @@ def test_get_context_reports_the_roles_the_observations_route_decides_on(client,
     the setup key reads planner and its project, and its observations probe passes the
     credential gate (404 for an item nobody has); a worker-only key reads no planner, and the
     route refuses it (403)."""
-    proj, _hand, _planner = _project(client, auth)
+    proj, _hand, planner = _project(client, auth)
     setup, key_id = _setup_key(client, auth, proj)
     _assert_setup_shape(db, key_id)
     ctx = _ok(client, setup, "get_context", {"project_id": proj})
     assert ctx["key_project_id"] == proj
     assert "planner" in ctx["eligible_roles"]
+    # Null, not absent. Setup treats a missing `fleet_wave` as "the server did not
+    # say" and will not reuse; a setup key is not a wave key and must say so.
+    # Sabotage: drop `fleet_wave` from the get_context return and this is a KeyError.
+    assert ctx["fleet_wave"] is None
+    wave_ctx = _ok(client, planner, "get_context", {"project_id": proj})
+    assert wave_ctx["fleet_wave"] == "wave-1"
+    assert "planner" in wave_ctx["eligible_roles"]
+    unscoped = client.post(
+        "/api/api-keys", json={"name": "global", "tool_tiers": ["fleet", "prd"]},
+        headers=auth).json()
+    bare = _ok(client, unscoped["plaintext"], "get_context", {"project_id": proj})
+    assert bare["key_project_id"] is None
+    assert bare["fleet_wave"] is None
     probe = _post(client, setup, item_id="__gbfleet_probe_no_such_item__", kind="cut_from")
     assert probe.status_code == 404, probe.text
 

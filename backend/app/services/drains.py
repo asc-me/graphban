@@ -1,0 +1,970 @@
+"""The drain record (GRPH-2394, PRD GRPH-P122 "Drain record").
+
+One drain per repo covers any number of scopes — PRDs and lines. `add_to_drain` is the ledger
+write that puts a scope in it: an agent makes it, and the drain's supervisor reads the record
+at the start of every cycle, so no service is reinstalled and no new key is minted.
+
+What `add_to_drain` refuses, and says why:
+
+- a PRD that is not approved, or is closed;
+- a PRD `prd_coverage` reports with gaps, or `shaped: false` (a body with no `##` sections
+  has nothing to build from, and an empty gap list on it is not a clean pass);
+- a PRD or line already in ANOTHER drain (the same PRD in two drains is two supervisors
+  minting onto one collision cluster) — the schema's UNIQUE is the backstop;
+- a PRD or line from another repo. The drain pins one repo, its project's `repo_url`. A scope
+  from the drain's own project is the same repo by definition; a scope from another project
+  must carry the same normalized `repo_url`, and when either side never set one the call is
+  refused as UNCONFIRMED rather than allowed — "nobody said" is not "same repo";
+- a PRD or line in a project the caller cannot WRITE, as not found: the drain's one supervisor
+  key mints the seats for every scope in the record.
+
+Only a planner may add or remove a scope; that gate is `fleet.TOOL_ROLES`, at call time. A key
+limited to one PRD adds and removes that PRD only (`authz.PRD_KEY_PRD_ARGS`).
+"""
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Iterable
+
+from sqlalchemy import delete, or_, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, selectinload
+
+from app import tagging
+from app.config import settings as app_settings
+from app.models import AttemptTelemetry, Item, Line, Prd, Project
+from app.models.drain import Drain, DrainHost, DrainLease, DrainScope
+from app.services import keys as keys_svc
+from app.services.delegation import LANES, TIERS
+
+
+class DrainRefused(ValueError):
+    """A drain write the record will not take. The message names the reason."""
+
+
+class DrainNotFound(LookupError):
+    """No drain by that id or name in this project."""
+
+
+#: Per-scope settings `add_to_drain` accepts. Anything else is refused by name, never dropped:
+#: a setting the operator typed that silently stops applying reads as one that does.
+SCOPE_SETTINGS = ("priority", "tiers", "allow", "max_seats", "spend_cap")
+#: Drain-level settings the REST write accepts.
+DRAIN_SETTINGS = ("max_workers", "spend_cap", "merge", "tiers", "allows", "lease_seconds")
+
+
+# ---- reads -----------------------------------------------------------------------------------
+
+def find(db: Session, project_id: str, ref: str) -> Drain | None:
+    """The drain `ref` names in this project — its id or its name — or None."""
+    ref = (ref or "").strip()
+    if not ref:
+        return None
+    row = db.get(Drain, ref)
+    if row is not None and row.project_id == project_id:
+        return row
+    return db.scalar(select(Drain).where(Drain.project_id == project_id, Drain.name == ref))
+
+
+def get(db: Session, project_id: str, ref: str) -> Drain:
+    row = find(db, project_id, ref)
+    if row is None:
+        raise DrainNotFound(f"no drain {ref!r} in this project")
+    return row
+
+
+def _scope_keys(db: Session, drains: Iterable[Drain]) -> dict[str, str]:
+    """`{stored id: user-visible key}` for every PRD and line these drains name.
+
+    Two statements whatever the number of scopes, and neither loads a PRD body: this rides on
+    every `fleet_status` poll, and `Prd.key` per scope would be a full PRD row (markdown body
+    included) plus its project for each one. A scope whose PRD or line is gone is absent from
+    the map and renders as its stored id, the way `_key_of` degrades.
+    """
+    scopes = [s for d in drains for s in d.scopes]
+    out: dict[str, str] = {}
+    for model, kind, ids in ((Prd, "prd", {s.prd_id for s in scopes if s.prd_id}),
+                             (Line, "line", {s.line_id for s in scopes if s.line_id})):
+        if not ids:
+            continue
+        rows = db.execute(select(model.id, model.number, Project.tag)
+                          .join(Project, Project.id == model.project_id)
+                          .where(model.id.in_(ids)))
+        out.update({id_: tagging.render(tag, kind, number) for id_, number, tag in rows})
+    return out
+
+
+def scope_payload(scope: DrainScope, keys: dict[str, str]) -> dict:
+    stored = scope.prd_id or scope.line_id or ""
+    return {
+        "scope": keys.get(stored, stored),
+        "kind": "prd" if scope.prd_id else "line",
+        "priority": scope.priority,
+        "tiers": dict(scope.tiers or {}),
+        "allow": list(scope.allows or []),
+        "max_seats": scope.max_seats,
+        "spend_cap": scope.spend_cap,
+        "added_by": scope.added_by,
+        "added_at": scope.added_at.isoformat() if scope.added_at else None,
+    }
+
+
+# ---- spend (GRPH-2400, P122 "Spend") ---------------------------------------------------------
+#
+# One shared cap per drain, an optional hard ceiling per scope, and the deployment and org limits
+# above both: the LOWEST of deployment, org and drain is the shared cap, compared against the
+# drain's whole spend; a scope's ceiling is compared against that scope's own spend and only
+# ever stops it earlier. Tokens over a rolling 24 hours, read from the attempt records of items
+# in each scope (`reported_at` in the window): a running seat has no record yet, so its spend
+# counts once it exits — which is why a drain can end slightly over its cap, and says by how
+# much. An attempt that reported no tokens is counted as `unreported`, never as zero.
+#
+# Served on the drain record itself, so the supervisor reads the limits in the same call that
+# reads its scopes (`fleet_status`), once per cycle.
+
+SPEND_WINDOW = timedelta(hours=24)
+
+
+def _spend_limits(db: Session, project_id: str) -> dict:
+    """The deployment's and the org's limits — the same for every drain in the project."""
+    from app.services import entitlements as entitlements_svc
+
+    project = db.get(Project, project_id)
+    org = entitlements_svc.org_spend_limit(db, project.org_id if project is not None else None)
+    deployment = app_settings.fleet_spend_cap
+    return {"deployment": deployment if isinstance(deployment, int) and deployment >= 0
+            else None,
+            "org": org["limit"], "org_basis": org["basis"]}
+
+
+def _scope_spend(db: Session, drains: Iterable[Drain],
+                 now: datetime | None = None) -> dict[str, dict]:
+    """`{stored scope id: {tokens, reported, unreported}}` over the window. One statement
+    whatever the number of scopes: this rides on every `fleet_status` poll."""
+    scopes = [s for d in drains for s in d.scopes]
+    prds = {s.prd_id for s in scopes if s.prd_id}
+    lines = {s.line_id for s in scopes if s.line_id}
+    out: dict[str, dict] = {}
+    if not prds and not lines:
+        return out
+    since = (now or datetime.now(timezone.utc)) - SPEND_WINDOW
+    in_scope = []
+    if prds:
+        in_scope.append(Item.prd_id.in_(prds))
+    if lines:
+        in_scope.append(Item.line_id.in_(lines))
+    rows = db.execute(
+        select(Item.prd_id, Item.line_id, AttemptTelemetry.tokens_in,
+               AttemptTelemetry.tokens_out)
+        .join(Item, Item.id == AttemptTelemetry.item_id)
+        .where(AttemptTelemetry.reported_at.is_not(None),
+               AttemptTelemetry.reported_at >= since, or_(*in_scope)))
+    for prd_id, line_id, tokens_in, tokens_out in rows:
+        for stored in {x for x in (prd_id if prd_id in prds else None,
+                                   line_id if line_id in lines else None) if x}:
+            row = out.setdefault(stored, {"tokens": 0, "reported": 0, "unreported": 0})
+            if tokens_in is None and tokens_out is None:
+                row["unreported"] += 1
+            else:
+                row["reported"] += 1
+                row["tokens"] += int(tokens_in or 0) + int(tokens_out or 0)
+    return out
+
+
+def spend_payload(drain: Drain, keys: dict[str, str], limits: dict,
+                  by_scope: dict[str, dict]) -> dict:
+    """What the drain spent, per scope, against which cap — the block the supervisor gates
+    its minting on (`gbfleet.spend.drain_verdict`) and an operator reads."""
+    zero = {"tokens": 0, "reported": 0, "unreported": 0}
+    named = {"deployment": limits.get("deployment"), "org": limits.get("org"),
+             "drain": drain.spend_cap}
+    stated = [(v, k) for k, v in named.items() if v is not None]
+    cap, cap_from = min(stated) if stated else (None, None)
+    rows = []
+    for scope in drain.scopes:
+        stored = scope.prd_id or scope.line_id or ""
+        got = by_scope.get(stored, zero)
+        ceiling = scope.spend_cap
+        rows.append({"scope": keys.get(stored, stored), **got, "ceiling": ceiling,
+                     "reached": ceiling is not None and got["tokens"] >= ceiling})
+    spent = sum(r["tokens"] for r in rows)
+    reached = cap is not None and spent >= cap
+    return {
+        "window_hours": int(SPEND_WINDOW.total_seconds() // 3600),
+        "unit": "tokens",
+        "spent": spent,
+        "reported": sum(r["reported"] for r in rows),
+        "unreported": sum(r["unreported"] for r in rows),
+        "limits": {**named, "org_basis": limits.get("org_basis", "")},
+        "cap": cap,
+        "cap_from": cap_from,
+        "reached": reached,
+        "over_by": max(0, spent - cap) if cap is not None else 0,
+        "by_scope": rows,
+    }
+
+
+def payload(db: Session, drain: Drain, keys: dict[str, str] | None = None, *,
+            limits: dict | None = None, spend: dict[str, dict] | None = None) -> dict:
+    """The record as every surface returns it. `repo: null` is "the project never said",
+    and is stated as `repo_known: false` so it cannot read as "no repo restriction"."""
+    if keys is None:
+        keys = _scope_keys(db, [drain])
+    if limits is None:
+        limits = _spend_limits(db, drain.project_id)
+    if spend is None:
+        spend = _scope_spend(db, [drain])
+    return {
+        "id": drain.id,
+        "name": drain.name,
+        "project_id": drain.project_id,
+        "repo": drain.repo,
+        "repo_known": drain.repo is not None,
+        "max_workers": drain.max_workers,
+        "spend_cap": drain.spend_cap,
+        "merge": bool(drain.merge),
+        "tiers": dict(drain.tiers or {}),
+        "allows": list(drain.allows or []),
+        "scopes": [scope_payload(s, keys) for s in drain.scopes],
+        "spend": spend_payload(drain, keys, limits, spend),
+        "merger": merger_payload(drain),
+        # GRPH-2411 ("Outposts"): the window a host's cluster lease lasts without renewal,
+        # the hosts attached to the drain and the clusters they hold.
+        "lease_seconds": lease_seconds_for(drain),
+        "lease_seconds_set": drain.lease_seconds,
+        "hosts": hosts_payload(drain),
+        "leases": leases_payload(drain),
+    }
+
+
+def list_drains(db: Session, project_id: str | None) -> list[dict]:
+    if not project_id:
+        return []
+    # A bounded number of statements whatever the count of drains or scopes — the drains, all
+    # their scopes, and the keys of the PRDs and lines those name — because this rides on every
+    # `fleet_status` poll (test_drains pins that it does not grow with the scopes).
+    rows = db.scalars(select(Drain).where(Drain.project_id == project_id)
+                      .options(selectinload(Drain.scopes), selectinload(Drain.leases),
+                               selectinload(Drain.hosts))
+                      .order_by(Drain.created_at)).all()
+    keys = _scope_keys(db, rows)
+    if not rows:
+        return []
+    limits = _spend_limits(db, project_id)
+    spend = _scope_spend(db, rows)
+    return [payload(db, d, keys, limits=limits, spend=spend) for d in rows]
+
+
+# ---- settings --------------------------------------------------------------------------------
+
+def _positive_int(field: str, value, *, allow_zero: bool = False) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < (0 if allow_zero else 1):
+        floor = "0" if allow_zero else "1"
+        raise DrainRefused(f"{field} must be an integer >= {floor}, or null for no cap")
+    return value
+
+
+def _tiers(field: str, value) -> dict:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise DrainRefused(f"{field} must be an object of lane -> tier")
+    for lane, tier in value.items():
+        if lane not in LANES:
+            raise DrainRefused(f"{field}: unknown lane {lane!r}; lanes are {', '.join(LANES)}")
+        if tier not in TIERS:
+            raise DrainRefused(f"{field}.{lane}: unknown tier {tier!r}; tiers are "
+                               f"{', '.join(TIERS)}")
+    return dict(value)
+
+
+def _allows(field: str, value) -> list:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise DrainRefused(f"{field} must be a list of capability names, e.g. ['psql']")
+    return sorted({v.strip() for v in value})
+
+
+def _scope_settings(settings: dict | None) -> dict:
+    settings = settings or {}
+    if not isinstance(settings, dict):
+        raise DrainRefused("settings must be an object")
+    unknown = sorted(set(settings) - set(SCOPE_SETTINGS))
+    if unknown:
+        raise DrainRefused(f"unknown scope setting(s): {', '.join(unknown)}; a scope takes "
+                           f"{', '.join(SCOPE_SETTINGS)}")
+    priority = settings.get("priority")
+    if priority is not None and (isinstance(priority, bool) or not isinstance(priority, int)):
+        raise DrainRefused("priority must be an integer, or null")
+    return {
+        "priority": priority,
+        "tiers": _tiers("tiers", settings.get("tiers")),
+        "allows": _allows("allow", settings.get("allow")),
+        "max_seats": _positive_int("max_seats", settings.get("max_seats")),
+        "spend_cap": _positive_int("spend_cap", settings.get("spend_cap"), allow_zero=True),
+    }
+
+
+# ---- writes ----------------------------------------------------------------------------------
+
+def _pin_repo(db: Session, drain: Drain) -> None:
+    """Pin the repo on a drain made before its project said which repository it is.
+
+    A pinned repo never moves. An UNPINNED one is "nobody said" (`repo_known: false`), and
+    without this it stayed that way for good: the project sets `repo_url` a day later and the
+    drain still refuses every scope from a sibling project, with no write that could fix it.
+    Pinning late cannot contradict a scope already in the drain — while `repo` is NULL only
+    the drain's own project's scopes are accepted, and those are this repo by definition.
+    """
+    if drain.repo is None:
+        project = db.get(Project, drain.project_id)
+        if project is not None and project.repo_url:
+            drain.repo = project.repo_url
+
+
+def ensure(db: Session, project_id: str, name: str, *, created_by: str | None = None) -> Drain:
+    """The drain named `name` in this project, created on first use.
+
+    Created with the project's `repo_url` pinned and no caps of its own; an existing drain
+    with no repo yet takes the project's if it has since been set (`_pin_repo`). Not
+    committed: the caller's write (the scope it is adding) commits both, so a refused scope
+    leaves no empty drain behind.
+    """
+    name = (name or "").strip()
+    if not name:
+        raise DrainRefused("a drain needs a name (or id)")
+    row = find(db, project_id, name)
+    if row is not None:
+        _pin_repo(db, row)
+        return row
+    project = db.get(Project, project_id)
+    if project is None:
+        raise DrainRefused(f"unknown project: {project_id!r}")
+    row = Drain(id=f"drn_{uuid.uuid4().hex[:12]}", project_id=project_id, name=name,
+                repo=project.repo_url or None, tiers={}, allows=[], created_by=created_by)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def update_settings(db: Session, *, project_id: str, ref: str, settings: dict,
+                    created_by: str | None = None) -> dict:
+    """Create-or-update a drain's own settings. Only the fields passed change."""
+    if not isinstance(settings, dict):
+        raise DrainRefused("settings must be an object")
+    unknown = sorted(set(settings) - set(DRAIN_SETTINGS))
+    if unknown:
+        raise DrainRefused(f"unknown drain setting(s): {', '.join(unknown)}; a drain takes "
+                           f"{', '.join(DRAIN_SETTINGS)}")
+    try:
+        drain = ensure(db, project_id, ref, created_by=created_by)
+    except IntegrityError:
+        # Two first writes to one new name: the other's drain exists now, so update that one.
+        db.rollback()
+        drain = ensure(db, project_id, ref, created_by=created_by)
+    if "max_workers" in settings:
+        drain.max_workers = _positive_int("max_workers", settings["max_workers"])
+    if "spend_cap" in settings:
+        drain.spend_cap = _positive_int("spend_cap", settings["spend_cap"], allow_zero=True)
+    if "merge" in settings:
+        if not isinstance(settings["merge"], bool):
+            raise DrainRefused("merge must be true or false")
+        drain.merge = settings["merge"]
+    if "tiers" in settings:
+        drain.tiers = _tiers("tiers", settings["tiers"])
+    if "allows" in settings:
+        drain.allows = _allows("allows", settings["allows"])
+    if "lease_seconds" in settings:
+        # GRPH-2411: a drain may override the 150s presence window its cluster leases lapse on.
+        drain.lease_seconds = _positive_int("lease_seconds", settings["lease_seconds"])
+    db.commit()
+    db.refresh(drain)
+    return payload(db, drain)
+
+
+def _resolve_scope(db: Session, ref: str) -> tuple[str, Prd | Line]:
+    ref = (ref or "").strip()
+    if not ref:
+        raise DrainRefused("scope is required: a PRD key or a line key")
+    prd_id = keys_svc.resolve_prd(db, ref)
+    prd = db.get(Prd, prd_id) if prd_id else None
+    if prd is not None:
+        return "prd", prd
+    line_id = keys_svc.resolve_line(db, ref)
+    line = db.get(Line, line_id) if line_id else None
+    if line is not None:
+        return "line", line
+    raise DrainNotFound(f"unknown scope {ref!r}: not a PRD or line key")
+
+
+def _require_same_repo(db: Session, *, project_id: str, name: str, repo: str | None,
+                       target: Prd | Line, ref: str) -> None:
+    """Checked BEFORE a new drain is created, so a refused scope leaves no empty drain."""
+    if target.project_id == project_id:
+        return
+    other = db.get(Project, target.project_id)
+    other_repo = other.repo_url if other is not None else None
+    if repo is None or other_repo is None:
+        missing = "this drain's project" if repo is None else f"{ref}'s project"
+        raise DrainRefused(
+            f"{ref} is from another project and {missing} has no repo_url, so it cannot be "
+            f"shown to be the same repo as drain {name!r}; a drain covers one repo")
+    if other_repo != repo:
+        raise DrainRefused(
+            f"{ref} is from repo {other_repo}, and drain {name!r} is pinned to repo "
+            f"{repo}; a drain covers one repo")
+
+
+def _require_buildable_prd(db: Session, prd: Prd) -> None:
+    from app.services import prds as prds_svc
+
+    if prd.close_record:
+        raise DrainRefused(f"{prd.key} is closed; a closed PRD has nothing left to drain")
+    if prd.status != "approved":
+        raise DrainRefused(f"{prd.key} is {prd.status}, not approved; finish its grill before "
+                           f"adding it to a drain")
+    cov = prds_svc.coverage(db, prd)
+    if not cov.get("shaped"):
+        raise DrainRefused(f"{prd.key} has no `##` sections (prd_coverage shaped: false), so "
+                           f"there is nothing to build from it")
+    gaps = list(cov.get("gaps") or [])
+    if gaps:
+        raise DrainRefused(f"{prd.key} has coverage gaps — sections with no task: "
+                           f"{', '.join(gaps)}; run decompose_prd first")
+
+
+def _scope_row(db: Session, kind: str, target_id: str) -> DrainScope | None:
+    """The drain scope holding this PRD or line, in ANY drain — there is at most one."""
+    column = DrainScope.prd_id if kind == "prd" else DrainScope.line_id
+    return db.scalar(select(DrainScope).where(column == target_id))
+
+
+def add_to_drain(db: Session, *, project_id: str, drain_ref: str, scope_ref: str,
+                 settings: dict | None = None, added_by: str | None = None,
+                 allowed_project_ids: Iterable[str] | None = None) -> dict:
+    """Put a PRD or line in a drain (creating the drain on first use), with its settings.
+
+    Re-adding a scope already in THIS drain replaces its settings: the call is idempotent on
+    its natural key. `allowed_project_ids`, when given, is the set of projects the caller may
+    WRITE: a scope outside it is refused as not found, never described. Write and not read,
+    because a scope in the drain is one its supervisor key mints seats for — a scope the key
+    can only read would sit in the record and be a 403 on every mint.
+
+    Two planners adding at once can both pass the checks below and meet at the schema: the
+    same PRD into two drains (UNIQUE on the scope), or the same new drain name twice (UNIQUE
+    on project + name). The loser's write is rolled back and the call runs once more, now
+    seeing the winner's row — so it joins the drain that exists, or is refused naming the
+    drain that holds the scope, the same answer it would have got a moment later. Never a
+    bare integrity error: that is a 500 that names nothing.
+    """
+    kwargs = dict(project_id=project_id, drain_ref=drain_ref, scope_ref=scope_ref,
+                  settings=settings, added_by=added_by, allowed_project_ids=allowed_project_ids)
+    try:
+        return _add_to_drain(db, **kwargs)
+    except IntegrityError:
+        db.rollback()
+        return _add_to_drain(db, **kwargs)
+
+
+def _add_to_drain(db: Session, *, project_id: str, drain_ref: str, scope_ref: str,
+                  settings: dict | None, added_by: str | None,
+                  allowed_project_ids: Iterable[str] | None) -> dict:
+    kind, target = _resolve_scope(db, scope_ref)
+    if allowed_project_ids is not None and target.project_id not in set(allowed_project_ids):
+        raise DrainNotFound(f"unknown scope {scope_ref!r}: not a PRD or line key")
+    parsed = _scope_settings(settings)
+    key = target.key
+    existing = _scope_row(db, kind, target.id)
+    drain = find(db, project_id, drain_ref)
+    if existing is not None and (drain is None or existing.drain_id != drain.id):
+        held = db.get(Drain, existing.drain_id)
+        raise DrainRefused(
+            f"{key} is already in drain {held.name!r} ({held.id}); a {kind} can be in one "
+            f"drain only — remove_from_drain there first")
+    if kind == "prd":
+        _require_buildable_prd(db, target)
+    # The repo the drain is, or is about to be, pinned to: its own, else its project's (a new
+    # drain, or one made before the project said — `_pin_repo`). Nothing is written until
+    # every check has passed, so a refused scope leaves no drain and no pin behind.
+    project = db.get(Project, project_id)
+    project_repo = (project.repo_url or None) if project is not None else None
+    repo = (drain.repo if drain is not None else None) or project_repo
+    name = drain.name if drain is not None else drain_ref.strip()
+    _require_same_repo(db, project_id=project_id, name=name, repo=repo, target=target, ref=key)
+    drain = ensure(db, project_id, drain_ref, created_by=added_by)
+    if existing is None:
+        existing = DrainScope(id=f"dsc_{uuid.uuid4().hex[:12]}", drain_id=drain.id,
+                              added_by=added_by,
+                              **({"prd_id": target.id} if kind == "prd"
+                                 else {"line_id": target.id}))
+        db.add(existing)
+    existing.priority = parsed["priority"]
+    existing.tiers = parsed["tiers"]
+    existing.allows = parsed["allows"]
+    existing.max_seats = parsed["max_seats"]
+    existing.spend_cap = parsed["spend_cap"]
+    db.commit()
+    db.refresh(drain)
+    return payload(db, drain)
+
+
+def remove_from_drain(db: Session, *, project_id: str, drain_ref: str, scope_ref: str) -> dict:
+    """Take a scope out of a drain. The drain stays, even with no scopes: an empty drain
+    idles, it does not end (PRD "Completion and notices")."""
+    drain = get(db, project_id, drain_ref)
+    # One answer for "no such PRD or line" and "not in this drain", in the caller's own words:
+    # a different sentence for a key that resolves would say which keys exist in projects the
+    # caller cannot read. Nothing bounds the scope by project here on purpose — a scope whose
+    # project the key has since lost stays removable from the caller's own drain.
+    absent = DrainNotFound(f"{(scope_ref or '').strip()!r} is not in drain {drain.name!r}")
+    try:
+        kind, target = _resolve_scope(db, scope_ref)
+    except DrainNotFound:
+        raise absent from None
+    column = DrainScope.prd_id if kind == "prd" else DrainScope.line_id
+    row = db.scalar(select(DrainScope).where(DrainScope.drain_id == drain.id,
+                                             column == target.id))
+    if row is None:
+        raise absent
+    drain.scopes.remove(row)
+    db.commit()
+    db.refresh(drain)
+    return payload(db, drain)
+
+
+# ---- the merger lease (GRPH-2398, PRD "Merge and review") ------------------------------------
+#
+# A drain has one merger, even when several hosts serve it. Each host's Merger asks for the
+# lease before it lands a PR; the answer comes from ONE conditional UPDATE, so two hosts asking
+# at once cannot both be told they hold it, and neither lands a PR the other is landing. The
+# holder renews by asking again; a host that dies stops asking, the lease lapses, and the next
+# attached host to ask takes merging over. No host keeps a list of who else is attached.
+
+def merger_lease_seconds() -> int:
+    """How long a grant lasts without renewal: the agent presence timeout (150s), the window
+    the PRD gives a dead host's cluster leases, so a dead merger is replaced on the same clock."""
+    from app.services.fleet import presence_ttl_seconds
+
+    return presence_ttl_seconds()
+
+
+def _aware(stamp: datetime | None) -> datetime | None:
+    # SQLite hands back a naive datetime for a timezone=True column; it was written in UTC.
+    if stamp is not None and stamp.tzinfo is None:
+        return stamp.replace(tzinfo=timezone.utc)
+    return stamp
+
+
+def merger_payload(drain: Drain, *, now: datetime | None = None) -> dict:
+    """Who merges this drain now. `agent_id: null` is nobody — any attached host may take it;
+    a lapsed lease is reported with `live: false`, never as still held."""
+    now = now or datetime.now(timezone.utc)
+    expires = _aware(drain.merger_expires_at)
+    live = bool(drain.merger_agent_id) and expires is not None and expires > now
+    return {"agent_id": drain.merger_agent_id or None,
+            "expires_at": expires.isoformat() if expires else None,
+            "live": live}
+
+
+def _lease_drain_for_scope(db: Session, scope_ref: str,
+                           allowed: set[str]) -> tuple[Drain | None, str]:
+    """`(drain, key)` for a Merger that names its scope: the drain holding that PRD or line
+    in ANY project, or None when it is in no drain at all.
+
+    A drain accepts a PRD from another project on the same repo, so a `--prd` Merger on that
+    PRD asks as its own project and its drain lives in a sibling one. That drain is still the
+    one whose merger is elected: filtering it by the caller's project told every such host
+    "no drain, merge as before" and nothing was elected between them (the GRPH-2398 bounce).
+
+    Standing is the scope's project or the drain's being one the caller may write. A scope
+    with neither reads exactly as a key that names nothing, so the answer never says which
+    keys exist in projects the caller cannot write — and never says "merge as before" about
+    a scope that may well be in a drain.
+    """
+    ref = (scope_ref or "").strip()
+    if not ref:
+        raise DrainRefused("name the drain, or the scope the merger runs on")
+    unknown = DrainNotFound(f"unknown scope {ref!r}: not a PRD or line key")
+    try:
+        kind, target = _resolve_scope(db, ref)
+    except DrainNotFound:
+        raise unknown from None
+    row = _scope_row(db, kind, target.id)
+    drain = db.get(Drain, row.drain_id) if row is not None else None
+    if target.project_id not in allowed and (drain is None or drain.project_id not in allowed):
+        raise unknown
+    return drain, target.key
+
+
+def merger_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str = "",
+                 scope_ref: str = "", release: bool = False,
+                 now: datetime | None = None,
+                 allowed_project_ids: Iterable[str] | None = None) -> dict:
+    """Take, renew or give back a drain's merger lease for `agent_id`.
+
+    The drain is named directly (`drain_ref`, a drain of `project_id`), or found through a
+    scope it holds (`scope_ref` — a `--prd`/`--line` Merger knows its scope, not its drain).
+    A scope's drain is elected on whichever project holds it. Only a scope in NO drain
+    answers `in_drain: false, drain: null, held: true`: there is no drain-wide merger to
+    elect, so the Merger merges as it did before drains existed. A scope that is no PRD or
+    line the caller may write (`allowed_project_ids`, default `project_id` alone) raises
+    DrainNotFound, which a Merger reads as a lease it does not hold.
+
+    `held` is whether `agent_id` holds the lease after this call; `holder` names who does
+    when it is somebody else, so the host that is refused can say who merges instead.
+    `released` is true only when this call gave the lease back, never for a release asked by
+    a host that did not hold it. A drain in a project the caller may not write is elected on
+    but not described: `drain`, `drain_id` and `holder` are null, and `reason` says why.
+    """
+    now = now or datetime.now(timezone.utc)
+    allowed = {project_id, *(allowed_project_ids or ())}
+    if drain_ref.strip():
+        drain = get(db, project_id, drain_ref)
+    else:
+        drain, key = _lease_drain_for_scope(db, scope_ref, allowed)
+        if drain is None:
+            return {"drain": None, "drain_id": None, "in_drain": False, "held": True,
+                    "holder": None, "expires_at": None, "released": False,
+                    "reason": f"{key} is in no drain"}
+    if release:
+        stmt = (update(Drain).where(Drain.id == drain.id, Drain.merger_agent_id == agent_id)
+                .values(merger_agent_id=None, merger_expires_at=None))
+    else:
+        # The one write that elects: it lands only when nobody holds the lease, the caller
+        # already does (a renewal), or the holder's lease lapsed. Rowcount 0 = refused.
+        stmt = (update(Drain)
+                .where(Drain.id == drain.id,
+                       or_(Drain.merger_agent_id.is_(None),
+                           Drain.merger_agent_id == agent_id,
+                           Drain.merger_expires_at.is_(None),
+                           Drain.merger_expires_at <= now))
+                .values(merger_agent_id=agent_id,
+                        merger_expires_at=now + timedelta(seconds=merger_lease_seconds())))
+    landed = db.execute(stmt.execution_options(synchronize_session=False)).rowcount == 1
+    db.commit()
+    db.refresh(drain)
+    state = merger_payload(drain, now=now)
+    held = state["live"] and drain.merger_agent_id == agent_id
+    # Whether THIS call gave the lease back. A release from a host that did not hold it wrote
+    # nothing, and answers false: the lease is still its holder's.
+    out = {"in_drain": True, "held": held,
+           "expires_at": state["expires_at"] if state["live"] else None,
+           "released": bool(release) and landed}
+    if drain.project_id not in allowed:
+        # Elected, not described: the drain is a sibling project's, which this caller may not
+        # read. It learns what it must — whether it merges — and nothing about that project.
+        return {**out, "drain": None, "drain_id": None, "holder": None,
+                "reason": "this scope is in a drain of another project; that drain's one "
+                          "merger is elected across every project it serves"}
+    return {**out, "drain": drain.name, "drain_id": drain.id,
+            "holder": None if held else state["agent_id"] if state["live"] else None}
+
+
+# ---- outposts: hosts and their cluster leases (GRPH-2411, PRD "Outposts") --------------------
+#
+# Several hosts serve one drain. Each declares its capacity, adapters and seats on every cycle
+# (`declare_host`, which also renews the leases it still builds) and leases a cluster before it
+# seats it (`cluster_lease`). The server grants each cluster to one host: one row per item, and
+# `drain_leases.item_id` is UNIQUE, so two hosts asking for overlapping clusters at once cannot
+# both be granted. A host that stops renewing lapses after the drain's window (the presence
+# timeout unless the drain overrides it). Another host may then take a lapsed item that had a
+# branch only after checking the branch did not move after the lease lapsed; if it moved, the
+# cluster is held for a person (`hold_lapsed`) instead of being built twice.
+
+
+def lease_seconds_for(drain: Drain) -> int:
+    """The drain's own window, else the agent presence timeout (150s by default)."""
+    if drain.lease_seconds:
+        return int(drain.lease_seconds)
+    return merger_lease_seconds()
+
+
+def _live(stamp: datetime | None, now: datetime) -> bool:
+    stamp = _aware(stamp)
+    return stamp is not None and stamp > now
+
+
+def hosts_payload(drain: Drain, *, now: datetime | None = None) -> list[dict]:
+    """Each host's latest declaration. `live: false` is a host whose declaration is older than
+    the lease window: it has stopped serving, and its leases lapse on the same clock."""
+    now = now or datetime.now(timezone.utc)
+    window = timedelta(seconds=lease_seconds_for(drain))
+    held: dict[str, int] = {}
+    for lease in drain.leases:
+        if _live(lease.expires_at, now):
+            held[lease.agent_id] = held.get(lease.agent_id, 0) + 1
+    out = []
+    for row in drain.hosts:
+        seen = _aware(row.seen_at)
+        out.append({
+            "host": row.host,
+            "agent_id": row.agent_id,
+            "capacity": row.capacity,
+            "adapters": list(row.adapters or []),
+            "seats": int(row.seats or 0),
+            "leased_items": held.get(row.agent_id, 0),
+            "seen_at": seen.isoformat() if seen else None,
+            "live": seen is not None and seen + window > now,
+        })
+    return out
+
+
+def leases_payload(drain: Drain, *, now: datetime | None = None) -> list[dict]:
+    """Every leased item: who holds it and whether the lease is still live. A lapsed row is
+    reported `live: false` until another host takes it or a person clears it."""
+    now = now or datetime.now(timezone.utc)
+    out = []
+    for lease in drain.leases:
+        expires = _aware(lease.expires_at)
+        out.append({
+            "item": lease.item_key,
+            "agent_id": lease.agent_id,
+            "host": lease.host,
+            "branch": lease.branch,
+            "head": lease.head,
+            "expires_at": expires.isoformat() if expires else None,
+            "live": _live(expires, now),
+        })
+    return out
+
+
+def _lease_drain(db: Session, project_id: str, drain_ref: str) -> Drain:
+    if not (drain_ref or "").strip():
+        raise DrainRefused("name the drain this host serves")
+    return get(db, project_id, drain_ref)
+
+
+def _lease_items(db: Session, refs: Iterable[str], allowed: set[str]) -> list[tuple[str, str]]:
+    """`[(item id, key)]`, de-duplicated and in id order (so two hosts asking for overlapping
+    clusters write their rows in the same order). An item that is not one this caller may
+    write is refused by name, the same as one that does not exist."""
+    out: dict[str, str] = {}
+    for ref in refs or ():
+        ref = str(ref or "").strip()
+        if not ref:
+            continue
+        item_id = keys_svc.resolve_item(db, ref) or ref
+        item = db.get(Item, item_id)
+        if item is None or item.project_id not in allowed:
+            raise DrainNotFound(f"no item {ref!r} this key may write")
+        out[item.id] = item.key
+    if not out:
+        raise DrainRefused("name the items of the cluster to lease")
+    return sorted(out.items())
+
+
+class _LeaseRaced(Exception):
+    """A conditional lease write found the row renewed or taken since it was read."""
+
+
+def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
+                  items: Iterable[str], host: str = "", takeover: bool = False,
+                  release: bool = False, now: datetime | None = None,
+                  allowed_project_ids: Iterable[str] | None = None) -> dict:
+    """Lease a whole cluster to this host, or refuse it whole.
+
+    Every item is granted, renewed (the caller already holds it) or taken (its lease lapsed and
+    nothing stands in the way), or NOTHING is written. `granted: false` says why: `held_by`
+    names items another host holds live; `lapsed` names items whose holder stopped renewing
+    while it had a branch. Those are taken only with `takeover=True`, which the caller sends
+    after checking that branch did not move past `head` since the lease lapsed — a lapsed item
+    with no branch had no seat building it, and is taken without asking. The conditional
+    writes and the UNIQUE item column decide a race: a second host asking at the same moment
+    finds the row taken and is refused, never told it holds it too.
+
+    `release=True` gives back whatever of these items this agent holds and nothing else.
+    """
+    now = now or datetime.now(timezone.utc)
+    allowed = {project_id, *(allowed_project_ids or ())}
+    drain = _lease_drain(db, project_id, drain_ref)
+    wanted = _lease_items(db, items, allowed)
+    ids = [item_id for item_id, _ in wanted]
+    if release:
+        gone = db.execute(
+            delete(DrainLease)
+            .where(DrainLease.item_id.in_(ids), DrainLease.agent_id == agent_id)
+            .execution_options(synchronize_session=False)).rowcount
+        db.commit()
+        return {"drain": drain.name, "drain_id": drain.id, "granted": False,
+                "released": int(gone or 0), "items": [k for _, k in wanted]}
+    expires = now + timedelta(seconds=lease_seconds_for(drain))
+    rows = {r.item_id: r for r in db.scalars(
+        select(DrainLease).where(DrainLease.item_id.in_(ids))).all()}
+    held_by: list[dict] = []
+    lapsed: list[dict] = []
+    for item_id, key in wanted:
+        row = rows.get(item_id)
+        if row is None:
+            continue
+        if row.agent_id == agent_id:
+            continue
+        if _live(row.expires_at, now):
+            held_by.append({"item": key, "host": row.host, "agent_id": row.agent_id,
+                            "expires_at": _aware(row.expires_at).isoformat()})
+        elif row.branch and not takeover:
+            lapsed.append({"item": key, "host": row.host, "agent_id": row.agent_id,
+                           "branch": row.branch, "head": row.head,
+                           "lapsed_at": _aware(row.expires_at).isoformat()})
+    refused = {"drain": drain.name, "drain_id": drain.id, "granted": False,
+               "held_by": held_by, "lapsed": lapsed, "items": [k for _, k in wanted],
+               "expires_at": None}
+    if held_by or lapsed:
+        return refused
+    try:
+        for item_id, key in wanted:
+            row = rows.get(item_id)
+            if row is None:
+                db.add(DrainLease(id=f"dls_{uuid.uuid4().hex[:12]}", drain_id=drain.id,
+                                  item_id=item_id, item_key=key, agent_id=agent_id,
+                                  host=host or "", granted_at=now, expires_at=expires))
+                db.flush()
+                continue
+            # The one write per item that grants: it lands only when the caller already holds
+            # it or the holder's lease lapsed. Rowcount 0 = somebody renewed or took it since
+            # the read above, and the whole cluster is refused.
+            mine = row.agent_id == agent_id
+            landed = db.execute(
+                update(DrainLease)
+                .where(DrainLease.id == row.id,
+                       or_(DrainLease.agent_id == agent_id, DrainLease.expires_at <= now))
+                .values(agent_id=agent_id, host=host or row.host, expires_at=expires,
+                        **({} if mine else {"branch": None, "head": None, "granted_at": now,
+                                            "drain_id": drain.id}))
+                .execution_options(synchronize_session=False)).rowcount
+            if landed != 1:
+                raise _LeaseRaced(item_id)
+    except (IntegrityError, _LeaseRaced):
+        db.rollback()
+        holders = db.scalars(select(DrainLease).where(DrainLease.item_id.in_(ids))).all()
+        refused["held_by"] = [{"item": r.item_key, "host": r.host, "agent_id": r.agent_id,
+                               "expires_at": _aware(r.expires_at).isoformat()}
+                              for r in holders if r.agent_id != agent_id]
+        return refused
+    db.commit()
+    return {"drain": drain.name, "drain_id": drain.id, "granted": True, "held_by": [],
+            "lapsed": [], "items": [k for _, k in wanted], "expires_at": expires.isoformat()}
+
+
+#: The statuses `hold_lapsed` blocks. An item already in review or done is not rebuilt anyway.
+HOLDABLE_STATUSES = ("backlog", "next", "in_progress")
+
+
+def hold_lapsed(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
+                items: Iterable[str], reason: str, now: datetime | None = None,
+                allowed_project_ids: Iterable[str] | None = None) -> dict:
+    """Hold a lapsed cluster for a person: a dead host's branch moved after its lease lapsed.
+
+    Its open items become `blocked` with `reason` as the blocker, so no host — this one or any
+    other — builds them until a person has looked at that branch; the lapsed lease rows go, so
+    the person clearing the blocker frees the cluster with nothing left behind. Refused, with
+    nothing written, while any of the items is leased live: that host is still building.
+    """
+    from app.services import items as items_svc
+
+    now = now or datetime.now(timezone.utc)
+    allowed = {project_id, *(allowed_project_ids or ())}
+    drain = _lease_drain(db, project_id, drain_ref)
+    wanted = _lease_items(db, items, allowed)
+    ids = [item_id for item_id, _ in wanted]
+    text = (reason or "").strip()
+    if not text:
+        raise DrainRefused("say why the cluster is held for a person")
+    live = [r for r in db.scalars(select(DrainLease).where(DrainLease.item_id.in_(ids))).all()
+            if _live(r.expires_at, now)]
+    if live:
+        return {"drain": drain.name, "held": False, "blocked": [],
+                "held_by": [{"item": r.item_key, "host": r.host, "agent_id": r.agent_id}
+                            for r in live]}
+    db.execute(delete(DrainLease).where(DrainLease.item_id.in_(ids))
+               .execution_options(synchronize_session=False))
+    db.commit()
+    blocked = []
+    for item_id, key in wanted:
+        item = db.get(Item, item_id)
+        if item is None or item.status not in HOLDABLE_STATUSES:
+            continue
+        items_svc.update_item(db, item_id, submitted_by=agent_id, status="blocked",
+                              blocker=f"held for a person: {text}")
+        blocked.append(key)
+    return {"drain": drain.name, "held": True, "blocked": blocked, "held_by": []}
+
+
+def declare_host(db: Session, *, project_id: str, agent_id: str, drain_ref: str, host: str,
+                 capacity: int | None = None, adapters: Iterable[str] = (), seats: int = 0,
+                 keep: Iterable[dict] = (), now: datetime | None = None) -> dict:
+    """One host's cycle on its drain: what it offers, and the leases it still builds.
+
+    Writes the host's row (capacity, adapters, seats, now). Renews every lease of this agent
+    named in `keep` (`{"item", "branch", "head"}` — the seat's branch and its last commit, which
+    a host taking the lease after a lapse compares against) and gives back every other lease
+    this agent holds on the drain: a cluster whose seat is gone is free again on this cycle,
+    not after a timeout. A kept item that is no longer this agent's (it lapsed and another host
+    took it) is answered in `lost`, so the host can say its seat now races nobody's lease.
+    """
+    now = now or datetime.now(timezone.utc)
+    drain = _lease_drain(db, project_id, drain_ref)
+    name = (host or "").strip()[:128]
+    if not name:
+        raise DrainRefused("declare the host this drain runs on")
+    if capacity is not None and (isinstance(capacity, bool) or not isinstance(capacity, int)
+                                 or capacity < 0):
+        raise DrainRefused("capacity must be a whole number of seats, or null")
+    if isinstance(seats, bool) or not isinstance(seats, int) or seats < 0:
+        raise DrainRefused("seats must be a whole number")
+    names = sorted({str(a).strip() for a in adapters or () if str(a or "").strip()})
+    row = db.scalar(select(DrainHost).where(DrainHost.drain_id == drain.id,
+                                            DrainHost.host == name))
+    if row is None:
+        row = DrainHost(id=f"dhs_{uuid.uuid4().hex[:12]}", drain_id=drain.id, host=name,
+                        agent_id=agent_id)
+        db.add(row)
+    row.agent_id = agent_id
+    row.capacity = capacity
+    row.adapters = names
+    row.seats = seats
+    row.seen_at = now
+    by_key: dict[str, dict] = {}
+    for entry in keep or ():
+        if isinstance(entry, dict) and str(entry.get("item") or "").strip():
+            by_key[str(entry["item"]).strip()] = entry
+    ids = {keys_svc.resolve_item(db, k) or k: k for k in by_key}
+    expires = now + timedelta(seconds=lease_seconds_for(drain))
+    renewed: list[str] = []
+    lost: list[str] = []
+    mine = {r.item_id: r for r in db.scalars(
+        select(DrainLease).where(DrainLease.agent_id == agent_id,
+                                 DrainLease.drain_id == drain.id)).all()}
+    for item_id, key in ids.items():
+        lease = mine.pop(item_id, None)
+        if lease is None:
+            lost.append(key)
+            continue
+        entry = by_key[key]
+        values: dict = {"expires_at": expires, "host": name}
+        if entry.get("branch"):
+            values["branch"] = str(entry["branch"])[:255]
+        if entry.get("head"):
+            values["head"] = str(entry["head"])[:64]
+        # Conditional on still holding it: a host that took this lease after it lapsed keeps
+        # it, and this renewal neither extends nor rewrites that host's lease.
+        landed = db.execute(
+            update(DrainLease).where(DrainLease.id == lease.id, DrainLease.agent_id == agent_id)
+            .values(**values).execution_options(synchronize_session=False)).rowcount
+        (renewed if landed == 1 else lost).append(lease.item_key)
+    released = sorted(lease.item_key for lease in mine.values())
+    if mine:
+        db.execute(delete(DrainLease)
+                   .where(DrainLease.id.in_([lease.id for lease in mine.values()]),
+                          DrainLease.agent_id == agent_id)
+                   .execution_options(synchronize_session=False))
+    db.commit()
+    return {"drain": drain.name, "drain_id": drain.id, "host": name,
+            "lease_seconds": lease_seconds_for(drain), "renewed": sorted(renewed),
+            "released": sorted(released), "lost": sorted(lost),
+            "expires_at": expires.isoformat()}

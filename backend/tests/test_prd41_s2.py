@@ -101,10 +101,10 @@ def test_exit_time_set_may_be_larger_and_both_are_on_the_row(client, key, db):
 
 
 def test_measured_rekeys_on_capability_with_a_layer_and_bands(db, client, key, proj, auth):
-    from datetime import datetime, timedelta, timezone
+    from datetime import timedelta
     from sqlalchemy import select
 
-    T0 = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
+    T0 = dsvc._now() - timedelta(days=10)  # GRPH-2069: inside WINDOW_DAYS, never a calendar date
     planner = _mcp(client, key, "register_agent", {"label": "p-meas"})["agent_id"]
     child = _mcp(client, key, "register_agent", {
         "label": "c-meas", "capabilities": {"vendor": "gbagent", "model": "q"},
@@ -158,11 +158,11 @@ def test_caps_unknown_key_is_refused():
 
 def test_tokens_to_signoff_counts_bounced_attempts_in_the_numerator(db, client, key, proj, auth):
     """16 sabotage: counting only signed-off tokens makes a 30% row look cheap."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import timedelta
 
     from app.models import AttemptTelemetry
 
-    T0 = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
+    T0 = dsvc._now() - timedelta(days=10)  # GRPH-2069: inside WINDOW_DAYS, never a calendar date
     planner = _mcp(client, key, "register_agent", {"label": "p-cost"})["agent_id"]
     child = _mcp(client, key, "register_agent", {
         "label": "c-cost", "capabilities": {"vendor": "gbagent", "model": "q"},
@@ -201,11 +201,11 @@ def test_budget_tokens_must_be_a_positive_integer(client, auth):
 
 def _attempts_with_version(db, client, key, proj, auth, *, vendor, model, version, n, cap="B5"):
     """Finished attempts that declared a binary_version. Criterion 25's subject."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import timedelta
 
     from app.models import AttemptTelemetry
 
-    T0 = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
+    T0 = dsvc._now() - timedelta(days=10)  # GRPH-2069: inside WINDOW_DAYS, never a calendar date
     planner = _mcp(client, key, "register_agent", {"label": f"p-{version}"})["agent_id"]
     child = _mcp(client, key, "register_agent", {
         "label": f"c-{version}", "capabilities": {"vendor": vendor, "model": model},

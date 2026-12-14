@@ -33,7 +33,11 @@ from . import adapters as adapters_mod
 
 STATUSES = ("verified", "unverified", "failed", "unregistered")
 LANES = ("frontend", "backend", "mixed", "any")
-TIERS = ("cheap", "frontier")
+#: Ordered: `cheap < frontier < s` (GRPH-P118). `s` sits above frontier: Fable, Sol, high effort.
+TIERS = ("cheap", "frontier", "s")
+#: GRPH-P118: what a drain says, once, when work asked for `s` and this machine has no S cell.
+S_FALLBACK_NOTICE = ("no S cell on this machine (no --tier s=<adapter:model[@effort]> and no "
+                     "tier-s matrix row): S delegations run as frontier")
 AXES = ("cost", "quality", "latency", "locality")
 COST_AXIS = {"local": 1.0, "cheap": 0.6, "frontier": 0.2}
 #: D7: finished attempts before a measured axis is allowed to score.
@@ -87,6 +91,8 @@ class Row:
     evidence: tuple[Evidence, ...] = ()
     price_per_mtoken_in: float | None = None
     price_per_mtoken_out: float | None = None
+    #: GRPH-2338: the reasoning effort this cell runs at, "" for the vendor default.
+    effort: str = ""
 
     @property
     def key(self) -> str:
@@ -378,12 +384,12 @@ class Resolution:
                 return None
             row, score, axes = entry
             return {"harness": row.harness, "model": row.model, "status": row.status,
-                    "score": round(score, 3), "axes": axes}
+                    "score": round(score, 3), "axes": axes, **_effort_of(row)}
         def full(entry) -> dict:
             row, score, axes = entry
             return {"harness": row.harness, "model": row.model, "vendor": row.vendor,
                     "status": row.status, "score": round(score, 3), "order": row.order,
-                    "local": row.local, "axes": axes}
+                    "local": row.local, "axes": axes, **_effort_of(row)}
         profile = "none"
         if self.profile:
             profile = {"user": self.profile.user, "defaults": list(self.profile.defaults),
@@ -415,6 +421,11 @@ class Resolution:
         if self.unenforceable_cap:
             out["unenforceable_cap"] = dict(self.unenforceable_cap)
         return out
+
+
+def _effort_of(row: Row) -> dict:
+    """`{"effort": ...}` for a row that names one, else `{}` — an unnamed effort is not "" on the wire."""
+    return {"effort": row.effort} if row.effort else {}
 
 
 def _dropped_row(row: Row, stage: str, why: str, score: float) -> dict:
@@ -943,6 +954,12 @@ def load_with_notes(path: Path | None = None) -> tuple[Matrix, list[str]]:
             if status != "unregistered" and r["harness"] not in adapters_mod.ADAPTERS:
                 raise MatrixError(f"row {i}: {r['harness']!r} has no adapter in ADAPTERS; the row must say "
                                   "`status = \"unregistered\"` rather than read as usable")
+            effort = str(r.get("effort") or "")
+            if effort and status != "unregistered":
+                try:
+                    check_cell(str(r["harness"]), effort)
+                except MatrixError as exc:
+                    raise MatrixError(f"row {i}: {exc}") from None
             pin = r.get("price_per_mtoken_in")
             pout = r.get("price_per_mtoken_out")
             rows.append(Row(
@@ -952,6 +969,7 @@ def load_with_notes(path: Path | None = None) -> tuple[Matrix, list[str]]:
                 local=bool(r.get("local", False)), evidence=ev,
                 price_per_mtoken_in=float(pin) if pin is not None else None,
                 price_per_mtoken_out=float(pout) if pout is not None else None,
+                effort=effort,
             ))
         except KeyError as exc:
             raise MatrixError(f"row {i}: missing {exc}") from None
@@ -1031,15 +1049,18 @@ def vendor_of(harness: str, matrix: "Matrix | None" = None) -> str:
 
 
 def declaration(harness: str, model: str = "", tier: str | None = None,
-                matrix: "Matrix | None" = None) -> dict:
+                matrix: "Matrix | None" = None, effort: str = "") -> dict:
     """What a spawned child must register as (GRPH-732): `vendor` from the matrix row,
     `model` only when one was NAMED (a vendor default is unknowable here — qwen replaces an
     unknown -m silently, so guessing would be a claim the binary does not enforce), `tier`
-    as requested or as the one row for this harness+model says."""
+    as requested or as the one row for this harness+model says, and `effort` when the cell
+    that ran named one (GRPH-2338) — the attempt then records the effort it ran at."""
     mat = matrix or load()
     out: dict = {"vendor": vendor_of(harness, mat)}
     if model:
         out["model"] = model
+    if effort:
+        out["effort"] = effort
     if tier:
         out["tier"] = tier
     else:
@@ -1074,7 +1095,7 @@ def explicit_resolution(harness: str, model: str, *, lane: str = "any",
     row = rows[0]
     entry = {"harness": row.harness, "model": row.model, "vendor": row.vendor,
              "status": row.status, "score": None, "order": row.order, "local": row.local,
-             "axes": {}}
+             "axes": {}, **_effort_of(row)}
     return {
         "source": "explicit",
         "tier": tier or row.tier, "lane": lane,
@@ -1227,6 +1248,9 @@ def doctor_lines(matrix: Matrix, installed: Callable[[Row], tuple[bool, str]],
         else:
             out.append((f"matrix {r.key}", "PASS", detail))
     for tier in TIERS:
+        if tier == "s" and not has_tier(matrix, "s"):
+            out.append(("resolve s", "PASS", S_FALLBACK_NOTICE))
+            continue
         res = matrix.resolve(tier=tier, profile=profile, policy=policy,
                              installed=installed, measured=measured,
                              cap_measured=cap_measured)
@@ -1238,3 +1262,100 @@ def doctor_lines(matrix: Matrix, installed: Callable[[Row], tuple[bool, str]],
                         f"{w['harness']}:{w['model']} ({w['status']}, score {w['score']}) · profile "
                         f"{res.profile.user if res.profile else 'none'} · dropped {sum(len(v) for v in res.dropped.values())}"))
     return out
+
+
+def has_tier(matrix, tier: str) -> bool:
+    """Whether the matrix names any row for `tier`."""
+    return any(getattr(r, "tier", None) == tier for r in (getattr(matrix, "rows", ()) or ()))
+
+
+def launch_tier(want: str, tiers=None, matrix=None) -> tuple[str, str | None]:
+    """The tier a child for a `want` delegation runs at on this machine, and a notice when
+    that differs (GRPH-P118).
+
+    `s` runs at `s` when the operator mapped it (`--tier s=...`) or the matrix names an S row.
+    Otherwise it runs as `frontier` and the notice says so — the delegation still records `s`
+    as asked, so the ledger shows what was wanted beside the model that ran. Every other tier
+    is returned unchanged with no notice.
+    """
+    if want != "s":
+        return want, None
+    if tiers is not None and "s" in getattr(tiers, "lanes", {}):
+        return want, None
+    if matrix is not None and has_tier(matrix, "s"):
+        return want, None
+    return "frontier", S_FALLBACK_NOTICE
+
+
+@dataclass(frozen=True)
+class Cell:
+    """One tier cell, `adapter[:model][@effort]` (GRPH-2338). The effort is optional."""
+    adapter: str
+    model: str = ""
+    effort: str = ""
+
+
+def parse_cell(text: str) -> Cell:
+    """`adapter[:model][@effort]` -> `Cell`. Syntax only; `check_cell` asks the adapter.
+
+    The effort is split off the END (`rpartition`), then the adapter off the FIRST colon,
+    because a model may itself carry colons (`qwen3.6:35b-a3b-coding-mtp-det`).
+    """
+    raw = (text or "").strip()
+    body, at, effort = raw.rpartition("@")
+    if not at:
+        body, effort = raw, ""
+    elif not effort.strip():
+        raise MatrixError(f"tier cell {raw!r}: `@` names no effort")
+    adapter, _, model = body.strip().partition(":")
+    if not adapter.strip():
+        raise MatrixError(f"tier cell {raw!r}: expected adapter[:model][@effort]")
+    return Cell(adapter=adapter.strip(), model=model.strip(), effort=effort.strip())
+
+
+def check_cell(adapter: str, effort: str) -> None:
+    """Refuse an effort the named adapter cannot run, naming the adapter and its valid levels.
+
+    The same check for a `--tier` cell typed on the command line and a matrix row's `effort`
+    field (GRPH-2338). An adapter with no effort setting refuses any effort, as it refuses any
+    unsupported tuning. No fallback to a default effort. An unknown adapter is left to
+    `adapters.resolve`, which reports one far better than a lookup miss here.
+    """
+    if not effort:
+        return
+    known = adapters_mod.ADAPTERS.get(adapter)
+    if known is None:
+        return
+    if "effort" not in known.tuning:
+        raise MatrixError(f"adapter {adapter!r} has no effort setting; the cell names "
+                          f"@{effort} and is refused rather than run without it")
+    try:
+        known.check_tuning(adapters_mod.Tuning(effort=effort))
+    except adapters_mod.AdapterError as exc:
+        raise MatrixError(str(exc).rstrip(".")) from None
+
+
+def check_cells(cells: dict) -> None:
+    """Every `--tier` cell, checked at drain startup: the first bad one refuses, by name.
+
+    Takes anything with `adapter`, `model` and `effort` — a `Cell` or a `tiers.TierLane`.
+    An adapter that reads a model catalog (codex, GRPH-2341) has its cell resolved against
+    that catalog here as well, so a model or effort it does not accept, or a catalog that
+    cannot be read, refuses the drain before it starts.
+    """
+    for name, cell in sorted(cells.items()):
+        try:
+            check_cell(cell.adapter, cell.effort)
+            refused = adapters_mod.startup_refusal(cell.adapter, cell.model, cell.effort)
+            if refused:
+                raise MatrixError(refused.rstrip("."))
+        except MatrixError as exc:
+            raise MatrixError(f"--tier {name}={cell.adapter}"
+                              f"{':' + cell.model if cell.model else ''}@{cell.effort}: "
+                              f"{exc}") from None
+
+
+def cell_launch(effort: str) -> dict:
+    """The keyword a `launch_for` factory takes so the effort reaches the adapter as its
+    `Tuning.effort`; `{}` when the cell names none, so a factory without tuning still works."""
+    return {"tuning": adapters_mod.Tuning(effort=effort)} if effort else {}

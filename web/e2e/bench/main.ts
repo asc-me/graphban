@@ -17,6 +17,12 @@ import { dense, sparse, type BigMap } from "../../src/lib/graph/__fixtures__/big
 export interface BenchResult {
   paintMs: number;
   panP95: number;
+  /**
+   * Time to drain what the timed pan frames left queued. A draw call returns
+   * once its commands are submitted, so `panP95` is submit time; this is the
+   * rasterisation the 120 frames still owed when the loop ended.
+   */
+  drainMs: number;
   hitMs: number;
   nodes: number;
   /** Strokes in the first frame. Zero means the camera missed the graph. */
@@ -38,12 +44,30 @@ function makeRenderer(canvas: HTMLCanvasElement, which: "webgl" | "canvas2d"): R
   return renderer;
 }
 
+/**
+ * Block until the canvas has rasterised everything drawn so far: reading one
+ * pixel back is a sync point for both backends. Without it the backlog of a
+ * timed loop is paid by whichever synchronous call comes next, inside another
+ * timed frame or the next test (13s for 125 WebGL frames of `sparse` on a
+ * software rasteriser).
+ */
+function drain(canvas: HTMLCanvasElement, which: "webgl" | "canvas2d"): void {
+  if (which === "webgl") {
+    const gl = canvas.getContext("webgl2");
+    if (!gl) return;
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+    return;
+  }
+  canvas.getContext("2d")?.getImageData(0, 0, 1, 1);
+}
+
 function bench(name: "sparse" | "dense", opts?: { renderer?: "webgl" | "canvas2d"; zoom?: number }): BenchResult {
   const map = mapOf(name);
   const nodes = map.nodes.map((n) => ({ id: n.id, path: n.path, kind: n.kind }));
   const edges = [...map.owns, ...map.edges];
   const canvas = document.getElementById("c") as HTMLCanvasElement;
-  const renderer = makeRenderer(canvas, opts?.renderer ?? "canvas2d");
+  const which = opts?.renderer ?? "canvas2d";
+  const renderer = makeRenderer(canvas, which);
   const zoom = opts?.zoom ?? 1;
 
   const t0 = performance.now();
@@ -78,6 +102,7 @@ function bench(name: "sparse" | "dense", opts?: { renderer?: "webgl" | "canvas2d
   }
   const first = buildScene(layout, { ...base, camera: origin });
   renderer.draw(first);
+  drain(canvas, which);
   const paintMs = performance.now() - t0;
 
   // A pan frame on a shared CI runner can stall for reasons that are not the
@@ -87,6 +112,8 @@ function bench(name: "sparse" | "dense", opts?: { renderer?: "webgl" | "canvas2d
   const timed = 120;
   const samples: number[] = [];
   for (let n = 0; n < warmup + timed; n++) {
+    // The warm-up backlog is paid here, not by the first timed frame.
+    if (n === warmup) drain(canvas, which);
     // The walk repeats the same 40 cameras, so a longer run does not pan
     // further. The Canvas 2D budget pans at a fixed zoom, the same walk the S2
     // bench already measured. An explicit zoom (dense WebGL at 2.6×) also steps
@@ -100,6 +127,9 @@ function bench(name: "sparse" | "dense", opts?: { renderer?: "webgl" | "canvas2d
     renderer.draw(buildScene(layout, { ...base, camera: cam }));
     if (n >= warmup) samples.push(performance.now() - t);
   }
+  const d0 = performance.now();
+  drain(canvas, which);
+  const drainMs = performance.now() - d0;
   samples.sort((a, b) => a - b);
   const panP95 = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.95))];
 
@@ -108,7 +138,7 @@ function bench(name: "sparse" | "dense", opts?: { renderer?: "webgl" | "canvas2d
   for (let i = 0; i < probes; i++) hitTest(layout, 80 + i * 3, 60 + i);
   const hitMs = (performance.now() - ht0) / probes;
   renderer.destroy();
-  return { paintMs, panP95, hitMs, nodes: layout.nodeCount, edges: first.strokes.length };
+  return { paintMs, panP95, drainMs, hitMs, nodes: layout.nodeCount, edges: first.strokes.length };
 }
 
 export interface DprProbe {

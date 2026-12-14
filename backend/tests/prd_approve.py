@@ -5,6 +5,7 @@ from app.services import prds as prd_svc
 
 def approve(db, prd):
     """Record answers on every dimension and derive status. Commits."""
+    ensure_acceptance(db, prd)
     window = prd_svc.grill_window(db, prd.id)
     prior = prd_svc.grill_history(db, prd.id, since=window)
     prd_svc.record_grill_turns(db, prd.id, prior + [
@@ -26,3 +27,21 @@ def approve_id(prd_id: str):
         return approve(db, prd)
     finally:
         db.close()
+
+
+def ensure_acceptance(db, prd):
+    """Give a fixture body the acceptance list a grill now requires (GRPH-2219).
+
+    A grill does not complete on a body with implementable sections and no acceptance
+    clause `decompose_prd` can read. Fixtures written before that rule get one clause per
+    implementable section, naming it, so every clause routes. Commits; a body that already
+    has acceptance is left alone.
+    """
+    if not prd_svc.acceptance_outstanding(db, prd):
+        return prd
+    sections = [t for t, text in prd_svc.section_bodies(prd.body).items()
+                if prd_svc.is_implementable_section(t, text)]
+    clauses = "\n".join(f"- {t}: built as the section says." for t in sections)
+    prd.body = f"{prd.body.rstrip()}\n\n## Acceptance\n\n{clauses}\n"
+    db.commit()
+    return prd

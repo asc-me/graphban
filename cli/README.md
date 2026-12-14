@@ -25,6 +25,9 @@ The formula carries no `resource` stanzas — `graphban-cli` has no runtime depe
 there is nothing to vendor and nothing to regenerate when a transitive moves. The supervisor
 is deliberately not in the tap; see below.
 
+To try it on a repo: `gban server install` (a server on this computer), then `gban adopt` from
+inside the checkout — see [Adopting a repo](#adopting-a-repo-gban-adopt).
+
 Add the supervisor too if you run waves — a separate package, and `gban fleet` hands off to
 it. At a terminal, `gban fleet` will offer to run this for you when it finds no supervisor;
 it asks first and never installs on a bare return, because a person who typed a read-only
@@ -70,7 +73,7 @@ uv tool install "git+https://github.com/asc-me/graphban.git#subdirectory=cli"
 Releasing is [docs/releasing.md](https://github.com/asc-me/graphban/blob/main/docs/releasing.md).
 
 ```bash
-gban login --server https://cloud.agentldgr.dev
+gban --server https://cloud.agentldgr.dev login   # --server and --project go before the command
 gban doctor                       # both halves: the ledger, and the local fleet
                                   # (also reports the result to the server; --no-report opts out)
 gban agents                       # the roster, and why an agent is stuck
@@ -94,7 +97,144 @@ role the key does not permit is the server's refusal, printed in the server's ow
 widening a ceiling means minting a different credential, and keeping those two acts apart is
 the point of having a ceiling. It lands on the agent's next poll.
 
+## Installing a server on this computer
+
+```bash
+gban server install              # latest release, this computer only
+gban server install --lan        # also reachable from your local network
+gban server install --version 2026.12.8 --web-port 9080 --api-port 9000 --https-port 9443
+```
+
+One command from `gban` to a running local Graphban (GRPH-P110). It builds a compose box
+exactly like ubuntu-srv, so Settings → This box → Updates works on it. Docker with the Compose
+plugin, `git` and GitHub are prerequisites; without any of them the command stops before
+cloning anything (there is no offline install). macOS and Linux only. It:
+
+1. checks Docker, Compose, `git`, GitHub, and that all three ports are free — web
+   (`WEB_PORT`, default 8080, `--web-port`), API (`API_PORT`, 8000, `--api-port`) and the web
+   container's HTTPS port (`WEB_HTTPS_PORT`, 8443, `--https-port`);
+2. resolves the release (the latest, or `--version`) and reads the tag's commit from the
+   GitHub API;
+3. clones `https://github.com/asc-me/graphban.git` at that tag into
+   `~/.graphban/server/src` (`$GBAN_SERVER_HOME` moves the whole tree) and checks HEAD is the
+   tag's commit — a mismatch removes the clone and installs nothing;
+4. deploys with that clone's `scripts/deploy.sh --local` into `~/.graphban/server/compose`
+   (ubuntu-srv's `~/agentledger`; the clone is its `~/graphban-src`);
+5. writes `compose/.env` at mode 600: generated `JWT_SECRET`, `SECRET_ENCRYPTION_KEY` and
+   `POSTGRES_PASSWORD` (never printed), `WEB_PORT` / `API_PORT` / `WEB_HTTPS_PORT` (ports live
+   only here),
+   `GRAPHBAN_APPLY_DIR`, and `COMPOSE_FILE` / `COMPOSE_PROJECT_NAME` so the helper's own
+   deploys build the same stack. It is **never rewritten**: a re-run only appends a missing
+   generated secret or port. `gban` hands it to Compose with `--env-file`;
+6. publishes the web, HTTPS and API ports on `127.0.0.1` (all interfaces only with `--lan`; the
+   database port is not published) through `~/.graphban/server/gban-compose.yml`, and waits
+   for `/health`;
+7. installs the compose update helper (`scripts/graphban_compose_host.py`) as a systemd user
+   unit on Linux or a launchd LaunchAgent on macOS, on an owner-only socket in
+   `~/.graphban/server/apply`;
+8. prints the sign-up URL and tries to open a browser (no browser, e.g. over SSH, is normal),
+   then waits up to 15 minutes for the pairing code it prints to be approved;
+9. runs the harness bridge step against the new server and sends the machine report, and
+   prints the version, directories, bind address and ports, update-helper state and each
+   harness;
+10. inside a git checkout, runs no `gban setup` on it: it hands the checkout to `gban adopt`
+    (the plan, pointed at the new server and session, so adopt never asks for either again;
+    on a terminal it then asks whether to apply), and every repo change goes through the
+    adopt's manifest. An install that `gban adopt` itself started skips this step. Outside a checkout it runs
+    `gban setup` only when exactly one project exists, and names the next step:
+    `cd <your repo> && gban adopt`. An install that stops earlier never reaches this step.
+
+Running it again is safe: an existing install is started (repair), not re-cloned, upgraded
+or re-keyed. Upgrades go through Settings → This box → Updates.
+
+```bash
+gban server status               # containers, health, version, directories, bind:port, helper, bridge
+gban server stop                 # stop the stack; data and env file untouched
+gban server start                # re-adds a missing WEB_PORT/API_PORT/WEB_HTTPS_PORT, re-checks all three, starts
+gban server uninstall            # removes the stack, the update helper and the bridge service
+gban server uninstall --delete-data   # …and the database volume and env file (asks first)
+```
+
+`status` reads the three ports from the env file only and prints each with its bind address
+(`127.0.0.1:8080`, or `0.0.0.0:8080` after `--lan`). `install` and `start` check every port on
+every run and treat a port held by this
+install's own containers as free; anything else holding it is "Port taken", naming the holder.
+`uninstall` keeps the data volume **and** the env file (the database password lives there),
+so a later `gban server install` reuses both and says so; `--delete-data` asks first
+(`--yes` answers for a script) and then removes them too.
+
+## Adopting a repo (`gban adopt`)
+
+```bash
+gban adopt                          # the plan: every file, home-config entry and service it would touch
+gban adopt --apply                  # make those changes, snapshotted first in one manifest
+gban adopt --undo                   # preview what the undo restores, deletes and leaves
+gban adopt --undo --apply           # undo without asking; the server project is kept
+gban adopt --undo --delete-project  # …and delete the server project too, after a confirmation
+gban adopt --undo --export          # first write the project's rules into AGENTS.md (else CLAUDE.md)
+```
+
+This is how a repo is moved onto Graphban: after `gban server install` (above), run it from
+inside the checkout. It writes nothing without `--apply`. The apply first writes one manifest,
+`.graphban/adopt/<UTC time>/manifest.json` (gitignored), snapshotting every repo file, home-config
+entry, `.gitignore` line, service and credential it is about to touch, and then runs `gban
+setup` (below) inside it — so everything setup does to an adopted repo is recorded there, and
+`gban adopt --undo` reverses it. A manifest that cannot be written stops the adopt before any
+change. `--scope`, `--no-install`, `--no-permissions` and `--no-report` mean what they mean for
+`gban setup`; `--verbose` lists every skill file in the plan instead of one line; `--yes`
+answers every question yes. A repo already adopted is refused until `gban adopt --undo`.
+
+**`gban adopt` on a terminal is guided.** With stdin and stdout on a terminal, `gban adopt`
+alone takes a checkout from nothing set up to adopted, asking before each thing it would do:
+
+1. **Server.** With no `--server` and no stored URL it uses the server `gban server install`
+   set up on this computer; with none it says so and asks `Install a Graphban server on this
+   computer now? [y/N]`. A yes runs `gban server install` in-process — its own sign-up URL,
+   its own 15-minute wait for pairing, its own failure modes — and skips that install's
+   hand-off to adopt, so the two never recurse. An install that does not finish stops the adopt
+   with the install's message and nothing written (no manifest, no repo file, no home entry);
+   `gban adopt` again resumes the install at its unfinished step. A no installs nothing and
+   prints the command. A configured server that is unreachable stops with its URL and the
+   reason; a second server is never installed over a configured one.
+2. **Sign-in.** With no session it runs the `gban login --pair` flow and carries on once the
+   code is approved; a pairing that is not approved stops with nothing written.
+3. **Project.** As below: found from the repo, or planned to be created.
+4. **Plan.** It prints the plan, then asks `Apply these changes? [y/N]`. A yes runs exactly what
+   `--apply` runs; anything else writes nothing and exits 0.
+
+Without a terminal nothing is asked: `gban adopt` prints the plan and `--apply` applies.
+`--json` never prompts. `--yes` answers yes to every question, for a script that wants the
+guided path (with `--json --yes` the one document printed is the apply's).
+
+**`gban adopt` creates the project when there is none.** Where `setup` refuses a checkout that
+no project answers to (by its `origin` remote or its directory name) and none is named, `gban
+adopt` plans to create one: named for the directory, slugged, with the `origin` remote as its
+repo URL. `--apply` creates it as its own step, `project`, right after the manifest records the
+intent and before anything else is written — so a create the server refuses stops there with
+the repo and home configs untouched, and `gban adopt --undo` removes the manifest. A name
+already held by a project you cannot read stops with `--project` as the fix; no other name is
+tried. `gban adopt --undo` names a project the adopt created and, at a terminal, asks whether
+to delete it too (default no); without one it is kept unless `--delete-project --yes`.
+
+**`gban adopt --undo` previews first.** Alone it prints what the undo would do and changes
+nothing: each repo file it would restore, delete or trim (`.gitignore` loses only the adopt's
+lines), each file or home entry it would leave because it changed since the adopt (with the
+hash the adopt wrote and the one it has now), each home entry it would restore or remove, each
+service it would uninstall, the credential it would revoke and the project's fate. On a
+terminal it then asks `Undo these changes? [y/N]`; without one (or with `--json`) it only
+previews. `--undo --apply` (or `--yes`) undoes without asking. The preview and the undo read
+the same decision per file and entry (`adopt.decide_files` / `decide_entries`), so they cannot
+disagree. `--undo --export` first writes the project's rules in plain words into a marked
+section of `AGENTS.md` (else `CLAUDE.md`, else a new `AGENTS.md`), so a repo leaving Graphban
+keeps them; `--undo --delete-project` also deletes the server project, after a confirmation
+(`--yes` confirms it for a script).
+
 ## Enabling delegation on a project
+
+`gban setup` is the step `gban adopt --apply` runs. A repo adopted with `gban adopt --apply`
+already has it done — do not run it again there; its changes would not be in the adopt's
+manifest, so `--undo` would not reverse them. Run `gban setup` yourself on a repo that is
+**not** adopted.
 
 ```bash
 gban login          # once, at a terminal
@@ -193,7 +333,7 @@ fails silently, since a gate that always says yes looks exactly like a gate that
 
 ```bash
 gban stack map --dry-run
-gban stack map --project <id>
+gban --project <id> stack map
 ```
 
 Reads this checkout and posts one app-topology record to `POST /api/platform/stack/app`.
@@ -216,6 +356,42 @@ Compose is parsed by a subset, not by PyYAML: block mappings and lists, single-l
 Env values are never stored and never posted. A host taken from a URL is the bare host (`api.stripe.com`), because the posted shape rejects any string containing `://`. An image the table does not know is infrastructure named after the **compose service**, kind `unclassified image` — the image string is not stored. A `depends_on`, `external: true`, or `extends.file` that names something this file does not define becomes an `unresolved` node. It is not dropped and it is not a failure.
 
 A real post needs a git commit (there is nothing to send for a repo with no HEAD) and a project-write API key: `$GBFLEET_API_KEY`, then `$GRAPHBAN_API_KEY`, then the key `gban setup` stored for this project. The login session is a different credential and is not sent. Pass `--project` (or `$GRAPHBAN_PROJECT`) so the record names the project; without one, `--dry-run` still prints and a post is refused.
+
+`gban code map service` also keeps the stack map current: after a run that mapped something (not a `current` no-op) it builds the record from the run's target sha in a detached worktree (never local HEAD) and posts it to the same endpoint. The result is its own `stack` field in the run record and a `stack map:` line in `service status`; a stack failure never changes the code map outcome.
+
+The nightly (`full`) run also scans: after the code map and stack map steps it runs `gban scan` at the same target sha (never local HEAD). Hourly `since` runs never scan. The result is its own `scans` field in the run record and a `scans:` line in `service status` (`scans: ok, N recorded, M tool_missing at <sha>` or `scans: failed: <reason>`); a scan failure never changes the code map outcome.
+
+## `gban scan`
+
+```bash
+gban scan --dry-run
+gban scan [--sha <sha>] [--repo DIR]
+```
+
+Runs the installed deterministic scanners at a commit and records each result with `record_scan`, so the Stack page's security, dead-code and refactor cells stop reading `never_scanned`. Stdlib only; a project-write API key, like `gban code map`.
+
+- Target: `--sha`, default origin's default branch after a fetch. Scans run in a temporary `git worktree add --detach`, removed afterwards (also on failure). No clone and no install.
+- Components: the paths the server keys its cells on (read from `scans_due`).
+- Per component, installed scanners only: `pip-audit` and `bandit` (security) and `vulture` (dead code) and `radon cc` (refactor) for Python; `pnpm audit` (security, recorded as `npm-audit` like CI, reads the lockfile) for a pnpm component. `pip-audit` audits the component, never gban's own environment: with a `uv.lock` it audits `uv export --frozen` output (`--disable-pip --no-deps`, so `uv` must be installed or the row is `tool_missing`), otherwise the project in local-project mode (`pip-audit .`); `knip` (dead code) for TS/JS from `node_modules/.bin`, so it is `tool_missing` without node_modules. knip unused exports and types are one rollup finding each, with `kind` and `count`.
+- A tool that is not installed is recorded `tool_missing`. A crash, unreadable output or a timeout (`--timeout`, default 600s per scanner) is `incomplete`. Only a scanner that finished is `complete`, and only a finished one with no findings is clean.
+- Each row is independent: no rollback when a later scanner fails.
+- `--dry-run` prints component, scanner and whether it is installed, and records nothing.
+- Prints `scans: N recorded, M tool_missing, K incomplete at <sha>`. Exit is non-zero only when the step itself fails (fetch, worktree, server).
+
+## `gban clean`
+
+```bash
+gban clean                 # dry run: lists, changes nothing
+gban clean --apply [--base origin/main] [--repo DIR] [--backup-dir DIR]
+```
+
+Prunes local branches and worktrees whose work is already on the remote (PRD GRPH-P120). Reads git, `gh pr list --state all` and gbfleet's live-children ledger; never deletes a remote branch and never a branch with no remote copy.
+
+- **Dry run by default.** Lists every candidate with the reason it is safe, every kept branch and worktree with its reason, local-only branches with age and last commit (`git branch -D` stays yours), and the totals. It does not fetch, so `git for-each-ref` and `git worktree list` read the same afterwards.
+- **Branches:** removable when an ancestor of the remote base (`origin/HEAD`, else `origin/main`; `--base` overrides), or when its merged pull request's head equals or contains the local tip. Kept when checked out, with an open PR, commits beyond the merged PR, a PR closed unmerged, or no PR. If `gh` fails, only ancestor-merged branches are candidates and the output names the failure.
+- **Worktrees:** removable when clean and detached on the base, or on a removable branch (which is then deleted too). Kept when dirty, locked, under a scratchpad root (built-in agent patterns plus `clean.scratchpad_roots` in `~/.graphban/gban.json`), or named by gbfleet's ledger as a live child's worktree; an unreadable ledger keeps every worktree. An invalid `clean.scratchpad_roots` glob stops the command before anything is read or removed.
+- **`--apply` backs up first.** The name and commit of every branch it will delete are written to `<git dir>/gban-clean/backup-<time>.txt` (or `--backup-dir`) and fsynced before the first removal; if that fails, nothing is removed and the exit is 1. The path is printed with the restore command, `git branch <name> <sha>`. A removed worktree comes back with `git worktree add <path> <branch>` after its branch is restored.
+- Worktrees go through `git worktree remove` (never `--force`), each re-judged just before removal. Branches are deleted with `git update-ref -d <ref> <sha>`, so a branch that moved since the scan is kept, not deleted.
 
 ## `gban login` wants a real terminal
 

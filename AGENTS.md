@@ -2,7 +2,7 @@
 
 Graphban is an agent-native dev tool: linear tracker + pgvector agent memory +
 request triage + a code-structure graph, all operable by coding agents through
-78 MCP tools (`POST /api/mcp`, JSON-RPC) that share one service layer with the
+90 MCP tools (`POST /api/mcp`, JSON-RPC) that share one service layer with the
 REST API and web UI. Local-Docker-first; stays fully offline by default (stub
 embeddings/chat — real providers are opt-in env config).
 
@@ -29,7 +29,10 @@ local run is right only when the failure cannot be pinned to named tests (a coll
 error, a hang, a whole job that died). If your brief states no mode, use `agent_and_pr`.
 
 ```bash
-# Backend (from backend/; venv via `uv venv --python 3.12 .venv && uv pip install -e ".[dev]"`)
+# Backend (from backend/; venv via `uv venv --python 3.12 .venv`, then install HELD TO uv.lock:
+# `python3 scripts/lock_constraints.py write uv.lock /tmp/lc.txt && uv pip install -e ".[dev]" -c /tmp/lc.txt`.
+# A bare `uv pip install -e ".[dev]"` floats on pyproject's ranges — measured fastapi 0.165.0
+# where the lock, CI and every deployment pin 0.139.2. See docs/development.md, GRPH-1932.)
 ./.venv/bin/python -m pytest -q          # SQLite; the full run takes 20-40 min under load. pytest is NOT on the host PATH.
 
 # Backend against real Postgres+pgvector (what production runs — CI runs both):
@@ -89,6 +92,14 @@ kind, add it here so it is never asked twice.
   twice, file the item and say so.
 - **Follow-ups are filed, not proposed.** An out-of-scope defect you found while working
   is a new item with what you saw, not a question to the user.
+- **A defect has three exits, and a fix needs a scope.** Fix it on the item you hold (only
+  when `build.found_bug` is `fix_in_build`); file a blocking fix on the PRD (`create_item`
+  `kind=fix`, `prd_id`, `blocks=<an item on that PRD>`) — when `blocks` is the item you hold,
+  the same call releases it to `blocked` naming the fix; or file a fix on the line
+  (`create_item` `kind=fix`, `line_id` from `get_context.maintenance_line.id`, never a
+  hardcoded key). A fix with neither `prd_id` nor `line_id` is stored on the project's
+  maintenance line when one exists (the reply says `line_defaulted: true`), and refused
+  when the project has none.
 
 Still a person's call, every time: a new policy (fork PRs, hosted vs self-hosted runners,
 release paths), a change to product behaviour, a security-scan finding, a migration's data
@@ -101,7 +112,7 @@ needs a person's own terminal (`sudo`, an interactive login).
   functions in `backend/app/services/`. Never duplicate domain logic in a router
   or tool handler.
 - **Schema is owned by Alembic** on Postgres (`backend/alembic/versions/`,
-  currently 0001–0203). SQLite/tests use `create_all`. Never edit an applied
+  currently 0001–0272). SQLite/tests use `create_all`. Never edit an applied
   migration; add a new one.
 - **AI providers only via `backend/app/providers/`** (`Embedder`/`ChatModel`/
   `Extractor` protocols, selected by `EMBED_PROVIDER`/`CHAT_PROVIDER`). Offline
@@ -198,7 +209,13 @@ but exposing a tool does not say *when* to reach for it. That gap is why items s
    claim nobody is working. Prefer `blocked` with a `blocker` over `backlog` when the reason
    will still be true tomorrow — `claim_next` reads backlog, so a known-unbuildable item
    parked there is handed straight back out.
-5. **Hand work to a child through the ledger, not just the prompt.** If you spawn a subagent
+5. **Read status from the ledger when you report it.** An item's status, PR, merge and
+   release come from `get_item_details` (or `fleet_status` / `gh pr view`) called in the turn
+   you report them. Notes, a context summary, a scratchpad, a watcher's last fire or an
+   earlier report are history, not status: they say what was true then. If you cannot read
+   the ledger, say the status is unverified and when it was last seen. Never present it as
+   current.
+6. **Hand work to a child through the ledger, not just the prompt.** If you spawn a subagent
    for an item, `delegate(id=…, lane=…, tier=…)` first and paste the returned `brief.text`
    into the spawn; `get_item_details` carries the same brief with a lane and tier
    *suggestion* and its `basis`, and you type the values because the server never defaults

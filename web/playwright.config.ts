@@ -1,5 +1,7 @@
 import { defineConfig } from "@playwright/test";
 
+import { BENCH_ORIGIN, BENCH_PORT, LAYOUT_ORIGIN, LAYOUT_PORT, viteCommand } from "./e2e/ports";
+
 /**
  * Canvas perf bench and real-browser layout checks. Kept out of `pnpm test` (vitest) by the `.play.ts`
  * suffix. Playwright 1.x `webServer.url` waits until the page accepts
@@ -9,6 +11,10 @@ import { defineConfig } from "@playwright/test";
  * (`TestProject.workers`, Playwright 1.52+) and only after the layout project,
  * never beside it on a shared CI runner. The `list` reporter prints each test's
  * stdout, which is where the bench logs its measured numbers.
+ *
+ * Ports and commands come from `e2e/ports.ts`: CI sets BENCH_PORT / LAYOUT_PORT per job
+ * because the runners share a host, and vite runs through `node` because the shell
+ * playwright spawns has no pnpm on PATH (GRPH-2179).
  */
 export default defineConfig({
   testMatch: "e2e/**/*.play.ts",
@@ -24,19 +30,19 @@ export default defineConfig({
     },
   ],
   use: {
-    baseURL: "http://127.0.0.1:5199",
+    baseURL: BENCH_ORIGIN,
     viewport: { width: 1200, height: 800 },
   },
   webServer: [
     {
-      command: "pnpm exec vite --config e2e/vite.config.ts --port 5199 --strictPort",
-      url: "http://127.0.0.1:5199",
+      command: viteCommand("e2e/vite.config.ts", BENCH_PORT),
+      url: BENCH_ORIGIN,
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
     },
     {
-      command: "pnpm exec vite --config e2e/layout.vite.config.ts --port 5198 --strictPort",
-      url: "http://127.0.0.1:5198",
+      command: viteCommand("e2e/layout.vite.config.ts", LAYOUT_PORT),
+      url: LAYOUT_ORIGIN,
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
     },

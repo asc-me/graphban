@@ -1,19 +1,21 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
-import { api } from "./api";
-import { httpsAddress, probeTrust } from "@/lib/https";
-import type { OnboardingMark, SetupConfirm } from "./types";
-import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, Item, ItemDetail, LessonFilters, LogExportPatch, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
+import { api, type OwnerCloseBody } from "./api";
+import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
+import type { CountsInclude, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
+import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
 
 export const keys = {
   me: ["me"] as const,
   onboarding: ["onboarding"] as const,
   setup: (projectId: string) => ["setup", projectId] as const,
+  waitingOnYou: (projectId: string) => ["waiting-on-you", projectId] as const,
   config: ["config"] as const,
   projects: ["projects"] as const,
   projectSummaries: ["projects", "summaries"] as const,
   orgs: ["orgs"] as const,
+  myInvites: ["my-invites"] as const,
   orgMembers: (id: string) => ["org-members", id] as const,
   invites: (id: string) => ["org-invites", id] as const,
   items: ["items"] as const,
@@ -24,9 +26,12 @@ export const keys = {
   harnessGuidance: (projectId: string, windowDays?: number) =>
     ["harness-guidance", projectId, windowDays ?? null] as const,
   harnessCapacity: (projectId: string) => ["harness-capacity", projectId] as const,
+  harnessImpact: (projectId: string, days: number) => ["harness-impact", projectId, days] as const,
+  harnessSavings: (projectId: string, windowDays?: number) =>
+    ["harness-savings", projectId, windowDays ?? null] as const,
   harnessLadder: (projectId: string) => ["harness-ladder", projectId] as const,
+  benchRequest: (projectId: string) => ["bench-request", projectId] as const,
   harnessCards: (projectId: string) => ["harness-cards", projectId] as const,
-  harnessProbes: (projectId: string) => ["harness-probes", projectId] as const,
   lessons: (projectId: string, filters?: LessonFilters) =>
     ["lessons", projectId, filters ?? {}] as const,
   lesson: (projectId: string, id: string) => ["lesson", projectId, id] as const,
@@ -37,6 +42,8 @@ export const keys = {
   apiKeys: ["api-keys"] as const,
   prds: ["prds"] as const,
   prd: (id: string) => ["prd", id] as const,
+  prdWatcherOptIn: (id: string) => ["prd-watcher-opt-in", id] as const,
+  watchers: (projectId: string) => ["watchers", projectId] as const,
   prdVersions: (id: string) => ["prd-versions", id] as const,
   specPrd: (projectId: string, id: string) => ["spec-prd", projectId, id] as const,
   specPreamble: (projectId: string) => ["spec-preamble", projectId] as const,
@@ -45,6 +52,7 @@ export const keys = {
   prdRequests: (id: string) => ["prd-requests", id] as const,
   prdSuggestions: (id: string) => ["prd-request-suggestions", id] as const,
   closeReport: (id: string) => ["close-report", id] as const,
+  prdCompleteness: (id: string) => ["prd-completeness", id] as const,
   prdEvidence: (id: string) => ["prd-evidence", id] as const,
   auditCoverage: (id: string) => ["audit-coverage", id] as const,
   gitops: (projectId: string) => ["gitops", projectId] as const,
@@ -58,6 +66,7 @@ export const keys = {
   rulePackAvailable: ["rule-pack-available"] as const,
   /** No project id: log export is one config for the whole box (PRD-47 S15). */
   logExport: ["log-export"] as const,
+  registrationStatus: ["registration-status"] as const,
   orgGitops: (orgId: string) => ["org-gitops", orgId] as const,
 };
 
@@ -117,6 +126,15 @@ export function useProjectSetup(projectId: string, pollMs?: number) {
   });
 }
 
+/** Home's "Waiting on you" row once the project is established (GRPH-2342). */
+export function useWaitingOnYou(projectId: string, enabled = true) {
+  return useQuery({
+    queryKey: keys.waitingOnYou(projectId),
+    queryFn: () => api.waitingOnYou(projectId),
+    enabled: !!projectId && enabled,
+  });
+}
+
 /** Step ①'s safety check. Retries off: a 403 is an answer, and the check simply hides. */
 export function useInstancePosture(enabled = true) {
   return useQuery({ queryKey: ["setup-instance"], queryFn: () => api.instancePosture(), enabled, retry: false });
@@ -125,6 +143,23 @@ export function useInstancePosture(enabled = true) {
 /** Settings → Machines and the dashboard Setup status card (GRPH-1442). */
 export function useMachines() {
   return useQuery({ queryKey: ["machines"], queryFn: () => api.machines() });
+}
+
+/** The local harnesses this server may offer — AI settings and the new-project wizard's Model
+ *  step (GRPH-P106). Keyed under `machines` so a machine removal refreshes it too; `enabled`
+ *  lets the wizard read it only while open. */
+export function useHarnessOffer(enabled = true) {
+  return useQuery({ queryKey: ["machines", "harnesses"], queryFn: () => api.machineHarnesses(), enabled });
+}
+
+/** The caller's scope default chat credential (GRPH-2119), read by the wizard and Quick start
+ *  Model steps before a project exists. Under `credentials` so a credential write refreshes it. */
+export function useScopeDefaultCredential(enabled = true) {
+  return useQuery({
+    queryKey: ["credentials", "scope-default"],
+    queryFn: () => api.scopeDefaultCredential(),
+    enabled,
+  });
 }
 
 export function useRemoveMachine() {
@@ -150,6 +185,41 @@ export function useConfirmSetup() {
 
 export function useOrgs(enabled = true) {
   return useQuery({ queryKey: keys.orgs, queryFn: () => api.orgs(), enabled });
+}
+
+/** Change your org-only handle in one org; refreshes the org list. */
+export function useSetOrgHandle() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { orgId: string; handle: string }) => api.setOrgHandle(v.orgId, v.handle),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.orgs }),
+  });
+}
+
+/** Invitations addressed to you that are still pending. */
+export function useMyInvites(enabled = true) {
+  return useQuery({ queryKey: keys.myInvites, queryFn: () => api.myInvites(), enabled });
+}
+
+/** Turn an invitation down; drops it from your list. */
+export function useDeclineInvite() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (inviteId: string) => api.declineMyInvite(inviteId),
+    onSuccess: (_r, inviteId) => {
+      qc.setQueryData<MyInvite[]>(keys.myInvites, (prev) => prev?.filter((i) => i.id !== inviteId));
+      return qc.invalidateQueries({ queryKey: keys.myInvites });
+    },
+  });
+}
+
+/** Leave an org; refreshes the org list. */
+export function useLeaveOrg() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (orgId: string) => api.leaveOrg(orgId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.orgs }),
+  });
 }
 
 export function useOrgMembers(orgId?: string) {
@@ -411,6 +481,10 @@ export function useCloseReport(id: string) {
   return useQuery({ queryKey: keys.closeReport(id), queryFn: () => api.closeReport(id), enabled: !!id });
 }
 
+export function usePrdCompleteness(id: string) {
+  return useQuery({ queryKey: keys.prdCompleteness(id), queryFn: () => api.prdCompleteness(id), enabled: !!id });
+}
+
 export function usePrdEvidence(id: string) {
   return useQuery({ queryKey: keys.prdEvidence(id), queryFn: () => api.prdEvidence(id), enabled: !!id });
 }
@@ -465,6 +539,41 @@ export function useGrillDefer(id: string) {
 
 export function usePrd(id: string) {
   return useQuery({ queryKey: keys.prd(id), queryFn: () => api.prd(id), enabled: !!id });
+}
+
+/** GRPH-2307: the PRD's watcher opt-in and merge choice, and whether this person may switch them. */
+export function usePrdWatcherOptIn(id: string) {
+  return useQuery({ queryKey: keys.prdWatcherOptIn(id), queryFn: () => api.prdWatcherOptIn(id), enabled: !!id });
+}
+
+export function useSetPrdWatcherOptIn(id: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { opt_in: boolean; merge?: boolean }) => api.setPrdWatcherOptIn(id, body),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.prdWatcherOptIn(id) });
+      void qc.invalidateQueries({ queryKey: keys.prd(id) });
+    },
+  });
+}
+
+/** GRPH-2307: the project's watchers by wave tag, for the Fleet page's Pause/Resume. */
+export function useWatchers(projectId: string) {
+  return useQuery({
+    queryKey: keys.watchers(projectId),
+    queryFn: () => api.watchers(projectId),
+    enabled: !!projectId,
+    refetchInterval: 30_000,
+  });
+}
+
+export function useSetWatcherPause(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ watcher, paused }: { watcher: string; paused: boolean }) =>
+      api.setWatcherPause(projectId, watcher, paused),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.watchers(projectId) }),
+  });
 }
 
 /** Hashes and design set for the Spec reader's header (GRPH-1319). */
@@ -534,8 +643,32 @@ export function useDashboard(projectId?: string) {
   return useQuery({ queryKey: ["dashboard", projectId], queryFn: () => api.dashboard(projectId), enabled: !!projectId });
 }
 
+/**
+ * The roadmap's two reads — PRD lanes and the legacy hand-entered milestones (GRPH-2347).
+ * The lanes are placed on read from PRD state, so the board stays current by refetching:
+ * on window focus and every minute. No push channel and no cross-page invalidation — Home
+ * and Roadmap may disagree for one interval, and each is right as of its own last read.
+ */
+export const roadmapTiming = { pollMs: 60_000 };
+
+export function useRoadmapLanes(projectId?: string) {
+  return useQuery({
+    queryKey: ["roadmap", "lanes", projectId],
+    queryFn: () => api.roadmapLanes(projectId),
+    enabled: !!projectId,
+    refetchOnWindowFocus: true,
+    refetchInterval: roadmapTiming.pollMs,
+  });
+}
+
 export function useRoadmap(projectId?: string) {
-  return useQuery({ queryKey: ["roadmap", projectId], queryFn: () => api.roadmap(projectId), enabled: !!projectId });
+  return useQuery({
+    queryKey: ["roadmap", projectId],
+    queryFn: () => api.roadmap(projectId),
+    enabled: !!projectId,
+    refetchOnWindowFocus: true,
+    refetchInterval: roadmapTiming.pollMs,
+  });
 }
 
 export function useLinks(projectId?: string) {
@@ -611,6 +744,28 @@ export function useCredentials(projectId: string) {
   });
 }
 
+/** Each decider job's pointer, head and gate state (GRPH-P105 S1). */
+export function useDeciderRoles(projectId: string) {
+  return useQuery({
+    queryKey: ["decider-roles", projectId],
+    queryFn: () => api.deciderRoles(projectId),
+    enabled: !!projectId,
+  });
+}
+
+/** Switch a stored tier scorer on for delegation.tier, or off (`name: null`) — GRPH-2306. */
+export function useSetTierScorer(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (name: string | null) =>
+      name ? api.pointTierScorer(projectId, name) : api.clearTierScorer(projectId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["decider-roles", projectId] });
+      qc.invalidateQueries({ queryKey: ["credentials", projectId] });
+    },
+  });
+}
+
 /** Re-index progress, PER TABLE. Polls only while a run is in flight. */
 export function useReindexStatus(projectId: string) {
   return useQuery({
@@ -638,6 +793,30 @@ export function useSaveSyncStorage(projectId: string) {
       qc.setQueryData(["sync-storage", projectId], data);
       // A new folder changes what each row's sync state can be.
       qc.invalidateQueries({ queryKey: keys.specLibrary(projectId) });
+    },
+  });
+}
+
+/** Save the unlinked box's path and branch (GRPH-1761). One pair for the deployment, so every
+ * project's sync-storage read is refreshed. */
+export function useSaveDestination(_projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { path: string; branch: string }) => api.saveDestination(body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["sync-storage"] });
+    },
+  });
+}
+
+/** Turn publishing on or off (GRPH-1762). A deployment fact, so every project's read refreshes.
+ * It never writes a document body. */
+export function useSetPublishing() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (enabled: boolean) => api.setPublishing(enabled),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: ["sync-storage"] });
     },
   });
 }
@@ -679,6 +858,16 @@ export function useRuleToggles(projectId: string) {
     queryKey: ["rule-toggles", projectId],
     queryFn: () => api.ruleToggles(projectId),
     enabled: !!projectId,
+  });
+}
+
+/** Measured effect of one rule; an error or a missing endpoint reads as unavailable, never zero. */
+export function useRuleEffect(projectId: string, ruleId: string | null) {
+  return useQuery({
+    queryKey: ["rule-effect", projectId, ruleId],
+    queryFn: () => api.ruleEffect(projectId, ruleId as string),
+    enabled: !!projectId && !!ruleId,
+    retry: false,
   });
 }
 
@@ -725,6 +914,7 @@ function invalidateRuleToggles(qc: ReturnType<typeof useQueryClient>) {
   // The map draws the toggle (used / NOT USED) from the flow; the row's "changed by" from events.
   qc.invalidateQueries({ queryKey: ["rules-flow"] });
   qc.invalidateQueries({ queryKey: ["rule-toggles"] });
+  qc.invalidateQueries({ queryKey: ["rule-effect"] });
   qc.invalidateQueries({ queryKey: ["events"] });
   // A hand change can drift the project from its applied level (GRPH-1600).
   qc.invalidateQueries({ queryKey: ["rule-profile-drift"] });
@@ -736,6 +926,200 @@ export function useSetRuleToggle(projectId: string) {
     mutationFn: ({ ruleId, body }: { ruleId: string; body: RuleToggleWrite }) =>
       api.setRuleToggle(projectId, ruleId, body),
     onSuccess: () => invalidateRuleToggles(qc),
+  });
+}
+
+export function useRuleProposals(projectId: string) {
+  return useQuery({
+    queryKey: ["rule-proposals", projectId],
+    queryFn: () => api.ruleProposals(projectId),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
+export function useAdoptedProposals(projectId: string) {
+  return useQuery({
+    queryKey: ["rule-proposals", projectId, "adopted"],
+    queryFn: () => api.ruleProposals(projectId, "adopted"),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
+export function useDismissedProposals(projectId: string) {
+  return useQuery({
+    queryKey: ["rule-proposals", projectId, "dismissed"],
+    queryFn: () => api.ruleProposals(projectId, "dismissed"),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
+/** Who decided a proposal, when, and why — read from the audit ledger, keyed by proposal id.
+ * The proposals list does not carry `decided_by` / `decided_at` / `decided_reason`; the
+ * `adopt_rule_proposal` / `dismiss_rule_proposal` events do (actor, ts, meta.reason). */
+export function useProposalDecisions(projectId: string, decision: "adopt" | "dismiss") {
+  const q: EventsQuery = { projectId, action: `${decision}_rule_proposal`, limit: 500 };
+  return useQuery({
+    queryKey: ["rule-proposals", projectId, "decisions", decision],
+    queryFn: async () => {
+      const out = new Map<number, ProposalDecision>();
+      for (const e of (await api.events(q)).results) {
+        const id = Number(e.meta?.proposal_id);
+        if (!Number.isFinite(id) || out.has(id)) continue; // most-recent-first: keep the newest
+        const by = typeof e.meta?.adopted_by === "string" ? e.meta.adopted_by : e.actor_label || e.actor_id;
+        const reason = typeof e.meta?.reason === "string" ? e.meta.reason : null;
+        out.set(id, { by, at: e.ts, reason });
+      }
+      return out;
+    },
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
+export function useRuleObservations(projectId: string, ruleId: string, enabled = true) {
+  return useQuery({
+    queryKey: ["rule-observations", projectId, ruleId],
+    queryFn: () => api.ruleObservations(projectId, ruleId),
+    enabled: !!projectId && enabled,
+    retry: false,
+  });
+}
+
+/** A project's guidance by status: `adopted` (the default) for the notes under a stage, `open`
+ * for the proposals a person still has to adopt or dismiss (GRPH-2137). */
+export function useRuleGuidance(projectId: string, status: "adopted" | "open" = "adopted") {
+  return useQuery({
+    queryKey: ["rule-guidance", projectId, status],
+    queryFn: () => api.ruleGuidance(projectId, status),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
+/** A person adopts or dismisses one open guidance row (`rules.person_adopts`). */
+export function useDecideRuleGuidance(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { id: number; decision: "adopt" | "dismiss" }) => api.decideRuleGuidance(projectId, v.id, v.decision),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["rule-guidance", projectId] });
+    },
+  });
+}
+
+export function usePromoteRule(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { ruleId: string; reason: string }) => api.promoteRule(projectId, v.ruleId, v.reason),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["rule-observations"] });
+      invalidateProposals(qc);
+    },
+  });
+}
+
+/** A person removes a custom rule (GRPH-1939): it leaves the custom lists, the map and the toggles. */
+export function useRemoveCustomRule(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { ruleId: string; reason: string }) => api.removeCustomRule(projectId, v.ruleId, v.reason),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["rule-observations"] });
+      invalidateProposals(qc);
+    },
+  });
+}
+
+export function useCustomRules(projectId: string) {
+  return useQuery({
+    queryKey: ["custom-rules", projectId],
+    queryFn: () => api.customRules(projectId),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
+export function useRulePrimitiveContract() {
+  return useQuery({
+    queryKey: ["rule-primitive-contract"],
+    queryFn: () => api.rulePrimitiveContract(),
+    staleTime: Infinity,
+    retry: false,
+  });
+}
+
+export function useCreateCustomRule(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: import("@/lib/types").CustomRuleWrite) => api.createCustomRule(projectId, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["custom-rules"] });
+      invalidateRuleToggles(qc);
+    },
+  });
+}
+
+function invalidateProposals(qc: ReturnType<typeof useQueryClient>) {
+  qc.invalidateQueries({ queryKey: ["rule-proposals"] });
+  qc.invalidateQueries({ queryKey: ["custom-rules"] });
+  invalidateRuleToggles(qc);
+}
+
+export function useAdoptRuleProposals(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { ids: number[]; reason: string }) => api.adoptRuleProposals(projectId, v.ids, v.reason),
+    onSuccess: () => invalidateProposals(qc),
+  });
+}
+
+export function useImportRuns(projectId: string) {
+  return useQuery({
+    queryKey: ["import-runs", projectId],
+    queryFn: () => api.importRuns(projectId),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
+export function useImportRun(projectId: string, runId: number | null) {
+  return useQuery({
+    queryKey: ["import-runs", projectId, runId],
+    queryFn: () => api.importRun(projectId, runId as number),
+    enabled: !!projectId && runId != null,
+    retry: false,
+  });
+}
+
+/** The level the latest import run implies, with each finding's file (GRPH-2415). */
+export function useImportRecommendation(projectId: string, runId?: number) {
+  return useQuery({
+    queryKey: ["import-runs", projectId, "recommendation", runId ?? "latest"],
+    queryFn: () => api.importRecommendation(projectId, runId),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
+export function useAdoptImportRun(projectId: string, runId: number) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { ids: number[]; reason: string }) => api.adoptImportRun(projectId, runId, v.ids, v.reason),
+    onSuccess: () => {
+      invalidateProposals(qc);
+      void qc.invalidateQueries({ queryKey: ["import-runs", projectId] });
+    },
+  });
+}
+
+export function useDismissRuleProposal(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { id: number; reason: string }) => api.dismissRuleProposal(projectId, v.id, v.reason),
+    onSuccess: () => invalidateProposals(qc),
   });
 }
 
@@ -939,6 +1323,17 @@ export function useSyncOrg(enabled: boolean) {
   return useQuery({ queryKey: ["sync-org"], queryFn: () => api.syncOrg(), enabled, retry: false });
 }
 
+/** Box project-sync read (`GET /api/sync/projects`). Instance-wide, like the link.
+ *  A missing `local` is "this body was not that read", not "there are no projects". */
+export function useSyncLocal() {
+  return useQuery({ queryKey: ["sync-local"], queryFn: () => api.syncCloudProjects(), retry: false });
+}
+
+/** Live flush budget. Instance-wide. An error is not a budget of zero. */
+export function useSyncBudget(enabled = true) {
+  return useQuery({ queryKey: ["sync-budget"], queryFn: () => api.syncBudget(), enabled, retry: false });
+}
+
 /** `DELETE /api/sync/link` from the Organization window. The link is instance-wide, so the
  *  gitops views drop with it rather than first-painting a pre-unlink contract. */
 export function useSyncUnlink() {
@@ -995,6 +1390,18 @@ export function useUsage(rangeDays = 30) {
   return useQuery({
     queryKey: ["usage", rangeDays],
     queryFn: () => api.usage(rangeDays),
+  });
+}
+
+/** Registration outbox delivery for this box (GRPH-2110). Never cached past a render: a stale
+ *  "0 pending" after the intake went down is the state this panel exists to show. */
+export function useRegistrationStatus() {
+  return useQuery({
+    queryKey: keys.registrationStatus,
+    queryFn: () => api.registrationStatus(),
+    staleTime: 0,
+    retry: false,
+    refetchInterval: 60_000,
   });
 }
 
@@ -1072,6 +1479,46 @@ export function useUpdateGitops(projectId: string) {
   });
 }
 
+export function useSetPublishToOrg(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { specs?: boolean; item_digests?: boolean }) => api.setPublishToOrg(projectId, body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.projects }),
+  });
+}
+
+/** GRPH-2406: the project setting that opts PRDs in to the standing watcher as they are approved. */
+export function useSetWatcherOptInOnApproval(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (on: boolean) => api.setWatcherOptInOnApproval(projectId, on),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.projects }),
+  });
+}
+
+/** Every readable project, archived ones included and marked (GRPH-1955). */
+export function useProjectsIncludingArchived() {
+  return useQuery({ queryKey: [...keys.projects, "include-archived"], queryFn: api.projectsIncludingArchived });
+}
+
+export function useArchiveProject() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, reason }: { id: string; reason: string }) => api.archiveProject(id, reason),
+    // The prefix also covers the switcher's summaries and the include-archived read.
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.projects }),
+  });
+}
+
+export function useUnarchiveProject() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.unarchiveProject(id),
+    // The prefix also covers the switcher's summaries and the include-archived read.
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.projects }),
+  });
+}
+
 export function useMembers(projectId: string) {
   return useQuery({ queryKey: ["members", projectId], queryFn: () => api.members(projectId), enabled: !!projectId });
 }
@@ -1080,8 +1527,26 @@ export function useMe() {
   return useQuery({ queryKey: keys.me, queryFn: api.me });
 }
 
+/** Agree to the current license (GRPH-2107). The caller hands the returned user to AuthContext. */
+export function useAcceptLicense() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.acceptLicense(),
+    onSuccess: (u) => qc.setQueryData(keys.me, u),
+  });
+}
+
 export function useProjects() {
   return useQuery({ queryKey: keys.projects, queryFn: () => api.projects() });
+}
+
+/** PATCH a project and refresh every surface that paints its tile or accent. */
+export function useUpdateProject() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: Partial<Project> }) => api.updateProject(id, body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.projects }),
+  });
 }
 
 /** Switcher rows for every readable project (GRPH-1131). One aggregate read, not N collections. */
@@ -1121,8 +1586,7 @@ export function useUpdateItem() {
 export function useOwnerClose() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, commit, pr_url }: { id: string; commit: string; pr_url?: string }) =>
-      api.ownerClose(id, { commit, pr_url }),
+    mutationFn: ({ id, ...body }: { id: string } & OwnerCloseBody) => api.ownerClose(id, body),
     onSuccess: () => qc.invalidateQueries({ queryKey: keys.items }),
   });
 }
@@ -1149,8 +1613,55 @@ export function useResolveItem() {
 export function useCreateItem(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (body: Partial<ItemDetail>) => api.createItem(projectId, body),
+    mutationFn: (body: ItemCreateBody) => api.createItem(projectId, body),
     onSuccess: () => qc.invalidateQueries({ queryKey: keys.items }),
+  });
+}
+
+/** The project's maintenance line, or null when it has none (GRPH-1681). */
+export function useMaintenanceLine(projectId?: string) {
+  return useQuery({ queryKey: ["line", projectId], queryFn: () => api.line(projectId!), enabled: !!projectId });
+}
+
+/** Open fixes with no PRD and no line (GRPH-1686); a done fix is not listed (GRPH-2071). An error stays an error: it is never read as 0. */
+export function useUnscopedFixes(projectId?: string) {
+  return useQuery({
+    queryKey: ["line", projectId, "unscoped"],
+    queryFn: () => api.unscopedFixes(projectId!),
+    enabled: !!projectId,
+  });
+}
+
+/** The full item list (descriptions included), fetched only while `enabled`. */
+export function useItemsFull(projectId?: string, enabled = true) {
+  return useQuery({
+    queryKey: [...keys.items, "full", projectId],
+    queryFn: () => api.itemsFull(projectId),
+    enabled: !!projectId && enabled,
+  });
+}
+
+/**
+ * Put one unscoped fix on the project's line (GRPH-1744). No optimistic patch: a refused move
+ * must leave the row where it was. Success refreshes the items (the Maintenance count) and the
+ * line reads (the unscoped count).
+ */
+export function usePutOnLine(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, lineId }: { id: string; lineId: string }) => api.updateItem(id, { line_id: lineId }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: keys.items });
+      qc.invalidateQueries({ queryKey: ["line", projectId] });
+    },
+  });
+}
+
+export function useCreateLine(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.createLine(projectId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["line", projectId] }),
   });
 }
 
@@ -1189,11 +1700,18 @@ export function useShards(projectId?: string, limit?: number) {
  * `useCandidateShards` and `useShards` purely to read `.length` off them, so every route paid
  * for the whole project: 765 KB of items, 740 KB of shards, 621 KB of candidates (GRPH-431).
  * Anything that needs the rows themselves still fetches them — this is only for counting.
+ *
+ * `include` asks for a measure the server computes only on request (`triage_waiting`, the
+ * Triage page's own count, GRPH-2143). Home and the sidebar's Triage badge pass it; the server
+ * holds its blocker and collision part between changes, so the shell's read stays bounded
+ * (GRPH-2352).
  */
-export function useCounts(projectId?: string) {
+export function useCounts(projectId?: string, include: readonly CountsInclude[] = []) {
   return useQuery({
-    queryKey: keys.counts(projectId),
-    queryFn: () => api.counts(projectId!),
+    // A prefix of `keys.counts(projectId)`, so invalidating the shell's counts refreshes these too.
+    queryKey: include.length ? [...keys.counts(projectId), ...include] : keys.counts(projectId),
+    // The shell's read passes no `include` at all, so its call is the plain one.
+    queryFn: () => (include.length ? api.counts(projectId!, include) : api.counts(projectId!)),
     enabled: !!projectId,
   });
 }
@@ -1386,6 +1904,25 @@ export function useHarnessGuidance(projectId?: string, opts: { windowDays?: numb
   });
 }
 
+/** GRPH-P126: the Impact read; the range is part of the key, so changing it refetches. */
+export function useHarnessImpact(projectId: string | undefined, days: number) {
+  return useQuery({
+    queryKey: keys.harnessImpact(projectId ?? "", days),
+    queryFn: () => api.harnessImpact(projectId!, { days }),
+    enabled: !!projectId,
+  });
+}
+
+/** GRPH-P117: the savings measure for the chosen window. A below-floor row is still served
+ *  with its n — the panel greys it; it is never a saving. */
+export function useHarnessSavings(projectId?: string, opts: { windowDays?: number } = {}) {
+  return useQuery({
+    queryKey: keys.harnessSavings(projectId ?? "", opts.windowDays),
+    queryFn: () => api.harnessSavings(projectId!, { windowDays: opts.windowDays }),
+    enabled: !!projectId,
+  });
+}
+
 /** PRD-62 S5: per-entitlement headroom and the org utilization rollup. A 402 (org off a
  *  capacity plan) is an error the Capacity tab shows the server's message for, so it does not retry. */
 export function useHarnessCapacity(projectId?: string) {
@@ -1402,6 +1939,16 @@ export function useHarnessLadder(projectId?: string) {
   return useQuery({
     queryKey: keys.harnessLadder(projectId ?? ""),
     queryFn: () => api.harnessLadder(projectId!),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
+/** GRPH-1712: the routing replay for a draft policy, keyed on project and the draft itself. */
+export function useHarnessReplay(projectId: string | undefined, proposal: RoutingReplayProposal) {
+  return useQuery({
+    queryKey: ["harness-replay", projectId ?? "", proposal] as const,
+    queryFn: () => api.harnessReplay(projectId!, proposal),
     enabled: !!projectId,
     retry: false,
   });
@@ -1437,33 +1984,35 @@ export function useSaveHarnessLadder(projectId?: string) {
 }
 
 /** PRD-38 D7: the drafted recommendations, and the mark that quiets one until its numbers move. */
+/** The open bench request, else the latest; polls while one is open. */
+export function useBenchRequest(projectId?: string) {
+  return useQuery({
+    queryKey: keys.benchRequest(projectId ?? ""),
+    queryFn: () => api.benchRequest(projectId!),
+    enabled: !!projectId,
+    retry: false,
+    refetchInterval: (q) => {
+      const st = q.state.data?.request?.status;
+      return st === "queued" || st === "running" ? 5000 : false;
+    },
+  });
+}
+
+export function useCreateBenchRequest(projectId?: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (mode: "quick" | "full" = "quick") => api.createBenchRequest(projectId!, mode),
+    onSuccess: (request) => {
+      qc.setQueryData(keys.benchRequest(projectId ?? ""), { request });
+    },
+  });
+}
+
 export function useHarnessCards(projectId?: string) {
   return useQuery({
     queryKey: keys.harnessCards(projectId ?? ""),
     queryFn: () => api.harnessRecommendations(projectId!),
     enabled: !!projectId,
-  });
-}
-
-export function useHarnessProbeCandidates(projectId?: string) {
-  return useQuery({
-    queryKey: keys.harnessProbes(projectId ?? ""),
-    queryFn: () => api.harnessProbeCandidates(projectId!),
-    enabled: !!projectId,
-  });
-}
-
-export function useStartHarnessProbeRun(projectId?: string) {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (body: {
-      vendor: string; model: string; capability: string; item_ids: string[];
-      trigger?: string; binary_version?: string;
-    }) => api.startHarnessProbeRun({ project_id: projectId!, ...body }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: keys.harnessProbes(projectId ?? "") });
-      qc.invalidateQueries({ queryKey: ["harness", projectId] });
-    },
   });
 }
 
@@ -1745,6 +2294,16 @@ export function useLive(projectId?: string, user?: string | null) {
   });
 }
 
+/** The Runs report (GRPH-2215). Polled slowly: a run changes at drain cadence, not per call. */
+export function useRuns(projectId: string | undefined, filter: RunsFilter = {}) {
+  return useQuery({
+    queryKey: ["runs", projectId, filter.outcome ?? "", filter.scope ?? "", filter.machine ?? ""],
+    queryFn: () => api.runs(projectId!, filter),
+    refetchInterval: 60_000,
+    enabled: !!projectId,
+  });
+}
+
 /**
  * One agent's feed (PRD-34 D6). Fetched only while the row is expanded, on the BOARD's clock —
  * the board learned `heartbeat_interval_seconds` from the server, and a second cadence for
@@ -1858,13 +2417,17 @@ export function useHttpsCertificate() {
 /**
  * Where the secure address of this box is, seen from this page (P83 D6). `onHttp`: the page is
  * open over plain http. `address`: the https:// address, only when the box says HTTPS is ready
- * (never guessed from a failed read). `trusted` is "unknown" until a probe from this browser succeeds.
+ * (never guessed from a failed read), on the port the box reports (WEB_HTTPS_PORT, GRPH-2098) —
+ * 8443 only when it reports none. `trusted` is "unknown" until a probe of that same address from
+ * this browser succeeds.
  */
 export function useSecureAddress(probe = false) {
   const status = useHttpsStatus();
   const onHttp = typeof window !== "undefined" && window.location.protocol === "http:";
   const available = !!status.data?.ready && status.data.names.length > 0;
-  const address = available ? httpsAddress(window.location) : null;
+  const address = available
+    ? httpsAddress(window.location, reportedHttpsPort(status.data))
+    : null;
   const trust = useQuery({
     queryKey: ["https-trust", address],
     queryFn: () => probeTrust(address as string),
@@ -1873,4 +2436,34 @@ export function useSecureAddress(probe = false) {
     retry: false,
   });
   return { onHttp, address, trusted: trust.data === "trusted", trustKnown: trust.data !== undefined };
+}
+
+export function useLinkOversight(orgId?: string) {
+  return useQuery({
+    queryKey: ["link-oversight", orgId ?? ""],
+    queryFn: () => api.linkOversight(orgId!),
+    enabled: !!orgId,
+    refetchInterval: 30_000,
+  });
+}
+
+/** One act on a link or its thread; refreshes the oversight view and the bell. */
+export function useLinkAct() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (act: () => Promise<unknown>) => act(),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: ["link-oversight"] });
+      qc.invalidateQueries({ queryKey: ["my-alerts"] });
+    },
+  });
+}
+
+/** One run's detail (GRPH-2216). Left-behind checks run on each read, so no long cache. */
+export function useRunDetail(projectId: string | undefined, runId: string | undefined) {
+  return useQuery({
+    queryKey: ["run", projectId, runId],
+    queryFn: () => api.runDetail(projectId!, runId!),
+    enabled: !!projectId && !!runId,
+  });
 }

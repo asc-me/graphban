@@ -563,6 +563,8 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
             raise ValueError("spawn needs `enrolment_code`")
         via_tier = bool(tier) and not adapter
         resolution: dict | None = None
+        #: GRPH-2338: the effort the resolved cell names; an explicit `effort` argument wins.
+        cell_effort = ""
         if via_tier:
             # PRD-36 D6: an explicit --tier flag is the resolution, and the reply says
             # `source: flag`. Without one, PRD-37 resolves through the matrix, policy,
@@ -570,7 +572,9 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
             if tier in fleet.tiers.lanes:
                 lane = fleet.tiers.resolve(tier)
                 adapter, model = lane.adapter, (model or lane.model)
-                resolution = {"source": "flag", "tier": tier, "adapter": adapter, "model": model}
+                cell_effort = lane.effort
+                resolution = {"source": "flag", "tier": tier, "adapter": adapter, "model": model,
+                              **({"effort": lane.effort} if lane.effort else {})}
             else:
                 mat = fleet.matrix or matrix_mod.load()
                 brief = _brief_for(fleet, args.get("item"))
@@ -586,6 +590,7 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
                     raise ValueError(f"no harness resolves for tier {tier!r}: {res.refused}. "
                                      + json.dumps(res.explain()["dropped"]))
                 adapter, model = res.winner.harness, (model or res.winner.model)
+                cell_effort = res.winner.effort
                 resolution = res.explain()
         if not adapter:
             raise ValueError("spawn needs `adapter` or a mapped `tier`")
@@ -651,8 +656,9 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
                 if isinstance(exc, wt_mod.RemoteBranchTaken):
                     fleet.wave.remote_taken.append(str(exc))
                 continue
+        effort = args.get("effort") or cell_effort
         declare = matrix_mod.declaration(adapter, model or "", tier if via_tier else None,
-                                         fleet.matrix)
+                                         fleet.matrix, effort=effort)
         seat = Seat(shared=dict(fleet.shared or {}),
                     code=code, server_url=fleet.client.base_url, api_key=fleet.client.api_key,
                     item=(args.get("item") or None), declare=declare)
@@ -694,7 +700,7 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
                     model,
                     _checked_tuning(adapter, Tuning(
                         fallback_model=args.get("fallback_model") or "",
-                        effort=args.get("effort") or "",
+                        effort=effort,
                         turns=str(args.get("turns") or ""),
                         window=str(args.get("window") or ""),
                     )),

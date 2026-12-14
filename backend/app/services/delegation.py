@@ -51,7 +51,19 @@ from app.services.harness import WINDOW_DAYS
 logger = logging.getLogger(__name__)
 
 LANES = ("frontend", "backend", "mixed")
-TIERS = ("cheap", "frontier")
+#: Ordered: `cheap < frontier < s` (GRPH-P118). `s` is above frontier — Fable, Sol, high effort.
+TIERS = ("cheap", "frontier", "s")
+#: What sent a delegation to `s` (GRPH-P118): a frontier attempt that failed, or a planner who
+#: asked for it. Never `decider` or `holdout` — the scorer does not choose S, so the savings
+#: report (GRPH-P117), which counts those two, never counts an S attempt.
+S_BASES = ("escalation", "planner")
+#: The tag a planner puts on an item it knows is S-class work (GRPH-P118): its first
+#: delegation suggests `s` with basis `planner`, and the tier scorer is not asked.
+S_TAG = "tier:s"
+#: An attempt at one of these tiers that bounced, blocked or lost its lease escalates to `s`.
+#: `s` itself is here: a failed S attempt is retried on S with no cap (owner decision).
+ESCALATES_TO_S = ("frontier", "s")
+FAILED_OUTCOMES = ("bounced", "blocked", "released")
 STATES = ("open", "claimed", "finished", "expired", "closed")
 BASES = ("none", "bounced", "blocked", "released", "previous")
 CLOSE_REASONS = ("withdrawn", "superseded")
@@ -62,6 +74,8 @@ UNDECLARED = "undeclared"
 #: D17: the brief's caps. Response size never touches the manifest ceiling.
 SUMMARY_MAX = 600
 LESSONS_MAX = 5
+#: P91 D8: adopted guidance in a brief. Each entry is capped by its filing (`TEXT_MAX`).
+GUIDANCE_MAX = 3
 NOTE_MAX = 200
 #: PRD-38 D10 / PRD-41 D15: `measured_for_lane` plus `capabilities` stay inside this
 #: serialised bound. A result payload that grows quietly costs every spawn's context.
@@ -175,19 +189,189 @@ def _fleet():
     return fleet_svc
 
 
-def tier_for(previous: Delegation | None, needs: str | None = None) -> dict:
+#: GRPH-P105 D3: the share of first delegations the decider would send to `frontier` that
+#: still ask `cheap`, so cheap outcomes keep being labelled for recalibration.
+HOLDOUT_PERCENT = 10
+TIER_JOB = "delegation.tier"
+TIER_QUESTION_KEY = "first_attempt"
+
+
+def _tier_questions() -> list:
+    from app.providers import noul
+
+    return [noul(
+        TIER_QUESTION_KEY,
+        "a cheap-tier child's first attempt on this item will be signed off",
+        true="a cheap-tier child's first attempt is signed off",
+        false="a cheap-tier child's first attempt is bounced, released or blocked",
+    )]
+
+
+def _tier_state(db: Session, item: Item, *, scorer_cheap_model: str | None = None) -> dict:
+    """D3's state: the item as stored now — nothing averaged, nothing from an estimate.
+
+    A tier scorer's state (GRPH-P107 D3) carries the item's own kind, fidelity, tags, PRD and
+    line membership, project and the cheap model too; a head's state is unchanged."""
+    from app.services import harness, rule_toggles
+
+    classes = rule_toggles.path_classes(db, item.project_id)
+    touchpoints = [t for t in (item.touchpoints or []) if isinstance(t, str) and t.strip()]
+    state = {
+        "title": item.title or "",
+        "description": item.description or "",
+        "touchpoints": list(item.touchpoints or []),
+        "task_class": harness.task_class(item, db),
+        "lane": lane_for(touchpoints, classes)["value"],
+        "size_band": harness.size_band(item),
+        "effort": int(item.effort or 0),
+    }
+    if scorer_cheap_model is not None:
+        state.update({
+            "kind": item.kind or "", "fidelity": item.fidelity or "",
+            "tags": list(item.tags or []), "prd": bool(item.prd_id),
+            "line": bool(item.line_id), "project": item.project_id or "",
+            "cheap_model": scorer_cheap_model,
+        })
+    return state
+
+
+def in_holdout(item_key: str) -> bool:
+    """Stable per item: a hash of its permanent key, never of anything that changes."""
+    import hashlib
+
+    digest = hashlib.sha256((item_key or "").encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big") % 100 < HOLDOUT_PERCENT
+
+
+def _cheap_models(db: Session, project_id: str | None) -> set[str]:
+    from app.services import fleet_matrix
+
+    return {f"{c['harness']}:{c['effective_model']}"
+            for c in fleet_matrix.payload(db, project_id).get("cells", [])
+            if c.get("tier") == "cheap" and c.get("effective_model")}
+
+
+def _decider_tier(db: Session, item: Item) -> dict | None:
+    """The `delegation.tier` decider's suggestion for a first delegation, or None.
+
+    None means "today's rule": no decider, an ungated or uncalibrated head, a tier map whose
+    cheap model is not the one the head was calibrated against (D4), an unreachable decider,
+    or an answer inside the abstain band. Every one of those is stored or silent, never an
+    error to the caller (G5)."""
+    from app.providers import llm_meter
+    from app.services import platform as platform_svc
+
+    try:
+        resolved = platform_svc.resolve_decider(db, item.project_id, TIER_JOB)
+        if not platform_svc.decider_gate_passed(resolved):
+            return None
+        cfg = resolved.role_config or {}
+        calibrated = cfg.get("cheap_model")
+        if not calibrated or calibrated not in _cheap_models(db, item.project_id):
+            return None
+        thresholds = cfg.get("thresholds") or {}
+        accept, reject = thresholds.get("accept"), thresholds.get("reject")
+        if accept is None or reject is None:
+            return None
+        state = _tier_state(
+            db, item, scorer_cheap_model=calibrated if resolved.provider_id == "tier_scorer"
+            else None)
+        with llm_meter.llm_context(feature=TIER_JOB, project_id=item.project_id or ""):
+            row, reused = platform_svc.decide_stored(
+                db, resolved, TIER_JOB, state, _tier_questions(),
+                abstains=lambda a: not (
+                    a.get(TIER_QUESTION_KEY, {}).get("value") is not None
+                    and (float(a[TIER_QUESTION_KEY]["value"]) >= accept
+                         or float(a[TIER_QUESTION_KEY]["value"]) <= reject)))
+        if not reused:
+            db.commit()
+        if row.abstained:
+            return None
+        p = float(row.answer[TIER_QUESTION_KEY]["value"])
+    except Exception:  # noqa: BLE001 — a decider outage must not fail a brief
+        logger.exception("tier decider failed for %s", getattr(item, "key", "?"))
+        return None
+    head = resolved.model or ""
+    if p >= accept:
+        return {"value": "cheap", "basis": "decider", "probability": p, "head": head}
+    if in_holdout(item.key):
+        return {"value": "cheap", "basis": "holdout", "probability": p, "head": head}
+    return {"value": "frontier", "basis": "decider", "probability": p, "head": head}
+
+
+def _first_delegation_tier_basis(db: Session, item: Item,
+                                 tier: str) -> tuple[str | None, str | None]:
+    """(basis, head): `decider` or `holdout` when this is the item's first delegation ever and the tier the
+    delegator asked is the one the `delegation.tier` decider suggested (D3); else None.
+
+    Recorded so recalibration can tell a cheap outcome the decider chose (never a label) from
+    a held-out one or one chosen by today's rule. A delegator who overrode the suggestion
+    chose the tier themselves, so the decider did not route it. The answer store makes this a
+    lookup, not a second decide, when the brief already asked. `head` is the scorer head that
+    routed it (GRPH-2315); (None, None) when the decider did not route it.
+
+    An `s` delegation always records a basis, `escalation` or `planner` (GRPH-P118), and
+    never `decider` or `holdout`: the scorer does not choose S."""
+    if tier == "s":
+        return _s_tier_basis(db, item), None
+    if db.scalar(select(Delegation.id).where(Delegation.item_id == item.id).limit(1)):
+        return None, None
+    suggested = tier_for(None, _fleet().bounce_needs_tier(item), db=db, item=item)
+    if suggested.get("basis") in ("decider", "holdout") and suggested.get("value") == tier:
+        return suggested["basis"], (suggested.get("head") or None)
+    return None, None
+
+
+def _s_tier_basis(db: Session, item: Item) -> str:
+    """`escalation` when the item's latest FINISHED attempt was a frontier or S one that
+    bounced, blocked or lost its lease; else `planner` — whoever asked for S without that history
+    chose it (GRPH-P118). Rows with no outcome (withdrawn, superseded, expired, open) taught
+    nothing, so a re-delegation after a withdraw still reads the failure behind it."""
+    last = db.scalars(select(Delegation).where(Delegation.item_id == item.id,
+                                               Delegation.outcome.is_not(None))
+                      .order_by(Delegation.created_at.desc(), Delegation.id.desc())
+                      .limit(1)).first()
+    if (last is not None and last.requested_tier in ESCALATES_TO_S
+            and last.outcome in FAILED_OUTCOMES):
+        return "escalation"
+    return "planner"
+
+
+def marked_s(item: Item | None) -> bool:
+    """Whether a planner marked this item S-class with the `tier:s` tag (GRPH-P118)."""
+    if item is None:
+        return False
+    return any(isinstance(t, str) and t.strip().lower() == S_TAG for t in (item.tags or []))
+
+
+def tier_for(previous: Delegation | None, needs: str | None = None, *,
+             db: Session | None = None, item: Item | None = None) -> dict:
     """The suggestion, with its evidence. `none` when there is no history — cheap first.
+    With `db` and `item`, an item with no previous delegation asks the `delegation.tier`
+    decider (GRPH-P105 D3) after `needs` and the failure rule, and before the default.
     A prior attempt that ended in a bounce, a block or a lost lease suggests one tier up.
     Any other prior attempt (withdrawn, superseded, expired) suggests what was asked last
     time, because nothing was learned from it.
 
     `needs` is the tier the last bounce NAMED (GRPH-933). It outranks every inference, and its
-    basis is `needs_tier` so a harness can tell a reviewer's statement from a suggestion."""
+    basis is `needs_tier` so a harness can tell a reviewer's statement from a suggestion.
+
+    GRPH-P118: a failed `frontier` or `s` attempt suggests `s` with basis `escalation` (a failed
+    cheap one still suggests `frontier`), and S retries have no cap. An item a planner tagged
+    `tier:s` starts at `s` with basis `planner`, and the decider is never asked for it."""
     if needs:
         return {"value": needs, "basis": "needs_tier"}
     if previous is None:
+        if marked_s(item):
+            return {"value": "s", "basis": "planner"}
+        if db is not None and item is not None:
+            suggested = _decider_tier(db, item)
+            if suggested is not None:
+                return suggested
         return {"value": "cheap", "basis": "none"}
-    if previous.outcome in ("bounced", "blocked", "released"):
+    if previous.outcome in FAILED_OUTCOMES:
+        if previous.requested_tier in ESCALATES_TO_S:
+            return {"value": "s", "basis": "escalation"}
         return {"value": "frontier", "basis": previous.outcome}
     return {"value": previous.requested_tier, "basis": "previous"}
 
@@ -306,6 +490,19 @@ _TEST_SCOPE_BRIEF = {
                       "`suite_green` on the head is the proof. A reviewer need not rerun them.",
 }
 
+# GRPH-1708. Named beside the test-scope line, not inside it — the modes share a prefix but
+# only targeted and and_pr delegate CI proof to the supervisor.
+_CI_HANDOFF_LINE = (
+    "The supervisor opens the PR after you push; CI's `suite_green` is the Postgres proof. "
+    "A missing local Postgres or `gh` is not a blocker."
+)
+
+_SCOPES_WITH_CI_HANDOFF = frozenset({"agent_targeted", "agent_and_pr"})
+
+
+#: Stands in for `test_scope` in `_text` while `build.test_scope` is observing (GRPH-1778).
+OBSERVING_NOTE = "observing"
+
 
 def test_scope_line(mode: str, engines: list[str] | None = None) -> str:
     """GRPH-1405: one line naming the project's test-scope mode and what it asks of this
@@ -316,12 +513,35 @@ def test_scope_line(mode: str, engines: list[str] | None = None) -> str:
     return line
 
 
+_FOUND_BUG_BRIEF = {
+    "fix_in_build": "a bug in the files of this item is fixed on this item; a bug outside them "
+                    "is a ticket.",
+    "file_ticket": "a bug found during the work is a new ticket, including a bug in this "
+                   "item's files.",
+}
+
+
+FIX_EXITS_LINE = (
+    "Filing a fix: a defect has three exits — fix it on the item you hold (only when the "
+    "found-bug mode is fix_in_build); file a blocking fix on the PRD (create_item kind=fix, "
+    "prd_id, blocks=<an item on that PRD>; filing it releases that item to blocked if you "
+    "hold it); or file a fix on the line (create_item kind=fix, line_id from "
+    "get_context.maintenance_line.id). Scope is required: a fix with neither prd_id nor "
+    "line_id is refused."
+)
+
+
+def found_bug_line(mode: str) -> str:
+    """GRPH-1682: one line naming the project's found-bug mode."""
+    return f"Found bug: {mode} — {_FOUND_BUG_BRIEF[mode]}"
+
+
 def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[str],
           checklist: str | None, lessons: list[dict], previous: dict | None,
           attempts: list[dict], test_scope: str | None = None,
           test_engines: list[str] | None = None,
-          checklist_matched: list[str] | None = None,
-          answered: list[dict] | None = None) -> str:
+          checklist_matched: list[str] | None = None, found_bug: str | None = None,
+          answered: list[dict] | None = None, guidance: list[dict] | None = None) -> str:
     """Prose for a spawn prompt, derived from the fields and nothing else (D16). Deliberately
     excludes the lane and tier suggestions so a pasted brief cannot become the default."""
     lines = [f"Item {item.key}: {item.title}"]
@@ -363,8 +583,20 @@ def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[
         else:
             lines.append(f"Answered {a['wait']}: {a['question']} -> {a['answer']}"
                          f" ({_answer_source_text(a)})")
-    if test_scope:
+    for g in guidance or []:
+        lines.append(f"Guidance ({g['label']}, advisory): {g['text']}")
+    if test_scope == OBSERVING_NOTE:
+        # GRPH-1778: an observing brief-read rule is stated, not applied, and measures nothing.
+        lines.append("Test scope: observing, not applied — the project is trying this rule "
+                     "out; follow the default test scope. Nothing is measured for it.")
+        lines.append(_CI_HANDOFF_LINE)
+    elif test_scope:
         lines.append(test_scope_line(test_scope, test_engines))
+        if test_scope in _SCOPES_WITH_CI_HANDOFF:
+            lines.append(_CI_HANDOFF_LINE)
+    if found_bug:
+        lines.append(found_bug_line(found_bug))
+    lines.append(FIX_EXITS_LINE)
     if len(attempts) > 1:
         lines.append(f"Attempts so far: {len(attempts)}")
     return "\n".join(lines)
@@ -447,6 +679,9 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
     summary = _summary(item.description)
     from app.services import rule_toggles
     path_classes = rule_toggles.path_classes(db, item.project_id)
+    if rule_toggles.observing_since(db, rule_toggles.PATH_CLASSES_RULE, item.project_id):
+        # GRPH-1778: observing, not applied — the lane and checklist read today's globs.
+        path_classes = {k: list(v) for k, v in rule_toggles.PATH_CLASSES_DEFAULT.items()}
     checklist, checklist_matched = checklist_match(touchpoints, path_classes)
     caps = capabilities_of(item)
     spend = item_spend(db, item.id)
@@ -458,13 +693,24 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
     measured_lane = measured_for_lane(db, item, caps)
     mix = mix_counts(db, item.project_id)
     test_scope = rule_toggles.test_scope_mode(db, item.project_id)
+    test_scope_text = test_scope
+    if rule_toggles.observing_since(db, rule_toggles.TEST_SCOPE_RULE, item.project_id):
+        test_scope_text = OBSERVING_NOTE  # GRPH-1778: stated "observing, not applied"
+        test_scope = rule_toggles.TEST_SCOPE_DEFAULT
     test_engines = rule_toggles.test_scope_engines(db, item.project_id)
+    found_bug = rule_toggles.found_bug_mode(db, item.project_id)
     answered = answered_decisions(db, item)
+    from app.services import rule_proposals
+    guidance = rule_proposals.adopted_for_stage(
+        db, item.project_id, rule_proposals.STAGE_OF_STATUS.get(item.status, "Build"),
+        GUIDANCE_MAX)
     return {
         "item": item.key,
         "title": item.title,
         "summary": summary,
         "answered_decisions": answered,
+        # P91 D8: adopted advisory text for this item's stage. Not enforced.
+        "guidance": guidance,
         "touchpoints": touchpoints,
         "blocked_by": blocked_by,
         "ready": bool(items_svc.claimable(item)) and prioritization.ready(ctx, item),
@@ -476,16 +722,20 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
         # to hand out reads all three in one place.
         "reach": reach_svc.describe(item.reach or reach_svc.REPO,
                                     reach_svc.signals(item.description)),
-        "tier": tier_for(prev_row, _fleet().bounce_needs_tier(item)),
+        "tier": tier_for(prev_row, _fleet().bounce_needs_tier(item), db=db, item=item),
         "previous": previous,
         "attempts": attempts,
+        # GRPH-2449: the adapter session a rework resumes, read from the ledger so a drain
+        # restarted between bounce and resume finds the exact one. None: start fresh.
+        "session": harness_svc.session_for(db, item.id),
         "pinned": _pinned(item),
         "text": _text(item, summary=summary, touchpoints=touchpoints, blocked_by=blocked_by,
                       checklist=checklist, lessons=lessons, previous=previous,
-                      attempts=attempts, test_scope=test_scope,
-                      test_engines=test_engines, checklist_matched=checklist_matched,
-                      answered=answered),
+                      attempts=attempts, test_scope=test_scope_text,
+                      test_engines=test_engines, checklist_matched=checklist_matched, found_bug=found_bug,
+                      answered=answered, guidance=guidance),
         "test_scope": test_scope,
+        "found_bug": found_bug,
         # PRD-41 D5 / D15: the set the resolver will score, inside the measured_for_lane cap.
         "capabilities": caps,
         "measured_for_lane": measured_lane,
@@ -1021,12 +1271,74 @@ def refuse_bound_collision(db: Session, *, agent: Agent, item: Item) -> None:
             detail={"held_by": ", ".join(holders), "areas": pairs})
 
 
+def _predecessor_on_worktree(db: Session, *, agent: Agent, row: Delegation,
+                             lease_seconds: int, now: datetime) -> bool:
+    """Is `row` the open, unclaimed delegation of this caller's own previous run (GRPH-2117)?
+
+    A service drain registers a NEW supervisor agent on every restart, so the run that
+    delegated an item and the run that comes back to it are different ids on the same
+    worktree. D14 only let the row's own delegator withdraw it, which left the restarted
+    drain refused by itself until the lease ran out.
+
+    The previous run counts as this caller when, and only when: the row is unclaimed (no
+    child has linked to it); its delegator is a planner or all-in-one agent registered on
+    the caller's own non-empty worktree; and that delegator has no live presence. A live
+    planner's row, a row on another worktree, or a row a child has claimed is still refused.
+    """
+    from app.services import fleet as fleet_svc
+
+    if row.agent_id or row.closed_reason or row.outcome:
+        return False
+    worktree = (agent.worktree or "").strip()
+    if not worktree:
+        return False
+    prev = db.get(Agent, row.delegated_by)
+    if prev is None or prev.id == agent.id:
+        return False
+    if (prev.worktree or "").strip() != worktree:
+        return False
+    if prev.project_id != agent.project_id:
+        return False
+    if prev.active_role not in ("planner", fleet_svc.ALL_IN_ONE):
+        return False
+    return fleet_svc.presence_state(prev, lease_seconds=lease_seconds, now=now) == "offline"
+
+
+def withdraw(db: Session, *, agent: Agent, item: Item) -> str | None:
+    """Close this caller's open delegation on `item` and open nothing (GRPH-1753).
+
+    Re-delegating withdraws by replacement (D14). A spawn that raised never started a
+    child, so there is nothing to replace the row with — and an open row blocks every
+    later planner until the lease expires. Another agent's open row is still refused.
+    """
+    now = _now()
+    rows = _open_rows(db, item)
+    for row in rows:
+        if row.delegated_by != agent.id and _is_open(row, now=now):
+            age = int((now - (_aware(row.created_at) or now)).total_seconds())
+            raise DelegationRefused(
+                f"{item.key} already has an open delegation ({row.id}) from {row.delegated_by}, "
+                f"{age}s old",
+                hint="wait for it to expire; only its owner can withdraw it",
+                detail={"delegation_id": row.id, "delegated_by": row.delegated_by,
+                        "age_seconds": age})
+    withdrew: str | None = None
+    for row in rows:
+        if row.delegated_by == agent.id and _is_open(row, now=now):
+            row.closed_reason = "withdrawn"
+            row.closed_at = now
+            withdrew = row.id
+    db.commit()
+    return withdrew
+
+
 def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
              note: str = "", lease_seconds: int, seat: bool = False, api_key=None,
              wave: str | None = None,
              scope: str | None = None,
              acknowledge_reach: bool = False,
-             bound_only: bool = False) -> tuple[Delegation, str | None, str | None]:
+             bound_only: bool = False,
+             batch_of: str | None = None) -> tuple[Delegation, str | None, str | None]:
     """Write what the delegator asked for. Claims nothing, spawns nothing. Returns the new
     row, the id of the caller's own open delegation it withdrew (PRD-35 D14), and the bound
     seat's enrolment code when `seat` was asked for (PRD-36 D2), else None.
@@ -1034,10 +1346,16 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
     A bound seat is refused, before anything is written, when the item's touch areas are
     reserved by someone else (PRD-36 D13): a steered claim bypasses the divvy, so the
     collision check the divvy would have made happens here and names the holder.
+
+    `batch_of` (GRPH-2495) names the delegation of the batch's SEED: this item's seat is then
+    minted into that batch, for the seed's worker to redeem. The two seats' agents are one
+    process, and `fleet.independent` reads it off the seats rather than a declared parent.
     """
     from app.services import fleet as fleet_svc
     from app.services import items as items_svc
+    from app.services import projects as projects_svc
 
+    projects_svc.refuse_if_archived(db, item.project_id, "delegate")  # GRPH-1955
     if lane not in LANES:
         raise DelegationRefused(f"lane must be one of {list(LANES)}", code="validation")
     if tier not in TIERS:
@@ -1048,6 +1366,8 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
             + (f": {item.blocker}" if item.blocker else " (status blocked)"),
             hint="clear the blocker before delegating")
     _refuse_by_reach(item, acknowledge_reach)
+    batch_seat = _batch_seat(db, agent=agent, item=item, batch_of=batch_of, seat=seat,
+                             bound_only=bound_only) if batch_of else None
     if bound_only and not seat:
         # Before any write. A flag without a seat has nothing to store it on, and accepting
         # the delegation would look like the child had been bound when it had not.
@@ -1089,10 +1409,13 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
             raise Refused(403, str(e), rule_id="review.role_gated_tools", hint=e.hint,
                           target=("item", item.id)) from e
         refuse_bound_collision(db, agent=agent, item=item)
+    tier_basis, tier_head = _first_delegation_tier_basis(db, item, tier)
     withdrew: str | None = None
     for row in _open_rows(db, item):
-        if row.delegated_by == agent.id:
+        if row.delegated_by == agent.id or _predecessor_on_worktree(
+                db, agent=agent, row=row, lease_seconds=lease_seconds, now=now):
             # D14: the owner withdraws by re-delegating. Nothing else can know its child died.
+            # GRPH-2117: a restarted drain on the same worktree is the same owner.
             row.closed_reason = "withdrawn"
             row.closed_at = now
             withdrew = row.id
@@ -1115,6 +1438,7 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
         # afterwards is a dialog box. This one has an author and a timestamp already.
         reach_acknowledged=bool(acknowledge_reach),
         capabilities_at_delegate=capabilities_of(item),
+        tier_basis=tier_basis, tier_head=tier_head,
     )
     db.add(row)
     db.commit()
@@ -1132,8 +1456,41 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
             # a smaller one.
             prd_id=scope or None,
             # GRPH-1089. Opt-in. Absent stays today's seat: the child reviews after it builds.
-            bound_only=bound_only)
+            bound_only=bound_only,
+            # GRPH-2495. The seed's seat, or the batch that seat already belongs to.
+            batch_of=(batch_seat.batch_of or batch_seat.id) if batch_seat else None)
     return row, withdrew, code
+
+
+def _batch_seat(db: Session, *, agent: Agent, item: Item, batch_of: str, seat: bool,
+                bound_only: bool) -> Enrolment:
+    """The seed's seat for `batch_of`, the seed's delegation id, or refuse (GRPH-2495).
+
+    Refused before anything is written. A batch is the caller's own: a delegation somebody
+    else opened, or one in another project, cannot be named. It needs a seat on both sides,
+    since the batch is read off the seats; and not bound-only, whose seat is refused every
+    claim once its own item leaves in_progress, so no worker could take the rest through it.
+    """
+    if not seat:
+        raise DelegationRefused("batch_of needs a seat for this item: pass seat=true",
+                                code="validation")
+    if bound_only:
+        raise DelegationRefused("a batch mate's seat cannot be bound_only", code="validation")
+    seed = db.get(Delegation, batch_of)
+    if seed is None or seed.project_id != item.project_id or seed.delegated_by != agent.id:
+        raise DelegationRefused(
+            f"batch_of {batch_of!r} is not a delegation of yours in this project",
+            hint="pass the delegation_id the seed's delegate call returned",
+            code="validation")
+    if seed.item_id == item.id:
+        raise DelegationRefused("an item cannot be batched with itself", code="validation")
+    found = db.scalars(select(Enrolment).where(Enrolment.delegation_id == seed.id)
+                       .order_by(Enrolment.created_at)).first()
+    if found is None:
+        raise DelegationRefused(
+            f"batch_of {batch_of!r} has no seat: delegate the seed with seat=true",
+            code="validation")
+    return found
 
 
 def _new_id() -> str:

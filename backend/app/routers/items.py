@@ -15,7 +15,10 @@ from app.schemas import (
 from app.security import authz
 from app.security.deps import get_current_user
 from app.services import collision as collision_svc
+from app.services import fleet as fleet_svc
 from app.services import items as items_svc
+from app.services import projects as projects_svc
+from app.services import handles
 from app.services import touchpoint_check
 from app.services import waits as waits_svc
 
@@ -31,12 +34,18 @@ def list_items(
     user: User = Depends(get_current_user),
 ):
     """Lean rows by default (GRPH-1228): no description, evidence or bounce_reason — 8 MB on a
-    1,100-item project, none of it drawn by a list. `?fields=full` or `GET /items/{id}` for them."""
+    1,100-item project, none of it drawn by a list. `?fields=full` or `GET /items/{id}` for them.
+
+    Rendered inside `batched_row_lookups` (GRPH-1898): a row's PRD key and its `question_state`
+    each used to cost their own statements, so the page cost grew with the row count — 135
+    statements for 400 rows against the 7 the same page needs batched.
+    """
     authz.require_readable(db, user.id, project_id)
     rows = items_svc.list_items(db, project_id=project_id, status=status)
-    if fields == "full":
-        return [ItemOut.model_validate(r).model_dump(mode="json", by_alias=True) for r in rows]
-    return [item_list_row(r) for r in rows]
+    with items_svc.batched_row_lookups(db, rows):
+        if fields == "full":
+            return [ItemOut.model_validate(r).model_dump(mode="json", by_alias=True) for r in rows]
+        return [item_list_row(r) for r in rows]
 
 
 def _with_warnings(db: Session, item, touchpoints) -> ItemWritten:
@@ -55,7 +64,8 @@ def create_item(
     writable = authz.writable_project_ids(db, user.id)
     pid = body.project_id or (writable[0] if writable else None)
     authz.require_writable(db, user.id, pid)
-    reporter = {"name": user.name, "handle": user.handle, "avatar": user.avatar}
+    projects_svc.refuse_if_archived(db, pid, "creating an item")  # GRPH-1955
+    reporter = {"name": user.name, "handle": handles.project_handle(db, user, pid), "avatar": user.avatar}
     try:
         created = items_svc.create_item(
             db,
@@ -72,8 +82,14 @@ def create_item(
             question=body.question,
             options=body.options,
             kind=body.kind,
+            line_id=body.line_id,
+            severity=body.severity,
+            blocks=body.blocks,
         )
-        return _with_warnings(db, created, body.touchpoints)
+        written = _with_warnings(db, created, body.touchpoints)
+        if created.id in db.info.get("line_defaulted", ()):
+            written.line_defaulted = True
+        return written
     except items_svc.MissingAttestation as e:
         raise HTTPException(409, str(e))
     except ValueError as e:
@@ -203,6 +219,7 @@ def update_item(
     if existing is None:
         raise HTTPException(404, "item not found")
     authz.require_writable(db, user.id, existing.project_id, "item")
+    projects_svc.refuse_if_archived(db, existing.project_id, "updating an item")  # GRPH-1955
     changes = body.model_dump(exclude_unset=True)
     # GRPH-832: `reach` is set HERE and never by `update_item`, because `update_item` is the
     # verb every agent holds and this route is the one a bearer JWT reaches. Popped before the
@@ -219,6 +236,10 @@ def update_item(
             "an owner.close receipt cannot be written via PATCH; "
             "POST /api/items/{id}/owner-close",
         )
+    if changes.get("blocker") is not None:
+        # GRPH-1960. A blocker names what it waits on, or it is refused before any write.
+        items_svc.refuse_unnamed_blocker(db, existing, changes["blocker"],
+                                         tags=changes.get("tags"))
     try:
         if declared_reach is not None:
             items_svc.set_reach(db, existing, declared_reach)
@@ -226,7 +247,9 @@ def update_item(
         # (GRPH-399). Scheduled here so the response does not wait on them.
         item = items_svc.update_item(db, item_id, defer=background.add_task, **changes)
     except items_svc.EvidenceRequired as e:
-        raise errors.Refused(409, str(e), rule_id=items_svc.ENGINE_EVIDENCE_RULE)
+        # GRPH-2370: `meta` carries the work mark the rule read, as the MCP boundary does.
+        raise errors.Refused(409, str(e), rule_id=items_svc.ENGINE_EVIDENCE_RULE,
+                             meta=fleet_svc.refused_work(e))
     except items_svc.MissingAttestation as e:
         # 409, not 422: the request is well formed and the caller is permitted — the ITEM is
         # not in a state that may be completed (GRPH-543). A 422 would read as "you sent
@@ -254,11 +277,11 @@ def owner_close(
     if existing is None:
         raise HTTPException(404, "item not found")
     authz.require_project_owner(db, user.id, existing.project_id)
-    closer = {"id": user.id, "handle": user.handle, "name": user.name}
+    closer = {"id": user.id, "handle": handles.project_handle(db, user, existing.project_id), "name": user.name}
     try:
         item = items_svc.owner_close(
             db, item_id, closer=closer, commit=body.commit, pr_url=body.pr_url,
-            defer=background.add_task,
+            kind=body.kind, note=body.note, url=body.url, defer=background.add_task,
         )
     except items_svc.MissingAttestation as e:
         raise HTTPException(409, str(e))
@@ -289,7 +312,7 @@ def resolve_item(
     try:
         item = items_svc.resolve_item(
             db, item_id, kind=body.kind, of=body.of, reason=body.reason,
-            actor=str(user.handle or user.name or user.id), defer=background.add_task)
+            actor=str(handles.project_handle(db, user, existing.project_id) or user.name or user.id), defer=background.add_task)
     except items_svc.ResolutionRefused as e:
         raise errors.Refused(409, str(e), rule_id=items_svc.RESOLUTION_RULE,
                              meta={"reason": e.reason}, target=("item", existing.id))

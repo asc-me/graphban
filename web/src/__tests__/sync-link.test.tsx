@@ -32,6 +32,10 @@ const api = vi.hoisted(() => ({
   syncCloudProjects: vi.fn(),
   syncSaveProjectMap: vi.fn(),
   syncPushAll: vi.fn(),
+  putProjectSync: vi.fn(),
+  syncBudget: vi.fn(),
+  putSyncBudget: vi.fn(),
+  retryParked: vi.fn(),
   syncOrg: vi.fn(),
   syncUnlink: vi.fn(),
   syncSetGraph: vi.fn(),
@@ -130,6 +134,36 @@ describe("SyncLinkPanel", () => {
 
     await user.click(screen.getByText(/Sync this project.s code graph to the cloud/));
     await waitFor(() => expect(api.syncSetGraph).toHaveBeenCalledWith("core", false));
+  });
+
+  it("shows the savings rollup rows the last contribution sent (GRPH-2304)", async () => {
+    api.syncStatus.mockResolvedValue({
+      ...linked,
+      telemetry_share: true,
+      last_savings_rows: [
+        {
+          week: "2026-W49", scorer_hash: "29a889459f253d5e", cheap_model: "claude:sonnet",
+          cheap_binary_version: "1.0", frontier_model: "claude:opus", frontier_binary_version: "1.0",
+          routed_n: 6, routed_signed_off: 5, routed_wall_seconds: 600, routed_tokens: 6000,
+          holdout_n: 4, holdout_signed_off: 2, holdout_wall_seconds: 800, holdout_tokens: 9000,
+        },
+      ],
+    });
+    renderPanel();
+
+    const sent = await screen.findByTestId("sync-savings-sent");
+    const row = within(sent).getByTestId("sync-savings-row");
+    expect(row).toHaveTextContent("2026-W49");
+    expect(row).toHaveTextContent("29a88945");
+    expect(row).toHaveTextContent("claude:sonnet / claude:opus");
+    expect(row).toHaveTextContent("6 / 5");
+    expect(row).toHaveTextContent("4 / 2");
+  });
+
+  it("says no savings rollup has been sent before the first contribution", async () => {
+    api.syncStatus.mockResolvedValue(linked);
+    renderPanel();
+    expect(await screen.findByTestId("sync-savings-sent")).toHaveTextContent("none sent yet");
   });
 
   it("says the code graph stays local when the privacy toggle is off", async () => {
@@ -247,9 +281,10 @@ describe("SyncLinkPanel", () => {
     const user = userEvent.setup();
     api.syncCloudProjects.mockResolvedValue({ status: "ok", projects: [{ id: "c-1", tag: "CORE", name: "Core" }], mapping: [] });
     api.syncSaveProjectMap.mockResolvedValue({ mapping: [] });
+    api.putProjectSync.mockResolvedValue({});
     api.syncStatus.mockResolvedValue(signedIn(false, false));
     const { unmount } = renderPanel();
-    await screen.findByRole("combobox");
+    await user.selectOptions(await screen.findByRole("combobox"), "Local only");
     await user.click(screen.getByRole("button", { name: "Next →" }));
     expect(await screen.findByText("Nothing to push. Every project is local only.")).toBeInTheDocument();
     const wiz = within(screen.getByTestId("link-wizard"));

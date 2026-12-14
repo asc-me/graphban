@@ -75,3 +75,249 @@ def over(spend: dict[str, dict], budget: int | None) -> str:
         return ""
     return (f"budget {budget} tokens reached: {used} measured across {len(spend)} child(ren) "
             "that reported. Not spawning further")
+
+
+# ---- the standing watcher's daily cap (GRPH-P115 D2, GRPH-2288) --------------------------------
+#
+# One cap per watcher, in tokens, over a rolling 24 hours. The window is read from the server's
+# attempt records for the children THIS watcher started (`GET /api/fleet/watcher-attempts`),
+# because the box keeps no timestamped spend history. A running child has no record yet, so it
+# counts once it exits. A finished child with no token report is not zero: it blocks the next
+# start until a person clears it.
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable
+
+WINDOW = timedelta(hours=24)
+_CLEARED = "cap-cleared.json"
+
+
+def _when(row: dict) -> datetime:
+    got = datetime.fromisoformat(str(row["reported_at"]).replace("Z", "+00:00"))
+    return got if got.tzinfo else got.replace(tzinfo=timezone.utc)
+
+
+def _tokens(row: dict) -> int | None:
+    """None when the child reported neither count; the sum otherwise."""
+    if row.get("tokens_in") is None and row.get("tokens_out") is None:
+        return None
+    return int(row.get("tokens_in") or 0) + int(row.get("tokens_out") or 0)
+
+
+def cleared(directory: Path) -> set[str]:
+    try:
+        return set(json.loads((directory / _CLEARED).read_text()))
+    except (OSError, ValueError):
+        return set()
+
+
+def clear_unreported(directory: Path, attempt_id: str) -> None:
+    """A person's act: stop an unreported child blocking this watcher's starts."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / _CLEARED).write_text(json.dumps(sorted(cleared(directory) | {attempt_id})))
+
+
+def assess(rows: list[dict], cap: int, *, now: datetime, skip: set[str] = frozenset()) -> dict:
+    """`{"blocked": reason|"", "key": str, "spent": int}` for the attempt records in the window.
+
+    `key` names the condition so a notice is posted once per condition, not once per cycle.
+    """
+    inside = [r for r in rows if now - WINDOW < _when(r) <= now]
+    for row in inside:
+        if row["id"] not in skip and _tokens(row) is None:
+            return {"blocked": (f"child {row.get('item_id') or row['id']} (attempt {row['id']}) "
+                                "finished with no token report, so the spend cannot be known. "
+                                "Not starting new work until a person clears it"),
+                    "key": f"unreported:{row['id']}", "spent": 0}
+    counted = sorted((_when(r), _tokens(r) or 0) for r in inside)
+    used = sum(t for _, t in counted)
+    if used < cap:
+        return {"blocked": "", "key": "", "spent": used}
+    # Room opens when enough of the oldest spend leaves the window to drop below the cap.
+    running, opens = used, None
+    for at, tokens in counted:
+        running -= tokens
+        if running < cap:
+            opens = at + WINDOW
+            break
+    if opens:
+        # Rounded UP to the next minute: never a time earlier than the real one.
+        if opens.second or opens.microsecond:
+            opens = opens.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        when = opens.isoformat(timespec="minutes")
+    else:
+        when = "unknown"
+    return {"blocked": (f"spend cap {cap} tokens per 24 hours reached ({used} spent). Not "
+                        f"starting new work; running children finish. Room opens at {when}"),
+            "key": f"cap:{cap}", "spent": used}
+
+
+def due(latest: dict | None, condition: str) -> bool:
+    """Whether a notice for `condition` is due, read from the watcher's latest notice on the
+    server (GRPH-2289) rather than from anything this process remembers.
+
+    Due when the watcher never posted one, when the last one was about another condition, or
+    when it has made a start since: one notice per stretch over the cap. A pause and unpause
+    while still over the cap is none of these, so it posts nothing.
+    """
+    if not latest or not latest.get("condition"):
+        return True
+    return latest.get("condition") != condition or bool(latest.get("started_since"))
+
+
+def gate(fetch: Callable[[datetime], list[dict]], cap: int, directory: Path, *,
+         latest: Callable[[], dict | None],
+         post: Callable[[str, str], None],
+         notice: Callable[[str], None] = lambda text: None,
+         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
+         ) -> Callable[[], str]:
+    """The check a watcher runs before each start: "" to go ahead, else why it must not.
+
+    Posts one drain notice per stretch over the cap (or per named unreported child) through
+    `post(condition, text)`, deciding from `latest()` — the watcher's last notice on the
+    server and whether it has started anything since — so a restart or a pause loses
+    nothing and repeats nothing. `notice` is the local echo (log line, `--on-notify` hook)
+    of a notice that was due. A server that cannot be read refuses the start: an unreadable
+    spend is not zero; an unreadable last notice posts nothing rather than risk a repeat.
+    """
+    def check() -> str:
+        now = clock()
+        try:
+            rows = fetch(now - WINDOW)
+        except Exception as exc:  # noqa: BLE001 — any read failure blocks, never starts
+            return f"spend cap could not be checked ({exc}); not starting new work"
+        got = assess(rows, cap, now=now, skip=cleared(directory))
+        if not got["blocked"]:
+            return ""
+        try:
+            last = latest()
+        except Exception:  # noqa: BLE001 — cannot tell whether it already said so
+            return got["blocked"]
+        if due(last, got["key"]):
+            text = got["blocked"]
+            try:
+                post(got["key"], text)
+            except Exception as exc:  # noqa: BLE001 — still said locally; next cycle retries
+                text = f"{text} (the drain notice did not land: {exc})"
+            notice(text)
+        return got["blocked"]
+    return check
+
+
+# ---- a multi-scope drain's spend (GRPH-2400, P122 "Spend") -----------------------------------
+#
+# The server does the arithmetic: every drain record `fleet_status` returns carries a `spend`
+# block — tokens per scope over a rolling 24 hours, the shared cap (the lowest of the deployment's,
+# the org's and the drain's), and each scope's own ceiling (`services/drains.py:spend_payload`).
+# The supervisor reads it in the same call that reads the scopes, once per cycle, and only
+# DECIDES here: which scopes may mint a new seat. Running seats are never stopped — they finish,
+# and their spend counts when they exit.
+
+
+def drain_verdict(block: dict | None) -> dict:
+    """`{"stop_all": reason|"", "stopped": {scope: reason}, "report": str}` for one spend block.
+
+    `stop_all` is the shared cap: every scope stops, including scopes under their own ceiling.
+    `stopped` names the scopes whose own ceiling is reached — a ceiling only ever stops that
+    scope earlier. `report` is the per-scope line an operator reads either way.
+    """
+    block = block if isinstance(block, dict) else {}
+    rows = [r for r in block.get("by_scope") or [] if isinstance(r, dict)]
+    report = report_line(block)
+    stopped: dict[str, str] = {}
+    for row in rows:
+        ceiling = row.get("ceiling")
+        if row.get("reached") and ceiling is not None:
+            stopped[str(row.get("scope") or "")] = (
+                f"{row.get('scope')}'s own spend ceiling {ceiling} tokens per 24 hours reached "
+                f"({int(row.get('tokens') or 0)} spent); not minting for it")
+    stop_all = ""
+    if block.get("reached"):
+        cap, spent = block.get("cap"), int(block.get("spent") or 0)
+        over = int(block.get("over_by") or 0)
+        stop_all = (f"drain spend cap {cap} tokens per 24 hours reached ({spent} spent"
+                    + (f", {over} over: running seats finished past it" if over else "")
+                    + f"; the {block.get('cap_from') or 'drain'} limit binds). Not minting for "
+                    "any scope until spend leaves the window; running seats finish")
+    return {"stop_all": stop_all, "stopped": stopped, "report": report}
+
+
+def report_line(block: dict | None) -> str:
+    """Which scope used what: `GRPH-P1 1200 (2 reported), L-3 0 — 1200 of 5000 (org)`.
+
+    Unreported attempts are named beside the scope, never folded in as zero."""
+    block = block if isinstance(block, dict) else {}
+    parts = []
+    for row in block.get("by_scope") or []:
+        if not isinstance(row, dict):
+            continue
+        part = f"{row.get('scope')} {int(row.get('tokens') or 0)}"
+        if row.get("unreported"):
+            part += f" (+{row['unreported']} unreported)"
+        if row.get("ceiling") is not None:
+            part += f"/{row['ceiling']}"
+        parts.append(part)
+    cap = block.get("cap")
+    total = f"{int(block.get('spent') or 0)} of {cap} ({block.get('cap_from')})" if cap is not None \
+        else f"{int(block.get('spent') or 0)}, no cap stated"
+    return ", ".join(parts) + (" — " if parts else "") + total
+
+
+class DrainSpend:
+    """The last spend block the supervisor read, and whether the latest read worked.
+
+    "If that read fails, the drain keeps the last value it read and mints nothing new until a
+    read succeeds." So a failed read keeps `last` for the report and stops all minting; a
+    record with no `spend` block (a server that does not compute it) is a failed read too —
+    limits nobody read are not "no limit". Before the first good read nothing is minted.
+    """
+
+    def __init__(self) -> None:
+        self.last: dict | None = None
+        self.failed: str = "not read yet"
+
+    def read(self, record: dict | None, *, error: str = "") -> None:
+        """Feed this cycle's drain record (None plus `error` when the read itself failed)."""
+        block = record.get("spend") if isinstance(record, dict) else None
+        if not error and isinstance(block, dict):
+            self.last, self.failed = block, ""
+            return
+        self.failed = error or "the drain record carried no spend block"
+
+    def summary(self) -> dict:
+        """What a run's report carries: the last block read (which scope used what, the cap
+        that binds, by how much it is over) plus `stopped`, why nothing is minted ("" when
+        minting is open) and `unread`, why the latest read gave no block ("" when it did)."""
+        block = self.last or {}
+        got = self.verdict()
+        return {
+            "window_hours": block.get("window_hours"), "unit": block.get("unit"),
+            "spent": block.get("spent"), "cap": block.get("cap"),
+            "cap_from": block.get("cap_from"), "reached": bool(block.get("reached")),
+            "over_by": int(block.get("over_by") or 0),
+            "by_scope": [dict(r) for r in block.get("by_scope") or [] if isinstance(r, dict)],
+            "stopped": got["stop_all"], "stopped_scopes": dict(got["stopped"]),
+            "unread": self.failed,
+        }
+
+    def verdict(self) -> dict:
+        got = drain_verdict(self.last)
+        if self.failed:
+            got["stop_all"] = (f"drain spend limits could not be read ({self.failed}); keeping "
+                               "the last value read and minting nothing new until a read "
+                               "succeeds")
+        return got
+
+
+def allowed(scopes: list, verdict: dict | None) -> list:
+    """The scopes that may mint this cycle: none when the shared cap stops the drain, else
+    every scope whose own ceiling is not reached. `scopes` are `scheduler.Scope`s (or anything
+    with a `key`); order is kept."""
+    if not verdict:
+        return list(scopes)
+    if verdict.get("stop_all"):
+        return []
+    stopped = verdict.get("stopped") or {}
+    return [s for s in scopes if getattr(s, "key", s) not in stopped]

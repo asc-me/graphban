@@ -26,6 +26,69 @@ from app.models import (
 )
 
 
+# Tile fill only. `accent` stays the one solid colour for chips, nodes, borders and text.
+TILE_PATTERNS = (
+    "none", "speckled", "crosshatch", "chevron",
+    "herringbone", "stripes", "paisley", "bubbles",
+)
+_HEX_COLOUR = re.compile(r"^#[0-9a-f]{6}$")
+
+
+def normalize_hex(value: str, *, field: str) -> str:
+    """`#rrggbb` only. Stored lowercase so an equal pair cannot hide behind case."""
+    text = value.strip().lower()
+    if _HEX_COLOUR.fullmatch(text) is None:
+        raise ValueError(f"{field} must be #rrggbb")
+    return text
+
+
+def normalize_pattern(value: str) -> str:
+    if value not in TILE_PATTERNS:
+        raise ValueError(f"pattern must be one of: {', '.join(TILE_PATTERNS)}")
+    return value
+
+
+def normalize_second_colour(colour: str, second: str | None, *, field: str = "avatar2") -> str | None:
+    """The ombre second colour: validated `#rrggbb`, stored null when it equals `colour`."""
+    if second is None:
+        return None
+    second = normalize_hex(second, field=field)
+    return None if second == colour.lower() else second
+
+
+def apply_tile_fill(project: Project, changed: dict) -> None:
+    """Write accent / accent2 / pattern from a create or PATCH dump.
+
+    `accent2` null clears the ombre. A second colour equal to `accent`
+    (case-insensitive) is stored as null, so an ombre never quietly renders
+    solid. `pattern` null is not a clear — the column is not nullable.
+    """
+    accent = project.accent
+    if "accent" in changed:
+        raw = changed["accent"]
+        if raw is None:
+            raise ValueError("accent must be #rrggbb")
+        accent = normalize_hex(raw, field="accent")
+        project.accent = accent
+
+    if "accent2" in changed:
+        raw2 = changed["accent2"]
+        accent2 = None if raw2 is None else normalize_hex(raw2, field="accent2")
+    else:
+        accent2 = project.accent2
+
+    if accent2 is not None and accent2.lower() == accent.lower():
+        accent2 = None
+    if "accent2" in changed or accent2 != project.accent2:
+        project.accent2 = accent2
+
+    if "pattern" in changed:
+        raw_pattern = changed["pattern"]
+        if not isinstance(raw_pattern, str):
+            raise ValueError(f"pattern must be one of: {', '.join(TILE_PATTERNS)}")
+        project.pattern = normalize_pattern(raw_pattern)
+
+
 def unique_slug(db: Session, name: str) -> str:
     """A free project id derived from the name. Ids are frozen at creation and every
     entity key renders from the project's TAG, not this — so a suffixed slug is only
@@ -47,6 +110,8 @@ def create_project(
     accent: str = "",
     description: str = "",
     org_id: str | None = None,
+    accent2: str | None = None,
+    pattern: str = "none",
 ) -> Project:
     """Create a project and make `owner_user_id` its owner.
 
@@ -80,10 +145,16 @@ def create_project(
         id=unique_slug(db, name),
         tag=resolved_tag,
         name=name,
-        accent=accent or "#c6f24e",
+        accent="#c6f24e",
         description=description or "",
         org_id=org_id,
+        pattern="none",
     )
+    apply_tile_fill(project, {
+        "accent": accent or "#c6f24e",
+        "accent2": accent2,
+        "pattern": pattern,
+    })
     db.add(project)
     db.flush()
     # PRD-43 D8: assign random public_path_id via platform_config.
@@ -288,8 +359,17 @@ def retag_project(db: Session, project_id: str, new_tag: str) -> Project:
 #                       `groupOutposts` does it, unspecified hosts as one bucket.
 #   live_agents         Live — those rows not offline: seen inside the presence TTL on a
 #                       credential that is not revoked (`fleet.list_agents`' rule, in SQL).
-def shell_counts(db: Session, project_id: str | None) -> dict:
-    """The integers the shell draws, without the collections it used to draw them from."""
+def shell_counts(db: Session, project_id: str | None, *,
+                 include: tuple[str, ...] | frozenset[str] = ()) -> dict:
+    """The integers the shell draws, without the collections it used to draw them from.
+
+    `include` names the measures in `ON_REQUEST_FIELDS`: defined here like every other, but
+    priced like a page render rather than a COUNT, so they are computed only for a caller that
+    asks. The plain read stays one statement per figure whatever the project holds (GRPH-431).
+    Home and the sidebar ask for `triage_waiting` (GRPH-2143, GRPH-2352), which is held
+    between changes so the shell's per-route read stays bounded with it included.
+    A field not asked for is absent, never 0 or null — null means a source failed.
+    """
     from app.services import memory as mem_svc
     from app.services import requests as req_svc
 
@@ -300,6 +380,7 @@ def shell_counts(db: Session, project_id: str | None) -> dict:
             "items": 0, "items_in_progress": 0, "requests": 0, "review": 0,
             "triage_new": 0, "lessons_published": 0,
             **{k: 0 for k in BADGE_FIELDS},
+            **{k: 0 for k in MEASURE_FIELDS},
         }
 
     def _count(model, **where) -> int:
@@ -315,16 +396,53 @@ def shell_counts(db: Session, project_id: str | None) -> dict:
     auto = mem_svc.auto_triaged_shards(db, project_id=project_id)
     review = len(candidates) + sum(1 for s in auto if s.scoring_source in ("trusted", "agent"))
 
+    from app.models import MemoryShard
+    from app.services import triage as triage_svc
+
+    in_progress = _count(Item, status="in_progress")
+    badges = badge_counts(db, project_id)
+    on_request: dict = {}
+    if "triage_waiting" in include:
+        # The Triage page's own `all` count. Home and the sidebar's Triage badge ask for it,
+        # and the sidebar reads on every route (GRPH-2352), so the blocker and collision part
+        # — the page's reads, which grow with the item count — is held per project while
+        # nothing it is computed from changes, for at most the polling interval. A hit is two
+        # statements whatever the project holds.
+        on_request["triage_waiting"] = triage_svc.held_waiting_count(db, project_id)
     return {
         "items": _count(Item),
-        "items_in_progress": _count(Item, status="in_progress"),
+        "items_in_progress": in_progress,
         "requests": _count(Request),
         "review": review,
         "triage_new": req_svc.untriaged_count(db, project_id),
         "lessons_published": mem_svc.count_published_lessons(db, project_id),
-        **badge_counts(db, project_id),
+        **badges,
+        # The canonical measures (GRPH-2143). Every surface that shows one of these reads it
+        # here, so two pages cannot disagree about it; a surface showing a scoped variant
+        # names the scope in its label.
+        "agents_online": badges["live_agents"],
+        **on_request,
+        "blocked": _count(Item, status="blocked"),
+        "in_progress": in_progress,
+        # The Memory page's "Needs a decision" queue, row for row (GRPH-2209):
+        # `memory.score_candidates` scores every live candidate that has an embedding, one row
+        # each, and `queue_counts["needs_decision"]` is that length. `review` above also folds
+        # in recent auto-actions (AL-287), a population no Memory queue shows, so a badge
+        # reading it said 230 above a page saying 227.
+        "memory_to_review": sum(1 for s in candidates if s.embedding is not None),
+        # Every shard not rejected — the set Usage's per-project "shards" counts (GRPH-2209).
+        "shards": db.scalar(select(func.count()).select_from(MemoryShard).where(
+            MemoryShard.project_id == project_id, MemoryShard.status != "rejected")) or 0,
     }
 
+
+#: The canonical measures GRPH-2143 defines once for every surface that shows them.
+MEASURE_FIELDS = ("agents_online", "triage_waiting", "blocked", "in_progress",
+                  "memory_to_review", "shards")
+
+#: Measures computed only when a caller names them in `include` (the read's `?include=`):
+#: each costs a page render, not a COUNT, and the shell fetches this read on every route.
+ON_REQUEST_FIELDS = frozenset({"triage_waiting"})
 
 #: The fields GRPH-1132 added for the sidebar badges, in the order the nav draws them.
 BADGE_FIELDS = ("items_open", "requests_untriaged", "code_nodes", "mcp_tools",
@@ -398,7 +516,8 @@ def _aware(dt: datetime | None) -> datetime | None:
     return dt
 
 
-def project_summaries(db: Session, readable_ids: list[str]) -> list[dict]:
+def project_summaries(db: Session, readable_ids: list[str],
+                      include_archived: bool = False) -> list[dict]:
     """One switcher row per readable project, from grouped aggregates (GRPH-1131).
 
     The caller passes the authz-resolved readable ids and every query is filtered by them, so
@@ -415,8 +534,10 @@ def project_summaries(db: Session, readable_ids: list[str]) -> list[dict]:
 
     if not readable_ids:
         return []
-    projects = list(db.scalars(
-        select(Project).where(Project.id.in_(readable_ids)).order_by(Project.name)).all())
+    q = select(Project).where(Project.id.in_(readable_ids))
+    if not include_archived:  # GRPH-1955: the switcher leaves archived projects out
+        q = q.where(Project.archived_at.is_(None))
+    projects = list(db.scalars(q.order_by(Project.name)).all())
     if not projects:
         return []
     ids = [p.id for p in projects]
@@ -453,8 +574,76 @@ def project_summaries(db: Session, readable_ids: list[str]) -> list[dict]:
             "live_agents": int(live),
             "default_branch": branches.get(p.id),
             "last_activity_at": max(stamps) if stamps else None,
+            "archived_at": p.archived_at,
         })
     return out
+
+
+# ---- archive (GRPH-1955) ---------------------------------------------------------------------
+# A soft, reversible put-away for a finished walk or test project. Not a delete: a delete would
+# cascade through items, events and attestations, and free the tag, which retag forbids (a
+# retired tag is never reclaimed). An archived project keeps everything readable by id; it
+# leaves the default lists, refuses work writes, and its custom and adopted rules stop holding
+# and recording.
+
+#: The refusal every work write on an archived project raises.
+ARCHIVED_RULE = "project.archived_refuses_writes"
+#: Archive and unarchive are a person's act: an agent key is refused with this, never a 401.
+ARCHIVE_PERSON_ONLY_RULE = "project.archive_person_only"
+#: ... and an owner's or admin's, not any writer's.
+ARCHIVE_NEEDS_ADMIN_RULE = "project.archive_needs_admin"
+ARCHIVE_REASON_MAX = 500
+
+
+def is_archived(db: Session, project_id: str | None) -> bool:
+    if not project_id:
+        return False
+    return db.scalar(select(Project.archived_at).where(Project.id == project_id)) is not None
+
+
+def archived_ids(db: Session) -> set[str]:
+    return set(db.scalars(select(Project.id).where(Project.archived_at.is_not(None))))
+
+
+def refuse_if_archived(db: Session, project_id: str | None, what: str = "this write") -> None:
+    """Refuse a work write — claim, delegate, create or update an item — on an archived project.
+
+    A 409 that names the archived state and the way back, so an agent reads why rather than an
+    empty board. Raised before anything is written."""
+    if not is_archived(db, project_id):
+        return
+    project = db.get(Project, project_id)
+    from app.errors import Refused
+    raise Refused(
+        409,
+        f"project {project.tag} ({project.id}) is archived: {what} is refused. An archived "
+        "project's items, events and history stay readable, and nothing is written to it.",
+        rule_id=ARCHIVED_RULE,
+        hint="a project owner or admin unarchives it in Settings",
+    )
+
+
+def set_archived(db: Session, project: Project, *, archived: bool, actor_user_id: str,
+                 reason: str = "") -> Project:
+    """Archive (with a reason) or unarchive. Idempotent: archiving an archived project keeps
+    its first stamp. The caller checks who may; this records what was decided."""
+    if archived:
+        reason = (reason or "").strip()
+        if not reason:
+            raise ValueError("archiving a project needs a reason")
+        if len(reason) > ARCHIVE_REASON_MAX:
+            raise ValueError(f"the reason is at most {ARCHIVE_REASON_MAX} characters")
+        if project.archived_at is None:
+            project.archived_at = utcnow()
+            project.archived_reason = reason
+            project.archived_by = actor_user_id
+    else:
+        project.archived_at = None
+        project.archived_reason = ""
+        project.archived_by = None
+    db.commit()
+    db.refresh(project)
+    return project
 
 
 # ---- release ref (GRPH-1109 / PRD-P57 S2) ----------------------------------------------------
@@ -527,3 +716,179 @@ def release_ref_view(db: Session, project_id: str | None) -> dict:
     if project.release_ref:
         return {"ref": project.release_ref, "source": "project"}
     return {"ref": None, "source": "unmeasured"}
+
+
+PUBLISH_FLAGS = {"specs": "publish_specs", "item_digests": "publish_item_digests"}
+
+
+def set_publish_to_org(db: Session, project: Project, flags: dict[str, bool], *, actor) -> dict[str, bool]:
+    """Apply publish-to-org flags (GRPH-1674); returns `{flag: new_value}` for the ones that CHANGED.
+
+    Each change records a `publish_to_org` activity event naming who changed which flag, and
+    commits. Owner/admin is the caller's check (the REST route). Turning a flag off is what the
+    spec / digest publishers (GRPH-1676 / GRPH-1678) purge on; they ask `box_push.publish_enabled`.
+    """
+    from app.services import events as events_svc
+
+    changed: dict[str, bool] = {}
+    for name, value in flags.items():
+        col = PUBLISH_FLAGS[name]
+        if bool(getattr(project, col)) != value:
+            setattr(project, col, value)
+            changed[name] = value
+    db.commit()
+    for name, value in changed.items():
+        events_svc.record_user(db, actor, action="publish_to_org", target_type="project",
+                               target_id=project.id, project_id=project.id,
+                               meta={"flag": name, "value": value, "by": actor.id})
+    return changed
+
+
+def set_watcher_opt_in_on_approval(db: Session, project: Project, on: bool, *, actor) -> bool:
+    """Turn the project's "new approvals start opted in to the standing watcher" setting on or
+    off (GRPH-2406); returns whether it changed. Owner/admin is the caller's check (the REST
+    route).
+
+    Changes no PRD: it is read only when a PRD reaches `approved`
+    (`prds.apply_watcher_opt_in_on_approval`), so a PRD approved before it was turned on stays
+    as it is, and turning it off leaves every opted-in PRD opted in."""
+    from app.services import events as events_svc
+
+    if bool(project.watcher_opt_in_on_approval) == bool(on):
+        return False
+    project.watcher_opt_in_on_approval = bool(on)
+    db.commit()
+    events_svc.record_user(db, actor, action="watcher_opt_in_on_approval", target_type="project",
+                           target_id=project.id, project_id=project.id,
+                           meta={"value": bool(on), "by": actor.id})
+    return True
+
+
+# ---- delete (GRPH-2421) ----------------------------------------------------------------------
+
+# Foreign keys into `projects` that point at ANOTHER project's row from a row that is not the
+# doomed project's to lose. Only these are set to NULL on delete; every other column into
+# `projects` scopes its row to the project, so the row goes with it. NULL is never the answer
+# for a scoping column: on api_keys, memory_shards, custom_rules, rule_toggles, fleet_profiles
+# and events NULL reads as "global", so nulling one would widen what the row reaches.
+_CROSS_PROJECT_REFS = frozenset({("memory_shards", "attributed_project_id")})
+
+
+def _purge_rows(db: Session, table, condition, path: frozenset = frozenset()) -> None:
+    """Delete the rows of `table` matching `condition`, children first.
+
+    A direct foreign key into `projects` takes its row with it unless it is listed in
+    _CROSS_PROJECT_REFS. Below that, a nullable foreign key into a doomed row is set to NULL
+    (the referencing row is not this project's to lose) and a required one takes the row with it.
+    `path` holds the edges on the way down, so a cycle of foreign keys stops instead of
+    recursing forever; it is per path, not global, so an edge reached again under a different
+    condition is still emptied."""
+    from sqlalchemy import delete, update
+    is_projects = table.name == Project.__table__.name
+    for child in table.metadata.sorted_tables:
+        for fk in child.foreign_keys:
+            edge = (child.name, fk.parent.name, table.name)
+            if fk.column.table is not table or edge in path:
+                continue
+            keys = select(fk.column).where(condition)
+            if is_projects:
+                nullable = (child.name, fk.parent.name) in _CROSS_PROJECT_REFS
+            else:
+                nullable = fk.parent.nullable and not fk.parent.primary_key
+            if nullable:
+                db.execute(update(child).where(fk.parent.in_(keys)).values({fk.parent.name: None}))
+            else:
+                _purge_rows(db, child, fk.parent.in_(keys), path | {edge})
+    db.execute(delete(table).where(condition))
+
+
+# Where a project's id is held in a plain column, with no foreign key for _purge_rows to follow
+# from `projects`. These rows are the project's own and go with it. A project id is a slug of
+# the name, so a project re-created under the same name gets the same id and would otherwise
+# find them waiting: the old project's baseline chunks as its own search hits, a code-sync
+# manifest saying its graph is already pushed, a cloud mapping it never made.
+_UNLINKED_PROJECT_REFS = (
+    ("alerts", "project_id"),
+    ("code_sync_state", "project_id"),
+    ("document_chunks", "project_id"),
+    ("prd_link_messages", "project_id"),
+    ("remote_spec", "project_id"),
+    ("sync_manifest", "project_id"),
+    ("sync_outbox", "project_id"),
+    ("sync_project", "local_project_id"),
+    ("sync_proposal", "project_id"),
+    ("watcher_reports", "project_id"),
+)
+
+# Columns that name a project and that delete leaves alone, each with why. Together with
+# _UNLINKED_PROJECT_REFS and _SCRUBBED_PROJECT_REFS this accounts for every such column that
+# has no foreign key: test_project_delete fails on one that is on none of the three.
+_KEPT_PROJECT_REFS = {
+    ("llm_call_spans", "project_id"):
+        "cost history outlives the project it was billed to (GRPH-225, the model says so)",
+    ("spec_publish", "project_id"):
+        "the row is what the next sync reads to withdraw the published spec from the console, "
+        "and that sync drops it (GRPH-1676); deleting it here would leave the copy published",
+    ("spec_publish", "project_name"): "the name that withdrawal sends; goes with the row above",
+    ("remote_spec", "project_name"): "a name, on a row removed by its project_id",
+    ("sync_project", "cloud_project_id"):
+        "the console's id for the project, not this box's; the row goes by local_project_id",
+    ("sync_project", "cloud_project_tag"): "the console's tag, on the same row",
+}
+
+# JSON columns keyed by project id: _purge_unlinked removes the key and the row stays (it is a
+# person's machine, not the project's).
+_SCRUBBED_PROJECT_REFS = frozenset({("machines", "projects")})
+
+
+def _purge_unlinked(db: Session, project_id: str) -> None:
+    """Remove what holds the project's id without a foreign key. Runs before the walk from
+    `projects`, while the project's PRDs can still be listed."""
+    from sqlalchemy import delete
+    from app.models import DecomposeJob, Machine, Prd, RecommendationMark, SyncState
+
+    tables = Project.__table__.metadata.tables
+    for name, column in _UNLINKED_PROJECT_REFS:
+        _purge_rows(db, tables[name], tables[name].c[column] == project_id)
+    # A recommendation card a person marked on this project: the id sits in `scope_id`.
+    db.execute(delete(RecommendationMark).where(RecommendationMark.scope == "project",
+                                                RecommendationMark.scope_id == project_id))
+    # Keyed by PRD id, with no foreign key to the PRD: the folder-sync snapshot and a
+    # decompose call that may still be running.
+    prd_ids = select(Prd.id).where(Prd.project_id == project_id)
+    db.execute(delete(SyncState).where(SyncState.prd_id.in_(prd_ids)))
+    db.execute(delete(DecomposeJob).where(DecomposeJob.prd_id.in_(prd_ids)))
+    # machines.projects (_SCRUBBED_PROJECT_REFS): the latest doctor report per project id.
+    for machine in db.scalars(select(Machine)):
+        if project_id in (machine.projects or {}):
+            # Reassigned: a mutated JSON dict is not change-tracked.
+            machine.projects = {k: v for k, v in machine.projects.items() if k != project_id}
+    db.flush()
+
+
+def delete_project(db: Session, project: Project) -> dict:
+    """Remove a project and everything scoped to it (GRPH-2421). The caller checks who may.
+
+    Returns the identity of what was removed, so the caller can record the event on nothing
+    that is about to vanish. One commit: a refusal midway leaves the project whole.
+
+    Not reached, on purpose: what _KEPT_PROJECT_REFS names; stored bytes, which are
+    content-addressed and may be another project's too; and the copy a linked console holds
+    (`cloud_project_id` in the reply says there is one), because a delete that waited on
+    another machine could not be one commit. Purge that first, from the sync settings."""
+    from app.models import SyncProject
+
+    mapping = db.get(SyncProject, project.id)
+    info = {"id": project.id, "tag": project.tag, "name": project.name,
+            "cloud_project_id": (mapping.cloud_project_id or None) if mapping else None}
+    pid = project.id
+    table = Project.__table__
+    try:
+        _purge_unlinked(db, pid)
+        _purge_rows(db, table, table.c.id == pid)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    db.expire_all()
+    return info

@@ -95,3 +95,61 @@ def test_no_code_graph_yields_one_not_computable_coverage_cell(db):
     cov = [c for c in cells if "coverage" in c.categories]
     assert len(cov) == 1
     assert cov[0].id == "_coverage:not_computable"
+
+
+def _single_package_root(db, provenance_file: str = "package.json") -> None:
+    from datetime import datetime, timezone
+
+    db.query(AppTopology).filter(AppTopology.project_id == "core").delete()
+    db.add(AppTopology(
+        project_id="core",
+        mapped_sha="sha1",
+        mapped_at=datetime.now(timezone.utc),
+        components=[
+            {"id": "solo", "dir": "", "label": "solo",
+             "provenance": {"file": provenance_file, "rule": "manifest", "line": 2}},
+        ],
+    ))
+    db.commit()
+
+
+def test_a_root_component_gets_source_cells_keyed_to_the_root(db):
+    """GRPH-2178: a single-package repo with its manifest at the root is mapped, not dropped."""
+    _single_package_root(db)
+    _mapping, cells = topo_svc.scan_cells(db, "core")
+    root = next(c for c in cells if c.id == "solo")
+    assert root.path == topo_svc.ROOT_PATH
+    assert root.exact_path is False
+    assert {"refactor", "stub", "deadcode", "tests", "work", "security"} <= root.categories
+
+    health = scans_svc.component_health(db, "core", head_sha="sha1")
+    assert [c["id"] for c in health["components"] if c["path"] == "."] == ["solo"]
+    due = scans_svc.scans_due(db, "core", head_sha="sha1")
+    assert due["empty_reason"] is None
+    assert {(row["path"], row["category"]) for row in due["due"]} >= {
+        (".", "stub"), (".", "security"), (".", "tests"),
+    }
+
+
+def test_a_scan_at_the_root_reads_clean_and_a_nested_one_does_not_cover_it(db):
+    _single_package_root(db)
+    scans_svc.record_scan(
+        db, project_id="core", scanner_id="semgrep", category="stub",
+        path="src/app.js", scanned_sha="sha1", findings=[], result="complete",
+    )
+    health = scans_svc.component_health(db, "core", head_sha="sha1")
+    root = next(c for c in health["components"] if c["id"] == "solo")
+    assert root["categories"]["stub"]["state"] != "clean_at_sha"
+
+    scans_svc.record_scan(
+        db, project_id="core", scanner_id="semgrep", category="stub",
+        path=".", scanned_sha="sha1", findings=[], result="complete",
+    )
+    scans_svc.record_scan(
+        db, project_id="core", scanner_id="npm-audit",
+        path=".", scanned_sha="sha1", findings=[], result="complete",
+    )
+    health = scans_svc.component_health(db, "core", head_sha="sha1")
+    root = next(c for c in health["components"] if c["id"] == "solo")
+    assert root["categories"]["stub"]["state"] == "clean_at_sha"
+    assert root["categories"]["security"]["state"] == "clean_at_sha"

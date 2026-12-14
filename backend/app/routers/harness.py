@@ -8,14 +8,17 @@ Session-authenticated, like the Fleet view beside it: the caller is a person dec
 to change a preference, not an agent working inside one. The supervisor's own view of the same
 facts is `fleet_status.measured`, which it already reads, and `gbfleet doctor` prints.
 """
+from datetime import date, datetime, timedelta, timezone
+
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.models import User
 from app.security import authz
-from app.security.deps import get_agent_key, get_current_user
+from app.security.deps import get_agent_key, get_current_user, get_user_or_agent_key
 from app.services import events as events_svc
 from app.services import fleet_profiles as fleet_profiles_svc
 from app.services import items as items_svc
@@ -23,6 +26,7 @@ from app.services import routing as routing_svc
 from app.services import harness as harness_svc
 from app.services import harness_rules
 from app.services import headroom as headroom_svc
+from app.services import impact as impact_svc
 from app.services import quotas
 from app.services import harness_surface as surface_svc
 
@@ -66,6 +70,42 @@ def harness_capacity(project_id: str, db: Session = Depends(get_db),
     org_id = quotas.org_id_for_project(db, project_id)
     quotas.require_capacity_routing(db, org_id)
     return headroom_svc.capacity(db, org_id)
+
+
+@router.get("/capacity/replay")
+def harness_capacity_replay(project_id: str, tie_break: str | None = None,
+                            when_exhausted: str | None = None, ladder: str | None = None,
+                            routing_mode: str | None = None,
+                            subscription_order: str | None = None,
+                            api_key_order: str | None = None, local_order: str | None = None,
+                            subscription_tie_break: str | None = None,
+                            api_key_tie_break: str | None = None,
+                            local_tie_break: str | None = None,
+                            days: int = Query(routing_svc.REPLAY_DAYS, ge=1, le=90),
+                            db: Session = Depends(get_db),
+                            user: User = Depends(get_current_user)):
+    """GRPH-1712: re-rank this project's routing decisions of the last `days` under a draft
+    policy, from the candidates each decision recorded. `ladder` and the rung orders
+    (`subscription_order`, `api_key_order`, `local_order`, GRPH-1713) are comma-separated;
+    `<rung>_tie_break` sets one rung's own tie-break. Rows recorded before candidates were stored come back `not_replayable`."""
+    authz.require_readable(db, user.id, project_id)
+    quotas.require_capacity_routing(db, quotas.org_id_for_project(db, project_id))
+
+    def _list(v: str | None) -> list[str] | None:
+        return [p for p in v.split(",") if p] if v is not None else None
+
+    try:
+        proposal = routing_svc.replay_proposal(
+            tie_break=tie_break, when_exhausted=when_exhausted, ladder=_list(ladder),
+            routing_mode=routing_mode, subscription_order=_list(subscription_order),
+            rung_order={r: o for r, o in (("api_key", _list(api_key_order)),
+                                          ("local", _list(local_order))) if o},
+            rung_tie_break={r: t for r, t in (("subscription", subscription_tie_break),
+                                              ("api_key", api_key_tie_break),
+                                              ("local", local_tie_break)) if t})
+    except fleet_profiles_svc.ProfileInvalid as e:
+        raise HTTPException(422, str(e))
+    return routing_svc.replay(db, project_id, proposal, days=days)
 
 
 @router.get("/ladder")
@@ -126,6 +166,70 @@ def post_surface(body: SurfaceIn, db: Session = Depends(get_db),
         raise HTTPException(422, str(exc)) from exc
     db.commit()
     return stored
+
+
+@router.get("/grid")
+def harness_grid(project_id: str, window_days: int | None = None,
+                 db: Session = Depends(get_db), who=Depends(get_user_or_agent_key)):
+    """The grid's cells for `gbfleet harness grid` (GRPH-1862). Same payload as the page
+    reads, with each cell's `baseline` beside its natural and probe numbers.
+
+    Either credential: a person may already read every cell here from `GET /api/harness`, so
+    the agent-key path widens nothing. A user is gated by `require_readable`; a key by the
+    projects it can write. 404 either way for a project the caller cannot reach.
+    """
+    if window_days is not None and (window_days < 1 or window_days > 1000):
+        raise HTTPException(422, "window_days must be between 1 and 1000")
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "no such project")
+    out = harness_svc.report(db, project_id, window_days=window_days)
+    db.commit()
+    return out
+
+
+@router.get("/savings")
+def harness_savings(project_id: str, window_days: int | None = None,
+                    db: Session = Depends(get_db), who=Depends(get_user_or_agent_key)):
+    """GRPH-P117 — what tier routing saved over the window, routed against the holdout.
+
+    Both groups' n, sign-off rates, wall seconds and tokens per sign-off, and the estimated
+    cheap failures avoided and sign-offs forgone. Below the floor in either group the figures
+    come back with `below_floor: true` and must never be shown as a saving. Same credential
+    rule as `/grid`: a user reads what they can read, a key the projects it can write.
+    """
+    if window_days is not None and (window_days < 1 or window_days > 1000):
+        raise HTTPException(422, "window_days must be between 1 and 1000")
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "no such project")
+    return harness_svc.savings(db, project_id, window_days=window_days)
+
+
+@router.get("/impact")
+def harness_impact(project_id: str, start: date | None = Query(None, alias="from"),
+                   end: date | None = Query(None, alias="to"),
+                   db: Session = Depends(get_db), who=Depends(get_user_or_agent_key)):
+    """GRPH-P126 — the console's five impact groups for one project, computed on the box.
+
+    Caught before merge, rule effect, fixed without you, delivery speed and human attention,
+    over the ISO weeks whose Monday falls in [`from`, `to`] (default: the 12 weeks to today).
+    A value nobody reported is unavailable with its reason, never 0. Same credential rule as
+    `/savings`: a user reads what they can read, a key the projects it can write.
+    """
+    end = end or datetime.now(timezone.utc).date()
+    start = start or end - timedelta(weeks=12)
+    if start > end:
+        raise HTTPException(422, "from must be on or before to")
+    if (end - start).days > 1000:
+        raise HTTPException(422, "the range may span at most 1000 days")
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "no such project")
+    return impact_svc.impact(db, project_id, start=start, end=end)
 
 
 @router.get("/recommendations")
@@ -305,46 +409,22 @@ def roll_snapshot(db: Session = Depends(get_db), key=Depends(get_agent_key)):
     return out
 
 
+_PROBE_RETIRED = {
+    "detail": "the probe panel is retired (GRPH-P98); run `gbfleet bench run` instead",
+    "use": "gbfleet bench run",
+}
+
+
 @router.get("/probe/candidates")
-def probe_candidates(project_id: str, db: Session = Depends(get_db),
-                     user: User = Depends(get_current_user)):
-    """Closed items with a red sabotage, grouped by leaf, family fallback (PRD-41 D7).
-
-    The estimated token cost from the panel's history is in the payload so a person can
-    see it before they start a run. Nothing here starts a probe.
-    """
-    authz.require_readable(db, user.id, project_id)
-    return harness_svc.probe_candidates(db, project_id)
-
-
-class ProbeRunIn(BaseModel):
-    project_id: str
-    vendor: str
-    model: str
-    capability: str
-    item_ids: list[str]
-    trigger: str = "new_row"
-    binary_version: str = ""
+def probe_candidates(user: User = Depends(get_current_user)):
+    """Retired: the probe panel is folded into the bench baseline (GRPH-P98 §9)."""
+    return JSONResponse(status_code=410, content=_PROBE_RETIRED)
 
 
 @router.post("/probe/runs")
-def start_probe_run(body: ProbeRunIn, db: Session = Depends(get_db),
-                    user: User = Depends(get_current_user)):
-    """Start a probe panel: scratch project, delegations with `sampled = probe`.
-
-    One model and one leaf at a time, under the project's caps. Refused if a run for
-    that model is already open.
-    """
-    authz.require_writable(db, user.id, body.project_id)
-    try:
-        out = harness_svc.start_probe_run(
-            db, project_id=body.project_id, user_id=user.id, vendor=body.vendor,
-            model=body.model, capability=body.capability, item_ids=body.item_ids,
-            trigger=body.trigger, binary_version=body.binary_version)
-    except harness_svc.AttemptRefused as e:
-        raise HTTPException(e.status, str(e))
-    db.commit()
-    return out
+def start_probe_run(user: User = Depends(get_current_user)):
+    """Retired: the probe panel is folded into the bench baseline (GRPH-P98 §9)."""
+    return JSONResponse(status_code=410, content=_PROBE_RETIRED)
 
 
 @router.post("/review-checks/run")

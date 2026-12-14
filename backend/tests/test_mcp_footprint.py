@@ -24,7 +24,7 @@ from app.services import tool_tiers
 #
 # Raising CEILING is a decision, not a fix. The history below is a series of raises that the
 # docstring itself argues should have been trims.
-CEILING = 17775
+CEILING = 19445
 # 13592 -> 13595 (GRPH-146). `get_code_map` gained `limit`/`offset` so a bounded read is
 # possible at all, and that two-property addition did NOT fit: it cost ~73 tokens against 8 of
 # headroom. It was paid for inside the manifest rather than by raising the ceiling — four
@@ -221,7 +221,63 @@ CEILING = 17775
 # `include_reference`; paid partly by a shorter put_document description. Headroom 225.
 # 17720 -> 17739 (GRPH-1652): claim_review names what it withheld (`withheld` in its output
 # schema, one clause in its description). CEILING does not move. Headroom 36.
-MEASURED_TOKENS = 17739  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# 17739 -> 17852, and CEILING 17775 -> 17865 with it (GRPH-1681). One tool, `create_line`, on
+# the opt-in `prd` tier beside create_prd (planner-only). TIER_TOKENS["prd"] pays the bill;
+# CORE_TOKENS does not move. Headroom 13.
+# 17852 -> 17893, and CEILING 17865 -> 17905 with it (GRPH-1683). `line_id`, `blocks` and
+# `severity` on create_item (core), `line_id` and `severity` on update_item. Headroom 12.
+# 17893 -> 18010, and CEILING 17905 -> 18022 with it (GRPH-1686). One read tool, `unscoped_fixes`,
+# on the opt-in `misc` tier (TIER_TOKENS["misc"] 1346 -> 1463); CORE_TOKENS does not move. Headroom 12.
+# 17893 -> 17919, and CEILING 17905 -> 17935 with it (GRPH-1695). `distinct_from` and
+# `found_during` on create_item (core) and the `found_during` link type. Headroom 16.
+# Merged (GRPH-1686 + GRPH-1695): 18036, CEILING 18048. Headroom 12.
+# 18021 -> 18037 (GRPH-1691). `decompose_prd` gains `splits`. Paid by trimming that
+# tool's description and the touchpoints hint. CEILING stays 18048. Headroom 11.
+# 18037 -> 18036 (GRPH-1690). `decompose_prd` gains `depends_on`, `drop_links` and
+# `add_links`. Paid by dropping the touchpoints and splits property descriptions and
+# shortening the tool description. CEILING stays 18048. Headroom 12.
+# 18036 -> 18150 (GRPH-1775, P91 S3): `propose_rule` in the misc tier, +114, and CEILING
+# 18048 -> 18160 with it. Headroom 10. One-line description; args folded into `draft`.
+# 18158 -> 18141 (GRPH-1799). `get_backlog` gains `line_id` and its description is shorter.
+# CEILING stays 18160. Headroom 19.
+# 18157 -> 18301 (GRPH-1856, P98 S3): `bench`, one tool with an `action` argument, in the fleet
+# tier and planner-only. CEILING 18160 -> 18310 with it. Headroom 9.
+# 18305 -> 18307 (GRPH-1895): `decompose_prd` names `split_refused`, the refusal an
+# oversized section with no piece to split on returns. CEILING stays 18310. Headroom 3.
+# Naming it costs 12; paying inside the same description ("Missing acceptance or" ->
+# "No acceptance/", "linked, then backlog" -> "linked, backlog") took the bill to +2.
+# 18307 -> 18329 (GRPH-1955): `list_projects` gains `include_archived` and its rows an
+# `archived` flag, so an agent can see a project was put away rather than vanished. The
+# description was shortened to pay part of it (-6). CEILING 18310 -> 18360. Headroom 31.
+# 18329 -> 18350 (GRPH-1952, P92 D4): `propose_rule` takes `import_run`, so the customer's
+# agent files its prose findings onto the run the CLI opened. Every harness's agent needs it,
+# so it cannot be gated to a fleet key.
+# 18350 -> 19007, and CEILING 18360 -> 19020 with it (GRPH-1996, P104 S3): five PRD-link tools
+# (`request_prd_link`, `decide_prd_link`, `post_comment`, `list_threads`, `file_suggested_item`),
+# +657, every one in core and open to every role. Not gated, and that is the decision: a link
+# request or thread message is DELIVERED as a directive on heartbeat to whoever works the PRD,
+# whatever its role, and a directive the agent has no verb to answer is the person-relay the
+# PRD exists to remove. A tier would not have helped this number (CEILING measures every tier).
+# Already at the bone: one-line descriptions, three to six properties, a two-field outputSchema.
+# 19006 -> 19148, and CEILING 19020 -> 19160 with it (GRPH-2314, P117): one read tool,
+# `tier_savings`, on the opt-in `fleet` tier (TIER_TOKENS["fleet"] 1881 -> 2023). CORE_TOKENS
+# does not move. The PRD asks that a planner can quote the savings figures, and the
+# below_floor sentence is load-bearing (a figure under the floor is never a saving), so it
+# stays. One-line description, one property, a two-field outputSchema. Headroom 12.
+# 19148 -> 19149 (GRPH-2337, P118): `delegate.tier` names `s`; the fleet tier carries the
+# same +1 (TIER_TOKENS["fleet"] 2023 -> 2024). CEILING does not move. Headroom 11.
+# 19149 -> 19153 (GRPH-2372, P121): `link_items.type` names `fixes`. CEILING does not move.
+# Headroom 7.
+# 19153 -> 19431, and CEILING 19160 -> 19445 with it (GRPH-2394, P122 "Drain record"): two
+# tools, `add_to_drain` and `remove_from_drain`, which the PRD names as the MCP surface. Both
+# on the opt-in `fleet` tier and planner-only (TIER_TOKENS["fleet"] 2024 -> 2302), so CORE_TOKENS
+# does not move. One-line descriptions, three and two properties, a one-field outputSchema;
+# the refusal list stays in the description because it is what a planner branches on. Headroom 14.
+# 19431 -> 19444 (GRPH-2407, landing GRPH-1308): `file_finding` gains `cites_file` and
+# `cites_symbol` so a correction can cite code and go stale when it changes. On the opt-in `prd`
+# tier (TIER_TOKENS["prd"] 3864 -> 3876); CORE_TOKENS does not move. Paid in part by trimming
+# file_finding's own description; CEILING does not move. Headroom 1.
+MEASURED_TOKENS = 19444  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming

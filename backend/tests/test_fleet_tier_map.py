@@ -75,14 +75,33 @@ def test_the_map_is_served_beside_the_catalog_with_the_packaged_model_named(clie
     assert cell["models"] == ["qwen3.6:35b-a3b-coding-mtp-det", "qwen3-coder:30b"]
 
 
-def test_a_cell_the_catalog_names_no_model_for_is_served_as_one_not_dropped(client, auth, proj):
-    """qwen-code/cheap and codex/frontier carry `model = ""`: the harness runs its own default.
-    Omitting those cells would make the map look complete while hiding the two harnesses that
-    have nothing to pin — and there is nothing to pin, which is a fact, not a gap."""
+@pytest.fixture()
+def modelless_cell(monkeypatch):
+    """A catalog cell whose only row names no model. codex/frontier was that cell until
+    GRPH-2341 moved codex to S as gpt-6.2-sol; the property is the catalog's, not codex's."""
+    row = {"harness": "codex", "model": "", "vendor": "openai", "lane": "any",
+           "tier": "frontier", "status": "unverified", "cost_class": "frontier", "local": False}
+    monkeypatch.setattr(fleet_matrix, "ROWS", (*fleet_matrix.ROWS, row))
+
+
+def test_a_cell_the_catalog_names_no_model_for_is_served_as_one_not_dropped(
+        client, auth, proj, modelless_cell):
+    """A row with `model = ""`: the harness runs its own default. Omitting that
+    cell would make the map look complete while hiding a harness that has nothing to pin —
+    and there is nothing to pin, which is a fact, not a gap."""
     payload = client.get(f"/api/fleet/tier-map?project_id={proj}", headers=auth).json()
-    cell = _cell(payload, "qwen-code", "cheap")
+    cell = _cell(payload, "codex", "frontier")
     assert cell["models"] == [] and cell["packaged_model"] == ""
     assert cell["effective_model"] == "" and cell["overridden"] is False
+
+
+def test_a_default_model_row_stays_packaged_beside_a_named_one(client, auth, proj):
+    """GRPH-2294. qwen-code/cheap's first row (order 4) names no model and its second names
+    qwen3.8-max. The packaged run is still the binary's default; qwen3.8-max may be pinned."""
+    payload = client.get(f"/api/fleet/tier-map?project_id={proj}", headers=auth).json()
+    cell = _cell(payload, "qwen-code", "cheap")
+    assert cell["models"] == ["qwen3.8-max"]
+    assert cell["packaged_model"] == "" and cell["effective_model"] == ""
 
 
 def test_no_cell_is_graded_until_something_is_measured(client, auth, proj, monkeypatch):
@@ -457,12 +476,12 @@ def test_a_cell_the_catalog_does_not_name_is_refused(client, auth, proj):
     assert "not a cell the catalog names" in r.text
 
 
-def test_a_cell_with_no_model_to_pin_cannot_be_overridden(client, auth, proj):
-    """qwen-code/cheap names no model, so there is nothing to pin and offering one would be
+def test_a_cell_with_no_model_to_pin_cannot_be_overridden(client, auth, proj, modelless_cell):
+    """A cell whose only row names no model, so there is nothing to pin and offering one would be
     inventing a model for a harness whose row says the binary picks its own default."""
     r = client.put("/api/fleet/tier-map", json={
         "project_id": proj,
-        "cells": [{"harness": "qwen-code", "tier": "cheap", "model": "qwen3.8-max"}],
+        "cells": [{"harness": "codex", "tier": "frontier", "model": "gpt-5"}],
     }, headers=auth)
     assert r.status_code == 422, r.text
     assert "no model at all" in r.text

@@ -1,0 +1,1903 @@
+"""Standing watchers (GRPH-P115 D1): `gbfleet until --on <event>`.
+
+A watcher polls. Each cycle it reads the server's current state and decides from that state
+alone, so a network blip or a restart costs one cycle and loses nothing. It has no model in
+its loop: it starts `gbfleet until --prd X` as a child process, the same command a person
+would type, under the watcher's own project credential.
+
+The one thing kept on the box is a pidfile per started drain. That is not memory of events —
+it answers "is a drain for this PRD running right now", which the server cannot see. Under
+`--on review-ready --merge` a reviewer also leaves a merge record (`review-<item>.merge`): which
+items this watcher's reviewers took, so a restarted watcher still finishes their merge
+(GRPH-2376). The server cannot answer that either without walking every `done` item.
+
+**The watcher outlives its drains** (`watch`). An installed service is a systemd unit with the
+default `KillMode=control-group` (or a launchd job): when the watcher's main process exits, the
+manager kills everything left in its cgroup, and `start_new_session` moves a child out of the
+process group, not the cgroup. A watcher that ran one cycle and exited would therefore have its
+drain killed the moment it was started. So the watcher keeps cycling in-process, every
+`--every` seconds, for as long as a drain it started is alive, and exits only once none is —
+then the service's own restart delay is the poll interval, as for any other drain.
+
+**One `until` per clone.** `until` holds a per-repository lock (lock.py), so a second drain in
+the same clone is refused at start. The watcher therefore starts at most one drain, and none
+while any drain — its own or one a person started — is live in this repository.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Callable, Protocol
+
+from .client import Graphban, ProtocolError, ToolFailed
+from .hostos import pid_is_alive, pid_is_zombie
+from .lock import RepoLocked, probe
+from .service import CONFIG_DIR
+
+PRD_APPROVED = "prd-approved"
+WAIT_DECISION = "wait-decision"
+STUCK = "stuck"
+REVIEW_READY = "review-ready"
+EVENTS = (PRD_APPROVED, WAIT_DECISION, STUCK, REVIEW_READY)
+
+#: Stuck reasons. `stuck` is `gbfleet service status` reporting `stuck:` and counts at once;
+#: the others must hold for two cycles in a row (`IDLE_CYCLES`). Two cycles of the service's
+#: restart interval are also the review clock: the server records no time an item entered
+#: review, so "past the review clock" is "unclaimed on two polls in a row".
+REASON_STUCK = "stuck"
+REASON_IDLE = "idle"
+REASON_REVIEW = "review-unclaimed"
+#: The PRD holds an item only a person can move (a reviewer asked for one, or reach is not
+#: `repo`): no child is spawned, Response Needed names the item and the act.
+REASON_PERSON = "needs-person"
+IDLE_CYCLES = 2
+
+#: The tier an unstick child runs on unless the watcher names another (`until --request`):
+#: unsticking is diagnosis, not routine build work.
+UNSTICK_TIER = "frontier"
+#: What a tier means for a vendor when no `--tier NAME=ADAPTER[:MODEL]` maps it on this box.
+TIER_MODELS: dict[str, dict[str, str]] = {"claude": {"frontier": "opus", "cheap": "sonnet"}}
+
+#: Waits that hold a drain for a person, not for an agent: the drain is waiting, not stuck.
+PERSON_WAITS = ("wait:decision", "wait:merge", "wait:deploy", "wait:secret", "wait:access")
+#: Tags that make an item never a build item (`drain_outcome`, `alerts.NOT_BUILD_TAGS`).
+NOT_BUILD_TAGS = frozenset({"walk", "planner-only"})
+
+UNSTICK_PROMPT = ("Run the graphban-unstick skill on the stuck drain {drain} (reason: {reason}; "
+                  "PRD: {prd}). Register with register_agent using the enrolment code in the "
+                  "file {seat_file}: it is a seat minted for this drain and reason, so read it "
+                  "and never print it. Fix only what an agent can: start a reviewer, rerun CI "
+                  "under the red-CI rules, release a stale lease or claim, open bug or "
+                  "follow-up tickets. Every ticket you open names the PRD {prd} in its "
+                  "description, and your finish notice lists each one. Never owner-close, "
+                  "adopt, set reach or acknowledge reach: those are Response Needed for the "
+                  "person.")
+
+ANSWER_PROMPT = ("Run the graphban-answer skill on the open wait:decision item {wait}. Answer it only "
+                 "from the sources the skill names. If they do not decide, leave the wait open.")
+#: Added to the answer prompt when the child has a seat (GRPH-2309): the seat is how its
+#: attempt, and so its spend, reaches the watcher's cap.
+ANSWER_SEAT = (" Register with register_agent using the enrolment code in the file {seat_file}: "
+               "it is a seat minted for this wait, so read it and never print it.")
+
+#: The reads a watcher makes, and nothing else.
+WATCHER_TOOLS: frozenset[str] = frozenset(
+    {"search_items", "get_prd", "fleet_status", "mint_enrolment", "register_agent"})
+
+_OPEN = ("backlog", "next", "in_progress", "review", "blocked")
+
+
+class View(Protocol):
+    def prds(self) -> list[dict]:
+        """Each PRD with filed tasks: id, status, watcher_opt_in, task_count."""
+
+
+class WaitView(Protocol):
+    def waits(self) -> list[str]:
+        """The ids of the open `wait:decision` items."""
+
+
+class StuckView(Protocol):
+    def stuck(self) -> list[dict]:
+        """One row per drain/reason that looks stuck: `drain`, `reason`, `prd`, `ci_running`,
+        `live` (a live child or lease), `open_decision` (a person wait is open), `person_act`
+        (the item and the act a person must take, or empty), `seat` (the server's recorded
+        unstick attempt for this drain and reason: `unused`, `consumed`, or None) and
+        `alert_open` (the server holds a live Response Needed for it)."""
+
+    def post_alert(self, drain: str, reason: str, text: str, prd: str = "") -> None:
+        """Post Response Needed for this drain and reason; the server keeps one per pair."""
+
+    def clear_alert(self, drain: str, reason: str) -> None:
+        """The reason is gone: take its Response Needed down."""
+
+    def mint(self, drain: str, reason: str) -> str | None:
+        """Mint the one unstick seat for this drain and reason; None when the server already
+        records an attempt."""
+
+
+class ServerView:
+    """The server's current state, read through the watcher's own credential.
+
+    It finds PRDs by their open items (`search_items`), because no MCP tool lists a project's
+    PRDs. So an approved, opted-in PRD with no open tasks never appears here at all, and the
+    "no tasks filed" log line in `cycle()` fires only for a view that reports such a PRD (the
+    tests' fake). For the real watcher that PRD is simply not a candidate, which is the same
+    outcome: nothing is started for it."""
+
+    def __init__(self, client: Graphban) -> None:
+        self.client = client
+
+    def waits(self) -> list[str]:
+        """Open decision waits, as the server defines them (backend `waits._open_decision_state`):
+        an item tagged `wait:decision` in any status but done, with no answer yet. A wait is filed
+        `backlog` by default, so reading only `blocked` would miss most of them."""
+        ids: list[str] = []
+        for status in _OPEN:
+            got = self.client.call("search_items", tags=["wait:decision"], status=status,
+                                   fields="full", limit=10_000)
+            for r in got.get("results") or []:
+                rid = r.get("id")
+                if not rid or (r.get("decision") or {}).get("answer"):
+                    continue
+                if str(rid) not in ids:
+                    ids.append(str(rid))
+        return ids
+
+    def prds(self) -> list[dict]:
+        counts: dict[str, int] = {}
+        for status in _OPEN:
+            got = self.client.call("search_items", status=status, fields="full", limit=10_000)
+            for item in got.get("results") or []:
+                prd = item.get("prd_id")
+                if prd:
+                    counts[prd] = counts.get(prd, 0) + 1
+        out = []
+        for prd, count in sorted(counts.items()):
+            try:
+                got = self.client.call("get_prd", prd_id=prd)
+            except (ToolFailed, ProtocolError) as exc:
+                # A refusal (a PRD outside the project: ToolFailed; a key revoked mid-cycle: the
+                # server's 401, a ProtocolError) is never silent: the cycle posts a notice naming
+                # the PRD and the server's words, and asks again next time.
+                out.append({"id": prd, "refused": str(exc)})
+                continue
+            out.append({
+                "id": prd,
+                "status": got.get("status", ""),
+                "watcher_opt_in": bool(got.get("watcher_opt_in")),
+                "watcher_merge": bool(got.get("watcher_merge")),
+                "task_count": count,
+            })
+        return out
+
+
+class ServiceStuckView:
+    """`--on stuck` read from the box and the server.
+
+    The box says which drains are installed, what each runs (`until --prd X`), whether it is
+    running and whether its last run ended `stuck:`. The server says the rest: the PRD's open
+    items, who holds them, CI on their heads, open person waits, and (through
+    `/api/fleet/unstick`) the seat and the Response Needed recorded for each drain and reason.
+    The watcher keeps none of that itself, so a restart loses nothing.
+    """
+
+    def __init__(self, client: Graphban, *, minter: "Minter",
+                 names: Callable[[], list[str]] | None = None,
+                 status: Callable[[str], object] | None = None,
+                 args_of: Callable[[str, str], list[str] | None] | None = None,
+                 server: str | None = None, project: str | None = None) -> None:
+        from . import service as service_mod
+
+        self.client = client
+        self.minter = minter
+        self.names = names or service_mod.installed_names
+        self.status = status or service_mod.status
+        self.args_of = args_of or service_mod.until_args_of
+        # The drains this watcher answers for (GRPH-2310): those on its own server and in its
+        # own project. Every `gbfleet service` on the box is installed side by side, whichever
+        # project it drains, and the watcher's credential reads and mints in its own project.
+        self.server = _norm_server(getattr(client, "base_url", "") if server is None
+                                   else server)
+        self.project = str((getattr(client, "project_id", "") if project is None
+                            else project) or "")
+        #: `(drain, why)` for each installed drain the last `stuck()` passed over, so the
+        #: cycle can say so in one line each.
+        self.skipped: list[tuple[str, str]] = []
+        #: The seat row id of each code `mint` returned: the address of the child's attempt.
+        self.seat_ids: dict[str, str] = {}
+
+    # -- reads ---------------------------------------------------------------------------
+    def _items(self, prd: str) -> list[dict]:
+        out: dict[str, dict] = {}
+        for st in _OPEN:
+            got = self.client.call("search_items", prd_id=prd, status=st, fields="full",
+                                   limit=10_000)
+            for r in got.get("results") or []:
+                if isinstance(r, dict) and r.get("id"):
+                    out.setdefault(str(r["id"]), r)
+        return list(out.values())
+
+    def _held_live(self) -> set[str]:
+        """Item ids a live agent holds right now, build lease or review claim."""
+        got = self.client.call("fleet_status", view="full")
+        held: set[str] = set()
+        for agent in got.get("agents") or []:
+            if not isinstance(agent, dict) or agent.get("retired") \
+                    or agent.get("state") in _ABSENT:
+                continue
+            for h in agent.get("holdings") or []:
+                if isinstance(h, dict) and h.get("id"):
+                    held.add(str(h["id"]))
+        return held
+
+    def _not_ours(self, st: object, args: list[str]) -> str:
+        """Why this installed drain is not one this watcher answers for; empty when it is.
+
+        A unit the supervisor holds no job for was stopped or has finished: nothing will
+        start it again, so it is not stuck. A drain on another server or in another project
+        is somebody else's: its PRD read through this credential reads the wrong project,
+        and a seat minted for it would land in this one."""
+        from . import service as service_mod
+
+        if getattr(st, "not_loaded", False):
+            return "installed but not loaded (stopped or finished)"
+        server = _norm_server(service_mod.value_of(args, "--server") or "")
+        if server != self.server:
+            return (f"its --server {server or '(none)'} is not this watcher's "
+                    f"{self.server or '(none)'}")
+        project = service_mod.value_of(args, "--project") or ""
+        if project != self.project:
+            return (f"its --project {project or '(none)'} is not this watcher's "
+                    f"{self.project or '(none)'}")
+        return ""
+
+    def _state(self, drain: str, reason: str) -> dict:
+        got = self.client.post_unstick(action="state", drain=drain, reason=reason,
+                                       project_id=self.client.project_id or None)
+        return {"seat": got.get("seat"), "alert_open": bool(got.get("alert_open"))}
+
+    def stuck(self) -> list[dict]:
+        from . import service as service_mod
+
+        rows: list[dict] = []
+        held: set[str] | None = None
+        self.skipped = []
+        for name in self.names():
+            st = self.status(name)
+            if not getattr(st, "installed", False):
+                continue
+            args = self.args_of(name, getattr(st, "kind", "")) or []
+            if service_mod.value_of(args, "--on") is not None:
+                continue  # a watcher, not a drain
+            why = self._not_ours(st, args)
+            if why:
+                self.skipped.append((name, why))
+                continue
+            prd = service_mod.value_of(args, "--prd") or ""
+            if getattr(st, "run_reason", None) == "stuck":
+                rows.append({"drain": name, "reason": REASON_STUCK, "prd": prd,
+                             "detail": getattr(st, "stall", "")})
+                continue
+            if not prd:
+                continue  # only a PRD drain has "its PRD still has unfinished items"
+            items = self._items(prd)
+            build = [r for r in items if not _not_build(r)]
+            if not build:
+                continue
+            if held is None:
+                held = self._held_live()
+            rows.append(_judge(name, prd, items, build, held))
+        for row in rows:
+            row.update(self._state(row["drain"], row["reason"]))
+        return rows
+
+    # -- writes --------------------------------------------------------------------------
+    def post_alert(self, drain: str, reason: str, text: str, prd: str = "") -> None:
+        self.client.post_unstick(action="alert", drain=drain, reason=reason, text=text,
+                                 prd=prd or None, project_id=self.client.project_id or None)
+
+    def clear_alert(self, drain: str, reason: str) -> None:
+        self.client.post_unstick(action="clear", drain=drain, reason=reason,
+                                 project_id=self.client.project_id or None)
+
+    def mint(self, drain: str, reason: str) -> str | None:
+        from .client import ObservationRefused
+
+        try:
+            got = self.client.post_unstick(action="mint", drain=drain, reason=reason,
+                                           agent_id=self.minter.register(),
+                                           project_id=self.client.project_id or None)
+        except ObservationRefused as exc:
+            if getattr(exc, "status", None) == 409:
+                return None  # the server records an attempt for this pair already
+            raise
+        code = got.get("enrolment_code")
+        if not code:
+            raise ToolFailed("unstick", "error", "no enrolment_code returned")
+        self.seat_ids[str(code)] = str(got.get("seat_id") or "")
+        return str(code)
+
+
+def _judge(drain: str, prd: str, items: list[dict], build: list[dict],
+           held: set[str]) -> dict:
+    """The row for one PRD drain, its waiting reasons judged per stuck item (GRPH-2425).
+
+    An item held for a person, an unclaimed review, or an item `in_progress` with no claimer
+    is stuck on its own: CI on another item, a live child on another item, or the drain
+    service merely running does not wave it off. Only its OWN CI run or its OWN live child or
+    lease does. The reasons are tried in order (person act, unclaimed review, orphan); the
+    first with an item not waiting on itself names the row. When every such item is waiting
+    on itself, the row is still reported (its alert and seat stay addressable) with the
+    waiting flags set, so the cycle logs "not stuck".
+
+    With none of those, the drain is judged whole (`idle`): it is waiting while ANY build
+    item has CI running or a live child or lease, since its other items are plausibly
+    queued behind that one, or while a person wait is open. The drain service running is
+    not a live child (it restarts every cycle whatever it holds)."""
+    ci = ci_in_progress
+
+    def live(r: dict) -> bool:
+        return str(r["id"]) in held
+
+    candidates: list[tuple[str, list[dict]]] = []
+    acts = [r for r in build if person_act(r)]
+    if acts:
+        candidates.append((REASON_PERSON, acts))
+    # GRPH-2423. A hold that waits on CI is not an unclaimed review; an old head's hold is
+    # not this head's, so that row is one.
+    reviews = [r for r in build if r.get("status") == "review" and not _held(r)
+               and review_hold(r)[0] in ("", "stale")]
+    if reviews:
+        candidates.append((REASON_REVIEW, reviews))
+    orphans = [r for r in build if r.get("status") == "in_progress"
+               and not str(r.get("claimed_by") or "").strip()]
+    if orphans:
+        candidates.append((REASON_IDLE, orphans))
+
+    def row_for(reason: str, subject: list[dict], *, waiting: bool) -> dict:
+        row: dict = {"drain": drain, "prd": prd, "reason": reason,
+                     "live": waiting and any(live(r) for r in subject),
+                     "ci_running": waiting and any(ci(r) for r in subject),
+                     "open_decision": False}
+        if reason == REASON_PERSON:
+            row["person_act"] = "; ".join(person_act(r) for r in subject[:5])
+        else:
+            row["detail"] = ", ".join(str(r["id"]) for r in subject[:10])
+        return row
+
+    for reason, subject in candidates:
+        stuck = [r for r in subject if not ci(r) and not live(r)]
+        if stuck:
+            return row_for(reason, stuck, waiting=False)
+    if candidates:
+        reason, subject = candidates[0]
+        return row_for(reason, subject, waiting=True)
+    return {"drain": drain, "prd": prd, "reason": REASON_IDLE,
+            "live": any(live(r) for r in items),
+            "ci_running": any(ci(r) for r in build),
+            "open_decision": any(person_wait(r) for r in items),
+            "detail": ", ".join(str(r["id"]) for r in build[:10])}
+
+
+def _norm_server(url: object) -> str:
+    return str(url or "").strip().rstrip("/")
+
+
+def _not_build(row: dict) -> bool:
+    tags = {str(t).lower() for t in row.get("tags") or []}
+    return bool(tags & NOT_BUILD_TAGS) or any(t.startswith("wait:") for t in tags)
+
+
+def person_wait(row: dict) -> str:
+    """The person wait this row is, when it is an open one: the drain is waiting, not stuck."""
+    tags = {str(t).lower() for t in row.get("tags") or []}
+    for tag in PERSON_WAITS:
+        if tag in tags:
+            if tag == "wait:decision" and (row.get("decision") or {}).get("answer"):
+                return ""
+            return tag
+    return ""
+
+
+#: A NOT YET note as the server writes it (`items.record_handback` + `fleet.not_yet_suffix`):
+#: `NOT YET (<reviewer>): <reason> [on head <sha>, revision <r>, acceptance <a>]`.
+_NOT_YET_NOTE = re.compile(
+    r"^NOT YET \(([^)]+)\): (.*) \[on head (\S+), revision [0-9a-f]+, acceptance [0-9a-f]+\]$",
+    re.S)
+#: The head a server-side `review_skipped` hold names (`fleet.review_needs_person`).
+_HOLD_HEAD = re.compile(r"said NOT YET on head (\S+) ")
+#: How many reviewers asking for a change on one head hold it for a person (the server's
+#: `NOT_YET_LIMIT`, GRPH-1830).
+NOT_YET_LIMIT = 2
+#: A NOT YET that names a CI wait: the PR cooldown, or no `suite_green` yet (GRPH-2423).
+_CI_WAIT = re.compile(
+    r"cooldown|suite_green|\bCI\b[^.]{0,40}\b(not|no|yet|pending|running|attest)", re.I)
+#: ...unless it also asks for the work to change. A red run is a change too: CI said no.
+_ASKS_CHANGE = re.compile(
+    r"\b(fix|fixes|fixing|missing|broken|bug|wrong|fail(s|ed|ing|ure)?|red|regress\w*|"
+    r"does not (meet|satisfy|pin|cover)|not met|uncovered|add (a|an|the)|remove)\b", re.I)
+
+
+#: A CI wait phrased as an absence: "missing suite_green", "no passing CI attestation yet",
+#: "suite_green is missing" (GRPH-2469). The absence is CI's, not the work's, so the word
+#: "missing" in it asks for no change. Taken out before `_ASKS_CHANGE` reads the reason.
+_CI_ABSENT = re.compile(
+    r"\b(missing|no|without|awaiting|lacks?|lacking)\s+(an?\s+|the\s+|any\s+)?"
+    r"(passing\s+|passed\s+|green\s+)?(PR\s+)?(suite_green|CI\b|attestation)"
+    r"|\b(suite_green|CI|attestation)\s+(is\s+|still\s+)*(missing|absent)\b", re.I)
+
+
+def ci_wait_only(reason: str) -> bool:
+    """Whether a NOT YET's reason waited only on CI, and asked for no change (GRPH-2423).
+
+    "Sign-off refused only by PR CI cooldown (no suite_green yet)" is CI not having answered;
+    the work passed review. Counting it toward the two-reviewer hold parked GRPH-2410 for a
+    person minutes before its `suite_green` landed.
+
+    GRPH-2469: "sign_off refused only for missing suite_green at this head" is the same
+    wait. Its "missing" names CI's absent answer, so it is not read as a change ask; "the
+    stall notice test is missing" still is.
+    """
+    text = str(reason or "")
+    return bool(_CI_WAIT.search(text)) and not _ASKS_CHANGE.search(_CI_ABSENT.sub(" ", text))
+
+
+def _suite_verdict(e: dict) -> bool | None:
+    """True when this attestation passes `suite_green`, False when it fails it, else None.
+
+    The server's `fleet._suite_green_flag`: a failing predicate wins over a passing one on
+    the same receipt, and `passed` must be a real bool. A run-start marker carries only
+    `ci_in_progress`, so it is None: a run that began is not a verdict.
+    """
+    if not isinstance(e, dict) or e.get("kind") != "attestation":
+        return None
+    flag: bool | None = None
+    for p in e.get("predicates") or []:
+        if not isinstance(p, dict) or p.get("name") != "suite_green":
+            continue
+        if p.get("passed") is False:
+            return False
+        if p.get("passed") is True:
+            flag = True
+    return flag
+
+
+def _same_commit(a: object, b: object) -> bool:
+    """Two revisions naming one commit, allowing abbreviation (the server's `same_commit`):
+    a prefix either way, with a 7-character floor below which only equality counts."""
+    x, y = str(a or "").strip().lower(), str(b or "").strip().lower()
+    if len(x) < 7 or len(y) < 7:
+        return bool(x) and x == y
+    return x.startswith(y) or y.startswith(x)
+
+
+def _covers(e: dict, head: str) -> bool:
+    """Whether an attestation's commit or range includes `head` (`fleet._suite_green_releases`)."""
+    return any(_same_commit(c, head) for c in [e.get("commit"), *(e.get("range") or [])])
+
+
+def current_head(row: dict) -> str:
+    """The row's head as it reads now: `head_commit`, else the newest attestation commit
+    that is not a sign-off. "" when the row names none."""
+    head = str(row.get("head_commit") or "").strip().lower()
+    if head:
+        return head
+    for e in reversed(row.get("evidence") or []):
+        if (isinstance(e, dict) and e.get("kind") == "attestation"
+                and e.get("adapter") != "fleet.sign_off" and str(e.get("commit") or "").strip()):
+            return str(e["commit"]).strip().lower()
+    return ""
+
+
+def review_hold(row: dict) -> tuple[str, str]:
+    """(kind, reason) for the server's `review_needs_person` on this row (GRPH-1830, GRPH-2423).
+
+    kind is one of:
+    - "" — no hold;
+    - "person" — only a person moves it: a blocker, or `NOT_YET_LIMIT` reviewers asked for a
+      change on the head the hold names;
+    - "ci" — the NOT YETs on that head, all but at most one, only waited on CI, and CI has
+      not answered on that head. It waits on CI, not a person: once `suite_green` lands on
+      the head the server releases it and it gets a reviewer again;
+    - "stale" — the hold names a head the row has moved past. It is not reported as the
+      new head's hold.
+
+    A hold this cannot read (an older wording, no NOT YET notes naming the head) stays a
+    person's: the server's word is not overruled on a guess.
+
+    Nor is it once CI has answered. The server releases a hold when a passing `suite_green`
+    covering the head is recorded after the NOT YETs (GRPH-1959), so a hold that stands on a
+    head with a passing one means the reviewers saw green and still said NOT YET: whatever
+    their notes mention, nothing CI does next clears it. A failing one recorded after the
+    notes is CI's answer too, and it was no. Both are a person's; "ci" would name a wait
+    that never ends.
+    """
+    why = str(row.get("review_needs_person") or "").strip()
+    if not why:
+        return "", ""
+    if str(row.get("blocker") or "").strip():
+        return "person", why
+    m = _HOLD_HEAD.search(why)
+    if not m:
+        return "person", why
+    held = m.group(1).strip().lower()
+    now = current_head(row)
+    if now and not (now.startswith(held) or held.startswith(now)):
+        return "stale", why
+    head = now or held
+    latest: dict[str, str] = {}
+    green = red_since = False
+    for e in row.get("evidence") or []:
+        if not isinstance(e, dict):
+            continue
+        verdict = _suite_verdict(e) if _covers(e, head) else None
+        if verdict is True:
+            green, red_since = True, False
+        elif verdict is False:
+            red_since = True
+        note = _NOT_YET_NOTE.match(str(e.get("detail") or ""))
+        if note and note.group(3).strip().lower().startswith(held):
+            latest.pop(note.group(1), None)
+            latest[note.group(1)] = note.group(2)
+            red_since = False  # this reviewer wrote knowing of that red run
+    if not latest:
+        return "person", why
+    asking = [r for r, text in latest.items() if not ci_wait_only(text)]
+    if len(asking) >= NOT_YET_LIMIT:
+        return "person", why
+    if green or red_since:
+        return "person", why
+    return "ci", why
+
+
+def needs_person(row: dict) -> str:
+    """The server's `review_needs_person` when it really is a person's hold, else ""
+    (GRPH-2423): a CI-wait hold and an old head's hold are not."""
+    kind, why = review_hold(row)
+    return why if kind == "person" else ""
+
+
+def person_act(row: dict) -> str:
+    """`"<item>: <the act>"` when only a person can move this row, else ""."""
+    why = needs_person(row)
+    if row.get("status") == "review" and why:
+        return f"{row['id']}: {why[:200]}"
+    reach = str(row.get("reach") or "repo")
+    if reach != "repo" and row.get("status") in ("next", "blocked"):
+        return f"{row['id']}: acknowledge reach ({reach}) or set it to repo"
+    return ""
+
+
+def ci_in_progress(row: dict) -> bool:
+    """CI has started on the row's current head and not yet finished: an attestation at that
+    head carries `ci_in_progress` and none carries `suite_green`. Read from the row alone."""
+    atts = [e for e in row.get("evidence") or [] if isinstance(e, dict)
+            and e.get("kind") == "attestation" and str(e.get("commit") or "").strip()]
+    head = str(row.get("head_commit") or "").strip().lower()
+    if not head and atts:
+        head = str(atts[-1]["commit"]).strip().lower()
+    if not head:
+        return False
+    names = {str(p.get("name")) for e in atts if str(e["commit"]).strip().lower() == head
+             for p in e.get("predicates") or [] if isinstance(p, dict)}
+    return "ci_in_progress" in names and "suite_green" not in names
+
+
+#: The one way a drain is started; a seam for tests, which must not patch `subprocess` itself
+#: (the liveness check shells out to `ps`).
+Popen = subprocess.Popen
+
+
+def child_environment() -> dict[str, str]:
+    """The environment every process the watcher starts runs under: this one's, minus the
+    service's own variables. A drain that inherited the watcher's `GBFLEET_SERVICE_NAME`
+    would take itself for the watcher's service and could boot it out of launchd."""
+    import os
+
+    from .spawn import SERVICE_ONLY_ENV
+
+    return {k: v for k, v in os.environ.items() if k not in SERVICE_ONLY_ENV}
+
+
+def state_dir(name: str) -> Path:
+    return CONFIG_DIR / "watchers" / name
+
+
+def _alive(pid: int) -> bool:
+    # A zombie still answers kill(pid, 0); it has exited, so it is not a running drain.
+    return pid > 0 and pid_is_alive(pid) and not pid_is_zombie(pid)
+
+
+def drain_running(directory: Path, prd: str) -> bool:
+    try:
+        return _alive(int((directory / f"{prd}.pid").read_text().strip()))
+    except (OSError, ValueError):
+        return False
+
+
+def own_drains(directory: Path) -> list[str]:
+    """The PRDs whose drain this watcher started and which are still running."""
+    try:
+        names = sorted(p.stem for p in directory.glob("*.pid"))
+    except OSError:
+        return []
+    return [prd for prd in names if drain_running(directory, prd)]
+
+
+def clone_busy(repo: Path | str, directory: Path) -> str | None:
+    """Why no drain may start in this clone now, or None when one may (one `until` per clone)."""
+    live = own_drains(directory)
+    if live:
+        return f"this watcher's drain for {live[0]} is still running"
+    try:
+        probe(repo)
+    except RepoLocked as exc:
+        return f"another supervisor holds this clone ({exc})"
+    return None
+
+
+def wave_tag(event: str) -> str:
+    """The prefix this watcher stamps on the wave of every seat it causes to be minted
+    (GRPH-2288). The spend cap reads only attempts whose seat carries it, so a person's own
+    `until --prd` drain on the same credential (wave `wave` by default) and a watcher for
+    another event never count against this watcher's cap. Two watchers for the SAME event on
+    one credential (two boxes) share the tag, and so share one cap: install one per event."""
+    return f"watch-{event}-"
+
+
+def until_option(name: str) -> str:
+    """The `until` long option NAME stands for, resolved as argparse does: an exact match, or
+    the one option it is an unambiguous prefix of (allow_abbrev is on, so `--merg` IS
+    `--merge` to the child). Anything else comes back unchanged."""
+    from .cli import build_parser  # local: cli imports this module
+    global _UNTIL_OPTIONS
+    if _UNTIL_OPTIONS is None:
+        sub = next(a for a in build_parser()._actions
+                   if isinstance(a, argparse._SubParsersAction))
+        _UNTIL_OPTIONS = frozenset(o for a in sub.choices["until"]._actions
+                                   for o in a.option_strings if o.startswith("--"))
+    if name in _UNTIL_OPTIONS:
+        return name
+    hits = [o for o in _UNTIL_OPTIONS if o.startswith(name)]
+    return hits[0] if len(hits) == 1 else name
+
+
+_UNTIL_OPTIONS: frozenset[str] | None = None
+
+
+def child_argv(argv: list[str], prd: str, event: str = PRD_APPROVED,
+               merge: bool = False) -> list[str]:
+    """The watcher's own `until` argv with `--on` swapped for `--prd PRD`, and `--wave` set to
+    this watcher's tag so the drain's seats are counted against its cap."""
+    out: list[str] = []
+    skip = False
+    for arg in argv:
+        name, eq, _ = arg.partition("=")
+        name = until_option(name) if name.startswith("--") else name
+        if skip:
+            skip = False
+        elif name in ("--on", "--cap", "--wave"):
+            skip = not eq
+        elif name == "--merge":
+            # Merging is the PRD owner's choice, not the watcher installer's: a drain a
+            # watcher starts opens PRs and stops unless the PRD's opt-in says merge.
+            continue
+        else:
+            out.append(arg)
+    if merge:
+        out.append("--merge")
+    return [*out, "--prd", prd, "--wave", f"{wave_tag(event)}{prd}"]
+
+
+def spawn_drain(argv: list[str], directory: Path, prd: str,
+                event: str = PRD_APPROVED, merge: bool = False) -> subprocess.Popen:
+    directory.mkdir(parents=True, exist_ok=True)
+    cmd = [sys.argv[0] if Path(sys.argv[0]).name.startswith("gbfleet") else "gbfleet",
+           "until", *child_argv(argv, prd, event, merge)]
+    proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
+                 env=child_environment())
+    (directory / f"{prd}.pid").write_text(str(proc.pid))
+    return proc
+
+
+#: Vendors whose headless one-shot prompt the watcher knows how to start without a template:
+#: `BINARY [--model M] -p PROMPT`. Any other adapter needs a template after `--`; a guessed
+#: argv would start nothing, or start the wrong thing, on every cycle.
+PROMPT_ADAPTERS: frozenset[str] = frozenset({"claude"})
+
+
+def answer_command(adapter: str, binary: str | None = None,
+                   event: str = WAIT_DECISION) -> list[str]:
+    """The answer child's executable and model flags, resolved through the adapter layer.
+
+    `adapter` is written `vendor[:model]` exactly as for every other `until`. The vendor's
+    binary is found and version-checked HERE, at watcher start, so a bad one refuses once
+    by name instead of failing at every cycle. Raises `AdapterError`."""
+    from .adapters import AdapterError, resolve
+
+    vendor, _, model = adapter.partition(":")
+    if vendor not in PROMPT_ADAPTERS:
+        raise AdapterError(
+            f"--on {event} has no default command for adapter {vendor!r} "
+            f"(it knows {', '.join(sorted(PROMPT_ADAPTERS))}). Pass the command after `--`, "
+            "with {prompt} where the prompt goes and {wait} (wait-decision) or {drain}, "
+            "{reason}, {prd} and {seat_file} (stuck) for the rest.")
+    found = resolve(vendor, binary=binary, model=model)
+    # GRPH-2309: the result record is where the child's tokens are read from at reap. Plain
+    # text carries none, and an attempt with no tokens blocks the watcher's next start.
+    return [str(found.binary), *found.adapter.model_argv(model), "--output-format", "json"]
+
+
+def answer_argv(template: list[str], wait: str, command: list[str] | None = None,
+                seat_file: str = "") -> list[str]:
+    """The answer child's command: the operator's template with `{wait}`, `{seat_file}` and
+    `{prompt}` filled in, or `COMMAND -p PROMPT` (from `answer_command`) when none was given."""
+    prompt = ANSWER_PROMPT.format(wait=wait)
+    if seat_file:
+        prompt += ANSWER_SEAT.format(seat_file=seat_file)
+    if not template:
+        return [*(command or ["claude"]), "-p", prompt]
+    return [a.replace("{wait}", wait).replace("{seat_file}", seat_file)
+            .replace("{prompt}", prompt) for a in template]
+
+
+def _write_secret(path: Path, text: str) -> None:
+    import os
+
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+
+
+def _child_stdout(directory: Path, key: str):
+    """A 0600 file the child's stdout goes to: its result record is read from it at reap.
+    Private because it holds what the child said, which may quote the work it read."""
+    import os
+
+    fd = os.open(directory / f"{key}.out", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    return os.fdopen(fd, "wb")
+
+
+def _start_child(argv: list[str], directory: Path, key: str, *, seat_id: str = "",
+                 adapter: str = "", subject: str = "") -> subprocess.Popen:
+    """Start one watcher child with stdout captured, and record the attempt the watcher owes
+    the server for it (GRPH-2309). Without a seat there is nowhere to post, so no record."""
+    if not seat_id:
+        return Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                     env=child_environment())
+    with _child_stdout(directory, key) as out:
+        proc = Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL, stdout=out,
+                     env=child_environment())
+    (directory / f"{key}{ATTEMPT}").write_text(json.dumps({
+        "seat_id": seat_id, "pid": proc.pid, "out": f"{key}.out",
+        "adapter": adapter, "subject": subject or key}))
+    return proc
+
+
+def spawn_answer(template: list[str], directory: Path, wait: str,
+                 command: list[str] | None = None, *, code: str = "", seat_id: str = "",
+                 adapter: str = "") -> subprocess.Popen:
+    """Start one answer child. With a seat (GRPH-2309) the code goes in a 0600 file named in
+    the prompt, never argv, and the child's attempt is posted with its tokens at reap."""
+    directory.mkdir(parents=True, exist_ok=True)
+    seat_file = ""
+    if code:
+        seat = directory / f"{wait}.seat"
+        _write_secret(seat, code + "\n")
+        seat_file = str(seat)
+    proc = _start_child(answer_argv(template, wait, command, seat_file), directory, wait,
+                        seat_id=seat_id, adapter=adapter, subject=wait)
+    (directory / f"{wait}.pid").write_text(str(proc.pid))
+    return proc
+
+
+# ---- the attempt each seated child owes the server (GRPH-2309) ----------------------------------
+#
+# The spend cap reads only attempt records (`/api/fleet/watcher-attempts`). An answer or unstick
+# child is a bare vendor run, not an `until` drain, so nothing else posts one for it: the
+# watcher does, at reap, with the tokens the adapter's `result_facts` reads off the child's
+# stdout. The record lives on disk until it lands, so a watcher that restarts still owes it.
+
+ATTEMPT = ".attempt"
+
+
+def _owed(directory: Path) -> list[tuple[Path, dict]]:
+    """The attempt records of children that have exited and are not on the server yet."""
+    try:
+        paths = sorted(directory.glob(f"*{ATTEMPT}"))
+    except OSError:
+        return []
+    out = []
+    for path in paths:
+        try:
+            rec = json.loads(path.read_text())
+            pid = int(rec.get("pid") or 0)
+        except (OSError, ValueError, AttributeError):
+            rec, pid = {}, 0
+        if not _alive(pid):
+            out.append((path, rec if isinstance(rec, dict) else {}))
+    return out
+
+
+def report_attempts(directory: Path, post: Callable[..., object],
+                    log: Callable[[str], None] = print) -> list[str]:
+    """Post the attempt of every seated child that has exited; returns their subjects.
+
+    `post(**payload)` is `Graphban.post_attempt`, which answers None when the post did not
+    land: the record is kept and posted next cycle. Tokens the child's stdout did not report
+    are left out, never sent as zero, so the server keeps them null and the spend cap blocks
+    the next start with a notice naming the attempt (GRPH-P115 D2)."""
+    from .adapters import result_facts
+
+    done: list[str] = []
+    for path, rec in _owed(directory):
+        subject = str(rec.get("subject") or path.stem)
+        seat_id = str(rec.get("seat_id") or "")
+        out = directory / str(rec.get("out") or f"{path.stem}.out")
+        if not seat_id:
+            log(f"watcher: {subject}'s attempt record is unreadable; dropped")
+            path.unlink(missing_ok=True)
+            continue
+        try:
+            text = out.read_text(errors="replace")
+        except OSError:
+            text = ""
+        adapter = str(rec.get("adapter") or "")
+        facts = result_facts(adapter.partition(":")[0], text)
+        payload = {"enrolment_id": seat_id, "adapter": adapter or None,
+                   **{k: facts[k] for k in ("tokens_in", "tokens_out", "turns_used")
+                      if facts.get(k) is not None}}
+        if post(**payload) is None:
+            log(f"watcher: {subject}'s attempt could not be posted; tried again next cycle")
+            continue
+        if facts.get("tokens_in") is None and facts.get("tokens_out") is None:
+            log(f"watcher: {subject}'s child reported no tokens; its attempt is recorded "
+                "with none, which blocks new starts until a person clears it")
+        else:
+            log(f"watcher: {subject}'s attempt posted "
+                f"({int(facts.get('tokens_in') or 0) + int(facts.get('tokens_out') or 0)} "
+                "tokens)")
+        path.unlink(missing_ok=True)
+        out.unlink(missing_ok=True)
+        done.append(subject)
+    return done
+
+
+def owed_attempts(directory: Path) -> str:
+    """Why no child may start while a finished child's attempt is not on the server, or "".
+
+    Its tokens are not in the cap's window until the post lands, so starting more would spend
+    against a window that reads low."""
+    owed = _owed(directory)
+    if not owed:
+        return ""
+    path, rec = owed[0]
+    return (f"the attempt of {rec.get('subject') or path.stem}'s finished child is not on the "
+            "server yet, so the spend cap cannot count it; not starting new work until it is")
+
+
+def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], object],
+                log: Callable[[str], None] = print,
+                gate: Callable[[], str] = lambda: "") -> list[str]:
+    """One poll for `--on wait-decision`: one answer child per open wait, none twice.
+
+    The watcher only reads. It never answers or closes a wait: a child that cannot settle one
+    leaves it open and the Response Needed alert stands. A pidfile left by a finished child is
+    how the watcher knows it already tried, so it does not spend again on the same wait; the
+    file is removed once the wait is no longer open."""
+    started: list[str] = []
+    open_ids = view.waits()
+    try:
+        stale = [p for p in directory.glob("*.pid") if p.stem not in open_ids]
+    except OSError:
+        stale = []
+    for path in stale:
+        path.unlink(missing_ok=True)
+        path.with_suffix(".seat").unlink(missing_ok=True)
+    for wait in open_ids:
+        if (directory / f"{wait}.pid").exists():
+            state = "is still running" if drain_running(directory, wait) else "ran and left it open"
+            log(f"watcher: {wait} skipped: its answer child {state}")
+            continue
+        if (stop := gate()):
+            log(f"watcher: {wait} waiting: {stop}")
+            break
+        try:
+            start(wait)
+        except OSError as exc:
+            # One bad start is logged and tried again next cycle, never a crash loop.
+            log(f"watcher: {wait} could not start an answer child: {exc}")
+            continue
+        log(f"watcher: {wait} started an answer child")
+        started.append(wait)
+    return started
+
+
+#: The PRD a refusal names when the server refused the listing itself, before any PRD was read.
+ALL_PRDS = "*"
+
+
+def refuse(prd: str, reason: str, notify: Callable[[str, str], None] | None,
+           log: Callable[[str], None] = print) -> None:
+    """The server refused this PRD: log it, post one notice naming the PRD and the refusal, and
+    skip it. Nothing is remembered; the next cycle reads the PRD again, and the server keeps one
+    live notice per PRD, so an unchanged refusal is not a second alert.
+
+    A notice the server refuses too (a revoked key cannot post one either) leaves the log line
+    and the box's `--on-notify` hook as the only places the refusal shows; it never stops the
+    cycle."""
+    label = "the PRD listing" if prd == ALL_PRDS else prd
+    log(f"watcher: {label} refused by the server: {reason}")
+    if notify is None:
+        return
+    try:
+        notify(prd, reason)
+    except Exception as exc:  # noqa: BLE001 - a notice that cannot land must not stop the cycle
+        log(f"watcher: {label} refusal notice not posted: {exc}")
+
+
+def cycle(view: View, *, directory: Path, start: Callable[[str], object],
+          log: Callable[[str], None] = print,
+          busy: Callable[[], str | None] = lambda: None,
+          notify: Callable[[str, str], None] | None = None,
+          gate: Callable[[], str] = lambda: "") -> list[str]:
+    """One poll. Starts at most one drain (one `until` per clone); returns the PRDs started."""
+    started: list[str] = []
+    held: str | None = None
+    checked = False
+    try:
+        prds = view.prds()
+    except (ToolFailed, ProtocolError) as exc:
+        # A revoked key fails the listing itself (`search_items` answers 401) before any PRD is
+        # named. That is a refusal too: say so, start nothing, and read again next cycle rather
+        # than exit the watcher (GRPH-2290).
+        refuse(ALL_PRDS, str(exc), notify, log)
+        return started
+    for prd in prds:
+        pid = prd["id"]
+        if prd.get("refused"):
+            refuse(pid, str(prd["refused"]), notify, log)
+            continue
+        if prd.get("status") != "approved":
+            log(f"watcher: {pid} skipped: status is {prd.get('status')!r}, not approved")
+            continue
+        if not prd.get("watcher_opt_in"):
+            log(f"watcher: {pid} skipped: not opted in to a standing watcher")
+            continue
+        if not prd.get("task_count"):
+            log(f"watcher: {pid} skipped: no tasks filed")
+            continue
+        if drain_running(directory, pid):
+            log(f"watcher: {pid} skipped: a drain is already running")
+            continue
+        if not checked:
+            held, checked = busy(), True
+        if held:
+            log(f"watcher: {pid} waiting: one until per clone, and {held}")
+            continue
+        if (stop := gate()):
+            log(f"watcher: {pid} waiting: {stop}")
+            break
+        if prd.get("watcher_merge"):
+            start(pid, merge=True)
+        else:
+            start(pid)
+        log(f"watcher: {pid} started a PRD drain")
+        started.append(pid)
+        held = f"{pid}'s drain was started this cycle"
+    return started
+
+
+def _finish(children: list[tuple[str, subprocess.Popen]],
+            notify: Callable[[str, str], None]) -> list[tuple[str, subprocess.Popen]]:
+    """Keep the running children; post `idle` (exit 0) or `stuck` (any other exit) for each
+    one that finished, naming its PRD or item (GRPH-2292). `poll()` reaps a finished child."""
+    running = []
+    for subject, child in children:
+        code = child.poll()
+        if code is None:
+            running.append((subject, child))
+        else:
+            notify("idle" if code == 0 else "stuck", subject)
+    return running
+
+
+def paused_now(paused: Callable[[], bool], log: Callable[[str], None]) -> bool:
+    """True, and say so, when a person has paused this watcher (GRPH-2292). A pause that cannot
+    be read is not a pause: the watcher keeps its own spend cap and gates, and says so."""
+    try:
+        stop = paused()
+    except Exception as exc:  # noqa: BLE001 — an unreadable pause must not stop the watcher
+        log(f"watcher: could not read its pause state ({exc}); treating it as running")
+        return False
+    if stop:
+        log("watcher: paused; starting nothing this cycle")
+    return stop
+
+
+def watch(view: View, *, directory: Path, start: Callable[[str], subprocess.Popen],
+          every: int, busy: Callable[[], str | None] = lambda: None,
+          log: Callable[[str], None] = print,
+          sleep: Callable[[float], None] | None = None,
+          event: str = PRD_APPROVED,
+          notify: Callable[[str, str], None] | None = None,
+          gate: Callable[[], str] = lambda: "",
+          paused: Callable[[], bool] = lambda: False,
+          announce: Callable[[str, str], None] = lambda kind, subject: None,
+          report: Callable[[], None] = lambda: None,
+          settle: Callable[[], object] = lambda: None) -> None:
+    """Cycle until no drain this process started is still running, then return.
+
+    Returning while a child runs would let the service manager kill it with the watcher's
+    cgroup (see the module docstring), so this waits, polling every `every` seconds.
+
+    A paused watcher (`paused()`) starts nothing and logs that it is paused; children already
+    running are left to finish. `announce(kind, subject)` is called with `started` when a child
+    is started and `idle` or `stuck` when it ends (GRPH-2292). `notify(prd, why)` posts a
+    server refusal (GRPH-2290). `report()` is called once per cycle that is not paused
+    (GRPH-2342): a paused watcher is not watching, so it does not say it is. `settle()` posts
+    the attempts of children that have exited (GRPH-2309): before each cycle, so the spend cap
+    reads them, and once more before returning.
+    """
+    sleep = sleep or time.sleep
+    children: list[tuple[str, subprocess.Popen]] = []
+
+    def begin(subject: str, proc: subprocess.Popen) -> None:
+        children.append((subject, proc))
+        announce("started", subject)
+
+    def settled() -> None:
+        try:
+            settle()
+        except Exception as exc:  # noqa: BLE001 — the record stays on disk; next cycle retries
+            log(f"watcher: could not post finished children's attempts ({exc})")
+
+    while True:
+        settled()
+        stop = paused_now(paused, log)
+        if not stop:
+            try:
+                report()
+            except Exception as exc:  # noqa: BLE001 — a report that did not land costs nothing
+                log(f"watcher: its cycle report did not land ({exc})")
+        if stop:
+            pass
+        elif event == STUCK:
+            cycle_stuck(view, directory=directory, log=log, gate=gate,
+                        start=lambda drain, reason, code, prd: begin(
+                            prd or drain, start(drain, reason, code, prd)))
+        elif event == WAIT_DECISION:
+            cycle_waits(view, directory=directory, log=log, gate=gate,
+                        start=lambda wait: begin(wait, start(wait)))
+        else:
+            cycle(view, directory=directory, busy=busy, log=log, notify=notify, gate=gate,
+                  start=lambda prd: begin(prd, start(prd)))
+        children = _finish(children, announce)
+        if not children:
+            settled()
+            return
+        sleep(every)
+
+
+def unstick_adapter(adapter: str, tiers: list[str] | None = None,
+                    tier: str = UNSTICK_TIER) -> str:
+    """`vendor[:model]` the unstick child runs: the `--tier` lane mapped for `tier` on this
+    box, else this vendor's model for that tier (`TIER_MODELS`), else `--adapter` as given."""
+    from .tiers import TierTable
+
+    lane = TierTable.parse(tiers).lanes.get(tier)
+    if lane is not None:
+        return f"{lane.adapter}:{lane.model}" if lane.model else lane.adapter
+    vendor = adapter.partition(":")[0]
+    model = TIER_MODELS.get(vendor, {}).get(tier)
+    return f"{vendor}:{model}" if model else adapter
+
+
+def unstick_argv(template: list[str], drain: str, reason: str, seat_file: str = "",
+                 prd: str = "", command: list[str] | None = None) -> list[str]:
+    """The unstick child's command: the template with `{drain}`, `{reason}`, `{prd}`,
+    `{seat_file}` and `{prompt}` filled in, or `COMMAND -p PROMPT` (`answer_command` of
+    `unstick_adapter`, so frontier by default)."""
+    prompt = UNSTICK_PROMPT.format(drain=drain, reason=reason, prd=prd or "none",
+                                   seat_file=seat_file)
+    if not template:
+        return [*(command or ["claude"]), "-p", prompt]
+    return [a.replace("{drain}", drain).replace("{reason}", reason).replace("{prd}", prd)
+            .replace("{seat_file}", seat_file).replace("{prompt}", prompt) for a in template]
+
+
+def stuck_key(drain: str, reason: str) -> str:
+    return f"{drain}--{reason}"
+
+
+def spawn_unstick(template: list[str], directory: Path, drain: str, reason: str, code: str,
+                  prd: str = "", command: list[str] | None = None, *, seat_id: str = "",
+                  adapter: str = "") -> subprocess.Popen:
+    """Start one unstick child on its minted seat. The code goes in a 0600 file named in the
+    prompt: a seat code is a credential, never argv. With the seat's row id the child's
+    attempt is posted with its tokens at reap (GRPH-2309)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    key = stuck_key(drain, reason)
+    seat = directory / f"{key}.seat"
+    _write_secret(seat, code + "\n")
+    proc = _start_child(unstick_argv(template, drain, reason, str(seat), prd, command),
+                        directory, key, seat_id=seat_id, adapter=adapter,
+                        subject=f"{drain} ({reason})")
+    (directory / f"{key}.pid").write_text(str(proc.pid))
+    return proc
+
+
+def _bump_idle(directory: Path, key: str) -> int:
+    path = directory / f"{key}.idle"
+    try:
+        n = int(path.read_text().strip()) + 1
+    except (OSError, ValueError):
+        n = 1
+    directory.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(n))
+    return n
+
+
+_STUCK_MARKERS = (".pid", ".idle", ".alert", ".seat")
+
+
+def _sweep_stuck(view: StuckView, directory: Path, keys: set[str],
+                 log: Callable[[str], None]) -> None:
+    """Forget each drain and reason no longer stuck. Its Response Needed comes down; a child
+    still running keeps its pidfile (and seat file) so the next cycle still sees it live."""
+    try:
+        paths = [p for p in directory.iterdir() if p.suffix in _STUCK_MARKERS]
+    except OSError:
+        return
+    for path in sorted(paths):
+        key = path.stem
+        if key in keys:
+            continue
+        if path.suffix in (".pid", ".seat") and drain_running(directory, key):
+            continue
+        if path.suffix == ".alert":
+            drain, _, reason = key.rpartition("--")
+            try:
+                view.clear_alert(drain, reason)
+            except Exception as exc:  # noqa: BLE001 — kept, so the next cycle clears it
+                log(f"watcher: {drain} ({reason}) cleared, but its Response Needed could "
+                    f"not be taken down yet: {exc}")
+                continue
+            log(f"watcher: {drain} ({reason}) is no longer stuck; Response Needed cleared")
+        path.unlink(missing_ok=True)
+
+
+def _respond(view: StuckView, directory: Path, row: dict, text: str,
+             log: Callable[[str], None], tag: str) -> None:
+    key = stuck_key(row["drain"], row["reason"])
+    if row.get("alert_open"):
+        log(f"{tag} {text}; Response Needed already open")
+    else:
+        view.post_alert(row["drain"], row["reason"], text, row.get("prd") or "")
+        log(f"{tag} {text}; posted Response Needed")
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{key}.alert").write_text(text[:500])  # so the sweep can take it down
+
+
+def cycle_stuck(view: StuckView, *, directory: Path,
+                start: Callable[[str, str, str, str], object],
+                log: Callable[[str], None] = print,
+                gate: Callable[[], str] = lambda: "") -> list[str]:
+    """One poll for `--on stuck`: at most one unstick child per drain and reason, ever.
+
+    Stuck is not waiting: a row whose stuck items are waiting on their own CI run or their own
+    live child or lease, or a whole-drain idle row with an open person wait, is skipped, and
+    the log says which (the view judges this per item, GRPH-2425). Any reason but `stuck`
+    must hold for two cycles in a row (a marker file counts them, so a restart costs one
+    cycle).
+
+    The server decides the attempt (`seat`): `consumed` means the child registered, so the one
+    attempt is spent and a reason still present posts Response Needed, once; `unused` means a
+    child was started and has not registered yet; None means no attempt, including a seat
+    that expired never registered, so the watcher mints one and starts a child on it. A
+    reason that needs a person act spawns nothing and posts Response Needed naming it.
+    `start(drain, reason, seat_code, prd)` starts the child, and `gate()` (the spend cap,
+    GRPH-2309) is asked before each mint: a non-empty answer mints and starts nothing more."""
+    started: list[str] = []
+    rows = view.stuck()
+    for drain, why in getattr(view, "skipped", None) or ():
+        log(f"watcher: {drain} skipped: {why}")
+    _sweep_stuck(view, directory, {stuck_key(r["drain"], r["reason"]) for r in rows}, log)
+    for row in rows:
+        drain, reason = row["drain"], row["reason"]
+        key = stuck_key(drain, reason)
+        tag = f"watcher: {drain} ({reason})"
+        if reason != REASON_STUCK:
+            waiting = ("a CI run is in progress" if row.get("ci_running")
+                       else "it has a live child or lease" if row.get("live")
+                       else "it is waiting on an open wait:decision or another person wait"
+                       if row.get("open_decision") else "")
+            if waiting:
+                (directory / f"{key}.idle").unlink(missing_ok=True)
+                log(f"{tag} not stuck: {waiting}")
+                continue
+            seen = _bump_idle(directory, key)
+            if seen < IDLE_CYCLES:
+                log(f"{tag} idle for {seen} cycle; waiting for {IDLE_CYCLES}")
+                continue
+        act = row.get("person_act")
+        if act:
+            _respond(view, directory, row, f"needs a person: {act}", log, tag)
+            continue
+        if drain_running(directory, key):
+            log(f"{tag} skipped: its unstick child is still running")
+            continue
+        seat = row.get("seat")
+        if seat == "consumed":
+            # The child registered (the attempt counts) and the reason is still here on a
+            # later cycle.
+            _respond(view, directory, row,
+                     f"{drain} is still stuck ({reason}) after one unstick attempt", log, tag)
+            continue
+        if seat == "unused":
+            log(f"{tag} skipped: an unstick seat is minted and its child has not registered; "
+                "it counts once it registers, and not at all if it expires unused")
+            continue
+        if (stop := gate()):
+            log(f"{tag} waiting: {stop}")
+            break
+        (directory / f"{key}.pid").unlink(missing_ok=True)  # a child that never registered
+        code = view.mint(drain, reason)
+        if code is None:
+            log(f"{tag} skipped: the server already records an unstick attempt")
+            continue
+        try:
+            start(drain, reason, code, row.get("prd") or "")
+        except OSError as exc:
+            log(f"{tag} could not start an unstick child: {exc}")
+            continue
+        log(f"{tag} started an unstick child")
+        started.append(key)
+    return started
+
+
+# ---- --on review-ready (GRPH-P115 D1) -----------------------------------------------------------
+
+class ReviewView(Protocol):
+    def reviews(self) -> list[dict]:
+        """Items in review, as `search_items` returns them, each with `builder_vendor` and
+        `builder_model` added from the builder's registration ("" when not recorded)."""
+
+    def drain_scopes(self) -> set[str]:
+        """The PRD keys a live `until` is working right now, plus `"line"` when a live
+        `until --line` is draining the maintenance line. A drain whose planner went absent
+        within `drain_grace` still counts: it is between a service's runs (GRPH-2378).
+
+        A planner that serves a drain RECORD (GRPH-2398) covers the scopes that record holds
+        now. `UNREAD_DRAIN` is in the set when such a record could not be read: every item
+        on a PRD or a line may then be the drain's."""
+
+
+#: Roster states that are not a live process (the backend's `_ABSENT`).
+_ABSENT = ("offline", "quarantined")
+
+#: The scope entry for "a line drain is running". A project has one maintenance line.
+LINE_SCOPE = "line"
+
+#: GRPH-2398 (P122 "Merge and review"). The key, in a planner's recorded `scope`, that names
+#: the drain RECORD it serves: `capabilities.scope == {"drain": "<name or id>"}`. The planner
+#: declares the record and nothing else; the scopes are read from the record
+#: (`fleet_status.drains`) every cycle, so a PRD `add_to_drain` wrote a minute ago is covered
+#: with no second list for the planner to keep in step.
+DRAIN_RECORD = "drain"
+
+#: The scope entry for "a live planner serves a drain record this watcher could not read"
+#: (a server whose `fleet_status` carries no `drains`). The record's scopes are unknown, so
+#: every item on a PRD or a line may be one of them. Never a PRD key: those are never `*`.
+UNREAD_DRAIN = "*"
+
+
+class ReviewServerView:
+    """Review rows and live drains, read through the watcher's own credential.
+
+    Both halves come from the roster at `view="full"`. `lean` and `live` drop `capabilities`,
+    which is where a builder's vendor and model and a drain's scope are recorded, and `live`
+    drops the offline agents a builder usually is by the time its item is in review.
+    """
+
+    def __init__(self, client: Graphban, *, now: Callable[[], float] = time.time,
+                 log: Callable[[str], None] = print) -> None:
+        self.client = client
+        self._now = now
+        self._log = log
+        self._roster: list[dict] | None = None
+        #: `fleet_status.drains` from the same read as the roster: the project's drain
+        #: records. None when the reply carried no such list, which is "not read", and is
+        #: kept apart from `[]`, the server's "this project has no drain" (GRPH-2394).
+        self._drains: list[dict] | None = None
+
+    def _agents(self) -> list[dict]:
+        if self._roster is None:
+            got = self.client.call("fleet_status", view="full")
+            self._roster = [a for a in (got.get("agents") or []) if isinstance(a, dict)]
+            drains = got.get("drains")
+            self._drains = [d for d in drains if isinstance(d, dict)] \
+                if isinstance(drains, list) else None
+        return self._roster
+
+    def reviews(self) -> list[dict]:
+        self._roster = None  # one roster read per cycle, shared with drain_scopes
+        by_id: dict[str, dict] = {}
+        for agent in self._agents():
+            caps = agent.get("capabilities") if isinstance(agent.get("capabilities"), dict) else {}
+            for k in ("id", "key"):
+                if agent.get(k):
+                    by_id[str(agent[k])] = caps
+        got = self.client.call("search_items", status="review", fields="full", limit=10_000)
+        out = []
+        for row in got.get("results") or []:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            caps = by_id.get(str(row.get("built_by") or ""), {})
+            out.append({**row, "builder_vendor": _text(caps.get("vendor")),
+                        "builder_model": _text(caps.get("model"))})
+        return out
+
+    def drain_scopes(self) -> set[str]:
+        scopes: set[str] = set()
+        now = self._now()
+        for agent in self._agents():
+            caps = agent.get("capabilities")
+            if not isinstance(caps, dict):
+                continue
+            if (agent.get("retired") or agent.get("state") in _ABSENT) \
+                    and not _between_runs(agent, caps, now):
+                continue
+            for record in (caps.get("scope"), caps.get("drain")):
+                if not isinstance(record, dict):
+                    continue
+                if record.get("prd"):
+                    scopes.add(str(record["prd"]))
+                if record.get("line"):
+                    scopes.add(LINE_SCOPE)
+                served = record.get(DRAIN_RECORD)
+                if isinstance(served, str) and served.strip():
+                    scopes |= self._record_scopes(served.strip(), agent)
+        return scopes
+
+    def _record_scopes(self, ref: str, agent: dict) -> set[str]:
+        """The scopes drain record `ref` holds now, for the live planner that serves it.
+
+        Read from `fleet_status.drains`, the record itself, so there is no list of scopes on
+        the planner to fall out of step with it (GRPH-2398). Three answers, kept apart:
+
+        - the record was read: its PRD keys, and `LINE_SCOPE` for a line. A record with no
+          scopes covers nothing — the drain idles, and its planner starts no reviewer;
+        - the drain records were read and `ref` is not one: there is no such drain in this
+          project, so the planner has nothing to work and covers nothing. Said, not silent;
+        - the drain records were NOT read: `UNREAD_DRAIN`. Reading that as "covers nothing"
+          would start reviewers that race the drain's own on every scope it holds.
+        """
+        who = agent.get("key") or agent.get("id") or "a planner"
+        if self._drains is None:
+            self._log(f"watcher: {who} serves drain {ref}, and this server's fleet_status "
+                      "returned no drain records, so that drain's scopes are unknown")
+            return {UNREAD_DRAIN}
+        for drain in self._drains:
+            if ref not in (drain.get("name"), drain.get("id")):
+                continue
+            out: set[str] = set()
+            for scope in drain.get("scopes") or []:
+                if not isinstance(scope, dict) or not scope.get("scope"):
+                    continue
+                out.add(LINE_SCOPE if scope.get("kind") == "line" else str(scope["scope"]))
+            return out
+        self._log(f"watcher: {who} serves drain {ref}, and this project has no drain record "
+                  "of that name, so it covers no scope")
+        return set()
+
+
+#: Seconds past a drain's restart interval that its planner still covers its scope
+#: (GRPH-2378). `last_seen_at` is its last heartbeat, which can be a heartbeat interval before
+#: the run exited, and the next run takes a moment to start and register.
+DRAIN_GAP_SLACK = 120
+
+
+def _seen_at(agent: dict) -> float | None:
+    """The server's `last_seen_at` for this agent as epoch seconds, or None if unreadable."""
+    from datetime import UTC, datetime
+
+    raw = agent.get("last_seen_at")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        at = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=UTC)
+    return at.timestamp()
+
+
+def drain_grace(caps: dict) -> float:
+    """How long after a drain planner's last heartbeat its scope stays covered (GRPH-2378).
+
+    A service drain exits when idle and the service starts the next run `every` seconds
+    later, so between runs no planner is live; the window is that interval (the default
+    `service.RESTART_SEC` when the drain did not record one) plus `DRAIN_GAP_SLACK`."""
+    from .service import RESTART_SEC
+
+    drain = caps.get("drain") if isinstance(caps.get("drain"), dict) else {}
+    every = drain.get("every")
+    interval = every if isinstance(every, (int, float)) and not isinstance(every, bool) \
+        and every > 0 else RESTART_SEC
+    return float(interval) + DRAIN_GAP_SLACK
+
+
+def _between_runs(agent: dict, caps: dict, now: float) -> bool:
+    """Whether an absent drain planner is only in the gap before its next run (GRPH-2378).
+
+    Read from the server's `last_seen_at`, not this machine's view of the drain, so it holds
+    when the watcher runs elsewhere. A dismissed agent was stopped by a person and covers
+    nothing; one with no readable last-seen time cannot be shown recent and covers nothing."""
+    if agent.get("dismissed"):
+        return False
+    seen = _seen_at(agent)
+    if seen is None:
+        return False
+    return now - seen < drain_grace(caps)
+
+
+def _text(v) -> str:
+    return v.strip() if isinstance(v, str) and v.strip().lower() != "undeclared" else ""
+
+
+def _held(row: dict) -> bool:
+    return bool(row.get("review_claimed_by")) and not row.get("review_claim_lapse")
+
+
+def same_harness(adapter: str, model: str, builder_vendor: str, builder_model: str) -> bool:
+    """Whether this watcher's `adapter:model` is the harness that built the item.
+
+    Vendors compare through `canonical_vendor`: the watcher says `claude`, a registration
+    records `anthropic`. When both name a model, one name containing the other is the same
+    model (`sonnet` and `claude-sonnet-5-5`). A model this watcher or the builder did not name
+    is NOT a match (GRPH-2360): an unknown model is not the same model, and counting it as one
+    stranded every hand-built Anthropic item, every cycle. Independence is the server's to
+    enforce (`claim_review` and `sign_off` refuse the builder); this guard only keeps the
+    watcher off the exact harness that built the item. `review_cycle` logs the rows it cannot
+    tell apart (`harness_undecided`), so they are visible rather than silently decided.
+    """
+    from .adapters import canonical_vendor
+
+    if not builder_vendor or not adapter:
+        return False
+    if canonical_vendor(adapter).lower() != canonical_vendor(builder_vendor).lower():
+        return False
+    mine, theirs = (model or "").strip().lower(), (builder_model or "").strip().lower()
+    if not mine or not theirs:
+        return False
+    return mine in theirs or theirs in mine
+
+
+def harness_undecided(adapter: str, model: str, builder_vendor: str, builder_model: str) -> str:
+    """Why `same_harness` could not compare models for a same-vendor row, or "" when it could.
+
+    The row is still started: the server refuses a builder its own review, so starting is
+    safe, and this names the gap in the cycle's log instead of skipping on a guess."""
+    from .adapters import canonical_vendor
+
+    if not builder_vendor or not adapter:
+        return ""
+    if canonical_vendor(adapter).lower() != canonical_vendor(builder_vendor).lower():
+        return ""
+    missing = [who for who, m in (("this watcher", model), ("the builder", builder_model))
+               if not (m or "").strip()]
+    if not missing:
+        return ""
+    return (f"same vendor ({builder_vendor}) but {' and '.join(missing)} named no model, so "
+            "the harness cannot be told apart; starting it (the server refuses the builder)")
+
+
+def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: Path,
+                 mint: Callable[[dict], str], start: Callable[[str, str], object],
+                 log: Callable[[str], None] = print,
+                 busy: Callable[[], str | None] = lambda: None,
+                 gate: Callable[[], str] = lambda: "") -> list[str]:
+    """One poll. Mints one review-only seat and starts one child for the longest-waiting
+    review item nothing else owns; returns the item ids started.
+
+    Every cycle ends on one summary line (read, skipped, started), so a cycle that found
+    nothing to review is told apart from one that never ran."""
+    rows = view.reviews()
+    skipped = 0
+
+    def done(started: list[str]) -> list[str]:
+        log(f"watcher: review-ready cycle read {len(rows)} review item"
+            f"{'' if len(rows) == 1 else 's'}, skipped {skipped}, started {len(started)}")
+        return started
+
+    scopes = view.drain_scopes()
+    candidates = []
+    #: Rows this cycle refused for a rule the SERVER does not enforce (a live drain, this
+    #: watcher's own harness). The child's `claim_review` picks for itself, so a seat must not
+    #: be able to reach any of them: see `exposure`.
+    unsafe: list[tuple[dict, str]] = []
+    for row in rows:
+        iid = row["id"]
+        if _held(row):
+            log(f"watcher: {iid} skipped: a reviewer holds it")
+        elif review_hold(row)[0]:
+            kind, why = review_hold(row)
+            # GRPH-2423. The server withholds every held row from `claim_review`, so none gets
+            # a seat; only a person's hold is logged as waiting on one.
+            waiting = {"ci": "waiting on CI (its NOT YETs only waited on suite_green)",
+                       "stale": "its hold names an old head; waiting on the server to release it",
+                       }.get(kind, "waiting on a person")
+            log(f"watcher: {iid} skipped: {waiting}: {why[:200]}")
+        elif drain_running(directory, f"review-{iid}"):
+            log(f"watcher: {iid} skipped: this watcher's reviewer is already running")
+        elif (left := launch_failed_recently(directory, iid)):
+            log(f"watcher: {iid} skipped: its last reviewer failed to launch; next try in "
+                f"{left:.0f}s")
+        elif (row.get("prd_id") or row.get("line_id")) and UNREAD_DRAIN in scopes:
+            # GRPH-2398. A live drain's record could not be read, so whether this PRD or
+            # line is one of its scopes is unknown. Unknown is not "uncovered".
+            log(f"watcher: {iid} skipped: a live drain's record could not be read, so "
+                f"{row.get('prd_id') or row.get('line_id')} may be one of its scopes")
+            unsafe.append((row, "a live drain's scopes could not be read"))
+        elif row.get("prd_id") and row["prd_id"] in scopes:
+            log(f"watcher: {iid} skipped: PRD {row['prd_id']} has a live drain, which starts "
+                "its own reviewers")
+            unsafe.append((row, f"PRD {row['prd_id']} has a live drain"))
+        elif row.get("line_id") and LINE_SCOPE in scopes:
+            log(f"watcher: {iid} skipped: line {row['line_id']} has a live drain, which "
+                "starts its own reviewers")
+            unsafe.append((row, f"line {row['line_id']} has a live drain"))
+        elif same_harness(adapter, model, row.get("builder_vendor") or "",
+                          row.get("builder_model") or ""):
+            log(f"watcher: {iid} skipped: built by {row.get('builder_vendor')}:"
+                f"{row.get('builder_model') or '-'}, this watcher's own adapter and model "
+                f"({adapter}:{model or '-'})")
+            unsafe.append((row, "built by this watcher's own adapter and model"))
+        else:
+            if (why := harness_undecided(adapter, model, row.get("builder_vendor") or "",
+                                         row.get("builder_model") or "")):
+                log(f"watcher: {iid} model unknown: {why}")
+            candidates.append(row)
+            continue
+        skipped += 1
+    if not candidates:
+        return done([])
+    # Longest in review first where a row says when it got there; the server's item row does
+    # not today, and then the sort is stable and the server's own order stands.
+    candidates.sort(key=lambda r: r.get("in_review_since") or r.get("updated_at") or 0)
+    held = busy()
+    if held:
+        log(f"watcher: {candidates[0]['id']} waiting: one until per clone, and {held}")
+        return done([])
+    for row in candidates:
+        reach = exposure(row, unsafe)
+        if reach:
+            other, why = reach[0]
+            log(f"watcher: {row['id']} skipped: a seat for {seat_label(row)} could also "
+                f"claim {other['id']} ({why})")
+            skipped += 1
+            continue
+        if (stop := gate()):
+            log(f"watcher: {row['id']} waiting: {stop}")
+            return done([])
+        code = mint(row)
+        start(row["id"], code)
+        log(f"watcher: {row['id']} started a review-only child scoped to {seat_label(row)}")
+        return done([row["id"]])
+    return done([])
+
+
+def seat_scope(row: dict) -> dict:
+    """The `mint_enrolment` scope for a seat that reviews `row`.
+
+    The child picks its own work with `claim_review`, so the watcher cannot hand it one item.
+    What it can do is bound the seat: the server withholds every review item outside a seat's
+    PRD or line (`review_withholding`, `WITHHELD_OUT_OF_SCOPE`). An item with neither gets an
+    unscoped seat, which reaches the whole project.
+    """
+    if row.get("prd_id"):
+        return {"scope": str(row["prd_id"])}
+    if row.get("line_id"):
+        return {"line": str(row["line_id"])}
+    return {}
+
+
+def seat_label(row: dict) -> str:
+    scope = seat_scope(row)
+    if "scope" in scope:
+        return f"PRD {scope['scope']}"
+    if "line" in scope:
+        return f"line {scope['line']}"
+    return "the whole project"
+
+
+def exposure(row: dict, unsafe: list[tuple[dict, str]]) -> list[tuple[dict, str]]:
+    """The refused rows a seat minted for `row` could still be handed by `claim_review`.
+
+    The server's own rules (authorship, holds, a person's wait, independence) it enforces on
+    the child itself. A live drain's scope and this watcher's harness it does not know about,
+    so a seat is minted only where its scope holds none of those rows: a PRD seat is safe when
+    no refused row is in that PRD, a line seat when none is on that line, and an unscoped seat
+    only when no row anywhere was refused.
+    """
+    scope = seat_scope(row)
+    if "scope" in scope:
+        return [(r, w) for r, w in unsafe if str(r.get("prd_id") or "") == scope["scope"]]
+    if "line" in scope:
+        return [(r, w) for r, w in unsafe if str(r.get("line_id") or "") == scope["line"]]
+    return list(unsafe)
+
+
+class Minter:
+    """`mint(row)` for `review_cycle`, through the watcher's own registered agent.
+
+    `mint_enrolment` refuses a minter that is not a registered agent (GRPH-1039), so the
+    watcher registers itself as a planner — once per process and only when it first mints,
+    since every registration is a new roster row and a service restarts this process every
+    poll interval.
+    """
+
+    def __init__(self, client: Graphban, *, label: str, worktree: str = "") -> None:
+        self.client, self.label, self.worktree = client, label, worktree
+        self.agent_id = ""
+
+    def register(self) -> str:
+        if not self.agent_id:
+            got = self.client.call("register_agent", label=self.label, role_hint="planner",
+                                   **({"worktree": self.worktree} if self.worktree else {}))
+            if "mint_enrolment" in set(got.get("tools_off_limits") or []):
+                raise ToolFailed("register_agent", "forbidden",
+                                 "this key cannot mint_enrolment: a watcher that mints seats "
+                                 "(review-ready, stuck, wait-decision) needs a planner "
+                                 "credential")
+            if not got.get("agent_id"):
+                raise ToolFailed("register_agent", "error", "no agent_id returned")
+            self.agent_id = str(got["agent_id"])
+        return self.agent_id
+
+    def __call__(self, row: dict) -> str:
+        got = self.client.call("mint_enrolment", agent_id=self.register(), role="worker",
+                               review_only=True, wave=f"{wave_tag(REVIEW_READY)}{row['id']}",
+                               **seat_scope(row))
+        code = got.get("enrolment_code")
+        if not code:
+            raise ToolFailed("mint_enrolment", "error", "no enrolment_code returned")
+        return str(code)
+
+    def answer_seat(self, wait: str) -> tuple[str, str]:
+        """`(code, seat_id)` of the seat one answer child runs on (GRPH-2309).
+
+        Its wave carries this watcher's tag, so the attempt posted for it at reap is in the
+        spend cap's window. Review-only: an answer child settles a wait and never takes build
+        work."""
+        got = self.client.call("mint_enrolment", agent_id=self.register(), role="worker",
+                               review_only=True, wave=f"{wave_tag(WAIT_DECISION)}{wait}")
+        code = got.get("enrolment_code")
+        if not code:
+            raise ToolFailed("mint_enrolment", "error", "no enrolment_code returned")
+        return str(code), str(got.get("seat_id") or "")
+
+
+def reviewer_up_args(adapter: str, *, repo: str, server: str, project: str = "",
+                     binary: str | None = None) -> tuple[str, str, list[str]]:
+    """`(vendor, model, gbfleet up args)` for `--adapter vendor[:model]`.
+
+    The vendor is resolved and version-checked HERE, at watcher start, with the model the
+    child will run: the same pair `same_harness` compares on. `gbfleet up --adapter` takes a
+    bare vendor, so the model travels as `--model`. Raises `AdapterError`."""
+    from .adapters import resolve
+
+    vendor, _, model = adapter.partition(":")
+    resolve(vendor, binary=binary, model=model)
+    args_ = ["--repo", str(repo), "--server", server, "--adapter", vendor]
+    if model:
+        args_ += ["--model", model]
+    if binary:
+        args_ += ["--binary", str(binary)]
+    if project:
+        args_ += ["--project", project]
+    return vendor, model, args_
+
+
+#: A reviewer that exits inside this many seconds of its start is treated as failed to launch.
+EARLY_EXIT_SEC = 120
+#: How long an item whose reviewer failed to launch waits before the watcher mints again.
+RELAUNCH_BACKOFF_SEC = 3600
+
+
+def _failed_marker(directory: Path, item: str) -> Path:
+    return directory / f"review-{item}.failed"
+
+
+def launch_failed_recently(directory: Path, item: str, *, now: float | None = None) -> float:
+    """Seconds left before `item` may get a new seat after its reviewer failed to launch;
+    0 when it may. The marker lives on disk so a service restart keeps the backoff."""
+    marker = _failed_marker(directory, item)
+    try:
+        at = float(marker.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
+    left = at + RELAUNCH_BACKOFF_SEC - (time.time() if now is None else now)
+    return max(0.0, left)
+
+
+def note_exit(directory: Path, item: str, returncode: int, ran_for: float,
+              log: Callable[[str], None] = print, *, now: float | None = None) -> None:
+    """Record a reviewer's exit. One that died early and non-zero marks the item so the
+    next cycles do not mint it a fresh seat; a clean or long run clears the mark."""
+    marker = _failed_marker(directory, item)
+    if returncode != 0 and ran_for < EARLY_EXIT_SEC:
+        log(f"watcher: {item}'s reviewer exited {returncode} after {ran_for:.0f}s; no new "
+            f"seat for it for {RELAUNCH_BACKOFF_SEC}s")
+        directory.mkdir(parents=True, exist_ok=True)
+        marker.write_text(f"{time.time() if now is None else now} {returncode}\n")
+    else:
+        log(f"watcher: {item}'s reviewer exited {returncode}")
+        marker.unlink(missing_ok=True)
+
+
+def spawn_reviewer(args_: list[str], directory: Path, item: str, code: str) -> subprocess.Popen:
+    """`gbfleet up` with the minted seat in a 0600 file (a code is a credential, never argv)."""
+    import os
+    directory.mkdir(parents=True, exist_ok=True)
+    seats = directory / f"review-{item}.seats"
+    fd = os.open(seats, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(code + "\n")
+    cmd = [sys.argv[0] if Path(sys.argv[0]).name.startswith("gbfleet") else "gbfleet",
+           "up", *args_, "--seats-file", str(seats), "--wave", f"review-{item}",
+           "--max-workers", "1"]
+    proc = Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
+                 env=child_environment())
+    (directory / f"review-{item}.pid").write_text(str(proc.pid))
+    return proc
+
+
+def _merge_record(directory: Path, item: str) -> Path:
+    return directory / f"review-{item}.merge"
+
+
+def record_merge(directory: Path, item: str) -> None:
+    """Note on disk that this watcher's reviewer took `item` under `--merge` (GRPH-2376)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    _merge_record(directory, item).write_text(f"{time.time()}\n")
+
+
+def recorded_merges(directory: Path) -> list[str]:
+    """Items a reviewer of this watcher (this process or an earlier one) took under `--merge`
+    whose merge the merger has not finished with."""
+    try:
+        paths = sorted(directory.glob("review-*.merge"))
+    except OSError:
+        return []
+    return [p.stem[len("review-"):] for p in paths]
+
+
+def clear_merge(directory: Path, item: str) -> None:
+    try:
+        _merge_record(directory, item).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def merge_hooks(merger, wave, *, directory: Path, log: Callable[[str], None] = print,
+                agent_id: Callable[[], str] = lambda: "") -> dict:
+    """The `merge_note` / `merge_tick` pair `watch_reviews` takes under `--merge` (GRPH-2359).
+
+    `agent_id` is the watcher's own registered agent (its `Minter`): a bounce for a moved head
+    or a conflict is refused to an unidentified caller, and the merger asks for it only when an
+    item has reached it, by which time the watcher has minted and so registered. What the
+    merger could not do — a refused bounce or block, a receipt it could not write — lands in
+    `wave.failures`, which no drain report reads here, so each new line is logged. A merger
+    that disabled itself (a tool its client does not hold) is said once and stops holding the
+    loop open: nothing it watches can change.
+
+    GRPH-2376: `watch_reviews` records on disk each item a reviewer is started for and hands
+    every record over, so `directory` is where an item the merger has finished with — merged,
+    bounced, blocked, skipped — has its record cleared. Without that clear a dropped item would
+    be handed back each cycle and held open for ever.
+    """
+    reported = {"failures": 0, "disabled": False}
+    noted: set[str] = set()
+
+    def note(item: str) -> None:
+        noted.add(item)
+        merger.watching.setdefault(item, "")
+
+    def tick() -> bool:
+        if not merger.agent_id:
+            try:
+                merger.agent_id = agent_id() or ""
+            except Exception as exc:  # noqa: BLE001 - a bounce then reports its own refusal
+                log(f"watcher: merge has no agent to bounce as: {exc}")
+        merger.tick(wave)
+        for line in wave.failures[reported["failures"]:]:
+            log(f"watcher: merge {line}")
+        reported["failures"] = len(wave.failures)
+        for item in sorted(noted - set(merger.watching)):
+            clear_merge(directory, item)
+            noted.discard(item)
+        if merger.disabled_because:
+            if not reported["disabled"]:
+                reported["disabled"] = True
+                log(f"watcher: merge stopped: {merger.disabled_because}")
+            return False
+        return bool(merger.watching)
+
+    return {"merge_note": note, "merge_tick": tick}
+
+
+def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory: Path,
+                  mint: Callable[[dict], str],
+                  start: Callable[[str, str], subprocess.Popen], every: int,
+                  busy: Callable[[], str | None] = lambda: None,
+                  log: Callable[[str], None] = print,
+                  sleep: Callable[[float], None] | None = None,
+                  gate: Callable[[], str] = lambda: "",
+                  paused: Callable[[], bool] = lambda: False,
+                  announce: Callable[[str, str], None] = lambda kind, subject: None,
+                  merge_note: Callable[[str], None] | None = None,
+                  merge_tick: Callable[[], bool] = lambda: False) -> None:
+    """As `watch`: stay alive while a reviewer this process started runs.
+
+    GRPH-2359. With `--merge` the caller passes `merge_note` (hand an item to the merger) and
+    `merge_tick` (ask the merger once; True while a merge is still waiting). An item is handed
+    over when its reviewer child EXITS, because the merger only takes an item that is `done`
+    with a sign-off naming a commit; a bounced item is dropped by the merger itself. Without
+    them nothing is merged and the loop is what it was.
+
+    GRPH-2376. The hand-over is durable: a reviewer started under `--merge` leaves a record in
+    `directory` (`record_merge`), and every cycle hands the merger each recorded item whose
+    reviewer is no longer running — this process's child or one an earlier watcher process
+    started. So a watcher restarted while a merge waits on CI, or replaced while its reviewer
+    still runs, finishes the merge; the loop stays up while such a reviewer runs. An item no
+    reviewer of this watcher took has no record and is never handed over.
+    """
+    sleep = sleep or time.sleep
+    children: list[tuple[str, float, subprocess.Popen]] = []
+
+    def begin(item: str, code: str) -> None:
+        proc = start(item, code)
+        children.append((item, time.monotonic(), proc))
+        if merge_note is not None:
+            record_merge(directory, item)
+        announce("started", item)
+
+    while True:
+        if not paused_now(paused, log):
+            review_cycle(view, adapter=adapter, model=model, directory=directory, mint=mint,
+                         busy=busy, log=log, gate=gate, start=begin)
+        running = []
+        for item, began, child in children:
+            code = child.poll()  # poll() reaps a finished child
+            if code is None:
+                running.append((item, began, child))
+            else:
+                note_exit(directory, item, code, time.monotonic() - began, log)
+                announce("idle" if code == 0 else "stuck", item)
+                if merge_note is not None:
+                    merge_note(item)
+        children = running
+        orphans = False
+        if merge_note is not None:
+            mine = {item for item, _began, _child in children}
+            for item in recorded_merges(directory):
+                if item in mine:
+                    continue
+                if drain_running(directory, f"review-{item}"):
+                    # An earlier watcher's reviewer, still running: hand it over once it exits.
+                    orphans = True
+                else:
+                    merge_note(item)
+        waiting = merge_tick() if merge_note is not None else False
+        if not children and not waiting and not orphans:
+            return
+        sleep(every)

@@ -23,6 +23,13 @@ class UnknownTier(ValueError):
 class TierLane:
     adapter: str
     model: str = ""
+    #: GRPH-2338: `--tier s=claude:fable@high`. Reaches the adapter as `Tuning.effort`.
+    effort: str = ""
+
+    def launch_kwargs(self) -> dict:
+        """What `launch_for(adapter, model, **...)` takes so the effort is actually passed."""
+        from .matrix import cell_launch
+        return cell_launch(self.effort)
 
 
 @dataclass(frozen=True)
@@ -31,18 +38,28 @@ class TierTable:
 
     @classmethod
     def parse(cls, specs: list[str] | None) -> "TierTable":
-        """`name=adapter[:model]`, one per `--tier`. The model may itself contain colons
-        (`qwen3.6:35b-a3b-coding-mtp-det`), so the split is on the FIRST colon only."""
+        """`name=adapter[:model][@effort]`, one per `--tier`. The model may itself contain
+        colons (`qwen3.6:35b-a3b-coding-mtp-det`), so the split is on the FIRST colon only.
+
+        The cell is parsed and its effort checked by `matrix.parse_cell` / `check_cells` —
+        the same check a matrix row's `effort` gets (GRPH-2338) — so an effort the adapter
+        cannot run refuses here, at startup, naming the cell, before any child spawns.
+        """
+        from .matrix import MatrixError, check_cells, parse_cell
         lanes: dict[str, TierLane] = {}
         for spec in specs or []:
             if "=" not in spec:
-                raise ValueError(f"--tier {spec!r}: expected name=adapter[:model]")
+                raise ValueError(f"--tier {spec!r}: expected name=adapter[:model][@effort]")
             name, lane = spec.split("=", 1)
             name = name.strip()
-            adapter, _, model = lane.strip().partition(":")
-            if not name or not adapter:
-                raise ValueError(f"--tier {spec!r}: expected name=adapter[:model]")
-            lanes[name] = TierLane(adapter=adapter, model=model)
+            try:
+                cell = parse_cell(lane)
+            except MatrixError:
+                raise ValueError(f"--tier {spec!r}: expected name=adapter[:model][@effort]") from None
+            if not name:
+                raise ValueError(f"--tier {spec!r}: expected name=adapter[:model][@effort]")
+            lanes[name] = TierLane(adapter=cell.adapter, model=cell.model, effort=cell.effort)
+        check_cells(lanes)
         return cls(lanes=lanes)
 
     def resolve(self, tier: str) -> TierLane:
@@ -56,5 +73,6 @@ class TierTable:
         return lane
 
     def describe(self) -> dict[str, dict[str, str]]:
-        return {name: {"adapter": lane.adapter, "model": lane.model}
+        return {name: {"adapter": lane.adapter, "model": lane.model,
+                       **({"effort": lane.effort} if lane.effort else {})}
                 for name, lane in sorted(self.lanes.items())}

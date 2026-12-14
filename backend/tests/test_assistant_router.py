@@ -1,6 +1,8 @@
 """AL-175: assistant chat surface — threads, the SSE message loop, apply/reject, picker."""
 import json
 
+import httpx
+
 from app.providers.toolcall import ToolCall, ToolTurn
 
 
@@ -145,7 +147,14 @@ def test_ollama_thread_does_not_500(client, auth, monkeypatch):
     """AL-184: an Ollama-backed thread used to crash (OllamaChat had no tool_session).
     It now streams through Ollama's OpenAI-compatible endpoint — over the AL-183 token
     stream, so the transport we mock is httpx.stream (not the buffered httpx.post)."""
-    from app.providers import openai_compat
+    from app.providers import openai_compat, probe
+
+    # The model probe would ask ollama.local for its tags — a real lookup and a real GET
+    # (GRPH-2387). Unreachable is what it found before: "unchecked", never "invalid".
+    def _unreachable(*a, **k):
+        raise httpx.ConnectError("ollama.local is not reachable from the test suite")
+
+    monkeypatch.setattr(probe, "_ollama", _unreachable)
 
     client.patch("/api/platform", json={"providers": {
         "ollama": {"base_url": "http://ollama.local:11434", "chat_model": "qwen2.5-coder"}}}, headers=auth)

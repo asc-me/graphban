@@ -1,11 +1,16 @@
 """PRD tracker service (Phase 3): CRUD, version snapshots, item links, AI commands."""
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import fnmatch
+import functools
 import hashlib
+import itertools
 import json
 import logging
 import re
+import time
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -21,6 +26,7 @@ from app.models import (
 from app.services import items as items_svc
 from app import errors
 from app.config import settings
+from app import providers
 from app.providers import llm_meter
 from app.services import keys
 from app.services import events as events_svc
@@ -121,6 +127,81 @@ class PrdClosed(ValueError):
     post-close work becomes a successor PRD carrying a lineage link back."""
 
 
+class PrdApproved(ValueError):
+    """A body edit on an approved PRD (GRPH-2010). The approved body is the frozen
+    baseline; new intent goes through `request_rebaseline`, never an in-place edit."""
+
+
+class WatcherOptInRefused(PermissionError):
+    pass
+
+
+# `Prd.watcher_opt_in_source` (GRPH-2406): who set the opt-in last.
+WATCHER_SOURCE_PERSON = "person"
+WATCHER_SOURCE_PROJECT = "project_setting"
+
+
+def apply_watcher_opt_in_on_approval(db: Session, prd: Prd) -> bool:
+    """At the moment a PRD reaches `approved`, opt it in to the standing watcher when its
+    project's `watcher_opt_in_on_approval` is on (GRPH-2406). Returns True when it changed.
+
+    Never touches a PRD whose opt-in a person set by hand — their opt-out survives a
+    rebaseline's re-approval — and never turns on `watcher_merge`. Called only from the
+    approval transition, so the setting changes no PRD that is already approved or closed.
+    Does not commit."""
+    from app.models import Project
+
+    if prd.watcher_opt_in_source == WATCHER_SOURCE_PERSON or prd.watcher_opt_in:
+        return False
+    project = db.get(Project, prd.project_id)
+    if project is None or not project.watcher_opt_in_on_approval:
+        return False
+    prd.watcher_opt_in = True
+    prd.watcher_opt_in_source = WATCHER_SOURCE_PROJECT
+    return True
+
+
+def watcher_opt_in_refusal(db: Session, prd: Prd, user_id: str) -> str | None:
+    """Why this person may not set the PRD's watcher opt-in, or None when they may.
+
+    The one rule behind both the write and the box UI's read (GRPH-2307): the PRD's owner (the
+    creating user) or an owner/admin of the PRD's project."""
+    from app.models import Membership
+
+    role = db.scalar(select(Membership.role).where(
+        Membership.user_id == user_id, Membership.project_id == prd.project_id))
+    if prd.created_by == user_id or role in ("owner", "admin"):
+        return None
+    return "only the PRD's owner or a project admin can opt a PRD in to a watcher"
+
+
+def set_watcher_opt_in(db: Session, prd: Prd, *, user_id: str, opt_in: bool,
+                      merge: bool | None = None) -> Prd:
+    """Set a PRD's standing-watcher opt-in (GRPH-P115 D2).
+
+    A person's act: the caller is a user id, never an agent key. Only the PRD's owner (the
+    creating user) or an owner/admin of the PRD's project may set it; any other person is
+    refused. The one project-wide input is `Project.watcher_opt_in_on_approval` (GRPH-2406),
+    which opts a PRD in only as it is approved; a choice made here is recorded as the person's
+    and that setting never overrides it."""
+    refusal = watcher_opt_in_refusal(db, prd, user_id)
+    if refusal is not None:
+        raise WatcherOptInRefused(refusal)
+    prd.watcher_opt_in = bool(opt_in)
+    # Recorded so the project's opt-in-on-approval setting never overrides a person's choice,
+    # an opt-out included, when a rebaseline is re-approved (GRPH-2406).
+    prd.watcher_opt_in_source = WATCHER_SOURCE_PERSON
+    # Merge is the person's separate choice inside the opt-in. Left unset it is unchanged;
+    # opting out clears it, so a later opt-in never inherits a stale merge grant.
+    if not opt_in:
+        prd.watcher_merge = False
+    elif merge is not None:
+        prd.watcher_merge = bool(merge)
+    db.commit()
+    db.refresh(prd)
+    return prd
+
+
 def update_prd(db: Session, prd_id: str, **fields) -> Prd | None:
     prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
     if prd is None:
@@ -160,6 +241,29 @@ def update_prd(db: Session, prd_id: str, **fields) -> Prd | None:
         if fields.get("body") is None:
             raise ValueError("section edits need the new contents in `body`")
         fields["body"] = replace_section(prd.body or "", section, fields["body"])
+    # An approved PRD's body IS its frozen baseline (GRPH-2010). Editing it in place
+    # succeeded silently and left the live body ahead of the baseline that completeness,
+    # drift and decompose read — owner decisions folded after the grill completed simply
+    # were not in the agreed spec, and nothing in the reply said so. The path for new
+    # intent is `request_rebaseline`, which re-opens the grill (status drops to review)
+    # so the edit is interrogated and frozen like the original. An unchanged body echoed
+    # back is not an edit and stays allowed, as does a title change, and so does a save
+    # that moves the PRD off `approved` in the same call (the editor's "save as draft"):
+    # the PRD visibly stops being approved, and re-approving it freezes a new baseline.
+    #
+    # `outside_baseline=True` is the deliberate exception, for a writer that MIRRORS a
+    # source of truth held elsewhere (a Drive file a person edited) — its divergence is
+    # drift, recorded and measured against the baseline, not intent anybody is agreeing to.
+    outside_baseline = fields.pop("outside_baseline", False)
+    if prd.status == "approved" and (fields.get("status") or prd.status) == "approved" \
+            and fields.get("body") is not None and fields["body"] != prd.body \
+            and not outside_baseline:
+        raise PrdApproved(
+            f"{prd.key} is approved: its body is the frozen baseline, so this edit was "
+            f"refused and the body is unchanged. To change an approved PRD, call "
+            f"request_rebaseline (reason_type learning|scope-change|correction) — it "
+            f"re-opens the grill, and the edit is frozen into a new baseline when the "
+            f"grill completes.")
     # Read-before-write on the DESTRUCTIVE form only (GRPH-357). A section edit cannot lose
     # what it did not read — it rewrites one span and splices the rest back verbatim — so
     # it is deliberately not gated. A full-body replace can lose everything, and did.
@@ -332,6 +436,45 @@ def best_prd_for_request(db: Session, req: Request, *, threshold: float = SUGGES
     if best is None or best[1] < threshold:
         return None
     return {"prd_id": best[0].key, "title": best[0].title, "score": round(best[1], 4)}
+
+
+def best_prd_for_requests(db: Session, requests: list[Request], *,
+                          threshold: float = SUGGESTION_THRESHOLD) -> dict[str, dict | None]:
+    """`best_prd_for_request` for every request in `requests`, keyed by request id
+    (GRPH-2152), with each open PRD's sections embedded once for the whole batch.
+
+    The per-request form re-read the project's PRDs and re-embedded every section of every
+    one of them for each request it scored: the triage feed paid PRDs x sections x requests
+    embedder calls, each one a span write, to suggest one PRD per row. Same scores, same
+    ties (`max` keeps the first best PRD in the same SELECT order), same None on a provider
+    failure — here for the whole batch, which is what the per-request form did on every row
+    when the embedder was down.
+    """
+    from app.providers import get_embedder
+
+    if not requests:
+        return {}
+    by_project: dict[str, list[Prd]] = {}
+    for pid in {r.project_id for r in requests}:
+        by_project[pid] = [p for p in db.scalars(select(Prd).where(Prd.project_id == pid)).all()
+                           if p.close_record is None]
+    try:
+        embedder = get_embedder()
+        sections = {p.id: _section_vectors(embedder, p)
+                    for prds in by_project.values() for p in prds}
+        out: dict[str, dict | None] = {}
+        for req in requests:
+            prds = by_project[req.project_id]
+            rv = _request_vector(embedder, req) if prds else None
+            best = max(((p, _score(sections[p.id], rv)) for p in prds),
+                       key=lambda x: x[1], default=None)
+            out[req.id] = (None if best is None or best[1] < threshold else
+                           {"prd_id": best[0].key, "title": best[0].title,
+                            "score": round(best[1], 4)})
+    except Exception:  # noqa: BLE001
+        logging.getLogger("graphban.prds").warning("best prd unavailable", exc_info=True)
+        return {r.id: None for r in requests}
+    return out
 
 
 # ---- AI commands ----
@@ -523,10 +666,14 @@ def _stub_grill(db: Session, prd: Prd) -> str:
     dimensions, and a stop line when nothing is left. A fresh PRD still gets one
     bullet per dimension, which is what the questions eval counts.
     """
-    outstanding = set(completion(db, prd.id)["outstanding"])
-    if not outstanding:
+    done = completion(db, prd.id)
+    outstanding = set(done["outstanding"])
+    if not outstanding and not done["outstanding_questions"]:
         return _GRILL_STOP
-    lines = [f"- {question}" for name, question in DIMENSIONS.items() if name in outstanding]
+    # A question the last round asked is still the author's to answer (GRPH-2184).
+    lines = [f"- {question}" for question in done["outstanding_questions"]]
+    lines += [f"- {question}" for name, question in DIMENSIONS.items()
+              if name in outstanding and question not in done["outstanding_questions"]]
     thin = [
         section for section in parse_sections(prd.body)
         if len(section_bodies(prd.body).get(section, "").strip()) < 40
@@ -549,11 +696,14 @@ def grill_questions(db: Session, prd_id: str) -> tuple[str, bool]:
     prd = db.get(Prd, keys.resolve_prd(db, prd_id) or prd_id)
     if prd is None:
         raise ValueError(f"prd not found: {prd_id}")
+    # A finished grill is told so, not asked a fresh round (GRPH-2357).
+    if completion(db, prd.id)["complete"]:
+        return _GRILL_STOP, False
     history = grill_history(db, prd.id, since=grill_window(db, prd.id))
     resolved = platform_svc.resolve_role(db, prd.project_id, "grill.converse")
     if resolved.provider_id == "stub":
         return _stub_grill(db, prd), False
-    return chat_with_retry(
+    text, retried = chat_with_retry(
         resolved.chat,
         provider=resolved.provider_id,
         model=getattr(resolved.chat, "model", ""),
@@ -561,6 +711,11 @@ def grill_questions(db: Session, prd_id: str) -> tuple[str, bool]:
         context=grill_context(prd, history),
         question=_grill_question(history),
     )
+    # The model reads the body and may not notice what decompose cannot read (GRPH-2219).
+    acceptance = acceptance_outstanding(db, prd)
+    if acceptance and ACCEPTANCE_QUESTION not in (text or ""):
+        text = f"{(text or '').rstrip()}\n\n- {acceptance}\n"
+    return text, retried
 
 
 # ---- server-owned grill state (AL-296 / PRD-15 D4) ---------------------------------
@@ -792,17 +947,397 @@ def stall(db: Session, prd_id: str) -> dict:
     # inside the current interrogation only, exactly as `completion` grades it.
     window = grill_window(db, prd_id)
     since = max(prd.grill_progress_seq, window)
+    # An answer that retires a question the latest round asked moved the grill, even when
+    # no dimension changed (GRPH-2233): with every dimension resolved, nothing else can.
+    _open, last_retiring = _round_state(db, prd_id)
+    if last_retiring is not None:
+        since = max(since, last_retiring + 1)
     answers = db.scalar(
         select(func.count()).select_from(GrillTurn).where(
             GrillTurn.prd_id == prd_id, GrillTurn.role == "user",
             GrillTurn.seq >= since,
         )
     ) or 0
+    stalled = answers >= STALL_AFTER_ANSWERS
+    # Which dimension is going nowhere, and what it last asked (GRPH-2131). "stalled: true"
+    # alone left the planner nothing to show the owner but a count; the questions are the
+    # thing an owner can answer, defer, or call out of scope.
+    dimension = None
+    questions: list[str] = []
+    if stalled:
+        done = completion(db, prd_id)
+        if done["outstanding"]:
+            dimension = done["outstanding"][0]
+            questions = _last_questions(db, prd_id, window, done["dimensions"][dimension])
     return {
         "answers_since_progress": answers,
-        "stalled": answers >= STALL_AFTER_ANSWERS,
+        "stalled": stalled,
         "since_seq": since,
+        "dimension": dimension,
+        "questions": questions,
     }
+
+
+_QUESTION = re.compile(r"[^?\n]*\?")
+
+
+def _questions_in(text: str | None) -> list[str]:
+    """The sentences of `text` that end in a question mark, list markers stripped."""
+    out = []
+    for m in _QUESTION.finditer(text or ""):
+        q = re.sub(r"^[\s\-*>\d.)]+", "", m.group(0)).strip()
+        q = re.split(r"(?<=[.!;:])\s+", q)[-1].strip()
+        if len(q) > 1:
+            out.append(q)
+    return out
+
+
+def _last_questions(db: Session, prd_id: str, window: int, dim: dict, n: int = 3) -> list[str]:
+    """The last `n` questions this interrogation asked about a stalled dimension.
+
+    The conversation's own questions (agent turns in the window) come first; a grill run
+    through `grill_prd` records none, so the grader's note on the dimension — where it
+    says what is still open — is next, and the dimension's standing question last.
+    """
+    asked = [q for t in grill_turns(db, prd_id, since=window) if t.role == "agent"
+             for q in _questions_in(t.text)]
+    if not asked:
+        asked = _questions_in(dim.get("note"))
+    if not asked:
+        asked = [dim.get("question") or ""]
+    return [q for q in asked if q][-n:]
+
+
+# ---- the latest grill_prd round (GRPH-2184) ------------------------------------------
+# Found re-grilling GRPH-P111: `grill_prd` asked three questions, the owner agreed to all
+# three, and the answers were relayed one at a time. After the SECOND `answer_grill` every
+# dimension graded resolved — the grader took `contracts` as settled by earlier answers —
+# the grill completed, and the body froze with the third decision never folded. `grill_prd`
+# writes no turn, so nothing on the server knew a third question was still open.
+#
+# So the round is remembered beside the PRD (not as a turn), and answers after it retire
+# its questions. One answer covers one question, or as many as it has list items when an
+# author answers several at once ("1. … 2. … 3. …"). Deferring a question in words is an
+# answer to it. WHICH question an answer retires is matched on the words it shares with
+# each open one (GRPH-2237), falling back to the oldest open question when it shares none:
+# retiring strictly oldest-first let an answer to the newest question clear a carried one
+# and left the question just answered listed. The match picks among questions; it never
+# grades an answer, so it is no second grader.
+
+_ANSWER_PART = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])\s+\S", re.MULTILINE)
+
+
+def _answer_parts(text: str | None) -> list[str]:
+    """One answer split into the parts that each retire a question: its list items (any
+    lead-in before the first is dropped), else the whole answer."""
+    text = text or ""
+    starts = [m.start() for m in _ANSWER_PART.finditer(text)]
+    if not starts:
+        return [text]
+    return [text[a:b] for a, b in zip(starts, starts[1:] + [len(text)])]
+
+
+_WORD = re.compile(r"[a-z0-9]+")
+_STOPWORDS = frozenset("""
+    a an the and or but if then else so of to in on at by for with from into onto as is are
+    was were be been being it its this that these those there here what which who whom whose
+    when where why how do does did done doing has have had having can could should would will
+    shall may might must not no yes any all each every some such than too very just only own
+    same other more most also about over under again further once both few nor our ours you
+    your yours we us they them their theirs he she him her his i me my mine one per via
+""".split())
+
+
+def _answer_words(text: str | None) -> set[str]:
+    """The words that carry a sentence's subject: lowercased, stopwords dropped, a plural
+    or tense ending trimmed so "leases" meets "lease" and "reported" meets "report".
+
+    Named apart from the clause-cover `_content_words` further down this module: sharing
+    that name, the later definition replaced this one at import and the answer matcher
+    ran on the cover's stopwords and stemming instead (GRPH-2244)."""
+    out = set()
+    for w in _WORD.findall((text or "").lower()):
+        if w in _STOPWORDS:
+            continue
+        for suffix in ("ing", "ed", "es", "s"):
+            if len(w) > len(suffix) + 3 and w.endswith(suffix):
+                w = w[: -len(suffix)]
+                break
+        out.add(w)
+    return out
+
+
+# A topic label: the text before an item's first colon ("**Failure Mode (CLI vs UI
+# consistency):** …", "CLI vs UI consistency: exit 1 means …"). Short, and no sentence
+# ends inside it, so "Yes, because the spec says: …" is not one.
+_LABEL = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])?\s*[*_#\s]*([^:.?!\n]{1,80}?)[*_\s]*:")
+
+
+def _label_words(text: str | None) -> set[str]:
+    """The content words of `text`'s opening topic label, or none when it has none."""
+    m = _LABEL.match(text or "")
+    return _answer_words(m.group(1)) if m else set()
+
+
+def _names_a_question(part: str, questions: list[str]) -> bool:
+    """`part` opens with a topic label naming one of `questions`' labels."""
+    label = _label_words(part)
+    return bool(label) and any((ql := _label_words(q)) and label <= ql for q in questions)
+
+
+def _matching_question(part: str, open_: list[str]) -> int:
+    """Index into `open_` of the question one answer part retires.
+
+    An answer opening with a topic label that names an open question's label ("CLI vs UI
+    consistency:" for "Failure Mode (CLI vs UI consistency): …") answers that question,
+    whatever else it shares: an answer that quotes its source carries the source's words,
+    and those vote for whichever question shares them (GRPH-2244). Otherwise — or between
+    several questions the label names — the question sharing the most of the part's
+    words, each word weighted by how few open questions hold it (a word every question
+    uses tells them apart not at all). A part sharing no word with any open question
+    retires the oldest, index 0 — so an answer that names nothing is still counted, as it
+    was before GRPH-2237. Ties go to the older.
+    """
+    words = _answer_words(part)
+    qwords = [_answer_words(q) for q in open_]
+    candidates = list(range(len(open_)))
+    label = _label_words(part)
+    if label:
+        named = [i for i in candidates if (ql := _label_words(open_[i])) and label <= ql]
+        if named:
+            candidates = named
+    best, best_score = candidates[0], 0.0
+    for i in candidates:
+        score = sum(1.0 / sum(1 for other in qwords if w in other) for w in words & qwords[i])
+        if score > best_score:
+            best, best_score = i, score
+    return best
+
+
+# How much of a question an answer part must say to retire it besides the one it matched
+# best (GRPH-2357): most of the question's own words, and at least two of them. Strict on
+# purpose — the best match is always retired, so this only decides the extras, and a long
+# answer sharing a word or two with every question must not empty the round.
+_COVER_FRACTION = 0.5
+_COVER_MIN_WORDS = 2
+
+
+def _covered_questions(part: str, open_: list[str]) -> set[int]:
+    """Indexes into `open_` of the questions `part` answers outright: it holds at least
+    `_COVER_MIN_WORDS` of each one's content words and at least `_COVER_FRACTION` of them.
+
+    Seen on GRPH-P120: "a worktree at the root itself is kept as one under it is" answered
+    "is a worktree at the scratchpad root itself kept?" word for word, in a reply that
+    answered another question too, and the question stayed open."""
+    words = _answer_words(part)
+    out = set()
+    for i, q in enumerate(open_):
+        qwords = _answer_words(q)
+        shared = len(words & qwords)
+        if shared >= _COVER_MIN_WORDS and shared >= _COVER_FRACTION * len(qwords):
+            out.add(i)
+    return out
+
+
+# A round's questions are counted in the unit answers retire them in (GRPH-2233). A grader
+# question is usually more than one `?` sentence ("Does X …? If the latter, how …?"); stored
+# one per sentence, three numbered questions became nine entries and three answers left six
+# open. So a question is a list item, or a paragraph outside a list, holding at least one
+# `?` sentence — its sentences kept together as one entry.
+#
+# A list item is kept whole, its topic label and its statements as well as its `?`
+# sentences (GRPH-2244). Keeping only the `?` sentences dropped "Failure Mode (CLI vs UI
+# consistency)" from the item it headed, and the answer naming that label then matched
+# the question that shared the words of a PRD sentence it quoted. A paragraph outside a
+# list is still cut to its `?` sentences: it is usually prose around a question ("Anything
+# else on timeouts? Say so."), not a question with a heading.
+_LIST_ITEM = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])\s+")
+
+
+def _round_questions(text: str | None) -> list[str]:
+    """The questions a grill round asked, one per list item or paragraph."""
+    blocks: list[list[str]] = []
+    cur: list[str] = []
+    in_item = gap = False
+    for line in (text or "").splitlines():
+        if _LIST_ITEM.match(line):
+            if cur:
+                blocks.append(cur)
+            cur, in_item, gap = [line], True, False
+        elif not line.strip():
+            gap = True
+        elif cur and (not gap or (in_item and line[:1].isspace())):
+            cur.append(line)
+            gap = False
+        else:
+            if cur:
+                blocks.append(cur)
+            cur, in_item, gap = [line], False, False
+    if cur:
+        blocks.append(cur)
+    out = []
+    for block in blocks:
+        sentences = _questions_in("\n".join(block))
+        if not sentences:
+            continue
+        if _LIST_ITEM.match(block[0]):
+            out.append(" ".join(_LIST_ITEM.sub("", "\n".join(block), count=1).split()))
+        else:
+            out.append(" ".join(sentences))
+    return out
+
+
+def _same_question(a: str, b: str) -> bool:
+    """One question asked twice: the same text, or the same `?` sentences. The second
+    meets a round stored before GRPH-2244 — its list items cut to their `?` sentences —
+    re-asked whole after it, so the carried copy and the new one are not both kept."""
+    def norm(t: str) -> str:
+        return " ".join(t.lower().split())
+    if norm(a) == norm(b):
+        return True
+    qa, qb = _questions_in(a), _questions_in(b)
+    return bool(qa) and norm(" ".join(qa)) == norm(" ".join(qb))
+
+
+def _is_acceptance_question(q: str) -> bool:
+    """The structural acceptance question (GRPH-2219). No answer reaches it — only a body
+    with an acceptance list does — so it is never a round question an answer retires; while
+    it is outstanding `completion` lists it from the body, and once the body has the list
+    a round's copy must not outlive the fix (GRPH-2233).
+
+    Contained, not leading: a list item is stored whole (GRPH-2244), so a model's
+    "**Acceptance:** What is …?" or a lead-in sentence before it still holds it."""
+    return ACCEPTANCE_QUESTION in q
+
+
+# The unit a stored round's questions are counted in. A round recorded before GRPH-2233
+# carries no `shape` and holds one entry per `?` sentence, fragments included ("Full
+# Mix):** If a user requests …?"); carried forward unchanged, every PRD grilled before
+# 2026.12.13 needed one answer per stale fragment to complete (GRPH-2235).
+_ROUND_SHAPE = "question"
+
+
+def _dimensions_resolved(db: Session, prd_id: str) -> bool:
+    """Every grill dimension graded something other than unanswered."""
+    outcomes = {
+        d.dimension: d.outcome
+        for d in db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd_id)).all()
+    }
+    return all(outcomes.get(name, _BLOCKING) != _BLOCKING for name in DIMENSIONS)
+
+
+def _repaired_round(db: Session, prd_id: str, round_: dict | None) -> dict:
+    """The stored round in the current shape, repairing a pre-GRPH-2233 one (GRPH-2235).
+
+    A round in the current shape is returned as stored. A legacy round's sentences cannot
+    be regrouped into the questions they came from — the list markers and paragraph breaks
+    that bounded them were stripped when it was stored — so:
+
+    - with every dimension already resolved, the round is dropped: its fragments are the
+      only thing left holding a grill the grader has finished, and answers they would
+      demand would retire them by position, not by content;
+    - otherwise its sentences are kept together as ONE question, so one answer after the
+      round retires it, the unit answers retire questions in. The open dimensions still
+      hold the grill; nothing is waved through.
+
+    Applied on read, so it needs no migration; `remember_grill_round` stores the repaired
+    form, so a legacy round is never carried forward unchanged.
+    """
+    round_ = dict(round_ or {})
+    if not round_ or round_.get("shape") == _ROUND_SHAPE:
+        return round_
+    sentences = [q for q in (round_.get("questions") or [])
+                 if q and not _is_acceptance_question(q)]
+    if not sentences or _dimensions_resolved(db, prd_id):
+        return {}
+    return {**round_, "shape": _ROUND_SHAPE, "questions": [" ".join(sentences)]}
+
+
+def _round_state(db: Session, prd_id: str) -> tuple[list[str], int | None]:
+    """The latest round's unanswered questions, and the seq of the last answer that
+    retired one (None when no answer has).
+
+    Each answer — each list item of one, when it answers several — retires the open
+    question it shares the most words with, or the oldest open question when it shares
+    none (GRPH-2237). Answers arriving in a different order from the questions retire the
+    questions they answer, not the longest-open ones.
+    """
+    prd = db.get(Prd, prd_id)
+    round_ = _repaired_round(db, prd_id, getattr(prd, "grill_round", None) if prd else None)
+    questions = [q for q in (round_.get("questions") or [])
+                 if q and not _is_acceptance_question(q)]
+    if not questions:
+        return [], None
+    since = int(round_.get("from_seq") or 0)
+    if since < grill_window(db, prd_id):
+        return [], None
+    open_ = list(questions)
+    last_retiring = None
+    for t in grill_turns(db, prd_id, since=since):
+        if t.role != "user" or not (t.text or "").strip():
+            continue
+        if open_:
+            last_retiring = t.seq
+        for part in _answer_parts(t.text):
+            if not open_:
+                break
+            open_.pop(_matching_question(part, open_))
+            # A part whose topic label names a question answers that one; the words it
+            # quotes from its source vote for no other (GRPH-2244).
+            if _names_a_question(part, open_ + questions):
+                continue
+            # One part that answers several questions retires each it covers (GRPH-2357),
+            # not only the one it matched best: an author who answers three questions in
+            # one reply was otherwise left with two open, and every later round added more.
+            covered = _covered_questions(part, open_)
+            open_ = [q for i, q in enumerate(open_) if i not in covered]
+    return open_, last_retiring
+
+
+def remember_grill_round(db: Session, prd_id: str, text: str) -> list[str]:
+    """Record the questions a `grill_prd` round just asked. Returns them.
+
+    Not a turn: `turns_recorded` stays the transcript (GRPH-513). Questions the previous
+    round asked and nobody answered are carried into this one, ahead of the new ones: a
+    later round that forgets to ask again — or says stop — does not answer them. A new
+    question the carried list already holds is not added twice.
+    """
+    prd = db.get(Prd, prd_id)
+    if prd is None:
+        return []
+    # A finished grill opens no new round (GRPH-2357): every dimension resolved, no round
+    # question open, answers recorded. Storing the grader's further questions would hold
+    # `complete` false again, and each `grill_prd` would add three more.
+    # The finished round is left as it is: its retiring answers still count for `stall`.
+    if completion(db, prd_id)["complete"]:
+        return []
+    carried, last_retiring = _round_state(db, prd_id)
+    # The round being replaced took its retiring answers with it; the progress they made
+    # is kept on the PRD so `stall` does not re-count them (GRPH-2233).
+    if last_retiring is not None:
+        prd.grill_progress_seq = max(int(prd.grill_progress_seq or 0), last_retiring + 1)
+    questions = list(carried)
+    for q in _round_questions(text):
+        if _is_acceptance_question(q) or any(_same_question(q, c) for c in questions):
+            continue
+        questions.append(q)
+    last = db.scalar(select(func.max(GrillTurn.seq)).where(GrillTurn.prd_id == prd_id))
+    prd.grill_round = (
+        {"from_seq": 0 if last is None else last + 1, "questions": questions,
+         "shape": _ROUND_SHAPE}
+        if questions else None
+    )
+    db.commit()
+    return questions
+
+
+def unanswered_round_questions(db: Session, prd_id: str) -> list[str]:
+    """The latest `grill_prd` round's questions no answer has reached yet, in order.
+
+    A round asked before the current evidence window (a rebaseline moved it) holds
+    nothing: that interrogation is over.
+    """
+    return _round_state(db, prd_id)[0]
 
 
 def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason: str = "") -> dict:
@@ -846,18 +1381,106 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
             GrillTurn.seq >= grill_window(db, prd_id),
         )
     ) or 0
+    open_questions = unanswered_round_questions(db, prd_id)
+    acceptance = acceptance_outstanding(db, db.get(Prd, prd_id))
+    if acceptance:
+        # Structural, not a round question (GRPH-2219): no answer reaches it. Only a body
+        # with an acceptance list does. A round's copy of it is never a round question
+        # (`_round_state` drops it), so it is not listed twice and does not outlive the fix.
+        open_questions = open_questions + [acceptance]
+    complete = bool(answered) and not outstanding and not open_questions
+    # Said, not inferred (GRPH-2245): a grill the folded-answers exit completed says so,
+    # with the follow-ups the grader still had, so the exit is visible to whoever reads it.
+    because, followups = folded_completion(dimensions["open_decisions"]["note"])
     return {
         "dimensions": dimensions,
         "outstanding": outstanding,
         "deferred": sorted(n for n, d in dimensions.items() if d["outcome"] == "deferred"),
         "answers": answered,
-        "complete": bool(answered) and not outstanding,
+        # Questions the latest `grill_prd` round put to the author that no answer has
+        # reached yet (GRPH-2184). They hold completion even when every dimension grades
+        # resolved: a grader reading earlier answers is not the author answering this one.
+        "outstanding_questions": open_questions,
+        "complete": complete,
+        "completed_because": because if complete else "",
+        "optional_followups": followups if complete else [],
         # FALSE means the outcomes above are stale — the grader could not be asked this
         # round, so nothing was re-judged. A caller that cannot tell this from a thin
         # answer will keep answering into a void (GRPH-485).
         "graded": graded,
         "ungraded_reason": ungraded_reason,
     }
+
+
+# ---- the acceptance list (GRPH-2219) --------------------------------------------------
+# Found on GRPH-P112: acceptance was written inline in each section as "Acceptance: ..."
+# prose, with no `## Acceptance` section. The grill completed and froze v1.0, and then
+# nothing could add one: `update_prd(section=...)` edits only an existing section, a
+# whole-body replace is refused on an approved PRD, and a rebaseline cannot add sections.
+# `decompose_prd` filed every section as `no_acceptance`. So the grill holds HERE, while
+# the body can still be edited, until it carries acceptance decompose can read.
+
+#: The one question. Fixed text, so a round that asked it is recognised as having asked it.
+ACCEPTANCE_QUESTION = (
+    "What is this PRD's acceptance list (an `## Acceptance` section with one list item "
+    "per clause, each naming the section it accepts)?"
+)
+_INLINE_ACCEPTANCE = re.compile(
+    r"^[\s>*_\-+]*(?:\d+[.)]\s*)?[*_]*(?:acceptance(?:\s+criteria)?|done\s+criteria)[*_]*\s*:",
+    re.IGNORECASE,
+)
+
+
+def inline_acceptance_sections(body: str) -> list[str]:
+    """Sections (other than an acceptance section) carrying an inline "Acceptance:" line."""
+    return [
+        title for title, text in section_bodies(body or "").items()
+        if _section_key(title) not in _ACCEPTANCE_SECTION_KEYS
+        and any(_INLINE_ACCEPTANCE.match(line) for line in (text or "").splitlines())
+    ]
+
+
+def missing_acceptance(body: str) -> str:
+    """The outstanding acceptance question for this body, or "" when nothing is missing.
+
+    Missing means the body has implementable sections and decompose can read no
+    acceptance clause for any of them: none in an acceptance section (`acceptance_clauses`;
+    walk clauses are not build acceptance) and no inline list in a section of its own
+    (`parse_acceptance`, which decompose also files). A body with nothing to build —
+    framing only, or a template's empty placeholders — has nothing to accept.
+    """
+    from app.services.fleet import parse_acceptance
+
+    body = body or ""
+    implementable = [
+        text for title, text in section_bodies(body).items()
+        if _section_key(title) not in _ACCEPTANCE_SECTION_KEYS
+        and is_implementable_section(title, text) and not section_is_empty(text)
+    ]
+    if not implementable:
+        return ""
+    if any(not is_walk_clause(clause) for clause, _group in acceptance_clauses(body)):
+        return ""
+    if any(parse_acceptance(text)[0] for text in implementable):
+        return ""
+    inline = inline_acceptance_sections(body)
+    if not inline:
+        return ACCEPTANCE_QUESTION
+    named = ", ".join(f"**{t.replace('?', '')}**" for t in inline)
+    return (f"{ACCEPTANCE_QUESTION} Inline \"Acceptance:\" lines found in {named} "
+            "are not read by decompose; move them into that list.")
+
+
+def acceptance_outstanding(db: Session, prd: Prd | None) -> str:
+    """`missing_acceptance` for the grill that would first approve this PRD, else "".
+
+    Only the first grill holds on it. A rebaseline cannot add a section (GRPH-318), so a
+    PRD approved without an acceptance list would otherwise be one no rebaseline could
+    ever complete — the dead end this rule exists to prevent, moved one step later.
+    """
+    if prd is None or baseline_of(db, prd.id) is not None:
+        return ""
+    return missing_acceptance(prd.body)
 
 
 # ---- concluding the grill (AL-298 / PRD-15 D2) ---------------------------------------
@@ -888,7 +1511,8 @@ GRILL_CLASSIFY_SYSTEM = (
     "`deferred` (the author deliberately chose not to decide yet — legitimate), or "
     "`unanswered` (never put to them, answered evasively, or addressed only by the "
     "document itself). Hand-waving or 'we'll figure it out later' without explicitly "
-    "choosing to defer is `unanswered`.\n\n"
+    "choosing to defer is `unanswered`. `deferred` needs an answer that says it defers; "
+    "an answer that simply does not mention a dimension leaves it `unanswered`.\n\n"
     "For `resolved` and `deferred` you MUST name WHICH author answer settled it, by its "
     "number. If you cannot point at a specific answer, the honest verdict is "
     "`unanswered`.\n\n"
@@ -952,18 +1576,149 @@ def _validated(entry: dict, answers: list[str]) -> dict | None:
     try:
         idx = int(entry.get("answered_by"))
     except (TypeError, ValueError):
-        return {"outcome": "unanswered", "note": "no answer cited for this dimension"}
+        # `uncited` keeps what the grader actually said: `classify_grill` lets a stored,
+        # cited verdict stand against a settled-but-uncited one (GRPH-2246).
+        return {"outcome": "unanswered", "note": "no answer cited for this dimension",
+                "uncited": outcome}
     if not 1 <= idx <= len(answers):
         return {"outcome": "unanswered", "note": f"cited answer {idx} does not exist"}
 
     return {"outcome": outcome, "note": note, "answered_by": idx}
 
 
+GRILL_CLASSIFY_ROLE = "grill.classify"
+
+
+def _first_sentence(text: str) -> str:
+    text = " ".join((text or "").split())
+    m = re.search(r"(?<=[.!?])\s", text)
+    return text[:m.start()] if m else text
+
+
+def _grill_decider_questions(n_answers: int) -> list:
+    """D2: per dimension one outcome `choice`, and one `choice` over the numbered answers."""
+    from app.providers import choice
+
+    nums = {str(i): f"author answer {i}" for i in range(1, n_answers + 1)}
+    qs = []
+    for name, desc in DIMENSIONS.items():
+        qs.append(choice(f"outcome_{name}", f"Dimension '{name}': {desc} Was it settled by "
+                         "the author's answers?",
+                         {"resolved": "an author answer settles it",
+                          "deferred": "the author chose to leave it open",
+                          "unanswered": "no author answer addresses it"}))
+        if nums:
+            qs.append(choice(f"answer_{name}", f"Which numbered author answer settled "
+                             f"'{name}'?", nums))
+    return qs
+
+
+#: Ceiling on the serialized grill decider state (`json.dumps(state)`), under laya's
+#: MAX_STATE_CHARS of 50,000, which refuses a larger state with 413 (GRPH-2070).
+GRILL_DECIDER_STATE_MAX_CHARS = 48_000
+
+
+def _grill_decider_state(prd: Prd, answers: list[str]) -> dict:
+    """The decider state for a grill. Only the PRD body is shortened, cut from the end,
+    to keep `json.dumps(state)` within GRILL_DECIDER_STATE_MAX_CHARS: a head reads only
+    the front of the state, where the answers sit, so a trimmed tail is never read."""
+    body = prd.body or ""
+    state = {
+        "dimensions": dict(DIMENSIONS),
+        # D2 order: answers before the body. A head keeps only the first max_len tokens of
+        # the serialized state, so a body first leaves no answer in the window (GRPH-2050).
+        "author_answers": {str(i): a for i, a in enumerate(answers, 1)},
+        "prd_under_question": {"title": prd.title, "body": body},
+    }
+    if len(json.dumps(state)) <= GRILL_DECIDER_STATE_MAX_CHARS:
+        return state
+    # The serialized length grows monotonically with the body prefix (escapes included),
+    # so find the longest prefix that fits by bisection.
+    lo, hi = 0, len(body)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        state["prd_under_question"]["body"] = body[:mid]
+        if len(json.dumps(state)) <= GRILL_DECIDER_STATE_MAX_CHARS:
+            lo = mid
+        else:
+            hi = mid - 1
+    state["prd_under_question"]["body"] = body[:lo]
+    return state
+
+
+def _grill_abstains(band):
+    def check(answers_json: dict) -> bool:
+        for a in answers_json.values():
+            probs = a.get("probabilities") or {}
+            p = probs.get(str(a.get("value")))
+            if p is not None and band and len(band) == 2 and float(band[0]) < float(p) < float(band[1]):
+                return True
+        return False
+    return check
+
+
+def _decider_grill_verdicts(db: Session, prd: Prd, answers: list[str]) -> tuple[dict, str] | None:
+    """Grade from the `grill.classify` decider when one resolves and its gate has passed.
+
+    None — grade from the chat grader as today — when there is no decider, its gate has not
+    passed, it is unreachable, or any dimension is `undecided` (D4, G5). An answer, abstention
+    included, is stored and not re-asked for an unchanged state (D5)."""
+    try:
+        resolved = platform_svc.resolve_decider(db, prd.project_id, GRILL_CLASSIFY_ROLE)
+    except Exception:  # noqa: BLE001 — resolution must never break a grill
+        logger.exception("grill classify: decider resolution failed")
+        return None
+    if resolved is None or resolved.decider is None or not platform_svc.decider_gate_passed(resolved):
+        return None
+    band = (resolved.role_config or {}).get("abstain_band")
+    try:
+        with llm_meter.llm_context(feature=GRILL_CLASSIFY_ROLE, project_id=prd.project_id):
+            row, _reused = platform_svc.decide_stored(
+                db, resolved, GRILL_CLASSIFY_ROLE, _grill_decider_state(prd, answers),
+                _grill_decider_questions(len(answers)), abstains=_grill_abstains(band))
+        db.commit()
+    except Exception:  # noqa: BLE001 — a decider outage must not break the grill
+        logger.exception("grill classify: decider call failed")
+        db.rollback()
+        return None
+    if row.abstained:
+        return None
+    stored = row.answer or {}
+    out: dict[str, dict] = {}
+    for name in DIMENSIONS:
+        oc = stored.get(f"outcome_{name}")
+        if not isinstance(oc, dict):
+            return None
+        entry: dict = {"outcome": str(oc.get("value", "")).strip().lower()}
+        if entry["outcome"] != "unanswered":
+            ca = stored.get(f"answer_{name}")
+            entry["answered_by"] = ca.get("value") if isinstance(ca, dict) else None
+        verdict = _validated(entry, answers)
+        if verdict is None:
+            return None
+        if verdict["outcome"] == "unanswered" and not verdict.get("note"):
+            verdict["note"] = "decider: no author answer settles this"
+        elif verdict.get("answered_by"):
+            n = verdict["answered_by"]
+            verdict["note"] = f"settled by answer {n}: {_first_sentence(answers[n - 1])}"
+        out[name] = verdict
+    return out, resolved.model or "decider"
+
+
+#: The exception the last `_classify_dimensions` call raised, for `classify_grill` to name.
+#: A context variable, not a parameter: the grader is stubbed by signature across the suite.
+_grader_failure: contextvars.ContextVar[BaseException | None] = contextvars.ContextVar(
+    "grill_grader_failure", default=None)
+
+
 def _classify_dimensions(db: Session, prd: Prd, history: list[dict]) -> dict | None:
     """Ask the project's chat model to grade the four dimensions. Returns
     {dimension: {outcome, note, ...}}, or None when no real model is configured or the
     reply can't be parsed — the caller then falls back to the stub rule rather than
-    guessing."""
+    guessing.
+
+    A call that RAISED leaves its exception in `_grader_failure`, so the caller can say what
+    the grader did — unreachable, at its usage limit — instead of a reason that fits both."""
     _r = platform_svc.resolve_role(db, prd.project_id, "grill.classify")
     provider, chat = _r.provider_id, _r.chat
     if provider == "stub":
@@ -984,8 +1739,9 @@ def _classify_dimensions(db: Session, prd: Prd, history: list[dict]) -> dict | N
                 # depended on when the classifier happened to run.
                 temperature=0,
             )
-    except Exception:  # noqa: BLE001 — a model outage must not break the grill
+    except Exception as exc:  # noqa: BLE001 — a model outage must not break the grill
         logger.exception("grill classify: chat call failed")
+        _grader_failure.set(exc)
         return None
     match = re.search(r"\{.*\}", raw or "", re.DOTALL)
     if match is None:
@@ -1076,7 +1832,11 @@ def classify_grill(db: Session, prd: Prd) -> dict:
     # it was never shown.
     history = grill_history(db, prd.id, since=grill_window(db, prd.id))
     answers = sum(1 for t in history if t["role"] == "user")
-    verdicts = _classify_dimensions(db, prd, history)
+    decided = _decider_grill_verdicts(db, prd, _numbered_answers(history)) \
+        if _numbered_answers(history) else None
+    _grader_failure.set(None)
+    verdicts = decided[0] if decided else _classify_dimensions(db, prd, history)
+    failure = _grader_failure.get()
     if verdicts is None:
         # No usable verdict. The stub's mechanical rule applies ONLY when the stub is
         # genuinely what this instance has — falling back to it after a REAL model failed
@@ -1086,9 +1846,15 @@ def classify_grill(db: Session, prd: Prd) -> dict:
         if _grader_id(db, prd) != "stub":
             logger.warning("grill classify: unusable verdict for %s; leaving dimensions "
                            "unchanged rather than applying the offline bar", prd.id)
+            grader = _grader_id(db, prd)
+            # Name what the grader did when the call raised (GRPH-P106 Failure modes): a
+            # stopped harness bridge reads as unreachable and a usage limit as a usage
+            # limit — two different things to do, which one shared sentence hid.
+            what = (f"the grader could not be asked: {providers.describe_failure(grader, failure)}"
+                    if failure is not None else
+                    f"the {grader} grader could not be asked, or returned something unusable")
             reason = (
-                f"the {_grader_id(db, prd)} grader could not be asked, or returned "
-                "something unusable. The outcomes below are the previous round's — "
+                f"{what}. The outcomes below are the previous round's — "
                 "this answer has NOT been judged. Check the project's chat model "
                 "before answering again."
             )
@@ -1101,14 +1867,12 @@ def classify_grill(db: Session, prd: Prd) -> dict:
             return completion(db, prd.id, graded=False, ungraded_reason=reason)
         graded, grader = _stub_classification(answers), "stub"
     else:
-        graded, grader = verdicts, _grader_id(db, prd)
+        graded, grader = verdicts, (decided[1] if decided else _grader_id(db, prd))
     # A round that graded clears the flag: the outcomes below are this answer's.
     _set_ungraded(db, prd, "")
 
-    existing = {
-        d.dimension: d.outcome
-        for d in db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd.id)).all()
-    }
+    stored_rows = db.scalars(select(GrillDimension).where(GrillDimension.prd_id == prd.id)).all()
+    existing = {d.dimension: d.outcome for d in stored_rows}
     # The answers a citation indexes into, as TURNS — so `answered_by` can be resolved to
     # a real `GrillTurn.seq` rather than left as prose in a note (GRPH-323). Filtered the
     # same way `_numbered_answers` filters the prompt's list; if the two ever disagree the
@@ -1117,8 +1881,22 @@ def classify_grill(db: Session, prd: Prd) -> dict:
         t for t in grill_turns(db, prd.id, since=grill_window(db, prd.id))
         if t.role == "user" and (t.text or "").strip()
     ]
+    # A grader that called a dimension settled but left out the answer number made a
+    # formatting slip, not a judgement that it reopened (GRPH-2246). Where the stored
+    # verdict is settled and cites a turn of this window, it stands as it is.
+    window_seqs = {t.seq for t in answer_turns}
+    keep_prior = {
+        d.dimension for d in stored_rows
+        if d.outcome in ("resolved", "deferred") and d.turn_seq in window_seqs
+        and (graded.get(d.dimension) or {}).get("uncited") in ("resolved", "deferred")
+    }
+    graded = _require_explicit_deferral(graded, answer_turns)
+    graded = _scope_rebaseline_decisions(db, prd, graded, answer_turns)
+    graded = _close_folded_decisions(db, prd, graded, answer_turns, existing)
     for name, verdict in graded.items():
         if existing.get(name) == "deferred" and verdict["outcome"] != "deferred":
+            continue
+        if name in keep_prior and not verdict.get("answered_by"):
             continue
         note = verdict.get("note", "")
         cited = verdict.get("answered_by")
@@ -1131,6 +1909,194 @@ def classify_grill(db: Session, prd: Prd) -> dict:
     # someone to notice the standard is met (AL-300).
     sync_status(db, prd)
     return completion(db, prd.id)
+
+
+# ---- a deferral is something the author said (GRPH-2181) ------------------------------
+# Found grilling GRPH-P111: two answers that never mentioned the PRD's open questions came
+# back `deferred: ["open_decisions"]`, the grill completed, and the PRD approved with five
+# decisions that never reached the transcript. `deferred` completes a dimension and is
+# sticky, so a grader that reaches for it on silence approves a spec nobody was asked
+# about. A deferral has to be in the cited answer's words; otherwise it is `unanswered`.
+#
+# The phrases are the ones that say "I choose not to decide this now" outright. "We'll
+# figure it out later" is deliberately absent: the grader prompt already calls that
+# hand-waving, `unanswered`.
+_DEFERRAL_RE = re.compile(
+    r"\bdefer(?:s|red|ring|ral|rals)?\b"
+    r"|\bpostpon(?:e|es|ed|ing)\b"
+    r"|\b(?:leave|leaves|leaving|left|keep|keeps|keeping|kept)\s+(?:\w+\s+){0,3}?open\b"
+    r"|\bhold(?:ing)?\s+off\b"
+    r"|\bpark(?:s|ed|ing)?\s+(?:it|this|that|them)\b"
+    r"|\bnot\s+decid(?:e|ing)\s+(?:it\s+|this\s+|that\s+)?(?:yet|now|for\s+now)\b",
+    re.IGNORECASE)
+
+
+def answer_defers(text: str | None) -> bool:
+    """True when an author answer explicitly defers: "defer", "postpone", "leave X open",
+    "hold off", "park it", "not deciding yet"."""
+    return bool(_DEFERRAL_RE.search(text or ""))
+
+
+def _require_explicit_deferral(graded: dict, answer_turns: list[GrillTurn]) -> dict:
+    """Downgrade a `deferred` verdict to `unanswered` unless the answer it cites defers.
+
+    Applies to every grader — the decider, the chat model, anything standing in for them —
+    because the check is on the evidence, not on who produced the verdict."""
+    out = dict(graded)
+    for name, verdict in graded.items():
+        if verdict.get("outcome") != "deferred":
+            continue
+        cited = verdict.get("answered_by")
+        try:
+            idx = int(cited)
+        except (TypeError, ValueError):
+            idx = 0
+        text = answer_turns[idx - 1].text if 1 <= idx <= len(answer_turns) else None
+        if answer_defers(text):
+            continue
+        where = f"answer {idx}" if text is not None else "no cited answer"
+        out[name] = {"outcome": "unanswered",
+                     "note": f"graded deferred, but {where} does not defer it — "
+                             "a deferral must be said, not inferred"}
+    return out
+
+
+# ---- a rebaseline's decisions are judged in its own scope (GRPH-2131) ----------------
+# Found re-grilling GRPH-P110 after a correction: three dimensions closed, and
+# `open_decisions` never did. Every recorded answer was an owner decision already folded
+# into the body, and every grading round found the next, finer one to ask — env-file port
+# defaults, then how `--lan` displays, then re-validation on re-run. Over a whole PRD there
+# is always a next decision, so a rebaseline could never be earned and the text it was
+# correcting stayed governing.
+#
+# A fresh grill has its own exit (GRPH-2245): `_close_folded_decisions` below.
+SCOPED_ON_REBASELINE = ("open_decisions",)
+
+
+def rebaseline_scope(db: Session, prd: Prd) -> list[str]:
+    """The sections a pending rebaseline's correction touches: those whose text differs
+    from the governing baseline, and those the rebaseline reason names. Empty when no
+    rebaseline is pending — there is no correction to scope to."""
+    pending = prd.pending_rebaseline or {}
+    if not pending:
+        return []
+    base = baseline_of(db, prd.id)
+    if base is None:
+        return []
+    diff = diff_sections(base.body or "", prd.body or "")
+    touched = set(diff["modified"]) | set(diff["added"]) | {new for _old, new in diff["renamed"]}
+    reason = f" {_words(pending.get('reason'))} "
+    for title in parse_sections(prd.body or ""):
+        if _words(title) and f" {_words(title)} " in reason:
+            touched.add(title)
+    return [t for t in parse_sections(prd.body or "") if t in touched]
+
+
+def _scope_rebaseline_decisions(db: Session, prd: Prd, graded: dict,
+                                answer_turns: list[GrillTurn]) -> dict:
+    """On a pending rebaseline, close a decision dimension the grader left open once the
+    questions in the correction's scope are answered and folded.
+
+    "Answered and folded" is exact, not a judgement: every answer of this interrogation
+    is in the body word for word (`answer_in_body`), and at least one of them is in a
+    section the correction touches. What the grader still asks past that is finer grain
+    than what was answered; it is kept on the note as optional follow-ups, not counted
+    as outstanding. With no answers, an unfolded answer, or no scope, nothing changes —
+    the floor and the laundering guard of GRPH-322 stand.
+    """
+    scope = rebaseline_scope(db, prd)
+    if not scope or not answer_turns:
+        return graded
+    body_words = f" {_words(prd.body)} "
+    if not all(answer_in_body(t.text, body_words) for t in answer_turns):
+        return graded
+    bodies = section_bodies(prd.body or "")
+    scope_words = f" {_words(' '.join(bodies.get(s, '') for s in scope))} "
+    in_scope = [i for i, t in enumerate(answer_turns, 1) if answer_in_body(t.text, scope_words)]
+    if not in_scope:
+        return graded
+    out = dict(graded)
+    for name in SCOPED_ON_REBASELINE:
+        verdict = out.get(name)
+        if verdict is not None and verdict.get("outcome") != "unanswered":
+            continue
+        follow = _questions_in((verdict or {}).get("note"))
+        note = ("rebaseline: the decisions in the correction's scope ("
+                + ", ".join(scope) + ") are answered and folded into the body")
+        if follow:
+            note += "; optional follow-ups: " + " ".join(follow)
+        out[name] = {"outcome": "resolved", "note": note, "answered_by": in_scope[-1],
+                     "optional_followups": follow}
+    return out
+
+
+# ---- a fresh grill's decisions close once every answer is folded (GRPH-2245) ---------
+# Found grilling GRPH-P113, a fresh grill: 18 turns, every other dimension closed, and
+# each round acknowledged the answers just given and asked three finer ones. Every answer
+# was a real owner decision folded into the body, so the grill never stalled and never
+# ended. The rebaseline exit above (GRPH-2131) needed a correction to scope to; a fresh
+# grill gets the same "answered and folded" rule over the whole body, with the rest of
+# the grill already settled as the scope.
+FOLDED_PREFIX = "every answer folded; open_decisions closed with"
+_FOLDED_REASON = re.compile(re.escape(FOLDED_PREFIX) + r" \d+ optional follow-ups?")
+_FOLLOWUPS_MARK = "; optional follow-ups: "
+
+
+def _close_folded_decisions(db: Session, prd: Prd, graded: dict,
+                            answer_turns: list[GrillTurn], existing: dict) -> dict:
+    """On a fresh grill, close `open_decisions` the grader left open when:
+
+    - at least one answer is recorded in this interrogation;
+    - every one of them is in the body word for word (`answer_in_body`);
+    - every other dimension is resolved or deferred (a standing deferral counts);
+    - no `grill_prd` round question is still unanswered.
+
+    The grader's further questions are kept as optional follow-ups, not outstanding. A
+    pending rebaseline is left to `_scope_rebaseline_decisions`; with no answers the floor
+    of GRPH-322 stands."""
+    if prd.pending_rebaseline or not answer_turns:
+        return graded
+    name = "open_decisions"
+    verdict = graded.get(name)
+    current = existing.get(name)
+    if current == "deferred" or (verdict or {}).get("outcome", current) in ("resolved", "deferred"):
+        return graded
+    for other in DIMENSIONS:
+        if other == name:
+            continue
+        outcome = ("deferred" if existing.get(other) == "deferred"
+                   else (graded.get(other) or {}).get("outcome", existing.get(other)))
+        if outcome not in ("resolved", "deferred"):
+            return graded
+    body_words = f" {_words(prd.body)} "
+    if not all(answer_in_body(t.text, body_words) for t in answer_turns):
+        return graded
+    if unanswered_round_questions(db, prd.id):
+        return graded
+    follow = _questions_in((verdict or {}).get("note"))
+    n = len(follow)
+    note = f"{FOLDED_PREFIX} {n} optional follow-up{'' if n == 1 else 's'}"
+    if follow:
+        note += _FOLLOWUPS_MARK + " ".join(follow)
+    out = dict(graded)
+    out[name] = {"outcome": "resolved", "note": note, "answered_by": len(answer_turns),
+                 "optional_followups": follow}
+    return out
+
+
+def folded_completion(note: str | None) -> tuple[str, list[str]]:
+    """Why a grill closed `open_decisions` on folded answers, and the follow-ups it kept
+    optional — read back off the dimension's note. ("", []) when it did not."""
+    m = _FOLDED_REASON.search(note or "")
+    if m is None:
+        return "", []
+    rest = (note or "")[m.end():]
+    if not rest.startswith(_FOLLOWUPS_MARK):
+        return m.group(0), []
+    rest = rest[len(_FOLLOWUPS_MARK):]
+    # classify_grill appends " — from answer N"; that is provenance, not a follow-up.
+    rest = re.sub(r"\s+—\s+from answer \d+\s*$", "", rest)
+    return m.group(0), _questions_in(rest)
 
 
 def section_digest(body: str) -> dict[str, str]:
@@ -1290,6 +2256,36 @@ def baseline_drift(db: Session, prd: Prd) -> dict:
     }
 
 
+def _is_blocking_fix(db: Session, it) -> bool:
+    """A `kind=fix` on a PRD with no section that an item on the same PRD depends on (GRPH-1684)."""
+    return (it.kind == "fix" and bool(it.prd_id) and not it.prd_section
+            and items_svc.has_blocking_dependency(db, it))
+
+
+def _split_blocking_fixes(db: Session, items: list) -> tuple[list, list]:
+    """(blocking fixes, everything else) from a PRD's items."""
+    fixes = [it for it in items if _is_blocking_fix(db, it)]
+    ids = {it.id for it in fixes}
+    return fixes, [it for it in items if it.id not in ids]
+
+
+def blocking_fixes(db: Session, prd: Prd) -> list[dict]:
+    """Every blocking fix on this PRD as `{id, status, blocks}` (GRPH-1684).
+
+    `blocks` is the rendered keys of the same-PRD items that depend on the fix. A done fix
+    stays listed with its status."""
+    from app.models import Link
+    fixes, _ = _split_blocking_fixes(db, [it for it in items_svc.list_items(
+        db, project_id=prd.project_id) if it.prd_id == prd.id])
+    out = []
+    for fx in fixes:
+        srcs = db.scalars(select(Link.a).where(Link.b == fx.id, Link.type == "dependency")).all()
+        blocks = sorted(o.key for a in srcs
+                        if (o := db.get(Item, a)) is not None and o.prd_id == prd.id)
+        out.append({"id": fx.key, "status": fx.status, "blocks": blocks})
+    return sorted(out, key=lambda r: r["id"])
+
+
 # What a section's linked work adds up to, mechanically. Ordered worst-first so a caller
 # sorting by this reads the problems at the top.
 _ABSENT, _UNDELIVERED, _PARTIAL, _DELIVERED = "absent", "undelivered", "partial", "delivered"
@@ -1343,8 +2339,10 @@ def completeness(db: Session, prd: Prd) -> dict:
     # title belongs to it. Without this every rename would invent an absence.
     renames = {old: new for old, new in diff_sections(base.body, prd.body)["renamed"]}
 
-    items = [it for it in items_svc.list_items(db, project_id=prd.project_id)
-             if it.prd_id == prd.id]
+    # Blocking fixes are in no section's bucket and not outside the baseline (GRPH-1684);
+    # they are reported whole under `blocking_fixes`.
+    _, items = _split_blocking_fixes(db, [it for it in items_svc.list_items(
+        db, project_id=prd.project_id) if it.prd_id == prd.id])
     by_section: dict[str, list] = {}
     for it in items:
         by_section.setdefault(it.prd_section or "", []).append(it)
@@ -1392,6 +2390,7 @@ def completeness(db: Session, prd: Prd) -> dict:
         # how GRPH-319 hid a third of this PRD's own work.
         "outside_baseline": sorted(s for s in by_section if s and s not in claimed),
         "demanding_sections": len(demanded),
+        "blocking_fixes": blocking_fixes(db, prd),
     }
 
 
@@ -1677,7 +2676,8 @@ def classify_work(db: Session, item: Item, *, force: bool = False) -> "WorkClass
     self-flags. The ambiguous middle is recorded with `needs_review` and deferred to
     sign-off, which is AL-227's memory triage shape — the same problem, one domain over.
     """
-    if not item.prd_id or not item.delivered:  # a resolved item did no work (GRPH-1671)
+    # A resolved item did no work (GRPH-1671); a framing close built nothing to judge.
+    if not item.prd_id or not item.delivered or item.resolution:
         return None
     prd = db.get(Prd, item.prd_id)
     base = baseline_of(db, item.prd_id) if prd is not None else None
@@ -2184,6 +3184,11 @@ def close_prd(
     from app.services import design_sets as design_svc
 
     design_svc.freeze_for_prd(db, prd.id)
+    from app.services import oversight as oversight_svc
+
+    # GRPH-P104 S5: a closed PRD makes its link threads read-only; undecided suggestions on
+    # them are withdrawn with `prd_closed` now. Items already filed are untouched.
+    oversight_svc.on_prd_closed(db, prd.id)
     db.refresh(prd)
     events_svc.record(
         db, actor_type="agent" if closed_by.startswith("agent:") else "user",
@@ -2389,6 +3394,10 @@ def close_readiness(db: Session, prd: Prd, *, judge_reachable: bool = True) -> d
     if not governed:
         return {"can_close": False, "mode": None, "judge": status,
                 "blocked_on": "no baseline — there is no agreed intent to close against"}
+    open_fixes = [f["id"] for f in blocking_fixes(db, prd) if f["status"] != "done"]
+    if open_fixes:
+        return {"can_close": False, "mode": None, "judge": status,
+                "blocked_on": "open blocking fixes hold this PRD: " + ", ".join(open_fixes)}
     if status == JUDGE_DOWN:
         # The case the original rule was written for, and it still blocks. A judge that was
         # configured and is not answering means the judged close is merely LATE, and
@@ -2662,8 +3671,8 @@ def scope_drift(db: Session, prd: Prd) -> dict:
     # not the governing one: a rebaseline must not wipe the record of scope that arrived
     # before it, which is the same laundering the accumulated count exists to prevent.
     since = chain[0].created_at
-    items = [it for it in items_svc.list_items(db, project_id=prd.project_id)
-             if it.prd_id == prd.id]
+    _, items = _split_blocking_fixes(db, [it for it in items_svc.list_items(
+        db, project_id=prd.project_id) if it.prd_id == prd.id])
     inferred = sum(1 for it in items if it.prd_linked_at is None)
     scope_added = [
         {"id": it.key, "status": it.status, "section": it.prd_section,
@@ -2949,12 +3958,22 @@ def sync_status(db: Session, prd: Prd) -> Prd:
             target = "review"
     if target != prd.status:
         prd.status = target
+        opted_in = target == "approved" and apply_watcher_opt_in_on_approval(db, prd)
         db.commit()
         db.refresh(prd)
         # Approval is the moment the spec was agreed, so the baseline freezes HERE
         # rather than waiting for anyone to remember (AL-239, and what AL-302 described).
         if target == "approved":
             freeze_baseline(db, prd)
+            if opted_in:
+                events_svc.record(
+                    db, actor_type="system", actor_label="project_setting", surface="system",
+                    action="watcher_opt_in", target_type="prd", target_id=prd.id,
+                    project_id=prd.project_id,
+                    meta={"opt_in": True, "source": WATCHER_SOURCE_PROJECT})
+            # Publishing is already on or it isn't. A failed push leaves this approval.
+            from app.services import sync_storage
+            sync_storage.publish_if_on(db)
     return prd
 
 
@@ -2986,6 +4005,7 @@ def grill_state(db: Session, prd_id: str) -> dict:
         "dimensions": done["dimensions"],
         "outstanding": done["outstanding"],
         "deferred": done["deferred"],
+        "outstanding_questions": done["outstanding_questions"],
         "complete": done["complete"],
         # Carried so a plain GET can tell "the grader was down" from "your answer was
         # thin" (GRPH-485). `answer_grill` has returned these since; every other reader
@@ -3182,19 +4202,106 @@ def _stub_command(command: str, prd: Prd) -> str:
 
 _SECTION_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
 
-# High-fidelity signal: work whose answer needs a prototype to see/feel, not words
-# (AL-68). Heuristic over the section title + body; a human can always override.
+# High-fidelity vocabulary (AL-68): work whose answer needs a prototype to see,
+# not words. A human can always override the item afterwards.
+#
+# GRPH-1693. One match marked a section high. Measured on GRPH-P86, the
+# decompose that filed the bug, and on the section the heuristic exists for
+# (prd-20 D5, whose heading "How a held node looks" does not contain the term
+# "look"):
+#
+#   The line (P86)    2 hits / 328 words = 0.61 / 100   "the UI", twice
+#   Problem           1 / 465            = 0.22         "does not look at"
+#   Non-goals         1 / 253            = 0.40         "a wrong design"
+#   prd-20 D5         7 / 428            = 1.64         visual, design, animation
+#   AL-68 high body   3 / 11             = 27           look, feel, layout
+#                     ("interactions" is not the term "interaction")
+#
+# The body is high when it has more than one hit and more than one hit per 100
+# words (`hits * 100 > words`). One per 100 sits under D5 and over The line.
+# A single hit never qualifies: "on screen" in a short sentence is the bug,
+# and `1 * 100 > word_count` would otherwise pass. A term in the heading is
+# high on its own — the heading is the section saying what it is.
 _HIGH_FIDELITY_RE = re.compile(
     r"\b(ui|ux|visual|design|layout|interaction|animation|feel|look|screen|"
     r"mockup|wireframe|prototype|gesture|responsive|styling|aesthetic|onboarding flow)\b",
     re.IGNORECASE,
 )
+_FIDELITY_MIN_HITS = 2
+_FIDELITY_PER_WORDS = 100
+_WORD_RE = re.compile(r"[A-Za-z0-9']+")
 
 
-def classify_fidelity(text: str) -> str:
-    """`high` when the text is about how something looks/feels/behaves (needs a
-    prototype), else `low` (specifiable in words now)."""
-    return "high" if _HIGH_FIDELITY_RE.search(text or "") else "low"
+def _visible_prose(text: str) -> str:
+    """Body text with fenced code removed. A sample that mentions `screen` is not the section."""
+    lines: list[str] = []
+    in_fence = False
+    for line in (text or "").splitlines():
+        if _FENCE_RE.match(line.strip()):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _fidelity_matches(text: str) -> list[str]:
+    return [match.group(1).lower() for match in _HIGH_FIDELITY_RE.finditer(text or "")]
+
+
+def _unique_terms(matches: list[str]) -> list[str]:
+    terms: list[str] = []
+    for term in matches:
+        if term not in terms:
+            terms.append(term)
+    return terms
+
+
+def fidelity_reading(body: str, *, heading: str = "", named_design: bool = False) -> dict:
+    """`{fidelity, terms}` for one section.
+
+    `terms` is the vocabulary that drove a high classification, in the order it
+    appears, heading first. It is empty when the result is low: nothing drove
+    high, including when named design pages already exist and the prototype is
+    the reference rather than work still to ask for. Empty is that answer, not
+    a section that was not read.
+    """
+    if named_design or _section_names_design(heading, body):
+        return {"fidelity": "low", "terms": []}
+    heading_terms = _unique_terms(_fidelity_matches(heading or ""))
+    prose = _visible_prose(body)
+    matches = _fidelity_matches(prose)
+    words = _WORD_RE.findall(prose)
+    body_dominates = (
+        len(matches) >= _FIDELITY_MIN_HITS
+        and len(matches) * _FIDELITY_PER_WORDS > len(words)
+    )
+    # Body hits join the list only when they cleared the density bar. A heading
+    # term already made the section high; an incidental word in the body did not
+    # drive that, and naming it would say it did.
+    terms = list(heading_terms)
+    if body_dominates:
+        terms = _unique_terms(terms + matches)
+    if terms:
+        return {"fidelity": "high", "terms": terms}
+    return {"fidelity": "low", "terms": []}
+
+
+def _section_names_design(heading: str, body: str) -> bool:
+    """Inline design pages (GRPH-1692). Imported late: design_sets imports this module."""
+    from app.services.design_sets import parse_inline_design
+
+    return parse_inline_design(f"{heading}\n{body or ''}") is not None
+
+
+def classify_fidelity(text: str, *, heading: str = "") -> str:
+    """`high` when the UI signal is in the heading or dominates the body, else `low`.
+
+    `text` is the body. Pass `heading` separately so a term in the title is not
+    diluted by a long behaviour section, and one incidental word in the body is
+    not read as the title.
+    """
+    return fidelity_reading(text, heading=heading)["fidelity"]
 
 
 #: Opens or closes a fenced code block. Three or more backticks/tildes at line start; an
@@ -3384,6 +4491,9 @@ def replace_section(body: str, title: str, content: str) -> str:
 _PROSE_SECTIONS = {
     "problem", "background", "context", "overview", "motivation", "summary",
     "goal", "goals", "nongoal", "nongoals", "outofscope",
+    # "In: … / Out: …" framing (GRPH-2259). P114's plain `## Scope` was proposed as
+    # "Implement: Scope" and listed in `no_acceptance`, a gap no item could close.
+    "scope", "inscope",
     "successcriteria", "successmetrics", "openquestions",
     "appendix", "glossary", "references", "priorart",
     # planning / risk framing — describe the work or its rollout, not buildable work (AL-198)
@@ -3399,7 +4509,16 @@ _PROSE_SECTIONS = {
     # value is being trusted about absence. Matched narrowly: a section called plain
     # "Decisions" may well be design decisions that do need building.
     "decisionsfromgrilling",
+    # The acceptance list itself (GRPH-2219). It says how the other sections are judged,
+    # and decompose routes its clauses onto them (GRPH-1688); read as work it was a gap
+    # no item could close, and a section `close_prd` demanded a disposition for.
+    "acceptance", "acceptancecriteria", "donecriteria",
 }
+# A heading that joins two or more of these keys with "and" or "&" is framing even
+# when the concatenated key is not listed. "Goals and non-goals" keys to
+# `goalsandnongoals`, which is absent, so decompose proposed it as work (GRPH-1796).
+# The pairs already listed above ("risksandopenquestions") predate that rule and
+# still match as a single key. Do not add the next pair here.
 
 
 # A leading section NUMBER, which carries no meaning for classification. Requires a real
@@ -3422,6 +4541,31 @@ def _section_key(title: str) -> str:
     """
     cleaned = _SECTION_NUMBER.sub("", title or "")
     return re.sub(r"[^a-z0-9]+", "", re.sub(r"\(.*?\)", " ", cleaned).lower())
+
+
+# "and" is a word; "&" may sit against either heading ("Goals & Non-goals", "Goals&Non-goals").
+_FRAMING_JOIN = re.compile(r"\s+and\s+|\s*&\s*", re.IGNORECASE)
+
+
+def _joined_framing_keys(title: str) -> list[str] | None:
+    """Framing keys when `title` is two or more of them joined by "and" or "&".
+
+    The whole heading is not a framing key: normalisation deletes the joiner, so
+    "Goals and non-goals" and "Goals & Non-goals" become `goalsandnongoals` and
+    `goalsnongoals`, neither of which is listed. Each part is looked up instead.
+    A part that is not a framing key — "data model" in "Decisions and data model" —
+    returns None, and the heading stays buildable. Plain "Decisions" is deliberately
+    not a framing key, so this must not swallow it by joining.
+    """
+    cleaned = _SECTION_NUMBER.sub("", title or "")
+    cleaned = re.sub(r"\(.*?\)", " ", cleaned)
+    parts = [p.strip() for p in _FRAMING_JOIN.split(cleaned) if p.strip()]
+    if len(parts) < 2:
+        return None
+    keys = [re.sub(r"[^a-z0-9]+", "", part.lower()) for part in parts]
+    if any(not key or key not in _PROSE_SECTIONS for key in keys):
+        return None
+    return keys
 
 
 #: An explicit declaration a PRD author can put anywhere inside a section's body. It BEATS
@@ -3457,6 +4601,11 @@ def classify_section(title: str, body: str = "") -> tuple[bool, str]:
     the allowlist and a section called plain "Decisions" deliberately is not, because it may
     be design decisions that do need building — so an author whose framing-named section
     holds real work needs a way to say so that does not require editing this file.
+
+    A heading joined from two or more framing keys by "and" or "&" is framing too
+    (GRPH-1796). Listing each pair cannot keep up — "Goals and non-goals" was proposed
+    as work because `goalsandnongoals` is not a key. A part that is not a framing key
+    keeps the heading buildable. The markers above still win.
     """
     if _FRAMING_MARKER.search(body or ""):
         return False, "marked <!-- framing -->"
@@ -3464,6 +4613,9 @@ def classify_section(title: str, body: str = "") -> tuple[bool, str]:
         return True, "marked <!-- buildable -->"
     if _section_key(title) in _PROSE_SECTIONS:
         return False, "a conventional framing heading"
+    joined = _joined_framing_keys(title)
+    if joined:
+        return False, "framing headings joined by and or &: " + ", ".join(joined)
     return True, "no framing marker and not a conventional framing heading"
 
 
@@ -3562,6 +4714,92 @@ def unlinked_work(db: Session, prd: Prd, items: list) -> dict:
     }
 
 
+def _is_resolved(it) -> bool:
+    """Closed as a duplicate or superseded: `done` on the board, delivered nothing
+    (GRPH-1671), and so covers nothing of its section (GRPH-2017)."""
+    # A framing close (GRPH-2433) is `delivered`: its dependencies built the section.
+    return it.status == "done" and not it.delivered
+
+
+def _norm_clause(text: str) -> str:
+    return " ".join((text or "").split()).lower().rstrip(".;:")
+
+
+def _rebaselined_clauses(prd: Prd, bodies: dict[str, str], sections: list[str],
+                         by_section: dict[str, list], owners: list[str]) -> dict[str, list[str]]:
+    """`{section: [clause]}` — acceptance the section states now that no done item carries
+    (GRPH-2036).
+
+    Only for a section whose every standing item is delivered AND drifted: the section was
+    edited after each was created, so each description holds the OLD text. A done item
+    covers the clauses it was created with, not the edited section. Counting it as covering
+    the whole section made a rebaseline that adds acceptance to a built section
+    undecomposable, and the new clauses read as delivered. An open item still covers its
+    section (it can be re-read before it is built), and an `agrees`, `acknowledged` or
+    `unknown` item still covers it as before: only `drifted` says the copy is stale.
+    A prose-only edit adds no clause, so it leaves nothing here.
+    """
+    candidates = []
+    for s in sections:
+        standing = [it for it in by_section.get(s, []) if not _is_resolved(it)]
+        if standing and all(
+                it.delivered and section_drift(it, prd.body or "")["state"] == "drifted"
+                for it in standing):
+            candidates.append(s)
+    if not candidates:
+        return {}
+    combined, *_rest = claim_subheading_clauses(prd.body or "", candidates, bodies, owners)
+    from app.services.fleet import parse_acceptance
+
+    out: dict[str, list[str]] = {}
+    for s in candidates:
+        blob = _norm_clause("\n".join(
+            it.description or "" for it in by_section.get(s, []) if not _is_resolved(it)))
+        clauses = [*combined.get(s, []), *parse_acceptance(bodies.get(s, ""))[0]]
+        seen: set[str] = set()
+        missing = []
+        for c in clauses:
+            n = _norm_clause(c)
+            if n and n not in seen and n not in blob:
+                seen.add(n)
+                missing.append(c)
+        if missing:
+            out[s] = missing
+    return out
+
+
+_LIST_LINE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*?)\s*$")
+
+
+def _follow_up_clauses(p: dict, clauses: list[str], body: str, parse_acceptance
+                       ) -> tuple[list[str], str, set[str]]:
+    """The clauses and body decompose files for coverage row `p`, and what it dropped.
+
+    A section whose standing items were built against an earlier text is filed for its
+    `uncovered_clauses` only (GRPH-2036): every other clause is delivered, and its list line
+    leaves the body. Decompose reads this once, so the clause-less set its links are
+    inferred against is the set it files blocked (GRPH-2047).
+    """
+    follow_up = list(p["uncovered_clauses"]) if p["covering_count"] else []
+    if not follow_up:
+        return clauses, body, set()
+    keep = {_norm_clause(c) for c in follow_up}
+    delivered = {_norm_clause(c) for c in [*clauses, *parse_acceptance(body)[0]]} - keep
+    return ([c for c in clauses if _norm_clause(c) in keep],
+            _drop_clause_lines(body, delivered).strip(), delivered)
+
+
+def _drop_clause_lines(body: str, drop: set[str]) -> str:
+    """`body` without the list lines whose text is one of `drop` (normalised)."""
+    kept = []
+    for line in (body or "").splitlines():
+        m = _LIST_LINE.match(line)
+        if m and _norm_clause(m.group(1)) in drop:
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
 def coverage(db: Session, prd: Prd) -> dict:
     """Per-section task rollup + gaps for a PRD, plus occupancy (GRPH-651).
 
@@ -3576,10 +4814,19 @@ def coverage(db: Session, prd: Prd) -> dict:
     # Loaded whole, then split: the linked set is what coverage is ABOUT, and the rest is
     # what it was silently computed against the absence of (GRPH-486). One query, both.
     all_items = items_svc.list_items(db, project_id=prd.project_id)
-    items = [it for it in all_items if it.prd_id == prd.id]
+    # A blocking fix is not a section's work (GRPH-1684): out of items, gaps and orphaned.
+    _, items = _split_blocking_fixes(db, [it for it in all_items if it.prd_id == prd.id])
     by_section: dict[str, list] = {}
     for it in items:
         by_section.setdefault(it.prd_section or "", []).append(it)
+    # The sections a clause could be routed to, as decompose reckons them without
+    # `include_prose`: buildable or already carrying work, never the acceptance list.
+    clause_owners = [
+        s for s in sections
+        if (classify_section(s, bodies.get(s, ""))[0] or by_section.get(s))
+        and _section_key(s) not in _ACCEPTANCE_SECTION_KEYS
+    ]
+    rebaselined = _rebaselined_clauses(prd, bodies, clause_owners, by_section, clause_owners)
     per = []
     for s in sections:
         its = by_section.get(s, [])
@@ -3596,10 +4843,25 @@ def coverage(db: Session, prd: Prd) -> dict:
             # it think that" — which previously meant opening `_PROSE_SECTIONS` and guessing.
             "implementable_basis": basis,
             "item_count": len(its),
-            "done": counts.get("done", 0),
+            # Delivered, not `status == "done"` (GRPH-1672): an item closed as a duplicate
+            # or superseded is `done` on the board but built nothing, and completeness and
+            # close_prd already count it that way. `by_status` keeps the raw board status;
+            # `resolved` names the closures so the two numbers reconcile.
+            "done": sum(1 for it in its if it.delivered),
+            "resolved": sum(1 for it in its if _is_resolved(it)),
+            # The items that still stand for the section's work (GRPH-2017): a closure
+            # (duplicate/superseded) built nothing and covers nothing, so a section whose
+            # only item was resolved is a gap again and decompose offers it again.
+            "covering_count": sum(1 for it in its if not _is_resolved(it)),
             "by_status": dict(counts),
             # Framing prose is never a gap — only buildable sections can lack work (AL-96).
-            "gap": implementable and len(its) == 0,
+            # A section whose done items were all built against an earlier text, and which
+            # now states acceptance none of them carries, is a gap too (GRPH-2036).
+            "gap": implementable and (not any(not _is_resolved(it) for it in its)
+                                      or bool(rebaselined.get(s))),
+            # Acceptance the section states now that is on no item (GRPH-2036). Filled
+            # only when every standing item is done and drifted; [] otherwise.
+            "uncovered_clauses": list(rebaselined.get(s, [])),
             # Occupancy, not a task count (GRPH-651). Empty is not a gap.
             "empty": section_is_empty(bodies.get(s, "")),
             "high_fidelity": sum(1 for it in its if it.fidelity == "high"),
@@ -3615,7 +4877,12 @@ def coverage(db: Session, prd: Prd) -> dict:
             "drift": [{"id": it.key, **section_drift(it, prd.body or "")} for it in its],
         })
     total = len(items)
-    done = sum(1 for it in items if it.status == "done")
+    done = sum(1 for it in items if it.delivered)
+    # Closed as duplicate/superseded (GRPH-1672): out of `done_items`, and out of the
+    # `percent_done` denominator too — a closure is not work left to do, so counting it
+    # there would hold the PRD below 100% forever.
+    resolved = sum(1 for it in items if _is_resolved(it))
+    work = total - resolved
     buildable = [p for p in per if p["implementable"]]
     return {
         # The RENDERED key, like every sibling return in this module. `prd.id` is frozen at
@@ -3630,6 +4897,10 @@ def coverage(db: Session, prd: Prd) -> dict:
         # unclaimed work names it is visible rather than inferred.
         "unlinked": unlinked_work(db, prd, all_items),
         "sections": per,
+        # GRPH-2427: an item of this PRD in review held by a dependency that cannot clear
+        # (either end on the PRD), naming both. Empty means it looked and found none. Drawn
+        # from the list loaded above: one link read, no second read of `items`.
+        "deadlocks": items_svc.dependency_deadlocks(db, prd_id=prd.id, loaded=all_items),
         # Items pointing at a section this PRD no longer has (GRPH-360). They are NOT in
         # `sections` above, which iterates the PRD's own headings — so a rename silently
         # dropped them out of coverage entirely, and the item went on holding rules from a
@@ -3661,8 +4932,8 @@ def coverage(db: Session, prd: Prd) -> dict:
         # why `empty_sections: []` on a body with no `##` is not a clean pass.
         "shaped": bool(sections),
         "empty_sections": [p["section"] for p in per if p["empty"]],
-        "total_items": total, "done_items": done,
-        "percent_done": round(100 * done / total) if total else 0,
+        "total_items": total, "done_items": done, "resolved_items": resolved,
+        "percent_done": round(100 * done / work) if work else 0,
         # Prototype-first work outstanding across the whole PRD.
         "open_high_fidelity": sum(1 for it in items if it.fidelity == "high" and it.status != "done"),
     }
@@ -3975,6 +5246,11 @@ def framing_context(prd: Prd) -> str:
     for title, body in bodies.items():
         if is_implementable_section(title, body):
             continue
+        # Acceptance is carried per item as its own `## Acceptance` list (GRPH-1688), never
+        # as framing: it would spend the budget, and a `### Acceptance criteria` copy of
+        # the whole PRD's list would hand every item every clause.
+        if _section_key(title) in _ACCEPTANCE_SECTION_KEYS:
+            continue
         text = (body or "").strip()
         if not text:
             continue
@@ -4014,7 +5290,3779 @@ def dangling_refs(text: str) -> list[str]:
     return seen
 
 
-def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool = False) -> dict:
+#: `_section_key`s of the sections that hold the PRD's acceptance list (GRPH-1688).
+_ACCEPTANCE_SECTION_KEYS = ("acceptancecriteria", "acceptance", "donecriteria")
+_AC_SUBHEADING = re.compile(r"^(?:#{3,6}\s+(.*?)\s*#*|\*\*(.+?)\*\*:?|__(.+?)__:?)\s*$")
+_AC_ITEM = re.compile(r"^(?P<indent>[ \t]*)(?:[-*+]|\d+[.)])\s+(?P<text>.*\S)\s*$")
+#: A markdown table row, dropped from the text a clause is matched against (GRPH-1905).
+_AC_TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
+
+
+def acceptance_clauses(body: str) -> list[tuple[str, str]]:
+    """`(clause, group)` for every list item in the PRD's acceptance section(s).
+
+    `group` is the sub-heading (`### X` or a bold label) the clause sits under, or "".
+
+    One list item is one clause, however many lines it spans: an indented sub-list and a
+    continuation paragraph stay attached to the item they belong to (GRPH-1905). P92's
+    first clause ends "`gban rules import` files:" and then lists the five proposals the
+    run files. Read as five clauses of their own, each child named no section, so all five
+    came back in `unassigned_clauses` while their parent reached the task truncated at
+    "files:" — the requirement was filed without the list of what it requires. Children
+    keep their relative indentation, so `_compose_task` renders the nested list the PRD
+    had rather than flattening it.
+    """
+    out: list[tuple[str, str]] = []
+    for title, text in section_bodies(body).items():
+        if _section_key(title) not in _ACCEPTANCE_SECTION_KEYS:
+            continue
+        group = ""
+        opened = ""
+        in_fence = False
+        lines: list[str] | None = None
+        indent = 0
+
+        def flush() -> None:
+            nonlocal lines
+            if lines is not None:
+                out.extend((clause, opened) for clause in _split_bare_lead(lines))
+            lines = None
+
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                flush()
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            item = _AC_ITEM.match(line)
+            if item:
+                depth = len(item.group("indent").expandtabs(4))
+                if lines is not None and depth > indent:
+                    lines.append(" " * (depth - indent) + stripped)
+                    continue
+                flush()
+                opened = group
+                lines = [item.group("text")]
+                indent = depth
+                continue
+            sub = _AC_SUBHEADING.match(stripped)
+            if sub:
+                flush()
+                group = next(g for g in sub.groups() if g).strip()
+                continue
+            if lines is not None and stripped:
+                lines.append(f"  {stripped}")
+        flush()
+    return out
+
+
+#: A clause that opens by pointing back at the one before it (GRPH-2030): "The same for
+#: the Grok CLI." says nothing on its own and repeats its predecessor for another subject.
+_ANAPHORIC_OPENING = re.compile(
+    r"^[\s*_]*(?:the\s+same\s+(?:for|as|goes|holds|applies)\b|same\s+(?:for|as|again)\b"
+    r"|likewise\b|similarly\b|ditto\b|as\s+above\b)",
+    re.IGNORECASE,
+)
+
+
+#: A clause the author marked as walked by a person after merge, not built (GRPH-2122):
+#: "Walk item (not build acceptance): …", "Walk: …", either bold or plain.
+_WALK_CLAUSE = re.compile(r"^[\s*_]*walk(?:[\s*_]+item\b|[\s*_]*:)", re.IGNORECASE)
+#: The tag and blocker the one walk item of a PRD is filed with.
+_WALK_TAG = "walk"
+_WALK_BLOCKER = "waiting on the owner to walk it"
+
+
+def is_walk_clause(clause: str) -> bool:
+    return bool(_WALK_CLAUSE.match(clause))
+
+
+def walk_clauses(body: str) -> list[str]:
+    """The acceptance clauses marked as a walk, in document order (GRPH-2122).
+
+    A walk is met by a person on a live system after merge. On a fleet build item no
+    reviewer can meet it, and P95's burned ~100 reviewer seats (GRPH-1830), so these never
+    route to a section: `acceptance_routes` drops them and decompose files them on one
+    walk item of their own.
+    """
+    return [clause for clause, _group in acceptance_clauses(body) if is_walk_clause(clause)]
+
+
+def acceptance_routes(body: str) -> list[tuple[str, str, str, str]]:
+    """`(clause, group, route_clause, route_group)` for every acceptance clause.
+
+    The route is what the clause is matched against to find its section. A clause that
+    opens by referring back to the one before it ("The same for the Grok CLI.") routes as
+    its antecedent does: on GRPH-P106 that clause went to the one section that happened to
+    name the Grok CLI, and that section's whole acceptance became a sentence with no
+    meaning of its own (GRPH-2030). Every other clause routes as itself.
+
+    A walk clause (`is_walk_clause`) is not build acceptance and is left out: no section
+    owns it, and decompose files it on the PRD's walk item instead (GRPH-2122).
+    """
+    out: list[tuple[str, str, str, str]] = []
+    for clause, group in acceptance_clauses(body):
+        if is_walk_clause(clause):
+            continue
+        if out and _ANAPHORIC_OPENING.match(clause):
+            _c, _g, route, route_group = out[-1]
+        else:
+            route, route_group = clause, group
+        out.append((clause, group, route, route_group))
+    return out
+
+
+def _split_bare_lead(lines: list[str]) -> list[str]:
+    """One clause, or one per child when the parent is nothing but a lead.
+
+    P104 v1.1's `- **Sabotage:**` holds four sabotage clauses for three sections and says
+    nothing of its own. Read as one clause, the whole group went to whichever section the
+    four children's words together resembled most, so S2's item carried S1's and S4's
+    sabotages and no reviewer could sign it off (GRPH-2003). A parent with text of its own
+    is a requirement whose children are part of it (P92's "`gban rules import` files:",
+    GRPH-1905) and stays whole. Each child keeps the lead, so a labelled lead
+    ("**Sabotage (S1, S4):**") still names its sections, and a child that says nothing
+    more than its lead is still a clause the reader can see.
+    """
+    lead = _CLAUSE_LEAD.match(lines[0])
+    if lead is None or lines[0][lead.end():].strip() or len(lines) < 2:
+        return ["\n".join(lines)]
+    children: list[list[str]] = []
+    base: int | None = None
+    for line in lines[1:]:
+        item = _AC_ITEM.match(line)
+        depth = len(item.group("indent").expandtabs(4)) if item else -1
+        if item and (base is None or depth <= base):
+            base = depth
+            children.append([item.group("text")])
+        elif children:
+            children[-1].append(line[base:] if base and line[:base].isspace() else line)
+        else:
+            return ["\n".join(lines)]
+    head = lines[0].strip()
+    return [f"{head} " + "\n".join(child) for child in children]
+
+
+def _clause_title_pattern(title: str) -> re.Pattern[str] | None:
+    """Word-boundary pattern for `title` as a clause would name it.
+
+    The leading number and parentheticals go first — the same cleaning `_section_key`
+    does, and for the same reason. Every PRD in this repo numbers its headings, so the
+    raw title ("4. Data model") is never what a clause writes ("the data model"). A
+    number left in the pattern mapped every such clause to nothing. Unlike
+    `_heading_matcher` there is no 4-character floor: a clause that says "API" is the
+    match this exists to make, and the lookaround still refuses "API" inside "rapid".
+    """
+    cleaned = re.sub(r"\(.*?\)", " ", _SECTION_NUMBER.sub("", title or ""))
+    words = [w for w in re.split(r"[^A-Za-z0-9]+", cleaned) if w]
+    if not words:
+        return None
+    # `_HEADING_JOIN`, the join `_heading_matcher` uses: "Non-goals", "Non Goals" and
+    # "nongoals" agree, and so does an en or em dash. A clause naming "S1 — Per-job
+    # decider resolution" verbatim belongs to that section (GRPH-2018). The join only
+    # sits between words, so the missing length floor is untouched: a one-word title
+    # ("API") compiles exactly as before.
+    inner = _HEADING_JOIN.join(re.escape(w) for w in words)
+    return re.compile(rf"(?<![A-Za-z0-9]){inner}(?![A-Za-z0-9])", re.IGNORECASE)
+
+
+# A heading's subject is what a flat acceptance clause names. Slice labels ("D4") and
+# function words are not the subject: "D4. The skill" is the word "skill", and a clause
+# that says "the skill" belongs to that section even though it never writes the label
+# or the whole heading (GRPH-1895). "three" is a count, not a subject, so "Three buckets"
+# is the word "buckets".
+#
+# Pronouns stay IN. Dropping "them" from "D1. Sources and who reads them" reads like the
+# same cleanup, and on the real GRPH-P92 it is not: D1's subject then ties D5's at 1 hit
+# in 2 words for "A rescan … files a source-gone notice", the tie breaks on title length,
+# and the rescan clause moves from D5 to D1 — a wrong assignment bought with a shorter
+# stop list (GRPH-1895, measured against body_hash 49ef50d796f3048e). Adding a word here
+# needs a real-PRD decompose, not a reading of the heading.
+_SUBJECT_STOP = frozenset(
+    "the a an and or who of to for its their with from that this into over per by on in as at "
+    "be is are not one two three four five six seven eight nine ten".split()
+)
+_SLICE_PREFIX = re.compile(
+    r"^\s*(?:(?:AC|PRD)-\d{1,3}|[DEGS]-?\d{1,2})\b[.)\s:—–-]*",
+    re.IGNORECASE,
+)
+
+
+def _subject_words(title: str) -> list[str]:
+    """Content words of a heading, after its slice label and leading number are gone."""
+    cleaned = _SLICE_PREFIX.sub("", title or "")
+    cleaned = re.sub(r"\(.*?\)", " ", _SECTION_NUMBER.sub("", cleaned))
+    words: list[str] = []
+    seen: set[str] = set()
+    for raw in re.split(r"[^A-Za-z0-9]+", cleaned):
+        low = raw.lower()
+        if not low or low in _SUBJECT_STOP or low in seen:
+            continue
+        if re.fullmatch(r"[degs]\d{1,2}", low):
+            continue
+        seen.add(low)
+        words.append(low)
+    return words
+
+
+def _word_in(word: str, text: str) -> bool:
+    """Whole-token match. A trailing s stems when the stem is at least 3 letters, so
+    "source" names "sources", "reports" names "report", and the heading "Runs" names a
+    clause that says "run".
+
+    The floor used to be 4, which left every 4-letter plural — Docs, Logs, Keys, Runs,
+    Bugs — matching nothing while Reports, Buckets and Sources worked, so those sections
+    came back blocked for "no acceptance" (GRPH-1895). Two- and three-letter words still
+    never stem: "as", "is" and "us" are not plurals of anything.
+    """
+    forms = [word]
+    if word.endswith("s") and len(word) > 3:
+        forms.append(word[:-1])
+    elif len(word) >= 4:
+        forms.append(word + "s")
+    for form in forms:
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(form)}(?![A-Za-z0-9])", text or "", re.I):
+            return True
+    return False
+
+
+def _best_subject_section(text: str, titles: list[str]) -> str | None:
+    """The section whose subject the text names most completely.
+
+    Ratio first, so "tokens" is the Tokens section and not half of "Auth tokens".
+    Hit count then breaks a tie where every word of a longer title is present, which
+    is how "Auth tokens" still beats "Auth" when the clause says both words. The
+    full-title pattern runs before this and is unchanged.
+    """
+    scored: list[tuple[float, int, int, str]] = []
+    for title in titles:
+        words = _subject_words(title)
+        if not words:
+            continue
+        hits = sum(1 for word in words if _word_in(word, text))
+        if hits:
+            scored.append((hits / len(words), hits, len(title), title))
+    if not scored:
+        return None
+    scored.sort(reverse=True)
+    return scored[0][3]
+
+
+def _subject_ratio(title: str, text: str) -> float:
+    """How much of `title`'s subject `text` names. 1.0 is the whole subject, so the text
+    cannot be about anything else the heading covers."""
+    words = _subject_words(title)
+    if not words:
+        return 0.0
+    return sum(1 for w in words if _word_in(w, text)) / len(words)
+
+
+#: The endings "-es" is added to whole: "expresses", "boxes", "matches", "pushes". A lone
+#: "s" or a "z" before it is far more often a word that ends in "e" — "leases", "cases",
+#: "refuses", "sizes" — so those lose only the "s".
+_ES_PLURAL_ENDINGS = ("ss", "x", "ch", "sh")
+
+
+def _stem(word: str) -> str:
+    """Cheap singulariser, so a clause and a section agree on "express"/"expresses".
+
+    `_word_in` stems in one direction only: it lets the heading word "source" find
+    "sources" in a clause. Matching a whole clause against a whole section needs both
+    directions, and on the real P92 the missing one is decisive — D2 says "no primitive
+    can express it", the acceptance clause says "no primitive expresses", and without this
+    the layering clause ties D1 and lands nowhere (GRPH-1905).
+
+    "-es" comes off only where it is the ending that was added (GRPH-2401). Taken off
+    everywhere, "merges" became "merg" and "leases" "leas", which no "merge" or "lease" in
+    a section or a heading ever matched. A word that ends in "ss" keeps both: "express"
+    lost one and met "expresses" only as "expres" against "express".
+    """
+    if word.endswith("es") and len(word) > 4 and word[:-2].endswith(_ES_PLURAL_ENDINGS):
+        return word[:-2]
+    if word.endswith("s") and not word.endswith("ss") and len(word) > 3:
+        return word[:-1]
+    return word
+
+
+def _content_words(text: str, prose_only: bool = False) -> set[str]:
+    """The stemmed content words of `text`, as a set.
+
+    `prose_only` drops markdown table rows. A row lists examples rather than stating
+    behaviour, and P92's D1 names every source and every primitive it can propose in one
+    table: counted, that table claims clauses about behaviour the section's prose never
+    states. Dropping it is what separates D2 — which defines the three buckets in prose —
+    from D1 for the layering clause (GRPH-1905: 0.64 against 0.36).
+    """
+    return set(_content_tokens(text, prose_only))
+
+
+#: Grammar, not subject, in a clause matched against section prose. Kept out of
+#: `_SUBJECT_STOP`, which also cleans headings and was measured on P92 (GRPH-1895). On
+#: P104 v1.1 "Let an agent accept a link under the default setting" went to S2 for its
+#: "let" and "under" over S1, which says every content word of it (GRPH-2003).
+_COVER_STOP = frozenset({"let", "under", "without"})
+
+
+def _content_tokens(text: str, prose_only: bool = False) -> list[str]:
+    """`_content_words` in text order, repeats kept, so adjacent pairs can be read off."""
+    if prose_only:
+        text = "\n".join(line for line in (text or "").splitlines()
+                         if not _AC_TABLE_ROW.match(line))
+    out: list[str] = []
+    for raw in re.split(r"[^A-Za-z0-9]+", text or ""):
+        low = raw.lower()
+        # One character is never a subject: the "s" of every possessive was a hit for
+        # every section with an apostrophe in it.
+        if len(low) > 1 and low not in _SUBJECT_STOP and low not in _COVER_STOP:
+            out.append(_stem(low))
+    return out
+
+
+def _pairs(tokens: list[str]) -> set[tuple[str, str]]:
+    return set(itertools.pairwise(tokens))
+
+
+#: How much of a clause a section's own prose has to restate before the clause moves to it
+#: on that evidence alone. A third is the line, not a tuned value: below it the section is
+#: echoing one word back, which is coincidence rather than ownership. Measured on the real
+#: GRPH-P92 (body_hash 49ef50d796f3048e) the weakest clause that does belong to a section
+#: covers 0.34 of its own words, and a clause that belongs nowhere covers 0.00.
+_BODY_COVER_FLOOR = 1 / 3
+
+
+#: A sentence or list-item boundary in section prose.
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def _sentence_cover(want: set[str], body: str, weight: dict[str, float]) -> float:
+    """The weighted share of `want` the body's single best sentence restates (GRPH-2105)."""
+    return max((_weighted(want & set(_content_tokens(sentence, prose_only=True)), weight)
+                for sentence in _SENTENCE_BREAK.split(body or "")), default=0.0)
+
+
+def _specificity(want: set[str], held: dict[str, set[str]]) -> dict[str, float]:
+    """Each clause word's weight: 1 / the number of sections that say it, normalised so
+    the words some section says sum to 1 (GRPH-2401).
+
+    Unweighted, every shared word counted alike, and a PRD's own topic words are shared
+    by every section. On GRPH-P122 "drain", "host" and "lease" run through most of it, so
+    "Only one host merges a drain's PRs at a time." went to Outposts, which says "host"
+    throughout, and "Two hosts … never build the same cluster … after lease expiry" went
+    to Merge and review for its "lease". A word one section alone says is the evidence;
+    one every section says is close to none."""
+    raw = {w: 1.0 / n for w in want if (n := sum(1 for words in held.values() if w in words))}
+    total = sum(raw.values()) or 1.0
+    return {w: v / total for w, v in raw.items()}
+
+
+def _weighted(words: set[str], weight: dict[str, float]) -> float:
+    # Summed in sorted order and rounded, so two sections saying the same words tie
+    # exactly whatever order the set iterates in: the tie-breaks below need `==`.
+    return round(sum(weight.get(w, 0.0) for w in sorted(words)), 9)
+
+
+def _body_cover(clause: str, titles: list[str], bodies: dict[str, str],
+                by_sentence: bool = False) -> str | None:
+    """The section whose own prose restates `clause`, or None when the text does not say.
+
+    The heading subject is what a clause names when the author wrote the acceptance list
+    against the headings. A real PRD does not: P92's D1 is "Sources and who reads them"
+    and the clause that exercises it reads "with a token that cannot read branch
+    protection … the run does not report clean" — one subject word, which D3's heading
+    also carries and outranks, so the clause went to D3 and D1 came back blocked for
+    `no_acceptance` (GRPH-1905). The section's prose is the stronger evidence: it is where
+    the behaviour the clause asserts is specified.
+
+    A tie goes to the one section that also restates the clause's adjacent word pairs;
+    still tied returns None. Two sections covering the clause equally means the text does
+    not decide, and picking one would decide it by section name.
+    """
+    want = _content_words(clause)
+    if not want:
+        return None
+    texts = {t: _content_tokens(f"{t}\n{bodies.get(t, '')}", prose_only=True) for t in titles}
+    cover = {t: len(want & set(texts[t])) / len(want) for t in titles}
+    # GRPH-2105. Whole-section cover rewards a long section for sharing common words: on
+    # P109 Registration (0.55) outscored License acceptance (0.45) for "…signs in and
+    # lands on the accept screen … declining signs out", which only License acceptance
+    # states, in one sentence. With `by_sentence` the best single sentence is added, so the
+    # section that says the behaviour outranks one that only echoes its words.
+    #
+    # Both are weighted by `_specificity` (GRPH-2401), and a section is also credited with
+    # the clause words its own heading says, when they are words fewer than half the
+    # sections say. P122's "Only one host merges …" shares "drain" with Drain record and
+    # "merge" with both Drain record's field list and the heading "Merge and review"; the
+    # heading is what says the section is about merging. A word most sections say — P104's
+    # "item" and "PRD" — is the PRD's topic, and crediting it to the heading that happens to
+    # carry it broke a tie the phrase pairs below decide.
+    held = {t: set(texts[t]) for t in titles}
+    weight = _specificity(want, held)
+    distinct = {w for w in want if 2 * sum(1 for t in titles if w in held[t]) < len(titles)}
+    scored = sorted(((round(_weighted(want & held[t], weight)
+                            + (_sentence_cover(want, bodies.get(t, ""), weight) if by_sentence
+                               else 0.0)
+                            + _weighted(want & distinct & set(_content_tokens(t)), weight), 9),
+                      t) for t in titles), reverse=True)
+    # A decisions list restates the whole PRD in brief, so it echoes every clause; the
+    # section that specifies the surface the clause tests is the owner whenever one
+    # clears the floor. On P106 D5 and D6 outscored Settings UI for "AI settings lists
+    # the Grok CLI as available" (GRPH-2034).
+    built = [(ratio, t) for ratio, t in scored if not _is_decisions_list(bodies.get(t, ""))]
+    if built and any(cover[t] >= _BODY_COVER_FLOOR for _r, t in built):
+        scored = built
+    # The floor is read on whole-section cover, as it was measured; the ranking is above.
+    scored = [(ratio, t) for ratio, t in scored if cover[t] >= _BODY_COVER_FLOOR]
+    if not scored:
+        return None
+    best = scored[0]
+    tied = [t for ratio, t in scored if ratio == best[0]]
+    if len(tied) == 1:
+        return best[1]
+    # Equal word cover: the section that restates the clause's phrases, not only its words,
+    # says it. P104's "Show a linked PRD's item body to a reader without read access"
+    # covers S1, S2 and S4 equally word by word; only S4 says "linked PRD", "item bodies"
+    # and "read access" (GRPH-2003). Still tied is still undecided.
+    pairs = _pairs(_content_tokens(clause))
+    ranked = sorted(((len(pairs & _pairs(texts[t])), t) for t in tied), reverse=True)
+    if ranked[0][0] == 0:
+        return None
+    if ranked[0][0] != ranked[1][0]:
+        return ranked[0][1]
+    # Still tied on phrases: the clause's subject — its opening pair once any condition
+    # is read off — says what it tests. P106's "On a laptop with the Grok CLI signed in,
+    # AI settings lists the Grok CLI…" ties the AI settings lead and the Setup wizard on
+    # words and phrases; only the lead says "AI settings" (GRPH-2034).
+    subject = _subject_pair(clause)
+    top = [t for n, t in ranked if n == ranked[0][0]]
+    owners = [t for t in top if subject is not None and subject in _pairs(texts[t])]
+    return owners[0] if len(owners) == 1 else None
+
+
+def _subject_pair(clause: str) -> tuple[str, str] | None:
+    """The clause's subject: its opening content-word pair once any condition is read off.
+
+    "On a laptop with Claude Code signed in, after `gban setup`, AI settings lists …" is
+    ("ai", "setting"): the surface the clause observes, not the harness its condition names.
+    None when fewer than two content words follow the condition."""
+    lead = _PRECONDITION.match(clause or "")
+    subject = _content_tokens(clause[lead.end():] if lead else clause)[:2]
+    return (subject[0], subject[1]) if len(subject) == 2 else None
+
+
+#: A clause's opening condition: "With the bridge stopped, ", "On a laptop with X signed
+#: in, after `gban setup`, ". Chained leads are one precondition.
+_PRECONDITION = re.compile(
+    r"^\s*(?:(?:with|without|when|whenever|if|once|after|before|while|on|given|unless)"
+    r"\b[^,;:]*,\s*)+", re.IGNORECASE)
+
+#: A decision bullet: "- **D5 — Detected, then offered.**".
+_DECISION_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\*\*D-?\d+\b")
+_LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+
+
+def _is_decisions_list(body: str) -> bool:
+    """Whether a section is nothing but bold `Dn —` decision bullets.
+
+    Such a section records what was decided across the PRD; it builds nothing itself, so
+    prose overlap with it is not ownership (GRPH-2034)."""
+    lines = [line for line in (body or "").splitlines() if line.strip()]
+    items = [line for line in lines if _LIST_ITEM.match(line)]
+    if not items or not all(_DECISION_ITEM.match(line) for line in items):
+        return False
+    # Continuation lines are indented under their bullet; any other prose is a section
+    # that says something of its own.
+    return all(line in items or line[:1].isspace() for line in lines)
+
+
+def _after_precondition(clause: str, title: str) -> str | None:
+    """The clause past its opening condition, when `title` is named only in that condition.
+
+    None when the clause has no such opening, or names `title` past it too: "With another
+    process holding the bridge's port, the bridge exits…" is still the Bridge's."""
+    pat = _clause_title_pattern(title)
+    lead = _PRECONDITION.match(clause or "")
+    if pat is None or lead is None:
+        return None
+    rest = clause[lead.end():]
+    if not pat.search(lead.group(0)) or pat.search(rest) or not rest.strip():
+        return None
+    return rest
+
+
+def _clause_section(clause: str, group: str, titles: list[str],
+                    bodies: dict[str, str] | None = None) -> str | None:
+    """The section a clause belongs to: its sub-heading names it, else the clause does.
+
+    A clause that names a section outright — its key, its whole title, or every word of
+    its subject — belongs to that section and nothing else is consulted. Otherwise the
+    section whose prose restates the clause wins, when `bodies` is given and one section
+    clearly does (GRPH-1905).
+
+    A clause under a sub-heading is never matched against section prose: its group says
+    which piece of a section it belongs to, and `claim_subheading_clauses` is what routes
+    it there. Letting a piece's clause land on the whole section is how a split section
+    loses the clauses that justified splitting it.
+    """
+    def named(text: str) -> tuple[str | None, float]:
+        key = _section_key(text)
+        hits = [t for t in titles if key and _section_key(t) == key]
+        if not hits:
+            hits = [t for t in titles
+                    if (pat := _clause_title_pattern(t)) is not None and pat.search(text or "")]
+        if hits:
+            # Longest title wins, so "Auth tokens" is not claimed by a section called "Auth".
+            return max(hits, key=len), 1.0
+        # A flat list names the subject ("the skill", "a rescan") and not the heading.
+        best = _best_subject_section(text, titles)
+        return best, (_subject_ratio(best, text) if best is not None else 0.0)
+
+    if group:
+        return named(group)[0] or named(clause)[0]
+    hit, ratio = named(clause)
+    if hit is not None and ratio >= 1.0:
+        if bodies is not None:
+            # The title is only the clause's precondition ("With the bridge stopped, the
+            # wizard choice is visible…"): what follows is what the clause tests, and the
+            # section whose prose specifies that owns it (GRPH-2034).
+            rest = _after_precondition(clause, hit)
+            if rest is not None:
+                return _body_cover(rest, titles, bodies, by_sentence=True) or hit
+        return hit
+    if bodies is None:
+        return hit
+    return _body_cover(clause, titles, bodies, by_sentence=True) or hit
+
+
+#: A clause's lead: "**Sabotage (S1, S2, S4):**" or "**S1, S2:**" before the clause text.
+_CLAUSE_LEAD = re.compile(r"^\s*\*\*([^*\n]+?)\*\*|^\s*([^:\n]{1,60}):")
+_LABEL_TOKEN = re.compile(r"(?<![A-Za-z0-9])((?:AC|PRD)-\d{1,3}|[DEGS]-?\d{1,2})(?![A-Za-z0-9])",
+                          re.IGNORECASE)
+
+
+def _label_key(label: str) -> str:
+    return label.replace("-", "").upper()
+
+
+def _lead_sections(clause: str, group: str, titles: list[str],
+                   universe: list[str] | None = None) -> list[str]:
+    """The sections a clause's lead or sub-heading names by slice label, in title order.
+
+    P104 v1.0 had a sabotage clause that covers S1, S2 and S4 and a cross-org clause that
+    covers S1 and S2; each landed on one section (GRPH-1980). The lead is the clause's
+    opening bold label (or text before its first colon), plus its group: a label named in
+    passing further into the clause says nothing about where the clause belongs.
+
+    `universe` is every section of the PRD, `titles` the ones this call may assign to.
+    Labels resolve against the universe and the answer is cut to `titles`, so a clause
+    led by a section that is not on offer — already covered, on a rerun — names that
+    section and no other. Resolved against `titles` alone, "**S1:**" read as no lead
+    once S1 was filed, and the clause fell to S2 through S2's prose (GRPH-2003).
+    """
+    named = _lead_named(clause, group, universe or titles)
+    return [t for t in named if t in titles]
+
+
+def _lead_named(clause: str, group: str, titles: list[str]) -> list[str]:
+    """`_lead_sections` before it is cut to the sections on offer."""
+    labelled: dict[str, str] = {}
+    for title in titles:
+        found = _SLICE_PREFIX.match(title or "")
+        token = _LABEL_TOKEN.match(found.group(0).strip()) if found else None
+        if token:
+            labelled.setdefault(_label_key(token.group(1)), title)
+    if not labelled:
+        return []
+    lead = _CLAUSE_LEAD.match(clause or "")
+    texts = [group or ""]
+    if lead:
+        texts.append(next(g for g in lead.groups() if g))
+    out: list[str] = []
+    for text in texts:
+        for token in _LABEL_TOKEN.findall(text):
+            title = labelled.get(_label_key(token))
+            if title and title not in out:
+                out.append(title)
+    return sorted(out, key=titles.index)
+
+
+def clause_sections(clause: str, group: str, titles: list[str],
+                    bodies: dict[str, str] | None = None,
+                    universe: list[str] | None = None) -> list[str]:
+    """Every section a clause belongs to: all the ones its lead names, else the one
+    `_clause_section` finds, else none — cut to `titles`, the sections on offer.
+
+    A lead that names one section is as final as one that names two (GRPH-2003): a
+    `**S1:**` clause is S1's however much of S2's prose it echoes. `universe` is every
+    section a clause could belong to, `titles` included; a clause whose owner is outside
+    `titles` (filed by an earlier call) goes nowhere rather than to the next-best section.
+    On P104's rerun, S1 was filed, and S1's clauses and sabotage all fell to S2."""
+    return [t for t in _clause_owners(clause, group, titles, bodies, universe) if t in titles]
+
+
+def _clause_owners(clause: str, group: str, titles: list[str],
+                   bodies: dict[str, str] | None, universe: list[str] | None) -> list[str]:
+    pool = list(universe) if universe else list(titles)
+    pool += [t for t in titles if t not in pool]
+    # A label resolves against every section of the PRD: "S1" names S1 even when S1 is
+    # framing to this call.
+    named = _lead_named(clause, group, list(bodies) if bodies else pool)
+    if named:
+        return named
+    held = _lead_piece_sections(clause, pool, bodies)
+    if held:
+        return held
+    target = _clause_section(clause, group, pool, bodies)
+    return [target] if target is not None else []
+
+
+def _lead_key(clause: str) -> str:
+    """The clause's lead — its opening bold label or text before its first colon — keyed
+    as `_section_key` keys a heading, or "" when the clause has no lead."""
+    lead = _CLAUSE_LEAD.match(clause or "")
+    if lead is None:
+        return ""
+    return _section_key(next(g for g in lead.groups() if g))
+
+
+def _lead_piece_sections(clause: str, pool: list[str],
+                         bodies: dict[str, str] | None) -> list[str]:
+    """The sections in `pool` holding a piece whose heading is the clause's lead.
+
+    GRPH-2317. P118's acceptance leads each clause with the bold piece it tests
+    ("Planner mark: an item tagged …"), and the piece sits inside a section titled
+    something else ("Routing to S"). Matched against titles, the lead named nothing and
+    the clause fell to word overlap, which a section dense in the clause's common words
+    ("tier") won over the one that holds the piece. The piece heading is the same one
+    `section_groups` cuts a split on, keyed as `_section_key` keys it. A piece held by two
+    sections names both, as a lead naming two slice labels does (GRPH-1980).
+    """
+    key = _lead_key(clause)
+    if not key or not bodies:
+        return []
+    return [title for title in pool
+            if any(heading and _section_key(heading) == key
+                   for heading, _b in section_groups(bodies.get(title, "")))]
+
+
+def lead_owned_elsewhere(clause: str, group: str, titles: list[str],
+                         bodies: dict[str, str] | None,
+                         universe: list[str] | None = None) -> bool:
+    """Whether the clause belongs only to sections that are not on offer.
+
+    Such a clause is another call's — its section was filed earlier — so it is neither
+    copied elsewhere nor reported as mapping to no section."""
+    owners = _clause_owners(clause, group, titles, bodies, universe)
+    pool = universe or titles
+    return (bool(owners) and not any(t in titles for t in owners)
+            and any(t in pool for t in owners))
+
+
+def unfiled_owners(clause: str, group: str, titles: list[str],
+                   bodies: dict[str, str] | None,
+                   universe: list[str] | None = None) -> list[str]:
+    """The sections a clause belongs to when none of them is on offer or already filed.
+
+    A label resolves against every section of the PRD, so `**S3:**` names S3 even when
+    S3 is framing that no call will file (GRPH-2004). Such a clause is not another call's:
+    no item will ever carry it. It is neither unassigned (it names its section) nor owned
+    elsewhere, and `lead_owned_elsewhere` treating it as the latter discarded it silently.
+    Empty when the clause has an owner on offer, an owner in `universe`, or no owner."""
+    owners = _clause_owners(clause, group, titles, bodies, universe)
+    pool = universe or titles
+    if not owners or any(t in titles or t in pool for t in owners):
+        return []
+    return owners
+
+
+def assign_acceptance(body: str, titles: list[str],
+                      bodies: dict[str, str] | None = None,
+                      universe: list[str] | None = None,
+                      ) -> tuple[dict[str, list[str]], list[str]]:
+    """Per-section acceptance clauses, and the clauses that map to no section.
+
+    `bodies` is `section_bodies(body)` when the caller already has it, so a decompose
+    parses the PRD once. A clause whose lead names several sections lands on each of them
+    (`clause_sections`, GRPH-1980), never silently on one.
+    """
+    if bodies is None:
+        bodies = section_bodies(body)
+    by_section: dict[str, list[str]] = {}
+    unassigned: list[str] = []
+    for clause, _group, route, group in acceptance_routes(body):
+        targets = clause_sections(route, group, titles, bodies, universe)
+        if not targets and not lead_owned_elsewhere(route, group, titles, bodies, universe):
+            unassigned.append(clause)
+        for target in targets:
+            by_section.setdefault(target, []).append(clause)
+    return by_section, unassigned
+
+
+# GRPH-1895. P92's false touchpoints scored 0.61–0.66 and the section named none of
+# those paths. The floor sits above that band: a search hit at or above it is proposed
+# on its own. Below it, the hit is proposed only with a second signal — the section
+# also names the path. A path the section names only as something it reads is not a
+# write touchpoint either way.
+_TP_SCORE_FLOOR = 0.75
+_TP_MAX = 5
+_READ_CUE = re.compile(r"\b(?:reads?|reading)\b", re.IGNORECASE)
+_WRITE_CUE = re.compile(
+    r"\b(?:creates?|creating|writes?|writing|edits?|editing|changes?|changing|"
+    r"updates?|updating|modif(?:y|ies|ying)|adds?|adding|implements?|implementing|"
+    r"replaces?|replacing|deletes?|deleting)\b",
+    re.IGNORECASE,
+)
+# Straight or curly double quotes, on one line. Text inside them is being quoted.
+_QUOTED_SPAN = re.compile(r'"[^"\n]*"|\u201c[^\u201d\n]*\u201d')
+#: A parenthetical on one line, innermost: its verbs are the aside's (GRPH-2024).
+_PAREN_ASIDE = re.compile(r"\([^()\n]*\)")
+
+
+def _file_name_in_text(base: str, text: str) -> bool:
+    """Whether lowercased `base` is a whole token of already-lowercased `text`.
+
+    `/`, `.`, `_` and `-` are separators, so `graph` is not a token of `Graphban`.
+    A bare directory name has neither an extension nor a path separator and is not
+    this tier: `code` is a whole token of `device-code`, and it matches only when
+    the full path is named.
+    """
+    if len(base) <= 3 or ("." not in base and "/" not in base):
+        return False
+    # GRPH-2377. Asked once per graph node per section: a substring miss answers it
+    # without compiling a pattern for every file name in the repository.
+    if base not in text:
+        return False
+    return re.search(rf"(?<![A-Za-z0-9]){re.escape(base)}(?![A-Za-z0-9])", text) is not None
+
+
+def _mention_cues(text: str) -> list[tuple[int, str]]:
+    """`(offset, 'read'|'write')` for every verb in `text`, sorted, quoted spans skipped.
+
+    A double-quoted span is text the section is quoting, not something the work does:
+    P92's D1 lists `"DO NOT EDIT" headers` as a marker a parser looks for, and that
+    "edit" was the nearest cue for every path the section named after it (GRPH-1895).
+    """
+    return list(_mention_cues_of(text))
+
+
+@functools.lru_cache(maxsize=64)
+def _mention_cues_of(text: str) -> tuple[tuple[int, str], ...]:
+    """`_mention_cues`, memoized on the text (GRPH-2377).
+
+    `propose_touchpoints` asks `_is_read_only_path` once per graph node, and every ask
+    rescanned the same section for verbs: 300k scans of one text on a repo-sized graph
+    were most of a two-minute decompose.
+    """
+    quoted = [(m.start(), m.end()) for m in _QUOTED_SPAN.finditer(text)]
+    out: list[tuple[int, str]] = []
+    for pattern, kind in ((_WRITE_CUE, "write"), (_READ_CUE, "read")):
+        for m in pattern.finditer(text):
+            if not any(start <= m.start() < end for start, end in quoted):
+                out.append((m.start(), kind))
+    out.sort()
+    return tuple(out)
+
+
+#: A blank line: the end of a paragraph, list block or heading block.
+_PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
+
+
+def _mention_role(text: str, needle: str, paragraph: bool = False) -> str:
+    """'read' when every mention of `needle` is a read, 'write' otherwise, '' if absent.
+
+    The cue is the nearest verb before the mention, however far back it sits, so
+    "reads `AGENTS.md` and change parser.py" does not paint both paths with one
+    sentence. A mention no verb precedes is a write: the section named the path.
+
+    The window used to stop 80 characters back, and the cap did no work the
+    nearest-verb rule was not already doing. P92's D1 names its sources in a markdown
+    table row and says two paragraphs later that agent guidance files "are read, never
+    replaced"; inside 80 characters the row carried no evidence at all, so `AGENTS.md`,
+    `CLAUDE.md`, `.cursorrules` and `CONTRIBUTING.md` all defaulted to write and came
+    back as the section's only touchpoints — the symptom this item was filed for.
+
+    `paragraph=True` stops the reach at a blank line: only a verb in the mention's own
+    paragraph sets its role (GRPH-2183). That is the scope for a repository path the
+    section writes out in full. P111's D1 says "the non-empty-read check" in a bullet
+    of its preamble and D2 says "Files are read, never built" — both about the files
+    the tool reads in a user's repo — and every piece's "Fixture: `cli/tests/fixtures/go/`"
+    after them read as a read, so neither section kept one fixture directory.
+    """
+    if not needle:
+        return ""
+    raw = text or ""
+    low = raw.lower()
+    needle_l = needle.lower()
+    # GRPH-2377. Most callers ask about a node the section never names: answered before
+    # any verb, paragraph or aside is scanned.
+    if needle_l not in low:
+        return ""
+    cues = _mention_cues_of(raw)
+    breaks = [m.end() for m in _PARAGRAPH_BREAK.finditer(raw)] if paragraph else []
+    # GRPH-2024. A verb inside a parenthetical is the aside's, not the sentence's: P105's
+    # S1 says "(…, calibration it was read under) is shared by every job, with its model
+    # in `backend/app/models/__init__.py`", and that "read" made every path after it a read.
+    asides = [(m.start(), m.end()) for m in _PAREN_ASIDE.finditer(raw)]
+    roles: list[str] = []
+    start = 0
+    while True:
+        i = low.find(needle_l, start)
+        if i < 0:
+            break
+        after = i + len(needle_l)
+        before_ok = i == 0 or not low[i - 1].isalnum()
+        after_ok = after >= len(low) or not low[after].isalnum()
+        if before_ok and after_ok:
+            role = "write"
+            floor = max((b for b in breaks if b <= i), default=0)
+            for pos, kind in cues:
+                if pos >= i:
+                    break
+                if pos < floor or any(a <= pos < b <= i for a, b in asides):
+                    continue
+                role = kind
+            roles.append(role)
+        start = after or i + 1
+    if not roles:
+        return ""
+    return "read" if all(role == "read" for role in roles) else "write"
+
+
+def _is_read_only_path(text: str, path: str, outright: bool = False) -> bool:
+    """True when the section names `path` (or its file name) only as something it reads.
+
+    `outright`: the section writes `path` out in full, so only a read verb in the same
+    paragraph as each mention makes it a read (GRPH-2183).
+    """
+    role = _mention_role(text, path, paragraph=outright)
+    if outright:
+        return role == "read"
+    if not role:
+        base = path.rsplit("/", 1)[-1]
+        if base and base != path:
+            role = _mention_role(text, base)
+    return role == "read"
+
+
+def _text_names_path(text: str, path: str) -> bool:
+    """Whether the section text names `path` or its file, the second touchpoint signal."""
+    low = (text or "").lower()
+    if path.lower() in low:
+        return True
+    return _file_name_in_text(path.rsplit("/", 1)[-1].lower(), low)
+
+
+#: What may follow a directory prefix for the rest to be a path and not prose.
+_PATH_CHAR = r"[A-Za-z0-9_.\-]"
+
+
+def _shadowed_directory(path: str, text_low: str, matched: list[str]) -> bool:
+    """Whether `path` is a container the section names something under (GRPH-1910).
+
+    A directory node satisfies `path in text` as a prefix of every file named beneath
+    it, so P99's "3. The server alert" proposed `backend/alembic`,
+    `backend/alembic/versions`, `backend/app`, `backend/app/routers`,
+    `backend/app/routers/fleet.py` — five slots, four of them containers — and
+    `_TP_MAX` truncated the files the section actually named.
+
+    Two signals, because a file under it is named either way: another matched path
+    sits under it, or the text goes on past `path/` with a path character. The second
+    catches a file that is not a node yet. A container with nothing named under it
+    stays — "a migration in `backend/alembic/versions/`" is the write target, and
+    dropping it would leave the section with no touchpoint at all.
+
+    A container also reaches the set without the section naming its path at all: a
+    resolved name places one, where "the Rules page" lands on `web/src/features/rules/`
+    and a bare backticked `app` on `backend/app` through its stem. Neither passes the
+    lexical tier, so `propose_touchpoints` asks again over the whole set at its return
+    (GRPH-1930).
+    """
+    prefix = (path or "").rstrip("/")
+    if not prefix:
+        return False
+    # `other != path`: a resolved directory carries its own trailing slash, so without the
+    # exclusion it would be a prefix of itself and every surface name would drop out.
+    if any(other != path and other.startswith(f"{prefix}/") for other in matched):
+        return True
+    return re.search(re.escape(f"{prefix}/".lower()) + _PATH_CHAR, text_low) is not None
+
+
+# GRPH-1906. P92's sections name what they change — `propose_rule`, `build.engine_evidence`,
+# `gban rules import`, the Rules page — and not one of those names is a path, so neither
+# lexical tier saw anything and the semantic tier could not carry them: on the live graph
+# (revision 61bf37fa) even an exact symbol-name query scores 0.72, under `_TP_SCORE_FLOOR`,
+# and a rule id scores 0.70 on its own test file. All five sections came back
+# `touchpoints: []` and blocked. A name the graph can place is a sharper signal than a
+# whole-section similarity score, and it does not depend on which embedder the box runs.
+_BACKTICK_SPAN = re.compile(r"`([^`\n]+)`")
+_FENCED_BLOCK = re.compile(r"```.*?```", re.DOTALL)
+#: `gban rules import --prose` → the program `gban` and the subcommand `rules`.
+_CLI_COMMAND = re.compile(r"^([A-Za-z][\w.-]*)\s+([a-z][\w-]*)")
+#: A symbol, rule id or file name: `propose_rule`, `build.engine_evidence`, `AGENTS.md`.
+#: No hyphen and no slash on purpose: a git attribute (`linguist-generated`) is not a name
+#: the graph holds, and a path belongs to the tiers that already read paths.
+_CODE_NAME = re.compile(r"^[A-Za-z_][\w.]*$")
+#: A capitalized product surface and the UI word after it: "the Rules page", "a Live view".
+_SURFACE_NAME = re.compile(r"\b([A-Z][\w-]*)\s+(page|view|screen|panel|board|dialog)\b")
+#: A path that tests, fixtures or migrates a definition rather than holding it.
+_TESTISH_PATH = re.compile(r"(?:^|/)(?:tests?|__tests__|fixtures)/|\.test\.|(?:^|/)test_[^/]*$")
+_MIGRATION_PATH = re.compile(r"(?:^|/)(?:alembic/versions|migrations)/")
+
+
+def _node_file(node) -> str:
+    """The file a node lives in. A symbol node's path is `file::name`."""
+    return (getattr(node, "path", "") or "").split("::", 1)[0]
+
+
+def _node_stem(path: str) -> str:
+    """`backend/app/services/rules.py` → `rules`; `AGENTS.md` → `AGENTS`."""
+    base = (path or "").rsplit("/", 1)[-1]
+    return base.rsplit(".", 1)[0] if "." in base else base
+
+
+def _dir_of(path: str) -> str:
+    """The directory a path sits in, or "" when it sits at the root."""
+    return path.rsplit("/", 1)[0] if "/" in path else ""
+
+
+def _definition_rank(path: str) -> int:
+    """0 for a path that can hold a definition, higher for a migration or a test of it.
+
+    Resolving a name is for naming the file the work changes, so a rule id the graph
+    describes in two places lands on the module and not on its test.
+    """
+    if _TESTISH_PATH.search(path or ""):
+        return 2
+    if _MIGRATION_PATH.search(path or ""):
+        return 1
+    return 0
+
+
+def _whole_token(text: str, token: str) -> bool:
+    """Whether lowercased `token` occurs in lowercased `text` as one whole token."""
+    return re.search(rf"(?<![a-z0-9_]){re.escape(token)}(?![a-z0-9_])", text) is not None
+
+
+def _named_things(text: str) -> list[tuple[str, str]]:
+    """`(token, kind)` for the names a section uses that the code graph may be able to place.
+
+    `kind` is "command" for a backticked `gban rules import`, "name" for a backticked
+    symbol, rule id or file name, and "surface" for a product page the section draws on.
+    Text inside a fenced block is code the section quotes, not a name it uses.
+    """
+    body = _FENCED_BLOCK.sub(" ", text or "")
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for span in _BACKTICK_SPAN.finditer(body):
+        token = " ".join(span.group(1).split())
+        low = token.lower()
+        if not token or low in seen or "/" in token or "*" in token:
+            continue
+        if _CLI_COMMAND.match(token):
+            kind = "command"
+        elif _CODE_NAME.match(token):
+            kind = "name"
+        else:
+            continue
+        seen.add(low)
+        out.append((token, kind))
+    for match in _SURFACE_NAME.finditer(body):
+        name = match.group(1)
+        if name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        out.append((f"{name} {match.group(2)}", "surface"))
+    return out
+
+
+#: A verb that asks for a change to what follows it (GRPH-2105): `_WRITE_CUE` plus the
+#: words a section uses about a command or file it changes.
+_CHANGE_CUE = re.compile(
+    _WRITE_CUE.pattern + r"|\b(?:extends?|extending|renames?|renaming|removes?|removing|"
+    r"teach(?:es)?|gains?|gives?|fix(?:es)?|rewrites?|moves?|wires?|introduces?|new)\b",
+    re.IGNORECASE)
+#: A determiner that opens a noun phrase: "the `start.sh` / `graphban init` operator".
+_DETERMINER_BEFORE = re.compile(
+    r"\b(?:the|a|an|its|their|this|that|each|every|any|our|your)\s+"
+    r"(?:`[^`\n]+`\s*(?:/|,|and|or)\s*)*$", re.IGNORECASE)
+#: What follows a token in a noun phrase: more tokens, then the noun the token modifies.
+_NOUN_AFTER = re.compile(r"^(?:\s*(?:/|,|and|or)\s*`[^`\n]+`)*\s+([a-z][a-z-]*)\b")
+#: Words after a token that make it the subject of a clause, not a modifier of a noun.
+_NOT_A_NOUN = frozenset({
+    "is", "are", "was", "were", "be", "has", "have", "does", "do", "can", "will", "must",
+    "should", "may", "now", "also", "still", "never", "always", "only", "then", "runs",
+    "lives", "reads", "writes", "prints", "opens", "files", "returns", "takes", "accepts",
+    "exits", "fails", "refuses", "gets", "sends", "posts", "calls", "starts", "stops",
+    "on", "in", "at", "to", "for", "from", "with", "without", "by", "of", "as", "into",
+    "when", "if", "after", "before", "so", "but", "which", "that", "who",
+})
+_PHRASE_SENTENCE_END = re.compile(r"[.!?](?=\s)|\n")
+
+
+def _passing_mention(raw: str, token: str) -> bool:
+    """Whether every backticked mention of `token` only says WHICH thing (GRPH-2105).
+
+    P109's Registration says "the `start.sh` / `graphban init` operator account are
+    registered when…": the two tokens modify "operator account", and the section changes
+    neither. A mention is passing when it sits in a noun phrase — a determiner before it,
+    the noun it modifies after it — and no change verb governs that phrase (within three
+    words either side). A token in the heading (the first line), or in a phrase a change
+    verb governs ("Add a `graphban init --json` flag"), is not passing. False when the
+    token is not backticked.
+    """
+    body = _FENCED_BLOCK.sub(" ", raw or "")
+    heading, _, _rest = body.partition("\n")
+    needle = f"`{token}"
+    if needle.lower() in heading.lower():
+        return False
+    low = body.lower()
+    seen = False
+    start = 0
+    while (i := low.find(needle.lower(), start)) >= 0:
+        close = body.find("`", i + 1)
+        if close < 0:
+            return False
+        start = close + 1
+        if body[i + 1:close].strip().lower() != token.lower() \
+                and not body[i + 1:close].lower().startswith(f"{token.lower()} "):
+            continue
+        seen = True
+        ends = [m.end() for m in _PHRASE_SENTENCE_END.finditer(body, 0, i)]
+        s_start = ends[-1] if ends else 0
+        nxt = _PHRASE_SENTENCE_END.search(body, close + 1)
+        s_end = nxt.start() if nxt else len(body)
+        det = _DETERMINER_BEFORE.search(body[s_start:i])
+        if not det:
+            return False
+        after = _NOUN_AFTER.match(body[close + 1:s_end])
+        if not after or after.group(1).lower() in _NOT_A_NOUN:
+            return False
+        # The noun phrase is the object or subject of a change: "Add a `graphban init
+        # --json` flag", "the `graphban init` command gains a flag". A verb elsewhere in
+        # the sentence is about something else ("Accounts the server creates itself (the
+        # `graphban init` operator)").
+        # An opening parenthesis or a comma starts a new phrase the verb does not reach.
+        before = re.split(r"[(,;:]", body[s_start:s_start + det.start()])[-1].split()[-3:]
+        rest = body[close + 1 + after.end(1):s_end].split()[:3]
+        if _CHANGE_CUE.search(" ".join(before)) or _CHANGE_CUE.search(" ".join(rest)):
+            return False
+    return seen
+
+
+def _is_dot_path(path: str) -> bool:
+    """Whether any segment of `path` is a dot-directory (`.cursor/`, `.claude/`, …)."""
+    return any(seg.startswith(".") and seg not in {".", ".."} for seg in path.split("/"))
+
+
+def _sibling_dirs(nodes, name: str) -> list[str]:
+    """Directories in the graph whose own name is `name`, densest first.
+
+    Density is what makes a directory the nearest existing sibling of a module that does
+    not exist yet: the place the graph already holds the most of that kind of file in.
+    """
+    counts: dict[str, int] = {}
+    for n in nodes:
+        directory = _dir_of(_node_file(n))
+        if directory and directory.rsplit("/", 1)[-1].lower() == name.lower():
+            counts[directory] = counts.get(directory, 0) + 1
+    return [d for d, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
+def _sibling_extension(nodes, directory: str) -> str:
+    """The extension `directory`'s files mostly use, so a create looks like its siblings."""
+    counts: dict[str, int] = {}
+    for n in nodes:
+        path = _node_file(n)
+        if _dir_of(path) != directory:
+            continue
+        base = path.rsplit("/", 1)[-1]
+        if "." in base:
+            ext = base[base.index("."):]
+            counts[ext] = counts.get(ext, 0) + 1
+    if not counts:
+        return ""
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+
+
+def _existing_module(nodes, directory: str, name: str,
+                     member: str = "") -> tuple[str, str] | None:
+    """`(path, what)` for the module `directory/name` the graph already holds, file or package.
+
+    GRPH-2247. `fleet/src/gbfleet/bench/` is a package (`__init__.py`, `run.py`, …), so a
+    create of `fleet/src/gbfleet/bench.py` beside it would clash with it, and the reverse
+    holds for a directory beside `bench.py`. A package resolves to its `member` module when
+    it holds one (`bench/run.py` for `gbfleet bench run`), else to its `__init__` file, else
+    to the directory. None when neither a file nor a package of that name exists.
+    """
+    low = name.lower()
+    package = f"{directory}/{name}" if directory else name
+    files = sorted({_node_file(n) for n in nodes})
+    for path in files:
+        if _dir_of(path) == directory and _node_stem(path).lower() == low \
+                and "." in path.rsplit("/", 1)[-1]:
+            return path, "module"
+    inside = [p for p in files if p.lower().startswith(package.lower() + "/")]
+    if not inside:
+        return None
+    direct = [p for p in inside if _dir_of(p).lower() == package.lower()]
+    if member:
+        hits = [p for p in direct if _node_stem(p).lower() == member.lower()]
+        if hits:
+            return min(hits, key=lambda p: (len(p), p)), "member"
+    inits = [p for p in direct if _node_stem(p) in {"__init__", "index", "mod"}]
+    if inits:
+        return min(inits, key=lambda p: (len(p), p)), "package"
+    return f"{package}/", "package"
+
+
+#: Edge types that say a file depends on another: a mention's own reads.
+_DEPENDS_EDGES = frozenset({"imports", "calls", "references"})
+#: Path words too common to say two files are about the same thing.
+_PATH_STOP = frozenset({"test", "tests", "init", "spec", "index", "main", "util", "utils"})
+
+
+def _name_word(word: str) -> str:
+    """A plural file-name word made singular: `rules` → `rule`, `toggles` → `toggle`.
+
+    Not `_stem`, which until GRPH-2401 dropped every `es` and so read `rules` as `rul`: the
+    registry `rules.py` then shared no word with `test_done_predicates_rule.py` and fell
+    out of the candidates.
+    """
+    return word[:-1] if word.endswith("s") and not word.endswith("ss") and len(word) > 3 else word
+
+
+def _path_words(path: str) -> set[str]:
+    """The words of a path's file stem: `test_done_predicates_rule.py` → done, predicate, rule."""
+    return {_name_word(w) for w in re.split(r"[^a-z0-9]+", _node_stem(path).lower())
+            if len(w) > 2 and w not in _PATH_STOP}
+
+
+def _dependency_map(edges) -> dict[str, set[str]]:
+    """`src → {dst}` for every edge that says src depends on dst.
+
+    A `tested_by` edge runs module → test, so it is read backwards: the test depends on
+    the module it tests.
+    """
+    out: dict[str, set[str]] = {}
+    for e in edges or ():
+        src, dst = getattr(e, "src", "") or "", getattr(e, "dst", "") or ""
+        kind = getattr(e, "type", "") or "imports"
+        if not src or not dst or src == dst:
+            continue
+        if kind == "tested_by":
+            out.setdefault(dst, set()).add(src)
+        elif kind in _DEPENDS_EDGES:
+            out.setdefault(src, set()).add(dst)
+    return out
+
+
+def _definition_of_mention(token: str, mentioners: list[str],
+                           depends: dict[str, set[str]]) -> tuple[str, str] | None:
+    """`(path, mentioner)` for the file that defines what `mentioners` only name (GRPH-1937).
+
+    A graph entry that names `merge.done_predicates` is a mention, not a definition: on
+    P92's D1 and D2 that tier proposed `test_done_predicates_rule.py`,
+    `test_exclusive_areas_rule.py` and `test_rule_engine_evidence.py`, and
+    `fleet/src/gbfleet/supervisor.py` for `build.generated_files` — tests and a consumer.
+    The ids are defined in `backend/app/services/rule_toggles.py`, which no entry names.
+
+    What a mention can say is what it depends on. A candidate is a file a mentioner
+    imports, calls, references or is tested by that shares a word with the mentioner's
+    own name or with the token (`test_done_predicates_rule` → `rule_toggles`, `rules`;
+    not `items`, `db` or `config`) and is not itself a test, a migration or a package
+    `__init__`. Ranked by how many mentioners depend on it, then by how many other
+    candidates depend on it — `rules.py` imports `rule_toggles.py`, so the toggles are the
+    definition the registry builds on. A mention with no such candidate places nothing:
+    `supervisor.py` shares no word with `test_generated_files_rule`, so the rule id it
+    reads is not proposed through it.
+    """
+    token_words = {_name_word(w) for w in re.split(r"[^a-z0-9]+", token.lower()) if len(w) > 2}
+    votes: dict[str, set[str]] = {}
+    for m in mentioners:
+        words = _path_words(m) | token_words
+        for dst in depends.get(m, ()):
+            if _definition_rank(dst) or _node_stem(dst) == "__init__":
+                continue
+            if _path_words(dst) & words:
+                votes.setdefault(dst, set()).add(m)
+    if not votes:
+        return None
+    candidates = set(votes)
+
+    def built_on(path: str) -> int:
+        return sum(1 for other in candidates if other != path and path in depends.get(other, ()))
+
+    best = min(candidates, key=lambda p: (-len(votes[p]), -built_on(p), len(p), p))
+    return best, sorted(votes[best])[0]
+
+
+#: A backticked token that is one plain lowercase word: `question`, `note`, `directive`.
+_PLAIN_WORD = re.compile(r"[a-z]+")
+#: `links.link_endpoints`, `items.HIDDEN_REF`: a module and a name in it. A leading path
+#: (`services/links.link_endpoints`) is the same module.
+_MODULE_SYMBOL = re.compile(r"^(?:[\w-]+/)*([A-Za-z_]\w*)\.([A-Za-z_]\w*)$")
+
+
+def module_qualifiers(text: str) -> dict[str, str]:
+    """`{name: module}` for each `module.name` the text backticks, when only one module has it.
+
+    P104's Problem section writes `items.HIDDEN_REF` and `items.render_ref`; its S4 then says
+    `HIDDEN_REF` alone. The PRD has already said which module that is (GRPH-1980).
+    """
+    seen: dict[str, set[str]] = {}
+    for span in _BACKTICK_SPAN.finditer(_FENCED_BLOCK.sub(" ", text or "")):
+        match = _MODULE_SYMBOL.match(span.group(1).strip())
+        if match:
+            seen.setdefault(match.group(2).lower(), set()).add(match.group(1).lower())
+    return {name: next(iter(mods)) for name, mods in seen.items() if len(mods) == 1}
+
+
+#: Directory names too general to say which file a plain word means: every tree has them.
+_GENERIC_DIRS = frozenset({"src", "app", "lib", "pkg", "backend", "web", "frontend", "fleet",
+                           "cli", "docs", "features", "components", "internal", "tests",
+                           "test"})
+
+
+def _names_home_of(text: str, path: str, word: str) -> bool:
+    """Whether `text` names a directory `path` sits in, other than a generic root (GRPH-2028).
+
+    "Change `alerts` in the services" ties the word to `backend/app/services/alerts.py`;
+    "`model` = `claude` or `grok`" names no directory of `fleet/src/gbfleet/adapters/grok.py`.
+    """
+    segments = {s.lower() for s in _dir_of(path).split("/") if s}
+    return any(_word_in(s, text) for s in segments - _GENERIC_DIRS - {word})
+
+
+def _module_file(stems: dict[str, list[str]], module: str) -> str:
+    """The file a `module.name` reference means: `<services>/<module>.py` first (GRPH-1980).
+
+    `items` is both `backend/app/routers/items.py` and `backend/app/services/items.py`, and
+    the shorter path is the router. A name in a module is a service's name unless the graph
+    holds only one file of that stem, which is then the module whatever its directory.
+    """
+    hits = sorted({p for p in stems.get(module.lower(), []) if not _definition_rank(p)
+                   and _node_stem(p).lower() == module.lower()})
+    services = [p for p in hits if _dir_of(p).rsplit("/", 1)[-1] == "services"]
+    if services:
+        return min(services, key=lambda p: (len(p), p))
+    return hits[0] if len(hits) == 1 else ""
+
+
+def _registered_command(program: str, sub: str, dirs: list[str],
+                        symbols: dict[str, list[str]],
+                        described: list[tuple[str, str]]) -> tuple[str, str] | None:
+    """`(path, how)` for a file in `dirs` the code graph says already holds `program sub`.
+
+    A command is registered when the graph holds its handler (`cmd_stack` in `cli.py`) or a
+    file there whose entry names the command (`stackmap.py`: "`gban stack map` ..."). The
+    file whose entry names it is the implementation and wins over the dispatcher; among
+    several, the one whose stem carries the subcommand (`stackmap`) wins. None when the
+    graph says nothing about the command, which is then still a create (GRPH-2182).
+    """
+    phrase = re.compile(rf"(?<![\w-]){re.escape(program.lower())}\s+{re.escape(sub.lower())}"
+                        r"(?![\w-])")
+    in_dirs = set(dirs)
+    naming = sorted({p for p, entry in described
+                     if _dir_of(p) in in_dirs and not _definition_rank(p)
+                     and phrase.search(entry)})
+    if naming:
+        path = min(naming, key=lambda p: (sub.lower().replace("-", "_")
+                                          not in _node_stem(p).lower().replace("-", "_"),
+                                          len(p), p))
+        return path, "already implements: the code graph's entry for it names the command"
+    handler = f"cmd_{sub.lower().replace('-', '_')}"
+    handlers = sorted({p for p in symbols.get(handler, []) if _dir_of(p) in in_dirs})
+    if handlers:
+        return handlers[0], f"already registers: the code graph holds its handler `{handler}`"
+    # GRPH-2259. The live graph holds few symbol nodes: `cli.py` is one file node whose
+    # entry says "cmd_fleet and cmd_doctor both resolve ...", with no `cmd_fleet` symbol
+    # and no "gban fleet" phrase. A file whose entry names the handler registers it.
+    naming = sorted({p for p, entry in described
+                     if _dir_of(p) in in_dirs and not _definition_rank(p)
+                     and _whole_token(entry, handler)})
+    if naming:
+        return (min(naming, key=lambda p: (len(p), p)),
+                f"already registers: the code graph's entry for it names its handler "
+                f"`{handler}`")
+    return None
+
+
+def _resolve_named_things(nodes, text: str, edges=None,
+                          creates: dict[str, str] | None = None,
+                          qualifiers: dict[str, str] | None = None,
+                          ) -> list[tuple[int, str, str, bool]]:
+    """`(order, path, evidence, create)` for the names in `text` the graph can place.
+
+    A backticked name resolves to a symbol node of that name, then to a file whose name or
+    stem is that name, then — when only a file's entry in the graph names it — to the file
+    those mentions depend on (`_definition_of_mention`): a test or a consumer that names a
+    rule id is not where the work goes (GRPH-1937). A command or a surface the graph holds
+    no module for becomes a create beside its closest existing siblings: the section says
+    the work exists, and the graph says where its kind lives.
+
+    `creates`, when given, is filled with `{path: "program sub"}` for each command create,
+    so the caller can say which command a created path is for (GRPH-1957).
+
+    GRPH-1980, from P104. A `module.name` resolves to that module's file, preferring the
+    services directory (`links.link_endpoints` → `backend/app/services/links.py`), and a
+    bare name the PRD qualifies elsewhere (`qualifiers`, from `module_qualifiers`) resolves
+    the same way. A plain lowercase word (`question`, `note`, `directive`) is English
+    before it is a name: it places only a symbol, or a single file of that name whose
+    directory or package the section also names (GRPH-2028), never a
+    file reached through a test or consumer that happens to use the word, and never one
+    of two same-named files in different trees (`heartbeat`).
+    """
+    symbols: dict[str, list[str]] = {}
+    stems: dict[str, list[str]] = {}
+    described: list[tuple[str, str]] = []
+    packages: set[str] = set()
+    for n in nodes:
+        path = _node_file(n)
+        if not path:
+            continue
+        if (getattr(n, "kind", "") or "") == "module":
+            packages.add(path)
+        if (getattr(n, "kind", "") or "") == "symbol" and (getattr(n, "name", "") or "").strip():
+            symbols.setdefault(n.name.strip().lower(), []).append(path)
+        for key in (_node_stem(path).lower(), path.rsplit("/", 1)[-1].lower()):
+            if key:
+                stems.setdefault(key, []).append(path)
+        described.append((path, f" {getattr(n, 'name', '') or ''} "
+                                f"{getattr(n, 'summary', '') or ''} ".lower()))
+
+    def best(paths: list[str]) -> str:
+        return min(paths, key=lambda p: (_definition_rank(p), len(p), p))
+
+    depends: dict[str, set[str]] | None = None
+    out: list[tuple[int, str, str, bool]] = []
+    for token, kind in _named_things(text):
+        if kind == "name":
+            low = token.lower()
+            plain = _PLAIN_WORD.fullmatch(token) is not None
+            tier, hits = 0, symbols.get(low, [])
+            if not hits:
+                tier, hits = 1, sorted(set(stems.get(low, [])))
+                if plain and len({_dir_of(p) for p in hits if not _definition_rank(p)}) > 1:
+                    hits = []
+                if plain:
+                    # GRPH-2028. `model = claude or grok` names a credential field and its
+                    # value: a plain word is a file only when the section also names where
+                    # that file lives, its directory or package. A package named by its own
+                    # name (`app` for `backend/app`) is that package.
+                    hits = [p for p in hits if p in packages or _names_home_of(text, p, low)]
+            if not hits:
+                dotted = _MODULE_SYMBOL.match(token)
+                module = dotted.group(1) if dotted else (qualifiers or {}).get(low, "")
+                path = _module_file(stems, module) if module else ""
+                member = dotted.group(2) if dotted else token
+                if path and _PLAIN_WORD.fullmatch(member) \
+                        and path not in symbols.get(member.lower(), []):
+                    # GRPH-2024. `delegation.tier` is a role name, a quoted value: a plain
+                    # word after the dot says nothing about the module unless the graph
+                    # holds that symbol in it. `links.link_endpoints` is not a plain word.
+                    path = ""
+                if path:
+                    said = (f"`{token}`" if dotted
+                            else f"`{token}`, which the PRD writes as `{module}.{token}`")
+                    out.append((1, path, f"the section names {said}, a name in this module",
+                                False))
+                    continue
+            if not hits:
+                if plain:
+                    continue
+                if dotted and _PLAIN_WORD.fullmatch(member):
+                    # GRPH-2079. The same role name reaches no file through a mention
+                    # either: a test whose entry names `delegation.tier` depends on
+                    # `delegation.py`, and the section said nothing about that module. A
+                    # rule id (`merge.done_predicates`) is not a plain word after the dot.
+                    continue
+                mentioners = sorted({p for p, entry in described if _whole_token(entry, low)})
+                if depends is None:
+                    depends = _dependency_map(edges)
+                found = _definition_of_mention(token, mentioners, depends)
+                if not found:
+                    continue
+                path, via = found
+                out.append((2, path, (f"the section names `{token}`; the code graph's entry "
+                                      f"for `{via}` names it, and that file depends on this "
+                                      "one"), False))
+                continue
+            if tier == 1 and "." in token and _passing_mention(text, token):
+                # GRPH-2105: a file name in a noun phrase says which thing, not a change.
+                continue
+            why = {
+                0: f"the section names `{token}`, a symbol this file defines",
+                1: f"the section names `{token}`, which is this file",
+            }[tier]
+            out.append((tier, best(hits), why, False))
+        elif kind == "command":
+            match = _CLI_COMMAND.match(token)
+            program, sub = match.group(1), match.group(2)
+            if _passing_mention(text, token):
+                # GRPH-2105. "The `graphban init` operator account" says which account;
+                # it asks for no change to the command.
+                continue
+            # A product command's subcommand never lives in an editor's or agent
+            # harness's dot-directory: `.cursor/plugins/graphban` is a plugin folder.
+            dirs = [d for d in _sibling_dirs(nodes, program) if not _is_dot_path(d)]
+            if not dirs:
+                continue
+            existing = [p for p in stems.get(sub.lower(), []) if _dir_of(p) in dirs]
+            if existing:
+                out.append((3, best(existing),
+                            f"the section names the command `{token}`, which this file "
+                            "defines", False))
+                continue
+            registered = _registered_command(program, sub, dirs, symbols, described)
+            if registered:
+                # GRPH-2182. `gban stack map` lives in `stackmap.py`, registered in
+                # `cli.py`: no module is named for the subcommand, and none is missing.
+                # A command the graph says is registered is an edit, never a create.
+                path, how = registered
+                out.append((3, path, f"the section names the command `{token}`, which "
+                                     f"this file {how}", False))
+                continue
+            directory = dirs[0]
+            # GRPH-2247. `gbfleet bench run` beside an existing `bench/` package is that
+            # package's work: a `bench.py` would clash with it, and its create would hand
+            # every other `gbfleet bench …` section a dependency on nothing.
+            words = token.split()
+            member = words[2] if len(words) > 2 and re.fullmatch(r"[a-z][\w-]*", words[2]) \
+                else ""
+            held = next((found for d in dirs
+                         if (found := _existing_module(nodes, d, sub, member))), None)
+            if held:
+                path, what = held
+                said = {"member": "which this module of its package implements",
+                        "package": "whose package this is",
+                        "module": "which this file defines"}[what]
+                out.append((3, path, f"the section names the command `{token}`, {said}",
+                            False))
+                continue
+            created = f"{directory}/{sub}{_sibling_extension(nodes, directory)}"
+            if creates is not None:
+                creates.setdefault(created, f"{program} {sub}")
+            out.append((4, created,
+                        f"create: the section names the command `{token}`; `{directory}` "
+                        "holds its closest existing siblings", True))
+        else:
+            name = token.split()[0]
+            dirs = _sibling_dirs(nodes, name)
+            # The surface word is a UI word, so a UI directory wins over a same-named one
+            # elsewhere in the repo (`web/src/features/rules`, not `.cursor/rules`).
+            web = [d for d in dirs if _is_web_touchpoint(d)]
+            directory = (web or dirs)[0] if dirs else ""
+            if not directory:
+                continue
+            out.append((5, f"{directory}/",
+                        f"the section names the {token}, which the code graph puts here",
+                        False))
+    out.sort(key=lambda row: (row[0], row[1]))
+    return out
+
+
+#: "An import run is a record", "each finding is a stored record": a section defining one.
+_RECORD_PHRASE = re.compile(
+    r"\b(?:an?|the|one|each)\s+((?:[a-z][a-z0-9-]*\s+){0,2}?[a-z][a-z0-9-]*)\s+is\s+an?\s+"
+    r"(?:new\s+|stored\s+|durable\s+)?record\b",
+    re.IGNORECASE,
+)
+
+
+def _home_dir(nodes, names: tuple[str, ...], anchor: str = "") -> str:
+    """The graph's directory named one of `names`, nearest `anchor`, then densest, never web.
+
+    Nearest is the longest shared leading path: a record's model sits beside the services
+    that use it (`backend/app/models` for `backend/app/services`), not in whichever other
+    `models/` directory the repo happens to hold more files in.
+    """
+    dirs: list[str] = []
+    for name in names:
+        dirs.extend(d for d in _sibling_dirs(nodes, name) if not _is_web_touchpoint(d))
+    if not dirs:
+        return ""
+    anchor_parts = anchor.split("/") if anchor else []
+
+    def shared(d: str) -> int:
+        n = 0
+        for a, b in zip(d.split("/"), anchor_parts):
+            if a != b:
+                break
+            n += 1
+        return n
+
+    order = {d: i for i, d in enumerate(dirs)}
+    return min(dirs, key=lambda d: (-shared(d), order[d]))
+
+
+def _record_homes(nodes, text: str,
+                  creates: dict[str, str] | None = None) -> list[tuple[str, str, bool]]:
+    """`(path, evidence, create)` for the backend a record the section defines needs (GRPH-1937).
+
+    P92's D3 opens "**An import run is a record:** project, commit, sources read and
+    unread…" and was proposed only `web/src/features/rules/`. Its builder has to add a
+    model, a migration, a service and a route, and the touchpoint gate refuses every one
+    of them. A section that says a thing is a record names its storage, and the graph says
+    where storage lives: the services directory, and the models, migrations and routers
+    nearest it. Nothing here is a path the graph already holds a file for, so each is a
+    create — the service module by the record's name, the rest as the directory it lands in.
+    """
+    match = _RECORD_PHRASE.search(_FENCED_BLOCK.sub(" ", text or ""))
+    if not match:
+        return []
+    phrase = " ".join(match.group(1).split()).lower()
+    services = _home_dir(nodes, ("services",))
+    if not services:
+        return []
+    words = [w for w in re.split(r"[^a-z0-9]+", phrase) if w]
+    name = "_".join(words)
+    if name and not name.endswith("s"):
+        name += "s"
+    known = {_node_file(n) for n in nodes}
+    why = f"the section says {match.group(0).strip()!r}"
+    out: list[tuple[str, str, bool]] = []
+    for names, what in ((("models",), "its model"),
+                        (("versions", "migrations"), "its migration"),
+                        (("routers", "routes"), "its route")):
+        directory = _home_dir(nodes, names, services)
+        if what == "its migration" and directory.rsplit("/", 1)[-1] == "versions" \
+                and "alembic" not in directory:
+            directory = ""
+        if directory:
+            out.append((f"{directory}/", f"create: {why}; {what} goes in `{directory}/`", True))
+    service = f"{services}/{name}{_sibling_extension(nodes, services) or '.py'}"
+    if service in known:
+        out.insert(0, (service, f"{why}; this file is its service", False))
+    else:
+        out.insert(0, (service, f"create: {why}; its service is a new module beside "
+                                f"`{services}`'s others", True))
+    if creates is not None:
+        for path, _evidence, create in out:
+            if create:
+                creates.setdefault(path, phrase)
+    return out
+
+
+#: "An org-level view lists every pending link request": a section describing a screen by
+#: what it shows. Lowercase, so `_SURFACE_NAME` ("the Rules page") never saw it (GRPH-1980).
+_VIEW_PHRASE = re.compile(
+    r"\b(?:an?|the|one)\s+((?:[a-z][\w-]*\s+){0,2}?)(view|page|screen|dashboard|panel)\s+"
+    r"(?:that\s+)?(?:lists|shows|displays)\b",
+    re.IGNORECASE,
+)
+#: Directory names a web tree keeps its screens under.
+_UI_HOMES = ("features", "pages", "views", "screens")
+
+
+def _view_homes(nodes, text: str) -> list[tuple[str, str, bool]]:
+    """`(path, evidence, create)` for the UI a section that describes a view needs (GRPH-1980).
+
+    P104's S5 opens "An org-level view lists every pending link request and every open
+    pair thread" and got no `web/` touchpoint and no UI item: the view has no capitalized
+    name for `_SURFACE_NAME` to read. A view the section says shows something is UI work,
+    and the graph says where screens live — the web directory that holds the most of them
+    under `features/` (or `pages/`, `views/`, `screens/`). A feature directory named by the
+    view's own qualifier (`org` for "org-level") is that view's home; otherwise the view is
+    a create under the screens' directory.
+    """
+    clean = _FENCED_BLOCK.sub(" ", text or "")
+    match = _VIEW_PHRASE.search(clean)
+    if not match:
+        return []
+    counts: dict[str, int] = {}
+    for n in nodes:
+        path = _node_file(n)
+        if not _is_web_touchpoint(path):
+            continue
+        parts = path.split("/")[:-1]
+        for i, part in enumerate(parts):
+            if part.lower() in _UI_HOMES:
+                home = "/".join(parts[:i + 1])
+                counts[home] = counts.get(home, 0) + 1
+    if not counts:
+        return []
+    home = min(counts, key=lambda d: (-counts[d], d))
+    why = f"the section describes a view ({match.group(0).strip()!r})"
+    known = {_dir_of(_node_file(n)) for n in nodes}
+    for word in re.split(r"[^a-z0-9]+", match.group(1).lower()):
+        if word and f"{home}/{word}" in known:
+            return [(f"{home}/{word}/", f"{why}; `{home}/{word}` is that view's feature", False)]
+    # GRPH-1988. The bare screens directory names no work: it reserves every screen, and
+    # a UI piece filed on it collides with all of them. The view gets a file of its own,
+    # named by the bold label it sits under ("**The oversight view.**"), else by the
+    # qualifier the sentence gives it ("org-level").
+    words = _view_name_words(clean, match)
+    if not words:
+        return [(f"{home}/", f"create: {why}; the web screens live in `{home}/`", True)]
+    feature = "-".join(words)
+    held = _existing_module(nodes, home, feature)
+    if held and held[1] == "module":
+        # GRPH-2247: a `<feature>/` directory beside an existing `<feature>` file clashes.
+        return [(held[0], f"{why}; `{held[0]}` is that view's module", False)]
+    component = "".join(w.capitalize() for w in words) + "View"
+    path = f"{home}/{feature}/{component}{_web_extension(nodes, home)}"
+    return [(path, f"create: {why}; a new screen under `{home}/`, which holds the web "
+                   "screens", True)]
+
+
+#: "**The oversight view.**": the bold label a view's sentence sits under names the view.
+_VIEW_LABEL = re.compile(
+    r"\*\*(?:the\s+|an?\s+)?((?:[a-z][\w-]*\s+){0,2}?)(?:view|page|screen|dashboard|panel)"
+    r"\.?\s*\*\*", re.IGNORECASE)
+_VIEW_NAME_STOP = frozenset({"new", "one", "single", "main", "this", "that", "its", "level"})
+
+
+def _view_name_words(text: str, match: re.Match) -> list[str]:
+    """Words naming the view `match` found: its bold label's, else the sentence's qualifier."""
+    line_start = text.rfind("\n", 0, match.start()) + 1
+    line_end = text.find("\n", match.end())
+    line = text[line_start:line_end if line_end >= 0 else len(text)]
+    label = _VIEW_LABEL.search(line)
+    for source in ((label.group(1) if label else ""), match.group(1)):
+        words = [w for w in re.split(r"[^a-z0-9]+", source.lower())
+                 if w and w not in _VIEW_NAME_STOP]
+        if words:
+            return words
+    return []
+
+
+def _web_extension(nodes, home: str) -> str:
+    """The extension most files under `home` use, `.tsx` when none says."""
+    counts: dict[str, int] = {}
+    for n in nodes:
+        path = _node_file(n)
+        if not path.startswith(f"{home}/"):
+            continue
+        base = path.rsplit("/", 1)[-1]
+        if "." in base and not _TESTISH_PATH.search(path):
+            ext = base[base.index("."):]
+            counts[ext] = counts.get(ext, 0) + 1
+    if not counts:
+        return ".tsx"
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+
+
+#: "Links, threads, messages and suggestions are new records in the box's own ledger (new
+#: tables)": one section listing records other sections introduce (GRPH-1988).
+_NEW_RECORDS_PHRASE = re.compile(
+    r"(?<![\w-])((?:[a-z][\w-]*\s*,\s*)*(?:[a-z][\w-]*\s*,?\s+and\s+)?[a-z][\w-]*)\s+"
+    r"(?:are|is)\s+(?:all\s+|each\s+)?(?:an?\s+)?new\s+(?:records?|tables?)\b",
+    re.IGNORECASE,
+)
+
+
+def _record_word(word: str) -> str:
+    """A listed record made singular: `entries` → `entry`, `messages` → `message`."""
+    low = word.lower()
+    if low.endswith("ies") and len(low) > 4:
+        return low[:-3] + "y"
+    return _name_word(low)
+
+
+def new_record_owners(body: str) -> dict[str, list[tuple[str, str]]]:
+    """`{section: [(record, sentence)]}` for records a PRD lists as new, by introducing section.
+
+    P104's S5 says "Links, threads, messages and suggestions are new records in the box's
+    own ledger (new tables)". The section that has to build them is not S5, which only
+    views them; it is the first implementable section whose text uses the record's name
+    (S1 for link, thread and message, S2 for suggestion). Without this S1 got no
+    touchpoints at all, and nothing could be ordered after it (GRPH-1988).
+    """
+    sections = [(t, b) for t, b in section_bodies(body or "").items()
+                if is_implementable_section(t, b)
+                and _section_key(t) not in _ACCEPTANCE_SECTION_KEYS]
+    records: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for _title, text in sections:
+        clean = _FENCED_BLOCK.sub(" ", text)
+        for match in _NEW_RECORDS_PHRASE.finditer(clean):
+            sentence = " ".join(match.group(0).split())
+            for word in re.split(r"\s*,\s*|\s+and\s+", match.group(1).strip()):
+                words = word.split()
+                if len(words) != 1:
+                    continue
+                name = _record_word(words[0])
+                if len(name) < 3 or name in _PRONOUNS or name in seen:
+                    continue
+                seen.add(name)
+                records.append((name, sentence))
+    out: dict[str, list[tuple[str, str]]] = {}
+    for name, sentence in records:
+        pattern = _name_pattern(name)
+        owner = next((t for t, text in sections if pattern.search(text)), None)
+        if owner is not None:
+            out.setdefault(owner, []).append((name, sentence))
+    return out
+
+
+def _listed_record_homes(nodes, records: list[tuple[str, str]]) -> list[dict]:
+    """Touchpoint entries for the new records a section introduces (`new_record_owners`).
+
+    Each record gets its service module, a create unless the graph already holds one by
+    that name; the model and migration directories nearest the services follow once.
+    Every service entry carries `records`, so a section using the name is ordered after
+    this one (`propose_creation_links`).
+    """
+    services = _home_dir(nodes, ("services",))
+    if not services or not records:
+        return []
+    known = {_node_file(n) for n in nodes}
+    ext = _sibling_extension(nodes, services) or ".py"
+    out: list[dict] = []
+    for name, sentence in records:
+        path = f"{services}/{name}s{ext}"
+        why = f"the PRD says {sentence!r}, and this section introduces the {name}"
+        if path in known:
+            out.append({"path": path, "evidence": f"{why}; this file is its service",
+                        "create": False, "records": [name]})
+        else:
+            out.append({"path": path, "evidence": (f"create: {why}; its service is a new "
+                                                   f"module beside `{services}`'s others"),
+                        "create": True, "records": [name]})
+    listed = [name for name, _s in records]
+    names = (f"the {listed[0]} as a new record" if len(listed) == 1
+             else f"{', '.join(listed[:-1])} and {listed[-1]} as new records")
+    for dirnames, what in ((("models",), "their models"),
+                           (("versions", "migrations"), "their migrations"),
+                           (("routers", "routes"), "their routes")):
+        directory = _home_dir(nodes, dirnames, services)
+        if what == "their migrations" and directory.rsplit("/", 1)[-1] == "versions" \
+                and "alembic" not in directory:
+            directory = ""
+        if directory:
+            out.append({"path": f"{directory}/", "create": True,
+                        "evidence": (f"create: the PRD lists {names}; "
+                                     f"{what} go in `{directory}/`")})
+    return out
+
+
+#: "New MCP tools: `request_prd_link`, …": the section adds to the MCP tool surface.
+_MCP_TOOLS_PHRASE = re.compile(
+    r"\b(?:new|adds?|added|adding)\s+(?:an?\s+)?MCP\s+tools?\b", re.IGNORECASE)
+
+
+def _mcp_home(nodes, text: str) -> list[tuple[str, str, bool]]:
+    """`(path, evidence, create)` for the file holding the MCP tools a section adds (GRPH-1988).
+
+    P104's S3 lists five new MCP tools by name. None exists yet, so no name resolves, and
+    the file every one of them is registered in was never proposed. The graph's MCP server
+    module is that file: a source file named for MCP, preferring `server` in its name, then
+    a summary that says it holds tools, then the shortest path.
+    """
+    match = _MCP_TOOLS_PHRASE.search(_FENCED_BLOCK.sub(" ", text or ""))
+    if not match:
+        return []
+    candidates: list[tuple[tuple, str]] = []
+    for n in nodes:
+        path = _node_file(n)
+        base = path.rsplit("/", 1)[-1].lower()
+        if ("mcp" not in base or "." not in base or _is_web_touchpoint(path)
+                or _TESTISH_PATH.search(path) or _MIGRATION_PATH.search(path)
+                or not base.endswith((".py", ".ts", ".go", ".rs", ".js"))):
+            continue
+        summary = (getattr(n, "summary", "") or "").lower()
+        rank = ("server" not in _node_stem(path).lower(), "tool" not in summary,
+                len(path), path)
+        candidates.append((rank, path))
+    if not candidates:
+        return []
+    path = min(candidates)[1]
+    return [(path, f"the section adds MCP tools ({match.group(0).strip()!r}); this file "
+                   "registers them", False)]
+
+
+#: A file name with an extension: `__init__.py`, `api-reference.md`, `Panel.test.tsx`. Not
+#: `links.link_endpoints`, whose "extension" is a symbol name.
+_PATH_FILE_NAME = re.compile(r"^[\w.-]*\.[A-Za-z0-9]{1,8}$")
+#: What, before a path, says the section names where something USED to be (GRPH-2012's
+#: "it used to live in `ProviderView.tsx`"), not a file the work changes.
+_FORMER_CUE = re.compile(
+    r"\b(?:used\s+to|formerly|previously|no\s+longer|moved\s+(?:out\s+of|from))\b",
+    re.IGNORECASE)
+
+
+def _path_roots(all_nodes) -> set[str]:
+    """The lowercased first segments of the graph's paths: `backend`, `web`, `docs`."""
+    return {_node_file(n).split("/", 1)[0].lower() for n in all_nodes
+            if "/" in _node_file(n)}
+
+
+def _inner_dirs(all_nodes) -> set[str]:
+    """Lowercased directory names the graph holds below its first segment: `app`, `services`."""
+    out: set[str] = set()
+    for n in all_nodes:
+        out.update(part.lower() for part in _node_file(n).split("/")[1:-1])
+    return out
+
+
+def _named_repo_paths(text: str, roots: set[str], inner: set[str] = frozenset()) -> list[str]:
+    """Repository paths the section backticks outright, in the order it names them (GRPH-2024).
+
+    A repository path ends in a file name with an extension or a `/`, and starts at a tree
+    the graph holds (`roots`) or at one it does not describe at all — `docs/` on a graph
+    that only described code. A first segment the graph knows only as an inner directory
+    (`services/waits.py`) is a path written relative to somewhere, not from the root. It is
+    the strongest signal a section can give, and it does not depend on the graph having
+    described that file: P105's S1 names nine and got five.
+    """
+    out: list[str] = []
+    for span in _BACKTICK_SPAN.finditer(_FENCED_BLOCK.sub(" ", text or "")):
+        token = span.group(1).strip()
+        if (not token or "/" not in token or token.startswith(("/", "~", "."))
+                or any(c.isspace() for c in token) or "*" in token or "::" in token):
+            continue
+        first = token.split("/", 1)[0].lower()
+        if first not in roots and (first in inner or first in {"", ".."}):
+            continue
+        if not token.endswith("/") and not _PATH_FILE_NAME.match(token.rsplit("/", 1)[-1]):
+            continue
+        if token not in out:
+            out.append(token)
+    return out
+
+
+#: A root-level file name: `README.md`, `start.sh`, `pyproject.toml` (GRPH-2424). The
+#: extension starts with a letter, so a version (`v1.2`) is not a file.
+_ROOT_FILE_NAME = re.compile(r"^\w[\w.-]*\.[A-Za-z][A-Za-z0-9]{0,7}$")
+#: Extensions that make a bare backticked name a file on their own: docs, config and
+#: scripts. An extension an attribute or a method also carries (`response.json`,
+#: `self.cfg`, `db.lock`, `foo.py`) is not here: in prose such a token is as likely an
+#: identifier as a file, and only the graph's root node or a `Touches:` line can say which.
+_ROOT_FILE_EXT = frozenset({"md", "mdx", "rst", "txt", "toml", "yaml", "yml", "ini", "sh"})
+
+
+def _named_root_files(raw: str, all_nodes) -> list[str]:
+    """Root-level files the section backticks as files it changes, in order (GRPH-2424).
+
+    `_named_repo_paths` takes only tokens with a `/`, so `README.md` in GRPH-P123's
+    "Trial path in the docs" `Touches:` line was proposed by nothing when the graph had no
+    fresh node for it. Two places name one:
+
+    - The `Touches:` line, which lists paths and nothing else, so any file name in it
+      counts.
+    - A sentence with a change verb, where the mention is not a passing one ("the
+      `start.sh` operator account", GRPH-2105). Prose also backticks attributes, versions
+      and abbreviations (`item.status`, `v1.2`, `e.g`), so here the token must be a file
+      the graph holds at the root, or carry a doc, config or script extension
+      (`_ROOT_FILE_EXT`).
+
+    In both, a bare name the graph places below the root (`memory.py` at
+    `backend/app/services/memory.py`) is that file's name, not a root file, unless its
+    stem is upper case the way root docs are (`AGENTS.md`). So is a bare name in prose
+    whose full path the section also writes.
+    """
+    files = {_node_file(n) for n in all_nodes if _node_file(n)}
+    at_root = {f for f in files if "/" not in f}
+    body = _FENCED_BLOCK.sub(" ", raw or "")
+    spans = [(m, m.group(1).strip()) for m in _BACKTICK_SPAN.finditer(body)]
+    deeper = {f.rsplit("/", 1)[-1] for f in files if "/" in f}
+    # In prose, a bare name beside its own full path is that path's file (GRPH-2024). A
+    # `Touches:` line lists paths, so `package.json` beside `web/package.json` is a second
+    # file there.
+    in_section = {t.rsplit("/", 1)[-1] for _m, t in spans if "/" in t}
+
+    def root_file(token: str, prose: bool) -> bool:
+        if not _ROOT_FILE_NAME.match(token):
+            return False
+        if token in at_root:
+            return True
+        stem, ext = token.split(".", 1)[0], token.rsplit(".", 1)[-1].lower()
+        if prose and ext not in _ROOT_FILE_EXT:
+            return False
+        below = token in deeper or (prose and token in in_section)
+        return not below or (stem.isupper() and any(c.isalpha() for c in stem))
+
+    out: list[str] = []
+    for token in section_touches(raw):
+        if "/" not in token and "*" not in token and token not in out \
+                and root_file(token, prose=False):
+            out.append(token)
+    for span, token in spans:
+        if token in out or not root_file(token, prose=True):
+            continue
+        ends = [m.end() for m in _PHRASE_SENTENCE_END.finditer(body, 0, span.start())]
+        nxt = _PHRASE_SENTENCE_END.search(body, span.end())
+        sentence = body[ends[-1] if ends else 0:nxt.start() if nxt else len(body)]
+        if _CHANGE_CUE.search(sentence) and not _passing_mention(raw, token):
+            out.append(token)
+    return out
+
+
+def _names_as_former(raw: str, path: str) -> bool:
+    """Whether every mention of `path` follows a former-location cue nearer than any verb."""
+    low = raw.lower()
+    needle = path.lower()
+    cues = sorted([(m.start(), "former") for m in _FORMER_CUE.finditer(raw)]
+                  + _mention_cues(raw))
+    seen = False
+    start = 0
+    while (i := low.find(needle, start)) >= 0:
+        seen = True
+        role = ""
+        for pos, kind in cues:
+            if pos >= i:
+                break
+            role = kind
+        if role != "former":
+            return False
+        start = i + len(needle)
+    return seen
+
+
+def _without_rooted_paths(text_low: str, roots: set[str]) -> str:
+    """`text_low` with every path that starts at a graph root blanked out (GRPH-2024).
+
+    What remains is where a BARE file name can be named: `memory.py` inside
+    `backend/app/services/memory.py` names that file, not `backend/app/routers/memory.py`.
+    """
+    if not roots:
+        return text_low
+    alt = "|".join(re.escape(r) for r in sorted(roots, key=len, reverse=True))
+    return re.sub(rf"(?<![\w./-])(?:{alt})/[\w./-]*", " ", text_low)
+
+
+def _live_nodes(all_nodes) -> tuple[list, set[str]]:
+    """`(nodes, gone)` — the nodes still in the repository, and the files that are not.
+
+    The server holds no checkout, so `fresh` is the only existence signal it has: a
+    `describe_code` prune or `stale` list sets it False for a path the describing agent no
+    longer saw, and a later describe sets it back. A file is gone when every node at it is
+    stale; a fresh symbol node keeps its file. GRPH-P105's S1 got
+    `web/src/features/provider/ProviderView.tsx`, a path origin/main does not have
+    (GRPH-2012).
+    """
+    live = [n for n in all_nodes if getattr(n, "fresh", True) is not False]
+    present = {_node_file(n) for n in live}
+    gone = {_node_file(n) for n in all_nodes
+            if getattr(n, "fresh", True) is False} - present - {""}
+    return live, gone
+
+
+class _DecomposeRun:
+    """One decompose's shared reads and its clock (GRPH-2377).
+
+    `propose_touchpoints` runs once per section and once per split piece, and each run
+    used to reload every code-graph node and edge. On a repository-sized graph that was
+    seconds per call, times sections plus pieces. The graph does not change under one
+    decompose, so it is read once here. `phases` is milliseconds per phase, so the log
+    line of the next slow call names where the time went.
+    """
+
+    def __init__(self) -> None:
+        self.graph: dict[str, tuple] = {}
+        self.phases: dict[str, float] = {}
+        self.counts: dict[str, int] = {}
+
+    def add(self, phase: str, seconds: float) -> None:
+        self.phases[phase] = self.phases.get(phase, 0.0) + seconds * 1000.0
+        self.counts[phase] = self.counts.get(phase, 0) + 1
+
+
+_DECOMPOSE_RUN: contextvars.ContextVar[_DecomposeRun | None] = contextvars.ContextVar(
+    "decompose_run", default=None)
+
+
+@contextlib.contextmanager
+def _phase(name: str):
+    """Time a block into the current decompose's `phases`; free outside a decompose."""
+    run = _DECOMPOSE_RUN.get()
+    if run is None:
+        yield
+        return
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        run.add(name, time.perf_counter() - started)
+
+
+def _lap(name: str, started: float) -> float:
+    """Add `now - started` to the current decompose's `name` phase; return now."""
+    now = time.perf_counter()
+    run = _DECOMPOSE_RUN.get()
+    if run is not None:
+        run.add(name, now - started)
+    return now
+
+
+def _graph_for(db: Session, project_id: str):
+    """`(all_nodes, edges)` for the project, read once per decompose (GRPH-2377)."""
+    from app.services import code_graph
+
+    run = _DECOMPOSE_RUN.get()
+    if run is not None and project_id in run.graph:
+        return run.graph[project_id]
+    all_nodes = code_graph.list_nodes(db, project_id)
+    try:
+        edges = code_graph.list_edges(db, project_id)
+    except Exception:  # noqa: BLE001 - edges only sharpen a mention; without them it places nothing
+        edges = []
+    if run is not None:
+        run.graph[project_id] = (all_nodes, edges)
+    return all_nodes, edges
+
+
+def propose_touchpoints(db: Session, prd: Prd, section: str, body: str) -> list[dict]:
+    """Code-graph paths a section likely changes, each with the evidence that matched.
+
+    A path named only as input to read ("reads `AGENTS.md`") is not a write
+    touchpoint. Otherwise, strongest signal first: the path verbatim, or its file name as
+    a whole token; a name the section uses that the graph can place, including a module it
+    has to create (GRPH-1906); then semantic search. A search hit at or above
+    `_TP_SCORE_FLOOR` stands alone. Below that floor it is kept only when the section also
+    names the path. A bare directory name is not a file-name match, and a directory the
+    section names a file under is not proposed either (`_shadowed_directory`, GRPH-1910) —
+    asked again over the whole set at the return, because a resolved name places a
+    container the lexical tier never saw, so it holds whichever tier put it there
+    (GRPH-1930). A name only a graph entry mentions resolves through what that entry's
+    file depends on, never to the mentioning test or consumer, and a section that says a
+    thing "is a record" gets creates for the record's service, model, migration and route
+    (GRPH-1937). A `module.name` places its module, a bare name the PRD qualifies
+    elsewhere places the same module, a plain English word never places a file through a
+    test that uses it, and a section describing a view gets its web home (GRPH-1980).
+
+    What the section named is collected before search runs and keeps its order, so
+    `_TP_MAX` truncation cuts search hits first and the named files last.
+
+    Each entry carries `create`: True on a path the section has to make, which does not
+    exist yet, so a caller that reads only `path` would look for a file that is not there.
+    """
+    from app.services import code_graph
+
+    raw = f"{section}\n{body}"
+    text = raw.lower()
+    graph_clock = time.perf_counter()
+    all_nodes, edges = _graph_for(db, prd.project_id)
+    nodes, gone = _live_nodes(all_nodes)
+    roots = _path_roots(all_nodes)
+    bare_text = _without_rooted_paths(text, roots)
+    found: dict[str, dict] = {}
+
+    creates: dict[str, str] = {}
+
+    def add(path: str, evidence: str, create: bool = False, outright: bool = False) -> None:
+        if not path or path in found or _is_read_only_path(raw, path, outright=outright):
+            return
+        if not create and not outright and path in gone:
+            # The repository no longer has it (GRPH-2012): a stale node, an edge to one
+            # or a search hit on its old summary would name a file nobody can edit.
+            return
+        found[path] = {"path": path, "evidence": evidence, "create": create}
+        if create and creates.get(path):
+            # What the path is created FOR, so a section that invokes it can be ordered
+            # after this one (GRPH-1957).
+            found[path]["creates"] = creates[path]
+
+    # GRPH-2024. A repository path the section backticks is proposed as written, first,
+    # whether or not the graph holds a fresh node for it: a subtree-only prune stales every
+    # node outside the subtree, and a file the section creates has no node at all. Only a
+    # path the section says something used to live in stays out (GRPH-2012).
+    known = {_node_file(n).rstrip("/"): _node_file(n) for n in all_nodes if _node_file(n)}
+    outright: dict[str, str] = {}
+    for token in [*_named_repo_paths(raw, roots, _inner_dirs(all_nodes)),
+                  *_named_root_files(raw, all_nodes)]:
+        path = known.get(token.rstrip("/"), token)
+        if path in outright or _names_as_former(raw, token):
+            continue
+        if path in gone:
+            note = "; the code graph marks it stale"
+        elif token.rstrip("/") not in known:
+            note = "; the code graph does not describe it"
+        else:
+            note = ""
+        outright[path] = f"path `{token}` named in the section{note}"
+    named: dict[str, str] = dict(outright)
+    for n in nodes:
+        path = _node_file(n)
+        if not path or _is_read_only_path(raw, path):
+            continue
+        base = path.rsplit("/", 1)[-1]
+        if path == base and _passing_mention(raw, base):
+            # A root file named only to say which thing ("the `start.sh` operator
+            # account") is not one the section changes (GRPH-2105).
+            continue
+        if path.lower() in text:
+            named.setdefault(path, f"path `{path}` named in the section")
+        elif _file_name_in_text(base.lower(), bare_text) and not _passing_mention(raw, base):
+            # The bare name, written with no directory: one inside a full path names
+            # that path's file and no other of the same name (GRPH-2024).
+            named.setdefault(path, f"file name `{base}` named in the section")
+    matched = list(named)
+    for path, evidence in named.items():
+        if not _shadowed_directory(path, text, matched):
+            add(path, evidence, outright=path in outright)
+    qualifiers = module_qualifiers(getattr(prd, "body", "") or "")
+    for _order, path, evidence, create in _resolve_named_things(nodes, raw, edges, creates,
+                                                                qualifiers):
+        add(path, evidence, create)
+    for path, evidence, create in _record_homes(nodes, raw, creates):
+        add(path, evidence, create)
+    for path, evidence, create in _view_homes(nodes, raw):
+        add(path, evidence, create)
+    for path, evidence, create in _mcp_home(nodes, raw):
+        add(path, evidence, create)
+    owned_records = new_record_owners(getattr(prd, "body", "") or "").get(section, [])
+    for entry in _listed_record_homes(nodes, owned_records):
+        add(entry["path"], entry["evidence"], entry["create"])
+        if entry.get("records") and entry["path"] in found:
+            found[entry["path"]].setdefault("records", []).extend(entry["records"])
+    _lap("graph", graph_clock)
+    with _phase("search"):
+        try:
+            hits = code_graph.search_code(db, raw[:2000], prd.project_id, top_k=_TP_MAX)
+        except Exception:  # noqa: BLE001 - semantic search is best effort; lexical hits still stand
+            hits = []
+    for node, score in hits:
+        path = _node_file(node)
+        # `named`, not `found`: a container dropped for shadowing must not come back
+        # on a score, which would put the crowding GRPH-1910 was filed for back.
+        if path in named:
+            continue
+        if score >= _TP_SCORE_FLOOR:
+            add(path, f"code search matched the section (score {score:.2f})")
+        elif path.lower() in text or (
+                _file_name_in_text(path.rsplit("/", 1)[-1].lower(), bare_text)
+                and not _passing_mention(raw, path.rsplit("/", 1)[-1])):
+            add(path, (f"code search matched the section (score {score:.2f}); "
+                       "kept because the section also names the path"))
+    paths = list(found)
+    kept = [entry for path, entry in found.items() if not _shadowed_directory(path, text, paths)]
+    # A path the section names outright is never truncated: they come first, and `_TP_MAX`
+    # bounds only what the graph inferred (GRPH-2024).
+    said = sum(1 for entry in kept if entry["path"] in outright)
+    return kept[:max(_TP_MAX, said)]
+
+
+# GRPH-1691. One section became one item, including sections that are more than
+# one child run. Measured on GRPH-P86 ("A maintenance line for fixes"), the
+# decompose that filed the bug: body length under the heading, and how the
+# acceptance list landed.
+#
+#   Blocking fixes hold the PRD  1740   one piece
+#   The line                     1747   one piece, and the only section the
+#                                       acceptance list mapped onto (2 of 18
+#                                       clauses; the other 16 matched no section)
+#   Intake and the unscoped report 2173  one piece — the longest that was
+#   The found-bug rule           3383
+#   Draining the line            3404   two bold pieces
+#   Filing a fix                 4616   nine bold pieces
+#
+# A signal is exceeded when its value is greater than the constant. 3000 chars
+# is under both sections the bug names and over Intake, the longest one-child
+# section in that decompose. Two clauses is what "The line" carried and was
+# still one child; three is the next count. A touchpoint area is the first
+# path segment (`backend`, `web`, `fleet`). P86's sections named no paths, so
+# that signal did not flag them — body length did. Two areas is the mixed lane
+# one child already takes; three is a third tree.
+OVERSIZED_BODY_CHARS = 3000
+OVERSIZED_CLAUSES = 2
+OVERSIZED_TOUCHPOINT_AREAS = 2
+
+#: Held only until the split's links are in the same transaction. A drain claims
+#: `backlog` and skips `blocked`, so the row is blocked while the links are added
+#: and moves to backlog only after them. One commit: a crash rolls the half-formed
+#: split back instead of leaving a claimable item with no link.
+_SPLIT_HOLD = "split forming: linked before a drain can claim it"
+
+_SUBHEADING = re.compile(r"^#{3,6}\s+(.*?)\s*#*\s*$")
+# A line that OPENS with a bold label is a piece even when prose follows on the
+# same line. GRPH-P86 writes its pieces that way ("**On the line.** ..."), not as
+# `###` headings. A list item that opens with the same label is a piece too
+# ("- **Parsers.** ...", "1. **Proposed rule.** ..."): P92's sections are written
+# that way, and without it an oversized section came back with nothing to split
+# (GRPH-1895). A bold word later in a line is emphasis, not a piece.
+_BOLD_GROUP = re.compile(
+    r"^(?:(?:[-*+]|\d+[.)])\s+)?\*\*(.+?)\*\*\.?:?\s*(.*)$"
+)
+
+
+def touchpoint_area(path: str) -> str:
+    """The tree a touchpoint sits in: the first path segment, or "" when it has none."""
+    path = (path or "").split("::", 1)[0].strip().lstrip("./")
+    if not path:
+        return ""
+    return path.split("/", 1)[0]
+
+
+#: Trees that hold documentation only. Docs travel with the code they describe: CI's
+#: docs-completeness check fails a PR that adds a route or a column without
+#: `docs/api-reference.md` and `docs/data-model.md`, so a backend + web section that
+#: names them is still two areas, not three (GRPH-2111).
+_DOC_AREAS = frozenset({"docs"})
+
+
+def _is_doc_area(area: str) -> bool:
+    """A documentation-only tree, or a markdown file at the repo root (`README.md`)."""
+    return area in _DOC_AREAS or ("/" not in area and area.lower().endswith(".md"))
+
+
+def size_areas(touchpoints: list[str]) -> set[str]:
+    """The areas the `touchpoint_areas` size signal counts.
+
+    Documentation areas are not counted when the section also has code touchpoints;
+    a section whose only touchpoints are docs counts them as one area.
+    """
+    areas = {touchpoint_area(p) for p in touchpoints}
+    areas.discard("")
+    code = {a for a in areas if not _is_doc_area(a)}
+    if code:
+        return code
+    return {"docs"} if areas else set()
+
+
+def section_groups(text: str) -> list[tuple[str, str]]:
+    """`(heading, body)` pieces of one section.
+
+    A piece starts at a `###` sub-heading or a line that opens with a bold label.
+    Text before the first piece has heading `""`. Fewer than two headed pieces
+    means there is nothing to split — the section is one child.
+
+    A piece opened by a bold LIST ITEM is that item: its line, kept whole with the
+    bold lead, and the lines nested under it (GRPH-2121). The next line at its
+    indentation or shallower ends it, and what follows goes back to the `""` text that
+    frames every piece. Before, the piece ran to the next bold line, so on P110 the
+    "Otherwise: no new secrets…" sibling of "**Env file present…**" — and steps 6, 8, 9
+    and 10 of "Install command" — were read as one piece's prose, and the bold lead was
+    cut out of the body it named. A bold item nested inside a piece's own item is part
+    of that piece, not a piece of its own.
+    """
+    groups: list[tuple[str, list[str]]] = [("", [])]
+    target = groups[0][1]
+    # Indentation of the list item that opened the current piece; None when the piece
+    # is a `###` heading or a bold paragraph, which run to the next piece as before.
+    item_indent: int | None = None
+    in_fence = False
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if item_indent is not None and stripped and not in_fence and indent <= item_indent:
+            # The piece's own list item has ended: a sibling or a shallower line.
+            item_indent = None
+            target = groups[0][1]
+            if target and target[-1].strip():
+                target.append("")
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            target.append(line)
+            continue
+        if not in_fence:
+            sub = _SUBHEADING.match(stripped)
+            if sub:
+                groups.append((sub.group(1).strip(), []))
+                target = groups[-1][1]
+                item_indent = None
+                continue
+            bold = _BOLD_GROUP.match(stripped)
+            if bold and item_indent is None:
+                label = bold.group(1).strip().rstrip(".:")
+                if _LIST_MARKER.match(stripped):
+                    groups.append((label, [stripped]))
+                    item_indent = indent
+                else:
+                    rest = (bold.group(2) or "").strip()
+                    groups.append((label, [rest] if rest else []))
+                target = groups[-1][1]
+                continue
+        target.append(line)
+    out = [(heading, "\n".join(lines).strip()) for heading, lines in groups]
+    if out and out[0][0] == "" and not out[0][1]:
+        out = out[1:]
+    return out
+
+
+#: A list item's marker: "- ", "* ", "+ ", "1. ", "1) ".
+_LIST_MARKER = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+
+
+#: The heading a section's unheaded lead takes when it is split off as a piece of its own.
+_LEAD_HEADING = "lead"
+
+
+def split_pieces(groups: list[tuple[str, str]]) -> tuple[str, list[tuple[str, str]]]:
+    """`(preamble, headed pieces)` an oversized section is split into.
+
+    With two or more headed pieces the unheaded lead is framing on each of them. With
+    exactly one, the lead is the other piece (GRPH-2029): P106's "Settings UI" is a lead
+    paragraph (the AI settings page) and one bold piece (`**Setup wizard.**`), and the
+    lead is work with a clause of its own, not framing. Folded in as framing, the
+    section read as having one piece and was refused as having no bold piece at all.
+    """
+    preamble = next((text for heading, text in groups if heading == ""), "")
+    real = [(heading, text) for heading, text in groups if heading]
+    if len(real) == 1 and preamble and real[0][0] != _LEAD_HEADING:
+        return "", [(_LEAD_HEADING, preamble), *real]
+    return preamble, real
+
+
+#: Words of a paragraph's opening that label it as a piece (GRPH-2402).
+_PARAGRAPH_LABEL_WORDS = 6
+
+
+def _paragraph_label(index: int, text: str) -> str:
+    """`part N: <first words>` — the heading a paragraph piece is offered and keyed under.
+
+    Numbered, so two paragraphs that open alike are still two keys, and stable across
+    runs of the same frozen body, so `splits` and the per-piece touchpoints override can
+    name it.
+    """
+    first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    first = _LIST_MARKER.sub("", first)
+    words = re.sub(r"[*_`]", "", first).split()[:_PARAGRAPH_LABEL_WORDS]
+    lead = " ".join(words).rstrip(".,;:")
+    return f"part {index}: {lead}" if lead else f"part {index}"
+
+
+def paragraph_pieces(text: str) -> list[tuple[str, str]]:
+    """`(heading, body)` pieces of a section that has no sub-heading or bold piece.
+
+    GRPH-2402. A section of an approved PRD is frozen: when it is oversized and written
+    as plain paragraphs (P122 "Outposts": attaching and leasing, the Outposts page, lease
+    lapse), the planner cannot add a heading to split on without a rebaseline. The
+    paragraphs are the split points the body already has. A paragraph that ends with `:`
+    and the list under it are one piece — the list says what the paragraph introduces —
+    and a list's items stay together. A `Touches:` line is no piece: it is every piece's
+    (GRPH-2380). Text inside a code fence stays with the paragraph it belongs to.
+
+    A section that lists its own `Acceptance:` inline is not split on paragraphs: that list
+    is the whole section's, and a paragraph cut would either hand it all to the one
+    paragraph it follows or copy it onto every piece (GRPH-1938). It stays refused, as it
+    was (`test_a_third_code_tree_is_still_oversized`).
+    """
+    if any(_INLINE_ACCEPTANCE.match(line) for line in (text or "").splitlines()):
+        return []
+    return [(_paragraph_label(i, p), p) for i, p in enumerate(_paragraphs(text), 1)]
+
+
+def _paragraphs(text: str) -> list[str]:
+    """The paragraphs of a section as `paragraph_pieces` cuts them, with no refusal for an
+    inline `Acceptance:` list: there it is one more paragraph (GRPH-2459 counts them)."""
+    blocks: list[list[str]] = [[]]
+    in_fence = False
+    for line in (text or "").splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+        if not line.strip() and not in_fence:
+            if blocks[-1]:
+                blocks.append([])
+            continue
+        blocks[-1].append(line)
+    merged: list[list[str]] = []
+    for block in blocks:
+        if not block:
+            continue
+        first = block[0]
+        is_list = bool(_LIST_MARKER.match(first.strip()))
+        continues = first[:1].isspace()
+        if merged and (continues or (is_list and (
+                merged[-1][-1].rstrip().endswith(":")
+                or _LIST_MARKER.match(merged[-1][-1].strip())))):
+            merged[-1].extend(["", *block])
+            continue
+        merged.append(list(block))
+    paras = ["\n".join(b).strip() for b in merged]
+    return [p for p in paras
+            if p and not all(_TOUCHES_LINE.match(ln.strip()) for ln in p.splitlines()
+                             if ln.strip())]
+
+
+def one_paragraph_whole(body: str) -> bool:
+    """An oversized section that is offered whole because it is one paragraph (GRPH-2459).
+
+    No sub-heading, no bold piece and no second paragraph: the section is the smallest
+    piece its author wrote, and on an approved PRD it is frozen, so a refusal that asks for
+    pieces could only be answered by a rebaseline. It is offered whole, as a section whose
+    pieces share one clause is (GRPH-2402, GRPH-1938). A body over the size limit is still
+    refused: there the size is the problem (GRPH-1900). A paragraph followed by its own
+    `Acceptance:` list is two paragraphs, and stays refused as it was.
+    """
+    if len(body or "") > OVERSIZED_BODY_CHARS:
+        return False
+    _preamble, real = section_pieces(body)
+    return not real and len(_paragraphs(body)) <= 1
+
+
+def section_pieces(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """`(preamble, pieces)` an oversized section is split into.
+
+    The section's own sub-headings and bold pieces when it has any (`split_pieces`);
+    otherwise its paragraphs (`paragraph_pieces`, GRPH-2402), so a frozen section written
+    as prose still gets a proposed split instead of a refusal nothing can answer.
+    """
+    preamble, real = split_pieces(section_groups(text))
+    if real:
+        return preamble, real
+    paras = paragraph_pieces(text)
+    if len(paras) >= 2:
+        return "", paras
+    return preamble, real
+
+
+def measure_size(body: str, clauses: list[str], touchpoints: list[str]) -> dict:
+    """The three size signals, each with the value that was measured.
+
+    `oversized` is true when any signal exceeds its constant. `oversized_reason`
+    names the first one that did, and its value. An empty reason with
+    `oversized` false means every signal was measured and none exceeded — not
+    that the section was skipped.
+    """
+    areas = size_areas(touchpoints)
+    signals = [
+        {"signal": "acceptance_clauses", "value": len(clauses),
+         "threshold": OVERSIZED_CLAUSES},
+        {"signal": "touchpoint_areas", "value": len(areas),
+         "threshold": OVERSIZED_TOUCHPOINT_AREAS},
+        {"signal": "body_chars", "value": len(body or ""),
+         "threshold": OVERSIZED_BODY_CHARS},
+    ]
+    for signal in signals:
+        signal["exceeded"] = signal["value"] > signal["threshold"]
+    exceeded = [s for s in signals if s["exceeded"]]
+    reason = ""
+    if exceeded:
+        reason = f"{exceeded[0]['signal']} {exceeded[0]['value']} > {exceeded[0]['threshold']}"
+    return {"oversized": bool(exceeded), "size": signals, "oversized_reason": reason}
+
+
+def section_clauses(prd: Prd, section: str) -> list[str] | None:
+    """The acceptance clauses of `prd` that map to `section` today (GRPH-2433).
+
+    The same mapping decompose files by: the `## Acceptance` list routed onto headings,
+    plus any `Acceptance:` list the section carries itself. Empty is the framing-close
+    precondition — a section some clause maps to is work, and closes by sign-off. None
+    when the PRD has no such heading: nobody could look, which is not "no clauses".
+    """
+    from app.services.fleet import parse_acceptance
+
+    bodies = section_bodies(prd.body)
+    owners = [t for t in bodies if _section_key(t) not in _ACCEPTANCE_SECTION_KEYS]
+    if section not in bodies:
+        return None
+    combined, *_rest = claim_subheading_clauses(prd.body or "", [section], bodies, owners)
+    return [*combined.get(section, []), *parse_acceptance(bodies.get(section, ""))[0]]
+
+
+def claim_subheading_clauses(
+    body: str, titles: list[str], section_texts: dict[str, str],
+    universe: list[str] | None = None,
+) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[tuple[str, str], list[str]],
+           list[str], list[dict]]:
+    """Section clauses, the ##-level ones, clauses per (section, piece), the rest, and the
+    clauses led by a section no call will file (`unfiled_owners`, GRPH-2004).
+
+    `assign_acceptance` maps a clause onto a `##` title. A clause grouped under a
+    piece of a section that has two or more pieces (`### One` / `**One.**`) belongs
+    to that piece. Leaving it unassigned made the section read as having no
+    acceptance, which is the opposite of a section that is too big because of its
+    clauses. The ##-level clauses are also returned on their own so a split can
+    place each on the piece that exercises it (`place_level_clauses`).
+    """
+    # Routed by `acceptance_routes`: an anaphoric clause follows its antecedent (GRPH-2030).
+    indexed = [(clause, route, group) for clause, _g, route, group in acceptance_routes(body)]
+    section_level, _unassigned = assign_acceptance(body, titles, section_texts, universe)
+    assigned: set[int] = set()
+    for i, (_clause, route, group) in enumerate(indexed):
+        if clause_sections(route, group, titles, section_texts, universe):
+            assigned.add(i)
+    per_heading: dict[tuple[str, str], list[str]] = {}
+    # GRPH-2329. Pieces of every section a clause could belong to, the ones on offer
+    # first. A clause grouped under a piece of a section an earlier call filed is that
+    # call's: on P119's rerun, Home's piece clauses came back unassigned although the
+    # items filed for Home's pieces carry them.
+    elsewhere = [t for t in (universe or []) if t not in titles]
+    groups_of = {title: section_groups(section_texts.get(title, ""))
+                 for title in [*titles, *elsewhere]}
+    combined: dict[str, list[str]] = {title: list(clauses) for title, clauses in section_level.items()}
+    owned_elsewhere: set[int] = set()
+    for i, (clause, _route, group) in enumerate(indexed):
+        if i in assigned or not group:
+            continue
+        gkey = _section_key(group)
+        for title, groups in groups_of.items():
+            real = [heading for heading, _b in split_pieces(groups)[1]]
+            if len(real) < 2:
+                continue
+            hit = next((heading for heading in real if _section_key(heading) == gkey), None)
+            if hit is None:
+                continue
+            if title in titles:
+                per_heading.setdefault((title, hit), []).append(clause)
+                combined.setdefault(title, []).append(clause)
+                assigned.add(i)
+            else:
+                owned_elsewhere.add(i)
+            break
+    unassigned: list[str] = []
+    unfiled: list[dict] = []
+    for i, (clause, route, group) in enumerate(indexed):
+        if (i in assigned or i in owned_elsewhere
+                or lead_owned_elsewhere(route, group, titles, section_texts, universe)):
+            continue
+        sections = unfiled_owners(route, group, titles, section_texts, universe)
+        if sections:
+            unfiled.append({"clause": clause, "sections": sections})
+        else:
+            unassigned.append(clause)
+    return combined, section_level, per_heading, unassigned, unfiled
+
+
+def place_level_clauses(clauses: list[str], pieces: list[tuple[str, str]],
+                        preamble: str = "") -> dict[str, list[str]]:
+    """Each section-level clause onto the one piece whose own text exercises it.
+
+    `pieces` is `(heading, body)` without the section's preamble. Placement is
+    `_body_cover` run over the pieces instead of the sections — the clause moves to the
+    piece whose prose restates a third of it and restates it more than any other piece. A
+    clause that clears no piece, or ties two, is under key `""`: unplaced, reported, never
+    copied onto all of them. That copy is GRPH-1938 — on P92 D2 five pieces each carried
+    the same three clauses.
+
+    The `preamble` — the section's text that is no piece's — competes as key `""` too
+    (GRPH-2121). On P110 "Failure modes" the unheaded bullet "Docker missing or stopped:
+    stop before downloading anything" is what "Docker missing: exits non-zero before any
+    download" tests; with the bullet out of the running, the clause went to whichever
+    piece also said "exit non-zero". A clause the preamble says best is the remainder's.
+    """
+    titles = [heading for heading, _body in pieces]
+    bodies = dict(pieces)
+    if preamble.strip() and "" not in bodies:
+        titles.append("")
+        bodies[""] = preamble
+    texts = {t: _pairs(_content_tokens(f"{t}\n{bodies.get(t, '')}", prose_only=True))
+             for t in titles}
+    out: dict[str, list[str]] = {}
+    for clause in clauses:
+        # GRPH-2317. A clause led by a piece's own heading is that piece's, whatever
+        # another piece's prose shares with it.
+        key = _lead_key(clause)
+        led = [t for t in titles if t and key and _section_key(t) == key]
+        if len(led) == 1:
+            out.setdefault(led[0], []).append(clause)
+            continue
+        owner = _body_cover(clause, titles, bodies)
+        # Word cover counts incidental nouns as readily as the subject. On P106 the
+        # Setup wizard piece is longer and names "Claude Code" as an example choice, so
+        # it outscored the lead for "…, AI settings lists Claude Code as available"
+        # while its twin naming the Grok CLI went to the lead (GRPH-2035). Once the text
+        # places the clause in some piece, the one piece that states the clause's
+        # subject — the surface it observes — is the owner.
+        subject = _subject_pair(clause)
+        if owner is not None and subject is not None:
+            stating = [t for t in titles if subject in texts[t]]
+            if len(stating) == 1:
+                owner = stating[0]
+        out.setdefault(owner or "", []).append(clause)
+    return out
+
+
+def _compose_task(prd: Prd, body: str, clauses: list[str], context: str, gate_text: str,
+                  design_text: str = "") -> str:
+    """Section (or piece) body, its acceptance list, the framing snapshot, the design handoff.
+
+    A gate's text is the build authority and already carries ## Design. Named pages
+    are copied only when nothing gates the section.
+    """
+    described = body
+    if clauses:
+        described = f"{body}\n\n## Acceptance\n" + "\n".join(f"- {c}" for c in clauses)
+    if context:
+        # The section first, because that is the work. The spec follows it as context
+        # rather than preceding it, so an implementer reads their task before the
+        # material that frames it.
+        described = (
+            f"{described}\n\n---\n\n"
+            f"## Context from {prd.key} — {prd.title}\n\n"
+            f"Carried with the task on purpose: an item that has to fetch its parent "
+            f"to be actionable is the gap this fills. Framing sections only — the "
+            f"other implementable sections are their own items.\n\n"
+            # A SNAPSHOT, and it now says so. Re-decompose skips a section that
+            # already has an item, so this copy is never refreshed — a PRD edited or
+            # rebaselined afterwards leaves every task holding the rules as they
+            # were. `intent_hold` warns that intent MOVED, which an agent can
+            # reasonably read as "scope changed" rather than "the spec in your
+            # description is wrong"; the stamp makes the second reading available.
+            f"*Copied from {prd.key} at {prd.version}. A snapshot: if this item shows "
+            f"an intent hold, or the PRD has moved since, these are the old rules and "
+            f"the PRD is the source.*\n\n{context}"
+        )
+    if gate_text:
+        described = f"{described}\n\n---\n\n{gate_text}"
+    elif design_text:
+        described = f"{described}\n\n---\n\n{design_text}"
+    return described
+
+
+#: Why a piece comes back with no touchpoint: the graph had nothing to propose. A piece
+#: whose text names none of the caller's paths inherits them (GRPH-2123), so a caller's
+#: list never leaves a piece empty.
+_NO_TP_PROPOSED = (
+    "no touchpoints: the code graph proposed none for this section, so the "
+    "planner cannot cluster it and gbfleet cannot open its PR. Set "
+    "`touchpoints` (files it changes) on the item."
+)
+
+
+#: A code-ish noun phrase in prose: "the sign-up form", "the `users` table", "Settings box".
+_CODEISH_NOUN = re.compile(
+    r"(?<![\w-])((?:`[^`\n]+`|[A-Za-z][\w-]*))\s+"
+    r"(forms?|tables?|screens?|pages?|views?|panels?|dialogs?|boxe?s?|columns?|fields?|"
+    r"endpoints?|routes?|models?|services?|buttons?|checkbox(?:es)?|settings|profiles?|"
+    r"outbox|queues?|commands?|flags?)\b")
+_NOUN_LEAD_STOP = frozenset({
+    "the", "a", "an", "this", "that", "its", "their", "each", "every", "any", "one", "no",
+    "same", "other", "own", "and", "or", "of", "to", "in", "on", "is", "are", "be", "it",
+    "from", "with", "for", "by", "at", "as", "into", "via", "new", "required", "unticked",
+    "ticked", "existing", "public", "local",
+})
+_UNRESOLVED_MAX = 20
+
+
+def unresolved_nouns(text: str) -> list[str]:
+    """The code-ish nouns a section names that the code graph placed nowhere (GRPH-2105).
+
+    Called for a section that came back with no touchpoints, so every noun it names went
+    unplaced: P109's License acceptance names "the sign-up form", "the invite-accept form"
+    and "`users`", and the planner reading the blocker needs those words to type the
+    `touchpoints` the graph could not. Backticked names first, then noun phrases, in text
+    order, deduplicated.
+    """
+    body = _FENCED_BLOCK.sub(" ", text or "")
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def keep(noun: str) -> None:
+        noun = " ".join(noun.replace("`", "").split())
+        if noun and noun.lower() not in seen and len(out) < _UNRESOLVED_MAX:
+            seen.add(noun.lower())
+            out.append(noun)
+
+    for token, _kind in _named_things(body):
+        if not _passing_mention(f"\n{body}", token):
+            keep(token)
+    for match in _CODEISH_NOUN.finditer(body):
+        lead = match.group(1)
+        if lead.lower() in _NOUN_LEAD_STOP:
+            continue
+        keep(f"{lead} {match.group(2)}")
+    for span in _BACKTICK_SPAN.finditer(body):
+        token = span.group(1).strip()
+        if (_CODE_NAME.match(token) or _named_repo_paths(span.group(0), set())) \
+                and not _passing_mention(f"\n{body}", token):
+            keep(token)
+    return out
+
+
+def _piece_blocker(prd_key: str, no_clause: bool, no_touchpoints: bool, gate_blocker: str,
+                   no_touchpoints_msg: str = "") -> str:
+    blocker = gate_blocker
+    if no_clause:
+        msg = (f"no acceptance clause in {prd_key} maps to this section; sign-off "
+               "refuses an item with no `## Acceptance` list. Add the clauses.")
+        blocker = f"{blocker}\n{msg}".strip()
+    if no_touchpoints:
+        msg = no_touchpoints_msg or _NO_TP_PROPOSED
+        blocker = f"{blocker}\n{msg}".strip()
+    return blocker
+
+
+def _accepted_headings(splits: dict | None, section: str, headings: list[str]) -> list[str]:
+    """Headings the caller accepted for `section`, in suggestion order.
+
+    An empty list means the caller named none of them; `decompose` then files every
+    offered piece (GRPH-2329), never the oversized section as one item. A name that was
+    not suggested does not invent a piece.
+    """
+    if not isinstance(splits, dict):
+        return []
+    want = _section_key(section)
+    raw = None
+    for key, value in splits.items():
+        if _section_key(str(key)) == want:
+            raw = value
+            break
+    if not isinstance(raw, list):
+        return []
+    accepted = {_section_key(str(h)) for h in raw if isinstance(h, str) and str(h).strip()}
+    return [h for h in headings if _section_key(h) in accepted]
+
+
+def _piece_override(overrides: dict | None, section: str, heading: str) -> list[str] | None:
+    """The caller's own touchpoints for one piece, keyed `"<section> — <piece heading>"`.
+
+    Matched on `_section_key`, so the dash, the spacing and the section number are the
+    caller's to write: "3. The server alert — Bell", "3. The server alert - Bell" and
+    "the server alert—bell" are one key. The list wins for that piece, empty included —
+    it is what the caller typed. None means the caller gave this piece nothing, and the
+    section-level list is distributed instead.
+    """
+    want = _section_key(f"{section} — {heading}")
+    for key, value in (overrides or {}).items():
+        if _section_key(str(key)) == want:
+            return [t for t in (value or []) if isinstance(t, str) and t.strip()]
+    return None
+
+
+def _piece_given(piece_text: str, given: list[str]) -> list[str]:
+    """The section-level paths this piece names, in the order the caller gave them.
+
+    A piece's own text decides, not the section's preamble: the preamble belongs to
+    every piece, so counting it would hand the same paths to all of them, which is the
+    copy this exists to stop (GRPH-1910). A path the preamble alone names is reported
+    in `unassigned_touchpoints` for the caller to place with `_piece_override`.
+    """
+    return [t for t in given if _text_names_path(piece_text, t)]
+
+
+#: A piece's own file list: `Files: a.py, b/`, bold or bulleted too (GRPH-2268).
+_FILES_LINE = re.compile(
+    r"^(?:[-*+]\s+)?(?:\*\*|__)?Files(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.+)$", re.IGNORECASE)
+#: A path token: a directory (`a/b/`), a nested file, or a bare filename with an extension.
+_FILES_PATH = re.compile(r"^(?:[\w.\-]+/)+[\w.\-]*$|^[\w\-][\w.\-]*\.\w+$")
+
+
+def piece_files(text: str) -> list[str]:
+    """The paths a piece's `Files:` line names, in the order it names them (GRPH-2268).
+
+    Each comma- or semicolon-separated entry contributes its first word when that word is
+    a path: "cli/src/gban/cli.py (cmd_fleet)" is `cli/src/gban/cli.py`, and
+    "fleet/src/gbfleet/service.py only if the reload rewrite needs it" is that file. A
+    directory keeps its trailing `/`, which the PR gate reads as everything under it.
+    Text inside a code fence is not a `Files:` line.
+    """
+    out: list[str] = []
+    in_fence = False
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        m = None if in_fence else _FILES_LINE.match(stripped)
+        if not m:
+            continue
+        for entry in re.split(r"[,;]", m.group(1)):
+            words = entry.strip().split()
+            if not words:
+                continue
+            word = words[0].strip("`*_\"'()").rstrip(".:")
+            if word and _FILES_PATH.match(word) and word not in out:
+                out.append(word)
+    return out
+
+
+#: A section's own `Touches:` line, bold or bulleted too (GRPH-2380).
+_TOUCHES_LINE = re.compile(
+    r"^(?:[-*+]\s+)?(?:\*\*|__)?Touches(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.+)$",
+    re.IGNORECASE)
+#: A `Touches:` entry: a path as `_FILES_PATH` reads it, or a glob over one
+#: (`backend/alembic/versions/*`).
+_TOUCHES_PATH = re.compile(r"^(?:[\w.\-*]+/)+[\w.\-*]*$|^[\w\-*][\w.\-*]*\.[\w*]+$")
+
+
+def section_touches(text: str) -> list[str]:
+    """The paths a section's `Touches:` line names, in order (GRPH-2380).
+
+    The line lists what the whole section changes, so every piece split from the section
+    carries all of it: a piece may carry more, never fewer. Placed after the last bold
+    piece, as GRPH-P121 writes it, the line used to land in that piece's text alone, and
+    the other pieces were filed without the paths their children then had to edit.
+    Text inside a code fence is not a `Touches:` line.
+    """
+    out: list[str] = []
+    in_fence = False
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        m = None if in_fence else _TOUCHES_LINE.match(stripped)
+        if not m:
+            continue
+        for entry in re.split(r"[,;]", m.group(1)):
+            words = entry.strip().split()
+            if not words:
+                continue
+            # A glob keeps its `*`: only backticks, quotes and bold markers go.
+            word = re.sub(r"^(?:\*\*|__)|(?:\*\*|__)$", "", words[0].strip("`\"'()"))
+            word = word.rstrip(".:").strip("`\"'")
+            if word and _TOUCHES_PATH.match(word) and word not in out:
+                out.append(word)
+    return out
+
+
+#: A sentence boundary inside one acceptance clause: end punctuation, then a capital, a
+#: code span or a flag. "e.g. foo" and "0.6" do not split.
+_CLAUSE_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z`$\"'(<\[*_-])")
+#: Pronouns and pointers: they say a sentence continues the last, not what it is about.
+_DUP_STOP = frozenset({"it", "its", "they", "them", "that", "this", "these", "those",
+                       "there"})
+#: How much of a sentence an inline clause has to restate to be the same requirement. Three
+#: quarters, read off the real P114: every sentence of its `## Acceptance` that restates a
+#: piece's inline clause covers 0.75 or more of it; the best wrong-piece match is 0.70,
+#: and only for a sentence whose right piece covers all of it.
+_DUP_COVER = 0.75
+
+
+def clause_sentences(clause: str) -> list[str]:
+    return [s.strip() for s in _CLAUSE_SENTENCE.split(clause or "") if s.strip()]
+
+
+def _dup_words(text: str) -> set[str]:
+    """Content words with tense folded too, so "uses"/"used" and "names"/"named" agree."""
+    out: set[str] = set()
+    for word in _content_tokens(text):
+        if word in _DUP_STOP:
+            continue
+        for suffix in ("ing", "ed", "es", "s", "e"):
+            if word.endswith(suffix) and len(word) - len(suffix) >= 2:
+                word = word[:-len(suffix)]
+                break
+        out.add(word)
+    return out
+
+
+def _inline_owner(sentence: str, inline: list[tuple[str, str]]) -> str | None:
+    """The piece whose own inline clause restates `sentence`, or None (GRPH-2268)."""
+    want = _dup_words(sentence)
+    if not want:
+        return None
+    best, owner = 0.0, None
+    for heading, clause in inline:
+        cover = len(want & _dup_words(clause)) / len(want)
+        if cover > best:
+            best, owner = cover, heading
+    return owner if best >= _DUP_COVER else None
+
+
+def route_level_by_inline(
+    clauses: list[str], pieces: list[tuple[str, str]], inline: list[tuple[str, str]],
+) -> tuple[list[str], dict[str, list[str]], list[str], list[str]]:
+    """Section-level clauses read against the pieces' own `Acceptance:` lists (GRPH-2268).
+
+    Returns `(whole, split, duplicates, unassigned)`:
+
+    - `whole`: clauses no inline clause restates any sentence of. They are placed as
+      before, by `place_level_clauses`.
+    - `duplicates`: clauses every sentence of which an inline clause already says. The
+      piece lists it; adding the `## Acceptance` copy too doubled P114's acceptance.
+    - `split`: per piece heading, the sentences of a partly restated clause that no
+      inline clause says, each on the piece its text places it on. A sentence that
+      places nowhere follows the sentence before it ("A test greps for it.").
+    - `unassigned`: a partly restated clause one of whose new sentences places on no
+      piece. Routing it whole to one piece is what put P114's three-sabotage clause on
+      the setup-grant piece, whose files reach none of the other two.
+    """
+    titles = [heading for heading, _body in pieces]
+    bodies = dict(pieces)
+    whole: list[str] = []
+    split: dict[str, list[tuple[str, str]]] = {}
+    duplicates: list[str] = []
+    unassigned: list[str] = []
+    for clause in clauses:
+        sentences = clause_sentences(clause)
+        restated = [_inline_owner(s, inline) for s in sentences]
+        if not any(restated):
+            whole.append(clause)
+            continue
+        if all(restated):
+            duplicates.append(clause)
+            continue
+        placed: list[tuple[str, str]] = []
+        previous: str | None = None
+        lost = False
+        for sentence, owner in zip(sentences, restated):
+            if owner is not None:
+                previous = owner
+                continue
+            here = _body_cover(sentence, titles, bodies) or previous
+            if here is None:
+                lost = True
+                break
+            placed.append((here, sentence))
+            previous = here
+        if lost:
+            unassigned.append(clause)
+            continue
+        for here, sentence in placed:
+            texts = split.setdefault(here, [])
+            if texts and texts[-1][1] is clause:
+                texts[-1] = (f"{texts[-1][0]} {sentence}", clause)
+            else:
+                texts.append((sentence, clause))
+    return whole, {h: [t for t, _c in rows] for h, rows in split.items()}, duplicates, unassigned
+
+
+def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[dict]) -> list[str]:
+    """File accepted pieces blocked, link them, then move the ones with nothing else
+    holding them to backlog. One commit, so a drain never sees a backlog row that
+    has not been linked yet."""
+    from app.models import Link
+
+    made: list[tuple[Item, str]] = []
+    for sub in subs:
+        item = items_svc.create_item(
+            db, title=sub["title"], description=sub["description"],
+            project_id=prd.project_id, status="blocked",
+            tags=["prd", "prototype"] if fidelity == "high" else ["prd"],
+            fidelity=fidelity, touchpoints=sub["touchpoints"],
+            kind="feature", prd_id=prd.id, prd_section=section,
+            reporter={"name": "Spec", "handle": "prd", "avatar": "#c9b8ff"},
+            commit=False,
+        )
+        item.blocker = _SPLIT_HOLD
+        item.prd_section_hash = section_fingerprint(prd.body or "", section)
+        made.append((item, sub.get("blocker") or ""))
+    if len(made) >= 2:
+        first = made[0][0]
+        for item, _blocker in made[1:]:
+            db.add(Link(
+                project_id=prd.project_id, a=item.id, b=first.id, type="semantic",
+                reason=f"split of {section}", confidence=1.0,
+            ))
+    for item, blocker in made:
+        if blocker:
+            item.status = "blocked"
+            item.blocker = blocker
+        else:
+            item.status = "backlog"
+            item.blocker = ""
+    db.commit()
+    for item, _blocker in made:
+        db.refresh(item)
+    return [item.id for item, _blocker in made]
+
+
+# ---- dependency proposals between sections (GRPH-1690) --------------------------------
+#
+# `decompose` used to emit one item per section and nothing between them, so a drain could
+# start "Draining the line" before "The line" existed; the ordering had to be added by hand
+# afterwards, which is the step most likely to be skipped or reversed.
+#
+# A heading named outright is one signal. The other is a record or a route the section
+# defines and another consumes ("an import run is a record", `POST /api/imports`).
+# A slice label ("pipeline D4") and a command both sections mention (`gban rules import`)
+# are not dependencies: on GRPH-P92 those mentions ran the edges backwards (GRPH-1895).
+# A wrong link that quotes the sentence it came from is a link a caller can check and
+# drop, and `drop_links` exists for exactly that.
+
+#: A heading shorter than this matches ordinary prose ("A", "In", "One"), and a false
+#: dependency is worse than a missing one — it silently reorders somebody's drain.
+_MIN_HEADING_CHARS = 4
+
+#: Loose, so "Non-goals", "Non Goals" and "nongoals" are the same heading. En and em
+#: dashes join too: "7. S1 — Per-job decider resolution" is how P105's sections head
+#: themselves, and a body quoting that heading verbatim linked nothing (GRPH-2011).
+_HEADING_JOIN = r"[\s\-_/\u2010-\u2015]*"
+_ROUTE_DEF = re.compile(r"`((?:GET|POST|PUT|PATCH|DELETE)\s+/[^`\n]+)`", re.IGNORECASE)
+
+
+def _heading_matcher(title: str) -> re.Pattern[str] | None:
+    """A pattern for `title` as another section's body would write it, or None if too short.
+
+    The leading number and any parenthetical go first — the same cleaning `_section_key` does,
+    and for the same reason: every PRD in this repo numbers its headings, and a number left in
+    the pattern would stop "7. Non-goals" matching a body that says "non-goals".
+    """
+    cleaned = re.sub(r"\(.*?\)", " ", _SECTION_NUMBER.sub("", title or ""))
+    words = [w for w in re.split(r"[^A-Za-z0-9]+", cleaned) if w]
+    if len("".join(words)) < _MIN_HEADING_CHARS:
+        return None
+    inner = _HEADING_JOIN.join(re.escape(w) for w in words)
+    return re.compile(rf"(?<![A-Za-z0-9]){inner}(?![A-Za-z0-9])", re.IGNORECASE)
+
+
+#: Subjects that say nothing about what is built: "These are product code" defines nothing.
+_PRONOUNS = frozenset({"it", "this", "that", "these", "those", "they", "ours", "all",
+                       "everything", "both", "each", "code"})
+
+
+def _defined_names(body: str) -> list[tuple[str, str]]:
+    """`(name, kind)` records, routes and components `body` defines.
+
+    "Parsers are product code" defines the component `Parsers`: the section builds them,
+    and a section that says "a parser reading forge configuration" runs on them
+    (GRPH-1957).
+
+    "An import run is a record" defines the record `import run`. A backticked HTTP
+    method and path defines a route. A command in backticks is neither: two sections
+    that both mention `gban rules import` are not handing work to each other.
+
+    A record name is two or more words, or one word the author backticked. "An item is
+    a record with a status" and "Ours is a record of a codebase" define no record:
+    `item` and `ours` are ordinary words, and taking them as names made every later
+    section whose prose happened to say them depend on this one (GRPH-1895). A false
+    dependency is worse than a missing one — it silently reorders somebody's drain, and
+    at create=True it is written as a real link.
+    """
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for match in re.finditer(r"\bis a record\b|\b(?:is|are) product code\b", body or "",
+                             re.IGNORECASE):
+        kind = "component" if "product code" in match.group(0).lower() else "record"
+        before = (body or "")[:match.start()]
+        chunk = re.split(r"[\n.;:]|\*\*", before)[-1]
+        chunk = chunk.strip()
+        quoted = "`" in chunk
+        chunk = chunk.strip("*_`").strip()
+        chunk = re.sub(r"^(?:an?|the)\s+", "", chunk, count=1, flags=re.IGNORECASE).strip()
+        words = re.findall(r"[A-Za-z][\w-]*", chunk)
+        if not words:
+            continue
+        name = " ".join(words[-4:])
+        name = re.sub(r"^(?:an?|the)\s+", "", name, count=1, flags=re.IGNORECASE)
+        key = name.lower()
+        if len(key) < 3 or key in seen:
+            continue
+        # "Parsers are product code" names a thing the section builds as plainly as a
+        # backtick would, so one word is enough there (GRPH-1957); "Ours is a record"
+        # is ordinary prose, so a record still needs two words or backticks.
+        if len(name.split()) < 2 and not quoted and kind == "record":
+            continue
+        if kind == "component" and key in _PRONOUNS:
+            continue
+        seen.add(key)
+        out.append((name, kind))
+    for match in _ROUTE_DEF.finditer(body or ""):
+        name = re.sub(r"\s+", " ", match.group(1).strip())
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((name, "route"))
+    return out
+
+
+def _name_pattern(name: str) -> re.Pattern[str]:
+    """`name` as prose writes it, singular or plural on its last word ("parser", "parsers")."""
+    parts = [p for p in name.split() if p]
+    if parts:
+        last = parts[-1]
+        stem = last[:-1] if last.lower().endswith("s") and not last.lower().endswith("ss") \
+            and len(last) > 3 else last
+        parts[-1] = f"{re.escape(stem)}(?:e?s)?"
+    inner = _HEADING_JOIN.join(p if i == len(parts) - 1 else re.escape(p)
+                               for i, p in enumerate(parts))
+    return re.compile(rf"(?<![A-Za-z0-9]){inner}(?![A-Za-z0-9])", re.IGNORECASE)
+
+
+def _reference(text: str, target: str, matcher, defined) -> tuple[str, str] | None:
+    """`(why, matched)` for the strongest way `text` builds on `target`, else None.
+
+    Naming the heading beats consuming a record or route that target defines. A slice
+    label and a bare command are not ways of building on a section.
+    """
+    if matcher:
+        found = matcher.search(text)
+        if found:
+            return f'body names the section heading "{target}"', found.group(0)
+    for name, kind, pattern in defined:
+        found = pattern.search(text)
+        if found:
+            noun = {"record": "a record", "route": "a route"}.get(kind, "product code")
+            return f'body uses "{name}", which "{target}" defines as {noun}', found.group(0)
+    return None
+
+
+def propose_section_links(
+    order: list[str], bodies: dict[str, str], proposed: set[str],
+) -> tuple[list[dict], list[dict]]:
+    """`(edges, skipped)` — dependency edges between a PRD's implementable sections.
+
+    `order` is those sections in document order. An edge reads **`section` DEPENDS ON
+    `depends_on`**: the section whose body names the other's heading, or consumes a
+    record or route the other defines. "Draining the line" naming "The line" makes the
+    drain the dependent. D4 filing into the import run D3 defines makes D4 the dependent.
+
+    Mentioning a slice label or a command is not an edge. An edge whose far end is not
+    being created, because that section already has tracked work, is still an edge and
+    carries ``existing: True``: create links it to the item covering the section
+    (GRPH-1995). `skipped` is kept for the signature and is empty.
+    """
+    # First section in document order owns a name. A later section that also says
+    # "is a record" is not a second definition; it consumes the first if it names it,
+    # which the loop below still sees because the name occurs in its body.
+    owner: dict[str, tuple[str, str, str]] = {}
+    for section in order:
+        for name, kind in _defined_names(bodies.get(section, "")):
+            owner.setdefault(name.lower(), (name, kind, section))
+    defined: dict[str, list[tuple[str, str, re.Pattern[str]]]] = {s: [] for s in order}
+    for name, kind, section in owner.values():
+        defined[section].append((name, kind, _name_pattern(name)))
+    for section in order:
+        defined[section].sort(key=lambda triple: triple[0].lower())
+    matchers = {s: _heading_matcher(s) for s in order}
+
+    edges: list[dict] = []
+    skipped: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for dep in order:
+        text = bodies.get(dep, "")
+        if not text or dep not in proposed:
+            continue
+        for target in order:
+            if target == dep or (dep, target) in seen:
+                continue
+            hit = _reference(text, target, matchers[target], defined[target])
+            if hit is None:
+                continue
+            seen.add((dep, target))
+            why, matched = hit
+            edge = {"section": dep, "depends_on": target, "why": why, "matched": matched,
+                    "inferred": True}
+            # A target with tracked work already is still an edge (GRPH-1995): create writes
+            # it onto the item covering that section. A rerun after a create that filed S1
+            # and was cut off used to drop every "depends on S1" link here.
+            if target not in proposed:
+                edge["existing"] = True
+            edges.append(edge)
+    return edges, skipped
+
+
+#: A list item or line that opens with a bold label: "- **Messages.** Each message has…".
+_BOLD_LABEL = re.compile(r"^\s*(?:[-*+]\s+)?\*\*([^*\n]+?)\*\*", re.MULTILINE)
+
+
+def _defining_section(order: list[str], texts: dict[str, str], pattern: re.Pattern[str],
+                      candidates) -> str | None:
+    """The first section in `candidates` whose own bold label is the created thing's name.
+
+    "**Messages.** Each message has a kind, a body, an author…" is where P104 specifies the
+    message; S3 only delivers it (GRPH-1980).
+    """
+    for section in order:
+        if section not in candidates:
+            continue
+        for label in _BOLD_LABEL.findall(texts.get(section, "")):
+            if pattern.fullmatch(label.strip().rstrip(".:").strip()):
+                return section
+    return None
+
+
+def _path_stating_section(order: list[str], texts: dict[str, str], path: str,
+                          pattern: re.Pattern[str], candidates) -> str | None:
+    """The first section in `candidates` whose own text names both the created thing and its path.
+
+    P106's Bridge says "`gban harness serve` lives in `cli/src/gban/harness.py`"; its
+    decisions list only mentions `gban harness serve` (GRPH-2045). Saying where the thing
+    lives is defining it; mentioning the command is not.
+    """
+    where = re.compile(rf"(?<![A-Za-z0-9_./-]){re.escape(path)}(?![A-Za-z0-9_/-])")
+    for section in order:
+        if section not in candidates:
+            continue
+        text = texts.get(section, "")
+        if where.search(text) and pattern.search(text):
+            return section
+    return None
+
+
+def propose_creation_links(
+    order: list[str], evidence: dict[str, list[dict]], texts: dict[str, str],
+    existing: list[dict], no_acceptance=frozenset(), unowned: list[dict] | None = None,
+) -> list[dict]:
+    """Edges to the section that CREATES a command or record another section runs (GRPH-1957).
+
+    `evidence` is each proposed section's touchpoint evidence; an entry with `create: true`
+    and `creates` says the section makes that path for a command (`gban rules`) or a record
+    (`import run`). `texts` is each section's body plus its acceptance clauses: P92's D2
+    names `gban rules import` only in the clause it is accepted on, and its builder could
+    not run that clause without the command.
+
+    One path has one creator. When two sections would each create it, the one whose heading
+    names what is created owns it, else the earliest in the document; the other's entry is
+    rewritten to `create: false` with `created_by`, and that section depends on the owner.
+    `evidence` is changed in place, so the reply never offers two creators of one file.
+
+    A section whose text invokes what an owner creates depends on the owner. A command both
+    sections only mention is still no edge (GRPH-1895): the edge needs a section whose
+    touchpoints create the command. Pairs already in `existing` are not repeated.
+
+    No heading naming it, the section that DEFINES the thing under its own bold label owns
+    the create, though its own touchpoints never proposed the path (GRPH-1980). P104's S3
+    said "a message is a durable record" and so was the only creator of
+    `services/messages.py`; S1, whose "**Messages.**" item specifies the message, was then
+    ordered after S3 for "invoking" it. The definer gets the create, and the section that
+    found the path depends on it.
+
+    A section in `no_acceptance` — one decompose files `blocked` because no clause maps to
+    it — never owns a create and is never the target of an edge (GRPH-2045): sign-off
+    refuses it, so every section depending on it would wait forever. P106's "Scope and
+    decisions" mentioned `gban harness serve` first and so owned `cli/src/gban/harness.py`.
+    Below a heading naming the thing and a bold label defining it, a section whose own text
+    names the path beside the thing ("X lives in `path`") owns it over document order.
+
+    When EVERY section creating a path is in `no_acceptance` and none other defines it, the
+    path has no drainable owner (GRPH-2049). No entry keeps `create: True` — falling back to
+    the first row handed the create to an item sign-off refuses, and the reply read as
+    though the file had an owner. Each entry is marked `unowned: True` instead, and one row
+    per such path is appended to `unowned` (decompose's `unowned_creates`).
+    """
+    rank = {s: i for i, s in enumerate(order)}
+    creators: dict[str, list[tuple[str, dict]]] = {}
+    for section in sorted(evidence, key=lambda s: rank.get(s, len(rank))):
+        for entry in evidence[section]:
+            if entry.get("create") and entry.get("creates"):
+                creators.setdefault(entry["path"], []).append((section, entry))
+
+    seen = {(e["section"], e["depends_on"]) for e in existing}
+    edges: list[dict] = []
+
+    def link(dep: str, target: str, why: str, matched: str) -> None:
+        # `target in no_acceptance` is still reachable once no clause-less section can own a
+        # path create (GRPH-2049): a new record's introducer (the GRPH-1988 loop below) is
+        # any section whose evidence lists it, clause-less or not.
+        if dep == target or (dep, target) in seen or target in no_acceptance:
+            return
+        seen.add((dep, target))
+        edges.append({"section": dep, "depends_on": target, "why": why, "matched": matched,
+                      "inferred": True})
+
+    owned: list[tuple[str, str, str]] = []
+    for path, rows in creators.items():
+        name = rows[0][1]["creates"]
+        pattern = _name_pattern(name)
+        eligible = [row for row in rows if row[0] not in no_acceptance]
+        named = [row for row in eligible if pattern.search(row[0])]
+        if not named:
+            candidates = [s for s in evidence if s not in no_acceptance]
+            definer = _defining_section(order, texts, pattern, candidates)
+            if definer is None:
+                definer = _path_stating_section(order, texts, path, pattern, candidates)
+            if definer is not None:
+                row = next((r for r in rows if r[0] == definer), None)
+                if row is None:
+                    entry = {"path": path, "create": True, "creates": name,
+                             "evidence": (f'create: the section defines `{name}` under its own '
+                                          f'label; "{rows[0][0]}" found `{path}` for it')}
+                    evidence[definer].append(entry)
+                    row = (definer, entry)
+                    rows.insert(0, row)
+                named = [row]
+        if not (named or eligible):
+            for _section, entry in rows:
+                entry["create"] = False
+                entry["unowned"] = True
+                entry.pop("creates", None)
+                said = re.sub(r"^create:\s*", "", entry["evidence"])
+                entry["evidence"] = (f"{said}; no section creating it has an acceptance "
+                                     "clause, so no drainable item owns this create")
+            if unowned is not None:
+                unowned.append({
+                    "path": path, "creates": name, "sections": [r[0] for r in rows],
+                    "reason": (f"every section that would create `{path}` for `{name}` has "
+                               "no acceptance clause, so sign-off refuses each of them and "
+                               "no drainable item owns the create")})
+            continue
+        owner, _entry = (named or eligible)[0]
+        owned.append((path, name, owner))
+        for section, entry in rows:
+            if section == owner:
+                continue
+            entry["create"] = False
+            entry["created_by"] = owner
+            entry.pop("creates", None)
+            said = re.sub(r"^create:\s*", "", entry["evidence"])
+            entry["evidence"] = (f'{said}; "{owner}" creates it, so this section depends on '
+                                 "that one rather than creating it too")
+            link(section, owner,
+                 f'would also create `{path}` for `{name}`; "{owner}" owns that create',
+                 path)
+    for path, name, owner in owned:
+        pattern = _name_pattern(name)
+        for dep in order:
+            if dep == owner or dep not in evidence:
+                continue
+            found = pattern.search(texts.get(dep, ""))
+            if found:
+                link(dep, owner,
+                     f'invokes `{name}`, which "{owner}" creates (`{path}`)', found.group(0))
+    # GRPH-1988. A record the PRD lists as new ("Links, threads, messages and suggestions
+    # are new records") is introduced by one section (`new_record_owners`); every other
+    # section whose text uses it builds on that one.
+    for owner in sorted(evidence, key=lambda s: rank.get(s, len(rank))):
+        for entry in evidence[owner]:
+            for name in entry.get("records") or []:
+                pattern = _name_pattern(name)
+                for dep in order:
+                    if dep == owner or dep not in evidence:
+                        continue
+                    found = pattern.search(texts.get(dep, ""))
+                    if found:
+                        link(dep, owner,
+                             f'uses the {name}, a new record "{owner}" introduces '
+                             f'(`{entry["path"]}`)', found.group(0))
+    return edges
+
+
+def _find_cycle(edges: list[dict]) -> list[str] | None:
+    """One cycle as a closed path of section names (`[a, b, a]`), or None."""
+    adj: dict[str, list[str]] = {}
+    for e in edges:
+        adj.setdefault(e["section"], []).append(e["depends_on"])
+        adj.setdefault(e["depends_on"], [])
+    state: dict[str, int] = {}
+    stack: list[str] = []
+
+    def walk(node: str) -> list[str] | None:
+        state[node] = 1
+        stack.append(node)
+        for nxt in adj[node]:
+            mark = state.get(nxt, 0)
+            if mark == 1:
+                return stack[stack.index(nxt):] + [nxt]
+            if mark == 0:
+                found = walk(nxt)
+                if found:
+                    return found
+        stack.pop()
+        state[node] = 2
+        return None
+
+    for start in adj:
+        if state.get(start, 0) == 0:
+            found = walk(start)
+            if found:
+                return found
+    return None
+
+
+def break_link_cycles(edges: list[dict], order: list[str]) -> tuple[list[dict], list[dict]]:
+    """`(kept, cycles)` — the edges with every cycle cut, and a report of each cut.
+
+    The edge cut is the one pointing furthest with the document — an earlier section naming
+    a later one — because a PRD is written as a later section naming an earlier one it
+    builds on. A cut is reported: an unreported cycle fix is a dependency the caller
+    cannot see went missing.
+    """
+    kept = list(edges)
+    cycles: list[dict] = []
+    rank = {s: i for i, s in enumerate(order)}
+    while True:
+        path = _find_cycle(kept)
+        if not path:
+            return kept, cycles
+        worst = max(
+            zip(path, path[1:]),
+            key=lambda ab: (rank.get(ab[1], 0) - rank.get(ab[0], 0), rank.get(ab[0], 0), ab),
+        )
+        cut = next(e for e in kept
+                   if e["section"] == worst[0] and e["depends_on"] == worst[1])
+        kept.remove(cut)
+        cycles.append({
+            "cycle": path,
+            "cut": {k: cut[k] for k in ("section", "depends_on", "why", "matched")},
+            "reason": "proposed links must not form a cycle, so the edge pointing forward "
+                      "through the document was cut rather than created",
+        })
+
+
+def _resolve_section(name: str, order: list[str]) -> str | None:
+    """The section in `order` a caller meant, matched the way `_section_key` matches."""
+    key = _section_key(name or "")
+    if key:
+        hit = next((s for s in order if _section_key(s) == key), None)
+        if hit:
+            return hit
+    low = (name or "").strip().lower()
+    return next((s for s in order if s.strip().lower() == low), None) if low else None
+
+
+def apply_link_overrides(
+    edges: list[dict], drop_links: list | None, add_links: list | None,
+    order: list[str], proposed: set[str],
+) -> tuple[list[dict], list[dict]]:
+    """`(edges, ignored)` after a caller's per-section corrections.
+
+    Applied before cycles are cut, so a link the caller adds is held to the same rule as
+    one the document proposed. Every override that changed nothing is reported.
+    """
+    def entries(raw) -> list:
+        return raw if isinstance(raw, list) else []
+
+    def ignore(entry, reason: str) -> None:
+        ignored.append({**(entry if isinstance(entry, dict) else {"entry": entry}),
+                        "reason": reason})
+
+    kept = list(edges)
+    ignored: list[dict] = []
+    for entry in entries(drop_links):
+        if not isinstance(entry, dict):
+            ignore(entry, "not a {section, depends_on} object")
+            continue
+        dep = _resolve_section(str(entry.get("section") or entry.get("a") or ""), order)
+        tgt = _resolve_section(str(entry.get("depends_on") or entry.get("b") or ""), order)
+        before = len(kept)
+        if dep and tgt:
+            kept = [e for e in kept
+                    if not (e["section"] == dep and e["depends_on"] == tgt)]
+        if len(kept) == before:
+            ignore(entry, "no proposed link matched, so nothing was dropped")
+    for entry in entries(add_links):
+        if not isinstance(entry, dict):
+            ignore(entry, "not a {section, depends_on} object")
+            continue
+        # GRPH-2460. `link_items` writes a dependency as `{a, b, type}` — a depends on b —
+        # and a caller reaches for the same shape here. Read it as `{section, depends_on}`
+        # rather than as two blank names, which reported every such link as naming a
+        # section the PRD does not have.
+        if entry.get("type") not in (None, "", "dependency"):
+            ignore(entry, "only a dependency link can be added between sections")
+            continue
+        dep_name = str(entry.get("section") or entry.get("a") or "").strip()
+        tgt_name = str(entry.get("depends_on") or entry.get("b") or "").strip()
+        if not dep_name or not tgt_name:
+            ignore(entry, "names no section: pass {section, depends_on} (or {a, b}, "
+                          "a depending on b)")
+            continue
+        dep = _resolve_section(dep_name, order)
+        tgt = _resolve_section(tgt_name, order)
+        if not dep or not tgt:
+            ignore(entry, "names a section this PRD does not have")
+        elif dep == tgt or any(e["section"] == dep and e["depends_on"] == tgt for e in kept):
+            ignore(entry, "already proposed")
+        elif dep not in proposed:
+            ignore(entry, "the dependent must be a section this decompose creates an item for")
+        else:
+            edge = {"section": dep, "depends_on": tgt, "inferred": False, "matched": "",
+                    "why": str(entry.get("why") or "").strip() or "added by the caller"}
+            # A target already covered by tracked work links to that work (GRPH-1995).
+            if tgt not in proposed:
+                edge["existing"] = True
+            kept.append(edge)
+    return kept, ignored
+
+
+#: An inferred dependency is a reading of the document, not a statement by its author.
+_INFERRED_LINK_CONFIDENCE = 0.7
+
+
+#: The heading of the offered piece that carries a split's unplaced clauses (GRPH-1946).
+_REMAINDER_HEADING = "remainder"
+
+
+def _remainder_piece(prd: Prd, pr: dict, left: list[dict], context: str) -> dict:
+    """One item for the suggested pieces a partial split did not name.
+
+    Coverage counts by ``prd_section``. Filing only the accepted pieces marks the
+    section covered, and a later decompose never offers the rest — their bodies and
+    clauses have to land on an item in this same call, or they are gone. The section's
+    unplaced clauses (``_level_clauses``, GRPH-1938) land here too, and are the only
+    section-level clauses that do: a placed one is already on its piece.
+    """
+    from app.services.fleet import parse_acceptance
+
+    chunks = []
+    for sub in left:
+        gbody = sub.get("_gbody") or ""
+        chunks.append(f"### {sub['heading']}" + (f"\n{gbody}" if gbody else ""))
+    body = "\n\n".join(
+        part for part in (pr.get("_preamble") or "", "\n\n".join(chunks)) if part)
+    clauses: list[str] = []
+    seen: set[str] = set()
+    for clause in pr.get("_level_clauses") or []:
+        if clause not in seen:
+            seen.add(clause)
+            clauses.append(clause)
+    for sub in left:
+        for clause in sub.get("_own_clauses") or []:
+            if clause not in seen:
+                seen.add(clause)
+                clauses.append(clause)
+    touchpoints: list[str] = []
+    seen_paths: set[str] = set()
+    for sub in left:
+        for path in sub.get("touchpoints") or []:
+            if path not in seen_paths:
+                seen_paths.add(path)
+                touchpoints.append(path)
+    if pr.get("_level_clauses"):
+        # Unplaced section-level clauses (GRPH-1938): no piece claimed them, so the
+        # section's own paths are where they land — over-reserved, the safe direction —
+        # with any piece folded in keeping its own (GRPH-1946).
+        touchpoints = list(dict.fromkeys([*(pr.get("touchpoints") or []), *touchpoints]))
+    elif not touchpoints and clauses:
+        touchpoints = list(pr.get("touchpoints") or [])
+    no_clause = not clauses and not parse_acceptance(body)[0]
+    return {
+        "title": f"Implement: {pr['section']} — remainder",
+        "description": _compose_task(
+            prd, body, clauses, context,
+            pr.get("_gate_text") or "", pr.get("_design_text") or ""),
+        "touchpoints": touchpoints,
+        "blocker": _piece_blocker(
+            prd.key, no_clause, not touchpoints, pr.get("_gate_blocker") or ""),
+    }
+
+
+def _strip_split_scratch(proposals: list[dict]) -> None:
+    """Drop the piece text the filing loop needed. It is not part of the proposal."""
+    for pr in proposals:
+        for key in ("_preamble", "_level_clauses", "_remainder_pieces", "_gate_text",
+                    "_design_text", "_gate_blocker"):
+            pr.pop(key, None)
+        for sub in pr.get("sub_items") or []:
+            sub.pop("_gbody", None)
+            sub.pop("_own_clauses", None)
+
+
+def _is_web_touchpoint(path: str) -> bool:
+    """A touchpoint under `web/`. The UI item takes these; the behaviour item keeps the rest."""
+    norm = (path or "").replace("\\", "/").lstrip("/")
+    return norm == "web" or norm.startswith("web/")
+
+
+_UI_ALREADY_WEB = (
+    "touchpoints are already under web/; this item is the UI work, so no second item was filed"
+)
+
+
+def _ui_description(prd: Prd, body: str, design: dict, context: str) -> str:
+    """The UI item: the section, one acceptance line per named page, and the same ## Design block."""
+    from app.services import design_sets as design_svc
+
+    return _compose_task(
+        prd, (body or "").strip(),
+        [f"{name} matches the design" for name in design["pages"]],
+        context, "", design_svc.design_block(design),
+    )
+
+
+def _covering_items(db: Session, prd: Prd, cov: dict,
+                    sections: set[str]) -> dict[str, list[tuple[str, str]]]:
+    """`{section: [(item id, key)]}` — the tracked work coverage counts on each of `sections`.
+
+    The same set as coverage's ``item_ids`` (blocking fixes excluded), minus closures
+    (GRPH-2017) and the UI item
+    decompose hangs off a behaviour section: a dependency on the section is on its
+    behaviour, and the UI item itself depends on that.
+    """
+    if not sections:
+        return {}
+    keys = {k for s in cov["sections"] if s["section"] in sections for k in s["item_ids"]}
+    out: dict[str, list[tuple[str, str]]] = {}
+    rows = db.scalars(select(Item).where(Item.prd_id == prd.id,
+                                         Item.prd_section.in_(sorted(sections))))
+    for it in sorted(rows, key=lambda r: r.number or 0):
+        if (it.key not in keys or _is_resolved(it)
+                or it.title == f"Implement: {it.prd_section} UI"):
+            continue
+        out.setdefault(it.prd_section, []).append((it.id, it.key))
+    return out
+
+
+#: The blocker line decompose writes on a section it refused as oversized (GRPH-1895).
+_REFUSED_OVERSIZED = "oversized section refused:"
+
+
+def _is_refused_oversized(it) -> bool:
+    """Filed blocked by decompose because its section was too big and had no pieces."""
+    return it.status == "blocked" and _REFUSED_OVERSIZED in (it.blocker or "")
+
+
+def _resplittable_sections(db: Session, prd: Prd, cov: dict,
+                           bodies: dict[str, str]) -> dict[str, list[Item]]:
+    """`{section: [refused item]}` — sections decompose offers again although an item
+    covers them (GRPH-2305).
+
+    The blocker on a refused section asks for pieces. Once the section has them, the
+    refused item is not coverage: it is the request the new pieces answer. Counted as
+    coverage, the reshaped section could never be split, and everything that depended on
+    the refused item was held for good. Only when EVERY standing item on the section is
+    refused-blocked: a section with any other work is left alone. Only when the section
+    now has two or more pieces: a section still without them would only be refused again,
+    and filing a second blocked item for it helps nobody — unless it is now offered whole
+    (`_offered_whole_now`, GRPH-2420).
+    """
+    out: dict[str, list[Item]] = {}
+    for p in cov["sections"]:
+        if not p["covering_count"]:
+            continue
+        rows = [it for it in db.scalars(select(Item).where(
+            Item.prd_id == prd.id, Item.prd_section == p["section"]))
+            if it.key in p["item_ids"] and not _is_resolved(it)]
+        if not rows or not all(_is_refused_oversized(it) for it in rows):
+            continue
+        body = bodies.get(p["section"], "").strip()
+        _preamble, real = section_pieces(body)
+        if (len(real) >= 2 or all(_offered_whole_now(it, body) for it in rows)
+                or all(_one_paragraph_whole_now(it, body) for it in rows)):
+            out[p["section"]] = sorted(rows, key=lambda r: r.number or 0)
+    return out
+
+
+def _one_paragraph_whole_now(it, body: str) -> bool:
+    """A refused item whose one-paragraph section is now offered whole (GRPH-2459).
+
+    Refused for a signal other than the body's size, on a section with no sub-heading,
+    bold piece or second paragraph: `one_paragraph_whole` files it unblocked now.
+    """
+    reason = (it.blocker or "").split(_REFUSED_OVERSIZED, 1)[-1].strip()
+    return not reason.startswith("body_chars ") and one_paragraph_whole(body)
+
+
+def _offered_whole_now(it, body: str) -> bool:
+    """A refused item whose section the proposal now offers whole (GRPH-2420).
+
+    Refused for its area count alone, carrying one acceptance clause, on a body under the
+    size limit: the rule that offers one-clause sections whole files it unblocked, so the
+    refusal is no longer coverage. Read off the item as filed — its blocker names the first
+    signal that exceeded, and the clauses are its own `## Acceptance`, ahead of the framing
+    snapshot (`_compose_task`).
+    """
+    from app.services.fleet import parse_acceptance
+
+    reason = (it.blocker or "").split(_REFUSED_OVERSIZED, 1)[-1].strip()
+    if not reason.startswith("touchpoint_areas ") or len(body) > OVERSIZED_BODY_CHARS:
+        return False
+    own = (it.description or "").split("\n\n---\n\n## Context from ", 1)[0]
+    return len(parse_acceptance(own)[0]) == 1
+
+
+def _supersede_refused(db: Session, prd: Prd, section: str, old: list[Item],
+                       new: list[tuple[str, str]], links_svc) -> list[dict]:
+    """Hand each refused item's links to the pieces filed for its section, then close it as
+    superseded naming them (GRPH-2305). Links keep their type and direction: what the
+    refused item depended on, each piece depends on, and what depended on it now depends on
+    each piece. The old link is removed, so the closed item holds nothing up or down."""
+    from app.models import Link
+    from app.services.items import ResolutionRefused
+
+    new_ids = {iid for iid, _key in new}
+    piece_keys = [key for _iid, key in new]
+    out = []
+    for item in old:
+        moved: list[dict] = []
+        refused_links: list[dict] = []
+        rows = list(db.scalars(select(Link).where(
+            (Link.a == item.id) | (Link.b == item.id))))
+        for link in rows:
+            outgoing = link.a == item.id
+            other = link.b if outgoing else link.a
+            if other in new_ids:
+                continue
+            for iid, key in new:
+                a, b = (iid, other) if outgoing else (other, iid)
+                exists = db.scalars(select(Link).where(
+                    Link.a == a, Link.b == b, Link.type == link.type)).first()
+                if exists is not None:
+                    continue
+                try:
+                    links_svc.create_link(
+                        db, a=a, b=b, type_=link.type,
+                        reason=(f"decompose_prd: moved from {item.key}, superseded by its "
+                                f"pieces — {link.reason or ''}").rstrip(" —"),
+                        confidence=link.confidence if link.confidence is not None else 1.0,
+                        project_id=link.project_id)
+                except errors.Refused as e:
+                    db.rollback()
+                    refused_links.append({"a": a, "b": b, "type": link.type, "reason": str(e)})
+                    continue
+                moved.append({"a": a, "b": b, "type": link.type})
+            db.delete(link)
+            db.commit()
+        reason = (f"decompose_prd re-split section {section!r} into {', '.join(piece_keys)} "
+                  "once it gained pieces; this item was its oversized refusal")
+        resolved = True
+        why = ""
+        try:
+            items_svc.resolve_item(db, item.id, kind="superseded", of=piece_keys[0],
+                                   reason=reason, actor="decompose_prd")
+        except ResolutionRefused as e:
+            resolved, why = False, str(e)
+        db.refresh(item)
+        out.append({"section": section, "superseded": item.key, "pieces": piece_keys,
+                    "resolved": resolved, "refused": why,
+                    "links_moved": [
+                        {"a": _label(db, m["a"]), "b": _label(db, m["b"]), "type": m["type"]}
+                        for m in moved],
+                    "links_refused": refused_links})
+    return out
+
+
+def _label(db: Session, item_id: str) -> str:
+    row = db.get(Item, item_id)
+    return row.key if row is not None else item_id
+
+
+def _file_walk_item(db: Session, prd: Prd, walks: list[str], build_ids: list[str],
+                    links_svc) -> str | None:
+    """File (or reuse) the PRD's one walk item and make it depend on `build_ids`.
+
+    `blocked` on the owner: no fleet seat can walk a live system, so it is never claimable
+    (GRPH-2122). A rerun reuses the walk item already filed for the PRD rather than filing
+    a second, and links it to whatever this call built. Returns its key, or None.
+    """
+    if not walks:
+        return None
+    item = db.scalars(select(Item).where(
+        Item.prd_id == prd.id, Item.blocker == _WALK_BLOCKER)).first()
+    if item is None:
+        description = (
+            f"The walk of {prd.key}: acceptance a person meets on a live system after the "
+            "build items merge. Not build acceptance, so no fleet seat claims it.\n\n"
+            "## Acceptance\n" + "\n".join(f"- {c}" for c in walks))
+        item = items_svc.create_item(
+            db, title=f"Walk: {prd.title}", description=description,
+            project_id=prd.project_id, status="backlog", tags=["prd", _WALK_TAG],
+            kind="chore", prd_id=prd.id,
+            reporter={"name": "Spec", "handle": "prd", "avatar": "#c9b8ff"},
+        )
+        item.status, item.blocker = "blocked", _WALK_BLOCKER
+        db.commit()
+    for build_id in build_ids:
+        links_svc.create_link(
+            db, a=item.id, b=build_id, type_="dependency",
+            reason=f"decompose_prd: the walk of {prd.key} waits on its build items",
+            project_id=prd.project_id,
+        )
+    return item.key
+
+
+def _timed_decompose(fn):
+    """`decompose`, timed per phase and logged (GRPH-2377).
+
+    One log line per call names the PRD, the sections and pieces it proposed, the total,
+    and milliseconds per phase: `coverage`, `clauses`, `links` (dependency inference),
+    `touchpoints` (every `propose_touchpoints`, of which `graph` is the code-graph
+    lookups and `search` the semantic search), `split` (the oversized split, including
+    its pieces' touchpoints), `design` and `create`. Phases nest as named, so they do not
+    sum to the total. The reply carries the same numbers as `timings`. A slow call then
+    says which phase grew instead of leaving it unexplained.
+    """
+    @functools.wraps(fn)
+    def timed(db: Session, prd: Prd, create: bool = False, *args, **kwargs) -> dict:
+        run = _DecomposeRun()
+        token = _DECOMPOSE_RUN.set(run)
+        started = time.perf_counter()
+        outcome = "error"
+        out: dict | None = None
+        try:
+            out = fn(db, prd, create, *args, **kwargs)
+            outcome = "ok"
+            return out
+        finally:
+            _DECOMPOSE_RUN.reset(token)
+            total_ms = (time.perf_counter() - started) * 1000.0
+            proposals = (out or {}).get("proposals") or []
+            phases = {k: round(v, 1) for k, v in run.phases.items()}
+            logger.info(
+                "decompose prd=%s create=%s outcome=%s sections=%d pieces=%d created=%d "
+                "total_ms=%.1f phases=%s calls=%s",
+                getattr(prd, "key", None) or getattr(prd, "id", ""), create, outcome,
+                len(proposals), sum(len(p.get("sub_items") or []) for p in proposals),
+                len((out or {}).get("created") or []), total_ms,
+                json.dumps(phases, sort_keys=True), json.dumps(run.counts, sort_keys=True),
+            )
+            if out is not None:
+                out["timings"] = {"total_ms": round(total_ms, 1), "phases": phases}
+    return timed
+
+
+@_timed_decompose
+def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool = False,
+              touchpoints: dict[str, list[str]] | None = None,
+              splits: dict[str, list[str]] | None = None,
+              drop_links: list[dict] | None = None,
+              add_links: list[dict] | None = None) -> dict:
     """Propose one tracked task per un-covered section (gap). With create=True, creates them
     as backlog items linked to the PRD + section, so the spec drives the tracker.
 
@@ -4023,70 +9071,671 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
 
     Framing sections (Problem, Goals, Non-goals, Success criteria, …) are skipped — they
     describe the work, they aren't work (AL-96). Pass ``include_prose=True`` when a PRD
-    genuinely uses one of those headings for buildable scope."""
-    from app.services import design_sets as design_svc
+    genuinely uses one of those headings for buildable scope.
 
+    Each proposal carries ``depends_on``: the other sections this one builds on, each with
+    the text that said so (GRPH-1690). Direction is this section DEPENDS ON the named one.
+    A heading name, or a record or route the other section defines, is a dependency. A
+    slice label or a command is not (GRPH-1895), unless another section's touchpoints
+    create that command — then the section invoking it depends on the creator (GRPH-1957).
+    ``create=True`` writes those as dependency links. ``drop_links`` / ``add_links`` are the caller's corrections, per section, as
+    ``[{"section", "depends_on"}]``. A cycle is reported and cut rather than created.
+
+    A section whose acceptance clauses, touchpoint areas, or body length exceed the
+    measured constants and that has two or more pieces is ``oversized``, naming the signal
+    and its value, with suggested sub-items (one per sub-heading or bold piece, including
+    a list item that opens with a bold label). An oversized section with nothing to split
+    is refused in ``split_refused`` and is not reported ``oversized`` with empty
+    ``sub_items``. ``splits={section: [headings]}`` with
+    create=True files those pieces instead of the one item: blocked, linked, then backlog.
+    A section offered as pieces that ``splits`` does not name files every offered piece
+    the same way; an oversized section is never filed as one unblocked item (GRPH-2329).
+    A piece of a split gets only the ``touchpoints`` its own text names, not the section's
+    whole list; a key of ``"<section> — <piece heading>"`` gives one piece a list of its
+    own, and that list wins. ``unassigned_touchpoints`` names the section's given paths no
+    piece claimed, and is null when the section was not split — nothing was distributed
+    then, which is not the same answer as an empty list.
+    A partial list also files one remainder carrying every other suggested piece's body
+    and clauses. Coverage counts by section, so the omitted pieces would otherwise never
+    be offered again. ``split_remainders`` names those headings. Section-level clauses no
+    piece's text exercises are offered on a ``remainder`` sub-item in the dry run and filed
+    on it at create; a clause-less piece is never offered (GRPH-1946). ``unfiled_pieces`` lists
+    any suggested piece whose clauses landed on no created item; it is null when
+    ``create`` is false, because nothing was filed and an empty list would read as a
+    clean pass. A section dependency is written onto each filed piece."""
+    from app.services import design_sets as design_svc
+    from app.services import links as links_svc
+
+    clock = time.perf_counter()
     cov = coverage(db, prd)
     bodies = section_bodies(prd.body)
     context = framing_context(prd)
+    from app.services.fleet import parse_acceptance
+
     proposals = []
-    for p in cov["sections"]:
-        if not include_prose and not p["implementable"]:
-            continue
-        if p["item_count"]:  # already covered by tracked work
-            continue
-        body = bodies.get(p["section"], "").strip()
-        # A section about how something looks/feels needs a prototype first (AL-68).
-        fidelity = classify_fidelity(f"{p['section']} {body}")
-        described = body
-        if context:
-            # The section first, because that is the work. The spec follows it as context
-            # rather than preceding it, so an implementer reads their task before the
-            # material that frames it.
-            described = (
-                f"{body}\n\n---\n\n"
-                f"## Context from {prd.key} — {prd.title}\n\n"
-                f"Carried with the task on purpose: an item that has to fetch its parent "
-                f"to be actionable is the gap this fills. Framing sections only — the "
-                f"other implementable sections are their own items.\n\n"
-                # A SNAPSHOT, and it now says so. Re-decompose skips a section that
-                # already has an item, so this copy is never refreshed — a PRD edited or
-                # rebaselined afterwards leaves every task holding the rules as they
-                # were. `intent_hold` warns that intent MOVED, which an agent can
-                # reasonably read as "scope changed" rather than "the spec in your
-                # description is wrong"; the stamp makes the second reading available.
-                f"*Copied from {prd.key} at {prd.version}. A snapshot: if this item shows "
-                f"an intent hold, or the PRD has moved since, these are the old rules and "
-                f"the PRD is the source.*\n\n{context}"
-            )
+    # GRPH-2305. A section refused as oversized that has since gained pieces is offered
+    # again: its blocked item is the refusal, not coverage.
+    resplit = _resplittable_sections(db, prd, cov, bodies)
+    clock = _lap("coverage", clock)
+    wanted = [
+        p["section"] for p in cov["sections"]
+        if (include_prose or p["implementable"])
+        and (not p["covering_count"] or p["uncovered_clauses"] or p["section"] in resplit)
+        and _section_key(p["section"]) not in _ACCEPTANCE_SECTION_KEYS
+    ]
+    # Every section a clause could belong to, covered or not: a clause of a section filed
+    # earlier is that section's, and is not handed to the next-best one (GRPH-2003).
+    # A section that already carries items is filed, whether or not it is implementable
+    # by this call's reckoning (GRPH-2004).
+    owners = [
+        p["section"] for p in cov["sections"]
+        if (include_prose or p["implementable"] or p["covering_count"])
+        and _section_key(p["section"]) not in _ACCEPTANCE_SECTION_KEYS
+    ]
+    combined, section_level, per_heading, unassigned, unfiled_clauses = (
+        claim_subheading_clauses(prd.body or "", wanted, bodies, owners))
+    clock = _lap("clauses", clock)
+    no_acceptance: list[str] = []
+    no_touchpoints: list[str] = []
+    ui_items: list[dict] = []
+    ui_skipped: list[dict] = []
+    # Sections that can carry an edge: the ones becoming items, plus every other
+    # implementable section one of them might name. Document order is the order a cycle
+    # is cut in. The acceptance list is never an item, so there is nothing to link.
+    proposed = set(wanted)
+    universe = [
+        p["section"] for p in cov["sections"]
+        if (p["implementable"] or p["section"] in proposed)
+        and _section_key(p["section"]) not in _ACCEPTANCE_SECTION_KEYS
+    ]
+    edges, links_skipped = propose_section_links(universe, bodies, proposed)
+    clock = _lap("links", clock)
+    # GRPH-2045. A section no clause maps to is filed blocked and sign-off refuses it, so
+    # it is never what another section waits on, and never owns a create. Read off the
+    # same clauses and body the proposal loop files (GRPH-2047): a follow-up section whose
+    # every clause was delivered against an earlier text is filed blocked too, so it is
+    # clause-less here as well, and this set IS `no_acceptance`.
+    by_name = {p["section"]: p for p in cov["sections"]}
+    filed_text = {s: _follow_up_clauses(by_name[s], combined.get(s, []),
+                                        bodies.get(s, "").strip(), parse_acceptance)
+                  for s in wanted}
+    clauseless = {s for s, (cl, body, _d) in filed_text.items()
+                  if not cl and not parse_acceptance(body)[0]}
+    # GRPH-2433. A clause-less section linked to a section that does carry clauses (a
+    # `## Decisions` naming the sections that build them, or one they cite) is framing
+    # for that work, not work of its own. Filed, it was born blocked, no acceptance could
+    # be added to an approved PRD, and only a person could close it. Its text goes in
+    # every item's framing context instead, as Problem and Goals do.
+    # A section that already has standing items is a follow-up (GRPH-2036), not framing.
+    carried = sorted(
+        (s for s in clauseless
+         if not by_name[s]["covering_count"]
+         and any((e["section"] == s and e["depends_on"] not in clauseless)
+                or (e["depends_on"] == s and e["section"] not in clauseless)
+                for e in edges)),
+        key=wanted.index)
+    if carried:
+        wanted = [s for s in wanted if s not in carried]
+        links_skipped = [*links_skipped, *(
+            {**e, "reason": f'"{e["depends_on"] if e["depends_on"] in carried else e["section"]}" '
+                            "has no acceptance clause; it is carried as framing in every "
+                            "item, not filed"}
+            for e in edges if e["section"] in carried or e["depends_on"] in carried)]
+        edges = [e for e in edges
+                 if e["section"] not in carried and e["depends_on"] not in carried]
+        blocks = [f"### {s}\n\n{bodies.get(s, '').strip()}" for s in carried
+                  if bodies.get(s, "").strip()]
+        context = "\n\n".join([c for c in (context, *blocks) if c])
+    links_skipped = [*links_skipped, *(
+        {**e, "reason": f'"{e["depends_on"]}" has no acceptance clause, so it can never be '
+                        "signed off; a section waiting on it would never drain"}
+        for e in edges if e["depends_on"] in clauseless)]
+    edges = [e for e in edges if e["depends_on"] not in clauseless]
+    clock = _lap("clauses", clock)
+    # Touchpoints first, so an edge can follow what a section CREATES (GRPH-1957). A
+    # section the caller typed paths for is not read as a creator: its list says nothing
+    # about what it makes.
+    overrides = touchpoints or {}
+    section_evidence: dict[str, list[dict]] = {
+        s: propose_touchpoints(db, prd, s, bodies.get(s, "").strip()) for s in wanted}
+    clock = _lap("touchpoints", clock)
+    # GRPH-2049. Paths only clause-less sections would create: reported, never assigned.
+    unowned_creates: list[dict] = []
+    creation_texts = {
+        s: "\n".join([bodies.get(s, ""), *combined.get(s, [])]) for s in wanted}
+    edges = [*edges, *propose_creation_links(
+        universe,
+        {s: ev for s, ev in section_evidence.items()
+         if not [t for t in (overrides.get(s) or []) if isinstance(t, str) and t.strip()]},
+        creation_texts, edges, clauseless, unowned_creates)]
+    # Overrides land before the cycle cut, so a link a caller adds cannot sneak a cycle
+    # past the check.
+    edges, ignored = apply_link_overrides(edges, drop_links, add_links, universe, proposed)
+    edges, link_cycles = break_link_cycles(edges, universe)
+    links_skipped = [*links_skipped, *ignored]
+    # GRPH-1995. The items already covering each section an edge points at but this call
+    # does not file. A rerun after a cut-off create resolves its links through these, by
+    # `prd_section`, so every link the preview showed is written whichever call filed the
+    # target. The UI item hung off a behaviour section is not what a sibling builds on.
+    covering = _covering_items(
+        db, prd, cov, {e["depends_on"] for e in edges if e.get("existing")})
+    clock = _lap("links", clock)
+    depends_by_section: dict[str, list[dict]] = {}
+    for edge in edges:
+        entry = {"section": edge["depends_on"], "why": edge["why"], "matched": edge["matched"]}
+        if edge.get("existing"):
+            entry["items"] = [key for _iid, key in covering.get(edge["depends_on"], [])]
+        depends_by_section.setdefault(edge["section"], []).append(entry)
+    # `wanted` already holds exactly the sections to propose: implementable (or prose
+    # asked for), not covered by tracked work — a section whose done items were built
+    # against an earlier text is covered only for the clauses they carry (GRPH-2036) — and
+    # never the acceptance list, which is split across items. One list, so the clause-less
+    # set and `no_acceptance` cannot be computed over different sections (GRPH-2047).
+    for p in (by_name[s] for s in wanted):
+        clock = time.perf_counter()
+        follow_up = list(p["uncovered_clauses"]) if p["covering_count"] else []
+        clauses, body, _delivered = filed_text[p["section"]]
+        follows: list[str] = []
+        if follow_up:
+            follows = [row.key for row in sorted(
+                db.scalars(select(Item).where(Item.prd_id == prd.id,
+                                              Item.prd_section == p["section"])),
+                key=lambda r: r.number or 0)
+                if row.key in p["item_ids"] and not _is_resolved(row)]
+            body = (f"Follows {', '.join(follows)} (done), built against an earlier text of "
+                    f"this section. This item carries only the acceptance they do not.\n\n"
+                    f"{body}")
+        # One predicate, decided above: the set links were inferred against (GRPH-2047).
+        no_clause = p["section"] in clauseless
+        if no_clause:
+            no_acceptance.append(p["section"])
         gate = None
+        gate_text = ""
         gated = design_svc.gating_set(db, prd.id, p["section"])
         if gated is not None:
             gate = design_svc.handoff(db, gated, p["section"])
-            described = f"{described}\n\n---\n\n{gate['text']}"
+            gate_text = gate["text"]
+        # A gate already wrote ## Design, and it is the build authority. Named pages
+        # are the reference for a section that has no gate — inline, or an external
+        # artifact on the set that was not added to the gate list.
+        design = None
+        design_text = ""
+        if gate is None:
+            design = design_svc.named_design(db, prd.id, p["section"], body)
+            if design is not None:
+                design_text = design_svc.design_block(design)
+        clock = _lap("design", clock)
+        described = _compose_task(prd, body, clauses, context, gate_text, design_text)
+        tp_evidence = section_evidence.get(p["section"])
+        if tp_evidence is None:
+            tp_evidence = propose_touchpoints(db, prd, p["section"], body)
+        given = [t for t in (overrides.get(p["section"]) or []) if isinstance(t, str) and t.strip()]
+        tps = given or [e["path"] for e in tp_evidence]
+        if given:
+            tp_evidence = [{"path": t, "evidence": "given by the caller"} for t in given]
+        web_tps = [t for t in tps if _is_web_touchpoint(t)]
+        other_tps = [t for t in tps if not _is_web_touchpoint(t)]
+        # Named pages plus behaviour work: a second item does the UI and depends on this
+        # one. Touchpoints that are already all under web/ ARE that UI item — filing a
+        # twin would depend on nothing. No touchpoints still splits: the section is the
+        # behaviour, and the UI item carries `web/` rather than vanishing.
+        split_ui = design is not None and not (bool(tps) and not other_tps)
+        if split_ui:
+            tps = other_tps
+            tp_evidence = [e for e in tp_evidence if not _is_web_touchpoint(e["path"])]
+        no_tp = not tps
+        if no_tp:
+            no_touchpoints.append(p["section"])
+        unplaced_nouns = unresolved_nouns(body) if no_tp else []
+        blocker = _piece_blocker(prd.key, no_clause, no_tp, gate["blocker"] if gate else "")
+        if unplaced_nouns:
+            blocker = (f"{blocker}\nthe code graph placed none of: "
+                       f"{', '.join(unplaced_nouns)}").strip()
+        clock = _lap("touchpoints", clock)
+        size = measure_size(body, clauses, tps)
+        preamble, real = section_pieces(body)
+        sub_items: list[dict] = []
+        # What each piece claimed of the caller's list, read before the UI filter strips
+        # web/ off it, so a path the UI twin took is not also reported as unclaimed.
+        claimed_by_pieces: list[list[str]] = []
+        level = section_level.get(p["section"], [])
+        # Suggested only once the section is already too big. A short section with two
+        # headings is still one child; the caller is not offered a split it did not need.
+        # Filled only when a split was offered: the section-level clauses no piece's text
+        # exercises, and the pieces folded into every other piece as framing. Null when
+        # the section was not split — nothing was distributed then.
+        unplaced: list[str] | None = None
+        folded: list[str] | None = None
+        remainder_pieces: list[dict] = []
+        split_framing = preamble
+        no_partition = ""
+        # GRPH-2268. Clauses whose sentences belong to different pieces and place on
+        # no single one: unassigned once the section does split.
+        split_lost: list[str] = []
+        if size["oversized"] and len(real) >= 2:
+            # GRPH-1938. A section-level clause goes to the ONE piece whose own text
+            # restates it, not onto every piece. Copied onto all of them, five children
+            # raced the same acceptance, which partitions nothing.
+            # GRPH-2268. Pieces that list their own `Acceptance:` already say what the
+            # `## Acceptance` list restates: a near-copy is not added again, and a clause
+            # whose sentences belong to different pieces is not routed whole to one.
+            inline_of = {heading: list(parse_acceptance(gbody)[0]) for heading, gbody in real}
+            inline_rows = [(h, c) for h, cs in inline_of.items() for c in cs]
+            level_split: dict[str, list[str]] = {}
+            if inline_rows:
+                level, level_split, _dupes, split_lost = route_level_by_inline(
+                    level, real, inline_rows)
+            placed = place_level_clauses(level, real, preamble)
+            unplaced = placed.pop("", [])
+            drafts: list[dict] = []
+            for heading, gbody in real:
+                piece = "\n\n".join(part for part in (preamble, gbody) if part)
+                grouped = list(per_heading.get((p["section"], heading), []))
+                if inline_of[heading]:
+                    mine = [(heading, c) for c in inline_of[heading]]
+                    grouped = [c for c in grouped
+                               if not all(_inline_owner(s, mine) for s in clause_sentences(c))]
+                own = grouped + placed.get(heading, []) + level_split.get(heading, [])
+                # GRPH-1910. The caller's section-level list is DISTRIBUTED, not copied:
+                # a piece gets the given paths its own text names, or the list the caller
+                # keyed to that piece. Copying all of it onto every piece is why the Bell
+                # child could edit the migration and the Server child the bell.
+                override = _piece_override(overrides, p["section"], heading)
+                inherited = False
+                # GRPH-2268. A piece that names its files is taken at its word: those
+                # paths, test files and directories included, and nothing inference adds.
+                listed = piece_files(gbody)
+                if override is not None:
+                    sub_tps = override
+                elif listed:
+                    sub_tps = listed
+                elif given:
+                    sub_tps = _piece_given(f"{heading}\n{gbody}", given)
+                    # GRPH-2123. A piece whose text names none of the caller's paths
+                    # inherits the section's list, as it would the inferred one below
+                    # (GRPH-1906). Left empty, passing touchpoints made a piece worse
+                    # than passing none: no touchpoints means no PR.
+                    inherited = not sub_tps
+                    if inherited:
+                        sub_tps = list(given)
+                else:
+                    with _phase("touchpoints"):
+                        sub_tps = [e["path"] for e in propose_touchpoints(
+                            db, prd, f"{p['section']} {heading}", piece)]
+                    # GRPH-1906. A piece names less of the world than the section it was
+                    # cut out of, and "this piece resolved nothing" must not read as
+                    # "nobody knows where this work lands" — the section does. The
+                    # inherited paths over-reserve the piece's area, the safe direction for
+                    # the collision divvy; `touchpoints_inherited` says they were borrowed.
+                    inherited = not sub_tps
+                    if inherited:
+                        sub_tps = list(tps)
+                # Clauses the piece's own text lists (`Acceptance:` inline) are its own
+                # too — `parse_acceptance` reads them at filing time.
+                inline = list(parse_acceptance(gbody)[0])
+                drafts.append({"heading": heading, "gbody": gbody, "own": own,
+                               "acceptance": own + inline,
+                               "tps": sub_tps, "inherited": inherited,
+                               # A path of its own: resolved from its text, or typed for
+                               # it. Borrowed from the section, or none, is not its own.
+                               "own_tp": bool(sub_tps) and not inherited})
+            # GRPH-1938. A piece with no clause and no path of its own is a constraint on
+            # the others ("EXTERNAL states configuration, not safety"), not work: offered,
+            # it is a child that races its siblings' files against no acceptance. It is
+            # carried as framing on every piece that remains.
+            # GRPH-1946. A path of its own does not make a clause-less piece reviewable:
+            # it is never offered. When the split has unplaced clauses it rides on the
+            # remainder that carries them (its text and its paths are work); otherwise
+            # it is framing like the rest.
+            kept = [d for d in drafts if d["acceptance"]]
+            to_remainder = [d for d in drafts
+                            if unplaced and not d["acceptance"] and d["own_tp"]]
+            folded = [d["heading"] for d in drafts
+                      if not d["acceptance"] and d not in to_remainder]
+            # The unplaced clauses are offered as one more piece, so they land on an item
+            # in the dry run as well as at filing (GRPH-1946), and it counts as a piece.
+            offered = len(kept) + (1 if unplaced else 0)
+            if offered < 2:
+                no_partition = (
+                    f"{size['oversized_reason']}; only {len(kept)} of {len(drafts)} pieces "
+                    "has a clause of its own"
+                    + (" (plus a remainder for the clauses none restates)" if unplaced else "")
+                    + ", so a split partitions nothing"
+                )
+            elif len(kept) >= 2 and len(
+                    {(tuple(d["acceptance"]), tuple(sorted(d["tps"]))) for d in kept}) == 1:
+                no_partition = (
+                    f"{size['oversized_reason']}; every piece would carry the same "
+                    "clauses and the same touchpoints, so a split partitions nothing"
+                )
+            if no_partition:
+                # Offered whole: the section's own item already carries every clause and
+                # path. `split_refused` says why it did not split.
+                unplaced = folded = None
+                kept = []
+                to_remainder = []
+            framing = "\n\n".join(
+                f"### {d['heading']}" + (f"\n{d['gbody']}" if d["gbody"] else "")
+                for d in drafts if d["heading"] in (folded or []))
+            split_framing = "\n\n".join(part for part in (preamble, framing) if part)
+            for d in kept:
+                heading, gbody, sub_clauses, sub_tps = d["heading"], d["gbody"], d["own"], d["tps"]
+                piece = "\n\n".join(part for part in (split_framing, gbody) if part)
+                claimed_by_pieces.append(list(sub_tps))
+                if split_ui:
+                    sub_tps = [t for t in sub_tps if not _is_web_touchpoint(t)]
+                sub_no_clause = not sub_clauses and not parse_acceptance(gbody)[0]
+                sub_items.append({
+                    "heading": heading,
+                    "title": f"Implement: {p['section']} — {heading}",
+                    "clauses": sub_clauses,
+                    # What the piece is accepted on, under the name the section's own
+                    # proposal uses: its clauses and any it lists inline (GRPH-1988).
+                    "acceptance": list(d["acceptance"]),
+                    "touchpoints": sub_tps,
+                    "touchpoints_inherited": d["inherited"],
+                    "description": _compose_task(
+                        prd, piece, sub_clauses, context, gate_text, design_text),
+                    "blocker": _piece_blocker(
+                        prd.key, sub_no_clause, not sub_tps,
+                        gate["blocker"] if gate else ""),
+                    # Piece text the remainder is built from. Stripped before the reply.
+                    "_gbody": gbody,
+                    "_own_clauses": sub_clauses,
+                })
+            if unplaced:
+                # GRPH-1946. The clauses no piece's text exercises, offered as the piece
+                # that will file them, with any clause-less piece that had paths of its
+                # own. Filing builds the same remainder from the same scratch.
+                for d in to_remainder:
+                    rem_tps = list(d["tps"])
+                    if split_ui:
+                        rem_tps = [t for t in rem_tps if not _is_web_touchpoint(t)]
+                    remainder_pieces.append({
+                        "heading": d["heading"], "_gbody": d["gbody"],
+                        "_own_clauses": [], "touchpoints": rem_tps,
+                    })
+                    claimed_by_pieces.append(list(d["tps"]))
+                rem = _remainder_piece(prd, {
+                    "section": p["section"], "touchpoints": tps,
+                    "_preamble": split_framing, "_level_clauses": list(unplaced),
+                    "_gate_text": gate_text, "_design_text": design_text,
+                    "_gate_blocker": gate["blocker"] if gate else "",
+                }, remainder_pieces, context)
+                sub_items.append({
+                    "heading": _REMAINDER_HEADING,
+                    "title": rem["title"],
+                    "clauses": list(unplaced),
+                    "acceptance": list(unplaced),
+                    "touchpoints": rem["touchpoints"],
+                    "touchpoints_inherited": not remainder_pieces,
+                    "description": rem["description"],
+                    "blocker": rem["blocker"],
+                    # Filed whether or not `splits` names it: its clauses are on no other
+                    # piece. `carries` names the clause-less pieces folded into it.
+                    "remainder": True,
+                    "carries": [d["heading"] for d in remainder_pieces],
+                    "_gbody": "",
+                    "_own_clauses": list(unplaced),
+                })
+        # GRPH-1988. A piece offered with nothing to be accepted on is a child sign-off
+        # refuses. Should one ever come out of the split above, the section is offered
+        # whole instead, and `split_refused` says which piece had none.
+        bare = [s["heading"] for s in sub_items if not s.get("acceptance")]
+        if bare:
+            no_partition = (
+                f"{size['oversized_reason']}; piece {bare[0]!r} would carry no acceptance "
+                "clause, so the section is offered whole")
+            sub_items, claimed_by_pieces, remainder_pieces = [], [], []
+            unplaced = folded = None
+            split_framing = preamble
+        # GRPH-2380. The section's `Touches:` line belongs to every piece of it, the
+        # remainder included: a piece may carry more of it, never less.
+        touches = section_touches(body)
+        if sub_items and touches:
+            extra = [t for t in touches if not (split_ui and _is_web_touchpoint(t))]
+            for sub in sub_items:
+                sub["touchpoints"] = list(dict.fromkeys([*sub["touchpoints"], *extra]))
+            claimed_by_pieces = [list(dict.fromkeys([*c, *touches])) for c in claimed_by_pieces]
+        # `split` includes the pieces' own `propose_touchpoints`, also in `touchpoints`.
+        clock = _lap("split", clock)
+        # Null when the section was not split: every given path is on the section's own
+        # item then, and an empty list would read as "distributed, nothing left over".
+        unassigned_tps: list[str] | None = None
+        if claimed_by_pieces:
+            claimed = {t for tps in claimed_by_pieces for t in tps}
+            unassigned_tps = [t for t in given if t not in claimed]
+        # Oversized with nothing to split used to come back `oversized: true` and
+        # `sub_items: []`, which reads as a split nobody made (GRPH-1895). Refuse it
+        # instead, and do not advertise an oversized flag the caller cannot act on.
+        # `size` still shows the signal that exceeded. Empty `split_refused` means we
+        # looked: the section was not oversized, or it split.
+        # GRPH-2420. One acceptance clause and nothing oversized but the area count: a
+        # split partitions nothing whatever pieces the body has, so the section is offered
+        # whole, as the several-paragraph case already is (GRPH-1938, GRPH-2404). A wall of
+        # text over the body limit is still refused (GRPH-1900): its size is the problem.
+        exceeded = {s["signal"] for s in size["size"] if s["exceeded"]}
+        if (size["oversized"] and not sub_items and not no_partition
+                and len(clauses) == 1 and exceeded == {"touchpoint_areas"}):
+            no_partition = (
+                f"{size['oversized_reason']}; one acceptance clause, so a split partitions "
+                "nothing and the section is offered whole")
+        if (size["oversized"] and not sub_items and not no_partition
+                and "body_chars" not in exceeded and one_paragraph_whole(body)):
+            no_partition = (
+                f"{size['oversized_reason']}; one paragraph and no sub-heading or bold "
+                "piece, the smallest piece the section has, so it is offered whole")
+        split_refused = no_partition
+        if size["oversized"] and not sub_items and not no_partition:
+            # Only one piece and no lead to split it from. Saying "no bold piece" when
+            # there is one is the false refusal GRPH-2029 filed.
+            if real:
+                split_refused = (
+                    f"{size['oversized_reason']}; only one piece ({real[0][0]!r}) and "
+                    "no lead text to split it from"
+                )
+            else:
+                split_refused = (
+                    f"{size['oversized_reason']}; no sub-heading, bold piece or second "
+                    "paragraph to split on"
+                )
+            blocker = (
+                f"{blocker}\noversized section refused: {split_refused}"
+            ).strip()
+        offered_split = bool(sub_items)
+        # Named pages (inline or the set's external artifact) mean the prototype
+        # already exists (GRPH-1692). The section is then specifiable against that
+        # reference, so it is low even when the heading is a UI term. The UI item
+        # filed below stays high: it is the work of matching those pages.
+        reading = fidelity_reading(
+            body, heading=p["section"], named_design=design is not None)
         proposals.append({
             "section": p["section"],
-            "title": f"Implement: {p['section']}",
+            "title": (f"Implement: {p['section']} — acceptance added since {', '.join(follows)}"
+                      if follows else f"Implement: {p['section']}"),
+            # GRPH-2036. The done items this follows, and the clauses none of them carries.
+            # Both empty for a section that had no standing work.
+            "follows": follows,
+            "uncovered_clauses": follow_up,
             "description": described,
-            "blocked": bool(gate and gate["blocked"]),
-            "blocker": gate["blocker"] if gate else "",
-            "fidelity": fidelity,
+            "touchpoints": tps,
+            "touchpoint_evidence": tp_evidence,
+            # GRPH-2105. What the section names that the graph placed nowhere, so the
+            # planner can pass `touchpoints`. [] when the section has touchpoints.
+            "unresolved_nouns": unplaced_nouns,
+            # A split refused for having no pieces blocks: nobody can do a wall of text as
+            # one child. One refused because its pieces partition nothing is offered whole
+            # (GRPH-1938) — the section's item carries every clause and path already.
+            "blocked": (bool(gate and gate["blocked"]) or no_clause or no_tp
+                        or (bool(split_refused) and not no_partition)),
+            "blocker": blocker,
+            "acceptance": clauses,
+            "fidelity": reading["fidelity"],
+            "fidelity_terms": reading["terms"],
             # Surfaced on the proposal so a dry run shows them before anything is created.
             "dangling_refs": dangling_refs(body),
+            # This section DEPENDS ON each named one (GRPH-1690). Always present: [] means
+            # the body named no other section this decompose is filing.
+            "depends_on": depends_by_section.get(p["section"], []),
+            # Always present. False means every signal was measured and none exceeded,
+            # or the section exceeded one and was refused because it has no pieces.
+            "oversized": size["oversized"] and offered_split,
+            # GRPH-2459. Offered whole, the reason is still reported: it is what was
+            # measured, and `split_refused` says why no split followed.
+            "oversized_reason": (size["oversized_reason"]
+                                 if offered_split or no_partition else ""),
+            "split_refused": split_refused,
+            # GRPH-2305. The refused-blocked items this proposal replaces: filing it moves
+            # their links onto what it files and closes them as superseded. [] otherwise.
+            "supersedes": [it.key for it in resplit.get(p["section"], [])],
+            "size": size["size"],
+            "sub_items": sub_items,
+            # Given paths no piece claimed, so the caller can key them to one. Null when
+            # the section was not split — nothing was distributed, which is not the same
+            # answer as "distributed and nothing was left over".
+            "unassigned_touchpoints": unassigned_tps,
+            # GRPH-1938. Section-level clauses no piece's own text exercises: reported here,
+            # never copied onto every piece, and filed on the split's remainder. Pieces with
+            # no clause and no path of their own, carried as framing on every other piece.
+            # Both null when the section was not split.
+            # GRPH-2123. A clause the remainder carries is placed, so it is not listed
+            # here too: this names only what no offered piece carries.
+            "unplaced_clauses": (None if unplaced is None else [
+                c for c in unplaced if not any(c in s["clauses"] for s in sub_items)]),
+            "folded_pieces": folded,
+            # Filing scratch, stripped before the reply. The remainder is built at create
+            # time, once `splits` says which pieces were not named.
+            "_preamble": split_framing,
+            "_level_clauses": list(unplaced or []),
+            "_remainder_pieces": remainder_pieces,
+            "_gate_text": gate_text,
+            "_design_text": design_text,
+            "_gate_blocker": gate["blocker"] if gate else "",
         })
+        # GRPH-1946. A clause unplaced inside a split and carried by no offered piece
+        # belongs to no item; the top-level count says so rather than reading 0.
+        for clause in unplaced or []:
+            if not any(clause in s["clauses"] for s in sub_items) and clause not in unassigned:
+                unassigned.append(clause)
+        if sub_items:
+            unassigned.extend(c for c in split_lost if c not in unassigned)
+        if split_ui and design is not None:
+            ui_items.append({
+                "section": p["section"],
+                "title": f"Implement: {p['section']} UI",
+                "description": _ui_description(prd, body, design, context),
+                "touchpoints": web_tps or ["web/"],
+                "depends_on": p["section"],
+                "fidelity": "high",
+                "acceptance": [f"{name} matches the design" for name in design["pages"]],
+            })
+        elif design is not None:
+            ui_skipped.append({"section": p["section"], "why": _UI_ALREADY_WEB})
+        clock = _lap("assemble", clock)
+    filed = {pr["section"] for pr in proposals}
+    for title, text in bodies.items():
+        if title in filed or _section_key(title) in _ACCEPTANCE_SECTION_KEYS:
+            continue
+        if design_svc.named_design(db, prd.id, title, text) is None:
+            continue
+        ui_skipped.append({
+            "section": title,
+            "why": "this section is not filed as build work, so no UI item was hung off it",
+        })
+    ui_without_design: list[str] = []
+    intro = re.split(r"(?m)^##\s+", prd.body or "", maxsplit=1)[0]
+    if design_svc.mentions_ui(intro) and design_svc.parse_inline_design(intro) is None:
+        ui_without_design.append("(intro)")
+    for title, text in bodies.items():
+        if design_svc.mentions_ui(f"{title}\n{text}") and design_svc.named_design(
+                db, prd.id, title, text) is None:
+            ui_without_design.append(title)
     created = []
+    links: list[dict] = []
+    # section -> the items this call filed for it. A split files several; a dependency of
+    # the section is written onto each, because those pieces are the work a drain claims.
+    filed: dict[str, list[tuple[str, str]]] = {}
+    # Empty means this call filed no remainder. Null `unfiled_pieces` means create did
+    # not run, so nobody looked — not "every piece landed".
+    split_remainders: list[dict] = []
+    unfiled_pieces: list[dict] | None = None
+    # GRPH-2122. Walk clauses never reach a build item; `walk_item` is null unless create ran.
+    walks = walk_clauses(prd.body or "")
+    walk_item: str | None = None
+    # GRPH-2305. Refused-blocked items this call closed as superseded by what it filed.
+    superseded: list[dict] = []
+    # The scan after the section loop for UI nothing was filed for. Its own phase: booked
+    # to `design` it read as the per-section design lookups being slow.
+    clock = _lap("ui_scan", clock)
     if create:
         if prd.status != "approved":
             raise DecomposeRequiresApproval(
                 f"create=true files tasks; that needs approved, which the grill earns — "
                 f"this PRD is {prd.status}. Dry-run (create=false) still proposes."
             )
+        behaviour_ids: dict[str, list[str]] = {}
+        unfiled_pieces = []
         for pr in proposals:
+            pieces = [s for s in pr["sub_items"] if not s.get("remainder")]
+            accepted = _accepted_headings(
+                splits, pr["section"], [s["heading"] for s in pieces])
+            if not accepted and pieces:
+                # GRPH-2305. The refusal asked for exactly this split: filing the section
+                # whole would trade the blocked item for one oversized one.
+                # GRPH-2329. The same holds for any section the dry run offered pieces
+                # for: `splits` that does not name it is not a request to file it whole.
+                # Filed whole it was one unblocked oversized item, which neither the
+                # drain nor the resplit path could tell apart from a right-sized one.
+                accepted = [s["heading"] for s in pieces]
+            if accepted:
+                chosen = [s for s in pieces if s["heading"] in accepted]
+                # The offered remainder is rebuilt below from the same scratch, with
+                # whatever else this call did not name (GRPH-1946).
+                left = [s for s in pieces if s["heading"] not in accepted]
+                left = [*left, *pr["_remainder_pieces"]]
+                # A partial list used to file only `chosen`. One item on the section is
+                # enough for coverage to skip it next time, so Two and Three were gone
+                # and the reply did not say so.
+                # Unplaced section-level clauses (GRPH-1938) are on no piece, so they
+                # need the remainder even when every piece was accepted.
+                remainder = bool(chosen) and bool(left or pr["_level_clauses"])
+                if remainder:
+                    chosen = [*chosen, _remainder_piece(prd, pr, left, context)]
+                if chosen:
+                    ids = _file_split(
+                        db, prd, pr["section"], pr["fidelity"], chosen)
+                    created.extend(ids)
+                    behaviour_ids[pr["section"]] = ids
+                    filed[pr["section"]] = [
+                        (row.id, row.key) for iid in ids if (row := db.get(Item, iid))
+                    ]
+                    if remainder:
+                        split_remainders.append({
+                            "section": pr["section"],
+                            "headings": [s["heading"] for s in left],
+                            "item_id": ids[-1],
+                        })
+                    texts = []
+                    for iid in ids:
+                        filed_item = db.get(Item, iid)
+                        texts.append((filed_item.description or "") if filed_item is not None else "")
+                    blob = "\n".join(texts)
+                    for sub in pr["sub_items"]:
+                        own = sub.get("_own_clauses") or []
+                        gbody = sub.get("_gbody") or ""
+                        gone = [c for c in own if c not in blob]
+                        if gone or (not own and gbody and gbody not in blob):
+                            unfiled_pieces.append({
+                                "section": pr["section"],
+                                "heading": sub["heading"],
+                                "clauses": gone,
+                            })
+                    continue
             item = items_svc.create_item(
                 db, title=pr["title"], description=pr["description"],
                 project_id=prd.project_id, status="backlog",
                 tags=["prd", "prototype"] if pr["fidelity"] == "high" else ["prd"],
-                fidelity=pr["fidelity"],
+                fidelity=pr["fidelity"], touchpoints=pr["touchpoints"],
                 # A PRD task is new capability (GRPH-1358). Said here, not inferred from
                 # `prd_id`: bugs are filed under PRDs too, and those must not read as features.
                 kind="feature",
@@ -4103,8 +9752,76 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             item.prd_section_hash = section_fingerprint(prd.body or "", pr["section"])
             db.commit()
             created.append(item.id)
+            filed[pr["section"]] = [(item.id, item.key)]
+            behaviour_ids[pr["section"]] = [item.id]
+        # Written after every item exists. `a` is the dependent. A split's pieces each carry
+        # the section's edges. The target is the item this call filed for the section, or
+        # — when an earlier call (or a person) already covered it — the item covering it
+        # (GRPH-1995), so a rerun after a cut-off create writes every link exactly once.
+        for edge in edges:
+            srcs = filed.get(edge["section"]) or []
+            dsts = filed.get(edge["depends_on"]) or covering.get(edge["depends_on"]) or []
+            if not srcs or not dsts:
+                links_skipped.append({
+                    "section": edge["section"], "depends_on": edge["depends_on"],
+                    "why": edge["why"], "matched": edge["matched"],
+                    "reason": "an end of this link was not filed as an item",
+                })
+                continue
+            for src, dst in ((s, d) for s in srcs for d in dsts):
+                links_svc.create_link(
+                    db, a=src[0], b=dst[0], type_="dependency",
+                    reason=(f"decompose_prd: {edge['section']} builds on "
+                            f"{edge['depends_on']} — {edge['why']}"),
+                    confidence=_INFERRED_LINK_CONFIDENCE if edge.get("inferred") else 1.0,
+                    project_id=prd.project_id,
+                )
+                links.append({"a": src[1], "b": dst[1], "section": edge["section"],
+                              "depends_on": edge["depends_on"], "why": edge["why"]})
+        if ui_items:
+            from app.services import links as links_svc
+            for ui in ui_items:
+                parent_ids = behaviour_ids.get(ui["section"], [])
+                item = items_svc.create_item(
+                    db, title=ui["title"], description=ui["description"],
+                    project_id=prd.project_id, status="backlog",
+                    tags=["prd", "prototype"], fidelity="high",
+                    touchpoints=ui["touchpoints"], kind="feature",
+                    prd_id=prd.id, prd_section=ui["section"],
+                    reporter={"name": "Spec", "handle": "prd", "avatar": "#c9b8ff"},
+                )
+                item.prd_section_hash = section_fingerprint(prd.body or "", ui["section"])
+                db.commit()
+                for parent_id in parent_ids:
+                    links_svc.create_link(
+                        db, a=item.id, b=parent_id, type_="dependency",
+                        reason=f"UI for {ui['section']} depends on the behaviour item",
+                        project_id=prd.project_id,
+                    )
+                created.append(item.id)
+        for section, old_items in resplit.items():
+            if filed.get(section):
+                superseded.extend(_supersede_refused(
+                    db, prd, section, old_items, filed[section], links_svc))
+        walk_item = _file_walk_item(db, prd, walks, created, links_svc)
+        clock = _lap("create", clock)
     # Rendered, as in `coverage` above. NOT the same as the `prd_id=prd.id` written onto each
     # created item further up: that column holds the frozen id deliberately (GRPH-319), because
     # a stored rendering would rot the moment the project is retagged. Displayed keys render;
     # stored ids freeze — and this dict is read, not stored.
-    return {"prd_id": prd.key, "proposals": proposals, "created": created}
+    #
+    # `links`, `link_cycles`, `links_skipped`, `unfiled_section_clauses` and `unowned_creates`
+    # are returned and not declared on decompose_prd's outputSchema: the manifest is at its
+    # ceiling, and the ratchet checks that declared keys are emitted, not that emitted keys
+    # are declared. An empty list means looked and found none.
+    _strip_split_scratch(proposals)
+    return {"prd_id": prd.key, "proposals": proposals, "created": created,
+            "unassigned_clauses": unassigned, "unfiled_section_clauses": unfiled_clauses,
+            "no_acceptance": no_acceptance, "unowned_creates": unowned_creates,
+            # GRPH-2433: clause-less sections carried as framing rather than filed.
+            "framing_carried": carried,
+            "no_touchpoints": no_touchpoints, "ui_items": ui_items,
+            "ui_skipped": ui_skipped, "ui_without_design": ui_without_design,
+            "split_remainders": split_remainders, "unfiled_pieces": unfiled_pieces,
+            "links": links, "link_cycles": link_cycles, "links_skipped": links_skipped,
+            "walk_clauses": walks, "walk_item": walk_item, "superseded": superseded}

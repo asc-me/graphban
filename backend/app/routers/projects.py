@@ -2,7 +2,7 @@ import re
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -13,10 +13,11 @@ from app.db import get_db
 from app.errors import Refused, Validation
 from app.models import Membership, Project, User
 from app.schemas import (
-    GitopsPatch, GitopsView, MemberOut, MemoryWriteModeWrite, ProjectCreate, ProjectOut, ProjectRetagIn,
+    GitopsPatch, GitopsView, MemberOut, MemoryWriteModeWrite, ProjectArchiveIn, ProjectCreate, PublishToOrgWrite, ProjectOut, ProjectRetagIn, WatcherOptInOnApprovalWrite,
     ProjectSummaryOut, ProjectUpdate, UserOut,
 )
 from app.security import authz
+from app.security.apikey import is_api_key
 from app.security.deps import get_current_user
 from app.services import code_sync
 from app.services import events as events_svc
@@ -69,17 +70,24 @@ def _resolve_org_id(db: Session, user: User, requested: str | None) -> str | Non
 
 
 @router.get("", response_model=list[ProjectOut])
-def list_projects(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def list_projects(include_archived: bool = False, db: Session = Depends(get_db),
+                  user: User = Depends(get_current_user)):
+    """Every project this user can read. An archived one (GRPH-1955) is left out unless
+    `include_archived`; it is still readable by id, and its row carries `archived_at`."""
     readable = set(authz.readable_project_ids(db, user.id))
     rows = db.scalars(select(Project).order_by(Project.name)).all()
-    return [p for p in rows if p.id in readable]
+    return [p for p in rows if p.id in readable
+            and (include_archived or p.archived_at is None)]
 
 
 @router.get("/summaries", response_model=list[ProjectSummaryOut])
-def project_summaries(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def project_summaries(include_archived: bool = False, db: Session = Depends(get_db),
+                      user: User = Depends(get_current_user)):
     """The project switcher's rows — counts, branch, presence and last activity for every
-    project this user can read, in one request of fixed cost (GRPH-1131)."""
-    return projects_svc.project_summaries(db, authz.readable_project_ids(db, user.id))
+    project this user can read, in one request of fixed cost (GRPH-1131). Archived projects
+    are left out unless `include_archived` (GRPH-1955)."""
+    return projects_svc.project_summaries(db, authz.readable_project_ids(db, user.id),
+                                          include_archived=include_archived)
 
 
 @router.post("", response_model=ProjectOut, status_code=201)
@@ -94,6 +102,7 @@ def create_project(
         project = projects_svc.create_project(
             db, name=body.name, owner_user_id=user.id, tag=body.tag,
             accent=body.accent, description=body.description, org_id=org_id,
+            accent2=body.accent2, pattern=body.pattern,
         )
     except ValueError as e:
         raise HTTPException(422, str(e))
@@ -114,6 +123,15 @@ def update_project(
     if project is None:
         raise HTTPException(404, "project not found")
     changed = body.model_dump(exclude_unset=True)
+    fill = {k: changed.pop(k) for k in ("accent", "accent2", "pattern") if k in changed}
+    if fill:
+        # Through the service so accent2 == accent is stored as null, on this path
+        # and on create. A setattr of the raw body would keep a second colour that
+        # matches the first and quietly render solid.
+        try:
+            projects_svc.apply_tile_fill(project, fill)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from e
     mode_reason = changed.pop("memory_write_mode_reason", None)
     if changed.get("memory_write_mode") is not None:
         # Through the service so the change lands in the rule's history (GRPH-1497).
@@ -143,7 +161,7 @@ def update_project(
     db.refresh(project)
     events_svc.record_user(db, user, action="update_project", target_type="project",
                            target_id=project_id, project_id=project_id,
-                           meta={"fields": sorted(changed.keys())})
+                           meta={"fields": sorted(set(changed) | set(fill))})
     return project
 
 
@@ -163,6 +181,49 @@ def set_memory_write_mode(
         memory_svc.set_write_mode(db, project, body.mode, actor=user, reason=body.reason)
     except Validation as e:
         raise HTTPException(422, str(e) + (f" — {e.hint}" if e.hint else "")) from e
+    db.refresh(project)
+    return project
+
+
+@router.put("/{project_id}/publish-to-org", response_model=ProjectOut)
+def set_publish_to_org(
+    project_id: str,
+    body: PublishToOrgWrite,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Turn what a linked box publishes to the org on or off (GRPH-1674). Owner or admin."""
+    authz.require_writable(db, user.id, project_id)
+    if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
+        raise Refused(403, "changing publish to org requires the project owner or an admin",
+                      rule_id="sync.publish_to_org_needs_admin")
+    project = db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(404, "project not found")
+    flags = body.model_dump(exclude_none=True)
+    projects_svc.set_publish_to_org(db, project, flags, actor=user)
+    db.refresh(project)
+    return project
+
+
+@router.put("/{project_id}/watcher-opt-in-on-approval", response_model=ProjectOut)
+def set_watcher_opt_in_on_approval(
+    project_id: str,
+    body: WatcherOptInOnApprovalWrite,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """"New approvals start opted in to the standing watcher" (GRPH-2406). A person's act:
+    `get_current_user` resolves a person's session only, so an agent credential cannot reach
+    this. Owner or admin; anyone else gets 403. Changes no PRD that already exists."""
+    authz.require_writable(db, user.id, project_id)
+    if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
+        raise Refused(403, "changing the watcher opt-in on approval requires the project owner "
+                           "or an admin", rule_id="project.watcher_opt_in_on_approval_needs_admin")
+    project = db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(404, "project not found")
+    projects_svc.set_watcher_opt_in_on_approval(db, project, body.on, actor=user)
     db.refresh(project)
     return project
 
@@ -190,15 +251,119 @@ def retag(
     return project
 
 
+def get_person(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> User:
+    """A signed-in person, and an agent key told so by name (GRPH-1955).
+
+    `get_current_user` alone answers an agent key with a 401 "invalid token", which reads as
+    a broken credential rather than a boundary. Archive is a person's act, so a key presented
+    either way is refused with a 403 naming the rule, before any project is looked up."""
+    bearer = authorization.split(" ", 1)[1] if authorization and \
+        authorization.lower().startswith("bearer ") else ""
+    if x_api_key or (bearer and is_api_key(bearer)):
+        raise Refused(403, "archiving, unarchiving or deleting a project is a person's act: an agent "
+                      "API key cannot do it", rule_id="project.archive_person_only",
+                      hint="a project owner or admin does it from Settings")
+    return get_current_user(request=request, authorization=authorization, db=db)
+
+
+def _require_archive_admin(db: Session, user: User, project_id: str) -> Project:
+    authz.require_writable(db, user.id, project_id)  # 404 for another tenant's project
+    if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
+        raise Refused(403, "archiving or unarchiving a project requires its owner or an admin",
+                      rule_id="project.archive_needs_admin")
+    return _load_project(db, project_id)
+
+
+def _require_delete_admin(db: Session, user: User, project_id: str) -> Project:
+    authz.require_writable(db, user.id, project_id)  # 404 for another tenant's project
+    if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
+        raise Refused(403, "deleting a project requires its owner or an admin",
+                      rule_id="project.delete_needs_admin")
+    return _load_project(db, project_id)
+
+
+@router.post("/{project_id}/archive", response_model=ProjectOut)
+def archive_project(project_id: str, body: ProjectArchiveIn, db: Session = Depends(get_db),
+                    user: User = Depends(get_person)):
+    """Put a project away (GRPH-1955): out of the default lists, refusing work writes, its
+    custom and adopted rules no longer holding. Reversible; its tag stays its own."""
+    project = _require_archive_admin(db, user, project_id)
+    was = project.archived_at is not None
+    try:
+        project = projects_svc.set_archived(db, project, archived=True, actor_user_id=user.id,
+                                            reason=body.reason)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    if not was:
+        events_svc.record_user(db, user, action="archive_project", target_type="project",
+                               target_id=project_id, project_id=project_id,
+                               meta={"reason": project.archived_reason})
+    return project
+
+
+@router.post("/{project_id}/unarchive", response_model=ProjectOut)
+def unarchive_project(project_id: str, db: Session = Depends(get_db),
+                      user: User = Depends(get_person)):
+    """Bring an archived project back (GRPH-1955). Same gate as archive."""
+    project = _require_archive_admin(db, user, project_id)
+    was = project.archived_at is not None
+    project = projects_svc.set_archived(db, project, archived=False, actor_user_id=user.id)
+    if was:
+        events_svc.record_user(db, user, action="unarchive_project", target_type="project",
+                               target_id=project_id, project_id=project_id, meta={})
+    return project
+
+
+@router.delete("/{project_id}")
+def delete_project(project_id: str, db: Session = Depends(get_db),
+                   user: User = Depends(get_person)):
+    """Delete a project and everything scoped to it (GRPH-2421): a person's act, for the
+    project's owner or an admin. Not reversible, unlike archive. The event is recorded on no
+    project, since the project it is about is gone.
+
+    `cloud_project_id` is null for a project that was never mapped to a linked console. When it
+    is set, the console still holds its copy: the delete is local and does not reach it."""
+    project = _require_delete_admin(db, user, project_id)
+    info = projects_svc.delete_project(db, project)
+    events_svc.record_user(db, user, action="delete_project", target_type="project",
+                           target_id=info["id"], project_id=None, meta=info)
+    return {"deleted": True, "id": info["id"], "tag": info["tag"],
+            "cloud_project_id": info["cloud_project_id"]}
+
+
 @router.get("/{project_id}/counts")
-def project_counts(project_id: str, db: Session = Depends(get_db),
+def project_counts(project_id: str, include: str | None = None,
+                   db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
     """The badge numbers the app shell renders — a few integers instead of the four full
     collections it used to fetch on every route (GRPH-431). `triage_new` and
     `lessons_published` are the Project Home Jump-to populations (GRPH-1064); the rest of
-    the sidebar's badges ride along as `projects.BADGE_FIELDS` (GRPH-1132)."""
+    the sidebar's badges ride along as `projects.BADGE_FIELDS` (GRPH-1132).
+
+    `projects.MEASURE_FIELDS` (GRPH-2143) are the measures more than one surface shows —
+    `agents_online`, `triage_waiting`, `blocked`, `in_progress`, `memory_to_review`,
+    `shards`, plus `code_nodes` — each defined here once, so Home, the sidebar and the page a
+    number links to read the same integer. `triage_waiting` is null when a triage source
+    failed: unread, not zero. `memory_to_review` is the Memory page's "Needs a decision"
+    count and `shards` excludes rejected shards, as Usage's per-project figure does
+    (GRPH-2209).
+
+    `triage_waiting` costs the Triage page's blocker and collision reads, so it is returned
+    only for `?include=triage_waiting`. Home and the sidebar's Triage badge ask (GRPH-2352);
+    that part is held per project between changes, so the shell's per-route read stays
+    bounded. An unknown name in `include` is a 422, not silently nothing."""
     authz.require_readable(db, user.id, project_id)
-    return projects_svc.shell_counts(db, project_id)
+    wanted = frozenset(n.strip() for n in (include or "").split(",") if n.strip())
+    unknown = wanted - projects_svc.ON_REQUEST_FIELDS
+    if unknown:
+        raise HTTPException(422, f"unknown include: {', '.join(sorted(unknown))}; "
+                                 f"known: {', '.join(sorted(projects_svc.ON_REQUEST_FIELDS))}")
+    return projects_svc.shell_counts(db, project_id, include=wanted)
 
 
 class SetupConfirmIn(BaseModel):
@@ -212,9 +377,20 @@ class SetupConfirmIn(BaseModel):
 @router.get("/{project_id}/setup")
 def project_setup(project_id: str, db: Session = Depends(get_db),
                   user: User = Depends(get_current_user)):
-    """The quick-start checklist (steps ⓪–④) plus the caller's UI progress. Ticks are server state."""
+    """The quick-start checklist (steps ⓪–④) plus the caller's UI progress. Ticks are server state.
+    `established_at` (GRPH-2342) is set once, the first time the established thresholds hold."""
     authz.require_readable(db, user.id, project_id)
     return {**setup_svc.checklist(db, project_id, user.id), "onboarding": user.onboarding}
+
+
+@router.get("/{project_id}/waiting-on-you")
+def project_waiting_on_you(project_id: str, db: Session = Depends(get_db),
+                           user: User = Depends(get_current_user)):
+    """Home's "Waiting on you" entries the counts read does not carry (GRPH-2342):
+    `review_unsigned` and `stalled_drains` ({count, drains, watcher}). `count` and `drains` are
+    null when the stuck watcher is not reporting — unknown, not zero."""
+    authz.require_readable(db, user.id, project_id)
+    return setup_svc.waiting_on_you(db, project_id)
 
 
 @router.post("/{project_id}/setup/confirm")

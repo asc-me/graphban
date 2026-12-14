@@ -1,0 +1,6 @@
+{
+  "captured": "claude 2.x, measured in GRPH-829 (gbfleet ClaudeCode._LIMIT); verbatim, 67 bytes on stdout",
+  "code": 1,
+  "stdout": "You've hit your session limit · resets 12:20pm (America/New_York)\n",
+  "stderr": ""
+}

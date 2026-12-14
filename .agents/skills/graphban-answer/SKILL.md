@@ -12,7 +12,7 @@ user-invocable: true
 
 # Answer
 
-You are the session that launched the work. A child does not run this. `gbfleet until` does not run this. `watch-wave` reports and leaves every wait blocked.
+You are the session that launched the work. A child does not run this. `gban fleet until` does not run this. `watch-wave` reports and leaves every wait blocked.
 
 Grill questions are `graphban-grill`. Do not `answer_grill`. Do not `update_prd`. Lane, tier, and harness stay where they were chosen.
 
@@ -22,7 +22,7 @@ Pass `project_id` on `search_items` and `search_memory`. A key that can see seve
 
 In this session, before you ask the user.
 
-A drain or a spawn: in the same turn `gbfleet service install` reports the drain running, or the first `spawn` returns an agent id, attach a scheduler beside `watch-wave`. `scheduler_list` first. One loop per project.
+A drain or a spawn: in the same turn `gban fleet service install` reports the drain running, or the first `spawn` returns an agent id, attach a scheduler beside `watch-wave`. `scheduler_list` first. One loop per project.
 
 `scheduler_create` with `interval="5m"`, `fire_immediately=true`, `durable=false`. The stored prompt stands alone.
 

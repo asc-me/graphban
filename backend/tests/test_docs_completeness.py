@@ -168,3 +168,28 @@ def test_the_admission_carries_the_real_numbers():
     covered = dc.mentioned_routes(text) & live
     assert f"{len(covered)} of the {len(live)}" in text, (
         f"the stated coverage is not {len(covered)} of {len(live)} — regenerate the sentence")
+
+
+# ---- one row whose prose is a contract (GRPH-2073) ------------------------------------------
+
+def _route_row(text: str, path: str) -> str:
+    rows = [ln for ln in text.splitlines() if ln.startswith("|") and f"`{path}`" in ln]
+    assert len(rows) == 1, f"expected one api-reference.md row for {path}, found {len(rows)}"
+    return rows[0]
+
+
+def test_the_unscoped_fixes_row_says_it_lists_only_open_fixes():
+    """GRPH-2071 made `unscoped_fixes` drop `done` fixes, merged or resolved as duplicate /
+    superseded. The REST row kept promising every unscoped fix, so a reader saw presence as
+    work. Unlike the rest of this module, this reads the row's wording, and it must agree
+    with the `docs/mcp.md` row for the same service."""
+    row = _route_row(dc.DOCS["routes"].read_text(),
+                     "/api/projects/{project_id}/line/unscoped_fixes")
+    assert "Open fixes with no PRD and no line" in row, row
+    assert "A `done` fix, including one resolved as duplicate or superseded, is not listed (GRPH-2071)" in row, row
+    assert "`count` is `0`, never omitted" in row, row
+    assert "setting `line_id` on one is the move" in row, row
+    mcp = (REPO / "docs" / "mcp.md").read_text(encoding="utf-8")
+    mcp_row = next(ln for ln in mcp.splitlines() if ln.startswith("| `unscoped_fixes` |"))
+    assert "Open fixes with no PRD and no line" in mcp_row
+    assert "A `done` fix, including one resolved as duplicate or superseded, is not listed (GRPH-2071)" in mcp_row

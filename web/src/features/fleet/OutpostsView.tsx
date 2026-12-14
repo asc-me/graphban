@@ -20,7 +20,7 @@ import {
   INSTALL_SUPERVISOR,
   type FleetAdapter,
 } from "./install";
-import { groupOutposts, hostHint, type Outpost } from "./outposts";
+import { drainSeats, groupOutposts, hostHint, type Outpost } from "./outposts";
 
 /**
  * Connected gban/gbfleet hosts and what they last declared (GRPH-866, PRD-47 S7).
@@ -32,7 +32,6 @@ import { groupOutposts, hostHint, type Outpost } from "./outposts";
  */
 export function OutpostsView() {
   const { activeId, active } = useProjectCtx();
-  const scope = active?.tag || active?.name || activeId;
   const { data: config } = useConfig();
   const fleetQ = useFleet(activeId);
   const { data, isLoading } = fleetQ;
@@ -44,7 +43,7 @@ export function OutpostsView() {
     ? projectPath(active.tag, "fleet?tab=harness")
     : "/fleet?tab=harness";
 
-  const outposts = groupOutposts(data?.agents ?? []);
+  const outposts = groupOutposts(data?.agents ?? [], data?.drains);
   const hasHosts = outposts.length > 0;
   const online = outposts.reduce((n, p) => n + p.online, 0);
   const total = outposts.reduce((n, p) => n + p.agents.length, 0);
@@ -56,7 +55,7 @@ export function OutpostsView() {
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="outposts-view">
       <PlaceHeader
-        viewName={`Outposts ${scope}`}
+        viewName="Outposts"
         purpose="The machines your agents run on, what each has installed, and how to set up another."
         action={
           <Link to={catalogHref} className="text-[12px] text-muted transition-colors hover:text-fg-2">
@@ -73,7 +72,10 @@ export function OutpostsView() {
           selected={tab === "hosts"}
           onClick={() => setTab("hosts")}
           label="Hosts"
-          meta={hasHosts ? `${outposts.length} checked in` : "none yet"}
+          meta={
+            // GRPH-2144: an unread host list is not an empty one — "none yet" only once read.
+            fleetQ.isError && !data ? "did not load" : !data ? "loading…" : hasHosts ? `${outposts.length} checked in` : "none yet"
+          }
         />
         <OpTab
           selected={tab === "setup"}
@@ -165,7 +167,7 @@ function HostsTab({
   }
 
   return (
-    <div className="mx-auto flex max-w-[1080px] flex-col gap-3.5 p-5">
+    <div className="flex flex-col gap-3.5 p-5">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-[10px] border border-line bg-surface px-3 py-2">
         {stats.map((x) => (
           <span key={x.k} className="text-small text-muted">
@@ -220,16 +222,41 @@ function OutpostCard({ post, fleetHref }: { post: Outpost; fleetHref: string }) 
           )}
         </div>
       )}
+      {post.drains.length > 0 && (
+        // GRPH-2411: the drains this host serves and the seats it holds for each now.
+        <div className="flex flex-col border-b border-line" data-testid="outpost-drains">
+          {post.drains.map((row) => (
+            <div
+              key={row.drain}
+              data-testid="outpost-drain"
+              className={cn(
+                "flex flex-wrap items-center gap-x-3 gap-y-1 px-3.5 py-1.5 text-small",
+                !row.live && "opacity-60",
+              )}
+            >
+              <span className="text-muted">drain</span>
+              <span className="font-mono text-fg-2">{row.drain}</span>
+              <span className="font-mono text-meta text-muted">{drainSeats(row)}</span>
+              <span className="flex-1" />
+              <span className="truncate font-mono text-meta text-faint">
+                {row.capacity === null ? "capacity not measured" : `room for ${row.capacity} more`}
+                {row.adapters.length > 0 ? ` · ${row.adapters.join(", ")}` : ""}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
       <div className="flex flex-col">
         {post.agents.map((agent) => (
           <div
             key={agent.id}
             className={cn(
-              "grid grid-cols-[48px_minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1.2fr)_64px] items-center gap-2.5 border-b border-line px-3.5 py-2 last:border-b-0",
+              "grid grid-cols-[minmax(84px,auto)_minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1.2fr)_64px] items-center gap-2.5 border-b border-line px-3.5 py-2 last:border-b-0",
               agent.state === "offline" && "opacity-60",
             )}
           >
-            <span className="font-mono text-small text-fg-2">{agent.key}</span>
+            {/* GRPH-2145: an agent id never breaks mid-id ("GRPH-" / "A47666"). */}
+            <span data-testid="outpost-agent-key" className="whitespace-nowrap font-mono text-small text-fg-2">{agent.key}</span>
             <span className="min-w-0">
               <span className="block truncate text-[12px] text-fg-2">{agent.model || agent.label || "no label"}</span>
               <span className="block font-mono text-meta text-faint">{agent.via}</span>
@@ -265,7 +292,7 @@ function HostDefinitionFootnote() {
 
 function SetupTab() {
   return (
-    <div className="mx-auto flex max-w-[1080px] flex-col gap-6 p-5">
+    <div className="flex flex-col gap-6 p-5">
       <ThreeToolsSection />
       <SetUpThisMachineSection />
     </div>
@@ -366,7 +393,7 @@ function SetUpThisMachineSection() {
       tool: "gban",
       h: "Log in",
       b: "Stores the session where gbfleet can read it. Name this machine when you register — there is no host-set command; Outposts groups by register_agent(label=\"<model> @ <host>\").",
-      cmd: `gban login --server ${origin}`,
+      cmd: `gban --server ${origin} login`,
       optional: "",
       out: "",
     },

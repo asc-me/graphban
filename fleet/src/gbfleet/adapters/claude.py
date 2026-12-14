@@ -15,7 +15,10 @@ from pathlib import Path
 from ..seat import Seat
 from ..spawn import Launch
 from ..worktree import Worktree
-from . import Adapter, Support, Tuning
+from . import Adapter, AdapterError, Support, Tuning, result_record, usage_facts
+
+#: What `claude --effort` accepts (GRPH-2338): `low|medium|high|xhigh|max`.
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 #: What goes on argv. Deliberately says nothing and carries nothing: the real
 #: instruction, including the enrolment code, arrives on stdin.
@@ -37,8 +40,34 @@ POINTER = (
 #: still overrides it per run.
 REGISTRATION_WINDOW = 240.0
 
+#: GRPH-2450 (P125 Warm rework, part 9). The EXACT signature this module treats as "context
+#: full": the `--output-format json` exit record's `terminal_reason` is this string.
+#:
+#: Measured on 2.1.340, twice (fixtures `claude_context_full.json` and
+#: `claude_context_full_resume.json`), both exit 1 with the record alone on stdout, nothing
+#: on stderr and no model call (`total_cost_usd: 0`):
+#:
+#: - a first turn larger than the model's window: `"terminal_reason":"prompt_too_long"`,
+#:   `"is_error":true`, `"api_error_status":400`, and a `result` that starts
+#:   `Prompt is too long · the request is ~1162802 tokens (limit 1000000) ...`;
+#: - `--resume` of that same session with a one-line turn: the same `terminal_reason`, the
+#:   same `session_id`, and `"result":"Prompt is too long"`.
+#:
+#: The FIELD is matched, not the words. `result` is also where a child's own last message
+#: goes, so a child that quoted "Prompt is too long" in its answer would read as full, and
+#: the wording after the first four words already differs between the two runs above.
+#:
+#: The CLI's list of terminal reasons has two more that read like a context limit
+#: (`blocking_limit`, `rapid_refill_breaker`). Neither was observed, so neither is matched:
+#: a record with one of those, or with no `terminal_reason` at all (an older CLI), is "no
+#: signal". The resume cap then limits the session, and a resume of it that starts no child
+#: is "session gone" — a fresh child either way.
+CONTEXT_FULL = "prompt_too_long"
+
+
 class ClaudeCode(Adapter):
     name = "claude"
+    vendor = "anthropic"
     binary = "claude"
     support = Support(minimum=(2, 0), maximum=(3, 0), verified_against="2.1.233")
     notes = (
@@ -61,12 +90,106 @@ class ClaudeCode(Adapter):
         because a vendor that moves it there should not silently stop being recognised — the
         absence of a message is what made this look like a crash the first time.
         """
+        # GRPH-2308: children run `--output-format json`, so the message now arrives as the
+        # record's `result` string rather than a bare line. Quoted from there, so the reset
+        # clause reads as the vendor wrote it instead of as one line of JSON.
+        record = result_record(stdout)
+        said = record.get("result") if record else None
+        if isinstance(said, str) and self._LIMIT in said.lower():
+            return said.strip()
         for stream in (stdout or "", stderr or ""):
             for line in stream.splitlines():
                 text = line.strip()
                 if self._LIMIT in text.lower():
                     return text
         return ""
+
+    @staticmethod
+    def result_facts(stdout: str) -> dict:
+        """Tokens, turns and answering model from claude's `--output-format json` record.
+
+        GRPH-2308. Without this reader `reports_tokens('claude')` was false, so every
+        standing watcher refused `--adapter claude` and every claude drain reported its
+        spend as `unreported`. Measured on 2.1.339 (fixture `claude_result.json`): one
+        line, `type: result`, with `usage` (input, output, cache write, cache read),
+        `num_turns`, and `modelUsage` keyed by the model that ran — `--model sonnet`
+        answered as `claude-sonnet-5-5`.
+
+        A truncated or empty stdout is `{}`, never zeros.
+        """
+        return usage_facts(result_record(stdout))
+
+    @staticmethod
+    def session_facts(stdout: str) -> dict:
+        """The `session_id` claude's `--output-format json` record names (GRPH-2449).
+
+        The same one-line `type: result` record `result_facts` reads (fixture
+        `claude_result.json`); `claude --resume <session_id>` continues that session. No
+        record, or one without a session id, is {}.
+        """
+        record = result_record(stdout)
+        sid = record.get("session_id") if isinstance(record, dict) else None
+        return {"session_id": sid} if isinstance(sid, str) and sid else {}
+
+    #: GRPH-2447 (P125 Warm rework): `claude --resume <session_id>` continues a session.
+    resumes = True
+
+    def resume(self, launch: Launch, session_id: str, cwd: Path) -> Launch | None:
+        """`launch` with `--resume <session_id>`, placed before the positional prompt.
+
+        Measured on 2.1.340 with `--print --output-format json`:
+
+        - The session is found from ANOTHER directory. A session started in one worktree
+          and resumed from a second answered with what the first was told, reported the
+          same `session_id`, and appended to the first directory's transcript. So a rework
+          in a new worktree path needs no copy of the transcript.
+        - The resumed session's tools run in the process's cwd (the new worktree), which is
+          where `spawn` starts the child. `cwd` is therefore not put on argv.
+        - A session id claude does not hold exits 1 with an empty stdout and
+          `No conversation found with session ID: <id>` on stderr, before any model call.
+
+        `--fork-session` is NOT passed: the rework continues the builder's own session and
+        its exit record names the same id, which is the one the next resume uses. A launch
+        selected onto another `CLAUDE_CONFIG_DIR` does not hold the session; that is the
+        "not found" exit above, and the rework after it starts fresh.
+        """
+        from dataclasses import replace
+
+        argv = list(launch.argv)
+        if not argv or argv[-1] != POINTER or "--resume" in argv:
+            return None
+        return replace(launch, argv=[*argv[:-1], "--resume", session_id, POINTER])
+
+    def context_full(self, stdout: str, stderr: str) -> str:
+        """What claude said when its context was full, or "" (GRPH-2450).
+
+        Non-empty only when the exit record's `terminal_reason` is `CONTEXT_FULL`; the
+        answer is the record's `result` (its first line), so the log quotes the CLI. No
+        record, a record that ended any other way, and the phrase anywhere else on either
+        stream are all "". `stderr` is not read: the signature is a field of the stdout
+        record, and a line of text that merely says so is not it.
+        """
+        record = result_record(stdout)
+        if not isinstance(record, dict) or record.get("terminal_reason") != CONTEXT_FULL:
+            return ""
+        said = record.get("result")
+        first = said.strip().splitlines()[0] if isinstance(said, str) and said.strip() else ""
+        return first or f"terminal_reason: {CONTEXT_FULL}"
+
+    def same_model(self, asked: str, answered: str) -> bool:
+        """`--model sonnet` answers as `claude-sonnet-5-5` (measured, 2.1.339).
+
+        So an alias is satisfied by a wire name carrying it as a dash-separated part, and a
+        full name by itself with or without a context suffix (`[1m]`). `opus` answered by
+        `claude-sonnet-5-5` is still a substitution.
+        """
+        if not asked or not answered or asked == answered:
+            return asked == answered
+        bare = answered.split("[", 1)[0]
+        # `claude` is the vendor prefix every wire name carries, not an alias of any one
+        # model, so it never satisfies `claude-opus-5-5` by itself.
+        return asked.split("[", 1)[0] == bare or (
+            asked != "claude" and asked in bare.split("-"))
 
     def seat_path(self, worktree: Path) -> Path:
         # Not under the worktree: nothing forces it here, and a credential that never
@@ -78,9 +201,25 @@ class ClaudeCode(Adapter):
         handle.close()
         return Path(handle.name)
 
-    tuning = frozenset({"fallback_model"})
+    tuning = frozenset({"fallback_model", "effort"})
+
+    def check_tuning(self, tuning: Tuning) -> None:
+        """Refuse an effort `claude --effort` will not take, before any process starts (GRPH-2338).
+
+        A level outside `EFFORTS` would start a child that dies before registering, and the
+        supervisor would blame the adapter. No fallback to a default effort: a cell that names
+        an effort runs at it or does not run.
+        """
+        if tuning.effort and tuning.effort not in EFFORTS:
+            raise AdapterError(
+                f"adapter 'claude' --effort {tuning.effort!r} is not one of "
+                f"{', '.join(EFFORTS)}")
 
     def tuning_argv(self, tuning: Tuning) -> list[str]:
+        return [*self._fallback_argv(tuning),
+                *(["--effort", tuning.effort] if tuning.effort else [])]
+
+    def _fallback_argv(self, tuning: Tuning) -> list[str]:
         """`--fallback-model`, the one knob that matters most for an UNATTENDED child.
 
         > "Enable automatic fallback to specified model(s) when the default model is
@@ -147,6 +286,9 @@ class ClaudeCode(Adapter):
             argv=[
                 str(binary),
                 "--print",
+                # GRPH-2308. The exit record carries `usage` and `modelUsage`; plain text
+                # carries neither, and a budget over a vendor that reports nothing never fires.
+                "--output-format", "json",
                 # Before POINTER, which is positional: a flag after it is prompt text.
                 *(self.debug_argv(debug_file) if debug_file else []),
                 # --mcp-config ADDS to the servers Claude Code already has; it does not

@@ -352,6 +352,29 @@ def resolve_supervisor_key(project: str, repo: Path | None = None, url: str = ""
     return candidates[0][1]
 
 
+def key_fingerprint(key: str) -> str:
+    """A short hash for a person to compare by eye; never the key, not a script contract."""
+    import hashlib
+
+    return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+
+def supervisor_key_source(project: str, key: str) -> tuple[str, str]:
+    """(source name, fingerprint) of the key `gban fleet` hands the supervisor.
+
+    A caller-set `$GBFLEET_API_KEY` wins (empty counts as unset). ("", "") with no key.
+    """
+    caller = (os.environ.get(SUPERVISOR_KEY_ENV) or "")
+    if caller:
+        return f"${SUPERVISOR_KEY_ENV} (caller env)", key_fingerprint(caller)
+    if not key:
+        return "", ""
+    for name, candidate in supervisor_key_candidates(project):
+        if candidate == key:
+            return name, key_fingerprint(key)
+    return "the resolved key", key_fingerprint(key)
+
+
 def supervisor_key_verdict(project: str, url: str, repo: Path | None = None) -> str:
     """Why no candidate key can supervise, naming sources and never values; "" when one can
     or when the server could not be asked."""
@@ -457,8 +480,13 @@ def harness_entries(repo: Path) -> list[dict]:
               (repo / ".mcp.json", lambda b: b.get("mcpServers") or {})]
     grok = [(setup.grok_home(), lambda b: b.get("mcp_servers") or {}),
             (repo / ".grok" / "config.toml", lambda b: b.get("mcp_servers") or {})]
+    # GRPH-2323: only when Codex is installed — setup writes it under the same condition, so
+    # a FAIL here is always one `gban setup` can clear.
+    codex = ([(setup.codex_home(), lambda b: b.get("mcp_servers") or {})]
+             if setup.codex_installed() else [])
     out: list[dict] = []
-    for harness, files, toml in (("claude", claude, False), ("grok", grok, True)):
+    for harness, files, toml in (("claude", claude, False), ("grok", grok, True),
+                                 ("codex", codex, True)):
         present = [(p, pick) for p, pick in files if p.exists()]
         if not present:
             continue
@@ -496,6 +524,7 @@ def repo_projects(repo: Path) -> list[str]:
         (read(repo / ".grok" / "config.toml", True).get("mcp_servers") or {})
         .get(setup.FLEET_SERVER),
         (read(setup.grok_home(), True).get("mcp_servers") or {}).get(setup.FLEET_SERVER),
+        (read(setup.codex_home(), True).get("mcp_servers") or {}).get(setup.FLEET_SERVER),
     ]
     out: list[str] = []
     for spec in found:
@@ -534,15 +563,71 @@ def key_context(url: str, key: str, project: str) -> dict | str:
     return ctx if isinstance(ctx, dict) else "get_context answered in a shape this version cannot read"
 
 
+# The 403 `record_observation` raises. Quoted, not paraphrased: setup used to say the
+# key "works" while the drain printed this sentence on every base and every lease
+# (GRPH-1300). `fleet._supervisor_wave_key` is the predicate; these are its words.
+OBSERVATIONS_REFUSAL = (
+    "this credential is not a supervisor key: recording a cut needs planner "
+    "among its roles, and either a fleet wave or a project-scoped key (the "
+    "credential gban setup mints). A worker-only key and an unscoped key are "
+    "refused here"
+)
+
+
+def supervisor_verdict(ctx: dict, project: str) -> tuple[str, str]:
+    """Whether `/api/fleet/observations` would accept `ctx` for `project`.
+
+    The same rule as `fleet._supervisor_wave_key`: planner in the ceiling, and either
+    a fleet-wave tag or a key scoped to this project. PASS only when that holds. FAIL
+    carries the route's own sentence. UNKNOWN when get_context omitted a field the
+    rule needs — a missing field is not a pass, which is how an unscoped key that can
+    write the project was reused.
+
+    `fleet_wave` of `None` (the field was sent, and it is empty) is "not a wave". A
+    missing field is "the server did not say", which is a different fact.
+    """
+    if not isinstance(ctx, dict) or not project:
+        return UNKNOWN, "get_context answered in a shape this version cannot read"
+    if "eligible_roles" not in ctx or not isinstance(ctx.get("eligible_roles"), list):
+        return UNKNOWN, (
+            "get_context does not say whether this key holds planner, so whether "
+            "/api/fleet/observations would accept it is unchecked")
+    planner = "planner" in [str(r) for r in ctx["eligible_roles"]]
+    if "fleet_wave" in ctx:
+        raw = ctx.get("fleet_wave")
+        wave = raw.strip() if isinstance(raw, str) else ""
+    else:
+        wave = None
+    if planner and wave:
+        return PASS, "a fleet-wave key with planner; the observations route accepts it"
+    if not planner:
+        return FAIL, f"the key does not hold planner. {OBSERVATIONS_REFUSAL}"
+    if "key_project_id" not in ctx:
+        return UNKNOWN, (
+            "get_context does not say which project this key is scoped to, so whether "
+            "/api/fleet/observations would accept it is unchecked")
+    scoped = ctx.get("key_project_id")
+    if scoped == project:
+        return PASS, (
+            f"scoped to {project} and holds planner; the observations route accepts it")
+    if scoped is None:
+        which = "the key is unscoped — it spans several projects"
+    else:
+        which = f"the key is pinned to {scoped}, not {project}"
+    return FAIL, f"{which}. {OBSERVATIONS_REFUSAL}"
+
+
 def stored_key_lines(url: str, project: str, repo: Path) -> list[dict]:
     """What the key `gban setup` stored is FOR: its project and whether it holds planner
     (GRPH-1317). Never the key itself.
 
     `gbfleet until` hands this key to the observations route, which wants planner and a
-    project scope. A key that lacked either cost a wave its base, lease and PR records, and
-    nothing here could say which. Reported for this repository's project — the one its
-    `gbfleet` entry names — as well as the login default, because the two differ in every
-    repository but the one `gban login` was run in.
+    project scope or a fleet wave — `supervisor_verdict`, the same rule as
+    `fleet._supervisor_wave_key` (GRPH-1300). A key that lacked either cost a wave its
+    base, lease and PR records, and nothing here could say which. Reported for this
+    repository's project — the one its `gbfleet` entry names — as well as the login
+    default, because the two differ in every repository but the one `gban login` was
+    run in.
     """
     here = repo_projects(repo)
     wanted = list(dict.fromkeys([*here, *([project] if project else [])]))
@@ -564,29 +649,67 @@ def stored_key_lines(url: str, project: str, repo: Path) -> list[dict]:
         if isinstance(ctx, str):
             out.append(_line("local", UNKNOWN, "stored key", f"{name} ({where}): {ctx}"))
             continue
-        scoped = ctx.get("key_project_id")
-        scope_ok = scoped == name
-        scope_text = (f"scoped to {scoped}" if scoped else "unscoped (spans several projects)")
-        if "eligible_roles" in ctx:
+        if "key_project_id" not in ctx:
+            scope_text = "scope unreported"
+        elif ctx.get("key_project_id"):
+            scope_text = f"scoped to {ctx.get('key_project_id')}"
+        else:
+            scope_text = "unscoped (spans several projects)"
+        if "eligible_roles" in ctx and isinstance(ctx.get("eligible_roles"), list):
             roles = [str(r) for r in ctx.get("eligible_roles") or []]
             planner = "planner" in roles
             role_text = (f"roles {', '.join(roles) or 'none'}; "
                          f"planner {'yes' if planner else 'NO'}")
         else:
-            planner = None
             role_text = "planner unknown (this server does not report a key's roles)"
-        if scope_ok and planner:
-            status = PASS
-        elif not scope_ok or planner is False:
-            status = FAIL
-        else:
-            status = UNKNOWN
-        why = ""
-        if status == FAIL:
-            why = (" — the observations route refuses it, so `gban fleet until` records no "
-                   f"base, lease or PR; `gban setup --project {name}` mints one that works")
+        status, why = supervisor_verdict(ctx, name)
         out.append(_line("local", status, "stored key",
-                         f"{name} ({where}): {scope_text}; {role_text}{why}"))
+                         f"{name} ({where}): {scope_text}; {role_text} — {why}"))
+    return out
+
+
+def bridge_lines(port: int | None = None) -> list[dict]:
+    """The harness bridge, checked by a token-authenticated health call (GRPH-P106).
+
+    Process presence is not the check: anything can listen on a port, and a stranger on the
+    bridge's port must read as "taken by something else", never as a running bridge. No
+    token stored and nothing on the port means the bridge was never installed here — no
+    line, the same as a harness file that does not exist."""
+    from gban import harness
+
+    port = harness.stored_port() if port is None else port
+    token = harness.stored_token()
+    if not token:
+        # Never installed here: whatever happens to listen on the port is not our business,
+        # and a stranger there must not fail a doctor run on a machine without a bridge.
+        return []
+    configured = harness.configured_hosts()
+    if configured:
+        try:
+            harness.bind_hosts(configured)
+        except harness.Refused as exc:
+            # A configured wildcard or LAN address: the bridge refuses to start on it.
+            return [_line("local", FAIL, "harness bridge", f"configured hosts refused: {exc}")]
+    state = harness.health(port, token)
+    if state == harness.NOT_RUNNING:
+        how = ("the service is installed but the bridge is not answering — see "
+               f"{harness.log_paths()[1]}" if harness.installed() else
+               "install the service with `gban harness install`, or run `gban harness serve`")
+        return [_line("local", UNKNOWN, "harness bridge", f"not running on port {port} — {how}")]
+    if state == harness.TAKEN:
+        return [_line("local", FAIL, "harness bridge",
+                      f"port {port} is taken by something else: {harness.port_holder(port)} — "
+                      f"not the bridge")]
+    if state == harness.BAD_TOKEN:
+        return [_line("local", FAIL, "harness bridge",
+                      f"a bridge on port {port} refused this machine's stored token — "
+                      f"reinstall the bridge so the server and the bridge share one")]
+    out = [_line("local", PASS, "harness bridge", f"running on port {port}, token accepted")]
+    exposed = harness.reachable_from_outside(port)
+    if exposed:
+        out.append(_line("local", FAIL, "harness bridge",
+                         f"reachable from outside this machine on {', '.join(exposed)}:{port} — "
+                         f"the bridge must bind loopback and the Docker gateway only"))
     return out
 
 
@@ -595,7 +718,7 @@ def run(url: str, project: str, api_key: str = "",
     here = repo or Path.cwd()
     lines = (ledger(url, project) + local(url, project, api_key)
              + gitignore.check(here) + harness_entries(here)
-             + stored_key_lines(url, project, here))
+             + stored_key_lines(url, project, here) + bridge_lines())
     worst = max((SEVERITY[l["status"]] for l in lines), default=0)
     # FAIL exits 1, UNKNOWN exits 0: "could not check" is not "broken", and a doctor that
     # failed a script because a laptop lacked `gbfleet` would stop being run.

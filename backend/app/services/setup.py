@@ -22,6 +22,12 @@ from app.models import ApiKey, CodeNode, Item, Membership, MemoryShard, Project,
 _MEMORY_SOURCES = ["AGENTS.md", "CLAUDE.md", "docs/"]
 _ITEM_SOURCES = ["TODO/FIXME comments", "PLAN.md", "ROADMAP.md"]
 
+# "Most" is more than half. A count above zero only shows that someone started the graph:
+# 211 described nodes out of ~1,750, none of them pinned to a revision, still read as done
+# (GRPH-1707). The server cannot list the repo's files, so coverage is nodes at the latest
+# pinned revision over the node count — not a tracked-file total it does not have.
+CODE_GRAPH_MOST = 0.5
+
 
 def counts(db: Session, project_id: str) -> tuple[int, int, int]:
     """(code nodes, items, memory shards) for a project — the bootstrap progress signal."""
@@ -85,6 +91,61 @@ def _count_step(step: int, name: str, how: str, run, label: str, **extra) -> dic
             "detail": f"{n} {label}.", "how": how, **extra}
 
 
+_CODE_GRAPH_HOW = (
+    "Run `gban code map` from the repo root (`gban code map --dry-run` first to see the "
+    "new/kept/gone counts) to build or refresh the graph at HEAD; it posts describe_code "
+    "in batches and keeps existing summaries. link_code bridges items↔paths. LOCAL-FIRST: run "
+    "on the local instance so the pass never hits the hosted call quota (AL-134); "
+    "cloud-only, request a dry-run size/cost estimate + a budget first."
+)
+
+
+def _latest_revision_coverage(db: Session, project_id: str) -> tuple[int, str | None]:
+    """(nodes carrying the latest pinned revision, that revision).
+
+    Latest is the non-empty revision on the most recently updated node that has one.
+    None when every node is unrevisioned: the graph was started and nothing is pinned.
+    """
+    latest = db.scalar(
+        select(CodeNode.revision)
+        .where(CodeNode.project_id == project_id, CodeNode.revision != "")
+        .order_by(CodeNode.updated_at.desc().nulls_last())
+        .limit(1)
+    )
+    if not latest:
+        return 0, None
+    at = db.scalar(
+        select(func.count()).select_from(CodeNode).where(
+            CodeNode.project_id == project_id, CodeNode.revision == latest,
+        )
+    ) or 0
+    return at, latest
+
+
+def _code_graph_step(db: Session, project_id: str) -> dict:
+    """Step ②. Done only when a revision is pinned and most nodes carry the latest one.
+
+    A bare count reads a partial, unrevisioned graph as finished. The detail names the
+    coverage that was measured so a pending step cannot be mistaken for an empty one.
+    """
+    try:
+        total = _n(db, CodeNode, project_id)
+        at_latest, latest = _latest_revision_coverage(db, project_id)
+    except Exception as e:  # noqa: BLE001 — a failed check is not evidence the graph exists
+        return {"step": 2, "name": "Build the code graph", "status": "unknown",
+                "detail": f"could not check: {type(e).__name__}", "reason": str(e)[:200],
+                "how": _CODE_GRAPH_HOW}
+    unit = "node" if total == 1 else "nodes"
+    if latest is None:
+        detail = f"{total} {unit}, 0 at a revision."
+        done = False
+    else:
+        detail = f"{total} {unit}, {at_latest} at revision {latest}."
+        done = at_latest > CODE_GRAPH_MOST * total
+    return {"step": 2, "name": "Build the code graph",
+            "status": "done" if done else "pending", "detail": detail, "how": _CODE_GRAPH_HOW}
+
+
 def checklist(db: Session, project_id: str, user_id: str | None = None) -> dict:
     """Steps ⓪–④. ✓ comes from server state (counts, stored human decisions), never from UI
     progress. `steps` holds all five; `setup_project` projects ①–④ via `agent_view`."""
@@ -104,11 +165,7 @@ def checklist(db: Session, project_id: str, user_id: str | None = None) -> dict:
                 "This holds even when an agent created the project itself (AL-284): being able to "
                 "CREATE a workspace is not the same as knowing it's the one that was wanted, so "
                 "the step stays a human confirmation rather than degrading to a notification."},
-        _count_step(2, "Build the code graph",
-                    "describe_code across the repo (link_code to bridge items↔paths). LOCAL-FIRST: run "
-                    "on the local instance so the pass never hits the hosted call quota (AL-134); "
-                    "cloud-only, request a dry-run size/cost estimate + a budget first.",
-                    lambda: _n(db, CodeNode, project_id), "code node(s) described"),
+        _code_graph_step(db, project_id),
         _count_step(3, "Load memories",
                     "Read the convention files and add_memory each durable fact as a CANDIDATE "
                     "(human-reviewed, never auto-published).",
@@ -119,7 +176,80 @@ def checklist(db: Session, project_id: str, user_id: str | None = None) -> dict:
                     lambda: _n(db, Item, project_id), "item(s)", sources=_ITEM_SOURCES),
     ]
     steps.append(_connect_step(db, project_id, user_id))
-    return {"project_id": project_id, "offline": bool(d.get("offline")), "steps": steps}
+    at = established_at(db, project_id)
+    return {"project_id": project_id, "offline": bool(d.get("offline")), "steps": steps,
+            "established_at": at.isoformat() if at else None}
+
+
+# ---- Home graduates out of onboarding (GRPH-2342, P119) ---------------------------------------
+
+#: Established needs MORE than this many items.
+ESTABLISHED_MIN_ITEMS = 20
+
+
+def established_checks(db: Session, project_id: str) -> dict:
+    """The three established thresholds, each measured on its own.
+
+    `machine`: any machine has reported for this project (any state — a report is a reported
+    machine). `items`: the item count. `signoff`: a done item signed off by someone other than
+    its builder — a self-review (`allow_self_review`) is not independent."""
+    from app.services import machines as machines_svc
+
+    items = _n(db, Item, project_id)
+    builder = func.coalesce(Item.built_by, Item.claimed_by, "")
+    signoff = db.scalar(select(func.count()).select_from(Item).where(
+        Item.project_id == project_id, Item.status == "done", Item.reviewed_by.is_not(None),
+        Item.reviewed_by != "", Item.reviewed_by != builder)) or 0
+    machine = bool(machines_svc.project_proof(db, project_id)["machines"])
+    return {"machine": machine, "items": items, "signoff": signoff > 0}
+
+
+def established_at(db: Session, project_id: str) -> datetime | None:
+    """When the project became established, stamping it the first time the thresholds hold.
+
+    One-way: once set it is returned as is, whatever the thresholds say now, so a later lapse
+    (a stale machine, deleted items) never brings the onboarding Home back. Commits on the
+    stamp only. A threshold that cannot be checked leaves an unestablished project as it is:
+    a failed check is not evidence."""
+    project = db.get(Project, project_id)
+    if project is None:
+        return None
+    if project.established_at is None:
+        try:
+            c = established_checks(db, project_id)
+        except Exception:  # noqa: BLE001 — a check that could not run establishes nothing
+            db.rollback()
+            return None
+        if not (c["machine"] and c["items"] > ESTABLISHED_MIN_ITEMS and c["signoff"]):
+            return None
+        project.established_at = utcnow()
+        db.commit()
+    at = project.established_at
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)  # SQLite reads back naive
+
+
+def waiting_on_you(db: Session, project_id: str) -> dict:
+    """The "Waiting on you" entries Home leads with once established (GRPH-2342) that the
+    counts read does not already carry: `review_unsigned` and `stalled_drains`.
+
+    Triage and memory come from `GET /projects/{id}/counts` (`triage_waiting`,
+    `memory_to_review`), the integers those pages read. `review_unsigned` is the items in
+    `review` — the Tracker's Review column: signing off is what moves one out. Stalled drains
+    are the open stuck notices, one per drain (`alerts.stalled_drains`); `count` is the list's
+    length. When the stuck watcher has not reported within its own interval the count and the
+    list are None: a silent watcher posts no notice, so its zero would be a guess."""
+    from app.services import alerts as alerts_svc
+
+    review = db.scalar(select(func.count()).select_from(Item).where(
+        Item.project_id == project_id, Item.status == "review")) or 0
+    watcher = alerts_svc.stuck_watcher(db, project_id)
+    drains = alerts_svc.stalled_drains(db, project_id) if watcher["reporting"] else None
+    return {
+        "project_id": project_id,
+        "review_unsigned": review,
+        "stalled_drains": {"count": len(drains) if drains is not None else None,
+                           "drains": drains, "watcher": watcher},
+    }
 
 
 CONNECT_STEP = 5  # quick-start ③; numbered last so ①–④ keep the ids agents already read

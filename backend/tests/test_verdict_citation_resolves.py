@@ -26,6 +26,7 @@ import pytest
 
 from app.services import prds as prd_svc
 from app.services.platform import Resolved
+from tests.prd_approve import ensure_acceptance
 
 BODY = "# Spec\n\n## Problem\n\nNothing checks delivery.\n\n## Judging\n\nClassify it.\n"
 
@@ -119,6 +120,7 @@ def test_the_stored_seq_is_absolute_not_an_index_into_the_window(db, prd, monkey
     _answers(db, prd, n=2)
     _fake_grader(monkeypatch, {"scope_edges": 1, "failure_modes": 2})
     prd_svc.classify_grill(db, prd)
+    ensure_acceptance(db, prd)
     for name in prd_svc.DIMENSIONS:
         prd_svc.set_dimension(db, prd.id, name, "resolved")
     prd_svc.sync_status(db, prd)

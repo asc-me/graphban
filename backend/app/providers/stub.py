@@ -35,6 +35,12 @@ class StubEmbedder:
             return vec
         return [v / norm for v in vec]
 
+    def embed_many(self, texts: list[str]) -> list[list[float]]:
+        """The batch form the Ollama and OpenAI embedders already have (GRPH-2152): one
+        provider call, so one span, for a batch. Each vector is `embed`'s, unchanged. Without
+        it a batch caller paid a span write per text — 2,110 of them on one triage load."""
+        return [self.embed(t) for t in texts]
+
 
 class StubChat:
     """Retrieval-grounded, no-LLM chat. Composes an answer from the given context."""

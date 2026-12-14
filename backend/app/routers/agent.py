@@ -10,6 +10,7 @@ import json
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app import errors
@@ -232,6 +233,32 @@ def code_health(
     """
     pid = _principal_readable_pid(db, principal, project_id)
     return code_svc.health(db, pid, limit=limit)
+
+
+class CodeMapPinBody(BaseModel):
+    project_id: str | None = None
+    paths: list[str] = []
+
+
+@router.post("/code/map/pin")
+def code_map_pin(
+    body: CodeMapPinBody,
+    db: Session = Depends(get_db),
+    principal=Depends(get_user_or_agent_key),
+):
+    """The code map's pinned revision and the nodes at `paths`, without the map (GRPH-2177).
+
+    A read, sent as a POST only because `paths` can be long. What the hourly `gban code map
+    service run` reads instead of `get_code_map limit:0`: a run whose origin has not moved
+    needs only the pin, and an incremental one needs only the nodes its diff touches. REST
+    only, like `/code/health`, because the MCP manifest has no room for it; every field it
+    returns is already readable through `get_code_map`.
+    """
+    pid = _principal_readable_pid(db, principal, body.project_id)
+    try:
+        return code_svc.map_pin(db, pid, paths=body.paths)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @router.get("/code/analysis")

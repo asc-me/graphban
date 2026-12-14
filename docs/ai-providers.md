@@ -54,6 +54,12 @@ Two independent selectors:
   list, and a wrong default comes back as a refusal naming what it actually offers (a
   provider that cannot be asked saves as `pending_validation` and is retried in the
   background).
+- **Set default** on a credential makes it the scope's default: a project with no credential
+  of its own resolves to it (an unreachable default is still returned, never skipped). The New
+  project wizard and Quick start Model steps read it through
+  `GET /api/platform/credentials/scope-default` and offer it FIRST, preselected, as
+  "Deployment default · <label>" — choosing it stores nothing on the project and records no
+  `offline` decision. With no default set, Offline is preselected as before (GRPH-2119).
 - **`EMBED_PROVIDER`** — `stub | ollama | openai`. Drives memory embedding + search and
   duplicate detection. This is a **deploy-time** setting.
 

@@ -2,6 +2,7 @@ import { cn } from "@/lib/cn";
 import type { LiveAgent } from "@/lib/types";
 
 import { ROLE_TONE, agentActivity, ageLabel } from "./liveUtils";
+import { formatCount } from "@/lib/format";
 
 export function PresenceStrip({
   agents,
@@ -71,9 +72,9 @@ export function PresenceStrip({
       })}
       {offlineCount > 0 && (
         <div className="flex shrink-0 items-center gap-2 px-2 font-mono text-[10.5px] text-faint">
-          <span>{offlineCount} offline</span>
+          <span>{formatCount(offlineCount)} offline</span>
           {showOffline && listedOffline < offlineCount && (
-            <span data-testid="offline-partial">listing {listedOffline} of them</span>
+            <span data-testid="offline-partial">listing {formatCount(listedOffline)} of them</span>
           )}
           <button
             type="button"

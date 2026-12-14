@@ -72,7 +72,7 @@ def test_a_post_approval_edit_does_NOT_move_the_baseline(db, prd):
     _approve(db, prd)
     baseline_id = prd_svc.baseline_of(db, prd.id).id
 
-    prd_svc.update_prd(db, prd.id, body="# Spec\n\nSomething else entirely.\n")
+    prd_svc.update_prd(db, prd.id, outside_baseline=True, body="# Spec\n\nSomething else entirely.\n")
     prd_svc.sync_status(db, prd)  # a recomputation must not re-freeze either
 
     base = prd_svc.baseline_of(db, prd.id)
@@ -128,7 +128,7 @@ def test_grill_apply_cannot_silently_destroy_the_body(db, prd):
     snapshotted anything. Caught by sabotage — the first version of this test did
     exactly that and stayed green with the snapshot removed."""
     edited = "# Spec\n\nWork done since creation, not yet snapshotted anywhere.\n"
-    prd_svc.update_prd(db, prd.id, body=edited)
+    prd_svc.update_prd(db, prd.id, outside_baseline=True, body=edited)
     assert edited not in [v.body for v in db.get(type(prd), prd.id).versions]
 
     prd_svc.grill_apply(db, prd.id, [{"role": "user", "text": "A decision."}])

@@ -12,7 +12,6 @@ from pathlib import Path
 
 import pytest
 
-from app.config import settings
 
 SHA = "a" * 40
 SHA2 = "b" * 40
@@ -25,8 +24,10 @@ def _key(client, auth, name="app-topology"):
 
 
 def _head(monkeypatch, sha, railway=""):
-    monkeypatch.setattr(settings, "git_sha", sha)
-    monkeypatch.setattr(settings, "railway_git_commit_sha", railway)
+    """Pin the project's head (its code-graph revision; see test_stack_project_head.py)."""
+    from app.services import stack as stack_svc
+
+    monkeypatch.setattr(stack_svc, "project_head_sha", lambda db, project_id: None if sha in ("", "unknown") else sha)
 
 
 def _body(**over):
@@ -322,7 +323,7 @@ def test_no_key_is_401(client):
 
 
 def test_a_non_member_key_cannot_write_403(client, auth):
-    reg = client.post("/api/auth/register", json={
+    reg = client.post("/api/auth/register", json={"accept_license": True,
         "name": "Sam Rivers", "email": "sam-topology@example.com", "handle": "samtopo",
         "password": "pw123456",
     })
@@ -348,6 +349,10 @@ def test_a_record_with_no_head_is_freshness_unknown(client, auth, monkeypatch):
     key = _key(client, auth)
     assert _post(client, key, _body()).status_code == 200
     _head(monkeypatch, "unknown")
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "git_sha", "unknown")
+    monkeypatch.setattr(settings, "railway_git_commit_sha", "")
     body = _get(client, auth)
     assert body["identity"]["api_git_sha"] == "unknown"
     assert body["mapping"]["state"] == "freshness_unknown"
@@ -483,7 +488,65 @@ def test_alembic_stays_single_head_with_0140_in_the_chain():
     # on 0146 (GRPH-1137, decision waits) on 0145 (GRPH-1134, item done_at)
     # on 0144 (GRPH-1133, per-user UI preferences) on 0143
     # (GRPH-1127, scan finding grain); linear through 0140.
-    assert script.get_heads() == ["0203"]
+    assert script.get_heads() == ["0272"]
+    assert script.get_revision("0272").down_revision == "0271"  # GRPH-2495, seat batch_of
+    assert script.get_revision("0271").down_revision == "0270"  # GRPH-2447, attempt resume
+    assert script.get_revision("0268").down_revision == "0267"  # GRPH-2400, drain scope spend cap
+    assert script.get_revision("0269").down_revision == "0268"  # GRPH-2411, drain host leases
+    assert script.get_revision("0267").down_revision == "0266"  # GRPH-2398, merger lease
+    assert script.get_revision("0266").down_revision == "0265"  # GRPH-2406, watcher opt-in on approval
+    assert script.get_revision("0265").down_revision == "0264"  # GRPH-2407, correction cites
+    assert script.get_revision("0264").down_revision == "0263"  # GRPH-2394, drains
+    assert script.get_revision("0263").down_revision == "0262"  # GRPH-2377, decompose_jobs
+    assert script.get_revision("0262").down_revision == "0261"  # GRPH-2368, custom rule risk mark
+    assert script.get_revision("0261").down_revision == "0260"  # GRPH-2369, bounce kind
+    assert script.get_revision("0260").down_revision == "0259"  # GRPH-2342, project established_at
+    assert script.get_revision("0259").down_revision == "0258"  # GRPH-2304, savings contribution
+    assert script.get_revision("0257").down_revision == "0256"  # GRPH-2291, PRD watcher merge choice
+    assert script.get_revision("0256").down_revision == "0255"  # GRPH-2287, PRD watcher opt-in
+    assert script.get_revision("0255").down_revision == "0254"  # GRPH-2279, harness model inventory
+    assert script.get_revision("0254").down_revision == "0253"  # GRPH-1764, publish rule pull
+    assert script.get_revision("0253").down_revision == "0252"  # GRPH-1765, publish last result
+    assert script.get_revision("0252").down_revision == "0251"  # GRPH-2256, suite task quick
+    assert script.get_revision("0250").down_revision == "0249"  # GRPH-2214, runs
+    assert script.get_revision("0249").down_revision == "0248"  # GRPH-2184, grill round
+    assert script.get_revision("0248").down_revision == "0247"  # GRPH-2171, app topology coverage
+    assert script.get_revision("0246").down_revision == "0245"  # GRPH-2107, license acceptance
+    assert script.get_revision("0243").down_revision == "0242"  # GRPH-2084, machine bridge token
+    assert script.get_revision("0241").down_revision == "0240"  # GRPH-2016, tier basis
+    assert script.get_revision("0240").down_revision == "0239"  # GRPH-2022, decider answers
+    assert script.get_revision("0237").down_revision == "0236"  # GRPH-1990, PRD link suggestions
+    assert script.get_revision("0235").down_revision == "0234"  # GRPH-1978, console choice
+    assert script.get_revision("0234").down_revision == "0233"  # GRPH-1973, key PRD limit
+    assert script.get_revision("0233").down_revision == "0232"  # GRPH-1961, blocker status
+    assert script.get_revision("0232").down_revision == "0231"  # GRPH-1955, project archive
+    assert script.get_revision("0231").down_revision == "0230"  # GRPH-1951, import runs
+    assert script.get_revision("0230").down_revision == "0229"  # GRPH-1913, drain alerts
+    assert script.get_revision("0229").down_revision == "0228"  # GRPH-1857, bench suites
+    assert script.get_revision("0227").down_revision == "0226"  # GRPH-1822, CI pull notes
+    assert script.get_revision("0226").down_revision == "0225"  # GRPH-1845, producer marker on code nodes
+    assert script.get_revision("0225").down_revision == "0224"  # GRPH-1808, org dismissal of a rule proposal
+    assert script.get_revision("0224").down_revision == "0223"  # GRPH-1762, publish credential
+    assert script.get_revision("0223").down_revision == "0222"  # GRPH-1798, default fix line
+    assert script.get_revision("0222").down_revision == "0221"  # GRPH-1787, org-scoped handles
+    assert script.get_revision("0221").down_revision == "0220"  # GRPH-1746, project tile fill
+    assert script.get_revision("0220").down_revision == "0219"  # GRPH-1777, rule observations
+    assert script.get_revision("0219").down_revision == "0218"  # GRPH-1780, rule guidance
+    assert script.get_revision("0218").down_revision == "0217"  # GRPH-1775, rule proposals
+    assert script.get_revision("0217").down_revision == "0216"  # GRPH-1774, custom rules
+    assert script.get_revision("0216").down_revision == "0215"  # GRPH-1738, sync pending purge
+    assert script.get_revision("0215").down_revision == "0214"  # GRPH-1761, publish destination
+    assert script.get_revision("0214").down_revision == "0213"  # GRPH-1692, external design artifact
+    assert script.get_revision("0213").down_revision == "0212"  # GRPH-1768, manifest bigint
+    assert script.get_revision("0212").down_revision == "0211"  # GRPH-1737, proposal receipts
+    assert script.get_revision("0211").down_revision == "0210"  # GRPH-1733, sync outbox
+    assert script.get_revision("0210").down_revision == "0209"  # GRPH-1677, remote specs
+    assert script.get_revision("0209").down_revision == "0208"  # GRPH-1712, routing candidates
+    assert script.get_revision("0208").down_revision == "0207"  # GRPH-1685, seat line_id
+    assert script.get_revision("0207").down_revision == "0206"  # GRPH-1683, item severity
+    assert script.get_revision("0206").down_revision == "0205"  # GRPH-1681, maintenance line
+    assert script.get_revision("0205").down_revision == "0204"  # GRPH-1676, spec publish
+    assert script.get_revision("0204").down_revision == "0203"  # GRPH-1674, publish to org
     assert script.get_revision("0203").down_revision == "0202"  # GRPH-1671, item resolution
     assert script.get_revision("0202").down_revision == "0201"  # GRPH-1637, tls_custom
     assert script.get_revision("0201").down_revision == "0200"  # GRPH-1634, tls_authority
@@ -580,3 +643,80 @@ def test_record_boxes_are_the_app_plane_even_on_the_external_host(client, auth, 
     planes = {n["id"]: n["plane"] for n in _get(client, auth)["nodes"]}
     assert planes["app:backend"] == planes["infra:db"] == planes["ext:stripe"] == "app"
     assert planes["api"] == planes["db"] == "graphban"
+
+
+# ---- coverage (GRPH-2171) ----------------------------------------------------------------------
+
+_COVERAGE = {
+    "files_read": ["compose.yml", "web/package.json"],
+    "produced_nothing": ["web/package.json"],
+    "unread": [{"path": "infra/main.tf", "reason": "Terraform: not parsed"}],
+    "commented_template_keys_skipped": 2,
+    "sources_scanned": 40,
+    "raw_http_calls_mapped": 1,
+}
+
+
+def test_a_post_with_coverage_stores_it_and_get_returns_it(client, auth, monkeypatch):
+    _head(monkeypatch, SHA)
+    key = _key(client, auth)
+    r = _post(client, key, _body(coverage=_COVERAGE))
+    assert r.status_code == 200, r.text
+    assert r.json()["coverage"] == _COVERAGE
+    assert _get(client, auth)["app"]["coverage"] == _COVERAGE
+    # A later post with no coverage is "not reported", never the old coverage or "complete".
+    r = _post(client, key, _body(mapped_sha=SHA2))
+    assert r.status_code == 200, r.text
+    assert r.json()["coverage"] is None
+    assert _get(client, auth)["app"]["coverage"] is None
+
+
+@pytest.mark.parametrize("coverage, path", [
+    ("all of it", "coverage"),
+    ({**_COVERAGE, "extra": 1}, "coverage.extra"),
+    ({**_COVERAGE, "files_read": "compose.yml"}, "coverage.files_read"),
+    ({**_COVERAGE, "unread": [{"path": "x.tf"}, "y.tf"]}, "coverage.unread[1]"),
+    ({**_COVERAGE, "unread": [{"path": "a.tf", "reason": "r", "why": "?"}]},
+     "coverage.unread[0].why"),
+    ({**_COVERAGE, "sources_scanned": -1}, "coverage.sources_scanned"),
+    ({**_COVERAGE, "sources_scanned": True}, "coverage.sources_scanned"),
+    ({**_COVERAGE, "unread": [{"path": "https://x.example/a", "reason": "r"}]},
+     "coverage.unread[0].path"),
+])
+def test_a_malformed_coverage_is_422_and_writes_nothing(client, auth, monkeypatch, coverage, path):
+    _head(monkeypatch, SHA)
+    key = _key(client, auth)
+    assert _post(client, key, _body(coverage=_COVERAGE)).status_code == 200
+    r = _post(client, key, _body(mapped_sha=SHA2, coverage=coverage))
+    assert r.status_code == 422, r.text
+    assert path in [e["path"] for e in r.json()["detail"]]
+    app = _get(client, auth)["app"]
+    assert app["mapped_sha"] == SHA
+    assert app["coverage"] == _COVERAGE
+
+
+def test_the_coverage_migration_adds_and_drops_the_column():
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import create_engine, inspect, text
+
+    path = _BACKEND / "alembic" / "versions" / "0248_app_topology_coverage.py"
+    spec = importlib.util.spec_from_file_location("m0248", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE app_topologies (project_id VARCHAR PRIMARY KEY)"))
+
+    def run(fn):
+        with engine.begin() as conn:
+            with Operations.context(MigrationContext.configure(conn)):
+                fn()
+
+    def columns():
+        return {c["name"] for c in inspect(engine).get_columns("app_topologies")}
+
+    run(mod.upgrade)
+    assert "coverage" in columns()
+    run(mod.downgrade)
+    assert "coverage" not in columns()

@@ -163,12 +163,19 @@ INVOCATIONS = {
     "seats revoke-unused": ["seats", "revoke-unused"],
     "agents role": ["agents", "role", "a1", "planner"],
     "keys mint": ["keys", "mint", "--role", "worker"],
+    "rules import": ["rules", "import", "--prose"],
 }
 #: Driven separately: `login` sends a password (its own test), `doctor` and `fleet` are PR 2,
 #: `setup` writes config files and so needs a repository and a target of its own
 #: (`test_setup.py`, which makes the same route-documentation assertion this file does),
-#: `swamp` is `test_swamp.py`, and `stack` is `test_stackmap.py`.
-NOT_DRIVEN_HERE = {"login", "doctor", "fleet", "setup", "swamp", "stack", "update"}
+#: `swamp` is `test_swamp.py`, `stack` is `test_stackmap.py`, and `code` (which talks MCP,
+#: not a REST route) is `test_codemap.py`; `scan` also talks MCP (`scans_due`/`record_scan`)
+#: and is `test_scan.py`.
+NOT_DRIVEN_HERE = {"login", "doctor", "fleet", "setup", "swamp", "stack", "code", "update",
+                   "scan", "harness",  # harness: no server call — the bridge is host-local
+                   "server",  # server: installs a stack; test_server_install.py drives it
+                   "clean",  # clean: git and gh only, no server call — test_clean.py drives it
+                   "adopt"}  # adopt: setup inside a manifest — test_adopt.py drives it
 
 
 def _documented() -> list[re.Pattern]:
@@ -238,6 +245,23 @@ def test_a_verb_that_needs_a_project_says_so_rather_than_guessing(home, monkeypa
         main(["seats", "issue", "worker"])
     assert exit_info.value.code == EXIT_REFUSED
     assert "needs a project" in capsys.readouterr().err
+
+
+def test_the_needs_a_project_refusal_quotes_a_command_the_parser_accepts(home, capsys):
+    """The refusal once said `gban login --project …`, which argparse rejects (`--project` is
+    top-level). The command it quotes must parse with `_parser()`."""
+    import shlex
+
+    config.save_settings(url="http://gb.invalid")
+    (home / config.SETTINGS_FILE).write_text(json.dumps({"url": "http://gb.invalid"}))
+    with pytest.raises(SystemExit):
+        main(["seats", "issue", "worker"])
+    err = capsys.readouterr().err
+    quoted = re.search(r"run `(gban [^`]+)`", err)
+    assert quoted, err
+    argv = shlex.split(quoted.group(1).replace("…", "core"))
+    ns = cli_mod._parser().parse_args(argv[1:])  # SystemExit(2) on the old text
+    assert ns.command == "login" and ns.project == "core"
 
 
 def test_json_output_carries_no_human_rendering(home, monkeypatch, capsys):

@@ -102,6 +102,9 @@ function buildOverlapPlan(rows: LessonListRow[]): OverlapPlan[] {
   return plan;
 }
 
+/** How long the catalog read may stay pending before the page calls it failed. */
+export const LESSONS_READ_TIMEOUT_MS = 20_000;
+
 // ── Main export ──────────────────────────────────────────────────────────────
 
 /** Published catalog. Memory review is the candidate inbox — different empty, different job. */
@@ -118,13 +121,32 @@ function LessonListPage() {
   const catalogQ = useLessons(activeId);
   const retireInto = useRetireLessonInto(activeId ?? "");
   const { data, isLoading, isError, refetch } = catalogQ;
-  const loading = isLoading;
-  const failed = isError;
+  // A read that never answers must not read as "still loading" forever (GRPH-2136):
+  // past the client timeout the page shows the error card with Retry instead.
+  const [timedOut, setTimedOut] = React.useState(false);
+  const [attempt, setAttempt] = React.useState(0);
+  React.useEffect(() => {
+    if (!isLoading) {
+      setTimedOut(false);
+      return;
+    }
+    const t = window.setTimeout(() => setTimedOut(true), LESSONS_READ_TIMEOUT_MS);
+    return () => window.clearTimeout(t);
+  }, [isLoading, attempt]);
+  const retry = React.useCallback(() => {
+    setTimedOut(false);
+    setAttempt((n) => n + 1);
+    void refetch();
+  }, [refetch]);
+  const loading = isLoading && !timedOut;
+  const failed = isError || timedOut;
   const all = data?.results ?? [];
   const published = data?.total ?? 0;
   const hasMore = data?.has_more ?? false;
 
-  const [activeQueue, setActiveQueue] = React.useState<QueueKey>("dropping");
+  // The queue the user picked; until they pick, the page opens on the first queue
+  // in QUEUE_ORDER that has rows, and on Dropping only when every queue is empty (GRPH-2210).
+  const [pickedQueue, setActiveQueue] = React.useState<QueueKey | null>(null);
   const [selected, setSelected] = React.useState<Set<string>>(new Set());
   const [focusedIdx, setFocusedIdx] = React.useState(0);
   const [sweepError, setSweepError] = React.useState<string | null>(null);
@@ -144,6 +166,8 @@ function LessonListPage() {
     return map;
   }, [all, overlapIds]);
 
+  const activeQueue: QueueKey =
+    pickedQueue ?? QUEUE_ORDER.find((k) => queueRows[k].length > 0) ?? "dropping";
   const rows = queueRows[activeQueue];
   const overlapPlan = React.useMemo(() => buildOverlapPlan(all), [all]);
   const overlapSweep = React.useMemo(() => {
@@ -259,7 +283,14 @@ function LessonListPage() {
     return (
       <div className="flex h-full min-h-0 flex-col">
         {header}
-        <PlannerError message="The lesson catalog could not be loaded." onRetry={() => refetch()} />
+        <PlannerError
+          message={
+            timedOut
+              ? "The lesson catalog did not answer in time."
+              : "The lesson catalog could not be loaded."
+          }
+          onRetry={retry}
+        />
       </div>
     );
   }

@@ -320,7 +320,7 @@ describe("bulk", () => {
     await user.click(screen.getByTestId("queue-stale"));
     const rows = await screen.findAllByRole("option");
     const cls = (id: string) => rows.find((r) => r.getAttribute("data-row-id") === id)!;
-    expect(within(cls("st1")).getByTestId("row-class")).toHaveTextContent("pitfall");
+    expect(within(cls("st1")).getByTestId("row-class")).toHaveTextContent("PITFALL");
     expect(within(cls("st2")).getByTestId("row-class")).toHaveTextContent("—");
   });
 
@@ -370,6 +370,37 @@ describe("search", () => {
     expect(within(results).getByText("Stale or wrong")).toBeInTheDocument(); // tagged with its queue
     expect(screen.getByText("RESULTS · ALL QUEUES")).toBeInTheDocument();
     expect(screen.getByText("2 matches")).toBeInTheDocument();
+  });
+});
+
+// GRPH-2144: an unread count is a loading state — never "0 of 0", never a dash that reads as none.
+describe("loading is not empty", () => {
+  function deferred<T>() {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => { resolve = r; });
+    return { promise, resolve };
+  }
+
+  it("holds the reads pending: no '0 of 0', no bare count; the rows' answer is the card's count", async () => {
+    const { api } = await import("@/lib/api");
+    const scored = deferred<ScoredCandidate[]>();
+    vi.mocked(api.memoryQueues).mockReturnValue(new Promise(() => {}));
+    vi.mocked(api.scoredCandidates).mockReturnValue(scored.promise);
+    renderView();
+
+    const footer = await screen.findByTestId("memory-footer-count");
+    expect(footer).toHaveTextContent("Loading…");
+    expect(footer).not.toHaveTextContent(/0 of 0/);
+    const needs = screen.getByTestId("queue-count-needs");
+    expect(needs).toHaveAttribute("aria-busy", "true");
+    expect(needs).not.toHaveTextContent(/^(0|—|none)$/);
+
+    scored.resolve(SCORED);
+    await waitFor(() => expect(screen.getByTestId("queue-count-needs")).toHaveTextContent(/^3$/));
+    expect(screen.getByTestId("queue-count-needs")).not.toHaveAttribute("aria-busy");
+    expect(screen.getByTestId("memory-footer-count")).toHaveTextContent("Showing 3 of 3");
+    // Published-unreviewed has no row source of the same population: it keeps waiting.
+    expect(screen.getByTestId("queue-count-unvetted")).toHaveAttribute("aria-busy", "true");
   });
 });
 

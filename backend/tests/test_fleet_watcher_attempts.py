@@ -1,0 +1,160 @@
+"""GRPH-2288 — a watcher reads the attempt records of the children it started.
+
+The spend cap's 24-hour window comes from `GET /api/fleet/watcher-attempts`. A record counts
+only for a seat whose wave carries the watcher's prefix AND was minted by an agent on the
+calling key; a running child (no exit report) is absent; a missing token report comes back
+null, never zero.
+
+Sabotage: drop the `_key_supervises_seat` test in `harness.watcher_attempts` and
+`test_another_keys_children_are_not_returned` fails; drop the wave filter and
+`test_a_persons_drain_and_a_second_watcher_on_the_same_key_do_not_count` fails.
+"""
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from tests.test_fleet_observations import _bind, _item, _ok, _project, _setup_key
+
+from app.models import AttemptTelemetry
+
+
+@pytest.fixture()
+def db(_clean_database):
+    from app.db import SessionLocal
+
+    s = SessionLocal()
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+def _attempt(db, proj, seat, *, reported, tin=10, tout=5):
+    row = AttemptTelemetry(id=str(uuid.uuid4()), project_id=proj, enrolment_id=seat.id,
+                           tokens_in=tin, tokens_out=tout, reported_at=reported)
+    db.add(row)
+    db.commit()
+    return row
+
+
+W = "watch-prd-approved-"
+
+
+def _get(client, key, since, prefix=W):
+    return client.get("/api/fleet/watcher-attempts",
+                      params={"since": since.isoformat(), "wave_prefix": prefix},
+                      headers={"X-API-Key": key})
+
+
+def test_returns_own_finished_children_in_the_window_only(client, auth, db):
+    proj, hand, _planner = _project(client, auth)
+    setup, _kid = _setup_key(client, auth, proj)
+    sup = _ok(client, setup, "register_agent", {"label": "w", "branch": "gb/w"})
+    _w, item = _item(client, hand, title="x")
+    now = datetime.now(timezone.utc)
+    inside = _attempt(db, proj, _bind(db, proj, item, wave=W + "GRPH-P1", minted_by=sup["agent_id"]),
+                      reported=now - timedelta(hours=2))
+    _attempt(db, proj, _bind(db, proj, item, wave=W + "GRPH-P1", minted_by=sup["agent_id"]),
+             reported=now - timedelta(hours=30))
+    running = _attempt(db, proj, _bind(db, proj, item, wave=W + "GRPH-P1", minted_by=sup["agent_id"]),
+                       reported=now)
+    running.reported_at = None
+    db.commit()
+    unreported = _attempt(db, proj, _bind(db, proj, item, wave=W + "GRPH-P1", minted_by=sup["agent_id"]),
+                          reported=now - timedelta(hours=1), tin=None, tout=None)
+    got = _get(client, setup, now - timedelta(hours=24))
+    assert got.status_code == 200, got.text
+    rows = {r["id"]: r for r in got.json()["attempts"]}
+    assert set(rows) == {inside.id, unreported.id}
+    assert rows[inside.id]["tokens_in"] == 10
+    assert rows[unreported.id]["tokens_in"] is None and rows[unreported.id]["tokens_out"] is None
+
+
+def test_another_keys_children_are_not_returned(client, auth, db):
+    proj, hand, _planner = _project(client, auth)
+    setup, _kid = _setup_key(client, auth, proj)
+    other, _oid = _setup_key(client, auth, proj)
+    mine = _ok(client, setup, "register_agent", {"label": "a", "branch": "gb/a"})
+    _w, item = _item(client, hand, title="y")
+    now = datetime.now(timezone.utc)
+    _attempt(db, proj, _bind(db, proj, item, wave=W + "GRPH-P1", minted_by=mine["agent_id"]),
+             reported=now - timedelta(hours=1))
+    got = _get(client, other, now - timedelta(hours=24))
+    assert got.status_code == 200 and got.json()["attempts"] == []
+
+
+def test_a_persons_drain_and_a_second_watcher_on_the_same_key_do_not_count(client, auth, db):
+    proj, hand, _planner = _project(client, auth)
+    setup, _kid = _setup_key(client, auth, proj)
+    sup = _ok(client, setup, "register_agent", {"label": "w", "branch": "gb/w"})
+    _w, item = _item(client, hand, title="z")
+    now = datetime.now(timezone.utc)
+    mine = _attempt(db, proj, _bind(db, proj, item, wave=W + "GRPH-P1", minted_by=sup["agent_id"]),
+                    reported=now - timedelta(hours=1))
+    _attempt(db, proj, _bind(db, proj, item, wave="wave", minted_by=sup["agent_id"]),
+             reported=now - timedelta(hours=1))
+    _attempt(db, proj, _bind(db, proj, item, wave="watch-review-ready-review-X",
+                             minted_by=sup["agent_id"]),
+             reported=now - timedelta(hours=1))
+    # A LIKE wildcard in the prefix is matched literally, not as "any character".
+    _attempt(db, proj, _bind(db, proj, item, wave="watchXprd-approved-GRPH-P1",
+                             minted_by=sup["agent_id"]),
+             reported=now - timedelta(hours=1))
+    got = _get(client, setup, now - timedelta(hours=24))
+    assert [r["id"] for r in got.json()["attempts"]] == [mine.id]
+    assert _get(client, setup, now - timedelta(hours=24), prefix="watch_prd").json()[
+        "attempts"] == []
+
+
+def test_a_blank_prefix_is_refused(client, auth, db):
+    proj, _hand, _planner = _project(client, auth)
+    setup, _kid = _setup_key(client, auth, proj)
+    got = _get(client, setup, datetime.now(timezone.utc), prefix=" ")
+    assert got.status_code == 422
+
+
+# ---- GRPH-2309: an unstick child's attempt is in the stuck watcher's window -------------------
+
+def test_an_unstick_childs_attempt_is_in_the_stuck_watchers_window(client, auth, db):
+    """Minted, posted and read through the routes the watcher uses: `/unstick` mints a seat
+    whose wave is `unstick:<drain>:<reason>`, the exit post records its tokens, and the stuck
+    watcher's tag (`watch-stuck-`) reads it. No other watcher's tag does."""
+    proj, _hand, _planner = _project(client, auth)
+    setup, _kid = _setup_key(client, auth, proj)
+    sup = _ok(client, setup, "register_agent", {"label": "w", "branch": "gb/w"})
+    minted = client.post("/api/fleet/unstick", headers={"X-API-Key": setup}, json={
+        "project_id": proj, "action": "mint", "drain": "gb-p7", "reason": "idle",
+        "agent_id": sup["agent_id"]})
+    assert minted.status_code == 200, minted.text
+    assert minted.json()["wave"] == "unstick:gb-p7:idle"
+    since = datetime.now(timezone.utc) - timedelta(hours=24)
+    assert _get(client, setup, since, prefix="watch-stuck-").json()["attempts"] == []
+    posted = client.post("/api/fleet/attempts", headers={"X-API-Key": setup}, json={
+        "enrolment_id": minted.json()["seat_id"], "tokens_in": 700, "tokens_out": 50,
+        "adapter": "claude"})
+    assert posted.status_code in (200, 202), posted.text
+    rows = _get(client, setup, since, prefix="watch-stuck-").json()["attempts"]
+    assert [(r["tokens_in"], r["tokens_out"]) for r in rows] == [(700, 50)]
+    assert _get(client, setup, since, prefix="watch-stuck-gb-p7").json()["attempts"] == rows
+    assert _get(client, setup, since, prefix="watch-stuck-other").json()["attempts"] == []
+    for other in ("watch-wait-decision-", "watch-prd-approved-", "watch-review-ready-"):
+        assert _get(client, setup, since, prefix=other).json()["attempts"] == [], other
+
+
+def test_an_unstick_seat_counts_as_a_start_of_the_stuck_watcher(client, auth, db):
+    """`watcher_started_since` reads the same seats, so a cap notice repeats after a start."""
+    from app.services import harness as harness_svc
+    from app.models import ApiKey
+    from app.services.fleet import mint_unstick_seat
+
+    proj, _hand, _planner = _project(client, auth)
+    setup, kid = _setup_key(client, auth, proj)
+    sup = _ok(client, setup, "register_agent", {"label": "w", "branch": "gb/w"})
+    before = datetime.now(timezone.utc) - timedelta(seconds=5)
+    key = db.get(ApiKey, kid)
+    assert not harness_svc.watcher_started_since(db, key, before, "watch-stuck-")
+    assert mint_unstick_seat(db, minter_id=sup["agent_id"], project_id=proj, api_key=key,
+                             drain="gb-p7", reason="stuck") is not None
+    db.commit()
+    assert harness_svc.watcher_started_since(db, key, before, "watch-stuck-")
+    assert not harness_svc.watcher_started_since(db, key, before, "watch-wait-decision-")

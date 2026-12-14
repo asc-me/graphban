@@ -28,7 +28,8 @@ from typing import Any, Callable
 
 from . import seat as seat_mod
 from . import observe
-from .hostos import ProcessTree, is_owner_only, pid_is_alive, process_start_token, spawn_kwargs
+from .hostos import (WINDOWS, ProcessTree, is_owner_only, pid_is_alive, pid_is_zombie,
+                     process_start_token, spawn_kwargs)
 from .progress import Output
 from . import shim as shim_mod
 from .seat import Seat
@@ -86,6 +87,10 @@ class Reason(str, Enum):
     SERVER_ERROR = "server_error"
 
 
+#: How often an adopted pid that is not our child is re-read with `ps` for a zombie state.
+ZOMBIE_RECHECK_SECONDS = 5.0
+
+
 class AttachedProcess:
     """A pid another supervisor spawned, duck-typed as `Popen` for `stop` / `running`.
 
@@ -98,11 +103,23 @@ class AttachedProcess:
         self.pid = pid
         self._token = start_token
         self.returncode: int | None = None
+        #: `waitpid` said this pid is not our child, so only `ps` can see it as a zombie.
+        self._not_ours = False
+        self._zombie_checked = float("-inf")
 
     def poll(self) -> int | None:
         if self.returncode is not None:
             return self.returncode
+        reaped = self._reap()
+        if reaped is not None:
+            self.returncode = reaped
+            return reaped
         if not pid_is_alive(self.pid):
+            self.returncode = 0
+            return 0
+        if self._is_zombie():
+            # GRPH-2494. `kill(pid, 0)` succeeds on a zombie, so `pid_is_alive` alone kept
+            # an exited reviewer in `live` and its review rows waiting on it for 17 minutes.
             self.returncode = 0
             return 0
         now = process_start_token(self.pid)
@@ -110,6 +127,38 @@ class AttachedProcess:
             self.returncode = 0
             return 0
         return None
+
+    def _reap(self) -> int | None:
+        """The exit code when this pid is OUR child and has exited, reaping it (GRPH-2494).
+
+        A drain cycle re-adopts the children its previous cycle spawned, in the same
+        process, so the adopted pid is often still ours to `waitpid`. Nothing else would
+        reap it: the original `Popen` is gone. None when it is running or not our child.
+        """
+        if WINDOWS or self.pid <= 0:
+            return None
+        try:
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+        except ChildProcessError:
+            self._not_ours = True
+            return None
+        except OSError:
+            return None
+        if pid == 0:
+            return None
+        return os.waitstatus_to_exitcode(status)
+
+    def _is_zombie(self) -> bool:
+        """Whether the pid has exited and a parent that is not us has not reaped it. Read
+        with `ps`, so at most once per `ZOMBIE_RECHECK_SECONDS`. Our own child never gets
+        here as a zombie: `_reap` collected it."""
+        if not self._not_ours:
+            return False
+        now = time.monotonic()
+        if now - self._zombie_checked < ZOMBIE_RECHECK_SECONDS:
+            return False
+        self._zombie_checked = now
+        return pid_is_zombie(self.pid)
 
     def wait(self, timeout: float | None = None) -> int:
         if self.poll() is not None:
@@ -129,6 +178,21 @@ class LaunchFailed(RuntimeError):
     Names the adapter, the exit code and the tail of stderr, because the planner must
     be able to tell *your adapter is broken* from *the supervisor is gone* (D-a).
     """
+
+
+class NeverRegistered(LaunchFailed):
+    """The child exited, or was killed at its window, without calling `register_agent`.
+
+    GRPH-2118. A subclass so every `except LaunchFailed` keeps working. It carries the
+    adapter and the last line the child printed, so a drain can count consecutive ones per
+    adapter and name a vendor that refuses every call (a 403 on the model) as a dead adapter
+    instead of logging the same `never_registered` forever.
+    """
+
+    def __init__(self, message: str, adapter: str = "", said: str = "") -> None:
+        super().__init__(message)
+        self.adapter = adapter
+        self.said = said
 
 
 class VendorLimit(LaunchFailed):
@@ -228,10 +292,19 @@ class Launch:
     debug_path: Path | None = None
 
 
+#: Variables no child inherits, whatever its launch says (GRPH-2334). A supervisor run by
+#: `gbfleet service` carries its own service name in these; a child that inherited them
+#: would make every `gbfleet` command and fleet test it runs believe it IS that service,
+#: and `until`'s quiet path, `service install` and `service uninstall` each answer that by
+#: running `launchctl bootout` on the real job. A child is never the service.
+SERVICE_ONLY_ENV = ("GBFLEET_SERVICE_NAME", "GBFLEET_SERVICE_EVERY")
+
+
 def inherited_environment(launch: Launch, base: dict[str, str] | None = None) -> dict[str, str]:
-    """The child's environment before the shim: this process's, minus `env_unset`, plus `env`."""
+    """The child's environment before the shim: this process's, minus `env_unset` and the
+    service's own variables (`SERVICE_ONLY_ENV`), plus `env`."""
     base = dict(os.environ) if base is None else base
-    drop = set(launch.env_unset)
+    drop = {*launch.env_unset, *SERVICE_ONLY_ENV}
     return {**{k: v for k, v in base.items() if k not in drop}, **launch.env}
 
 
@@ -334,6 +407,16 @@ class Child:
     #: child starts at 0 and posts on the first tick, which is the right gap to close
     #: after a supervisor restart.
     lease_kept_at: float = 0.0
+    #: GRPH-2454 (P125 Batched hotspots). `(item, delegation id)` for every item this child
+    #: was handed on a batch seat, in build order; empty for a child with one item. The
+    #: roster shows this child under ONE of the seats it registered on, so without this the
+    #: drain knows one item only. Not persisted: an adopted child starts empty, and a
+    #: rework of one of its other items then starts fresh, as it did before batching.
+    batch: tuple = ()
+    #: GRPH-2454. The adapter session this child was started to RESUME, or "" for a fresh
+    #: child. A batch worker's session is on every item it built, so a second rework that
+    #: names the same session waits for this child to exit: one session, one writer.
+    resumed_session: str = ""
 
     @property
     def pid(self) -> int:
@@ -429,7 +512,8 @@ def spawn(
         process=process,
         started_at=started,
         log_dir=log_dir,
-        tree=ProcessTree(process),
+        # `spawn_kwargs()` above made it a group leader; a CTRL_BREAK stays in it.
+        tree=ProcessTree(process, own_group=True),
         output=Output.watching(
             [p for p in (log_dir / _STDOUT, log_dir / _STDERR, launch.debug_path) if p],
             started_at=started,
@@ -460,6 +544,86 @@ def _account_limit(child: Child) -> str:
     if adapter is None:
         return ""
     return adapter.account_limit(child.stdout_text(), child.tail(_STDERR, 200))
+
+
+#: GRPH-1040. Words a vendor prints when the ACCOUNT, not the adapter, stopped a child before
+#: it registered. Matched as exact tokens (case-sensitive), never the bare word "limit": a
+#: real crash that says "recursion limit" stays a crash. `insufficient_quota` is the
+#: measured DashScope 429; `rate_limit` is the API error-type token; `Not logged in` is the
+#: vendor CLI's own auth refusal.
+_VENDOR_QUOTA_MARKS = ("insufficient_quota", "rate_limit")
+_VENDOR_AUTH_MARKS = ("Not logged in",)
+VENDOR_QUOTA = "vendor_quota"
+VENDOR_AUTH = "vendor_auth"
+
+
+def _vendor_said(record: dict) -> str:
+    """The words inside a claude/grok result record: `result`, else its error text."""
+    said = record.get("result")
+    if isinstance(said, str) and said.strip():
+        return said.strip()
+    errors = record.get("errors")
+    if isinstance(errors, list):
+        joined = "; ".join(str(e).strip() for e in errors if str(e).strip())
+        if joined:
+            return joined
+    error = record.get("error")
+    if isinstance(error, str) and error.strip():
+        return error.strip()
+    if isinstance(error, dict) and isinstance(error.get("message"), str):
+        return error["message"].strip()
+    return ""
+
+
+def readable_stdout(stdout: str) -> str:
+    """Stdout with a `--output-format json` result record replaced by the words in it.
+
+    GRPH-2308 launches claude and grok with `--output-format json`, so a child that exits
+    before registering prints its refusal INSIDE a JSON record: claude's on one long line
+    whose `result` comes late in key order (a 240-char cut kept only timings), grok's
+    pretty-printed so its last line is `}`. The diagnostics below read lines, so the record
+    is swapped for its `result` (or error) text; any line printed beside it is kept.
+    """
+    from .adapters import result_record_span  # lazy: adapters import this module
+
+    found = result_record_span(stdout)
+    if found is None:
+        return stdout or ""
+    record, first, last = found
+    lines = (stdout or "").splitlines()
+    said = _vendor_said(record)
+    return "\n".join([*lines[:first], *lines[last + 1:], *([said] if said else [])])
+
+
+def unregistered_exit_reason(stdout: str, stderr: str) -> tuple[str, str]:
+    """`(reason, line)` for a child that exited before `register_agent` (GRPH-1040).
+
+    `reason` is `vendor_quota`, `vendor_auth` or `never_registered`; `line` is the vendor's
+    own line that decided it, or "". Quota outranks auth: an exhausted plan is the clock an
+    operator waits on, and a login prompt printed beside it is not the cause.
+    """
+    stdout = readable_stdout(stdout)
+    for reason, marks in ((VENDOR_QUOTA, _VENDOR_QUOTA_MARKS), (VENDOR_AUTH, _VENDOR_AUTH_MARKS)):
+        for stream in (stdout or "", stderr or ""):
+            for line in stream.splitlines():
+                if any(mark in line for mark in marks):
+                    return reason, line.strip()
+    return Reason.NEVER_REGISTERED.value, ""
+
+
+def last_output_line(stdout: str, stderr: str) -> str:
+    """The last non-blank line the child printed: stdout first, then stderr (GRPH-2118).
+
+    Stdout first because the measured refusals (`[API Error: 403 ...]`, GRPH-829's 67
+    bytes) were printed there, while a vendor CLI's stderr is often runtime noise. A crash
+    with nothing on stdout still names its traceback's last line from stderr. A JSON
+    result record on stdout is read for its words, not its last line (GRPH-2308).
+    """
+    for stream in (readable_stdout(stdout), stderr or ""):
+        for line in reversed(stream.splitlines()):
+            if line.strip():
+                return line.strip()
+    return ""
 
 
 #: A row the server still lists, and that cannot be a child that just started (GRPH-1088).
@@ -623,19 +787,33 @@ def await_registration(
             # read `child exited 1 before registering. stderr tail:` followed by nothing, and
             # sent the operator to debug a CLI that was working perfectly.
             said = _account_limit(child)
+            # GRPH-1040. Said on the log as its own class, so a seat whose child the vendor
+            # refused reads as the vendor's doing — the seat was never redeemed and is still
+            # good for a replacement child inside its expiry.
+            out, err = child.stdout_text(), child.tail(_STDERR, 200)
+            why, line = unregistered_exit_reason(out, err)
+            # GRPH-2118. No marker matched is not "said nothing": the last line it printed is
+            # what an operator needs (a 403 on the model read as an empty `said` for 105 children).
+            last = line or last_output_line(out, err)
+            observe.emit("child_exit_unregistered", adapter=child.adapter, pid=child.pid,
+                         exit_code=code, reason=why, said=last[:240],
+                         seat_redeemable=True)
+            if not said and why == VENDOR_QUOTA:
+                said = line
             if said:
                 raise VendorLimit(
                     f"adapter {child.adapter!r}: the vendor account is out of quota, so no "
                     f"child can start until it resets. It said: {said}",
                     adapter=child.adapter, said=said,
                 )
-            raise LaunchFailed(
+            raise NeverRegistered(
                 f"adapter {child.adapter!r}: child exited {code} before registering.\n"
                 # Both streams named, and both PRINTED. An empty stderr used to be rendered as
                 # an empty tail with no hint that the other stream existed, which is how a
                 # message sitting in stdout.log stayed unread through a whole wave.
                 f"stderr tail:\n{child.tail()}\n"
-                f"stdout tail:\n{child.tail(_STDOUT)}"
+                f"stdout tail:\n{child.tail(_STDOUT)}",
+                adapter=child.adapter, said=last[:240],
             )
 
         if (agent := matched()) is not None:
@@ -643,12 +821,14 @@ def await_registration(
 
         if time.monotonic() >= deadline:
             stop(child, Reason.NEVER_REGISTERED)
-            raise LaunchFailed(
+            raise NeverRegistered(
                 f"adapter {child.adapter!r}: still not registered after {window:.0f}s "
                 f"(pid {child.pid}). Killed. A child that runs without registering is "
                 "the silent drop — it burns money and produces nothing while the roster "
                 f"just shows one agent fewer.\nstderr tail:\n{child.tail()}\n"
-                f"stdout tail:\n{child.tail(_STDOUT)}"
+                f"stdout tail:\n{child.tail(_STDOUT)}",
+                adapter=child.adapter,
+                said=last_output_line(child.stdout_text(), child.tail(_STDERR, 200))[:240],
             )
         sleep(poll)
 

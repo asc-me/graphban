@@ -79,6 +79,10 @@ _sink_var: contextvars.ContextVar[dict | None] = contextvars.ContextVar("llm_usa
 #: through unmetered (see the one-span invariant in the module docstring).
 _inside_var: contextvars.ContextVar[bool] = contextvars.ContextVar("llm_inside", default=False)
 
+#: False inside `spans_unpersisted()`: spans are still timed and logged, but no row is
+#: written. For a caller that holds the database's write lock while it makes the calls.
+_persist_var: contextvars.ContextVar[bool] = contextvars.ContextVar("llm_persist", default=True)
+
 
 # The sink keys that are TOKEN COUNTS. `tokens_source` is decided by whether any of
 # these arrived, so a non-token measurement landing in the same sink must not be mistaken
@@ -122,6 +126,26 @@ def llm_context(*, feature: str = "", project_id: str = ""):
             var.reset(tok)
 
 
+@contextmanager
+def spans_unpersisted():
+    """Log every span made inside this block, but write no `llm_call_spans` row.
+
+    For a caller that holds the write lock while it makes LLM calls — the seed embeds its
+    memory shards after flushing, inside its own open transaction. On SQLite the span's
+    second connection cannot write until that transaction ends, so each write waited out
+    its busy timeout and then failed anyway: five embeds, ~1.5s each (a 250ms
+    `busy_timeout` measured 1.52s to give up on this machine's sqlite 3.50.4), ~7.5s of
+    a nested test run's 8s (GRPH-2393). Skipping the write loses nothing the wait kept.
+
+    SYNCHRONOUS SCOPES ONLY, for the same reason as `llm_context`.
+    """
+    tok = _persist_var.set(False)
+    try:
+        yield
+    finally:
+        _persist_var.reset(tok)
+
+
 def tag(obj: Any, *, feature: str = "", project_id: str = "") -> None:
     """Bind attribution ON THE INSTANCE — for calls whose spans are emitted from
     contexts this code does not control (route generators, background tasks).
@@ -148,10 +172,34 @@ def tag(obj: Any, *, feature: str = "", project_id: str = "") -> None:
 #: negotiation. The point is the shape of spend — which feature and which tenant moves
 #: the number — and that survives being roughly right. A model matching no prefix gets
 #: NULL, which is the honest "we cannot price this", not a guess.
+#:
+#: The bare family names (`fable`, `opus`, `sonnet`, `haiku`) are what a harness CLI
+#: reports as its model and what attempt telemetry stores, so they price as their
+#: `claude-` family at its CURRENT model's list price. A versioned id (`claude-opus-4-1`)
+#: matches its longer, versioned prefix, so an older model keeps its own price.
+#:
+#: Anthropic rows: read from https://platform.claude.com/docs/en/about-claude/pricing on
+#: 2026-12-13 (every Anthropic row checked against that page that day; standard, non-batch,
+#: base input/output). Haiku 5.5 steps up to 0.50/2.50 for prompts over 100K tokens; the
+#: table carries the <=100K rate, since a span records totals, not per-request prompt size.
+#:
+#: This is the box's ONE price table: Usage and the Harness savings report both read it,
+#: and every money figure shown carries `PRICES_VERSION`. Change the version whenever a
+#: price or a prefix here changes.
+PRICES_VERSION = "2026-12-13.1"
 PRICES: list[tuple[tuple[str, ...], float, float]] = [
-    (("claude-opus",), 15.0, 75.0),
-    (("claude-sonnet",), 3.0, 15.0),
-    (("claude-haiku",), 1.0, 5.0),
+    (("claude-fable", "fable"), 8.0, 40.0),             # Fable 5.2
+    (("claude-fable-5", "claude-fable-5-0", "claude-fable-5-1"), 10.0, 50.0),
+    (("claude-fable-5-2",), 8.0, 40.0),
+    (("claude-opus", "opus"), 4.0, 20.0),               # Opus 5.5
+    (("claude-opus-5", "claude-opus-5-0"), 5.0, 25.0),
+    (("claude-opus-5-5",), 4.0, 20.0),
+    (("claude-opus-4",), 15.0, 75.0),                   # Opus 4, 4.1
+    (("claude-opus-4-5", "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8"), 5.0, 25.0),
+    (("claude-sonnet", "sonnet"), 2.0, 10.0),           # Sonnet 5.5, Sonnet 5
+    (("claude-sonnet-4",), 3.0, 15.0),                  # Sonnet 4, 4.5, 4.6
+    (("claude-haiku", "haiku"), 0.10, 0.50),            # Haiku 5.5, prompts <=100K
+    (("claude-haiku-4",), 1.0, 5.0),                    # Haiku 4.5
     (("gpt-4.1", "gpt-4o"), 2.5, 10.0),
     (("gpt-5",), 1.25, 10.0),
     (("o1", "o3", "o4"), 15.0, 60.0),
@@ -173,10 +221,17 @@ PRICES: list[tuple[tuple[str, ...], float, float]] = [
 #: zero — unlike "unpriced", which is an unknown.
 LOCAL_PROVIDERS = frozenset({"stub", "ollama"})
 
+#: Providers paid for by a person's own flat subscription (GRPH-P106: the host's harness
+#: bridge running Claude Code or the Grok CLI). No API spend, so cost is a real 0.0. But
+#: unlike LOCAL_PROVIDERS their tokens are not provably zero: what the harness reports is
+#: recorded, and when it reports nothing the row is `unreported` with NULL tokens, never
+#: zeros and never a character-count estimate.
+SUBSCRIPTION_PROVIDERS = frozenset({"local_harness"})
+
 
 def estimate_cost(provider: str, model: str, input_tokens: int | None,
                   output_tokens: int | None) -> float | None:
-    if provider in LOCAL_PROVIDERS:
+    if provider in LOCAL_PROVIDERS or provider in SUBSCRIPTION_PROVIDERS:
         return 0.0
     if not model:
         return None
@@ -253,6 +308,9 @@ def _emit(meta: dict, kind: str, sink: dict, started: float, *,
         # provably zero-cost; stamping an estimate on a zero row is noise.
         input_tokens = output_tokens = None
         source = "none"
+    elif meta["provider"] in SUBSCRIPTION_PROVIDERS:
+        input_tokens = output_tokens = None
+        source = "unreported"
     else:
         input_tokens = _est_tokens(in_text)
         output_tokens = _est_tokens(out_text)
@@ -291,6 +349,8 @@ def _emit(meta: dict, kind: str, sink: dict, started: float, *,
                     extra={"llm": {k: v for k, v in row.items() if v is not None}})
     except Exception:  # noqa: BLE001 — logging must not break the feature either  # nosec B110
         pass
+    if not _persist_var.get():
+        return  # spans_unpersisted(): logged above, no row, no lock wait
     try:
         from sqlalchemy import text
 

@@ -7,7 +7,9 @@ new act becomes a second place the rules live.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
+import io
 import json
 import os
 import shutil
@@ -16,7 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-from gban import config, doctor as doctor_mod, machine as machine_mod, playbooks, setup as setup_mod, stackmap, swamp as swamp_mod
+from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, playbooks, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
 from gban.client import (EXIT_NO_SESSION, EXIT_NO_SUPERVISOR, EXIT_REFUSED, EXIT_UNREACHABLE,
                        Client, NoSession,
                        Refused, Unreachable, authenticated, login, pair_poll,
@@ -84,8 +86,61 @@ def _parser() -> argparse.ArgumentParser:
              "lookup")
     setup_cmd.add_argument("--no-install", action="store_true",
                            help="do not install the supervisor")
+    setup_cmd.add_argument("--no-permissions", action="store_true",
+                           help="do not grant Claude Code `gban fleet` in "
+                                ".claude/settings.local.json")
     setup_cmd.add_argument("--no-report", action="store_true",
                            help="do not send the result to the server (Settings → Machines)")
+
+    adopt_cmd = sub.add_parser(
+        "adopt", help="move this repo onto Graphban, with a manifest of everything it changes",
+        description=("Writes one manifest first — .graphban/adopt/<UTC time>/manifest.json, "
+                     "gitignored — snapshotting every repo file it will write (path, sha256, "
+                     "a copy of the bytes), every ~/.claude.json, ~/.grok/config.toml and "
+                     "~/.codex/config.toml entry it adds or replaces (with the old value), every "
+                     ".gitignore line, every service it installs and the credential it mints. "
+                     "Then runs `gban setup` inside it. A manifest that cannot be written stops "
+                     "the adopt before any change. Without --apply it only prints what it "
+                     "would touch. On a terminal it is guided: with no server configured it "
+                     "offers to install one here, with no session it pairs this computer, and "
+                     "after the plan it asks whether to apply it. Without a terminal, or with "
+                     "--json, it never asks."))
+    adopt_cmd.add_argument("--apply", action="store_true",
+                           help="make the changes; without it nothing is written. With --undo: "
+                                "undo without asking")
+    adopt_cmd.add_argument("--scope", choices=["user", "project"], default="user",
+                           help="as `gban setup --scope`")
+    adopt_cmd.add_argument("--no-install", action="store_true",
+                           help="do not install the supervisor or the harness bridge")
+    adopt_cmd.add_argument("--no-permissions", action="store_true",
+                           help="do not grant Claude Code `gban fleet` in "
+                                ".claude/settings.local.json")
+    adopt_cmd.add_argument("--no-report", action="store_true",
+                           help="do not send the result to the server (Settings → Machines)")
+    adopt_cmd.add_argument("--verbose", action="store_true",
+                           help="list every repo file the plan touches, each skill file "
+                                "included, instead of one line for the skills")
+    adopt_cmd.add_argument("--undo", action="store_true",
+                           help="reverse the newest adopt from its manifest: restore or delete "
+                                "the repo files it wrote, take back its .gitignore lines and "
+                                "home-config entries, uninstall the services it installed and "
+                                "revoke the credential it minted. A file or entry changed since "
+                                "is left and named with both hashes. The server project, its "
+                                "rules and its history are kept. Alone it prints what it would "
+                                "do and, on a terminal, asks; --undo --apply (or --yes) undoes "
+                                "without asking")
+    adopt_cmd.add_argument("--delete-project", action="store_true",
+                           help="with --undo: also delete the server project, after a "
+                                "confirmation")
+    adopt_cmd.add_argument("--yes", action="store_true",
+                           help="answer yes to every question: without --undo, the guided path "
+                                "(install a server if none, then apply the plan) for scripts; "
+                                "with --undo: undo without asking; with --delete-project: "
+                                "confirm the delete without a prompt")
+    adopt_cmd.add_argument("--export", action="store_true",
+                           help="with --undo: first write the project's rules in plain words "
+                                "into a marked section of AGENTS.md (else CLAUDE.md, else a new "
+                                "AGENTS.md)")
 
     swamp_cmd = sub.add_parser(
         "swamp", help="wire this checkout to Swamp's Graphban adapter",
@@ -122,6 +177,129 @@ def _parser() -> argparse.ArgumentParser:
                            help="print the record and do not post it")
     stack_map.add_argument("--repo", default=None,
                            help="repository to map (default: the git checkout of the current directory)")
+
+    code_cmd = sub.add_parser(
+        "code", help="build or refresh the code graph from this repo",
+        description=("Posts every tracked non-binary file at HEAD as a code-graph node "
+                     "(revision=HEAD) with its import edges. Existing summaries are kept; "
+                     "files gone since the last run are marked stale."))
+    code_do = code_cmd.add_subparsers(dest="act")
+    code_map = code_do.add_parser(
+        "map", help="describe the repo into the code graph",
+        description=("Needs a project-write API key, like `stack map`. --dry-run reads the "
+                     "graph and prints the counts, and writes nothing."))
+    code_map.add_argument("--dry-run", action="store_true",
+                          help="print HEAD and the counts; write nothing")
+    code_map.add_argument("--since", action="store_true",
+                          help="incremental: diff the map's pinned revision against origin's default "
+                               "branch (after a fetch) and describe only what changed")
+    code_map.add_argument("--repo", default=None,
+                          help="repository to map (default: the git checkout of the current directory)")
+
+    map_sub = code_map.add_subparsers(dest="map_sub")
+    svc = map_sub.add_parser(
+        "service", help="keep the graph current: hourly refresh + nightly reconcile",
+        description=("One user-level unit per repo (launchd on macOS, a systemd user timer on "
+                     "Linux). Hourly: `code map --since`. Nightly: a full reconcile. The API "
+                     "key goes in an owner-only file the unit references."))
+    svc_do = svc.add_subparsers(dest="svc_act", required=True)
+    for name, text in (("install", "write and load the unit"),
+                       ("status", "last run, outcome, sha mapped, how far behind origin"),
+                       ("uninstall", "remove the unit and the key file"),
+                       ("run", "one scheduled run (what the unit executes)")):
+        sp = svc_do.add_parser(name, help=text)
+        sp.add_argument("--repo", default=None, help="repository (default: the current checkout)")
+        if name in ("install", "run"):
+            sp.add_argument("--hourly-at", default=None, metavar=":MM",
+                            help=f"minute of each hour for the incremental refresh (default :{codemap_service.DEFAULT_HOURLY_MINUTE:02d})")
+            sp.add_argument("--nightly-at", default=None, metavar="HH:MM",
+                            help="local time of the full reconcile (default 03:00)")
+
+    srv = sub.add_parser(
+        "server", help="install and manage a Graphban server on this computer",
+        description=("`install` checks Docker, git and GitHub, clones the release tag and "
+                     "verifies it against the tag's commit, deploys it with that clone's "
+                     "`deploy.sh --local` into a compose directory like ubuntu-srv's, generates "
+                     "the deployment secrets (never printed), publishes the ports on 127.0.0.1, "
+                     "installs the compose update helper, opens the web app for your first "
+                     "account, then runs the harness bridge step. Inside a git checkout it then "
+                     "hands that checkout to `gban adopt` (the plan; every repo change goes "
+                     "through its manifest); outside one it runs `gban setup` only when exactly "
+                     "one project exists. Running it "
+                     "again repairs or reports; it never upgrades, resets data or rewrites the "
+                     "env file."))
+    srv_do = srv.add_subparsers(dest="server_act", required=True)
+    srv_install = srv_do.add_parser("install", help="install, start and sign in a local server")
+    srv_install.add_argument("--version", default="", dest="release",
+                             help="a published release (default: the latest)")
+    srv_install.add_argument("--lan", action="store_true",
+                             help="listen on all interfaces, reachable from your local network "
+                                  "(default: this computer only)")
+    srv_install.add_argument("--web-port", type=int, default=server_mod.DEFAULT_WEB_PORT)
+    srv_install.add_argument("--api-port", type=int, default=server_mod.DEFAULT_API_PORT)
+    srv_install.add_argument("--https-port", type=int, default=server_mod.DEFAULT_HTTPS_PORT,
+                             help="the web container's HTTPS port (WEB_HTTPS_PORT)")
+    srv_do.add_parser("status", help="containers, health, version, directories, bind address "
+                                     "and ports (from the env file), update helper, bridge")
+    srv_do.add_parser("stop", help="stop the stack (data and env file untouched)")
+    srv_do.add_parser("start", help="start the stack; re-checks the env file's ports first")
+    srv_un = srv_do.add_parser(
+        "uninstall", help="remove the stack, the update helper and the bridge service; keeps "
+                          "the data volume and the env file unless --delete-data")
+    srv_un.add_argument("--delete-data", action="store_true",
+                        help="also delete the database volume, the env file and the install "
+                             "directory (asks first)")
+    srv_un.add_argument("--yes", action="store_true",
+                        help="answer yes to the --delete-data question (for scripts)")
+
+    hcmd = sub.add_parser(
+        "harness", help="the host-side bridge that lets the server use a local harness",
+        description=("`serve` runs the bridge; `install` makes it a user-level service "
+                     "(launchd / systemd) that restarts it when it cannot bind. It binds "
+                     "loopback, plus the Docker bridge address on Linux — never 0.0.0.0, a "
+                     "LAN or a Wi-Fi interface — and every request needs the bridge token."))
+    hdo = hcmd.add_subparsers(dest="harness_act", required=True)
+    for name, text in (("serve", "run the bridge in the foreground (what the service runs)"),
+                       ("install", "mint the token, write and load the service"),
+                       ("uninstall", "stop and remove the service (the token stays)"),
+                       ("status", "is the service installed, and is the bridge answering")):
+        hp = hdo.add_parser(name, help=text)
+        if name in ("serve", "install"):
+            hp.add_argument("--port", type=int, default=None,
+                            help=f"port (default: the stored one, else {harness_mod.DEFAULT_PORT})")
+            hp.add_argument("--host", action="append", default=None, metavar="ADDR",
+                            help="address to bind, repeatable; loopback or the Docker gateway "
+                                 "only (default: loopback, plus the Docker gateway on Linux)")
+
+    scan_cmd = sub.add_parser(
+        "scan", help="run the installed code-health scanners at a sha and record them",
+        description=("Runs pip-audit, bandit, pnpm audit, vulture, knip and radon in a temporary "
+                     "worktree at --sha (default: origin's default branch after a fetch), per Stack "
+                     "component, and records each result. A missing tool is recorded tool_missing, a "
+                     "crash or timeout incomplete; neither is ever clean."))
+    scan_cmd.add_argument("--sha", default=None, help="commit to scan (default: origin's default branch)")
+    scan_cmd.add_argument("--repo", default=None,
+                          help="repository to scan (default: the git checkout of the current directory)")
+    scan_cmd.add_argument("--dry-run", action="store_true",
+                          help="print the plan (component, scanner, installed?) and record nothing")
+    scan_cmd.add_argument("--timeout", type=int, default=scan_mod.DEFAULT_TIMEOUT,
+                          help="seconds per scanner (default 600)")
+
+    clean_cmd = sub.add_parser(
+        "clean", help="prune local branches and worktrees whose work is already on the remote",
+        description=("A dry run by default: lists each branch and worktree that is safe to "
+                     "remove, with the reason, every kept one with its reason, and the totals. "
+                     "--apply first writes a backup of every branch it will delete (name and "
+                     "commit), then removes them. Local-only branches are listed, never deleted; "
+                     "remote branches are never touched."))
+    clean_cmd.add_argument("--apply", action="store_true",
+                           help="remove the candidates (after writing the backup)")
+    clean_cmd.add_argument("--repo", default=None,
+                           help="repository to clean (default: the git checkout of the current directory)")
+    clean_cmd.add_argument("--base", default=None,
+                           help="remote base branch (default: origin/HEAD, else origin/main)")
+    clean_cmd.add_argument("--backup-dir", default=None,
+                           help="where --apply writes the backup (default: <git dir>/gban-clean)")
 
     fleet = sub.add_parser(
         "fleet", help="hand off to gbfleet (the supervisor)",
@@ -176,6 +354,32 @@ def _parser() -> argparse.ArgumentParser:
                       help="repeatable; the first is the role the agent registers into")
     mint.add_argument("--wave", default="wave-1")
     mint.add_argument("--label", default="")
+
+    rules_cmd = sub.add_parser("rules", help="bring the repo's existing requirements in")
+    rules_do = rules_cmd.add_subparsers(dest="act", required=True)
+    rules_import = rules_do.add_parser(
+        "import", help="open an import run over this repo",
+        description=("Without --prose, sends the repo's structured sources at HEAD "
+                     "(CODEOWNERS, .github/workflows, .gitattributes, generated markers) to the "
+                     "server's parsers, which file proposals, EXTERNAL rules and gaps in one "
+                     "run, and lists prose unread for your agent. On a project with adopted "
+                     "rules only differences are filed; a source that is gone or moved is a "
+                     "notice, never acted on. Exits non-zero when a structured source went "
+                     "unread. --ci-template prints the GitHub Actions workflow that runs this "
+                     "on the default branch. "
+                     "--prose opens a run listing the repo's prose sources (CONTRIBUTING.md, "
+                     "ADRs, architecture docs, AGENTS.md, CLAUDE.md, .cursorrules, "
+                     ".github/copilot-instructions.md) as unread, and prints the skill "
+                     "invocation for your own agent. Nothing here reads prose; the run stays "
+                     "unclean until an agent does. Reads the repo only, never writes it."))
+    rules_import.add_argument("--prose", action="store_true",
+                              help="open the run for the graphban-rules-import skill")
+    rules_import.add_argument("--ci-template", action="store_true",
+                              help="print the GitHub Actions rescan workflow and exit")
+    rules_import.add_argument("--branch", default=None,
+                              help="the default branch (default: origin's HEAD, else main)")
+    rules_import.add_argument("--repo", default=None,
+                              help="repository to read (default: the current directory)")
     return parser
 
 
@@ -223,6 +427,15 @@ def cmd_login(args) -> int:
 
 def _login_pair(args, url: str) -> int:
     """Device-code sign-in (GRPH-1366): the identity is whoever approves the code in the app."""
+    got = _pair_wait(url)
+    if got is None:
+        return EXIT_REFUSED
+    return _finish_login(args, url, got.get("email") or "", got)
+
+
+def _pair_wait(url: str) -> dict | None:
+    """Show the pairing code and wait for its approval. The approved pair, or None after saying
+    why there is none (expired, used, cancelled). Stores nothing: the caller does that."""
     started = pair_start(url)
     code = started.get("user_code") or ""
     print(f"{PROG}: open the quick-start dialog in {url} (step 3) and enter this code:\n\n"
@@ -238,15 +451,15 @@ def _login_pair(args, url: str) -> int:
             except Refused:
                 print(f"{PROG}: the code expired or was already used. Run `{PROG} login --pair` "
                       f"again.", file=sys.stderr)
-                return EXIT_REFUSED
+                return None
             if got.get("status") == "approved":
-                return _finish_login(args, url, got.get("email") or "", got)
+                return got
     except KeyboardInterrupt:
         print(f"\n{PROG}: cancelled", file=sys.stderr)
-        return EXIT_REFUSED
+        return None
     print(f"{PROG}: the code expired before anyone approved it. Run `{PROG} login --pair` "
           f"again.", file=sys.stderr)
-    return EXIT_REFUSED
+    return None
 
 
 def _finish_login(args, url: str, email: str, pair: dict) -> int:
@@ -402,7 +615,13 @@ def cmd_setup(args) -> int:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     lines, code, made = setup_mod.run(client, url, project, Path.cwd(), scope=args.scope,
-                                      install=not args.no_install)
+                                      install=not args.no_install,
+                                      permissions=not args.no_permissions)
+    # The bridge before the report, so the report carries its token (GRPH-2125).
+    bridge = setup_mod.harness_step(url, install=not args.no_install)
+    lines += bridge
+    if any(l["status"] == doctor_mod.FAIL for l in bridge):
+        code = 1
     if not args.no_report:
         lines += machine_mod.send(url, project, lines)
     human = [doctor_mod.render(lines)]
@@ -433,11 +652,16 @@ def _setup_auto(args, url: str, client) -> int:
         print(f"{PROG}: matched no repository here. `{PROG} setup --project <id>` from inside "
               f"one names it directly.", file=sys.stderr)
         return EXIT_REFUSED
-    lines, worst, done = list(notes), 0, {}
+    # Once per machine, not per project, and before the reports so they carry its token.
+    bridge = setup_mod.harness_step(url, install=not args.no_install)
+    lines, worst, done = list(notes) + bridge, 0, {}
+    if any(l["status"] == doctor_mod.FAIL for l in bridge):
+        worst = 1
     for pid, repo in sorted(found.items()):
         lines.append(doctor_mod._line("match", doctor_mod.PASS, pid, str(repo)))
         got, code, made = setup_mod.run(client, url, pid, repo, scope=args.scope,
-                                        install=not args.no_install)
+                                        install=not args.no_install,
+                                        permissions=not args.no_permissions)
         lines += [{**l, "name": f"{pid}: {l['name']}"} for l in got]
         if not args.no_report:
             lines += [{**l, "name": f"{pid}: {l['name']}"} for l in machine_mod.send(url, pid, got)]
@@ -448,6 +672,655 @@ def _setup_auto(args, url: str, client) -> int:
              "`delegate`/`spawn` — so it reads the new config."]
     _out({"lines": lines, "ok": worst == 0, "projects": done}, "\n".join(human), args.as_json)
     return worst
+
+
+def cmd_adopt(args) -> int:
+    """`gban setup` inside one manifest written before anything changes (GRPH-P123)."""
+    if (args.delete_project or args.export) and not args.undo:
+        print(f"{PROG}: --delete-project and --export go with --undo", file=sys.stderr)
+        return EXIT_REFUSED
+    repo = playbooks.checkout(Path.cwd())
+    if repo is None:
+        print(f"{PROG}: not inside a git checkout; adopt moves a repository", file=sys.stderr)
+        return EXIT_REFUSED
+    if args.undo:
+        return cmd_adopt_undo(args, repo)
+    found = adopt_mod.current(repo)
+    if found is not None:
+        print(f"{PROG}: {repo} is already adopted; its manifest is {found}. "
+              f"Run `{PROG} adopt --undo` first", file=sys.stderr)
+        return EXIT_REFUSED
+    # The guided trial (GRPH-2436): on a terminal (or with --yes) a missing server is offered
+    # and a missing session is paired here, before anything is written anywhere.
+    guided = _adopt_guided(args)
+    url, code = _adopt_server(args, guided)
+    if url is None:
+        return code
+    client, code = _adopt_client(args, url, guided)
+    if client is None:
+        return code
+    asked = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
+    create = None
+    try:
+        project, how = setup_mod.resolve_project(
+            client, repo, asked, config.settings().get("project", ""))
+        target = {"action": "use", "id": project, "how": how}
+    except setup_mod.NoProject as exc:
+        # Nothing here matches: the adopt makes the project, named after the directory, with
+        # the checkout's remote as its repo_url (GRPH-2435). The plan names it; --apply makes it.
+        create = {"action": "create", "name": exc.name, "repo_url": exc.repo_url}
+        project, how, target = "", "will be created", create
+    except setup_mod.Unresolved as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    try:  # the pack's paths, to name each one that holds the repo's own file (GRPH-2414)
+        pack = client.call("GET", "/api/playbooks")
+    except (Unreachable, Refused, NoSession):
+        pack = None
+    install = not args.no_install
+    # With --json --yes there is one document, the apply's; no plan is printed before it.
+    if not args.apply and not (guided and args.as_json):
+        code = _adopt_dry_run(args, repo, client, project, how, url, create, target, pack,
+                              install)
+        if code or not guided:
+            return code
+        # Guided: the plan above, then one question; a yes runs exactly what --apply runs.
+        if not _adopt_ask(args, "Apply these changes? [y/N] "):
+            print(f"{PROG}: nothing was applied and nothing written. `{PROG} adopt --apply` "
+                  "applies this plan", file=sys.stderr)
+            return 0
+    planned = adopt_mod.plan(repo, args.scope, pack=pack, project=target)
+    try:
+        manifest = adopt_mod.begin(repo, url, project, planned)
+    except adopt_mod.Refused as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    step, code, made, done = "gitignore", 0, {}, ["manifest"]
+    run, trial = None, None
+    with adopt_mod.activate(manifest):
+        try:
+            if create:
+                # Before the credential step: the key is minted in the project made here.
+                step = adopt_mod.PROJECT_STEP
+                project = setup_mod.create_project(client, create["name"], create["repo_url"])
+                done.append(step)
+                step = "gitignore"
+            # What the level step may apply, previewed before the rules import writes anything:
+            # the trial applies it only if the real run still says the same (GRPH-2438). On a
+            # terminal the person sees exactly the preview that is passed as `expect`.
+            shown = _adopt_preview(client, project, repo)
+            if shown.get("state") != "unknown" and sys.stderr.isatty():
+                print(f"{PROG}: rules previewed for {project}: {_preview_words(shown)}"
+                      + (f" — {_governed_words(shown)}; the adopt will not change them"
+                         if shown.get("governed") else ""), file=sys.stderr)
+            # The manifest folder is gitignored first, before a key or a copy of one is added.
+            lines = gitignore_mod.ensure(repo)
+            done.append(step)
+            step = "setup"  # the credential, the harness entries, the skills, the grant
+            got, code, made = setup_mod.run(client, url, project, repo, scope=args.scope,
+                                            install=install, permissions=not args.no_permissions,
+                                            supervise=False)
+            lines += got
+            if code:
+                raise RuntimeError("; ".join(l["detail"] for l in got
+                                             if l["status"] == doctor_mod.FAIL) or "setup failed")
+            done.append(step)
+            step = "playbook pack"
+            polled = playbooks.poll(url, repo, force=True, project=project)
+            if polled.get("failed"):
+                raise RuntimeError(polled.get("note") or "the pack could not be read")
+            if polled.get("note"):
+                lines.append(doctor_mod._line("local", doctor_mod.PASS, "agent files",
+                                              polled["note"]))
+            done.append(step)
+            step = "services"
+            lines += setup_mod.supervisor(install)
+            bridge = setup_mod.harness_step(url, install=install)
+            lines += bridge
+            if any(l["status"] == doctor_mod.FAIL for l in bridge):
+                raise RuntimeError("; ".join(l["detail"] for l in bridge
+                                             if l["status"] == doctor_mod.FAIL))
+            lines += setup_mod.codemap_step(url, project, repo, install)
+            done.append(step)
+            step = "rules import"
+            run = client.call("POST", f"/api/projects/{project}/rules/import-runs/scan",
+                              rules_mod.import_body(repo))
+            lines.append(doctor_mod._line(
+                "ledger", doctor_mod.UNKNOWN if rules_mod.failed(run) else doctor_mod.PASS,
+                "rules import", f"run {run.get('id')} at {str(run.get('commit'))[:12]}: "
+                f"{len(run.get('findings') or [])} findings"
+                + (" (not clean: a source went unread or a finding was refused)"
+                   if rules_mod.failed(run) else "")))
+            done.append(step)
+            step = "level"
+            if shown.get("state") == "unknown":
+                # Nothing was shown, so nothing is applied: a rule the person was not shown
+                # never is. The rest of the adopt stands.
+                trial = {"applied": False, "drift": False, "skipped": True,
+                         "reason": f"the preview failed: {shown.get('reason')}"}
+                lines.append(doctor_mod._line(
+                    "ledger", doctor_mod.UNKNOWN, "rules",
+                    f"no level applied — {trial['reason']}. Apply one from import run "
+                    f"{run.get('id')} on the web Rules page"))
+            else:
+                trial = client.call("POST", f"/api/projects/{project}/rules/adopt-trial",
+                                    {"run_id": run.get("id"), "expect": shown["expect"]})
+            if trial.get("drift"):
+                lines.append(doctor_mod._line(
+                    "ledger", doctor_mod.UNKNOWN, "rules",
+                    "no level applied — the repo's rules changed between the preview and the "
+                    f"apply: previewed {_expect_words(trial.get('previewed'))}, now "
+                    f"{_expect_words(trial.get('now'))}. Every other step stays applied; apply "
+                    f"the new level from import run {run.get('id')} on the web Rules page"))
+            elif trial.get("governed"):
+                # GRPH-2439: the project already has rules in force; the trial changed none.
+                lines.append(doctor_mod._line(
+                    "ledger", doctor_mod.PASS, "rules", _governed_words(trial)
+                    + "; the adopt did not change them"
+                    + (". It would have set: " + "; ".join(_would_words(trial["would"]))
+                       if trial.get("would") else "")))
+            elif not trial.get("skipped"):
+                lines.append(doctor_mod._line(
+                    "ledger", doctor_mod.PASS, "rules",
+                    (f"level {trial['level']} applied, " if trial.get("level") else
+                     f"no level ({trial.get('reason') or 'none recommended'}), ")
+                    + f"{len(trial.get('observing') or [])} rules observing"
+                    + (f", {len(trial.get('custom_rules') or [])} custom rules observing"
+                       if trial.get("custom_rules") else "")
+                    + " — nothing the adopt applied blocks a claim, a review or a merge"))
+            done.append(step)
+        except Exception as exc:
+            # Stop here, and record what was written so far: `--undo` reverses a partial
+            # apply the same way as a complete one.
+            manifest.settle("stopped", step=step, why=f"{type(exc).__name__}: {exc}")
+            print(f"{PROG}: adopt stopped at step `{step}`: {exc}. What it changed so far is "
+                  f"in {manifest.path}; run `{PROG} adopt --undo` to put it back",
+                  file=sys.stderr)
+            if args.as_json:
+                print(json.dumps({"ok": False, "applied": False, "project": project or None,
+                                  "stopped_at": step, "done": done, "error": str(exc),
+                                  "manifest": str(manifest.path),
+                                  "undo": f"{PROG} adopt --undo"}, indent=2, sort_keys=True))
+            return 1
+        manifest.finish()
+    lines.append(doctor_mod._line("config", doctor_mod.PASS, "manifest", str(manifest.path)))
+    if not args.no_report:
+        lines += machine_mod.send(url, project, lines)
+    human = [f"{PROG}: server {url}",
+             f"     project: {project} — {'created by this adopt' if create else how}",
+             doctor_mod.render(lines)]
+    human.append(f"\n     adopted {repo} onto {project}. Everything changed is in "
+                 f"{manifest.path}; `{PROG} adopt --undo` puts it back")
+    _out({"lines": lines, "ok": code == 0, "applied": True, "project": project,
+          "project_created": bool(create), "server": url,
+          "project_how": "created by this adopt" if create else how,
+          "manifest": str(manifest.path), "done": done,
+          "import_run": (run or {}).get("id"), "rules": trial, **made},
+         "\n".join(human), args.as_json)
+    return code
+
+
+def _adopt_guided(args) -> bool:
+    """Whether `gban adopt` asks its questions (GRPH-2436): with --yes (every answer yes), or
+    on a terminal — stdin and stdout both — unless --json was asked for, which never prompts."""
+    if getattr(args, "yes", False):
+        return True
+    if args.as_json:
+        return False
+    return _terminal()
+
+
+def _terminal() -> bool:
+    """stdin and stdout both on a terminal: a person is there to answer and to read."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _adopt_ask(args, question: str) -> bool:
+    """One [y/N] question on stderr; --yes answers it. Anything but y/yes is no."""
+    if getattr(args, "yes", False):
+        print(f"{PROG}: {question}yes (--yes)", file=sys.stderr)
+        return True
+    print(f"{PROG}: {question}", end="", file=sys.stderr, flush=True)
+    try:
+        answer = input("")
+    except (EOFError, KeyboardInterrupt):
+        print(file=sys.stderr)
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _adopt_server(args, guided: bool) -> tuple[str | None, int]:
+    """The server step: the configured URL; else, guided, the one `gban server install` set up
+    here; else, guided, an offer to install one in-process. (None, exit code) means stop with
+    nothing of the adopt written. A configured server is never replaced: an unreachable one
+    stops at sign-in with its URL and the reason."""
+    url = config.resolve(args.server, config.URL_ENV, "url")
+    if url:
+        return url, 0
+    if not guided:
+        return _server(args), 0  # the plain refusal, as before
+    local = server_mod.installed_url()
+    if local:
+        print(f"{PROG}: no server configured; using the one installed on this computer at "
+              f"{local}", file=sys.stderr)
+        return local, 0
+    print(f"{PROG}: no server is configured (no --server, no stored URL) and none is installed "
+          "on this computer", file=sys.stderr)
+    if not _adopt_ask(args, "Install a Graphban server on this computer now? [y/N] "):
+        print(f"     nothing was installed and nothing written. `{PROG} server install` installs "
+              f"one; `{PROG} adopt --server <url>` uses one you already run", file=sys.stderr)
+        return None, 0
+    opts = server_mod.Options()
+    say = (lambda text: print(f"{PROG}: {text}", file=sys.stderr))
+    stopped = (f"{PROG}: adopt stopped: the server install did not finish, and the adopt wrote "
+               f"nothing. Run `{PROG} adopt` again: the install resumes at its unfinished step")
+    try:
+        # P110's own install, prompts and waits included; it hands nothing back to adopt.
+        res = server_mod.install(opts, say=say, hand_off=False)
+    except server_mod.Stop as exc:
+        print(f"{PROG}: {exc}\n{stopped}", file=sys.stderr)
+        return None, exc.code or 1
+    except Exception as exc:  # a crash inside the install: the same stop, with its words
+        print(f"{PROG}: the install failed: {type(exc).__name__}: {exc}\n{stopped}",
+              file=sys.stderr)
+        return None, 1
+    print(server_mod.summary(res, opts, next_step=False), file=sys.stderr)
+    if res.code:
+        print(stopped, file=sys.stderr)
+        return None, res.code
+    return res.web_url, 0
+
+
+def _adopt_client(args, url: str, guided: bool) -> tuple[object | None, int]:
+    """The sign-in step: the stored session; else, guided, the `gban login --pair` flow.
+    (None, exit code) when the server is unreachable or the pairing was not approved — nothing
+    of the adopt is written then."""
+    try:
+        return authenticated(url, act="adopt"), 0
+    except NoSession:
+        if not guided:
+            raise
+    except Unreachable as exc:
+        print(f"{PROG}: the server at {url} is not reachable ({exc}); the adopt stops here and "
+              "changed nothing. It does not install a second server over a configured one",
+              file=sys.stderr)
+        return None, EXIT_UNREACHABLE
+    print(f"{PROG}: this computer is not signed in to {url}; pairing it now", file=sys.stderr)
+    got = _pair_wait(url)
+    if got is None or not got.get("refresh_token"):
+        print(f"{PROG}: adopt stopped: the sign-in was not approved; nothing was written",
+              file=sys.stderr)
+        return None, EXIT_REFUSED
+    config.save_session(got["refresh_token"], user=got.get("email") or "")
+    config.save_settings(url=url)
+    return authenticated(url, act="adopt"), 0
+
+
+def _adopt_dry_run(args, repo: Path, client, project: str, how: str, url: str, create,
+                   target: dict, pack, install: bool) -> int:
+    """`gban adopt` without --apply: the plan, read only."""
+    # Read only, both of them: the plan changes no server state (GRPH-2416).
+    if create:
+        recommendation = {"level": None, "state": "after_create",
+                          "reason": "previewed once the project exists — --apply creates "
+                          "it, previews the repo's rules against it, and applies only what "
+                          "that preview names", "tightenings": [], "kept_outside": []}
+    else:
+        # The scan --apply runs, previewed: nothing is written on the server, and a repo
+        # with no import run still gets a level (GRPH-2438).
+        recommendation = _adopt_preview(client, project, repo)
+    planned = adopt_mod.plan(repo, args.scope, pack=pack,
+                             services=setup_mod.services_plan(url, repo, install),
+                             recommendation=recommendation, project=target)
+    _out({"ok": True, "applied": False, "project": project or None, "plan": planned,
+          "server": url, "project_how": how},
+         "\n".join(_adopt_plan_lines(repo, project, url, planned,
+                                      verbose=getattr(args, "verbose", False))),
+         args.as_json)
+    return 0
+
+
+def _adopt_preview(client, project: str, repo: Path) -> dict:
+    """The server's preview of the rules import (`POST .../import-runs/preview`): the level and
+    tightenings `--apply` would apply, nothing written (GRPH-2438). A refusal or a failure is
+    `state: unknown` with the reason — in the server's own words when it refused — never a
+    silent "none"."""
+    unknown = {"level": None, "state": "unknown", "tightenings": [], "kept_outside": []}
+    try:
+        rec = client.call("POST", f"/api/projects/{project}/rules/import-runs/preview",
+                          rules_mod.import_body(repo))
+    except Refused as exc:
+        return {**unknown, "reason": exc.detail + (f" — {exc.hint}" if exc.hint else "")}
+    except (Unreachable, NoSession, rules_mod.Unreadable) as exc:
+        return {**unknown, "reason": str(exc)}
+    if not isinstance(rec, dict):
+        return {**unknown, "reason": "the server's preview was not an object"}
+    return {**rec, "state": "previewed",
+            "expect": rec.get("expect") or adopt_mod.expect_of(rec)}
+
+
+def _expect_words(expect: dict | None) -> str:
+    e = expect if isinstance(expect, dict) else {}
+    t = e.get("tightenings") or []
+    return (f"level {e.get('profile') or 'none'}"
+            + (" + " + ", ".join(f"{x.get('rule_id')} {x.get('params') or ''}".rstrip()
+                                 for x in t) if t else ""))
+
+
+def _preview_words(rec: dict) -> str:
+    return _expect_words(rec.get("expect"))
+
+
+def _governed_words(rec: dict) -> str:
+    n = len(rec.get("in_force") or [])
+    return (f"this project already has rules in force ({n} rule{'s' if n != 1 else ''}"
+            + (": " + ", ".join(rec["in_force"]) if rec.get("in_force") else "") + ")")
+
+
+def _would_words(would: list[dict]) -> list[str]:
+    """Each rule a governed trial would have set, and the change (GRPH-2439)."""
+    out = []
+    for w in would or []:
+        now, to = w.get("now"), w.get("trial") or {}
+        was = ("new custom rule" if now is None else
+               f"{'on' if now.get('on') else 'off'}"
+               + (f", {now['state']}" if now.get("on") and now.get("state") else "")
+               + (f" {now['params']}" if now.get("params") else ""))
+        out.append(f"{w.get('rule_id')}: {was} -> on, observing"
+                   + (f" {to['params']}" if to.get("params") else ""))
+    return out
+
+
+def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
+                      verbose: bool = False) -> list[str]:
+    """`gban adopt` without --apply: every item --apply would touch, and what stays outside.
+    The first lines name the server, the project and how it was matched (GRPH-2442); the
+    skills are one line unless `verbose`."""
+    target = planned.get("project") or {}
+    if target.get("action") == "create":
+        human = [f"{PROG}: adopt {repo} onto a new project at {url} — dry run, nothing written",
+                 f"     server: {url}",
+                 f"     project: create {target['name']}"
+                 + (f" (repo_url {target['repo_url']})" if target.get("repo_url") else
+                    " (no git remote, so no repo_url)")
+                 + " — will be created: no project here matches this directory; a name taken by a project "
+                 "you cannot read stops the apply (name one with --project). "
+                 f"`{PROG} adopt --undo` asks on a terminal whether to delete it (default no)"]
+    else:
+        human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
+                 f"     server: {url}",
+                 f"     project: {project} — {target.get('how') or 'named'}"]
+    rec = planned.get("recommendation") or {}
+    if rec.get("governed"):
+        # Said up front (GRPH-2439): a trial never changes the rules of a governed project.
+        human.append(f"     rules: {_governed_words(rec)}; the adopt will not change them")
+    human.append("     repo files (snapshotted in the manifest before any change):")
+    skills = planned.get("skills") or {}
+    human += [f"       {f['path']}  ({f['state']})" for f in planned["repo_files"]
+              if verbose or not f.get("skill")]
+    if skills.get("files") and not verbose:
+        human.append(f"       {adopt_mod.skills_line(skills)} — --verbose lists each file")
+    human += [f"       .gitignore + {line}" for line in planned["gitignore_lines"]]
+    human.append("     home-config entries added or replaced:")
+    named: set[str] = set()
+    for e in planned["home_entries"]:
+        human.append(f"       {e['config']}: {'.'.join(e['key'])} ({e['action']})")
+        clash = e.get("replaces")
+        if clash and e["config"] not in named:
+            # Said once per file: Grok and Codex keep one entry per machine (GRPH-2442).
+            named.add(e["config"])
+            who = "Grok" if e.get("harness") == "grok" else "Codex"
+            other = clash.get("project") or clash.get("repo") or "another repo"
+            human.append(f"         replaces the entry {other} uses"
+                         + (f" ({clash['repo']})" if clash.get("repo") and clash.get("project")
+                            else "")
+                         + f"; that repo's {who} will point here until it is re-adopted")
+    if not planned["home_entries"]:
+        human.append("       none")
+    human.append("     services:")
+    human += [f"       {s['name']}: {s['action']} — {s['detail']}" for s in planned["services"]]
+    human.append("     the repo's own agent and quality config (the rules import reads it):")
+    human += [f"       {d['path']}" + ("" if d["head"] else "  (working tree only: "
+                                                              "commit it to be cited)")
+              for d in planned["detected"]] or ["       none found"]
+    human.append("     pack paths left as they are:")
+    human += [f"       {k['path']}  kept: yours — leaves off {k['leaves_off']}"
+              for k in planned["kept"]] or (
+        ["       none"] if planned["pack_read"] else
+        ["       unknown: the server's pack could not be read"])
+    if rec.get("governed"):
+        human.append("     rules: none applied — the project has rules in force, so the trial "
+                     "only reports. It would have set:")
+        human += [f"       {w}" for w in _would_words(rec.get("would"))] or ["       nothing"]
+    else:
+        human += _adopt_level_lines(rec)
+    human.append("     stays outside Graphban:")
+    human += [f"       {o}" for o in planned["outside"]]
+    human.append(f"     `{PROG} adopt --apply` does it, in this order: "
+                 + ", ".join(planned["steps"]))
+    return human
+
+
+def _adopt_level_lines(rec: dict) -> list[str]:
+    """The plan's rules section on a project with no rules in force: what --apply applies."""
+    level = rec.get("level")
+    run = (f"from import run {rec['run_id']} at {str(rec.get('commit'))[:12]}"
+           if rec.get("run_id") else f"previewed at {str(rec['commit'])[:12]}"
+           if rec.get("commit") else "")
+    human = ["     rules, all applied observing — nothing blocks a claim, a review or a "
+             "merge (--apply previews again, runs the import at HEAD, and applies the "
+             "level only if that run names what its preview showed):"]
+    if rec.get("state") == "unknown":
+        human.append(f"       rules: unknown — {rec.get('reason') or 'the preview failed'}")
+    elif rec.get("state") == "after_create":
+        human.append(f"       rules: previewed once the project exists — {rec.get('reason')}")
+    elif level:
+        human.append(f"       level: {level.get('title') or level['profile']} {run}".rstrip())
+        human += [f"         {h['rule_id']} (the repo holds it)" for h in level.get("held") or []]
+        human += [f"         {m['rule_id']} (new to the repo)" for m in level.get("missing") or []]
+    else:
+        human.append(f"       level: none yet — {rec.get('reason') or 'no recommendation'}")
+    human += [f"       tightening: {t['rule_id']} {t.get('params') or ''}".rstrip()
+              for t in rec.get("tightenings") or []]
+    return human
+
+
+def _confirm_project_delete(args, project: str, url: str) -> bool:
+    if args.yes:
+        return True
+    if not sys.stdin.isatty():
+        print(f"{PROG}: --delete-project deletes {project} on {url}; pass --yes to confirm "
+              "without a terminal", file=sys.stderr)
+        return False
+    print(f"{PROG}: --delete-project deletes the project {project} on {url}: its items, PRDs, "
+          "rules and history. This cannot be undone.", file=sys.stderr)
+    try:
+        answer = input(f"     type `{project}` to confirm: ")
+    except EOFError:
+        return False
+    return answer.strip() == project
+
+
+def _ask_delete_created(project: str) -> bool:
+    """A project the adopt itself created: ask on a terminal, default no. Without one it is
+    kept, as any other project is, unless `--delete-project --yes` was passed (GRPH-2437)."""
+    if not sys.stdin.isatty():
+        print(f"     it is kept; `{PROG} adopt --undo --delete-project --yes` deletes it too",
+              file=sys.stderr)
+        return False
+    print(f"     delete {project} as well — its items, PRDs, rules and history? [y/N] ",
+          end="", file=sys.stderr, flush=True)
+    try:
+        answer = input("")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _undo_project_fate(args, project: str, url: str, created: bool) -> str:
+    """What the undo does with the server project, in words, before it asks anything."""
+    if not project:
+        return f"no project was created on {url}; nothing to keep or delete"
+    if args.delete_project:
+        return (f"project {project} on {url} is deleted, after a confirmation"
+                if not args.yes else f"project {project} on {url} is deleted (--yes)")
+    if created:
+        return (f"project {project} on {url} was created by this adopt; it is kept unless you "
+                "say yes when asked (default no), or pass --delete-project")
+    return f"project {project} on {url} is kept, with its rules and history"
+
+
+def _undo_preview_lines(repo: Path, manifest, shown: dict, fate: str, export: bool) -> list[str]:
+    """`gban adopt --undo` without --apply: each thing the undo would do (GRPH-2441)."""
+    human = [f"{PROG}: undo of the adopt of {repo} ({manifest.path}) would:"]
+    if export:
+        human.append("     first write the project's rules into AGENTS.md (else CLAUDE.md, "
+                     "else a new AGENTS.md)")
+    verbs = {"restore": "restore", "delete": "delete",
+             "trim": "remove the adopt's lines from"}
+    for f in shown["files"]:
+        if f["action"] in verbs:
+            human.append(f"     {verbs[f['action']]}: {f['path']}")
+    for e in shown["entries"]:
+        if e["action"] in ("restore", "remove"):
+            human.append(f"     entry {e['action']}: {e['entry']}")
+    for svc in shown["services"]:
+        human.append(f"     uninstall: {svc['name']} ({svc['unit']})")
+    cred = shown["credential"]
+    if cred and cred["action"] == "revoke":
+        human.append(f"     revoke: credential {cred['id']}")
+    elif cred:
+        human.append(f"     keep: credential {cred['id']} (reused, not minted by this adopt)")
+    for f in shown["files"]:
+        if f["action"] == "trim":
+            human.append(f"     (.gitignore changed after the adopt: written "
+                         f"{f['sha256_written']}, now {f['sha256_now']})")
+        elif f["action"] == "leave":
+            human.append(f"     LEAVE {f['path']}: written {f['sha256_written']}, now "
+                         f"{f['sha256_now']} — changed since the adopt wrote it")
+    for e in shown["entries"]:
+        if e["action"] == "leave":
+            human.append(f"     LEAVE {e['entry']}: written {e['sha256_written']}, now "
+                         f"{e['sha256_now']} — changed since this adopt wrote it")
+    human.append(f"     {fate}")
+    human.append(f"     and remove the manifest folder {manifest.dir}")
+    return human
+
+
+def cmd_adopt_undo(args, repo: Path) -> int:
+    """`gban adopt --undo`: reverse the newest adopt from its manifest (GRPH-P123)."""
+    try:
+        manifest = adopt_mod.load(repo)
+    except adopt_mod.NotAdopted as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    except ValueError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    url, project = manifest.data.get("server") or "", manifest.data.get("project") or ""
+    if args.delete_project and not project:
+        # An apply that stopped before it created its project has none to delete.
+        print(f"{PROG}: this adopt names no project, so there is none to delete; "
+              f"run `{PROG} adopt --undo` without --delete-project", file=sys.stderr)
+        return EXIT_REFUSED
+    # A project this adopt made, and did not delete again (GRPH-2437): undo names it and, on
+    # a terminal, asks whether it goes too.
+    created = bool(manifest.data.get("project_created")) and bool(project)
+    # The preview first, from the same decisions the undo acts on (GRPH-2441): without
+    # --apply/--yes it is all that happens unless a person at a terminal says yes.
+    shown = adopt_mod.preview(manifest)
+    fate = _undo_project_fate(args, project, url, created)
+    go = args.apply or args.yes
+    if not go:
+        lines = _undo_preview_lines(repo, manifest, shown, fate, args.export)
+        if args.as_json or not sys.stdin.isatty():
+            if not args.as_json:
+                lines.append(f"     `{PROG} adopt --undo --apply` does it; nothing was changed")
+            _out({"ok": True, "preview": True, "project": {"id": project or None, "server": url,
+                                                          "created": created, "fate": fate},
+                  **shown}, "\n".join(lines), args.as_json)
+            return 0
+        print("\n".join(lines), file=sys.stderr)
+        print("     Undo these changes? [y/N] ", end="", file=sys.stderr, flush=True)
+        try:
+            answer = input("")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            print(f"{PROG}: not undone; nothing was changed", file=sys.stderr)
+            return 0
+    # The server the adopt ran against, not whatever --server says now: the credential and
+    # the project live there.
+    client = authenticated(url, act="adopt --undo")
+    if created:
+        print(f"{PROG}: this adopt created the project {project} on {url}", file=sys.stderr)
+    if args.delete_project:
+        delete = _confirm_project_delete(args, project, url)
+        if not delete:
+            print(f"{PROG}: not confirmed; nothing was changed", file=sys.stderr)
+            return EXIT_REFUSED
+    else:
+        delete = created and _ask_delete_created(project)
+
+    def revoke(key_id):
+        try:
+            client.call("DELETE", f"/api/api-keys/{key_id}")
+        except Refused as exc:
+            if exc.status != 404:
+                raise
+
+    def export():
+        got = client.call("GET", f"/api/rules?project_id={project}")
+        return adopt_mod.write_export(repo, adopt_mod.render_rules(project, got.get("rules") or []))
+
+    def delete_project():
+        client.call("DELETE", f"/api/projects/{project}")
+
+    # The project is deleted inside the undo, before the manifest folder goes: the folder is
+    # removed last, only when every step — this one too — succeeded (GRPH-2418).
+    result = adopt_mod.undo(manifest, revoke=revoke, export=export if args.export else None,
+                            delete=delete_project if delete else None)
+    result["project"] = {"id": project or None, "server": url, "created": created,
+                         "deleted": result.pop("project_deleted")}
+    ok = not result["failed"]
+    human = [f"{PROG}: undid the adopt of {repo} ({manifest.path})" if ok else
+             f"{PROG}: undo of {repo} did not finish ({manifest.path})"]
+    if result["exported"]:
+        human.append(f"     rules written to {result['exported']}")
+    for key, label in (("restored", "restored"), ("deleted", "deleted"),
+                       ("entries_restored", "entry restored"),
+                       ("entries_removed", "entry removed")):
+        human += [f"     {label}: {p}" for p in result[key]]
+    for svc in result["services_removed"]:
+        human.append(f"     uninstalled: {svc['name']}")
+    cred = result["credential"] or {}
+    if cred.get("revoked"):
+        human.append(f"     credential {cred['id']} revoked")
+    for left in result["left"]:
+        what = left.get("path") or left.get("entry")
+        human.append(f"     LEFT {what}: written {left.get('sha256_written')}, now "
+                     f"{left.get('sha256_now')} — {left['note']}")
+    for f in result["failed"]:
+        human.append(f"     FAILED {f['step']}: {f['error']}")
+    if project:
+        human.append(f"     project {project} on {url} "
+                     + ("deleted" if result["project"]["deleted"] else
+                        "kept, with its rules and history"))
+    else:
+        human.append(f"     no project was created on {url}")
+    if result["manifest_removed"]:
+        human.append(f"     manifest folder removed ({manifest.dir})")
+    elif any(f["step"] == "manifest folder" for f in result["failed"]):
+        # Every other step finished and the manifest is marked undone; only the folder is left.
+        human.append(f"     the undo is complete, but its manifest folder {manifest.dir} could "
+                     "not be removed; delete it by hand")
+    else:
+        # What remains: the failed steps above, and the manifest that records the rest.
+        human.append(f"     manifest kept: {result['manifest_kept']} — it still records "
+                     "everything not yet put back")
+        human.append(f"     run `{PROG} adopt --undo` again once the failure is fixed")
+    _out({"ok": ok, **result}, "\n".join(human), args.as_json)
+    return 0 if ok else 1
 
 
 def cmd_swamp(args) -> int:
@@ -480,6 +1353,169 @@ def cmd_swamp(args) -> int:
                      f"way: an agent that can attest its own work is not gated.")
     _out({"lines": lines, "ok": code == 0, "project": project}, "\n".join(human), args.as_json)
     return code
+
+
+def cmd_code(args) -> int:
+    """Build or refresh the code graph from HEAD (GRPH-1706)."""
+    if args.act != "map":
+        print(f"{PROG}: usage: {PROG} code map [--dry-run] [--repo DIR]", file=sys.stderr)
+        return EXIT_REFUSED
+    start = Path(args.repo).expanduser() if args.repo else Path.cwd()
+    project = (config.resolve(args.project, config.PROJECT_ENV, "project") or "").strip()
+    url = config.resolve(args.server, config.URL_ENV, "url")
+    if getattr(args, "map_sub", None) == "service":
+        return _code_map_service(args, start, url, project)
+    if not url:
+        print(f"{PROG}: no server. Pass --server, set ${config.URL_ENV}, or run `{PROG} login "
+              f"--server …` once.", file=sys.stderr)
+        return EXIT_REFUSED
+    key = (os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV) or "").strip()
+    if not key:
+        key = doctor_mod.resolve_supervisor_key(project, start)
+    if not key:
+        print(f"{PROG}: no project-write API key. Set ${doctor_mod.SUPERVISOR_KEY_ENV} or "
+              f"${config.API_KEY_ENV}, or run `{PROG} setup`.", file=sys.stderr)
+        return EXIT_REFUSED
+    if args.since:
+        return _code_map_since(args, start, url, key, project)
+    try:
+        built = codemap.build(start)
+        call = codemap.mcp_caller(Client(url, api_key=key), project)
+        planned = codemap.plan(built, codemap.existing_map(call))
+        print(f"{PROG}: HEAD {built['revision']}")
+        print(f"{PROG}: {built['tracked']} tracked, {len(planned['nodes'])} to describe, "
+              f"{planned['existing']} existing nodes, {planned['new']} new, "
+              f"{planned['kept']} kept, "
+              f"{len(planned['gone'])} gone, {len(planned['edges'])} edges")
+        if args.dry_run:
+            print(f"{PROG}: dry run, nothing written")
+            return 0
+        done = codemap.apply(call, built, planned)
+    except codemap.MapError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    print(f"{PROG}: described {done['nodes']} nodes and {done['edges']} edges at "
+          f"{built['revision'][:12]}; marked {done['marked_stale']} stale")
+    return 0
+
+
+def _code_map_service(args, start: Path, url: str, project: str) -> int:
+    """`code map service install|status|uninstall|run` (GRPH-1821)."""
+    svc = codemap_service
+    try:
+        if args.svc_act == "status":
+            print("\n".join(svc.status_lines(start)))
+            return 0
+        if args.svc_act == "uninstall":
+            top = svc.repo_toplevel(start)
+            removed = svc.uninstall(svc.service_id(top))
+            print(f"{PROG}: removed {', '.join(removed) if removed else 'nothing (not installed)'}")
+            return 0
+        key = (os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV) or "").strip()
+        if not key:
+            key = doctor_mod.resolve_supervisor_key(project, start)
+        if args.svc_act == "install":
+            kind = svc.host_kind()
+            top = svc.repo_toplevel(start)
+            if svc.installed(svc.service_id(top), kind):
+                print(f"{PROG}: already installed for this repo; not adding another unit")
+                print("\n".join(svc.status_lines(start, kind)))
+                return 0
+            plan = svc.make_plan(start, url=url, project=project, hourly=args.hourly_at,
+                                 nightly=args.nightly_at, kind=kind)
+            for warning in svc.install(plan, key):
+                print(f"{PROG}: warning: {warning}", file=sys.stderr)
+            print(f"{PROG}: installed {plan.units[0]} (hourly at :{plan.hourly:02d}, nightly at "
+                  f"{plan.nightly[0]:02d}:{plan.nightly[1]:02d}); key in {plan.env_file}")
+            return 0
+        # run: what the unit executes. A failed run is a recorded outcome and exit 1.
+        if not (url and key):
+            print(f"{PROG}: code map service run: no server or API key", file=sys.stderr)
+            return EXIT_REFUSED
+        top = svc.repo_toplevel(start)
+        nightly = svc.parse_nightly(args.nightly_at)
+        call = codemap.mcp_caller(Client(url, api_key=key), project)
+        rec = svc.record_run(svc.service_id(top), top, call, nightly,
+                             stack_post=lambda r: stackmap.post_record(url, key, r),
+                             project=project,
+                             scan=lambda sha: scan_mod.run_scan(top, sha, call))
+        print(json.dumps(rec, sort_keys=True))
+        return 0 if rec["outcome"] == "ok" else 1
+    except svc.Refused as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+
+
+def _code_map_since(args, start: Path, url: str, key: str, project: str) -> int:
+    """`code map --since`: refresh from the pinned revision to origin's default branch (GRPH-1820)."""
+    try:
+        ref, target = codemap.default_target(start)
+        call = codemap.mcp_caller(Client(url, api_key=key), project)
+        # Reads the pin, not the map, and posts only what changed (GRPH-2177).
+        result = codemap.refresh_since(start, call, target, dry_run=args.dry_run)
+        if result["status"] == "current":
+            print(f"{PROG}: current at {target}")
+            return 0
+        planned = result["planned"]
+        if result["status"] == "full":
+            built = result["built"]
+            print(f"{PROG}: {result['reason']}; fell back to a full scan of {ref} {target}")
+            print(f"{PROG}: target {target}: {built['tracked']} tracked, {len(planned['nodes'])} to describe, "
+                  f"{len(planned['gone'])} gone, {len(planned['edges'])} edges")
+        else:
+            c = planned["counts"]
+            moved = (f"{planned['restamped']} re-stamped" if not planned.get("advance_from")
+                     else "the rest advanced in one call")
+            print(f"{PROG}: target {target} (since {result['pinned'][:12]}): {c['added']} added, "
+                  f"{c['modified']} modified, {c['renamed']} renamed, {c['deleted']} deleted, "
+                  f"{planned['skipped']} skipped (binary), {len(planned['too_large'])} too large, "
+                  f"{moved}, {len(planned['gone'])} gone, {len(planned['edges'])} edges")
+        if args.dry_run:
+            print(f"{PROG}: dry run, nothing written")
+            return 0
+        done = result["done"]
+    except codemap.MapError as exc:
+        print(f"{PROG}: code map --since failed: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    print(f"{PROG}: described {done['nodes']} nodes and {done['edges']} edges at "
+          f"{target[:12]}; marked {done['marked_stale']} stale")
+    return 0
+
+
+def cmd_scan(args) -> int:
+    """Run the installed scanners at a sha and record them (GRPH-1827)."""
+    start = Path(args.repo).expanduser() if args.repo else Path.cwd()
+    project = (config.resolve(args.project, config.PROJECT_ENV, "project") or "").strip()
+    url = config.resolve(args.server, config.URL_ENV, "url")
+    if not url:
+        print(f"{PROG}: no server. Pass --server, set ${config.URL_ENV}, or run `{PROG} login "
+              f"--server …` once.", file=sys.stderr)
+        return EXIT_REFUSED
+    key = (os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV) or "").strip()
+    if not key:
+        key = doctor_mod.resolve_supervisor_key(project, start)
+    if not key:
+        print(f"{PROG}: no project-write API key. Set ${doctor_mod.SUPERVISOR_KEY_ENV} or "
+              f"${config.API_KEY_ENV}, or run `{PROG} setup`.", file=sys.stderr)
+        return EXIT_REFUSED
+    try:
+        call = codemap.mcp_caller(Client(url, api_key=key), project)
+        counts = scan_mod.run_scan(start, args.sha, call, dry_run=args.dry_run, timeout=args.timeout,
+                                   project_named=bool(args.project))
+    except codemap.MapError as exc:
+        print(f"{PROG}: scan failed: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    if "empty_reason" in counts:
+        print(f"{PROG}: scan planned nothing at {counts['sha']}: "
+              f"{scan_mod.empty_reason_words(counts['empty_reason'])}",
+              file=sys.stderr)
+        return EXIT_REFUSED
+    if counts.get("dry_run"):
+        print(f"{PROG}: dry run, nothing recorded at {counts['sha']}")
+        return 0
+    print(f"scans: {counts['recorded']} recorded, {counts['tool_missing']} tool_missing, "
+          f"{counts['incomplete']} incomplete, {counts.get('failed', 0)} failed at {counts['sha']}")
+    return 0
 
 
 def cmd_stack(args) -> int:
@@ -542,12 +1578,19 @@ def cmd_stack(args) -> int:
             else:
                 print(f"     {reason}", file=sys.stderr)
         return EXIT_REFUSED
-    sys.stdout.write(text)
     receipt = receipt if isinstance(receipt, dict) else {}
+    if receipt.get("coverage_posted") is False:
+        # Stdout is what the server took, and an older server took it without coverage.
+        text = stackmap.canonical({k: v for k, v in record.items() if k != "coverage"})
+    sys.stdout.write(text)
     sha = str(receipt.get("mapped_sha") or record.get("mapped_sha") or "")[:7]
     said = [f"{k} {receipt[k]}" for k in ("mapped_at", "posted_by") if receipt.get(k)]
     print(f"{PROG}: posted {receipt.get('project_id') or project} app map at {sha} to {url}"
           + (f" ({', '.join(said)})" if said else ""), file=sys.stderr)
+    if receipt.get("coverage_posted") is False:
+        print(f"{PROG}: this server does not store coverage yet; the coverage above was "
+              f"not posted, so the Stack view cannot tell this map is partial",
+              file=sys.stderr)
     return 0
 
 
@@ -605,8 +1648,14 @@ def cmd_fleet(args) -> int:
         if rest is None:
             return EXIT_REFUSED
     argv = [binary, *rest]
+    takes = _takes_server_flags(rest)
+    reload_form = takes == "after--" and "--" not in argv
+    if reload_form:
+        # No until args: this is the reload form (`service install --name X`). Adding `--`
+        # and the server flags would make it a fresh install that refuses for `--repo`.
+        takes = ""
     url = config.resolve(args.server, config.URL_ENV, "url")
-    if url and "--server" not in argv:
+    if takes and url and "--server" not in argv:
         argv += ["--server", url]
     named = _named_project(args, rest)
     project = named or config.resolve(args.project, config.PROJECT_ENV, "project")
@@ -619,7 +1668,7 @@ def cmd_fleet(args) -> int:
             print(f"{PROG}: using project {here!r} (this directory), not {project!r} "
                   f"(the login default). Pass --project to choose.", file=sys.stderr)
             project = here
-    if project and "--project" not in argv:
+    if takes and project and "--project" not in argv:
         argv += ["--project", project]
     # Its exit code, unchanged. `gban` adds nothing and explains nothing: the supervisor's
     # message is the one its own tests pin.
@@ -628,8 +1677,33 @@ def cmd_fleet(args) -> int:
     # to, so the doctor certified a local half this command could not reproduce. The key
     # is resolved the same way too: env, then the setup-minted agent key, never the login
     # session — a doctor PASS that does not predict `gban fleet` is the original lie.
-    return subprocess.run(argv, env=doctor_mod.child_environment(
-        doctor_mod.resolve_supervisor_key(project))).returncode
+    key = doctor_mod.resolve_supervisor_key(project)
+    source, fingerprint = doctor_mod.supervisor_key_source(project, key)
+    if source:
+        print(f"{PROG}: key from {source} (fingerprint {fingerprint})", file=sys.stderr)
+    return subprocess.run(argv, env=doctor_mod.child_environment(key)).returncode
+
+
+# The gbfleet commands that take `--server` and `--project` (GRPH-2038). argparse refuses a
+# flag a command does not declare, so appending them to `service status` or `ps` broke the
+# command outright. A command missing here that needs them says so itself (`required`), and
+# the caller can pass them by hand; a flag it never takes cannot be passed at all.
+_SERVER_FLAG_COMMANDS = frozenset({
+    ("up",), ("doctor",), ("surface",), ("mcp",), ("until",),
+    ("drain", "create"), ("bench", "compare"), ("bench", "adopt"), ("bench", "run"),
+    ("harness", "grid"), ("prd-coverage",), ("fleet-status",), ("decompose",),
+})
+
+
+def _takes_server_flags(rest: list[str]) -> str:
+    """"yes" when the gbfleet command in `rest` takes the flags, "after--" when they belong
+    to the `until` args after its `--` (`service install`), "" when it takes neither."""
+    words = [a for a in rest[:2] if not a.startswith("-")]
+    if tuple(words[:2]) == ("service", "install"):
+        return "after--"
+    if tuple(words[:1]) in _SERVER_FLAG_COMMANDS or tuple(words[:2]) in _SERVER_FLAG_COMMANDS:
+        return "yes"
+    return ""
 
 
 def _named_project(args, rest: list[str]) -> str:
@@ -658,7 +1732,7 @@ def _project(args, act: str) -> str:
     project = config.resolve(args.project, config.PROJECT_ENV, "project")
     if not project:
         print(f"{PROG}: `{PROG} {act}` needs a project. Pass --project, set "
-              f"${config.PROJECT_ENV}, or run `gban login --project …` once.", file=sys.stderr)
+              f"${config.PROJECT_ENV}, or run `gban --project … login` once.", file=sys.stderr)
         raise SystemExit(EXIT_REFUSED)
     return project
 
@@ -768,18 +1842,215 @@ def cmd_keys(args) -> int:
     return 0
 
 
+def cmd_rules(args) -> int:
+    repo = Path(args.repo) if args.repo else Path.cwd()
+    if args.ci_template:
+        print(rules_mod.ci_template(args.branch or rules_mod.default_branch(repo)), end="")
+        return 0
+    url, project = _server(args), _project(args, "rules import")
+    try:
+        body = rules_mod.run_body(repo) if args.prose else rules_mod.import_body(repo)
+    except rules_mod.Unreadable as exc:
+        # Never an empty run: "could not look" must not read as "nothing to read".
+        print(f"{PROG}: {exc}\n     no import run was opened.", file=sys.stderr)
+        return EXIT_REFUSED
+    if args.prose:
+        run = authenticated(url, act="rules import").call(
+            "POST", f"/api/projects/{project}/rules/import-runs", body)
+        _out(dict(run, invocation=rules_mod.invocation(run)), rules_mod.summary(run, PROG),
+             args.as_json)
+        return 0
+    if args.branch:
+        body["branch"] = args.branch
+    # The structured read and its rescan (GRPH-1953): the server compares with what is adopted.
+    run = authenticated(url, act="rules import").call(
+        "POST", f"/api/projects/{project}/rules/import-runs/scan", body)
+    _out(dict(run, invocation=rules_mod.invocation(run)), rules_mod.import_summary(run, PROG),
+         args.as_json)
+    return EXIT_REFUSED if rules_mod.failed(run) else 0
+
+
+def cmd_harness(args) -> int:
+    """`harness serve|install|uninstall|status` (GRPH-P106 Bridge). Needs no session: the
+    bridge's credential is its own token."""
+    h = harness_mod
+    try:
+        if args.harness_act == "serve":
+            return h.serve(port=args.port, hosts=args.host)
+        if args.harness_act == "install":
+            unit, warnings = h.install(port=args.port, hosts=args.host)
+            for warning in warnings:
+                print(f"{PROG}: warning: {warning}", file=sys.stderr)
+            print(f"{PROG}: installed {unit}; bridge on port {h.stored_port()}, token in "
+                  f"{h.state_path()}")
+            return 0
+        if args.harness_act == "uninstall":
+            removed = h.uninstall()
+            print(f"{PROG}: removed {', '.join(removed) if removed else 'nothing (not installed)'}")
+            return 0
+        print(f"{PROG}: service {'installed' if h.installed() else 'not installed'}")
+        for line in doctor_mod.bridge_lines():
+            print(f"{line['status']}  {line['name']}: {line['detail']}")
+        return 0
+    except h.Refused as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+
+
+def _confirm_delete(args) -> bool:
+    if args.yes:
+        return True
+    if not sys.stdin.isatty():
+        print(f"{PROG}: --delete-data deletes the database; pass --yes to confirm without a "
+              "terminal", file=sys.stderr)
+        return False
+    print(f"{PROG}: --delete-data deletes the database volume {server_mod.VOLUME}, the env file "
+          f"(its password) and {server_mod.root()}. This cannot be undone.", file=sys.stderr)
+    try:
+        answer = input("     type `delete` to confirm: ")
+    except EOFError:
+        return False
+    return answer.strip() == "delete"
+
+
+def cmd_server_lifecycle(args) -> int:
+    """`server status / stop / start / uninstall` (GRPH-2126)."""
+    say = (lambda text: print(f"{PROG}: {text}", file=sys.stderr))
+    act = args.server_act
+    try:
+        if act == "status":
+            st = server_mod.status()
+            _out(st, server_mod.render_status(st), args.as_json)
+            return 0 if st["healthy"] else 1
+        if act == "stop":
+            server_mod.stop()
+            _out({"stopped": True}, f"{PROG}: stopped (data and env file untouched)", args.as_json)
+            return 0
+        if act == "start":
+            got = server_mod.start(say=say)
+            _out({"started": True, **got}, f"{PROG}: running at {got['url']} "
+                 f"(web {got['web']}, HTTPS {got['https']}, API {got['api']})", args.as_json)
+            return 0
+        got = server_mod.uninstall(delete_data=args.delete_data,
+                                   confirm=lambda: _confirm_delete(args))
+    except server_mod.Stop as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return exc.code
+    human = f"{PROG}: removed the stack" + "".join(f"\n     removed {r}" for r in got["removed"])
+    if got["data_kept"]:
+        human += (f"\n     kept the data volume {got['volume']} and the env file {got['env_file']}"
+                  " — `gban server install` reuses them; `gban server uninstall --delete-data` "
+                  "for a fresh start")
+    else:
+        human += "\n     deleted the data volume and the env file"
+    _out(got, human, args.as_json)
+    return 0
+
+
+def cmd_server(args) -> int:
+    """`server install` (GRPH-P110). Installs only on this computer; never a remote host."""
+    if args.server_act != "install":
+        return cmd_server_lifecycle(args)
+    opts = server_mod.Options(version=args.release, lan=args.lan, web_port=args.web_port,
+                              api_port=args.api_port, https_port=args.https_port)
+    say = (lambda text: print(f"{PROG}: {text}", file=sys.stderr))
+    try:
+        res = server_mod.install(opts, say=say)
+    except server_mod.Stop as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return exc.code
+    payload = {"ok": res.code == 0, "version": res.version, "url": res.web_url, "root": res.root,
+               "bind": res.bind, "lan": opts.lan, "web_port": res.web_port,
+               "api_port": res.api_port, "https_port": res.https_port, "helper": res.helper,
+               "lines": res.lines, "adopt": None}
+    if not res.adopt:
+        _out(payload, server_mod.summary(res, opts), args.as_json)
+        return res.code
+    if not args.as_json:
+        print(server_mod.summary(res, opts), flush=True)
+    code, adopted = _install_hands_off_to_adopt(args, res)
+    if args.as_json:
+        payload["adopt"] = adopted
+        payload["ok"] = payload["ok"] and code == 0
+        _out(payload, "", True)
+    return res.code or code
+
+
+def _install_hands_off_to_adopt(args, res) -> tuple[int, dict | None]:
+    """`gban adopt` for the checkout `server install` ran in (GRPH-2440), entered after its
+    server and sign-in steps: the install stored the URL and the session, and the adopt is
+    pointed at that URL, so neither step runs or prompts again. Without `--apply` it is the
+    plan (or, on a terminal, whatever `gban adopt` alone does there); nothing in the repo is
+    changed outside a manifest. Returns the adopt's exit code and, for `--json`, its document."""
+    found = adopt_mod.current(Path(res.adopt))
+    if found is not None:  # a re-run of the install in a repo already adopted: nothing to plan
+        note = {"repo": res.adopt, "skipped": True, "manifest": str(found),
+                "reason": "already adopted"}
+        if not args.as_json:
+            print(f"\n{PROG}: {res.adopt} is already adopted (manifest {found}); "
+                  "nothing to plan")
+        return 0, note
+    adopt_args = argparse.Namespace(
+        server=res.web_url, project=args.project, as_json=args.as_json, apply=False,
+        scope="user", no_install=False, no_permissions=False, no_report=False, undo=False,
+        delete_project=False, yes=False, export=False)
+    if not args.as_json:
+        print(f"\n{PROG}: handing {res.adopt} to `{PROG} adopt`", flush=True)
+        return cmd_adopt(adopt_args), None
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = cmd_adopt(adopt_args)
+    try:
+        doc = json.loads(buf.getvalue() or "null")
+    except ValueError:
+        doc = {"output": buf.getvalue()}
+    return code, doc
+
+
+def cmd_clean(args) -> int:
+    """Prune merged local branches and finished worktrees (PRD GRPH-P120)."""
+    start = Path(args.repo).expanduser() if args.repo else Path.cwd()
+    try:
+        roots = clean_mod.configured_roots(config.settings())
+        data = clean_mod.run(start, apply=args.apply, base_ref=args.base, extra_roots=roots,
+                             backup_dir=Path(args.backup_dir).expanduser() if args.backup_dir else None)
+    except (clean_mod.CleanError, clean_worktrees.InvalidScratchpadRoot) as exc:
+        print(f"{PROG} clean: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    if args.as_json:
+        print(json.dumps(data, indent=2))
+    else:
+        print("\n".join(clean_mod.render(data)))
+    return 0
+
+
 def cmd_update(args) -> int:
     return 0  # the poll itself runs in main(), forced for this verb
 
 
 COMMANDS = {"update": cmd_update, "login": cmd_login, "logout": cmd_logout, "whoami": cmd_whoami,
-            "doctor": cmd_doctor, "setup": cmd_setup, "fleet": cmd_fleet, "seats": cmd_seats,
-            "agents": cmd_agents, "keys": cmd_keys, "swamp": cmd_swamp, "stack": cmd_stack}
+            "doctor": cmd_doctor, "setup": cmd_setup, "adopt": cmd_adopt, "fleet": cmd_fleet, "seats": cmd_seats,
+            "agents": cmd_agents, "keys": cmd_keys, "swamp": cmd_swamp, "stack": cmd_stack, "code": cmd_code, "scan": cmd_scan,
+            "clean": cmd_clean, "rules": cmd_rules, "harness": cmd_harness, "server": cmd_server}
 
 
 def _poll(args) -> None:
     """The hourly poll every command rides. Never fails the command itself."""
-    if args.command == "logout":
+    if args.command == "adopt":
+        # Adopt polls inside its manifest, after the snapshot; a poll here would write pack
+        # files before anything recorded them.
+        return
+    if args.command in ("logout", "harness", "server"):
+        # `harness serve` runs under a service: it must not rewrite agent files on a start.
+        return
+    if args.command == "clean" and not args.apply:
+        return  # a dry run changes nothing, agent files included
+    if getattr(args, "dry_run", False):
+        # A dry run writes nothing (GRPH-2164): not the record, and not the agent files either.
+        return
+    if (args.command == "code" and getattr(args, "map_sub", None) == "service"
+            and getattr(args, "svc_act", None) == "run"):
+        # What the scheduled unit executes: an hourly service must not churn the checkout.
         return
     url = config.resolve(args.server, config.URL_ENV, "url")
     if not url:

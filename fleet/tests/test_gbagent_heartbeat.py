@@ -49,7 +49,6 @@ class FakeCoord:
         self.item_id = "GRPH-999"
         self.agent_id = "GRPH-A9"
         self._lock = threading.Lock()
-
     def cadence(self) -> dict:
         self.cadence_calls += 1
         return {"heartbeat_interval_seconds": self._interval} if self._interval else {}
@@ -62,21 +61,91 @@ class FakeCoord:
         return {"id": self.item_id}
 
 
+def _until(hb: Heartbeat, coord: FakeCoord, *, beats: int) -> None:
+    """Block until `beats` beats have been attempted, or the beat thread has exited.
+
+    An ORDERING, not a duration (GRPH-2062). These tests used to `time.sleep(0.1)` against a
+    0.02s cadence and then assert on what the beat thread had done — a wall-clock budget, and
+    under a loaded full-suite run the thread had not been scheduled for a single beat inside
+    it, so `gone` read empty for a cause that had never been tried. Waiting for the beat
+    count instead means "a failure happened" is a precondition the assertion runs after.
+
+    Why this is enough for the handler too: a beat's `except` runs in the thread before the
+    next beat starts, so `beats` attempts imply the first `beats - 1` were handled, and a
+    thread that exited has handled all of them. The caller's `stop()` joins the thread, which
+    orders the last handler's writes before its assertions. The deadline is only so a broken
+    heartbeat fails rather than hangs; nothing passes by reaching it.
+    """
+    deadline = time.monotonic() + 30
+    while coord.beats < beats and hb._thread is not None and hb._thread.is_alive():
+        assert time.monotonic() < deadline, f"{coord.beats} of {beats} beats in 30s"
+        time.sleep(0.005)
+
+
+def _after_failed_beats(hb: Heartbeat, coord: FakeCoord) -> None:
+    """Start, let two beats be attempted (or the thread give up after one), stop and join."""
+    hb.start()
+    _until(hb, coord, beats=2)
+    hb.stop(timeout=30)
+    assert hb._thread is not None and not hb._thread.is_alive(), "the thread was not joined"
+
+
 @pytest.fixture()
 def wt(tmp_path: Path) -> Path:
     (tmp_path / "backend").mkdir()
     return tmp_path
 
 
-def _slow_toolset(root: Path, seconds: float) -> Toolset:
-    """A toolset whose `run_tests` blocks — the thing the turn loop cannot fire during."""
-    runner = make_stub_script(root / "backend" / "slow.py", sleep=seconds,
-                              prints=(f"1 passed in {seconds}s",))
-    return Toolset(root=root, cfg=VerifyConfig(argv=stub_argv(runner), cwd=root / "backend",
-                                               source="slow.py"))
-
-
 # ---- the one that matters ---------------------------------------------------------------
+
+
+class _BlockedRunner(FakeCoord):
+    """Counts only the beats that land while the blocking `run_tests` subprocess is running,
+    and releases that subprocess once it has seen `release_after` of them (GRPH-2475).
+
+    The subprocess marks `started` when it begins blocking and waits for `release`. A beat
+    that finds `started` and not yet `release` landed inside the block, by construction —
+    the proof is an ordering between files, not a count inside a wall-clock window.
+    """
+
+    def __init__(self, root: Path, *, release_after: int):
+        super().__init__(interval=0.02)
+        self.started = root / "started"
+        self.release = root / "release"
+        self.release_after = release_after
+        self.during = 0
+
+    def beat(self) -> dict:
+        reply = super().beat()
+        if self.started.exists() and not self.release.exists():
+            self.during += 1
+            if self.during >= self.release_after:
+                self.release.touch()
+        return reply
+
+
+#: How long the blocked tool call waits to be released before giving up on its own. Only so
+#: a heartbeat that does not beat fails rather than hangs; nothing passes by reaching it.
+BLOCK_DEADLINE = 30.0
+
+
+def _blocking_toolset(root: Path, coord: _BlockedRunner) -> Toolset:
+    """A toolset whose `run_tests` blocks until the coordinator releases it, or the deadline."""
+    runner = root / "backend" / "blocked.py"
+    runner.write_text("\n".join([
+        "import pathlib, sys, time",
+        f"started, release = pathlib.Path({str(coord.started)!r}), "
+        f"pathlib.Path({str(coord.release)!r})",
+        "started.touch()",
+        f"end = time.monotonic() + {BLOCK_DEADLINE}",
+        "while not release.exists() and time.monotonic() < end:",
+        "    time.sleep(0.005)",
+        "print('released' if release.exists() else 'deadline', flush=True)",
+        "print('1 passed in 0.1s', flush=True)",
+        "sys.exit(0)",
+    ]) + "\n", encoding="utf-8")
+    return Toolset(root=root, cfg=VerifyConfig(argv=stub_argv(runner), cwd=root / "backend",
+                                               source="blocked.py"))
 
 
 def test_beats_land_during_a_blocking_tool_call(wt):
@@ -85,20 +154,24 @@ def test_beats_land_during_a_blocking_tool_call(wt):
 
     A version that beats between turns passes every other test in this file and leaves the
     original defect in place.
+
+    The tool call blocks until three beats have landed inside it, not for a fixed 0.4s: on a
+    loaded host the beat thread was not scheduled three times in 0.4s (GRPH-2475). A version
+    with no thread lands none, the call runs to its deadline, and the assertion fails.
     """
-    coord = FakeCoord(interval=0.02)
+    coord = _BlockedRunner(wt, release_after=3)
     hb = Heartbeat(coord)
     hb.start()
     try:
-        before = coord.beats
-        _slow_toolset(wt, 0.4).execute(ToolCall(id="c", name="run_tests", input={}))
-        during = coord.beats - before
+        _blocking_toolset(wt, coord).execute(ToolCall(id="c", name="run_tests", input={}))
     finally:
         hb.stop()
 
-    assert during >= 3, (
-        f"only {during} beats landed while the agent was blocked for 0.4s at a 0.02s "
-        "cadence — the heartbeat is not running independently of the turn loop"
+    assert coord.started.exists(), "the blocking tool call never ran"
+    assert coord.during >= 3 and coord.release.exists(), (
+        f"only {coord.during} beats landed while the agent was blocked for up to "
+        f"{BLOCK_DEADLINE:.0f}s at a 0.02s cadence — the heartbeat is not running "
+        "independently of the turn loop"
     )
 
 
@@ -152,9 +225,7 @@ def test_a_transient_failure_does_not_declare_the_claim_gone(wt, failure):
     this fixes."""
     coord = FakeCoord(interval=0.02, beat_raises=failure)
     hb = Heartbeat(coord)
-    hb.start()
-    time.sleep(0.1)
-    hb.stop()
+    _after_failed_beats(hb, coord)
 
     assert hb.gone == "", f"a transient failure was treated as a lost claim: {hb.gone}"
     assert hb.misses > 0, "the failure was not recorded at all"
@@ -172,9 +243,7 @@ def test_a_failure_that_means_the_claim_is_gone_is_recorded_as_gone(wt, failure,
     means the child is building for nobody."""
     coord = FakeCoord(interval=0.02, beat_raises=failure)
     hb = Heartbeat(coord)
-    hb.start()
-    time.sleep(0.1)
-    hb.stop()
+    _after_failed_beats(hb, coord)
 
     assert hb.gone, f"{why}: not recorded as gone"
 
@@ -185,12 +254,15 @@ def test_a_gone_claim_stops_the_thread_rather_than_beating_forever(wt):
     coord = FakeCoord(interval=0.02, beat_raises=ProtocolError("HTTP 401"))
     hb = Heartbeat(coord)
     hb.start()
-    time.sleep(0.15)
-    settled = coord.beats
-    time.sleep(0.15)
-
-    assert coord.beats == settled, "the thread kept beating after the claim was gone"
-    hb.stop()
+    try:
+        # Waits for MORE beats than a gone claim may take, without calling stop(): only a
+        # thread that stopped itself returns before the count is reached.
+        _until(hb, coord, beats=5)
+        assert hb._thread is not None and not hb._thread.is_alive(), (
+            f"the thread kept beating after the claim was gone ({coord.beats} beats)")
+        assert coord.beats == 1, f"{coord.beats} beats after the first said the claim was gone"
+    finally:
+        hb.stop()
 
 
 # ---- lifecycle ---------------------------------------------------------------------------

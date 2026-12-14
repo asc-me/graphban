@@ -1,0 +1,6 @@
+{
+  "captured": "grok 1.0.89, `--prompt-file --output-format json --max-turns 1` with an empty HOME and no XAI_API_KEY; verbatim",
+  "code": 1,
+  "stdout": "{\"type\": \"error\", \"message\": \"Not signed in. To authenticate without a browser, run:\\n  grok login --device-code\\n\\nAlternatively, set the XAI_API_KEY environment variable or run `grok login` on a machine with a browser.\"}\n",
+  "stderr": "Error: Not signed in. To authenticate without a browser, run:\n  grok login --device-code\n\nAlternatively, set the XAI_API_KEY environment variable or run `grok login` on a machine with a browser.\n"
+}

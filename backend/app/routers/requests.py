@@ -22,6 +22,7 @@ from app.schemas import ItemOut
 from app.security import authz
 from app.security.deps import get_current_user
 from app.services import duplicates as dup_svc
+from app.services import handles
 from app.services import keys
 from app.services import requests as req_svc
 
@@ -105,21 +106,22 @@ def triage_queue(
     The duplicate is advisory and never applied. Two people reporting the same bug is
     the normal case, and deciding they are the same report is a human call.
 
-    **Cost, stated rather than discovered:** `find_duplicates` embeds every request and
-    item in the project on each call, so this is O(queue x corpus) embeddings per load.
-    With the offline stub that is free and at beta scale it is fine; with a real provider
-    and a long queue it is not. The fix is persisted embeddings rather than a cap here —
+    **Cost, stated rather than discovered:** the corpus (every request and item in the
+    project) is embedded once per load and compared in memory, so this is O(queue + corpus)
+    embeddings and O(queue x corpus) cosine comparisons (GRPH-2152).
+    With a real provider and a large corpus that is still one embedding per corpus row per
+    load. The next fix is persisted embeddings rather than a cap here —
     capping would make some rows report `duplicate: null` without having compared, which
     is precisely the reading this field is shaped to prevent.
     """
     authz.require_readable(db, user.id, project_id)
     out: list[TriageRequestOut] = []
-    for req in req_svc.list_requests(db, project_id=project_id):
-        if not req_svc.is_untriaged(req):
-            continue
-        hits = dup_svc.find_duplicates(
-            db, req.title, project_id=project_id, exclude_request_id=req.id, top_k=1
-        )
+    waiting = [r for r in req_svc.list_requests(db, project_id=project_id)
+               if req_svc.is_untriaged(r)]
+    # The corpus is read and embedded once for the whole queue (GRPH-2152), not per row.
+    dups = dup_svc.find_duplicates_many(db, waiting, project_id=project_id, top_k=1)
+    for req in waiting:
+        hits = dups.get(req.id) or []
         best = hits[0] if hits else None
         out.append(TriageRequestOut(
             request=RequestOut.model_validate(req),
@@ -166,11 +168,11 @@ def accept(
     item instead of minting a second, so a double-click cannot fork one report into two
     pieces of work.
     """
-    _writable(db, user, request_id)
+    existing_req = _writable(db, user, request_id)
     body = body or RequestAcceptIn()
     try:
         result = req_svc.accept_request(
-            db, request_id, reporter={"name": user.name, "handle": user.handle, "avatar": user.avatar},
+            db, request_id, reporter={"name": user.name, "handle": handles.project_handle(db, user, existing_req.project_id), "avatar": user.avatar},
             status=body.status, prd_id=body.prd_id, actor=user,
         )
     except ValueError as e:

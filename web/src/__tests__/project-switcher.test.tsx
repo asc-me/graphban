@@ -246,6 +246,11 @@ describe("summaryMeta", () => {
     default_branch: null, last_activity_at: null, ...over,
   });
 
+  it("groups thousands in the row's counts, with no stray space (GRPH-2139)", () => {
+    expect(summaryMeta(row({ item_count: 2017, agent_count: 52113, default_branch: "main", last_activity_at: "2026-10-28T11:00:00Z" }), now))
+      .toBe("2,017 items · 52,113 agents · main");
+  });
+
   it("is blank with no summary rather than a guessed zero", () => {
     expect(summaryMeta(undefined, now)).toBe("");
   });

@@ -13,10 +13,14 @@ interface AuthState {
     email: string,
     handle: string,
     password: string,
+    acceptLicense: boolean,
     inviteToken?: string,
+    productUpdates?: boolean,
   ) => Promise<void>;
   completePasswordReset: (token: string, newPassword: string) => Promise<void>;
   logout: () => void;
+  /** Replace the signed-in user after a profile save, so every dot and name updates at once. */
+  setUser: (u: User) => void;
 }
 
 const AuthContext = React.createContext<AuthState | null>(null);
@@ -48,8 +52,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const register = React.useCallback(
-    async (name: string, email: string, handle: string, password: string, inviteToken?: string) => {
-      const u = await api.register(name, email, handle, password, inviteToken);
+    async (
+      name: string,
+      email: string,
+      handle: string,
+      password: string,
+      acceptLicense: boolean,
+      inviteToken?: string,
+      productUpdates = false,
+    ) => {
+      const u = await api.register(name, email, handle, password, acceptLicense, inviteToken, productUpdates);
       setUser(u);
     },
     [],
@@ -74,7 +86,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [qc]);
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout, completePasswordReset }}>
+    <AuthContext.Provider value={{ user, loading, login, register, logout, completePasswordReset, setUser }}>
       {children}
     </AuthContext.Provider>
   );

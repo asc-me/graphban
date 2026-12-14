@@ -1,0 +1,7 @@
+{"results": [{"source": {"path": "Gemfile.lock", "type": "lockfile"}, "packages": [
+ {"package": {"name": "json", "version": "2.0.0", "ecosystem": "RubyGems"},
+  "vulnerabilities": [{"id": "GHSA-fake-0000-rb01", "aliases": ["CVE-2099-0002"],
+    "summary": "Header injection in json",
+    "database_specific": {"severity": "MODERATE"},
+    "affected": [{"package": {"name": "json", "ecosystem": "RubyGems"},
+      "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.0.1"}]}]}]}]}]}]}

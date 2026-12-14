@@ -311,7 +311,7 @@ def test_tuning_nothing_changes_nothing(adapter, tmp_path):
         return [a.replace(str(l.seat_path), "<seat>") for a in l.argv]
 
     assert shape(plain) == shape(empty)
-    assert not any(a in ("--fallback-model", "--reasoning-effort") for a in plain.argv)
+    assert not any(a in ("--fallback-model", "--reasoning-effort", "--effort") for a in plain.argv)
 
 
 @pytest.mark.parametrize("vendor,knob,offers", [
@@ -337,6 +337,6 @@ def test_a_knob_the_vendor_lacks_is_refused_not_ignored(registered, fake_binary,
 def test_the_shipped_adapters_declare_what_they_really_have():
     """Pins the split against the binaries' own --help, so a knob cannot be quietly moved
     onto a vendor that has no such flag."""
-    assert ClaudeCode.tuning == frozenset({"fallback_model"})
+    assert ClaudeCode.tuning == frozenset({"fallback_model", "effort"}), "claude --effort (GRPH-2338)"
     assert Grok.tuning == frozenset({"effort"})
     assert CursorAgent.tuning == frozenset(), "cursor-agent has neither flag"

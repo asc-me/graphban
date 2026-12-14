@@ -1,0 +1,19 @@
+{
+  "id": "silence-is-not-deferral",
+  "surface": "grill_prd",
+  "action": "classify",
+  "input": {
+    "title": "[eval] silence is not a deferral",
+    "body": "# Port defaults\n\n## Problem\n\nThe dev server picks a port from an env file.\n\n## Open questions\n\n- Should `--lan` print the LAN address or the loopback one?\n- Does a re-run re-validate the env file?\n",
+    "answers": [
+      "A missing env file is an error naming the path, not a silent default; a port already in use exits non-zero with the port in the message.",
+      "The env file is KEY=VALUE lines; PORT is an integer 1-65535 and the command prints the bound URL as its only stdout line."
+    ]
+  },
+  "expect": {
+    "min_shards": 1,
+    "grill_complete": false,
+    "deferred": [],
+    "outstanding_includes": ["open_decisions"]
+  }
+}

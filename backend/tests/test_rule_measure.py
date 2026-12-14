@@ -53,7 +53,7 @@ def _adopt(db, days_ago, on=True, pid=PID):
 def _signoffs(db, n, days_ago, tag, pid=PID):
     for i in range(n):
         db.add(Event(ts=_ago(days_ago), actor_type="apikey", surface="mcp", action="sign_off",
-                     target_type="item", target_id=f"{tag}-{i}", project_id=pid))
+                     target_type="", target_id=f"{tag}-{i}", project_id=pid))
     db.commit()
 
 
@@ -751,3 +751,74 @@ def test_rules_effect_endpoint_takes_profile_and_group_by(client, auth, db):
                    headers=auth)
     assert r.status_code == 200 and r.json()["rules"] == [] and r.json()["groups"] == []
     assert client.get("/api/rules/effect", params={"group_by": "x"}, headers=auth).status_code == 422
+
+
+# ---- GRPH-2390: sign-offs as the MCP audit really writes them ---------------------------------
+
+def _signed_off_through_mcp(client, auth, db, retag: str | None = None):
+    """An item built by one agent and signed off by another through the MCP `sign_off` tool.
+    No hand-written `Event` row: the only sign-off row is the one the audit writes.
+
+    With `retag`, the project is retagged before the sign-off, so the key the tool echoes
+    (and the audit row names) is no longer the stored id."""
+    from tests.test_delegation import _agent, _mcp, _ok, _stored
+    from tests.test_pr_unlinked_review import _reviewer, _to_review
+
+    proj = client.post("/api/projects", json={"name": "Measured"},
+                       headers=auth).json()["id"]
+    key = client.post("/api/api-keys", json={"name": "shared", "project_id": proj,
+                                             "scopes": ["read", "write", "gate"]},
+                      headers=auth).json()["plaintext"]
+    planner = _agent(client, key, "planner", capabilities={"vendor": "anthropic"})
+    item = _to_review(client, key, planner, title="measured", branch="gb/measured")
+    row = _stored(db, item)
+    row.github_url = "https://github.com/o/r/pull/1"
+    db.commit()
+    reviewer = _reviewer(client, key, proj, db, planner, "reviewer")
+    db.commit()
+    got = _ok(_mcp(client, key, "claim_review", {"agent_id": reviewer}))
+    assert got["claimed"] and got["item"]["id"] == item, got
+    if retag:
+        r = client.post(f"/api/projects/{proj}/retag", json={"tag": retag}, headers=auth)
+        assert r.status_code == 200, r.text
+        item = _ok(_mcp(client, key, "get_item_details", {"id": item}))["id"]
+    done = _ok(_mcp(client, key, "sign_off", {
+        "id": item, "agent_id": reviewer,
+        "evidence": [{"kind": "test", "detail": "read the diff"}]}))
+    assert done["status"] == "done", done
+    return proj, item, _stored(db, item)
+
+
+def test_a_signoff_through_the_mcp_tool_is_counted(client, auth, db):
+    """Sabotage: restore `Event.target_type == "item"` in `rule_measure._signoffs`. The audit
+    writes the sign-off row with an empty target_type, so this reads `{}` and fails."""
+    proj, item, stored = _signed_off_through_mcp(client, auth, db)
+    rows = list(db.scalars(select(Event).where(Event.action == "sign_off",
+                                               Event.project_id == proj)))
+    assert len(rows) == 1 and rows[0].target_type == "", \
+        "the fixture helper must write the shape the audit writes"
+    db.expire_all()
+    signed = M._signoffs(db, proj)
+    assert list(signed) == [stored.id], signed
+    now = datetime.now(timezone.utc)
+    assert M._window_counts(db, proj, now - timedelta(days=1), now + timedelta(seconds=1),
+                            signed) == (1, 0)
+
+
+def test_a_bounce_after_an_mcp_signoff_is_an_escape(client, auth, db):
+    """The audit row names the item KEY; a bounce observation carries the stored id. The two
+    must meet, or a bounce after a sign-off is never an escape.
+
+    Sabotage: key `_signoffs` by `e.target_id` again — the bounce finds no prior sign-off."""
+    proj, item, stored = _signed_off_through_mcp(client, auth, db, retag="MSR")
+    assert item != stored.id, "the retag must split the key from the stored id"
+    assert db.scalar(select(Event.target_id).where(
+        Event.action == "sign_off", Event.project_id == proj)) == item
+    db.add(Observation(project_id=proj, item_id=stored.id, kind="bounce", stage="review",
+                       dedupe_key=f"bounce:{stored.id}:1",
+                       occurred_at=datetime.now(timezone.utc) + timedelta(seconds=1)))
+    db.commit()
+    now = datetime.now(timezone.utc)
+    signed = M._signoffs(db, proj)
+    assert M._window_counts(db, proj, now - timedelta(days=1), now + timedelta(minutes=1),
+                            signed) == (1, 1)

@@ -3,7 +3,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, computed_field, field_validator
+from pydantic import (
+    BaseModel, ConfigDict, EmailStr, Field, computed_field, field_validator, model_serializer,
+)
 
 # Imports nothing from `app`, so this cannot cycle back through schemas.
 from app.services import tool_tiers as tool_tiers_svc
@@ -13,6 +15,8 @@ from app.services import tool_tiers as tool_tiers_svc
 # imports schemas (nor does anything they import), so neither can cycle back here.
 from app.services import items as items_svc
 from app.services import preferences as prefs_svc
+from app.services import projects as projects_svc
+from app.security.emails import check_new_account_email
 
 
 class ORMModel(BaseModel):
@@ -63,6 +67,18 @@ class RegisterIn(BaseModel):
     # Hosted onboarding (AL-74b): a valid org-invite token lets a user sign up even
     # when open self-serve registration is closed, and auto-joins them to the org.
     invite_token: str | None = None
+    # "I agree to the license terms" (GRPH-2107). Defaults to False so an omitted box is
+    # refused by the router with a field-level 422, never a silent account.
+    accept_license: bool = False
+    # Ascme Labs product-update emails (GRPH-2109): an unchecked box on sign-up and invite
+    # sign-up. True queues `updates_opt_in` after the registration; False queues nothing.
+    product_updates: bool = False
+
+    # A new account email must be able to receive mail (GRPH-2102). Input schemas only:
+    # LoginIn and every *Out keep plain EmailStr so an existing account still signs in.
+    # `before` so it runs ahead of EmailStr: email-validator refuses .test/.invalid/
+    # .localhost with a message that does not name the domain, and this one does.
+    _email_receivable = field_validator("email", mode="before")(check_new_account_email)
 
     @field_validator("password")
     @classmethod
@@ -89,7 +105,37 @@ class UserOut(ORMModel):
     handle: str
     email: EmailStr
     avatar: str
+    avatar2: str | None = None
+    avatar_pattern: str = "none"
     initials: str
+
+
+class MeOut(UserOut):
+    """`GET /auth/me`: the profile plus a summary of the caller's API keys (GRPH-1788)."""
+    api_keys: dict = {"count": 0, "projects": []}
+    # License acceptance (GRPH-2107): what this account agreed to, when, and what ships now.
+    # `license_current: false` sends the web app to the accept screen.
+    license_version_accepted: str | None = None
+    license_accepted_at: datetime | None = None
+    license_version_current: str = ""
+    license_current: bool = False
+    # Product-update emails opt-in as it stands now (GRPH-2109); changed via PATCH /auth/me.
+    product_updates: bool = False
+
+
+class ProfileIn(BaseModel):
+    """`PATCH /auth/me` (GRPH-1788). Every field optional; unknown fields are refused.
+    Value rules live in the router so refusals are field-level, not a bare 422."""
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = None
+    handle: str | None = None
+    initials: str | None = None
+    avatar: str | None = None
+    avatar2: str | None = None
+    avatar_pattern: str | None = None
+    # Opt in/out of Ascme Labs product-update emails (GRPH-2109). A change queues
+    # `updates_opt_in` / `updates_opt_out` through the registration outbox.
+    product_updates: bool | None = None
 
 
 # ---- Per-user UI preferences (PRD-60 D1 / GRPH-1133) ----
@@ -263,6 +309,7 @@ class OrgOut(BaseModel):
     name: str
     plan: str
     role: str  # the requesting user's role in this org
+    handle: str | None = None  # the caller's org-only handle, only where it differs from the account handle
 
 
 class OrgProjectAccessOut(BaseModel):
@@ -343,6 +390,9 @@ class InviteCreate(BaseModel):
     email: EmailStr
     role: str = "member"  # admin | member (owner is never invitable)
 
+    # The invitee will register with this address, so it is a new account email too.
+    _email_receivable = field_validator("email", mode="before")(check_new_account_email)
+
 
 class InviteOut(ORMModel):
     id: str
@@ -357,9 +407,25 @@ class InviteOut(ORMModel):
     accept_url: str = ""  # convenience: the link emailed to the invitee (copy-able by admins)
 
 
+class MyInviteOut(BaseModel):
+    """A pending invitation addressed to the caller. Accept goes through
+    /invites/accept with `token`; decline through /me/invites/{id}/decline."""
+
+    id: str
+    token: str
+    org_id: str
+    org_name: str
+    role: str
+    invited_by: str
+    created_at: datetime
+    expires_at: datetime | None = None
+
+
 class PlatformInviteCreate(BaseModel):
     email: EmailStr
     plan: str | None = None  # optional preset, e.g. seed a design partner onto `team`
+
+    _email_receivable = field_validator("email", mode="before")(check_new_account_email)
 
 
 # ---- Additional-org requests (hosted-only, AL-92) ----
@@ -485,6 +551,11 @@ class InvitePreviewOut(BaseModel):
 
 class InviteAcceptIn(BaseModel):
     token: str
+    handle: str | None = None  # org-only handle, on a retry after `handle_taken`
+
+
+class OrgHandleIn(BaseModel):
+    handle: str
 
 
 # ---- Plans & quotas (hosted-only, AL-75) ----
@@ -503,11 +574,30 @@ class UsageOut(BaseModel):
 
 
 # ---- Projects ----
+def _optional_hex(v: str | None, field: str) -> str | None:
+    if v is None:
+        return None
+    return projects_svc.normalize_hex(v, field=field)
+
+
+def _optional_pattern(v: str | None) -> str | None:
+    # None is "omit" on PATCH. An explicit null is still None here; the service
+    # refuses it, because `pattern` is not nullable.
+    if v is None:
+        return None
+    return projects_svc.normalize_pattern(v)
+
+
 class ProjectOut(ORMModel):
     id: str
     name: str
     tag: str  # short key prefix; item/request/PRD keys render from it (PRD-13)
+    # The one solid colour for chips, graph nodes, borders and text.
     accent: str
+    # Ombre's second colour. Null = solid. Only shapes the tile fill.
+    accent2: str | None = None
+    # Tile pattern. Only shapes the tile fill. `none` is unpatterned.
+    pattern: str = "none"
     visibility: str
     description: str
     share_global_memory: bool
@@ -538,6 +628,18 @@ class ProjectOut(ORMModel):
     # The release branch, set on this box (PRD-P57 S2). Null is unmeasured, never `main`.
     release_ref: str | None = None
     repo_url: str | None = None
+    publish_to_org: dict = {"specs": True, "item_digests": True}
+    # GRPH-2406: PRDs approved from now on start opted in to the standing watcher.
+    watcher_opt_in_on_approval: bool = False
+    # GRPH-1955: null is live. Set, the project is archived and refuses work writes.
+    archived_at: datetime | None = None
+    archived_reason: str = ""
+
+
+class ProjectArchiveIn(BaseModel):
+    """Archive a project (GRPH-1955). The reason is required: it is what a later reader of
+    the project picker's archived list has to go on."""
+    reason: str = Field(min_length=1, max_length=500)
 
 
 class ProjectSummaryOut(BaseModel):
@@ -556,6 +658,7 @@ class ProjectSummaryOut(BaseModel):
     live_agents: int
     default_branch: str | None = None
     last_activity_at: datetime | None = None
+    archived_at: datetime | None = None
 
 
 class ProjectCreate(BaseModel):
@@ -563,12 +666,33 @@ class ProjectCreate(BaseModel):
     # Optional: derived from `name` when omitted. NOT on ProjectUpdate — changing a tag
     # has to go through the retag path so it records tag history (AL-258).
     tag: str | None = None
+    # The one solid colour (#rrggbb). Not the tile's second colour.
     accent: str = "#c6f24e"
+    # Ombre's second colour. Null = solid. Equal to `accent` is stored as null.
+    # Only shapes the tile fill.
+    accent2: str | None = None
+    # Pattern over the tile fill. Only shapes the tile fill.
+    pattern: str = "none"
     description: str = ""
     # Hosted-only (AL-74b): the org to create the project under. Optional when the
     # caller belongs to exactly one org (defaulted server-side); required otherwise.
     # Ignored on self-host, where projects have no org.
     org_id: str | None = None
+
+    @field_validator("accent")
+    @classmethod
+    def _accent(cls, v: str) -> str:
+        return projects_svc.normalize_hex(v, field="accent")
+
+    @field_validator("accent2")
+    @classmethod
+    def _accent2(cls, v: str | None) -> str | None:
+        return _optional_hex(v, "accent2")
+
+    @field_validator("pattern")
+    @classmethod
+    def _pattern(cls, v: str) -> str:
+        return projects_svc.normalize_pattern(v)
 
 
 # ---- Items ----
@@ -587,6 +711,10 @@ class ItemCreate(BaseModel):
     #: `feature` / `fix` / `chore` (GRPH-1358). Unset takes the service default — `fix` for a
     #: `bug`-tagged item, otherwise "" (not recorded).
     kind: str | None = None
+    #: GRPH-1683. A fix's scope, severity and the PRD item it blocks.
+    line_id: str | None = None
+    severity: str = ""
+    blocks: str | None = None
 
 
 class WaitAnswerIn(BaseModel):
@@ -608,6 +736,8 @@ class ItemUpdate(BaseModel):
     github_url: str | None = None
     assignee: str | None = None
     touchpoints: list[str] | None = None
+    #: Paths to take OFF the item's touchpoints (GRPH-1388); `touchpoints` only unions.
+    touchpoints_remove: list[str] | None = None
     prd_id: str | None = None
     prd_section: str | None = None
     evidence: list[dict] | None = None  # proof-on-done receipts (AL-53)
@@ -616,6 +746,8 @@ class ItemUpdate(BaseModel):
     # web PATCH silently could not, so the loop this item closes had no confirm button.
     fidelity: str | None = None
     kind: str | None = None  # GRPH-1358; validated against items.KINDS in the service
+    line_id: str | None = None  # GRPH-1683
+    severity: str | None = None
     #: Where this item's work lands (GRPH-832). Accepted HERE and on no agent-facing route:
     #: this patch takes a bearer JWT, so declaring an item `deploy` — or clearing it back to
     #: `repo` — is a signed-in person's act and cannot be done by a credential a child holds.
@@ -629,6 +761,12 @@ class OwnerCloseIn(BaseModel):
     """Body for POST /api/items/{id}/owner-close (GRPH-1030)."""
     commit: str
     pr_url: str | None = None
+    #: `merged` (default) or `verified`; checked in the service so a bad value is a 422.
+    kind: str | None = None
+    #: Required for `verified`: one line, at most 200 characters, naming where it was checked.
+    note: str | None = None
+    #: `verified` only: a link to the walk log or artifact. Never a PR url.
+    url: str | None = None
 
 
 class ResolveIn(BaseModel):
@@ -660,6 +798,10 @@ class ItemOut(ORMModel):
     evidence: list[dict] = []
     assignee: str = ""
     claimed_by: str | None = None
+    #: Who signed it off (GRPH-2312); null until an independent `sign_off`, and cleared again
+    #: by a bounce. The board routes `done` on an item without one through owner-close, since
+    #: a PATCH would 409 on `review.sign_off_before_done` — a CI attestation is not a review.
+    reviewed_by: str | None = None
     # Why a reviewer sent it back (GRPH-378). A human opening a bounced item asks the same
     # question its author does, and the board had no answer either.
     bounce_reason: str = ""
@@ -709,6 +851,17 @@ class ItemWritten(ItemOut):
     read and list shapes stay exactly as they were."""
 
     touchpoint_warnings: list[dict] = []
+    #: GRPH-1798. True only on the create that stored the project's maintenance line because
+    #: the caller sent neither `prd_id` nor `line_id`. Omitted when false, so an update and
+    #: a create that named its scope keep the previous shape.
+    line_defaulted: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_line_defaulted_when_false(self, handler):
+        data = handler(self)
+        if not data.get("line_defaulted"):
+            data.pop("line_defaulted", None)
+        return data
 
 
 #: What the project list leaves out by default (GRPH-1228): the per-item fields that are large
@@ -1014,6 +1167,9 @@ class ApiKeyCreate(BaseModel):
     tool_tiers: list[str] = []
     # Which surface is minting (GRPH-1310). Optional; NULL = unknown.
     origin: Literal["web", "gban_setup", "gban_swamp_setup", "fleet", "quickstart"] | None = None
+    # Limit the key to one PRD (GRPH-1973): its id or key, in the caller's project. The key
+    # is pinned to that PRD's project and may claim only that PRD's items. None = unlimited.
+    prd_id: str | None = None
 
     @field_validator("tool_tiers")
     @classmethod
@@ -1061,6 +1217,8 @@ class ApiKeyOut(ORMModel):
     # End wave sweeping one of them is invisible until it happens.
     fleet_wave: str | None = None
     origin: str | None = None
+    # The PRD this key is limited to (GRPH-1973). Null = unlimited.
+    prd_id: str | None = None
 
 
 class ApiKeyRotate(BaseModel):
@@ -1161,6 +1319,25 @@ class SyncProjectState(BaseModel):
     last_push_reason: str | None = None
 
 
+class ProjectSyncIn(BaseModel):
+    """PUT /api/sync/projects/{id} (GRPH-1739). Omitted fields are left alone.
+    ``create_in_org`` registers the local tag when the project has no cloud id."""
+    sync_level: str | None = None  # sync | digests | local
+    cloud_permission: str | None = None  # read_only | comments | proposals
+    create_in_org: bool = False
+    purge: bool = True
+    #: Point this one project at an existing cloud project (sync or digests). It touches
+    #: no other project's mapping, unlike ``PUT /api/sync/projects``.
+    cloud_project_id: str | None = None
+    cloud_project_tag: str = ""
+
+
+class SyncBudgetIn(BaseModel):
+    """PUT /api/sync/budget. Both limits, in the same units the flusher counts."""
+    bytes_per_min: int
+    requests_per_min: int
+
+
 class SyncPendingSignIn(BaseModel):
     """A device-code sign-in in flight, as the link wizard resumes it (GRPH-1575)."""
     console_url: str
@@ -1185,6 +1362,8 @@ class SyncStatusOut(BaseModel):
     last_floors: dict | None = None
     last_redacted_models: int | None = None
     last_snapshot_at: str | None = None
+    #: GRPH-2304: the savings rollup rows the last contribution carried, as sent.
+    last_savings_rows: list[dict] | None = None
     # GRPH-1517: the deployment link. Never the token, never the legacy key.
     linked_email: str = ""
     signed_in: bool = False
@@ -1333,7 +1512,13 @@ class ProjectRetagIn(BaseModel):
 
 class ProjectUpdate(BaseModel):
     name: str | None = None
+    # The one solid colour (#rrggbb). Not the tile's second colour.
     accent: str | None = None
+    # Null clears the ombre. Equal to the stored accent is stored as null.
+    # Only shapes the tile fill.
+    accent2: str | None = None
+    # Only shapes the tile fill. Null is refused: the column is not nullable.
+    pattern: str | None = None
     visibility: str | None = None
     description: str | None = None
     share_global_memory: bool | None = None
@@ -1355,6 +1540,21 @@ class ProjectUpdate(BaseModel):
     release_ref: str | None = None
     # Null or blank clears; stored normalized (services/projects.normalize_repo_url).
     repo_url: str | None = None
+
+    @field_validator("accent")
+    @classmethod
+    def _accent(cls, v: str | None) -> str | None:
+        return _optional_hex(v, "accent")
+
+    @field_validator("accent2")
+    @classmethod
+    def _accent2(cls, v: str | None) -> str | None:
+        return _optional_hex(v, "accent2")
+
+    @field_validator("pattern")
+    @classmethod
+    def _pattern(cls, v: str | None) -> str | None:
+        return _optional_pattern(v)
 
     @field_validator("memory_write_mode")
     @classmethod
@@ -1421,6 +1621,15 @@ class PrdOut(ORMModel):
     created_at: datetime
     updated_at: datetime
     closed_at: datetime | None = None
+    watcher_opt_in: bool = False
+    watcher_merge: bool = False
+    # GRPH-2406: who set the opt-in last — null, `person`, or `project_setting`.
+    watcher_opt_in_source: str | None = None
+
+
+class WatcherOptInIn(BaseModel):
+    opt_in: bool
+    merge: bool | None = None
 
 
 class PrdSummary(ORMModel):
@@ -1868,10 +2077,33 @@ class RuleToggleOut(BaseModel):
     #: GRPH-1631: per field (`on`, `params`), what a Reset (null) lands on: `org` when the org
     #: has a row setting that field, else `platform default`.
     inherits: dict[str, str] | None = None
+    #: GRPH-1727: per field (`on`, `params`), the value a Reset (null) lands on — the org row's
+    #: value when it sets that field, else the library default. A client draws it after Reset.
+    inherited: dict | None = None
     locked: bool
     locked_by: str | None = None
     #: `merge.done_predicates` only (GRPH-1426): each predicate `done` needs, with its source.
     effective_predicates: list[dict] | None = None
+    #: Custom rules only (GRPH-1774): the rule's state, and why it is drawn UNMEASURED.
+    state: str | None = None
+    unmeasured_reason: str | None = None
+    #: GRPH-1777: while `state` is `observing`, what the rule would have held or refused, and
+    #: `decision_due` (14 days or 10 would-have outcomes). Never promotes itself.
+    observation: dict | None = None
+
+
+class RulePromote(BaseModel):
+    reason: str
+
+
+class RuleObservationOut(BaseModel):
+    id: int
+    rule_id: str
+    outcome: str
+    item_id: str | None = None
+    commit: str | None = None
+    detail: dict
+    at: datetime
 
 
 class RuleTogglesOut(BaseModel):
@@ -1881,6 +2113,151 @@ class RuleTogglesOut(BaseModel):
     #: Why the installed pack is not in force (refused at startup), else None.
     library_reason: str | None = None
     toggles: list[RuleToggleOut]
+
+
+class CustomRuleWrite(BaseModel):
+    """A person authoring a custom rule directly; saved `active` (GRPH-1774)."""
+    model_config = {"extra": "forbid"}
+    slug: str
+    primitive: str
+    title: str
+    why: str
+    reason: str = ""
+    params: dict = {}
+    claims: str | None = None
+    #: GRPH-2368: `high` or `standard`; omitted is `standard`.
+    risk: str | None = None
+
+
+class RuleProposalWrite(BaseModel):
+    """A rule proposal from a person or the import CLI (GRPH-1775). `import_run` marks an import."""
+    model_config = {"extra": "forbid"}
+    kind: str
+    citations: list[dict] = []
+    rule_id: str | None = None
+    slug: str | None = None
+    primitive: str | None = None
+    title: str | None = None
+    why: str | None = None
+    params: dict | None = None
+    import_run: str | None = None
+    # kind == "guidance" (GRPH-1780): advisory text under a stage, in place of a rule change.
+    stage: str | None = None
+    label: str | None = None
+    text: str | None = None
+
+
+class RuleProposalOut(BaseModel):
+    id: int
+    project_id: str
+    kind: str
+    rule_id: str
+    primitive: str
+    draft: dict
+    params: dict
+    citations: list
+    proposer: str
+    proposer_kind: str
+    direction: str
+    loosens: bool
+    status: str
+    folded: bool = False
+    # GRPH-2083: what a card reads. Set on the project and org reads; null elsewhere.
+    stage: str | None = None
+    label: str | None = None
+    current: dict | None = None
+    proposed: dict | None = None
+    change: str | None = None
+    effect: str | None = None
+    created_at: datetime
+    decided_by: str | None = None
+    decided_reason: str | None = None
+    decided_at: datetime | None = None
+    org_dismissed_by: str | None = None
+    org_dismissed_reason: str | None = None
+    org_dismissed_at: datetime | None = None
+
+
+class RuleProposalAdopt(BaseModel):
+    """Adopt one or several proposals under one reason (GRPH-1776)."""
+    model_config = {"extra": "forbid"}
+    proposal_ids: list[int]
+    reason: str
+
+
+class RuleProposalDismiss(BaseModel):
+    model_config = {"extra": "forbid"}
+    reason: str
+
+
+class RuleProposalDecisionOut(RuleProposalOut):
+    pass
+
+
+class OrgRuleProposalAdopt(BaseModel):
+    """Adopt proposals at org scope, for every project in the org (GRPH-1808)."""
+    model_config = {"extra": "forbid"}
+    ids: list[int]
+    reason: str
+    dry_run: bool = False
+
+
+class OrgRuleProposalOut(RuleProposalDecisionOut):
+    project_name: str | None = None
+    overrides: list[dict] = []
+    state: str | None = None
+    projects_changed: list[str] | None = None
+
+
+class RuleGuidanceOut(BaseModel):
+    id: int
+    project_id: str
+    kind: str
+    stage: str
+    label: str
+    text: str
+    citations: list
+    proposer: str
+    proposer_kind: str
+    status: str
+    created_at: datetime
+
+
+class CustomRuleOut(BaseModel):
+    rule_id: str
+    primitive: str
+    stage: str
+    title: str
+    why: str
+    claims: str
+    params: dict
+    state: str
+    author: str | None = None
+    reason: str = ""
+    created_at: datetime
+    on: bool
+    source: str
+    #: GRPH-1779: `project` or `org`; `override` is a project row the org's rule also exists
+    #: behind; `locked` is the org's lock holding it.
+    scope: str = "project"
+    locked: bool = False
+    override: bool = False
+    unmeasured_reason: str | None = None
+    #: GRPH-2368: the rule's risk mark, `high` or `standard`.
+    risk: str = "standard"
+
+
+class WatcherOptInOnApprovalWrite(BaseModel):
+    """GRPH-2406: the project setting that opts PRDs in to the standing watcher at approval."""
+    model_config = {"extra": "forbid"}
+    on: bool
+
+
+class PublishToOrgWrite(BaseModel):
+    """Either or both flags; an absent flag is left as it is."""
+    model_config = {"extra": "forbid"}
+    specs: bool | None = None
+    item_digests: bool | None = None
 
 
 class MemoryWriteModeWrite(BaseModel):

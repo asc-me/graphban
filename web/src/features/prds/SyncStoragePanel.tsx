@@ -33,7 +33,7 @@ interface Props {
 }
 
 /** Sync storage, a panel on Specs (GRPH-1320). Three facts: the folder path, the blob
- * directory, the index. A failure on one fact is shown on that fact; it never clears the
+ * directory, the index. The publish destination is a publication fact (PublicationPanel). A failure on one fact is shown on that fact; it never clears the
  * documents listed above. */
 export function SyncStoragePanel({ projectId, data, isLoading, isError, onRetry }: Props) {
   const navigate = useNavigate();

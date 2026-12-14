@@ -3,6 +3,7 @@ import * as React from "react";
 
 import { Avatar } from "@/components/ui/avatar";
 import { cn } from "@/lib/cn";
+import { LineBadges, NeedsLine, type LineInfo } from "./LineBadges";
 import { QuestionStateBadge } from "./QuestionStateBadge";
 import { BOARD_COLUMNS, CHECK_COLOR, PR_STATE_COLOR, STATUS_META } from "@/lib/meta";
 import type { Item, Status } from "@/lib/types";
@@ -11,6 +12,16 @@ import type { ColumnPrefsApi } from "./columnPrefs";
 
 function initials(name: string | undefined): string {
   return (name ?? "?").split(" ").map((p) => p[0]).slice(0, 2).join("");
+}
+
+/** The reporter's avatar, labelled so it never reads as the owner beside it (GRPH-2141). */
+export function ReporterAvatar({ name, color, size }: { name?: string; color: string; size: number }) {
+  const label = `Reported by ${name || "unknown"}`;
+  return (
+    <span role="img" aria-label={label} title={label} data-testid="reporter-avatar" className="inline-flex flex-none">
+      <Avatar initials={initials(name)} color={color} size={size} />
+    </span>
+  );
 }
 
 /** Board layout: one column per status; dropping a card on a column sets that status. */
@@ -24,7 +35,12 @@ export function TrackerBoard({
   doneHidden = 0,
   hideDays = 0,
   onShowHidden,
+  lineInfoOf,
+  emptyText = "Drop here",
 }: {
+  lineInfoOf?: (item: Item) => LineInfo;
+  /** An empty column's text; the Maintenance filter says "None on the line here". */
+  emptyText?: string;
   items: Item[];
   selectedId: string | null;
   onSelect: (id: string) => void;
@@ -120,6 +136,7 @@ export function TrackerBoard({
               <BoardCard
                 key={item.id}
                 item={item}
+                lineInfo={lineInfoOf?.(item)}
                 selected={item.id === selectedId}
                 dragging={item.id === dragId}
                 onSelect={() => onSelect(item.id)}
@@ -135,7 +152,7 @@ export function TrackerBoard({
             ))}
             {cards.length === 0 && (
               <div className="flex min-h-[72px] flex-1 items-center justify-center rounded-[10px] border border-dashed border-line-2 font-mono text-[10.5px] text-faint-2">
-                Drop here
+                {emptyText}
               </div>
             )}
             {status === "done" && doneHidden > 0 && onShowHidden && (
@@ -155,6 +172,7 @@ export function TrackerBoard({
 }
 
 function BoardCard({
+  lineInfo,
   item,
   selected,
   dragging,
@@ -162,6 +180,7 @@ function BoardCard({
   onDragStart,
   onDragEnd,
 }: {
+  lineInfo?: LineInfo;
   item: Item;
   selected: boolean;
   dragging: boolean;
@@ -184,8 +203,9 @@ function BoardCard({
         dragging && "opacity-40",
       )}
     >
-      <div className="flex items-center gap-1.5">
-        <span className="font-mono text-[10.5px] text-faint">{item.id}</span>
+      {/* Wraps: a card's chips (FIX, SECURITY, blocked-by) can outrun its width. */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="flex-none whitespace-nowrap font-mono text-[10.5px] text-faint">{item.id}</span>
         {item.fidelity === "high" && (
           <span
             className="rounded border border-[rgba(167,139,250,0.3)] px-[5px] font-mono text-[9px] tracking-wide text-[#c9b8ff]"
@@ -195,6 +215,7 @@ function BoardCard({
           </span>
         )}
         <QuestionStateBadge state={item.question_state} />
+        <LineBadges item={item} {...lineInfo} />
         <span className="flex-1" />
         {item.pr && (
           <span
@@ -210,7 +231,14 @@ function BoardCard({
           </span>
         )}
       </div>
-      <div className="text-[13px] leading-[1.4] text-fg-2 [text-wrap:pretty]">{item.title}</div>
+      {/* An unbroken token (a test name, a path) wraps inside the card, not across the next column. */}
+      <div
+        data-testid="card-title"
+        className="min-w-0 text-[13px] leading-[1.4] text-fg-2 [text-wrap:pretty] [overflow-wrap:anywhere]"
+      >
+        {item.title}
+      </div>
+      <NeedsLine needs={lineInfo?.needs} />
       <div className="flex flex-wrap items-center gap-[5px]">
         {item.tags.slice(0, 3).map((t) => (
           <span key={t} className="rounded-[5px] border border-line-2 px-1.5 py-px font-mono text-[10px] text-muted">
@@ -218,8 +246,8 @@ function BoardCard({
           </span>
         ))}
         {item.effort > 0 && (
-          <span className="rounded-md bg-surface-4 px-1.5 py-px font-mono text-[10px] text-muted-2" title="effort">
-            {item.effort}
+          <span className="rounded-md bg-surface-4 px-1.5 py-px font-mono text-[10px] text-muted-2" title="Effort">
+            {item.effort} pts
           </span>
         )}
         <span className="flex-1" />
@@ -234,7 +262,7 @@ function BoardCard({
           <span className="max-w-[80px] truncate">{owner || "unassigned"}</span>
         </span>
         {item.reporter?.avatar && (
-          <Avatar initials={initials(item.reporter.name)} color={item.reporter.avatar} size={20} />
+          <ReporterAvatar name={item.reporter.name} color={item.reporter.avatar} size={20} />
         )}
       </div>
     </div>

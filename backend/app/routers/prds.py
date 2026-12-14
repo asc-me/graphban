@@ -28,13 +28,16 @@ from app.schemas import (
     PrdUpdate,
     PrdVersionIn,
     PrdVersionOut,
+    WatcherOptInIn,
 )
 from app.security import authz
 from app.security.deps import get_current_user
 from app.services import events as events_svc
 from app.services import items as items_svc
 from app.services import platform as platform_svc
+from app.services import decompose as decompose_svc
 from app.services import prds as prd_svc
+from app.services import spec_pull as spec_pull_svc
 from app.services import prototypes as proto_svc
 
 router = APIRouter(prefix="/prds", tags=["prds"])
@@ -261,6 +264,32 @@ def request_rebaseline(prd_id: str, body: RebaselineIn, db: Session = Depends(ge
         raise HTTPException(422, str(e))
 
 
+@router.get("/{prd_id}/watcher-opt-in")
+def get_watcher_opt_in(prd_id: str, db: Session = Depends(get_db),
+                       user: User = Depends(get_current_user)):
+    """The PRD's watcher opt-in and merge choice, and whether THIS person may switch them
+    (GRPH-2307). Anyone who can read the PRD reads it; `reason` says why `can_set` is false."""
+    prd = _require_readable_prd(db, user, prd_id)
+    refusal = prd_svc.watcher_opt_in_refusal(db, prd, user.id)
+    return {"prd": prd.key, "opt_in": bool(prd.watcher_opt_in), "merge": bool(prd.watcher_merge),
+            "source": prd.watcher_opt_in_source, "can_set": refusal is None, "reason": refusal}
+
+
+@router.put("/{prd_id}/watcher-opt-in", response_model=PrdOut)
+def set_watcher_opt_in(prd_id: str, body: WatcherOptInIn, db: Session = Depends(get_db),
+                       user: User = Depends(get_current_user)):
+    """Opt a PRD in (or out) of standing watchers (GRPH-P115 D2).
+
+    `get_current_user` resolves a person's session only, so an agent credential cannot
+    reach this. The PRD's owner or a project admin may set it; anyone else gets 403."""
+    prd = _require_readable_prd(db, user, prd_id)
+    try:
+        return prd_svc.set_watcher_opt_in(db, prd, user_id=user.id, opt_in=body.opt_in,
+                                         merge=body.merge)
+    except prd_svc.WatcherOptInRefused as e:
+        raise Refused(403, str(e), rule_id="prd.watcher_opt_in_owner_or_admin")
+
+
 @router.get("/{prd_id}/intent-diff")
 def prd_intent_diff(prd_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """What a rebaseline would change, section by section (GRPH-317).
@@ -448,17 +477,35 @@ def prd_baseline_chain(prd_id: str, db: Session = Depends(get_db),
 
 @router.post("/{prd_id}/decompose")
 def decompose_prd(prd_id: str, create: bool = False, include_prose: bool = False, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    try:
+        spec_pull_svc.refuse_if_remote(db, prd_id)
+    except spec_pull_svc.RemoteSpecRefused as e:
+        raise Refused(409, str(e), rule_id=spec_pull_svc.REMOTE_SPEC_RULE)
     prd = prd_svc.get_prd(db, prd_id)
     if prd is None:
         raise HTTPException(404, "prd not found")
     if create:  # proposing tasks is a read; creating them is a write
         authz.require_writable(db, user.id, prd.project_id, "prd")
     try:
-        return prd_svc.decompose(db, prd, create=create, include_prose=include_prose)
+        # GRPH-2377. Answered inside the proxy's timeout, or `pending` with a job to resume.
+        return decompose_svc.run(db, prd, create=create, include_prose=include_prose)
     except prd_svc.DecomposeRequiresApproval as e:
         # 409, like ApprovalNotEarned: the request is well-formed; the PRD is not there yet.
         # 422 would read as a malformed payload.
         raise Refused(409, str(e), rule_id="gate.decompose_requires_approval")
+
+
+@router.get("/{prd_id}/decompose/jobs/{job_id}")
+def decompose_job(prd_id: str, job_id: str, db: Session = Depends(get_db),
+                  user: User = Depends(get_current_user)):
+    """A decompose that answered `pending` (GRPH-2377): its result once done, else a reply
+    whose `status` is `running`, `failed` or `lost`. Read from the job's row, so any worker
+    answers it. Never waits, so polling it cannot itself time out."""
+    prd = _require_readable_prd(db, user, prd_id)
+    job = decompose_svc.get_job(job_id)
+    if job is None or job.prd_id != prd.id:
+        raise HTTPException(404, "decompose job not found (unknown, or its result expired)")
+    return decompose_svc.read_job(job, prd.key)
 
 
 @router.get("/{prd_id}", response_model=PrdOut)
@@ -478,6 +525,10 @@ def update_prd(prd_id: str, body: PrdUpdate, db: Session = Depends(get_db), user
     except prd_svc.RebaselineExpandsScope as e:
         # 409, like ApprovalNotEarned: the request is fine, the state says no.
         raise HTTPException(409, str(e))
+    except prd_svc.PrdApproved as e:
+        # 409 (GRPH-2010): the approved body is the frozen baseline; the message names
+        # the status and points at request_rebaseline.
+        raise Refused(409, str(e), rule_id="gate.approved_body_is_baseline")
     except prd_svc.ApprovalNotEarned as e:
         # 409, not 422: the request is well-formed and permitted, the PRD just is not
         # there yet. A validation error would read as "you sent something malformed".

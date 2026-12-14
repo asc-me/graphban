@@ -2,6 +2,7 @@ import { Check, Plus, Search } from "lucide-react";
 import * as React from "react";
 import { createPortal } from "react-dom";
 
+import { ProjectTile } from "@/components/ProjectTile";
 import { CloudTag } from "@/components/shell/CloudTag";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { NewProjectDialog } from "@/features/onboarding/NewProjectDialog";
@@ -9,6 +10,7 @@ import { cn } from "@/lib/cn";
 import { useProjectSummaries } from "@/lib/queries";
 import { consoleHref, orgPath } from "@/lib/routes";
 import type { Project, ProjectSummary } from "@/lib/types";
+import { formatCount } from "@/lib/format";
 
 const WIDTH = 340;
 const DAY_MS = 86_400_000;
@@ -31,14 +33,14 @@ export interface SwitcherTriggerProps {
  */
 export function summaryMeta(s: ProjectSummary | undefined, now = Date.now()): string {
   if (!s) return "";
-  const parts = [`${s.item_count} ${s.item_count === 1 ? "item" : "items"}`];
+  const parts = [`${formatCount(s.item_count)} ${s.item_count === 1 ? "item" : "items"}`];
   const last = s.last_activity_at ? Date.parse(s.last_activity_at) : NaN;
   const idleDays = Number.isNaN(last) ? 0 : Math.floor((now - last) / DAY_MS);
   if (s.live_agents === 0 && idleDays >= 1) {
     parts.push(`idle ${idleDays}d`);
     return parts.join(" · ");
   }
-  if (s.agent_count > 0) parts.push(`${s.agent_count} ${s.agent_count === 1 ? "agent" : "agents"}`);
+  if (s.agent_count > 0) parts.push(`${formatCount(s.agent_count)} ${s.agent_count === 1 ? "agent" : "agents"}`);
   if (s.default_branch) parts.push(s.default_branch);
   return parts.join(" · ");
 }
@@ -49,17 +51,8 @@ function matches(p: Project, q: string): boolean {
   return p.name.toLowerCase().includes(needle) || (p.tag ?? "").toLowerCase().includes(needle);
 }
 
-export function ProjectTile({ project }: { project: Pick<Project, "name" | "accent"> | null }) {
-  const accent = project?.accent ?? "#c6f24e";
-  return (
-    <span
-      className="flex h-[30px] w-[30px] flex-none items-center justify-center rounded-lg border font-mono text-small font-semibold"
-      style={{ color: accent, borderColor: `${accent}4d`, background: `${accent}24` }}
-    >
-      {(project?.name ?? "?").slice(0, 1).toUpperCase()}
-    </span>
-  );
-}
+/** The rail and the card import the tile from here. The component lives in one place. */
+export { ProjectTile };
 
 /**
  * The project switcher (GRPH-P59 §D3): one searchable popover behind the sidebar card, the
@@ -264,7 +257,7 @@ export function ProjectSwitcher({
                     {s && s.live_agents > 0 && (
                       <span className="flex flex-none items-center gap-[5px] font-mono text-meta text-[#5fd07a]">
                         <span className="h-1.5 w-1.5 rounded-full bg-[#5fd07a]" />
-                        {s.live_agents} live
+                        {formatCount(s.live_agents)} live
                       </span>
                     )}
                     <Check

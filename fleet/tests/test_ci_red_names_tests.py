@@ -89,7 +89,40 @@ def test_unreadable_log_says_so(monkeypatch):
 
 def test_log_without_failed_lines_is_not_silent(monkeypatch):
     _forge(monkeypatch, "all good\n")
-    assert "no pytest FAILED lines" in failed_test_summary(Path("."), "gb/x")
+    assert "no pytest FAILED or ERROR lines" in failed_test_summary(Path("."), "gb/x")
+
+
+# GRPH-1968: the SQLite job's tail when its own `timeout-minutes` killed it at pytest 99%.
+TIMEOUT_LOG = (
+    "2026-11-30T13:24:01.0000000Z ........................................ [ 99%]\n"
+    "2026-11-30T13:24:02.0000000Z ##[error]The job running on runner ubuntu-srv-3 has exceeded "
+    "the maximum execution time of 15 minutes.\n"
+    "2026-11-30T13:24:02.0000000Z ##[error]The operation was canceled.\n"
+    "2026-11-30T13:24:03.0000000Z Terminate orphan process: pid (4242) (python)\n"
+)
+
+
+def test_a_job_killed_by_its_timeout_is_named_a_timeout(monkeypatch):
+    """Sabotage: drop the `job_killed` branch in `failed_test_summary` and this reads "no
+    pytest FAILED lines found" again — the bounce reason GRPH-1968 was filed about."""
+    _forge(monkeypatch, TIMEOUT_LOG)
+    out = failed_test_summary(Path("."), "gb/x")
+    assert "fleet: timed out" in out and "15-minute timeout-minutes" in out
+    assert "no pytest FAILED or ERROR lines" not in out
+
+
+def test_a_cancel_without_the_bound_still_is_not_read_as_a_test_failure(monkeypatch):
+    _forge(monkeypatch, "2026-11-30T13:24:02.0000000Z ##[error]The operation was canceled.\n")
+    out = failed_test_summary(Path("."), "gb/x")
+    assert "fleet: cancelled before pytest finished" in out
+    assert "no pytest FAILED or ERROR lines" not in out
+
+
+def test_failed_lines_win_over_a_cancel(monkeypatch):
+    """A job that failed tests AND was then cancelled names the tests: they are the cause."""
+    _forge(monkeypatch, LOG + TIMEOUT_LOG)
+    out = failed_test_summary(Path("."), "gb/x")
+    assert "tests/x.py::t1" in out and "timed out" not in out
 
 
 def test_summary_is_capped(monkeypatch):
@@ -182,3 +215,66 @@ def test_reopen_without_branch_says_so(monkeypatch):
     _forge(monkeypatch, LOG)
     ledger = _reopened(branch="")
     assert "no branch" in until.name_red_tests(ledger, Path("."), "GRPH-9")
+
+
+# GRPH-2389: pytest reports a failure in a fixture's setup or teardown (a pytest-timeout hit
+# there, a DB error in a fixture) as `ERROR <nodeid> - ...` with an `N error` tally and no
+# FAILED line. Shape reproduced on pytest 9.2.0 + xdist 3.8.0 + pytest-timeout.
+ERROR_LOG = (
+    "2026-12-09T10:00:00.0000000Z ........................................ [ 97%]\n"
+    "2026-12-09T10:00:01.0000000Z ERROR    app.db:session.py:88 rollback failed\n"
+    "2026-12-09T10:00:02.0000000Z =========================== short test summary info ===\n"
+    "2026-12-09T10:00:02.0000000Z \x1b[31mERROR\x1b[0m test_fixture_timeout.py::test_held - "
+    "Failed: Timeout (>3.0s) from pytest-timeout.\n"
+    "2026-12-09T10:00:02.0000000Z ======================= 41 passed, 1 error in 4.23s ====\n"
+    "2026-12-09T10:00:03.0000000Z ##[error]Process completed with exit code 1.\n"
+)
+
+
+def test_an_error_line_names_the_test_and_its_tally():
+    """Sabotage: restore the FAILED-only `_FAILED_LINE` / `N failed`-only `_TALLY_LINE` and
+    this returns '' — the "no pytest FAILED lines found" GRPH-2032/2033 were built on."""
+    out = until._failed_tests_from_log(ERROR_LOG)
+    assert out.splitlines() == [
+        "ERROR test_fixture_timeout.py::test_held - Failed: Timeout (>3.0s) from pytest-timeout.",
+        "41 passed, 1 error in 4.23s",
+    ]
+
+
+def test_an_error_only_log_is_not_read_as_no_test_failed(monkeypatch):
+    _forge(monkeypatch, ERROR_LOG)
+    out = failed_test_summary(Path("."), "gb/x")
+    assert "test_fixture_timeout.py::test_held" in out and "1 error in 4.23s" in out
+    assert "no pytest FAILED" not in out
+
+
+def test_error_and_failed_lines_and_a_quiet_tally_are_all_kept():
+    log = ("FAILED tests/a.py::t1 - AssertionError\n"
+           "ERROR tests/b.py::t2 - psycopg.OperationalError: server closed the connection\n"
+           "ERROR tests/c.py - ImportError while importing test module\n"
+           "1 failed, 40 passed, 2 errors in 9.10s\n")
+    assert until._failed_tests_from_log(log).splitlines() == [
+        "FAILED tests/a.py::t1 - AssertionError",
+        "ERROR tests/b.py::t2 - psycopg.OperationalError: server closed the connection",
+        "ERROR tests/c.py - ImportError while importing test module",
+        "1 failed, 40 passed, 2 errors in 9.10s",
+    ]
+    assert until._failed_tests_from_log("12 passed, 3 errors in 1.0s\n") == \
+        "12 passed, 3 errors in 1.0s"
+
+
+def test_an_error_log_record_is_not_a_test_outcome():
+    """A captured log record or a bare `ERROR:` message names no test and is not kept."""
+    log = ("ERROR    app.services.fleet:fleet.py:120 lease lost\n"
+           "ERROR: Could not install packages due to an OSError\n"
+           "12 passed in 1.0s\n")
+    assert until._failed_tests_from_log(log) == ""
+
+
+def test_an_error_line_is_a_test_outcome_not_a_transport_flake(monkeypatch):
+    """A fixture's DB connection reset reads as a transport error, but the ERROR line names
+    the test: it is a test outcome, never a rerun."""
+    log = ("ERROR tests/b.py::t2 - ConnectionResetError: [Errno 104] Connection reset by peer\n"
+           "===== 3 passed, 1 error in 1s =====\n")
+    _forge(monkeypatch, log)
+    assert until.transport_flake_jobs(Path("."), "gb/x") == []

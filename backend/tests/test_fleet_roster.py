@@ -294,12 +294,18 @@ def test_an_old_dismissed_agent_stays_in_full_and_out_of_the_collapsed_count(cli
     assert page["total"] == 6 and retired.id not in {a["id"] for a in page["agents"]}
 
 
-def test_mcp_fleet_status_is_not_collapsed(_db, client, auth):
+def test_mcp_fleet_status_lists_present_and_holding_agents_and_counts_the_rest(_db, client, auth):
+    """GRPH-2319: MCP `fleet_status` no longer builds every agent. It lists the present ones and
+    the holders (an offline review holder included); the gone ones are only counted."""
     from app.services import fleet
 
     pid = _proj(client, auth)
-    _seed(_db, pid, n_gone=20)
-    assert len(fleet.fleet_status(_db, pid)["agents"]) == 26
+    _, (lessee, reviewer) = _seed(_db, pid, n_gone=20)
+    status = fleet.fleet_status(_db, pid)
+    listed = {a["id"] for a in status["agents"]}
+    assert len(listed) == 5 and {lessee, reviewer} <= listed
+    assert status["total"] == 26 and status["online"] == 4
+    assert "collapsed" not in status
 
 
 # ---- GRPH-1237: offline agents with only an orphaned branch collapse too ------------------------

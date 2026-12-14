@@ -1,15 +1,16 @@
 import type { LiveKpis } from "./liveUtils";
+import { formatCount } from "@/lib/format";
 
 export function KpiRow({ kpis }: { kpis: LiveKpis }) {
   return (
     <div className="grid flex-none grid-cols-2 gap-3 border-b border-line px-5 py-3 sm:grid-cols-4">
-      <Kpi label="Online" value={String(kpis.online)} />
+      <Kpi label="Online" value={formatCount(kpis.online)} />
       <Kpi
         label="Touches / min"
         value={kpis.touchesPerMinute == null ? "not measured" : String(kpis.touchesPerMinute)}
       />
-      <Kpi label="Planner calls" value={String(kpis.plannerCalls)} />
-      <Kpi label="Refused (10m)" value={String(kpis.refused)} hint="from last observed call per agent" />
+      <Kpi label="Planner calls" value={formatCount(kpis.plannerCalls)} />
+      <Kpi label="Refused (10m)" value={formatCount(kpis.refused)} hint="from last observed call per agent" />
     </div>
   );
 }

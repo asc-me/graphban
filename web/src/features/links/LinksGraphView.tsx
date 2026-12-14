@@ -3,15 +3,17 @@ import * as React from "react";
 import { PlaceHeader } from "@/components/shell/PlaceHeader";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { cn } from "@/lib/cn";
-import { degrees, topByDegree, withinHops } from "@/lib/graph/metrics";
+import type { Pos } from "@/lib/graph/layout";
+import { degrees, withinHops } from "@/lib/graph/metrics";
 import { useGraphFind } from "@/lib/graph/useGraphFind";
 import { NODE_TAB_INDEX, useGraphKeyboard } from "@/lib/graph/useGraphKeyboard";
 import { useGraphLayout } from "@/lib/graph/useGraphLayout";
 import { useGraphPins } from "@/lib/graph/useGraphPins";
-import { LABEL_ZOOM, useGraphViewport } from "@/lib/graph/useGraphViewport";
+import { useGraphViewport, zoomAbout } from "@/lib/graph/useGraphViewport";
 import { FETCH_FAILED, PlannerError } from "@/components/planner/PlannerStates";
-import { useLinks } from "@/lib/queries";
-import type { LinkType } from "@/lib/types";
+import { STATUS_META, STATUS_ORDER } from "@/lib/meta";
+import { useItems, useLinks } from "@/lib/queries";
+import type { LinkType, Status } from "@/lib/types";
 
 const LINK_META: Record<LinkType, { label: string; color: string }> = {
   dependency: { label: "Dependency", color: "#c6f24e" },
@@ -23,14 +25,64 @@ const LINK_TYPES = Object.keys(LINK_META) as LinkType[];
 
 const W = 900;
 const H = 560;
-/** How many hubs keep their name when zoomed out (PRD-20 D2, level of detail). */
-const LOD_TOP_N = 12;
+/**
+ * Below this zoom a node's name is drawn only on hover, focus, selection or a find hit
+ * (GRPH-2149). The shared LABEL_ZOOM (0.8) sits under the default scale of 1, so every one of
+ * a couple of thousand ids was drawn at once and overlapped into a solid mass.
+ */
+export const LINKS_LABEL_ZOOM = 1.6;
+/** One press of − / + . */
+const ZOOM_STEP = 1.25;
+const REQUEST_COLOR = "#4fd6c4";
+/** An endpoint whose status the viewer cannot read (another project, a request) is drawn neutral. */
+const UNKNOWN_COLOR = "#6e7681";
+
+/**
+ * A deterministic first-pass placement (a sunflower spiral about the frame's centre) for every
+ * node the layout has not placed yet. It is what the page draws while the worker runs, so a
+ * large graph shows its nodes at once and then settles, instead of a bare "Loading graph…".
+ */
+export function seedPositions(ids: string[], width: number, height: number): Record<string, Pos> {
+  const out: Record<string, Pos> = {};
+  const n = Math.max(1, ids.length);
+  const r = Math.min(width, height) / 2 - 24;
+  const golden = Math.PI * (3 - Math.sqrt(5));
+  ids.forEach((id, i) => {
+    const d = r * Math.sqrt((i + 0.5) / n);
+    out[id] = { x: width / 2 + d * Math.cos(i * golden), y: height / 2 + d * Math.sin(i * golden) };
+  });
+  return out;
+}
+
+/** "Step k of 2" — names what the page is waiting on rather than a bare spinner line. */
+function LoadingStep({ step, label }: { step: 1 | 2; label: string }) {
+  return (
+    <div
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={2}
+      aria-valuenow={step}
+      aria-valuetext={`Step ${step} of 2: ${label}`}
+      className="pointer-events-none flex flex-col items-center gap-2 p-8 text-center text-[13px] text-muted"
+    >
+      <div className="font-mono text-[10px] uppercase tracking-wide text-faint">Step {step} of 2</div>
+      <div>{label}</div>
+      <div className="h-1 w-40 overflow-hidden rounded-full bg-surface-3">
+        <div className="h-full rounded-full bg-[#c6f24e]" style={{ width: `${step * 50}%` }} />
+      </div>
+    </div>
+  );
+}
 
 export function LinksGraphView() {
   const { activeId } = useProjectCtx();
   const linksQ = useLinks(activeId);
-  const links = linksQ.data ?? [];
-  const isLoading = linksQ.isLoading;
+  const allLinks = React.useMemo(() => linksQ.data ?? [], [linksQ.data]);
+  // Item statuses decide what "open" means. A failed items read is not fatal: the links still
+  // carry `b_status`, and an endpoint with no known status is treated as open.
+  const itemsQ = useItems(activeId);
+  const isLoading = linksQ.isLoading || (itemsQ.isLoading && !itemsQ.isError);
   // An empty canvas is how this view draws "no links". On a failure it drew the same
   // empty canvas with no way to tell (PRD-47 S1).
   const failed = linksQ.isError && linksQ.data === undefined;
@@ -40,20 +92,51 @@ export function LinksGraphView() {
   const [sel, setSel] = React.useState<{ kind: "node"; id: string } | { kind: "link"; id: number } | null>(null);
   const [hoverId, setHoverId] = React.useState<string | null>(null);
   const [depth, setDepth] = React.useState(1);
+  // Open work by default, as the Tracker's Current view hides done (GRPH-2149). Laying out
+  // every done item is most of the wait on a mature project and most of the hairball.
+  const [includeDone, setIncludeDone] = React.useState(false);
+
+  const statusOf = React.useMemo(() => {
+    const m = new Map<string, Status>();
+    allLinks.forEach((l) => {
+      if (l.b_status) m.set(l.b, l.b_status);
+    });
+    (itemsQ.data ?? []).forEach((it) => m.set(it.id, it.status));
+    return m;
+  }, [allLinks, itemsQ.data]);
+
+  const allIds = React.useMemo(() => {
+    const s = new Set<string>();
+    allLinks.forEach((l) => {
+      s.add(l.a);
+      s.add(l.b);
+    });
+    return s;
+  }, [allLinks]);
+  const doneCount = React.useMemo(
+    () => [...allIds].filter((id) => statusOf.get(id) === "done").length,
+    [allIds, statusOf],
+  );
+
+  // The scoped set: with done hidden, a link survives only when both its ends are open.
+  const links = React.useMemo(
+    () =>
+      includeDone
+        ? allLinks
+        : allLinks.filter((l) => statusOf.get(l.a) !== "done" && statusOf.get(l.b) !== "done"),
+    [allLinks, includeDone, statusOf],
+  );
 
   // `links` is the unfiltered set and drives layout; `shown` only decides what is drawn, so a
   // type chip redraws the same map with fewer lines instead of rearranging it (AC-3).
   const shown = links.filter((l) => enabled[l.type]);
   const isFiltered = LINK_TYPES.some((t) => !enabled[t]);
 
-  const ids = React.useMemo(() => {
-    const s = new Set<string>();
-    links.forEach((l) => {
-      s.add(l.a);
-      s.add(l.b);
-    });
-    return [...s].sort();
-  }, [links]);
+  // Every open endpoint stays a node even when all its links lead to done work.
+  const ids = React.useMemo(
+    () => [...allIds].filter((id) => includeDone || statusOf.get(id) !== "done").sort(),
+    [allIds, includeDone, statusOf],
+  );
 
   const layoutEdges = React.useMemo(() => links.map((l) => ({ a: l.a, b: l.b })), [links]);
 
@@ -64,13 +147,32 @@ export function LinksGraphView() {
     height: H,
     pinned: pinsApi.pins,
   });
-  // A dragged node sits where the user put it; everything else where the layout put it.
-  const pos = React.useMemo(() => ({ ...laidOut, ...pinsApi.pins }), [laidOut, pinsApi.pins]);
+  // A dragged node sits where the user put it; everything else where the layout put it, and a
+  // node the layout has not reached yet sits on the first-pass spiral until it does.
+  const pos = React.useMemo(() => {
+    const missing = ids.filter((id) => !laidOut[id]);
+    const seed = missing.length ? seedPositions(missing, W, H) : {};
+    return { ...seed, ...laidOut, ...pinsApi.pins };
+  }, [ids, laidOut, pinsApi.pins]);
+  const firstPass = pending && ids.some((id) => !laidOut[id]);
 
   const find = useGraphFind(ids, (id) => id);
-  const hubs = React.useMemo(() => topByDegree(ids, layoutEdges, LOD_TOP_N), [ids, layoutEdges]);
 
   const nodeKind = (id: string) => (id.startsWith("R-") ? "request" : "item");
+  const nodeColor = (id: string) => {
+    if (nodeKind(id) === "request") return REQUEST_COLOR;
+    const st = statusOf.get(id);
+    return st ? STATUS_META[st].color : UNKNOWN_COLOR;
+  };
+  const legend = React.useMemo(() => {
+    const present = new Set<Status>();
+    ids.forEach((id) => {
+      const st = statusOf.get(id);
+      if (st) present.add(st);
+    });
+    return STATUS_ORDER.filter((st) => present.has(st));
+  }, [ids, statusOf]);
+  const hasRequests = ids.some((id) => nodeKind(id) === "request");
 
   // Highlight set: everything within `depth` rings of the selection (BFS, so expand keeps
   // working past ring one). Selecting a LINK still lights just its two endpoints.
@@ -162,6 +264,17 @@ export function LinksGraphView() {
                 </span>
               )}
             </div>
+          <button
+            onClick={() => setIncludeDone((v) => !v)}
+            aria-pressed={includeDone}
+            title={includeDone ? "Hide done items" : "Also lay out done items"}
+            className={cn(
+              "mr-1 rounded-lg border px-2.5 py-1 text-[11.5px] transition-colors",
+              includeDone ? "border-control-hover bg-surface-3 text-fg" : "border-control bg-surface-2 text-muted hover:text-fg",
+            )}
+          >
+            Include done{doneCount ? ` (${doneCount})` : ""}
+          </button>
           {(view.viewport.k !== 1 || view.viewport.x !== 0 || view.viewport.y !== 0) && (
             <button
               onClick={view.reset}
@@ -213,7 +326,7 @@ export function LinksGraphView() {
         {failed ? (
           <PlannerError message={FETCH_FAILED} onRetry={() => void linksQ.refetch()} />
         ) : isLoading ? (
-          <div className="p-8 text-center text-[13px] text-muted">Loading graph…</div>
+          <LoadingStep step={1} label="Fetching links" />
         ) : (
           <svg
             ref={view.svgRef}
@@ -262,18 +375,17 @@ export function LinksGraphView() {
               if (!p) return null;
               const active = !lit || lit.has(id);
               const kind = nodeKind(id);
-              const color = kind === "request" ? "#4fd6c4" : "#c6f24e";
+              const color = nodeColor(id);
               const pinned = pinsApi.isPinned(id);
               const focused = kb.focusId === id;
               const isHover = hoverId === id;
               const selectedHere = sel?.kind === "node" && sel.id === id;
               const showLabel =
-                view.viewport.k > LABEL_ZOOM ||
+                view.viewport.k >= LINKS_LABEL_ZOOM ||
                 selectedHere ||
                 focused ||
                 isHover ||
-                find.matches.has(id) ||
-                hubs.has(id);
+                find.matches.has(id);
               return (
                 <g
                   key={id}
@@ -284,7 +396,10 @@ export function LinksGraphView() {
                   ref={kb.registerNode(id)}
                   tabIndex={NODE_TAB_INDEX}
                   aria-label={
-                    `${kind} ${id}, ${degree[id] ?? 0} connections` + (pinned ? ", pinned" : "")
+                    `${kind} ${id}` +
+                    (statusOf.get(id) ? `, ${STATUS_META[statusOf.get(id)!].label.toLowerCase()}` : "") +
+                    `, ${degree[id] ?? 0} connections` +
+                    (pinned ? ", pinned" : "")
                   }
                   aria-pressed={selectedHere}
                   onFocus={() => kb.setFocusId(id)}
@@ -330,6 +445,63 @@ export function LinksGraphView() {
             })}
             </g>
           </svg>
+        )}
+
+        {!failed && !isLoading && (
+          <>
+            {firstPass && (
+              <div className="pointer-events-none absolute left-1/2 top-3 -translate-x-1/2 rounded-lg border border-line bg-surface-3/90">
+                <LoadingStep step={2} label={`Laying out ${ids.length} nodes`} />
+              </div>
+            )}
+            {ids.length > 0 && (
+              <div className="absolute right-4 top-3 flex flex-col items-end gap-2">
+                <div className="flex items-center gap-1 rounded-lg border border-control bg-surface-2/95 p-0.5 text-[11.5px] text-muted">
+                  <button
+                    aria-label="Zoom out"
+                    onClick={() => view.setViewport((v) => zoomAbout(v, 1 / ZOOM_STEP, W / 2, H / 2))}
+                    className="rounded px-2 py-0.5 hover:text-fg"
+                  >
+                    −
+                  </button>
+                  <span aria-label="Zoom level" className="w-10 text-center font-mono text-[10.5px] text-faint">
+                    {Math.round(view.viewport.k * 100)}%
+                  </span>
+                  <button
+                    aria-label="Zoom in"
+                    onClick={() => view.setViewport((v) => zoomAbout(v, ZOOM_STEP, W / 2, H / 2))}
+                    className="rounded px-2 py-0.5 hover:text-fg"
+                  >
+                    +
+                  </button>
+                  <button
+                    onClick={() => view.fitTo(ids.map((id) => pos[id]).filter(Boolean))}
+                    title="Frame every node (double-click the background resets the view)"
+                    className="rounded px-2 py-0.5 hover:text-fg"
+                  >
+                    Fit
+                  </button>
+                </div>
+                <div
+                  aria-label="Node legend"
+                  className="flex flex-col gap-1 rounded-lg border border-line bg-surface-2/90 px-2.5 py-2 text-[10.5px] text-muted"
+                >
+                  {legend.map((st) => (
+                    <span key={st} className="inline-flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full" style={{ background: STATUS_META[st].color }} />
+                      {STATUS_META[st].label}
+                    </span>
+                  ))}
+                  {hasRequests && (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full" style={{ background: REQUEST_COLOR }} />
+                      Request
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+          </>
         )}
 
         {(selLink || (sel?.kind === "node")) && (

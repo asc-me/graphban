@@ -12,12 +12,20 @@ This file is in the backend suite because the backend paths-filter already inclu
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
+BACKEND_PYPROJECT = REPO / "backend" / "pyproject.toml"
 
 # The gate itself, and the filter job the gate deliberately includes. Everything else
 # defined in the workflow is a suite whose result has to reach the gate.
@@ -29,9 +37,246 @@ GATE = "ci"
 # visible decision rather than a quiet widening of the guard below.
 NOT_GATED = {"security-scans"}
 
+# Jobs that are not suites: the filter, the gate, the pure-AST refusal ratchet and the
+# scan/attestation job. Everything else installs something and runs tests, so everything
+# else has to bound itself. Named, like NOT_GATED, so widening it is a visible decision —
+# and a NEW job defaults to being a suite, which is the direction that fails safe.
+NOT_SUITES = {"changes", "ci", "refusal-ratchet", "security-scans"}
+
+# GitHub's own default is 360 minutes, and longer on a self-hosted runner. A bound at that
+# ceiling is the default wearing a costume, so the guard refuses it: the incident this
+# exists for (GRPH-1928) was a shard that sat in `pytest -q -n auto` for over two hours.
+MAX_TIMEOUT_MINUTES = 60
+
+# The window the per-test ceiling in `[tool.pytest.ini_options]` has to sit inside
+# (GRPH-1934). A window and not the literal `300`, so retuning the ceiling stays a
+# pyproject edit; both ends are measured rather than round numbers.
+#   floor — `timeout = 0` is pytest-timeout's own "no ceiling", so it has to be refused as
+#     hard as an absent key, and anything under a minute turns the suite's own documented
+#     waits into red jobs: the heaviest FILE in tests/shard_weights.json is 29.33s of
+#     measured setup+call, and the longest explicit wait in a test is a `time.sleep(30)`
+#     inside a generated CHILD process.
+#   ceiling — exclusive, and derived from the job bound this file already enforces. At or
+#     above `MAX_TIMEOUT_MINUTES` the job-level `timeout-minutes` kills the shard first, so
+#     the per-test ceiling can never fire: it names no test and leaves exactly the
+#     unbounded hang GRPH-1928 was filed to remove, now wearing a configured-looking value.
+MIN_PER_TEST_SECONDS = 60
+MAX_PER_TEST_SECONDS = MAX_TIMEOUT_MINUTES * 60
+
+# Backend jobs, keyed on their working directory rather than a job list so a NEW one defaults
+# to being covered — the direction that fails safe. `BACKEND_SUITES` run pytest;
+# `backend-packaging` installs the wheel and runs import checks, so it is held to the lock by
+# the same guard without being asked to run a suite it does not have.
+BACKEND_WORKDIR = "backend"
+BACKEND_SUITES = {"backend-sqlite", "backend-postgres"}
+BACKEND_INSTALLS = BACKEND_SUITES | {"backend-packaging"}
+LOCK_WRITE = "lock_constraints.py write uv.lock"
+LOCK_CHECK = "lock_constraints.py check uv.lock"
+
 
 def _workflow() -> dict:
     return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+
+
+def _toml(path: Path) -> dict:
+    return tomllib.loads(path.read_text(encoding="utf-8"))
+
+
+def _backend_installs() -> dict[str, list[tuple[int, str]]]:
+    """`{job: [(step index, run script)]}` for every job that pip-installs the backend."""
+    out: dict[str, list[tuple[int, str]]] = {}
+    for name, job in _workflow()["jobs"].items():
+        defaults = (job.get("defaults") or {}).get("run") or {}
+        if defaults.get("working-directory") != BACKEND_WORKDIR:
+            continue
+        steps = [(i, step.get("run") or "") for i, step in enumerate(job.get("steps", []))]
+        if any("uv pip install" in run for _, run in steps):
+            out[name] = steps
+    return out
+
+
+def test_every_backend_install_is_held_to_the_lock():
+    """GRPH-1932: the test jobs floated while the shipped installs were held to uv.lock.
+
+    Every backend suite job ran a bare `uv pip install -e ".[dev]"`, which resolves from
+    pyproject's specifiers and never reads `backend/uv.lock`. Measured 2026-11-25: that
+    install gave fastapi 0.165.0 / starlette 1.10.0, while the lock — what pip-audit scans,
+    what `backend/Dockerfile` installs and what a deploy runs — pins 0.139.2 / 1.3.1. The one
+    job that did install under the lock ran no pytest. So `suite_green` attested a dependency
+    set no deployment runs and nothing said so: a regression at the pinned versions shipped
+    untested, and a red suite could arrive from an upstream release with no commit here. Two
+    absences reading as a clean result, which is why the fix is a gate and not a comment.
+
+    GRPH-1615 faced the same fork on the install side and chose to hold the install to the
+    lock rather than move the scan. This is that decision on the test side, enforced with the
+    same three moves: `lock_constraints.py write` → `uv pip install -c` → `check`.
+
+    Sabotage: drop `-c` from a backend `uv pip install`; drop a `write` or `check` step;
+    point `-c` at a path no step wrote; move `check` above the install; drop the pytest step
+    from a suite job; or add a backend job that installs without any of it.
+    """
+    jobs = _backend_installs()
+    assert jobs, f"no job pip-installs under {BACKEND_WORKDIR}/ — this guard asserts nothing"
+    # Named, so a job losing `working-directory: backend` fails here instead of silently
+    # leaving the selector and taking the guard's coverage with it.
+    missing = sorted(BACKEND_INSTALLS - set(jobs))
+    assert not missing, f"no longer selected as a backend install job: {missing}"
+
+    for name, steps in sorted(jobs.items()):
+        installs = [(i, run) for i, run in steps if "uv pip install" in run]
+        wrote = [(i, run) for i, run in steps if LOCK_WRITE in run]
+        checked = [(i, run) for i, run in steps if LOCK_CHECK in run]
+
+        assert wrote, (
+            f"{name}: no step runs `{LOCK_WRITE}`, so nothing derives pip constraints from the "
+            "lock and the install resolves from pyproject's specifiers (GRPH-1932).")
+        assert checked, (
+            f"{name}: nothing runs `{LOCK_CHECK}`, so the install is pointed at the lock but "
+            "never held to it — a version that disagreed would pass unnoticed (GRPH-1615).")
+        assert wrote[0][0] < checked[0][0], f"{name}: `{LOCK_CHECK}` runs before the write"
+
+        for i, run in installs:
+            assert " -c " in run, (
+                f"{name} step {i} installs with no `-c` constraints: {run.strip()!r}. It "
+                "resolves from pyproject's specifiers and floats on every upstream release, so "
+                "the suite attests a dependency set no deployment runs (GRPH-1932).")
+            # The path `-c` names must be the path the `write` step produced, or the install is
+            # constrained by a stale file that happens to still exist.
+            arg = run.split(" -c ", 1)[1].strip()
+            assert arg and arg in wrote[0][1], (
+                f"{name} step {i} constrains from {arg!r}, which its `{LOCK_WRITE}` step does "
+                f"not write: {wrote[0][1].strip()!r}")
+            assert wrote[0][0] < i, f"{name}: step {i} installs before the constraints are written"
+
+        assert installs[-1][0] < checked[0][0], (
+            f"{name}: `{LOCK_CHECK}` runs before the install it is supposed to check, so it "
+            "attests an empty venv and passes whatever the install then does.")
+
+        if name in BACKEND_SUITES:
+            # Without this the job could hold a venv to the lock, run nothing in it, and still
+            # report green — the same absence the item exists to remove, one level up.
+            suite = [i for i, run in steps if "pytest" in run]
+            assert suite and suite[-1] > checked[0][0], (
+                f"{name} runs no pytest after `{LOCK_CHECK}`, so it proves the venv matches the "
+                "lock and attests nothing about the suite that ran in it.")
+
+
+def test_every_suite_job_bounds_itself():
+    """GRPH-1928: a hung pytest held a drain for hours because no job set a timeout.
+
+    CI run 45505794524 (PR #2272) left `Backend tests (Postgres + pgvector) (1/3)` in
+    `pytest -q -n auto` from 22:59Z until a person cancelled it at 01:14Z. The other two
+    shards had finished in minutes. Nothing in the workflow bounded the job, so the only
+    limit was GitHub's default, and the drain read the whole wait as
+    `review_waits_on_ci ... in_progress` — neither red nor green, just still going.
+
+    Each job's number is ~2x its measured duration with the measurement in a comment; this
+    guard is what keeps a new suite job from arriving without one.
+
+    Sabotage: delete `timeout-minutes` from any suite job, or set one to 360.
+    """
+    jobs = _workflow()["jobs"]
+    suites = set(jobs) - NOT_SUITES
+    assert suites, "no suite jobs left — this guard would assert nothing"
+    # An exemption that names a job that no longer exists hides a rename.
+    assert NOT_SUITES <= set(jobs), f"NOT_SUITES names missing job(s): {sorted(NOT_SUITES - set(jobs))}"
+
+    unbounded = sorted(n for n in suites if not jobs[n].get("timeout-minutes"))
+    assert not unbounded, (
+        f"job(s) {unbounded} run tests with no `timeout-minutes`, so a hang is bounded only "
+        f"by GitHub's 360-minute default (longer on a self-hosted runner) and the drain waits "
+        f"the whole time (GRPH-1928). Set one at ~2x the job's measured duration and cite "
+        f"the measurement in a comment."
+    )
+    oversized = sorted(
+        (n, jobs[n]["timeout-minutes"]) for n in suites
+        if not isinstance(jobs[n]["timeout-minutes"], int)
+        or not 1 <= jobs[n]["timeout-minutes"] <= MAX_TIMEOUT_MINUTES
+    )
+    assert not oversized, (
+        f"job(s) {oversized} are bounded by something that is not an integer minute count in "
+        f"1..{MAX_TIMEOUT_MINUTES}. A bound at GitHub's own 360-minute default is no bound."
+    )
+
+
+def test_the_per_test_ceiling_is_still_configured():
+    """GRPH-1934: deleting `timeout = 300` left the whole backend suite green.
+
+    GRPH-1928 delivered two layers of bound and only the job-level one got a guard. The
+    per-test ceiling lives in `[tool.pytest.ini_options]`, and nothing read it: two
+    reviewers on separate seats deleted it at head 864f1256 and measured 126 and 459 tests
+    still passing at rc=0, the second across every backend test file that reads the workflow
+    or a pyproject — not a selection that happened to miss a guard, because there was none.
+
+    The silence is the trap. pytest-timeout stays installed (a dev extra, pinned 2.4.0 by
+    the lock), so pytest does not even warn `Unknown config option: timeout`. The plugin
+    loads, the suite goes fully green, and a hang has regained exactly the unbounded
+    behaviour GRPH-1928 was filed to remove — an absence reading as a clean result, which
+    is why this is a gate and not a comment. The mechanism itself is live when configured:
+    at the same head a scratch test sleeping five seconds under `-o timeout=2` ended at
+    3.10s with `Failed: Timeout (>2.0s) from pytest-timeout.` and named the stuck test.
+
+    The fleet distribution's own ceiling in fleet/pyproject.toml is asserted in
+    fleet/tests/test_packaging.py, not here: the `backend` paths-filter in
+    .github/workflows/ci.yml does not include fleet/pyproject.toml, so a fleet-only PR that
+    deleted it would never run this file and the guard would be silent about the one change
+    it exists for.
+
+    Sabotage: delete `timeout = 300` from backend/pyproject.toml; set it to 0; set it to
+    7200; quote it (`timeout = "300"`).
+    """
+    assert BACKEND_PYPROJECT.exists(), f"{BACKEND_PYPROJECT} is gone — this guard read nothing"
+    ini = _toml(BACKEND_PYPROJECT).get("tool", {}).get("pytest", {}).get("ini_options")
+    assert ini, (
+        "backend/pyproject.toml has no [tool.pytest.ini_options], so the per-test ceiling "
+        "is gone with it (GRPH-1934)."
+    )
+
+    timeout = ini.get("timeout")
+    assert timeout is not None, (
+        "backend/pyproject.toml's [tool.pytest.ini_options] sets no `timeout`, so there is no "
+        "per-test ceiling: a hung test is bounded only by the job-level `timeout-minutes`, "
+        "which kills the whole shard and names no test (GRPH-1934). pytest-timeout is still "
+        "installed, so pytest warns about nothing and the suite stays green without it."
+    )
+    assert isinstance(timeout, int) and MIN_PER_TEST_SECONDS <= timeout < MAX_PER_TEST_SECONDS, (
+        f"backend/pyproject.toml sets timeout = {timeout!r}, which is not an integer second "
+        f"count in {MIN_PER_TEST_SECONDS}..<{MAX_PER_TEST_SECONDS}. 0 is pytest-timeout's own "
+        "no-ceiling; at or above the job-level `timeout-minutes` the job dies first and names "
+        "no test (see MIN_PER_TEST_SECONDS / MAX_PER_TEST_SECONDS)."
+    )
+
+
+def test_the_postgres_shards_let_idle_workers_take_a_held_workers_queue():
+    """GRPH-2033: one held worker stalled a Postgres shard at 94% until the job bound.
+
+    Run 48500483335, `Backend tests (Postgres + pgvector) (2/3)`, printed 94% and then
+    nothing for the three minutes before `timeout-minutes` cancelled it, with no FAILED
+    line. xdist's default `--dist load` gives each worker its tests in chunks and never
+    moves them, so the tests queued behind one slow or wedged test wait for it while every
+    other worker is idle. Measured on the locked pytest-xdist (3.8.0), 3000 10-ms tests with
+    one parked 40s, `-n 4`: `load` stops at 94.4% with 167 tests queued on the parked
+    test's worker; `worksteal` reaches 99.9% and leaves 1.
+
+    This pins the scheduler and that the change is only the scheduler: the worker count and
+    the job bound are what they were, and the step has no retry.
+
+    Sabotage: drop `--dist worksteal` from the backend-postgres pytest step, or set it to
+    `--dist load`.
+    """
+    job = _workflow()["jobs"]["backend-postgres"]
+    runs = [s["run"] for s in job["steps"] if "-m pytest" in (s.get("run") or "")]
+    assert len(runs) == 1, f"backend-postgres runs pytest in {len(runs)} steps, expected one"
+    args = runs[0].split()
+    assert "--dist" in args and args[args.index("--dist") + 1] == "worksteal", (
+        f"backend-postgres runs `{runs[0]}`: without `--dist worksteal` the tests queued "
+        "behind one held test wait for it while the other workers idle (GRPH-2033)."
+    )
+    # Only the scheduler changed. Four workers, the 15-minute bound, and no rerun plugin flag.
+    assert "-n" in args and args[args.index("-n") + 1] == "auto", runs[0]
+    assert job["env"]["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "4"
+    assert job["timeout-minutes"] == 15
+    assert not [a for a in args if a.startswith(("--reruns", "--maxschedchunk"))], runs[0]
 
 
 def test_ci_gate_covers_every_job():
@@ -96,19 +341,42 @@ def test_every_job_declares_which_changes_it_needs():
     )
 
 
-def test_windows_job_gates_fleet_and_cli_on_windows_latest():
-    """GRPH-855: Ubuntu-only CI let POSIX-only fleet breaks stay green (GRPH-588)."""
-    job = _workflow()["jobs"]["windows"]
-    assert job["runs-on"] == "windows-latest"
-    guard = job["if"]
-    assert "fleet" in guard and "cli" in guard, (
-        f"windows job if: {guard!r} — a fleet- or cli-only PR would not pay for it, "
-        "which is the opposite of a Windows gate"
+# GRPH-2461: the Windows gate is one job per suite, each gated on its own suite's change
+# output, so a cli-only PR does not pay the ~20 min fleet suite on Windows.
+WINDOWS_JOBS = {"windows-fleet": "fleet", "windows-cli": "cli"}
+
+
+def test_each_windows_job_gates_only_on_its_own_suite_on_windows_latest():
+    """GRPH-855: Ubuntu-only CI let POSIX-only fleet breaks stay green (GRPH-588).
+
+    GRPH-2461: one `windows` job ran both suites when EITHER changed, so a cli-only PR waited
+    ~17 min for a fleet suite it did not touch (PR #3068). Each Windows job names its own
+    suite's output and not the other's. Sabotage: add `|| needs.changes.outputs.cli ==
+    'true'` to `windows-fleet`'s `if`, or drop `windows-cli` entirely.
+    """
+    jobs = _workflow()["jobs"]
+    assert "windows" not in jobs, (
+        "the combined `windows` job is back: a fleet- or cli-only PR pays both suites"
     )
+    for name, suite in WINDOWS_JOBS.items():
+        assert name in jobs, f"no `{name}` job — {suite} changes are not gated on Windows"
+        job = jobs[name]
+        assert job["runs-on"] == "windows-latest", (name, job["runs-on"])
+        guard = job["if"]
+        other = next(s for s in WINDOWS_JOBS.values() if s != suite)
+        assert f"needs.changes.outputs.{suite} == 'true'" in guard, (
+            f"{name} if: {guard!r} — a {suite}-only PR would not pay for it, which is the "
+            "opposite of a Windows gate"
+        )
+        assert f"outputs.{other}" not in guard, (
+            f"{name} if: {guard!r} also names {other}, so a {other}-only PR pays the "
+            f"{suite} suite on Windows — the cost GRPH-2461 removed"
+        )
+        assert "needs.changes.outputs.stamp_only != 'true'" in guard, (name, guard)
 
 
 def test_windows_pytest_is_not_an_interactive_shell_wrapper():
-    """The job this item adds must not die to the wrapper that runs pytest.
+    """The Windows jobs must not die to the wrapper that runs pytest.
 
     First tip of PR #759 used the default Windows shell (pwsh). A child `stop()` sends
     CTRL_BREAK; pwsh treated it as a break-into-debugger (`Entering debug mode`) and
@@ -119,24 +387,123 @@ def test_windows_pytest_is_not_an_interactive_shell_wrapper():
     STATUS_CONTROL_C_EXIT (-1073741510) — the bounce.
 
     bash on the Windows runner does neither. Stdin from `/dev/null` so a leftover
-    prompt cannot hang the runner. Sabotage: put `shell: cmd` back on a pytest step.
+    prompt cannot hang the runner. Checked on every Windows job (GRPH-2461 split one into
+    two). Sabotage: put `shell: cmd` back on a pytest step in either job, or drop a
+    `</dev/null`.
     """
-    job = _workflow()["jobs"]["windows"]
-    pytest_steps = [
-        step for step in job["steps"] if "pytest" in str(step.get("run", ""))
-    ]
-    assert pytest_steps, "windows job never invokes pytest"
-    for step in pytest_steps:
-        shell = step.get("shell")
-        assert shell == "bash", (
-            f"step {step.get('name')!r} uses shell: {shell!r}. pwsh enters its "
-            "debugger on CTRL_BREAK; cmd.exe prompts Terminate batch job (Y/N)? — "
-            "both killed PR #759. bash does not."
-        )
-        assert "</dev/null" in step["run"], (
-            f"step {step.get('name')!r} leaves pytest stdin attached — a TTY or a "
-            "cmd.exe Y/N prompt can hang the runner. Redirect from /dev/null."
-        )
+    jobs = _workflow()["jobs"]
+    for name in WINDOWS_JOBS:
+        pytest_steps = [
+            step for step in jobs[name]["steps"] if "pytest" in str(step.get("run", ""))
+        ]
+        assert pytest_steps, f"{name} job never invokes pytest"
+        for step in pytest_steps:
+            shell = step.get("shell")
+            assert shell == "bash", (
+                f"{name} step {step.get('name')!r} uses shell: {shell!r}. pwsh enters its "
+                "debugger on CTRL_BREAK; cmd.exe prompts Terminate batch job (Y/N)? — "
+                "both killed PR #759. bash does not."
+            )
+            invocations = [
+                line for line in step["run"].splitlines()
+                if "-m pytest" in line
+            ]
+            assert invocations, (name, step.get("name"))
+            for line in invocations:
+                assert "</dev/null" in line, (
+                    f"{name} step {step.get('name')!r} leaves pytest stdin attached in "
+                    f"{line.strip()!r} — a TTY or a cmd.exe Y/N prompt can hang the runner. "
+                    "Redirect from /dev/null."
+                )
+
+
+def test_both_cli_jobs_run_the_suite_in_parallel():
+    """GRPH-2461: the cli suite is 130s serial and 27s under `-n auto`, with the time spread
+    evenly. Both cli jobs run it under xdist, and xdist is in the dev extra they install.
+    Sabotage: drop `-n auto` from either job, or `pytest-xdist` from cli/pyproject.toml."""
+    jobs = _workflow()["jobs"]
+    for name in ("cli-tests", "windows-cli"):
+        runs = [
+            line for step in jobs[name]["steps"]
+            for line in str(step.get("run", "")).splitlines() if "-m pytest" in line
+        ]
+        assert runs, f"{name} never invokes pytest"
+        for line in runs:
+            assert "-n auto" in line, f"{name} runs the cli suite serially: {line.strip()!r}"
+    dev = tomllib.loads((REPO / "cli" / "pyproject.toml").read_text())[
+        "project"]["optional-dependencies"]["dev"]
+    assert any(d.startswith("pytest-xdist") for d in dev), (
+        f"cli dev extra {dev!r} lacks pytest-xdist, so `-n auto` is an unknown option"
+    )
+
+
+def test_both_fleet_jobs_run_the_suite_in_parallel_and_name_the_slow_tests():
+    """GRPH-2462: both fleet jobs run the suite under xdist and print the slowest tests.
+
+    `--durations=25` is the part that keeps this true. The fleet suite went from 734s to
+    under four minutes by removing waits nobody had seen: about 35 tests each ran the host's
+    vendor CLIs for 20-64s, and the rest paid a 50ms sleep on most calls to a mock server.
+    A slow test that CI never names comes back the same way.
+
+    The collection-only pass in `windows-fleet` stays serial: it runs no tests, and
+    `windows-shard-check` compares its ids line for line.
+
+    Sabotage: drop `-n auto` or `--durations=25` from either job, or `pytest-xdist` from
+    fleet/pyproject.toml or fleet/uv.lock.
+    """
+    jobs = _workflow()["jobs"]
+    for name in ("fleet", "windows-fleet"):
+        runs = [
+            line for step in jobs[name]["steps"]
+            for line in str(step.get("run", "")).splitlines()
+            if "-m pytest" in line and "--collect-only" not in line
+        ]
+        assert runs, f"{name} never runs the fleet suite"
+        for line in runs:
+            assert "-n auto" in line, f"{name} runs the fleet suite serially: {line.strip()!r}"
+            assert "--durations=25" in line, (
+                f"{name} does not name its slowest tests: {line.strip()!r}"
+            )
+    dev = tomllib.loads((REPO / "fleet" / "pyproject.toml").read_text())[
+        "project"]["optional-dependencies"]["dev"]
+    assert any(d.startswith("pytest-xdist") for d in dev), (
+        f"fleet dev extra {dev!r} lacks pytest-xdist, so `-n auto` is an unknown option"
+    )
+    locked = tomllib.loads((REPO / "fleet" / "uv.lock").read_text())["package"]
+    assert any(p["name"] == "pytest-xdist" for p in locked), (
+        "fleet/uv.lock does not lock pytest-xdist; run `uv lock` in fleet/"
+    )
+
+
+def test_the_canvas_bench_does_not_apt_install():
+    """GRPH-1514: the bench step must not ask apt for Chromium's libraries.
+
+    From 2026-11-11 the frontend job's `playwright install --with-deps chromium`
+    failed on every PR. GitHub's ubuntu-26.04 image (ubuntu26/20261101.186)
+    could not resolve archive.ubuntu.com or security.ubuntu.com, and the
+    install exited 100 (run 43047053446, attempt 1). The libraries are
+    installed once on the graphban-ci hosts, so the step only fetches the
+    browser. Putting `--with-deps` back, or moving this job to ubuntu-latest,
+    is the failure.
+    """
+    job = _workflow()["jobs"]["frontend"]
+    runs_on = job["runs-on"]
+    if isinstance(runs_on, str):
+        runs_on = [runs_on]
+    assert "graphban-ci" in runs_on, (
+        f"frontend runs-on {runs_on!r} — ubuntu-latest is the image whose apt "
+        "mirrors the bench could not resolve"
+    )
+    assert "ubuntu-latest" not in runs_on
+    step = next(
+        (s for s in job["steps"] if s.get("name") == "Canvas perf bench"),
+        None,
+    )
+    assert step is not None, "frontend job has no Canvas perf bench step"
+    script = step["run"]
+    assert "pnpm exec playwright install chromium" in script, script
+    assert "--with-deps" not in script, script
+    assert "pnpm bench" in script, script
 
 
 def test_no_ci_step_pushes():
@@ -151,3 +518,234 @@ def test_no_ci_step_pushes():
     pushing = [f"{name}: {step.get('name') or step['run'][:40]}" for name, step in steps
                if "git push" in (step.get("run") or "")]
     assert pushing == [], pushing
+
+
+def test_a_windows_fleet_leg_that_dies_without_a_summary_says_so():
+    """GRPH-2484: a leg ended from outside (0xC000013A, a console Ctrl-Break) printed only
+    `Process completed with exit code -1073741510.` — no FAILED line, no summary — so the
+    CI-red note had nothing to quote and no test was named.
+
+    The suite step keeps pytest's output and exit status and sets the per-test trail; a
+    separate `if: failure()` step (a fresh shell, since the event can end the first one)
+    names the exit, says no test reported a failure, and lists the tests in flight.
+    Sabotage: drop the `failure()` step, the `shard-exit.txt` record, or the trail env.
+    """
+    steps = _workflow()["jobs"]["windows-fleet"]["steps"]
+    suite = next(
+        s for s in steps
+        if "-m pytest" in str(s.get("run", "")) and "-n auto" in str(s.get("run", ""))
+    )
+    run = suite["run"]
+    assert "GBFLEET_TEST_TRAIL=" in run, "the leg leaves no per-test trail to read"
+    assert "tee shard-suite.log" in run, "the leg keeps no copy of pytest's output"
+    assert "PIPESTATUS[0]" in run and "shard-exit.txt" in run, (
+        "the leg does not record pytest's own exit status (tee's would hide it)"
+    )
+    after = steps[steps.index(suite) + 1:]
+    namer = [s for s in after if s.get("if") == "failure()" and "shard-exit.txt" in str(s.get("run", ""))]
+    assert namer, "no failure() step names the exit when pytest printed no summary"
+    body = namer[0]["run"]
+    assert "no test reported a failure" in body
+    assert "test-trail" in body, "the failure step does not list the tests in flight"
+    assert namer[0].get("shell") == "bash"
+
+
+def _exit_namer() -> str:
+    steps = _workflow()["jobs"]["windows-fleet"]["steps"]
+    return next(
+        s["run"] for s in steps
+        if s.get("if") == "failure()" and "shard-exit.txt" in str(s.get("run", ""))
+    )
+
+
+def _run_exit_namer(leg: Path) -> str:
+    """Run the step's own script the way Actions' `shell: bash` does, in `leg`."""
+    done = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", _exit_namer()],
+        cwd=leg, capture_output=True, text=True, timeout=60,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stderr == "", done.stderr
+    return done.stdout
+
+
+_RED_AND_GREEN = "def test_green():\n    assert True\n\n\ndef test_red():\n    assert 1 == 2\n"
+# After the session's last test, pytest's clock is moved on 75 seconds, so pytest itself
+# prints the duration a real Windows shard has: from a minute up it adds ` (h:mm:ss)`.
+# `time` is what pytest 8.3 measures the session with, `perf_counter` what 8.4 on does.
+_A_CLOCK_MOVED_ON = (
+    "import _pytest.timing as timing\n\n\n"
+    "def pytest_sessionfinish(session):\n"
+    "    for name in ('time', 'perf_counter'):\n"
+    "        real = getattr(timing, name)\n"
+    "        setattr(timing, name, lambda real=real: real() + 75)\n"
+)
+
+# shape -> (the sample's files, pytest's flags, its exit status, its last line).
+# The last line is what pytest printed, colour codes off; `S` stands for the seconds.
+_SUMMARY_SHAPES: dict[str, tuple[dict[str, str], list[str], int, str]] = {
+    # `-q` as the leg runs it; with the CRLF line ends Windows Python writes; with colour
+    # forced; and unquiet, where the line has its `====` border.
+    "quiet": ({"test_sample.py": _RED_AND_GREEN}, ["-q"], 1, "1 failed, 1 passed in S"),
+    "quiet-crlf": ({"test_sample.py": _RED_AND_GREEN}, ["-q"], 1, "1 failed, 1 passed in S"),
+    "quiet-colour": (
+        {"test_sample.py": _RED_AND_GREEN}, ["-q", "--color=yes"], 1, "1 failed, 1 passed in S"),
+    "bordered": ({"test_sample.py": _RED_AND_GREEN}, [], 1, "=+ 1 failed, 1 passed in S =+"),
+    # ONE category, so ` in ` follows it directly: a shard where every selected test
+    # is red, alone and as xdist prints it, plain and coloured.
+    "only-red": (
+        {"test_sample.py": "def test_red():\n    assert 1 == 2\n"}, ["-q"], 1, "1 failed in S"),
+    "only-red-xdist": (
+        {"test_sample.py": "def test_red():\n    assert 1 == 2\n"}, ["-q", "-n", "2"], 1,
+        "1 failed in S"),
+    "only-red-colour": (
+        {"test_sample.py": "def test_red():\n    assert 1 == 2\n"}, ["-q", "--color=yes"], 1,
+        "1 failed in S"),
+    # A module that does not import: under xdist, as the leg runs, pytest exits 1; serial,
+    # it stops at collection and exits 2. Either way the summary is `1 error in`.
+    "import-error-xdist": (
+        {"test_sample.py": "import no_such_module_grph_2484\n\n\ndef test_x():\n    pass\n"},
+        ["-q", "-n", "2"], 1, "1 error in S"),
+    "import-error": (
+        {"test_sample.py": "import no_such_module_grph_2484\n\n\ndef test_x():\n    pass\n"},
+        ["-q"], 2, "1 error in S"),
+    # Nothing collected: exit 5, and a summary with no count in it.
+    "no-tests": ({"test_sample.py": "X = 1\n"}, ["-q"], 5, "no tests ran in S"),
+    # Every part pytest can put after the first, a singular `warning` among them.
+    "many-parts": (
+        {"test_sample.py": (
+            "import warnings\n\nimport pytest\n\n\n"
+            "def test_green():\n    warnings.warn('w')\n\n\n"
+            "def test_red():\n    assert 1 == 2\n\n\n"
+            "@pytest.mark.skip\ndef test_skipped():\n    pass\n\n\n"
+            "@pytest.mark.xfail\ndef test_xfailed():\n    assert 0\n"
+        )}, ["-q"], 1, "1 failed, 1 passed, 1 skipped, 1 xfailed, 1 warning in S"),
+    # A run of a minute or more, which every real shard is: ` (0:01:15)` after the seconds.
+    "over-a-minute": (
+        {"test_sample.py": _RED_AND_GREEN, "conftest.py": _A_CLOCK_MOVED_ON}, ["-q"], 1,
+        r"1 failed, 1 passed in S \(0:01:15\)"),
+    "over-a-minute-bordered": (
+        {"test_sample.py": _RED_AND_GREEN, "conftest.py": _A_CLOCK_MOVED_ON}, [], 1,
+        r"=+ 1 failed, 1 passed in S \(0:01:15\) =+"),
+}
+
+
+def _real_pytest_run(where: Path, files: dict[str, str], *flags: str) -> tuple[int, str]:
+    """What `pytest <flags> --durations=25` really prints for the sample in `files`.
+
+    Real output, not a remembered line: the first build of this step matched a `====`
+    border that `-q` does not print, and the second a `, ` after the first category that
+    a one-category summary does not have. A hand-written sample agreed with both.
+    """
+    where.mkdir()
+    (where / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    for name, body in files.items():
+        (where / name).write_text(body, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "PY_COLORS", "FORCE_COLOR"))}
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", *flags, "--durations=25", "-p", "no:cacheprovider",
+         "-c", "pytest.ini", "test_sample.py"],
+        cwd=where, env=env, capture_output=True, text=True, timeout=120,
+    )
+    return done.returncode, done.stdout + done.stderr
+
+
+_needs_bash = pytest.mark.skipif(
+    shutil.which("bash") is None or sys.platform == "win32",
+    reason="runs the step's bash script; the backend suite's CI hosts have bash",
+)
+
+
+@_needs_bash
+@pytest.mark.parametrize("shape", sorted(_SUMMARY_SHAPES))
+def test_a_run_that_printed_its_summary_is_not_reported_as_a_summaryless_death(tmp_path, shape):
+    """GRPH-2484, both bounces: the step asks "did pytest print a summary" and twice
+    answered no to a line pytest really prints. First the pattern required the `====`
+    border, and the leg runs `pytest -q`, whose last line is bare. Then it required a
+    `, ` or a space after the first category AND a space before `in`, so a summary with
+    ONE category (`1 failed in 0.01s`, `1 error in 0.30s`) had no space left to match.
+    Each time an ordinary red leg was annotated `::error::The test run printed no summary
+    line ... 0xC000013A` — false, and the line the CI-red note quotes.
+
+    Every shape in `_SUMMARY_SHAPES` is real pytest output, checked to be the shape it
+    claims before the step reads it. The step must quote that line whole and annotate
+    nothing.
+    Sabotage: put `[, ].*` back after the first category, put `^=+ ` back at the front,
+    drop the `( \\([0-9:]+\\))?`, or drop the `tr -d '\\r'`.
+    """
+    files, flags, exit_status, last_line = _SUMMARY_SHAPES[shape]
+    status, out = _real_pytest_run(tmp_path / "sample", files, *flags)
+    raw_last = out.rstrip().splitlines()[-1]
+    last = re.sub(r"\x1b\[[0-9;]*m", "", raw_last)
+    # Each shape is the shape it claims to be, or the case proves nothing.
+    assert status == exit_status, out
+    assert re.fullmatch(last_line.replace("S", r"[0-9]+\.[0-9]{2}s"), last), out
+    assert ("\x1b[" in raw_last) == shape.endswith("-colour"), raw_last
+    if shape == "quiet-crlf":
+        out = out.replace("\n", "\r\n")
+    leg = tmp_path / "fleet"
+    leg.mkdir()
+    (leg / "shard-suite.log").write_bytes(out.encode("utf-8"))
+    recorded = f"{status}\r\n" if shape == "quiet-crlf" else f"{status}\n"
+    (leg / "shard-exit.txt").write_bytes(recorded.encode("utf-8"))
+
+    said = _run_exit_namer(leg)
+    assert "::error::" not in said, said
+    assert "0xC000013A" not in said and "no test reported a failure" not in said, said
+    assert said == f"The suite ran to its summary line (exit {status}): {last}\n", said
+
+
+@_needs_bash
+@pytest.mark.parametrize("recorded, names", [
+    (None, "left no exit code"),
+    ("-1073741510", "exited -1073741510. That is the Ctrl-C exit"),
+    ("3221225786", "exited 3221225786. That is the Ctrl-C exit"),
+])
+def test_a_leg_ended_mid_run_names_the_exit_and_the_tests_in_flight(tmp_path, recorded, names):
+    """Acceptance 4: dots and no summary. One `::error::` line names the exit code, says
+    no test reported a failure, and the tests still running are listed under it — whether
+    the step's shell lived to record the exit status or was ended by the same event."""
+    leg = tmp_path / "fleet"
+    (leg / "test-trail").mkdir(parents=True)
+    (leg / "shard-suite.log").write_bytes(
+        b"........................................................................ [ 12%]\r\n"
+        b"........................................................................ [ 25%]\r\n"
+        b"....................................."
+    )
+    if recorded is not None:
+        (leg / "shard-exit.txt").write_text(recorded + "\n", encoding="utf-8")
+    (leg / "test-trail" / "gw0.txt").write_bytes(
+        b"start\ttests/a.py::done\r\nend\ttests/a.py::done\r\nstart\ttests/b.py::running\r\n"
+    )
+    (leg / "test-trail" / "gw1.txt").write_bytes(b"start\ttests/c.py::also\r\nend\ttests/c.py::also\r\n")
+
+    said = _run_exit_namer(leg)
+    errors = [line for line in said.splitlines() if line.startswith("::error::")]
+    assert len(errors) == 1, said
+    assert "printed no summary line; no test reported a failure" in errors[0]
+    assert names in errors[0] and "0xC000013A" in errors[0], errors[0]
+    after = said.split("Tests started and not finished when it ended:\n", 1)[1]
+    assert after.split() == ["tests/b.py::running"], said
+
+
+@_needs_bash
+def test_the_exit_namer_claims_no_ctrl_c_it_cannot_see(tmp_path):
+    """The step runs after ANY failed step in the job. A leg whose install failed never
+    ran pytest, and a pytest that stopped on its own (a usage error is exit 4, no summary)
+    was not ended by a console event: neither may be annotated as the 0xC000013A death."""
+    never = tmp_path / "never" / "fleet"
+    never.mkdir(parents=True)
+    said = _run_exit_namer(never)
+    assert "::error::" not in said and "never started" in said, said
+
+    usage = tmp_path / "usage" / "fleet"
+    usage.mkdir(parents=True)
+    (usage / "shard-suite.log").write_text(
+        "ERROR: usage: __main__.py [options] [file_or_dir] [file_or_dir] [...]\n"
+        "__main__.py: error: unrecognized arguments: --nope\n", encoding="utf-8")
+    (usage / "shard-exit.txt").write_text("4\n", encoding="utf-8")
+    said = _run_exit_namer(usage)
+    error = next(line for line in said.splitlines() if line.startswith("::error::"))
+    assert "exited 4, not a code this step reads as the Ctrl-C exit" in error, error
+    assert "ended the process" not in error and "does to every process" not in error, error
+    assert "(none recorded in test-trail/)" in said, said

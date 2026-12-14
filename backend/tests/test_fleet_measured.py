@@ -6,7 +6,7 @@ that matters: pooling lanes together makes the per-lane test fail.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import select
@@ -48,7 +48,23 @@ def db(_clean_database):
         s.close()
 
 
-T0 = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
+#: GRPH-2069. Rows sit this far behind the clock `measured()` reads, never at a calendar
+#: date: a pinned 2026-09-01 left `WINDOW_DAYS` (90) on 2026-11-30 and every run went red.
+AGE = timedelta(days=10)
+
+
+def _t0() -> datetime:
+    return dsvc._now() - AGE
+
+
+@pytest.fixture(autouse=True, params=[0, 365], ids=["today", "a-year-ahead"])
+def clock(request, monkeypatch):
+    """Every test here runs twice: on today's clock, and with the clock `measured()` reads
+    moved a year ahead. A row pinned to a calendar date fails the second run."""
+    if request.param:
+        real = dsvc._now
+        monkeypatch.setattr(dsvc, "_now", lambda: real() + timedelta(days=request.param))
+    return request.param
 
 
 def _finished(db, api, proj, *, vendor, model, lane, tier, outcome, minutes, n=1):
@@ -56,6 +72,7 @@ def _finished(db, api, proj, *, vendor, model, lane, tier, outcome, minutes, n=1
     here, not the claim path (test_delegation.py owns that). Agents and items come through
     the API so they carry the numbers the models require."""
     client, key, auth = api
+    T0 = _t0()
     delegator = _agent(client, key, f"planner-{vendor}-{lane}-{tier}")
     child = _agent(client, key, f"child-{vendor}-{model}-{lane}-{tier}",
                    capabilities={"vendor": vendor, "model": model, "tier": "local"})
@@ -108,8 +125,7 @@ def test_quality_is_signed_off_over_finished_per_cell_with_n(db, api, proj):
 def test_capabilities_are_never_pooled_across_leaves(db, api, proj, client, auth):
     """PRD-41 D3: lane and tier left the key. Two items with different capabilities
     are two cells; pooling them would be the old lane-key wearing new clothes."""
-    from datetime import datetime, timedelta, timezone
-    T0 = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
+    T0 = _t0()
     client, key, auth = api
     delegator = _agent(client, key, "planner-caps")
     child = _agent(client, key, "child-caps", capabilities={"vendor": "gbagent", "model": "q"})

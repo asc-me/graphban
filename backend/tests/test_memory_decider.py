@@ -352,3 +352,110 @@ def test_low_keep_auto_rejects_with_decider_source(client, auth, monkeypatch):
     s = _mcp(client, key, "add_memory", {"text": "the build felt slow today"})
     assert s["status"] == "rejected"
     assert s["scoring_source"] == "decider"
+
+
+# ---- GRPH-2009: an abstention is stored, not re-asked every refresh -------------------
+
+
+class _ScriptedKeep:
+    """Answers keep by note text; records every keep question it is asked."""
+
+    def __init__(self, model="graphban-memory-v3"):
+        self.model = model
+        self.keep_by_text: dict[str, float] = {}
+        self.asked: list[str] = []
+
+    def decide(self, *, state, questions):
+        keys = [q.key if hasattr(q, "key") else q for q in questions]
+        assert "keep" in keys, "only keep/quality is expected on published stale rows"
+        note = state["note"]
+        self.asked.append(note)
+        return Decision(answers={
+            "keep": Answer(value=self.keep_by_text.get(note, 0.40), confidence=1.0),
+            "quality": Answer(value=4.0, confidence=1.0),
+        }, model=self.model)
+
+
+def test_an_abstaining_shard_is_asked_once_and_the_queue_behind_it_is_reached(
+        client, auth, db, monkeypatch):
+    """A keep of 0.40 is stored as an abstention: the next refresh reads it from the store
+    instead of asking again, so a queue longer than STALE_JUDGE_MAX whose first rows abstain
+    reaches its later rows on the second pass. Changing the text or the head asks again.
+    Sabotage: drop the `_store_keep_verdict` call for an abstention in `judge_verdict` — the
+    abstaining rows are asked on both passes and the later rows are never asked."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import MemoryShard
+
+    pid = _proj(client, auth, "DeciderAbstainStored")
+    client.patch(f"/api/projects/{pid}", json={"memory_llm_judge": True}, headers=auth)
+    cap = mem_svc.STALE_JUDGE_MAX
+    topics = ["pgvector", "alembic", "redis", "uvicorn", "pytest", "vite", "ruff",
+              "docker", "nginx", "celery", "sqlite", "postgres", "react", "zod"]
+    assert len(topics) >= cap + 2
+    ids = []
+    for t in topics[:cap + 2]:
+        s = mem_svc.add_memory(
+            db, text_body=f"the {t} convention for this repo is pinned in its own config file",
+            project_id=pid, status="published", auto_triage=False,
+        )
+        ids.append(s.id)
+    old = datetime.now(timezone.utc) - timedelta(days=mem_svc.PUBLISHED_STALE_DAYS + 5)
+    for sid in ids:
+        db.get(MemoryShard, sid).created_at = old
+    db.commit()
+
+    fake = _ScriptedKeep()
+    _patch_decider(monkeypatch, fake)
+    order = [s for s, _ in mem_svc.stale_or_wrong(db, pid)]
+    assert len(order) == cap + 2
+    norm = {s.id: " ".join(s.text.split()) for s in order}
+    head_rows, tail_rows = order[:cap], order[cap:]
+    for s in tail_rows:
+        fake.keep_by_text[norm[s.id]] = 0.99  # the rows behind the abstainers would keep
+
+    _refresh(pid)
+    assert sorted(fake.asked) == sorted(norm[s.id] for s in head_rows)
+
+    fake.asked.clear()
+    _refresh(pid)
+    # The abstainers come from the store; the budget reaches the rows behind them.
+    assert sorted(fake.asked) == sorted(norm[s.id] for s in tail_rows)
+
+    fake.asked.clear()
+    _refresh(pid)
+    assert fake.asked == [], "an all-answered queue costs no model calls"
+
+    db.expire_all()
+    rows = {r["shard"].id: r for r in mem_svc.stale_list(db, pid)}
+    for s in head_rows:
+        r = rows[s.id]
+        assert r["ungraded"] is True and r["recommendation"] is None
+        assert r["ungraded_reason"] == mem_svc.JUDGE_CAUSES["undecided"]
+        assert mem_svc.stored_keep_verdict(db.get(MemoryShard, s.id)) is None
+        stored = db.get(MemoryShard, s.id).keep_judge_verdict
+        assert stored["undecided"] is True and stored["keep_prob"] == 0.40
+    for s in tail_rows:
+        assert rows[s.id]["ungraded"] is False
+        assert rows[s.id]["recommendation"]["action"] == "keep"
+
+    # The background pass also reports it undecided from the store, without a call.
+    judged = mem_svc.recommendations(db, mem_svc.stale_or_wrong(db, pid), pid, judge=True)
+    assert fake.asked == []
+    assert all(r["ungraded_reason"] == mem_svc.JUDGE_CAUSES["undecided"]
+               for r in judged if r["shard"].id in {s.id for s in head_rows})
+
+    # New text is a new question.
+    first = db.get(MemoryShard, head_rows[0].id)
+    first.text = first.text + " and nowhere else"
+    db.commit()
+    _refresh(pid)
+    assert fake.asked == [" ".join(first.text.split())]
+
+    # A new head is a new judge: the abstainers are asked again.
+    fake.asked.clear()
+    fake.model = "graphban-memory-v4"
+    _refresh(pid)
+    assert fake.asked, "a changed head must re-ask"
+    assert set(fake.asked) <= {" ".join(db.get(MemoryShard, s.id).text.split())
+                               for s in order}

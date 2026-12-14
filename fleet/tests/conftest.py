@@ -33,10 +33,324 @@ def telemetry_ack(request):
                 for i, _ in enumerate(body.get("seats") or [])]})
     return httpx.Response(200, json={"ok": True, "path": request.url.path})
 
+#: How long a release-file stand-in (`works_until_released`, `talks_until_released`,
+#: `silent_until_released`) stays alive when nothing releases it: this many looks at its
+#: `release` file, `HELD_LOOK` seconds apart. Two minutes of looking on an idle host.
+#:
+#: This was `end = time.time() + 10` (GRPH-1536), described as a cap that "only bounds a
+#: sabotaged run". It also bounded every passing run on a slow enough host. Under
+#: `pytest -n auto` on a CI runner that three jobs share (GRPH-2462), five drains took over
+#: 10 s to reach the event they hold a child open for, the child ended itself, and each test
+#: read that as the loop doing the wrong thing: "the second child waited out the first".
+#: `test_offline` met the same wall first and took the cap out of its own copy (GRPH-1879).
+#:
+#: A count, not a deadline: a look the host is late for is not charged, so a stalled machine
+#: or a stepped clock cannot spend the hold. CPU contention still stretches the supervisor
+#: more than it stretches a child that only sleeps, which is why the count is large: these
+#: tests take 1-2 s alone and 5-6 s under 18 xdist workers on an 18-core host. Reproduced
+#: with four copies of the suites that use these stand-ins running at once at background
+#: priority: with the 10 s deadline `test_a_transient_spawn_failure_is_delegated_again_
+#: while_another_child_runs` failed in all four (`[('GRPH-B', False), ('GRPH-A', True)]`,
+#: GRPH-B's child had ended itself), with the count it passed in all four. Nothing a passing
+#: test does waits this long. A test that never releases its child, and a sabotaged run that
+#: makes the release unreachable, still end, in about two minutes instead of ten seconds.
+#: `tests/test_held_stand_in.py` holds all of this.
+HELD_LOOKS = 6000
+HELD_LOOK = 0.02
+
+#: Written beside a release-file stand-in that ran out of looks. `pytest_runtest_makereport`
+#: below reads it, so a red test says its child gave up instead of only failing an ordering.
+HOLD_EXPIRED = "hold-expired"
+
+
+def held_until_released(looks: int = HELD_LOOKS) -> str:
+    """The lines of a stand-in that wait for `here / 'release'`. Needs `here` and `time`."""
+    return (
+        f"for _ in range({looks}):\n"
+        "    if (here / 'release').exists():\n"
+        "        break\n"
+        f"    time.sleep({HELD_LOOK})\n"
+        "else:\n"
+        "    try:\n"
+        f"        (here / {HOLD_EXPIRED!r}).write_text('', encoding='utf-8')\n"
+        "    except OSError:\n"
+        "        pass\n"
+    )
+
+
+def hold_expired_note(tmp_path: Path | None) -> str | None:
+    """What to add to a failed test's report when its held child ran out of looks."""
+    if tmp_path is None or not (tmp_path / HOLD_EXPIRED).exists():
+        return None
+    return (
+        f"A release-file stand-in under {tmp_path} was never released: it looked for its "
+        f"`release` file {HELD_LOOKS} times, {HELD_LOOK}s apart, and ended itself. The test "
+        "did not reach the event it releases the child on. If the assertion above is about "
+        "ordering (\"while the child was still alive\"), the child was gone because of this, "
+        "and the cause is whatever kept the event from happening for that long."
+    )
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    if report.when != "call" or not report.failed:
+        return
+    note = hold_expired_note(getattr(item, "funcargs", {}).get("tmp_path"))
+    if note:
+        report.sections.append(("held child", note))
+
+
+#: GRPH-2484. When set, each test appends `start\t<nodeid>` and `end\t<nodeid>` to
+#: `<dir>/<xdist worker>.txt`, flushed at once. A shard ended from OUTSIDE (a console
+#: Ctrl-Break gives 0xC000013A) prints no FAILED line and no summary, and `-q` dots name
+#: no test; the started-but-unfinished ids in this trail are the tests that were running
+#: when it died. The Windows fleet job sets it and prints them on failure.
+TRAIL_ENV = "GBFLEET_TEST_TRAIL"
+
+
+def trail_mark(event: str, nodeid: str) -> None:
+    where = os.environ.get(TRAIL_ENV)
+    if not where:
+        return
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "main")
+    try:
+        Path(where).mkdir(parents=True, exist_ok=True)
+        with open(Path(where) / f"{worker}.txt", "a", encoding="utf-8") as fh:
+            fh.write(f"{event}\t{nodeid}\n")
+    except OSError:  # pragma: no cover - a diagnostic must never fail a test
+        pass
+
+
+def pytest_runtest_logstart(nodeid, location):
+    trail_mark("start", nodeid)
+
+
+def pytest_runtest_logfinish(nodeid, location):
+    trail_mark("end", nodeid)
+
+
 #: What the memory gate reads in a test that has not said otherwise (GRPH-842). Enough
 #: for any wave the suite runs, so a gate meant to catch a full MACHINE cannot be tripped
 #: by whatever else the developer has open.
 ROOMY = 64 * 1024**3
+
+
+class SchedulerRefused(AssertionError):
+    """A test reached a real service-manager mutation it did not stub (GRPH-2334)."""
+
+
+#: `launchctl` / `systemctl --user` verbs that change what the developer's own service
+#: manager runs. Reads (`list`, `is-active`, `show`) are left alone.
+_SCHEDULER_MUTATIONS = {
+    "launchctl": {"bootout", "bootstrap"},
+    "systemctl": {"disable", "enable"},
+}
+
+
+def _scheduler_mutation(cmd) -> bool:
+    if not cmd:
+        return False
+    tool = os.path.basename(str(cmd[0]))
+    verbs = _SCHEDULER_MUTATIONS.get(tool)
+    if not verbs:
+        return False
+    args = [str(a) for a in cmd[1:]]
+    if tool == "systemctl" and "--user" not in args:
+        return False
+    return any(a in verbs for a in args)
+
+
+@pytest.fixture(autouse=True)
+def no_booting_out_the_real_service(monkeypatch):
+    """`service._run` refuses a real `launchctl bootout|bootstrap` or a
+    `systemctl --user disable|enable` that the test did not stub (GRPH-2334).
+
+    A fleet child that ran this suite with `GBFLEET_SERVICE_NAME=drain` inherited from the
+    service that spawned it booted the developer's real drain out of launchd. A test that
+    wants to see those commands stubs `service._run` itself, which replaces this guard;
+    one that forgot now fails with `SchedulerRefused` instead of touching the machine.
+    """
+    from gbfleet import service
+
+    real = service._run
+
+    def guarded(cmd, timeout: float = 20.0):
+        if _scheduler_mutation(cmd):
+            raise SchedulerRefused(
+                "test reached a real service-manager mutation it did not stub: "
+                + " ".join(str(c) for c in cmd))
+        return real(cmd, timeout)
+
+    monkeypatch.setattr(service, "_run", guarded)
+    # And no test reads the service name of whatever ran pytest.
+    monkeypatch.delenv("GBFLEET_SERVICE_NAME", raising=False)
+    monkeypatch.delenv("GBFLEET_SERVICE_EVERY", raising=False)
+
+
+class VendorBinaryRefused(AssertionError):
+    """A test executed a vendor CLI installed on the host (GRPH-2462)."""
+
+
+#: The modules whose tests reach the installed-model probe without testing it: `doctor.run()`
+#: -> `check_matrix` -> `matrix.doctor_lines` -> `installed_checker` -> `resolve` and
+#: `known_models`, which ran the developer's own `cursor-agent --list-models`, `grok models`,
+#: `codex debug models` and waited on each one. That made these the slowest tests in the suite
+#: (20-64s each) and their outcome a report on which vendor CLIs the machine had installed.
+#: The probe's own tests (`test_adapters`, `test_*_adapter`, `test_model_selection`) point it
+#: at stub binaries under the test's temp directory and are not listed here.
+_PROBE_FREE_MODULES = {"test_doctor", "test_matrix", "test_surface"}
+
+
+#: Directories a test has declared to stand for THIS MACHINE's install of the vendor CLIs
+#: (`installed_vendor_clis`). They sit under the temp directory, because that is the only
+#: place a test may write, and are treated as host anyway: without them the sentinel below
+#: can only trip on a machine that happens to have a vendor CLI, which CI's runners do not.
+_PRETEND_HOST_DIRS: list[Path] = []
+
+
+def _vendor_binary_names() -> set[str]:
+    from gbfleet import adapters
+
+    return {a.binary.lower() for a in adapters.ADAPTERS.values()}
+
+
+def _temp_roots(tmp_path_factory) -> list[Path]:
+    import tempfile
+
+    roots = [tmp_path_factory.getbasetemp(), Path(tempfile.gettempdir())]
+    return [r.resolve() for r in roots]
+
+
+def _host_vendor_binary(cmd, names: set[str], roots: list[Path]) -> bool:
+    """True when `cmd` runs a vendor CLI that is not a stub this test wrote under a temp dir."""
+    if isinstance(cmd, (str, bytes, os.PathLike)):
+        argv0 = cmd if isinstance(cmd, os.PathLike) else None
+    else:
+        argv0 = cmd[0] if cmd else None
+    if argv0 is None:
+        return False
+    path = Path(os.fsdecode(argv0))
+    name = path.name.lower()
+    if path.suffix.lower() in {".exe", ".cmd", ".bat"}:
+        name = path.stem.lower()
+    if name not in names:
+        return False
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    if any(resolved.is_relative_to(d) for d in _PRETEND_HOST_DIRS):
+        return True
+    return not any(resolved.is_relative_to(r) for r in roots)
+
+
+@pytest.fixture
+def vendor_binary_sentinel(monkeypatch, tmp_path_factory):
+    """Fail the test if it starts a host vendor binary by ANY route (GRPH-2462).
+
+    Guarded at `subprocess.Popen`, which `subprocess.run` and every other helper go through,
+    rather than at `adapters._run_version` alone: `codex.read_catalog` calls `subprocess.run`
+    directly, and a sentinel one wrapper too high would let it through. The refusal is also
+    asserted at teardown, because `installed_checker` swallows any exception `known_models`
+    raises ("cannot be asked") and the raise alone would not reach the test.
+    """
+    names = _vendor_binary_names()
+    roots = _temp_roots(tmp_path_factory)
+    refused: list[str] = []
+    real_popen = subprocess.Popen
+
+    class GuardedPopen(real_popen):
+        def __init__(self, args, *a, **kw):
+            if _host_vendor_binary(args, names, roots):
+                shown = args if isinstance(args, (str, bytes)) else " ".join(map(str, args))
+                refused.append(str(shown))
+                raise VendorBinaryRefused(f"test executed a host vendor binary: {shown}")
+            super().__init__(args, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", GuardedPopen)
+    yield refused
+    assert not refused, (
+        "a test executed vendor binaries installed on this machine; stub the probe "
+        f"(`stub_vendor_probe`) instead: {refused}")
+
+
+def _fixed_version(adapter) -> str:
+    """A version string the adapter's own support range permits."""
+    from gbfleet.adapters import _fmt, parse_version
+
+    support = adapter.support
+    if support.exact is not None:
+        return _fmt(support.exact)
+    if support.verified_against and support.permits(parse_version(support.verified_against)):
+        return support.verified_against
+    return _fmt(support.minimum)
+
+
+@pytest.fixture
+def stub_vendor_probe(monkeypatch, tmp_path_factory):
+    """The installed-model probe answers for host vendor binaries without running them.
+
+    The fixed answer: `--version` reports a version inside the adapter's support range, and
+    every other probe (`--list-models`, `models`, `debug models`) prints nothing, which each
+    adapter's `known_models` reads as None — "cannot be asked", never "not served" (D11). A
+    stub binary the test wrote under its temp directory still runs for real, so a test that
+    builds a fake vendor keeps the answer it built.
+    """
+    from gbfleet import adapters
+
+    names = _vendor_binary_names()
+    roots = _temp_roots(tmp_path_factory)
+    by_binary = {a.binary.lower(): a for a in adapters.ADAPTERS.values()}
+    real = adapters._run_version
+
+    def fixed(binary, argv):
+        if not _host_vendor_binary([binary], names, roots):
+            return real(binary, argv)
+        path = Path(binary)
+        name = path.stem if path.suffix.lower() in {".exe", ".cmd", ".bat"} else path.name
+        adapter = by_binary[name.lower()]
+        if tuple(argv) == tuple(adapter.version_argv):
+            return _fixed_version(adapter)
+        return ""
+
+    monkeypatch.setattr(adapters, "_run_version", fixed)
+    # The harness-surface scan `doctor --surface` runs asks grok what it loads with a bare
+    # `grok inspect --json`. Its fixed answer is an empty inventory: nothing loaded.
+    from gbfleet import surface
+
+    monkeypatch.setattr(surface, "grok_inspect", lambda _repo: {})
+
+
+@pytest.fixture
+def installed_vendor_clis(tmp_path, monkeypatch):
+    """Every vendor CLI is installed on this machine, wherever the suite runs (GRPH-2462).
+
+    One stand-in per adapter, first on PATH, in a directory `vendor_binary_sentinel` and
+    `stub_vendor_probe` treat as the host's. A test that reaches the installed-model probe
+    then finds something to probe on a CI runner with no vendor CLI at all, and a probe that
+    is not stubbed fails there the way it fails on a developer's machine.
+    """
+    from gbfleet import adapters
+
+    host = (tmp_path / "host-bin").resolve()
+    host.mkdir()
+    for adapter in adapters.ADAPTERS.values():
+        make_stub_binary(host / adapter.binary, prints="this stand-in must never run")
+    monkeypatch.setenv("PATH", str(host) + os.pathsep + os.environ.get("PATH", ""))
+    _PRETEND_HOST_DIRS.append(host)
+    yield host
+    _PRETEND_HOST_DIRS.remove(host)
+
+
+@pytest.fixture(autouse=True)
+def no_host_vendor_binaries(request):
+    """In the doctor, matrix and surface tests, nothing executes a host vendor binary."""
+    if request.module.__name__.rsplit(".", 1)[-1] not in _PROBE_FREE_MODULES:
+        return
+    request.getfixturevalue("vendor_binary_sentinel")
+    request.getfixturevalue("stub_vendor_probe")
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +371,21 @@ def roomy_machine(request, monkeypatch):
     from gbfleet import hostos
 
     monkeypatch.setattr(hostos, "available_memory", lambda: ROOMY)
+
+
+@pytest.fixture(autouse=True)
+def no_ledger_on_unit_removal(monkeypatch):
+    """Removing a `--prd` / `--line` unit asks the ledger to release its drain record
+    (GRPH-2395). No test reaches a real server for that: the ask is refused here, which is
+    the best-effort path every removal test already tolerates. A test of the release itself
+    passes `connect=` or patches `drain._record_ledger` again."""
+    from gbfleet import drain
+    from gbfleet.client import ServerUnreachable
+
+    def refused(**_kw):
+        raise ServerUnreachable("no ledger in tests", tool="fleet_status")
+
+    monkeypatch.setattr(drain, "_record_ledger", refused)
 
 
 @pytest.fixture(autouse=True)
@@ -82,12 +411,12 @@ def no_asking_the_real_forge_about_ci(monkeypatch):
     poll: on a developer box a shim refuses it at once, on the Windows runner it is a real
     `gh.exe` that takes its time to fail, and the timing-sensitive wave tests then read the
     runner rather than the code. `unknown` is what a repo with no CI answers, so it holds
-    nothing. A test that wants a verdict patches `until.ci_verdict` itself; the rollup
+    nothing. A test that wants a verdict patches `until_merge.ci_verdict` itself; the rollup
     parser is tested through `propose.ci_rollup`, which this does not touch.
     """
-    from gbfleet import until
+    from gbfleet import until_merge
 
-    monkeypatch.setattr(until, "ci_verdict", lambda *a: ("unknown", "", ""))
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("unknown", "", ""))
 
 
 @pytest.fixture(autouse=True)
@@ -377,19 +706,25 @@ def scripts(tmp_path: Path) -> dict[str, Path]:
 
     # ...and the one that comes back. A child quiet for a while and then productive
     # again must stop being reported as quiet, or the summary accuses a working child.
+    # Held by the test, not by sleeps (GRPH-2476): quiet until `release`, then talking until
+    # `done`. Both waits are counts of looks, not deadlines (see `HELD_LOOKS`): a 10 s cap
+    # here would end the child before its talking phase on exactly the loaded host this
+    # stand-in exists for. `HELD_LOOKS` only bounds a sabotaged run.
     # It must still be TALKING when it exits, not merely have talked once. A child that
     # speaks and then falls silent again for its last half-second is quiet at the end,
     # and reporting it is correct — the first version of this stand-in tested the
     # opposite of what it claimed.
     write(
         "stalls_then_talks",
-        "import sys, time\n"
-        "time.sleep(1.0)\n"
-        "end = time.time() + 0.6\n"
-        "while time.time() < end:\n"
+        "import pathlib, sys, time\n"
+        "here = pathlib.Path(__file__).resolve().parent\n"
+        + held_until_released()
+        + f"for _ in range({HELD_LOOKS}):\n"
+        "    if (here / 'done').exists():\n"
+        "        break\n"
         "    sys.stdout.write('back at work\\n')\n"
         "    sys.stdout.flush()\n"
-        "    time.sleep(0.05)\n",
+        f"    time.sleep({HELD_LOOK})\n",
     )
 
     # ...and its control. Same lifetime, same exit, the only difference is that this one
@@ -417,33 +752,40 @@ def scripts(tmp_path: Path) -> dict[str, Path]:
 
     # A builder that stays alive until the test lets it go, so "X happened while the
     # builder was still running" is an ordering fact, not a wall-clock budget a loaded
-    # CI host can blow (GRPH-1536). It notes its own exit next to itself; the 10 s cap
-    # only bounds a sabotaged run, it is never what a passing test waits on.
+    # CI host can blow (GRPH-1536). It notes its own exit next to itself. It gives up
+    # after `HELD_LOOKS` looks, which only a sabotaged run or a forgotten release reaches.
     write(
         "works_until_released",
         "import pathlib, time\n"
         "here = pathlib.Path(__file__).resolve().parent\n"
         "pathlib.Path('feature.py').write_text('print(1)\\n', encoding='utf-8')\n"
-        "end = time.time() + 10\n"
-        "while time.time() < end and not (here / 'release').exists():\n"
-        "    time.sleep(0.02)\n"
-        "(here / 'builder-exited').write_text('', encoding='utf-8')\n",
+        + held_until_released()
+        + "(here / 'builder-exited').write_text('', encoding='utf-8')\n",
     )
 
     # `talks_then_stalls` held open by the test instead of by a 1.5 s budget (GRPH-1608).
     # Silence is counted from the supervisor SAMPLE that first saw the output, not from
     # the write, so on a loaded host the first sample can land late enough that no later
     # one fits inside a fixed stall. This one stays quiet until the test has seen the
-    # quiet reported; the 10 s cap only bounds a sabotaged run.
+    # quiet reported; `HELD_LOOKS` only bounds a sabotaged run.
     write(
         "talks_until_released",
         "import pathlib, sys, time\n"
         "here = pathlib.Path(__file__).resolve().parent\n"
         "sys.stdout.write('starting work\\n')\n"
         "sys.stdout.flush()\n"
-        "end = time.time() + 10\n"
-        "while time.time() < end and not (here / 'release').exists():\n"
-        "    time.sleep(0.02)\n",
+        + held_until_released(),
+    )
+
+    # `silent_then_exits` held open by the test instead of by a 1.5 s budget (GRPH-1715).
+    # It writes nothing and stays alive until the test releases it, so "a live child that
+    # has said nothing" is a state the test waits for, not a window a slow runner can miss.
+    # `HELD_LOOKS` only bounds a sabotaged run.
+    write(
+        "silent_until_released",
+        "import pathlib, time\n"
+        "here = pathlib.Path(__file__).resolve().parent\n"
+        + held_until_released(),
     )
 
     # Leaves an uncommitted diff and keeps running, so a partition can interrupt it with

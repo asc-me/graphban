@@ -68,14 +68,22 @@ def is_private_ip(ip) -> bool:
     return any(ip.version == n.version and ip in n for n in PRIVATE_NETWORKS)
 
 
+def lookup(name: str) -> list[str]:
+    """Every address `name` resolves to. A resolver that fails is no addresses.
+
+    The module's one resolver call, and its own seam (GRPH-2387): the test suite stubs it once
+    so neither an app start (the machine hostname) nor the first sight of a request Host
+    (`resolves_to_box`) waits on the runner's resolver."""
+    try:
+        return [info[4][0].split("%", 1)[0] for info in socket.getaddrinfo(name, None)]
+    except OSError:
+        return []
+
+
 def interface_addresses() -> list[str]:
     """Best-effort: every non-loopback address of this machine."""
-    found: set[str] = set()
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None):
-            found.add(info[4][0].split("%", 1)[0])
-    except OSError:
-        pass
+    found: set[str] = set(lookup(socket.gethostname()))
+    # A UDP connect sends nothing and asks no resolver: it only picks the outbound interface.
     for family, probe in ((socket.AF_INET, "10.255.255.255"), (socket.AF_INET6, "2001:db8::1")):
         try:
             with socket.socket(family, socket.SOCK_DGRAM) as s:
@@ -91,10 +99,7 @@ def resolves_to_box(name: str) -> bool:
     own = set(interface_addresses())
     if not own:
         return False
-    try:
-        return any(i[4][0].split("%", 1)[0] in own for i in socket.getaddrinfo(name, None))
-    except OSError:
-        return False
+    return any(a in own for a in lookup(name))
 
 
 def seen_host_eligible(name: str) -> bool:

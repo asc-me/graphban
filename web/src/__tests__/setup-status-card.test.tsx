@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { BoxHealth } from "@/features/home/BoxHealth";
 import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
@@ -26,7 +27,7 @@ function renderCard(step: Partial<SetupStep>, extra: SetupStep[] = []) {
   vi.mocked(api.machines).mockResolvedValue([]);
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
-    <QueryClientProvider client={qc}><MemoryRouter><SetupStatusCard projectId="core" /></MemoryRouter></QueryClientProvider>,
+    <QueryClientProvider client={qc}><MemoryRouter><BoxHealth defaultOpen><SetupStatusCard projectId="core" /></BoxHealth></MemoryRouter></QueryClientProvider>,
   );
 }
 
@@ -34,9 +35,50 @@ beforeEach(() => localStorage.clear());
 afterEach(() => cleanup());
 
 describe("dashboard Setup status card (GRPH-1442)", () => {
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+  const cleanAt = (at: string) => ({
+    status: "done" as const, proof: "machine_report" as const, machine: "laptop",
+    machines: [{ id: "a", machine: "laptop", state: "clean" as const, fails: 0, unknowns: 0, at, failing: [] }],
+  });
+
   it("proof: header names the machine that reported clean", async () => {
-    renderCard({ status: "done", proof: "machine_report", machine: "laptop" });
+    renderCard(cleanAt(ago(3600_000)));
     expect(await screen.findByText(/✓ Agent connection verified — laptop reported clean/)).toBeTruthy();
+  });
+
+  it("a clean report from 1 hour ago is still verified, and the banner can be dismissed (GRPH-2150)", async () => {
+    renderCard(cleanAt(ago(3600_000)));
+    await screen.findByText(/Agent connection verified/);
+    expect(screen.getByTestId("setup-status-card").dataset.state).toBe("verified");
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByTestId("setup-status-card")).toBeNull();
+  });
+
+  it("a 16-day-old clean report names its age and never says verified (GRPH-2150)", async () => {
+    renderCard(cleanAt(ago(16 * 86400_000)));
+    const card = await screen.findByTestId("setup-status-card");
+    await vi.waitFor(() => expect(card.dataset.state).toBe("stale"));
+    expect(card).toHaveTextContent("Last clean report: laptop, 16d ago");
+    expect(card.textContent).not.toMatch(/verified/i);
+    expect(card.textContent).not.toContain("✓");
+    expect(screen.getByText("$ gban doctor")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Dismiss" })).toBeTruthy();
+  });
+
+  it("a clean proof with no report time is not verified either", async () => {
+    renderCard({ status: "done", proof: "machine_report", machine: "laptop" });
+    const card = await screen.findByTestId("setup-status-card");
+    await vi.waitFor(() => expect(card.dataset.state).toBe("unknown"));
+    expect(card.textContent).not.toMatch(/verified/i);
+  });
+
+  it("a stale clean row in the unproven list reads STALE, not CLEAN", async () => {
+    renderCard({ machines: [
+      { id: "a", machine: "laptop", state: "failed", fails: 1, unknowns: 0, at: ago(3600_000), failing: [] },
+      { id: "b", machine: "old", state: "clean", fails: 0, unknowns: 0, at: ago(16 * 86400_000), failing: [] },
+    ] });
+    expect(await screen.findByText(/^STALE · last seen /)).toBeTruthy();
+    expect(screen.queryByText("✓ CLEAN")).toBeNull();
   });
 
   it("never reported: says so and gives the next command", async () => {
@@ -214,7 +256,7 @@ describe("API down (GRPH-1547)", () => {
     vi.mocked(api.machines).mockResolvedValue([]);
     try {
       const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-      render(<QueryClientProvider client={qc}><MemoryRouter><SetupStatusCard projectId="core" /></MemoryRouter></QueryClientProvider>);
+      render(<QueryClientProvider client={qc}><MemoryRouter><BoxHealth defaultOpen><SetupStatusCard projectId="core" /></BoxHealth></MemoryRouter></QueryClientProvider>);
       await screen.findByText(/Agent connection verified/);
       expect(screen.queryByTestId("setup-status-first-job")).toBeNull();
       down = true;
@@ -226,5 +268,47 @@ describe("API down (GRPH-1547)", () => {
       Object.assign(setupStatusTiming, saved);
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("an established project (GRPH-2342)", () => {
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+  const cleanAt = (at: string) => ({
+    status: "done" as const, proof: "machine_report" as const, machine: "laptop",
+    machines: [{ id: "a", machine: "laptop", state: "clean" as const, fails: 0, unknowns: 0, at, failing: [] }],
+  });
+
+  function renderEstablished(step: Partial<SetupStep>, path = "/home") {
+    const base = setup(step);
+    vi.mocked(api.projectSetup).mockResolvedValue({ ...base, established_at: "2026-11-01T10:00:00+00:00" });
+    vi.mocked(api.machines).mockResolvedValue([]);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return render(
+      <QueryClientProvider client={qc}><MemoryRouter initialEntries={[path]}><BoxHealth defaultOpen><SetupStatusCard projectId="core" /></BoxHealth></MemoryRouter></QueryClientProvider>,
+    );
+  }
+
+  it("a current connection shows no setup card at all", async () => {
+    renderEstablished(cleanAt(ago(3600_000)));
+    await vi.waitFor(() => expect(api.projectSetup).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId("setup-status-card")).toBeNull();
+    expect(screen.getByTestId("box-health").getAttribute("data-count")).toBe("0");
+  });
+
+  it("a stale machine is one Box health line, not the onboarding card", async () => {
+    renderEstablished(cleanAt(ago(16 * 86400_000)));
+    const card = await screen.findByTestId("setup-status-card");
+    await vi.waitFor(() => expect(card.dataset.state).toBe("lapsed"));
+    expect(card).toHaveTextContent("Agent connection lapsed");
+    expect(screen.queryByTestId("setup-status-first-job")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Verify with a key instead" })).toBeNull();
+    expect(screen.getByTestId("box-health").getAttribute("data-count")).toBe("1");
+  });
+
+  it("Help ▸ Getting started shows the full card again", async () => {
+    renderEstablished({}, "/home?getting-started=1");
+    const card = await screen.findByTestId("setup-status-card");
+    await vi.waitFor(() => expect(card.dataset.state).toBe("unproven"));
   });
 });

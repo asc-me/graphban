@@ -9,6 +9,7 @@ says which hash moved, and its prompt rows stay retrievable with `stale_reason`.
 """
 from __future__ import annotations
 
+import re
 import uuid
 
 from sqlalchemy import select
@@ -52,8 +53,15 @@ def _prd_hash(db: Session, prd) -> tuple[str, bool]:
     return content_hash(prd.body), False
 
 
-def _get(db: Session, project_id: str, set_id: str) -> DesignSet:
-    ds = db.get(DesignSet, set_id)
+def _get(db: Session, project_id: str, set_id: str, fresh: bool = False) -> DesignSet:
+    """The set, scoped to the project.
+
+    `fresh` re-reads the row over whatever the session's identity map holds (GRPH-2228). A
+    session that outlives a commit keeps the set it loaded afterwards, and another session's
+    commit does not reach it. A writer that sets a flag to the value that stale copy already
+    holds records no change, so the UPDATE leaves the column as the other session wrote it.
+    """
+    ds = db.get(DesignSet, set_id, populate_existing=fresh)
     if ds is None or ds.project_id != project_id:
         raise errors.NotFound(f"design set not found: {set_id}")
     return ds
@@ -116,6 +124,9 @@ def put_preamble(db: Session, project_id: str, body: str, cites_prd_id: str | No
     out = documents_svc.put_document(
         db, project_id=project_id, kind="preamble", body=body, prd_id=cites_prd_id,
         created_by=created_by)
+    # Same text still pushes: already_published is the honest second answer.
+    from app.services import sync_storage
+    sync_storage.publish_if_on(db)
     return {"preamble_version": out["version"], "cites_prd_id": out["prd_id"],
             "prd_hash": out["prd_hash"], "content_hash": out["content_hash"], "id": out["id"]}
 
@@ -125,7 +136,7 @@ def put_set_constraints(db: Session, project_id: str, set_id: str, body: str,
                         screens: list[dict] | None = None) -> dict:
     """Store the candidate set constraints. Does not accept them. Compiling re-pins the set to the
     current preamble and PRD hash, so revising a stale set is what clears the staleness."""
-    ds = _get(db, project_id, set_id)
+    ds = _get(db, project_id, set_id, fresh=True)
     _writable(ds)
     if ds.status == "accepted":
         if content_hash(body or "") != ds.constraints_hash:
@@ -166,7 +177,7 @@ def accept_set_constraints(db: Session, project_id: str, set_id: str, actor: str
     of the constraints may be that person: unlike a compiled prompt, the constraints are
     the person's own text.
     """
-    ds = _get(db, project_id, set_id)
+    ds = _get(db, project_id, set_id, fresh=True)
     _writable(ds)
     if not (ds.constraints_body or "").strip() or not ds.constraints_hash:
         raise errors.Validation("no constraints to accept", hint="put_set_constraints first")
@@ -176,6 +187,8 @@ def accept_set_constraints(db: Session, project_id: str, set_id: str, actor: str
         design_set_id=ds.id, kind="constraints", screen="",
         prompt_hash=ds.constraints_hash, person=person, relayed_by=relayed))
     db.commit()
+    from app.services import sync_storage
+    sync_storage.publish_if_on(db)
     return to_dict(db, ds) | {
         "accepted_by": person, "relayed_by": relayed,
         "constraints_hash": ds.constraints_hash,
@@ -320,6 +333,7 @@ def to_dict(db: Session, ds: DesignSet) -> dict:
         "preamble_version": ds.preamble_version, "preamble_hash": ds.preamble_hash,
         "constraints_hash": ds.constraints_hash, "constraints_accepted": ds.constraints_accepted,
         "sections": ds.sections or [], "prd_hash": ds.prd_hash, "prd_baselined": ds.prd_baselined,
+        "external_artifact": ds.external_artifact or None,
         "screens": [screen_dict(s) | _screen_canvas(db, ds, s)
                     | {"findings": _screen_findings(db, ds, s)} for s in ds.screens],
         "acceptance_blockers": acceptance_blockers(ds),
@@ -554,11 +568,22 @@ def _chunk_text(doc: Document) -> str:
                         if c.governing)
 
 
+def correction_stale(db: Session, ds: DesignSet, c: DesignCorrection) -> bool:
+    """A correction that cites code is stale once that code's node changed or went away."""
+    if not c.cited_path:
+        return False
+    node = db.scalars(select(CodeNode).where(
+        CodeNode.project_id == ds.project_id, CodeNode.path == c.cited_path)).first()
+    return node is None or node.content_hash != c.cited_hash
+
+
 def _compile_text(db: Session, ds: DesignSet, row: DesignScreen, prd, base) -> str:
     pre = _preamble(db, ds.project_id)
     corrections = list(db.scalars(select(DesignCorrection).where(
         DesignCorrection.design_set_id == ds.id, DesignCorrection.screen == row.screen,
         DesignCorrection.status == "open").order_by(DesignCorrection.id)))
+    stale = [c for c in corrections if correction_stale(db, ds, c)]
+    corrections = [c for c in corrections if c not in stale]
     body = base.body if base is not None else prd.body
     head = [f"## Screen\n{row.screen}"]
     if base is None:
@@ -570,6 +595,10 @@ def _compile_text(db: Session, ds: DesignSet, row: DesignScreen, prd, base) -> s
     head.append("## Standing preamble\n" + (_chunk_text(pre) if pre is not None else "(none)"))
     head.append("## Corrections\n" + ("\n".join(f"[C{c.id}] {c.text}" for c in corrections)
                                       if corrections else "(none)"))
+    if stale:
+        # Not a rule: the code it quotes changed. The finding stays open for a person.
+        head.append("## Stale corrections (the cited code changed; not rules)\n" + "\n".join(
+            f"stale C{c.id} cites {c.cited_path}: {c.text}" for c in stale))
     return "\n\n".join(head) + "\n"
 
 
@@ -902,16 +931,19 @@ def _headings(body: str) -> list[str]:
     return [m.group(1).strip() for m in re.finditer(r"^#{1,6}\s+(.*\S)\s*$", body or "", re.M)]
 
 
-def _add_correction(db: Session, ds: DesignSet, screen: str, text: str, actor: str) -> DesignCorrection:
+def _add_correction(db: Session, ds: DesignSet, screen: str, text: str, actor: str,
+                    cited_path: str = "", cited_hash: str = "") -> DesignCorrection:
     digest = content_hash(text)
     have = db.scalars(select(DesignCorrection).where(
         DesignCorrection.design_set_id == ds.id, DesignCorrection.screen == screen,
         DesignCorrection.text_hash == digest)).first()
     if have is not None:
         have.status = "open"
+        if cited_path:
+            have.cited_path, have.cited_hash = cited_path, cited_hash
         return have
     c = DesignCorrection(design_set_id=ds.id, screen=screen, text=text, text_hash=digest,
-                         created_by=actor)
+                         created_by=actor, cited_path=cited_path, cited_hash=cited_hash)
     db.add(c)
     db.flush()
     return c
@@ -919,10 +951,26 @@ def _add_correction(db: Session, ds: DesignSet, screen: str, text: str, actor: s
 
 def file_finding(db: Session, project_id: str, set_id: str, screen: str, kind: str, text: str,
                  canvas_hash: str = "", winner: str = "", actor: str = "",
-                 member: str = "", canvas_check: dict | None = None) -> dict:
+                 member: str = "", canvas_check: dict | None = None,
+                 cites_file: str = "", cites_symbol: str = "") -> dict:
     ds = _get(db, project_id, set_id)
     _writable(ds)
     row = _screen_row(ds, screen)
+    cited_path = cited_hash = ""
+    cites_file, cites_symbol = (cites_file or "").strip(), (cites_symbol or "").strip()
+    if cites_file or cites_symbol:
+        if not (cites_file and cites_symbol):
+            raise errors.Validation("cites_file and cites_symbol go together")
+        if kind == "spec_gap":
+            raise errors.Validation("a spec_gap has no correction to cite code from")
+        cited_path = f"{cites_file}::{cites_symbol}"
+        node = db.scalars(select(CodeNode).where(
+            CodeNode.project_id == project_id, CodeNode.path == cited_path)).first()
+        if node is None or not node.content_hash:
+            raise errors.Validation(
+                f"no described code node {cited_path!r} with a content hash",
+                hint="describe_code that symbol first, so a later change can be seen")
+        cited_hash = node.content_hash
     if kind not in FINDING_KINDS:
         raise errors.Validation(f"unknown kind {kind!r}", hint=f"one of {', '.join(FINDING_KINDS)}")
     text = (text or "").strip()
@@ -975,7 +1023,8 @@ def file_finding(db: Session, project_id: str, set_id: str, screen: str, kind: s
     if kind in ("prompt_defect", "design_edit", "authority_conflict"):
         ctext = text if kind != "authority_conflict" else (
             f"Authority conflict ({f.winner} governs): draw the absence of - {text}")
-        f.correction_id = _add_correction(db, ds, screen, ctext, actor).id
+        f.correction_id = _add_correction(db, ds, screen, ctext, actor,
+                                          cited_path, cited_hash).id
         if canvas_hash and canvas_hash == row.canvas_hash:
             row.canvas_hash = ""  # the reviewed canvas is superseded, not deleted
     db.add(f)
@@ -1238,3 +1287,209 @@ def _unblock_removed(db: Session, ds: DesignSet, removed: set[str]) -> None:
             Item.prd_section.in_(sorted(removed)))):
         if (it.blocker or "").startswith(_BLOCK_PREFIX):
             it.status, it.blocker = "backlog", ""
+
+
+# ---- Named design pages (GRPH-1692) ----------------------------------------------------------
+# A design that lives outside a compiled screen: a link plus page names, written in the
+# section or registered on the set from an external artifact. `gating_set` does not read
+# this. An unaccepted gate blocks the build; a page name must not.
+
+_FENCE_LINE = re.compile(r"^(?:`{3,}|~{3,})")
+_DESIGN_PAGES_LINE = re.compile(
+    r"^design pages\s*\(\s*artifact\s+(https?://\S+?)\s*\)\s*:?\s*(.*)$", re.IGNORECASE)
+_DESIGN_LINE = re.compile(
+    r"^(?:design(?:\s+artifact)?|design\s+pages)\s*:\s*(https?://\S+?)\s*$", re.IGNORECASE)
+_PAGES_LINE = re.compile(r"^pages\s*:\s*(.*)$", re.IGNORECASE)
+_UI_MENTION = re.compile(r"\bUI\b|user interface", re.IGNORECASE)
+_URL = re.compile(r"^https?://\S+$")
+
+
+def mentions_ui(text: str) -> bool:
+    """The body talks about a UI. Broader than a design page: a mention with no page is the gap."""
+    return _UI_MENTION.search(text or "") is not None
+
+
+def _clean_url(raw: str) -> str:
+    return raw.strip().rstrip(").,")
+
+
+def _page_name(raw: str) -> str:
+    name = raw.strip().strip("*_`").strip()
+    name = re.sub(r"^\*\*(.+)\*\*$", r"\1", name).strip()
+    return name.strip(".,;")
+
+
+def _names_on_line(stripped: str) -> list[str]:
+    bolds = re.findall(r"\*\*(.+?)\*\*", stripped)
+    parts = bolds or re.split(r"[,;]", stripped)
+    names: list[str] = []
+    for part in parts:
+        name = _page_name(part)
+        if name and name.lower() not in {"pages", "design", "design pages"} and name not in names:
+            names.append(name)
+    return names
+
+
+def _pages_from_lines(lines: list[str]) -> list[str]:
+    """Page names from a page line and any bullets under it. The next prose line stops it."""
+    pages: list[str] = []
+    started = False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            if started:
+                break
+            continue
+        if stripped.startswith("#"):
+            break
+        if stripped.startswith(("- ", "* ")):
+            name = _page_name(stripped[2:])
+            if name and name not in pages:
+                pages.append(name)
+            started = True
+            continue
+        if started:
+            break
+        for name in _names_on_line(stripped):
+            if name not in pages:
+                pages.append(name)
+        started = True
+    return pages
+
+
+def _ungfenced(text: str) -> list[str]:
+    lines: list[str] = []
+    in_fence = False
+    for line in (text or "").splitlines():
+        if _FENCE_LINE.match(line.strip()):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            lines.append(line)
+    return lines
+
+
+def parse_inline_design(text: str) -> dict | None:
+    """A link plus page names written in a section, or None when either half is missing.
+
+    Two shapes, both outside fenced code:
+
+        Design: https://example.test/artifact
+        Pages: Fix Dialog, Tracker - File a Fix
+
+        Design pages (artifact https://example.test/artifact):
+        **Fix Dialog**, **Tracker - File a Fix**
+    """
+    lines = _ungfenced(text)
+    for i, line in enumerate(lines):
+        prose = _DESIGN_PAGES_LINE.match(line.strip())
+        if prose:
+            url = _clean_url(prose.group(1))
+            rest = prose.group(2).strip()
+            chunk = ([rest] if rest else []) + lines[i + 1:i + 8]
+            pages = _pages_from_lines(chunk)
+            if url and pages:
+                return {"url": url, "pages": pages}
+            continue
+        named = _DESIGN_LINE.match(line.strip())
+        if not named:
+            continue
+        url = _clean_url(named.group(1))
+        for j in range(i + 1, min(i + 6, len(lines))):
+            if lines[j].strip().startswith("#"):
+                break
+            pages_line = _PAGES_LINE.match(lines[j].strip())
+            if pages_line is None:
+                continue
+            rest = pages_line.group(1).strip()
+            chunk = ([rest] if rest else []) + lines[j + 1:j + 8]
+            pages = _pages_from_lines(chunk)
+            if url and pages:
+                return {"url": url, "pages": pages}
+            break
+    return None
+
+
+def design_block(ref: dict) -> str:
+    """The `## Design` block decompose copies onto an item: the link, then the page names."""
+    lines = ["## Design", "", ref["url"], ""]
+    lines += [f"- {name}" for name in ref["pages"]]
+    return "\n".join(lines)
+
+
+def _live_set(db: Session, prd_id: str) -> DesignSet | None:
+    return db.scalars(select(DesignSet).where(
+        DesignSet.prd_id == prd_id, DesignSet.status != "frozen")
+        .order_by(DesignSet.created_at.desc())).first()
+
+
+def _external_pages(db: Session, prd_id: str, section: str) -> dict | None:
+    ds = _live_set(db, prd_id)
+    art = ds.external_artifact if ds is not None else None
+    if not art:
+        return None
+    url = str(art.get("url") or "").strip()
+    pages = art.get("pages") or {}
+    names = pages.get(section)
+    if names is None:
+        wanted = section.strip()
+        names = next((val for key, val in pages.items() if str(key).strip() == wanted), None)
+    cleaned = [str(n).strip() for n in (names or []) if str(n).strip()]
+    if not url or not cleaned:
+        return None
+    return {"url": url, "pages": cleaned}
+
+
+def named_design(db: Session, prd_id: str, section: str, body: str) -> dict | None:
+    """The design pages for one section: the section's own lines, else the set's artifact.
+
+    Inline wins. A section that names its pages is not overwritten by a set registered
+    for a different reading of the same heading.
+    """
+    inline = parse_inline_design(body or "")
+    if inline is not None:
+        return inline
+    return _external_pages(db, prd_id, section)
+
+
+def register_external_artifact(
+    db: Session, project_id: str, prd_id: str, url: str,
+    pages: dict[str, list[str]], created_by: str = "",
+) -> dict:
+    """Record an external artifact's pages on this PRD's design set.
+
+    Opens the set when the PRD has none. Does not add the sections to the gate list:
+    `gating_set` would then block an unaccepted set, and the pages would never reach
+    the item. `pages` is `{section title: [page name, ...]}`.
+    """
+    url = (url or "").strip()
+    if _URL.match(url) is None:
+        raise errors.Validation(
+            "url must be an http(s) link",
+            hint="the external artifact's URL, plus the page names per section")
+    cleaned: dict[str, list[str]] = {}
+    for section, names in (pages or {}).items():
+        title = str(section).strip()
+        got: list[str] = []
+        for raw in names or []:
+            name = str(raw).strip()
+            if name and name not in got:
+                got.append(name)
+        if title and got:
+            cleaned[title] = got
+    if not cleaned:
+        raise errors.Validation(
+            "no design pages",
+            hint="pass pages as {section title: [page name, ...]} and a link")
+    prd = prd_svc.get_prd(db, prd_id)
+    if prd is None or prd.project_id != project_id:
+        raise errors.NotFound(f"prd not found in this project: {prd_id}")
+    if prd.status == "closed":
+        raise errors.Validation(f"{prd.id} is closed", hint="a closed PRD takes no design set")
+    ds = _live_set(db, prd.id)
+    if ds is None:
+        opened = open_design(db, project_id, prd.id, created_by=created_by)
+        ds = db.get(DesignSet, opened["id"])
+    ds.external_artifact = {"url": url, "pages": cleaned}
+    db.commit()
+    return to_dict(db, ds)

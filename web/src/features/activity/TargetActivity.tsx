@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 import { useEvents } from "@/lib/queries";
 
 import { RefusalRuleLink } from "./RefusalRuleLink";
@@ -11,12 +13,19 @@ export function TargetActivity({
   projectId,
   targetType,
   targetId,
+  collapseAfter,
 }: {
   projectId: string;
   targetType: "prd" | "item";
   targetId: string;
+  /** Show only the first N events behind a "show N more" control (GRPH-2157). */
+  collapseAfter?: number;
 }) {
   const { data, isLoading, isError } = useEvents({ projectId, targetType, targetId, limit: 50 });
+  const [expanded, setExpanded] = useState(false);
+  const all = data?.results ?? [];
+  const rows = collapseAfter !== undefined && !expanded ? all.slice(0, collapseAfter) : all;
+  const hidden = all.length - rows.length;
   return (
     <section data-testid="target-activity" className="mt-5">
       <h3 className="mb-1.5 text-[11.5px] text-muted">Activity</h3>
@@ -27,8 +36,9 @@ export function TargetActivity({
       ) : data.results.length === 0 ? (
         <p className="text-small text-faint">Nothing recorded against this {targetType} yet.</p>
       ) : (
+        <>
         <ul className="flex flex-col gap-1.5">
-          {data.results.map((e) => {
+          {rows.map((e) => {
             const isRefusal = e.action === "refusal" || e.action === "refusal_unmapped";
             const ruleId = typeof e.meta?.rule_id === "string" && e.meta.rule_id ? e.meta.rule_id : null;
             return (
@@ -53,6 +63,17 @@ export function TargetActivity({
             );
           })}
         </ul>
+        {hidden > 0 && (
+          <button
+            type="button"
+            data-testid="target-activity-more"
+            onClick={() => setExpanded(true)}
+            className="mt-1.5 text-small text-muted transition-colors hover:text-fg-2"
+          >
+            Show {hidden} more
+          </button>
+        )}
+        </>
       )}
     </section>
   );

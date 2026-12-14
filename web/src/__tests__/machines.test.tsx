@@ -32,10 +32,22 @@ describe("Settings → Machines (GRPH-1442)", () => {
       { ...base, id: "mch_2", label: "ubuntu", state: "failed", fail_count: 2 },
       { ...base, id: "mch_3", label: "old-box", last_reported_at: old },
     ]);
-    expect((await screen.findAllByText("✓ CLEAN")).length).toBe(2);
+    expect((await screen.findAllByText("✓ CLEAN")).length).toBe(1);
+    expect(screen.getByText(/^STALE · last seen /)).toBeTruthy();
     const failed = screen.getByText("× REPORTED · 2 FAIL");
     expect(failed.className).toContain("text-danger");
     expect(screen.getByText(/^last seen /)).toBeTruthy();
+  });
+
+  it("a 16-day-old clean report reads STALE, not CLEAN; 1 hour ago is still CLEAN (GRPH-2150)", async () => {
+    renderPanel([
+      { ...base, id: "mch_old", label: "vicious-apogee", last_reported_at: new Date(Date.now() - 16 * 86400_000).toISOString() },
+      { ...base, id: "mch_new", label: "fresh", last_reported_at: new Date(Date.now() - 3600_000).toISOString() },
+    ]);
+    const rows = await screen.findAllByTestId("machine-row");
+    expect(rows[0]).toHaveTextContent(/STALE · last seen /);
+    expect(rows[0].textContent).not.toContain("CLEAN");
+    expect(rows[1]).toHaveTextContent("✓ CLEAN");
   });
 
   it("an empty list says never reported", async () => {

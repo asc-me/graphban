@@ -245,7 +245,9 @@ def test_backfill_endpoint(client, auth, db):
 
 # ---- the Recommended panel's `fleet` source ------------------------------------------------
 
-def test_fleet_source_is_listed_and_does_not_read_empty_as_clean(client, auth, db):
+def test_fleet_source_is_listed_and_does_not_read_empty_as_clean(client, auth, db, monkeypatch):
+    # The seeded project is GitHub-connected; the read would ask api.github.com (GRPH-2387).
+    monkeypatch.setattr(rr, "_fetch_pr_titles", lambda repo: [])
     rr.clear_cache()
     src = lambda: next(s for s in client.get(f"/api/rules/recommended?project_id={PID}",
                                              headers=auth).json()["sources"]

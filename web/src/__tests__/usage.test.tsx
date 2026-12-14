@@ -117,6 +117,50 @@ describe("UsageView", () => {
   });
 });
 
+describe("UsageView · GRPH-2148", () => {
+  it("names the browser's address when no public URL is set, never the dev default", async () => {
+    vi.mocked(api.usage).mockResolvedValue({ ...SAMPLE, identity: { ...SAMPLE.identity, host: "" } });
+    show();
+    const strip = await screen.findByTestId("usage-identity");
+    expect(strip).not.toHaveTextContent("localhost:5173");
+    expect(strip).toHaveTextContent(window.location.origin);
+    expect(strip).toHaveTextContent(/no public URL set/i);
+  });
+
+  it("draws one bar group per day across 7 days of per-project counts", async () => {
+    const days = Array.from({ length: 7 }, (_, i) => `2026-11-${String(20 + i).padStart(2, "0")}`);
+    const a = [3, 1, 4, 1, 5, 9, 2];
+    const b = [2, 7, 1, 8, 2, 8, 1];
+    const series = (vals: number[]) => vals.map((value, i) => ({ start: days[i], end: days[i], value }));
+    vi.mocked(api.usage).mockResolvedValue({
+      ...SAMPLE,
+      chart: {
+        ...SAMPLE.chart,
+        buckets: series(a.map((v, i) => v + b[i])),
+        projects: [
+          { id: "core", tag: "GRPH", name: "Graphban", series: series(a), total: 25 },
+          { id: "side", tag: "SIDE", name: "Side", series: series(b), total: 29 },
+        ],
+      },
+    });
+    show();
+    const chart = await screen.findByRole("img", { name: "MCP calls per day" });
+    const groups = within(chart).getAllByTestId("usage-day");
+    expect(groups).toHaveLength(7);
+    for (const g of groups) {
+      // Each day fills the plot's height, so its bars' percentages have something to resolve against.
+      expect(g.className).toContain("h-full");
+      const bars = within(g).getAllByTestId("usage-day-bar");
+      expect(bars).toHaveLength(2);
+      for (const bar of bars) expect(parseFloat(bar.style.height)).toBeGreaterThan(0);
+    }
+    // The tallest stacked day (9 + 8 = 17) fills the plot; no stack overflows it.
+    const tallest = within(groups[5]).getAllByTestId("usage-day-bar");
+    const total = tallest.reduce((s, el) => s + parseFloat(el.style.height), 0);
+    expect(total).toBeCloseTo(100, 5);
+  });
+});
+
 describe("UsageView · Model usage", () => {
   it("renders harness, model, spawns and tokens per attempt record", async () => {
     vi.mocked(api.usage).mockResolvedValue(SAMPLE);

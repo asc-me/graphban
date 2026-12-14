@@ -79,7 +79,7 @@ def test_an_unparseable_version_is_refused_not_treated_as_zero():
 # --- selection is explicit ---------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["codex", "gpt-5", "CLAUDE", ""])
+@pytest.mark.parametrize("name", ["openai", "gpt-5", "CLAUDE", ""])
 def test_an_unknown_vendor_is_refused_and_the_known_ones_named(name: str):
     with pytest.raises(UnknownAdapter) as exc:
         resolve(name)
@@ -151,6 +151,7 @@ def test_a_binary_inside_the_range_resolves(tmp_path: Path):
 CONFINEMENT: dict[str, str | None] = {
     "claude": "--strict-mcp-config",
     "qwen-code": "--allowed-mcp-server-names",
+    "codex": "--ignore-user-config",  # measured: drops the operator's servers, keeps auth
     "cursor-agent": None,   # reads .cursor/mcp.json from inside the worktree
     "grok": None,           # project-scoped .grok/config.toml inside the worktree
     "gbagent": None,        # first-party: reads one server out of the file, merges no global
@@ -298,6 +299,30 @@ def test_claude_keeps_its_seat_out_of_the_repository_entirely(git_repo: Path, tm
         Path(seat_path).resolve().relative_to(tree.path.resolve())
 
 
+def test_claude_passes_the_cells_effort_and_refuses_a_bogus_one_before_spawn(
+        git_repo: Path, tmp_path: Path):
+    """GRPH-2338. A cell naming `@high` reaches `claude` as `--effort high`, before the
+    positional prompt; `@bogus` is refused by `checked_tuning` — the check every spawn path
+    asks before a worktree or process exists — naming the adapter and its valid levels.
+    Sabotage: drop the `--effort` argv or the EFFORTS check and this fails."""
+    from gbfleet.adapters import AdapterError, Tuning, checked_tuning
+    from gbfleet.adapters.claude import POINTER
+
+    tree = create(git_repo, tmp_path / "eff", "wave", "1")
+    instruction = tmp_path / "instr"
+    instruction.write_text("build it", encoding="utf-8")
+    claude = ADAPTERS["claude"]
+    argv = claude.launch(SEAT, tree, instruction, Path("/usr/bin/true"), "fable",
+                         checked_tuning(claude, Tuning(effort="high"))).argv
+    assert argv[argv.index("--effort") + 1] == "high"
+    assert argv.index("--effort") < argv.index(POINTER), "a flag after the prompt is prompt text"
+    plain = claude.launch(SEAT, tree, instruction, Path("/usr/bin/true"), "fable").argv
+    assert "--effort" not in plain, "no effort named, none passed — the vendor default stands"
+
+    with pytest.raises(AdapterError, match=r"'claude'.*'bogus'.*low, medium, high, xhigh, max"):
+        checked_tuning("claude", Tuning(effort="bogus"))
+
+
 # --- the support matrix ------------------------------------------------------------
 
 
@@ -361,20 +386,9 @@ def test_the_matrix_lists_exactly_the_registered_adapters():
     assert set(ADAPTERS) <= set(rows), (
         f"registered but missing a table row: {sorted(set(ADAPTERS) - set(rows))}"
     )
-    assert set(rows) - set(ADAPTERS) == {"codex"}, (
-        f"the table names vendors that are not registered: "
-        f"{sorted(set(rows) - set(ADAPTERS) - {'codex'})}"
+    assert set(rows) == set(ADAPTERS), (
+        f"the table names vendors that are not registered: {sorted(set(rows) - set(ADAPTERS))}"
     )
-
-
-def test_the_matrix_says_codex_is_not_implemented():
-    """The absence has to be visible IN THE TABLE. A vendor missing from a matrix reads
-    as an oversight; one listed as deliberately absent, with the reason, is a decision —
-    and it is the row somebody scans, not the paragraph."""
-    assert "codex" not in ADAPTERS
-    row = _matrix_rows().get("codex")
-    assert row, "codex is absent from the registry AND from the table, which reads as forgotten"
-    assert "not implemented" in row.lower()
 
 
 @pytest.mark.parametrize("name", sorted(ADAPTERS))
@@ -411,6 +425,43 @@ def test_the_matrix_quotes_the_version_that_was_actually_run(name: str):
 # --- against the binaries that are actually here -----------------------------------
 
 
+def _out_of_range_skip_reason(name: str, refused: VersionUnsupported) -> str:
+    """Why a real binary's refusal is a skip — or a failure, when it is not one.
+
+    A refusal that PARSED a version means the format this suite guards has not changed;
+    the machine just carries a release outside the adapter's range. That is a fact about
+    the box, not the code: an old `codex` on a CI runner must not turn every branch red
+    (GRPH-2338, GRPH-2350). A refusal that parsed NOTHING is exactly the vendor-format
+    change the real-binary test exists to notice, so it fails. The message alone cannot
+    tell them apart — it says "(parsed unknown)" either way — so this reads `parsed`.
+    """
+    if not refused.parsed:
+        pytest.fail(f"{name}: the installed binary's version could not be parsed: {refused}")
+    return f"installed {name} is outside the supported range: {refused}"
+
+
+def test_an_unparseable_version_is_refused_with_nothing_parsed(tmp_path: Path):
+    fake = make_stub_binary(tmp_path / "claude", prints="Claude Code (build unknown)")
+    with pytest.raises(VersionUnsupported) as exc:
+        resolve("claude", binary=fake)
+    assert exc.value.parsed == ()
+
+
+def test_an_out_of_range_real_binary_skips_but_an_unparseable_one_fails(tmp_path: Path):
+    """The CI-runner case (codex 0.162.1 below a 0.174 floor) skips; a format change fails."""
+    old = make_stub_binary(tmp_path / "codex-old", prints="codex-cli 0.162.1")
+    with pytest.raises(VersionUnsupported) as exc:
+        resolve("codex", binary=old)
+    assert exc.value.parsed == (0, 162, 1)
+    assert "outside the supported range" in _out_of_range_skip_reason("codex", exc.value)
+
+    garbled = make_stub_binary(tmp_path / "codex-garbled", prints="codex-cli (nightly)")
+    with pytest.raises(VersionUnsupported) as exc:
+        resolve("codex", binary=garbled)
+    with pytest.raises(pytest.fail.Exception, match="could not be parsed"):
+        _out_of_range_skip_reason("codex", exc.value)
+
+
 @pytest.mark.parametrize("name", sorted(set(ADAPTERS) - {"gbagent"}))
 def test_a_real_installed_binary_resolves(name: str):
     """Run against real data, not a fixture.
@@ -425,7 +476,10 @@ def test_a_real_installed_binary_resolves(name: str):
     if binary is None:
         pytest.skip(f"{ADAPTERS[name].binary} is not installed here")
 
-    found = resolve(name)
+    try:
+        found = resolve(name)
+    except VersionUnsupported as refused:
+        pytest.skip(_out_of_range_skip_reason(name, refused))
     assert found.adapter.name == name
     assert Path(found.binary) == Path(binary)
     assert found.version, "a real binary reported no version at all"
@@ -572,9 +626,9 @@ def test_the_tuning_table_names_the_knob_each_vendor_actually_has():
     )
 
     # The knob names as an operator would type them, mapped to the field an adapter declares.
-    # `effort` is two spellings: grok's `--reasoning-effort` and agy's `--effort`.
+    # `effort` is three spellings: grok's `--reasoning-effort`, agy's `--effort`, codex's `model_reasoning_effort`.
     spellings = {"fallback_model": ("--fallback-model",),
-                 "effort": ("--reasoning-effort", "--effort"),
+                 "effort": ("--reasoning-effort", "--effort", "model_reasoning_effort"),
                  "turns": ("--turns",), "window": ("--window",)}
     for name, adapter in ADAPTERS.items():
         row = rows[name]

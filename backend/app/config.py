@@ -9,6 +9,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # an exposed deploy.
 DEFAULT_JWT_SECRET = "dev-secret-change-me-in-production-0123456789abcdef"  # nosec B105
 
+# The dev SPA origin `app_base_url` falls back to. It is the Vite dev server's address, not
+# any box's: a surface that names "this deployment's address" must not print it (GRPH-2148).
+DEFAULT_APP_BASE_URL = "http://localhost:5173"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
@@ -60,6 +64,16 @@ class Settings(BaseSettings):
     #   closed      — no signup at all, invite or not
     signup_mode: str = "open"
 
+    # Placeholder email domains (GRPH-2102). A NEW account email — sign-up, an org or
+    # platform invite — is refused when its domain is reserved for documentation or
+    # testing (example.com/.net/.org and subdomains; the .example, .test, .invalid and
+    # .localhost TLDs — RFC 2606 / RFC 6761), because nothing sent there is delivered and
+    # the account can never get a reset, invite or alert. True turns the check off for
+    # local demos and the test suites. Login and server-provisioned accounts
+    # (bootstrap/seed) are never checked, so an existing account on such a domain still
+    # signs in.
+    allow_placeholder_emails: bool = False
+
     # bcrypt work factor for NEW password hashes. 12 is bcrypt's own default and what every
     # deployment keeps; a stored hash carries its cost, so lowering this never weakens an
     # existing hash. The test suite runs at 4 (bcrypt's minimum): at 12 one login check is
@@ -86,10 +100,20 @@ class Settings(BaseSettings):
     # verify inbound GitHub webhook HMAC when set; trust X-Forwarded-For only behind a
     # known proxy; refuse to start on a weak/default JWT secret when required.
     github_webhook_secret: str = ""
-    # Optional token for the box's update check (GRPH-1663). Unauthenticated GitHub REST
-    # calls share 60/hour per public IP; a token raises that to 5000. Sent as a Bearer
-    # header to api.github.com only — never to the release-asset download. Empty is the
-    # unauthenticated default.
+    # Optional token for the box's update check (GRPH-1663) and for the CI pull loop
+    # (GRPH-1822), which reads a head's CI status so a box behind NAT can record
+    # `suite_green` without anything reaching in. A private repository needs a token that
+    # can read that status: a fine-grained token with Actions: Read on the repository,
+    # plus the Metadata permission every fine-grained token carries. GitHub offers no
+    # Checks permission on a fine-grained token, so the `check-runs` route answers one 403
+    # `Resource not accessible by personal access token` whatever was granted, and the loop
+    # falls back to `actions/runs?head_sha=` plus each run's `/jobs`, which Actions:
+    # Read does cover. A classic PAT with the `repo` scope is the only token that reads
+    # check-runs, and is not recommended: it grants every repository permission at once.
+    # Unauthenticated GitHub REST calls share 60/hour per public IP; a token raises that
+    # to 5000. The pull loop does not spend the unauthenticated budget — with no token it
+    # writes nothing and says so. Sent as a Bearer header to api.github.com only — never
+    # to the release-asset download. Empty is the unauthenticated default.
     github_token: str = Field(
         default="", validation_alias=AliasChoices("GITHUB_TOKEN", "GRAPHBAN_GITHUB_TOKEN"))
     # Where newer rule packs are discovered (GRPH-1334): a GitHub releases feed (JSON list)
@@ -166,6 +190,12 @@ class Settings(BaseSettings):
     # shards, so one tenant's memory can never reach another). Plan billing and
     # Stripe live on the control plane, not on this product (GBC-35).
     hosted_mode: bool = False
+
+    # GRPH-2400 (P122 "Spend"): this deployment's ceiling on what any one drain spends, in
+    # tokens over a rolling 24 hours (the unit of `gbfleet --cap` and the entitlement
+    # `token_budget`). Unset is "the deployment states none", never zero: the org's, the
+    # drain's and the scope's limits still apply, and the lowest of them binds.
+    fleet_spend_cap: int | None = None
 
     # Operator console (AL-94). Comma-separated emails that may use /api/admin/* on
     # a hosted deploy. Plan assignment and Stripe are on the control plane.
@@ -278,18 +308,54 @@ class Settings(BaseSettings):
     # the upstream instance (project settings -> public sharing). Secret: set via
     # UPSTREAM_FEEDBACK_TOKEN in the environment, never committed here.
     upstream_feedback_token: str = ""
+    # Whether the upstream refuses a report with no token (GRPH-1982). None = infer: the
+    # default hosted intake (feedback.asc-me.dev) runs in hosted mode and always needs one,
+    # so a report sent there without it is lost to a 404. Any other URL is assumed
+    # self-hosted (raw project_id accepted). Set UPSTREAM_FEEDBACK_TOKEN_REQUIRED=true/false
+    # when repointing at a hosted intake on another host, or to override the inference.
+    upstream_feedback_token_required: bool | None = None
+
+    # Account registration (GRPH-2108, P109 D4/D6): where this box posts each new account's
+    # registration event — the Ascme Labs intake, `POST /api/public/registrations` on the
+    # same deployment that takes upstream feedback. There is NO setting to turn registration
+    # off (owner decision); an unreachable intake keeps rows pending, never drops them.
+    # The box holds only this URL — never a Google or Resend credential.
+    registration_intake_url: str = "https://feedback.asc-me.dev/api/public/registrations"
+    # How often the leader drains the registration outbox. Per-row backoff decides what is
+    # due; this is only the tick. `0` stops the loop (the test suite drives `send_due`).
+    registration_send_seconds: int = 60
+
+    # Registration FORWARDER (GRPH-2115): runs only on the INTAKE deployment
+    # (feedback.asc-me.dev). Its sheet and audience credentials are deliberately NOT settings
+    # (D6): `registration_intake.forwarder_credentials()` reads them from that deployment's
+    # environment, so a box's config never carries a field for them. Until all four are set,
+    # rows stay `forwarded_at IS NULL` and the intake still answers 202.
+    # How often the intake's leader forwards unforwarded rows. `0` stops the loop (the test
+    # suite drives `registration_intake.forward_due`).
+    registration_forward_seconds: int = 60
 
     # Local↔cloud hybrid (AL-137/139): where a LINKED local instance pushes its code graph,
     # and the org-minted 'sync'-scoped key it authenticates with. Blank = not linked — a pure
     # local-only tool that never reaches out to a cloud (the D2 default).
     sync_cloud_url: str = ""  # e.g. https://graphban-console-console-production-ascme-labs.unkey.app
     sync_api_key: str = ""    # gb_sk_… with the 'sync' scope, minted org-side
+    # GRPH-P121: the box's one switch for the weekly work summary (`POST /api/sync/work-summary`).
+    # On, it rides every sync once the console advertises `work_summary`; off, nothing is sent.
+    work_summary_push: bool = True
 
     # How often (seconds) a linked box checks whether its plan grant needs refreshing from the
     # control plane (GRPH-1344). It fetches only when under half the grant's lifetime remains
     # (hourly while none is valid). 0 disables the timer; the startup fetch is the timer's
     # first pass, so it is off too.
     plan_grant_check_seconds: int = 300
+
+    # Project-sync flush (GRPH-1735, P89 D11). The budget is per box, not per project.
+    # Defaults are the D11 ceilings: 256 KB of compressed body per minute and 30 requests
+    # per minute. `0` on the interval disables the loop — what the test suite runs at,
+    # because the tests drive `flush_once` on a fake clock instead of waiting for a timer.
+    sync_flush_seconds: int = 5
+    sync_flush_bytes_per_min: int = 256 * 1024
+    sync_flush_requests_per_min: int = 30
 
     # Drive sync: base directory the filesystem backend syncs into. Mount this at a
     # Google Drive Desktop folder to reach Drive with no OAuth.
@@ -360,6 +426,19 @@ class Settings(BaseSettings):
     # How often the leader re-checks the leaf (renewal, debounced names); `0` disables.
     tls_sync_seconds: int = 300
 
+    # How often the leader wakes to pull cloud proposals (GRPH-1737). The wake
+    # is a tick; the per-project interval (60s, or 10s while a decision is
+    # open) is computed, not configured. `0` disables the loop — the value the
+    # test suite runs at, which drives `project_sync_proposals.run_due` itself.
+    proposal_poll_seconds: int = 1
+
+    # How often the leader wakes to read GitHub check-runs for items in review and
+    # write `suite_green` itself (GRPH-1822). `0` disables the loop — the value the
+    # test suite runs at, which drives `ci_pull.run_once` directly. A head is never
+    # polled more often than every 60s, so a lower positive number does not speed it
+    # up; a higher one slows the loop down. The token is `github_token`.
+    ci_pull_seconds: int = 60
+
     # LLM call spans (GRPH-225). How long `llm_call_spans` rows live; 0 or negative
     # keeps everything. The table is telemetry, not the ledger — unbounded growth of
     # per-call rows is the difference between a cost panel and an ops incident.
@@ -382,7 +461,7 @@ class Settings(BaseSettings):
     # nothing that already went out needs to be reachable from a different address.
     smtp_from: str = "Graphban <no-reply@graphban.dev>"
     smtp_starttls: bool = True
-    app_base_url: str = "http://localhost:5173"
+    app_base_url: str = DEFAULT_APP_BASE_URL
     invite_expiry_days: int = 14
 
     # Rate limiting + observability (Phase 5). REDIS_URL, when set, backs rate limits

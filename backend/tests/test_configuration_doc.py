@@ -118,6 +118,12 @@ def test_the_doc_only_names_settings_that_exist():
                # belongs in the reference because an operator who does not set it gets an API
                # that silently discards X-Forwarded-Proto — and the document says so.
                "FORWARDED_ALLOW_IPS"}
+    # GRPH-2115 (P109 D6): the intake forwarder's sheet/Resend credentials are read from the
+    # intake deployment's environment by `registration_intake.forwarder_credentials()` and
+    # are deliberately NOT Settings fields, so a box's config model can never hold them.
+    from app.services.registration_intake import FORWARDER_ENV
+
+    compose |= set(FORWARDER_ENV)
     known = {n.upper() for n in Settings.model_fields} | compose
     # Only the FIRST cell of a table row — the Var column. Scanning the whole row picks up
     # DEFAULTS (`HS256`, `INFO`) and reads them as variable names, which is a test failing on

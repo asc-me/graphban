@@ -33,7 +33,7 @@ def account(client):
     """A registered user, created through the real endpoint."""
     email, password = "locked.out@example.com", "correct horse battery"
     r = client.post("/api/auth/register",
-                    json={"name": "Locked Out", "handle": "lockedout", "email": email,
+                    json={"accept_license": True, "name": "Locked Out", "handle": "lockedout", "email": email,
                           "password": password})
     assert r.status_code == 201, r.text
     return {"email": email, "password": password, "tokens": r.json()}

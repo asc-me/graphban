@@ -260,7 +260,10 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike, backend: Syn
         elif action == "conflict":
             conflict(prd, f, db_hash, file_hash)
         elif action == "import_file":
-            prd_svc.update_prd(db, prd.id, body=strip_front_matter(f["content"]))
+            # A person edited the Drive file: that mirrors a source held elsewhere, so on an
+            # approved PRD it lands as measured drift, not as a refused edit (GRPH-2010).
+            prd_svc.update_prd(db, prd.id, body=strip_front_matter(f["content"]),
+                               outside_baseline=True)
             prd_svc.create_version(db, prd.id, note="Body came from the Drive folder (file edit).")
             save_state(prd.id, f["name"], file_hash)
             report["updated_db"].append(prd.id)

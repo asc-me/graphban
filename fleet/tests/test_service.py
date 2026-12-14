@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import re
 import sys
 from pathlib import Path
 
@@ -26,6 +27,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from gbfleet import service  # noqa: E402
+from gbfleet.cli import main  # noqa: E402
 from gbfleet.service import Refused  # noqa: E402
 
 KEY = "gbk_live_secret_value"
@@ -290,6 +292,301 @@ def test_systemd_activity_has_three_answers(monkeypatch, out, expected):
     assert service._running_systemd("gbfleet")[0] is expected
 
 
+def _unit_on_disk(tmp_path: Path, monkeypatch, name: str, kind: str) -> Path:
+    """A unit file the supervisor can see, and a host that is that supervisor."""
+    if kind == "launchd":
+        unit = tmp_path / f"{service.label_for(name)}.plist"
+        unit.write_bytes(plistlib.dumps({
+            "Label": service.label_for(name),
+            "EnvironmentVariables": {"PATH": "/usr/bin"},
+        }))
+    else:
+        unit = tmp_path / f"{service.unit_name(name)}"
+        unit.write_text("[Service]\nEnvironment=PATH=/usr/bin\n", encoding="utf-8")
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    monkeypatch.setattr(service, "unit_path_for", lambda n, k: unit)
+    monkeypatch.setattr(service, "linger", lambda: True)
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    return unit
+
+
+def _launchctl_list(text: str):
+    def fake(cmd, timeout=20.0):
+        return 0, text
+    return fake
+
+
+def test_a_launchd_unit_file_with_no_job_is_not_loaded(tmp_path: Path, monkeypatch, capsys):
+    """GRPH-1852. The plist is on disk and `launchctl list` has no row for it.
+
+    That used to print "NOT running, last exit unknown", which is a drain between
+    cycles. KeepAlive will not restart a job launchd does not have. Status names
+    the fix and exits non-zero.
+
+    Sabotage: in `status`, leave `not_loaded` false when the detail is
+    `_NOT_LOADED`. This line goes back to "last exit unknown" and the command
+    exits 0.
+    """
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    monkeypatch.setattr(service, "_run", _launchctl_list("1\t0\tcom.apple.something"))
+    state = service.status(name, kind="launchd")
+    line = state.line()
+    assert state.not_loaded and not state.idle
+    assert "installed but not loaded, so it will not restart" in line
+    assert f"gbfleet service install --name {name}" in line
+    assert "last exit unknown" not in line
+    code = main(["service", "status", "--name", name])
+    out = capsys.readouterr()
+    assert code == 1
+    assert "installed but not loaded, so it will not restart" in out.out
+    assert f"gbfleet service install --name {name}" in out.out
+
+
+def test_a_loaded_launchd_job_that_exited_keeps_its_exit_line(
+        tmp_path: Path, monkeypatch, capsys):
+    """A `-` row is a job launchd still has. Its exit line stays, and status exits 0.
+
+    Sabotage of the not-loaded branch must not move this sentence.
+    """
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    label = service.label_for(name)
+    monkeypatch.setattr(service, "_run", _launchctl_list(f"-\t3\t{label}"))
+    state = service.status(name, kind="launchd")
+    line = state.line()
+    assert not state.not_loaded
+    assert "NOT running, last exit 3" in line
+    assert "installed but not loaded" not in line
+    code = main(["service", "status", "--name", name])
+    out = capsys.readouterr()
+    assert code == 0, out.err
+    assert "NOT running, last exit 3" in out.out
+    assert "installed but not loaded" not in out.out
+
+
+def _systemctl(*, active: str, show: str, exit_code: str = "3"):
+    def fake(cmd, timeout=20.0):
+        if "is-active" in cmd:
+            return 0, active
+        if any(arg.startswith("--property=LoadState") for arg in cmd):
+            return 0, show
+        if any(arg.startswith("--property=ExecMainStatus") for arg in cmd):
+            return 0, f"ExecMainStatus={exit_code}"
+        return 1, ""
+    return fake
+
+
+@pytest.mark.parametrize("load,unit_file", [
+    ("not-found", "enabled"),
+    ("loaded", "disabled"),
+    ("not-found", "disabled"),
+    ("masked", "masked"),
+])
+def test_a_systemd_unit_file_that_is_not_loaded_or_enabled_says_so(
+        tmp_path: Path, monkeypatch, capsys, load, unit_file):
+    """The unit file exists and systemd will not start it. Same sentence as launchd.
+
+    `not-found` is the unloaded job; `disabled` is the unit that is not enabled.
+    Both used to read as "last exit unknown".
+    """
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "systemd")
+    monkeypatch.setattr(service, "_run", _systemctl(
+        active="inactive",
+        show=f"LoadState={load}\nUnitFileState={unit_file}",
+    ))
+    state = service.status(name, kind="systemd")
+    line = state.line()
+    assert state.not_loaded and not state.idle
+    assert "installed but not loaded, so it will not restart" in line
+    assert f"gbfleet service install --name {name}" in line
+    assert "last exit unknown" not in line
+    code = main(["service", "status", "--name", name])
+    out = capsys.readouterr()
+    assert code == 1
+    assert "installed but not loaded" in out.out
+
+
+def test_a_loaded_systemd_unit_that_exited_keeps_its_exit_line(
+        tmp_path: Path, monkeypatch, capsys):
+    """Enabled and loaded, inactive, last exit 3. That is still the exit line."""
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "systemd")
+    monkeypatch.setattr(service, "_run", _systemctl(
+        active="inactive",
+        show="LoadState=loaded\nUnitFileState=enabled",
+        exit_code="3",
+    ))
+    state = service.status(name, kind="systemd")
+    assert not state.not_loaded
+    assert "NOT running, last exit 3" in state.line()
+    assert "installed but not loaded" not in state.line()
+    code = main(["service", "status", "--name", name])
+    out = capsys.readouterr()
+    assert code == 0, out.err
+    assert "NOT running, last exit 3" in out.out
+
+
+def test_systemd_silence_about_load_state_is_not_called_not_loaded(
+        tmp_path: Path, monkeypatch):
+    """`systemctl show` saying nothing is not "not loaded". Absence is not the alarm."""
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "systemd")
+
+    def fake(cmd, timeout=20.0):
+        if "is-active" in cmd:
+            return 3, "inactive"
+        return 1, ""
+
+    monkeypatch.setattr(service, "_run", fake)
+    state = service.status(name, kind="systemd")
+    assert not state.not_loaded
+    assert "last exit unknown" in state.line()
+    assert "installed but not loaded" not in state.line()
+
+
+# --- install --name X reloads a unit that is already written (GRPH-1872) -------------
+
+
+_ADVICE = re.compile(r"`(gbfleet [^`]+)`")
+
+
+def _advice_argv(line: str) -> list[str]:
+    """The command inside the first backticks, without the `gbfleet` token."""
+    match = _ADVICE.search(line)
+    assert match, line
+    argv = match.group(1).split()
+    assert argv[0] == "gbfleet", argv
+    return argv[1:]
+
+
+def _supervisor_that_loads(kind: str, name: str):
+    """A fake supervisor: not loaded until the reload command, then loaded.
+
+    Returns ``(fake_run, calls, loaded)``. ``loaded['on']`` flips when the reload
+    command for this kind is seen, which is what a real bootstrap / enable does.
+    """
+    label = service.label_for(name)
+    calls: list[list[str]] = []
+    loaded = {"on": False}
+
+    def fake(cmd, timeout=20.0):
+        calls.append(list(cmd))
+        if kind == "launchd":
+            if cmd[:2] == ["launchctl", "bootstrap"]:
+                loaded["on"] = True
+                return 0, "bootstrapped"
+            if len(cmd) >= 2 and cmd[0] == "launchctl" and cmd[1] == "list":
+                if loaded["on"]:
+                    return 0, f"-\t0\t{label}"
+                return 0, "1\t0\tcom.apple.something"
+            return 0, ""
+        if kind == "systemd":
+            if cmd[:4] == ["systemctl", "--user", "enable", "--now"]:
+                loaded["on"] = True
+                return 0, "enabled"
+            if "is-active" in cmd:
+                return 0, "inactive"
+            if any(arg.startswith("--property=LoadState") for arg in cmd):
+                if loaded["on"]:
+                    return 0, "LoadState=loaded\nUnitFileState=enabled"
+                return 0, "LoadState=not-found\nUnitFileState=disabled"
+            if any(arg.startswith("--property=ExecMainStatus") for arg in cmd):
+                return 0, "ExecMainStatus=0"
+            return 0, ""
+        if cmd[:2] == ["schtasks", "/Create"]:
+            loaded["on"] = True
+            return 0, "registered"
+        if cmd[:2] == ["schtasks", "/Run"]:
+            return 0, "ran"
+        if "/Query" in cmd:
+            if loaded["on"]:
+                return 0, "Status: Ready\nLast Result: 0"
+            return 1, "ERROR: The system cannot find the file specified."
+        return 0, ""
+
+    return fake, calls, loaded
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_install_name_reloads_an_existing_unit_without_rewriting_it(
+        tmp_path: Path, monkeypatch, capsys, kind):
+    """GRPH-1872. The command status prints loads the unit already on disk.
+
+    Sabotage: in `_service`, drop the `if not rest: return _reload_named_service`
+    branch so an empty install goes back to `make_plan`. This test's command
+    exits 2 with "nothing to run" and the unit stays unloaded.
+    """
+    name = "p91"
+    unit = _unit_on_disk(tmp_path, monkeypatch, name, kind)
+    original = unit.read_bytes()
+    monkeypatch.setattr(service, "_launchd_gui_domain", lambda: "gui/501")
+    monkeypatch.setattr(service, "SETTLE", 0)
+    monkeypatch.setattr(service, "HEALTH_POLL", 0)
+    monkeypatch.setattr(service, "HEALTH_WINDOW", 0)
+    fake, calls, loaded = _supervisor_that_loads(kind, name)
+    monkeypatch.setattr(service, "_run", fake)
+
+    if kind != "schtasks":
+        before = service.status(name, kind=kind)
+        assert before.not_loaded
+        advice = _advice_argv(before.line())
+        assert advice == ["service", "install", "--name", name]
+        argv = advice
+    else:
+        # Task Scheduler has no not-loaded sentence. The same command is still
+        # what an operator runs, and it must not refuse.
+        argv = ["service", "install", "--name", name]
+
+    dry = main(["service", "install", "--dry-run", "--name", name])
+    dry_out = capsys.readouterr()
+    assert dry == 0, dry_out.err
+    assert "would load" in dry_out.out
+    assert str(unit) in dry_out.out
+    assert unit.read_bytes() == original
+    assert loaded["on"] is False, "dry-run loaded the unit"
+
+    code = main(argv)
+    out = capsys.readouterr()
+    assert code == 0, out.err + out.out
+    assert unit.read_bytes() == original, "reload rewrote the unit"
+    assert not (tmp_path / f"{name}.env").exists(), "reload rewrote the key file"
+    assert loaded["on"] is True
+    after = service.status(name, kind=kind)
+    assert after.installed and not after.not_loaded
+    assert "installed but not loaded" not in after.line()
+    if kind == "launchd":
+        assert ["launchctl", "bootstrap", "gui/501", str(unit)] in calls
+    elif kind == "systemd":
+        assert ["systemctl", "--user", "enable", "--now", service.unit_name(name)] in calls
+    else:
+        tn = service.task_name(name)
+        assert ["schtasks", "/Create", "/TN", tn, "/XML", str(unit), "/F"] in calls
+        assert ["schtasks", "/Run", "/TN", tn] in calls
+        assert not (tmp_path / f"{name}.cmd").exists()
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_install_name_with_no_unit_still_refuses(tmp_path: Path, monkeypatch, capsys, kind):
+    """A name nothing was written under is still "nothing to run".
+
+    Sabotage: make `installed_unit_path` return a path that does not exist and
+    this refusal goes away — the command would try to load it.
+    """
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    missing = tmp_path / "no-such-unit"
+    monkeypatch.setattr(service, "unit_path_for", lambda n, k: missing)
+    called: list[list[str]] = []
+    monkeypatch.setattr(service, "_run", lambda cmd, timeout=20.0: called.append(list(cmd)) or (0, ""))
+    code = main(["service", "install", "--name", "ghost"])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "nothing to run" in err
+    assert not missing.exists()
+    assert called == []
+
+
 # --- uninstall ------------------------------------------------------------------------
 
 
@@ -336,6 +633,103 @@ def test_a_drain_between_cycles_is_idle_not_broken():
 def test_a_running_service_is_never_idle():
     live = service.Status(name="d", kind="systemd", installed=True, running=True, last_exit=0)
     assert not live.idle
+    assert "running" in live.line() and "stalled" not in live.line()
+
+
+def _running_unit(tmp_path: Path, monkeypatch, name: str):
+    unit = tmp_path / "unit.plist"
+    unit.write_bytes(b"x")
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(service, "unit_path_for", lambda n, k: unit)
+    monkeypatch.setattr(service, "_running_launchd", lambda label: (True, "pid 1", 0))
+    monkeypatch.setattr(service, "linger", lambda: None)
+    return service.status(name, kind="launchd")
+
+
+def test_a_running_drain_that_logged_loop_silent_is_stalled(tmp_path: Path, monkeypatch):
+    """GRPH-1786. launchd still has a pid. The log says the loop stopped writing.
+    The line an operator reads must say stalled, and must not say running.
+
+    Sabotage: drop the `stalled` branch in `Status.line` and this still says running.
+    """
+    name = "drain-1786"
+    log = tmp_path / "logs" / f"{name}.log"
+    log.parent.mkdir()
+    log.write_text(
+        '{"event": "child", "pid": 9}\n'
+        '{"event": "loop_silent", "silent_for": 301, "polls": 300}\n',
+        encoding="utf-8",
+    )
+    state = _running_unit(tmp_path, monkeypatch, name)
+    assert state.stalled and state.running is True
+    line = state.line()
+    assert line == f"{name}: stalled (launchd, {state.unit_path})"
+    assert ": running" not in line
+
+
+def _stopped_unit(tmp_path: Path, monkeypatch, name: str, last_exit: int):
+    unit = tmp_path / "unit.plist"
+    unit.write_bytes(b"x")
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(service, "unit_path_for", lambda n, k: unit)
+    monkeypatch.setattr(
+        service, "_running_launchd",
+        lambda label: (False, f"last exit {last_exit}", last_exit),
+    )
+    monkeypatch.setattr(service, "linger", lambda: None)
+    return service.status(name, kind="launchd")
+
+
+def test_a_stopped_drain_that_exited_stalled_names_the_refused_item(
+    tmp_path: Path, monkeypatch,
+):
+    """GRPH-1643. `until` exited non-zero because a ready item stayed refused.
+    `gbfleet service status` reads that summary. The line names the item and the
+    refusal, and it does not say idle.
+
+    Sabotage: in `status`, do not pass `stall` from `last_run` into `Status`.
+    The line no longer contains `GBC-125 bound_seat_refused (reach)`.
+    """
+    name = "drain"
+    log = tmp_path / "logs" / f"{name}.log"
+    log.parent.mkdir()
+    log.write_text(
+        '{"ok": false, "reason": "stalled", "exit": 1, "refused": '
+        '[{"item": "GBC-125", "reason": "bound_seat_refused (reach)"}]}\n',
+        encoding="utf-8",
+    )
+    state = _stopped_unit(tmp_path, monkeypatch, name, 1)
+    assert state.run_reason == "stalled"
+    assert not state.idle
+    line = state.line()
+    assert "stalled: GBC-125 bound_seat_refused (reach)" in line
+    assert "idle between runs" not in line
+
+
+def test_a_running_drain_with_a_live_log_still_says_running(tmp_path: Path, monkeypatch):
+    name = "drain-1786-live"
+    log = tmp_path / "logs" / f"{name}.log"
+    log.parent.mkdir()
+    log.write_text('{"event": "child", "pid": 9}\n', encoding="utf-8")
+    state = _running_unit(tmp_path, monkeypatch, name)
+    assert not state.stalled
+    assert "running" in state.line() and "stalled" not in state.line()
+
+
+def test_a_running_drain_with_no_log_yet_does_not_read_as_a_confirmed_log(tmp_path, monkeypatch):
+    state = _running_unit(tmp_path, monkeypatch, "drain-1786-absent")
+    assert state.log_state == "absent" and not state.stalled
+    assert "no log yet" in state.line()
+
+
+def test_a_running_drain_whose_log_cannot_be_read_says_so(tmp_path: Path, monkeypatch):
+    name = "drain-1786-unread"
+    log = tmp_path / "logs" / f"{name}.log"
+    log.parent.mkdir()
+    log.mkdir()
+    state = _running_unit(tmp_path, monkeypatch, name)
+    assert state.log_state == "unread" and not state.stalled
+    assert "log unread" in state.line()
 
 
 # --- finding a drain nobody remembered installing -----------------------------------
@@ -377,6 +771,8 @@ def test_a_nonsense_short_key_does_not_trip_the_literal_guard(git_repo: Path, mo
     through here and fails at the server, which is the right place for it to fail.
     """
     plan = _plan(git_repo, kind="systemd")
+    # The install goes on to enable the unit; that must not reach the real systemd.
+    monkeypatch.setattr(service, "_run", lambda cmd, timeout=20.0: (0, ""))
     # No exception: the guard does not fire, and the install proceeds to write.
     service.install(plan, "x")
     assert plan.unit_path.exists()
@@ -619,3 +1015,479 @@ def test_install_refuses_a_utf16_task_that_embeds_the_key(git_repo: Path, monkey
     with pytest.raises(Refused, match="contains the API key"):
         service.install(plan, KEY)
     assert not plan.unit_path.exists()
+
+
+def _drain(**kw):
+    return service.Status(name="d", kind="launchd", installed=True, running=False,
+                          last_exit=0, unit_path=Path("/tmp/x"), **kw)
+
+
+def test_exit_zero_unready_is_not_idle_and_prints_count():
+    s = _drain(run_reason="unready", unready=2)
+    assert not s.idle and "unready" in s.line() and "2" in s.line()
+
+
+def test_exit_zero_empty_queue_is_idle():
+    s = _drain(run_reason="idle")
+    assert s.idle and "idle between runs" in s.line()
+
+
+def test_exit_zero_merge_pending_is_not_idle():
+    """GRPH-1818. ``until`` exits 0 with ``reason: merge-pending`` while a signed-off
+    pull request is still open. That record is not a drained queue.
+
+    Sabotage: drop ``merge-pending`` from ``_NOT_A_DRAINED_EXIT`` and this is idle
+    and says "idle between runs".
+    """
+    pending = _drain(run_reason="merge-pending")
+    assert not pending.idle
+    line = pending.line()
+    assert "merge-pending" in line
+    assert "idle between runs" not in line
+    assert "drained" not in line
+    # The other two exit-0 readings stay where they were.
+    assert not _drain(run_reason="unready", unready=1).idle
+    assert _drain(run_reason="idle").idle
+
+
+def test_status_reads_a_merge_pending_record_as_not_idle(tmp_path: Path, monkeypatch):
+    """The call, not the property: ``service.status`` reads the newest until JSON.
+
+    Sabotage: stop passing ``run_reason`` from ``last_run`` into ``Status`` and
+    this says "idle between runs".
+    """
+    name = "drain-1818"
+    log = tmp_path / "logs" / f"{name}.log"
+    log.parent.mkdir()
+    log.write_text(
+        '{"ok": false, "reason": "merge-pending", "exit": 0, '
+        '"waits": ["GRPH-1: MERGE PENDING"]}\n',
+        encoding="utf-8",
+    )
+    state = _stopped_unit(tmp_path, monkeypatch, name, 0)
+    assert state.run_reason == "merge-pending"
+    assert not state.idle
+    line = state.line()
+    assert "merge-pending" in line
+    assert "idle between runs" not in line
+    assert "drained" not in line
+
+
+def test_exit_zero_without_reason_is_unknown_not_idle():
+    s = _drain(run_reason="")
+    assert not s.idle and "reason unknown" in s.line()
+
+
+def test_last_run_reads_newest_json(tmp_path, monkeypatch):
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    (tmp_path / "logs").mkdir()
+    log = tmp_path / "logs" / "d.log"
+    log.write_text('{"reason": "idle"}\nnoise\n{"reason": "unready", "unready": [{"id": "a"}]}\n')
+    assert service.last_run("d") == ("unready", 1, "")
+    log.write_text("no json here\n")
+    assert service.last_run("d") == ("", 0, "")
+
+
+def test_last_run_reads_a_newest_record_longer_than_the_window(tmp_path, monkeypatch):
+    """GRPH-1698: a newest JSON line over 64 KiB (large `resolutions`) must not fall back to
+    an older run's reason. Sabotage: drop the window widening and this reads ("", 0)."""
+    import json as _json
+
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    (tmp_path / "logs").mkdir()
+    big = _json.dumps({"reason": "unready", "unready": [{"id": "a"}, {"id": "b"}],
+                       "resolutions": ["x" * 1000] * 200})
+    (tmp_path / "logs" / "d.log").write_text('{"reason": "idle"}\n' + big + "\n")
+    assert service.last_run("d") == ("unready", 2, "")
+
+
+def test_last_notice_status_lines(monkeypatch, tmp_path):
+    """GRPH-1916: drained prints its time; a held stall prints items and reasons."""
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    assert service.last_notice("d") is None
+    assert service.notice_lines(None) == []
+    service.record_notice("d", {"prd": "P", "outcome": "drained", "open": [],
+                                "sent_at": "2026-11-24T10:00:00+00:00"})
+    got = service.last_notice("d")
+    assert service.notice_lines(got) == ["  last notice: drained, sent 2026-11-24T10:00:00+00:00"]
+    service.record_notice("d", {"prd": "P", "outcome": "stalled", "sent_at": "T",
+                                "open": [{"item": "GRPH-1", "reason": "held"}]})
+    lines = service.notice_lines(service.last_notice("d"))
+    assert lines[0] == "  last notice: stalled (held), sent T"
+    assert lines[1] == "    GRPH-1: held"
+    assert not any("silent" in line for line in lines)
+
+
+def _status_reading_notice(monkeypatch, **fields):
+    """`service status --name d` over a fake host, with the real `last_notice` behind it."""
+    monkeypatch.setattr(service, "host", lambda: service.Host("launchd"))
+    monkeypatch.setattr(service, "installed_names", lambda kind="": ["d"])
+
+    def fake(name, kind=""):
+        return service.Status(name=name, kind="launchd", installed=True,
+                              unit_path=service.unit_path_for(name, "launchd"),
+                              path_env="/usr/bin", notice=service.last_notice(name), **fields)
+
+    monkeypatch.setattr(service, "status", fake)
+
+
+def test_service_status_prints_the_recorded_drained_notice(monkeypatch, tmp_path, capsys):
+    """GRPH-1916. Sabotage: drop the `notice_lines` loop in `cli._service_status`."""
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    service.record_notice("d", {"prd": "P", "outcome": "drained", "open": [],
+                                "sent_at": "2026-11-24T10:00:00+00:00"})
+    _status_reading_notice(monkeypatch, running=False, last_exit=0, run_reason="idle")
+    assert main(["service", "status", "--name", "d"]) == 0
+    out = capsys.readouterr().out
+    assert "last notice: drained, sent 2026-11-24T10:00:00+00:00" in out
+
+
+def test_service_status_prints_a_held_stall_with_its_items(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    service.record_notice("d", {"prd": "P", "outcome": "stalled", "sent_at": "T",
+                                "open": [{"item": "GRPH-1", "reason": "blocker: x"}]})
+    _status_reading_notice(monkeypatch, running=False, last_exit=0, run_reason="idle")
+    main(["service", "status", "--name", "d"])
+    out = capsys.readouterr().out
+    assert "last notice: stalled (held), sent T" in out
+    assert "    GRPH-1: blocker: x" in out
+
+
+def test_a_loop_silent_service_keeps_its_wording(monkeypatch, tmp_path, capsys):
+    """The `loop_silent` stall is not a drain stall: no "(held)", no notice line."""
+    monkeypatch.setattr(service, "CONFIG_DIR", tmp_path)
+    _status_reading_notice(monkeypatch, running=True, stalled=True, log_state="stalled")
+    main(["service", "status", "--name", "d"])
+    out = capsys.readouterr().out
+    assert "d: stalled (launchd" in out
+    assert "(held)" not in out and "last notice" not in out
+
+
+def test_real_status_reads_the_recorded_notice(tmp_path: Path, monkeypatch, capsys):
+    """GRPH-1916. The real `service.status`, not a fake, carries the last notice.
+
+    Sabotage: pass `notice=None` at the end of `service.status`. `state.notice` is
+    None and `service status` prints no notice line.
+    """
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    label = service.label_for(name)
+    monkeypatch.setattr(service, "_run", _launchctl_list(f"-\t0\t{label}"))
+    service.record_notice(name, {"prd": "P", "outcome": "drained", "open": [],
+                                 "sent_at": "2026-11-24T10:00:00+00:00"})
+    state = service.status(name, kind="launchd")
+    assert state.notice and state.notice["outcome"] == "drained"
+    main(["service", "status", "--name", name])
+    out = capsys.readouterr().out
+    assert "last notice: drained, sent 2026-11-24T10:00:00+00:00" in out
+
+
+# --- a borrowed credential (GRPH-2293) -----------------------------------------------
+
+
+def _lender(name: str = "drain") -> Path:
+    """An installed service's key file, the one `--credential` borrows."""
+    env = service.env_path_for(name)
+    env.parent.mkdir(parents=True, exist_ok=True)
+    env.write_text(f"{service.API_KEY_ENV}={KEY}\n")
+    return env
+
+
+def _quiet_install(monkeypatch, kind: str, name: str):
+    monkeypatch.setattr(service, "_launchd_gui_domain", lambda: "gui/501")
+    monkeypatch.setattr(service, "SETTLE", 0)
+    monkeypatch.setattr(service, "HEALTH_POLL", 0)
+    monkeypatch.setattr(service, "HEALTH_WINDOW", 0)
+    monkeypatch.setattr(service, "linger", lambda: True)
+    fake, calls, _loaded = _supervisor_that_loads(kind, name)
+    monkeypatch.setattr(service, "_run", fake)
+    return calls
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_a_borrowed_credential_is_loaded_and_never_copied(git_repo: Path, monkeypatch,
+                                                          capsys, kind):
+    """`--credential drain` writes no GRPH-P1.env and the unit loads drain.env.
+
+    Sabotage: in `make_plan`, use `env_path_for(name)` whatever `credential` says. The
+    unit then loads GRPH-P1.env, install writes it, and this test fails on both.
+    """
+    lender = _lender()
+    monkeypatch.delenv(service.API_KEY_ENV, raising=False)
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    _quiet_install(monkeypatch, kind, "GRPH-P1")
+    code = main(["service", "install", "--name", "GRPH-P1", "--credential", "drain",
+                 "--", *_args(git_repo)])
+    out = capsys.readouterr()
+    assert code == 0, out.err + out.out
+    assert not service.env_path_for("GRPH-P1").exists(), "a second copy of the key was written"
+    assert lender.read_text() == f"{service.API_KEY_ENV}={KEY}\n", "the lender's file changed"
+    unit = service.unit_path_for("GRPH-P1", kind)
+    text = service._unit_text(unit.read_bytes())
+    assert str(lender) in text or kind == "schtasks"
+    assert str(service.env_path_for("GRPH-P1")) not in text
+    if kind == "schtasks":
+        runner = service.runner_path_for("GRPH-P1").read_text(encoding="utf-8")
+        assert str(lender) in runner
+        assert str(service.env_path_for("GRPH-P1")) not in runner
+    assert KEY not in text
+    assert service.borrowed_credential("GRPH-P1", kind) == "drain"
+    assert "borrowed from drain" in out.out
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_uninstalling_a_borrower_leaves_the_lenders_key(git_repo: Path, monkeypatch, kind):
+    """Uninstalling a PRD drain must not break the line drain.
+
+    Sabotage: in `uninstall`, list `env_path_for(name)` and the borrowed file regardless.
+    drain.env goes, and this test fails.
+    """
+    lender = _lender()
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    _quiet_install(monkeypatch, kind, "GRPH-P1")
+    plan = _plan(git_repo, name="GRPH-P1", kind=kind, credential="drain")
+    service.install(plan, "")
+    unit = service.unit_path_for("GRPH-P1", kind)
+    assert unit.exists()
+    # Even a stray GRPH-P1.env this unit never wrote is not its to delete.
+    stray = service.env_path_for("GRPH-P1")
+    stray.write_text("GBFLEET_API_KEY=someone-elses\n")
+    removed = service.uninstall("GRPH-P1", kind=kind)
+    assert str(unit) in removed
+    assert not unit.exists()
+    assert lender.exists(), "uninstalling the borrower deleted the lender's key"
+    assert stray.exists()
+    assert str(lender) not in removed
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_uninstalling_a_unit_that_wrote_its_own_key_still_deletes_it(git_repo: Path,
+                                                                     monkeypatch, kind):
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    _quiet_install(monkeypatch, kind, "drain")
+    plan = _plan(git_repo, name="drain", kind=kind)
+    service.install(plan, KEY)
+    own = service.env_path_for("drain")
+    assert own.exists()
+    assert service.borrowed_credential("drain", kind) == ""
+    removed = service.uninstall("drain", kind=kind)
+    assert str(own) in removed and not own.exists()
+
+
+def test_a_credential_with_no_env_file_is_refused_and_writes_nothing(git_repo: Path,
+                                                                     monkeypatch, capsys):
+    monkeypatch.setattr(service, "host", lambda: service.Host("systemd"))
+    missing = service.env_path_for("nosuch")
+    code = main(["service", "install", "--name", "GRPH-P1", "--credential", "nosuch",
+                 "--", *_args(git_repo)])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert str(missing) in err
+    assert not service.unit_path_for("GRPH-P1", "systemd").exists()
+    assert not service.env_path_for("GRPH-P1").exists()
+
+
+def test_a_credential_that_is_a_path_is_refused(git_repo: Path):
+    with pytest.raises(Refused, match="not a path"):
+        _plan(git_repo, name="GRPH-P1", kind="systemd", credential="../drain")
+
+
+def test_no_key_and_no_credential_names_credential_as_the_fix(git_repo: Path):
+    plan = _plan(git_repo, name="GRPH-P1", kind="systemd")
+    with pytest.raises(Refused, match="--credential"):
+        service.install(plan, "")
+    assert not plan.unit_path.exists()
+    assert not plan.env_path.exists()
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_status_names_the_credential_file_and_never_the_key(git_repo: Path, monkeypatch,
+                                                            capsys, kind):
+    lender = _lender()
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    _quiet_install(monkeypatch, kind, "GRPH-P1")
+    service.install(_plan(git_repo, name="GRPH-P1", kind=kind, credential="drain"), "")
+    state = service.status("GRPH-P1", kind=kind)
+    assert state.env_path == lender and state.credential == "drain"
+    capsys.readouterr()
+    main(["service", "status", "--name", "GRPH-P1"])
+    out = capsys.readouterr().out
+    assert f"key:    {lender} (borrowed from drain)" in out
+    assert KEY not in out
+
+
+def test_reload_rewrites_the_key_file_from_the_current_key(tmp_path: Path, monkeypatch, capsys):
+    """GRPH-2297 D2. A reload with a key in the environment rewrites `<name>.env` (0600).
+
+    Sabotage: drop `refresh_env` from `_reload_named_service` and the file is never written.
+    """
+    name = "p91"
+    kind = "systemd"
+    unit = _unit_on_disk(tmp_path, monkeypatch, name, kind)
+    original = unit.read_bytes()
+    monkeypatch.setattr(service, "SETTLE", 0)
+    monkeypatch.setattr(service, "HEALTH_POLL", 0)
+    monkeypatch.setattr(service, "HEALTH_WINDOW", 0)
+    fake, _calls, _loaded = _supervisor_that_loads(kind, name)
+    monkeypatch.setattr(service, "_run", fake)
+    monkeypatch.setenv("GBFLEET_API_KEY", "fresh-key-value")
+    assert main(["service", "install", "--name", name]) == 0
+    capsys.readouterr()
+    env = service.env_path_for(name)
+    assert env.read_text() == "GBFLEET_API_KEY=fresh-key-value\n"
+    if os.name != "nt":
+        assert (env.stat().st_mode & 0o777) == 0o600
+    assert unit.read_bytes() == original
+
+
+@pytest.mark.parametrize("kind", ["launchd", "systemd", "schtasks"])
+def test_install_uninstall_install_writes_the_key_file_with_no_person_step(
+        git_repo: Path, monkeypatch, capsys, kind):
+    """GRPH-2297 D2. What `gban fleet service install --name <new> -- …` runs: the key is in
+    the environment (gban put it there), `<new>.env` is written 0600 holding it, and an
+    uninstall (which deletes the file) followed by the same install writes it again.
+
+    Sabotage: skip `write_env` in `install` and the first assertion on the file fails.
+    """
+    name = "GRPH-PNEW"
+    monkeypatch.setattr(service, "host", lambda: service.Host(kind))
+    _quiet_install(monkeypatch, kind, name)
+    monkeypatch.setenv(service.API_KEY_ENV, KEY)
+    env = service.env_path_for(name)
+    argv = ["service", "install", "--name", name, "--", *_args(git_repo)]
+    for attempt in ("install", "reinstall"):
+        code = main(argv)
+        out = capsys.readouterr()
+        assert code == 0, f"{attempt}: {out.err}{out.out}"
+        assert env.read_text() == f"{service.API_KEY_ENV}={KEY}\n", attempt
+        if os.name != "nt" and kind != "schtasks":
+            assert (env.stat().st_mode & 0o777) == 0o600, attempt
+        assert KEY not in out.out + out.err
+        assert main(["service", "uninstall", "--name", name]) == 0
+        capsys.readouterr()
+        assert not env.exists(), "uninstall left the key file behind"
+
+
+def _logs_with_mtimes(tmp_path: Path, name: str, *, err: str | None, err_at: float | None,
+                      out: str | None, out_at: float | None) -> None:
+    import os
+
+    logs = tmp_path / "logs"
+    logs.mkdir(exist_ok=True)
+    if err is not None:
+        path = logs / f"{name}.err.log"
+        path.write_text(err, encoding="utf-8")
+        os.utime(path, (err_at, err_at))
+    if out is not None:
+        path = logs / f"{name}.log"
+        path.write_text(out, encoding="utf-8")
+        os.utime(path, (out_at, out_at))
+
+
+_STALE_TRACEBACK = ("Traceback (most recent call last):\n  ...\n"
+                    "gbfleet.seat.UnrenderableSeat: grok's config.toml has no place for "
+                    "['args', 'command'] on server 'browser'.\n")
+_CONFIG_SUMMARY = ('{"event": "line"}\n'
+                   '{"ok": false, "reason": "config", "exit": 2, '
+                   '"detail": "--line could not be resolved: HTTP 502"}\n')
+
+
+def test_status_names_the_latest_summary_not_a_weeks_old_stderr_line(
+        tmp_path: Path, monkeypatch, capsys):
+    """GRPH-2318: the err log was last written three weeks before this exit.
+
+    Sabotage: in `exit_reason`, read stderr unconditionally (drop the mtime test) and
+    status names the stale UnrenderableSeat traceback instead of `config`.
+    """
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    label = service.label_for(name)
+    monkeypatch.setattr(service, "_run", _launchctl_list(f"-\t2\t{label}"))
+    now = 1_796_700_000.0
+    _logs_with_mtimes(tmp_path, name, err=_STALE_TRACEBACK, err_at=now - 21 * 86400,
+                      out=_CONFIG_SUMMARY, out_at=now)
+    state = service.status(name, kind="launchd")
+    line = state.line()
+    assert "NOT running, last exit 2" in line
+    assert "config: --line could not be resolved: HTTP 502" in line
+    assert "UnrenderableSeat" not in line
+    main(["service", "status", "--name", name])
+    out = capsys.readouterr()
+    assert "UnrenderableSeat" not in out.out
+    assert "config: --line could not be resolved" in out.out
+
+
+def test_status_names_stderr_written_after_the_last_summary(tmp_path: Path, monkeypatch):
+    """A crash before `until` printed a summary: stderr is the latest run's word."""
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    monkeypatch.setattr(service, "_run",
+                        _launchctl_list(f"-\t1\t{service.label_for(name)}"))
+    now = 1_796_700_000.0
+    _logs_with_mtimes(tmp_path, name, err="Traceback ...\nRuntimeError: boom\n", err_at=now,
+                      out=_CONFIG_SUMMARY, out_at=now - 3600)
+    line = service.status(name, kind="launchd").line()
+    assert line.endswith("— RuntimeError: boom")
+
+
+@pytest.mark.parametrize("out", [None, "plain text, no summary\n"])
+def test_status_says_no_reason_rather_than_showing_older_stderr(
+        tmp_path: Path, monkeypatch, out):
+    """Nothing from the latest run: say so, and do not quote the older stderr line."""
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    monkeypatch.setattr(service, "_run",
+                        _launchctl_list(f"-\t2\t{service.label_for(name)}"))
+    now = 1_796_700_000.0
+    _logs_with_mtimes(tmp_path, name, err=_STALE_TRACEBACK, err_at=now - 21 * 86400,
+                      out=out, out_at=now)
+    line = service.status(name, kind="launchd").line()
+    if out is None:
+        # No stdout log at all: the err log is the only record, and it is the latest one.
+        assert "UnrenderableSeat" in line
+    else:
+        assert service.NO_LATEST_REASON in line
+        assert "UnrenderableSeat" not in line
+
+
+def test_status_does_not_quote_an_older_summary_after_a_killed_run(
+        tmp_path: Path, monkeypatch):
+    """GRPH-2335: the latest run logged events and was SIGKILLed before its summary.
+
+    Sabotage: in `_summary_in`, drop the `latest` event check (return the newest summary
+    regardless of what follows it) and status names the older run's `config` reason.
+    """
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    monkeypatch.setattr(service, "_run",
+                        _launchctl_list(f"-\t9\t{service.label_for(name)}"))
+    now = 1_796_700_000.0
+    killed = _CONFIG_SUMMARY + '{"event": "line"}\n{"event": "claimed", "id": "X-1"}\n'
+    _logs_with_mtimes(tmp_path, name, err=_STALE_TRACEBACK, err_at=now - 21 * 86400,
+                      out=killed, out_at=now)
+    assert service.exit_reason(name) == service.NO_LATEST_REASON
+    line = service.status(name, kind="launchd").line()
+    assert service.NO_LATEST_REASON in line
+    assert "config" not in line
+    assert "UnrenderableSeat" not in line
+
+
+def test_status_names_the_killed_runs_stderr_over_an_older_summary(
+        tmp_path: Path, monkeypatch):
+    """The killed run did write stderr: that is its word, not the older summary."""
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    monkeypatch.setattr(service, "_run",
+                        _launchctl_list(f"-\t1\t{service.label_for(name)}"))
+    now = 1_796_700_000.0
+    _logs_with_mtimes(tmp_path, name, err="MemoryError: out of memory\n", err_at=now,
+                      out=_CONFIG_SUMMARY + '{"event": "line"}\n', out_at=now - 5)
+    assert service.exit_reason(name) == "MemoryError: out of memory"
+
+
+def test_status_with_no_logs_says_no_reason(tmp_path: Path, monkeypatch):
+    name = "p95"
+    _unit_on_disk(tmp_path, monkeypatch, name, "launchd")
+    monkeypatch.setattr(service, "_run",
+                        _launchctl_list(f"-\t2\t{service.label_for(name)}"))
+    assert service.NO_LATEST_REASON in service.status(name, kind="launchd").line()

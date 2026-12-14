@@ -1,3 +1,6 @@
+// The page is on the plain-http port an operator set (WEB_PORT=28080), as in GRPH-2098's walk.
+// @vitest-environment-options {"url": "http://localhost:28080/"}
+import { BoxHealth } from "@/features/home/BoxHealth";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -12,7 +15,7 @@ const ready = { tier: "box-ca", ready: true, names: [{ name: "box", source: "aut
 
 function mount() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={qc}><MemoryRouter><SecureAddressNote /></MemoryRouter></QueryClientProvider>);
+  return render(<QueryClientProvider client={qc}><MemoryRouter><BoxHealth defaultOpen><SecureAddressNote /></BoxHealth></MemoryRouter></QueryClientProvider>);
 }
 
 async function settle() {
@@ -40,6 +43,36 @@ describe("SecureAddressNote", () => {
     const note = await screen.findByTestId("secure-address-note");
     expect(note).toHaveTextContent("Trust this box on this device to use https://");
     expect(note.querySelectorAll("a")).toHaveLength(1);
+  });
+
+  it("names and probes the HTTPS port the box reports, not 8443 (GRPH-2098)", async () => {
+    vi.mocked(api.httpsStatus).mockResolvedValue(
+      { ...ready, https_port: 28443, https_url: "https://localhost:28443" } as never,
+    );
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("cert"); }));
+    mount();
+    const note = await screen.findByTestId("secure-address-note");
+    expect(window.location.origin).toBe("http://localhost:28080");
+    expect(note).toHaveTextContent("Trust this box on this device to use https://localhost:28443");
+    expect(globalThis.fetch).toHaveBeenCalledWith("https://localhost:28443/health", expect.anything());
+    expect(globalThis.fetch).not.toHaveBeenCalledWith("https://localhost:8443/health", expect.anything());
+  });
+
+  it("takes the port off https_url when https_port is absent", async () => {
+    vi.mocked(api.httpsStatus).mockResolvedValue({ ...ready, https_url: "https://box:28443" } as never);
+    mount();
+    const note = await screen.findByTestId("secure-address-note");
+    // The host stays the page's: the certificate's primary name need not be how this device reaches the box.
+    expect(note).toHaveTextContent("https://localhost:28443");
+    expect(globalThis.fetch).toHaveBeenCalledWith("https://localhost:28443/health", expect.anything());
+  });
+
+  it("keeps the page host and 8443 when the box reports no HTTPS port", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("cert"); }));
+    mount();
+    const note = await screen.findByTestId("secure-address-note");
+    expect(note).toHaveTextContent("Trust this box on this device to use https://localhost:8443");
+    expect(globalThis.fetch).toHaveBeenCalledWith("https://localhost:8443/health", expect.anything());
   });
 
   it("is absent without an HTTPS address", async () => {

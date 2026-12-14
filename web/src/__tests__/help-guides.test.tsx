@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DocsReader, openDocsReader } from "@/features/docs/DocsReader";
@@ -39,10 +39,10 @@ async function guideButtons() {
 }
 
 describe("GRPH-1512 Help ▸ three guides", () => {
-  it("lists exactly Concepts, Take the tour, Start-up prompts, Setup steps, in that order", async () => {
+  it("lists exactly Concepts, Take the tour, Start-up prompts, Setup steps, Getting started, in that order", async () => {
     renderHelp();
     const names = (await guideButtons()).map((b) => b.textContent);
-    expect(names).toEqual(["Concepts", "Take the tour", "Start-up prompts", "Setup steps"]);
+    expect(names).toEqual(["Concepts", "Take the tour", "Start-up prompts", "Setup steps", "Getting started"]);
   });
 
   it("Concepts and Start-up prompts request their guide; Take the tour starts the tour", async () => {
@@ -72,7 +72,7 @@ describe("GRPH-1512 Help ▸ three guides", () => {
     const off = onTourRequested(tour);
     renderHelp(false);
     const buttons = await guideButtons();
-    expect(buttons).toHaveLength(4);
+    expect(buttons).toHaveLength(5);
     expect(buttons[1]).toBeDisabled();
     expect(buttons[1]).toHaveAttribute("title", expect.stringMatching(/project/i));
     fireEvent.click(buttons[1]);
@@ -117,5 +117,27 @@ describe("GRPH-1512 the dialog lands on the guide Help asked for", () => {
     renderDialog("sections");
     expect(await screen.findByRole("list", { name: "Sections" })).toBeInTheDocument();
     expect(screen.queryByTestId("qs-prompts")).toBeNull();
+  });
+});
+
+describe("GRPH-2342 Help ▸ Getting started", () => {
+  function Where() {
+    const loc = useLocation();
+    return <p data-testid="where">{loc.pathname + loc.search}</p>;
+  }
+
+  it.each([
+    ["/tracker", "/home?getting-started=1"],
+    ["/p/CORE/tracker", "/p/CORE?getting-started=1"],
+  ])("from %s it opens Home with the onboarding cards (%s)", async (from, to) => {
+    render(
+      <MemoryRouter initialEntries={[from]}>
+        <DocsReader hasProject />
+        <Routes><Route path="*" element={<Where />} /></Routes>
+      </MemoryRouter>,
+    );
+    openDocsReader();
+    fireEvent.click((await guideButtons())[4]);
+    expect(screen.getByTestId("where")).toHaveTextContent(to);
   });
 });

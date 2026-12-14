@@ -101,6 +101,8 @@ def test_rename_and_edit_together_reports_as_remove_plus_add(db):
 
 
 # ---- drift against the governing baseline -------------------------------------------------
+# A grill completes only on a body with an acceptance list (GRPH-2219).
+APPROVED = A + "\n## Acceptance\n\n- Scope: built as the section says.\n"
 def _approved(db, body):
     prd = prd_svc.create_prd(db, title="Spec", project_id="core", body=body)
     prd_svc.record_grill_turns(db, prd.id, [{"role": "agent", "text": "Q?"},
@@ -121,7 +123,7 @@ def test_an_unapproved_prd_is_not_reported_as_zero_drift(db):
 
 
 def test_an_untouched_approved_prd_has_no_drift(db):
-    prd = _approved(db, A)
+    prd = _approved(db, APPROVED)
     out = prd_svc.baseline_drift(db, prd)
     assert out["governed"] is True and out["drifted_sections"] == 0
 
@@ -129,8 +131,8 @@ def test_an_untouched_approved_prd_has_no_drift(db):
 def test_a_post_approval_edit_shows_as_drift(db):
     """The baseline does not move, so the edit is measurable — which is the entire
     mechanism AL-239's load-bearing rule was protecting."""
-    prd = _approved(db, A)
-    prd_svc.update_prd(db, prd.id, body=A.replace("hosted mode.", "hosted mode and CI."))
+    prd = _approved(db, APPROVED)
+    prd_svc.update_prd(db, prd.id, outside_baseline=True, body=APPROVED.replace("hosted mode.", "hosted mode and CI."))
 
     out = prd_svc.baseline_drift(db, prd)
     assert out["modified"] == ["Scope"] and out["drifted_sections"] == 1
@@ -140,8 +142,8 @@ def test_a_post_approval_edit_shows_as_drift(db):
 def test_a_rename_does_not_count_as_drift(db):
     """The intent did not move, only its label. Counting it would make the drift total
     noise wearing a serious face — the AL-96 trust failure repeating."""
-    prd = _approved(db, A)
-    prd_svc.update_prd(db, prd.id, body=A.replace("## Scope", "## Scope and boundaries"))
+    prd = _approved(db, APPROVED)
+    prd_svc.update_prd(db, prd.id, outside_baseline=True, body=APPROVED.replace("## Scope", "## Scope and boundaries"))
 
     out = prd_svc.baseline_drift(db, prd)
     assert out["renamed"] == [("Scope", "Scope and boundaries")]
@@ -149,8 +151,8 @@ def test_a_rename_does_not_count_as_drift(db):
 
 
 def test_drift_is_readable_over_the_api(client, auth, db):
-    prd = _approved(db, A)
-    prd_svc.update_prd(db, prd.id, body=A + "\n## Extra\n\nNew scope.\n")
+    prd = _approved(db, APPROVED)
+    prd_svc.update_prd(db, prd.id, outside_baseline=True, body=APPROVED + "\n## Extra\n\nNew scope.\n")
 
     out = client.get(f"/api/prds/{prd.id}/drift", headers=auth).json()
     assert out["governed"] is True and out["added"] == ["Extra"]

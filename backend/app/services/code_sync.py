@@ -19,8 +19,8 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import (
-    ApiKey, CodeSyncState, Membership, OrgMembership, Organization, PlatformConfig, Project,
-    SyncLink, SyncProject, Team, User, utcnow,
+    ApiKey, CodeNode, CodeSyncState, Membership, OrgMembership, Organization, PlatformConfig,
+    Project, SyncLink, SyncProject, Team, User, utcnow,
 )
 from app.security import authz, secrets
 from app.services import code_graph, link_device, quotas
@@ -80,6 +80,10 @@ def set_link(db: Session, *, cloud_url: str, api_key: str, org: str = "") -> Syn
     db.commit()
     db.refresh(link)
     _reset_org_cache()
+    # Linking turns publishing off now. The URL and branch arrive on the pull, which is not
+    # done here: this call must not open a connection (every existing link test would pay it).
+    from app.services import sync_storage
+    sync_storage.note_link(db)
     return link
 
 
@@ -94,6 +98,8 @@ def clear_link(db: Session) -> None:
         link.linked_at = None
         db.commit()
     _reset_org_cache()
+    from app.services import sync_storage
+    sync_storage.note_unlink(db)
 
 
 # ---- who may link (GRPH-1223) ------------------------------------------------------------
@@ -141,18 +147,21 @@ def link_status(db: Session) -> dict:
                 "last_contribution_rows": link.last_contribution_rows,
                 "last_floors": link.last_floors,
                 "last_redacted_models": link.last_redacted_models,
-                "last_snapshot_at": link.last_snapshot_at}
+                "last_snapshot_at": link.last_snapshot_at,
+                "last_savings_rows": link.last_savings_rows}
     if settings.sync_cloud_url and settings.sync_api_key:
         return {"linked": True, "source": "env", "cloud_url": settings.sync_cloud_url,
                 "org": "", "credential_set": True, "linked_at": None,
                 "telemetry_share": False, "last_contribution_at": None,
                 "last_contribution_rows": None, "last_floors": None,
-                "last_redacted_models": None, "last_snapshot_at": None}
+                "last_redacted_models": None, "last_snapshot_at": None,
+            "last_savings_rows": None}
     return {"linked": False, "source": "", "cloud_url": "", "org": "",
             "credential_set": False, "linked_at": None,
             "telemetry_share": False, "last_contribution_at": None,
             "last_contribution_rows": None, "last_floors": None,
-            "last_redacted_models": None, "last_snapshot_at": None}
+            "last_redacted_models": None, "last_snapshot_at": None,
+            "last_savings_rows": None}
 
 
 def compute_diff(local: dict[str, str], pushed: dict[str, str]) -> tuple[list[str], list[str]]:
@@ -351,21 +360,43 @@ def project_states(db: Session, project_ids: list[str]) -> list[dict]:
     time, whether the project opted out of pushing (`sync_graph`), and a rolled-up status.
 
     All derived from local truth — the manifest + current node hashes — so this reflects
-    exactly what the next push would send without calling the cloud."""
+    exactly what the next push would send without calling the cloud.
+
+    Three statements for any number of projects (GRPH-1896). `GET /api/sync/status` runs on
+    every page, and `CodeNode` carries an embedding: selecting the row would pull that vector
+    for every node just to read `path` and `content_hash`."""
+    if not project_ids:
+        return []
+    # Preserve the caller's order, including a repeated id. The lookups below are by id.
+    ids = list(project_ids)
+    local: dict[str, dict[str, str]] = {pid: {} for pid in ids}
+    for project_id, path, content_hash in db.execute(
+        select(CodeNode.project_id, CodeNode.path, CodeNode.content_hash)
+        .where(CodeNode.project_id.in_(ids))
+    ):
+        local[project_id][path] = content_hash or ""
+    states = {
+        row.project_id: row
+        for row in db.scalars(select(CodeSyncState).where(CodeSyncState.project_id.in_(ids)))
+    }
+    sync_graphs = dict(db.execute(
+        select(PlatformConfig.project_id, PlatformConfig.sync_graph)
+        .where(PlatformConfig.project_id.in_(ids))
+    ).all())
+
     out: list[dict] = []
-    for pid in project_ids:
-        nodes = code_graph.list_nodes(db, pid)
-        local = {n.path: (n.content_hash or "") for n in nodes}
-        state = db.get(CodeSyncState, pid)
+    for pid in ids:
+        hashes = local[pid]
+        state = states.get(pid)
         pushed = dict(state.manifest or {}) if state is not None else {}
-        changed, removed = compute_diff(local, pushed)
+        changed, removed = compute_diff(hashes, pushed)
         pending = len(changed) + len(removed)
-        cfg = db.get(PlatformConfig, pid)
-        sync_graph = cfg.sync_graph if cfg is not None else True
+        # A project with no platform row has not opted out. Same as `db.get` missing.
+        sync_graph = sync_graphs.get(pid, True)
 
         if not sync_graph:
             status = "paused"
-        elif not local:
+        elif not hashes:
             status = "empty"
         elif pending == 0 and pushed:
             status = "live"
@@ -377,7 +408,7 @@ def project_states(db: Session, project_ids: list[str]) -> list[dict]:
         out.append({
             "project_id": pid,
             "sync_graph": sync_graph,
-            "total_nodes": len(local),
+            "total_nodes": len(hashes),
             "synced_nodes": len(pushed),
             "pending": pending,
             "last_synced_at": state.last_synced_at if state is not None else None,
@@ -421,10 +452,16 @@ def console_projects(db: Session) -> dict:
         return {"status": "refused", "reason": e.reason}
     except ConsoleUnknown as e:
         return {"status": "unknown", "reason": e.reason}
+    listed = [r for r in rows if isinstance(r, dict) and r.get("id")]
     projects = [{"id": str(r["id"]), "tag": str(r.get("tag") or ""),
-                 "name": str(r.get("name") or r["id"])}
-                for r in rows if isinstance(r, dict) and r.get("id")]
+                 "name": str(r.get("name") or r["id"])} for r in listed]
     _refresh_tags(db, {p["id"]: p["tag"] for p in projects if p["tag"]})
+    # GBC-P23 (GRPH-1978): each entry's `sync` and `home` are stored on the mapping. A
+    # missing `home` stays unknown, never false: such a box pushes as it always has.
+    from app.services import project_sync_lifecycle
+    project_sync_lifecycle.note_console_choice(
+        db, [{"id": str(r["id"]), **{k: r[k] for k in ("sync", "home") if k in r}}
+             for r in listed])
     return {"status": "ok", "projects": projects}
 
 
@@ -464,6 +501,8 @@ def set_project_map(db: Session, mappings: list[tuple[str, str]],
         if row.cloud_project_id != cloud:
             row.cloud_project_id = cloud
             row.cloud_project_tag = ""
+            # The console's choice and the stored level were the old project's.
+            row.console_sync = row.console_home = row.reported_sync = None
             row.last_push_at = row.last_push_result = row.last_push_reason = None
         if cloud in tags:
             row.cloud_project_tag = tags[cloud]
@@ -715,12 +754,142 @@ def _push_box_on_sync(db: Session, url: str, key: str) -> dict:
         return {"pushed": False, "error": f"{type(e).__name__}: {e}"}
 
 
+def _push_work_summary_on_sync(db: Session) -> dict | None:
+    """The weekly work summary rides the sync right after the box push, whose receipt says
+    whether the console takes it (GRPH-P121). Never fatal; None when nothing is sent."""
+    from app.services import box_push
+
+    try:
+        return box_push.push_work_summary(db)
+    except Exception as e:  # noqa: BLE001 — the graph push already landed; never undo it
+        db.rollback()
+        return {"sent": [], "error": f"{type(e).__name__}: {e}"}
+
+
+def _publish_digests_on_sync(db: Session, url: str, key: str) -> dict | None:
+    """Team-triage digests ride the sync too (GRPH-1678). Never fatal to the graph push.
+    None when the console does not serve digests: the sync result is then unchanged."""
+    from app.services import digest_publish
+
+    try:
+        return digest_publish.publish_digests(db, cloud_url=url, api_key=key)
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        return {"published": [], "error": f"{type(e).__name__}: {e}"}
+
+
+def _pull_triage_on_sync(db: Session, url: str, key: str) -> dict | None:
+    """Console team-triage decisions (GRPH-1679). Never fatal to the graph push."""
+    from app.services import triage
+
+    try:
+        out = triage.pull_decisions(db, cloud_url=url, api_key=key)
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        return {"pulled": False, "error": f"{type(e).__name__}: {e}"}
+    return None if out.get("pulled") is False else out
+
+
+def _push_people_on_sync(db: Session, url: str, key: str) -> dict | None:
+    """Assignable people for the console's `assign` (GRPH-1722). Never fatal to the graph push.
+    None when the console does not serve the route: the sync result is then unchanged."""
+    from app.services import triage
+
+    try:
+        return triage.push_assignable_people(db, cloud_url=url, api_key=key)
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        return {"pushed": [], "error": f"{type(e).__name__}: {e}"}
+
+
+def _publish_specs_on_sync(db: Session, url: str, key: str) -> dict | None:
+    """Specs (PRDs) publish on the same sync (GRPH-1676). Never fatal to the graph push.
+    None when the console does not serve specs: the sync result is then unchanged."""
+    from app.services import spec_publish
+
+    try:
+        return spec_publish.publish_specs(db, cloud_url=url, api_key=key)
+    except Exception as e:  # noqa: BLE001 — the graph push already landed; never undo it
+        db.rollback()
+        return {"published": [], "purged": [], "error": f"{type(e).__name__}: {e}"}
+
+
+def _pull_specs_on_sync(db: Session, url: str, key: str) -> dict | None:
+    """Other deployments' specs and console revisions are read on the same sync (GRPH-1677).
+    Never fatal to the graph push. None when the console does not serve specs."""
+    from app.services import spec_pull
+
+    try:
+        return spec_pull.pull_specs(db, cloud_url=url, api_key=key)
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        return {"remote": [], "applied": [], "conflicts": [], "error": f"{type(e).__name__}: {e}"}
+
+
+def _sync_choice_on_sync(db: Session) -> dict | None:
+    """GBC-P23: read each project's console `sync`/`home`, then report the effective level
+    wherever it moved (GRPH-1978). Before the digests and the people push, so a holder field
+    rides only a level the console has stored. Never fatal; None on a box with no deployment
+    credential, where there is no console choice to read."""
+    from app.services import project_sync_lifecycle
+
+    try:
+        read = console_projects(db)
+        if read.get("status") != "ok":
+            return {"read": read.get("status"), "reason": read.get("reason")}
+        return {"read": "ok", "reported": project_sync_lifecycle.report_all(db)}
+    except NotLinked:
+        return None
+    except Exception as e:  # noqa: BLE001 — the graph push already landed; never undo it
+        db.rollback()
+        return {"read": "error", "error": f"{type(e).__name__}: {e}"}
+
+
 def _sync_tail(db: Session, url: str, key: str) -> dict:
-    """Rule decisions, then the org-view push. Both run after any graph batches."""
-    return {
+    """Rule decisions, the org-view push, specs, then the digests. All run after any graph batches."""
+    out = {
         "rules": _pull_rules_on_sync(db, url, key),
         "box": _push_box_on_sync(db, url, key),
     }
+    summary = _push_work_summary_on_sync(db)
+    if summary is not None:
+        out["work_summary"] = summary
+    specs = _publish_specs_on_sync(db, url, key)
+    if specs is not None:
+        out["specs"] = specs
+    pulled = _pull_specs_on_sync(db, url, key)
+    if pulled is not None:
+        out["specs_pull"] = pulled
+    choice = _sync_choice_on_sync(db)
+    if choice is not None:
+        out["project_sync"] = choice
+    digests = _publish_digests_on_sync(db, url, key)
+    if digests is not None:
+        out["digests"] = digests
+    # Before the decisions: an `assign` is checked against the list the console last received.
+    people = _push_people_on_sync(db, url, key)
+    if people is not None:
+        out["assignable_people"] = people
+    decisions = _pull_triage_on_sync(db, url, key)
+    if decisions is not None:
+        out["triage_decisions"] = decisions
+    out["destination"] = _pull_destination_on_sync(db, url, key)
+    # One push for this sync, including a rule version pulled above. The pull itself
+    # does not push when it runs from here (`from_sync`), so a sync commits at most once.
+    from app.services import sync_storage
+    out["publication"] = sync_storage.publish_if_on(db, rules_outcome=out.get("rules"))
+    return out
+
+
+def _pull_destination_on_sync(db: Session, url: str, key: str) -> dict:
+    """The box's sync cadence also pulls the org destination (GRPH-1761). Never fatal."""
+    from app.services import sync_storage
+
+    try:
+        return sync_storage.pull_destination(db, cloud_url=url, api_key=key)
+    except Exception as e:  # noqa: BLE001 — the graph push already landed; never undo it
+        db.rollback()
+        return {"error": f"{type(e).__name__}: {e}"}
 
 
 def _pull_rules_on_sync(db: Session, url: str, key: str) -> dict:
@@ -728,40 +897,80 @@ def _pull_rules_on_sync(db: Session, url: str, key: str) -> dict:
     that is the box's sync cadence. Never fatal to the push: a failure is reported in the
     result and the next sync tries again."""
     try:
-        return pull_rule_decisions(db, cloud_url=url, api_key=key)
+        return pull_rule_decisions(db, cloud_url=url, api_key=key, from_sync=True)
     except Exception as e:  # noqa: BLE001 — the graph push already landed; never undo it
         db.rollback()
         return {"pulled": False, "error": f"{type(e).__name__}: {e}"}
 
 
-def pull_rule_decisions(db: Session, *, cloud_url: str = "", api_key: str = "") -> dict:
+def pull_rule_decisions(db: Session, *, cloud_url: str = "", api_key: str = "",
+                        from_sync: bool = False) -> dict:
     """BOX: pull the org's published rule decisions, apply them, then report the version
     applied. The box initiates both calls; the cloud never reaches in. The report is retried
     on the next pull if it failed, so the cloud never shows a version the box did not apply."""
     from app.models import RuleDecisionPull
     from app.services import rules_org
 
+    def _done(out: dict, *, changed: bool = False) -> dict:
+        # The sync tail pushes once for the whole sync. A direct pull pushes only when
+        # the applied version moved. Either way the outcome is remembered first.
+        if not from_sync:
+            from app.services import sync_storage
+            sync_storage.note_rule_pull(db, out)
+            if changed:
+                sync_storage.publish_if_on(db)
+        return out
+
     url, key = _target(db, cloud_url, api_key)
     base, headers = url.rstrip("/"), {"X-API-Key": key}
     resp = httpx.get(f"{base}/api/sync/rule-decisions", headers=headers, timeout=_TIMEOUT)
     if resp.status_code == 404:
-        return {"pulled": False, "reason": "no organization for this credential"}
+        return _done({"pulled": False, "reason": "no organization for this credential"})
     resp.raise_for_status()
     record = resp.json()
+    # Contract v2 (per-project profile applies): ask for it only when the console advertises it,
+    # so a console without v2 is pulled exactly as before.
+    if _advertises_v2(record):
+        resp = httpx.get(f"{base}/api/sync/rule-decisions", params={"contract": 2},
+                         headers=headers, timeout=_TIMEOUT)
+        resp.raise_for_status()
+        record = resp.json()
     # Nothing published yet: version is null, not "0". Do not apply and do not report.
     if not isinstance(record, dict) or record.get("version") is None:
-        return {"pulled": False, "reason": "nothing published"}
+        return _done({"pulled": False, "reason": "nothing published"})
     pull = db.get(RuleDecisionPull, "instance")
     changed = pull is None or pull.applied_version != record.get("version")
     if changed:
         pull = rules_org.apply_decisions(db, record)
+    per_project = None
+    if isinstance(record.get("project_profiles"), list) and (changed or not pull.reported):
+        # A version applied earlier whose report failed: rebuild its per-project report
+        # without re-applying, so the retried report is the one the first would have been.
+        per_project = rules_org.apply_project_profiles(
+            db, record["project_profiles"], report_only=not changed)
+    body = {"org_id": pull.org_id, "version": pull.applied_version}
+    if per_project is not None:
+        body["project_profiles_applied"] = per_project["applied"]
+        body["not_on_box"] = per_project["not_on_box"]
     try:
         httpx.post(f"{base}/api/sync/rule-decisions/applied", headers=headers, timeout=_TIMEOUT,
-                   json={"org_id": pull.org_id, "version": pull.applied_version}
-                   ).raise_for_status()
+                   json=body).raise_for_status()
         pull.reported = True
         db.commit()
     except (httpx.HTTPError, OSError):
         pass  # reported stays False; the next pull reports it
-    return {"pulled": True, "version": pull.applied_version, "changed": changed,
-            "reported": pull.reported}
+    out = {"pulled": True, "version": pull.applied_version, "changed": changed,
+           "reported": pull.reported}
+    if per_project is not None:
+        out.update(project_profiles_applied=per_project["applied"],
+                   not_on_box=per_project["not_on_box"],
+                   project_profiles_refused=per_project["refused"])
+    return _done(out, changed=changed)
+
+
+def _advertises_v2(record: object) -> bool:
+    """The console names the rule-decision contracts it serves; absent means v1 only."""
+    if not isinstance(record, dict):
+        return False
+    c = record.get("contracts", record.get("contract"))
+    return 2 in c if isinstance(c, list) else c == 2

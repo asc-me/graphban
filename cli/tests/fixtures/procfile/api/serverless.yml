@@ -1,0 +1,9 @@
+service: api
+provider:
+  name: aws
+  runtime: python3.12
+functions:
+  hello:
+    handler: handler.hello
+  cleanup:
+    handler: handler.cleanup

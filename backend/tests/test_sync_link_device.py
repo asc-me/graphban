@@ -48,10 +48,19 @@ class Console:
         return [b for u, b in self.calls if u.endswith(suffix)]
 
 
+def _no_answer(url, **kw):
+    raise httpx.ConnectError("console.example does not answer GETs in this test",
+                             request=httpx.Request("GET", url))
+
+
 @pytest.fixture()
 def console(monkeypatch):
     c = Console()
     monkeypatch.setattr(httpx, "post", c)
+    # The console here answers POSTs only. A GET (the projects read a push makes to fill a
+    # missing tag) is an unreachable console, never a real lookup of console.example
+    # (GRPH-2387).
+    monkeypatch.setattr(httpx, "get", _no_answer)
     return c
 
 

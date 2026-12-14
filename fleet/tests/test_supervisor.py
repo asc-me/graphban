@@ -27,7 +27,7 @@ from gbfleet.supervisor import (
 from gbfleet.worktree import BaseBranchNotFound, Disposition, SEAT_FILES, Worktree, create, is_seat_file, orphans, reap, salvage_message
 from gbfleet.hostos import is_owner_only  # noqa: E402
 
-from conftest import telemetry_ack  # noqa: E402
+from conftest import pid_alive, telemetry_ack  # noqa: E402
 
 CODE = "WORKER-7F3K"
 KEY = "gbk_test"
@@ -743,35 +743,68 @@ def test_a_free_slot_refills_while_a_sibling_is_still_running(
 ):
     """GRPH-929. One long child must not hold the other slots until it exits.
 
-    Slot 1 sleeps. The other two exit 75 at once. A batch barrier starts the
+    Slot 1 waits. The other two exit 75 at once. A batch barrier starts the
     third seat only after the sleeper exits, and a fast child reaped by
     `watch_tick` used to lose its exit line and its observe record, because
     only `_reap_all` wrote them and it skips a child already reaped.
 
-    The third seat must have started before the sleeper exited. `Child` records
-    no exit time, so the bound is the sleeper's own duration (`started_at +
-    SLEEP`), not a fixed host-speed gap: a slow Windows runner can take more
-    than 1.5s to cut the next worktree and still be refilling correctly
-    (GRPH-1122). Every child — including the one that exited while a sibling
-    was still running — keeps an observe record and, for the 75s, the give-up
-    line.
+    The third seat starting while the first still runs is an EVENT here, not a
+    duration (GRPH-1536, GRPH-1924). Slot 1 stays alive until this test writes
+    its sentinel, and the test writes that sentinel from inside the
+    supervisor's own poll, once slot 3 has announced itself from inside its own
+    process — so the ordering is demonstrated by the run rather than measured
+    against a budget, on any host at any speed. What this replaces was still a
+    wall-clock bound: `Child` records no exit time, so GRPH-1122 could only
+    widen it to the sleeper's own duration (`started_at + SLEEP`), and a loaded
+    self-hosted runner spent more than that cutting the next worktree while
+    refilling perfectly correctly. `GIVE_UP_AFTER` bounds a run where refill
+    never happens at all; a passing test never waits on it.
+
+    Every child — including the one that exited while a sibling was still
+    running — keeps an observe record and, for the 75s, the give-up line.
     """
     from gbfleet.observe import LOG_FILE
 
-    # Shared with the assertion. A second copy of this number is how the bound
-    # drifts back into a host-speed gap.
-    SLEEP = 8.0
+    # Slot 1 gives up only when refill is broken. Deliberately far above any
+    # legitimate refill: the run that filed GRPH-1924 waited over 8s for a
+    # worktree, so a cap tight enough to be a budget is a cap that flakes.
+    GIVE_UP_AFTER = 120.0
+    # Slot 1's exit when the sentinel never came. Not 70 and not 75, so a
+    # broken refill names the child that was left waiting rather than reading
+    # as one more give-up.
+    NEVER_RELEASED = 78
     workspace = tmp_path / "ws"
+    marks = tmp_path / "marks"
+    marks.mkdir()
     script = tmp_path / "stagger.py"
     script.write_text(
-        "import time\n"
+        "import os, time\n"
         "from pathlib import Path\n"
-        "if Path.cwd().name.endswith('-1'):\n"
-        f"    time.sleep({SLEEP})\n"
-        "else:\n"
-        "    raise SystemExit(75)\n",
+        f"marks = Path({marks.as_posix()!r})\n"
+        "slot = Path.cwd().name.rsplit('-', 1)[-1]\n"
+        "(marks / f'started-{slot}').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "if slot != '1':\n"
+        "    raise SystemExit(75)\n"
+        f"give_up = time.time() + {GIVE_UP_AFTER}\n"
+        "while time.time() < give_up and not (marks / 'release').exists():\n"
+        "    time.sleep(0.02)\n"
+        "if not (marks / 'release').exists():\n"
+        f"    raise SystemExit({NEVER_RELEASED})\n",
         encoding="utf-8",
     )
+    first_up = marks / "started-1"
+    third_up = marks / "started-3"
+    seen: dict[str, float | bool] = {}
+
+    def wait_then_release(seconds: float) -> None:
+        """The supervisor's own poll, and the only thing that lets slot 1 go."""
+        if "at" not in seen and third_up.exists() and first_up.exists():
+            seen["at"] = time.monotonic()
+            seen["sleeper_alive"] = pid_alive(
+                int(first_up.read_text(encoding="utf-8")))
+            (marks / "release").write_text("", encoding="utf-8")
+        time.sleep(seconds)
+
     wave = up(
         git_repo,
         _seats(3),
@@ -781,15 +814,25 @@ def test_a_free_slot_refills_while_a_sibling_is_still_running(
         state=state,
         workspace=workspace,
         poll=0.05,
+        sleep=wait_then_release,
     )
     assert len(wave.spawned) == 3, (
         f"spawned {len(wave.spawned)}; unused {wave.unused_seats} {wave.unredeemed}"
     )
     by_slot = {c.worktree.name.rsplit("-", 1)[-1]: c for c in wave.spawned}
     slow, third = by_slot["1"], by_slot["3"]
-    assert third.started_at < slow.started_at + SLEEP, (
-        "the third seat waited for the whole batch; a free slot stayed idle"
+    assert "at" in seen, (
+        "the third seat waited for the whole batch; a free slot stayed idle — "
+        "slot 3 never ran while slot 1 was waiting on the sentinel"
     )
+    assert seen["sleeper_alive"] is True, (
+        "slot 3 started, but slot 1 had already exited: the slot refilled after "
+        "the batch rather than while a sibling was still running"
+    )
+    # Both readings are this process's monotonic clock, so this is an ordering
+    # and not a budget: `started_at` is stamped when slot 3 is spawned, and the
+    # sentinel is written after slot 3's own process announced itself.
+    assert third.started_at <= seen["at"], (third.started_at, seen["at"])
     fast = [by_slot["2"], by_slot["3"]]
     for child in fast:
         assert any(
@@ -805,6 +848,9 @@ def test_a_free_slot_refills_while_a_sibling_is_still_running(
     by_pid = {r["pid"]: r for r in observed}
     for child in wave.spawned:
         assert child.pid in by_pid, observed
+    # Slot 1 left because the sentinel arrived. NEVER_RELEASED is what a batch
+    # barrier produces instead, after the full GIVE_UP_AFTER.
+    assert by_pid[slow.pid]["exit_code"] == 0, observed
     for child in fast:
         assert by_pid[child.pid]["exit_code"] == 75
 
@@ -1803,5 +1849,178 @@ def test_a_wave_that_cut_children_without_a_recorded_base_says_so(tmp_path: Path
 
     quiet = io.StringIO()
     report(Wave(), out=quiet)
-    assert "BASE" not in quiet.getvalue()
+    # A heading that starts with BASE is the wave-base line (`BASE origin/main`,
+    # `BASE unrecorded`). `HELD IN BASE 0` is a different fact — how many items were
+    # not rebuilt because their work is already in the base (GRPH-1024) — and a quiet
+    # wave still prints that count. What this wave must not claim is that it cut
+    # children without resolving a base.
+    assert not any(line.startswith("BASE") for line in quiet.getvalue().splitlines())
 
+
+
+# --- the build outcome reaches the item (GRPH-1021) ------------------------------
+
+
+def _dead_child(git_repo: Path, workspace: Path, *, item: str, work: str):
+    """A child that has exited, holding `item`, after doing `work` to its tree.
+
+    `work` is `dirty` (wrote a file, never committed), `committed` (wrote and committed),
+    or `nothing` (touched nothing).
+    """
+    import subprocess
+
+    workspace.mkdir(exist_ok=True)
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    if work in ("dirty", "committed"):
+        (tree.path / "feature.py").write_text("print('work')\n", encoding="utf-8")
+    if work == "committed":
+        subprocess.run(["git", "add", "feature.py"], cwd=tree.path, check=True)
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm",
+                        "the work"], cwd=tree.path, check=True)
+
+    class _Dead:
+        pid = 4242
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+    child = Child(adapter="fake", worktree=tree.path, branch=tree.branch, base=tree.base,
+                  seat_path=workspace / "seat.json", process=_Dead(),
+                  started_at=time.monotonic() - 30, log_dir=workspace / "logs",
+                  agent_id="GRPH-A123")
+    child.held_items = [item]
+    return child
+
+
+def _outcomes(client) -> list[dict]:
+    return [c.kwargs for c in client.post_observation.call_args_list
+            if c.kwargs.get("kind") == "build_outcome"]
+
+
+@pytest.mark.parametrize("reaper", ["exited", "all"])
+@pytest.mark.parametrize("work,expected", [
+    ("dirty", "stranded"), ("committed", "committed"), ("nothing", "nothing"),
+])
+def test_the_item_carries_what_its_child_left_behind(
+    git_repo: Path, tmp_path: Path, reaper: str, work: str, expected: str
+):
+    """The three endings are three different outcomes ON THE ITEM, not one reap line.
+
+    A dirty tree is `stranded`; a committed one is `committed` — the control, so the
+    signal is not always-on — and a clean tree at its base is `nothing`. Both reapers
+    post it, because `until`/`mcp` reap on exit and `up` reaps at the end.
+
+    Sabotage: drop the `_observe` call in `_record_build_outcome` and every case fails —
+    no `build_outcome` reaches the client.
+    """
+    from unittest.mock import MagicMock
+
+    from gbfleet.supervisor import _reap_all, _reap_exited
+
+    client = MagicMock(spec=Graphban)
+    client.allowed = frozenset()
+    client.call = MagicMock(return_value={})
+    client.post_observation = MagicMock(return_value={"recorded": True})
+    child = _dead_child(git_repo, tmp_path / "ws", item="GRPH-1021", work=work)
+    wave = Wave()
+
+    (_reap_exited if reaper == "exited" else _reap_all)(wave, [child], client=client)
+
+    posted = _outcomes(client)
+    assert [p["outcome"] for p in posted] == [expected], posted
+    assert posted[0]["item_id"] == "GRPH-1021"
+    assert posted[0]["branch"] == child.branch
+    if expected == "nothing":
+        assert posted[0]["commit"] is None
+    else:
+        assert posted[0]["commit"], "a stranded or committed outcome names the head"
+
+
+@pytest.mark.parametrize("work,expected", [
+    ("committed", "committed"), ("nothing", "nothing"), ("dirty", "stranded"),
+])
+def test_every_held_item_carries_an_outcome(
+    git_repo: Path, tmp_path: Path, work: str, expected: str
+):
+    """A child holding several items leaves an outcome on EACH, not only the first.
+
+    Only a salvage is split onto per-item branches; a committed or empty child built
+    every item on its one branch, so the sibling carries that branch. A salvaged sibling
+    is named on its own split branch, never the first item's.
+
+    Sabotage: skip every item after the first and the sibling assertion fails.
+    """
+    from unittest.mock import MagicMock
+
+    from gbfleet.supervisor import _reap_all
+
+    client = MagicMock(spec=Graphban)
+    client.allowed = frozenset()
+    client.call = MagicMock(return_value={})
+    client.post_observation = MagicMock(return_value={"recorded": True})
+    child = _dead_child(git_repo, tmp_path / "ws", item="GRPH-1021", work=work)
+    child.held_items = ["GRPH-1021", "GRPH-1022"]
+    wave = Wave()
+
+    _reap_all(wave, [child], client=client)
+
+    posted = {p["item_id"]: p for p in _outcomes(client)}
+    assert set(posted) == {"GRPH-1021", "GRPH-1022"}, (posted, wave.failures)
+    assert {p["outcome"] for p in posted.values()} == {expected}
+    assert posted["GRPH-1021"]["branch"] == child.branch
+    if expected == "stranded":
+        assert posted["GRPH-1022"]["branch"] != child.branch
+    else:
+        assert posted["GRPH-1022"]["branch"] == child.branch
+
+
+def test_a_salvaged_sibling_without_its_branch_is_a_failure(git_repo: Path, tmp_path: Path):
+    """A salvaged sibling whose split branch was not cut gets no note on the first item's
+    branch (GRPH-1053) — and the gap is a wave failure, not silence."""
+    from unittest.mock import MagicMock
+
+    from gbfleet.supervisor import _record_build_outcome
+    from gbfleet.worktree import Reaped
+
+    tree = create(git_repo, tmp_path / "wave-1", "wave", "1")
+    client = MagicMock(spec=Graphban)
+    client.post_observation = MagicMock(return_value={"recorded": True})
+    wave = Wave()
+    _record_build_outcome(wave, client, tree, ["GRPH-1021", "GRPH-1022"],
+                          Reaped(disposition=Disposition.SALVAGED, branch=tree.branch))
+    posted = [c.kwargs["item_id"] for c in client.post_observation.call_args_list
+              if c.kwargs.get("kind") == "build_outcome"]
+    assert posted == ["GRPH-1021"]
+    assert any("GRPH-1022" in f and "build outcome not recorded" in f for f in wave.failures)
+
+
+def test_only_credential_is_not_read_as_stranded(git_repo: Path, tmp_path: Path):
+    """`only_credential` keeps its meaning: the tree held only the seat file. That is not
+    a stranded build, and the branch — not the disposition — says what was built."""
+    from gbfleet.supervisor import build_outcome
+    from gbfleet.worktree import Reaped
+
+    tree = create(git_repo, tmp_path / "wave-1", "wave", "1")
+    reaped = Reaped(disposition=Disposition.ONLY_CREDENTIAL, branch=tree.branch)
+    assert build_outcome(tree, reaped) == ("nothing", "")
+    left = Reaped(disposition=Disposition.LEFT_DIRTY, branch=tree.branch)
+    assert build_outcome(tree, left)[0] == "stranded"
+
+
+def test_an_unknown_base_is_a_failure_not_nothing(git_repo: Path, tmp_path: Path):
+    """Without a base the supervisor cannot count commits; it says so on the wave rather
+    than posting `nothing`, which is the reassuring answer."""
+    from unittest.mock import MagicMock
+
+    from gbfleet.supervisor import _record_build_outcome
+    from gbfleet.worktree import Reaped
+
+    tree = create(git_repo, tmp_path / "wave-1", "wave", "1")
+    blind = Worktree(path=tree.path, branch=tree.branch, repo=tree.repo, base="")
+    client = MagicMock(spec=Graphban)
+    wave = Wave()
+    _record_build_outcome(wave, client, blind, ["GRPH-1021"],
+                          Reaped(disposition=Disposition.CLEAN, branch=tree.branch))
+    assert not client.post_observation.called
+    assert any("build outcome not measured" in f for f in wave.failures)

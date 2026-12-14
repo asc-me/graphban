@@ -60,12 +60,18 @@ class Server:
     """Mints, and answers `get_context` as the deployed one does."""
 
     def __init__(self, *, writable=("core",), missing=(), refuse=None, issued=(),
-                 missing_for=None, scope_for=None, unscoped=()):
+                 missing_for=None, scope_for=None, unscoped=(), roles_for=None,
+                 wave_for=None):
         self.scope_for = dict(scope_for or {})
         self.writable, self.missing, self.refuse = list(writable), list(missing), refuse
         self.missing_for = dict(missing_for or {})
         #: Keys minted with no project — `key_project_id: None`, as a global key answers.
         self.unscoped = set(unscoped)
+        #: Per-key ceiling. The live server always sends `eligible_roles`; an empty stored
+        #: list resolves to planner and worker, which is what a setup mint stores.
+        self.roles_for = dict(roles_for or {})
+        #: Per-key `fleet_wave`. Absent means the field is sent as null: not a wave key.
+        self.wave_for = dict(wave_for or {})
         self.minted = []
         #: Every key this deployment knows. Anything else 401s, as a real one does.
         self.issued = set(issued)
@@ -98,6 +104,9 @@ def _context(server):
         ctx = {"project_id": "core", "writable_projects": server.writable,
                "key_project_id": None if self.api_key in server.unscoped
                                  else server.scope_for.get(self.api_key, "core"),
+               "eligible_roles": server.roles_for.get(
+                   self.api_key, ["planner", "worker"]),
+               "fleet_wave": server.wave_for.get(self.api_key),
                "missing_tiers": [{"tier": t} for t in missing]}
         return {"result": {"content": [{"text": json.dumps(ctx)}]}}
     return call
@@ -539,6 +548,102 @@ def test_setup_does_not_invent_a_grok_config_when_grok_has_never_run(
     assert not no_grok_config.exists()
 
 
+# ---- Codex (GRPH-2323) -------------------------------------------------------------------------
+
+@pytest.fixture
+def codex_config(isolated_codex_home, monkeypatch):
+    """Codex on PATH. The file itself is left to each test: absent is a case."""
+    monkeypatch.setattr(setup_mod, "codex_installed", lambda: True)
+    return isolated_codex_home
+
+
+def test_setup_writes_codex_http_headers_when_codex_and_its_file_exist(
+        tmp_path, wired, codex_config):
+    """Codex 0.174 loads `url` plus an `http_headers` inline table; Grok's `headers` subtable
+    is not its shape. Every other table in the file stays."""
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    codex_config.write_text(
+        '# mine\nmodel = "gpt-5"\n\n[mcp_servers.node_repl]\ncommand = "node"\n'
+        'args = ["repl"]\n\n[projects."/x"]\ntrust_level = "trusted"\n')
+
+    lines, code, _ = _run(Server(), repo, home, wired=wired)
+
+    assert code == 0, lines
+    text = codex_config.read_text()
+    assert "# mine" in text
+    parsed = tomllib.loads(text)
+    assert parsed["model"] == "gpt-5"
+    assert parsed["projects"]["/x"]["trust_level"] == "trusted"
+    assert parsed["mcp_servers"]["node_repl"] == {"command": "node", "args": ["repl"]}
+    gb = parsed["mcp_servers"]["graphban"]
+    assert set(gb) == {"url", "http_headers"}, gb
+    assert gb["url"] == URL + "/api/mcp"
+    assert gb["http_headers"]["X-API-Key"].startswith("gb_sk_")
+    fleet = parsed["mcp_servers"]["gbfleet"]
+    assert fleet["command"] == "gbfleet" and "--workspace" not in fleet["args"]
+    assert fleet["env"][doctor_mod.SUPERVISOR_KEY_ENV] == gb["http_headers"]["X-API-Key"]
+    assert any(l["name"] == "written" and str(codex_config) in l["detail"] for l in lines)
+    claude = json.loads(home.read_text())["projects"][str(repo.resolve())]["mcpServers"]
+    assert claude["graphban"]["headers"]["X-API-Key"] == gb["http_headers"]["X-API-Key"]
+    # A second run reads the Codex key back and replaces our tables, never duplicates them.
+    server = Server(issued={gb["http_headers"]["X-API-Key"]})
+    _, code, made = _run(server, repo, home, wired=wired)
+    assert code == 0 and made.get("reused") is True and server.minted == []
+    assert codex_config.read_text().count("[mcp_servers.graphban]") == 1
+
+
+def test_the_codex_key_is_read_from_http_headers(tmp_path, codex_config):
+    codex_config.write_text('[mcp_servers.graphban]\nurl = "u"\n'
+                            'http_headers = { "X-API-Key" = "gb_sk_codex" }\n')
+    dest = setup_mod.Dest("codex", "user", codex_config, "toml")
+    assert setup_mod.dest_key(dest, tmp_path) == "gb_sk_codex"
+
+
+def test_setup_does_not_create_a_codex_config(tmp_path, wired, codex_config):
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    lines, code, _ = _run(Server(), repo, home, wired=wired)
+    assert code == 0, lines
+    assert not codex_config.exists()
+    assert not any(l["name"] == "codex mcp" for l in doctor_mod.harness_entries(repo))
+
+
+def test_codex_not_on_path_leaves_its_file_alone(tmp_path, wired, isolated_codex_home,
+                                                monkeypatch):
+    monkeypatch.setattr(setup_mod, "codex_installed", lambda: False)
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    isolated_codex_home.write_text('model = "gpt-5"\n')
+    _run(Server(), repo, home, wired=wired)
+    assert isolated_codex_home.read_text() == 'model = "gpt-5"\n'
+    assert not any(l["name"] == "codex mcp" for l in doctor_mod.harness_entries(repo))
+
+
+def test_project_scope_does_not_write_the_user_codex_config(tmp_path, wired, codex_config):
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    codex_config.write_text('model = "gpt-5"\n')
+    lines, _, _ = _run(Server(), repo, home, scope="project", wired=wired)
+    assert codex_config.read_text() == 'model = "gpt-5"\n'
+    said = [l for l in lines if l["name"] == "user config"]
+    assert said and str(codex_config) in said[0]["detail"]
+
+
+def test_doctor_fails_a_codex_config_without_the_graphban_entry(tmp_path, codex_config):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    codex_config.write_text('[mcp_servers.node_repl]\ncommand = "node"\n')
+    got = [l for l in doctor_mod.harness_entries(repo) if l["name"] == "codex mcp"]
+    assert len(got) == 1 and got[0]["status"] == doctor_mod.FAIL
+    assert str(codex_config) in got[0]["detail"]
+
+    codex_config.write_text('[mcp_servers.graphban]\nurl = "u"\n'
+                            'http_headers = { "X-API-Key" = "gb_sk_x" }\n')
+    got = [l for l in doctor_mod.harness_entries(repo) if l["name"] == "codex mcp"]
+    assert [l["status"] for l in got] == [doctor_mod.PASS]
+
+
 def test_a_git_tracked_grok_project_file_is_refused(tmp_path, wired, monkeypatch):
     repo, home = tmp_path / "repo", tmp_path / ".claude.json"
     repo.mkdir()
@@ -772,6 +877,32 @@ def test_the_skill_hands_the_person_a_runnable_line_and_carries_the_rest(tmp_pat
     assert "do not retry" in body.lower()
 
 
+def test_the_skill_registers_before_it_delegates(tmp_path):
+    """GRPH-1039. The step the skill omitted, pinned because its absence is silent in the
+    worst way: `delegate` refuses, and a refusal that names only the missing precondition
+    reads as "delegation isn't enabled" rather than as "you never introduced yourself".
+
+    Naming the project matters as much as naming the call. A bare `register_agent` lands in
+    the key's DEFAULT project, which on a credential spanning several is not where the item
+    is — and nothing refuses that, so the retry succeeds somewhere useless.
+
+    Asserted on the package source. The two committed copies (`.claude/skills`,
+    `.agents/skills`) are tied to it by `backend/tests/test_subagent_fleet.py`, which fails
+    on any copy that drifts from what `gen_subagents.py` renders, so pinning all three would
+    be the same assertion three times.
+    """
+    body = " ".join(
+        setup_mod.skill_source("graphban-delegation").read_text(encoding="utf-8").split())
+
+    assert 'register_agent(role_hint="planner", project_id=' in body
+    # A step of its own, ahead of the call it exists to enable — not a parenthetical inside
+    # it. Compared by heading and by the `delegate` invocation rather than by step number,
+    # so renumbering the skill does not break the assertion it should still satisfy.
+    assert body.index("Register this connection as an agent") < body.index('delegate(id="<item>"')
+    # The wrong-project trap is named, not left for the reader to find by losing an item.
+    assert "default" in body and "readable_projects" in body
+
+
 def _built_wheel_names(tmp_path):
     """Build the CLI wheel and return its member names; skip when no builder exists."""
     import subprocess
@@ -815,7 +946,7 @@ def test_graphban_wave_drains_one_prd_and_does_not_file_tasks():
     assert "--prd" in body
     assert "--merge" in body
     assert "--dry-run" in body
-    assert "gbfleet service install" in body
+    assert "gban fleet service install" in body
     assert "graphban-prd" in body
     assert "graphban-answer" in body
     assert "Do not attach a spawn watcher" in body
@@ -1479,11 +1610,57 @@ def test_quickstart_commands_parse_with_the_cli_parser():
     for template in gban_cmds:
         argv = shlex.split(template.format(server="https://gb.example.com", project="core"))
         ns = _parser().parse_args(argv[1:])  # SystemExit(2) here is the bug this guards
-        assert ns.command in {"login", "setup"}
+        assert ns.command in {"login", "setup", "adopt"}
         if "{server}" in template:
             assert ns.server == "https://gb.example.com"
         if "{project}" in template:
             assert ns.project == "core"
+
+
+def _quickstart_steps(commands) -> list[str]:
+    """Each command reduced to its step: `install`, `login`, or `adopt`/`setup` plus flags."""
+    import shlex
+
+    from gban.cli import _parser
+
+    steps = []
+    for template in commands:
+        if template.startswith("uv "):
+            steps.append("install")
+            continue
+        ns = _parser().parse_args(shlex.split(
+            template.format(server="https://gb.example.com", project="core"))[1:])
+        if ns.command == "adopt":
+            steps.append("adopt" + (" --apply" if ns.apply else "") + (" --undo" if ns.undo else ""))
+        else:
+            steps.append(ns.command)
+    return steps
+
+
+def test_quickstart_commands_follow_the_documented_trial_order():
+    """GRPH-2422: the dialog shows the trial path the docs lead with — install, reach the
+    server, `gban adopt` (the plan), `--apply`, `--undo` — and keeps `setup --project` only as
+    the no-repo fallback after it. The docs lead with `gban server install` then `gban adopt`."""
+    from gban.setup import QUICKSTART_COMMANDS
+
+    assert _quickstart_steps(QUICKSTART_COMMANDS) == [
+        "install", "login", "login", "adopt", "adopt --apply", "adopt --undo", "setup"]
+    root = Path(__file__).resolve().parents[2]
+    for doc in ("README.md", "docs/getting-started.md"):
+        text = (root / doc).read_text(encoding="utf-8")
+        at = [text.find(s) for s in ("uv tool install graphban-cli", "gban server install",
+                                      "gban adopt", "gban adopt --apply", "gban adopt --undo")]
+        assert -1 not in at and at == sorted(at), f"{doc}: trial out of order {at}"
+        assert at[1] < text.find("docker compose up"), f"{doc}: compose leads the trial"
+
+
+def test_the_old_setup_first_quickstart_fails_the_order_check():
+    """Sabotage for the test above: the pre-GRPH-2422 list (setup, no adopt) must not pass."""
+    old = ("uv tool install graphban-cli && uv tool install graphban-fleet",
+           "gban --server {server} login", "gban --server {server} login --pair",
+           "gban setup", "gban --project {project} setup")
+    assert _quickstart_steps(old) != [
+        "install", "login", "login", "adopt", "adopt --apply", "adopt --undo", "setup"]
 
 
 def _uv_tool_install_packages(command: str) -> list[list[str]]:
@@ -1657,6 +1834,63 @@ def test_project_scoped_configured_key_is_still_reused(tmp_path, wired):
     assert server.minted == [] and made.get("reused")
 
 
+def test_an_unscoped_key_that_can_write_is_minted_over_every_harness(
+        tmp_path, wired, no_grok_config):
+    """GRPH-1300. The key writes `core` and sees `fleet`, which is all verify used to
+    ask, so setup printed PASS "already configured … and it works" and the drain 403'd.
+    An unscoped key is not a supervisor key. Setup mints a project key and writes it
+    into every harness dest.
+
+    Sabotage: drop the supervisor verdict in `verify` (reuse when write and fleet tools
+    pass). This goes red — nothing is minted, and both files keep `gb_sk_global`.
+    """
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    home.write_text(json.dumps({"projects": {str(repo.resolve()): {"mcpServers": {
+        "graphban": _ledger_entry("gb_sk_global"),
+        "gbfleet": _fleet_entry("gb_sk_global")}}}}))
+    _grok_pointing_at(no_grok_config, str(repo), "core", key="gb_sk_global")
+    server = Server(issued={"gb_sk_global"}, unscoped={"gb_sk_global"})
+
+    lines, code, made = _run(server, repo, home, wired=wired)
+
+    assert code == 0, lines
+    assert made.get("reused") is not True
+    assert len(server.minted) == 1 and server.minted[0]["project_id"] == "core"
+    assert not any(l["status"] == "PASS" and "already configured" in l["detail"]
+                   for l in lines)
+    said = " ".join(l["detail"] for l in lines if l["name"] == "credential")
+    assert doctor_mod.OBSERVATIONS_REFUSAL in said
+    fresh = json.loads(home.read_text())["projects"][str(repo.resolve())]["mcpServers"]
+    new_key = fresh["graphban"]["headers"]["X-API-Key"]
+    assert new_key != "gb_sk_global" and new_key.startswith("gb_sk_")
+    grok = tomllib.loads(no_grok_config.read_text())
+    assert grok["mcp_servers"]["graphban"]["headers"]["X-API-Key"] == new_key
+    assert fresh["gbfleet"]["env"][doctor_mod.SUPERVISOR_KEY_ENV] == new_key
+    assert config.stored_supervisor_key("core") == new_key
+
+
+def test_a_fleet_wave_key_with_planner_is_reused_even_when_unscoped(tmp_path, wired):
+    """`_supervisor_wave_key` admits a fleet-wave key that holds planner, including one
+    with no project. Setup reuses it rather than minting a key the wave is not on.
+
+    Sabotage: ignore `fleet_wave` in `supervisor_verdict`. This goes red — a project
+    key is minted over the wave key.
+    """
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    home.write_text(json.dumps({"projects": {str(repo.resolve()): {"mcpServers": {
+        "graphban": _ledger_entry("gb_sk_wave")}}}}))
+    server = Server(issued={"gb_sk_wave"}, unscoped={"gb_sk_wave"},
+                    wave_for={"gb_sk_wave": "wave-1"})
+
+    lines, code, made = _run(server, repo, home, wired=wired)
+
+    assert code == 0, lines
+    assert server.minted == [] and made.get("reused") is True
+    assert any("already configured" in l["detail"] and l["status"] == "PASS" for l in lines)
+
+
 # ---- scope boundaries (GRPH-1661) ------------------------------------------------------------
 
 def _grok_pointing_at(path: Path, repo: str, project: str, key: str = "gb_sk_main") -> str:
@@ -1755,6 +1989,38 @@ def test_user_scope_rewriting_the_same_target_makes_no_backup(
     assert not [l for l in lines if l["name"] == "replaced"]
 
 
+def test_inside_an_adopt_setup_makes_no_bak_and_records_the_replaced_entry(
+        tmp_path, wired, no_grok_config):
+    """GRPH-2413: run inside `gban adopt`, setup writes into the adopt's manifest instead of
+    leaving `.bak-<stamp>` copies, and the replaced entry's old value is in that manifest."""
+    from gban import adopt
+
+    main, repo, home = tmp_path / "main", tmp_path / "other", tmp_path / ".claude.json"
+    main.mkdir()
+    _git_init(repo)
+    (repo / ".claude").mkdir()
+    (repo / setup_mod.SETTINGS_REL).write_text('{"permissions": {"allow": []}}\n')
+    _grok_pointing_at(no_grok_config, str(main), "agentledger")
+    manifest = adopt.begin(repo, URL, "core", adopt.plan(repo, "user", home, no_grok_config))
+
+    with adopt.activate(manifest):
+        lines, code, _ = _run(Server(), repo, home, scope="user", wired=wired)
+    manifest.finish()
+
+    assert code == 0, lines
+    assert not list(no_grok_config.parent.glob("config.toml.bak-*"))
+    assert not list(repo.rglob("*.bak-*")), "a .bak copy was left in the repo"
+    m = json.loads(manifest.path.read_text())
+    [old] = [e for e in m["home_entries"]
+             if e["config"] == str(no_grok_config) and e["key"] == ["mcp_servers", "gbfleet"]]
+    assert old["action"] == "replace" and str(main) in old["old"]["args"]
+    assert m["credential"] == {"id": "key_1", "reused": False}
+    settings = {f["path"]: f for f in m["files"]}[setup_mod.SETTINGS_REL]
+    assert settings["existed"] and settings["sha256_before"] != settings["sha256_after"]
+    [named] = [l for l in lines if l["name"] == "replaced"]
+    assert str(manifest.path) in named["detail"]
+
+
 def test_user_scope_backs_up_a_claude_entry_for_another_project(tmp_path, wired):
     """Claude's user file keys entries by repository, so the replacement it can make is the
     PROJECT this repository's supervisor points at."""
@@ -1816,3 +2082,14 @@ def test_a_configured_key_without_planner_is_replaced_not_stored(tmp_path, wired
     assert len(server.minted) == 1
     stored = config.stored_supervisor_key("core")
     assert stored and stored != "gb_sk_workeronly"
+
+
+def test_rules_import_skill_files_only_through_propose_rule():
+    """GRPH-1952 / P92 D4: the skill names its sources, quotes, guidance and the one filing tool."""
+    body = " ".join(setup_mod.skill_source("graphban-rules-import").read_text(encoding="utf-8").split())
+    assert "`propose_rule`" in body and "never edit rules directly" in body
+    assert "Quote the line" in body and "kind: guidance" in body
+    assert "stays listed as unread" in body and "no local-model fallback" in body
+    # The call shape the server reads (GRPH-1952): the run, the quote, and the read sources.
+    assert "`import_run: <id>`" in body and "`sources_read: [paths]`" in body
+    assert "`external`" in body and "guarantee nothing" in body

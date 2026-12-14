@@ -3,6 +3,7 @@ import { expect, test } from "@playwright/test";
 interface BenchResult {
   paintMs: number;
   panP95: number;
+  drainMs: number;
   hitMs: number;
   nodes: number;
   edges: number;
@@ -12,9 +13,29 @@ type BenchFn = (name: "sparse" | "dense") => BenchResult;
 
 /** Prints the numbers before the budget checks, so a failing run shows its margin too. */
 function report(label: string, r: BenchResult): void {
-  const line = `${label}: paint ${r.paintMs.toFixed(1)}ms pan p95 ${r.panP95.toFixed(1)}ms hit ${r.hitMs.toFixed(3)}ms nodes ${r.nodes} edges ${r.edges}`;
+  const line = `${label}: paint ${r.paintMs.toFixed(1)}ms pan p95 ${r.panP95.toFixed(1)}ms drain ${r.drainMs.toFixed(1)}ms hit ${r.hitMs.toFixed(3)}ms nodes ${r.nodes} edges ${r.edges}`;
   console.log(`[bench] ${line}`);
   test.info().annotations.push({ type: "bench", description: line });
+}
+
+/**
+ * `BENCH_BUDGETS=report` (set by the CI step; see ci.yml) logs a wall-clock
+ * budget that is over instead of failing on it. The self-hosted runners have no
+ * GPU and share the host with other jobs, so a frame time there measures the
+ * host's load as much as the renderer. The count, edge, DPR and pixel checks
+ * gate everywhere; the budgets gate wherever the variable is unset.
+ */
+const reportOnly = process.env.BENCH_BUDGETS === "report";
+
+function budget(label: string, value: number, max: number): void {
+  if (!reportOnly) {
+    expect(value, label).toBeLessThanOrEqual(max);
+    return;
+  }
+  if (value <= max) return;
+  const line = `${label} ${value.toFixed(3)}ms is over its ${max}ms budget (report-only)`;
+  console.log(`[bench] OVER ${line}`);
+  test.info().annotations.push({ type: "bench-over-budget", description: line });
 }
 
 /**
@@ -34,9 +55,9 @@ test("sparse canvas stays inside the frame budget and dense paints", async ({ pa
   );
   report("canvas2d sparse", sparse);
   expect(sparse.nodes).toBeGreaterThan(800);
-  expect(sparse.paintMs).toBeLessThanOrEqual(1000);
-  expect(sparse.panP95).toBeLessThanOrEqual(16);
-  expect(sparse.hitMs).toBeLessThanOrEqual(1);
+  budget("canvas2d sparse paintMs", sparse.paintMs, 1000);
+  budget("canvas2d sparse panP95", sparse.panP95, 16);
+  budget("canvas2d sparse hitMs", sparse.hitMs, 1);
 
   const dense = await page.evaluate(() =>
     (window as unknown as { __bench: BenchFn }).__bench("dense"),
@@ -81,9 +102,9 @@ test("webgl paints both fixtures inside the frame budget", async ({ page }) => {
   );
   report("webgl sparse", sparse);
   expect(sparse.nodes).toBeGreaterThan(800);
-  expect(sparse.paintMs).toBeLessThanOrEqual(1000);
-  expect(sparse.panP95).toBeLessThanOrEqual(16);
-  expect(sparse.hitMs).toBeLessThanOrEqual(1);
+  budget("webgl sparse paintMs", sparse.paintMs, 1000);
+  budget("webgl sparse panP95", sparse.panP95, 16);
+  budget("webgl sparse hitMs", sparse.hitMs, 1);
 
   const dense = await page.evaluate(() =>
     (
@@ -95,9 +116,9 @@ test("webgl paints both fixtures inside the frame budget", async ({ page }) => {
   report("webgl dense 2.6x", dense);
   expect(dense.nodes).toBeGreaterThan(800);
   expect(dense.edges).toBeGreaterThan(100);
-  expect(dense.paintMs).toBeLessThanOrEqual(1000);
-  expect(dense.panP95).toBeLessThanOrEqual(16);
-  expect(dense.hitMs).toBeLessThanOrEqual(1);
+  budget("webgl dense 2.6x paintMs", dense.paintMs, 1000);
+  budget("webgl dense 2.6x panP95", dense.panP95, 16);
+  budget("webgl dense 2.6x hitMs", dense.hitMs, 1);
 });
 
 test("sparse pixel diff stays close between canvas 2d and webgl", async ({ page }) => {
@@ -108,6 +129,10 @@ test("sparse pixel diff stays close between canvas 2d and webgl", async ({ page 
   const diff = await page.evaluate(() =>
     (window as unknown as { __pixelDiff: () => { blockMae: number; centerN: number; centerHit: number; ink2d: number; inkGl: number; zoom: number; cloudMae: number; cloudInk2d: number; cloudInkGl: number } }).__pixelDiff(),
   );
+  // Logged before the checks, so a failing run names the value that tripped.
+  const pixelLine = `mae ${diff.blockMae.toFixed(2)} centres ${diff.centerHit}/${diff.centerN} ink ${diff.ink2d}/${diff.inkGl} zoom ${diff.zoom.toFixed(2)} cloud mae ${diff.cloudMae.toFixed(2)} ink ${diff.cloudInk2d}/${diff.cloudInkGl}`;
+  console.log(`[bench] pixel diff: ${pixelLine}`);
+  test.info().annotations.push({ type: "pixel", description: pixelLine });
   expect(diff.centerN).toBeGreaterThan(20);
   expect(diff.centerHit / diff.centerN).toBeGreaterThanOrEqual(0.75);
   expect(diff.blockMae).toBeLessThanOrEqual(28);
@@ -122,8 +147,4 @@ test("sparse pixel diff stays close between canvas 2d and webgl", async ({ page 
   // painted the cloud; blockMae is what says the pictures match.
   expect(diff.cloudInk2d).toBeGreaterThan(100);
   expect(diff.cloudInkGl).toBeGreaterThan(100);
-  test.info().annotations.push({
-    type: "pixel",
-    description: `mae ${diff.blockMae.toFixed(2)} centres ${diff.centerHit}/${diff.centerN} ink ${diff.ink2d}/${diff.inkGl} zoom ${diff.zoom.toFixed(2)} cloud mae ${diff.cloudMae.toFixed(2)} ink ${diff.cloudInk2d}/${diff.cloudInkGl}`,
-  });
 });

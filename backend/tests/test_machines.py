@@ -111,3 +111,114 @@ def test_a_latest_fail_report_outranks_a_used_quickstart_key(client, auth):
     assert s["reported"]["failing"][0]["name"] == "config written"
     _report(client, auth)  # a clean latest report: step 3 is done again
     assert _step3(client, auth)["status"] == "done"
+
+
+# --- Harness detection (GRPH-P106 Detection, GRPH-2040) ---------------------------------------
+
+def _h(name, state="available", installed=True, version="1.0"):
+    return {"name": name, "installed": installed, "version": version, "state": state, "detail": ""}
+
+
+@pytest.fixture()
+def same_host(monkeypatch):
+    from app.services import machines as svc
+    monkeypatch.setattr(svc, "is_same_host", lambda request: True)
+
+
+def _offer(client, auth):
+    r = client.get("/api/machines/harnesses", headers=auth)
+    assert r.status_code == 200
+    return {h["name"]: h for h in r.json()}
+
+
+def test_installed_but_not_signed_in_shows_as_that_and_cannot_be_chosen(client, auth, same_host):
+    """Acceptance: a harness installed but not signed in shows as not signed in and cannot be
+    chosen. Sabotage: report it `available` and the offer flips — the state comes from the probe."""
+    r = _report(client, auth, harnesses=[_h("claude", "not_signed_in"), _h("grok")])
+    assert r.status_code == 200
+    offer = _offer(client, auth)
+    assert offer["claude"]["state"] == "not_signed_in" and offer["claude"]["available"] is False
+    assert offer["grok"]["state"] == "available" and offer["grok"]["available"] is True
+    states = {h["name"]: h["state"] for h in r.json()["harness_states"]}
+    assert states == {"claude": "not_signed_in", "grok": "available"}
+
+
+def test_bridge_down_reads_bridge_not_running_with_the_start_command(client, auth, same_host):
+    _report(client, auth, harnesses=[_h("claude", "not_signed_in")])
+    _report(client, auth, harnesses=[_h("claude", "bridge_not_running")])  # the bridge stopped
+    c = _offer(client, auth)["claude"]
+    assert c["state"] == "bridge_not_running" and c["command"] == "gban harness serve"
+    assert c["available"] is False  # never the remembered "not signed in"
+
+
+def test_a_machine_that_is_not_the_servers_host_offers_nothing(client, auth, monkeypatch):
+    from app.services import machines as svc
+    monkeypatch.setattr(svc, "is_same_host", lambda request: False)
+    r = _report(client, auth, harnesses=[_h("claude"), _h("grok")])
+    assert _offer(client, auth) == {}
+    assert {h["state"] for h in r.json()["harness_states"]} == {"not_this_host"}
+
+
+def test_codex_is_reported_but_never_offered_and_uninstalled_is_not_listed(client, auth, same_host):
+    r = _report(client, auth, harnesses=[_h("codex", "not_probed"),
+                                         _h("grok", "not_probed", installed=False, version="")])
+    assert r.json()["harnesses"] == ["codex"]  # Settings → Machines lists what is installed
+    states = {h["name"]: h["state"] for h in r.json()["harness_states"]}
+    assert states == {"codex": "not_offered", "grok": "not_installed"}
+    assert _offer(client, auth) == {}
+
+
+def test_a_bare_name_from_an_older_cli_is_installed_but_unprobed(client, auth, same_host):
+    r = _report(client, auth, harnesses=["claude"])
+    assert r.status_code == 200 and r.json()["harnesses"] == ["claude"]
+    assert _offer(client, auth)["claude"]["state"] == "bridge_not_running"
+
+
+def test_an_unknown_probe_state_is_refused(client, auth):
+    assert _report(client, auth, harnesses=[_h("claude", "signed_in_maybe")]).status_code == 422
+
+
+def test_same_host_is_loopback_or_the_container_gateway(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services import machines as svc
+    monkeypatch.setattr(svc, "_host_addresses", lambda: {"172.18.0.1"})
+    req = lambda host: SimpleNamespace(client=SimpleNamespace(host=host), headers={})  # noqa: E731
+    assert svc.is_same_host(req("127.0.0.1")) and svc.is_same_host(req("172.18.0.1"))
+    assert not svc.is_same_host(req("192.168.1.20")) and not svc.is_same_host(req("testclient"))
+
+
+def _stub_docker_names(monkeypatch, svc, names: dict[str, list[str]]):
+    """No /proc/net/route, and getaddrinfo answering only for `names` (GRPH-2074)."""
+    import socket
+
+    def no_route(*a, **k):
+        raise OSError("no /proc/net/route")
+
+    def fake_getaddrinfo(host, port, *a, **k):
+        if host not in names:
+            raise socket.gaierror(socket.EAI_NONAME, "unknown")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0)) for ip in names[host]]
+
+    monkeypatch.setattr(svc, "open", no_route, raising=False)
+    monkeypatch.setattr(svc.socket, "getaddrinfo", fake_getaddrinfo)
+
+
+def test_docker_desktop_gateway_is_same_host(monkeypatch):
+    """Docker Desktop for Mac: a host connection to a published port arrives from
+    gateway.docker.internal (192.168.65.1), not host.docker.internal (GRPH-2074)."""
+    from types import SimpleNamespace
+
+    from app.services import machines as svc
+    _stub_docker_names(monkeypatch, svc, {"gateway.docker.internal": ["192.168.65.1"],
+                                          "host.docker.internal": ["192.168.65.254"]})
+    req = lambda host: SimpleNamespace(client=SimpleNamespace(host=host), headers={})  # noqa: E731
+    assert svc.is_same_host(req("192.168.65.1"))
+    assert not svc.is_same_host(req("192.168.1.20"))  # a LAN peer is still another machine
+
+
+def test_unresolvable_gateway_name_changes_nothing(monkeypatch):
+    """Linux Docker: gateway.docker.internal does not resolve, so the set is what it was."""
+    from app.services import machines as svc
+    _stub_docker_names(monkeypatch, svc, {"host.docker.internal": ["192.168.65.254"]})
+    assert svc._host_addresses() == {"192.168.65.254"}

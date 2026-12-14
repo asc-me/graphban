@@ -54,7 +54,7 @@ FULL = {
 
 def _second_user(client) -> dict:
     """Register somebody else and return their headers."""
-    r = client.post("/api/auth/register", json={
+    r = client.post("/api/auth/register", json={"accept_license": True,
         "name": "Other Person", "email": "other@example.com", "handle": "other",
         "password": "other-password",
     })

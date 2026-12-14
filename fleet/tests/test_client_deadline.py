@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from gbfleet.client import Graphban, _post_within
+from gbfleet.client import ATTEMPT_TIMEOUT, Graphban, _post_within
 
 
 def _server(behaviour):
@@ -32,23 +32,69 @@ def _server(behaviour):
     return srv, conns
 
 
-def _run_bounded(url, deadline, limit):
+def _run_bounded(url, deadline, limit, client=None):
+    """Call `_post_within` on a worker and return its outcome.
+
+    GRPH-2470: only the call is timed. The client is built before the clock starts and closed
+    after the worker has signalled, so a slow `httpx.Client()` (SSL context, on a loaded
+    Windows runner) or a slow close is not counted against the deadline under test.
+    """
     out = {}
+    client = client or httpx.Client(timeout=30.0)
+    returned = threading.Event()
 
     def go():
         t = time.monotonic()
         try:
-            with httpx.Client(timeout=30.0) as client:
-                _post_within(client, url, {}, deadline)
+            _post_within(client, url, {}, deadline)
         except BaseException as exc:  # noqa: BLE001
             out["exc"] = exc
-        out["elapsed"] = time.monotonic() - t
+        finally:
+            out["elapsed"] = time.monotonic() - t
+            returned.set()
 
     th = threading.Thread(target=go, daemon=True)
     th.start()
-    th.join(limit)
-    assert not th.is_alive(), "_post_within hung past its deadline"
+    try:
+        assert returned.wait(limit), "_post_within hung past its deadline"
+    finally:
+        threading.Thread(target=client.close, daemon=True).start()
     return out
+
+
+def test_post_attempt_against_a_silent_server_returns_within_its_bound():
+    """GRPH-1786. REST used to call `.post` on the loop's thread. A peer that accepts
+    and never answers must come back as None inside the attempt bound, not block it.
+
+    GRPH-2470: only `post_attempt` is timed. The client and its pool are built before the
+    clock starts and closed after the call has signalled, so neither counts against the bound.
+
+    Sabotage: send `_post` back to `client.post` with no caller-side deadline and
+    `post_attempt` has not returned at the wait bound.
+    """
+    srv, _ = _server(lambda c: time.sleep(30))
+    client = Graphban(base_url=f"http://127.0.0.1:{srv.getsockname()[1]}", api_key="k")
+    client._client()  # build the pool now, outside the timed section
+    out: dict = {}
+    returned = threading.Event()
+
+    def go():
+        started = time.monotonic()
+        try:
+            out["got"] = client.post_attempt(enrolment_code="ENR-1")
+        finally:
+            out["elapsed"] = time.monotonic() - started
+            returned.set()
+
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    try:
+        assert returned.wait(5), "timed out: post_attempt still blocked on a silent server"
+        assert out["got"] is None
+        assert out["elapsed"] < ATTEMPT_TIMEOUT + 2, out["elapsed"]
+    finally:
+        threading.Thread(target=client.close, daemon=True).start()
+        srv.close()
 
 
 def test_silent_server_times_out_within_deadline():
@@ -120,22 +166,10 @@ def test_half_open_peer_times_out_even_if_close_cannot_unblock_the_read():
     """GRPH-1244: closing the client did not interrupt a blocked recv on macOS. The caller must
     stop waiting at the deadline on its own."""
     transport = _HalfOpenTransport()
-    out = {}
-
-    def go():
-        t = time.monotonic()
-        try:
-            with httpx.Client(transport=transport) as client:
-                _post_within(client, "http://x/", {}, 1)
-        except BaseException as exc:  # noqa: BLE001
-            out["exc"] = exc
-        out["elapsed"] = time.monotonic() - t
-
-    th = threading.Thread(target=go, daemon=True)
-    th.start()
-    th.join(5)
-    transport.release.set()
-    assert not th.is_alive(), "_post_within hung on a half-open peer"
+    try:
+        out = _run_bounded("http://x/", 1, 5, client=httpx.Client(transport=transport))
+    finally:
+        transport.release.set()
     assert isinstance(out["exc"], httpx.ReadTimeout)
     assert out["elapsed"] < 3
 
@@ -151,25 +185,12 @@ def test_per_read_timeout_applies_on_the_stream_path():
             pass
 
     srv, _ = _server(headers_then_nothing)
-    seen = {}
-
-    def go():
-        t = time.monotonic()
-        try:
-            with httpx.Client(timeout=30.0) as client:
-                # deadline far above the limit: only the per-read timeout can fire in time
-                _post_within(client, f"http://127.0.0.1:{srv.getsockname()[1]}/", {}, 2)
-        except BaseException as exc:  # noqa: BLE001
-            seen["exc"] = exc
-        seen["elapsed"] = time.monotonic() - t
-
     try:
-        th = threading.Thread(target=go, daemon=True)
-        th.start()
-        th.join(6)
+        # deadline far above the limit: only the per-read timeout can fire in time
+        seen = _run_bounded(f"http://127.0.0.1:{srv.getsockname()[1]}/", 2, 6,
+                            client=httpx.Client(timeout=30.0))
     finally:
         srv.close()
-    assert not th.is_alive()
     assert isinstance(seen["exc"], httpx.ReadTimeout)
     assert seen["elapsed"] < 3.5
 
@@ -304,3 +325,57 @@ def test_until_survives_a_timed_out_collision_clusters_call(tmp_path, git_repo, 
                if line.startswith("{") and json.loads(line).get("event") == "retry"]
     assert any(e["tool"] == "collision_clusters" and "ReadTimeout" in e["error"]
                for e in retries), retries
+
+
+def _fake_clock(monkeypatch, on_sleep=lambda pauses: None):
+    """`client.time` with a clock only `sleep` moves, and the pauses that were asked for."""
+    from gbfleet import client as client_mod
+
+    now = [100.0]
+    pauses: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        pauses.append(seconds)
+        now[0] += seconds
+        on_sleep(pauses)
+
+    monkeypatch.setattr(
+        client_mod, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
+    return now, pauses
+
+
+def test_a_reply_just_after_the_first_look_is_not_charged_a_whole_fifty_milliseconds(monkeypatch):
+    """GRPH-2462. The wait for a reply looks again after 1ms, not after 50.
+
+    Asserted on the pauses the wait asks for, with the clock injected: a wall-clock bound
+    here would be a load-sensitive test of a load-sensitive thing. Sabotage: put the flat
+    `time.sleep(min(0.05, remaining))` back and the first pause is 0.05.
+    """
+    from gbfleet.client import _wait_bounded
+
+    done = threading.Event()
+    _now, pauses = _fake_clock(
+        monkeypatch, on_sleep=lambda seen: done.set() if len(seen) == 3 else None)
+
+    assert _wait_bounded(done, 30.0) is True
+    assert pauses == [0.001, 0.002, 0.004], pauses
+
+
+def test_a_reply_that_never_comes_is_polled_at_fifty_milliseconds_until_the_deadline(monkeypatch):
+    """The other half: the pause stops growing at 50ms and the wait ends ON the deadline.
+
+    Sabotage: let the pause keep doubling and the last looks are seconds apart, so the
+    cap assertion fails; drop `min(pause, remaining)` and the clock runs past the deadline.
+    """
+    from gbfleet.client import _wait_bounded
+
+    now, pauses = _fake_clock(monkeypatch)
+
+    assert _wait_bounded(threading.Event(), 2.0) is False
+    assert now[0] == pytest.approx(102.0), "the wait did not end at its deadline"
+    assert max(pauses) == 0.05, pauses
+    # Only the last look may be shorter: it is cut to what is left before the deadline.
+    assert pauses[:-1] == sorted(pauses[:-1]), "the pause shrank before the last look"
+    # 1+2+4+8+16+32 ms of short looks, then 50ms ones: a 2s wait is about 45 looks, not 2000.
+    assert len(pauses) < 60, len(pauses)
+

@@ -98,7 +98,7 @@ async function show() {
   mocks.prdCoverage.mockResolvedValue({
     prd_id: "GRPH-P47", title: "Design rework", status: "review", sections: [],
     section_count: 0, implementable_sections: 0, sections_with_tasks: 0, gaps: [],
-    shaped: true, empty_sections: [], total_items: 0, done_items: 0, percent_done: 0,
+    shaped: true, empty_sections: [], total_items: 0, done_items: 0, resolved_items: 0, percent_done: 0,
     open_high_fidelity: 0,
   });
   // One section dropped from the baseline, so the acceptance tab has something to say.
@@ -147,7 +147,7 @@ async function openTab(id: string) {
 }
 
 function labelFor(id: string) {
-  return { preview: "Preview", requests: "Requests", assistant: "Assistant", grill: "Grill", coverage: "Coverage",
+  return { preview: "Preview", requests: "Linked", assistant: "Assistant", grill: "Grill", coverage: "Coverage",
            acceptance: "Acceptance", history: "History" }[id] as string;
 }
 
@@ -167,6 +167,13 @@ describe("the PRD editor's six tabs (PRD-47 S4)", () => {
     expect(linked.querySelector(".lucide-link-2")).toBeNull();
     const grill = screen.getAllByRole("button", { name: /^Grill/ }).find((b) => b.hasAttribute("title"))!;
     expect(grill.textContent).not.toContain("✦");
+  });
+
+  it("shows the PRD AI commands in the toolbar (PRD-47 S4)", async () => {
+    await show();
+    expect(screen.getByRole("button", { name: "Expand" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Generate risks" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Summarize" })).toBeInTheDocument();
   });
 
   it("mounts the acceptance panel on the acceptance tab", async () => {
@@ -213,7 +220,7 @@ describe("the Linked control (GRPH-1171)", () => {
     const btn = screen.getByTestId("prd-linked-button");
     expect(btn).toHaveTextContent("Linked · 0 items · 0 requests");
     await user.click(btn);
-    const requests = within(screen.getByTestId("prd-editor-tabs")).getByRole("button", { name: /Requests/ });
+    const requests = within(screen.getByTestId("prd-editor-tabs")).getByRole("button", { name: /^Linked$/ });
     expect(requests.className).toContain("bg-surface-4");
   });
 });

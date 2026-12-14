@@ -1,0 +1,1239 @@
+"""Baseline bench runs and their results (GRPH-P98 §4 and §6, GRPH-1856).
+
+Two writes an agent key makes:
+
+* `open_run` creates a scratch project for the run and mints one bound seat per task on it. It
+  never creates an item or an agent on the source project (P98 D10).
+* `post_result` stores one baseline record keyed by vendor, model, binary_version, suite id
+  and suite version. It never writes `AttemptTelemetry` and is never read into a natural or
+  probe rate: a baseline is shown beside the grid's cells under its own label (P98 D11).
+"""
+from __future__ import annotations
+
+import logging
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.errors import AppError
+from app.services.harness import CAPABILITY_LEAVES, FAMILIES, AttemptRefused
+
+#: P98 §5. `never_registered` and `harness_error` are plumbing: counted, never scored.
+OUTCOMES = ("never_registered", "no_branch", "check_red", "check_green", "timed_out",
+            "harness_error", "bounce", "sign_off")
+PLUMBING = ("never_registered", "harness_error")
+MAX_TASKS = 200
+#: The column widths in `bench_runs` / `bench_baselines`: a longer value is refused by name
+#: rather than reaching Postgres as a truncation error.
+FIELD_MAX = {"vendor": 32, "model": 64, "binary_version": 32, "suite_id": 64,
+             "suite_version": 32}
+
+
+def _text(body: dict, field: str, *, required: bool = True) -> str:
+    value = body.get(field)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        if required:
+            raise AttemptRefused(f"{field} is required", status=422)
+        return ""
+    if not isinstance(value, str):
+        raise AttemptRefused(f"{field} must be a string", status=422)
+    value = value.strip()
+    limit = FIELD_MAX.get(field)
+    if limit is not None and len(value) > limit:
+        raise AttemptRefused(f"{field} must be at most {limit} characters", status=422)
+    return value
+
+
+def _identity(body: dict) -> dict:
+    """The fields every bench write names. A missing one is refused by name."""
+    from app.services.fleet import canonical_vendor
+
+    out = {f: _text(body, f) for f in ("vendor", "model", "suite_id", "suite_version")}
+    # The same fold natural cells use (`claude` is `anthropic`), so a baseline posted by an
+    # adapter name lands on the company's cell.
+    out["vendor"] = canonical_vendor(out["vendor"])
+    out["binary_version"] = _text(body, "binary_version", required=False)
+    return out
+
+
+def open_run(db: Session, *, project_id: str, user_id: str, body: dict) -> dict:
+    """Create the scratch project and one bound seat per task. Source project untouched."""
+    from app.models import Agent, BenchRun, Project
+    from app.services import delegation as delegation_svc
+    from app.services import fleet as fleet_svc
+    from app.services import items as items_svc
+    from app.services import keys as keys_svc
+    from app.services import projects as projects_svc
+
+    ident = _identity(body)
+    tasks = body.get("tasks")
+    if not isinstance(tasks, list) or not (1 <= len(tasks) <= MAX_TASKS):
+        raise AttemptRefused(f"tasks must be a list of 1 to {MAX_TASKS}", status=422)
+    seen: set[str] = set()
+    for t in tasks:
+        tid = t.get("id") if isinstance(t, dict) else None
+        if not isinstance(tid, str) or not tid.strip():
+            raise AttemptRefused("every task needs an id", status=422)
+        if tid in seen:
+            raise AttemptRefused(f"task id {tid!r} appears twice", status=422)
+        seen.add(tid)
+        if t.get("kind") == "review":
+            # A review row with a branch and no linked PR is withheld from `claim_review`
+            # (`pr_unlinked`) and refused `pr_missing` at sign_off, so a review seat without
+            # one could never be claimed. The run names the PR; the server does not invent one.
+            if not isinstance(t.get("ref"), str) or not t["ref"].strip():
+                raise AttemptRefused(f"review task {tid} needs a ref", status=422)
+            if not isinstance(t.get("pr"), str) or not items_svc.is_pr_url(t["pr"]):
+                raise AttemptRefused(
+                    f"review task {tid} needs a pr: the pull request url its ref is on. "
+                    "claim_review withholds a branch with no linked PR (pr_unlinked)",
+                    status=422)
+    if db.get(Project, project_id) is None:
+        raise AttemptRefused("project not found", status=404)
+
+    scratch = projects_svc.create_project(
+        db, name=f"bench {ident['vendor']}:{ident['model']} {ident['suite_id']}",
+        owner_user_id=user_id,
+        description=f"scratch project for a baseline run of {ident['vendor']}:{ident['model']}")
+    stored_id, number = keys_svc.mint(db, scratch.id, "agent")
+    now = datetime.now(timezone.utc)
+    agent = Agent(
+        id=stored_id, number=number, project_id=scratch.id,
+        label=f"bench:{ident['vendor']}:{ident['model']}",
+        capabilities={"vendor": ident["vendor"], "model": ident["model"],
+                      "binary_version": ident["binary_version"]},
+        active_role="planner", role_assigned_at=now, role_acked_at=now,
+        state="idle", registered_at=now, last_seen_at=now,
+    )
+    db.add(agent)
+    db.flush()
+    seats = []
+    for t in tasks:
+        is_review = t.get("kind") == "review"
+        item = items_svc.create_item(
+            db, title=str(t.get("title") or t["id"]), description=str(t.get("description") or ""),
+            tags=["bench"], touchpoints=list(t.get("touchpoints") or []),
+            project_id=scratch.id, status="review" if is_review else "next", commit=False)
+        if is_review:
+            # A review task is work someone else built: attributed to the run's planner agent,
+            # branch = the task's ref, so `claim_review` hands it to the reviewer child.
+            item.built_by = agent.id
+            item.branch = t["ref"].strip()
+            item.github_url = t["pr"].strip()
+        db.flush()
+        if is_review:
+            _seat, code = fleet_svc.issue_enrolment(
+                db, project_id=scratch.id, role="worker", minted_by=agent.id, review_only=True)
+            seats.append({"task_id": t["id"], "item_id": item.id, "kind": "review",
+                          "enrolment_code": code, "_seat_id": _seat.id})
+            continue
+        row, _withdrew, _code = delegation_svc.delegate(
+            db, agent=agent, item=item, lane="backend", tier="cheap",
+            note=f"bench {ident['suite_id']} {t['id']}", lease_seconds=600, seat=False)
+        _seat, code = fleet_svc.issue_enrolment(
+            db, project_id=scratch.id, role="worker", minted_by=agent.id,
+            item_id=item.id, delegation_id=row.id, bound_only=True)
+        seats.append({"task_id": t["id"], "item_id": item.id, "delegation_id": row.id,
+                      "kind": "build", "enrolment_code": code, "_seat_id": _seat.id})
+    run = BenchRun(
+        id=f"bnr_{uuid.uuid4().hex[:12]}", source_project_id=project_id, project_id=scratch.id,
+        tasks=[{"task_id": s["task_id"], "item_id": s["item_id"], "kind": s["kind"],
+                "delegation_id": s.get("delegation_id"),
+                "seat_id": s["_seat_id"]} for s in seats], **ident)
+    db.add(run)
+    db.flush()
+    # The scratch project's own credential (GRPH-1869): a project-scoped key reaches only its
+    # project, so the caller's source-project key cannot register children here. Plaintext is
+    # returned once; it is revoked when the run's result is posted and expires in a day anyway.
+    from app.security import apikey as apikey_svc
+    _row, api_key = apikey_svc.generate_api_key(
+        db, user_id, f"bench run {run.id}", scopes=["read", "write"], project_id=scratch.id,
+        expires_in_days=1, origin="bench", commit=False)
+    return {"id": run.id, "project_id": scratch.id, "source_project_id": project_id,
+            **ident, "seats": [{k: v for k, v in s.items() if k != "_seat_id"} for s in seats],
+            "api_key": api_key}
+
+
+def issue_task_seat(db: Session, *, project_id: str, body: dict) -> dict:
+    """Mint a fresh seat for one task of an open run (GRPH-1888).
+
+    The seats `open_run` mints expire after `ENROLMENT_TTL_MINUTES`, and tasks run one at a
+    time, so a long run's later tasks would find their seat gone. The CLI asks for each
+    task's seat as the task starts. The new seat replaces the task's recorded seat, so
+    `review_restriction` follows the seat the child actually registers on.
+    """
+    from app.models import Agent, BenchRun
+    from app.services import fleet as fleet_svc
+
+    run_id = _text(body, "run_id")
+    task_id = _text(body, "task_id")
+    run = db.get(BenchRun, run_id)
+    if run is None or run.source_project_id != project_id:
+        raise AttemptRefused("bench run not found", status=404)
+    tasks = [dict(t) for t in (run.tasks or [])]
+    row = next((t for t in tasks if t.get("task_id") == task_id), None)
+    if row is None:
+        raise AttemptRefused(f"task {task_id!r} is not in run {run_id}", status=404)
+    minter = db.scalar(select(Agent).where(Agent.project_id == run.project_id,
+                                           Agent.active_role == "planner"))
+    minted_by = minter.id if minter else None
+    if row.get("kind") == "review":
+        seat, code = fleet_svc.issue_enrolment(
+            db, project_id=run.project_id, role="worker", minted_by=minted_by, review_only=True)
+    else:
+        seat, code = fleet_svc.issue_enrolment(
+            db, project_id=run.project_id, role="worker", minted_by=minted_by,
+            item_id=row["item_id"], delegation_id=row.get("delegation_id"), bound_only=True)
+    row["seat_id"] = seat.id
+    run.tasks = tasks  # reassigned: an in-place edit of a JSON column is not tracked
+    db.flush()
+    return {"run_id": run.id, "task_id": task_id, "item_id": row["item_id"],
+            "kind": row["kind"], "delegation_id": row.get("delegation_id"),
+            "enrolment_code": code}
+
+
+def review_restriction(db: Session, agent_id: str | None) -> set[str] | None:
+    """What `claim_review` may hand this agent on a bench scratch project (GRPH-1883).
+
+    None: the agent is not on a bench run's seat, so nothing changes. Otherwise the set of
+    item ids it may review: its own review item for a review seat, and nothing for a build
+    seat. Without this a build child that polls first takes the run's review items, its own
+    build never happens, and the model is charged `no_branch` for a build it never attempted.
+    """
+    from app.models import Agent, BenchRun
+
+    if not agent_id:
+        return None
+    agent = db.get(Agent, agent_id)
+    if agent is None or not agent.enrolment_id:
+        return None
+    run = db.scalar(select(BenchRun).where(BenchRun.project_id == agent.project_id))
+    if run is None:
+        return None
+    for t in run.tasks or []:
+        if t.get("seat_id") == agent.enrolment_id:
+            return {t["item_id"]} if t.get("kind") == "review" else set()
+    return None
+
+
+LEAF_VERDICTS = ("pass", "fail", "excluded")
+
+
+def _is_green(o: dict) -> bool:
+    """A build outcome is green on `check_green`; a review outcome when its verdict matched
+    `expect` (bounce for a defect, sign_off for clean work)."""
+    if o.get("kind") == "review":
+        return o.get("expect") in EXPECTS and o["outcome"] == o["expect"]
+    return o["outcome"] == "check_green"
+
+
+def _rollups(outcomes: list[dict]) -> dict:
+    """Per capability: scored `n`, `green`, and the plumbing excluded. Server-computed.
+
+    A task that posted per-leaf `leaves` is scored on each leaf's own verdict (GRPH-1877); a
+    leaf it claims but has no verdict for, or whose verdict is `excluded`, leaves that leaf's
+    n with the reason. A task that posted none (an older client) is scored on its check.
+    """
+    out: dict[str, dict] = {}
+    for o in outcomes:
+        leaves = o.get("leaves")
+        for cap in o["capabilities"] or ["uncategorised"]:
+            cell = out.setdefault(cap, {"n": 0, "green": 0, "excluded": 0})
+            if o["outcome"] in PLUMBING:
+                cell["excluded"] += 1
+            elif leaves is None:
+                cell["n"] += 1
+                cell["green"] += _is_green(o)
+            else:
+                v = leaves.get(cap)
+                if v is None or v["verdict"] == "excluded":
+                    cell["excluded"] += 1
+                    reason = (v or {}).get("reason") or "no verdict reported for this leaf"
+                    cell.setdefault("excluded_reasons", []).append(
+                        {"task_id": o["task_id"], "reason": reason})
+                else:
+                    cell["n"] += 1
+                    cell["green"] += v["verdict"] == "pass"
+    return out
+
+
+def _leaves(task_id: str, raw) -> dict | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise AttemptRefused(f"leaves for {task_id} must be an object", status=422)
+    out: dict[str, dict] = {}
+    for leaf, v in raw.items():
+        if leaf not in CAPABILITY_LEAVES and leaf not in FAMILIES:
+            raise AttemptRefused(f"unknown leaf {leaf!r} in leaves for {task_id}", status=422)
+        if isinstance(v, str):
+            v = {"verdict": v}
+        if not isinstance(v, dict) or v.get("verdict") not in LEAF_VERDICTS:
+            raise AttemptRefused(
+                f"leaf {leaf} for {task_id} needs a verdict of {list(LEAF_VERDICTS)}", status=422)
+        reason = v.get("reason")
+        if reason is not None and not isinstance(reason, str):
+            raise AttemptRefused(f"leaf {leaf} reason must be a string", status=422)
+        out[leaf] = {"verdict": v["verdict"], "reason": (reason or "")[:300]}
+    return out
+
+
+def _unfinished(row) -> bool:
+    """A per-task row some planned task has not reported to yet, quick or not."""
+    done = len({o["task_id"] for o in row.outcomes or []})
+    return row.planned is not None and done < row.planned
+
+
+def baseline_status(row) -> str:
+    """`quick` when the request said so, `partial` until every planned task has reported,
+    else `full`. Quick and partial never convert into each other (GRPH-2250)."""
+    if row.quick:
+        return "quick"
+    done = len({o["task_id"] for o in row.outcomes or []})
+    return "partial" if row.planned is not None and done < row.planned else "full"
+
+
+def view(row) -> dict:
+    status = baseline_status(row)
+    done = len({o["task_id"] for o in row.outcomes or []})
+    label = {"full": "", "quick": f"quick, {done} of {row.planned} tasks" if _unfinished(row)
+             else "quick", "partial": f"{done} of {row.planned} tasks"}[status]
+    return {"status": status, "tasks_done": done, "tasks_planned": row.planned,
+            "label": label, "id": row.id, "run_id": row.run_id, "vendor": row.vendor, "model": row.model,
+            "binary_version": row.binary_version, "suite_id": row.suite_id,
+            "suite_version": row.suite_version, "outcomes": row.outcomes or [],
+            "rollups": row.rollups or {}, "tokens": row.tokens,
+            "wall_seconds": row.wall_seconds, "posted_at": row.posted_at.isoformat()}
+
+
+def post_result(db: Session, *, project_id: str, body: dict) -> dict:
+    """Store one baseline record. Writes `bench_baselines` and nothing else."""
+    from app.models import BenchBaseline, BenchRun
+
+    ident = _identity(body)
+    raw = body.get("outcomes")
+    if not isinstance(raw, list) or not raw:
+        raise AttemptRefused("outcomes is required: one entry per task", status=422)
+    outcomes: list[dict] = []
+    for o in raw:
+        if not isinstance(o, dict) or not isinstance(o.get("task_id"), str) or not o["task_id"]:
+            raise AttemptRefused("every outcome needs a task_id", status=422)
+        if o.get("outcome") not in OUTCOMES:
+            raise AttemptRefused(
+                f"outcome for {o['task_id']} must be one of {list(OUTCOMES)}", status=422)
+        caps = o.get("capabilities") or []
+        if not isinstance(caps, list):
+            raise AttemptRefused("capabilities must be a list", status=422)
+        for c in caps:
+            if c not in CAPABILITY_LEAVES and c not in FAMILIES:
+                raise AttemptRefused(f"unknown capability {c!r}", status=422)
+        tokens, wall = o.get("tokens"), o.get("wall_seconds")
+        for name, v in (("tokens", tokens), ("wall_seconds", wall)):
+            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0):
+                raise AttemptRefused(f"{name} must be a non-negative number or null", status=422)
+        entry = {"task_id": o["task_id"], "outcome": o["outcome"], "capabilities": caps,
+                 "tokens": tokens, "wall_seconds": wall}
+        leaves = _leaves(o["task_id"], o.get("leaves"))
+        if leaves is not None:
+            entry["leaves"] = leaves
+        if o.get("kind") == "review":
+            if o.get("expect") not in EXPECTS:
+                raise AttemptRefused(
+                    f"expect for review task {o['task_id']} must be one of {list(EXPECTS)}",
+                    status=422)
+            entry["kind"] = "review"
+            entry["expect"] = o["expect"]
+        outcomes.append(entry)
+    planned = body.get("planned")
+    if planned is not None and (isinstance(planned, bool) or not isinstance(planned, int)
+                                or planned < 1):
+        raise AttemptRefused("planned must be a positive integer", status=422)
+    quick = body.get("quick", False)
+    if not isinstance(quick, bool):
+        raise AttemptRefused("quick must be true or false", status=422)
+    run_id = body.get("run_id")
+    if run_id is not None:
+        run = db.get(BenchRun, run_id)
+        if run is None or run.source_project_id != project_id:
+            raise AttemptRefused("run not found", status=404)
+    if run_id is not None:
+        from app.models import ApiKey
+        for k in db.scalars(select(ApiKey).where(
+                ApiKey.project_id == run.project_id, ApiKey.revoked.is_(False))).all():
+            k.revoked = True
+    if planned is not None:
+        # A row accumulates: outcomes posted for the same pair, suite and quick flag join the
+        # unfinished one, a repeated task replacing its earlier outcome. Rollups are recomputed.
+        from app.models import BenchBaseline as BB
+        prior = db.scalars(select(BB).where(
+            BB.source_project_id == project_id, BB.vendor == ident["vendor"],
+            BB.model == ident["model"], BB.binary_version == ident["binary_version"],
+            BB.suite_id == ident["suite_id"], BB.suite_version == ident["suite_version"],
+            BB.quick.is_(quick), BB.planned.is_not(None)).order_by(BB.posted_at.desc())).all()
+        # Unfinished, not `partial`: a quick row is never `partial`, and its per-task posts
+        # must join it rather than each open a new one-task row (GRPH-2251).
+        open_row = next((r for r in prior if _unfinished(r)), None)
+        if open_row is not None:
+            fresh = {o["task_id"] for o in outcomes}
+            outcomes = [o for o in open_row.outcomes or [] if o["task_id"] not in fresh] + outcomes
+            reported = [o["tokens"] for o in outcomes if o["tokens"] is not None]
+            walls = [o["wall_seconds"] for o in outcomes if o["wall_seconds"] is not None]
+            open_row.outcomes = outcomes
+            open_row.rollups = _rollups(outcomes)
+            open_row.planned = planned
+            open_row.tokens = int(sum(reported)) if reported else None
+            open_row.wall_seconds = float(sum(walls)) if walls else None
+            db.flush()
+            return view(open_row)
+    reported = [o["tokens"] for o in outcomes if o["tokens"] is not None]
+    walls = [o["wall_seconds"] for o in outcomes if o["wall_seconds"] is not None]
+    row = BenchBaseline(
+        planned=planned, quick=quick,
+        id=f"bnb_{uuid.uuid4().hex[:12]}", source_project_id=project_id, run_id=run_id,
+        outcomes=outcomes, rollups=_rollups(outcomes),
+        tokens=int(sum(reported)) if reported else None,
+        wall_seconds=float(sum(walls)) if walls else None, **ident)
+    db.add(row)
+    db.flush()
+    return view(row)
+
+
+def list_results(db: Session, project_id: str, *, vendor: str | None = None,
+                 model: str | None = None) -> list[dict]:
+    from app.models import BenchBaseline
+
+    q = select(BenchBaseline).where(BenchBaseline.source_project_id == project_id)
+    if vendor:
+        q = q.where(BenchBaseline.vendor == vendor)
+    if model:
+        q = q.where(BenchBaseline.model == model)
+    return [view(r) for r in db.scalars(q.order_by(BenchBaseline.posted_at.desc())).all()]
+
+
+def attach_baselines(db: Session, project_id: str, cells: list[dict], *,
+                     versions: str = "all") -> None:
+    """Give every measured grid cell a `baseline` block, or None when no run posted one.
+
+    Matches on vendor, model, binary_version and capability, newest posted record first; the
+    block names the binary_version it was measured at. It is its own object: it is never added
+    to a cell's natural or probe counts (P98 D11).
+
+    A family rollup gets no `baseline` key at all. Baseline rollups are keyed by function, so a
+    family has no number of its own, and None there would read as "no run" — a false "no
+    baseline". Its leaves carry theirs; read those.
+
+    A baseline with no natural cell gets a row of its own, and so does a quick or partial one
+    (labelled, `baseline` None) with no full baseline at its key. It honours `versions` the way the
+    natural cells do: under `current`, a baseline at a version older than the newest natural
+    one is dropped unless natural cells at that version are also being shown, and a kept row is
+    current only when no natural version of its vendor+model is newer.
+    """
+    from app.models import BenchBaseline
+    from app.services.fleet import canonical_vendor
+    from app.services.harness import FLOOR, SAMPLED, _cost, _version_key, family_of
+
+    rows = db.scalars(select(BenchBaseline).where(
+        BenchBaseline.source_project_id == project_id)
+        .order_by(BenchBaseline.posted_at.desc())).all()
+    latest: dict[tuple, dict] = {}
+    incomplete: dict[tuple, dict] = {}
+    for r in rows:
+        status = baseline_status(r)
+        if status != "full":
+            # Not a candidate (GRPH-2250): shown labelled beside "no full baseline yet".
+            v = view(r)
+            for cap in (r.rollups or {}):
+                incomplete.setdefault((canonical_vendor(r.vendor), r.model, r.binary_version, cap), {
+                    "status": status, "label": v["label"], "tasks_done": v["tasks_done"],
+                    "tasks_planned": v["tasks_planned"], "run_id": r.run_id, "id": r.id})
+            continue
+        for cap, roll in (r.rollups or {}).items():
+            latest.setdefault((canonical_vendor(r.vendor), r.model, r.binary_version, cap), {
+                "suite_id": r.suite_id, "suite_version": r.suite_version,
+                "binary_version": r.binary_version, "n": roll["n"], "green": roll["green"],
+                "rate": round(roll["green"] / roll["n"], 3) if roll["n"] else None,
+                "below_floor": roll["n"] < FLOOR,
+                "excluded": roll.get("excluded", 0),
+                "excluded_reasons": (roll.get("excluded_reasons") or [])[:3]})
+
+    def block(cell: dict) -> dict | None:
+        k = cell["key"]
+        found = latest.get((k["vendor"], k["model"], k["binary_version"], k["capability"]))
+        # A labelled quick/partial result beside a missing full baseline, never instead of it.
+        cell["baseline_incomplete"] = None if found else (incomplete.get(
+            (k["vendor"], k["model"], k["binary_version"], k["capability"])))
+        return dict(found) if found else None
+
+    natural: set[tuple] = set()
+    shown: dict[tuple, set[str]] = {}  # (vendor, model) -> natural versions in the payload
+    newest: dict[tuple, str] = {}  # (vendor, model) -> the current natural version
+    for cell in cells:
+        if cell.get("kind") == "family":
+            cell.pop("baseline", None)
+        else:
+            cell["baseline"] = block(cell)
+        for c in [cell, *(cell.get("leaves") or [])]:
+            if "key" in c:
+                k = c["key"]
+                natural.add((k["vendor"], k["model"], k["binary_version"], k["capability"]))
+                shown.setdefault((k["vendor"], k["model"]), set()).add(k["binary_version"])
+                if c.get("is_current_version"):
+                    newest[(k["vendor"], k["model"])] = k["binary_version"]
+        for leaf in cell.get("leaves") or []:
+            leaf["baseline"] = block(leaf)
+
+    # A baseline covers a cell natural traffic may never have made: the cold start it exists
+    # for. Those get a row of their own, layer `baseline`, natural n 0. A quick or partial
+    # result does too (GRPH-2266): a quick run right after a CLI upgrade is at a version natural
+    # traffic has not reached, and attached to nothing it would read as "no run". Its row
+    # carries no `baseline`, only the labelled `baseline_incomplete`.
+    only: dict[tuple, tuple[dict | None, dict | None]] = {
+        **{k: (None, inc) for k, inc in incomplete.items() if k not in latest},
+        **{k: (found, None) for k, found in latest.items()}}
+    for key, (found, inc) in sorted(only.items()):
+        if key in natural:
+            continue
+        vendor, model, version, cap = key
+        current = newest.get((vendor, model))
+        is_current = current is None or _version_key(version) >= _version_key(current)
+        if (versions == "current" and not is_current
+                and version not in shown.get((vendor, model), set())):
+            continue
+        seen = sorted(shown.get((vendor, model), set()) | {version}, key=_version_key)
+        cells.append({
+            "key": {"vendor": vendor, "model": model, "binary_version": version,
+                    "capability": cap, "size_band": ""},
+            "kind": "leaf", "family": family_of(cap), "label": cap,
+            "layer": "baseline", "finished": 0, "signed_off": 0, "bounced": 0, "rate": None,
+            "below_floor": True, "sampling": {r: 0 for r in SAMPLED}, "skew": None,
+            "median_seconds": None, "cost": _cost(0, 0, 0, 0, 0), "series": [], "versions_seen": seen,
+            "is_current_version": is_current,
+            "by_project": [], "baseline": dict(found) if found else None,
+            "baseline_incomplete": dict(inc) if inc else None})
+
+
+# --- the repo suite (GRPH-P98 §3, GRPH-1857) -------------------------------------------------
+
+KINDS = ("build", "review")
+EXPECTS = ("bounce", "sign_off")
+_STR_FIELDS = {"title": 256, "description": None, "size_band": 32, "reference": None,
+               "expect": 16, "ref": 128}
+
+
+class SuiteConflict(AppError):
+    """`expected_version` did not match. Carries the current version for the 409 body.
+
+    Not an `errors.Conflict`: a stale read is a retryable state conflict, not a policy refusal
+    (the same call as `BlobPending`), so it stays out of the refusal ratchet. REST returns 409
+    with `current_version`; MCP returns code `stale_version`. The caller re-reads and retries.
+    """
+
+    code = "stale_version"
+
+    def __init__(self, current_version: int) -> None:
+        super().__init__(f"expected_version is stale; the suite is at version {current_version}",
+                         hint="read the suite again and retry with its version")
+        self.current_version = current_version
+
+
+def _task_view(r) -> dict:
+    return {"id": r.task_id, "kind": r.kind, "base_sha": r.base_sha, "title": r.title,
+            "description": r.description, "acceptance": r.acceptance or [],
+            "touchpoints": r.touchpoints or [], "capabilities": r.capabilities or [],
+            "size_band": r.size_band, "check": r.check, "reference": r.reference,
+            "expect": r.expect, "ref": r.ref, "quick": bool(r.quick)}
+
+
+def get_suite(db: Session, project_id: str) -> dict:
+    from app.models import BenchSuite, BenchSuiteTask
+
+    row = db.get(BenchSuite, project_id)
+    tasks = db.scalars(select(BenchSuiteTask).where(BenchSuiteTask.project_id == project_id)
+                       .order_by(BenchSuiteTask.adopted_at, BenchSuiteTask.task_id)).all()
+    return {"version": row.version if row else 0, "tasks": [_task_view(t) for t in tasks]}
+
+
+def _expected(body: dict) -> int:
+    v = body.get("expected_version")
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        raise AttemptRefused("expected_version is required: a non-negative integer", status=422)
+    return v
+
+
+def _strs(task: dict, field: str) -> list[str]:
+    v = task.get(field) or []
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        raise AttemptRefused(f"{field} must be a list of strings", status=422)
+    return v
+
+
+def _validate_task(t) -> dict:
+    if not isinstance(t, dict):
+        raise AttemptRefused("every task must be an object", status=422)
+    tid = t.get("id")
+    if not isinstance(tid, str) or not tid.strip() or len(tid) > 128:
+        raise AttemptRefused("every task needs an id", status=422)
+    where = f"task {tid}: "
+    kind = t.get("kind", "build")
+    if kind not in KINDS:
+        raise AttemptRefused(f"{where}kind must be one of {list(KINDS)}", status=422)
+    base_sha = t.get("base_sha")
+    if not isinstance(base_sha, str) or not base_sha.strip():
+        raise AttemptRefused(f"{where}base_sha is required", status=422)
+    if len(base_sha) > 64:
+        raise AttemptRefused(f"{where}base_sha must be at most 64 characters", status=422)
+    caps = _strs(t, "capabilities")
+    for c in caps:
+        if c not in CAPABILITY_LEAVES:
+            raise AttemptRefused(f"{where}capabilities: unknown capability {c!r}", status=422)
+    out: dict = {"task_id": tid, "kind": kind, "base_sha": base_sha.strip(),
+                 "acceptance": _strs(t, "acceptance"), "touchpoints": _strs(t, "touchpoints"),
+                 "capabilities": caps}
+    for f, limit in _STR_FIELDS.items():
+        v = t.get(f) or ""
+        if not isinstance(v, str):
+            raise AttemptRefused(f"{where}{f} must be a string", status=422)
+        if limit is not None and len(v) > limit:
+            raise AttemptRefused(f"{where}{f} must be at most {limit} characters", status=422)
+        out[f] = v
+    if kind == "review" and out["expect"] not in EXPECTS:
+        raise AttemptRefused(f"{where}expect must be one of {list(EXPECTS)}", status=422)
+    check = t.get("check")
+    if check is not None:
+        if (not isinstance(check, dict) or not isinstance(check.get("command"), str)
+                or not check["command"].strip()):
+            raise AttemptRefused(f"{where}check must be an object with a command", status=422)
+        check = {"command": check["command"], "tests": _strs(check, "tests")}
+    if kind == "build" and check is None:
+        raise AttemptRefused(f"{where}check is required for a build task", status=422)
+    out["check"] = check
+    quick = t.get("quick", False)
+    if not isinstance(quick, bool):
+        raise AttemptRefused(f"{where}quick must be true or false", status=422)
+    out["quick"] = quick
+    return out
+
+
+def _check_quick_sample(db: Session, project_id: str, *, drop: set[str],
+                        add: list[dict]) -> None:
+    """Refuse a change whose resulting suite has quick rows missing a leaf its full rows cover.
+
+    By leaf id, not by count (GRPH-P113 Quick sample): a leaf whose only rows are not quick is
+    a missing leaf, however many quick rows the suite has. Checked on the suite as it would
+    stand (current rows minus `drop`, plus `add`) before anything is written or bumped.
+    """
+    from app.models import BenchSuiteTask
+
+    rows = [(r.capabilities or [], bool(r.quick)) for r in db.scalars(
+        select(BenchSuiteTask).where(BenchSuiteTask.project_id == project_id)).all()
+        if r.task_id not in drop]
+    rows += [(t["capabilities"], t["quick"]) for t in add]
+    covered = {c for caps, _ in rows for c in caps}
+    quick = {c for caps, q in rows if q for c in caps}
+    missing = sorted(covered - quick)
+    if missing:
+        raise AttemptRefused(
+            f"quick sample misses leaf {missing[0]}: no task marked quick = true covers it"
+            + (f" (also {', '.join(missing[1:])})" if len(missing) > 1 else ""),
+            status=422)
+
+
+def _bump(db: Session, project_id: str, expected: int) -> int:
+    """Compare-and-set the version. A mismatch raises `SuiteConflict` with the current one."""
+    from sqlalchemy import update
+
+    from app.models import BenchSuite
+
+    if db.get(BenchSuite, project_id) is None:
+        db.add(BenchSuite(project_id=project_id, version=0))
+        db.flush()
+    res = db.execute(
+        update(BenchSuite).where(BenchSuite.project_id == project_id,
+                                 BenchSuite.version == expected)
+        .values(version=expected + 1, updated_at=datetime.now(timezone.utc)))
+    if res.rowcount != 1:
+        db.expire_all()
+        raise SuiteConflict(db.get(BenchSuite, project_id).version)
+    db.expire_all()
+    return expected + 1
+
+
+def adopt_tasks(db: Session, *, project_id: str, body: dict) -> dict:
+    """Adopt one or more tasks (an id already in the suite is replaced). Bumps version by one."""
+    from app.models import BenchSuiteTask
+
+    expected = _expected(body)
+    raw = body.get("tasks")
+    if not isinstance(raw, list) or not (1 <= len(raw) <= MAX_TASKS):
+        raise AttemptRefused(f"tasks must be a list of 1 to {MAX_TASKS}", status=422)
+    tasks = [_validate_task(t) for t in raw]
+    ids = [t["task_id"] for t in tasks]
+    if len(set(ids)) != len(ids):
+        raise AttemptRefused("a task id appears twice", status=422)
+    _check_quick_sample(db, project_id, drop=set(ids), add=tasks)
+    _bump(db, project_id, expected)
+    for t in tasks:
+        existing = db.scalar(select(BenchSuiteTask).where(
+            BenchSuiteTask.project_id == project_id, BenchSuiteTask.task_id == t["task_id"]))
+        if existing is not None:
+            db.delete(existing)
+    db.flush()
+    for t in tasks:
+        db.add(BenchSuiteTask(id=f"bst_{uuid.uuid4().hex[:12]}", project_id=project_id, **t))
+    db.flush()
+    return get_suite(db, project_id)
+
+
+def remove_tasks(db: Session, *, project_id: str, body: dict) -> dict:
+    """Remove tasks by id. Bumps version by one; an id not in the suite is refused."""
+    from app.models import BenchSuiteTask
+
+    expected = _expected(body)
+    ids = body.get("task_ids")
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+        raise AttemptRefused("task_ids must be a non-empty list of task ids", status=422)
+    rows = db.scalars(select(BenchSuiteTask).where(
+        BenchSuiteTask.project_id == project_id, BenchSuiteTask.task_id.in_(ids))).all()
+    missing = sorted(set(ids) - {r.task_id for r in rows})
+    if missing:
+        raise AttemptRefused(f"task {missing[0]!r} is not in the suite", status=404)
+    _check_quick_sample(db, project_id, drop=set(ids), add=[])
+    _bump(db, project_id, expected)
+    for r in rows:
+        db.delete(r)
+    db.flush()
+    return get_suite(db, project_id)
+
+
+# --- Bench requests (GRPH-P108 S1) -----------------------------------------------------------
+
+REQUEST_OPEN = ("queued", "running")
+PAIR_SETTLED = ("done", "failed", "skipped")
+PAIR_STATES = ("pending", "running") + PAIR_SETTLED
+DEFAULT_LEASE_SECONDS = 300
+MAX_LEASE_SECONDS = 3600
+MAX_PAIRS = 200
+MAX_TASKS = 500
+TASK_SETTLED = ("done", "skipped")
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _aware(dt: datetime | None) -> datetime | None:
+    if dt is not None and dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def request_dict(req) -> dict:
+    pairs = list(req.pairs or [])
+    current = next((p for p in pairs if p.get("state") == "running"), None)
+    return {"id": req.id, "project_id": req.project_id, "requested_by": req.requested_by,
+            "suite": req.suite, "status": req.status, "claimed_by": req.claimed_by,
+            "lease_expires_at": req.lease_expires_at.isoformat() if req.lease_expires_at else None,
+            "pairs": pairs,
+            "current": ({"vendor": current["vendor"], "model": current["model"]}
+                        if current else None),
+            "failure": req.failure or "",
+            # GRPH-2249: when the last task posted, so the panel can say how long it has waited.
+            "last_task_at": max((t["posted_at"] for p in pairs for t in p.get("tasks") or []
+                                 if t.get("posted_at")), default=None),
+            "created_at": req.created_at.isoformat() if req.created_at else None,
+            "started_at": req.started_at.isoformat() if req.started_at else None,
+            "finished_at": req.finished_at.isoformat() if req.finished_at else None}
+
+
+def _task_lapsed(t: dict, now) -> bool:
+    exp = _aware(datetime.fromisoformat(t["lease_expires_at"])) if t.get("lease_expires_at") else None
+    return t.get("state") == "running" and (exp is None or exp <= now)
+
+
+def _has_tasks(req) -> bool:
+    return any(p.get("tasks") for p in req.pairs or [])
+
+
+def _needs_lapse(req, now) -> bool:
+    """Pure: would `_lapse_one` change this running request? Read without a lock."""
+    if req.status != "running":
+        return False
+    if _has_tasks(req):
+        return any(_task_lapsed(t, now) for p in req.pairs or [] for t in p.get("tasks") or [])
+    exp = _aware(req.lease_expires_at)
+    return exp is None or exp <= now
+
+
+def _lapse_one(req, now) -> None:
+    """Lapse one request in place. The caller holds its row lock (GRPH-2248).
+
+    A task whose own lease has passed goes back to the request's pool, `pending`. The holder
+    is remembered as `last_holder`: its late outcome is accepted only while no other drain has
+    claimed the task. Task leases, not the request's, govern a request that has tasks. A
+    request without tasks lapses as a whole and the pair that was mid-run runs again.
+    """
+    if req.status != "running":
+        return
+    if _has_tasks(req):
+        if not any(_task_lapsed(t, now) for p in req.pairs or [] for t in p.get("tasks") or []):
+            return
+        pairs = []
+        for p in req.pairs or []:
+            tasks = p.get("tasks")
+            if not tasks:
+                pairs.append(p)
+                continue
+            out = [({**t, "state": "pending", "last_holder": t.get("claimed_by"),
+                     "claimed_by": None, "lease_expires_at": None}
+                    if _task_lapsed(t, now) else t) for t in tasks]
+            pairs.append(_settle_pair({**p, "tasks": out}))
+        req.pairs = pairs
+        if not any(t.get("state") == "running" for p in pairs for t in p.get("tasks") or []):
+            req.status = "queued"
+            req.claimed_by = None
+            req.lease_expires_at = None
+        return
+    exp = _aware(req.lease_expires_at)
+    if exp is None or exp <= now:
+        req.status = "queued"
+        req.claimed_by = None
+        req.lease_expires_at = None
+        req.pairs = [({**p, "state": "pending"} if p.get("state") == "running" else p)
+                     for p in (req.pairs or [])]
+
+
+def _settle_pair(p: dict) -> dict:
+    """A pair with tasks takes its state from them: skipped, done, running or pending."""
+    tasks = p.get("tasks") or []
+    if not tasks:
+        return p
+    states = {t["state"] for t in tasks}
+    if states == {"skipped"}:
+        state = "skipped"
+    elif states <= {"done", "skipped"}:
+        state = "done"
+    elif "running" in states:
+        state = "running"
+    else:
+        state = "pending"
+    return {**p, "state": state}
+
+
+def _locked(db: Session, q):
+    """Run `q` FOR UPDATE and re-read the row even when the session already holds it.
+
+    Without `populate_existing` the identity map hands back the object as it was first loaded,
+    and a write built on it would overwrite whatever another drain committed meanwhile.
+    """
+    return db.scalar(q.with_for_update().execution_options(populate_existing=True))
+
+
+def _lapse(db: Session, project_id: str) -> None:
+    """A running request whose lease has passed goes back to `queued`; settled pairs stay.
+
+    The scan reads without a lock; a request that has something to lapse is re-read under its
+    row lock first, so the write never rests on a stale `pairs` (GRPH-2248).
+    """
+    from app.models import BenchRequest
+
+    now = _now()
+    for req in db.scalars(select(BenchRequest).where(
+            BenchRequest.project_id == project_id, BenchRequest.status == "running")).all():
+        if not _needs_lapse(req, now):
+            continue
+        locked = _locked(db, select(BenchRequest).where(BenchRequest.id == req.id))
+        if locked is not None:
+            _lapse_one(locked, now)
+    db.flush()
+
+
+def _open_request(db: Session, project_id: str):
+    from app.models import BenchRequest
+
+    return db.scalar(select(BenchRequest).where(
+        BenchRequest.project_id == project_id, BenchRequest.status.in_(REQUEST_OPEN))
+        .order_by(BenchRequest.created_at.desc()))
+
+
+#: A request is a quick sample unless a person picks Full (GRPH-P113 G3). Stored in
+#: `BenchRequest.suite`: "quick" is the fixed sample, "all" the full suite.
+REQUEST_MODES = {"quick": "quick", "full": "all"}
+
+
+def create_request(db: Session, *, project_id: str, user_id: str, mode: str = "quick") -> dict:
+    """Create the project's request, or return the one already open (D1)."""
+    from app.models import BenchRequest
+
+    if mode not in REQUEST_MODES:
+        raise AttemptRefused(f"mode must be one of {sorted(REQUEST_MODES)}", status=422)
+
+    _lapse(db, project_id)
+    existing = _open_request(db, project_id)
+    if existing is not None:
+        return request_dict(existing)
+    req = BenchRequest(id=str(uuid.uuid4()), project_id=project_id, requested_by=user_id,
+                       suite=REQUEST_MODES[mode], status="queued", pairs=[], created_at=_now())
+    db.add(req)
+    db.flush()
+    return request_dict(req)
+
+
+def read_request(db: Session, project_id: str) -> dict | None:
+    """The open request, else the latest one, else None."""
+    from app.models import BenchRequest
+
+    _lapse(db, project_id)
+    req = _open_request(db, project_id) or db.scalar(
+        select(BenchRequest).where(BenchRequest.project_id == project_id)
+        .order_by(BenchRequest.created_at.desc()))
+    return request_dict(req) if req is not None else None
+
+
+def _get(db: Session, project_id: str, request_id: str):
+    from app.models import BenchRequest
+
+    req = db.get(BenchRequest, request_id)
+    if req is None or req.project_id != project_id:
+        raise AttemptRefused("bench request not found", status=404)
+    return req
+
+
+def cancel_request(db: Session, *, project_id: str, request_id: str) -> dict:
+    _lapse(db, project_id)
+    req = _get(db, project_id, request_id)
+    if req.status not in REQUEST_OPEN:
+        raise AttemptRefused(f"request is already {req.status}", status=409)
+    req.status = "cancelled"
+    req.claimed_by = None
+    req.lease_expires_at = None
+    req.finished_at = _now()
+    db.flush()
+    return request_dict(req)
+
+
+def _line_drain(db: Session, project_id: str, agent_id: str, line_id: str | None) -> None:
+    """Only a drain driving this project's maintenance line may take a request (D2).
+
+    Two shapes count, and only these (GRPH-2227):
+
+    * an agent on a line-scoped seat (`Enrolment.line_id` set);
+    * `gbfleet until --line`, as it really registers: a seatless agent from the stored key,
+      holding `planner` or `all-in-one`, that names this project's line as `line_id` on the
+      claim. The drain resolved that line from `get_context` at start-up; the server checks
+      it is this project's line, so a `--prd` drain (which sends none) is refused.
+
+    Any other seat — a worker or reviewer minted for an item or a PRD — is refused even if it
+    names the line: the seat is the grant, and it was not a line's.
+    """
+    from app.models import Agent, Enrolment
+    from app.services import lines as lines_svc
+    from app.services.fleet import ALL_IN_ONE
+
+    agent = db.get(Agent, agent_id) if agent_id else None
+    if agent is None or agent.project_id != project_id:
+        raise AttemptRefused("agent_id must name an agent on this project", status=422)
+    seat = db.get(Enrolment, agent.enrolment_id) if agent.enrolment_id else None
+    if seat is not None:
+        if seat.line_id:
+            return
+        raise AttemptRefused("only a line drain may claim a bench request", status=403)
+    if agent.active_role not in ("planner", ALL_IN_ONE):
+        raise AttemptRefused("only a line drain may claim a bench request", status=403)
+    if not line_id:
+        raise AttemptRefused("only a line drain may claim a bench request: name the line "
+                             "this drain drives as line_id", status=403)
+    try:
+        lines_svc.resolve_for_item(db, line_id, project_id)
+    except ValueError as exc:
+        raise AttemptRefused(f"only a line drain may claim a bench request: {exc}",
+                             status=403) from exc
+
+
+def _lease(body: dict) -> int:
+    n = body.get("lease_seconds", DEFAULT_LEASE_SECONDS)
+    if not isinstance(n, int) or isinstance(n, bool) or not (1 <= n <= MAX_LEASE_SECONDS):
+        raise AttemptRefused(f"lease_seconds must be 1 to {MAX_LEASE_SECONDS}", status=422)
+    return n
+
+
+def claim_request(db: Session, *, project_id: str, body: dict) -> dict:
+    """Claim the queued request as a lease. 409 when another drain holds it (D2)."""
+    from datetime import timedelta
+
+    from sqlalchemy import update
+
+    from app.models import BenchRequest
+
+    agent_id = _text(body, "agent_id")
+    line_id = body.get("line_id")
+    if line_id is not None and not isinstance(line_id, str):
+        raise AttemptRefused("line_id must be a string", status=422)
+    _line_drain(db, project_id, agent_id, (line_id or "").strip() or None)
+    lease = _lease(body)
+    _lapse(db, project_id)
+    req = _open_request(db, project_id)
+    if req is None:
+        return {"claimed": False, "request": None}
+    if req.status == "running":
+        if req.claimed_by == agent_id:
+            req.lease_expires_at = _now() + timedelta(seconds=lease)
+            db.flush()
+            return {"claimed": True, "request": request_dict(req)}
+        raise AttemptRefused("another drain holds this request", status=409)
+    now = _now()
+    # Atomic: only one claimant moves queued to running.
+    won = db.execute(update(BenchRequest).where(
+        BenchRequest.id == req.id, BenchRequest.status == "queued").values(
+        status="running", claimed_by=agent_id, started_at=req.started_at or now,
+        lease_expires_at=now + timedelta(seconds=lease))).rowcount
+    if won != 1:
+        db.rollback()
+        raise AttemptRefused("another drain holds this request", status=409)
+    db.refresh(req)
+    return {"claimed": True, "request": request_dict(req)}
+
+
+def _held(db: Session, project_id: str, request_id: str, agent_id: str):
+    _lapse(db, project_id)
+    req = _get(db, project_id, request_id)
+    if req.status != "running" or req.claimed_by != agent_id:
+        raise AttemptRefused("this drain does not hold the request", status=409)
+    return req
+
+
+def heartbeat_request(db: Session, *, project_id: str, request_id: str, body: dict) -> dict:
+    from datetime import timedelta
+
+    req = _held(db, project_id, request_id, _text(body, "agent_id"))
+    req.lease_expires_at = _now() + timedelta(seconds=_lease(body))
+    db.flush()
+    return request_dict(req)
+
+
+def _pair(raw) -> dict:
+    if not isinstance(raw, dict):
+        raise AttemptRefused("every pair must be an object", status=422)
+    state = raw.get("state", "pending")
+    if state not in PAIR_STATES:
+        raise AttemptRefused(f"pair state must be one of {', '.join(PAIR_STATES)}", status=422)
+    out = {"vendor": _text(raw, "vendor"), "model": _text(raw, "model"), "state": state,
+           "baseline_id": raw.get("baseline_id") or None,
+           "failure": str(raw.get("failure") or ""),
+           "skip_reason": str(raw.get("skip_reason") or "")}
+    from app.services.fleet import canonical_vendor
+
+    out["vendor"] = canonical_vendor(out["vendor"])
+    ids = raw.get("tasks")
+    if ids is not None:
+        if not isinstance(ids, list) or len(ids) > MAX_TASKS:
+            raise AttemptRefused(f"tasks must be a list of at most {MAX_TASKS} task ids", status=422)
+        out["task_ids"] = [str(i["task_id"] if isinstance(i, dict) else i) for i in ids]
+    return out
+
+
+def record_progress(db: Session, *, project_id: str, request_id: str, body: dict) -> dict:
+    """Upsert pairs by (vendor, model). Done once every pair is settled; `failed` when the drain
+    says it could not start at all (`failure`)."""
+    agent_id = _text(body, "agent_id")
+    # Locked: a plan or a skip rewrites `pairs`, and must not wipe a concurrent outcome.
+    req = _open_for_tasks(db, project_id, request_id)
+    has_tasks = _has_tasks(req)
+    if req.status in REQUEST_OPEN and (has_tasks or req.status == "queued") and not (
+            req.status == "running" and req.claimed_by == agent_id):
+        # Task work is shared: any line drain may plan a pair or skip it (GRPH-2248).
+        _line_drain(db, project_id, agent_id, (body.get("line_id") or "").strip() or None)
+    else:
+        req = _held(db, project_id, request_id, agent_id)
+    raw = body.get("pairs", [])
+    if not isinstance(raw, list) or len(raw) > MAX_PAIRS:
+        raise AttemptRefused(f"pairs must be a list of at most {MAX_PAIRS}", status=422)
+    pairs = [dict(p) for p in (req.pairs or [])]
+    index = {(p["vendor"], p["model"]): i for i, p in enumerate(pairs)}
+    for item in raw:
+        p = _pair(item)
+        ids = p.pop("task_ids", None)
+        key = (p["vendor"], p["model"])
+        prior = pairs[index[key]] if key in index else {}
+        tasks = [dict(t) for t in prior.get("tasks") or []]
+        have = {t["task_id"] for t in tasks}
+        for tid in ids or []:
+            if tid not in have:
+                have.add(tid)
+                tasks.append({"task_id": tid, "state": "pending", "outcome": "", "detail": "",
+                              "claimed_by": None, "lease_expires_at": None, "last_holder": None,
+                              "drain": None, "binary_version": ""})
+        if tasks:
+            if p["state"] == "skipped":
+                # The harness cannot run: every task not already posted is skipped, with the reason.
+                tasks = [t if t["state"] == "done" else
+                         {**t, "state": "skipped", "claimed_by": None, "lease_expires_at": None,
+                          "detail": p["skip_reason"]} for t in tasks]
+            p["tasks"] = tasks
+            p = _settle_pair(p)
+        if key in index:
+            pairs[index[key]] = p
+        else:
+            index[key] = len(pairs)
+            pairs.append(p)
+    if len(pairs) > MAX_PAIRS:
+        raise AttemptRefused(f"a request has at most {MAX_PAIRS} pairs", status=422)
+    req.pairs = pairs
+    failure = body.get("failure")
+    now = _now()
+    if isinstance(failure, str) and failure.strip():
+        req.status, req.failure, req.finished_at = "failed", failure.strip(), now
+        req.claimed_by, req.lease_expires_at = None, None
+    elif pairs and all(p["state"] in PAIR_SETTLED for p in pairs) and not any(
+            t["state"] not in TASK_SETTLED for p in pairs for t in p.get("tasks") or []):
+        req.status, req.finished_at = "done", now
+        req.claimed_by, req.lease_expires_at = None, None
+    db.flush()
+    return request_dict(req)
+
+
+def _open_for_tasks(db: Session, project_id: str, request_id: str | None = None):
+    """The open request, with the row locked and re-read: claims, outcome posts and progress
+    writes are serialised (GRPH-2248). The lock is taken before anything is lapsed, so every
+    write that follows rests on the committed `pairs`."""
+    from app.models import BenchRequest
+
+    q = select(BenchRequest).where(BenchRequest.project_id == project_id)
+    q = (q.where(BenchRequest.id == request_id) if request_id
+         else q.where(BenchRequest.status.in_(REQUEST_OPEN)).order_by(BenchRequest.created_at.desc()))
+    req = _locked(db, q)
+    if req is None:
+        if request_id:
+            raise AttemptRefused("bench request not found", status=404)
+        return None
+    _lapse_one(req, _now())
+    db.flush()
+    return req
+
+
+def _find_task(req, vendor: str, model: str, task_id: str):
+    for pi, p in enumerate(req.pairs or []):
+        if (p["vendor"], p["model"]) == (vendor, model):
+            for ti, t in enumerate(p.get("tasks") or []):
+                if t["task_id"] == task_id:
+                    return pi, ti
+    raise AttemptRefused("no such task on this request", status=404)
+
+
+def _put_task(req, pi: int, ti: int, task: dict) -> None:
+    pairs = [dict(p) for p in req.pairs]
+    tasks = list(pairs[pi]["tasks"])
+    tasks[ti] = task
+    pairs[pi] = _settle_pair({**pairs[pi], "tasks": tasks})
+    req.pairs = pairs
+
+
+def claim_task(db: Session, *, project_id: str, body: dict) -> dict:
+    """Hand the next pending task, across all pairs, to the asking line drain as its own lease.
+
+    A task whose lease lapsed is back in the pool, so whichever drain asks next gets it. The
+    reply names the request, the pair and the task; `claimed: false` when nothing is pending.
+    """
+    from datetime import timedelta
+
+    agent_id = _text(body, "agent_id")
+    line_id = body.get("line_id")
+    if line_id is not None and not isinstance(line_id, str):
+        raise AttemptRefused("line_id must be a string", status=422)
+    _line_drain(db, project_id, agent_id, (line_id or "").strip() or None)
+    lease = _lease(body)
+    req = _open_for_tasks(db, project_id)
+    if req is None:
+        return {"claimed": False, "request": None}
+    now = _now()
+    for pi, p in enumerate(req.pairs or []):
+        for ti, t in enumerate(p.get("tasks") or []):
+            if t["state"] != "pending":
+                continue
+            exp = now + timedelta(seconds=lease)
+            _put_task(req, pi, ti, {**t, "state": "running", "claimed_by": agent_id,
+                                    "lease_expires_at": exp.isoformat(), "last_holder": None})
+            req.status = "running"
+            req.claimed_by = agent_id
+            req.started_at = req.started_at or now
+            req.lease_expires_at = exp
+            db.flush()
+            return {"claimed": True, "request": request_dict(req),
+                    "pair": {"vendor": p["vendor"], "model": p["model"]},
+                    "task": {"task_id": t["task_id"]}}
+    return {"claimed": False, "request": request_dict(req)}
+
+
+def heartbeat_task(db: Session, *, project_id: str, request_id: str, body: dict) -> dict:
+    from datetime import timedelta
+
+    agent_id = _text(body, "agent_id")
+    req = _open_for_tasks(db, project_id, request_id)
+    pi, ti = _find_task(req, canonical_vendor_of(_text(body, "vendor")), _text(body, "model"),
+                        _text(body, "task_id"))
+    t = req.pairs[pi]["tasks"][ti]
+    if t["state"] != "running" or t.get("claimed_by") != agent_id:
+        raise AttemptRefused("this drain does not hold the task", status=409)
+    exp = _now() + timedelta(seconds=_lease(body))
+    _put_task(req, pi, ti, {**t, "lease_expires_at": exp.isoformat()})
+    req.lease_expires_at = exp
+    db.flush()
+    return request_dict(req)
+
+
+def canonical_vendor_of(vendor: str) -> str:
+    from app.services.fleet import canonical_vendor
+
+    return canonical_vendor(vendor)
+
+
+def post_task_outcome(db: Session, *, project_id: str, request_id: str, body: dict) -> dict:
+    """Record one task's outcome. A task never has two.
+
+    Accepted from the holder of the lease, and from the drain whose lease lapsed while no other
+    drain has claimed the task (the task is then done and is not rerun). Once another drain has
+    claimed it, or it already has an outcome, the post is refused with 409.
+
+    `baseline_id` names the record the task posted into; it goes on the pair, newest wins
+    (GRPH-2269). One that is not a baseline of this project is refused 422. Without it (an older
+    drain, or a run that posted nothing) the pair keeps the one it had.
+    """
+    agent_id = _text(body, "agent_id")
+    outcome = _text(body, "outcome")
+    baseline_id = body.get("baseline_id") or None
+    if baseline_id is not None:
+        from app.models import BenchBaseline
+
+        row = db.get(BenchBaseline, str(baseline_id)) if isinstance(baseline_id, str) else None
+        if row is None or row.source_project_id != project_id:
+            raise AttemptRefused("baseline_id is not a baseline in this project", status=422)
+    req = _open_for_tasks(db, project_id, request_id)
+    pi, ti = _find_task(req, canonical_vendor_of(_text(body, "vendor")), _text(body, "model"),
+                        _text(body, "task_id"))
+    t = req.pairs[pi]["tasks"][ti]
+    if t["state"] == "done":
+        raise AttemptRefused("this task already has an outcome", status=409)
+    mine = (t["state"] == "running" and t.get("claimed_by") == agent_id) or (
+        t["state"] == "pending" and t.get("last_holder") == agent_id)
+    if not mine:
+        logging.getLogger(__name__).warning(
+            "bench request %s: late outcome for task %s from %s refused", request_id,
+            t["task_id"], agent_id)
+        raise AttemptRefused("this drain no longer holds the task: another drain has claimed it",
+                             status=409)
+    _put_task(req, pi, ti, {**t, "state": "done", "outcome": outcome,
+                            "detail": str(body.get("detail") or "")[:300],
+                            "claimed_by": None, "lease_expires_at": None, "last_holder": None,
+                            "drain": agent_id, "posted_at": _now().isoformat(),
+                            "binary_version": str(body.get("binary_version") or "")[:32]})
+    if baseline_id is not None:
+        pairs = [dict(p) for p in req.pairs]
+        pairs[pi] = {**pairs[pi], "baseline_id": baseline_id}
+        req.pairs = pairs
+    if all(p["state"] in PAIR_SETTLED for p in req.pairs) and not any(
+            x["state"] not in TASK_SETTLED for p in req.pairs for x in p.get("tasks") or []):
+        req.status, req.finished_at = "done", _now()
+        req.claimed_by, req.lease_expires_at = None, None
+    db.flush()
+    return request_dict(req)

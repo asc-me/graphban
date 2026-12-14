@@ -4,6 +4,7 @@ import { useSearchParams } from "react-router-dom";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { cn } from "@/lib/cn";
 import { useFleet } from "@/lib/queries";
+import { formatCount } from "@/lib/format";
 
 /**
  * Each tab renders a different view, so choosing one remounts the tablist. A keyboard
@@ -45,9 +46,7 @@ export function FleetPageTabs({ active }: { active: FleetTab }) {
     );
 
   const manageMeta = data
-    ? data.total === 0
-      ? "no agents"
-      : `${data.online} of ${data.total} online`
+    ? `${formatCount(data.online)} online now`
     : isError
       ? "unavailable"
       : "…";
