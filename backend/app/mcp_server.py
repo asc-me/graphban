@@ -3581,6 +3581,14 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             items_svc.refuse_unnamed_blocker(
                 db, _scoped_item(db, args["id"], allowed), args.get("blocker"),
                 tags=args.get("tags"))
+        # GRPH-2497. Both before any write, so a refusal leaves the row and its claim as they
+        # were. An agent starting an item nobody holds takes the lease or is refused; a
+        # touchpoint add on the caller's own claim may not take an area another agent holds.
+        caller = fleet_svc.caller_identity(args.get("agent_id"), key)
+        if args.get("status") == "in_progress":
+            items_svc.claim_for_in_progress(db, args["id"], caller)
+        if args.get("touchpoints"):
+            items_svc.refuse_held_touchpoints(db, args["id"], caller, args["touchpoints"])
         # Captured BEFORE the write, because `union_touchpoints` mutates the stored list and
         # the reply has to say what the caller's list left behind (GRPH-985).
         before_all_tps = list(getattr(_scoped_item(db, args["id"], allowed), "touchpoints", None) or [])
@@ -4494,10 +4502,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             _report_status(db, live, args, scope_out)
         item = items_svc.heartbeat(db, args["id"], agent)
         if item is None:
-            raise errors.Conflict(
-                f"not the lease holder for {args['id']!r}",
-                hint="another agent holds the lease; claim_next for fresh work",
-            )
+            # GRPH-2497: name the holder, or say nobody holds it. "Another agent holds the
+            # lease" was the answer even with `claimed_by` empty.
+            message, hint = items_svc.heartbeat_refusal(db, args["id"])
+            raise errors.Conflict(message, hint=hint)
         return _item_dict(item)
     if name == "release_item":
         _scoped_item(db, args["id"], allowed)

@@ -5141,6 +5141,103 @@ def release_refusal(db: Session, item_id: str) -> tuple[str, str]:
     )
 
 
+def heartbeat_refusal(db: Session, item_id: str) -> tuple[str, str]:
+    """(message, hint) when `heartbeat` returned None because the caller holds no lease.
+
+    The old answer was one fixed sentence, "another agent holds the lease", whatever the row
+    said. On an item with `claimed_by` empty that is false, and it sent a worker whose lease
+    the offline sweep had released home believing somebody else was building (GRPH-2497).
+    An empty lease says so and says what clears it. A named holder reuses `release_refusal`,
+    which already tells a live holder from an offline or missing one. The words
+    ``not the lease holder`` stay: gbfleet classifies a moved lease by them.
+    """
+    item = db.get(Item, keys.resolve_item(db, item_id) or item_id)
+    if item is not None and not item.claimed_by:
+        label = item.key
+        return (
+            f"not the lease holder for {label!r}: no one holds the lease on {label}",
+            f"claimed_by is empty (status {item.status}). Claim it again — claim_item on "
+            f"{label}, or claim_next — before building further; nobody else is on it",
+        )
+    return release_refusal(db, item_id)
+
+
+#: The rule `claim_for_in_progress` refuses under (GRPH-2497).
+IN_PROGRESS_HOLDER_RULE = "fleet.in_progress_has_a_holder"
+#: The rule `refuse_held_touchpoints` refuses under (GRPH-2497).
+TOUCHPOINTS_HELD_RULE = "fleet.touchpoints_respect_held_areas"
+
+
+def claim_for_in_progress(db: Session, item_id: str, caller: str) -> Item | None:
+    """An agent's `update_item(status=in_progress)` on an item nobody holds (GRPH-2497).
+
+    The write used to move the status and claim nothing, so the row read `in_progress` with
+    no holder: `_is_claimable` refuses it (not next/backlog, no stale lease), no drain picks
+    it up, `heartbeat` refuses it, and a bound_only seat is told its item "left in_progress"
+    while the status it reports is in_progress. Either the caller takes the lease, through
+    `claim_item` and every gate it carries, or the call is refused before anything is written.
+
+    Returns the claimed item, or None when nothing needed doing (the item already has a
+    holder, or does not exist — the update reports that). Raises `Refused` otherwise.
+    """
+    item = db.get(Item, keys.resolve_item(db, item_id) or item_id)
+    if item is None or item.claimed_by:
+        return None
+    label = item.key
+    if item.status in ("next", "backlog"):
+        claimed = claim_item(db, item.id, caller)
+        if claimed is not None:
+            return claimed
+        reason = "it is not claimable by you right now (blocked, pinned, held back or not ready)"
+    else:
+        reason = (f"it is `{item.status}` with no holder, which no claim path takes. Move it "
+                  f"to next (update_item status=next), then claim_item on {label}")
+    raise Refused(
+        409,
+        f"{label} has no lease holder, and setting status=in_progress would leave it in "
+        f"progress with nobody holding it: {reason}",
+        rule_id=IN_PROGRESS_HOLDER_RULE,
+        hint="claim_next or claim_item takes the lease and moves the status in one write",
+        target=("item", item.id))
+
+
+def refuse_held_touchpoints(db: Session, item_id: str, caller: str,
+                            touchpoints: list | None) -> None:
+    """Refuse a touchpoint add that collides with another agent's live reservation (GRPH-2497).
+
+    Only for the caller's OWN claimed item: the areas it is about to edit. The check is the
+    one `claim_cluster` makes — `fleet.hard_collide` against active reservations held by other
+    agents on other items — so a path a cluster claim could not take, a touchpoint add cannot
+    slip in either. Raised before any write, so the claim and the stored list stand as they
+    were. Paths already declared on the item are not re-checked.
+    """
+    from app.services import fleet as fleet_svc
+
+    item = db.get(Item, keys.resolve_item(db, item_id) or item_id)
+    if item is None or not caller or item.claimed_by != caller or not touchpoints:
+        return
+    have = set(item.touchpoints or [])
+    new = [t for t in touchpoints if isinstance(t, str) and t.strip() and t not in have]
+    if not new:
+        return
+    hards = fleet_svc.project_hard_areas(db, item.project_id)
+    for r in fleet_svc.active_reservations(db, item.project_id):
+        if r.agent_id == caller or r.item_id == item.id:
+            continue
+        overlap = fleet_svc.hard_collide(new, [r.area], hards)
+        if overlap:
+            other = db.get(Item, r.item_id)
+            held = other.key if other is not None else r.item_id
+            raise Refused(
+                409,
+                f"{', '.join(overlap)} is reserved by {r.agent_id} for {held}, so it was not "
+                f"added to {item.key}. Your claim on {item.key} stands",
+                rule_id=TOUCHPOINTS_HELD_RULE,
+                hint=f"wait for {r.agent_id} to deliver or release {held}, or leave that path "
+                     "out of this item",
+                target=("item", item.id))
+
+
 def release_item(db: Session, item_id: str, agent_id: str, to_status: str = "next",
                  reason: str | None = None) -> Item | None:
     """Give a claimed item back to the queue. Returns the item, or None if not the holder.

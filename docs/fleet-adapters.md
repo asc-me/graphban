@@ -678,15 +678,48 @@ instruction, when any of these holds. The drain logs which one as `warm_fresh`.
 | the adapter has no resume, or the session was recorded by another adapter | a session one CLI kept is not another's to continue |
 | the session's last turn is older than the window | default 2 hours; `GBFLEET_RESUME_WINDOW` (seconds) overrides it, and a non-positive or unparseable value is ignored |
 | the item was already resumed 2 times | counted per item from its attempt records, so a drain restart does not reset it |
-| the adapter reported its context full | the adapter's own signal, read by its module; the drain computes no token heuristic, and an adapter with no such signal relies on the cap of 2 |
+| the adapter reported its context full | the adapter's own signal, read by its module (the table below); the drain computes no token heuristic, and an adapter with no such signal relies on the cap of 2 |
 | the ledger reported no last-turn time or no resume count | a resume on a guess is worse than a cold start |
-| the resumed child exited without registering | treated as "session gone": a fresh child is started on the same seat, and the lost session is not counted against the adapter (`warm_resume_failed`) |
+| the resumed child exited, or was stopped at its window, without registering | read as one of two things, named as `outcome` on `warm_resume_failed`: `context_full` when what the child printed is the adapter's exact signature below, and `session_gone` for every other failure, an unknown or changed error included. Either way a fresh child is started on the same seat, and the failed resume is not counted against the adapter |
+
+Each resume-capable adapter module names the exact signature it treats as "context full" as
+its `CONTEXT_FULL` (GRPH-2450), pinned by `fleet/tests/test_warm_rework_signature.py` against
+what the CLI printed. It is read at a child's exit, where it is posted as `context_full` on
+the attempt record, and off a resume that started no child.
+
+| Adapter | "Context full" is | Measured |
+| --- | --- | --- |
+| `claude` | the exit record's `terminal_reason` is `prompt_too_long` | 2.1.340: exit 1, the record alone on stdout, no model call. A first turn over the window and a `--resume` of that session both report it; `result` starts `Prompt is too long`. The field is matched, not the words, which a child's own last message can carry |
+| `codex` | an `error` or `turn.failed` event of the `--json` stream whose message starts `Codex ran out of room in the model's context window.` | 0.174.0: exit 1, both events on stdout. The same sentence inside an `item.completed` is a command's output or the model's message and is not matched. A turn over codex's own 1,048,576-character cap is a different error (`Input exceeds the maximum length`) and is not matched |
+| every other adapter | nothing | no resume, so no signal is read |
+
+A signal that is misread costs only the warm context: both outcomes start a fresh child with
+the notes of every earlier attempt. The claude CLI lists two more terminal reasons that read
+like a context limit (`blocking_limit`, `rapid_refill_breaker`); neither was observed, so
+neither is matched, and a session that ended on one is limited by the cap of 2.
 
 The resume turn names a merge conflict first and the bounce second. The drain never
 force-merges: when merging the base into the item's branch conflicts, the session is resumed
-anyway and told which files conflict. Changed files are given as paths only. The resumed
-child is a new process on a new seat, so the turn ends with the usual registration
-instruction. A fresh child never writes to the abandoned session.
+anyway and told which files conflict. The resumed child is a new process on a new seat, so
+the turn ends with the usual registration instruction. A fresh child never writes to the
+abandoned session.
+
+Before the resume, the drain merges the base into the item's branch, and the turn lists the
+files the base changed since the session's last turn (GRPH-2448). The list is paths only,
+never diffs or contents, and comes after the bounce. "Since the last turn" is measured from
+the base as the session's tree held it then: the merge base of the base and the branch's
+newest first-parent commit made at or before the last turn. A merge the drain made later,
+such as the one before proposing, does not count as seen. The turn gives one of three
+answers and `warm_resume` carries the count as `changed`:
+
+| Answer | The turn says | `changed` |
+| --- | --- | --- |
+| the base changed files | the paths, up to 200, then how many more and the `git diff --name-only` that lists them | the count |
+| the base changed nothing | that it changed no files since the last turn | `0` |
+| git could not say (no last-turn time, an unreadable ref) | that the list could not be worked out, so any file may be stale | `null` |
+
+When the merge conflicted, the same list is given and said to be not in the tree yet. A
+worktree the drain merged no base into (a first cut, a salvage resume) gets no list.
 
 ## The registration window (GRPH-1400)
 

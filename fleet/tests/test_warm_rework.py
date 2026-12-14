@@ -99,10 +99,12 @@ class _Drain:
     """One `_spawn_one` call: what it launched, and the turn each launch was handed."""
 
     def __init__(self, tmp_path: Path, monkeypatch, *, adapter: str = "fake",
-                 conflicts: list[str] | None = None, gone: bool = False) -> None:
+                 conflicts: list[str] | None = None, gone: bool | str = False) -> None:
         self.tmp = tmp_path
         self.adapter = adapter
         self.conflicts = conflicts or []
+        #: True, or the text the resumed child left behind (GRPH-2450): its resume starts
+        #: no child. True is claude's measured "session not found" line.
         self.gone = gone
         self.launches: list[Launch] = []
         self.turns: list[str] = []
@@ -131,10 +133,12 @@ class _Drain:
         launch = launch_factory(seat, self.tree, path, None)
         self.launches.append(launch)
         self.turns.append(Path(launch.stdin_file).read_text(encoding="utf-8"))
-        if self.gone and "--resume" in launch.argv:
+        if self.gone is not False and "--resume" in launch.argv:
             # What `_start` records for a child that exits before registering.
+            said = (self.gone if isinstance(self.gone, str)
+                    else f"No conversation found with session ID: {SESSION}")
             wave.failures.append("w-3: adapter 'fake': child exited 1 before registering\n"
-                                 f"No conversation found with session ID: {SESSION}")
+                                 f"{said}")
             wave.unredeemed.append(f"{seat.code}: child exited 1 before registering")
             wave.unused_seats += 1
             wave.adapters.unregistered(launch.adapter, "No conversation found")
@@ -231,7 +235,8 @@ def test_a_conflicting_merge_is_resumed_anyway_and_named_before_the_bounce(
 
 def test_changed_files_are_a_list_of_paths():
     turn = warm.resume_turn(_rework(), worktree="/w/t", branch="gb/w-3",
-                            changed=["backend/app/models/__init__.py", "docs/api-reference.md"],
+                            changed=warm.Changed(ref="origin/main", paths=(
+                                "backend/app/models/__init__.py", "docs/api-reference.md")),
                             instruction="REGISTER")
     assert "- backend/app/models/__init__.py\n- docs/api-reference.md" in turn
     assert "paths only" in turn and "diff" not in turn

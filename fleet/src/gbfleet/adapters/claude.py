@@ -40,6 +40,31 @@ POINTER = (
 #: still overrides it per run.
 REGISTRATION_WINDOW = 240.0
 
+#: GRPH-2450 (P125 Warm rework, part 9). The EXACT signature this module treats as "context
+#: full": the `--output-format json` exit record's `terminal_reason` is this string.
+#:
+#: Measured on 2.1.340, twice (fixtures `claude_context_full.json` and
+#: `claude_context_full_resume.json`), both exit 1 with the record alone on stdout, nothing
+#: on stderr and no model call (`total_cost_usd: 0`):
+#:
+#: - a first turn larger than the model's window: `"terminal_reason":"prompt_too_long"`,
+#:   `"is_error":true`, `"api_error_status":400`, and a `result` that starts
+#:   `Prompt is too long · the request is ~1162802 tokens (limit 1000000) ...`;
+#: - `--resume` of that same session with a one-line turn: the same `terminal_reason`, the
+#:   same `session_id`, and `"result":"Prompt is too long"`.
+#:
+#: The FIELD is matched, not the words. `result` is also where a child's own last message
+#: goes, so a child that quoted "Prompt is too long" in its answer would read as full, and
+#: the wording after the first four words already differs between the two runs above.
+#:
+#: The CLI's list of terminal reasons has two more that read like a context limit
+#: (`blocking_limit`, `rapid_refill_breaker`). Neither was observed, so neither is matched:
+#: a record with one of those, or with no `terminal_reason` at all (an older CLI), is "no
+#: signal". The resume cap then limits the session, and a resume of it that starts no child
+#: is "session gone" — a fresh child either way.
+CONTEXT_FULL = "prompt_too_long"
+
+
 class ClaudeCode(Adapter):
     name = "claude"
     vendor = "anthropic"
@@ -134,6 +159,22 @@ class ClaudeCode(Adapter):
         if not argv or argv[-1] != POINTER or "--resume" in argv:
             return None
         return replace(launch, argv=[*argv[:-1], "--resume", session_id, POINTER])
+
+    def context_full(self, stdout: str, stderr: str) -> str:
+        """What claude said when its context was full, or "" (GRPH-2450).
+
+        Non-empty only when the exit record's `terminal_reason` is `CONTEXT_FULL`; the
+        answer is the record's `result` (its first line), so the log quotes the CLI. No
+        record, a record that ended any other way, and the phrase anywhere else on either
+        stream are all "". `stderr` is not read: the signature is a field of the stdout
+        record, and a line of text that merely says so is not it.
+        """
+        record = result_record(stdout)
+        if not isinstance(record, dict) or record.get("terminal_reason") != CONTEXT_FULL:
+            return ""
+        said = record.get("result")
+        first = said.strip().splitlines()[0] if isinstance(said, str) and said.strip() else ""
+        return first or f"terminal_reason: {CONTEXT_FULL}"
 
     def same_model(self, asked: str, answered: str) -> bool:
         """`--model sonnet` answers as `claude-sonnet-5-5` (measured, 2.1.339).
