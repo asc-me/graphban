@@ -17,6 +17,11 @@ Three things live here and nowhere else:
   `resume`, the resume turn written over the instruction, and the launch post that records
   the resume on the attempt record, which is where the per-item count is kept.
 
+Before a resume the drain merges the base into the item's branch (`worktree.resume_bounced`,
+which never forces a merge that conflicts), and the resume turn lists the files the base
+changed since the session's last turn (GRPH-2448): `changed_since` asks git, from the
+worktree that merge produced and the last-turn time on the session's attempt record.
+
 A fresh child never writes to the abandoned session: it is a new process with a new session,
 on the item's branch as committed and pushed.
 """
@@ -32,6 +37,7 @@ from typing import Callable
 
 from . import adapters
 from . import observe
+from . import worktree as wt_mod
 
 #: Seconds since the session's last turn within which a rework resumes it (default 2 hours).
 #: `GBFLEET_RESUME_WINDOW` overrides it; a non-positive or unparseable value is ignored.
@@ -43,6 +49,10 @@ MAX_RESUMES = 2
 
 #: One note is cut here, and says so. The child reads the rest with `get_item_details`.
 NOTE_MAX = 4000
+
+#: Changed paths a resume turn lists before it says how many more there are. The list is
+#: for a worker to read from; past this it is told the count and reads the rest with git.
+CHANGED_MAX = 200
 
 
 def _now() -> float:
@@ -136,8 +146,8 @@ def session_id_for(session: dict | None, adapter: str) -> str | None:
     return sid
 
 
-def _age(last_turn_at: object, now: float) -> float | None:
-    """Seconds since an ISO timestamp, or None when it is absent or unreadable."""
+def _when(last_turn_at: object) -> float | None:
+    """An ISO timestamp as unix seconds, or None when it is absent or unreadable."""
     if not isinstance(last_turn_at, str) or not last_turn_at.strip():
         return None
     try:
@@ -146,7 +156,13 @@ def _age(last_turn_at: object, now: float) -> float | None:
         return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=timezone.utc)
-    return now - when.timestamp()
+    return when.timestamp()
+
+
+def _age(last_turn_at: object, now: float) -> float | None:
+    """Seconds since an ISO timestamp, or None when it is absent or unreadable."""
+    when = _when(last_turn_at)
+    return None if when is None else now - when
 
 
 def _span(seconds: float) -> str:
@@ -195,9 +211,73 @@ def _paths(paths) -> str:
     return "\n".join(f"- {p}" for p in paths)
 
 
+@dataclass(frozen=True)
+class Changed:
+    """What the base changed since a session's last turn, as git answered it.
+
+    Three answers, and the resume turn says each differently. `paths` is None when git
+    could not answer, which is not the same as empty: empty is "looked, and the base
+    changed nothing".
+    """
+
+    #: The ref the base was merged from, as the drain named it (`origin/main`).
+    ref: str = ""
+    paths: tuple[str, ...] | None = None
+    #: True when the merge conflicted, so the base is NOT in the tree yet.
+    unmerged: bool = False
+    #: The two commits the paths were listed between: the base as the session last held
+    #: it, and the base now. Named in the turn when the list is cut.
+    since: str = ""
+    until: str = ""
+
+
+def changed_since(tree, session: dict | None) -> Changed | None:
+    """The files the base changed since `session`'s last turn, for the tree a resume runs in.
+
+    None when the drain merged no base into this tree and tried none (a first cut, a
+    salvage resume): nothing moved under the session, so there is nothing to list. A tree
+    `resume_bounced` produced — merged, or left unmerged on a conflict — gets an answer,
+    and "git could not say" is one of the answers.
+    """
+    unmerged = bool(getattr(tree, "behind_conflicts", None))
+    ref = str(getattr(tree, "behind_ref", "") or getattr(tree, "merged_ref", "") or "")
+    if not ref:
+        return None
+    when = _when((session or {}).get("last_turn_at"))
+    head = str(getattr(tree, "resumed_head", "") or "")
+    until = str(getattr(tree, "merged_ref_sha", "") or getattr(tree, "base", "") or "")
+    since = wt_mod.trunk_seen_at(tree.repo, head, until, when) if when is not None else ""
+    paths = wt_mod.changed_paths(tree.repo, since, until) if since else None
+    return Changed(ref=ref, paths=None if paths is None else tuple(paths),
+                   unmerged=unmerged, since=since, until=until)
+
+
+def _changed_part(changed: Changed) -> str:
+    """The resume turn's paragraph on what the base changed. Paths only."""
+    ref = changed.ref or "main"
+    lead = (f"{ref} is not merged into your branch yet: that is the conflict above."
+            if changed.unmerged else f"{ref} was merged into your branch before this turn.")
+    if changed.paths is None:
+        return (f"{lead} Which files it changed since your last turn could not be worked "
+                "out, so what you remember of any file may be stale.")
+    if not changed.paths:
+        return f"{lead} It changed no files since your last turn."
+    shown = changed.paths[:CHANGED_MAX]
+    more = len(changed.paths) - len(shown)
+    tail = ""
+    if more > 0:
+        tail = f"\n(and {more} more"
+        if changed.since and changed.until:
+            tail += (f"; `git diff --name-only {changed.since[:12]} {changed.until[:12]}` "
+                     "lists them all")
+        tail += ")"
+    return (f"{lead} Files it changed since your last turn (paths only; read them "
+            f"yourself, what you remember of them may be stale):\n{_paths(shown)}{tail}")
+
+
 def resume_turn(rework: Rework, *, worktree: Path | str, branch: str,
                 conflicts: list[str] | None = None, behind_ref: str = "",
-                changed: list[str] | None = None, instruction: str = "") -> str:
+                changed: Changed | None = None, instruction: str = "") -> str:
     """The resumed session's next turn.
 
     The conflict is named FIRST and the bounce SECOND, in that order: a tree that does not
@@ -205,8 +285,12 @@ def resume_turn(rework: Rework, *, worktree: Path | str, branch: str,
     list of paths, never diffs or contents — the resumed worker reads them itself. The
     registration instruction comes last and is needed whole: this is a new process on a new
     seat, and the earlier seat is spent.
+
+    `changed` is what the base changed since the session's last turn (`changed_since`).
+    None says nothing, because no base was merged; an answer of "git could not say" is
+    written out, so it is never read as "nothing changed".
     """
-    ref = behind_ref or "main"
+    ref = behind_ref or (changed.ref if changed is not None else "") or "main"
     parts = [f"You are being resumed in your own earlier session on {rework.item}. The item "
              "was sent back, and this turn is the rework."]
     step = 1
@@ -219,10 +303,8 @@ def resume_turn(rework: Rework, *, worktree: Path | str, branch: str,
         step += 1
     lead = "Then, the bounce" if conflicts else "The bounce"
     parts.append(f"{step}. {lead}. The item was sent back with this reason:\n{rework.reason}")
-    if changed:
-        parts.append(
-            f"Files {ref} changed since your last turn (paths only; read them yourself, "
-            f"what you remember of them may be stale):\n{_paths(changed)}")
+    if changed is not None:
+        parts.append(_changed_part(changed))
     parts.append(
         f"Your worktree is now {worktree} on `{branch}`. Paths you remember from the earlier "
         "run may be gone. Your earlier seat is spent and you hold nothing yet: register again "
@@ -292,10 +374,14 @@ def factory(inner, rework: Rework | None, *, post: Callable[..., object] | None 
                 decision = Decision(False, why=f"adapter {launch.adapter} could not build a "
                                                "resume of this launch")
         if resumed is not None:
+            # GRPH-2448. `tree` is the worktree the drain just made for this rework: the
+            # base is already merged into it, or it is behind with the conflicts named.
+            changed = changed_since(tree, rework.session)
             _rewrite(path, resume_turn(
                 rework, worktree=tree.path, branch=tree.branch,
                 conflicts=list(getattr(tree, "behind_conflicts", None) or []),
                 behind_ref=str(getattr(tree, "behind_ref", "") or ""),
+                changed=changed,
                 instruction=path.read_text(encoding="utf-8")))
             if post is not None:
                 # The resume, on the item's attempt record: the count is kept in the ledger,
@@ -307,6 +393,9 @@ def factory(inner, rework: Rework | None, *, post: Callable[..., object] | None 
             observe.emit("warm_resume", item=rework.item, adapter=launch.adapter,
                          session=decision.session_id,
                          resumes=int((rework.session or {}).get("resumes") or 0) + 1,
+                         # None is "not measured": no base was merged, or git could not say.
+                         changed=(len(changed.paths) if changed is not None
+                                  and changed.paths is not None else None),
                          detail=f"{rework.item}: resuming the builder's {launch.adapter} "
                                 f"session {decision.session_id} with the bounce reason")
             return resumed
