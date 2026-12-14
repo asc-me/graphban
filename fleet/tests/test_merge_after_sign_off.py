@@ -1037,3 +1037,97 @@ def test_an_unpushed_descendant_waits_for_ci_after_the_push(forge, tmp_path):
     assert "pushed-reviewed" in got.checked
     assert _git(repo, "rev-parse", "origin/gb/w-1") == reviewed
     assert "pr merge" not in fake.verbs()
+
+
+# ---- a PR merged at an unreviewed head is asked once (GRPH-2511) ------------------------------
+
+UNREVIEWED_HEAD = "b" * 40
+
+
+def _merged_uncovered(forge, monkeypatch):
+    """A done item signed off at REVIEWED whose PR is MERGED at another head. The item has no
+    touchpoints, so `paths_unchanged` cannot prove the head is covered: it is not."""
+    gh = forge(_Forge(state="MERGED", draft=False, head=UNREVIEWED_HEAD))
+    ledger = _Ledger({"SA-417": _done_item("SA-417")})
+    ledger.items["SA-417"]["pr"] = "https://github.com/o/r/pull/9"
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(sup.observe, "emit", lambda name, **kw: events.append((name, kw)))
+    return gh, ledger, events
+
+
+def test_a_pr_merged_at_an_unreviewed_head_is_asked_once(forge, monkeypatch):
+    """GRPH-2511. The first tick asks GitHub, records ONE note naming the PR, the merged head
+    and the reviewed commit. A second tick and a fresh Merger over the same rows make no `gh`
+    call and emit no `merge` event.
+
+    Sabotage: skip `_record_uncovered` and the fresh Merger asks `gh pr view` again."""
+    gh, ledger, events = _merged_uncovered(forge, monkeypatch)
+    merger = Merger(REPO, ledger, enabled=True, agent_id="GRPH-PLANNER")
+    wave = Wave()
+
+    merger.tick(wave, now=lambda: 1000.0)
+    got = wave.merged["SA-417"]
+    assert got.skipped and not got.ok and got.uncovered
+    assert gh.verbs() == ["pr view"]
+    notes = ledger.wrote("update_item")
+    assert len(notes) == 1
+    row = notes[0]["evidence"][0]
+    assert row["kind"] == "note"
+    assert row["detail"].startswith(propose_mod.UNCOVERED_MERGE_PREFIX)
+    assert "/pull/9" in row["detail"]
+    assert UNREVIEWED_HEAD[:12] in row["detail"] and REVIEWED[:12] in row["detail"]
+    assert ledger.wrote("bounce") == [], "the item's status is not changed"
+    assert [n for n, _ in events].count("merge") == 1
+
+    # Same process, a later tick past the recheck interval.
+    n_gh, n_events = len(gh.calls), len(events)
+    merger.tick(wave, now=lambda: 1000.0 + 10 * MERGE_RECHECK_S)
+    assert len(gh.calls) == n_gh
+    assert [n for n, _ in events[n_events:]].count("merge") == 0
+
+    # A restarted process: a fresh Merger over the same rows.
+    fresh = Merger(REPO, ledger, enabled=True, agent_id="GRPH-PLANNER")
+    later = Wave()
+    fresh.tick(later, now=lambda: 5000.0)
+    fresh.tick(later, now=lambda: 5000.0 + 10 * MERGE_RECHECK_S)
+    assert len(gh.calls) == n_gh, "a restarted Merger asked GitHub again"
+    assert [n for n, _ in events[n_events:]].count("merge") == 0
+    assert len(ledger.wrote("update_item")) == 1, "the skip was recorded twice"
+    assert ledger.wrote("get_item_details") and all(
+        kw["id"] == "SA-417" for kw in ledger.wrote("get_item_details"))
+    assert len(ledger.wrote("get_item_details")) == 1, "the recorded skip was re-read per tick"
+
+
+def test_the_recorded_uncovered_skip_is_not_a_merge_receipt(forge, monkeypatch):
+    """GRPH-2511. The note says the merge is NOT covered: `merge_receipt` stays empty, so
+    neither the dependency check nor GRPH-1719's recorded-merge path reads it as a merge."""
+    _gh, ledger, _events = _merged_uncovered(forge, monkeypatch)
+    Merger(REPO, ledger, enabled=True).tick(Wave(), now=lambda: 1000.0)
+
+    row = ledger.items["SA-417"]
+    assert propose_mod.uncovered_merge(row)
+    assert propose_mod.merge_receipt(row) == ""
+    assert not sup._merge_recorded(row)
+    assert all(e["kind"] != "url" for e in row["evidence"])
+    assert row["status"] == "done"
+
+
+def test_the_wave_report_still_names_the_recorded_uncovered_skip(forge, monkeypatch, capsys):
+    """GRPH-2511. A restarted Merger reads the skip from the row and the wave report lists
+    it as skipped with the reason — the way GRPH-1755 reports a recorded merge."""
+    from gbfleet.cli import report
+
+    gh, ledger, _events = _merged_uncovered(forge, monkeypatch)
+    Merger(REPO, ledger, enabled=True).tick(Wave(), now=lambda: 1000.0)
+    n_gh = len(gh.calls)
+
+    wave = Wave()
+    Merger(REPO, ledger, enabled=True).tick(wave, now=lambda: 5000.0)
+    assert len(gh.calls) == n_gh
+    got = wave.merged["SA-417"]
+    assert got.skipped and not got.ok and not got.commit
+    report(wave)
+    out = capsys.readouterr().out
+    assert "MERGE SKIPPED SA-417:" in out
+    assert f"PR merged at head {UNREVIEWED_HEAD[:12]}" in out
+    assert f"reviewed commit {REVIEWED[:12]}" in out

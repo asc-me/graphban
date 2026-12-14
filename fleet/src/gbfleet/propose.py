@@ -1072,6 +1072,9 @@ class Merged:
     #: The PR head is a different commit from the sign-off, and the item's own files changed.
     #: The Merger bounces it. Leaving it `done` is how an unreviewed head gets merged.
     rereview: bool = False
+    #: GRPH-2511: the PR is MERGED, at a head the sign-off does not cover. Final, and the
+    #: Merger writes it on the item once (`uncovered_merge`) so no later pass asks again.
+    uncovered: bool = False
 
     @property
     def final(self) -> bool:
@@ -1333,6 +1336,29 @@ def pr_receipts(item: dict) -> list[str]:
 #: rather than the constant — backend/tests/test_merge_receipt.py on the server's side,
 #: fleet/tests/test_merged_head_is_not_reproposed.py on this one — so a drift reddens one.
 MERGE_RECEIPT_PREFIX = "merged by gbfleet"
+
+
+#: GRPH-2511: the `note` the Merger writes when a PR was MERGED at a head the sign-off does
+#: not cover. A note and not a `url` receipt: nothing here claims the merge is reviewed, so
+#: `merge_receipt` (and the dependency check reading it) never counts it as one.
+UNCOVERED_MERGE_PREFIX = "merge skipped by gbfleet:"
+
+
+def uncovered_merge(item: dict) -> str:
+    """The reason the last recorded uncovered-merge skip names, or "" (GRPH-2511).
+
+    Present means a PR of this item was found MERGED at an unreviewed head and that was
+    written down: re-asking GitHub cannot change it, so the Merger reads it from the row
+    instead. It is never a merge receipt.
+    """
+    found = ""
+    for e in item.get("evidence") or []:
+        if not isinstance(e, dict) or e.get("kind") != "note":
+            continue
+        detail = str(e.get("detail") or "")
+        if detail.startswith(UNCOVERED_MERGE_PREFIX):
+            found = detail[len(UNCOVERED_MERGE_PREFIX):].strip()
+    return found
 
 
 def merge_receipt(item: dict) -> str:
@@ -1848,9 +1874,10 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                                local_full=local_full, red=red)
             if got.ok or got.pending:
                 return got
-            return replace(got, rereview=False, skipped=True, ok=False, reason=uncovered)
+            return replace(got, rereview=False, skipped=True, ok=False, reason=uncovered,
+                           uncovered=True, url=got.url or url)
         return Merged(item=item_id, selector=selector, url=url, commit=commit, skipped=True,
-                      checked=("state=MERGED",), reason=uncovered)
+                      checked=("state=MERGED",), reason=uncovered, uncovered=True)
     if state != "OPEN":
         not_open = Merged(item=item_id, selector=selector, url=url, skipped=True,
                           reason=f"PR is {state or 'in an unknown state'}, not open")
