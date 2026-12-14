@@ -9351,10 +9351,19 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     sub_tps = listed
                 elif given:
                     sub_tps = _piece_given(f"{heading}\n{gbody}", given)
-                    # GRPH-2123. A piece whose text names none of the caller's paths
-                    # inherits the section's list, as it would the inferred one below
-                    # (GRPH-1906). Left empty, passing touchpoints made a piece worse
-                    # than passing none: no touchpoints means no PR.
+                    # GRPH-2510. The caller's list is the SECTION's: a piece names files
+                    # it never lists (P127's `gbfleet mcp` paragraph under a section given
+                    # only cli/ paths), so the piece's own text is proposed on too. Its
+                    # own text only, not the preamble every piece shares, which would hand
+                    # all of them the same paths again (GRPH-1910).
+                    with _phase("touchpoints"):
+                        own_found = [e["path"] for e in propose_touchpoints(
+                            db, prd, f"{p['section']} {heading}", gbody)]
+                    sub_tps = list(dict.fromkeys([*sub_tps, *own_found]))
+                    # GRPH-2123. A piece whose text names none of the caller's paths and
+                    # places nothing of its own inherits the section's list, as it would
+                    # the inferred one below (GRPH-1906). Left empty, passing touchpoints
+                    # made a piece worse than passing none: no touchpoints means no PR.
                     inherited = not sub_tps
                     if inherited:
                         sub_tps = list(given)
@@ -9420,11 +9429,15 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             split_framing = "\n\n".join(part for part in (preamble, framing) if part)
             for d in kept:
                 heading, gbody, sub_clauses, sub_tps = d["heading"], d["gbody"], d["own"], d["tps"]
-                piece = "\n\n".join(part for part in (split_framing, gbody) if part)
                 claimed_by_pieces.append(list(sub_tps))
                 if split_ui:
                     sub_tps = [t for t in sub_tps if not _is_web_touchpoint(t)]
                 sub_no_clause = not sub_clauses and not parse_acceptance(gbody)[0]
+                # GRPH-2510. The piece's own text under its own heading, so the body says
+                # which part it is. Framing alone carried a folded piece's `### part 3`
+                # heading on the item titled part 4.
+                own_text = f"### {heading}" + (f"\n{gbody}" if gbody else "")
+                piece = "\n\n".join(part for part in (split_framing, own_text) if part)
                 sub_items.append({
                     "heading": heading,
                     "title": f"Implement: {p['section']} — {heading}",
@@ -9590,6 +9603,15 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "supersedes": [it.key for it in resplit.get(p["section"], [])],
             "size": size["size"],
             "sub_items": sub_items,
+            # GRPH-2510. Pieces whose own text placed no path and that borrowed the
+            # section's touchpoints instead, by heading: named, so a split whose parts
+            # all carry the section's list does not read as one proposed per part. Null
+            # when the section was not split; the remainder is not listed (it carries the
+            # section's paths by design).
+            "touchpoints_inherited_pieces": (
+                [s["heading"] for s in sub_items
+                 if s.get("touchpoints_inherited") and not s.get("remainder")]
+                if sub_items else None),
             # Given paths no piece claimed, so the caller can key them to one. Null when
             # the section was not split — nothing was distributed, which is not the same
             # answer as "distributed and nothing was left over".

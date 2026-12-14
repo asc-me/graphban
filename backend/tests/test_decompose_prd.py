@@ -710,13 +710,15 @@ def test_a_piece_key_gives_one_piece_its_own_paths(client, auth):
     ]
 
 
-def test_a_piece_no_given_path_names_inherits_the_given_list(client, auth):
-    """A piece whose text names none of the given paths inherits the section's list.
+def test_a_piece_no_given_path_names_proposes_its_own(client, auth):
+    """A piece whose text names none of the given paths is proposed on by its own text.
 
-    GRPH-1910 left such a piece empty and blocked; GRPH-2123 found that made passing
-    touchpoints worse than passing none (the inferred list IS inherited, GRPH-1906), and
-    a piece with no touchpoints cannot open a PR. The piece that names paths still gets
-    only those, so the distribution is untouched where the text decides.
+    GRPH-1910 left such a piece empty and blocked; GRPH-2123 had it inherit the whole
+    given list. GRPH-2510 found that inheritance handing every P127 part the section's
+    paths whatever the part named: the Bell piece names the bell, so it gets the bell's
+    files, not the server's. A piece whose text places nothing still inherits
+    (`test_a_piece_that_places_nothing_inherits_and_is_named`). The piece that names given
+    paths still gets those, and a given path no piece claims is reported, not lost.
     """
     given = ["backend/app/routers/fleet.py", "docs/api-reference.md",
              "web/src/lib/api.ts", "fleet/gbfleet/until.py"]
@@ -726,15 +728,19 @@ def test_a_piece_no_given_path_names_inherits_the_given_list(client, auth):
         _P99_S3_HEADING: given,
     })
     by = {s["heading"]: s for s in s3["sub_items"]}
-    assert by["Bell"]["touchpoints"] == given
-    assert by["Bell"]["touchpoints_inherited"] is True
+    assert "web/src/components/shell/AlertsBell.tsx" in by["Bell"]["touchpoints"]
+    assert not set(by["Bell"]["touchpoints"]) & set(given), by["Bell"]["touchpoints"]
+    assert by["Bell"]["touchpoints_inherited"] is False
     assert "no touchpoints" not in by["Bell"]["blocker"]
     assert by["Server"]["blocker"] == ""
     assert by["Server"]["touchpoints_inherited"] is False
-    assert by["Server"]["touchpoints"] == [
+    # The given paths it names first, then what its own text places.
+    assert by["Server"]["touchpoints"][:2] == [
         "backend/app/routers/fleet.py", "docs/api-reference.md"]
-    # Every given path is on an item now.
-    assert s3["unassigned_touchpoints"] == []
+    assert not set(by["Server"]["touchpoints"][2:]) & set(given)
+    assert s3["touchpoints_inherited_pieces"] == []
+    # The given paths neither piece names are on no item, and the reply says so.
+    assert s3["unassigned_touchpoints"] == ["web/src/lib/api.ts", "fleet/gbfleet/until.py"]
 
 
 def test_unassigned_touchpoints_is_null_when_nothing_was_distributed(client, auth):

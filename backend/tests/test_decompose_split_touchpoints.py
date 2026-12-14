@@ -77,3 +77,136 @@ def test_no_clause_is_both_on_a_piece_and_unplaced(client, auth, monkeypatch):
             assert p["unplaced_clauses"] is not None
             assert not on_pieces & set(p["unplaced_clauses"]), \
                 (section, "a clause is both placed and unplaced")
+
+
+# GRPH-2510, found filing GRPH-P127 (2026-12-14). With the section's touchpoints given,
+# every paragraph piece of "Directory-resolved agent config" came back with exactly that
+# list: the `gban whoami` part and the `gbfleet mcp` part both carried only
+# `cli/src/gban/setup.py` and `cli/src/gban/mcp.py`. A piece that named none of the given
+# paths inherited all of them and was never proposed on by its own text.
+_AGENT = "Agent config"
+_AGENT_BODY = """\
+# Agents
+
+## Agent config
+
+Whoami follows the directory: update `cli/src/gban/cli.py` so `gban whoami` prints the \
+project the directory resolves to and says it came from the directory.
+
+The harness entry resolves too: `gbfleet mcp` resolves its repository and project from the \
+directory it starts in and refuses an unresolved one.
+
+Keys stay one per project and setting up a second repository leaves the first key in place.
+
+## Acceptance
+
+### Agent config
+- `gban whoami` prints the project the directory resolves to
+- `gbfleet mcp` resolves its repository and project from the directory
+- Keys stay one per project and setting up a second repository leaves the first key
+"""
+_AGENT_GIVEN = {_AGENT: ["cli/src/gban/setup.py", "cli/src/gban/mcp.py"]}
+_PART_CLI = "part 1: Whoami follows the directory: update cli/src/gban/cli.py"
+_PART_MCP = "part 2: The harness entry resolves too: gbfleet"
+_PART_KEYS = "part 3: Keys stay one per project and"
+
+
+def _agent_decompose(client, auth, monkeypatch, approve=False, **kw):
+    from app.db import SessionLocal
+    from app.services import code_graph
+    from tests.prd_approve import approve_id
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    prd = client.post("/api/prds", json={"title": "Agents", "body": _AGENT_BODY},
+                      headers=auth).json()
+    if approve:
+        approve_id(prd["id"])
+    db = SessionLocal()
+    try:
+        pid = db.get(prd_svc.Prd, prd["id"]).project_id
+        code_graph.describe_code(db, project_id=pid, nodes=[
+            {"path": p, "kind": "file", "summary": s} for p, s in (
+                ("cli/src/gban/cli.py", "gban command line entry"),
+                ("cli/src/gban/setup.py", "gban setup writes harness config"),
+                ("cli/src/gban/mcp.py", "gban mcp stdio proxy"),
+                ("fleet/src/gbfleet/cli.py", "gbfleet command line entry"),
+                ("fleet/src/gbfleet/mcp.py", "gbfleet mcp server"),
+            )])
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), **kw)
+    finally:
+        db.close()
+    [p] = [p for p in out["proposals"] if p["section"] == _AGENT]
+    return prd["id"], p
+
+
+def test_split_pieces_get_their_own_touchpoints_not_the_sections(client, auth, monkeypatch):
+    """Two pieces naming disjoint files get different lists, each with its own file."""
+    _prd, p = _agent_decompose(client, auth, monkeypatch, touchpoints=_AGENT_GIVEN)
+    by = {s["heading"]: s for s in p["sub_items"]}
+    assert _PART_CLI in by and _PART_MCP in by, (list(by), p["split_refused"])
+    cli_tps, mcp_tps = by[_PART_CLI]["touchpoints"], by[_PART_MCP]["touchpoints"]
+    assert cli_tps != mcp_tps
+    assert "cli/src/gban/cli.py" in cli_tps, cli_tps
+    assert "fleet/src/gbfleet/mcp.py" in mcp_tps, mcp_tps
+    assert "fleet/src/gbfleet/mcp.py" not in cli_tps
+    for heading in (_PART_CLI, _PART_MCP):
+        assert set(by[heading]["touchpoints"]) - set(_AGENT_GIVEN[_AGENT]), heading
+        assert by[heading]["touchpoints_inherited"] is False, heading
+
+
+def test_a_backticked_command_places_its_file_on_the_piece(client, auth, monkeypatch):
+    """`gbfleet mcp` is placed by the code graph on the piece that names it."""
+    for given in (_AGENT_GIVEN, None):
+        _prd, p = _agent_decompose(client, auth, monkeypatch, touchpoints=given)
+        by = {s["heading"]: s for s in p["sub_items"]}
+        assert "fleet/src/gbfleet/mcp.py" in by[_PART_MCP]["touchpoints"], (
+            given, by[_PART_MCP]["touchpoints"])
+
+
+def test_a_piece_that_places_nothing_inherits_and_is_named(client, auth, monkeypatch):
+    """Nothing of its own: the section's list, and the proposal says which piece borrowed."""
+    _prd, p = _agent_decompose(client, auth, monkeypatch, touchpoints=_AGENT_GIVEN)
+    by = {s["heading"]: s for s in p["sub_items"]}
+    keys = by[_PART_KEYS]
+    assert keys["touchpoints"] == _AGENT_GIVEN[_AGENT]
+    assert keys["touchpoints_inherited"] is True
+    assert p["touchpoints_inherited_pieces"] == [_PART_KEYS]
+
+
+def test_an_unsplit_section_names_no_inherited_pieces(client, auth, monkeypatch):
+    """Null when nothing was split, not an empty list that reads as 'all proposed'."""
+    props = _proposals(client, auth, monkeypatch, None)
+    for p in props.values():
+        if not p["sub_items"]:
+            assert p["touchpoints_inherited_pieces"] is None, p["section"]
+
+
+def test_a_split_piece_title_matches_its_body_heading(client, auth, monkeypatch):
+    """The item titled part N carries `### part N` for its own text."""
+    from sqlalchemy import select
+
+    from app.db import SessionLocal
+    from app.models import Item
+
+    prd_id, p = _agent_decompose(client, auth, monkeypatch, approve=True,
+                                 touchpoints=_AGENT_GIVEN)
+    for sub in p["sub_items"]:
+        if sub.get("remainder"):
+            continue
+        assert f"### {sub['heading']}\n" in sub["description"], sub["heading"]
+    _prd2, _p2 = _agent_decompose(client, auth, monkeypatch, approve=True, create=True,
+                                  touchpoints=_AGENT_GIVEN)
+    db = SessionLocal()
+    try:
+        rows = list(db.scalars(select(Item).where(
+            Item.prd_id == _prd2, Item.prd_section == _AGENT)))
+        parts = [r for r in rows if " — part " in r.title]
+        assert len(parts) >= 2, [r.title for r in rows]
+        for row in parts:
+            heading = row.title.split(" — ", 1)[1]
+            assert f"### {heading}\n" in row.description, row.title
+            n = heading.split(":", 1)[0]
+            own = [ln for ln in row.description.splitlines() if ln.startswith(f"### {n}:")]
+            assert own == [f"### {heading}"], (row.title, own)
+    finally:
+        db.close()
