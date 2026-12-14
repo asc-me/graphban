@@ -104,6 +104,13 @@ def _parser() -> argparse.ArgumentParser:
                      "offers to install one here, with no session it pairs this computer, and "
                      "after the plan it asks whether to apply it. Without a terminal, or with "
                      "--json, it never asks."))
+    adopt_cmd.add_argument("--all", action="store_true",
+                           help="every git checkout here — this directory, what is in it, its "
+                                "siblings — each resolved as a single adopt would be and listed "
+                                "in one plan (already adopted ones are skipped). With --apply "
+                                "(or --yes) each is adopted with its OWN manifest, so --undo in "
+                                "one repo reverses that repo alone; the supervisor and harness "
+                                "bridge are set up once. One failure does not stop the rest")
     adopt_cmd.add_argument("--apply", action="store_true",
                            help="make the changes; without it nothing is written. With --undo: "
                                 "undo without asking")
@@ -679,6 +686,17 @@ def cmd_adopt(args) -> int:
     if (args.delete_project or args.export) and not args.undo:
         print(f"{PROG}: --delete-project and --export go with --undo", file=sys.stderr)
         return EXIT_REFUSED
+    if getattr(args, "all", False):
+        if args.undo:
+            print(f"{PROG}: --undo reverses one repo from its own manifest; run "
+                  f"`{PROG} adopt --undo` inside that repo", file=sys.stderr)
+            return EXIT_REFUSED
+        if args.project:
+            print(f"{PROG}: --all resolves each checkout on its own (remote, then name); "
+                  f"--project names one project, so run `{PROG} adopt --project` in that repo",
+                  file=sys.stderr)
+            return EXIT_REFUSED
+        return cmd_adopt_all(args)
     repo = playbooks.checkout(Path.cwd())
     if repo is None:
         print(f"{PROG}: not inside a git checkout; adopt moves a repository", file=sys.stderr)
@@ -700,10 +718,185 @@ def cmd_adopt(args) -> int:
     if client is None:
         return code
     asked = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
+    try:
+        project, how, create, target = _adopt_resolve(
+            client, repo, asked, config.settings().get("project", ""))
+    except setup_mod.Unresolved as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    pack = _adopt_pack(client)
+    install = not args.no_install
+    # With --json --yes there is one document, the apply's; no plan is printed before it.
+    if not args.apply and not (guided and args.as_json):
+        code = _adopt_dry_run(args, repo, client, project, how, url, create, target, pack,
+                              install)
+        if code or not guided:
+            return code
+        # Guided: the plan above, then one question; a yes runs exactly what --apply runs.
+        if not _adopt_ask(args, "Apply these changes? [y/N] "):
+            print(f"{PROG}: nothing was applied and nothing written. `{PROG} adopt --apply` "
+                  "applies this plan", file=sys.stderr)
+            return 0
+    code, doc, human = _adopt_apply(args, repo, client, url, project, how, create, target,
+                                    pack, install)
+    if doc.get("applied"):
+        # Its siblings, named once (GRPH-2502): a person who adopted one repo learns the rest
+        # are one command away.
+        hint = _adopt_siblings_hint(repo)
+        if hint:
+            human += "\n" + hint
+            doc["next"] = hint
+        _out(doc, human, args.as_json)
+    elif args.as_json and "stopped_at" in doc:
+        print(json.dumps(doc, indent=2, sort_keys=True))
+    return code
+
+
+def _unadopted_checkouts(here: Path) -> list[Path]:
+    """The git checkouts `setup.candidates` reads from `here` (it, what is in it, its
+    siblings) that carry no current adopt manifest."""
+    return [p for p in setup_mod.candidates(here)
+            if setup_mod.is_repo(p) and adopt_mod.current(p) is None]
+
+
+def _adopt_siblings_hint(repo: Path) -> str:
+    """One line after a single adopt when unadopted checkouts sit beside it, else ""."""
+    me = repo.resolve()
+    n = sum(1 for p in _unadopted_checkouts(repo) if p.resolve() != me)
+    if not n:
+        return ""
+    return (f"     {n} more git checkout{'s' if n != 1 else ''} beside this one "
+            f"{'are' if n != 1 else 'is'} not adopted; `{PROG} adopt --all` plans them all")
+
+
+def _adopt_all_plan(client, here: Path) -> list[dict]:
+    """One row per git checkout `setup.candidates` reads from `here`: resolved exactly as a
+    single `gban adopt` resolves it, or skipped (already adopted) or refused (ambiguous).
+    Read only: GETs, nothing written anywhere."""
+    rows = []
+    for repo in setup_mod.candidates(here):
+        if not setup_mod.is_repo(repo):
+            continue
+        row = {"path": str(repo)}
+        found = adopt_mod.current(repo)
+        if found is not None:
+            rows.append({**row, "action": "skipped", "project": None,
+                         "reason": f"already adopted; its manifest is {found}"})
+            continue
+        try:
+            project, how, create, target = _adopt_resolve(client, repo)
+        except setup_mod.Unresolved as exc:
+            rows.append({**row, "action": "refused", "project": None, "reason": str(exc)})
+            continue
+        rows.append({**row, "action": target["action"],
+                     "project": create["name"] if create else project, "how": how,
+                     "repo_url": (create or {}).get("repo_url"),
+                     "_resolved": (project, how, create, target)})
+    return rows
+
+
+def _adopt_all_row_line(row: dict) -> str:
+    act = row["action"]
+    if act == "create":
+        what = (f"create project {row['project']}"
+                + (f" (repo_url {row['repo_url']})" if row.get("repo_url") else
+                   " (no git remote, so no repo_url)"))
+    elif act in ("use", "unarchive"):
+        what = f"{act} {row['project']} — {row['how']}"
+    else:
+        what = f"{act} — {row['reason']}"
+    line = f"       {row['path']}  {what}"
+    if "adopted" in row:
+        line += (f"\n         adopted; manifest {row['manifest']}" if row["adopted"] else
+                 f"\n         FAILED: {row.get('error') or 'the adopt stopped'}")
+    return line
+
+
+def _public_row(row: dict) -> dict:
+    return {k: v for k, v in row.items() if not k.startswith("_")}
+
+
+def cmd_adopt_all(args) -> int:
+    """`gban adopt --all` (GRPH-2502): every git checkout here, each resolved and adopted as a
+    single `gban adopt` would be, each with its OWN manifest under that repo's
+    `.graphban/adopt/` — so `gban adopt --undo` in any one reverses that one alone. The server
+    offer, the pairing, the supervisor and the harness bridge happen once for the batch. One
+    checkout failing does not stop the others."""
+    here = Path.cwd()
+    guided = _adopt_guided(args)
+    url, code = _adopt_server(args, guided)
+    if url is None:
+        return code
+    client, code = _adopt_client(args, url, guided)
+    if client is None:
+        return code
+    rows = _adopt_all_plan(client, here)
+    todo = [r for r in rows if r["action"] in ("use", "unarchive", "create")]
+    refused = [r for r in rows if r["action"] == "refused"]
+    install = not args.no_install
+    if not rows:
+        _out({"ok": True, "applied": False, "server": url, "rows": []},
+             f"{PROG}: no git checkout in {here}, in it or beside it; nothing to adopt",
+             args.as_json)
+        return 0
+    if not args.apply and not (guided and args.as_json):
+        human = [f"{PROG}: adopt --all from {here} at {url} — dry run, nothing written",
+                 f"     server: {url}",
+                 f"     {len(rows)} git checkout{'s' if len(rows) != 1 else ''}:"]
+        human += [_adopt_all_row_line(r) for r in rows]
+        human.append(f"     `{PROG} adopt --all --apply` adopts the {len(todo)} planned, each with "
+                     f"its own manifest in that repo's {adopt_mod.ROOT}/; `{PROG} adopt --undo` "
+                     "in one repo reverses that repo alone")
+        _out({"ok": True, "applied": False, "server": url,
+              "rows": [_public_row(r) for r in rows]}, "\n".join(human), args.as_json)
+        if not guided or not todo:
+            return 0
+        if not _adopt_ask(args, f"Adopt these {len(todo)} checkouts? [y/N] "):
+            print(f"{PROG}: nothing was applied and nothing written. `{PROG} adopt --all "
+                  "--apply` applies this plan", file=sys.stderr)
+            return 0
+    pack = _adopt_pack(client)
+    batch: dict = {}
+    blocks = []
+    for row in todo:
+        project, how, create, target = row.pop("_resolved")
+        try:
+            got, doc, human = _adopt_apply(args, Path(row["path"]), client, url, project, how,
+                                           create, target, pack, install, batch=batch)
+        except Exception as exc:  # one checkout's crash never stops the rest
+            got, doc, human = 1, {"applied": False, "error": f"{type(exc).__name__}: {exc}"}, ""
+        row["adopted"] = bool(doc.get("applied")) and got == 0
+        row["project"] = doc.get("project") or row["project"]
+        if doc.get("manifest"):
+            row["manifest"] = doc["manifest"]
+        if not row["adopted"]:
+            row["error"] = doc.get("error") or "the adopt stopped"
+        if human:
+            blocks.append(human)
+    done = sum(1 for r in todo if r["adopted"])
+    failed = [r for r in todo if not r["adopted"]] + refused
+    total = len(todo) + len(refused)
+    human = blocks + [f"{PROG}: adopt --all from {here} at {url}"]
+    human += [_adopt_all_row_line(r) for r in rows]
+    human.append(f"     {done} of {total} adopted"
+                 + (" — not adopted: " + "; ".join(
+                     f"{r['path']} ({r.get('error') or r.get('reason')})" for r in failed)
+                    if failed else ""))
+    for r in rows:
+        r.pop("_resolved", None)
+    _out({"ok": not failed, "applied": True, "server": url, "adopted": done, "of": total,
+          "failed": [r["path"] for r in failed], "rows": [_public_row(r) for r in rows]},
+         "\n".join(human), args.as_json)
+    return 1 if failed else 0
+
+
+def _adopt_resolve(client, repo: Path, asked: str = "", stored: str = ""):
+    """`(project, how, create, target)` for one checkout, as `gban adopt` resolves it: a named
+    project, else the remote, else the directory name, else an archived match (unarchive), else
+    "create project <dir>". `setup_mod.Unresolved` (an ambiguity) propagates: it is refused."""
     create = None
     try:
-        project, how = setup_mod.resolve_project(
-            client, repo, asked, config.settings().get("project", ""))
+        project, how = setup_mod.resolve_project(client, repo, asked, stored)
         target = {"action": "use", "id": project, "how": how}
     except setup_mod.NoProject as exc:
         # Nothing here matches: the adopt makes the project, named after the directory, with
@@ -721,31 +914,31 @@ def cmd_adopt(args) -> int:
         else:
             create = {"action": "create", "name": exc.name, "repo_url": exc.repo_url}
             project, how, target = "", "will be created", create
-    except setup_mod.Unresolved as exc:
-        print(f"{PROG}: {exc}", file=sys.stderr)
-        return EXIT_REFUSED
-    try:  # the pack's paths, to name each one that holds the repo's own file (GRPH-2414)
-        pack = client.call("GET", "/api/playbooks")
+    return project, how, create, target
+
+
+def _adopt_pack(client):
+    """The pack's paths, to name each one that holds the repo's own file (GRPH-2414)."""
+    try:
+        return client.call("GET", "/api/playbooks")
     except (Unreachable, Refused, NoSession):
-        pack = None
-    install = not args.no_install
-    # With --json --yes there is one document, the apply's; no plan is printed before it.
-    if not args.apply and not (guided and args.as_json):
-        code = _adopt_dry_run(args, repo, client, project, how, url, create, target, pack,
-                              install)
-        if code or not guided:
-            return code
-        # Guided: the plan above, then one question; a yes runs exactly what --apply runs.
-        if not _adopt_ask(args, "Apply these changes? [y/N] "):
-            print(f"{PROG}: nothing was applied and nothing written. `{PROG} adopt --apply` "
-                  "applies this plan", file=sys.stderr)
-            return 0
+        return None
+
+
+def _adopt_apply(args, repo: Path, client, url: str, project: str, how: str, create,
+                 target: dict, pack, install: bool, batch: dict | None = None
+                 ) -> tuple[int, dict, str]:
+    """The apply of one checkout, inside its OWN manifest: `(exit code, document, human)`.
+    Nothing is printed to stdout here; a stop is said on stderr. `batch` is `gban adopt --all`'s
+    shared state: the machine-wide services (supervisor, harness bridge) run in the first
+    checkout that reaches the services step, and are recorded in that one's manifest only."""
     planned = adopt_mod.plan(repo, args.scope, pack=pack, project=target)
     try:
         manifest = adopt_mod.begin(repo, url, project, planned)
     except adopt_mod.Refused as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
-        return EXIT_REFUSED
+        return EXIT_REFUSED, {"ok": False, "applied": False, "project": project or None,
+                              "error": str(exc)}, ""
     step, code, made, done = "gitignore", 0, {}, ["manifest"]
     run, trial = None, None
     with adopt_mod.activate(manifest):
@@ -793,12 +986,21 @@ def cmd_adopt(args) -> int:
                                               polled["note"]))
             done.append(step)
             step = "services"
-            lines += setup_mod.supervisor(install)
-            bridge = setup_mod.harness_step(url, install=install)
-            lines += bridge
-            if any(l["status"] == doctor_mod.FAIL for l in bridge):
-                raise RuntimeError("; ".join(l["detail"] for l in bridge
-                                             if l["status"] == doctor_mod.FAIL))
+            if batch is not None and batch.get("machine"):
+                # Machine-wide, so once per batch (GRPH-2502): the checkout that ran them
+                # holds them in its manifest.
+                lines.append(doctor_mod._line(
+                    "local", doctor_mod.PASS, "supervisor and harness bridge",
+                    f"set up once for this batch, by the adopt of {batch['machine']}"))
+            else:
+                lines += setup_mod.supervisor(install)
+                bridge = setup_mod.harness_step(url, install=install)
+                lines += bridge
+                if any(l["status"] == doctor_mod.FAIL for l in bridge):
+                    raise RuntimeError("; ".join(l["detail"] for l in bridge
+                                                 if l["status"] == doctor_mod.FAIL))
+                if batch is not None:
+                    batch["machine"] = str(repo)
             lines += setup_mod.codemap_step(url, project, repo, install)
             done.append(step)
             step = "rules import"
@@ -855,12 +1057,9 @@ def cmd_adopt(args) -> int:
             print(f"{PROG}: adopt stopped at step `{step}`: {exc}. What it changed so far is "
                   f"in {manifest.path}; run `{PROG} adopt --undo` to put it back",
                   file=sys.stderr)
-            if args.as_json:
-                print(json.dumps({"ok": False, "applied": False, "project": project or None,
-                                  "stopped_at": step, "done": done, "error": str(exc),
-                                  "manifest": str(manifest.path),
-                                  "undo": f"{PROG} adopt --undo"}, indent=2, sort_keys=True))
-            return 1
+            return 1, {"ok": False, "applied": False, "project": project or None,
+                       "stopped_at": step, "done": done, "error": str(exc),
+                       "manifest": str(manifest.path), "undo": f"{PROG} adopt --undo"}, ""
         manifest.finish()
     lines.append(doctor_mod._line("config", doctor_mod.PASS, "manifest", str(manifest.path)))
     if not args.no_report:
@@ -872,13 +1071,11 @@ def cmd_adopt(args) -> int:
              doctor_mod.render(lines)]
     human.append(f"\n     adopted {repo} onto {project}. Everything changed is in "
                  f"{manifest.path}; `{PROG} adopt --undo` puts it back")
-    _out({"lines": lines, "ok": code == 0, "applied": True, "project": project,
-          "project_created": bool(create), "project_unarchived": unarchived, "server": url,
-          "project_how": "created by this adopt" if create else how,
-          "manifest": str(manifest.path), "done": done,
-          "import_run": (run or {}).get("id"), "rules": trial, **made},
-         "\n".join(human), args.as_json)
-    return code
+    return code, {"lines": lines, "ok": code == 0, "applied": True, "project": project,
+                  "project_created": bool(create), "project_unarchived": unarchived,
+                  "server": url, "project_how": "created by this adopt" if create else how,
+                  "manifest": str(manifest.path), "done": done,
+                  "import_run": (run or {}).get("id"), "rules": trial, **made}, "\n".join(human)
 
 
 def _adopt_guided(args) -> bool:

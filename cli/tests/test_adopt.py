@@ -1418,3 +1418,187 @@ def test_a_grok_entry_for_this_repo_is_not_a_clash(world, capsys):
                              encoding="utf-8")
     assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
     assert "replaces the entry" not in capsys.readouterr().out
+
+
+# ---- `gban adopt --all`: every checkout here, one manifest per repo (GRPH-2502) ---------------
+#
+# The failure these exist for: several repos meant `cd` + `gban adopt` + confirm once per repo,
+# and the only multi-repo path (`gban setup --auto`) kept no manifest and had no undo.
+
+
+def _all(*extra: str) -> int:
+    return cli_mod.main(["--json", "--server", URL, "adopt", "--all", "--no-report", *extra])
+
+
+def _checkout(path: Path, remote: str | None = None) -> Path:
+    path.mkdir(parents=True)
+    _git(path, "init", "-q")
+    _git(path, "-c", "user.email=t@e.invalid", "-c", "user.name=T",
+         "commit", "--allow-empty", "-qm", "init")
+    if remote:
+        _git(path, "remote", "add", "origin", remote)
+    return path
+
+
+@pytest.fixture()
+def several(world, monkeypatch):
+    """A parent holding three checkouts: `alpha` matches project `core` by remote, `beta`
+    matches nothing, `gamma` is already adopted. Machine-wide steps are counted."""
+    monkeypatch.delenv(config.PROJECT_ENV, raising=False)
+    parent = world["repo"].parent / "box" / "work"  # no git checkout beside it
+    alpha = _checkout(parent / "alpha", "git@github.com:Acme/Alpha.git")
+    beta = _checkout(parent / "beta", "git@github.com:Acme/Beta.git")
+    gamma = _checkout(parent / "gamma")
+    old = gamma / adopt.ROOT / "20261201T000000Z"
+    old.mkdir(parents=True)
+    (old / adopt.MANIFEST).write_text(json.dumps({"state": "applied"}), encoding="utf-8")
+    server = world["server"]
+    server.listing = [{"id": "core", "name": "Core", "repo_url": "github.com/acme/alpha"}]
+    server.projects = {"core"}
+    counts = {"supervisor": 0, "harness": 0}
+    real_sup, real_harness = setup_mod.supervisor, setup_mod.harness_step
+
+    def sup(install):
+        counts["supervisor"] += 1
+        return real_sup(install)
+
+    def harness(url, install=True):
+        counts["harness"] += 1
+        return real_harness(url, install)
+    monkeypatch.setattr(setup_mod, "supervisor", sup)
+    monkeypatch.setattr(setup_mod, "harness_step", harness)
+    monkeypatch.chdir(parent)
+    return {**world, "parent": parent, "alpha": alpha, "beta": beta, "gamma": gamma,
+            "counts": counts}
+
+
+def _claude_entries(claude: Path) -> set[str]:
+    data = json.loads(claude.read_text())
+    return {k for k, v in (data.get("projects") or {}).items() if v.get("mcpServers")}
+
+
+def test_all_plans_one_row_per_checkout_and_writes_nothing(several, capsys):
+    server, claude = several["server"], several["claude"]
+    before = _tree(several["parent"], several["home"])
+    config_before = _tree(Path(str(config.home()))) if Path(str(config.home())).exists() else {}
+
+    code = _all()
+
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    assert out["applied"] is False
+    rows = {Path(r["path"]).name: r for r in out["rows"]}
+    assert set(rows) == {"alpha", "beta", "gamma"}
+    assert rows["alpha"]["action"] == "use" and rows["alpha"]["project"] == "core"
+    assert rows["beta"]["action"] == "create" and rows["beta"]["project"] == "beta"
+    assert rows["beta"]["repo_url"] == "github.com/acme/beta"
+    assert rows["gamma"]["action"] == "skipped" and "already adopted" in rows["gamma"]["reason"]
+    # Nothing written: no manifest, no config, no project created.
+    assert server.writes == [] and server.minted == [] and server.listing == [
+        {"id": "core", "name": "Core", "repo_url": "github.com/acme/alpha"}]
+    assert adopt.manifests(several["alpha"]) == [] and adopt.manifests(several["beta"]) == []
+    assert _tree(several["parent"], several["home"]) == before
+    after_config = _tree(Path(str(config.home()))) if Path(str(config.home())).exists() else {}
+    assert after_config == config_before
+    assert several["counts"] == {"supervisor": 0, "harness": 0}
+
+
+def test_all_human_plan_names_each_row(several, capsys):
+    assert cli_mod.main(["--server", URL, "adopt", "--all", "--no-report"]) == 0
+    text = capsys.readouterr().out
+    assert "dry run, nothing written" in text
+    assert "use core" in text and "create project beta" in text and "skipped" in text
+
+
+def test_all_apply_adopts_each_with_its_own_manifest_and_machine_steps_once(several, capsys):
+    server, alpha, beta, gamma = (several[k] for k in ("server", "alpha", "beta", "gamma"))
+    gamma_before = _tree(gamma)
+
+    code = _all("--apply", "--yes")
+
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0, out
+    assert out["adopted"] == 2 and out["of"] == 2 and out["failed"] == []
+    [ma] = adopt.manifests(alpha)
+    [mb] = adopt.manifests(beta)
+    assert ma.parent.parent == alpha / adopt.ROOT and mb.parent.parent == beta / adopt.ROOT
+    assert json.loads(ma.read_text())["project"] == "core"
+    assert json.loads(mb.read_text())["project"] == "beta"
+    assert [w for w in server.writes if w[0] == "create-project"] == [
+        ("create-project", {"name": "beta"})]
+    assert sorted(k["project_id"] for k in server.minted) == ["beta", "core"]
+    assert _tree(gamma) == gamma_before
+    assert several["counts"] == {"supervisor": 1, "harness": 1}
+    assert {str(alpha), str(beta)} <= _claude_entries(several["claude"])
+
+
+def test_undo_in_one_repo_reverses_only_that_repo(several, capsys, monkeypatch):
+    alpha, beta, claude = several["alpha"], several["beta"], several["claude"]
+    assert _all("--apply", "--yes") == 0, capsys.readouterr()
+    capsys.readouterr()
+    [mb] = adopt.manifests(beta)
+    beta_manifest = mb.read_bytes()
+
+    monkeypatch.chdir(alpha)
+    assert cli_mod.main(["--json", "--server", URL, "adopt", "--undo", "--apply"]) == 0
+    capsys.readouterr()
+
+    assert adopt.current(alpha) is None
+    assert adopt.current(beta) == mb and mb.read_bytes() == beta_manifest
+    entries = _claude_entries(claude)
+    assert str(beta) in entries and str(alpha) not in entries
+
+
+def test_one_failing_checkout_is_named_and_the_other_is_still_adopted(several, capsys,
+                                                                      monkeypatch):
+    server = several["server"]
+    real = server.call
+
+    def call(method, path, body=None):
+        if method == "POST" and path == "/api/projects":
+            raise Refused(403, "you may not create projects", "")
+        return real(method, path, body)
+    monkeypatch.setattr(server, "call", call)
+
+    code = _all("--apply", "--yes")
+
+    out = json.loads(capsys.readouterr().out)
+    assert code != 0
+    assert out["adopted"] == 1 and out["of"] == 2
+    assert out["failed"] == [str(several["beta"])]
+    rows = {Path(r["path"]).name: r for r in out["rows"]}
+    assert rows["alpha"]["adopted"] is True
+    assert rows["beta"]["adopted"] is False and "may not create" in rows["beta"]["error"]
+    assert adopt.current(several["alpha"]) is not None
+
+
+def test_all_human_summary_says_n_of_m_and_names_the_failure(several, capsys, monkeypatch):
+    server = several["server"]
+    real = server.call
+    monkeypatch.setattr(server, "call", lambda m, p, b=None: (
+        (_ for _ in ()).throw(Refused(403, "no creating", "")) if (m, p) == (
+            "POST", "/api/projects") else real(m, p, b)))
+    assert cli_mod.main(["--server", URL, "adopt", "--all", "--apply", "--yes",
+                         "--no-report"]) != 0
+    text = capsys.readouterr().out
+    assert "1 of 2 adopted" in text and str(several["beta"]) in text
+
+
+def test_all_refuses_undo_and_project(several, capsys):
+    assert _all("--undo") == cli_mod.EXIT_REFUSED
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--all"]) == \
+        cli_mod.EXIT_REFUSED
+
+
+def test_a_single_adopt_names_adopt_all_when_an_unadopted_sibling_exists(world, capsys):
+    _checkout(world["repo"].parent / "sibling")
+    assert _adopt("--apply") == 0
+    out = json.loads(capsys.readouterr().out)
+    assert "gban adopt --all" in out["next"] and out["next"].strip().startswith("1 more")
+
+
+def test_a_single_adopt_says_nothing_of_adopt_all_without_a_sibling(world, capsys):
+    assert _adopt("--apply") == 0
+    text = capsys.readouterr().out
+    assert "adopt --all" not in text
+    assert "next" not in json.loads(text)
