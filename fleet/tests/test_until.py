@@ -5190,13 +5190,15 @@ def _origin_times_out_once(monkeypatch) -> dict:
     """One whole cut's `git ls-remote --heads` times out the way ssh does; every later one
     is real.
 
-    One cut is the first ask and each retry `worktree.create` makes of a connection that
-    was never answered (GRPH-2491), with the pauses between them taken out.
+    One cut is, in order: the one-read pre-read of the taken names (GRPH-2496, not retried:
+    a failed read falls back to per-name asks), then the first ask and each retry
+    `worktree.create` makes of a connection that was never answered (GRPH-2491), with the
+    pauses between them taken out.
     """
     from gbfleet import worktree as wt_mod
 
     real = wt_mod._bounded_git
-    asks = 1 + len(wt_mod.REMOTE_RETRY_DELAYS)
+    asks = 2 + len(wt_mod.REMOTE_RETRY_DELAYS)
     seen = {"ls_remote": 0}
 
     def fake(cmd, *args, **kwargs):

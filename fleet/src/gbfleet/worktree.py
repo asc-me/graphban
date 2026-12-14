@@ -333,6 +333,14 @@ def agent_slug(agent_id: str) -> str:
     return cleaned
 
 
+def wave_prefix(wave: str) -> str:
+    """`gb/<wave>-`: the prefix every `branch_name(wave, ...)` carries."""
+    wave_part = re.sub(r"[^A-Za-z0-9]+", "-", wave).strip("-").lower()
+    if not wave_part:
+        raise ValueError(f"wave {wave!r} has nothing usable in it")
+    return f"{BRANCH_PREFIX}{wave_part}-"
+
+
 def branch_name(wave: str, agent_id: str) -> str:
     """`gb/<wave>-<agent-short-id>`.
 
@@ -340,10 +348,7 @@ def branch_name(wave: str, agent_id: str) -> str:
     single item, so an item-derived name would stop being true the moment the cluster
     changed underneath it. Deterministic and collision-free by construction.
     """
-    wave_part = re.sub(r"[^A-Za-z0-9]+", "-", wave).strip("-").lower()
-    if not wave_part:
-        raise ValueError(f"wave {wave!r} has nothing usable in it")
-    return f"{BRANCH_PREFIX}{wave_part}-{agent_slug(agent_id)}"
+    return f"{wave_prefix(wave)}{agent_slug(agent_id)}"
 
 
 @dataclass(frozen=True)
@@ -371,6 +376,71 @@ def branch_exists(repo: Path, branch: str) -> bool:
         text=True,
     )
     return proc.returncode == 0
+
+
+@dataclass(frozen=True)
+class TakenNames:
+    """The `gb/<wave>-*` names a cut should not walk into (GRPH-2496).
+
+    `names` is a SKIP list only. A name missing from it is not thereby free: `create` claims
+    and reads each name it actually picks (GRPH-2479), and that stays the arbiter.
+    `heads` maps the subset the remote answered for to the refusal text the slot loop
+    records for it, as it always did. `read` is False when the remote was asked and did
+    not answer: then `names` holds only what this clone already knows, and the caller asks
+    about each name itself. A failed read is never "nothing is taken".
+
+    Slot claims (`refs/gbfleet/slots/`) are deliberately NOT skipped: a claim another clone
+    holds is refused by `create` at once, and an abandoned one older than
+    `SLOT_CLAIM_TTL` is taken over there. Skipping claims would make that takeover unreachable.
+    """
+
+    names: frozenset[str]
+    heads: dict[str, str] = field(default_factory=dict)
+    read: bool = True
+
+
+def taken_wave_names(repo: Path | str, wave: str) -> TakenNames:
+    """The `gb/<wave>-*` heads already taken, from one remote read plus local refs (GRPH-2496).
+
+    The read is one `git ls-remote --heads` for the wave's prefix, and when it succeeds
+    its answer is the whole skip set. The clone's remote-tracking heads
+    (`refs/remotes/<remote>/gb/<wave>-*`) are used ONLY when the read fails, as the best
+    this clone knows. They are never pruned, so after a success they would keep skipping a
+    head somebody deleted on the remote. A cut used to make a claim push and a per-name
+    read for every taken name, about 3 s apiece: hundreds of names meant minutes and
+    hundreds of ssh connections.
+    """
+    prefix = wave_prefix(wave)
+    remote = remote_for(repo)
+    if not remote:
+        # No remote: nothing can be taken elsewhere.
+        return TakenNames(frozenset())
+    tracking = _ref_names(repo, f"refs/remotes/{remote}/{prefix}*", f"refs/remotes/{remote}/")
+    proc = _bounded_git(
+        ["git", "ls-remote", "--heads", remote, f"refs/heads/{prefix}*"], repo,
+    )
+    if proc.returncode != 0:
+        # Not "nothing taken": the caller asks each name, one at a time, as before.
+        return TakenNames(frozenset(tracking), read=False)
+    heads: dict[str, str] = {}
+    want = "refs/heads/"
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].startswith(want + prefix):
+            name = parts[1][len(want):]
+            heads[name] = (
+                f"{name} exists on {remote} at {parts[0][:12]}; refusing to cut onto a "
+                "branch the remote already has"
+            )
+    # The fresh read is authoritative for heads. Tracking refs are never pruned here
+    # (fetch.prune is off), so a head deleted on the remote would stay skipped forever.
+    return TakenNames(frozenset(heads), heads=heads, read=True)
+
+
+def _ref_names(repo: Path | str, pattern: str, strip: str) -> set[str]:
+    """Branch names of the local refs matching `pattern`, with `strip` removed. Never raises."""
+    out = _git(repo, "for-each-ref", "--format=%(refname)", pattern, check=False)
+    return {ref[len(strip):] for ref in out.splitlines() if ref.startswith(strip)}
 
 
 def create(
