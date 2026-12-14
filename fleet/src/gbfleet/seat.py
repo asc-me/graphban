@@ -408,13 +408,12 @@ BOUND_ONLY_INSTRUCTION = (
 #:
 #: - The extra registrations happen FIRST, before any building. A seat is redeemable for 30
 #:   minutes after it is minted, and the first item alone usually takes longer than that.
-#: - The extra registrations DECLARE THE FIRST ONE AS THEIR PARENT. They are the same process,
-#:   which is what `parent_agent_id` means, and without it two seats on one credential read as
-#:   two independent sessions: the worker could be handed its own item to review. The
-#:   reviewer is a different process on a different seat and stays independent of all of them.
-#:   NOT the control, exactly like BOUNDARY: a child that leaves the argument out is not
-#:   stopped. That is one of the reasons `until_delegate.BATCH_CAP` is 1, and GRPH-2495 is
-#:   the server holding the rule itself.
+#: - NO registration declares a parent (GRPH-2495). The extra registrations are the same
+#:   process, and the SERVER knows it: the drain minted every mate's seat into the seed's
+#:   batch (`delegate(batch_of=)`), and `fleet.independent` answers False for two agents on
+#:   seats of one batch. This used to ask the child to set `parent_agent_id` on them, a
+#:   sentence rather than a control. The reviewer is a different process on a seat outside
+#:   the batch and stays independent of all of them.
 #: - Every held item is heartbeated under the agent id that holds it, or its lease lapses
 #:   while an earlier item is being built.
 #:
@@ -424,17 +423,17 @@ BOUND_ONLY_INSTRUCTION = (
 BATCH_INSTRUCTION = (
     "Register with `register_agent` using enrolment_code={code!r}, worktree={worktree!r} "
     "and branch={branch!r}.\n"
-    "You are a SEPARATE PROCESS, not a subagent. On this first registration do NOT set "
-    "parent_agent_id — you have no parent. Declaring one would make you and your reviewer "
+    "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id on any "
+    "registration — you have no parent. Declaring one would make you and your reviewer "
     "count as one call tree, and review across this fleet would stop meaning anything.\n"
     + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET +
     "This seat is a BATCH of {count} items that share files, to build in this order: "
     "{items}. Each item has its own bound seat, and registering on a seat claims its item "
     "for you. The registration above is for {item}; the `agent_id` in its reply is your "
     "FIRST agent id. Before you build anything, register once more for each other item, "
-    "with the same worktree, branch and capabilities, and with parent_agent_id set to your "
-    "FIRST agent id: {others}. Those registrations are still you, the same process, and "
-    "saying so is what stops you being handed your own work to review. Do it now: a seat "
+    "with the same worktree, branch and capabilities: {others}. Those registrations are "
+    "still you, the same process; the server already knows these seats are one batch, so "
+    "it will not hand you your own work to review. Do it now: a seat "
     "can only be redeemed for 30 minutes after it was minted. Read every reply's "
     "`assigned`. `claimed` means you HOLD that item under the agent_id that reply returned. "
     "`taken` means somebody else holds it (the reply says who): leave that item out and "
@@ -471,16 +470,15 @@ def batch_of(seat: "Seat") -> list[tuple[str, str]]:
 def subagent_clause(subagents: int | None, *, batch: bool = False) -> str:
     """The run's cap on vendor subagents, as one paragraph (GRPH-1726). Empty when the flag
     was omitted, so the instruction stays byte-identical. Advice, not a deny: no adapter
-    strips the tool. On a `batch` seat the last sentence names the one place the child does
-    declare a parent (GRPH-2451), so the two paragraphs do not disagree."""
+    strips the tool. `batch` is accepted for the caller's convenience: since GRPH-2495 a batch
+    child declares no parent either, so both seats get the same sentence."""
     if subagents is None:
         return ""
     if subagents == 0:
         return ("Do not spawn vendor subagents (Task, spawn_subagent or the like). "
                 "Do the work yourself in this process.")
-    own = ("You, the fleet child, set parent_agent_id only on the extra registrations of "
-           "your batch, as told above." if batch else
-           "You still do not set parent_agent_id yourself.")
+    del batch
+    own = "You still do not set parent_agent_id yourself."
     return (f"You may start at most {subagents} vendor subagent(s) (Task, spawn_subagent or "
             "the like). Those subagents do not register, do not set parent_agent_id, and do "
             "not call claim, sign_off, bounce, or mint_enrolment. You, the fleet child, "

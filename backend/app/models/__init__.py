@@ -1175,6 +1175,12 @@ class Enrolment(Base):
     #: and meaningless without `item_id`; both combinations are refused at mint.
     bound_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(),
                                              nullable=False)
+    #: The BATCH this seat belongs to (GRPH-2495): the id of the batch's first seat, the one
+    #: bound to the seed item. NULL on the seed itself and on every seat that is not a batch
+    #: mate. A batch is one worker redeeming several bound seats, so its agent rows are ONE
+    #: process: `fleet.independent` answers False for two agents whose seats share a batch,
+    #: without either declaring a parent. Written by the server from `delegate(batch_of=)`.
+    batch_of: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     #: The run this seat belongs to (GRPH-2214). NULL on seats minted before runs.
     run_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

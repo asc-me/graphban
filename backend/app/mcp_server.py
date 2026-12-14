@@ -2419,6 +2419,11 @@ _FLEET_ONLY_ARGS = {
             "description": "Close your open delegation on `id` and open nothing. "
                            "For a spawn that never started.",
         },
+        # GRPH-2495. A batch mate's seat: its agent and the seed's are one worker.
+        "batch_of": {
+            "type": "string",
+            "description": "The seed's delegation_id: mint this seat into its batch.",
+        },
     },
     "mint_enrolment": {
         **_SEAT_SCOPE_ARG,
@@ -3985,6 +3990,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 seat=bool(args.get("seat")), api_key=key, wave=args.get("wave"),
                 acknowledge_reach=bool(args.get("acknowledge_reach")),
                 bound_only=bool(args.get("bound_only")),
+                # GRPH-2495. Read off the seats by `independent`, never declared by the child.
+                batch_of=args.get("batch_of") or None,
                 # The ITEM's project, not the key's default: a scope has to belong to the
                 # same project as the work it bounds, and `_scoped_item` has already proved
                 # the caller may read this one.
