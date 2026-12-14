@@ -2136,6 +2136,10 @@ def _loop(
         # whole build (GRPH-1342). What still blocks is a live REVIEW spawn of this branch —
         # it has not claimed yet, so a second would stack reviewers on the same rows — and,
         # when anything is live, the memory gate and child cap like every other spawn.
+        # GRPH-2494. Poll again before the review rows are matched against `live`: a review
+        # spawn that exited since the top of this pass claimed nothing and holds nothing, so
+        # its rows get a new reviewer now. The next pass's `finished` reaps and records it.
+        live = [c for c in live if c.running]
         review_busy = _review_busy(live, review_spawned)
         # GRPH-1392: CI is read only when this branch would spawn — one `gh pr view` per row,
         # not paid on a poll where `need` or a live review spawn decides nothing spawns.

@@ -158,6 +158,7 @@ def _review_waits_on_live(wave: Wave, unheld: list, live: list, *,
             observe.emit("review_waits_on_live_child", review=rid,
                          pid=pid, item=item, gate=gate or "")
 
+    live = [c for c in live if not _exited(c)]
     for row in unheld:
         rid = str(row["id"])
         named = False
@@ -183,7 +184,16 @@ def _review_busy(live: list, review_spawned: list | tuple) -> bool:
     out of the next spawn's reach, and the rows nobody holds should not wait the 15-30
     minutes its review takes. The memory gate and child cap still apply to every spawn.
     """
-    return any(c in review_spawned and not _has_claimed(c) for c in live)
+    return any(c in review_spawned and not _has_claimed(c) and not _exited(c) for c in live)
+
+
+def _exited(child) -> bool:
+    """Polled now: the child's process has exited (GRPH-2494). `live` is read at the top of
+    a pass and the review branch runs many server reads later, so a reviewer that died in
+    between, or one adopted as a zombie, must not hold the rows it never claimed. The next
+    pass's `finished` reaps it and records its outcome."""
+    poll = getattr(getattr(child, "process", None), "poll", None)
+    return callable(poll) and poll() is not None
 
 
 def _has_claimed(child) -> bool:
