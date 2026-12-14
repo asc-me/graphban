@@ -564,22 +564,26 @@ def _spawn_one(
             and len(wave.resume_blocked) == blocked_before
             and len(wave.failures) > mark[0]):
         # The resume started nothing: the child exited, or was stopped at its window,
-        # without registering. Whatever the adapter said, that is "session gone" — a fresh
-        # child on the SAME seat, which was never redeemed. The failed launch is not counted
-        # against the adapter: a session it no longer holds is not a broken adapter.
+        # without registering. GRPH-2450 (part 9): that is one of two things and never a
+        # third. The adapter's own module says whether what the child printed is its exact
+        # "context full" signature; every other failure, an unknown or changed error
+        # included, is "session gone". Both mean a fresh child on the SAME seat, which was
+        # never redeemed. The failed launch is not counted against the adapter: a session
+        # it no longer holds, or one that is full, is not a broken adapter.
         said = wave.failures[-1]
+        outcome, why = warm_mod.resume_failed(warm.adapter, warm.resumed, said)
         observe.emit("warm_resume_failed", item=seat.item or "", adapter=warm.adapter,
-                     session=warm.resumed,
+                     session=warm.resumed, outcome=outcome,
                      detail=f"{seat.item}: the resume of {warm.adapter} session "
                             f"{warm.resumed} started no child ({said.splitlines()[0][:200]}); "
-                            "starting a fresh child with the notes")
+                            f"read as {outcome.replace('_', ' ')}, starting a fresh child "
+                            "with the notes")
         del wave.failures[mark[0]:]
         del wave.unredeemed[mark[1]:]
         wave.unused_seats = mark[2]
         wave.adapters.streak = dict(mark[3])
         wave.adapters.dead = dict(mark[4])
-        warm.force_fresh = (f"the resume of session {warm.resumed} started no child, "
-                            "so the session is treated as gone")
+        warm.force_fresh = why
         warm.resumed = ""
         start()
     occupied.update(c.branch for c in children)

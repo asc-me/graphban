@@ -22,6 +22,10 @@ which never forces a merge that conflicts), and the resume turn lists the files 
 changed since the session's last turn (GRPH-2448): `changed_since` asks git, from the
 worktree that merge produced and the last-turn time on the session's attempt record.
 
+A resume that starts no child is read by `resume_failed` as one of two things (GRPH-2450):
+the adapter's own exact "context full" signature, or "session gone" for every other failure.
+Both start a fresh child with the notes.
+
 A fresh child never writes to the abandoned session: it is a new process with a new session,
 on the item's branch as committed and pushed.
 """
@@ -205,6 +209,35 @@ def decide(rework: Rework | None, adapter: str, *, now: float | None = None,
         return Decision(False, why=f"the session's last turn was {_span(age)} ago, past the "
                                    f"{_span(limit)} window")
     return Decision(True, session_id=sid)
+
+
+#: The two things a resume that started no child can mean (GRPH-2450, P125 part 9). There is
+#: no third: whatever is not the adapter's exact "context full" signature is "session gone".
+CONTEXT_FULL = "context_full"
+SESSION_GONE = "session_gone"
+
+
+def resume_failed(adapter: str, session_id: str, said: str) -> tuple[str, str]:
+    """`(outcome, why)` for a resume of `session_id` that started no child (GRPH-2450).
+
+    `said` is what the failed child left behind: the launch failure's text, which carries
+    the tail of both of its streams. The adapter's own module is asked whether that holds
+    its exact "context full" signature (`adapters.context_full`). ANY other failure is
+    `SESSION_GONE`: a session the adapter no longer holds, an error nobody has seen, a
+    wording the vendor changed, a child killed at its registration window, and an adapter
+    with no such signal at all. Nothing here reads the words itself, and nothing is left
+    unclassified.
+
+    Both outcomes start a fresh child with the notes of every earlier attempt, so a misread
+    signal costs only the warm context. `why` is the reason that child's `warm_fresh` gives.
+    """
+    full = adapters.context_full(adapter, said or "", said or "")
+    if full:
+        return CONTEXT_FULL, (f"the resume of session {session_id} started no child: "
+                              f"{adapter or '?'} reported the session's context is full "
+                              f"({full[:200]})")
+    return SESSION_GONE, (f"the resume of session {session_id} started no child, so the "
+                          "session is treated as gone")
 
 
 def _paths(paths) -> str:
