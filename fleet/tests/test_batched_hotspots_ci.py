@@ -16,9 +16,9 @@ session was only ever recorded on the seed. Three things are pinned here:
   item it never held (`supervisor._report_batch_sessions`); a second rework naming a session
   a live child is already resuming waits for that child (`_session_holder`).
 
-Batching is OFF at the default cap (`BATCH_CAP == 1`) until each batch item has its own
-branch and PR (GRPH-2453); these tests ask `_delegate_next` for a cap by name, and the loop
-test sets the constant.
+Each batch item is built on a branch of its own (GRPH-2453), which is why CI can answer
+for one item and not the other. These tests ask `_delegate_next` for a cap by name, and the
+loop test sets the constant (`BATCH_CAP`), so they do not depend on the default.
 
 Sabotage, each run against this file:
 - In `_delegate_next`, drop the `batch_mates` call ("disable batching"): the two-item test
