@@ -4423,6 +4423,17 @@ class Merger:
                     self._verified[item_id] = receipt
                     self._save_verified()
                 continue
+            # GRPH-2511: a PR found MERGED at a head the sign-off does not cover was written
+            # on the item once. Re-asking GitHub cannot change it, so it is read from the row:
+            # the wave report still names the skip, and nothing is emitted again.
+            if propose_mod.uncovered_merge(row):
+                self._seen.add(item_id)
+                self.watching.pop(item_id, None)
+                if wave is not None:
+                    got = self._recorded_uncovered(item_id, row)
+                    wave.merged[item_id] = got
+                    self.said[item_id] = self._said_key(got)
+                continue
             # Check for fleet.sign_off attestation naming a commit.
             if not propose_mod.reviewed_commit(row):
                 continue
@@ -4440,6 +4451,33 @@ class Merger:
             item=item_id, selector=selector or propose_mod.pr_selector(item) or "",
             skipped=True, checked=("merge-receipt",),
             reason=f"already merged and recorded ({receipt})")
+
+    def _recorded_uncovered(self, item_id: str, item: dict,
+                            selector: str = "") -> "propose_mod.Merged":
+        """The final skip for an item whose PR merged at an unreviewed head, as recorded on
+        the item (GRPH-2511). Not a merge: `ok` stays False and no commit is claimed."""
+        return propose_mod.Merged(
+            item=item_id, selector=selector or propose_mod.pr_selector(item) or "",
+            skipped=True, uncovered=True, checked=("uncovered-merge-recorded",),
+            reason=propose_mod.uncovered_merge(item))
+
+    def _record_uncovered(self, wave: Wave, got: "propose_mod.Merged") -> None:
+        """Write the uncovered-merge skip on the item once (GRPH-2511): a `note` naming the
+        PR, the merged head and the reviewed commit. Not a `url` receipt — nothing here says
+        the merge is covered by review — and the item's status is left alone."""
+        pr = got.url or got.selector or "the PR"
+        try:
+            self.client.call("update_item", id=got.item, evidence=[{
+                "kind": "note",
+                "detail": f"{propose_mod.UNCOVERED_MERGE_PREFIX} {pr}: {got.reason}",
+                "url": got.url,
+            }])
+        except NotPermitted as exc:
+            self._disable(f"cannot record the uncovered merge of {got.item}: {exc}")
+        except (ToolFailed, ServerUnreachable) as exc:
+            # Unrecorded is the old behaviour: the next process asks again. Said, not fatal.
+            observe.emit("merge_unread", item=got.item,
+                         detail=f"uncovered merge not recorded: {exc}")
 
     def _hold_merge_lease(self) -> bool:
         """May this host merge now? True only when it holds its drain's merger lease, or when
@@ -4534,6 +4572,10 @@ class Merger:
             # Skipped, which is final: the item leaves `watching` and no later tick re-asks.
             self.watching.pop(item_id, None)
             return self._recorded_skip(item_id, item, selector)
+        if propose_mod.uncovered_merge(item):
+            # GRPH-2511: already found merged at an unreviewed head and written down.
+            self.watching.pop(item_id, None)
+            return self._recorded_uncovered(item_id, item, selector)
         got = propose_mod.merge(
             self.repo, item_id, selector,
             reviewed=propose_mod.reviewed_commit(item),
@@ -4562,6 +4604,8 @@ class Merger:
             got = self._require_on_default(got)
         if got.ok and got.commit:
             got = self._record(wave, got)
+        if got.uncovered and got.skipped and not got.ok:
+            self._record_uncovered(wave, got)
         if got.conflicts or got.rereview:
             self._bounce(wave, item_id, got)
         elif _should_leave_done(got):
@@ -4844,8 +4888,12 @@ class Merger:
         except OSError:
             return
 
+    @staticmethod
+    def _said_key(got: "propose_mod.Merged") -> str:
+        return f"{got.ok}|{got.pending}|{got.skipped}|{got.reason}|{got.release}"
+
     def _say(self, item_id: str, got: "propose_mod.Merged") -> None:
-        key = f"{got.ok}|{got.pending}|{got.skipped}|{got.reason}|{got.release}"
+        key = self._said_key(got)
         if self.said.get(item_id) == key:
             return
         self.said[item_id] = key
