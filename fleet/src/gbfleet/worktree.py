@@ -402,10 +402,13 @@ class TakenNames:
 def taken_wave_names(repo: Path | str, wave: str) -> TakenNames:
     """The `gb/<wave>-*` heads already taken, from one remote read plus local refs (GRPH-2496).
 
-    The read is one `git ls-remote` for the wave's prefix. Local, no network: the clone's
-    remote-tracking heads (`refs/remotes/<remote>/gb/<wave>-*`, filled by its ordinary
-    fetches). A cut used to make a claim push and a per-name read for every taken name,
-    about 3 s apiece: hundreds of names meant minutes and hundreds of ssh connections.
+    The read is one `git ls-remote --heads` for the wave's prefix, and when it succeeds
+    its answer is the whole skip set. The clone's remote-tracking heads
+    (`refs/remotes/<remote>/gb/<wave>-*`) are used ONLY when the read fails, as the best
+    this clone knows. They are never pruned, so after a success they would keep skipping a
+    head somebody deleted on the remote. A cut used to make a claim push and a per-name
+    read for every taken name, about 3 s apiece: hundreds of names meant minutes and
+    hundreds of ssh connections.
     """
     prefix = wave_prefix(wave)
     remote = remote_for(repo)
@@ -429,7 +432,9 @@ def taken_wave_names(repo: Path | str, wave: str) -> TakenNames:
                 f"{name} exists on {remote} at {parts[0][:12]}; refusing to cut onto a "
                 "branch the remote already has"
             )
-    return TakenNames(frozenset(tracking) | frozenset(heads), heads=heads, read=True)
+    # The fresh read is authoritative for heads. Tracking refs are never pruned here
+    # (fetch.prune is off), so a head deleted on the remote would stay skipped forever.
+    return TakenNames(frozenset(heads), heads=heads, read=True)
 
 
 def _ref_names(repo: Path | str, pattern: str, strip: str) -> set[str]:

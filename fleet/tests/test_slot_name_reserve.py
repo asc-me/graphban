@@ -859,3 +859,28 @@ def test_a_failed_pre_read_asks_each_name_and_says_it_did_not_read(
     assert not wave.failures, wave.failures
     assert [t.branch for t in no_launch] == ["gb/w-51"]
     assert sorted(per_name) == sorted(f"refs/heads/gb/w-{n}" for n in range(1, 52))
+
+
+def test_a_head_deleted_on_the_remote_is_not_skipped_by_a_stale_tracking_ref(
+    world, no_launch,
+):
+    """The remote's heads are fetched into this clone's tracking refs, then deleted on the
+    remote. gbfleet never prunes tracking refs, so they stay. A successful read is the whole
+    answer: the deleted names are free, and the cut reuses gb/w-1 as the per-name check
+    always did. Sabotage: put `tracking |` back into the success branch of
+    `taken_wave_names` and this fails."""
+    _heads(world.origin, 1, 50, world.main)
+    _git(world.a, "fetch", "-q", "origin")
+    assert "refs/remotes/origin/gb/w-1" in _git(world.a, "for-each-ref", "--format=%(refname)")
+    for n in range(1, 51):
+        _git(world.origin, "update-ref", "-d", f"refs/heads/gb/w-{n}")
+
+    named = wt.taken_wave_names(world.a, "w")
+    assert named.read is True
+    assert named.heads == {} and not named.names
+
+    wave = _cut(world.a, world.tmp / "ws-a", "w")
+
+    assert not wave.failures, wave.failures
+    assert [t.branch for t in no_launch] == ["gb/w-1"]
+    assert wave.remote_taken == []
