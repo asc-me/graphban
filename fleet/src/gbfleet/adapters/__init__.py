@@ -418,6 +418,11 @@ class Adapter:
         for the reason `account_limit` gives: a guess that fired on the word "context" would
         throw away sessions that were fine. An adapter with no such signal relies on the
         resume cap. A non-empty answer makes the next rework a fresh child with the notes.
+
+        GRPH-2450 (part 9): a module that overrides this names the EXACT signature it
+        matches as its `CONTEXT_FULL`, measured off its CLI and pinned by
+        `tests/test_warm_rework_signature.py`. Anything else a failed resume printed is
+        "session gone" (`warm.resume_failed`), which starts a fresh child just the same.
         """
         return ""
 

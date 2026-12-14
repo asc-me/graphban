@@ -116,6 +116,29 @@ CATALOG_TIMEOUT = 20.0
 #: "You've hit your usage limit" and goes on to a reset time or an upgrade link.
 _LIMIT = "hit your usage limit"
 
+#: GRPH-2450 (P125 Warm rework, part 9). The EXACT signature this module treats as "context
+#: full": a `--json` event of type `error` or `turn.failed` whose message starts with this
+#: sentence.
+#:
+#: Measured on 0.174.0 (fixture `codex_context_full.jsonl`) with one turn under codex's own
+#: 1,048,576-character input cap and over the model's window. Exit 1, nothing on stderr, and
+#: stdout was exactly:
+#:
+#:     {"type":"thread.started","thread_id":"<uuid>"}
+#:     {"type":"turn.started"}
+#:     {"type":"error","message":"Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."}
+#:     {"type":"turn.failed","error":{"message":"<the same sentence>"}}
+#:
+#: Only those two event types are read. The same words inside an `item.completed` are a
+#: command's output or the model's own message (a child that printed this file, say), not
+#: the CLI reporting a failure. A turn OVER the character cap is a different error
+#: (`Input exceeds the maximum length of 1048576 characters`, on stderr, no events) and is
+#: not matched: it says the turn was too big, not that the thread is full.
+CONTEXT_FULL = "Codex ran out of room in the model's context window."
+
+#: The `--json` event types that carry a turn's failure.
+_FAILURE_EVENTS = ("error", "turn.failed")
+
 
 class CatalogUnreadable(AdapterError):
     """`codex debug models` failed, timed out, or printed something that is not a catalog.
@@ -390,6 +413,30 @@ class Codex(Adapter):
             del options[at:at + 2]
         return replace(launch, argv=[argv[0], "exec", "--cd", str(cwd), "resume",
                                      *options, session_id, "-"])
+
+    def context_full(self, stdout: str, stderr: str) -> str:
+        """What codex said when its context was full, or "" (GRPH-2450).
+
+        Non-empty only for an `error` or `turn.failed` event whose message starts with
+        `CONTEXT_FULL`; the answer is that message. Both streams are read for the event,
+        since the drain hands a failed resume's output over as one text. Any other event,
+        any other message and the sentence outside an event are all "".
+        """
+        for stream in (stdout or "", stderr or ""):
+            for line in stream.splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict) or event.get("type") not in _FAILURE_EVENTS:
+                    continue
+                said = _event_message(line)
+                if said.startswith(CONTEXT_FULL):
+                    return said.strip()
+        return ""
 
     def known_models(self, binary: Path) -> frozenset[str] | None:
         """Every `slug` in `codex debug models`, or None when that cannot be read.
