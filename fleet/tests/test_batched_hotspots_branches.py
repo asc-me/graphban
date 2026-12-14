@@ -14,6 +14,9 @@ One worker builds a batch in one worktree, and every item of it is still deliver
 - Merging main into the next item's branch. The worker runs `seat.batch_step_commands`
   before it builds each later item. The test here runs those exact commands in a real
   repository with a remote, after the first item's branch has merged.
+- A worker that stops on a later item's branch. The supervisor knows it by its first item;
+  `worktree.reap_held` reads the checked-out branch, so uncommitted work is salvaged for
+  the item whose branch it is on.
 
 Sabotage, each run against this file:
 - Set `BATCH_CAP = 4`: the cap test fails (the fourth item rides in the first batch).
@@ -32,6 +35,9 @@ Sabotage, each run against this file:
   capabilities" again: the factory test and the loop test fail.
 - In `batch_step_commands`, drop the merge: the merge test fails.
 - In `batch_mates`, drop the `_carries_prior_work` check: the prior-work tests fail.
+- In `reap_held`, drop the `batch_item_on` branch: the stopped-on-a-later-branch test and
+  the receipt test fail (the salvage on GRPH-2's branch names GRPH-1).
+- In `_reap_exited`, nothing is asserted here; `_note_batch_salvage` is tested directly.
 """
 from __future__ import annotations
 
@@ -438,3 +444,101 @@ def test_prior_work_is_read_from_the_recorded_branch(git_repo: Path, tmp_path: P
     _delegate_next(planner, "GRPH-A1", "w", set(), None, repo=git_repo, base="main",
                    bound_out=flags)
     assert [i for i, _ in flags["batch"]] == ["A", "C"], "B keeps a seat of its own"
+
+
+# ---- a batch worker that stops on a later item's branch ---------------------------------------
+
+def _batch_tree(git_repo: Path, tmp_path: Path):
+    """A batch worker's worktree: GRPH-1 committed on the worktree's branch, GRPH-2's branch
+    cut from main. Returns the `Worktree` the supervisor holds (the FIRST item's branch),
+    GRPH-1's commit and GRPH-2's branch."""
+    base = _git(git_repo, "rev-parse", "main")
+    wt = tmp_path / "wt"
+    _git(git_repo, "worktree", "add", "-q", "-b", "gb/w-1", str(wt))
+    first = _commit(wt, "a.txt", "GRPH-1: the first item")
+    nxt = cut_batch_branches(git_repo, "gb/w-1", "main", ["GRPH-1", "GRPH-2"])[1].branch
+    return Worktree(path=wt, branch="gb/w-1", repo=git_repo, base=base), first, nxt
+
+
+def test_a_worker_stopped_on_a_later_items_branch_is_salvaged_for_that_item(
+    git_repo: Path, tmp_path: Path,
+):
+    """The supervisor knows a batch worker by its first registration: its `Worktree` names
+    the first item's branch and its held items are the first item's. The worker stops with
+    uncommitted work while on GRPH-2's branch. That work is GRPH-2's: the salvage commit
+    names GRPH-2 and sits on GRPH-2's branch, and the first item's branch is reported as it
+    is, not as a salvage."""
+    tree, first, nxt = _batch_tree(git_repo, tmp_path)
+    _git(tree.path, "switch", "-q", nxt)
+    (tree.path / "b.txt").write_text("half of GRPH-2\n", encoding="utf-8")
+
+    reaped = wt_mod.reap_held(tree, "fake", ["GRPH-1"])
+
+    assert reaped.removed and reaped.disposition is wt_mod.Disposition.CLEAN
+    assert reaped.salvage is None, "nothing was salvaged onto the first item's branch"
+    assert reaped.siblings == (("GRPH-2", nxt),)
+    assert _git(git_repo, "log", "-1", "--format=%s", nxt) == \
+        "WIP: salvaged by gbfleet (fake) items=GRPH-2"
+    assert _git(git_repo, "show", f"{nxt}:b.txt") == "half of GRPH-2"
+    # The first item's branch is its finished commit, untouched, and not a salvage.
+    assert _git(git_repo, "rev-parse", "gb/w-1") == first
+    assert not wt_mod.is_salvage_subject(_git(git_repo, "log", "-1", "--format=%s", "gb/w-1"))
+    # And the next spawn for GRPH-2 finds its work on the branch its item recorded.
+    row = {"id": "GRPH-2", "status": "next", "branch": nxt}
+    assert wt_mod.prior_branch_of(git_repo, row, "main") == nxt
+
+
+def test_a_clean_stop_on_a_later_items_branch_salvages_nothing(git_repo: Path, tmp_path: Path):
+    tree, first, nxt = _batch_tree(git_repo, tmp_path)
+    _git(tree.path, "switch", "-q", nxt)
+    reaped = wt_mod.reap_held(tree, "fake", ["GRPH-1"])
+    assert reaped.removed and reaped.disposition is wt_mod.Disposition.CLEAN
+    assert reaped.salvage is None and reaped.siblings == ()
+    assert _git(git_repo, "rev-parse", nxt) == _git(git_repo, "rev-parse", "main")
+
+
+def test_a_worker_stopped_on_its_first_branch_is_salvaged_as_before(
+    git_repo: Path, tmp_path: Path,
+):
+    tree, _first, nxt = _batch_tree(git_repo, tmp_path)
+    (tree.path / "more.txt").write_text("unfinished GRPH-1\n", encoding="utf-8")
+    reaped = wt_mod.reap_held(tree, "fake", ["GRPH-1"])
+    assert reaped.disposition is wt_mod.Disposition.SALVAGED and reaped.siblings == ()
+    assert _git(git_repo, "log", "-1", "--format=%s", "gb/w-1") == \
+        "WIP: salvaged by gbfleet (fake) items=GRPH-1"
+    assert _git(git_repo, "rev-parse", nxt) == _git(git_repo, "rev-parse", "main")
+
+
+def test_which_item_a_checked_out_branch_belongs_to():
+    assert wt_mod.batch_item_on("gb/w-1", "gb/w-1--GRPH-8") == "GRPH-8"
+    assert wt_mod.batch_item_on("gb/w-1", "gb/w-1--GRPH-8-2") == "GRPH-8", "the next free name"
+    assert wt_mod.batch_item_on("gb/w-1", "gb/w-1") == ""
+    assert wt_mod.batch_item_on("gb/w-1", "gb/w-10--GRPH-8") == "", "another worker's batch"
+    assert wt_mod.batch_item_on("gb/w-1", "gb/w-1--scratch") == "", "not an item's branch"
+    assert wt_mod.batch_item_on("gb/w-1", "HEAD") == "" and wt_mod.batch_item_on("", "x") == ""
+
+
+def test_the_later_items_salvage_is_receipted_on_that_item_and_not_the_first(
+    git_repo: Path, tmp_path: Path,
+):
+    """The supervisor's half: the receipt names GRPH-2, its branch and the salvage commit.
+    Nothing is recorded on GRPH-1, whose branch carries none of it."""
+    from gbfleet import supervisor
+
+    tree, _first, nxt = _batch_tree(git_repo, tmp_path)
+    _git(tree.path, "switch", "-q", nxt)
+    (tree.path / "b.txt").write_text("half of GRPH-2\n", encoding="utf-8")
+    reaped = wt_mod.reap_held(tree, "fake", ["GRPH-1"])
+    ledger = _Ledger()
+    wave = supervisor.Wave()
+
+    supervisor._note_batch_salvage(wave, ledger, tree, reaped)
+
+    assert ledger.posts == [{"item_id": "GRPH-2", "kind": "salvage", "branch": nxt,
+                             "commit": _git(git_repo, "rev-parse", nxt), "reason": None}]
+    assert nxt in wave.published, "a push was attempted for that branch"
+    # Any other reap has nothing for it to do.
+    quiet = _Ledger()
+    supervisor._note_batch_salvage(wave, quiet, tree, wt_mod.Reaped(
+        disposition=wt_mod.Disposition.CLEAN, branch="gb/w-1"))
+    assert quiet.posts == []

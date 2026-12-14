@@ -1704,6 +1704,20 @@ def cut_batch_branches(repo: Path | str, branch: str, trunk: str,
     return rows
 
 
+def batch_item_on(branch: str, checked_out: str) -> str:
+    """The batch item `checked_out` belongs to, when it was cut off `branch`, else "".
+
+    `gb/w-1--GRPH-8` (or `gb/w-1--GRPH-8-2`) off `gb/w-1` is GRPH-8's. Read from the name
+    because that is the only record: the supervisor knows a batch worker by its first
+    registration, and so by its first item's branch.
+    """
+    prefix = f"{branch}{ITEM_BRANCH_SEP}"
+    if not branch or not (checked_out or "").startswith(prefix):
+        return ""
+    found = _ITEM_ID.match(checked_out[len(prefix):])
+    return f"{found.group(1)}-{found.group(2)}" if found else ""
+
+
 # ---- which item a commit belongs to (GRPH-1407) -----------------------------------------------
 #
 # A bound worker builds its item, moves it to review, and keeps going. When it claimed and built
@@ -1836,8 +1850,28 @@ def reap_held(wt: Worktree, adapter: str, items: list[str] | tuple[str, ...] = (
     which item is not something the supervisor can know, and guessing is how work is lost.
     Each item resumes from all of it; what it no longer does is share a commit, and so a PR,
     with the others.
+
+    A batch worker's worktree may be on a later item's own branch (GRPH-2453). Then there is
+    one salvage, on that branch and for that item, and `siblings` names it; see below.
     """
     held = [i for i in dict.fromkeys(items) if i]
+    on = _git(wt.path, "rev-parse", "--abbrev-ref", "HEAD", check=False).strip()
+    later = batch_item_on(wt.branch, on)
+    if later:
+        # GRPH-2453. A batch worker stopped while its worktree was on a LATER item's branch.
+        # What is uncommitted there is that item's: the salvage lands on that branch (it is
+        # the one checked out) and names that item, so `choose_resume` and a reader find it
+        # under the right one. `wt.branch`, the first item's, carries no salvage and is
+        # reported as it is; the later item is returned as a sibling for the caller to
+        # publish and receipt. Named for the first item, this was a salvage for one item
+        # sitting on another item's branch, with a receipt pointing at a branch without it.
+        reaped = reap(wt, message=salvage_message(adapter, [later]))
+        if not (reaped.salvage and reaped.salvage.committed):
+            return reaped
+        return replace(
+            reaped, salvage=None, siblings=((later, on),),
+            disposition=(Disposition.CLEAN if reaped.disposition is Disposition.SALVAGED
+                         else reaped.disposition))
     reaped = reap(wt, message=salvage_message(adapter, held[:1]))
     commit = reaped.salvage.commit if reaped.salvage and reaped.salvage.committed else None
     if not commit or len(held) < 2:
