@@ -59,6 +59,33 @@ has no line filter, so the run filters the clusters to the line's items itself.
 - Run the line drain in its own clone. There is one supervisor lock per checkout, unchanged,
   so do not start `--line` on a checkout a `--prd` drain holds.
 
+### One worker for items that share files (batched hotspots)
+
+When two or more ready items share a declared touchpoint, and so sit in one collision
+cluster, `gbfleet until` hands up to three of them to ONE worker (`BATCH_CAP` in
+`fleet/src/gbfleet/until_delegate.py`; 1 turns batching off). The worker builds them one
+after another in one session and one worktree. Each item is still delivered alone:
+
+- **A branch per item, cut from the trunk.** The first item keeps the worktree's branch
+  (`gb/<wave>-N`). Each later item gets `gb/<wave>-N--<item>`, cut from `--base` (else the
+  remote's default branch) when the child starts. The log has one `batch_branch` event per
+  item, and each cut branch's base is recorded on its item (`cut_from`).
+- **A PR, a CI run and a review per item.** The worker registers each item's seat with that
+  item's branch, so the item's own `branch` names it. The drain opens each review row's PR
+  from that field, and each item is reviewed and signed off on its own. One worker's
+  registrations are never handed each other's work to review.
+- **Main is merged into the next item's branch by the same worker.** Before it builds each
+  later item, and again before it hands that item to review, the worker switches to the
+  item's branch, fetches and merges the trunk. Once an earlier item has merged, that is how
+  its work reaches the next one. A conflict is the worker's to resolve; nothing is rebased
+  or forced.
+
+Not batched: items with different tiers or reach, a cluster the server grouped on inferred
+touch areas (`predicted: true`), a member on another PRD or line in a multi-scope drain, and
+an item that already has a branch of its own to continue from (a bounce, or commits on its
+recorded branch). Each of those keeps a seat of its own, and a `batch_skipped` event says
+which rule left it out. A fourth overlapping item waits for the next worker.
+
 ### Reusing an installed service's key (`--credential`)
 
 `gbfleet service install` normally reads `$GBFLEET_API_KEY` and writes it to an owner-only

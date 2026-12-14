@@ -420,6 +420,18 @@ BOUND_ONLY_INSTRUCTION = (
 #: `backend/tests/test_batch_seat_claims.py` pins the server half: the second registration
 #: claims while the first item is held or in review, `claim_next` does not, and the two
 #: registrations are not handed each other's work.
+#:
+#: GRPH-2453. "PR per item, from main": each item is built on a branch of its own, cut from
+#: the trunk, in this one worktree. Two things carry that, and each is said here:
+#:
+#: - Each extra registration names THAT ITEM'S branch. The server points an item's `branch`
+#:   at the branch its claimant registered (`_try_claim`), and the item's PR, its CI run and
+#:   its reviewer's fetch all read that field. Registered with the worktree's branch, every
+#:   item of the batch would have advertised the first item's branch.
+#: - The child switches branch before it builds each later item, then merges the trunk into
+#:   it (`batch_step_commands`). That merge is the PRD's "when one merges, the same worker
+#:   merges main into the next item's branch": an earlier item's work reaches a later one
+#:   through the trunk and no other way.
 BATCH_INSTRUCTION = (
     "Register with `register_agent` using enrolment_code={code!r}, worktree={worktree!r} "
     "and branch={branch!r}.\n"
@@ -431,7 +443,8 @@ BATCH_INSTRUCTION = (
     "{items}. Each item has its own bound seat, and registering on a seat claims its item "
     "for you. The registration above is for {item}; the `agent_id` in its reply is your "
     "FIRST agent id. Before you build anything, register once more for each other item, "
-    "with the same worktree, branch and capabilities: {others}. Those registrations are "
+    "with the same worktree and capabilities and with THAT ITEM'S OWN branch: {others}. "
+    "Those registrations are "
     "still you, the same process; the server already knows these seats are one batch, so "
     "it will not hand you your own work to review. Do it now: a seat "
     "can only be redeemed for 30 minutes after it was minted. Read every reply's "
@@ -439,6 +452,17 @@ BATCH_INSTRUCTION = (
     "`taken` means somebody else holds it (the reply says who): leave that item out and "
     "carry on with the rest; if every item is taken, EXIT — that is the normal end of your "
     "run, not a failure.\n"
+    "Each item is built on a branch of its own, cut from {trunk}, and becomes its own pull "
+    "request with its own review: {branches}. This worktree starts on {branch}, which is "
+    "{item}'s. Before you build each later item, with the tree clean, run these here, with "
+    "that item's branch: {step}. If the branch does not exist yet, cut it with `git switch "
+    "-c <branch> {trunk}`. The merge is how an earlier item of this batch reaches the next "
+    "one: once it has merged into {trunk}, merging {trunk} brings it to the branch you are "
+    "about to build on. Resolve a conflict keeping both sides and commit the merge (no "
+    "rebase, no force-push). Run the fetch and the merge once more just before you move "
+    "that item to review. Never commit one item's work on another item's branch, and never "
+    "merge one item's branch into another: work that has not merged into {trunk} is not "
+    "part of the next item.\n"
     "Build the items you hold one after another, in the listed order, in this session: read "
     "the item with get_item_details, build it, COMMIT it, then move it to review with "
     "evidence, passing the agent_id that holds it. While you work, heartbeat every item you "
@@ -450,6 +474,35 @@ BATCH_INSTRUCTION = (
     "batch reaches you through its seat, and reviewing is the other half of the work "
     "(PRD-39 D-h)."
 )
+
+
+#: What a batch child merges into the next item's branch when nobody named the trunk. The
+#: drain names it (`until_delegate.batch_factory`); this is the same fallback the conflict
+#: paragraph of `instruction_for` uses.
+BATCH_TRUNK_FALLBACK = "main"
+
+
+def batch_branch(branch: str, item: str) -> str:
+    """The branch a batch item after the first is built on (GRPH-2453).
+
+    `worktree.item_branch`, by the same rule, so the instruction a seat renders before any
+    branch exists names the branch the drain then cuts.
+    """
+    from .worktree import item_branch
+    return item_branch(branch, item)
+
+
+def batch_step_commands(branch: str, trunk: str = "") -> list[str]:
+    """What the worker runs, in its worktree, before it builds the item on `branch`.
+
+    Switch to the item's own branch, then merge the trunk into it (GRPH-2453). The fetch
+    comes first so the trunk is the remote's, with whatever merged while the worker built
+    the item before. A merge and never a rebase: the branch's own commits keep their shas.
+    `--no-edit`, so a merge commit never waits on an editor nobody is at.
+    `fleet/tests/test_batched_hotspots_branches.py` runs exactly these in a real repository.
+    """
+    return [f"git switch {branch}", "git fetch",
+            f"git merge --no-edit {trunk or BATCH_TRUNK_FALLBACK}"]
 
 
 def batch_of(seat: "Seat") -> list[tuple[str, str]]:
@@ -487,10 +540,23 @@ def subagent_clause(subagents: int | None, *, batch: bool = False) -> str:
 
 def instruction_for(seat: Seat, worktree: Path, branch: str, *,
                     behind_ref: str = "", conflicts: list[str] | None = None,
-                    subagents: int | None = None) -> str:
+                    subagents: int | None = None,
+                    batch_branches: dict[str, str] | None = None,
+                    trunk: str = "") -> str:
+    """The child's instruction for this seat.
+
+    `batch_branches` and `trunk` are for a batch seat (GRPH-2453): the branch each item is
+    built on, and the ref the worker merges into each. The drain passes both once it has
+    cut the branches; left out, the branches are named by `batch_branch` and the trunk is
+    `behind_ref`, else `BATCH_TRUNK_FALLBACK`. Neither changes any other seat's text.
+    """
     # `review_only` first. A seat cannot be both that and bound — the server refuses to mint
     # one that is — and if that ever changed, the narrower promise is the one to state.
     batch = batch_of(seat)
+    trunk = trunk or behind_ref or BATCH_TRUNK_FALLBACK
+    on = {i: (branch if n == 0 else str((batch_branches or {}).get(i)
+                                        or batch_branch(branch, i)))
+          for n, (i, _) in enumerate(batch)}
     if seat.review_only:
         tmpl = REVIEW_ONLY_INSTRUCTION
     elif seat.item and seat.bound_only:
@@ -504,8 +570,12 @@ def instruction_for(seat: Seat, worktree: Path, branch: str, *,
     text = tmpl.format(code=seat.code, worktree=str(worktree), branch=branch,
                        item=seat.item or "", count=len(batch),
                        items=", ".join(i for i, _ in batch),
-                       others="; ".join(f"{i} with enrolment_code={c!r}"
-                                        for i, c in batch[1:]))
+                       others="; ".join(f"{i} with enrolment_code={c!r} and branch={on[i]!r}"
+                                        for i, c in batch[1:]),
+                       trunk=trunk,
+                       branches=", ".join(f"{i} on {on[i]}" for i, _ in batch),
+                       step="; ".join(f"`{c}`" for c in
+                                      batch_step_commands("<branch>", trunk)))
     if seat.declare or seat.entitlements:
         # Spliced into the SAME sentence as the code, worktree and branch — the one every
         # vendor's child has delivered correctly — rather than a template placeholder, so the
