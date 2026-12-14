@@ -2309,6 +2309,17 @@ def independent(reviewer: Agent, author: Agent | None) -> bool:
         # every seat of the batch and it registered once per seat. The server recorded that
         # when the seats were minted (`delegate(batch_of=)`), so no declaration is needed.
         return not same_batch(reviewer, author)
+    # GRPH-2499. A SEATED reviewer of an UN-ENROLLED author, on one credential. The seat says
+    # nothing about the author, so the seat alone is not enough. Time says more: if the
+    # author's session had ENDED (presence lapsed) before this reviewer existed, the
+    # reviewer cannot be that session, and the seat is a server-issued identity nobody
+    # asserted for themselves. Both stamps are the server's. A live author still falls
+    # through to the declared discriminators, as before. Without this, an item built by an
+    # un-enrolled agent on a drain's credential could never be reviewed by any reviewer
+    # that drain starts: GRPH-2408 burned eight in one pass.
+    if reviewer.enrolment_id and not author.enrolment_id and session_ended_before(author,
+                                                                                    reviewer):
+        return True
     # Otherwise: independence must be EARNED by declaring something that differs, and
     # **absence is restrictive** — the polarity matters and used to be backwards. Treating an
     # undeclared host as "different" meant an agent that honestly reported its host disabled
@@ -2320,6 +2331,38 @@ def independent(reviewer: Agent, author: Agent | None) -> bool:
         if a is not None and b is not None and a != b:
             return True
     return False
+
+
+def session_ended_before(author: Agent, reviewer: Agent) -> bool:
+    """Had `author`'s presence lapsed before `reviewer` registered (GRPH-2499)?
+
+    Read from two server stamps: the author's `last_seen_at` plus the presence TTL, against
+    the reviewer's `registered_at`. Either stamp missing answers False: unknown is not ended.
+    """
+    seen = _aware(author.last_seen_at)
+    born = _aware(reviewer.registered_at)
+    if seen is None or born is None:
+        return False
+    return seen + timedelta(seconds=presence_ttl_seconds()) < born
+
+
+def seat_review_refusal(db: Session, item: Item, api_key_id: str | None) -> str:
+    """Would a NEW review seat on this credential be refused `item` as not independent?
+
+    "" when it would not, or when the question does not apply (not in review, no
+    credential). Otherwise `not independent of <author>`. A drain reads this before it
+    starts a reviewer (GRPH-2499): every reviewer it starts is a fresh seat on its own
+    credential, so this is the exact answer each of them would get at `claim_review`, asked
+    once instead of paid for once per child. The rule is `independent_of_built_by` itself,
+    run against a reviewer shaped like the one a drain would seat.
+    """
+    if item.status != "review" or not api_key_id or not item.built_by:
+        return ""
+    probe = Agent(id="(new seat)", api_key_id=api_key_id, enrolment_id="(new seat)",
+                  capabilities={}, registered_at=datetime.now(timezone.utc))
+    if independent_of_built_by(db, probe, item.built_by):
+        return ""
+    return f"not independent of {item.built_by}"
 
 
 def batch_key(db: Session, enrolment_id: str | None) -> str | None:

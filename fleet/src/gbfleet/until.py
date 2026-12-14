@@ -98,6 +98,7 @@ from .until_review import (
     review_needs_person, review_held_for_ci, CI_HELD_MARK, ci_held_line, review_hold_withheld,
     needs_person_line, REVIEW_REFUSED_DEPENDENCY, review_refusal, withheld_line, _refusals_said,
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
+    forget_review_reads, REVIEW_REFUSED,
 )
 from .until_merge import (
     verified_merges_path, _attested_here, _tip, _names_token, _url_text_names_item,
@@ -1604,6 +1605,8 @@ def _loop(
                     review_fails = 0
                 elif unheld_at_reap and not child.held_items:
                     review_fails += 1
+                    # GRPH-2499. Its refusal is read again before another reviewer starts.
+                    forget_review_reads(review_refused)
                 elif child.held_items:
                     review_fails = 0
             # READ THE EXIT RECORD BEFORE DROPPING THE CHILD (GRPH-834). `watch_tick` reports

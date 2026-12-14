@@ -3814,6 +3814,12 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             raise errors.NotFound(f"item not found: {args['id']}")
         # PRD-35 D2: the delegation brief rides on the read a planner already makes.
         details["brief"] = delegation_svc.brief(db, item, user_id=key.user_id)
+        # GRPH-2499. Whether a review seat on THIS credential would be refused the item as
+        # not independent of its builder. Only sent when it would: a drain reads it before
+        # it starts a reviewer that could only exit.
+        refused = fleet_svc.seat_review_refusal(db, item, getattr(key, "id", None))
+        if refused:
+            details["review_refused"] = refused
         return details
     if name == "suggest_next":
         item = items_svc.suggest_next(db, project_id=pid)
