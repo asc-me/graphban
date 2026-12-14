@@ -1397,6 +1397,22 @@ def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
     return mates
 
 
+def _grouped_on_a_guess(cluster: dict) -> bool:
+    """Did the server group this cluster on inferred touch areas (GRPH-2452)?
+
+    `collision_clusters` marks a cluster `predicted: true` when any member declared no
+    touchpoints and its areas were inferred. Such a cluster is never batched: a wrong guess
+    would put unrelated work on one worker, in one worktree. Its items go one at a time,
+    which is what the drain did before batching.
+
+    The flag is the server's, read off the cluster as the drain received it; `_clusters`,
+    the review-hold lift and the scheduler all copy a cluster's other fields through. A
+    cluster that carries no flag is judged on its items alone: `batch_mates` already
+    refuses a seed or a mate that declares no touchpoints, from each item's own record.
+    """
+    return bool(cluster.get("predicted"))
+
+
 def _delegate_batch(planner: Graphban, seed: str, seed_code: str, mates: list[str],
                     details_for: dict[str, dict], base_args: dict,
                     delegated: set[str]) -> list[tuple[str, str]]:
@@ -1479,6 +1495,10 @@ def _delegate_next(
     leaves in_progress. `batch_cap=None`, which is what the loop sends, is `BATCH_CAP` as it
     stands at this call. In a multi-scope drain a mate is on the scope the seed was seated
     under: its seat is minted with that scope.
+
+    GRPH-2452. Only a cluster grouped on DECLARED touchpoints is batched. One the server
+    marked `predicted: true` gets the seed's seat and nothing else, and its other members are
+    left undelegated for seats of their own on later passes (`_grouped_on_a_guess`).
 
     GRPH-2396. With `scopes` (a multi-scope drain) the clusters are the drain's, in the
     drain's order (blocking line fix, scope priority, oldest ready), with any whose scopes
@@ -1678,7 +1698,8 @@ def _delegate_next(
         # Server order, so a later stable sort keeps first-ready-by-id within one status.
         prepared.append({"clean": list(clean), "details_for": details_for,
                          "seat_scope": str(cluster.get("seat_scope") or ""),
-                         "items": list(items)})
+                         "items": list(items),
+                         "predicted": _grouped_on_a_guess(cluster)})
     old_first: str | None = None
     old_details: dict | None = None
     for row in prepared:
@@ -1800,6 +1821,13 @@ def _delegate_next(
             if code and bound_out is not None and not bound_out.get("bound_only"):
                 mates = batch_mates(seed, row["ranked"], details_for, request, batch_cap,
                                     scope=row["seat_scope"] if scopes is not None else None)
+                if mates and row["predicted"]:
+                    # GRPH-2452. Said, so "not batched" does not read as "nothing to batch".
+                    observe.emit("batch_skipped", item=seed,
+                                 detail=f"{seed}: its cluster is grouped on inferred touch "
+                                        f"areas (predicted); {', '.join(mates)} not batched "
+                                        "with it, one item at a time")
+                    mates = []
                 batch = _delegate_batch(planner, seed, code, mates, details_for,
                                         delegate_args, delegated) if mates else []
                 if len(batch) > 1:

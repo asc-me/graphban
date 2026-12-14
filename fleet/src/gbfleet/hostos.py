@@ -780,9 +780,18 @@ class ProcessTree:
     `subprocess` does not expose. Said plainly rather than left for someone to discover.
     """
 
-    def __init__(self, process: subprocess.Popen, *, attached: bool = False) -> None:
+    def __init__(
+        self, process: subprocess.Popen, *, attached: bool = False, own_group: bool = False
+    ) -> None:
         self.process = process
         self._job = None
+        # GRPH-2484. Whether this pid leads its own console process group — i.e. it was
+        # started with `spawn_kwargs()` and this code SAW that happen. Windows offers no
+        # way to ask a pid afterwards, so it is declared by the one caller that knows,
+        # and never assumed. An adopted pid cannot be vouched for (whoever started it may
+        # not have used the flag, and the pid may since have been reused), so `attached`
+        # overrides it.
+        self.own_group = own_group and not attached
         # An adopted pid is already in the job its original supervisor made (or in
         # none). Assigning it here would fail or steal; stop() then falls back to
         # signalling the pid (P30 D7).
@@ -799,6 +808,15 @@ class ProcessTree:
         """Ask the tree to stop, giving it a chance to flush and exit."""
         if not WINDOWS:
             _signal_group_posix(self.pid, signal.SIGTERM)
+            return
+        if not self.own_group:
+            # GRPH-2484. `os.kill(pid, CTRL_BREAK_EVENT)` is GenerateConsoleCtrlEvent,
+            # which addresses a process GROUP. Given a pid that leads no group it does
+            # not fail: the event goes to every process on the console — the
+            # supervisor, its siblings, the shell, and in CI the pytest runner and its
+            # xdist workers, which then die with 0xC000013A and no failing test. The
+            # Windows twin of `WouldSignalOurselves`. Skipping the courtesy leaves
+            # `kill()`, which is the guaranteed path, to do the stopping.
             return
         try:
             os.kill(self.pid, signal.CTRL_BREAK_EVENT)

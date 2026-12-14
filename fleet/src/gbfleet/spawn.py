@@ -453,7 +453,8 @@ def spawn(
         process=process,
         started_at=started,
         log_dir=log_dir,
-        tree=ProcessTree(process),
+        # `spawn_kwargs()` above made it a group leader; a CTRL_BREAK stays in it.
+        tree=ProcessTree(process, own_group=True),
         output=Output.watching(
             [p for p in (log_dir / _STDOUT, log_dir / _STDERR, launch.debug_path) if p],
             started_at=started,
