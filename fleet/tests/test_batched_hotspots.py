@@ -7,9 +7,10 @@ has the child redeem every one of them. The server half of that claim (a second 
 redeemed while the first item is held) is pinned in
 `backend/tests/test_batch_seat_claims.py`, against the real claim rule.
 
-Batching is OFF at the default cap (`BATCH_CAP == 1`) until each batch item has its own
-branch and PR (GRPH-2453). The `_delegate_next` tests ask for a cap by name; the loop test
-sets `until_delegate.BATCH_CAP`, the one constant the drain reads, and runs `until.run`.
+The default cap is the PRD's 3 (`BATCH_CAP`) since GRPH-2453 gave each batch item its own
+branch and PR (`test_batched_hotspots_branches.py`); 1 turns batching off. The
+`_delegate_next` tests ask for a cap by name or take the default; the loop tests set
+`until_delegate.BATCH_CAP`, the one constant the drain reads, and run `until.run`.
 
 Sabotage, each run against this file:
 - In `batch_mates`, drop the `(tier, reach) != key` check: the different-tier and
@@ -18,8 +19,8 @@ Sabotage, each run against this file:
   test, the cap test and the refused-mate test fail.
 - In `_delegate_batch`, delegate the mate with `seat=False` (the bounced hand-off, which
   gave the worker nothing to claim it through): the same three fail.
-- Set `BATCH_CAP = 3`: `test_the_default_delegates_one_item_per_seat` fails, and the
-  transitivity test's default-cap line with it.
+- Set `BATCH_CAP = 1` ("disable batching"): `test_the_default_cap_batches_and_one_turns_it_off`
+  fails, and the transitivity test's default-cap line with it.
 - In `instruction_for`, select `BOUND_INSTRUCTION` for a batch seat: the two batch
   instruction tests fail.
 - In `until._loop`, build the worker's `Seat` with `batch=()`:
@@ -38,7 +39,7 @@ from gbfleet import until, until_delegate
 from gbfleet.scheduler import Scope
 from gbfleet.seat import BOUND_INSTRUCTION, Seat, batch_of, instruction_for
 from gbfleet.until import _delegate_next
-from gbfleet.until_delegate import BATCH_CAP, batch_mates
+from gbfleet.until_delegate import batch_mates
 
 from tests.test_supervisor import KEY
 from tests.test_until import _capturing_factory, _clients
@@ -122,10 +123,18 @@ def test_two_ready_items_sharing_a_touchpoint_go_to_one_worker(tmp_path: Path):
     assert batch_of(seat) == [("A", "WORKER-A"), ("B", "WORKER-B")]
 
 
-def test_the_default_delegates_one_item_per_seat(tmp_path: Path):
-    """Batching is off until a batch item has its own branch and PR (GRPH-2453). At the
-    drain's default cap, two items that would batch get one delegation and no batch."""
-    assert BATCH_CAP == 1
+def test_the_default_cap_batches_and_one_turns_it_off(tmp_path: Path, monkeypatch):
+    """The drain's default cap is the PRD's 3 (GRPH-2453): with nothing passed, two items
+    that share a file go to one worker. A cap of 1 is batching off: one delegation, no
+    batch, and the second item is still offered to a seat of its own."""
+    assert until_delegate.BATCH_CAP == 3
+    seed, code, planner, flags, delegated = _run(
+        tmp_path, {"A": _item("A"), "B": _item("B")}, cap=None)
+    assert (seed, code) == ("A", "WORKER-A")
+    assert [d["id"] for d in planner.delegations] == ["A", "B"]
+    assert flags["batch"] == [("A", "WORKER-A"), ("B", "WORKER-B")]
+
+    monkeypatch.setattr(until_delegate, "BATCH_CAP", 1)
     seed, code, planner, flags, delegated = _run(
         tmp_path, {"A": _item("A"), "B": _item("B")}, cap=None)
     assert (seed, code) == ("A", "WORKER-A")
@@ -164,7 +173,8 @@ def test_a_member_joined_only_by_transitivity_is_not_a_mate():
     details = {"A": _item("A", tps=("x.py",)), "B": _item("B", tps=("x.py", "y.py")),
                "C": _item("C", tps=("y.py",))}
     assert batch_mates("A", ["A", "B", "C"], details, None, cap=3) == ["B"]
-    assert batch_mates("A", ["A", "B", "C"], details, None) == [], "off at the default cap"
+    assert batch_mates("A", ["A", "B", "C"], details, None) == ["B"], "the default cap is 3"
+    assert batch_mates("A", ["A", "B", "C"], details, None, cap=1) == [], "1 is off"
 
 
 def test_a_bound_only_seat_is_never_batched(tmp_path: Path):
@@ -271,9 +281,9 @@ def _drain(git_repo: Path, tmp_path: Path, scripts, state: Path):
 def test_the_loop_puts_the_batch_on_one_childs_seat(
     git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
 ):
-    """Acceptance 1, through the loop. The cap is the constant, set the way GRPH-2453 will
-    raise it; nothing here passes `batch_cap` or builds a `Seat`. Two delegations, ONE
-    child, and the instruction that child reads names both items and both seats."""
+    """Acceptance 1, through the loop. The cap is the constant; nothing here passes
+    `batch_cap` or builds a `Seat`. Two delegations, ONE child, and the instruction that
+    child reads names both items and both seats."""
     monkeypatch.setattr(until_delegate, "BATCH_CAP", 2)
     result, delegations, captured = _drain(git_repo, tmp_path, scripts, state)
     assert result.spawned == 1, result.detail
@@ -286,12 +296,12 @@ def test_the_loop_puts_the_batch_on_one_childs_seat(
     assert "This seat is BOUND to" not in text, "not the one-item instruction"
 
 
-def test_the_loop_at_the_default_cap_spawns_a_child_for_the_seed_alone(
-    git_repo: Path, tmp_path: Path, scripts, state: Path,
+def test_the_loop_with_batching_off_spawns_a_child_for_the_seed_alone(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
 ):
-    """The same drain with the constant as shipped: one delegation, and a child that is told
-    about GRPH-7 only. GRPH-8 was not delegated, so a later pass seats it on its own."""
-    assert until_delegate.BATCH_CAP == 1
+    """The same drain with the cap at 1: one delegation, and a child that is told about
+    GRPH-7 only. GRPH-8 was not delegated, so a later pass seats it on its own."""
+    monkeypatch.setattr(until_delegate, "BATCH_CAP", 1)
     result, delegations, captured = _drain(git_repo, tmp_path, scripts, state)
     assert result.spawned == 1, result.detail
     assert [d["id"] for d in delegations] == ["GRPH-7"]
@@ -313,7 +323,10 @@ def test_the_instruction_hands_every_item_through_its_own_seat(tmp_path: Path):
     assert "BATCH of 3 items" in text and "in this order: A, B, C." in text
     # The first item through the register sentence every seat has; the others by code.
     assert text.startswith("Register with `register_agent` using enrolment_code='WORKER-A'")
-    assert "B with enrolment_code='WORKER-B'; C with enrolment_code='WORKER-C'" in text
+    # GRPH-2453. Each of the others registers with ITS OWN branch, not the worktree's.
+    assert ("B with enrolment_code='WORKER-B' and branch='gb/w--B'; "
+            "C with enrolment_code='WORKER-C' and branch='gb/w--C'") in text
+    assert "with the same worktree and capabilities and with THAT ITEM'S OWN branch" in text
     # The extra registrations are the same process, and say so.
     # GRPH-2495. None of them declares a parent: the server knows the seats are one batch.
     assert "parent_agent_id set to" not in text

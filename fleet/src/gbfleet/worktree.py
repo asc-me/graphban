@@ -1623,6 +1623,101 @@ def item_branch(branch: str, item: str) -> str:
     return f"{branch}{ITEM_BRANCH_SEP}{item}"
 
 
+# ---- a branch per batch item (GRPH-2453, GRPH-P125 Batched hotspots) --------------------------
+#
+# One worker builds several items that share files, one after another, in ONE worktree. The
+# author chose "PR per item, from main": every item has a branch of its own, cut from the
+# trunk, and so a pull request, a CI run and a review of its own. The first item keeps the
+# worktree's branch. Each later one gets `item_branch(<that branch>, <item>)`, cut here before
+# the child starts, and the child switches to it before it builds that item.
+#
+# Cut from the TRUNK and never from the worktree's head. A resumed worktree's head carries the
+# first item's earlier commits, and a branch cut there would put them in the next item's PR,
+# which is the GRPH-948 shape this section exists to avoid. What an earlier item changes
+# reaches a later one through the trunk, once it has merged: the worker merges the trunk into
+# the next item's branch (`seat.batch_step_commands`).
+
+#: How many alternative names `cut_batch_branches` tries when the first is checked out
+#: somewhere else.
+BATCH_NAME_TRIES = 9
+
+
+@dataclass(frozen=True)
+class BatchBranch:
+    """The branch one batch item is built on (GRPH-2453)."""
+
+    item: str
+    branch: str
+    #: The commit the branch stood at when the child was started: the trunk commit it was
+    #: cut from, or the head of a branch that was already there. "" when it could not be read.
+    base: str = ""
+    #: True when this call created the branch. False for the first item (the worktree's own
+    #: branch) and for a branch that already existed, which is never moved.
+    cut: bool = False
+    #: Why no branch could be made for this item, or "". The child is then told to cut it.
+    reason: str = ""
+
+
+def cut_batch_branches(repo: Path | str, branch: str, trunk: str,
+                       items) -> list[BatchBranch]:
+    """A branch for every item of a batch, the first on `branch`, the rest cut from `trunk`.
+
+    `branch` is the worktree's own branch and stays the first item's. `trunk` is a commit
+    (or a ref naming one). Every later item gets `item_branch(branch, item)` at that commit.
+
+    Never moved, never forced. A branch already there under the item's name is that item's
+    earlier work and is kept as it stands; the worker merges the trunk into it before it
+    builds. One that another checkout has checked out cannot be switched to from this
+    worktree, so the next free `<name>-N` is cut instead. A branch git refuses to create is
+    returned with the reason, so the caller can say so and the child can cut it itself.
+    """
+    repo = Path(repo)
+    held = [i for i in dict.fromkeys(items) if i]
+    if not held:
+        return []
+    rows = [BatchBranch(item=held[0], branch=branch, base=_commit_sha(repo, branch))]
+    cut_at = _commit_sha(repo, trunk)
+    for item in held[1:]:
+        want = item_branch(branch, item)
+        if not cut_at:
+            rows.append(BatchBranch(item=item, branch=want,
+                                    reason=f"{trunk or 'the trunk'} names no commit here"))
+            continue
+        row = None
+        names = [want] + [f"{want}-{n}" for n in range(2, BATCH_NAME_TRIES + 1)]
+        for name in names:
+            if not branch_exists(repo, name):
+                try:
+                    _git(repo, "branch", name, cut_at)
+                except GitError as exc:
+                    row = BatchBranch(item=item, branch=name, reason=str(exc)[:200])
+                else:
+                    row = BatchBranch(item=item, branch=name, base=cut_at, cut=True)
+                break
+            if worktree_holding(repo, name) is None:
+                row = BatchBranch(item=item, branch=name, base=_commit_sha(repo, name))
+                break
+        rows.append(row or BatchBranch(
+            item=item, branch=want,
+            reason=f"{want} and {BATCH_NAME_TRIES - 1} names after it are checked out "
+                   "in other worktrees"))
+    return rows
+
+
+def batch_item_on(branch: str, checked_out: str) -> str:
+    """The batch item `checked_out` belongs to, when it was cut off `branch`, else "".
+
+    `gb/w-1--GRPH-8` (or `gb/w-1--GRPH-8-2`) off `gb/w-1` is GRPH-8's. Read from the name
+    because that is the only record: the supervisor knows a batch worker by its first
+    registration, and so by its first item's branch.
+    """
+    prefix = f"{branch}{ITEM_BRANCH_SEP}"
+    if not branch or not (checked_out or "").startswith(prefix):
+        return ""
+    found = _ITEM_ID.match(checked_out[len(prefix):])
+    return f"{found.group(1)}-{found.group(2)}" if found else ""
+
+
 # ---- which item a commit belongs to (GRPH-1407) -----------------------------------------------
 #
 # A bound worker builds its item, moves it to review, and keeps going. When it claimed and built
@@ -1755,8 +1850,28 @@ def reap_held(wt: Worktree, adapter: str, items: list[str] | tuple[str, ...] = (
     which item is not something the supervisor can know, and guessing is how work is lost.
     Each item resumes from all of it; what it no longer does is share a commit, and so a PR,
     with the others.
+
+    A batch worker's worktree may be on a later item's own branch (GRPH-2453). Then there is
+    one salvage, on that branch and for that item, and `siblings` names it; see below.
     """
     held = [i for i in dict.fromkeys(items) if i]
+    on = _git(wt.path, "rev-parse", "--abbrev-ref", "HEAD", check=False).strip()
+    later = batch_item_on(wt.branch, on)
+    if later:
+        # GRPH-2453. A batch worker stopped while its worktree was on a LATER item's branch.
+        # What is uncommitted there is that item's: the salvage lands on that branch (it is
+        # the one checked out) and names that item, so `choose_resume` and a reader find it
+        # under the right one. `wt.branch`, the first item's, carries no salvage and is
+        # reported as it is; the later item is returned as a sibling for the caller to
+        # publish and receipt. Named for the first item, this was a salvage for one item
+        # sitting on another item's branch, with a receipt pointing at a branch without it.
+        reaped = reap(wt, message=salvage_message(adapter, [later]))
+        if not (reaped.salvage and reaped.salvage.committed):
+            return reaped
+        return replace(
+            reaped, salvage=None, siblings=((later, on),),
+            disposition=(Disposition.CLEAN if reaped.disposition is Disposition.SALVAGED
+                         else reaped.disposition))
     reaped = reap(wt, message=salvage_message(adapter, held[:1]))
     commit = reaped.salvage.commit if reaped.salvage and reaped.salvage.committed else None
     if not commit or len(held) < 2:

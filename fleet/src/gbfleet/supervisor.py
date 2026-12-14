@@ -2353,6 +2353,8 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
             target, why = wave.diverted.get(tree.branch, (tree.branch, ""))
             _note_salvage(wave, client, tree.repo, target, held, reaped.siblings,
                           commit or "", base=tree.base, reason=why)
+        else:
+            _note_batch_salvage(wave, client, tree, reaped)
         _record_build_outcome(wave, client, tree, held, reaped)
         _record_reaped(wave, child, reaped)
 
@@ -4014,6 +4016,23 @@ def _note_salvage(wave: Wave, client: Graphban | None, repo: Path, branch: str,
         _record_salvage_receipt(wave, client, [item], name, sha or "", reason=why)
 
 
+def _note_batch_salvage(wave: Wave, client: Graphban | None, tree: Worktree,
+                        reaped: wt_mod.Reaped) -> None:
+    """A batch worker stopped on a LATER item's own branch (GRPH-2453): publish and receipt
+    that item's salvage on that branch.
+
+    `worktree.reap_held` committed it there, named for that item, and reported the first
+    item's branch as it is. Nothing is recorded on the first item: its branch carries none
+    of it. Nothing to do for any other reap, whose `siblings` are a salvage's.
+    """
+    if reaped.salvage is not None:
+        return
+    for item, name in reaped.siblings or ():
+        _publish_item_branch(wave, tree.repo, name, tree.base)
+        _record_salvage_receipt(wave, client, [item], name,
+                                _branch_head(tree.repo, name) or "")
+
+
 def publish_salvaged(wave: Wave, repo: Path, salvaged: list, *,
                      client: Graphban | None, base_branch: str = "") -> None:
     """Push what a takeover recovered, and say on the item that it exists (GRPH-830).
@@ -5287,6 +5306,8 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
             target, why = wave.diverted.get(tree.branch, (tree.branch, ""))
             _note_salvage(wave, client, tree.repo, target, held, reaped.siblings,
                           commit or "", base=tree.base, reason=why)
+        else:
+            _note_batch_salvage(wave, client, tree, reaped)
         _record_build_outcome(wave, client, tree, held, reaped)
         if not _inside(child.seat_path, child.worktree):
             seat_mod.remove(child.seat_path)
