@@ -4,8 +4,9 @@
   byte-identical, and `gban adopt --undo` then removes the manifest.
 - A name taken by a project the caller cannot read stops with `--project` as the fix; no other
   name is tried, and the suffixed project the server made is deleted again.
-- Undo of an adopt that created its project names it and, on a terminal, asks whether to delete
-  it (default no). Without a terminal it is kept unless `--delete-project --yes`.
+- Undo of an adopt that created its project names it and, on a terminal, asks whether to archive
+  it (default no; GRPH-2500 — never a delete). Without a terminal it is kept unless
+  `--delete-project --yes`, which archives it.
 """
 from __future__ import annotations
 
@@ -78,7 +79,7 @@ def test_a_refused_create_stops_at_project_and_leaves_the_configs_byte_identical
 
     assert _adopt("--undo", "--apply") == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["project"] == {"id": None, "server": URL, "created": False, "deleted": False}
+    assert out["project"] == {"id": None, "server": URL, "created": False, "archived": False}
     assert adopt.manifests(repo) == [] and _tree(repo, home) == before
 
 
@@ -126,7 +127,7 @@ def test_a_suffixed_project_that_cannot_be_deleted_is_kept_and_said(
     assert _adopt("--apply") == 1
     out = json.loads(capsys.readouterr().out)
     assert "only an owner may delete a project" in out["error"]
-    assert "adopt --undo` offers to delete it" in out["error"]
+    assert "adopt --undo` offers to archive it" in out["error"]
     m = json.loads(adopt.manifests(fresh["repo"])[0].read_text())
     assert m["project"] == "repo-2" and "deleted_at" not in m["project_created"]
 
@@ -147,8 +148,9 @@ def test_undo_on_a_terminal_names_the_created_project_and_asks(fresh, capsys, mo
     assert "this adopt created the project repo" in captured.err
     assert "[y/N]" in captured.err and len(asked) == 1
     out = json.loads(captured.out)
-    assert out["project"] == {"id": "repo", "server": URL, "created": True, "deleted": True}
-    assert server.deleted == ["repo"] and adopt.manifests(fresh["repo"]) == []
+    assert out["project"] == {"id": "repo", "server": URL, "created": True, "archived": True}
+    assert server.archived == ["repo"] and server.deleted == []
+    assert adopt.manifests(fresh["repo"]) == []
 
 
 def test_undo_on_a_terminal_keeps_it_by_default(fresh, capsys, monkeypatch):
@@ -160,8 +162,8 @@ def test_undo_on_a_terminal_keeps_it_by_default(fresh, capsys, monkeypatch):
     assert _adopt("--undo", "--apply") == 0
 
     out = json.loads(capsys.readouterr().out)
-    assert out["project"]["created"] is True and out["project"]["deleted"] is False
-    assert server.deleted == []
+    assert out["project"]["created"] is True and out["project"]["archived"] is False
+    assert server.deleted == [] and server.archived == []
 
 
 def test_undo_without_a_terminal_keeps_it_unless_told(fresh, capsys, monkeypatch):
@@ -185,7 +187,7 @@ def test_undo_of_an_adopt_onto_an_existing_project_never_asks(world, capsys, mon
 
     assert _adopt_core("--undo", "--apply") == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["project"] == {"id": "core", "server": URL, "created": False, "deleted": False}
+    assert out["project"] == {"id": "core", "server": URL, "created": False, "archived": False}
 
 
 # ---- undo previews by default (GRPH-2441) ---------------------------------------------------

@@ -1693,7 +1693,7 @@ def create_project(client, name: str, repo_url: str | None = None) -> str:
             # Still recorded as created in the manifest, so `--undo` offers to delete it.
             why = exc.detail if isinstance(exc, Refused) else str(exc)
             kept = (f"; deleting {pid!r} again failed ({why}), so it is kept and "
-                    "`gban adopt --undo` offers to delete it")
+                    "`gban adopt --undo` offers to archive it")
         raise NameTaken(
             f"the name {name!r} is taken by a project you cannot read (the server would have "
             f"named this one {pid!r}); no other name is tried — name the project to adopt "
@@ -1701,6 +1701,38 @@ def create_project(client, name: str, repo_url: str | None = None) -> str:
     if repo_url:
         client.call("PATCH", f"/api/projects/{pid}", {"repo_url": repo_url})
     return pid
+
+
+def archived_match(client, here: Path) -> tuple[str, str] | None:
+    """The archived project this directory belongs to, when no live one does (GRPH-2500).
+
+    `gban adopt --undo --delete-project` archives a project rather than deleting it, so the
+    same repo adopted again brings that project back — same id, same tag — instead of making a
+    new one. Matched as `resolve_project` matches: by git remote, else by directory name, and
+    only an exactly-one match counts. `(project_id, how)`, or None for no single match."""
+    rows = client.call("GET", "/api/projects?include_archived=true")
+    projects = [p for p in (rows if isinstance(rows, list) else [])
+                if isinstance(p, dict) and p.get("archived_at")]
+    if not projects:
+        return None
+    remotes = git_remotes(here)
+    by_remote = [p for p in projects if str(p.get("repo_url") or "") in remotes]
+    if len(by_remote) == 1:
+        return (str(by_remote[0].get("id") or ""),
+                f"archived; matched the git remote {by_remote[0].get('repo_url')!r}")
+    if by_remote:
+        return None
+    hits = [p for p in projects if slug(here.name) in names(p)]
+    if len(hits) == 1:
+        return str(hits[0].get("id") or ""), f"archived; matched the directory name {here.name!r}"
+    return None
+
+
+def unarchive_project(client, project: str) -> str:
+    """Bring back the archived project `gban adopt` matched (GRPH-2500); its id and tag are
+    unchanged."""
+    client.call("POST", f"/api/projects/{project}/unarchive")
+    return project
 
 
 def resolve_project(client, here: Path, asked: str = "", stored: str = "") -> tuple[str, str]:

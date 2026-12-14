@@ -54,7 +54,7 @@ or delete, each home entry it would restore or remove, each service it would uni
 credential it would revoke and what happens to the project. Without a terminal it only
 previews; `--undo --apply` (or `--yes`) undoes. A file you changed since the adopt is left
 alone and named, with the hash the adopt wrote and the one it has now. `--undo --delete-project` also
-deletes the server project, after a confirmation. To run Graphban another way — Docker
+archives the server project, after a confirmation; `gban adopt` here again brings it back. To run Graphban another way — Docker
 Compose from a clone, a native service, or a deployment — see [Run it from a clone](#run-it-from-a-clone-docker-compose) below and
 [Native install](native-install.md).
 

@@ -188,9 +188,12 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "Archiving or unarchiving a project is done by its owner or an admin, not by any member.",
          "enforced", _src("app/routers/projects.py", "_require_archive_admin"), "code",
          risk="standard"),
-    Rule("project.delete_needs_admin", "build", "Deleting a project needs a project admin",
-         "Deleting a project is done by its owner or an admin, not by any member. An agent API "
-         "key is refused before that, under project.archive_person_only.",
+    Rule("project.delete_needs_admin", "build", "Deleting a project needs an admin",
+         "Permanently deleting a project wipes it and frees its id and tag for reuse, so it is "
+         "an admin's act: the caller holds owner or admin on the project and is an admin of "
+         "the deployment (an org admin when hosted, the box admin on self-host). An owner who "
+         "is not one archives instead. An agent API key is refused before that, under "
+         "project.archive_person_only.",
          "enforced", _src("app/routers/projects.py", "_require_delete_admin"), "code",
          risk="standard"),
     Rule("project.archived_refuses_writes", "build", "An archived project refuses work writes",
