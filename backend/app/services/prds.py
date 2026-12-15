@@ -6784,14 +6784,38 @@ def _resolve_named_things(nodes, text: str, edges=None,
                 stems.setdefault(key, []).append(path)
         described.append((path, f" {getattr(n, 'name', '') or ''} "
                                 f"{getattr(n, 'summary', '') or ''} ".lower()))
+    # GRPH-2514. The producer's `owns` edges are the graph's symbol list for a file. Kept
+    # apart from the symbol nodes: a node is one an agent described on purpose, and this
+    # list is every public name in the repository, a dozen files' `status` among them.
+    defined: dict[str, list[str]] = {}
     for file, name in _edge_symbols(edges):
-        # GRPH-2514. The producer's `owns` edges are the graph's symbol list for a file.
         low_name = name.lower()
-        if file not in symbols.setdefault(low_name, []):
-            symbols[low_name].append(file)
+        if file not in defined.setdefault(low_name, []):
+            defined[low_name].append(file)
         tail = low_name.rsplit(".", 1)[-1]
         if "." in low_name and file not in members.setdefault(tail, []):
             members[tail].append(file)
+    #: Symbol nodes and listed names together, for a name that is never a plain word
+    #: (`cmd_stack`) or one the section ties to its module itself (`delegation.tier`).
+    listed = {name: [*symbols.get(name, []), *defined.get(name, [])]
+              for name in {*symbols, *defined}}
+
+    def defined_in(low: str, plain: bool) -> list[str]:
+        """The files the symbol list says define `low`, when that says where the work goes.
+
+        A plain word is English before it is a name (GRPH-2028): "an item whose `status`
+        is review" asks for no change to any of the files that define a `status`, and "the
+        agent's `heartbeat`" none to the one file that defines `heartbeat`. It places a
+        file only when one source file defines it and the section also names that file's
+        home. `resolve_project` is not a word, so its definer is where the work goes.
+        """
+        files = defined.get(low, [])
+        if not plain:
+            return files
+        source = [p for p in files if not _definition_rank(p)]
+        if len(source) == 1 and _names_home_of(text, source[0], low):
+            return source
+        return []
 
     def best(paths: list[str]) -> str:
         return min(paths, key=lambda p: (_definition_rank(p), len(p), p))
@@ -6817,7 +6841,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
         if kind == "name":
             low = token.lower()
             plain = _PLAIN_WORD.fullmatch(token) is not None
-            if not plain and not symbols.get(low):
+            if not plain and not listed.get(low):
                 # GRPH-2513. A field the graph holds as a model's member (`repo_url` on
                 # `Project`), or a function an entry says its file defines.
                 fields = sorted({p for p in members.get(low, []) if _is_model_path(p)})
@@ -6855,7 +6879,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
                                     f"for `{migration}` names `{table}.{low}`, a column of "
                                     "the model this file defines")
                         continue
-            tier, hits = 0, symbols.get(low, []) or [
+            tier, hits = 0, symbols.get(low, []) or defined_in(low, plain) or [
                 p for p in members.get(low, []) if not plain]
             if not hits:
                 tier, hits = 1, sorted(set(stems.get(low, [])))
@@ -6884,7 +6908,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
                 path = _module_file(stems, module) if module else ""
                 member = dotted.group(2) if dotted else token
                 if path and _PLAIN_WORD.fullmatch(member) \
-                        and path not in symbols.get(member.lower(), []):
+                        and path not in listed.get(member.lower(), []):
                     # GRPH-2024. `delegation.tier` is a role name, a quoted value: a plain
                     # word after the dot says nothing about the module unless the graph
                     # holds that symbol in it. `links.link_endpoints` is not a plain word.
@@ -6950,7 +6974,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
                             f"the section names the command `{token}`, which this file "
                             f"defines{also}", False))
                 continue
-            registered = _registered_command(program, sub, dirs, symbols, described)
+            registered = _registered_command(program, sub, dirs, listed, described)
             if registered:
                 # GRPH-2182. `gban stack map` lives in `stackmap.py`, registered in
                 # `cli.py`: no module is named for the subcommand, and none is missing.

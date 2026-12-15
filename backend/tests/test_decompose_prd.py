@@ -4007,6 +4007,48 @@ def test_a_file_only_graph_places_a_named_function_through_the_producers_symbol_
     assert _paths(out) == [("backend/app/models/__init__.py", False)], out
 
 
+#: A graph whose symbol list holds English words: `status` is a public function of two
+#: files (twelve in this repository), `heartbeat` of one.
+_WORD_NODES = [
+    _ns("backend/app/routers/linear.py", summary="Linear webhook routes."),
+    _ns("backend/app/services/push.py", summary="Push notifications."),
+    _ns("backend/app/services/items.py", summary="Item service."),
+    _ns("backend/tests/test_items.py", summary="Item tests."),
+]
+_WORD_EDGES = [
+    _es("backend/app/routers/linear.py", "backend/app/routers/linear.py::status", "owns"),
+    _es("backend/app/services/push.py", "backend/app/services/push.py::status", "owns"),
+    _es("backend/app/services/items.py", "backend/app/services/items.py::heartbeat", "owns"),
+    _es("backend/app/services/items.py", "backend/app/services/items.py::claim_next", "owns"),
+    _es("backend/tests/test_items.py", "backend/tests/test_items.py::heartbeat", "owns"),
+]
+
+
+def test_a_plain_word_in_the_symbol_list_is_still_english_before_it_is_a_name():
+    """GRPH-2514 rework: the producer lists every public name, and a plain word that
+    happens to be one (`status`, `heartbeat`) is English first (GRPH-2028). Several
+    definers place nothing; one definer places nothing unless the section names its home."""
+    for text in ("Heading\nAn item whose `status` is review.",
+                 "Heading\nThe agent's `heartbeat`.",
+                 # Two files define `status`: naming one's home does not say which.
+                 "Heading\nThe push `status` in the services."):
+        assert prd_svc._resolve_named_things(_WORD_NODES, text, edges=_WORD_EDGES) == [], text
+        unplaced: list[str] = []
+        prd_svc._resolve_named_things(_WORD_NODES, text, edges=_WORD_EDGES, unplaced=unplaced)
+        assert unplaced == [], unplaced
+
+    # One source definer (the test file's helper is not one) and the section names its home.
+    out = prd_svc._resolve_named_things(
+        _WORD_NODES, "Heading\nThe services `heartbeat` extends the lease.",
+        edges=_WORD_EDGES)
+    assert _paths(out) == [("backend/app/services/items.py", False)], out
+
+    # A name that is not a word places its definer with nothing else said.
+    out = prd_svc._resolve_named_things(
+        _WORD_NODES, "Heading\n`claim_next` skips it.", edges=_WORD_EDGES)
+    assert _paths(out) == [("backend/app/services/items.py", False)], out
+
+
 def test_a_named_symbol_nothing_places_is_listed_not_dropped():
     """GRPH-2514: with no symbol edge, `resolve_project` reaches no file. It is reported
     to the caller; a plain word and a file name are not symbols and are not listed."""
